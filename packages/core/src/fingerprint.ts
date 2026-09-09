@@ -25,23 +25,10 @@ export interface ContextDigestParts {
 /**
  * Computes digest over an ordered list of digests plus a rubric identifier.
  */
-export function contextDigest(
-  partsOrDigests: ContextDigestParts | readonly (string | ArtifactDigest)[],
-  maybeRubricId?: string
-): ArtifactDigest {
-  let digests: readonly (string | ArtifactDigest)[];
-  let rubricId: string;
-
-  if (Array.isArray(partsOrDigests)) {
-    digests = partsOrDigests;
-    rubricId = maybeRubricId ?? "";
-  } else {
-    digests = partsOrDigests.digests;
-    rubricId = partsOrDigests.rubricIdentifier ?? partsOrDigests.rubricVersion ?? "";
-  }
-
+export function contextDigest(parts: ContextDigestParts): ArtifactDigest {
+  const rubricId = parts.rubricIdentifier ?? parts.rubricVersion ?? "";
   const canonical = JSON.stringify({
-    digests: [...digests].map(String),
+    digests: [...parts.digests].map(String),
     rubricId,
   });
   return digestBytes(canonical);

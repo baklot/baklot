@@ -121,7 +121,8 @@ export class SpendLedger {
    */
   reserve(req: ReserveRequest): ReserveResult {
     // Operations with maxCents === null cannot be admitted under a hard cap
-    if (req.maxCents === null || req.maxCents === undefined || typeof req.maxCents !== "number" || isNaN(req.maxCents) || req.maxCents < 0) {
+    const proposedCents = req.maxCents;
+    if (proposedCents === null || proposedCents === undefined || typeof proposedCents !== "number" || isNaN(proposedCents) || proposedCents < 0) {
       return {
         ok: false,
         reason: "unbounded_cost",
@@ -129,13 +130,13 @@ export class SpendLedger {
       };
     }
 
-    const tx = this.db.transaction(() => {
+    const tx = this.db.transaction((): ReserveResult => {
       const prodStmt = this.db.prepare("SELECT spend_cap_cents, max_operations FROM production WHERE id = ?");
       const prod = prodStmt.get(req.productionId) as { spend_cap_cents: number; max_operations: number } | null;
       if (!prod) {
         return {
-          ok: false as const,
-          reason: "production_not_found" as const,
+          ok: false,
+          reason: "production_not_found",
           message: `Production ${req.productionId} not found`,
         };
       }
@@ -149,8 +150,8 @@ export class SpendLedger {
       const currentOps = opCountRow?.count ?? 0;
       if (currentOps >= prod.max_operations) {
         return {
-          ok: false as const,
-          reason: "max_operations_exceeded" as const,
+          ok: false,
+          reason: "max_operations_exceeded",
           message: `Maximum operations ceiling reached (${currentOps} >= ${prod.max_operations})`,
         };
       }
@@ -171,11 +172,10 @@ export class SpendLedger {
       const outstandingRow = outstandingStmt.get(req.productionId) as { outstanding: number } | null;
       const outstandingCents = outstandingRow?.outstanding ?? 0;
 
-      const proposedCents = req.maxCents;
       if (settledCents + outstandingCents + proposedCents > prod.spend_cap_cents) {
         return {
-          ok: false as const,
-          reason: "cap_exceeded" as const,
+          ok: false,
+          reason: "cap_exceeded",
           message: `Spend cap exceeded: settled (${settledCents}) + outstanding (${outstandingCents}) + proposed (${proposedCents}) = ${settledCents + outstandingCents + proposedCents} > cap (${prod.spend_cap_cents})`,
           details: {
             settledCents,
@@ -201,7 +201,7 @@ export class SpendLedger {
       );
 
       return {
-        ok: true as const,
+        ok: true,
         reservationId,
         reservedCents: proposedCents,
       };

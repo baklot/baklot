@@ -108,6 +108,18 @@ describe("contextDigest", () => {
     const b = contextDigest({ digests: ["sha256:a"], rubricIdentifier: "r2" });
     expect(a).not.toBe(b);
   });
+
+  test("falls back to rubricVersion when rubricIdentifier is omitted", () => {
+    const withVersion = contextDigest({ digests: ["sha256:a"], rubricVersion: "r1" });
+    const withIdent = contextDigest({ digests: ["sha256:a"], rubricIdentifier: "r1" });
+    expect(withVersion).toBe(withIdent);
+  });
+
+  test("prefers rubricIdentifier over rubricVersion when both are present", () => {
+    const digest = contextDigest({ digests: ["sha256:a"], rubricIdentifier: "r1", rubricVersion: "r2" });
+    const expected = contextDigest({ digests: ["sha256:a"], rubricIdentifier: "r1" });
+    expect(digest).toBe(expected);
+  });
 });
 
 describe("artifact store", () => {

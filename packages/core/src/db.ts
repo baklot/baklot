@@ -1,21 +1,22 @@
 import { Database } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type {
-  ArtifactDigest,
-  CanonVersion,
-  CheckResult,
-  Department,
-  DepartmentCheck,
-  ProductionId,
-  RubricVersion,
-  SceneId,
-  ShotContract,
-  ShotId,
-  ShotLineage,
-  ShotState,
-  Substitution,
-  Verdict,
+import {
+  DEPARTMENTS,
+  type ArtifactDigest,
+  type CanonVersion,
+  type CheckResult,
+  type Department,
+  type DepartmentCheck,
+  type ProductionId,
+  type RubricVersion,
+  type SceneId,
+  type ShotContract,
+  type ShotId,
+  type ShotLineage,
+  type ShotState,
+  type Substitution,
+  type Verdict,
 } from "./domain.ts";
 
 export interface ProductionRow {
@@ -396,21 +397,7 @@ export class OmniDatabase {
   getVerdictsForArtifact(artifactDigest: string): Verdict[] {
     const stmt = this.db.prepare("SELECT * FROM verdict WHERE artifact_digest = ?");
     const rows = stmt.all(artifactDigest) as VerdictRow[];
-    return rows.map((r) => ({
-      shotIds: JSON.parse(r.shot_ids),
-      artifactDigest: r.artifact_digest,
-      contextDigest: r.context_digest,
-      canonVersion: r.canon_version,
-      rubricVersion: r.rubric_version,
-      status: r.status,
-      checks: JSON.parse(r.checks),
-      evaluationOffsetFrames: r.evaluation_offset_frames,
-      evaluationFrames: r.evaluation_frames,
-      evaluator: r.evaluator,
-      evaluator_version: r.evaluator_version,
-      costCents: r.cost_cents,
-      createdAt: r.created_at,
-    }));
+    return rows.map(mapRowToVerdict);
   }
 
   // ---------------------------------------------------------------------------
@@ -425,4 +412,123 @@ export class OmniDatabase {
 
 export function openDatabase(dbPath: string = ":memory:"): OmniDatabase {
   return new OmniDatabase(dbPath);
+}
+
+const VALID_DEPARTMENTS: Record<string, true> = Object.fromEntries(
+  DEPARTMENTS.map((d) => [d, true])
+);
+
+const VALID_CHECK_RESULTS: Record<string, true> = {
+  pass: true,
+  fail: true,
+  unknown: true,
+};
+
+function parseShotIds(raw: string, verdictId: string): readonly ShotId[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    throw new Error(
+      `Malformed verdict ${verdictId}: shot_ids is not valid JSON (${err instanceof Error ? err.message : String(err)})`
+    );
+  }
+  if (!Array.isArray(parsed)) {
+    throw new Error(`Malformed verdict ${verdictId}: shot_ids must be a JSON array`);
+  }
+  for (let i = 0; i < parsed.length; i++) {
+    const item = parsed[i];
+    if (typeof item !== "string" || item.length === 0) {
+      throw new Error(`Malformed verdict ${verdictId}: shot_ids[${i}] must be a non-empty string`);
+    }
+  }
+  return parsed as readonly ShotId[];
+}
+
+function parseDepartmentChecks(raw: string, verdictId: string): readonly DepartmentCheck[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    throw new Error(
+      `Malformed verdict ${verdictId}: checks is not valid JSON (${err instanceof Error ? err.message : String(err)})`
+    );
+  }
+  if (!Array.isArray(parsed)) {
+    throw new Error(`Malformed verdict ${verdictId}: checks must be a JSON array`);
+  }
+
+  const checks: DepartmentCheck[] = [];
+  for (let i = 0; i < parsed.length; i++) {
+    const item = parsed[i];
+    if (item === null || typeof item !== "object" || Array.isArray(item)) {
+      throw new Error(`Malformed verdict ${verdictId}: checks[${i}] must be an object`);
+    }
+    const check = item as Record<string, unknown>;
+    if (typeof check.department !== "string" || !VALID_DEPARTMENTS[check.department]) {
+      throw new Error(`Malformed verdict ${verdictId}: checks[${i}].department is invalid: ${String(check.department)}`);
+    }
+    if (typeof check.result !== "string" || !VALID_CHECK_RESULTS[check.result]) {
+      throw new Error(`Malformed verdict ${verdictId}: checks[${i}].result is invalid: ${String(check.result)}`);
+    }
+    if (typeof check.reason !== "string") {
+      throw new Error(`Malformed verdict ${verdictId}: checks[${i}].reason must be a string`);
+    }
+
+    let criterion: string | null = null;
+    if (check.criterion !== undefined && check.criterion !== null) {
+      if (typeof check.criterion !== "string") {
+        throw new Error(`Malformed verdict ${verdictId}: checks[${i}].criterion must be string or null`);
+      }
+      criterion = check.criterion;
+    }
+
+    let evidenceStart: number | null = null;
+    if (check.evidenceStart !== undefined && check.evidenceStart !== null) {
+      if (typeof check.evidenceStart !== "number" || isNaN(check.evidenceStart)) {
+        throw new Error(`Malformed verdict ${verdictId}: checks[${i}].evidenceStart must be number or null`);
+      }
+      evidenceStart = check.evidenceStart;
+    }
+
+    let evidenceEnd: number | null = null;
+    if (check.evidenceEnd !== undefined && check.evidenceEnd !== null) {
+      if (typeof check.evidenceEnd !== "number" || isNaN(check.evidenceEnd)) {
+        throw new Error(`Malformed verdict ${verdictId}: checks[${i}].evidenceEnd must be number or null`);
+      }
+      evidenceEnd = check.evidenceEnd;
+    }
+
+    checks.push({
+      department: check.department as Department,
+      result: check.result as CheckResult,
+      criterion,
+      evidenceStart,
+      evidenceEnd,
+      reason: check.reason,
+    });
+  }
+  return checks;
+}
+
+function mapRowToVerdict(r: VerdictRow): Verdict {
+  if (r.status !== "pass" && r.status !== "reject" && r.status !== "inconclusive") {
+    throw new Error(`Malformed verdict ${r.id}: status must be 'pass', 'reject', or 'inconclusive' (got '${r.status}')`);
+  }
+
+  return {
+    shotIds: parseShotIds(r.shot_ids, r.id),
+    artifactDigest: r.artifact_digest as ArtifactDigest,
+    contextDigest: r.context_digest as ArtifactDigest,
+    canonVersion: r.canon_version as CanonVersion,
+    rubricVersion: r.rubric_version as RubricVersion,
+    status: r.status,
+    checks: parseDepartmentChecks(r.checks, r.id),
+    evaluationOffsetFrames: r.evaluation_offset_frames,
+    evaluationFrames: r.evaluation_frames,
+    evaluator: r.evaluator,
+    evaluatorVersion: r.evaluator_version,
+    costCents: r.cost_cents,
+    createdAt: r.created_at,
+  };
 }
