@@ -47,28 +47,19 @@ function probeMp4(bytes: Uint8Array): {
 
 function makeMockContract(id = "S01-stock"): ShotContract {
   return {
-    id: id as unknown as ShotId,
-    sceneId: "scene-1" as unknown as SceneId,
+    id: id as ShotId,
+    sceneId: "scene-1" as SceneId,
     ordinal: 1,
-    durationFrames: 24,
+    narrativePurpose: "Stock footage shot",
     requiredVisible: [],
-    continuityWithPrevious: false,
-    environmentRef: null,
-    characterRefs: [],
-    musicRef: null,
-    technical: {
-      fps: 24,
-      width: 320,
-      height: 240,
-      allowDark: false,
-      allowStatic: false,
-      audioRequired: false,
-    },
-    lineage: {
-      generationAttempts: 0,
-      substitutionsUsed: [{ kind: "stock", licensedSource: "pexels" }],
-      escalated: false,
-    },
+    prohibited: [],
+    canonRefs: [],
+    targetFrames: 24,
+    handleFrames: 0,
+    requiredDepartments: [],
+    waivedDepartments: [],
+    permittedSubstitutions: [{ kind: "stock", licensedSource: "pexels" }],
+    narrationCueId: null,
   };
 }
 

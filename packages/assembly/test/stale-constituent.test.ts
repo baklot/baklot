@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { ArtifactDigest, ShotId } from "../../core/src/domain.ts";
+import type { AssemblyRequest } from "../../core/src/ports.ts";
 import { RemotionAssembler } from "../src/assemble.ts";
 import { TestArtifactStore } from "./test-store.ts";
 
@@ -84,7 +85,7 @@ describe("stale constituent refusal", () => {
         },
         {
           shotId: "shot-02-absent" as ShotId,
-          digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000" as unknown as ArtifactDigest,
+          digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000" as ArtifactDigest,
           inFrame: 0,
           outFrame: 30,
         },

@@ -11,7 +11,7 @@ import {
   FixtureVideoGenerator,
 } from "../src/fixture.ts";
 import type { GenerationRequest } from "../../core/src/ports.ts";
-import type { ShotContract, ShotId } from "../../core/src/domain.ts";
+import type { ShotContract, ShotId, SceneId } from "../../core/src/domain.ts";
 
 function probeMedia(bytes: Uint8Array, ext: "mp4" | "mp3"): {
   streams: Array<Record<string, unknown>>;
@@ -44,28 +44,19 @@ function probeMedia(bytes: Uint8Array, ext: "mp4" | "mp3"): {
 
 function makeMockContract(id = "S01"): ShotContract {
   return {
-    id: id as unknown as ShotId,
-    sceneId: "scene-1" as unknown as SceneId,
+    id: id as ShotId,
+    sceneId: "scene-1" as SceneId,
     ordinal: 1,
-    durationFrames: 48,
+    narrativePurpose: "Test shot",
     requiredVisible: [],
-    continuityWithPrevious: false,
-    environmentRef: null,
-    characterRefs: [],
-    musicRef: null,
-    technical: {
-      fps: 24,
-      width: 640,
-      height: 360,
-      allowDark: false,
-      allowStatic: false,
-      audioRequired: false,
-    },
-    lineage: {
-      generationAttempts: 0,
-      substitutionsUsed: [],
-      escalated: false,
-    },
+    prohibited: [],
+    canonRefs: [],
+    targetFrames: 48,
+    handleFrames: 0,
+    requiredDepartments: [],
+    waivedDepartments: [],
+    permittedSubstitutions: [],
+    narrationCueId: null,
   };
 }
 
