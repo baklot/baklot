@@ -1,5 +1,5 @@
 {
-  "name": "@omniopera/bridge",
+  "name": "@backlot/bridge",
   "version": "0.1.0",
   "type": "module",
   "exports": {
@@ -8,8 +8,8 @@
     "./gate-result": "./src/gate-result.ts"
   },
   "dependencies": {
-    "@omniopera/core": "workspace:*",
-    "@omniopera/gates": "workspace:*"
+    "@backlot/core": "workspace:*",
+    "@backlot/gates": "workspace:*"
   },
   "scripts": {
     "test": "bun test"

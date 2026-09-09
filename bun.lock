@@ -10,7 +10,7 @@
       },
     },
     "packages/assembly": {
-      "name": "@omniopera/assembly",
+      "name": "@backlot/assembly",
       "version": "0.1.0",
       "dependencies": {
         "@remotion/bundler": "4.0.522",
@@ -25,34 +25,34 @@
       },
     },
     "packages/bridge": {
-      "name": "@omniopera/bridge",
+      "name": "@backlot/bridge",
       "version": "0.1.0",
       "dependencies": {
-        "@omniopera/core": "workspace:*",
-        "@omniopera/gates": "workspace:*",
+        "@backlot/core": "workspace:*",
+        "@backlot/gates": "workspace:*",
       },
     },
     "packages/canon": {
-      "name": "@omniopera/canon",
+      "name": "@backlot/canon",
       "version": "0.1.0",
     },
     "packages/cli": {
-      "name": "@omniopera/cli",
+      "name": "@backlot/cli",
       "version": "0.1.0",
     },
     "packages/core": {
-      "name": "@omniopera/core",
+      "name": "@backlot/core",
       "version": "0.1.0",
     },
     "packages/gates": {
-      "name": "@omniopera/gates",
+      "name": "@backlot/gates",
       "version": "0.1.0",
       "dependencies": {
-        "@omniopera/core": "workspace:*",
+        "@backlot/core": "workspace:*",
       },
     },
     "packages/providers": {
-      "name": "@omniopera/providers",
+      "name": "@backlot/providers",
       "version": "0.1.0",
     },
   },
@@ -64,6 +64,20 @@
     "@babel/parser": ["@babel/parser@7.24.1", "", { "bin": "./bin/babel-parser.js" }, "sha512-Zo9c7N3xdOIQrNip7Lc9wvRPzlRtovHVE4lkz8WEDr7uYh/GMQhSiIgFxGIArRHYdJE5kxtZjAf8rT0xhdLCzg=="],
 
     "@babel/types": ["@babel/types@7.24.0", "", { "dependencies": { "@babel/helper-string-parser": "^7.23.4", "@babel/helper-validator-identifier": "^7.22.20", "to-fast-properties": "^2.0.0" } }, "sha512-+j7a5c253RfKh8iABBhywc8NSfP5LURe7Uh4qpsh6jc+aLJguvmIUBdjSdEMQv2bENrCR5MfRdjGo7vzS/ob7w=="],
+
+    "@backlot/assembly": ["@backlot/assembly@workspace:packages/assembly"],
+
+    "@backlot/bridge": ["@backlot/bridge@workspace:packages/bridge"],
+
+    "@backlot/canon": ["@backlot/canon@workspace:packages/canon"],
+
+    "@backlot/cli": ["@backlot/cli@workspace:packages/cli"],
+
+    "@backlot/core": ["@backlot/core@workspace:packages/core"],
+
+    "@backlot/gates": ["@backlot/gates@workspace:packages/gates"],
+
+    "@backlot/providers": ["@backlot/providers@workspace:packages/providers"],
 
     "@emnapi/core": ["@emnapi/core@1.11.3", "", { "dependencies": { "@emnapi/wasi-threads": "1.2.3", "tslib": "^2.4.0" } }, "sha512-zLpS5asjEb7lq8jYLq37N6XKaE41DIexlY1rF/z4/tIl3wo13Sqm28fRyfIsKZD+NZ8mM5RoKkpW/rBcuoSZSg=="],
 
@@ -152,20 +166,6 @@
     "@module-federation/webpack-bundler-runtime": ["@module-federation/webpack-bundler-runtime@0.22.0", "", { "dependencies": { "@module-federation/runtime": "0.22.0", "@module-federation/sdk": "0.22.0" } }, "sha512-aM8gCqXu+/4wBmJtVeMeeMN5guw3chf+2i6HajKtQv7SJfxV/f4IyNQJUeUQu9HfiAZHjqtMV5Lvq/Lvh8LdyA=="],
 
     "@napi-rs/wasm-runtime": ["@napi-rs/wasm-runtime@1.0.7", "", { "dependencies": { "@emnapi/core": "^1.5.0", "@emnapi/runtime": "^1.5.0", "@tybys/wasm-util": "^0.10.1" } }, "sha512-SeDnOO0Tk7Okiq6DbXmmBODgOAb9dp9gjlphokTUxmt8U3liIP1ZsozBahH69j/RJv+Rfs6IwUKHTgQYJ/HBAw=="],
-
-    "@omniopera/assembly": ["@omniopera/assembly@workspace:packages/assembly"],
-
-    "@omniopera/bridge": ["@omniopera/bridge@workspace:packages/bridge"],
-
-    "@omniopera/canon": ["@omniopera/canon@workspace:packages/canon"],
-
-    "@omniopera/cli": ["@omniopera/cli@workspace:packages/cli"],
-
-    "@omniopera/core": ["@omniopera/core@workspace:packages/core"],
-
-    "@omniopera/gates": ["@omniopera/gates@workspace:packages/gates"],
-
-    "@omniopera/providers": ["@omniopera/providers@workspace:packages/providers"],
 
     "@remotion/bundler": ["@remotion/bundler@4.0.522", "", { "dependencies": { "@remotion/media-parser": "4.0.522", "@remotion/studio": "4.0.522", "@remotion/studio-shared": "4.0.522", "@remotion/timeline-utils": "4.0.522", "@rspack/core": "1.7.11", "@rspack/plugin-react-refresh": "1.6.1", "css-loader": "7.1.4", "esbuild": "0.28.1", "react-refresh": "0.18.0", "remotion": "4.0.522", "style-loader": "4.0.0", "webpack": "5.105.0" }, "peerDependencies": { "react": ">=16.8.0", "react-dom": ">=16.8.0" } }, "sha512-eHyDmC7lj9hemVIpmzIz8WFI3bBx4b2sOZmWu9qzgRyywRP0WCeWqH9agCINdgWKcxOJ3SqhQn6MiZZHuuUMFw=="],
 

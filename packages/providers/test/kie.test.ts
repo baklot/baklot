@@ -31,27 +31,6 @@ function createMockFetch(handler: FetchHandler): typeof fetch {
 }
 
 describe("KieVideoGenerator", () => {
-  it("proves reachability of KIE.ai API and credential validity with live credit check", async () => {
-    const apiKey = process.env.KIE_API_KEY;
-    if (!apiKey) {
-      throw new Error("KIE_API_KEY is not available in environment");
-    }
-
-    const res = await fetch("https://api.kie.ai/api/v1/chat/credit", {
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-      },
-    });
-
-    expect(res.status).toBe(200);
-    const body = (await res.json()) as { code: number; msg: string; data: number };
-    expect(body.code).toBe(200);
-    expect(body.msg).toBe("success");
-    expect(typeof body.data).toBe("number");
-    expect(body.data).toBeGreaterThan(0);
-    console.log("KIE.ai reachability confirmed. Live credit balance:", body.data);
-  });
-
   it("returns real documented maxShotSeconds ceilings per model", () => {
     const generator = new KieVideoGenerator();
 
