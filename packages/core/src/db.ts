@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import {
-  DEPARTMENTS,
+  departmentId,
   type ArtifactDigest,
   type CanonVersion,
   type CheckResult,
@@ -414,9 +414,7 @@ export function openDatabase(dbPath: string = ":memory:"): OmniDatabase {
   return new OmniDatabase(dbPath);
 }
 
-const VALID_DEPARTMENTS: Record<string, true> = Object.fromEntries(
-  DEPARTMENTS.map((d) => [d, true])
-);
+
 
 const VALID_CHECK_RESULTS: Record<string, true> = {
   pass: true,
@@ -465,7 +463,13 @@ function parseDepartmentChecks(raw: string, verdictId: string): readonly Departm
       throw new Error(`Malformed verdict ${verdictId}: checks[${i}] must be an object`);
     }
     const check = item as Record<string, unknown>;
-    if (typeof check.department !== "string" || !VALID_DEPARTMENTS[check.department]) {
+    let dept: DepartmentId;
+    try {
+      if (typeof check.department !== "string") {
+        throw new Error("not a string");
+      }
+      dept = departmentId(check.department);
+    } catch {
       throw new Error(`Malformed verdict ${verdictId}: checks[${i}].department is invalid: ${String(check.department)}`);
     }
     if (typeof check.result !== "string" || !VALID_CHECK_RESULTS[check.result]) {
@@ -500,7 +504,7 @@ function parseDepartmentChecks(raw: string, verdictId: string): readonly Departm
     }
 
     checks.push({
-      department: check.department as DepartmentId,
+      department: dept,
       result: check.result as CheckResult,
       criterion,
       evidenceStart,

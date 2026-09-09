@@ -4,6 +4,7 @@ import type { OmniDatabase } from "../src/db.ts";
 import type {
   ArtifactDigest,
   CanonVersion,
+  DepartmentId,
   RubricVersion,
   ShotId,
 } from "../src/domain.ts";
@@ -71,7 +72,7 @@ describe("OmniDatabase verdict persistence and mapping", () => {
     expect(v.costCents).toBe(12);
     expect(v.createdAt).toBe("2026-09-09T00:00:00Z");
     expect(v.checks).toHaveLength(1);
-    expect(v.checks[0]!.department).toBe("lighting");
+    expect(v.checks[0]!.department).toBe("lighting" as DepartmentId);
     expect(v.checks[0]!.result).toBe("pass");
     expect(v.checks[0]!.criterion).toBe("key_light");
     expect(v.checks[0]!.evidenceStart).toBe(0);
@@ -138,7 +139,7 @@ describe("OmniDatabase verdict persistence and mapping", () => {
       artifact_digest: "sha256:bad_dept",
       checks: JSON.stringify([
         {
-          department: "not_a_real_department",
+          department: "INVALID DEPARTMENT WITH SPACES",
           result: "pass",
           reason: "ok",
         },
