@@ -51,6 +51,13 @@
         "@backlot/core": "workspace:*",
       },
     },
+    "packages/pipeline": {
+      "name": "@backlot/pipeline",
+      "version": "0.1.0",
+      "dependencies": {
+        "@backlot/core": "workspace:*",
+      },
+    },
     "packages/providers": {
       "name": "@backlot/providers",
       "version": "0.1.0",
@@ -76,6 +83,8 @@
     "@backlot/core": ["@backlot/core@workspace:packages/core"],
 
     "@backlot/gates": ["@backlot/gates@workspace:packages/gates"],
+
+    "@backlot/pipeline": ["@backlot/pipeline@workspace:packages/pipeline"],
 
     "@backlot/providers": ["@backlot/providers@workspace:packages/providers"],
 
