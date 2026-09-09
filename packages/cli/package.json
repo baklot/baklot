@@ -1,0 +1,14 @@
+{
+  "name": "@omniopera/cli",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "./src/cli.ts",
+  "types": "./src/cli.ts",
+  "exports": {
+    ".": "./src/cli.ts",
+    "./path": "./src/path.ts"
+  },
+  "scripts": {
+    "test": "bun test"
+  }
+}
