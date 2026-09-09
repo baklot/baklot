@@ -1,0 +1,17 @@
+{
+  "name": "@backlot/pipeline",
+  "version": "0.1.0",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./schema": "./src/schema.ts",
+    "./load": "./src/load.ts",
+    "./gates": "./src/gates.ts"
+  },
+  "dependencies": {
+    "@backlot/core": "workspace:*"
+  },
+  "scripts": {
+    "test": "bun test"
+  }
+}
