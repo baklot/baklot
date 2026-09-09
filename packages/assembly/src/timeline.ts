@@ -1,0 +1,409 @@
+import type { ArtifactDigest, ShotId } from "../../core/src/domain.ts";
+
+/**
+ * Exact rational arithmetic for audio-to-frame conversion.
+ * Avoids any floating-point second accumulation.
+ */
+export function audioSamplesToFrames(
+  samples: number | bigint,
+  sampleRate: number,
+  fps: number,
+): number {
+  if (sampleRate <= 0) {
+    throw new Error(`Sample rate must be positive, got ${sampleRate}`);
+  }
+  if (fps <= 0) {
+    throw new Error(`FPS must be positive, got ${fps}`);
+  }
+  const s = BigInt(samples);
+  const sr = BigInt(sampleRate);
+  const f = BigInt(Math.round(fps));
+  // Round to nearest frame: (s * f + sr / 2) / sr
+  const frames = (s * f + sr / 2n) / sr;
+  return Number(frames);
+}
+
+/**
+ * Convert exact rational seconds (numerator / denominator) to frames.
+ */
+export function rationalSecondsToFrames(
+  num: number | bigint,
+  den: number | bigint,
+  fps: number,
+): number {
+  const d = BigInt(den);
+  if (d <= 0n) {
+    throw new Error(`Denominator must be positive, got ${den}`);
+  }
+  const n = BigInt(num);
+  const f = BigInt(Math.round(fps));
+  // Round to nearest frame: (n * f + d / 2) / d
+  const frames = (n * f + d / 2n) / d;
+  return Number(frames);
+}
+
+/**
+ * Convert seconds to frames using exact rational fraction representation
+ * (up to microseconds precision) to prevent rounding drift.
+ */
+export function measuredSecondsToFrames(seconds: number, fps: number): number {
+  if (seconds < 0) {
+    throw new Error(`Seconds cannot be negative, got ${seconds}`);
+  }
+  // Convert float seconds to integer microseconds to perform rational conversion
+  const micros = BigInt(Math.round(seconds * 1_000_000));
+  const den = 1_000_000n;
+  const f = BigInt(Math.round(fps));
+  const frames = (micros * f + den / 2n) / den;
+  return Number(frames);
+}
+
+export type TransitionKind = "cut" | "dissolve";
+
+export interface TransitionSpec {
+  readonly fromShotId: ShotId;
+  readonly toShotId: ShotId;
+  readonly kind: TransitionKind;
+  /** Number of frames for the transition. Must be 0 for cut, > 0 for dissolve. */
+  readonly frames: number;
+}
+
+export interface ShotTimelineInput {
+  readonly id: ShotId;
+  /** Target visible duration in frames at the production fps. */
+  readonly targetFrames: number;
+  /**
+   * Extra frames generated on each side to give the editor transition handles.
+   * A shot with insufficient handles cannot participate in a dissolve.
+   */
+  readonly handleFrames: number;
+  readonly digest?: ArtifactDigest;
+  readonly narrationCueId?: string | null;
+}
+
+export interface MeasuredNarrationCueInput {
+  readonly id: string;
+  readonly digest?: ArtifactDigest;
+  /**
+   * Measured audio duration. Never a character-count estimate.
+   */
+  readonly measuredDuration:
+    | { readonly kind: "samples"; readonly samples: number | bigint; readonly sampleRate: number }
+    | { readonly kind: "rational_seconds"; readonly num: number | bigint; readonly den: number | bigint }
+    | { readonly kind: "seconds"; readonly seconds: number }
+    | { readonly kind: "frames"; readonly frames: number };
+  /**
+   * Shot to align with. If specified, cue begins at the start of that shot
+   * plus offsetFrames.
+   */
+  readonly alignToShotId?: ShotId | null;
+  readonly offsetFramesFromShot?: number;
+}
+
+export interface BuildTimelineOptions {
+  readonly fps: number;
+  readonly shots: readonly ShotTimelineInput[];
+  /** Default transition between shots when not explicitly specified in transitions array. */
+  readonly defaultTransition?: {
+    readonly kind: TransitionKind;
+    readonly frames: number;
+  };
+  readonly transitions?: readonly TransitionSpec[];
+  readonly narrationCues?: readonly MeasuredNarrationCueInput[];
+}
+
+export interface TimelineTransitionPlacement {
+  readonly fromShotId: ShotId;
+  readonly toShotId: ShotId;
+  readonly kind: TransitionKind;
+  readonly frames: number;
+  /** Timeline frame where the transition begins. */
+  readonly startFrame: number;
+}
+
+export interface TimelineShotPlacement {
+  readonly shotId: ShotId;
+  readonly digest?: ArtifactDigest;
+  /** Start frame on the global timeline. */
+  readonly timelineStartFrame: number;
+  /** End frame on the global timeline (exclusive). */
+  readonly timelineEndFrame: number;
+  /** Total visible duration on the timeline in frames. */
+  readonly durationInFrames: number;
+  /**
+   * In-point in the candidate video (frames).
+   * If there is an incoming dissolve, the candidate starts earlier into its handle.
+   */
+  readonly inFrame: number;
+  /**
+   * Out-point in the candidate video (frames).
+   * inFrame + durationInFrames + (outgoing dissolve frames if consumed from tail handle).
+   */
+  readonly outFrame: number;
+  readonly incomingDissolveFrames: number;
+  readonly outgoingDissolveFrames: number;
+}
+
+export interface TimelineNarrationPlacement {
+  readonly cueId: string;
+  readonly digest?: ArtifactDigest;
+  readonly startFrame: number;
+  readonly durationInFrames: number;
+  readonly endFrame: number;
+}
+
+export interface Timeline {
+  readonly fps: number;
+  readonly totalFrames: number;
+  readonly shots: readonly TimelineShotPlacement[];
+  readonly transitions: readonly TimelineTransitionPlacement[];
+  readonly narration: readonly TimelineNarrationPlacement[];
+}
+
+export type TimelineError =
+  | {
+      readonly kind: "insufficient_handle";
+      readonly shotId: ShotId;
+      readonly requiredFrames: number;
+      readonly actualFrames: number;
+      readonly transitionIndex: number;
+      readonly side: "incoming" | "outgoing";
+      readonly message: string;
+    }
+  | {
+      readonly kind: "invalid_shot_duration";
+      readonly shotId: ShotId;
+      readonly durationFrames: number;
+    }
+  | {
+      readonly kind: "invalid_fps";
+      readonly fps: number;
+    }
+  | {
+      readonly kind: "empty_shots";
+    }
+  | {
+      readonly kind: "unmatched_narration_cue";
+      readonly cueId: string;
+      readonly shotId: ShotId;
+    };
+
+export type TimelineResult =
+  | { readonly ok: true; readonly timeline: Timeline }
+  | { readonly ok: false; readonly error: TimelineError };
+
+/**
+ * Pure timeline builder. Computes exact frame placements, validates transition handles,
+ * and aligns measured narration cues without any I/O or floating-point second accumulation.
+ */
+export function buildTimeline(options: BuildTimelineOptions): TimelineResult {
+  const { fps, shots } = options;
+
+  if (fps <= 0 || !Number.isFinite(fps)) {
+    return { ok: false, error: { kind: "invalid_fps", fps } };
+  }
+
+  if (shots.length === 0) {
+    return { ok: false, error: { kind: "empty_shots" } };
+  }
+
+  for (const shot of shots) {
+    if (shot.targetFrames <= 0 || !Number.isInteger(shot.targetFrames)) {
+      return {
+        ok: false,
+        error: { kind: "invalid_shot_duration", shotId: shot.id, durationFrames: shot.targetFrames },
+      };
+    }
+  }
+
+  // Resolve transitions between each pair of adjacent shots
+  const transitionCount = shots.length - 1;
+  const resolvedTransitions: { kind: TransitionKind; frames: number }[] = [];
+
+  for (let i = 0; i < transitionCount; i++) {
+    const fromShot = shots[i]!;
+    const toShot = shots[i + 1]!;
+
+    let spec: { kind: TransitionKind; frames: number } | undefined;
+    if (options.transitions && options.transitions.length > 0) {
+      const explicit = options.transitions.find(
+        (t) => t.fromShotId === fromShot.id && t.toShotId === toShot.id,
+      );
+      if (explicit) {
+        spec = { kind: explicit.kind, frames: explicit.frames };
+      }
+    }
+
+    if (!spec) {
+      spec = options.defaultTransition ?? { kind: "cut", frames: 0 };
+    }
+
+    // Validate dissolve frames
+    if (spec.kind === "dissolve") {
+      const dissolveFrames = spec.frames;
+
+      // Check outgoing shot's handleFrames
+      if (fromShot.handleFrames < dissolveFrames) {
+        return {
+          ok: false,
+          error: {
+            kind: "insufficient_handle",
+            shotId: fromShot.id,
+            requiredFrames: dissolveFrames,
+            actualFrames: fromShot.handleFrames,
+            transitionIndex: i,
+            side: "outgoing",
+            message: `Shot ${fromShot.id} has only ${fromShot.handleFrames} handle frames, but dissolve requires ${dissolveFrames} frames`,
+          },
+        };
+      }
+
+      // Check incoming shot's handleFrames
+      if (toShot.handleFrames < dissolveFrames) {
+        return {
+          ok: false,
+          error: {
+            kind: "insufficient_handle",
+            shotId: toShot.id,
+            requiredFrames: dissolveFrames,
+            actualFrames: toShot.handleFrames,
+            transitionIndex: i,
+            side: "incoming",
+            message: `Shot ${toShot.id} has only ${toShot.handleFrames} handle frames, but dissolve requires ${dissolveFrames} frames`,
+          },
+        };
+      }
+    }
+
+    resolvedTransitions.push(spec);
+  }
+
+  // Compute timeline shot placements
+  const shotPlacements: TimelineShotPlacement[] = [];
+  const transitionPlacements: TimelineTransitionPlacement[] = [];
+
+  let currentStartFrame = 0;
+
+  for (let i = 0; i < shots.length; i++) {
+    const shot = shots[i]!;
+    const incomingT = i > 0 ? resolvedTransitions[i - 1] : null;
+    const outgoingT = i < transitionCount ? resolvedTransitions[i] : null;
+
+    const incomingDissolve = incomingT && incomingT.kind === "dissolve" ? incomingT.frames : 0;
+    const outgoingDissolve = outgoingT && outgoingT.kind === "dissolve" ? outgoingT.frames : 0;
+
+    const durationInFrames = shot.targetFrames;
+    const timelineStartFrame = currentStartFrame;
+    const timelineEndFrame = timelineStartFrame + durationInFrames;
+
+    // Source candidate trim offsets:
+    // When handles exist, the center is the target duration.
+    // In-point starts at handleFrames - incomingDissolve.
+    // Out-point is inFrame + durationInFrames + outgoingDissolve.
+    const inFrame = Math.max(0, shot.handleFrames - incomingDissolve);
+    const outFrame = inFrame + durationInFrames + outgoingDissolve;
+
+    shotPlacements.push({
+      shotId: shot.id,
+      digest: shot.digest,
+      timelineStartFrame,
+      timelineEndFrame,
+      durationInFrames,
+      inFrame,
+      outFrame,
+      incomingDissolveFrames: incomingDissolve,
+      outgoingDissolveFrames: outgoingDissolve,
+    });
+
+    if (outgoingT) {
+      const dissolveOverlap = outgoingT.kind === "dissolve" ? outgoingT.frames : 0;
+      transitionPlacements.push({
+        fromShotId: shot.id,
+        toShotId: shots[i + 1]!.id,
+        kind: outgoingT.kind,
+        frames: outgoingT.frames,
+        startFrame: timelineEndFrame - dissolveOverlap,
+      });
+
+      // Next shot begins at currentEndFrame minus dissolve overlap
+      currentStartFrame = timelineEndFrame - dissolveOverlap;
+    }
+  }
+
+  const lastPlacement = shotPlacements[shotPlacements.length - 1]!;
+  const totalFrames = lastPlacement.timelineEndFrame;
+
+  // Process measured narration cues
+  const narrationPlacements: TimelineNarrationPlacement[] = [];
+  const shotMap = new Map<ShotId, TimelineShotPlacement>();
+  for (const sp of shotPlacements) {
+    shotMap.set(sp.shotId, sp);
+  }
+
+  if (options.narrationCues) {
+    let nextSequentialFrame = 0;
+
+    for (const cue of options.narrationCues) {
+      // Exact rational conversion of measured duration to frames
+      let durationFrames: number;
+      switch (cue.measuredDuration.kind) {
+        case "samples":
+          durationFrames = audioSamplesToFrames(
+            cue.measuredDuration.samples,
+            cue.measuredDuration.sampleRate,
+            fps,
+          );
+          break;
+        case "rational_seconds":
+          durationFrames = rationalSecondsToFrames(
+            cue.measuredDuration.num,
+            cue.measuredDuration.den,
+            fps,
+          );
+          break;
+        case "seconds":
+          durationFrames = measuredSecondsToFrames(cue.measuredDuration.seconds, fps);
+          break;
+        case "frames":
+          durationFrames = cue.measuredDuration.frames;
+          break;
+      }
+
+      let startFrame: number;
+      if (cue.alignToShotId) {
+        const target = shotMap.get(cue.alignToShotId);
+        if (!target) {
+          return {
+            ok: false,
+            error: { kind: "unmatched_narration_cue", cueId: cue.id, shotId: cue.alignToShotId },
+          };
+        }
+        startFrame = target.timelineStartFrame + (cue.offsetFramesFromShot ?? 0);
+      } else {
+        startFrame = nextSequentialFrame;
+      }
+
+      const endFrame = startFrame + durationFrames;
+      narrationPlacements.push({
+        cueId: cue.id,
+        digest: cue.digest,
+        startFrame,
+        durationInFrames: durationFrames,
+        endFrame,
+      });
+
+      nextSequentialFrame = endFrame;
+    }
+  }
+
+  return {
+    ok: true,
+    timeline: {
+      fps,
+      totalFrames,
+      shots: shotPlacements,
+      transitions: transitionPlacements,
+      narration: narrationPlacements,
+    },
+  };
+}
