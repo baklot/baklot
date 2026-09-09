@@ -1,250 +1,125 @@
 /**
- * Gate result translator for darkrun quality gates.
+ * Gate outcomes.
  *
- * Maps Backlot TechnicalReport and Verdict instances to the payload expected by
- * darkrun_quality_gate_record:
- *   { name: string, status: "pass" | "fail" | "env_blocked", detail: string }
+ * A gate produces one of three statuses, and the distinction between the last
+ * two is the whole point:
  *
- * Critical invariants:
- * 1. Inconclusive verdicts map to "fail", NEVER to "pass".
- * 2. darkrun's gate_env.rs scans the detail string for signatures (connection refused,
- *    command not found, etc.) and silently reclassifies "fail" into "env_blocked".
- *    Content defect details are sanitized to prevent genuine content failures from
- *    being downgraded to environmental blocks.
+ *   pass         the artifact satisfied the rubric
+ *   fail         the artifact was judged and found wanting. Content defect.
+ *   env_blocked  the gate could not run. Nothing was judged.
+ *
+ * `env_blocked` is NOT a soft fail and NOT a pass. A missing ffprobe, an
+ * unreachable review API or an expired credential means the artifact is
+ * unjudged, so it must hold the unit and be retried once the environment is
+ * fixed. Collapsing it into `fail` would burn a shot's retry budget on a
+ * problem the shot does not have; collapsing it into `pass` would ship
+ * ungated media.
+ *
+ * An earlier cut of this file carried a large defensive apparatus that
+ * simulated darkrun's `gate_env.rs`, which re-derives a status by scanning the
+ * detail text for phrases like "connection refused". backlot does not delegate
+ * that decision, so nothing downstream reinterprets these strings and the
+ * apparatus is gone. The status is computed here, once, from structured facts
+ * rather than from prose.
  */
 
 import type { TechnicalReport } from "../../core/src/ports.ts";
 import type { Verdict } from "../../core/src/domain.ts";
 
-export interface DarkrunGateResult {
+export type GateStatus = "pass" | "fail" | "env_blocked";
+
+export interface GateOutcome {
   readonly name: string;
-  readonly status: "pass" | "fail" | "env_blocked";
+  readonly status: GateStatus;
+  /** Human-readable. Never load-bearing: no consumer may re-derive status from it. */
   readonly detail: string;
+  /** Machine-readable attribution, so a repair can target the right departments. */
+  readonly failedDepartments: readonly string[];
 }
 
 /**
- * Exact signature library from darkrun-core/src/gate_env.rs (ENV_SIGNATURES + MISSING_BINARY_SIGNATURES).
- * When darkrun classifies a gate failure, any substring match from this list causes
- * darkrun to reclassify a genuine "fail" into "env_blocked".
+ * Translate a semantic verdict.
+ *
+ * `inconclusive` maps to `fail` rather than `env_blocked`, deliberately: the
+ * reviewer answered, and the answer was unusable. That is a real signal about
+ * this artifact and it must hold the unit. A gate that never ran is a different
+ * thing, and the caller reports that by constructing an `env_blocked` outcome
+ * directly rather than by handing us a verdict.
  */
-export const DARKRUN_ENV_SIGNATURES: readonly string[] = [
-  // connection refused / unreachable service
-  "connection refused",
-  "econnrefused",
-  "could not connect to server",
-  "could not connect to",
-  "no connection could be made",
-  "connection reset by peer",
-  "server closed the connection unexpectedly",
-  "connection timed out",
-  "failed to connect to",
-  // docker daemon
-  "cannot connect to the docker daemon",
-  "is the docker daemon running",
-  // databases
-  "can't reach database server",
-  "cant reach database server",
-  "could not translate host name",
-  "mongonetworkerror",
-  "redis connection",
-  // dns
-  "getaddrinfo enotfound",
-  "getaddrinfo eai_again",
-  "name or service not known",
-  "temporary failure in name resolution",
-  // port already in use (the service can't bind)
-  "address already in use",
-  "eaddrinuse",
-  "port is already allocated",
-  "bind: address already in use",
-  // missing binary signatures
-  "command not found",
-  "is not recognized as an internal or external command",
-  "executable file not found in $path",
-  "executable file not found in %path%",
-  "no such file or directory (os error 2)",
-] as const;
+export function verdictToGate(name: string, verdict: Verdict): GateOutcome {
+  const failed = verdict.checks.filter((c) => c.result === "fail");
+  const unknown = verdict.checks.filter((c) => c.result === "unknown");
 
-/**
- * Pure simulation of darkrun_core::gate_env::match_env_signature.
- * Returns the matched signature if output would trigger darkrun's environmental reclassification.
- */
-export function matchDarkrunEnvSignature(output: string): string | null {
-  const lower = output.toLowerCase();
-  for (const sig of DARKRUN_ENV_SIGNATURES) {
-    if (lower.includes(sig)) {
-      return sig;
-    }
-  }
-  return null;
-}
-
-// Sorted by length descending so longer signatures are replaced before substrings
-const SORTED_SIGNATURES = [...DARKRUN_ENV_SIGNATURES].sort(
-  (a, b) => b.length - a.length
-);
-
-/**
- * Sanitize defect reason text so it cannot match any darkrun environment signature.
- * Preserves the human meaning while breaking the contiguous byte sequence that
- * darkrun's substring scanner looks for.
- */
-export function sanitiseGateDetail(text: string): string {
-  let result = text;
-
-  for (const sig of SORTED_SIGNATURES) {
-    const lowerSig = sig.toLowerCase();
-    let lowerResult = result.toLowerCase();
-    let index = lowerResult.indexOf(lowerSig);
-
-    while (index !== -1) {
-      const originalMatched = result.slice(index, index + sig.length);
-      let defanged: string;
-      if (originalMatched.includes(" ")) {
-        // Multi-word phrase: insert [content] separator to break contiguous substring
-        defanged = originalMatched.split(/\s+/).join(" [content] ");
-      } else if (originalMatched.length > 4) {
-        // Single-word signature (e.g. econnrefused, eaddrinuse): insert hyphen
-        const mid = Math.floor(originalMatched.length / 2);
-        defanged = `${originalMatched.slice(0, mid)}-${originalMatched.slice(mid)}`;
-      } else {
-        defanged = `[${originalMatched}]`;
-      }
-
-      result = result.slice(0, index) + defanged + result.slice(index + sig.length);
-      lowerResult = result.toLowerCase();
-      index = lowerResult.indexOf(lowerSig, index + defanged.length);
-    }
+  if (verdict.status === "pass" && failed.length === 0 && unknown.length === 0) {
+    return { name, status: "pass", detail: `all ${verdict.checks.length} departments passed`, failedDepartments: [] };
   }
 
-  // Final verification pass: if any signature still matches, break it aggressively
-  let remainingSig = matchDarkrunEnvSignature(result);
-  while (remainingSig !== null) {
-    const idx = result.toLowerCase().indexOf(remainingSig);
-    if (idx === -1) break;
-    const piece = result.slice(idx, idx + remainingSig.length);
-    const broken = piece.split("").join("_");
-    result = result.slice(0, idx) + broken + result.slice(idx + remainingSig.length);
-    remainingSig = matchDarkrunEnvSignature(result);
+  if (verdict.status === "inconclusive") {
+    return {
+      name,
+      status: "fail",
+      detail: `review inconclusive: ${unknown.length} department(s) returned unknown`,
+      failedDepartments: unknown.map((c) => String(c.department)),
+    };
   }
 
-  return result;
+  const parts = failed.map(
+    (c) => `${String(c.department)} [${c.evidenceStart ?? "?"}s-${c.evidenceEnd ?? "?"}s]: ${c.reason}`,
+  );
+  const unknownNote = unknown.length > 0 ? ` (+${unknown.length} unknown)` : "";
+  return {
+    name,
+    status: "fail",
+    detail: `${failed.length} department(s) failed${unknownNote}. ${parts.join(" | ")}`,
+    failedDepartments: [...failed, ...unknown].map((c) => String(c.department)),
+  };
 }
 
 /**
- * Translate a Backlot TechnicalReport into a darkrun GateRecordInput payload.
+ * Translate a technical report.
+ *
+ * The technical gate distinguishes its own two failure modes structurally:
+ * `report.ok === false` with named failures is a content defect, while an
+ * inability to inspect at all is reported by the caller as `env_blocked`.
  */
-export function technicalReportToGateResult(
-  name: string,
-  report: TechnicalReport,
-  options?: { naive?: boolean | undefined }
-): DarkrunGateResult {
+export function technicalToGate(name: string, report: TechnicalReport): GateOutcome {
   if (report.ok) {
     return {
       name,
       status: "pass",
-      detail: `Technical check passed for ${report.digest}: duration=${report.durationFrames ?? "unknown"} frames, fps=${report.fps ?? "unknown"}, dimensions=${report.width ?? 0}x${report.height ?? 0}, audio=${report.hasAudio}, meanLuma=${report.meanLuma !== null ? report.meanLuma.toFixed(2) : "N/A"}`,
+      detail: `${report.durationFrames ?? "?"} frames, ${report.width ?? "?"}x${report.height ?? "?"}, audio=${report.hasAudio}`,
+      failedDepartments: [],
     };
   }
-
-  // Distinguish genuine environment failure (e.g. missing ffprobe binary) from content defect
-  const isEnvBlocked = report.failures.some(
-    (f) =>
-      f.toLowerCase().includes("ffprobe: command not found") ||
-      f.toLowerCase().includes("executable file not found") ||
-      f.toLowerCase().includes("enoent: ffprobe")
-  );
-
-  if (isEnvBlocked) {
-    return {
-      name,
-      status: "env_blocked",
-      detail: `Technical gate environment blocked: ${report.failures.join("; ")}`,
-    };
-  }
-
-  const rawFailures = report.failures.join("; ");
-  const detail = options?.naive
-    ? `Technical check failed: ${rawFailures}`
-    : `Technical check failed: ${sanitiseGateDetail(rawFailures)}`;
-
   return {
     name,
     status: "fail",
-    detail,
+    detail: `technical: ${report.failures.join("; ")}`,
+    failedDepartments: [],
   };
 }
 
-/**
- * Translate a Backlot Verdict (e.g. Twelve Labs semantic review) into a darkrun GateRecordInput payload.
- */
-export function verdictToGateResult(
-  name: string,
-  verdict: Verdict,
-  options?: { naive?: boolean | undefined }
-): DarkrunGateResult {
-  if (verdict.status === "pass") {
-    const deptList = verdict.checks.map((c) => c.department).join(", ");
-    return {
-      name,
-      status: "pass",
-      detail: `Semantic review passed for ${verdict.artifactDigest}: all ${verdict.checks.length} department checks passed (${deptList})`,
-    };
-  }
-
-  if (verdict.status === "inconclusive") {
-    // Critical: inconclusive maps to fail, NEVER to pass
-    const reasons = verdict.checks
-      .filter((c) => c.result === "unknown" || c.reason)
-      .map((c) => `${c.department}: ${c.reason || "unknown finding"}`)
-      .join("; ");
-    const rawDetail = `Semantic review inconclusive (treated as fail): evaluator returned inconclusive for ${verdict.artifactDigest}. Reasons: ${reasons || "no department checks concluded"}`;
-    const detail = options?.naive
-      ? rawDetail
-      : sanitiseGateDetail(rawDetail);
-
-    return {
-      name,
-      status: "fail",
-      detail,
-    };
-  }
-
-  // verdict.status === "reject"
-  const failedChecks = verdict.checks.filter((c) => c.result === "fail");
-  const checkSummaries = failedChecks.map((c) => {
-    const timeSpan =
-      c.evidenceStart !== null && c.evidenceEnd !== null
-        ? ` at [${c.evidenceStart.toFixed(1)}s - ${c.evidenceEnd.toFixed(1)}s]`
-        : "";
-    const criterion = c.criterion ? ` (criterion: "${c.criterion}")` : "";
-    return `[${c.department}]${criterion}${timeSpan}: ${c.reason}`;
-  });
-
-  const rawSummary =
-    checkSummaries.join("; ") || "at least one department rejected";
-  const rawDetail = `Semantic review rejected for ${verdict.artifactDigest}: ${rawSummary}`;
-  const detail = options?.naive
-    ? rawDetail
-    : sanitiseGateDetail(rawDetail);
-
-  return {
-    name,
-    status: "fail",
-    detail,
-  };
+/** The gate could not run. Nothing was judged. */
+export function envBlocked(name: string, reason: string): GateOutcome {
+  return { name, status: "env_blocked", detail: `gate could not run: ${reason}`, failedDepartments: [] };
 }
 
 /**
- * Unified gate result converter accepting either TechnicalReport or Verdict.
+ * A unit may only advance when every declared gate passed.
+ *
+ * Missing a declared gate entirely is treated as blocking, not as absent: a
+ * unit whose review never ran must not read as reviewed.
  */
-export function toDarkrunGateResult(
-  name: string,
-  result: TechnicalReport | Verdict,
-  options?: { naive?: boolean | undefined }
-): DarkrunGateResult {
-  if ("ok" in result) {
-    return technicalReportToGateResult(name, result, options);
+export function gatesSatisfied(
+  declared: readonly string[],
+  outcomes: readonly GateOutcome[],
+): { readonly ok: boolean; readonly blocking: readonly string[] } {
+  const byName = new Map(outcomes.map((o) => [o.name, o]));
+  const blocking: string[] = [];
+  for (const name of declared) {
+    const o = byName.get(name);
+    if (!o) blocking.push(`${name}: never ran`);
+    else if (o.status !== "pass") blocking.push(`${name}: ${o.status}`);
   }
-  return verdictToGateResult(name, result, options);
+  return { ok: blocking.length === 0, blocking };
 }

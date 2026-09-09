@@ -1,68 +1,63 @@
-# Backlot Bridge for darkrun
+# bridge
 
-Operator guide for running Backlot quality gates inside a darkrun film factory unit.
+Two things that sit between a unit's spec and the media it produced: the
+**manifest**, and the **gate outcome**.
 
-## Architecture
+## Manifests
 
-darkrun creates an isolated git worktree for each unit and merges branches upon completion. Committing video renders would balloon the repository, and darkrun's input witness hashing (`witness.rs`) reads full files.
+A unit's declared output is a small JSON manifest, not a video. It names the
+shots, their contracts, and every asset by `sha256:` digest with its media type,
+duration in frames and dimensions. The bytes live in the content-addressed
+store.
 
-Backlot solves this by separating manifests from binary storage:
-- Manifests are small git-tracked JSON files declaring shot IDs, contracts, and SHA-256 asset digests.
-- Binary media resides in Backlot's content-addressed store (`store/sha256/...`) outside git.
+Renders are large, binary and regenerable. The manifest is the part worth
+keeping in version control: it says what was produced and gives you enough to
+verify or rebuild it.
 
-## Running Gates
+`verifyManifest` re-hashes every referenced asset and returns the **named**
+missing or drifted entries. Never a bare boolean: an assembler that learns only
+"something is wrong" cannot tell you which shot to regenerate.
 
-A darkrun worker executes quality gates using the Backlot CLI verbs:
+## Gate outcomes
 
-### 1. Technical Gate (ffprobe)
+Three statuses, and the distinction between the last two is the whole point.
 
-Verifies video duration in frames, dimensions, audio presence, and luma bounds:
+| status | meaning | effect |
+|---|---|---|
+| `pass` | judged and satisfied the rubric | unit may advance |
+| `fail` | judged and found wanting | content defect, spends a retry |
+| `env_blocked` | the gate could not run | nothing was judged, unit holds, no retry spent |
 
-```bash
-bun run packages/cli/src/verbs/gate.ts technical --manifest <path-to-manifest.json>
+`env_blocked` is not a soft fail. A missing `ffprobe`, an unreachable review API
+or an absent credential means the artifact is **unjudged**. Collapsing it into
+`fail` burns a shot's retry budget on a problem the shot does not have.
+Collapsing it into `pass` ships ungated media.
+
+An inconclusive semantic verdict maps to `fail`, not `env_blocked`: the reviewer
+answered and the answer was unusable, which is a fact about this artifact.
+
+`gatesSatisfied` treats a declared gate with no recorded outcome as blocking. A
+unit whose review never ran must not read as reviewed.
+
+### Status is computed, never parsed
+
+Failure attribution travels as `failedDepartments`, structured data. No consumer
+may re-derive a status by reading `detail`.
+
+This is a deliberate correction. An earlier design delegated recording to an
+engine that re-classified a failure by scanning its prose for phrases like
+"connection refused", so a genuine rejection whose reason happened to contain
+one was silently downgraded and stopped blocking the unit. There is a test for
+exactly that shape: a `text_integrity` failure whose reason quotes an on-screen
+sign reading "connection refused: command not found" must still record as
+`fail`.
+
+## CLI
+
+```
+backlot gate technical --manifest <path>
+backlot gate review    --manifest <path> --pack <film|commercial|episodic>
 ```
 
-Or using unit slug resolution:
-
-```bash
-bun run packages/cli/src/verbs/gate.ts technical --unit <slug>
-```
-
-Exit code 0 indicates all assets passed. Non-zero indicates one or more defects.
-
-### 2. Semantic Review Gate (Twelve Labs Pegasus)
-
-Evaluates narrative and visual contract conformity:
-
-```bash
-bun run packages/cli/src/verbs/gate.ts review --manifest <path-to-manifest.json> --pack film
-```
-
-Requires `TWELVE_LABS_API_KEY` set in the environment.
-
-## Gate Recording Sequence
-
-When executing a station quality gate during the Manufacture phase, follow this exact sequence:
-
-1. Execute the gate command via your shell.
-2. Capture the JSON output line emitted by the command. The output is shaped as:
-   ```json
-   {"gate":"technical","status":"pass","detail":"Technical check passed..."}
-   ```
-3. Record the outcome with darkrun using the MCP tool `darkrun_quality_gate_record`:
-   ```json
-   {
-     "slug": "<run-slug>",
-     "unit": "<unit-slug>",
-     "gate": "technical",
-     "status": "<status-from-output>",
-     "detail": "<detail-from-output>",
-     "nonce": "<station-nonce>"
-   }
-   ```
-
-## Environmental Classifier Guard
-
-darkrun inspects failure details for network, database, and missing binary signatures. If a signature matches, darkrun automatically reclassifies the failure as `env_blocked` rather than `fail`.
-
-Backlot's bridge automatically sanitizes defect messages to prevent genuine content failures (for example, dialogue mentioning "connection timed out") from being misclassified as environment outages.
+Exit 0 on pass, non-zero otherwise. Both print a machine-readable JSON line and
+a human summary.

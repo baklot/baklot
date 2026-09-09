@@ -1,9 +1,9 @@
 /**
- * Unit manifest contract for Backlot and darkrun.
+ * Unit manifest contract.
  *
- * Why this split exists: darkrun creates a git worktree per unit and merges
- * branches on completion, so committing renders would balloon the repository,
- * and witness.rs hashes declared inputs with a full file read. The manifest is
+ * Why this split exists: renders are large, binary and regenerable, so git
+ * tracks the small durable contract and the bytes live in the content-addressed
+ * store. The manifest is
  * the small git-tracked contract declaring what was produced, while binary media
  * lives strictly in Backlot's content-addressed store outside git.
  */
