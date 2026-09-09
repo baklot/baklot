@@ -5,29 +5,29 @@ import type { ShotContract, ShotId, SceneId } from "../../core/src/domain.ts";
 
 function makeMockContract(id = "S01"): ShotContract {
   return {
-    id: id as unknown as ShotId,
-    sceneId: "scene-1" as unknown as SceneId,
+    id: id as ShotId,
+    sceneId: "scene-1" as SceneId,
     ordinal: 1,
-    durationFrames: 120,
+    narrativePurpose: "Test shot",
     requiredVisible: [],
-    continuityWithPrevious: false,
-    environmentRef: null,
-    characterRefs: [],
-    musicRef: null,
-    technical: {
-      fps: 24,
-      width: 1920,
-      height: 1080,
-      allowDark: false,
-      allowStatic: false,
-      audioRequired: false,
-    },
-    lineage: {
-      generationAttempts: 0,
-      substitutionsUsed: [],
-      escalated: false,
-    },
+    prohibited: [],
+    canonRefs: [],
+    targetFrames: 120,
+    handleFrames: 0,
+    requiredDepartments: [],
+    waivedDepartments: [],
+    permittedSubstitutions: [],
+    narrationCueId: null,
   };
+}
+
+type FetchHandler = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
+
+function createMockFetch(handler: FetchHandler): typeof fetch {
+  const fn = (input: RequestInfo | URL, init?: RequestInit) => handler(input, init);
+  return Object.assign(fn, {
+    preconnect: () => {},
+  });
 }
 
 describe("KieVideoGenerator", () => {
@@ -80,7 +80,7 @@ describe("KieVideoGenerator", () => {
     let capturedHeaders: Record<string, string> = {};
     let capturedBody: Record<string, unknown> = {};
 
-    const mockFetch: typeof fetch = async (input, init) => {
+    const mockFetch = createMockFetch(async (input, init) => {
       capturedUrl = String(input);
       capturedHeaders = (init?.headers as Record<string, string>) || {};
       capturedBody = JSON.parse(String(init?.body || "{}"));
@@ -92,7 +92,7 @@ describe("KieVideoGenerator", () => {
         }),
         { status: 200, headers: { "Content-Type": "application/json" } }
       );
-    };
+    });
 
     const originalFetch = globalThis.fetch;
     try {
@@ -141,7 +141,7 @@ describe("KieVideoGenerator", () => {
     let mockResponseText = "";
     let mockResponseStatus = 200;
 
-    const mockFetch: typeof fetch = async (input) => {
+    const mockFetch = createMockFetch(async (input) => {
       const url = String(input);
       if (url.includes("download.example.com/video.mp4")) {
         return new Response(new Uint8Array([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70]), {
@@ -153,7 +153,7 @@ describe("KieVideoGenerator", () => {
         status: mockResponseStatus,
         headers: { "Content-Type": "application/json" },
       });
-    };
+    });
 
     const originalFetch = globalThis.fetch;
     try {
