@@ -6,7 +6,7 @@ import {
   type ArtifactDigest,
   type CanonVersion,
   type CheckResult,
-  type Department,
+  type DepartmentId,
   type DepartmentCheck,
   type ProductionId,
   type RubricVersion,
@@ -500,7 +500,7 @@ function parseDepartmentChecks(raw: string, verdictId: string): readonly Departm
     }
 
     checks.push({
-      department: check.department as Department,
+      department: check.department as DepartmentId,
       result: check.result as CheckResult,
       criterion,
       evidenceStart,

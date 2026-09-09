@@ -2,7 +2,7 @@ import type {
   ArtifactDigest,
   Candidate,
   CanonVersion,
-  Department,
+  DepartmentId,
   GenerationFingerprint,
   RubricVersion,
   ShotContract,
@@ -57,7 +57,7 @@ export type ShotEvent =
   | {
       readonly type: "repair_requested";
       readonly reason?: string | undefined;
-      readonly failedDepartments?: readonly Department[] | undefined;
+      readonly failedDepartments?: readonly DepartmentId[] | undefined;
       readonly amendedPrompt?: string | undefined;
       readonly candidateFingerprint?: GenerationFingerprint | undefined;
     }
@@ -109,14 +109,14 @@ export type Effect =
   | {
       readonly kind: "request_repair";
       readonly shotId: ShotId;
-      readonly failedDepartments: readonly Department[];
+      readonly failedDepartments: readonly DepartmentId[];
       readonly reason: string;
     }
   | {
       readonly kind: "dispatch_repair";
       readonly shotId: ShotId;
       readonly attempt: number;
-      readonly failedDepartments: readonly Department[];
+      readonly failedDepartments: readonly DepartmentId[];
     }
   | {
       readonly kind: "apply_substitution";
@@ -335,11 +335,11 @@ export function reduce(
       return { next: "reviewing", effects: [] };
     }
 
-    const checksByDept: Partial<Record<Department, (typeof event.verdict.checks)[number]>> = {};
+    const checksByDept: Partial<Record<DepartmentId, (typeof event.verdict.checks)[number]>> = {};
     for (const c of event.verdict.checks) {
       checksByDept[c.department] = c;
     }
-    const failedDepts: Department[] = [];
+    const failedDepts: DepartmentId[] = [];
 
     for (const requiredDept of ctx.shot.requiredDepartments) {
       const check = checksByDept[requiredDept];

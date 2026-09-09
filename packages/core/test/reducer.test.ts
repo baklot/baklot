@@ -13,7 +13,7 @@ import type { Effect, ExpectedBinding, ReducerContext } from "../src/reducer.ts"
 import type {
   ArtifactDigest,
   CanonVersion,
-  Department,
+  DepartmentId,
   DepartmentCheck,
   RubricVersion,
   SceneId,
@@ -46,7 +46,7 @@ function shot(over: Partial<ShotContract> = {}): ShotContract {
     canonRefs: [],
     targetFrames: 150,
     handleFrames: 15,
-    requiredDepartments: ["character", "continuity"] as Department[],
+    requiredDepartments: ["character", "continuity"] as DepartmentId[],
     waivedDepartments: [],
     permittedSubstitutions: [],
     narrationCueId: null,
@@ -69,7 +69,7 @@ function ctx(over: Partial<ReducerContext> = {}): ReducerContext {
   return { shot: shot(), lineage: lineage(), policy: POLICY, expectedBinding: BINDING, ...over };
 }
 
-function check(department: Department, result: DepartmentCheck["result"]): DepartmentCheck {
+function check(department: DepartmentId, result: DepartmentCheck["result"]): DepartmentCheck {
   return { department, result, criterion: null, evidenceStart: 0, evidenceEnd: 1, reason: "t" };
 }
 
