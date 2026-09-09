@@ -1,0 +1,224 @@
+import { describe, expect, it } from "bun:test";
+import { KieError, KieVideoGenerator } from "../src/kie.ts";
+import type { GenerationRequest } from "../../core/src/ports.ts";
+import type { ShotContract, ShotId, SceneId } from "../../core/src/domain.ts";
+
+function makeMockContract(id = "S01"): ShotContract {
+  return {
+    id: id as unknown as ShotId,
+    sceneId: "scene-1" as unknown as SceneId,
+    ordinal: 1,
+    durationFrames: 120,
+    requiredVisible: [],
+    continuityWithPrevious: false,
+    environmentRef: null,
+    characterRefs: [],
+    musicRef: null,
+    technical: {
+      fps: 24,
+      width: 1920,
+      height: 1080,
+      allowDark: false,
+      allowStatic: false,
+      audioRequired: false,
+    },
+    lineage: {
+      generationAttempts: 0,
+      substitutionsUsed: [],
+      escalated: false,
+    },
+  };
+}
+
+describe("KieVideoGenerator", () => {
+  it("proves reachability of KIE.ai API and credential validity with live credit check", async () => {
+    const apiKey = process.env.KIE_API_KEY;
+    if (!apiKey) {
+      throw new Error("KIE_API_KEY is not available in environment");
+    }
+
+    const res = await fetch("https://api.kie.ai/api/v1/chat/credit", {
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+      },
+    });
+
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { code: number; msg: string; data: number };
+    expect(body.code).toBe(200);
+    expect(body.msg).toBe("success");
+    expect(typeof body.data).toBe("number");
+    expect(body.data).toBeGreaterThan(0);
+    console.log("KIE.ai reachability confirmed. Live credit balance:", body.data);
+  });
+
+  it("returns real documented maxShotSeconds ceilings per model", () => {
+    const generator = new KieVideoGenerator();
+
+    // Documented at https://docs.kie.ai/market/wan/2-5-text-to-video
+    expect(generator.maxShotSeconds("wan/2-5-text-to-video")).toBe(10);
+    expect(generator.maxShotSeconds("wan/2-7-image-to-video")).toBe(10);
+
+    // Documented at https://docs.kie.ai/veo3-api/generate-veo-3-video
+    expect(generator.maxShotSeconds("veo3")).toBe(8);
+    expect(generator.maxShotSeconds("veo3_fast")).toBe(8);
+    expect(generator.maxShotSeconds("veo3_lite")).toBe(8);
+
+    // Documented at https://docs.kie.ai/market/kling/kling-3-0
+    expect(generator.maxShotSeconds("kling/v1-5-text-to-video")).toBe(10);
+    expect(generator.maxShotSeconds("kling/v2-text-to-video")).toBe(10);
+
+    // Documented at https://docs.kie.ai/market/bytedance/seedance-2
+    expect(generator.maxShotSeconds("bytedance/seedance-2")).toBe(15);
+
+    // Unverified/unknown model falls back to conservative 5-second floor
+    expect(generator.maxShotSeconds("unknown-future-model")).toBe(5);
+  });
+
+  it("constructs valid submit requests conforming to KIE.ai OpenAPI schema", async () => {
+    let capturedUrl = "";
+    let capturedHeaders: Record<string, string> = {};
+    let capturedBody: Record<string, unknown> = {};
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      capturedUrl = String(input);
+      capturedHeaders = (init?.headers as Record<string, string>) || {};
+      capturedBody = JSON.parse(String(init?.body || "{}"));
+      return new Response(
+        JSON.stringify({
+          code: 200,
+          msg: "success",
+          data: { taskId: "mock_kie_task_999" },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    };
+
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = mockFetch;
+
+      const generator = new KieVideoGenerator({ apiKey: "test-key" });
+      const req: GenerationRequest = {
+        shot: makeMockContract("S01"),
+        prompt: "A cinematic establishing shot of a futuristic skyline",
+        negativePrompt: "low quality, blurry",
+        referenceImages: [],
+        frames: 120,
+        fps: 24,
+        width: 1920,
+        height: 1080,
+        seed: 777,
+        settings: {
+          enable_prompt_expansion: true,
+        },
+      };
+
+      const sub = await generator.submit("wan/2-5-text-to-video", req, "idemp-key-xyz");
+
+      expect(capturedUrl).toBe("https://api.kie.ai/api/v1/jobs/createTask");
+      expect(capturedHeaders["Authorization"]).toBe("Bearer test-key");
+      expect(capturedHeaders["Idempotency-Key"]).toBe("idemp-key-xyz");
+
+      expect(capturedBody["model"]).toBe("wan/2-5-text-to-video");
+      const input = capturedBody["input"] as Record<string, unknown>;
+      expect(input["prompt"]).toBe("A cinematic establishing shot of a futuristic skyline");
+      expect(input["negative_prompt"]).toBe("low quality, blurry");
+      expect(input["aspect_ratio"]).toBe("16:9");
+      expect(input["resolution"]).toBe("1080p");
+      expect(input["duration"]).toBe("5"); // 120 frames / 24 fps = 5 seconds
+      expect(input["seed"]).toBe(777);
+      expect(input["enable_prompt_expansion"]).toBe(true);
+
+      expect(sub.providerJobId).toBe("mock_kie_task_999");
+      expect(sub.maxCents).toBeGreaterThan(0);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("handles poll states: pending, ready with bytes, and failure with honest retryable flag", async () => {
+    let mockResponseText = "";
+    let mockResponseStatus = 200;
+
+    const mockFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.includes("download.example.com/video.mp4")) {
+        return new Response(new Uint8Array([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70]), {
+          status: 200,
+          headers: { "Content-Type": "video/mp4" },
+        });
+      }
+      return new Response(mockResponseText, {
+        status: mockResponseStatus,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = mockFetch;
+      const generator = new KieVideoGenerator({ apiKey: "test-key" });
+
+      // 1. Pending states (waiting, queuing, generating)
+      mockResponseText = JSON.stringify({
+        code: 200,
+        data: { taskId: "task_1", state: "generating" },
+      });
+      const pendingOutcome = await generator.poll("task_1");
+      expect(pendingOutcome.kind).toBe("pending");
+
+      // 2. Success state - must download bytes and calculate cost
+      mockResponseText = JSON.stringify({
+        code: 200,
+        data: {
+          taskId: "task_1",
+          state: "success",
+          resultJson: JSON.stringify({ resultUrls: ["https://download.example.com/video.mp4"] }),
+          creditsConsumed: 50,
+        },
+      });
+      const successOutcome = await generator.poll("task_1");
+      expect(successOutcome.kind).toBe("ready");
+      if (successOutcome.kind === "ready") {
+        expect(successOutcome.bytes.length).toBe(8);
+        expect(successOutcome.mediaType).toBe("video/mp4");
+        expect(successOutcome.costCents).toBe(25); // 50 credits * 0.5 cents
+      }
+
+      // 3. Transient failure - retryable: true
+      mockResponseText = JSON.stringify({
+        code: 200,
+        data: {
+          taskId: "task_1",
+          state: "fail",
+          failCode: "503",
+          failMsg: "GPU cluster timeout, please try again",
+        },
+      });
+      const transientOutcome = await generator.poll("task_1");
+      expect(transientOutcome.kind).toBe("failed");
+      if (transientOutcome.kind === "failed") {
+        expect(transientOutcome.retryable).toBe(true);
+      }
+
+      // 4. Non-transient failure - retryable: false
+      mockResponseText = JSON.stringify({
+        code: 200,
+        data: {
+          taskId: "task_1",
+          state: "fail",
+          failCode: "400",
+          failMsg: "Prompt rejected by content moderation filter",
+        },
+      });
+      const nonTransientOutcome = await generator.poll("task_1");
+      expect(nonTransientOutcome.kind).toBe("failed");
+      if (nonTransientOutcome.kind === "failed") {
+        expect(nonTransientOutcome.retryable).toBe(false);
+      }
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+});

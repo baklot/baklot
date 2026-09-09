@@ -1,0 +1,106 @@
+import type { SpeechGenerator, SpeechRequest } from "../../core/src/ports.ts";
+
+export class ElevenLabsError extends Error {
+  readonly status: number;
+  readonly responseBody: string;
+
+  constructor(status: number, message: string, responseBody: string) {
+    super(`ElevenLabs API error (${status}): ${message}`);
+    this.name = "ElevenLabsError";
+    this.status = status;
+    this.responseBody = responseBody;
+  }
+}
+
+export interface ElevenLabsConfig {
+  readonly apiKey?: string | undefined;
+  readonly baseUrl?: string | undefined;
+  readonly defaultModelId?: string | undefined;
+  /**
+   * Cost in cents per character credit.
+   * Standard pay-as-you-go rate is $0.30 per 1,000 characters = 0.03 cents per character.
+   */
+  readonly centsPerCredit?: number | undefined;
+}
+
+export class ElevenLabsSpeechGenerator implements SpeechGenerator {
+  readonly id = "elevenlabs";
+  private readonly apiKey: string | undefined;
+  private readonly baseUrl: string;
+  private readonly defaultModelId: string;
+  private readonly centsPerCredit: number;
+
+  constructor(config: ElevenLabsConfig = {}) {
+    this.apiKey = config.apiKey ?? process.env.ELEVENLABS_API_KEY;
+    this.baseUrl = config.baseUrl ?? "https://api.elevenlabs.io/v1";
+    this.defaultModelId = config.defaultModelId ?? "eleven_turbo_v2_5";
+    this.centsPerCredit = config.centsPerCredit ?? 0.03;
+  }
+
+  async synthesize(req: SpeechRequest): Promise<{ bytes: Uint8Array; mediaType: string; costCents: number }> {
+    const key = this.apiKey;
+    if (!key) {
+      throw new ElevenLabsError(401, "ELEVENLABS_API_KEY is not configured", "");
+    }
+
+    const voiceId = req.voiceId;
+    if (!voiceId) {
+      throw new ElevenLabsError(400, "SpeechRequest.voiceId is required", "");
+    }
+
+    const modelId = typeof req.settings["modelId"] === "string" ? req.settings["modelId"] : this.defaultModelId;
+    const stability = typeof req.settings["stability"] === "number" ? req.settings["stability"] : 0.5;
+    const similarityBoost = typeof req.settings["similarityBoost"] === "number" ? req.settings["similarityBoost"] : 0.75;
+
+    const endpoint = `${this.baseUrl}/text-to-speech/${encodeURIComponent(voiceId)}`;
+    const res = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        "xi-api-key": key,
+        "Content-Type": "application/json",
+        Accept: "audio/mpeg",
+      },
+      body: JSON.stringify({
+        text: req.text,
+        model_id: modelId,
+        voice_settings: {
+          stability,
+          similarity_boost: similarityBoost,
+        },
+      }),
+    });
+
+    if (!res.ok) {
+      const errorText = await res.text();
+      let msg = res.statusText;
+      try {
+        const parsed = JSON.parse(errorText);
+        if (parsed.detail?.message) {
+          msg = parsed.detail.message;
+        } else if (parsed.message) {
+          msg = parsed.message;
+        }
+      } catch {
+        // Keep statusText if body is not JSON
+      }
+      throw new ElevenLabsError(res.status, msg, errorText);
+    }
+
+    const buffer = await res.arrayBuffer();
+    const bytes = new Uint8Array(buffer);
+    const mediaType = res.headers.get("content-type") || "audio/mpeg";
+
+    const costHeader = res.headers.get("character-cost");
+    const rawCost = costHeader ? Number.parseInt(costHeader, 10) : Number.NaN;
+    const characterCount = Number.isFinite(rawCost) ? rawCost : req.text.length;
+
+    const calculatedCents = Math.round(characterCount * this.centsPerCredit);
+    const costCents = characterCount > 0 ? Math.max(1, calculatedCents) : 0;
+
+    return {
+      bytes,
+      mediaType,
+      costCents,
+    };
+  }
+}
