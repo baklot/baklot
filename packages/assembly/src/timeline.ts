@@ -99,7 +99,6 @@ export interface MeasuredNarrationCueInput {
   readonly alignToShotId?: ShotId | null;
   readonly offsetFramesFromShot?: number;
 }
-
 export interface BuildTimelineOptions {
   readonly fps: number;
   readonly shots: readonly ShotTimelineInput[];
@@ -117,28 +116,16 @@ export interface TimelineTransitionPlacement {
   readonly toShotId: ShotId;
   readonly kind: TransitionKind;
   readonly frames: number;
-  /** Timeline frame where the transition begins. */
   readonly startFrame: number;
 }
 
 export interface TimelineShotPlacement {
   readonly shotId: ShotId;
-  readonly digest?: ArtifactDigest;
-  /** Start frame on the global timeline. */
+  readonly digest?: ArtifactDigest | undefined;
   readonly timelineStartFrame: number;
-  /** End frame on the global timeline (exclusive). */
   readonly timelineEndFrame: number;
-  /** Total visible duration on the timeline in frames. */
   readonly durationInFrames: number;
-  /**
-   * In-point in the candidate video (frames).
-   * If there is an incoming dissolve, the candidate starts earlier into its handle.
-   */
   readonly inFrame: number;
-  /**
-   * Out-point in the candidate video (frames).
-   * inFrame + durationInFrames + (outgoing dissolve frames if consumed from tail handle).
-   */
   readonly outFrame: number;
   readonly incomingDissolveFrames: number;
   readonly outgoingDissolveFrames: number;
@@ -146,7 +133,7 @@ export interface TimelineShotPlacement {
 
 export interface TimelineNarrationPlacement {
   readonly cueId: string;
-  readonly digest?: ArtifactDigest;
+  readonly digest?: ArtifactDigest | undefined;
   readonly startFrame: number;
   readonly durationInFrames: number;
   readonly endFrame: number;

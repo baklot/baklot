@@ -5,5 +5,6 @@
     "outDir": "dist",
     "jsx": "react-jsx"
   },
+  "references": [{ "path": "../core" }],
   "include": ["src/**/*"]
 }
