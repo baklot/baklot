@@ -1,0 +1,391 @@
+import { createHash, randomUUID } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { spawnSync } from "node:child_process";
+import type {
+  GenerationOutcome,
+  GenerationRequest,
+  MusicGenerator,
+  MusicRequest,
+  SpeechGenerator,
+  SpeechRequest,
+  Submission,
+  VideoGenerator,
+} from "../../core/src/ports.ts";
+
+export interface FixtureDepiction {
+  readonly subject: string;
+  readonly action: string;
+  readonly color: string;
+  readonly environment: string;
+  readonly isControlFailure: boolean;
+  readonly description: string;
+}
+
+export const DEPICTIONS = {
+  redDeliveryVan: {
+    subject: "red delivery van",
+    action: "moves left to right",
+    color: "red",
+    environment: "city road",
+    isControlFailure: false,
+    description: "A red delivery van moves left to right along a city road.",
+  },
+  blueSailboat: {
+    subject: "blue sailboat",
+    action: "floating on water",
+    color: "blue",
+    environment: "open ocean",
+    isControlFailure: true,
+    description: "A blue sailboat floats on open ocean water under clear sky.",
+  },
+} as const satisfies Record<string, FixtureDepiction>;
+
+function getFfmpegBin(): string {
+  if (process.env.FFMPEG_PATH) return process.env.FFMPEG_PATH;
+  try {
+    const check = spawnSync("/opt/homebrew/bin/ffmpeg", ["-version"], { stdio: "ignore" });
+    if (check.status === 0) return "/opt/homebrew/bin/ffmpeg";
+  } catch {
+    // Fall back to PATH
+  }
+  return "ffmpeg";
+}
+
+function computeDigest(bytes: Uint8Array): string {
+  return `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
+}
+
+interface StoredVideoJob {
+  readonly providerJobId: string;
+  readonly bytes: Uint8Array;
+  readonly mediaType: string;
+  readonly costCents: number;
+  readonly depiction: FixtureDepiction;
+  cancelled?: boolean;
+}
+
+export class FixtureVideoGenerator implements VideoGenerator {
+  readonly id = "fixture-video";
+  readonly models = ["fixture-video", "fixture-video-v1"] as const;
+
+  private readonly jobs = new Map<string, StoredVideoJob>();
+  private readonly depictionsByDigest = new Map<string, FixtureDepiction>();
+  private readonly depictionOverrides = new Map<string, FixtureDepiction>();
+  private globalOverride: FixtureDepiction | null = null;
+
+  maxShotSeconds(_model: string): number {
+    return 60;
+  }
+
+  setDepictionOverride(key: string, depiction: FixtureDepiction | null): void {
+    if (depiction === null) {
+      this.depictionOverrides.delete(key);
+    } else {
+      this.depictionOverrides.set(key, depiction);
+    }
+  }
+
+  setGlobalDepiction(depiction: FixtureDepiction | null): void {
+    this.globalOverride = depiction;
+  }
+
+  describe(target: Uint8Array | string): FixtureDepiction | undefined {
+    if (typeof target === "string") {
+      const job = this.jobs.get(target);
+      if (job) return job.depiction;
+      const normalized = target.startsWith("sha256:") ? target : `sha256:${target}`;
+      return this.depictionsByDigest.get(normalized);
+    }
+    const digest = computeDigest(target);
+    return this.depictionsByDigest.get(digest);
+  }
+
+  private resolveDepiction(req: GenerationRequest): FixtureDepiction {
+    if (this.globalOverride) return this.globalOverride;
+
+    const shotId = req.shot?.id;
+    if (shotId && this.depictionOverrides.has(shotId)) {
+      return this.depictionOverrides.get(shotId)!;
+    }
+
+    const force = req.settings["forceDepiction"] ?? req.settings["depiction"];
+    if (typeof force === "string") {
+      const lower = force.toLowerCase();
+      if (lower.includes("sailboat") || lower.includes("boat")) return DEPICTIONS.blueSailboat;
+      if (lower.includes("van") || lower.includes("delivery")) return DEPICTIONS.redDeliveryVan;
+      return {
+        subject: force,
+        action: "custom action",
+        color: "custom",
+        environment: "custom environment",
+        isControlFailure: false,
+        description: `Custom depiction: ${force}`,
+      };
+    }
+
+    if (req.settings["semanticMismatch"] === true) {
+      return DEPICTIONS.blueSailboat;
+    }
+
+    const promptLower = (req.prompt ?? "").toLowerCase();
+    if (promptLower.includes("sailboat") || promptLower.includes("blue boat")) {
+      return DEPICTIONS.blueSailboat;
+    }
+    if (promptLower.includes("van") || promptLower.includes("delivery")) {
+      return DEPICTIONS.redDeliveryVan;
+    }
+
+    const seed = req.seed ?? 42;
+    const colors = ["blue", "green", "purple", "orange", "teal", "yellow"] as const;
+    const color = colors[Math.abs(seed) % colors.length] ?? "blue";
+    return {
+      subject: "geometric shape",
+      action: "moving shape",
+      color,
+      environment: "solid background",
+      isControlFailure: false,
+      description: `Deterministic moving geometric shape in ${color} from seed ${seed}.`,
+    };
+  }
+
+  private renderVideoBytes(req: GenerationRequest, depiction: FixtureDepiction): Uint8Array {
+    const ffmpeg = getFfmpegBin();
+    const fps = Math.max(1, Math.round(req.fps));
+    const frames = Math.max(1, Math.round(req.frames));
+    const width = req.width % 2 === 0 ? req.width : req.width + 1;
+    const height = req.height % 2 === 0 ? req.height : req.height + 1;
+    const duration = frames / fps;
+    const seed = req.seed ?? 0;
+
+    let baseColor = "black";
+    let filterGraph: string;
+    if (depiction.subject === "red delivery van") {
+      baseColor = "0x333333";
+      filterGraph = [
+        "drawbox=x=0:y=ih*0.7:w=iw:h=ih*0.05:color=0xdddddd:t=fill",
+        `drawbox=x=-100+t*(iw+100)/${duration}:y=ih*0.4:w=120:h=60:color=red:t=fill`,
+        `drawbox=x=-100+t*(iw+100)/${duration}+80:y=ih*0.4+10:w=30:h=25:color=white:t=fill`,
+        `drawbox=x=-100+t*(iw+100)/${duration}+15:y=ih*0.4+55:w=25:h=15:color=black:t=fill`,
+        `drawbox=x=-100+t*(iw+100)/${duration}+80:y=ih*0.4+55:w=25:h=15:color=black:t=fill`,
+      ].join(",");
+    } else if (depiction.subject === "blue sailboat") {
+      baseColor = "0x115599";
+      filterGraph = [
+        "drawbox=x=iw*0.35:y=ih*0.5:w=iw*0.3:h=ih*0.1:color=0x002266:t=fill",
+        "drawbox=x=iw*0.48:y=ih*0.2:w=iw*0.02:h=ih*0.3:color=0x442200:t=fill",
+        "drawbox=x=iw*0.50:y=ih*0.22:w=iw*0.12:h=ih*0.25:color=white:t=fill",
+      ].join(",");
+    } else {
+      baseColor = depiction.color || "blue";
+      const yOffset = Math.abs(seed % Math.max(1, height - 100));
+      const xOffset = Math.abs((seed * 7) % 40);
+      filterGraph = `drawbox=x='${xOffset}+t*(iw-80)/${duration}':y=${yOffset}:w=80:h=80:color=white:t=fill`;
+    }
+
+    const tempDir = mkdtempSync(join(tmpdir(), "omni-fixture-"));
+    const outputPath = join(tempDir, "out.mp4");
+
+    try {
+      const args = [
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        `color=c=${baseColor}:s=${width}x${height}:r=${fps}:d=${duration}`,
+        "-vf",
+        filterGraph,
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-tune",
+        "stillimage",
+        "-threads",
+        "1",
+        "-fflags",
+        "+bitexact",
+        "-flags",
+        "+bitexact",
+        "-g",
+        String(fps),
+        "-pix_fmt",
+        "yuv420p",
+        "-frames:v",
+        String(frames),
+        "-movflags",
+        "+faststart",
+        outputPath,
+      ];
+
+      const res = spawnSync(ffmpeg, args, { stdio: ["ignore", "pipe", "pipe"] });
+      if (res.status !== 0) {
+        const err = res.stderr?.toString() || "Unknown ffmpeg error";
+        throw new Error(`ffmpeg failed to render fixture video: ${err}`);
+      }
+
+      return new Uint8Array(readFileSync(outputPath));
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  }
+
+  async submit(model: string, req: GenerationRequest, idempotencyKey: string): Promise<Submission> {
+    const providerJobId = `fixture_job_${idempotencyKey || randomUUID()}`;
+    const depiction = this.resolveDepiction(req);
+    const bytes = this.renderVideoBytes(req, depiction);
+    const digest = computeDigest(bytes);
+
+    this.depictionsByDigest.set(digest, depiction);
+    this.jobs.set(providerJobId, {
+      providerJobId,
+      bytes,
+      mediaType: "video/mp4",
+      costCents: 0,
+      depiction,
+    });
+
+    return {
+      providerJobId,
+      maxCents: 0,
+    };
+  }
+
+  async poll(providerJobId: string): Promise<GenerationOutcome> {
+    const job = this.jobs.get(providerJobId);
+    if (!job) {
+      return {
+        kind: "failed",
+        reason: `Fixture job not found: ${providerJobId}`,
+        retryable: false,
+      };
+    }
+    if (job.cancelled) {
+      return {
+        kind: "failed",
+        reason: `Fixture job was cancelled: ${providerJobId}`,
+        retryable: false,
+      };
+    }
+    return {
+      kind: "ready",
+      bytes: job.bytes,
+      mediaType: job.mediaType,
+      costCents: job.costCents,
+    };
+  }
+
+  async cancel(providerJobId: string): Promise<void> {
+    const job = this.jobs.get(providerJobId);
+    if (job) {
+      job.cancelled = true;
+    }
+  }
+}
+
+export class FixtureSpeechGenerator implements SpeechGenerator {
+  readonly id = "fixture-speech";
+
+  async synthesize(req: SpeechRequest): Promise<{ bytes: Uint8Array; mediaType: string; costCents: number }> {
+    const ffmpeg = getFfmpegBin();
+
+    let duration: number;
+    const requestedSeconds = req.settings["durationSeconds"] ?? req.settings["seconds"];
+    if (typeof requestedSeconds === "number" && requestedSeconds > 0) {
+      duration = requestedSeconds;
+    } else {
+      const words = req.text.trim().split(/\s+/).filter(Boolean);
+      duration = Math.max(0.5, words.length * 0.4);
+    }
+
+    const hash = createHash("sha256").update(req.text).update(req.voiceId).digest();
+    const freq = 220 + ((hash[0] ?? 0) % 440);
+
+    const tempDir = mkdtempSync(join(tmpdir(), "omni-speech-"));
+    const outputPath = join(tempDir, "out.mp3");
+
+    try {
+      const args = [
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        `sine=frequency=${freq}:duration=${duration}`,
+        "-c:a",
+        "libmp3lame",
+        "-b:a",
+        "128k",
+        "-fflags",
+        "+bitexact",
+        "-flags",
+        "+bitexact",
+        outputPath,
+      ];
+
+      const res = spawnSync(ffmpeg, args, { stdio: ["ignore", "pipe", "pipe"] });
+      if (res.status !== 0) {
+        const err = res.stderr?.toString() || "Unknown ffmpeg error";
+        throw new Error(`ffmpeg failed to render fixture speech: ${err}`);
+      }
+
+      const bytes = new Uint8Array(readFileSync(outputPath));
+      return {
+        bytes,
+        mediaType: "audio/mpeg",
+        costCents: 0,
+      };
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  }
+}
+
+export class FixtureMusicGenerator implements MusicGenerator {
+  readonly id = "fixture-music";
+
+  async compose(req: MusicRequest): Promise<{ bytes: Uint8Array; mediaType: string; costCents: number }> {
+    const ffmpeg = getFfmpegBin();
+    const duration = Math.max(0.5, req.seconds);
+
+    const hash = createHash("sha256").update(req.prompt).digest();
+    const freq = 110 + ((hash[0] ?? 0) % 220);
+
+    const tempDir = mkdtempSync(join(tmpdir(), "omni-music-"));
+    const outputPath = join(tempDir, "out.mp3");
+
+    try {
+      const args = [
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        `sine=frequency=${freq}:duration=${duration}`,
+        "-c:a",
+        "libmp3lame",
+        "-b:a",
+        "128k",
+        "-fflags",
+        "+bitexact",
+        "-flags",
+        "+bitexact",
+        outputPath,
+      ];
+
+      const res = spawnSync(ffmpeg, args, { stdio: ["ignore", "pipe", "pipe"] });
+      if (res.status !== 0) {
+        const err = res.stderr?.toString() || "Unknown ffmpeg error";
+        throw new Error(`ffmpeg failed to render fixture music: ${err}`);
+      }
+
+      const bytes = new Uint8Array(readFileSync(outputPath));
+      return {
+        bytes,
+        mediaType: "audio/mpeg",
+        costCents: 0,
+      };
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  }
+}
