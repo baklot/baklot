@@ -1,5 +1,5 @@
 {
-  "name": "@omniopera/assembly",
+  "name": "@backlot/assembly",
   "version": "0.1.0",
   "type": "module",
   "exports": {

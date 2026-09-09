@@ -13,7 +13,7 @@ let lock: RunLock;
 const PROD = "p1";
 
 beforeEach(() => {
-  dbPath = join(tmpdir(), `omniopera-lock-${randomUUID()}.db`);
+  dbPath = join(tmpdir(), `backlot-lock-${randomUUID()}.db`);
   db = openDatabase(dbPath);
   db.db.query(
     `INSERT INTO production (id,title,kind,fps,width,height,canon_version,rubric_version,

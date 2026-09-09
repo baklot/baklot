@@ -1,5 +1,5 @@
 {
-  "name": "@omniopera/cli",
+  "name": "@backlot/cli",
   "version": "0.1.0",
   "type": "module",
   "main": "./src/cli.ts",

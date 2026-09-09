@@ -58,7 +58,7 @@ const ShotItem: React.FC<{
  */
 export const FilmComposition: React.FC<FilmCompositionProps> = (props) => {
   // Pinned random seed for cross-thread rendering consistency. Never use Math.random().
-  const seed = props.seed || "omniopera-pinned-seed-0";
+  const seed = props.seed || "backlot-pinned-seed-0";
   const _deterministicRandomValue = random(seed);
 
   return (

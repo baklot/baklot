@@ -127,7 +127,7 @@ describe("artifact store", () => {
   let store: FileSystemArtifactStore;
 
   beforeEach(() => {
-    dir = mkdtempSync(join(tmpdir(), "omniopera-store-"));
+    dir = mkdtempSync(join(tmpdir(), "backlot-store-"));
     store = new FileSystemArtifactStore(dir);
   });
 

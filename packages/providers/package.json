@@ -1,5 +1,5 @@
 {
-  "name": "@omniopera/providers",
+  "name": "@backlot/providers",
   "version": "0.1.0",
   "type": "module",
   "scripts": {
