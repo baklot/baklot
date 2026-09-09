@@ -1,0 +1,11 @@
+{
+  "files": [],
+  "references": [
+    { "path": "packages/core" },
+    { "path": "packages/canon" },
+    { "path": "packages/providers" },
+    { "path": "packages/gates" },
+    { "path": "packages/assembly" },
+    { "path": "packages/cli" }
+  ]
+}
