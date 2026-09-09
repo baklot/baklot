@@ -24,6 +24,14 @@
         "@types/react-dom": "^19.0.0",
       },
     },
+    "packages/bridge": {
+      "name": "@omniopera/bridge",
+      "version": "0.1.0",
+      "dependencies": {
+        "@omniopera/core": "workspace:*",
+        "@omniopera/gates": "workspace:*",
+      },
+    },
     "packages/canon": {
       "name": "@omniopera/canon",
       "version": "0.1.0",
@@ -146,6 +154,8 @@
     "@napi-rs/wasm-runtime": ["@napi-rs/wasm-runtime@1.0.7", "", { "dependencies": { "@emnapi/core": "^1.5.0", "@emnapi/runtime": "^1.5.0", "@tybys/wasm-util": "^0.10.1" } }, "sha512-SeDnOO0Tk7Okiq6DbXmmBODgOAb9dp9gjlphokTUxmt8U3liIP1ZsozBahH69j/RJv+Rfs6IwUKHTgQYJ/HBAw=="],
 
     "@omniopera/assembly": ["@omniopera/assembly@workspace:packages/assembly"],
+
+    "@omniopera/bridge": ["@omniopera/bridge@workspace:packages/bridge"],
 
     "@omniopera/canon": ["@omniopera/canon@workspace:packages/canon"],
 

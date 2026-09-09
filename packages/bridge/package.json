@@ -1,0 +1,17 @@
+{
+  "name": "@omniopera/bridge",
+  "version": "0.1.0",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./manifest": "./src/manifest.ts",
+    "./gate-result": "./src/gate-result.ts"
+  },
+  "dependencies": {
+    "@omniopera/core": "workspace:*",
+    "@omniopera/gates": "workspace:*"
+  },
+  "scripts": {
+    "test": "bun test"
+  }
+}
