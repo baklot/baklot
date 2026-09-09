@@ -10,19 +10,20 @@
 import { describe, expect, test } from "bun:test";
 import { reduce, hasMotionPredicate } from "../src/reducer.ts";
 import type { Effect, ExpectedBinding, ReducerContext } from "../src/reducer.ts";
-import type {
-  ArtifactDigest,
-  CanonVersion,
-  DepartmentId,
-  DepartmentCheck,
-  RubricVersion,
-  SceneId,
-  ShotContract,
-  ShotId,
-  ShotLineage,
-  SpendPolicy,
-  Substitution,
-  Verdict,
+import {
+  departmentId,
+  type ArtifactDigest,
+  type CanonVersion,
+  type DepartmentId,
+  type DepartmentCheck,
+  type RubricVersion,
+  type SceneId,
+  type ShotContract,
+  type ShotId,
+  type ShotLineage,
+  type SpendPolicy,
+  type Substitution,
+  type Verdict,
 } from "../src/domain.ts";
 import type { TechnicalReport } from "../src/ports.ts";
 
@@ -69,8 +70,8 @@ function ctx(over: Partial<ReducerContext> = {}): ReducerContext {
   return { shot: shot(), lineage: lineage(), policy: POLICY, expectedBinding: BINDING, ...over };
 }
 
-function check(department: DepartmentId, result: DepartmentCheck["result"]): DepartmentCheck {
-  return { department, result, criterion: null, evidenceStart: 0, evidenceEnd: 1, reason: "t" };
+function check(department: DepartmentId | string, result: DepartmentCheck["result"]): DepartmentCheck {
+  return { department: departmentId(department), result, criterion: null, evidenceStart: 0, evidenceEnd: 1, reason: "t" };
 }
 
 function verdict(over: Partial<Verdict> = {}): Verdict {
