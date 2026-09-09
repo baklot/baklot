@@ -150,6 +150,30 @@ describe("rule 3: a verdict is only admissible after technical_pass", () => {
       expect(kinds(r.effects)).not.toContain("notify_accepted");
     });
   }
+
+  test("rule3: a passing technical report hands the REAL digest to the semantic gate", () => {
+    // Regression. This branch read `report.artifactDigest`, which does not
+    // exist on TechnicalReport (the field is `digest`), so the semantic gate
+    // was handed undefined. Every state-transition test still passed, because
+    // none of them looked inside the effect payload. Assert payloads, not just
+    // the next state.
+    const report: TechnicalReport = {
+      digest: BINDING.artifactDigest,
+      ok: true,
+      durationFrames: 150,
+      fps: 30,
+      width: 1920,
+      height: 1080,
+      hasAudio: true,
+      meanLuma: 40,
+      failures: [],
+    };
+    const r = reduce("generated", { type: "technical_report", report }, ctx());
+    expect(r.next).toBe("technical_pass");
+    const gate = r.effects.find((e) => e.kind === "run_semantic_gate");
+    expect(gate).toBeDefined();
+    expect(gate && "candidateDigest" in gate ? gate.candidateDigest : null).toBe(BINDING.artifactDigest);
+  });
 });
 
 describe("rule 4: retry budget is keyed to the shot and a prompt change does not reset it", () => {

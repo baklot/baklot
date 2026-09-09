@@ -279,7 +279,7 @@ export function reduce(
             {
               kind: "run_semantic_gate",
               shotId: ctx.shot.id,
-              candidateDigest: event.report.artifactDigest,
+              candidateDigest: event.report.digest,
             },
           ],
         };
