@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { KieError, KieVideoGenerator } from "../src/kie.ts";
+import { KieError, KieVideoGenerator, kieVideoMaxCostCents } from "../src/kie.ts";
 import type { GenerationRequest } from "../../core/src/ports.ts";
 import type { ShotContract, ShotId, SceneId } from "../../core/src/domain.ts";
 
@@ -199,5 +199,13 @@ describe("KieVideoGenerator", () => {
     } finally {
       globalThis.fetch = originalFetch;
     }
+  });
+});
+
+
+describe("KIE pre-submission quote", () => {
+  it("quotes cost before submission from the same function submit uses", () => {
+    expect(kieVideoMaxCostCents("wan/2-5-text-to-video")).toBe(40);
+    expect(kieVideoMaxCostCents("veo3")).toBe(100);
   });
 });

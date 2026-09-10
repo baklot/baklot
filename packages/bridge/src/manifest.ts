@@ -36,6 +36,8 @@ export interface ManifestShot {
 
 export interface UnitManifest {
   readonly version: string;
+  /** Delivery contract. Asset fields are observed metadata and must never be used as expectations. */
+  readonly target: { readonly fps: number; readonly width: number; readonly height: number };
   readonly unitSlug?: string | undefined;
   readonly shots: readonly ManifestShot[];
   readonly auxiliaryAssets?: readonly ManifestAsset[] | undefined;
@@ -232,6 +234,14 @@ export async function readManifest(filePath: string): Promise<UnitManifest> {
     throw new Error(`Invalid manifest file at ${filePath}: expected JSON object`);
   }
   const manifest = parsed as Partial<UnitManifest>;
+  if (
+    !manifest.target ||
+    typeof manifest.target.fps !== "number" ||
+    typeof manifest.target.width !== "number" ||
+    typeof manifest.target.height !== "number"
+  ) {
+    throw new Error(`Invalid manifest file at ${filePath}: missing numeric target fps, width, or height`);
+  }
   if (!Array.isArray(manifest.shots)) {
     throw new Error(`Invalid manifest file at ${filePath}: missing shots array`);
   }
@@ -266,6 +276,7 @@ export async function readManifest(filePath: string): Promise<UnitManifest> {
 
   return {
     version: typeof manifest.version === "string" ? manifest.version : "1.0.0",
+    target: manifest.target,
     ...(manifest.unitSlug ? { unitSlug: manifest.unitSlug } : {}),
     shots: manifest.shots as ManifestShot[],
     ...(manifest.auxiliaryAssets

@@ -50,10 +50,17 @@ describe("UnitManifest", () => {
     await fs.promises.rm(tmpDir, { recursive: true, force: true });
   });
 
+  it("refuses a manifest with no delivery target", async () => {
+    const manifestPath = path.join(tmpDir, "missing-target.json");
+    await fs.promises.writeFile(manifestPath, JSON.stringify({ version: "1.0.0", shots: [] }));
+    expect(readManifest(manifestPath)).rejects.toThrow("missing numeric target fps, width, or height");
+  });
+
   it("writes and reads back a valid manifest", async () => {
     const manifestPath = path.join(tmpDir, "manifest.json");
     const manifest: UnitManifest = {
       version: "1.0.0",
+      target: { fps: 24, width: 1920, height: 1080 },
       unitSlug: "unit-shot-01",
       shots: [
         {
@@ -87,6 +94,7 @@ describe("UnitManifest", () => {
 
     const manifest: UnitManifest = {
       version: "1.0.0",
+      target: { fps: 24, width: 1920, height: 1080 },
       shots: [
         {
           id: "shot-01" as ShotId,
@@ -115,6 +123,7 @@ describe("UnitManifest", () => {
 
     const manifest: UnitManifest = {
       version: "1.0.0",
+      target: { fps: 24, width: 1920, height: 1080 },
       shots: [
         {
           id: "shot-01" as ShotId,
@@ -142,6 +151,7 @@ describe("UnitManifest", () => {
 
     const manifest: UnitManifest = {
       version: "1.0.0",
+      target: { fps: 24, width: 1920, height: 1080 },
       shots: [
         {
           id: "shot-missing" as ShotId,
@@ -176,6 +186,7 @@ describe("UnitManifest", () => {
 
     const manifest: UnitManifest = {
       version: "1.0.0",
+      target: { fps: 24, width: 1920, height: 1080 },
       shots: [
         {
           id: "shot-drifted" as ShotId,
@@ -216,6 +227,7 @@ describe("UnitManifest", () => {
 
     const manifest: UnitManifest = {
       version: "1.0.0",
+      target: { fps: 24, width: 1920, height: 1080 },
       shots: [
         {
           id: "shot-01" as ShotId,

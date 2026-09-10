@@ -31,6 +31,19 @@ export interface KieConfig {
   readonly centsPerCredit?: number | undefined;
 }
 
+/**
+ * Conservative maximum cost admitted before a KIE video submission.
+ *
+ * This is public because the spend ledger must reserve BEFORE submit. Returning
+ * a ceiling only after KIE has accepted the paid task would make the cap
+ * decorative. The same function is used by submit(), so quote and charge-path
+ * cannot drift.
+ */
+export function kieVideoMaxCostCents(model: string, centsPerCredit = 0.5): number {
+  const credits = model.startsWith("veo") ? 200 : 80;
+  return Math.round(credits * centsPerCredit);
+}
+
 export class KieVideoGenerator implements VideoGenerator {
   readonly id = "kie-video";
   readonly models = [
@@ -171,9 +184,7 @@ export class KieVideoGenerator implements VideoGenerator {
       throw new KieError(res.status, parsed.code ?? 500, parsed.msg || "Failed to create task", responseText);
     }
 
-    // Conservative upper bound estimate: Veo ~100-200 credits ($0.50-$1.00), Wan ~50-60 credits ($0.25-$0.30).
-    const estimatedCredits = model.startsWith("veo") ? 200 : 80;
-    const maxCents = Math.round(estimatedCredits * this.centsPerCredit);
+    const maxCents = kieVideoMaxCostCents(model, this.centsPerCredit);
 
     return {
       providerJobId: parsed.data.taskId,
