@@ -44,6 +44,13 @@
       "name": "@backlot/core",
       "version": "0.1.0",
     },
+    "packages/episodic": {
+      "name": "@backlot/episodic",
+      "version": "0.1.0",
+      "dependencies": {
+        "@backlot/core": "workspace:*",
+      },
+    },
     "packages/gates": {
       "name": "@backlot/gates",
       "version": "0.1.0",
@@ -81,6 +88,8 @@
     "@backlot/cli": ["@backlot/cli@workspace:packages/cli"],
 
     "@backlot/core": ["@backlot/core@workspace:packages/core"],
+
+    "@backlot/episodic": ["@backlot/episodic@workspace:packages/episodic"],
 
     "@backlot/gates": ["@backlot/gates@workspace:packages/gates"],
 
