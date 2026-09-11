@@ -34,3 +34,26 @@ export {
   createDefaultRegistry,
   type RegistryDefaults,
 } from "./registry.ts";
+
+export {
+  KieTemporaryAssetHost,
+  MissingAssetSourceError,
+  type KieUploadConfig,
+} from "./kie-upload.ts";
+
+export {
+  KieJobClient,
+} from "./kie-job.ts";
+
+export {
+  KieImageVideoGenerator,
+  MissingReferenceImageError,
+  type KieImageVideoConfig,
+} from "./kie-image-video.ts";
+
+export {
+  KieLipSyncGenerator,
+  MissingLipSyncSourceError,
+  kieLipSyncMaxCostCents,
+  type KieLipSyncConfig,
+} from "./kie-lipsync.ts";
