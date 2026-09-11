@@ -29,6 +29,8 @@ export interface KieConfig {
    * KIE.ai list price is approximately $0.005 per credit = 0.5 cents per credit.
    */
   readonly centsPerCredit?: number | undefined;
+  /** Required by KIE music generation; omitted configs fail before network. */
+  readonly callbackUrl?: string | undefined;
 }
 
 /**
@@ -377,17 +379,23 @@ export class KieMusicGenerator implements MusicGenerator {
   private readonly apiKey: string | undefined;
   private readonly baseUrl: string;
   private readonly centsPerCredit: number;
+  private readonly callbackUrl: string | undefined;
 
   constructor(config: KieConfig = {}) {
     this.apiKey = config.apiKey ?? process.env.KIE_API_KEY;
     this.baseUrl = config.baseUrl ?? "https://api.kie.ai";
     this.centsPerCredit = config.centsPerCredit ?? 0.5;
+    this.callbackUrl = config.callbackUrl;
   }
 
   async compose(req: MusicRequest): Promise<{ bytes: Uint8Array; mediaType: string; costCents: number }> {
     const key = this.apiKey;
     if (!key) {
       throw new KieError(401, "UNAUTHORIZED", "KIE_API_KEY is not configured", "");
+    }
+
+    if (!this.callbackUrl) {
+      throw new KieError(400, "MISSING_CALLBACK_URL", "KIE music generation requires an explicit public callbackUrl", "");
     }
 
     const endpoint = `${this.baseUrl}/api/v1/generate`;
@@ -402,6 +410,7 @@ export class KieMusicGenerator implements MusicGenerator {
         customMode: false,
         instrumental: req.instrumental,
         model: "V4",
+        callBackUrl: this.callbackUrl,
       }),
     });
 

@@ -6,7 +6,8 @@
     ".": "./src/index.ts",
     "./schema": "./src/schema.ts",
     "./load": "./src/load.ts",
-    "./gates": "./src/gates.ts"
+    "./gates": "./src/gates.ts",
+    "./run": "./src/run.ts"
   },
   "dependencies": {
     "@backlot/core": "workspace:*"

@@ -8,6 +8,7 @@ import type {
   Assembler,
   AssemblyOutcome,
   AssemblyRequest,
+  LoudnessExpectation,
   ArtifactStore,
 } from "../../core/src/ports.ts";
 import {
@@ -156,6 +157,81 @@ export class LocalRemotionChunkRenderer implements ChunkRenderer {
   }
 }
 
+/**
+ * Deterministically conform a cut's mix to a delivery envelope.
+ *
+ * Returns the original path unchanged when the cut carries no audio: a silent
+ * cut has no mix to conform, and inventing one would hide the omission.
+ * Throws when the conformed result still misses the envelope, because a
+ * delivery that quietly ships off-target is exactly the defect this exists for.
+ */
+export async function conformDeliveryLoudness(
+  inputPath: string,
+  outputPath: string,
+  want: LoudnessExpectation,
+): Promise<string> {
+  if (!(await hasAudioStream(inputPath))) return inputPath;
+
+  const filter = [
+    "acompressor=threshold=-28dB:ratio=8:attack=5:release=100:makeup=4",
+    `dynaudnorm=f=300:g=11:p=0.95:m=6`,
+    `loudnorm=I=${want.targetLufs}:LRA=${want.maxLoudnessRangeLu}:TP=${want.maxTruePeakDbfs}`,
+  ].join(",");
+
+  const proc = Bun.spawn(
+    ["ffmpeg", "-y", "-i", inputPath, "-c:v", "copy", "-af", filter, "-c:a", "aac", outputPath],
+    { stdout: "pipe", stderr: "pipe" },
+  );
+  const stderr = await new Response(proc.stderr).text();
+  if ((await proc.exited) !== 0) {
+    throw new Error(`delivery mix conformance failed: ${stderr}`);
+  }
+
+  const measured = await measureIntegratedLoudness(outputPath);
+  if (!measured) {
+    throw new Error("delivery mix conformance failed: loudness unmeasurable after conform");
+  }
+  if (Math.abs(measured.integratedLufs - want.targetLufs) > want.toleranceLu) {
+    throw new Error(
+      `delivery mix conformance failed: ${measured.integratedLufs.toFixed(1)} LUFS is outside ${want.targetLufs} +/- ${want.toleranceLu} LU`,
+    );
+  }
+  return outputPath;
+}
+
+async function hasAudioStream(filePath: string): Promise<boolean> {
+  const proc = Bun.spawn(
+    ["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries", "stream=index", "-of", "csv=p=0", filePath],
+    { stdout: "pipe", stderr: "pipe" },
+  );
+  const out = await new Response(proc.stdout).text();
+  await proc.exited;
+  return out.trim().length > 0;
+}
+
+async function measureIntegratedLoudness(
+  filePath: string,
+): Promise<{ integratedLufs: number; loudnessRangeLu: number; truePeakDbfs: number } | null> {
+  const proc = Bun.spawn(
+    ["ffmpeg", "-nostats", "-i", filePath, "-filter_complex", "ebur128=peak=true", "-f", "null", "-"],
+    { stdout: "pipe", stderr: "pipe" },
+  );
+  const stderr = await new Response(proc.stderr).text();
+  await proc.exited;
+  const idx = stderr.lastIndexOf("Integrated loudness:");
+  if (idx === -1) return null;
+  const tail = stderr.slice(idx);
+  const i = /I:\s*(-?[\d.]+)\s*LUFS/.exec(tail);
+  const lra = /LRA:\s*(-?[\d.]+)\s*LU/.exec(tail);
+  const tp = /Peak:\s*(-?[\d.]+)\s*dBFS/.exec(tail);
+  if (!i?.[1] || !lra?.[1] || !tp?.[1]) return null;
+  return {
+    integratedLufs: Number(i[1]),
+    loudnessRangeLu: Number(lra[1]),
+    truePeakDbfs: Number(tp[1]),
+  };
+}
+
 export interface RemotionAssemblerOptions {
   /** Maximum frames per render chunk. Default: 300 (10s at 30fps). */
   readonly maxFramesPerChunk?: number;
@@ -165,6 +241,13 @@ export interface RemotionAssemblerOptions {
   readonly timeline?: Timeline;
   /** Working scratch directory for Remotion publicDir staging. */
   readonly workDir?: string;
+  /**
+   * Delivery loudness envelope. When set and the cut carries audio, the
+   * assembler conforms the mix deterministically to this envelope and refuses
+   * to emit a cut it cannot land inside it. Picture is stream-copied, so no
+   * shot is regenerated to fix a mix.
+   */
+  readonly deliveryLoudness?: LoudnessExpectation | undefined;
 }
 
 export class RemotionAssembler implements Assembler {
@@ -467,8 +550,20 @@ export class RemotionAssembler implements Assembler {
         }
       }
 
+      // -----------------------------------------------------------------------
+      // Step 6b: Conform Delivery Mix
+      // -----------------------------------------------------------------------
+      let deliveryPath = finalOutputPath;
+      if (this.options.deliveryLoudness) {
+        deliveryPath = await conformDeliveryLoudness(
+          finalOutputPath,
+          path.join(outputDir, "final-conformed.mp4"),
+          this.options.deliveryLoudness,
+        );
+      }
+
       // Exact frame count check with ffprobe
-      const actualFrames = await probeFrameCount(finalOutputPath);
+      const actualFrames = await probeFrameCount(deliveryPath);
       if (actualFrames !== expectedTotalFrames) {
         throw new Error(
           `Render output frame count mismatch: expected ${expectedTotalFrames} frames, got ${actualFrames} frames (short by ${expectedTotalFrames - actualFrames})`,
@@ -478,7 +573,7 @@ export class RemotionAssembler implements Assembler {
       // -----------------------------------------------------------------------
       // Step 7: Persist Output Artifact to Store
       // -----------------------------------------------------------------------
-      const stored = await this.store.put(finalOutputPath, "video/mp4");
+      const stored = await this.store.put(deliveryPath, "video/mp4");
 
       return {
         kind: "rendered",

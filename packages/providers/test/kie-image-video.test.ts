@@ -261,7 +261,7 @@ describe("KieImageVideoGenerator", () => {
       expect(input["last_frame_url"]).toBe("https://mock.cdn.example.com/hosted/last_frame_sha256_bbbb2222bbbb2222b.png");
       expect(input["first_clip_url"]).toBe("https://example.com/intro-clip.mp4");
       expect(input["duration"]).toBe("5"); // 120 / 24 = 5s
-      expect(input["aspect_ratio"]).toBe("16:9");
+      expect(input["aspect_ratio"]).toBeUndefined(); // KIE rejects ratio for image-to-video
       expect(input["resolution"]).toBe("1080p");
       expect(input["seed"]).toBe(42);
 

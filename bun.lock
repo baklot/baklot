@@ -24,6 +24,17 @@
         "@types/react-dom": "^19.0.0",
       },
     },
+    "packages/benchmark": {
+      "name": "@backlot/benchmark",
+      "version": "0.1.0",
+      "bin": {
+        "backlot-benchmark": "./src/cli.ts",
+      },
+      "dependencies": {
+        "@backlot/core": "workspace:*",
+        "@backlot/gates": "workspace:*",
+      },
+    },
     "packages/bridge": {
       "name": "@backlot/bridge",
       "version": "0.1.0",
@@ -40,6 +51,15 @@
       "name": "@backlot/cli",
       "version": "0.1.0",
     },
+    "packages/commercial": {
+      "name": "@backlot/commercial",
+      "version": "0.1.0",
+      "dependencies": {
+        "@backlot/assembly": "workspace:*",
+        "@backlot/core": "workspace:*",
+        "@backlot/gates": "workspace:*",
+      },
+    },
     "packages/core": {
       "name": "@backlot/core",
       "version": "0.1.0",
@@ -49,6 +69,15 @@
       "version": "0.1.0",
       "dependencies": {
         "@backlot/core": "workspace:*",
+      },
+    },
+    "packages/feature-proof": {
+      "name": "@backlot/feature-proof",
+      "version": "0.1.0",
+      "dependencies": {
+        "@backlot/assembly": "workspace:*",
+        "@backlot/core": "workspace:*",
+        "@backlot/gates": "workspace:*",
       },
     },
     "packages/gates": {
@@ -89,15 +118,21 @@
 
     "@backlot/assembly": ["@backlot/assembly@workspace:packages/assembly"],
 
+    "@backlot/benchmark": ["@backlot/benchmark@workspace:packages/benchmark"],
+
     "@backlot/bridge": ["@backlot/bridge@workspace:packages/bridge"],
 
     "@backlot/canon": ["@backlot/canon@workspace:packages/canon"],
 
     "@backlot/cli": ["@backlot/cli@workspace:packages/cli"],
 
+    "@backlot/commercial": ["@backlot/commercial@workspace:packages/commercial"],
+
     "@backlot/core": ["@backlot/core@workspace:packages/core"],
 
     "@backlot/episodic": ["@backlot/episodic@workspace:packages/episodic"],
+
+    "@backlot/feature-proof": ["@backlot/feature-proof@workspace:packages/feature-proof"],
 
     "@backlot/gates": ["@backlot/gates@workspace:packages/gates"],
 

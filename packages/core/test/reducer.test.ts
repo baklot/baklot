@@ -167,6 +167,7 @@ describe("rule 3: a verdict is only admissible after technical_pass", () => {
       height: 1080,
       hasAudio: true,
       meanLuma: 40,
+      loudness: null,
       failures: [],
     };
     const r = reduce("generated", { type: "technical_report", report }, ctx());
@@ -216,6 +217,7 @@ describe("rule 4: retry budget is keyed to the shot and a prompt change does not
       height: 1080,
       hasAudio: false,
       meanLuma: 0,
+      loudness: null,
       failures: ["duration_mismatch"],
     };
     const r = reduce("generated", { type: "technical_report", report }, ctx());

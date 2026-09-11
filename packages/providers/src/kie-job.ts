@@ -155,6 +155,11 @@ export class KieJobClient {
       };
     }
 
+    // KIE can tunnel rate limits inside HTTP 200 JSON. Treat API-body 429
+    // exactly like HTTP 429: the provider job still exists, so keep polling and
+    // never resubmit it.
+    if (parsed.code === 429) return { kind: "pending" };
+
     const data = parsed.data;
     if (!data) {
       return {

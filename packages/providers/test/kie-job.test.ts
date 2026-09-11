@@ -148,6 +148,20 @@ describe("KieJobClient", () => {
       }
     });
 
+    it("treats an API-body 429 inside HTTP 200 as pending, preserving the existing provider job", async () => {
+      const originalFetch = globalThis.fetch;
+      try {
+        globalThis.fetch = createMockFetch(async () => new Response(
+          JSON.stringify({ code: 429, msg: "Your call frequency is too high. Please try again later.", data: null }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ));
+        const client = new KieJobClient({ apiKey: "test-key" });
+        expect(await client.poll("existing-job-id")).toEqual({ kind: "pending" });
+      } finally {
+        globalThis.fetch = originalFetch;
+      }
+    });
+
     it("handles pending states (waiting, queuing, generating)", async () => {
       for (const state of ["waiting", "queuing", "generating"]) {
         const mockFetch = createMockFetch(async () => {

@@ -124,27 +124,12 @@ export class KieImageVideoGenerator implements VideoGenerator {
     const requestedSeconds = Math.round(req.frames / Math.max(1, req.fps));
     const targetDuration = Math.min(maxSeconds, Math.max(5, requestedSeconds));
 
-    let aspectRatio = "16:9";
-    if (typeof req.settings["aspect_ratio"] === "string") {
-      aspectRatio = req.settings["aspect_ratio"];
-    } else if (req.width && req.height) {
-      const ratio = req.width / req.height;
-      if (ratio < 0.8) {
-        aspectRatio = "9:16";
-      } else if (ratio >= 0.8 && ratio <= 1.2) {
-        aspectRatio = "1:1";
-      } else {
-        aspectRatio = "16:9";
-      }
-    }
-
     const resolution = req.width >= 1920 || req.height >= 1920 ? "1080p" : "720p";
 
     const payloadInput: Record<string, unknown> = {
       prompt: req.prompt,
       first_frame_url: firstFrameUrl,
       duration: String(targetDuration),
-      aspect_ratio: aspectRatio,
       resolution,
     };
 
@@ -162,7 +147,7 @@ export class KieImageVideoGenerator implements VideoGenerator {
     }
 
     for (const [k, v] of Object.entries(req.settings)) {
-      if (!(k in payloadInput)) {
+      if (k !== "aspect_ratio" && !(k in payloadInput)) {
         payloadInput[k] = v;
       }
     }
