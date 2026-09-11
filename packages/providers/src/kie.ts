@@ -29,8 +29,15 @@ export interface KieConfig {
    * KIE.ai list price is approximately $0.005 per credit = 0.5 cents per credit.
    */
   readonly centsPerCredit?: number | undefined;
-  /** Required by KIE music generation; omitted configs fail before network. */
+  /**
+   * Optional callback URL for KIE music generation.
+   * Defaults to "https://api.kie.ai/callback/backlot-suno" when omitted.
+   */
   readonly callbackUrl?: string | undefined;
+  /** Optional polling interval in ms (default 3000ms). */
+  readonly pollIntervalMs?: number | undefined;
+  /** Optional polling timeout in ms (default 5 minutes). */
+  readonly pollTimeoutMs?: number | undefined;
 }
 
 /**
@@ -376,26 +383,31 @@ export class KieVideoGenerator implements VideoGenerator {
 
 export class KieMusicGenerator implements MusicGenerator {
   readonly id = "kie-music";
+  readonly models = ["suno-v4"] as const;
+
   private readonly apiKey: string | undefined;
   private readonly baseUrl: string;
   private readonly centsPerCredit: number;
-  private readonly callbackUrl: string | undefined;
+  private readonly callbackUrl: string;
+  private readonly pollIntervalMs: number;
+  private readonly pollTimeoutMs: number;
 
   constructor(config: KieConfig = {}) {
     this.apiKey = config.apiKey ?? process.env.KIE_API_KEY;
     this.baseUrl = config.baseUrl ?? "https://api.kie.ai";
     this.centsPerCredit = config.centsPerCredit ?? 0.5;
-    this.callbackUrl = config.callbackUrl;
+    this.callbackUrl =
+      config.callbackUrl && config.callbackUrl.trim() !== ""
+        ? config.callbackUrl
+        : "https://api.kie.ai/callback/backlot-suno";
+    this.pollIntervalMs = config.pollIntervalMs ?? 3000;
+    this.pollTimeoutMs = config.pollTimeoutMs ?? 5 * 60 * 1000;
   }
 
   async compose(req: MusicRequest): Promise<{ bytes: Uint8Array; mediaType: string; costCents: number }> {
     const key = this.apiKey;
     if (!key) {
       throw new KieError(401, "UNAUTHORIZED", "KIE_API_KEY is not configured", "");
-    }
-
-    if (!this.callbackUrl) {
-      throw new KieError(400, "MISSING_CALLBACK_URL", "KIE music generation requires an explicit public callbackUrl", "");
     }
 
     const endpoint = `${this.baseUrl}/api/v1/generate`;
@@ -432,14 +444,16 @@ export class KieMusicGenerator implements MusicGenerator {
 
     const taskId = parsed.data.taskId;
 
-    // Poll until ready or failed (with 3-second interval, max 5 minutes)
+    // Poll until ready or failed
     const startTime = Date.now();
-    const timeoutMs = 5 * 60 * 1000;
 
-    while (Date.now() - startTime < timeoutMs) {
-      const { promise, resolve } = Promise.withResolvers<void>();
-      setTimeout(resolve, 3000);
-      await promise;
+    while (Date.now() - startTime < this.pollTimeoutMs) {
+      if (this.pollIntervalMs > 0) {
+        const { promise, resolve } = Promise.withResolvers<void>();
+        setTimeout(resolve, this.pollIntervalMs);
+        await promise;
+      }
+
       const pollRes = await fetch(`${this.baseUrl}/api/v1/generate/record-info?taskId=${encodeURIComponent(taskId)}`, {
         headers: { Authorization: `Bearer ${key}` },
       });
@@ -449,8 +463,10 @@ export class KieMusicGenerator implements MusicGenerator {
       const pollText = await pollRes.text();
       let pollParsed: {
         code?: number;
+        msg?: string;
         data?: {
           status?: string;
+          errorMessage?: string;
           response?: {
             sunoData?: Array<{ audioUrl?: string }>;
           };
@@ -476,8 +492,9 @@ export class KieMusicGenerator implements MusicGenerator {
         }
 
         const bytes = new Uint8Array(await fileRes.arrayBuffer());
-        const mediaType = fileRes.headers.get("content-type") || "audio/mpeg";
-        // Suno generations on KIE cost approximately 10-20 credits (~5-10 cents)
+        const contentType = fileRes.headers.get("content-type");
+        const mediaType = contentType && contentType.startsWith("audio/") ? contentType : "audio/mpeg";
+        // Suno generations on KIE cost approximately 15 credits (~8 cents at 0.5 cents/credit)
         const costCents = Math.round(15 * this.centsPerCredit);
 
         return {
@@ -488,12 +505,15 @@ export class KieMusicGenerator implements MusicGenerator {
       }
 
       if (
+        status === "FAILED" ||
         status === "CREATE_TASK_FAILED" ||
         status === "GENERATE_AUDIO_FAILED" ||
         status === "SENSITIVE_WORD_ERROR" ||
-        status === "CALLBACK_EXCEPTION"
+        status === "CALLBACK_EXCEPTION" ||
+        status?.endsWith("_FAILED")
       ) {
-        throw new KieError(500, status, `Suno music generation failed with status: ${status}`, pollText);
+        const msg = pollParsed.data?.errorMessage || `Suno music generation failed with status: ${status}`;
+        throw new KieError(500, status, msg, pollText);
       }
     }
 
