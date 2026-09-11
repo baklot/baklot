@@ -1,0 +1,132 @@
+import React from "react";
+import {
+  AbsoluteFill,
+  Audio,
+  OffthreadVideo,
+  Sequence,
+  interpolate,
+  random,
+  staticFile,
+  useCurrentFrame,
+} from "remotion";
+import type { FilmCompositionProps, RemotionShotSpec } from "./types.ts";
+
+/**
+ * Individual shot renderer handling trim points (inFrame, outFrame)
+ * and transition opacity (incoming and outgoing dissolves).
+ */
+const ShotItem: React.FC<{
+  readonly shot: RemotionShotSpec;
+}> = ({ shot }) => {
+  const frame = useCurrentFrame();
+
+  // Handle incoming dissolve: fade in from opacity 0 to 1 over incomingDissolveFrames
+  let fadeIn = 1;
+  if (shot.incomingDissolveFrames > 0) {
+    fadeIn = interpolate(frame, [0, shot.incomingDissolveFrames], [0, 1], {
+      extrapolateLeft: "clamp",
+      extrapolateRight: "clamp",
+    });
+  }
+
+  // Handle outgoing dissolve: fade out from opacity 1 to 0 over outgoingDissolveFrames
+  let fadeOut = 1;
+  if (shot.outgoingDissolveFrames > 0) {
+    const fadeStart = shot.durationInFrames - shot.outgoingDissolveFrames;
+    fadeOut = interpolate(frame, [fadeStart, shot.durationInFrames], [1, 0], {
+      extrapolateLeft: "clamp",
+      extrapolateRight: "clamp",
+    });
+  }
+
+  const opacity = Math.min(fadeIn, fadeOut);
+
+  return (
+    <AbsoluteFill style={{ opacity }}>
+      <OffthreadVideo
+        src={staticFile(shot.mediaSrc)}
+        startFrom={shot.inFrame}
+        endAt={shot.outFrame}
+      />
+    </AbsoluteFill>
+  );
+};
+
+/**
+ * OmniOpera Film Composition.
+ * Pure, deterministic Remotion composition with pinned random seeds and no wall-clock dependencies.
+ */
+export const FilmComposition: React.FC<FilmCompositionProps> = (props) => {
+  // Pinned random seed for cross-thread rendering consistency. Never use Math.random().
+  const seed = props.seed || "backlot-pinned-seed-0";
+  const _deterministicRandomValue = random(seed);
+
+  return (
+    <AbsoluteFill style={{ backgroundColor: "black" }}>
+      {/* 1. Video Shots Layer */}
+      {props.shots.map((shot) => (
+        <Sequence
+          key={`shot-${shot.shotId}`}
+          from={shot.timelineStartFrame}
+          durationInFrames={shot.durationInFrames}
+          name={`Shot-${shot.shotId}`}
+        >
+          <ShotItem shot={shot} />
+        </Sequence>
+      ))}
+
+      {/* 2. Narration Audio Layer */}
+      {props.narration?.map((cue) => (
+        <Sequence
+          key={`narration-${cue.cueId}`}
+          from={cue.startFrame}
+          durationInFrames={cue.durationInFrames}
+          name={`Narration-${cue.cueId}`}
+        >
+          <Audio src={staticFile(cue.audioSrc)} volume={cue.volume ?? 1} />
+        </Sequence>
+      ))}
+
+      {/* 3. Global Music Layer (plays across boundaries with global timing) */}
+      {props.music && (
+        <Audio
+          src={staticFile(props.music.audioSrc)}
+          volume={props.music.volume ?? 0.3}
+        />
+      )}
+
+      {/* 4. Captions Layer */}
+      {props.captions?.map((cap, index) => (
+        <Sequence
+          key={`caption-${index}`}
+          from={cap.startFrame}
+          durationInFrames={Math.max(1, cap.endFrame - cap.startFrame)}
+          name={`Caption-${index}`}
+        >
+          <AbsoluteFill
+            style={{
+              justifyContent: "flex-end",
+              alignItems: "center",
+              paddingBottom: Math.round(props.height * 0.08),
+            }}
+          >
+            <div
+              style={{
+                backgroundColor: "rgba(0, 0, 0, 0.75)",
+                color: "white",
+                padding: "8px 20px",
+                borderRadius: 6,
+                fontSize: Math.max(16, Math.round(props.height * 0.035)),
+                fontFamily: "sans-serif",
+                textAlign: "center",
+                maxWidth: "80%",
+              }}
+            >
+              {cap.text}
+            </div>
+          </AbsoluteFill>
+        </Sequence>
+      ))}
+    </AbsoluteFill>
+  );
+};

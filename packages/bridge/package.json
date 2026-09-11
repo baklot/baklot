@@ -1,0 +1,17 @@
+{
+  "name": "@backlot/bridge",
+  "version": "0.1.0",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./manifest": "./src/manifest.ts",
+    "./gate-result": "./src/gate-result.ts"
+  },
+  "dependencies": {
+    "@backlot/core": "workspace:*",
+    "@backlot/gates": "workspace:*"
+  },
+  "scripts": {
+    "test": "bun test"
+  }
+}

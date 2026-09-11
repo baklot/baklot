@@ -1,0 +1,16 @@
+{
+  "name": "@backlot/core",
+  "version": "0.1.0",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./domain": "./src/domain.ts",
+    "./ports": "./src/ports.ts",
+    "./store": "./src/store.ts",
+    "./reducer": "./src/reducer.ts",
+    "./ledger": "./src/ledger.ts",
+    "./fingerprint": "./src/fingerprint.ts",
+    "./db": "./src/db.ts",
+    "./lock": "./src/lock.ts"
+  }
+}
