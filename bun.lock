@@ -44,6 +44,15 @@
       "name": "@backlot/core",
       "version": "0.1.0",
     },
+    "packages/feature-proof": {
+      "name": "@backlot/feature-proof",
+      "version": "0.1.0",
+      "dependencies": {
+        "@backlot/assembly": "workspace:*",
+        "@backlot/core": "workspace:*",
+        "@backlot/gates": "workspace:*",
+      },
+    },
     "packages/gates": {
       "name": "@backlot/gates",
       "version": "0.1.0",
@@ -81,6 +90,8 @@
     "@backlot/cli": ["@backlot/cli@workspace:packages/cli"],
 
     "@backlot/core": ["@backlot/core@workspace:packages/core"],
+
+    "@backlot/feature-proof": ["@backlot/feature-proof@workspace:packages/feature-proof"],
 
     "@backlot/gates": ["@backlot/gates@workspace:packages/gates"],
 
