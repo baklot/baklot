@@ -1,4 +1,5 @@
 import type { ArtifactDigest, ShotId } from "../../core/src/domain.ts";
+import type { AmbientBedSpec, SoundEffectSpec } from "./remotion/types.ts";
 
 /**
  * Exact rational arithmetic for audio-to-frame conversion.
@@ -109,6 +110,8 @@ export interface BuildTimelineOptions {
   };
   readonly transitions?: readonly TransitionSpec[];
   readonly narrationCues?: readonly MeasuredNarrationCueInput[];
+  readonly ambientBeds?: readonly AmbientBedSpec[];
+  readonly soundEffects?: readonly SoundEffectSpec[];
 }
 
 export interface TimelineTransitionPlacement {
@@ -145,6 +148,8 @@ export interface Timeline {
   readonly shots: readonly TimelineShotPlacement[];
   readonly transitions: readonly TimelineTransitionPlacement[];
   readonly narration: readonly TimelineNarrationPlacement[];
+  readonly ambientBeds?: readonly AmbientBedSpec[];
+  readonly soundEffects?: readonly SoundEffectSpec[];
 }
 
 export type TimelineError =
@@ -391,6 +396,8 @@ export function buildTimeline(options: BuildTimelineOptions): TimelineResult {
       shots: shotPlacements,
       transitions: transitionPlacements,
       narration: narrationPlacements,
+      ...(options.ambientBeds ? { ambientBeds: options.ambientBeds } : {}),
+      ...(options.soundEffects ? { soundEffects: options.soundEffects } : {}),
     },
   };
 }
