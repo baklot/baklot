@@ -10,6 +10,7 @@ import {
   useCurrentFrame,
 } from "remotion";
 import type { FilmCompositionProps, RemotionShotSpec } from "./types.ts";
+import { AudioLayers } from "./AudioLayers.tsx";
 
 /**
  * Individual shot renderer handling trim points (inFrame, outFrame)
@@ -89,13 +90,13 @@ export const FilmComposition: React.FC<FilmCompositionProps> = (props) => {
         </Sequence>
       ))}
 
-      {/* 3. Global Music Layer (plays across boundaries with global timing) */}
-      {props.music && (
-        <Audio
-          src={staticFile(props.music.audioSrc)}
-          volume={props.music.volume ?? 0.3}
-        />
-      )}
+      {/* 3. Multi-track Audio Layers (ducked music, ambient beds, sound effects) */}
+      <AudioLayers
+        music={props.music}
+        narration={props.narration}
+        ambientBeds={props.ambientBeds}
+        soundEffects={props.soundEffects}
+      />
 
       {/* 4. Captions Layer */}
       {props.captions?.map((cap, index) => (
