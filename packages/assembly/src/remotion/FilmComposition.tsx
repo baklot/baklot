@@ -9,7 +9,9 @@ import {
   staticFile,
   useCurrentFrame,
 } from "remotion";
+import { GraphicsLayer } from "./GraphicsLayer.tsx";
 import type { FilmCompositionProps, RemotionShotSpec } from "./types.ts";
+import { AudioLayers } from "./AudioLayers.tsx";
 
 /**
  * Individual shot renderer handling trim points (inFrame, outFrame)
@@ -47,6 +49,8 @@ const ShotItem: React.FC<{
         src={staticFile(shot.mediaSrc)}
         startFrom={shot.inFrame}
         endAt={shot.outFrame}
+        muted
+        volume={0}
       />
     </AbsoluteFill>
   );
@@ -87,13 +91,13 @@ export const FilmComposition: React.FC<FilmCompositionProps> = (props) => {
         </Sequence>
       ))}
 
-      {/* 3. Global Music Layer (plays across boundaries with global timing) */}
-      {props.music && (
-        <Audio
-          src={staticFile(props.music.audioSrc)}
-          volume={props.music.volume ?? 0.3}
-        />
-      )}
+      {/* 3. Multi-track Audio Layers (ducked music, ambient beds, sound effects) */}
+      <AudioLayers
+        music={props.music}
+        narration={props.narration}
+        ambientBeds={props.ambientBeds}
+        soundEffects={props.soundEffects}
+      />
 
       {/* 4. Captions Layer */}
       {props.captions?.map((cap, index) => (
@@ -127,6 +131,9 @@ export const FilmComposition: React.FC<FilmCompositionProps> = (props) => {
           </AbsoluteFill>
         </Sequence>
       ))}
+
+      {/* 5. Motion Graphics Layer */}
+      <GraphicsLayer graphics={props.graphics} />
     </AbsoluteFill>
   );
 };

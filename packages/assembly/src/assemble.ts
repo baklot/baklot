@@ -462,6 +462,7 @@ export class RemotionAssembler implements Assembler {
         narrationMediaMap,
         musicMediaSrc,
         captions,
+        graphics: req.graphics ?? undefined,
         seed: pinSeed(req.productionId, "render"),
       });
 
