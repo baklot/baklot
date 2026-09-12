@@ -9,6 +9,7 @@ import {
   staticFile,
   useCurrentFrame,
 } from "remotion";
+import { GraphicsLayer } from "./GraphicsLayer.tsx";
 import type { FilmCompositionProps, RemotionShotSpec } from "./types.ts";
 import { AudioLayers } from "./AudioLayers.tsx";
 
@@ -130,6 +131,9 @@ export const FilmComposition: React.FC<FilmCompositionProps> = (props) => {
           </AbsoluteFill>
         </Sequence>
       ))}
+
+      {/* 5. Motion Graphics Layer */}
+      <GraphicsLayer graphics={props.graphics} />
     </AbsoluteFill>
   );
 };
