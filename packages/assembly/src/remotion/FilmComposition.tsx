@@ -47,6 +47,8 @@ const ShotItem: React.FC<{
         src={staticFile(shot.mediaSrc)}
         startFrom={shot.inFrame}
         endAt={shot.outFrame}
+        muted
+        volume={0}
       />
     </AbsoluteFill>
   );
