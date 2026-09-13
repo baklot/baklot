@@ -10,6 +10,7 @@ import {
   useCurrentFrame,
 } from "remotion";
 import { GraphicsLayer } from "./GraphicsLayer.tsx";
+import { computeResolveCover } from "./cadence.ts";
 import type { FilmCompositionProps, RemotionShotSpec } from "./types.ts";
 import { AudioLayers } from "./AudioLayers.tsx";
 
@@ -97,6 +98,8 @@ export const FilmComposition: React.FC<FilmCompositionProps> = (props) => {
         narration={props.narration}
         ambientBeds={props.ambientBeds}
         soundEffects={props.soundEffects}
+        timelineTotalFrames={props.timelineTotalFrames}
+        resolveFrames={props.resolveFrames}
       />
 
       {/* 4. Captions Layer */}
@@ -134,6 +137,22 @@ export const FilmComposition: React.FC<FilmCompositionProps> = (props) => {
 
       {/* 5. Motion Graphics Layer */}
       <GraphicsLayer graphics={props.graphics} />
+
+      {/* 6. Cadence: picture resolves on the same curve as the mix, so the film
+          settles out instead of stopping. Sits above everything, including the
+          graphics, so nothing is left burning on the final frame. */}
+      <AbsoluteFill
+        style={{
+          backgroundColor: "black",
+          opacity: computeResolveCover(
+            useCurrentFrame(),
+            props.timelineTotalFrames,
+            props.resolveFrames,
+          ),
+          pointerEvents: "none",
+          zIndex: 100,
+        }}
+      />
     </AbsoluteFill>
   );
 };

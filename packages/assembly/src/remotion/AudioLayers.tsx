@@ -1,5 +1,6 @@
 import React from "react";
 import { Audio, Sequence, interpolate, staticFile } from "remotion";
+import { computeCadence } from "./cadence.ts";
 import type {
   AmbientBedSpec,
   RemotionMusicSpec,
@@ -12,6 +13,10 @@ export interface AudioLayersProps {
   readonly narration?: readonly RemotionNarrationSpec[] | undefined;
   readonly ambientBeds?: readonly AmbientBedSpec[] | undefined;
   readonly soundEffects?: readonly SoundEffectSpec[] | undefined;
+  /** Total timeline length, required for the mix to resolve at its tail. */
+  readonly timelineTotalFrames?: number | undefined;
+  /** Frames over which the bed settles out. Defaults to the shared cadence value. */
+  readonly resolveFrames?: number | undefined;
 }
 
 export const DEFAULT_MUSIC_VOLUME = 0.35;
@@ -128,7 +133,11 @@ export const AudioLayers: React.FC<AudioLayersProps> = (props) => {
               frame,
               props.narration,
               props.music?.volume ?? DEFAULT_MUSIC_VOLUME,
-            )
+            ) *
+            // The bed resolves instead of being severed at the last frame.
+            (props.timelineTotalFrames
+              ? computeCadence(frame, props.timelineTotalFrames, props.resolveFrames)
+              : 1)
           }
         />
       )}
