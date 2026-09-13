@@ -48,9 +48,10 @@ export class ElevenLabsSpeechGenerator implements SpeechGenerator {
       throw new ElevenLabsError(400, "SpeechRequest.voiceId is required", "");
     }
 
-    const modelId = typeof req.settings["modelId"] === "string" ? req.settings["modelId"] : this.defaultModelId;
-    const stability = typeof req.settings["stability"] === "number" ? req.settings["stability"] : 0.5;
-    const similarityBoost = typeof req.settings["similarityBoost"] === "number" ? req.settings["similarityBoost"] : 0.75;
+    const settings = req.settings ?? {};
+    const modelId = typeof settings["modelId"] === "string" ? settings["modelId"] : this.defaultModelId;
+    const stability = typeof settings["stability"] === "number" ? settings["stability"] : 0.5;
+    const similarityBoost = typeof settings["similarityBoost"] === "number" ? settings["similarityBoost"] : 0.75;
 
     const endpoint = `${this.baseUrl}/text-to-speech/${encodeURIComponent(voiceId)}`;
     const res = await fetch(endpoint, {
