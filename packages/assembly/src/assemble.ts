@@ -464,6 +464,7 @@ export class RemotionAssembler implements Assembler {
         captions,
         graphics: req.graphics ?? undefined,
         resolveFrames: req.resolveFrames,
+        musicResolveFrames: req.musicResolveFrames,
         seed: pinSeed(req.productionId, "render"),
       });
 

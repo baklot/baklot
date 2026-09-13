@@ -468,7 +468,7 @@ export class KieMusicGenerator implements MusicGenerator {
           status?: string;
           errorMessage?: string;
           response?: {
-            sunoData?: Array<{ audioUrl?: string }>;
+            sunoData?: Array<Record<string, string | undefined>>;
           };
         };
       };
@@ -481,9 +481,16 @@ export class KieMusicGenerator implements MusicGenerator {
 
       const status = pollParsed.data?.status;
       if (status === "SUCCESS" || status === "FIRST_SUCCESS") {
-        const audioUrl = pollParsed.data?.response?.sunoData?.[0]?.audioUrl;
+        // FIRST_SUCCESS means the track exists but Suno has not finished publishing
+        // the file, so the url is briefly absent. Treating that as a hard failure
+        // aborts a job that was about to succeed. Keep polling instead, and accept
+        // whichever url key is populated.
+        const item = pollParsed.data?.response?.sunoData?.[0] ?? {};
+        const audioUrl =
+          item["audioUrl"] ?? item["audio_url"] ?? item["sourceAudioUrl"] ?? item["source_audio_url"] ?? item["streamAudioUrl"] ?? item["stream_audio_url"];
         if (!audioUrl) {
-          throw new KieError(500, "NO_AUDIO_URL", "Suno music task succeeded but returned no audioUrl", pollText);
+          if (status === "FIRST_SUCCESS") continue;
+          throw new KieError(500, "NO_AUDIO_URL", "Suno music task reported SUCCESS but returned no audioUrl", pollText);
         }
 
         const fileRes = await fetch(audioUrl);
