@@ -33,7 +33,10 @@ export class ElevenLabsSpeechGenerator implements SpeechGenerator {
   constructor(config: ElevenLabsConfig = {}) {
     this.apiKey = config.apiKey ?? process.env.ELEVENLABS_API_KEY;
     this.baseUrl = config.baseUrl ?? "https://api.elevenlabs.io/v1";
-    this.defaultModelId = config.defaultModelId ?? "eleven_turbo_v2_5";
+    // Quality model, NOT turbo. Turbo is latency-optimized and reads flat and
+    // synthetic, which is what "robotic" sounds like. A film engine has no
+    // latency budget worth trading a performance for.
+    this.defaultModelId = config.defaultModelId ?? "eleven_v3";
     this.centsPerCredit = config.centsPerCredit ?? 0.03;
   }
 
@@ -52,6 +55,10 @@ export class ElevenLabsSpeechGenerator implements SpeechGenerator {
     const modelId = typeof settings["modelId"] === "string" ? settings["modelId"] : this.defaultModelId;
     const stability = typeof settings["stability"] === "number" ? settings["stability"] : 0.5;
     const similarityBoost = typeof settings["similarityBoost"] === "number" ? settings["similarityBoost"] : 0.75;
+    // style raises delivery expressiveness; speaker boost improves timbre fidelity.
+    // Both are what separate a read that sounds performed from one that sounds synthesized.
+    const style = typeof settings["style"] === "number" ? settings["style"] : 0.35;
+    const speakerBoost = settings["speakerBoost"] !== false;
 
     const endpoint = `${this.baseUrl}/text-to-speech/${encodeURIComponent(voiceId)}`;
     const res = await fetch(endpoint, {
@@ -67,6 +74,8 @@ export class ElevenLabsSpeechGenerator implements SpeechGenerator {
         voice_settings: {
           stability,
           similarity_boost: similarityBoost,
+          style,
+          use_speaker_boost: speakerBoost,
         },
       }),
     });
