@@ -99,7 +99,7 @@ export const FilmComposition: React.FC<FilmCompositionProps> = (props) => {
         ambientBeds={props.ambientBeds}
         soundEffects={props.soundEffects}
         timelineTotalFrames={props.timelineTotalFrames}
-        resolveFrames={props.resolveFrames}
+        resolveFrames={props.musicResolveFrames ?? props.resolveFrames}
       />
 
       {/* 4. Captions Layer */}

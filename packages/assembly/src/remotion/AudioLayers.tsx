@@ -15,7 +15,11 @@ export interface AudioLayersProps {
   readonly soundEffects?: readonly SoundEffectSpec[] | undefined;
   /** Total timeline length, required for the mix to resolve at its tail. */
   readonly timelineTotalFrames?: number | undefined;
-  /** Frames over which the bed settles out. Defaults to the shared cadence value. */
+  /**
+   * Frames over which the bed settles out. Set to 0 when the score COMPOSES its
+   * own ending: fading a piece that already resolves flattens the final chord and
+   * turns a real cadence back into the fade it was written to avoid.
+   */
   readonly resolveFrames?: number | undefined;
 }
 
@@ -135,7 +139,7 @@ export const AudioLayers: React.FC<AudioLayersProps> = (props) => {
               props.music?.volume ?? DEFAULT_MUSIC_VOLUME,
             ) *
             // The bed resolves instead of being severed at the last frame.
-            (props.timelineTotalFrames
+            (props.timelineTotalFrames && props.resolveFrames !== 0
               ? computeCadence(frame, props.timelineTotalFrames, props.resolveFrames)
               : 1)
           }
