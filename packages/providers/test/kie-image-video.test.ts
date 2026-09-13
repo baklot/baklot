@@ -260,7 +260,10 @@ describe("KieImageVideoGenerator", () => {
       expect(input["first_frame_url"]).toBe("https://mock.cdn.example.com/hosted/first_frame_sha256_aaaa1111aaaa1111a.png");
       expect(input["last_frame_url"]).toBe("https://mock.cdn.example.com/hosted/last_frame_sha256_bbbb2222bbbb2222b.png");
       expect(input["first_clip_url"]).toBe("https://example.com/intro-clip.mp4");
-      expect(input["duration"]).toBe("5"); // 120 / 24 = 5s
+      // A NUMBER, not a string. The live KIE endpoint rejects the string form with
+      // HTTP 200 code 500 "duration has to be a number", so the previous assertion
+      // pinned a contract the vendor does not have and every real call failed.
+      expect(input["duration"]).toBe(5); // 120 / 24 = 5s
       expect(input["aspect_ratio"]).toBeUndefined(); // KIE rejects ratio for image-to-video
       expect(input["resolution"]).toBe("1080p");
       expect(input["seed"]).toBe(42);

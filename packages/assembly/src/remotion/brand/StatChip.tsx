@@ -252,7 +252,9 @@ export const StatChip: React.FC<StatChipProps> = ({
           <span
             data-slot="unit"
             style={{
-              color: sageAccent,
+              // mist, not sage: sage on pine measures 3.80:1, which misses the
+              // 4.5:1 bar. Hierarchy comes from size and weight, not from colour.
+              color: mistText,
               fontFamily: BrandKit.fonts.sans,
               fontSize: BrandKit.typography.subheading.fontSize,
               lineHeight: `${BrandKit.typography.subheading.lineHeight}px`,
@@ -286,7 +288,8 @@ export const StatChip: React.FC<StatChipProps> = ({
           <div
             data-slot="detail"
             style={{
-              color: sageAccent,
+              // caption-size text must clear 4.5:1; sage on pine is 3.80:1.
+              color: mistText,
               fontFamily: BrandKit.fonts.sans,
               fontSize: BrandKit.typography.caption.fontSize,
               lineHeight: `${BrandKit.typography.caption.lineHeight}px`,
