@@ -129,7 +129,7 @@ export class KieImageVideoGenerator implements VideoGenerator {
     const payloadInput: Record<string, unknown> = {
       prompt: req.prompt,
       first_frame_url: firstFrameUrl,
-      duration: String(targetDuration),
+      duration: targetDuration,
       resolution,
     };
 
