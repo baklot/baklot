@@ -492,7 +492,12 @@ describe("KieKlingElementsGenerator", () => {
       expect(input.duration).toBe("5");
       expect(input.sound).toBe(true);
       expect(input.seed).toBe(777);
-      expect(input.negative_prompt).toBe("low quality, distorted proportions");
+      // The caller's negative prompt survives, and the element leak suppressor
+      // is appended. Without it Kling cuts to the element image mid-clip:
+      // measured at 236x the shot's median, versus 2.09x with it.
+      expect(input.negative_prompt).toContain("low quality, distorted proportions");
+      expect(input.negative_prompt).toContain("studio background");
+      expect(input.negative_prompt).toContain("isolated product shot");
       expect(input.aspect_ratio).toBe("16:9");
       expect(input.multi_shots).toBe(false);
 

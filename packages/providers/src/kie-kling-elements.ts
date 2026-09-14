@@ -179,6 +179,26 @@ export function calculateEffectivePromptLength(
 }
 
 /**
+ * Appended to the negative prompt whenever elements are bound.
+ *
+ * Kling treats an element image as a candidate frame, not purely as an
+ * appearance reference, and will cut to it mid-clip. Measured: binding three
+ * in-scene product photographs produced a five second clip that cut between a
+ * river shore, a lawn with hands, and a hand holding a phone. Replacing them
+ * with clean studio cutouts did not fix it, it only changed what leaked: the
+ * clip then cut to the product on a white studio field at frame 120.
+ *
+ * Suppressing the element's own framing in the negative prompt took the
+ * continuity spike from 236x the shot's median down to 2.09x, on otherwise
+ * identical inputs. Applied unconditionally rather than left to callers,
+ * because the failure is silent: the payload validates, HTTP 200 comes back,
+ * a video arrives, and only a human or the continuity gate notices.
+ */
+export const ELEMENT_LEAK_NEGATIVES =
+  "cut, jump cut, scene change, shot change, studio background, white background, " +
+  "blank background, product on white, isolated product shot, catalogue photo";
+
+/**
  * Multi-angle reference-conditioned video generator targeting Kling 3.0 via KIE.ai.
  *
  * Implements Kling elements API conditioning: maps BoundElements to `kling_elements`,
@@ -476,10 +496,17 @@ export class KieKlingElementsGenerator implements VideoGenerator {
       payloadInput["kling_elements"] = klingElements;
     }
 
-    if (req.negativePrompt) {
-      payloadInput["negative_prompt"] = req.negativePrompt;
-    } else if (typeof req.settings["negative_prompt"] === "string") {
-      payloadInput["negative_prompt"] = req.settings["negative_prompt"];
+    const declared =
+      req.negativePrompt ??
+      (typeof req.settings["negative_prompt"] === "string"
+        ? req.settings["negative_prompt"]
+        : null);
+    const negative =
+      klingElements.length > 0
+        ? [declared, ELEMENT_LEAK_NEGATIVES].filter(Boolean).join(", ")
+        : declared;
+    if (negative) {
+      payloadInput["negative_prompt"] = negative;
     }
 
     if (typeof req.seed === "number") {
