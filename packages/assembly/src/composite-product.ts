@@ -355,11 +355,21 @@ export function measureCameraDrift(
 
 /**
  * Refuse a plate whose camera moves, because a fixed composite cannot follow it.
+ *
+ * Correlating a single patch measures TRANSLATION ONLY, and a zoom is not a
+ * translation: under a slow push-in one side of the frame travels left while
+ * the other travels right, and a one-patch check reports both as still. That
+ * hole shipped a real shot whose scene scaled by 48px while the composited
+ * product sat fixed, sliding it across the table.
+ *
+ * So two patches, far apart on the same ground plane. Their common motion is
+ * the pan, and their DIVERGENCE is the zoom. Both are disqualifying.
  */
 export function assertLockedCamera(
   videoPath: string,
   patch: { x: number; y: number; width: number; height: number },
   tolerancePx = 2,
+  opposite?: { x: number; y: number; width: number; height: number },
 ): CameraDrift {
   const drift = measureCameraDrift(videoPath, patch);
   if (drift.maxDx > tolerancePx || drift.maxDy > tolerancePx) {
@@ -367,6 +377,26 @@ export function assertLockedCamera(
       `plate camera moves (dx ${drift.maxDx.toFixed(1)}px, dy ${drift.maxDy.toFixed(1)}px, ` +
         `tolerance ${tolerancePx}px): a fixed product layer would slide across the ground. ` +
         `Regenerate the plate locked off, or match-move the layer.`,
+    );
+  }
+  if (!opposite) {
+    throw new CompositeError(
+      `assertLockedCamera needs a second patch on the far side of the ground plane. ` +
+        `One patch cannot see a zoom, and a zoom slides the product just as a pan does.`,
+    );
+  }
+  const far = measureCameraDrift(videoPath, opposite);
+  let worstDivergence = 0;
+  for (let i = 0; i < Math.min(drift.perFrame.length, far.perFrame.length); i++) {
+    const dx = Math.abs(drift.perFrame[i]![0] - far.perFrame[i]![0]);
+    const dy = Math.abs(drift.perFrame[i]![1] - far.perFrame[i]![1]);
+    worstDivergence = Math.max(worstDivergence, dx, dy);
+  }
+  if (worstDivergence > tolerancePx * 3) {
+    throw new CompositeError(
+      `plate is zooming: two patches on the same ground plane diverge by ` +
+        `${worstDivergence.toFixed(1)}px. The scene changes scale while a composited ` +
+        `product cannot, so it will slide. Regenerate the plate with a locked-off camera.`,
     );
   }
   return drift;
