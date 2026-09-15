@@ -12,3 +12,5 @@ store/
 .DS_Store
 
 .backlot/
+__pycache__/
+*.pyc
