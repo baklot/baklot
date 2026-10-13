@@ -68,6 +68,17 @@
         "@google-cloud/storage": "^8.4.0",
       },
     },
+    "packages/corpus": {
+      "name": "@backlot/corpus",
+      "version": "0.1.0",
+      "bin": {
+        "backlot-corpus": "./src/cli.ts",
+      },
+      "dependencies": {
+        "@backlot/core": "workspace:*",
+        "@backlot/gates": "workspace:*",
+      },
+    },
     "packages/episodic": {
       "name": "@backlot/episodic",
       "version": "0.1.0",
@@ -139,6 +150,8 @@
     "@backlot/commercial": ["@backlot/commercial@workspace:packages/commercial"],
 
     "@backlot/core": ["@backlot/core@workspace:packages/core"],
+
+    "@backlot/corpus": ["@backlot/corpus@workspace:packages/corpus"],
 
     "@backlot/episodic": ["@backlot/episodic@workspace:packages/episodic"],
 
