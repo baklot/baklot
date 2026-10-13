@@ -59,6 +59,11 @@ export class ElevenLabsSpeechGenerator implements SpeechGenerator {
     // Both are what separate a read that sounds performed from one that sounds synthesized.
     const style = typeof settings["style"] === "number" ? settings["style"] : 0.35;
     const speakerBoost = settings["speakerBoost"] !== false;
+    // Pace (0.7 to 1.2, 1.0 unchanged) and a best-effort sampling seed. Both are
+    // sent only when the caller sets them, so an unset value keeps the API
+    // default rather than a guess made here.
+    const speed = typeof settings["speed"] === "number" ? settings["speed"] : undefined;
+    const seed = typeof settings["seed"] === "number" ? settings["seed"] : undefined;
 
     const endpoint = `${this.baseUrl}/text-to-speech/${encodeURIComponent(voiceId)}`;
     const res = await fetch(endpoint, {
@@ -76,7 +81,9 @@ export class ElevenLabsSpeechGenerator implements SpeechGenerator {
           similarity_boost: similarityBoost,
           style,
           use_speaker_boost: speakerBoost,
+          ...(speed !== undefined ? { speed } : {}),
         },
+        ...(seed !== undefined ? { seed } : {}),
       }),
     });
 
