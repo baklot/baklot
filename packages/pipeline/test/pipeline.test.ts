@@ -18,27 +18,20 @@ describe("pipeline loader and schema", () => {
 
     expect(result.spec.id).toBe("film");
     expect(result.spec.defaultRubricPack).toBe("film");
-    expect(result.spec.stations.length).toBe(6);
+    expect(result.spec.stations.length).toBe(3);
 
     // Verify ordering matches methodology invariant
     const slugs = result.spec.stations.map((s) => s.slug);
     expect(slugs).toEqual([
-      "frame",
-      "specify",
-      "shape",
-      "build",
-      "prove",
-      "harden",
+      "intent",
+      "produce",
+      "deliver",
     ]);
 
     // Verify locked artifacts
-    expect(result.spec.stations[0]!.lockedArtifact).toBe("brief.md");
-    expect(result.spec.stations[1]!.lockedArtifact).toBe("script_and_canon.md");
-    expect(result.spec.stations[2]!.lockedArtifact).toBe("shot_list.json");
-    expect(result.spec.stations[3]!.lockedArtifact).toBe("cut_manifest.json");
-    expect(result.spec.stations[4]!.lockedArtifact).toBe("verdict_ledger.json");
-    expect(result.spec.stations[5]!.lockedArtifact).toBe("delivery_manifest.json");
-
+    expect(result.spec.stations[0]!.lockedArtifact).toBe("intent.json");
+    expect(result.spec.stations[1]!.lockedArtifact).toBe("cut_manifest.json");
+    expect(result.spec.stations[2]!.lockedArtifact).toBe("delivery_manifest.json");
     // Verify scale guidance is populated
     expect(result.spec.scaleGuidance.spot).toContain("Shot");
     expect(result.spec.scaleGuidance.episode).toContain("Scene");
@@ -46,18 +39,14 @@ describe("pipeline loader and schema", () => {
   });
 
   it("derives required gates from station frontmatter", () => {
-    expect(requiredGates("frame")).toEqual([]);
-    expect(requiredGates("specify")).toEqual([]);
-    expect(requiredGates("shape")).toEqual([]);
-    expect(requiredGates("build")).toEqual(["assembly"]);
-    expect(requiredGates("prove")).toEqual(["technical", "review"]);
-    expect(requiredGates("harden")).toEqual(["package"]);
+    expect(requiredGates("intent")).toEqual(["plan"]);
+    expect(requiredGates("produce")).toEqual(["technical", "review", "assembly"]);
+    expect(requiredGates("deliver")).toEqual(["package"]);
 
     const map = stationGatesMap();
-    expect(map["prove"]).toEqual(["technical", "review"]);
-    expect(map["build"]).toEqual(["assembly"]);
-    expect(map["harden"]).toEqual(["package"]);
-    expect(map["frame"]).toEqual([]);
+    expect(map["intent"]).toEqual(["plan"]);
+    expect(map["produce"]).toEqual(["technical", "review", "assembly"]);
+    expect(map["deliver"]).toEqual(["package"]);
   });
 
   it("proves that a markdown body containing an inline '---' does not truncate parsing", () => {
@@ -119,7 +108,7 @@ And a second divider with final conclusions and signatures.
       writeFileSync(
         stationMd,
         `---
-name: frame
+name: intent
 label: The Brief
 description: The Brief defines format: target runtime and scope
 kills: making-the-wrong-thing
@@ -130,7 +119,7 @@ workers: [framer, challenger, distiller]
 `
       );
 
-      const result = loadStation(tempDir, "frame");
+      const result = loadStation(tempDir, "intent");
       expect(result.ok).toBe(false);
       if (!result.ok) {
         expect(result.problems.length).toBeGreaterThan(0);
@@ -151,7 +140,7 @@ workers: [framer, challenger, distiller]
       writeFileSync(
         stationMd,
         `---
-name: frame
+name: intent
 label: The Brief
 description: Valid description
 kills: making-the-wrong-thing
@@ -161,7 +150,7 @@ workers: [framer, challenger, distiller]
 `
       );
 
-      const result = loadStation(tempDir, "frame");
+      const result = loadStation(tempDir, "intent");
       expect(result.ok).toBe(false);
       if (!result.ok) {
         expect(result.problems.length).toBeGreaterThan(0);
@@ -183,7 +172,7 @@ workers: [framer, challenger, distiller]
       writeFileSync(
         stationMd,
         `---
-name: frame
+name: intent
 label: The Brief
 description: Valid description
 kills: making-the-wrong-thing
@@ -194,7 +183,7 @@ workers: [framer, challenger]
 `
       );
 
-      const result = loadStation(tempDir, "frame");
+      const result = loadStation(tempDir, "intent");
       expect(result.ok).toBe(false);
       if (!result.ok) {
         expect(result.problems.length).toBeGreaterThan(0);
@@ -223,11 +212,11 @@ default_rubric_pack: film
 # Test Factory
 `
       );
-      mkdirSync(join(tempFactory, "stations", "frame"), { recursive: true });
+      mkdirSync(join(tempFactory, "stations", "intent"), { recursive: true });
       writeFileSync(
-        join(tempFactory, "stations", "frame", "STATION.md"),
+        join(tempFactory, "stations", "intent", "STATION.md"),
         `---
-name: frame
+name: intent
 label: The Brief
 description: Valid description
 kills: making-the-wrong-thing
@@ -237,18 +226,58 @@ workers: [framer, challenger, distiller]
 # Body
 `
       );
-      // Omit specify, shape, build, prove, harden
+      // Omit produce and deliver
 
       const result = loadPipeline(tempFactory);
       expect(result.ok).toBe(false);
       if (!result.ok) {
-        const missingSpecify = result.problems.find((p) => p.file.includes("specify"));
-        expect(missingSpecify).toBeDefined();
-        expect(missingSpecify!.field).toBe("stations");
-        expect(missingSpecify!.reason).toContain("does not exist for station 'specify'");
+        const missingProduce = result.problems.find((p) => p.file.includes("produce"));
+        expect(missingProduce).toBeDefined();
+        expect(missingProduce!.field).toBe("stations");
+        expect(missingProduce!.reason).toContain("does not exist for station 'produce'");
       }
     } finally {
       rmSync(tempFactory, { recursive: true, force: true });
+    }
+  });
+  it("reports file, field, and reason when a declared worker or reviewer prompt file is missing", () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "backlot-test-missing-worker-"));
+    try {
+      const stationMd = join(tempDir, "STATION.md");
+      writeFileSync(
+        stationMd,
+        `---
+name: intent
+label: Intent
+description: Valid description
+kills: making-the-wrong-thing
+locked_artifact: intent.json
+workers: [intent_framer, intent_challenger, intent_resolver]
+reviewers: [canon_auditor]
+---
+# Intent
+`
+      );
+
+      // Create workers dir with only intent_framer and intent_resolver
+      mkdirSync(join(tempDir, "workers"), { recursive: true });
+      writeFileSync(join(tempDir, "workers", "intent_framer.md"), "---\nname: intent_framer\n---\n");
+      writeFileSync(join(tempDir, "workers", "intent_resolver.md"), "---\nname: intent_resolver\nterminal: true\n---\n");
+      // Omit intent_challenger.md and canon_auditor.md
+
+      const result = loadStation(tempDir, "intent");
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        const missingWorker = result.problems.find((p) => p.field === "workers");
+        expect(missingWorker).toBeDefined();
+        expect(missingWorker!.reason).toContain("Declared worker 'intent_challenger' has no corresponding prompt file");
+
+        const missingReviewer = result.problems.find((p) => p.field === "reviewers");
+        expect(missingReviewer).toBeDefined();
+        expect(missingReviewer!.reason).toContain("Declared reviewer 'canon_auditor' has no corresponding prompt file");
+      }
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
     }
   });
 });

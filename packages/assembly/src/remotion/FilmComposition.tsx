@@ -44,14 +44,48 @@ const ShotItem: React.FC<{
 
   const opacity = Math.min(fadeIn, fadeOut);
 
+  if (!shot.nativeSpeech) {
+    return (
+      <AbsoluteFill style={{ opacity }}>
+        <OffthreadVideo
+          src={staticFile(shot.mediaSrc)}
+          startFrom={shot.inFrame}
+          endAt={shot.outFrame}
+          muted
+          volume={0}
+        />
+      </AbsoluteFill>
+    );
+  }
+
+  const { fromFrame, toFrame, volume = 1 } = shot.nativeSpeech;
+  const speechStart = fromFrame - shot.inFrame;
+  const speechEnd = toFrame - shot.inFrame;
+  const duration = speechEnd - speechStart;
+  const fade = Math.min(3, Math.max(1, Math.floor(duration / 2)));
+
   return (
     <AbsoluteFill style={{ opacity }}>
       <OffthreadVideo
         src={staticFile(shot.mediaSrc)}
         startFrom={shot.inFrame}
         endAt={shot.outFrame}
-        muted
-        volume={0}
+        volume={(f) => {
+          if (f < speechStart || f >= speechEnd) return 0;
+          if (f < speechStart + fade) {
+            return interpolate(f, [speechStart, speechStart + fade], [0, volume], {
+              extrapolateLeft: "clamp",
+              extrapolateRight: "clamp",
+            });
+          }
+          if (f > speechEnd - fade) {
+            return interpolate(f, [speechEnd - fade, speechEnd], [volume, 0], {
+              extrapolateLeft: "clamp",
+              extrapolateRight: "clamp",
+            });
+          }
+          return volume;
+        }}
       />
     </AbsoluteFill>
   );
@@ -96,6 +130,7 @@ export const FilmComposition: React.FC<FilmCompositionProps> = (props) => {
       <AudioLayers
         music={props.music}
         narration={props.narration}
+        shots={props.shots}
         ambientBeds={props.ambientBeds}
         soundEffects={props.soundEffects}
         timelineTotalFrames={props.timelineTotalFrames}

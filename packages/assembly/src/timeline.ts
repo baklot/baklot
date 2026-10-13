@@ -1,4 +1,11 @@
 import type { ArtifactDigest, ShotId } from "../../core/src/domain.ts";
+import {
+  findSpeechConflicts,
+  resolveNativeSpeechWindow,
+  type NativeSpeech,
+  type SpeechConflict,
+  type SpeechSpan,
+} from "../../core/src/speech.ts";
 import type { AmbientBedSpec, SoundEffectSpec } from "./remotion/types.ts";
 
 /**
@@ -80,6 +87,7 @@ export interface ShotTimelineInput {
   readonly handleFrames: number;
   readonly digest?: ArtifactDigest;
   readonly narrationCueId?: string | null;
+  readonly nativeSpeech?: NativeSpeech | undefined;
 }
 
 export interface MeasuredNarrationCueInput {
@@ -132,6 +140,8 @@ export interface TimelineShotPlacement {
   readonly outFrame: number;
   readonly incomingDissolveFrames: number;
   readonly outgoingDissolveFrames: number;
+  /** Resolved against this placement's trim: source frames and a definite gain. */
+  readonly nativeSpeech?: (NativeSpeech & { readonly fromFrame: number; readonly toFrame: number; readonly volume: number }) | undefined;
 }
 
 export interface TimelineNarrationPlacement {
@@ -140,6 +150,8 @@ export interface TimelineNarrationPlacement {
   readonly startFrame: number;
   readonly durationInFrames: number;
   readonly endFrame: number;
+  /** Music level while this cue speaks. Omit for the bed's ducked level. */
+  readonly duckTo?: number | undefined;
 }
 
 export interface Timeline {
@@ -178,6 +190,10 @@ export type TimelineError =
       readonly kind: "unmatched_narration_cue";
       readonly cueId: string;
       readonly shotId: ShotId;
+    }
+  | {
+      readonly kind: "talk_over";
+      readonly conflicts: readonly SpeechConflict[];
     };
 
 export type TimelineResult =
@@ -295,6 +311,16 @@ export function buildTimeline(options: BuildTimelineOptions): TimelineResult {
     const inFrame = Math.max(0, shot.handleFrames - incomingDissolve);
     const outFrame = inFrame + durationInFrames + outgoingDissolve;
 
+    let placedNativeSpeech: TimelineShotPlacement["nativeSpeech"];
+    if (shot.nativeSpeech) {
+      const window = resolveNativeSpeechWindow(shot.id, shot.nativeSpeech, inFrame, inFrame + durationInFrames);
+      placedNativeSpeech = {
+        speakerId: shot.nativeSpeech.speakerId,
+        text: shot.nativeSpeech.text,
+        ...window,
+      };
+    }
+
     shotPlacements.push({
       shotId: shot.id,
       digest: shot.digest,
@@ -305,6 +331,7 @@ export function buildTimeline(options: BuildTimelineOptions): TimelineResult {
       outFrame,
       incomingDissolveFrames: incomingDissolve,
       outgoingDissolveFrames: outgoingDissolve,
+      ...(placedNativeSpeech ? { nativeSpeech: placedNativeSpeech } : {}),
     });
 
     if (outgoingT) {
@@ -386,6 +413,40 @@ export function buildTimeline(options: BuildTimelineOptions): TimelineResult {
 
       nextSequentialFrame = endFrame;
     }
+  }
+
+  const speechSpans: SpeechSpan[] = narrationPlacements.map((np) => ({
+    id: np.cueId,
+    speakerId: null,
+    source: "cue",
+    startFrame: np.startFrame,
+    endFrame: np.endFrame,
+  }));
+
+  for (const sp of shotPlacements) {
+    if (sp.nativeSpeech) {
+      const nativeStart = sp.timelineStartFrame + (sp.nativeSpeech.fromFrame - sp.inFrame);
+      const nativeEnd = sp.timelineStartFrame + (sp.nativeSpeech.toFrame - sp.inFrame);
+      speechSpans.push({
+        id: `shot:${sp.shotId}`,
+        speakerId: sp.nativeSpeech.speakerId,
+        source: "native",
+        startFrame: nativeStart,
+        endFrame: nativeEnd,
+        text: sp.nativeSpeech.text,
+      });
+    }
+  }
+
+  const conflicts = findSpeechConflicts(speechSpans);
+  if (conflicts.length > 0) {
+    return {
+      ok: false,
+      error: {
+        kind: "talk_over",
+        conflicts,
+      },
+    };
   }
 
   return {
