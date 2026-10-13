@@ -6,3 +6,4 @@ export * from "./db.ts";
 export * from "./reducer.ts";
 export * from "./ledger.ts";
 export * from "./lock.ts";
+export * from "./speech.ts";

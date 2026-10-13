@@ -4,6 +4,12 @@ import * as path from "node:path";
 import { bundle } from "@remotion/bundler";
 import { renderMedia, selectComposition } from "@remotion/renderer";
 import type { ArtifactDigest, ShotId } from "../../core/src/domain.ts";
+import {
+  findSpeechConflicts,
+  resolveNativeSpeechWindow,
+  type NativeSpeech,
+  type SpeechSpan,
+} from "../../core/src/speech.ts";
 import type {
   Assembler,
   AssemblyOutcome,
@@ -15,6 +21,7 @@ import { applyFilmLook, type FilmLookOptions } from "./film-look.ts";
 import {
   COMPOSITION_ID,
 } from "./remotion/Root.tsx";
+import { bedCadenceRegions } from "./remotion/cadence.ts";
 import {
   buildCompositionProps,
   getRemotionRootPath,
@@ -182,6 +189,18 @@ export class LocalRemotionChunkRenderer implements ChunkRenderer {
 }
 
 /**
+ * The ffmpeg audio chain every delivered mix goes through. Exported so audio
+ * calibration measures populations through exactly this chain.
+ */
+export function deliveryConformFilter(want: LoudnessExpectation): string {
+  return [
+    "acompressor=threshold=-28dB:ratio=8:attack=5:release=100:makeup=4",
+    `dynaudnorm=f=300:g=11:p=0.95:m=6`,
+    `loudnorm=I=${want.targetLufs}:LRA=${want.maxLoudnessRangeLu}:TP=${want.maxTruePeakDbfs}`,
+  ].join(",");
+}
+
+/**
  * Deterministically conform a cut's mix to a delivery envelope.
  *
  * Returns the original path unchanged when the cut carries no audio: a silent
@@ -196,11 +215,7 @@ export async function conformDeliveryLoudness(
 ): Promise<string> {
   if (!(await hasAudioStream(inputPath))) return inputPath;
 
-  const filter = [
-    "acompressor=threshold=-28dB:ratio=8:attack=5:release=100:makeup=4",
-    `dynaudnorm=f=300:g=11:p=0.95:m=6`,
-    `loudnorm=I=${want.targetLufs}:LRA=${want.maxLoudnessRangeLu}:TP=${want.maxTruePeakDbfs}`,
-  ].join(",");
+  const filter = deliveryConformFilter(want);
 
   const proc = Bun.spawn(
     ["ffmpeg", "-y", "-i", inputPath, "-c:v", "copy", "-af", filter, "-c:a", "aac", outputPath],
@@ -458,6 +473,149 @@ export class RemotionAssembler implements Assembler {
     }
 
     // -------------------------------------------------------------------------
+    // Step 1b: Validate nativeSpeech and Check Talk-Over Conflicts
+    // -------------------------------------------------------------------------
+    // Must run BEFORE staging, bundling, or rendering. Any conflict returns
+    // talk_over immediately and renders nothing.
+    // Every shot's placement as the composition will play it: the explicit
+    // timeline when supplied, else back to back. Native windows are resolved
+    // against that same trim, so the conflict check and playback cannot drift.
+    const placements: {
+      shotId: ShotId;
+      timelineStartFrame: number;
+      inFrame: number;
+      outFrame: number;
+      durationInFrames: number;
+      native?: NativeSpeech | undefined;
+    }[] = [];
+    if (this.options.timeline) {
+      for (const sp of this.options.timeline.shots) {
+        const reqShot = req.shots.find((s) => s.shotId === sp.shotId);
+        placements.push({
+          ...sp,
+          durationInFrames: sp.durationInFrames,
+          native: sp.nativeSpeech ?? reqShot?.nativeSpeech,
+        });
+      }
+    } else {
+      let runningStart = 0;
+      for (const shot of req.shots) {
+        const durationInFrames = Math.max(1, shot.outFrame - shot.inFrame);
+        placements.push({
+          ...shot,
+          timelineStartFrame: runningStart,
+          durationInFrames,
+          native: shot.nativeSpeech,
+        });
+        runningStart += durationInFrames;
+      }
+    }
+    const shotBoundaries = placements.slice(1).map((p) => p.timelineStartFrame);
+
+    const resolvedNative = new Map<ShotId, NonNullable<TimelineShotPlacement["nativeSpeech"]>>();
+    const speechSpans: SpeechSpan[] = [];
+    for (const p of placements) {
+      if (!p.native) continue;
+      const window = resolveNativeSpeechWindow(p.shotId, p.native, p.inFrame, p.inFrame + p.durationInFrames);
+      resolvedNative.set(p.shotId, { speakerId: p.native.speakerId, text: p.native.text, ...window });
+      speechSpans.push({
+        id: `shot:${p.shotId}`,
+        speakerId: p.native.speakerId,
+        source: "native",
+        startFrame: p.timelineStartFrame + (window.fromFrame - p.inFrame),
+        endFrame: p.timelineStartFrame + (window.toFrame - p.inFrame),
+        text: p.native.text,
+      });
+    }
+    for (const shot of req.shots) {
+      if (shot.nativeSpeech && !resolvedNative.has(shot.shotId)) {
+        throw new Error(`nativeSpeech shot '${shot.shotId}' has no placement on the timeline`);
+      }
+    }
+
+    interface ResolvedNarrationCue {
+      readonly id: string;
+      readonly digest: ArtifactDigest;
+      readonly startFrame: number;
+      readonly durationFrames: number;
+      readonly endFrame: number;
+      readonly speakerId?: string | undefined;
+      readonly text?: string | undefined;
+      readonly duckTo?: number | undefined;
+    }
+    const resolvedCues: ResolvedNarrationCue[] = [];
+    const seenRequestCueIds = new Set<string>();
+
+    if (this.options.timeline) {
+      const seenTimelineCueIds = new Set<string>();
+      for (const tc of this.options.timeline.narration) {
+        if (seenTimelineCueIds.has(tc.cueId)) {
+          throw new Error(`Duplicate narration cueId '${tc.cueId}' on timeline`);
+        }
+        seenTimelineCueIds.add(tc.cueId);
+      }
+    }
+
+    for (let i = 0; i < req.narration.length; i++) {
+      const n = req.narration[i]!;
+      const cueId = n.cueId ?? `cue_${i}`;
+      if (seenRequestCueIds.has(cueId)) {
+        throw new Error(`Duplicate narration cueId '${cueId}'`);
+      }
+      seenRequestCueIds.add(cueId);
+
+      const stored = await this.store.get(n.digest);
+      if (!stored) {
+        throw new Error(`Unexpected missing artifact for narration ${n.digest}`);
+      }
+      const sec = await probeAudioDurationSeconds(stored.path);
+      const measuredFrames = Math.max(1, Math.round(sec * req.fps));
+
+      let startFrame: number;
+      let durationFrames: number;
+      if (this.options.timeline) {
+        const tlCue = this.options.timeline.narration.find((c) => c.cueId === cueId);
+        if (!tlCue) {
+          throw new Error(`narration cue '${cueId}' has no placement on the timeline`);
+        }
+        startFrame = tlCue.startFrame;
+        durationFrames = tlCue.durationInFrames;
+      } else {
+        startFrame = n.startFrame;
+        durationFrames = measuredFrames;
+      }
+
+      const endFrame = startFrame + durationFrames;
+      resolvedCues.push({
+        id: cueId,
+        digest: n.digest,
+        startFrame,
+        durationFrames,
+        endFrame,
+        speakerId: n.speakerId,
+        text: n.text,
+        duckTo: n.duckTo,
+      });
+
+      speechSpans.push({
+        id: cueId,
+        speakerId: n.speakerId ?? null,
+        source: "cue",
+        startFrame,
+        endFrame,
+        text: n.text,
+      });
+    }
+
+    const conflicts = findSpeechConflicts(speechSpans);
+    if (conflicts.length > 0) {
+      return {
+        kind: "talk_over",
+        conflicts,
+      };
+    }
+
+    // -------------------------------------------------------------------------
     // Step 2: Set up staging directory for Remotion publicDir
     // -------------------------------------------------------------------------
     const baseScratch = this.options.workDir ?? path.join(process.cwd(), "node_modules", ".remotion-staging");
@@ -484,15 +642,15 @@ export class RemotionAssembler implements Assembler {
 
       // Stage narration audio files
       const narrationMediaMap: Record<string, string> = {};
-      for (let i = 0; i < req.narration.length; i++) {
-        const n = req.narration[i]!;
-        const stored = await this.store.get(n.digest);
+      for (const cue of resolvedCues) {
+        const stored = await this.store.get(cue.digest);
         if (stored) {
+          const safeId = cue.id.replace(/[^a-zA-Z0-9_-]/g, "_");
           const ext = stagedExtension(stored.mediaType, "mp3");
-          const safeName = `narration_${i}_${n.digest.replace(/[^a-zA-Z0-9]/g, "_")}.${ext}`;
+          const safeName = `narration_${safeId}_${cue.digest.replace(/[^a-zA-Z0-9]/g, "_")}.${ext}`;
           const destPath = path.join(publicDir, safeName);
           await fs.copyFile(stored.path, destPath);
-          narrationMediaMap[`cue_${i}`] = safeName;
+          narrationMediaMap[cue.id] = safeName;
         }
       }
 
@@ -567,7 +725,13 @@ export class RemotionAssembler implements Assembler {
       // -----------------------------------------------------------------------
       let timeline: Timeline;
       if (this.options.timeline) {
-        timeline = this.options.timeline;
+        timeline = {
+          ...this.options.timeline,
+          shots: this.options.timeline.shots.map((sp) => {
+            const native = resolvedNative.get(sp.shotId);
+            return native ? { ...sp, nativeSpeech: native } : sp;
+          }),
+        };
       } else {
         // Derive timeline directly from req.shots
         const shotPlacements: TimelineShotPlacement[] = [];
@@ -585,27 +749,20 @@ export class RemotionAssembler implements Assembler {
             outFrame: shot.outFrame,
             incomingDissolveFrames: 0,
             outgoingDissolveFrames: 0,
+            ...(resolvedNative.has(shot.shotId) ? { nativeSpeech: resolvedNative.get(shot.shotId) } : {}),
           });
           runningStart += duration;
         }
 
         const narrationPlacements: TimelineNarrationPlacement[] = [];
-        for (let i = 0; i < req.narration.length; i++) {
-          const n = req.narration[i]!;
-          const cueKey = `cue_${i}`;
-          const stagedFile = narrationMediaMap[cueKey];
-          let durationFrames = 30;
-          if (stagedFile) {
-            const sec = await probeAudioDurationSeconds(path.join(publicDir, stagedFile));
-            durationFrames = Math.max(1, Math.round(sec * req.fps));
-          }
+        for (const cue of resolvedCues) {
           narrationPlacements.push({
-            cueId: cueKey,
-            digest: n.digest,
-            startFrame: n.startFrame,
-            durationInFrames: durationFrames,
-            endFrame: n.startFrame + durationFrames,
-            ...(n.duckTo !== undefined ? { duckTo: n.duckTo } : {}),
+            cueId: cue.id,
+            digest: cue.digest,
+            startFrame: cue.startFrame,
+            durationInFrames: cue.durationFrames,
+            endFrame: cue.endFrame,
+            ...(cue.duckTo !== undefined ? { duckTo: cue.duckTo } : {}),
           });
         }
 
@@ -784,6 +941,9 @@ export class RemotionAssembler implements Assembler {
         kind: "rendered",
         digest: stored.digest,
         frames: actualFrames,
+        speech: speechSpans,
+        shotBoundaries,
+        cadence: bedCadenceRegions(expectedTotalFrames, req.musicResolveFrames ?? req.resolveFrames),
         ...(composite ? { composite: composite.digest } : {}),
       };
     } finally {
