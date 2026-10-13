@@ -129,8 +129,6 @@ export function dilate(mask: Uint8Array, width: number, height: number, radius: 
   const out = new Uint8Array(mask.length);
   for (let y = 0; y < height; y++) {
     const row = y * width;
-    let last = -Infinity;
-    for (let x = 0; x < width; x++) if (mask[row + x]) last = x;
     // two sweeps: distance to the nearest set pixel on the left and on the right
     let near = -Infinity;
     for (let x = 0; x < width; x++) {
@@ -142,7 +140,6 @@ export function dilate(mask: Uint8Array, width: number, height: number, radius: 
       if (mask[row + x]) near = x;
       if (near - x <= radius) tmp[row + x] = 1;
     }
-    void last;
   }
   for (let x = 0; x < width; x++) {
     let near = -Infinity;
