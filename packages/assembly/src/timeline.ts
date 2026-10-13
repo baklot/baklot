@@ -1,5 +1,11 @@
 import type { ArtifactDigest, ShotId } from "../../core/src/domain.ts";
-import { findSpeechConflicts, type SpeechConflict, type SpeechSpan } from "../../core/src/speech.ts";
+import {
+  findSpeechConflicts,
+  resolveNativeSpeechWindow,
+  type NativeSpeech,
+  type SpeechConflict,
+  type SpeechSpan,
+} from "../../core/src/speech.ts";
 import type { AmbientBedSpec, SoundEffectSpec } from "./remotion/types.ts";
 
 /**
@@ -81,13 +87,7 @@ export interface ShotTimelineInput {
   readonly handleFrames: number;
   readonly digest?: ArtifactDigest;
   readonly narrationCueId?: string | null;
-  readonly nativeSpeech?: {
-    readonly speakerId: string;
-    readonly text?: string | undefined;
-    readonly fromFrame?: number | undefined;
-    readonly toFrame?: number | undefined;
-    readonly volume?: number | undefined;
-  } | undefined;
+  readonly nativeSpeech?: NativeSpeech | undefined;
 }
 
 export interface MeasuredNarrationCueInput {
@@ -140,13 +140,8 @@ export interface TimelineShotPlacement {
   readonly outFrame: number;
   readonly incomingDissolveFrames: number;
   readonly outgoingDissolveFrames: number;
-  readonly nativeSpeech?: {
-    readonly speakerId: string;
-    readonly text?: string | undefined;
-    readonly fromFrame: number;
-    readonly toFrame: number;
-    readonly volume?: number | undefined;
-  } | undefined;
+  /** Resolved against this placement's trim: source frames and a definite gain. */
+  readonly nativeSpeech?: (NativeSpeech & { readonly fromFrame: number; readonly toFrame: number; readonly volume: number }) | undefined;
 }
 
 export interface TimelineNarrationPlacement {
@@ -316,33 +311,11 @@ export function buildTimeline(options: BuildTimelineOptions): TimelineResult {
 
     let placedNativeSpeech: TimelineShotPlacement["nativeSpeech"];
     if (shot.nativeSpeech) {
-      if (
-        shot.nativeSpeech.volume !== undefined &&
-        (!Number.isFinite(shot.nativeSpeech.volume) || shot.nativeSpeech.volume < 0)
-      ) {
-        throw new Error(
-          `Invalid nativeSpeech volume for shot '${shot.id}': volume must be non-negative, got ${shot.nativeSpeech.volume}`,
-        );
-      }
-      const fromFrame = shot.nativeSpeech.fromFrame ?? inFrame;
-      const toFrame = shot.nativeSpeech.toFrame ?? outFrame;
-      if (
-        !Number.isFinite(fromFrame) ||
-        !Number.isFinite(toFrame) ||
-        fromFrame < inFrame ||
-        toFrame > outFrame ||
-        fromFrame >= toFrame
-      ) {
-        throw new Error(
-          `Invalid nativeSpeech window for shot '${shot.id}': fromFrame ${fromFrame} and toFrame ${toFrame} must lie within [${inFrame}, ${outFrame}] with fromFrame < toFrame`,
-        );
-      }
+      const window = resolveNativeSpeechWindow(shot.id, shot.nativeSpeech, inFrame, outFrame);
       placedNativeSpeech = {
         speakerId: shot.nativeSpeech.speakerId,
         text: shot.nativeSpeech.text,
-        fromFrame,
-        toFrame,
-        volume: shot.nativeSpeech.volume,
+        ...window,
       };
     }
 

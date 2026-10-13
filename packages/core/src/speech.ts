@@ -40,6 +40,45 @@ export interface SpeechConflict {
 }
 
 /**
+ * A generated shot whose own audio carries a spoken line (Kling owns character
+ * audio). Frames are SOURCE frames of the shot's media; omitted bounds default
+ * to the whole trimmed range, which reserves the entire shot for the speaker.
+ */
+export interface NativeSpeech {
+  readonly speakerId: string;
+  readonly text?: string | undefined;
+  readonly fromFrame?: number | undefined;
+  readonly toFrame?: number | undefined;
+  /** Playback gain inside the window. Default 1. */
+  readonly volume?: number | undefined;
+}
+
+/**
+ * The source-frame window in which a shot speaks, resolved against the trim
+ * the composition actually plays. Refuses a window outside the trim or a gain
+ * that would silence or blow out the line, naming the shot.
+ */
+export function resolveNativeSpeechWindow(
+  shotId: string,
+  speech: NativeSpeech,
+  inFrame: number,
+  outFrame: number,
+): { readonly fromFrame: number; readonly toFrame: number; readonly volume: number } {
+  const volume = speech.volume ?? 1;
+  if (!Number.isFinite(volume) || volume <= 0 || volume > 2) {
+    throw new Error(`Invalid nativeSpeech volume for shot '${shotId}': must be in (0, 2], got ${speech.volume}`);
+  }
+  const fromFrame = speech.fromFrame ?? inFrame;
+  const toFrame = speech.toFrame ?? outFrame;
+  if (!Number.isInteger(fromFrame) || !Number.isInteger(toFrame) || fromFrame < inFrame || toFrame > outFrame || fromFrame >= toFrame) {
+    throw new Error(
+      `Invalid nativeSpeech window for shot '${shotId}': fromFrame ${fromFrame} and toFrame ${toFrame} must be whole frames within [${inFrame}, ${outFrame}] with fromFrame < toFrame`,
+    );
+  }
+  return { fromFrame, toFrame, volume };
+}
+
+/**
  * Every pair of spans whose frames intersect. Abutting spans (one ends on the
  * frame the next starts) do not conflict. Spans are compared pairwise, so a
  * long span that swallows two short ones reports both collisions.

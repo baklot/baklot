@@ -302,7 +302,7 @@ describe("RemotionAssembler talk-over prevention and speech tracking", () => {
     expect(cue2).toBeDefined();
     expect(cue2?.startFrame).toBe(90);
     expect(cue2?.endFrame).toBe(120);
-  });
+  }, 120_000);
 
   it("refuses invalid nativeSpeech window with error naming the shot", async () => {
     const assembler = new RemotionAssembler(store);

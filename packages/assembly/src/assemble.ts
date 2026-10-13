@@ -4,7 +4,12 @@ import * as path from "node:path";
 import { bundle } from "@remotion/bundler";
 import { renderMedia, selectComposition } from "@remotion/renderer";
 import type { ArtifactDigest, ShotId } from "../../core/src/domain.ts";
-import { findSpeechConflicts, type SpeechConflict, type SpeechSpan } from "../../core/src/speech.ts";
+import {
+  findSpeechConflicts,
+  resolveNativeSpeechWindow,
+  type NativeSpeech,
+  type SpeechSpan,
+} from "../../core/src/speech.ts";
 import type {
   Assembler,
   AssemblyOutcome,
@@ -331,70 +336,42 @@ export class RemotionAssembler implements Assembler {
     // -------------------------------------------------------------------------
     // Must run BEFORE staging, bundling, or rendering. Any conflict returns
     // talk_over immediately and renders nothing.
-    for (const shot of req.shots) {
-      if (shot.nativeSpeech) {
-        if (
-          shot.nativeSpeech.volume !== undefined &&
-          (!Number.isFinite(shot.nativeSpeech.volume) || shot.nativeSpeech.volume < 0)
-        ) {
-          throw new Error(
-            `Invalid nativeSpeech volume for shot '${shot.shotId}': volume must be non-negative, got ${shot.nativeSpeech.volume}`,
-          );
-        }
-        const fromFrame = shot.nativeSpeech.fromFrame ?? shot.inFrame;
-        const toFrame = shot.nativeSpeech.toFrame ?? shot.outFrame;
-        if (
-          !Number.isFinite(fromFrame) ||
-          !Number.isFinite(toFrame) ||
-          fromFrame < shot.inFrame ||
-          toFrame > shot.outFrame ||
-          fromFrame >= toFrame
-        ) {
-          throw new Error(
-            `Invalid nativeSpeech window for shot '${shot.shotId}': fromFrame ${fromFrame} and toFrame ${toFrame} must lie within [${shot.inFrame}, ${shot.outFrame}] with fromFrame < toFrame`,
-          );
-        }
-      }
-    }
-
-    const shotStartMap = new Map<ShotId, number>();
-    const shotBoundaries: number[] = [];
+    // Every shot's placement as the composition will play it: the explicit
+    // timeline when supplied, else back to back. Native windows are resolved
+    // against that same trim, so the conflict check and playback cannot drift.
+    const placements: { shotId: ShotId; timelineStartFrame: number; inFrame: number; outFrame: number; native?: NativeSpeech | undefined }[] = [];
     if (this.options.timeline) {
-      for (let i = 0; i < this.options.timeline.shots.length; i++) {
-        const s = this.options.timeline.shots[i]!;
-        shotStartMap.set(s.shotId, s.timelineStartFrame);
-        if (i > 0) {
-          shotBoundaries.push(s.timelineStartFrame);
-        }
+      for (const sp of this.options.timeline.shots) {
+        const reqShot = req.shots.find((s) => s.shotId === sp.shotId);
+        placements.push({ ...sp, native: sp.nativeSpeech ?? reqShot?.nativeSpeech });
       }
     } else {
       let runningStart = 0;
-      for (let i = 0; i < req.shots.length; i++) {
-        const s = req.shots[i]!;
-        shotStartMap.set(s.shotId, runningStart);
-        if (i > 0) {
-          shotBoundaries.push(runningStart);
-        }
-        runningStart += Math.max(1, s.outFrame - s.inFrame);
+      for (const shot of req.shots) {
+        placements.push({ ...shot, timelineStartFrame: runningStart, native: shot.nativeSpeech });
+        runningStart += Math.max(1, shot.outFrame - shot.inFrame);
       }
     }
+    const shotBoundaries = placements.slice(1).map((p) => p.timelineStartFrame);
 
+    const resolvedNative = new Map<ShotId, NonNullable<TimelineShotPlacement["nativeSpeech"]>>();
     const speechSpans: SpeechSpan[] = [];
+    for (const p of placements) {
+      if (!p.native) continue;
+      const window = resolveNativeSpeechWindow(p.shotId, p.native, p.inFrame, p.outFrame);
+      resolvedNative.set(p.shotId, { speakerId: p.native.speakerId, text: p.native.text, ...window });
+      speechSpans.push({
+        id: `shot:${p.shotId}`,
+        speakerId: p.native.speakerId,
+        source: "native",
+        startFrame: p.timelineStartFrame + (window.fromFrame - p.inFrame),
+        endFrame: p.timelineStartFrame + (window.toFrame - p.inFrame),
+        text: p.native.text,
+      });
+    }
     for (const shot of req.shots) {
-      if (shot.nativeSpeech) {
-        const shotStart = shotStartMap.get(shot.shotId) ?? 0;
-        const fromFrame = shot.nativeSpeech.fromFrame ?? shot.inFrame;
-        const toFrame = shot.nativeSpeech.toFrame ?? shot.outFrame;
-        const nativeStart = shotStart + (fromFrame - shot.inFrame);
-        const nativeEnd = shotStart + (toFrame - shot.inFrame);
-        speechSpans.push({
-          id: `shot:${shot.shotId}`,
-          speakerId: shot.nativeSpeech.speakerId,
-          source: "native",
-          startFrame: nativeStart,
-          endFrame: nativeEnd,
-          text: shot.nativeSpeech.text,
-        });
+      if (shot.nativeSpeech && !resolvedNative.has(shot.shotId)) {
+        throw new Error(`nativeSpeech shot '${shot.shotId}' has no placement on the timeline`);
       }
     }
 
@@ -514,20 +491,8 @@ export class RemotionAssembler implements Assembler {
         timeline = {
           ...this.options.timeline,
           shots: this.options.timeline.shots.map((sp) => {
-            const reqShot = req.shots.find((s) => s.shotId === sp.shotId);
-            if (reqShot?.nativeSpeech && !sp.nativeSpeech) {
-              return {
-                ...sp,
-                nativeSpeech: {
-                  speakerId: reqShot.nativeSpeech.speakerId,
-                  text: reqShot.nativeSpeech.text,
-                  fromFrame: reqShot.nativeSpeech.fromFrame ?? sp.inFrame,
-                  toFrame: reqShot.nativeSpeech.toFrame ?? sp.outFrame,
-                  volume: reqShot.nativeSpeech.volume,
-                },
-              };
-            }
-            return sp;
+            const native = resolvedNative.get(sp.shotId);
+            return native ? { ...sp, nativeSpeech: native } : sp;
           }),
         };
       } else {
@@ -547,17 +512,7 @@ export class RemotionAssembler implements Assembler {
             outFrame: shot.outFrame,
             incomingDissolveFrames: 0,
             outgoingDissolveFrames: 0,
-            ...(shot.nativeSpeech
-              ? {
-                  nativeSpeech: {
-                    speakerId: shot.nativeSpeech.speakerId,
-                    text: shot.nativeSpeech.text,
-                    fromFrame: shot.nativeSpeech.fromFrame ?? shot.inFrame,
-                    toFrame: shot.nativeSpeech.toFrame ?? shot.outFrame,
-                    volume: shot.nativeSpeech.volume,
-                  },
-                }
-              : {}),
+            ...(resolvedNative.has(shot.shotId) ? { nativeSpeech: resolvedNative.get(shot.shotId) } : {}),
           });
           runningStart += duration;
         }
