@@ -165,6 +165,18 @@ export class LocalRemotionChunkRenderer implements ChunkRenderer {
 }
 
 /**
+ * The ffmpeg audio chain every delivered mix goes through. Exported so audio
+ * calibration measures populations through exactly this chain.
+ */
+export function deliveryConformFilter(want: LoudnessExpectation): string {
+  return [
+    "acompressor=threshold=-28dB:ratio=8:attack=5:release=100:makeup=4",
+    `dynaudnorm=f=300:g=11:p=0.95:m=6`,
+    `loudnorm=I=${want.targetLufs}:LRA=${want.maxLoudnessRangeLu}:TP=${want.maxTruePeakDbfs}`,
+  ].join(",");
+}
+
+/**
  * Deterministically conform a cut's mix to a delivery envelope.
  *
  * Returns the original path unchanged when the cut carries no audio: a silent
@@ -179,11 +191,7 @@ export async function conformDeliveryLoudness(
 ): Promise<string> {
   if (!(await hasAudioStream(inputPath))) return inputPath;
 
-  const filter = [
-    "acompressor=threshold=-28dB:ratio=8:attack=5:release=100:makeup=4",
-    `dynaudnorm=f=300:g=11:p=0.95:m=6`,
-    `loudnorm=I=${want.targetLufs}:LRA=${want.maxLoudnessRangeLu}:TP=${want.maxTruePeakDbfs}`,
-  ].join(",");
+  const filter = deliveryConformFilter(want);
 
   const proc = Bun.spawn(
     ["ffmpeg", "-y", "-i", inputPath, "-c:v", "copy", "-af", filter, "-c:a", "aac", outputPath],
