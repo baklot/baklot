@@ -12,6 +12,69 @@ export class ElevenLabsError extends Error {
   }
 }
 
+/** A vendor refusal read out of a non-2xx body. */
+export interface ElevenLabsRefusal {
+  /** Vendor `detail.status` (or `detail.code`), `validation_error` for a 422
+   *  list, otherwise the HTTP status as a string. */
+  readonly code: string;
+  readonly message: string;
+  /** `detail.data.composition_plan_suggestion` or `prompt_suggestion`, which
+   *  the music API offers when it refuses copyrighted material. Null otherwise. */
+  readonly suggestion: unknown;
+}
+
+/**
+ * Read a refusal from a non-2xx response. The body is outside data, so every
+ * field is narrowed before it is read: an unexpected shape keeps the HTTP
+ * status as the code rather than inventing one.
+ */
+export function readElevenLabsRefusal(status: number, statusText: string, responseText: string): ElevenLabsRefusal {
+  let code = String(status);
+  let message = statusText;
+  let suggestion: unknown = null;
+
+  let parsed: unknown = null;
+  try {
+    parsed = JSON.parse(responseText);
+  } catch {
+    // Not JSON: keep the HTTP status as the code and statusText as the message.
+  }
+  const detail = parsed !== null && typeof parsed === "object" && "detail" in parsed ? parsed.detail : undefined;
+
+  if (Array.isArray(detail)) {
+    code = "validation_error";
+    message = detail
+      .map((item: unknown) => {
+        if (item === null || typeof item !== "object") return String(item);
+        const loc = "loc" in item && Array.isArray(item.loc) ? item.loc.join(".") : "";
+        const msg = "msg" in item && typeof item.msg === "string" ? item.msg : "";
+        return `${loc}: ${msg}`;
+      })
+      .join("; ");
+  } else if (typeof detail === "string") {
+    message = detail;
+  } else if (detail !== null && typeof detail === "object") {
+    if ("status" in detail && typeof detail.status === "string") {
+      code = detail.status;
+    } else if ("code" in detail && typeof detail.code === "string") {
+      code = detail.code;
+    }
+    if ("message" in detail && typeof detail.message === "string") {
+      message = detail.message;
+    }
+    if ("data" in detail && detail.data !== null && typeof detail.data === "object") {
+      const data = detail.data;
+      if ("composition_plan_suggestion" in data) {
+        suggestion = data.composition_plan_suggestion;
+      } else if ("prompt_suggestion" in data) {
+        suggestion = data.prompt_suggestion;
+      }
+    }
+  }
+
+  return { code, message, suggestion };
+}
+
 export interface ElevenLabsConfig {
   readonly apiKey?: string | undefined;
   readonly baseUrl?: string | undefined;

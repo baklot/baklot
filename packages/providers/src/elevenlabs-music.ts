@@ -1,5 +1,5 @@
 import type { MusicGenerator, MusicRequest } from "../../core/src/ports.ts";
-import { ElevenLabsError } from "./elevenlabs.ts";
+import { ElevenLabsError, readElevenLabsRefusal } from "./elevenlabs.ts";
 
 /**
  * ElevenLabs Music: POST /v1/music.
@@ -118,56 +118,10 @@ function withoutDuplicates(styles: readonly string[]): string[] {
   return out;
 }
 
-/**
- * Turn a non-2xx response into a typed error. The body is outside data, so
- * every field is narrowed before it is read: an unexpected shape keeps the
- * HTTP status as the code rather than inventing one.
- */
+/** Turn a non-2xx response into a typed error. */
 function refusalFromResponse(status: number, statusText: string, responseText: string): ElevenLabsMusicError {
-  let code = String(status);
-  let message = statusText;
-  let suggestion: unknown = null;
-
-  let parsed: unknown = null;
-  try {
-    parsed = JSON.parse(responseText);
-  } catch {
-    // Not JSON: keep the HTTP status as the code and statusText as the message.
-  }
-  const detail = parsed !== null && typeof parsed === "object" && "detail" in parsed ? parsed.detail : undefined;
-
-  if (Array.isArray(detail)) {
-    code = "validation_error";
-    message = detail
-      .map((item: unknown) => {
-        if (item === null || typeof item !== "object") return String(item);
-        const loc = "loc" in item && Array.isArray(item.loc) ? item.loc.join(".") : "";
-        const msg = "msg" in item && typeof item.msg === "string" ? item.msg : "";
-        return `${loc}: ${msg}`;
-      })
-      .join("; ");
-  } else if (typeof detail === "string") {
-    message = detail;
-  } else if (detail !== null && typeof detail === "object") {
-    if ("status" in detail && typeof detail.status === "string") {
-      code = detail.status;
-    } else if ("code" in detail && typeof detail.code === "string") {
-      code = detail.code;
-    }
-    if ("message" in detail && typeof detail.message === "string") {
-      message = detail.message;
-    }
-    if ("data" in detail && detail.data !== null && typeof detail.data === "object") {
-      const data = detail.data;
-      if ("composition_plan_suggestion" in data) {
-        suggestion = data.composition_plan_suggestion;
-      } else if ("prompt_suggestion" in data) {
-        suggestion = data.prompt_suggestion;
-      }
-    }
-  }
-
-  return new ElevenLabsMusicError(status, code, message, responseText, suggestion);
+  const refusal = readElevenLabsRefusal(status, statusText, responseText);
+  return new ElevenLabsMusicError(status, refusal.code, refusal.message, responseText, refusal.suggestion);
 }
 
 export class ElevenLabsMusicGenerator implements MusicGenerator {
