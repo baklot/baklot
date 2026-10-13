@@ -1,0 +1,180 @@
+import type { OmniDatabase } from "./db.ts";
+import { type GcsStorageDriver, CloudGcsStorageDriver } from "./gcs-driver.ts";
+
+export type ProductionStage = "intent" | "produce" | "deliver" | "completed" | "failed";
+
+export interface ShotCheckSummary {
+  readonly department: string;
+  readonly result: string;
+  readonly reason?: string | undefined;
+}
+
+export interface ShotVerdictSummary {
+  readonly shotId: string;
+  readonly sceneId: string;
+  readonly state: string;
+  readonly selectedDigest: string | null;
+  readonly attempts: number;
+  readonly status: "pass" | "reject" | "inconclusive" | "pending";
+  readonly checks: readonly ShotCheckSummary[];
+}
+
+export interface JobStatusDocument {
+  readonly jobId: string;
+  readonly accountId: string;
+  readonly productionId: string;
+  readonly stage: ProductionStage;
+  readonly status: "running" | "completed" | "failed";
+  readonly shotVerdicts: readonly ShotVerdictSummary[];
+  readonly totalSpentCents: number;
+  readonly spendCapCents: number;
+  readonly updatedAt: string;
+  readonly error?: string | undefined;
+}
+
+export interface BuildJobStatusOptions {
+  readonly accountId: string;
+  readonly jobId: string;
+  readonly productionId: string;
+  readonly stage: ProductionStage;
+  readonly status?: "running" | "completed" | "failed" | undefined;
+  readonly error?: string | undefined;
+  readonly now?: Date | undefined;
+}
+
+/**
+ * Builds a read-only status projection from the authoritative SQLite database.
+ * Authority stays strictly in SQLite; the projection answers "where is it up to".
+ */
+export function buildJobStatus(db: OmniDatabase, options: BuildJobStatusOptions): JobStatusDocument {
+  const now = options.now ?? new Date();
+  const prod = db.getProduction(options.productionId);
+
+  const spendCapCents = prod?.spend_cap_cents ?? 0;
+
+  // Compute spend to date from cost reservations
+  const spendRow = db.db
+    .query<{ total: number | null }, [string]>(
+      `SELECT SUM(CASE WHEN state = 'settled' THEN settled_cents ELSE max_cents END) as total
+       FROM cost_reservation
+       WHERE production_id = ? AND state IN ('reserved', 'settled')`
+    )
+    .get(options.productionId);
+  const totalSpentCents = spendRow?.total ?? 0;
+
+  // Retrieve shots belonging to this production
+  const shotRows = db.db
+    .query<
+      {
+        id: string;
+        scene_id: string;
+        ordinal: number;
+        state: string;
+        selected_digest: string | null;
+        attempts: number | null;
+      },
+      [string]
+    >(
+      `SELECT s.id, s.scene_id, s.ordinal, s.state, s.selected_digest, l.generation_attempts as attempts
+       FROM shot s
+       JOIN scene sc ON s.scene_id = sc.id
+       LEFT JOIN shot_lineage l ON s.id = l.shot_id
+       WHERE sc.production_id = ?
+       ORDER BY sc.ordinal ASC, s.ordinal ASC`
+    )
+    .all(options.productionId);
+
+  const shotVerdicts: ShotVerdictSummary[] = [];
+
+  for (const s of shotRows) {
+    let verdictStatus: "pass" | "reject" | "inconclusive" | "pending" = "pending";
+    const checks: ShotCheckSummary[] = [];
+
+    if (s.selected_digest) {
+      const verdicts = db.getVerdictsForArtifact(s.selected_digest);
+      const v = verdicts[0];
+      if (v) {
+        verdictStatus = v.status;
+        for (const c of v.checks) {
+          checks.push({
+            department: c.department,
+            result: c.result,
+            reason: c.reason,
+          });
+        }
+      } else {
+        verdictStatus = s.state === "accepted" ? "pass" : "pending";
+      }
+    } else if (s.state === "rejected") {
+      verdictStatus = "reject";
+    }
+
+    shotVerdicts.push({
+      shotId: s.id,
+      sceneId: s.scene_id,
+      state: s.state,
+      selectedDigest: s.selected_digest,
+      attempts: s.attempts ?? 0,
+      status: verdictStatus,
+      checks,
+    });
+  }
+
+  const overallStatus = options.status ?? (options.stage === "completed" ? "completed" : options.stage === "failed" ? "failed" : "running");
+
+  return {
+    jobId: options.jobId,
+    accountId: options.accountId,
+    productionId: options.productionId,
+    stage: options.stage,
+    status: overallStatus,
+    shotVerdicts,
+    totalSpentCents,
+    spendCapCents,
+    updatedAt: now.toISOString(),
+    error: options.error,
+  };
+}
+
+export interface ProjectJobStatusOptions {
+  readonly bucket: string;
+  readonly status: JobStatusDocument;
+  readonly driver?: GcsStorageDriver | undefined;
+}
+
+/**
+ * Projects the status document to storage for the front door to inspect.
+ */
+export async function projectJobStatus(options: ProjectJobStatusOptions): Promise<void> {
+  const driver = options.driver ?? new CloudGcsStorageDriver();
+  const { accountId, jobId } = options.status;
+  const jsonContent = JSON.stringify(options.status, null, 2);
+
+  const jobStatusPath = `accounts/${accountId}/jobs/${jobId}/status.json`;
+  const accountStatusPath = `accounts/${accountId}/status.json`;
+
+  await driver.upload(options.bucket, jobStatusPath, jsonContent, {
+    contentType: "application/json",
+  });
+  await driver.upload(options.bucket, accountStatusPath, jsonContent, {
+    contentType: "application/json",
+  });
+}
+
+/**
+ * Reads the latest status projection for a job.
+ */
+export async function readJobStatus(
+  bucket: string,
+  accountId: string,
+  jobId: string,
+  driver?: GcsStorageDriver
+): Promise<JobStatusDocument | null> {
+  const activeDriver = driver ?? new CloudGcsStorageDriver();
+  const jobStatusPath = `accounts/${accountId}/jobs/${jobId}/status.json`;
+  const res = await activeDriver.download(bucket, jobStatusPath);
+  if (!res) {
+    return null;
+  }
+  return JSON.parse(Buffer.from(res.bytes).toString("utf8")) as JobStatusDocument;
+}

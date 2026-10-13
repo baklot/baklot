@@ -7,3 +7,8 @@ export * from "./reducer.ts";
 export * from "./ledger.ts";
 export * from "./lock.ts";
 export * from "./speech.ts";
+export * from "./gcs-driver.ts";
+export * from "./gcs-store.ts";
+export * from "./lease.ts";
+export * from "./status-projection.ts";
+export * from "./secrets.ts";
