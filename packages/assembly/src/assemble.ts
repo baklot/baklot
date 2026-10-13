@@ -20,6 +20,7 @@ import type {
 import {
   COMPOSITION_ID,
 } from "./remotion/Root.tsx";
+import { bedCadenceRegions } from "./remotion/cadence.ts";
 import {
   buildCompositionProps,
   getRemotionRootPath,
@@ -680,6 +681,7 @@ export class RemotionAssembler implements Assembler {
         frames: actualFrames,
         speech: speechSpans,
         shotBoundaries,
+        cadence: bedCadenceRegions(expectedTotalFrames, req.musicResolveFrames ?? req.resolveFrames),
       };
     } finally {
       // Clean up scratch files
