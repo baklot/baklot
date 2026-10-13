@@ -96,35 +96,36 @@ export const LocationKicker: React.FC<LocationKickerProps> = ({
       }}
     >
       {/* Accent Hairline Bar */}
+      {/* Golden Hour Accent Hairline Bar in Pale Foliage (#dfe3d9) */}
       <div
         style={{
           width: 3,
-          height: 38,
-          backgroundColor: "#06b6d4",
+          height: 36,
+          backgroundColor: "#dfe3d9",
           borderRadius: 2,
           transform: `scaleY(${anim.lineProgress})`,
           transformOrigin: "bottom",
-          boxShadow: "0 0 12px rgba(6, 182, 212, 0.7)",
+          boxShadow: "0 2px 8px rgba(40, 55, 46, 0.5)",
         }}
       />
 
-      {/* Two-line Location Typography */}
+      {/* Two-line Location Typography in Barlow & Golden Hour Palette */}
       <div
         style={{
           display: "flex",
           flexDirection: "column",
-          gap: 2,
+          gap: 3,
         }}
       >
         <div
           style={{
             fontSize: 14,
-            fontWeight: 800,
-            letterSpacing: "0.2em",
+            fontWeight: 700,
+            letterSpacing: "0.14em",
             textTransform: "uppercase",
-            color: "#ffffff",
-            fontFamily: "system-ui, -apple-system, sans-serif",
-            textShadow: "0 2px 12px rgba(0, 0, 0, 0.85)",
+            color: "#f1f2ee",
+            fontFamily: "Barlow, system-ui, -apple-system, sans-serif",
+            textShadow: "0 2px 12px rgba(40, 55, 46, 0.9)",
           }}
         >
           {spec.locationName}
@@ -132,12 +133,12 @@ export const LocationKicker: React.FC<LocationKickerProps> = ({
         <div
           style={{
             fontSize: 11,
-            fontWeight: 600,
-            letterSpacing: "0.14em",
+            fontWeight: 500,
+            letterSpacing: "0.08em",
             textTransform: "uppercase",
-            color: "#94a3b8",
-            fontFamily: "system-ui, -apple-system, sans-serif",
-            textShadow: "0 2px 8px rgba(0, 0, 0, 0.85)",
+            color: "#dfe3d9",
+            fontFamily: "Barlow, system-ui, -apple-system, sans-serif",
+            textShadow: "0 2px 8px rgba(40, 55, 46, 0.9)",
           }}
         >
           {spec.coordinatesText}

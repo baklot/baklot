@@ -122,6 +122,138 @@ export const EndCard: React.FC<EndCardProps> = ({ spec, relFrame: propRelFrame }
   const headlineY = interpolate(anim.headlineSpring, [0, 1], [30, 0]);
   const ctaY = interpolate(anim.ctaSpring, [0, 1], [25, 0]);
 
+  const isBaseplot =
+    spec.headline?.toLowerCase().includes("baseplot") ||
+    spec.ctaText?.toLowerCase().includes("baseplot");
+
+  if (isBaseplot) {
+    return (
+      <div
+        style={{
+          position: "absolute",
+          left: 0,
+          top: 0,
+          width,
+          height,
+          backgroundColor: "#f1f2ee",
+          opacity: anim.backdropOpacity,
+          display: "flex",
+          flexDirection: "column",
+          alignItems: "center",
+          justifyContent: "center",
+          pointerEvents: "none",
+          zIndex: 50,
+          overflow: "hidden",
+        }}
+      >
+        <div
+          style={{
+            display: "flex",
+            flexDirection: "column",
+            alignItems: "center",
+            maxWidth: 960,
+            textAlign: "center",
+            padding: "0 40px",
+            gap: 22,
+            opacity: anim.cardOpacity,
+          }}
+        >
+          {/* Golden Hour Tent-Peak Mark + Lowercase Wordmark */}
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 16,
+              transform: `scale(${anim.iconScale}) translate3d(0, ${headlineY}px, 0)`,
+            }}
+          >
+            <svg
+              width="64"
+              height="64"
+              viewBox="0 0 28 28"
+              fill="none"
+              stroke="#28372e"
+              strokeWidth="1.8"
+            >
+              <path d="m2 22 12-18 12 18H2Zm6-8h12M14 4v18" />
+            </svg>
+            <span
+              style={{
+                fontFamily: "Barlow, system-ui, -apple-system, sans-serif",
+                fontSize: 64,
+                fontWeight: 600,
+                color: "#28372e",
+                letterSpacing: "-0.03em",
+                lineHeight: 1,
+              }}
+            >
+              baseplot
+            </span>
+          </div>
+
+          {/* Subheadline in deep leaf */}
+          <div
+            style={{
+              opacity: anim.subheadlineOpacity,
+              fontSize: 24,
+              fontWeight: 500,
+              color: "#354b39",
+              fontFamily: "Barlow, system-ui, -apple-system, sans-serif",
+              maxWidth: 720,
+              lineHeight: 1.4,
+              letterSpacing: "-0.01em",
+            }}
+          >
+            {spec.subheadline}
+          </div>
+
+          {/* Product Tagline */}
+          {spec.productTagline && (
+            <div
+              style={{
+                opacity: anim.subheadlineOpacity,
+                fontSize: 14,
+                fontWeight: 600,
+                letterSpacing: "0.1em",
+                textTransform: "uppercase",
+                color: "#566d5b",
+                fontFamily: "Barlow, system-ui, -apple-system, sans-serif",
+              }}
+            >
+              {spec.productTagline}
+            </div>
+          )}
+
+          {/* Golden Hour CTA Pill */}
+          <div
+            style={{
+              transform: `translate3d(0, ${ctaY}px, 0)`,
+              opacity: anim.ctaSpring,
+              marginTop: 10,
+            }}
+          >
+            <div
+              style={{
+                display: "inline-block",
+                padding: "16px 42px",
+                borderRadius: 9999,
+                backgroundColor: "#28372e",
+                color: "#f1f2ee",
+                boxShadow: "0 8px 24px rgba(40, 55, 46, 0.2)",
+                fontSize: 16,
+                fontWeight: 600,
+                letterSpacing: "0.04em",
+                fontFamily: "Barlow, system-ui, -apple-system, sans-serif",
+              }}
+            >
+              {spec.ctaText}
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div
       style={{
