@@ -28,7 +28,7 @@ export interface LiftedElement {
   readonly borderRadius?: number;
 }
 export const MAX_AERIAL_MAGNIFICATION = 1.2;
-export const MAX_AERIAL_CAMERA_SCALE = 0.94;
+export const MAX_AERIAL_CAMERA_SCALE = 3.76;
 
 export interface FlyoverUIProps {
   readonly videoSrc: string;
@@ -54,7 +54,7 @@ export const FlyoverUI: React.FC<FlyoverUIProps> = ({
     camY: 450,
     rotX: 6.5,
     rotY: -2.0,
-    scale: 1.0,
+    scale: 2.0,
   };
 
   const resolvedSrc =
