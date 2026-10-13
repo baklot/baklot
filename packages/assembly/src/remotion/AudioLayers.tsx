@@ -33,7 +33,9 @@ export const DEFAULT_RELEASE_FRAMES = 25;
  *
  * Uses Remotion interpolate to ensure smooth attack (volume dips before speech)
  * and smooth release (volume restores after speech), preventing pop and click artifacts
- * from instant step volume changes.
+ * from instant step volume changes. A cue that carries its own `duckTo` ducks the
+ * bed to that level instead, so a whisper can sit over a deeper dip than a
+ * bellow without moving every other line.
  */
 export function computeDuckedVolume(
   frame: number,
@@ -67,10 +69,11 @@ export function computeDuckedVolume(
     const releaseStart = cue.startFrame + cue.durationInFrames;
     const releaseEnd = releaseStart + release;
 
+    const cueDucked = Math.min(cue.duckTo ?? effectiveDucked, baseVolume);
     const cueVol = interpolate(
       frame,
       [attackStart, attackEnd, releaseStart, releaseEnd],
-      [baseVolume, effectiveDucked, effectiveDucked, baseVolume],
+      [baseVolume, cueDucked, cueDucked, baseVolume],
       {
         extrapolateLeft: "clamp",
         extrapolateRight: "clamp",
@@ -137,6 +140,7 @@ export const AudioLayers: React.FC<AudioLayersProps> = (props) => {
               frame,
               props.narration,
               props.music?.volume ?? DEFAULT_MUSIC_VOLUME,
+              props.music?.duckedVolume ?? DEFAULT_DUCKED_VOLUME,
             ) *
             // The bed resolves instead of being severed at the last frame.
             (props.timelineTotalFrames && props.resolveFrames !== 0
@@ -166,6 +170,7 @@ export const AudioLayers: React.FC<AudioLayersProps> = (props) => {
         <Sequence
           key={`sfx-${sfx.id}`}
           from={sfx.triggerFrame}
+          {...(sfx.durationInFrames ? { durationInFrames: sfx.durationInFrames } : {})}
           name={`SFX-${sfx.id}`}
         >
           <Audio src={staticFile(sfx.audioSrc)} volume={sfx.volume ?? 1} />
