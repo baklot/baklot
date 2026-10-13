@@ -11,6 +11,15 @@
     "./ledger": "./src/ledger.ts",
     "./fingerprint": "./src/fingerprint.ts",
     "./db": "./src/db.ts",
-    "./lock": "./src/lock.ts"
+    "./lock": "./src/lock.ts",
+    "./lease": "./src/lease.ts",
+    "./status-projection": "./src/status-projection.ts",
+    "./secrets": "./src/secrets.ts",
+    "./gcs-driver": "./src/gcs-driver.ts",
+    "./gcs-store": "./src/gcs-store.ts"
+  },
+  "dependencies": {
+    "@google-cloud/secret-manager": "^7.2.0",
+    "@google-cloud/storage": "^8.4.0"
   }
 }
