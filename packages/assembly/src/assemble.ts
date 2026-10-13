@@ -11,6 +11,7 @@ import type {
   LoudnessExpectation,
   ArtifactStore,
 } from "../../core/src/ports.ts";
+import { applyFilmLook, type FilmLookOptions } from "./film-look.ts";
 import {
   COMPOSITION_ID,
 } from "./remotion/Root.tsx";
@@ -20,10 +21,33 @@ import {
   pinSeed,
 } from "./remotion/project.ts";
 import type {
+  AmbientBedSpec,
   FilmCompositionProps,
   RemotionCaptionSpec,
+  SoundEffectSpec,
 } from "./remotion/types.ts";
-import type { Timeline, TimelineShotPlacement } from "./timeline.ts";
+import type { Timeline, TimelineNarrationPlacement, TimelineShotPlacement } from "./timeline.ts";
+
+/** File extension Remotion's ffmpeg and the browser both recognise for a staged medium. */
+function stagedExtension(mediaType: string, fallback: string): string {
+  switch (mediaType) {
+    case "audio/mpeg":
+      return "mp3";
+    case "audio/wav":
+    case "audio/x-wav":
+    case "audio/wave":
+      return "wav";
+    case "audio/flac":
+      return "flac";
+    case "audio/mp4":
+    case "audio/aac":
+      return "m4a";
+    case "video/mp4":
+      return "mp4";
+    default:
+      return fallback;
+  }
+}
 
 /**
  * Probe actual video frame count using ffprobe.
@@ -199,6 +223,79 @@ export async function conformDeliveryLoudness(
   return outputPath;
 }
 
+/**
+ * Conform a cut's mix to a delivery loudness with one static gain and a
+ * true-peak ceiling.
+ *
+ * The dynamic conform above compresses and re-levels the whole mix, which
+ * undoes deliberate dynamics: a line that recedes, a bed ducked under a
+ * whisper, a score that resolves to silence. This one moves everything by
+ * the same amount, so the balance the composition mixed is the balance that
+ * ships. Peaks over the ceiling are caught by a limiter running at four times
+ * the delivery sample rate, which is what makes it a true-peak ceiling. A
+ * static gain cannot change loudness range, so range is the composition's to
+ * get right and is reported, not enforced, here.
+ *
+ * Throws when the result still misses the envelope after correcting the gain
+ * and lowering the ceiling, rather than shipping off-target.
+ */
+export async function conformDeliveryLoudnessLinear(
+  inputPath: string,
+  outputPath: string,
+  want: Pick<LoudnessExpectation, "targetLufs" | "toleranceLu" | "maxTruePeakDbfs">,
+): Promise<string> {
+  if (!(await hasAudioStream(inputPath))) return inputPath;
+
+  const before = await measureIntegratedLoudness(inputPath);
+  if (!before) {
+    throw new Error("linear delivery conform failed: mix loudness unmeasurable");
+  }
+
+  let gainDb = want.targetLufs - before.integratedLufs;
+  // AAC re-encoding overshoots a limited peak slightly, so the limiter sits
+  // under the delivery ceiling and steps down if the encode still overshoots.
+  let ceilingDb = want.maxTruePeakDbfs - 1;
+  let last: { integratedLufs: number; truePeakDbfs: number } | null = null;
+
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const ceiling = Math.pow(10, ceilingDb / 20);
+    const filter = [
+      `volume=${gainDb.toFixed(3)}dB`,
+      "aresample=192000",
+      `alimiter=limit=${ceiling.toFixed(6)}:attack=1:release=60:level=false:latency=true`,
+      "aresample=48000",
+    ].join(",");
+    const proc = Bun.spawn(
+      [
+        "ffmpeg", "-y", "-v", "error", "-i", inputPath,
+        "-map", "0:v?", "-map", "0:a",
+        "-c:v", "copy", "-af", filter,
+        "-c:a", "aac", "-b:a", "256k", "-ar", "48000", "-ac", "2",
+        "-movflags", "+faststart", outputPath,
+      ],
+      { stdout: "pipe", stderr: "pipe" },
+    );
+    const stderr = await new Response(proc.stderr).text();
+    if ((await proc.exited) !== 0) {
+      throw new Error(`linear delivery conform failed: ${stderr}`);
+    }
+    const after = await measureIntegratedLoudness(outputPath);
+    if (!after) {
+      throw new Error("linear delivery conform failed: loudness unmeasurable after conform");
+    }
+    last = after;
+    const loudOk = Math.abs(after.integratedLufs - want.targetLufs) <= want.toleranceLu;
+    const peakOk = after.truePeakDbfs <= want.maxTruePeakDbfs;
+    if (loudOk && peakOk) return outputPath;
+    if (!peakOk) ceilingDb -= 0.5;
+    if (!loudOk) gainDb += want.targetLufs - after.integratedLufs;
+  }
+
+  throw new Error(
+    `linear delivery conform failed: ${last?.integratedLufs.toFixed(1)} LUFS, ${last?.truePeakDbfs.toFixed(1)} dBTP against ${want.targetLufs} +/- ${want.toleranceLu} LU, <= ${want.maxTruePeakDbfs} dBTP`,
+  );
+}
+
 async function hasAudioStream(filePath: string): Promise<boolean> {
   const proc = Bun.spawn(
     ["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries", "stream=index", "-of", "csv=p=0", filePath],
@@ -209,7 +306,7 @@ async function hasAudioStream(filePath: string): Promise<boolean> {
   return out.trim().length > 0;
 }
 
-async function measureIntegratedLoudness(
+export async function measureIntegratedLoudness(
   filePath: string,
 ): Promise<{ integratedLufs: number; loudnessRangeLu: number; truePeakDbfs: number } | null> {
   const proc = Bun.spawn(
@@ -248,6 +345,24 @@ export interface RemotionAssemblerOptions {
    * shot is regenerated to fix a mix.
    */
   readonly deliveryLoudness?: LoudnessExpectation | undefined;
+  /**
+   * Delivery loudness reached by one static gain under a true-peak ceiling
+   * instead of compression, keeping the composition's balance, ducking and
+   * fades exactly as mixed. Mutually exclusive with `deliveryLoudness`.
+   */
+  readonly linearDeliveryLoudness?:
+    | Pick<LoudnessExpectation, "targetLufs" | "toleranceLu" | "maxTruePeakDbfs">
+    | undefined;
+  /**
+   * Grain and gate weave laid over the whole cut once, after the shots are
+   * cut together, so every shot carries the same grain.
+   */
+  readonly filmLook?: FilmLookOptions | undefined;
+  /**
+   * Keep the clean composite (before the film look and the conform) in the
+   * store and return its digest, so a proof can measure what post changed.
+   */
+  readonly persistComposite?: boolean | undefined;
 }
 
 export class RemotionAssembler implements Assembler {
@@ -325,6 +440,23 @@ export class RemotionAssembler implements Assembler {
       }
     }
 
+    // Beds and effects are constituents too: a stale effect is as wrong as a
+    // stale shot, so each is re-verified and named when it fails.
+    const audioPlacements = [
+      ...(req.ambientBeds ?? []).map((b) => ({ kind: "bed", id: b.id, digest: b.digest })),
+      ...(req.soundEffects ?? []).map((e) => ({ kind: "effect", id: e.id, digest: e.digest })),
+    ];
+    for (const a of audioPlacements) {
+      const stored = await this.store.get(a.digest);
+      if (!stored || !(await this.store.verify(a.digest))) {
+        return {
+          kind: "incomplete",
+          missing: [`${a.kind}:${a.id}:${a.digest}` as ShotId],
+          stale: [],
+        };
+      }
+    }
+
     // -------------------------------------------------------------------------
     // Step 2: Set up staging directory for Remotion publicDir
     // -------------------------------------------------------------------------
@@ -356,7 +488,8 @@ export class RemotionAssembler implements Assembler {
         const n = req.narration[i]!;
         const stored = await this.store.get(n.digest);
         if (stored) {
-          const safeName = `narration_${i}_${n.digest.replace(/[^a-zA-Z0-9]/g, "_")}.mp3`;
+          const ext = stagedExtension(stored.mediaType, "mp3");
+          const safeName = `narration_${i}_${n.digest.replace(/[^a-zA-Z0-9]/g, "_")}.${ext}`;
           const destPath = path.join(publicDir, safeName);
           await fs.copyFile(stored.path, destPath);
           narrationMediaMap[`cue_${i}`] = safeName;
@@ -368,9 +501,44 @@ export class RemotionAssembler implements Assembler {
       if (req.music) {
         const stored = await this.store.get(req.music);
         if (stored) {
-          musicMediaSrc = `music_${req.music.replace(/[^a-zA-Z0-9]/g, "_")}.mp3`;
+          const ext = stagedExtension(stored.mediaType, "mp3");
+          musicMediaSrc = `music_${req.music.replace(/[^a-zA-Z0-9]/g, "_")}.${ext}`;
           await fs.copyFile(stored.path, path.join(publicDir, musicMediaSrc));
         }
+      }
+
+      // Stage beds and effects
+      const stageAudio = async (prefix: string, index: number, digest: ArtifactDigest): Promise<string> => {
+        const stored = await this.store.get(digest);
+        if (!stored) {
+          throw new Error(`Unexpected missing artifact for digest ${digest}`);
+        }
+        const ext = stagedExtension(stored.mediaType, "wav");
+        const safeName = `${prefix}_${index}_${digest.replace(/[^a-zA-Z0-9]/g, "_")}.${ext}`;
+        await fs.copyFile(stored.path, path.join(publicDir, safeName));
+        return safeName;
+      };
+      const ambientBeds: AmbientBedSpec[] = [];
+      for (const [i, bed] of (req.ambientBeds ?? []).entries()) {
+        ambientBeds.push({
+          id: bed.id,
+          audioSrc: await stageAudio("bed", i, bed.digest),
+          startFrame: bed.startFrame,
+          durationInFrames: bed.durationInFrames,
+          ...(bed.volume !== undefined ? { volume: bed.volume } : {}),
+          ...(bed.fadeInFrames !== undefined ? { fadeInFrames: bed.fadeInFrames } : {}),
+          ...(bed.fadeOutFrames !== undefined ? { fadeOutFrames: bed.fadeOutFrames } : {}),
+        });
+      }
+      const soundEffects: SoundEffectSpec[] = [];
+      for (const [i, sfx] of (req.soundEffects ?? []).entries()) {
+        soundEffects.push({
+          id: sfx.id,
+          audioSrc: await stageAudio("sfx", i, sfx.digest),
+          triggerFrame: sfx.triggerFrame,
+          ...(sfx.durationInFrames !== undefined ? { durationInFrames: sfx.durationInFrames } : {}),
+          ...(sfx.volume !== undefined ? { volume: sfx.volume } : {}),
+        });
       }
 
       // Load captions if present
@@ -421,7 +589,7 @@ export class RemotionAssembler implements Assembler {
           runningStart += duration;
         }
 
-        const narrationPlacements = [];
+        const narrationPlacements: TimelineNarrationPlacement[] = [];
         for (let i = 0; i < req.narration.length; i++) {
           const n = req.narration[i]!;
           const cueKey = `cue_${i}`;
@@ -437,6 +605,7 @@ export class RemotionAssembler implements Assembler {
             startFrame: n.startFrame,
             durationInFrames: durationFrames,
             endFrame: n.startFrame + durationFrames,
+            ...(n.duckTo !== undefined ? { duckTo: n.duckTo } : {}),
           });
         }
 
@@ -461,7 +630,11 @@ export class RemotionAssembler implements Assembler {
         shotMediaMap,
         narrationMediaMap,
         musicMediaSrc,
+        musicVolume: req.musicVolume,
+        musicDuckedVolume: req.musicDuckedVolume,
         captions,
+        ...(ambientBeds.length > 0 ? { ambientBeds } : {}),
+        ...(soundEffects.length > 0 ? { soundEffects } : {}),
         graphics: req.graphics ?? undefined,
         resolveFrames: req.resolveFrames,
         musicResolveFrames: req.musicResolveFrames,
@@ -553,16 +726,45 @@ export class RemotionAssembler implements Assembler {
         }
       }
 
+      // The clean composite, before any post step, is kept on request so a
+      // proof can measure exactly what the film look and the conform changed.
+      const composite = this.options.persistComposite
+        ? await this.store.put(finalOutputPath, "video/mp4")
+        : null;
+
       // -----------------------------------------------------------------------
-      // Step 6b: Conform Delivery Mix
+      // Step 6b: Film look, once over the whole cut
       // -----------------------------------------------------------------------
       let deliveryPath = finalOutputPath;
-      if (this.options.deliveryLoudness) {
-        deliveryPath = await conformDeliveryLoudness(
-          finalOutputPath,
-          path.join(outputDir, "final-conformed.mp4"),
-          this.options.deliveryLoudness,
+      if (this.options.filmLook) {
+        const lookPath = path.join(outputDir, "final-look.mp4");
+        await applyFilmLook({
+          inputPath: finalOutputPath,
+          outputPath: lookPath,
+          fps: req.fps,
+          frames: expectedTotalFrames,
+          width: req.width,
+          height: req.height,
+          look: this.options.filmLook,
+        });
+        deliveryPath = lookPath;
+      }
+
+      // -----------------------------------------------------------------------
+      // Step 6c: Conform Delivery Mix
+      // -----------------------------------------------------------------------
+      if (this.options.deliveryLoudness && this.options.linearDeliveryLoudness) {
+        throw new Error("deliveryLoudness and linearDeliveryLoudness are mutually exclusive");
+      }
+      const conformedPath = path.join(outputDir, "final-conformed.mp4");
+      if (this.options.linearDeliveryLoudness) {
+        deliveryPath = await conformDeliveryLoudnessLinear(
+          deliveryPath,
+          conformedPath,
+          this.options.linearDeliveryLoudness,
         );
+      } else if (this.options.deliveryLoudness) {
+        deliveryPath = await conformDeliveryLoudness(deliveryPath, conformedPath, this.options.deliveryLoudness);
       }
 
       // Exact frame count check with ffprobe
@@ -582,6 +784,7 @@ export class RemotionAssembler implements Assembler {
         kind: "rendered",
         digest: stored.digest,
         frames: actualFrames,
+        ...(composite ? { composite: composite.digest } : {}),
       };
     } finally {
       // Clean up scratch files
