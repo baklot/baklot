@@ -43,7 +43,12 @@ function loadFace(): Promise<void> {
   if (!faceReady) {
     const face = new FontFace(FAMILY, `url(${FONTDINER_SWANKY_TTF_DATA_URI}) format("truetype")`);
     faceReady = face.load().then((loaded) => {
-      document.fonts.add(loaded);
+      // FontFaceSet is setlike in Chrome; the DOM lib in use omits its add().
+      const fonts: unknown = document.fonts;
+      if (!fonts || typeof fonts !== "object" || !("add" in fonts) || typeof fonts.add !== "function") {
+        throw new Error("document.fonts.add is unavailable; the title face cannot be registered");
+      }
+      fonts.add(loaded);
     });
   }
   return faceReady;
