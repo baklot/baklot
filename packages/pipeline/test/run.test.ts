@@ -30,27 +30,27 @@ function finishActiveStation(): void {
   lockStation(dir, pipeline);
 }
 
-describe("six-station production traversal", () => {
-  test("locks all six stations in order and completes the run", () => {
+describe("three-station production traversal", () => {
+  test("locks all three stations in order and completes the run", () => {
     createRun(dir, "commercial-01", pipeline);
-    for (const expected of ["frame", "specify", "shape", "build", "prove", "harden"] as const) {
+    for (const expected of ["intent", "produce", "deliver"] as const) {
       expect(currentStation(readRun(dir)).slug).toBe(expected);
       finishActiveStation();
     }
     const final = readRun(dir);
     expect(final.status).toBe("completed");
-    expect(final.stations.map((s) => s.status)).toEqual(["locked", "locked", "locked", "locked", "locked", "locked"]);
+    expect(final.stations.map((s) => s.status)).toEqual(["locked", "locked", "locked"]);
   });
 });
 
 describe("station guards", () => {
   test("challenge cannot precede make", () => {
-    createRun(dir, "x", pipeline); createUnit(dir, "u", ["brief.md"]);
+    createRun(dir, "x", pipeline); createUnit(dir, "u", ["intent.json"]);
     expect(() => recordBeat(dir, "u", "challenge", "critic", "too early")).toThrow("expected make, received challenge");
   });
 
   test("missing locked artifact names the path and field", () => {
-    createRun(dir, "x", pipeline); createUnit(dir, "u", ["brief.md"]);
+    createRun(dir, "x", pipeline); createUnit(dir, "u", ["intent.json"]);
     recordBeat(dir, "u", "make", "a", "m"); recordBeat(dir, "u", "challenge", "b", "c"); recordBeat(dir, "u", "resolve", "c", "r");
     expect(() => lockStation(dir, pipeline)).toThrow('field "lockedArtifact": missing or empty');
   });
