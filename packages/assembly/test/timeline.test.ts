@@ -279,5 +279,62 @@ describe("timeline arithmetic and handles", () => {
     expect(result.error.conflicts[0]!.endFrame).toBe(70);
     expect(result.error.conflicts[0]!.overlapFrames).toBe(40);
   });
+
+  it("reserves only the playable duration of a dissolving native-speech shot", () => {
+    const result = buildTimeline({
+      fps: 30,
+      shots: [
+        {
+          id: "S01" as ShotId,
+          targetFrames: 90,
+          handleFrames: 15,
+          nativeSpeech: { speakerId: "character_lead" },
+        },
+        { id: "S02" as ShotId, targetFrames: 90, handleFrames: 15 },
+      ],
+      defaultTransition: { kind: "dissolve", frames: 15 },
+      narrationCues: [
+        {
+          id: "cue-after-dialogue",
+          measuredDuration: { kind: "frames", frames: 30 },
+          alignToShotId: "S02" as ShotId,
+          offsetFramesFromShot: 15,
+        },
+      ],
+    });
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    const native = result.timeline.shots[0]?.nativeSpeech;
+    expect(native).toEqual({
+      speakerId: "character_lead",
+      text: undefined,
+      fromFrame: 15,
+      toFrame: 105,
+      volume: 1,
+    });
+  });
+
+  it("refuses native speech extending into a dissolving shot handle", () => {
+    expect(() =>
+      buildTimeline({
+        fps: 30,
+        shots: [
+          {
+            id: "S01" as ShotId,
+            targetFrames: 90,
+            handleFrames: 15,
+            nativeSpeech: {
+              speakerId: "character_lead",
+              fromFrame: 0,
+              toFrame: 105,
+            },
+          },
+          { id: "S02" as ShotId, targetFrames: 90, handleFrames: 15 },
+        ],
+        defaultTransition: { kind: "dissolve", frames: 15 },
+      })
+    ).toThrow("S01");
+  });
 });
 

@@ -311,7 +311,7 @@ export function buildTimeline(options: BuildTimelineOptions): TimelineResult {
 
     let placedNativeSpeech: TimelineShotPlacement["nativeSpeech"];
     if (shot.nativeSpeech) {
-      const window = resolveNativeSpeechWindow(shot.id, shot.nativeSpeech, inFrame, outFrame);
+      const window = resolveNativeSpeechWindow(shot.id, shot.nativeSpeech, inFrame, inFrame + durationInFrames);
       placedNativeSpeech = {
         speakerId: shot.nativeSpeech.speakerId,
         text: shot.nativeSpeech.text,

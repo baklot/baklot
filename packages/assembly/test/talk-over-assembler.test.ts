@@ -360,4 +360,117 @@ describe("RemotionAssembler talk-over prevention and speech tracking", () => {
 
     await expect(assembler.assemble(badRequest)).rejects.toThrow("shot_negative_volume");
   });
+
+  it("uses script cue ids for out-of-order timeline placement and staged composition props", async () => {
+    let observedContext: ChunkRenderContext | undefined;
+    const renderer: ChunkRenderer = {
+      renderChunk: async (chunk, context) => {
+        observedContext = context;
+        await Bun.spawn([
+          "ffmpeg",
+          "-y",
+          "-f",
+          "lavfi",
+          "-i",
+          "color=c=black:duration=" + (chunk.frameCount / 30) + ":size=320x240:rate=30",
+          "-c:v",
+          "libx264",
+          "-pix_fmt",
+          "yuv420p",
+          chunk.outputFilePath,
+        ], { stdout: "ignore", stderr: "ignore" }).exited;
+      },
+    };
+    const timeline = {
+      fps: 30,
+      totalFrames: 120,
+      shots: [{
+        shotId: "shot_dialogue" as ShotId,
+        digest: shotDigest,
+        timelineStartFrame: 0,
+        timelineEndFrame: 120,
+        durationInFrames: 120,
+        inFrame: 0,
+        outFrame: 120,
+        incomingDissolveFrames: 0,
+        outgoingDissolveFrames: 0,
+        nativeSpeech: { speakerId: "character_sarah", fromFrame: 30, toFrame: 60, volume: 1 },
+      }],
+      transitions: [],
+      narration: [
+        { cueId: "script_early", digest: cue30Digest, startFrame: 0, durationInFrames: 30, endFrame: 30 },
+        { cueId: "script_later", digest: cue60Digest, startFrame: 60, durationInFrames: 60, endFrame: 120 },
+      ],
+    };
+    const assembler = new RemotionAssembler(store, {
+      chunkRenderer: renderer,
+      timeline,
+      workDir: path.join(tempDir, "scratch-script-cue-ids"),
+    });
+    const outcome = await assembler.assemble({
+      productionId: "prod_script_cue_ids",
+      shots: [{ shotId: "shot_dialogue" as ShotId, digest: shotDigest, inFrame: 0, outFrame: 120 }],
+      narration: [
+        { cueId: "script_later", digest: cue60Digest, startFrame: 0 },
+        { cueId: "script_early", digest: cue30Digest, startFrame: 0 },
+      ],
+      music: null,
+      captionsDigest: null,
+      fps: 30,
+      width: 320,
+      height: 240,
+    });
+
+    expect(outcome.kind).toBe("rendered");
+    expect(observedContext?.inputProps.narration).toEqual([
+      expect.objectContaining({ cueId: "script_early", startFrame: 0, durationInFrames: 30, audioSrc: expect.stringContaining("narration_script_early_") }),
+      expect.objectContaining({ cueId: "script_later", startFrame: 60, durationInFrames: 60, audioSrc: expect.stringContaining("narration_script_later_") }),
+    ]);
+  }, 120_000);
+
+  it("refuses an out-of-order script cue whose real timeline placement overlaps native speech", async () => {
+    const timeline = {
+      fps: 30,
+      totalFrames: 120,
+      shots: [{
+        shotId: "shot_dialogue" as ShotId,
+        digest: shotDigest,
+        timelineStartFrame: 0,
+        timelineEndFrame: 120,
+        durationInFrames: 120,
+        inFrame: 0,
+        outFrame: 120,
+        incomingDissolveFrames: 0,
+        outgoingDissolveFrames: 0,
+        nativeSpeech: { speakerId: "character_sarah", fromFrame: 0, toFrame: 30, volume: 1 },
+      }],
+      transitions: [],
+      narration: [
+        { cueId: "script_early", digest: cue30Digest, startFrame: 0, durationInFrames: 30, endFrame: 30 },
+        { cueId: "script_later", digest: cue60Digest, startFrame: 60, durationInFrames: 60, endFrame: 120 },
+      ],
+    };
+    const assembler = new RemotionAssembler(store, {
+      chunkRenderer: { renderChunk: async () => { throw new Error("talk-over must not render"); } },
+      timeline,
+      workDir: path.join(tempDir, "scratch-script-cue-collision"),
+    });
+    const outcome = await assembler.assemble({
+      productionId: "prod_script_cue_collision",
+      shots: [{ shotId: "shot_dialogue" as ShotId, digest: shotDigest, inFrame: 0, outFrame: 120 }],
+      narration: [
+        { cueId: "script_later", digest: cue60Digest, startFrame: 0 },
+        { cueId: "script_early", digest: cue30Digest, startFrame: 0 },
+      ],
+      music: null,
+      captionsDigest: null,
+      fps: 30,
+      width: 320,
+      height: 240,
+    });
+
+    expect(outcome.kind).toBe("talk_over");
+    if (outcome.kind !== "talk_over") return;
+    expect(outcome.conflicts).toEqual([expect.objectContaining({ first: "shot:shot_dialogue", second: "script_early", startFrame: 0, endFrame: 30 })]);
+  });
 });
