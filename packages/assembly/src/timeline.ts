@@ -1,4 +1,5 @@
 import type { ArtifactDigest, ShotId } from "../../core/src/domain.ts";
+import { findSpeechConflicts, type SpeechConflict, type SpeechSpan } from "../../core/src/speech.ts";
 import type { AmbientBedSpec, SoundEffectSpec } from "./remotion/types.ts";
 
 /**
@@ -80,6 +81,13 @@ export interface ShotTimelineInput {
   readonly handleFrames: number;
   readonly digest?: ArtifactDigest;
   readonly narrationCueId?: string | null;
+  readonly nativeSpeech?: {
+    readonly speakerId: string;
+    readonly text?: string | undefined;
+    readonly fromFrame?: number | undefined;
+    readonly toFrame?: number | undefined;
+    readonly volume?: number | undefined;
+  } | undefined;
 }
 
 export interface MeasuredNarrationCueInput {
@@ -132,6 +140,13 @@ export interface TimelineShotPlacement {
   readonly outFrame: number;
   readonly incomingDissolveFrames: number;
   readonly outgoingDissolveFrames: number;
+  readonly nativeSpeech?: {
+    readonly speakerId: string;
+    readonly text?: string | undefined;
+    readonly fromFrame: number;
+    readonly toFrame: number;
+    readonly volume?: number | undefined;
+  } | undefined;
 }
 
 export interface TimelineNarrationPlacement {
@@ -178,6 +193,10 @@ export type TimelineError =
       readonly kind: "unmatched_narration_cue";
       readonly cueId: string;
       readonly shotId: ShotId;
+    }
+  | {
+      readonly kind: "talk_over";
+      readonly conflicts: readonly SpeechConflict[];
     };
 
 export type TimelineResult =
@@ -295,6 +314,38 @@ export function buildTimeline(options: BuildTimelineOptions): TimelineResult {
     const inFrame = Math.max(0, shot.handleFrames - incomingDissolve);
     const outFrame = inFrame + durationInFrames + outgoingDissolve;
 
+    let placedNativeSpeech: TimelineShotPlacement["nativeSpeech"];
+    if (shot.nativeSpeech) {
+      if (
+        shot.nativeSpeech.volume !== undefined &&
+        (!Number.isFinite(shot.nativeSpeech.volume) || shot.nativeSpeech.volume < 0)
+      ) {
+        throw new Error(
+          `Invalid nativeSpeech volume for shot '${shot.id}': volume must be non-negative, got ${shot.nativeSpeech.volume}`,
+        );
+      }
+      const fromFrame = shot.nativeSpeech.fromFrame ?? inFrame;
+      const toFrame = shot.nativeSpeech.toFrame ?? outFrame;
+      if (
+        !Number.isFinite(fromFrame) ||
+        !Number.isFinite(toFrame) ||
+        fromFrame < inFrame ||
+        toFrame > outFrame ||
+        fromFrame >= toFrame
+      ) {
+        throw new Error(
+          `Invalid nativeSpeech window for shot '${shot.id}': fromFrame ${fromFrame} and toFrame ${toFrame} must lie within [${inFrame}, ${outFrame}] with fromFrame < toFrame`,
+        );
+      }
+      placedNativeSpeech = {
+        speakerId: shot.nativeSpeech.speakerId,
+        text: shot.nativeSpeech.text,
+        fromFrame,
+        toFrame,
+        volume: shot.nativeSpeech.volume,
+      };
+    }
+
     shotPlacements.push({
       shotId: shot.id,
       digest: shot.digest,
@@ -305,6 +356,7 @@ export function buildTimeline(options: BuildTimelineOptions): TimelineResult {
       outFrame,
       incomingDissolveFrames: incomingDissolve,
       outgoingDissolveFrames: outgoingDissolve,
+      ...(placedNativeSpeech ? { nativeSpeech: placedNativeSpeech } : {}),
     });
 
     if (outgoingT) {
@@ -386,6 +438,40 @@ export function buildTimeline(options: BuildTimelineOptions): TimelineResult {
 
       nextSequentialFrame = endFrame;
     }
+  }
+
+  const speechSpans: SpeechSpan[] = narrationPlacements.map((np) => ({
+    id: np.cueId,
+    speakerId: null,
+    source: "cue",
+    startFrame: np.startFrame,
+    endFrame: np.endFrame,
+  }));
+
+  for (const sp of shotPlacements) {
+    if (sp.nativeSpeech) {
+      const nativeStart = sp.timelineStartFrame + (sp.nativeSpeech.fromFrame - sp.inFrame);
+      const nativeEnd = sp.timelineStartFrame + (sp.nativeSpeech.toFrame - sp.inFrame);
+      speechSpans.push({
+        id: `shot:${sp.shotId}`,
+        speakerId: sp.nativeSpeech.speakerId,
+        source: "native",
+        startFrame: nativeStart,
+        endFrame: nativeEnd,
+        text: sp.nativeSpeech.text,
+      });
+    }
+  }
+
+  const conflicts = findSpeechConflicts(speechSpans);
+  if (conflicts.length > 0) {
+    return {
+      ok: false,
+      error: {
+        kind: "talk_over",
+        conflicts,
+      },
+    };
   }
 
   return {

@@ -4,6 +4,7 @@ import * as path from "node:path";
 import { bundle } from "@remotion/bundler";
 import { renderMedia, selectComposition } from "@remotion/renderer";
 import type { ArtifactDigest, ShotId } from "../../core/src/domain.ts";
+import { findSpeechConflicts, type SpeechConflict, type SpeechSpan } from "../../core/src/speech.ts";
 import type {
   Assembler,
   AssemblyOutcome,
@@ -326,6 +327,117 @@ export class RemotionAssembler implements Assembler {
     }
 
     // -------------------------------------------------------------------------
+    // Step 1b: Validate nativeSpeech and Check Talk-Over Conflicts
+    // -------------------------------------------------------------------------
+    // Must run BEFORE staging, bundling, or rendering. Any conflict returns
+    // talk_over immediately and renders nothing.
+    for (const shot of req.shots) {
+      if (shot.nativeSpeech) {
+        if (
+          shot.nativeSpeech.volume !== undefined &&
+          (!Number.isFinite(shot.nativeSpeech.volume) || shot.nativeSpeech.volume < 0)
+        ) {
+          throw new Error(
+            `Invalid nativeSpeech volume for shot '${shot.shotId}': volume must be non-negative, got ${shot.nativeSpeech.volume}`,
+          );
+        }
+        const fromFrame = shot.nativeSpeech.fromFrame ?? shot.inFrame;
+        const toFrame = shot.nativeSpeech.toFrame ?? shot.outFrame;
+        if (
+          !Number.isFinite(fromFrame) ||
+          !Number.isFinite(toFrame) ||
+          fromFrame < shot.inFrame ||
+          toFrame > shot.outFrame ||
+          fromFrame >= toFrame
+        ) {
+          throw new Error(
+            `Invalid nativeSpeech window for shot '${shot.shotId}': fromFrame ${fromFrame} and toFrame ${toFrame} must lie within [${shot.inFrame}, ${shot.outFrame}] with fromFrame < toFrame`,
+          );
+        }
+      }
+    }
+
+    const shotStartMap = new Map<ShotId, number>();
+    const shotBoundaries: number[] = [];
+    if (this.options.timeline) {
+      for (let i = 0; i < this.options.timeline.shots.length; i++) {
+        const s = this.options.timeline.shots[i]!;
+        shotStartMap.set(s.shotId, s.timelineStartFrame);
+        if (i > 0) {
+          shotBoundaries.push(s.timelineStartFrame);
+        }
+      }
+    } else {
+      let runningStart = 0;
+      for (let i = 0; i < req.shots.length; i++) {
+        const s = req.shots[i]!;
+        shotStartMap.set(s.shotId, runningStart);
+        if (i > 0) {
+          shotBoundaries.push(runningStart);
+        }
+        runningStart += Math.max(1, s.outFrame - s.inFrame);
+      }
+    }
+
+    const speechSpans: SpeechSpan[] = [];
+    for (const shot of req.shots) {
+      if (shot.nativeSpeech) {
+        const shotStart = shotStartMap.get(shot.shotId) ?? 0;
+        const fromFrame = shot.nativeSpeech.fromFrame ?? shot.inFrame;
+        const toFrame = shot.nativeSpeech.toFrame ?? shot.outFrame;
+        const nativeStart = shotStart + (fromFrame - shot.inFrame);
+        const nativeEnd = shotStart + (toFrame - shot.inFrame);
+        speechSpans.push({
+          id: `shot:${shot.shotId}`,
+          speakerId: shot.nativeSpeech.speakerId,
+          source: "native",
+          startFrame: nativeStart,
+          endFrame: nativeEnd,
+          text: shot.nativeSpeech.text,
+        });
+      }
+    }
+
+    for (let i = 0; i < req.narration.length; i++) {
+      const n = req.narration[i]!;
+      const cueId = n.cueId ?? `cue_${i}`;
+      let startFrame: number;
+      if (this.options.timeline) {
+        const tlCue =
+          this.options.timeline.narration.find((c) => c.cueId === cueId) ??
+          this.options.timeline.narration[i];
+        startFrame = tlCue ? tlCue.startFrame : n.startFrame;
+      } else {
+        startFrame = n.startFrame;
+      }
+
+      const stored = await this.store.get(n.digest);
+      if (!stored) {
+        throw new Error(`Unexpected missing artifact for narration ${n.digest}`);
+      }
+      const sec = await probeAudioDurationSeconds(stored.path);
+      const durationFrames = Math.max(1, Math.round(sec * req.fps));
+      const endFrame = startFrame + durationFrames;
+
+      speechSpans.push({
+        id: cueId,
+        speakerId: n.speakerId ?? null,
+        source: "cue",
+        startFrame,
+        endFrame,
+        text: n.text,
+      });
+    }
+
+    const conflicts = findSpeechConflicts(speechSpans);
+    if (conflicts.length > 0) {
+      return {
+        kind: "talk_over",
+        conflicts,
+      };
+    }
+
+    // -------------------------------------------------------------------------
     // Step 2: Set up staging directory for Remotion publicDir
     // -------------------------------------------------------------------------
     const baseScratch = this.options.workDir ?? path.join(process.cwd(), "node_modules", ".remotion-staging");
@@ -399,7 +511,25 @@ export class RemotionAssembler implements Assembler {
       // -----------------------------------------------------------------------
       let timeline: Timeline;
       if (this.options.timeline) {
-        timeline = this.options.timeline;
+        timeline = {
+          ...this.options.timeline,
+          shots: this.options.timeline.shots.map((sp) => {
+            const reqShot = req.shots.find((s) => s.shotId === sp.shotId);
+            if (reqShot?.nativeSpeech && !sp.nativeSpeech) {
+              return {
+                ...sp,
+                nativeSpeech: {
+                  speakerId: reqShot.nativeSpeech.speakerId,
+                  text: reqShot.nativeSpeech.text,
+                  fromFrame: reqShot.nativeSpeech.fromFrame ?? sp.inFrame,
+                  toFrame: reqShot.nativeSpeech.toFrame ?? sp.outFrame,
+                  volume: reqShot.nativeSpeech.volume,
+                },
+              };
+            }
+            return sp;
+          }),
+        };
       } else {
         // Derive timeline directly from req.shots
         const shotPlacements: TimelineShotPlacement[] = [];
@@ -417,6 +547,17 @@ export class RemotionAssembler implements Assembler {
             outFrame: shot.outFrame,
             incomingDissolveFrames: 0,
             outgoingDissolveFrames: 0,
+            ...(shot.nativeSpeech
+              ? {
+                  nativeSpeech: {
+                    speakerId: shot.nativeSpeech.speakerId,
+                    text: shot.nativeSpeech.text,
+                    fromFrame: shot.nativeSpeech.fromFrame ?? shot.inFrame,
+                    toFrame: shot.nativeSpeech.toFrame ?? shot.outFrame,
+                    volume: shot.nativeSpeech.volume,
+                  },
+                }
+              : {}),
           });
           runningStart += duration;
         }
@@ -582,6 +723,8 @@ export class RemotionAssembler implements Assembler {
         kind: "rendered",
         digest: stored.digest,
         frames: actualFrames,
+        speech: speechSpans,
+        shotBoundaries,
       };
     } finally {
       // Clean up scratch files

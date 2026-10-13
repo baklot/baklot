@@ -198,5 +198,86 @@ describe("timeline arithmetic and handles", () => {
     expect(timeline.narration[1]!.durationInFrames).toBe(30);
     expect(timeline.narration[1]!.endFrame).toBe(130);
   });
+
+  it("reports talk_over when an aligned narration cue overruns into the next aligned cue", () => {
+    const shots: ShotTimelineInput[] = [
+      { id: "S01" as ShotId, targetFrames: 90, handleFrames: 0 },
+      { id: "S02" as ShotId, targetFrames: 90, handleFrames: 0 },
+    ];
+
+    // Cue 1 aligned to S01 starts at 0, but duration is 4.0s = 120 frames (> 90 frames of S01).
+    // Cue 2 aligned to S02 starts at 90, duration 30 frames (ends at 120).
+    // Overlap: frames 90-120 (30 frames).
+    const result = buildTimeline({
+      fps: 30,
+      shots,
+      narrationCues: [
+        {
+          id: "cue-01",
+          measuredDuration: { kind: "seconds", seconds: 4.0 },
+          alignToShotId: "S01" as ShotId,
+        },
+        {
+          id: "cue-02",
+          measuredDuration: { kind: "seconds", seconds: 1.0 },
+          alignToShotId: "S02" as ShotId,
+        },
+      ],
+    });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.error.kind).toBe("talk_over");
+    if (result.error.kind !== "talk_over") return;
+    expect(result.error.conflicts.length).toBe(1);
+    expect(result.error.conflicts[0]!.first).toBe("cue-01");
+    expect(result.error.conflicts[0]!.second).toBe("cue-02");
+    expect(result.error.conflicts[0]!.startFrame).toBe(90);
+    expect(result.error.conflicts[0]!.endFrame).toBe(120);
+    expect(result.error.conflicts[0]!.overlapFrames).toBe(30);
+  });
+
+  it("reports talk_over when an aligned cue overlaps with a shot native dialogue window", () => {
+    const shots: ShotTimelineInput[] = [
+      {
+        id: "S01" as ShotId,
+        targetFrames: 90,
+        handleFrames: 0,
+        nativeSpeech: {
+          speakerId: "character_lead",
+          fromFrame: 30,
+          toFrame: 70,
+        },
+      },
+      { id: "S02" as ShotId, targetFrames: 90, handleFrames: 0 },
+    ];
+
+    // Cue starts at 20 and runs for 60 frames (ends at 80).
+    // Native speech runs from 30 to 70.
+    // Overlap: frames 30-70 (40 frames).
+    const result = buildTimeline({
+      fps: 30,
+      shots,
+      narrationCues: [
+        {
+          id: "cue-narrator",
+          measuredDuration: { kind: "frames", frames: 60 },
+          alignToShotId: "S01" as ShotId,
+          offsetFramesFromShot: 20,
+        },
+      ],
+    });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.error.kind).toBe("talk_over");
+    if (result.error.kind !== "talk_over") return;
+    expect(result.error.conflicts.length).toBe(1);
+    expect(result.error.conflicts[0]!.first).toBe("cue-narrator");
+    expect(result.error.conflicts[0]!.second).toBe("shot:S01");
+    expect(result.error.conflicts[0]!.startFrame).toBe(30);
+    expect(result.error.conflicts[0]!.endFrame).toBe(70);
+    expect(result.error.conflicts[0]!.overlapFrames).toBe(40);
+  });
 });
 
