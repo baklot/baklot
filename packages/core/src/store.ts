@@ -3,6 +3,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ArtifactDigest } from "./domain.ts";
 import type { ArtifactStore, StoredArtifact } from "./ports.ts";
+import { GcsArtifactStore } from "./gcs-store.ts";
+import type { GcsStorageDriver } from "./gcs-driver.ts";
 
 /**
  * Filesystem-backed content-addressed store.
@@ -137,6 +139,30 @@ export class FileSystemArtifactStore implements ArtifactStore {
   }
 }
 
-export function createArtifactStore(baseDir?: string): ArtifactStore {
+export interface CreateArtifactStoreOptions {
+  readonly baseDir?: string | undefined;
+  readonly bucket?: string | undefined;
+  readonly storageDriver?: GcsStorageDriver | undefined;
+  readonly prefix?: string | undefined;
+}
+
+export function createArtifactStore(optionsOrBaseDir?: string | CreateArtifactStoreOptions): ArtifactStore {
+  const bucket = typeof optionsOrBaseDir === "object"
+    ? (optionsOrBaseDir.bucket ?? process.env.BACKLOT_STORAGE_BUCKET ?? process.env.GCS_BUCKET)
+    : (process.env.BACKLOT_STORAGE_BUCKET ?? process.env.GCS_BUCKET);
+
+  if (bucket) {
+    const baseDir = typeof optionsOrBaseDir === "string" ? optionsOrBaseDir : optionsOrBaseDir?.baseDir;
+    const storageDriver = typeof optionsOrBaseDir === "object" ? optionsOrBaseDir.storageDriver : undefined;
+    const prefix = typeof optionsOrBaseDir === "object" ? optionsOrBaseDir.prefix : undefined;
+    return new GcsArtifactStore({
+      bucket,
+      localCacheDir: baseDir,
+      storageDriver,
+      prefix,
+    });
+  }
+
+  const baseDir = typeof optionsOrBaseDir === "string" ? optionsOrBaseDir : optionsOrBaseDir?.baseDir;
   return new FileSystemArtifactStore(baseDir);
 }
