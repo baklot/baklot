@@ -319,5 +319,39 @@ describe("dynamic audio ducking", () => {
       expect(volDuringSpeech).toBeLessThanOrEqual(0.08);
       expect(volDuringSpeech).toBe(0.08);
     });
+
+    it("dips volume under a native dialogue span and under mixed narration and native spans", () => {
+      const base = DEFAULT_MUSIC_VOLUME;
+      const ducked = DEFAULT_DUCKED_VOLUME;
+
+      const nativeSpan = { startFrame: 60, durationInFrames: 60 };
+
+      // 1. Before attack starts (frame 40 <= 45): base
+      expect(computeDuckedVolume(40, [], base, ducked, 15, 25, [nativeSpan])).toBe(base);
+
+      // 2. Midpoint of attack (frame 52): between base and ducked
+      const attackMid = computeDuckedVolume(52, [], base, ducked, 15, 25, [nativeSpan]);
+      expect(attackMid).toBeLessThan(base);
+      expect(attackMid).toBeGreaterThan(ducked);
+
+      // 3. During native speech (frames 60..120): ducked
+      expect(computeDuckedVolume(60, [], base, ducked, 15, 25, [nativeSpan])).toBe(ducked);
+      expect(computeDuckedVolume(90, [], base, ducked, 15, 25, [nativeSpan])).toBe(ducked);
+      expect(computeDuckedVolume(120, [], base, ducked, 15, 25, [nativeSpan])).toBe(ducked);
+
+      // 4. After release finishes (120 + 25 = 145): base
+      expect(computeDuckedVolume(145, [], base, ducked, 15, 25, [nativeSpan])).toBe(base);
+
+      // 5. Mixed: narration at 200..260, native speech at 60..120
+      const narrationCue: RemotionNarrationSpec = {
+        cueId: "narration-01",
+        audioSrc: "n.mp3",
+        startFrame: 200,
+        durationInFrames: 60,
+      };
+      expect(computeDuckedVolume(90, [narrationCue], base, ducked, 15, 25, [nativeSpan])).toBe(ducked);
+      expect(computeDuckedVolume(230, [narrationCue], base, ducked, 15, 25, [nativeSpan])).toBe(ducked);
+      expect(computeDuckedVolume(170, [narrationCue], base, ducked, 15, 25, [nativeSpan])).toBe(base);
+    });
   });
 });
