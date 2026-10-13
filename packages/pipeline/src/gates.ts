@@ -44,7 +44,7 @@ export function clearPipelineCache(): void {
  *
  * Derived from the station's frontmatter rather than hardcoded.
  *
- * @param stationSlug The slug of the station (e.g. "prove", "build", "harden")
+ * @param stationSlug The slug of the station (e.g. "intent", "produce", "deliver")
  * @param spec Optional PipelineSpec. If omitted, the default factory spec is used.
  */
 export function requiredGates(

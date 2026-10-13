@@ -264,20 +264,33 @@ export function loadStation(
         field: "workers",
         reason: passLoop.reason ?? "Invalid pass loop worker configuration",
       });
-    } else {
-      // Check if terminal worker file declares terminal: true
-      const terminalWorker = workersList[workersList.length - 1]!;
-      const workerMdPath = join(stationDir, "workers", `${terminalWorker}.md`);
-      if (existsSync(workerMdPath)) {
+    }
+
+    // Verify each worker has a corresponding markdown file
+    for (let i = 0; i < workersList.length; i++) {
+      const worker = workersList[i]!;
+      const workerMdPath = join(stationDir, "workers", `${worker}.md`);
+      if (!existsSync(workerMdPath)) {
+        problems.push({
+          file: workerMdPath,
+          field: "workers",
+          reason: `Declared worker '${worker}' has no corresponding prompt file: ${workerMdPath}`,
+        });
+      } else {
         const workerRaw = readFileSync(workerMdPath, "utf-8");
         const workerFm = parseFrontmatter(workerRaw, workerMdPath);
-        if (workerFm.ok) {
-          if (workerFm.result.data["terminal"] !== true) {
-            problems.push({
-              file: workerMdPath,
-              field: "terminal",
-              reason: `Terminal worker '${terminalWorker}' must declare terminal: true in frontmatter`,
-            });
+        if (!workerFm.ok) {
+          problems.push(workerFm.problem);
+        } else {
+          // Terminal worker must declare terminal: true
+          if (i === workersList.length - 1) {
+            if (workerFm.result.data["terminal"] !== true) {
+              problems.push({
+                file: workerMdPath,
+                field: "terminal",
+                reason: `Terminal worker '${worker}' must declare terminal: true in frontmatter`,
+              });
+            }
           }
         }
       }
@@ -286,9 +299,34 @@ export function loadStation(
 
   // Extract optional/defaulted arrays
   const inputs = Array.isArray(data["inputs"]) ? data["inputs"].map(String) : [];
-  const explorers = Array.isArray(data["explorers"]) ? data["explorers"].map(String) : [];
   const reviewers = Array.isArray(data["reviewers"]) ? data["reviewers"].map(String) : [];
   const gates = Array.isArray(data["gates"]) ? data["gates"].map(String) : [];
+
+  if (data["explorers"] !== undefined) {
+    problems.push({
+      file: stationMdPath,
+      field: "explorers",
+      reason: "Field 'explorers' is unsupported; explorer roles have been removed from the engine",
+    });
+  }
+
+  // Verify each reviewer has a corresponding markdown file
+  for (const reviewer of reviewers) {
+    const reviewerMdPath = join(stationDir, "reviewers", `${reviewer}.md`);
+    if (!existsSync(reviewerMdPath)) {
+      problems.push({
+        file: reviewerMdPath,
+        field: "reviewers",
+        reason: `Declared reviewer '${reviewer}' has no corresponding prompt file: ${reviewerMdPath}`,
+      });
+    } else {
+      const reviewerRaw = readFileSync(reviewerMdPath, "utf-8");
+      const reviewerFm = parseFrontmatter(reviewerRaw, reviewerMdPath);
+      if (!reviewerFm.ok) {
+        problems.push(reviewerFm.problem);
+      }
+    }
+  }
 
   if (problems.length > 0) {
     return { ok: false, problems };
@@ -301,7 +339,6 @@ export function loadStation(
     kills: (kills as string).trim(),
     lockedArtifact: (lockedArtifact as string).trim(),
     inputs,
-    explorers,
     workers: workersList,
     reviewers,
     gates,
@@ -314,8 +351,8 @@ export function loadStation(
 /**
  * Loads and validates a full pipeline factory specification.
  *
- * The factory directory must contain FACTORY.md and the six required station
- * subdirectories under stations/ (frame, specify, shape, build, prove, harden).
+ * The factory directory must contain FACTORY.md and the three required station
+ * subdirectories under stations/ (intent, produce, deliver).
  */
 export function loadPipeline(factoryDir: string): PipelineLoadResult {
   const problems: PipelineProblem[] = [];
@@ -395,8 +432,54 @@ export function loadPipeline(factoryDir: string): PipelineLoadResult {
       feature: typeof rec["feature"] === "string" ? rec["feature"].trim() : scaleGuidance.feature,
     };
   }
+  if (data["fix_workers"] !== undefined) {
+    problems.push({
+      file: factoryMdPath,
+      field: "fix_workers",
+      reason: "Field 'fix_workers' is unsupported; fix workers have been removed from factory definition",
+    });
+  }
 
-  // Load all 6 stations in methodology order
+  if (data["reflections"] !== undefined) {
+    problems.push({
+      file: factoryMdPath,
+      field: "reflections",
+      reason: "Field 'reflections' is unsupported; reflections have been removed from factory definition",
+    });
+  }
+
+  if (data["reviewers"] !== undefined) {
+    problems.push({
+      file: factoryMdPath,
+      field: "reviewers",
+      reason: "Factory-level 'reviewers' is unsupported; reviewers must be declared per station",
+    });
+  }
+
+  if (data["explorers"] !== undefined) {
+    problems.push({
+      file: factoryMdPath,
+      field: "explorers",
+      reason: "Field 'explorers' is unsupported; explorer roles have been removed from the engine",
+    });
+  }
+
+  const declaredStations = data["stations"];
+  if (Array.isArray(declaredStations)) {
+    const declaredList = declaredStations.map(String);
+    if (
+      declaredList.length !== ORDERED_STATION_SLUGS.length ||
+      !declaredList.every((s, i) => s === ORDERED_STATION_SLUGS[i])
+    ) {
+      problems.push({
+        file: factoryMdPath,
+        field: "stations",
+        reason: `FACTORY.md stations list [${declaredList.join(", ")}] does not match methodology order [${ORDERED_STATION_SLUGS.join(", ")}]`,
+      });
+    }
+  }
+
+  // Load all 3 stations in methodology order
   const stationsDir = join(factoryDir, "stations");
   const stations: StationSpec[] = [];
 
