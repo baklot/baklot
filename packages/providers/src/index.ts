@@ -9,8 +9,32 @@ export {
 export {
   ElevenLabsSpeechGenerator,
   ElevenLabsError,
+  readElevenLabsRefusal,
   type ElevenLabsConfig,
+  type ElevenLabsRefusal,
 } from "./elevenlabs.ts";
+
+export {
+  ElevenLabsMusicGenerator,
+  ElevenLabsMusicError,
+  elevenLabsMusicMaxCostCents,
+  type ElevenLabsMusicConfig,
+  type ElevenLabsMusicResult,
+  type MusicPlanRequest,
+  type MusicSection,
+} from "./elevenlabs-music.ts";
+
+export {
+  ElevenLabsSoundEffectsGenerator,
+  ElevenLabsSoundEffectsError,
+  elevenLabsSoundEffectMaxCostCents,
+  ELEVENLABS_SFX_MIN_SECONDS,
+  ELEVENLABS_SFX_MAX_SECONDS,
+  type ElevenLabsSoundEffectsConfig,
+  type ElevenLabsSoundEffectsModel,
+  type ElevenLabsSoundEffectResult,
+  type SoundEffectRequest,
+} from "./elevenlabs-sound-effects.ts";
 
 export {
   KieVideoGenerator,

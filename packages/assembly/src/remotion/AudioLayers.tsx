@@ -30,21 +30,31 @@ export const DEFAULT_DUCKED_VOLUME = 0.12;
 export const DEFAULT_ATTACK_FRAMES = 15;
 export const DEFAULT_RELEASE_FRAMES = 25;
 
+/** Anything the bed ducks under: a narration cue or a shot's own dialogue window. */
+interface DuckSpan {
+  readonly startFrame: number;
+  readonly durationInFrames?: number | undefined;
+  readonly endFrame?: number | undefined;
+  readonly duckTo?: number | undefined;
+}
+
 /**
  * Compute the ducked music volume at a specific frame based on narration cues.
  *
  * Uses Remotion interpolate to ensure smooth attack (volume dips before speech)
  * and smooth release (volume restores after speech), preventing pop and click artifacts
- * from instant step volume changes.
+ * from instant step volume changes. A cue that carries its own `duckTo` ducks the
+ * bed to that level instead, so a whisper can sit over a deeper dip than a
+ * bellow without moving every other line.
  */
 export function computeDuckedVolume(
   frame: number,
-  narration?: readonly (RemotionNarrationSpec | { startFrame: number; durationInFrames?: number; endFrame?: number })[] | undefined,
+  narration?: readonly DuckSpan[] | undefined,
   baseVolume: number = DEFAULT_MUSIC_VOLUME,
   duckedVolume: number = DEFAULT_DUCKED_VOLUME,
   attackFrames: number = DEFAULT_ATTACK_FRAMES,
   releaseFrames: number = DEFAULT_RELEASE_FRAMES,
-  nativeSpeech?: readonly { startFrame: number; durationInFrames?: number; endFrame?: number }[] | undefined,
+  nativeSpeech?: readonly DuckSpan[] | undefined,
 ): number {
   if (baseVolume <= 0) {
     return 0;
@@ -77,10 +87,11 @@ export function computeDuckedVolume(
     const releaseStart = cue.startFrame + duration;
     const releaseEnd = releaseStart + release;
 
+    const cueDucked = Math.min(cue.duckTo ?? effectiveDucked, baseVolume);
     const cueVol = interpolate(
       frame,
       [attackStart, attackEnd, releaseStart, releaseEnd],
-      [baseVolume, effectiveDucked, effectiveDucked, baseVolume],
+      [baseVolume, cueDucked, cueDucked, baseVolume],
       {
         extrapolateLeft: "clamp",
         extrapolateRight: "clamp",
@@ -162,7 +173,7 @@ export const AudioLayers: React.FC<AudioLayersProps> = (props) => {
               frame,
               props.narration,
               props.music?.volume ?? DEFAULT_MUSIC_VOLUME,
-              DEFAULT_DUCKED_VOLUME,
+              props.music?.duckedVolume ?? DEFAULT_DUCKED_VOLUME,
               DEFAULT_ATTACK_FRAMES,
               DEFAULT_RELEASE_FRAMES,
               nativeSpeechCues,
@@ -195,6 +206,7 @@ export const AudioLayers: React.FC<AudioLayersProps> = (props) => {
         <Sequence
           key={`sfx-${sfx.id}`}
           from={sfx.triggerFrame}
+          {...(sfx.durationInFrames ? { durationInFrames: sfx.durationInFrames } : {})}
           name={`SFX-${sfx.id}`}
         >
           <Audio src={staticFile(sfx.audioSrc)} volume={sfx.volume ?? 1} />
