@@ -8,6 +8,11 @@
     ".": "./src/cli.ts",
     "./path": "./src/path.ts"
   },
+  "dependencies": {
+    "@remotion/bundler": "4.0.522",
+    "@remotion/renderer": "4.0.522",
+    "remotion": "4.0.522"
+  },
   "scripts": {
     "test": "bun test"
   }
