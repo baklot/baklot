@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
-import type { PipelineSpec, StationSlug } from "./schema.ts";
+import { ORDERED_STATION_SLUGS, type PipelineSpec, type StationSlug } from "./schema.ts";
 
 export type BeatKind = "make" | "challenge" | "resolve";
 export type RunGateStatus = "pass" | "fail" | "env_blocked";
@@ -52,8 +52,8 @@ export class BacklotRunError extends Error {
 }
 
 export function createRun(runDir: string, id: string, pipeline: PipelineSpec): BacklotRunState {
-  if (pipeline.stations.length !== 6) {
-    throw new BacklotRunError(runFile(runDir), "stations", `expected 6 stations, found ${pipeline.stations.length}`);
+  if (pipeline.stations.length !== ORDERED_STATION_SLUGS.length) {
+    throw new BacklotRunError(runFile(runDir), "stations", `expected ${ORDERED_STATION_SLUGS.length} stations, found ${pipeline.stations.length}`);
   }
   fs.mkdirSync(runDir, { recursive: true });
   const now = new Date().toISOString();
@@ -80,8 +80,8 @@ export function readRun(runDir: string): BacklotRunState {
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new BacklotRunError(file, "root", "expected object");
   const state = parsed as Partial<BacklotRunState>;
   if (state.schemaVersion !== 1) throw new BacklotRunError(file, "schemaVersion", `expected 1, found ${String(state.schemaVersion)}`);
-  if (!Array.isArray(state.stations) || state.stations.length !== 6) throw new BacklotRunError(file, "stations", "expected six station states");
-  if (typeof state.activeStationIndex !== "number" || state.activeStationIndex < 0 || state.activeStationIndex > 5) throw new BacklotRunError(file, "activeStationIndex", "expected integer 0 through 5");
+  if (!Array.isArray(state.stations) || state.stations.length !== ORDERED_STATION_SLUGS.length) throw new BacklotRunError(file, "stations", `expected ${ORDERED_STATION_SLUGS.length} station states`);
+  if (typeof state.activeStationIndex !== "number" || state.activeStationIndex < 0 || state.activeStationIndex >= ORDERED_STATION_SLUGS.length) throw new BacklotRunError(file, "activeStationIndex", `expected integer 0 through ${ORDERED_STATION_SLUGS.length - 1}`);
   return state as BacklotRunState;
 }
 

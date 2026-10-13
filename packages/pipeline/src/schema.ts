@@ -2,21 +2,25 @@
  * Backlot station and pipeline schema definitions.
  *
  * Station ordering is the methodology's invariant.
- * The six stations are ordered and required: frame, specify, shape, build, prove, harden.
+ * The three stations are ordered and required: intent, produce, deliver.
  * Ordering is sequenced strictly by the cost of discovering a defect late, so it
  * belongs in code rather than in a configuration file that could reorder it.
  *
- * Catching a misjudged premise at Frame costs minutes of discussion; discovering
- * that visual identity drifts after rendering shots requires reshooting sequences.
+ * Catching a misjudged premise, missing canon, or invalid duration envelope during
+ * Intent costs zero generation spend. Verification is an edge on every artifact
+ * rather than a downstream phase: generation spend happens per shot, so technical
+ * checks, OCR pre-gating, semantic review, and bounded repair occur immediately
+ * during Produce before timeline assembly, followed by release packaging in Deliver.
+ *
+ * A station with no gate is a document wearing station vocabulary. Every station
+ * in this pipeline eliminates a specific risk class, locks a concrete artifact,
+ * and enforces executable quality gates.
  */
 
 export const ORDERED_STATION_SLUGS = [
-  "frame",
-  "specify",
-  "shape",
-  "build",
-  "prove",
-  "harden",
+  "intent",
+  "produce",
+  "deliver",
 ] as const;
 
 export type StationSlug = (typeof ORDERED_STATION_SLUGS)[number];
@@ -41,8 +45,6 @@ export interface StationSpec {
   readonly lockedArtifact: string;
   /** Input artifact filenames required before this station may begin */
   readonly inputs: readonly string[];
-  /** Explorer role names assigned to preliminary investigation */
-  readonly explorers: readonly string[];
   /** Worker role names forming the pass loop (make, challenge, resolve) */
   readonly workers: readonly string[];
   /** Reviewer role names auditing station output */
@@ -73,7 +75,7 @@ export interface PipelineSpec {
   readonly id: string;
   /** Narrative description of the pipeline's purpose */
   readonly description: string;
-  /** The six ordered stations (frame, specify, shape, build, prove, harden) */
+  /** The three ordered stations (intent, produce, deliver) */
   readonly stations: readonly StationSpec[];
   /** Default rubric pack identifier for semantic evaluation (e.g. "film") */
   readonly defaultRubricPack: string;
