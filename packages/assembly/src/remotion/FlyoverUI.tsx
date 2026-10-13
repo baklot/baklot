@@ -15,6 +15,7 @@ export interface FlyoverUIProps {
   readonly durationInFrames: number;
   readonly cameraTrack: readonly CameraKeyframe[];
   readonly perspective?: number;
+  readonly backgroundColor?: string;
 }
 
 export const FlyoverUI: React.FC<FlyoverUIProps> = ({
@@ -22,6 +23,7 @@ export const FlyoverUI: React.FC<FlyoverUIProps> = ({
   durationInFrames,
   cameraTrack,
   perspective = 2200,
+  backgroundColor = "#f1f2ee",
 }) => {
   const frame = useCurrentFrame();
   const track = cameraTrack[Math.min(frame, cameraTrack.length - 1)] || {
@@ -41,7 +43,7 @@ export const FlyoverUI: React.FC<FlyoverUIProps> = ({
   return (
     <AbsoluteFill
       style={{
-        backgroundColor: "#f1f2ee",
+        backgroundColor,
         overflow: "hidden",
         width: 1280,
         height: 720,
@@ -58,6 +60,7 @@ export const FlyoverUI: React.FC<FlyoverUIProps> = ({
           display: "flex",
           alignItems: "center",
           justifyContent: "center",
+          backgroundColor,
         }}
       >
         {/* 3D Tilted Plane */}
