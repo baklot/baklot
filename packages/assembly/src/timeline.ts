@@ -140,6 +140,8 @@ export interface TimelineNarrationPlacement {
   readonly startFrame: number;
   readonly durationInFrames: number;
   readonly endFrame: number;
+  /** Music level while this cue speaks. Omit for the bed's ducked level. */
+  readonly duckTo?: number | undefined;
 }
 
 export interface Timeline {
