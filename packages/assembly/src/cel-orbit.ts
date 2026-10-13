@@ -413,9 +413,18 @@ function sampleLevel(level: CelLevel, x: number, y: number, out: Float32Array): 
  * Composites a cel over a frame under a placement, in place. The mip level
  * follows the placement's area scale (trilinear between the two nearest
  * levels), so a large drawing shrunk to a distant bird is filtered, not
- * point-sampled. Returns the screen box it touched, or null if off frame.
+ * point-sampled. `holdout` is a full-frame 0..1 coverage of whatever stands
+ * in front of the cel (a fence, a barn, a foot): the cel passes behind it.
+ * Returns the screen box it touched and how much of the cel the holdout hid,
+ * or null if the cel is off frame.
  */
-export function drawCel(frame: Raster, cel: Cel, placement: Placement, grade?: Grade): Box | null {
+export function drawCel(
+  frame: Raster,
+  cel: Cel,
+  placement: Placement,
+  grade?: Grade,
+  holdout?: Float32Array,
+): { readonly box: Box; readonly coverage: number; readonly hidden: number } | null {
   const [a, b, c, d] = placement.m;
   const det = a * d - b * c;
   if (Math.abs(det) < 1e-9) return null;
@@ -465,6 +474,8 @@ export function drawCel(frame: Raster, cel: Cel, placement: Placement, grade?: G
   const gain = grade?.gain ?? [1, 1, 1];
   const p0 = new Float32Array(4);
   const p1 = new Float32Array(4);
+  let coverage = 0;
+  let hidden = 0;
   for (let y = y0; y <= y1; y++) {
     for (let x = x0; x <= x1; x++) {
       const dx = x - placement.x;
@@ -477,17 +488,23 @@ export function drawCel(frame: Raster, cel: Cel, placement: Placement, grade?: G
         sampleLevel(lv1, (u + 0.5) * s1 - 0.5, (v + 0.5) * s1 - 0.5, p1);
         for (let k = 0; k < 4; k++) p0[k] = (p0[k] ?? 0) * (1 - t) + (p1[k] ?? 0) * t;
       }
-      const alpha = (p0[3] ?? 0) * opacity;
+      const covered = (p0[3] ?? 0) * opacity;
+      if (covered <= 1e-4) continue;
+      coverage += covered;
+      const held = holdout ? (holdout[y * frame.width + x] ?? 0) : 0;
+      hidden += covered * held;
+      const alpha = covered * (1 - held);
       if (alpha <= 1e-4) continue;
+      const visible = 1 - held;
       const o = (y * frame.width + x) * 3;
       for (let k = 0; k < 3; k++) {
-        const src = 255 * (p0[k] ?? 0) * opacity * (gain[k] ?? 1);
+        const src = 255 * (p0[k] ?? 0) * opacity * visible * (gain[k] ?? 1);
         const value = src + (1 - alpha) * (frame.data[o + k] ?? 0);
         frame.data[o + k] = value < 0 ? 0 : value > 255 ? 255 : Math.round(value);
       }
     }
   }
-  return { x: x0, y: y0, width: x1 - x0 + 1, height: y1 - y0 + 1 };
+  return { box: { x: x0, y: y0, width: x1 - x0 + 1, height: y1 - y0 + 1 }, coverage, hidden };
 }
 
 /**
