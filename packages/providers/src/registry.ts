@@ -21,6 +21,20 @@ import {
   ELEVENLABS_SPEECH_DESCRIPTOR,
 } from "./elevenlabs.ts";
 import {
+  ElevenLabsMusicGenerator,
+  ELEVENLABS_MUSIC_DESCRIPTOR,
+} from "./elevenlabs-music.ts";
+import {
+  OpenAISpeechGenerator,
+  OPENAI_SPEECH_DESCRIPTOR,
+} from "./openai.ts";
+import {
+  ReplicateSpeechGenerator,
+  ReplicateMusicGenerator,
+  REPLICATE_SPEECH_DESCRIPTOR,
+  REPLICATE_MUSIC_DESCRIPTOR,
+} from "./replicate.ts";
+import {
   KieMusicGenerator,
   KieVideoGenerator,
   KIE_MUSIC_DESCRIPTOR,
@@ -531,9 +545,13 @@ export function createDefaultRegistry(defaults: RegistryDefaults = {}): Provider
 
   // 3. Speech generators
   registry.registerProvider(ELEVENLABS_SPEECH_DESCRIPTOR, new ElevenLabsSpeechGenerator());
+  registry.registerProvider(OPENAI_SPEECH_DESCRIPTOR, new OpenAISpeechGenerator());
+  registry.registerProvider(REPLICATE_SPEECH_DESCRIPTOR, new ReplicateSpeechGenerator());
 
   // 4. Music generators
   registry.registerProvider(KIE_MUSIC_DESCRIPTOR, new KieMusicGenerator());
+  registry.registerProvider(ELEVENLABS_MUSIC_DESCRIPTOR, new ElevenLabsMusicGenerator());
+  registry.registerProvider(REPLICATE_MUSIC_DESCRIPTOR, new ReplicateMusicGenerator());
 
   // 5. Semantic review gates
   registry.registerProvider(TWELVELABS_REVIEW_DESCRIPTOR, new LazyTwelveLabsSemanticGate());

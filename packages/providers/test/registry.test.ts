@@ -30,12 +30,25 @@ describe("ProviderRegistry", () => {
     expect(registry.hasSpeechModel("elevenlabs")).toBe(true);
     expect(registry.hasSpeechModel("eleven_turbo_v2_5")).toBe(true);
     expect(registry.hasSpeechModel("eleven_multilingual_v2")).toBe(true);
+    expect(registry.hasSpeechModel("openai")).toBe(true);
+    expect(registry.hasSpeechModel("tts-1")).toBe(true);
+    expect(registry.hasSpeechModel("tts-1-hd")).toBe(true);
+    expect(registry.hasSpeechModel("replicate-speech")).toBe(true);
+    expect(registry.hasSpeechModel("kokoro-82m")).toBe(true);
+    expect(registry.hasSpeechModel("jaaari/kokoro-82m")).toBe(true);
 
     // Music models
     expect(registry.hasMusicModel("fixture-music")).toBe(true);
     expect(registry.hasMusicModel("suno/v4")).toBe(true);
     expect(registry.hasMusicModel("suno/v5")).toBe(true);
     expect(registry.hasMusicModel("suno/v5_5")).toBe(true);
+    expect(registry.hasMusicModel("elevenlabs-music")).toBe(true);
+    expect(registry.hasMusicModel("music_v1")).toBe(true);
+    expect(registry.hasMusicModel("music_v2")).toBe(true);
+    expect(registry.hasMusicModel("music_v2_5")).toBe(true);
+    expect(registry.hasMusicModel("replicate-music")).toBe(true);
+    expect(registry.hasMusicModel("musicgen")).toBe(true);
+    expect(registry.hasMusicModel("meta/musicgen")).toBe(true);
 
     // Review models
     expect(registry.hasReviewModel("twelvelabs-pegasus")).toBe(true);
@@ -55,6 +68,18 @@ describe("ProviderRegistry", () => {
 
     const elSpeech = registry.getSpeechGenerator("eleven_turbo_v2_5");
     expect(elSpeech.id).toBe("elevenlabs");
+
+    const openAiSpeech = registry.getSpeechGenerator("tts-1-hd");
+    expect(openAiSpeech.id).toBe("openai");
+
+    const repSpeech = registry.getSpeechGenerator("kokoro-82m");
+    expect(repSpeech.id).toBe("replicate-speech");
+
+    const elMusic = registry.getMusicGenerator("music_v2_5");
+    expect(elMusic.id).toBe("elevenlabs-music");
+
+    const repMusic = registry.getMusicGenerator("meta/musicgen");
+    expect(repMusic.id).toBe("replicate-music");
 
     const kieMusic = registry.getMusicGenerator("suno/v4");
     expect(kieMusic.id).toBe("kie-music");
