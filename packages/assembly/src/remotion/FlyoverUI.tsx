@@ -116,7 +116,7 @@ export const FlyoverUI: React.FC<FlyoverUIProps> = ({
               scale(${track.scale})
             `,
             transformOrigin: "50% 50%",
-            boxShadow: "0 28px 65px -12px rgba(35, 50, 42, 0.18), 0 12px 28px -6px rgba(35, 50, 42, 0.12)",
+            boxShadow: "0 24px 60px -15px rgba(35, 50, 42, 0.16), 0 10px 24px -8px rgba(35, 50, 42, 0.08)",
             borderRadius: 12,
             overflow: "hidden",
             position: "relative",
@@ -156,13 +156,13 @@ export const FlyoverUI: React.FC<FlyoverUIProps> = ({
 
             if (t <= 0.001) return null;
 
-            const maxScale = el.maxScale ?? 1.04;
-            const maxLiftY = el.maxLiftY ?? -8;
+            const maxScale = el.maxScale ?? 1.03;
+            const maxLiftY = el.maxLiftY ?? -4;
             const currentScale = 1 + (maxScale - 1) * t;
             const currentLiftY = maxLiftY * t;
-            const shadowY = 18 * t;
-            const shadowBlur = 36 * t;
-            const shadowOpacity = 0.28 * t;
+            const shadowY = 12 * t;
+            const shadowBlur = 24 * t;
+            const shadowOpacity = 0.14 * t;
 
             const resolvedImgSrc =
               el.imageSrc.startsWith("http") || el.imageSrc.startsWith("/") || el.imageSrc.startsWith("data:")
