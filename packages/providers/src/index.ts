@@ -7,6 +7,8 @@ export {
   FIXTURE_SPEECH_DESCRIPTOR,
   FIXTURE_MUSIC_DESCRIPTOR,
   FIXTURE_REVIEW_DESCRIPTOR,
+  FIXTURE_IMAGE_DESCRIPTOR,
+  FixtureImageGenerator,
   DEPICTIONS,
   type FixtureDepiction,
 } from "./fixture.ts";
@@ -22,12 +24,41 @@ export {
 export {
   ElevenLabsMusicGenerator,
   ElevenLabsMusicError,
+  ELEVENLABS_MUSIC_DESCRIPTOR,
   elevenLabsMusicMaxCostCents,
   type ElevenLabsMusicConfig,
   type ElevenLabsMusicResult,
   type MusicPlanRequest,
   type MusicSection,
 } from "./elevenlabs-music.ts";
+
+export {
+  OpenAISpeechGenerator,
+  OpenAISpeechError,
+  OPENAI_SPEECH_DESCRIPTOR,
+  OPENAI_SPEECH_CAPABILITIES,
+  OPENAI_TTS_VOICES,
+  OPENAI_TTS_FORMATS,
+  OPENAI_TTS_MODELS,
+  openAISpeechCostCents,
+  type OpenAISpeechConfig,
+  type OpenAITTSVoice,
+  type OpenAITTSFormat,
+  type OpenAITTSModel,
+} from "./openai.ts";
+
+// One Replicate client serves speech, music and image. Two branches each wrote
+// their own with different credential field names, and this is the single export.
+export {
+  REPLICATE_FLUX_DESCRIPTOR,
+  REPLICATE_MUSIC_DESCRIPTOR,
+  REPLICATE_SPEECH_DESCRIPTOR,
+  ReplicateError,
+  ReplicateFluxImageGenerator,
+  ReplicateMusicGenerator,
+  ReplicateSpeechGenerator,
+  type ReplicateConfig,
+} from "./replicate.ts";
 
 export {
   ElevenLabsSoundEffectsGenerator,
@@ -113,3 +144,83 @@ export {
   KieKlingElementsGenerator,
   KLING_VIDEO_DESCRIPTOR,
 } from "./kie-kling-elements.ts";
+
+export {
+  type ImageRequest,
+  type ImageResult,
+  type ImageGenerator,
+} from "./image.ts";
+
+export {
+  FalFluxImageGenerator,
+  FAL_FLUX_DESCRIPTOR,
+  FalError,
+  type FalConfig,
+} from "./fal.ts";
+
+export {
+  OpenAIImageGenerator,
+  OPENAI_IMAGE_DESCRIPTOR,
+  OpenAIImageError,
+  type OpenAIImageConfig,
+} from "./openai-image.ts";
+
+export {
+  OpenAISemanticGate,
+  OPENAI_REVIEW_DESCRIPTOR,
+  OpenAIReviewError,
+  type OpenAIVisionConfig,
+} from "./openai-vision.ts";
+
+// FalError and ReplicateError are each defined once, in fal.ts and replicate.ts,
+// and the video modules import them. The barrel exports each name from exactly
+// one module so a second definition cannot reappear unnoticed.
+export {
+  FalVideoGenerator,
+  FAL_VIDEO_DESCRIPTOR,
+  FAL_VIDEO_MODELS,
+  FAL_VIDEO_MODEL_CAPABILITIES,
+  falVideoMaxCostCents,
+  type FalVideoConfig,
+  type FalVideoModel,
+} from "./fal-video.ts";
+
+export {
+  ReplicateVideoGenerator,
+  REPLICATE_VIDEO_DESCRIPTOR,
+  REPLICATE_VIDEO_MODELS,
+  REPLICATE_VIDEO_MODEL_CAPABILITIES,
+  replicateVideoMaxCostCents,
+  type ReplicateVideoConfig,
+  type ReplicateVideoModel,
+} from "./replicate-video.ts";
+
+export {
+  LumaVideoGenerator,
+  LumaError,
+  LUMA_VIDEO_DESCRIPTOR,
+  LUMA_VIDEO_MODELS,
+  lumaVideoMaxCostCents,
+  type LumaVideoConfig,
+  type LumaVideoModel,
+} from "./luma-video.ts";
+
+export {
+  MinimaxVideoGenerator,
+  MinimaxError,
+  MINIMAX_VIDEO_DESCRIPTOR,
+  MINIMAX_VIDEO_MODELS,
+  minimaxVideoMaxCostCents,
+  type MinimaxVideoConfig,
+  type MinimaxVideoModel,
+} from "./minimax-video.ts";
+
+export {
+  RunwayVideoGenerator,
+  RunwayError,
+  RUNWAY_VIDEO_DESCRIPTOR,
+  RUNWAY_VIDEO_MODELS,
+  runwayVideoMaxCostCents,
+  type RunwayVideoConfig,
+  type RunwayVideoModel,
+} from "./runway-video.ts";
