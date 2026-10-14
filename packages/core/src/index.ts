@@ -12,3 +12,4 @@ export * from "./gcs-store.ts";
 export * from "./lease.ts";
 export * from "./status-projection.ts";
 export * from "./secrets.ts";
+export * from "./previz.ts";
