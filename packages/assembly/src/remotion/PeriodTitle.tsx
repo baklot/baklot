@@ -134,6 +134,29 @@ export function irisRadiusAt(
   );
 }
 
+/** At or under this radius the iris paints the whole frame black: the picture is shut. */
+export const IRIS_SHUT_RADIUS_PX = 0.5;
+
+/**
+ * Composition frames where the title's iris is shut, so the picture beneath it
+ * is solid black (the lettering may still show), as runs of consecutive frames,
+ * both ends inclusive. Empty when the title has no iris.
+ */
+export function irisShutRanges(
+  spec: Pick<RemotionPeriodTitleSpec, "startFrame" | "durationInFrames" | "iris">,
+): { fromFrame: number; toFrame: number }[] {
+  const ranges: { fromFrame: number; toFrame: number }[] = [];
+  if (!spec.iris) return ranges;
+  for (let rel = 0; rel < spec.durationInFrames; rel++) {
+    if (irisRadiusAt(spec.iris.keys, rel) > IRIS_SHUT_RADIUS_PX) continue;
+    const frame = spec.startFrame + rel;
+    const last = ranges.at(-1);
+    if (last && last.toFrame === frame - 1) last.toFrame = frame;
+    else ranges.push({ fromFrame: frame, toFrame: frame });
+  }
+  return ranges;
+}
+
 const Iris: React.FC<{
   readonly center: { readonly x: number; readonly y: number };
   readonly radius: number;
@@ -147,7 +170,7 @@ const Iris: React.FC<{
     Math.hypot(width - center.x, height - center.y),
   );
   if (radius >= farthest + 2) return null;
-  if (radius <= 0.5) {
+  if (radius <= IRIS_SHUT_RADIUS_PX) {
     return <AbsoluteFill style={{ backgroundColor: "#000" }} />;
   }
   // A camera iris has a crisp edge; a pixel and a quarter of soft keeps it from stair-stepping.

@@ -64,11 +64,32 @@ function weaveExpression(
 }
 
 /**
- * The ffmpeg filter graph for the look. Input 0 is the cut, input 1 a flat
- * mid-grey plate the grain is grown on. Exposed so a proof can run the exact
- * graph over a grey card and measure the grain it lays down.
+ * Pads the look's graph reads from and writes to. The defaults are the two
+ * inputs of a single ffmpeg run; a proof that chains two copies of the look in
+ * one graph names its own, and each copy's working pads are named after its
+ * output so they cannot collide.
  */
-export function filmLookFilterGraph(req: Omit<FilmLookRequest, "inputPath" | "outputPath">): string {
+export interface FilmLookPads {
+  /** The cut to grade. */
+  readonly input: string;
+  /** The flat mid-grey plate the grain grows on. */
+  readonly plate: string;
+  /** The graded picture. */
+  readonly output: string;
+}
+
+const FIRST_INPUTS: FilmLookPads = { input: "0:v", plate: "1:v", output: "v" };
+
+/**
+ * The ffmpeg filter graph for the look. Input 0 is the cut, input 1 a flat
+ * mid-grey plate the grain is grown on, unless `pads` names others. Exposed
+ * so a proof can run the exact graph over a grey card and measure the grain
+ * it lays down.
+ */
+export function filmLookFilterGraph(
+  req: Omit<FilmLookRequest, "inputPath" | "outputPath">,
+  pads: FilmLookPads = FIRST_INPUTS,
+): string {
   const { look, fps } = req;
   const dx = weaveExpression(WEAVE_X, look.weavePx.x);
   const dy = weaveExpression(WEAVE_Y, look.weavePx.y);
@@ -84,11 +105,13 @@ export function filmLookFilterGraph(req: Omit<FilmLookRequest, "inputPath" | "ou
     `x3='W-${mx}+${dx}':y3='H-${my}+${dy}'`,
     "interpolation=cubic:eval=frame",
   ].join(":");
+  const woven = `${pads.output}_woven`;
+  const grain = `${pads.output}_grain`;
   return [
     // Re-stamp by index: every rendered frame keeps its place, exactly CFR.
-    `[0:v]setpts=N/(${fps}*TB),format=yuv420p,${weave}[woven]`,
-    `[1:v]noise=c0s=${look.grainStrength}:c0f=t:all_seed=${look.grainSeed},gblur=sigma=${look.grainSigma}:steps=2[grain]`,
-    `[woven][grain]blend=c0_mode=overlay:c1_mode=normal:c2_mode=normal,format=yuv420p[v]`,
+    `[${pads.input}]setpts=N/(${fps}*TB),format=yuv420p,${weave}[${woven}]`,
+    `[${pads.plate}]noise=c0s=${look.grainStrength}:c0f=t:all_seed=${look.grainSeed},gblur=sigma=${look.grainSigma}:steps=2[${grain}]`,
+    `[${woven}][${grain}]blend=c0_mode=overlay:c1_mode=normal:c2_mode=normal,format=yuv420p[${pads.output}]`,
   ].join(";");
 }
 
