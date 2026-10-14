@@ -105,7 +105,7 @@ describe("OpenAI Speech Provider", () => {
       });
 
       expect(calls.length).toBe(1);
-      const call = calls[0];
+      const call = calls[0]!;
       expect(call.url).toBe("https://api.openai.com/v1/audio/speech");
       expect(call.headers["authorization"]).toBe("Bearer test-openai-key");
       expect(call.body["model"]).toBe("tts-1-hd");
@@ -138,7 +138,7 @@ describe("OpenAI Speech Provider", () => {
       });
 
       expect(calls.length).toBe(1);
-      const call = calls[0];
+      const call = calls[0]!;
       expect(call.body["model"]).toBe("tts-1");
       expect(call.body["voice"]).toBe("nova");
       expect(call.body["response_format"]).toBe("opus");
