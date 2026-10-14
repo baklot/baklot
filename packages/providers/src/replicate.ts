@@ -4,6 +4,11 @@ import type {
   SpeechGenerator,
   SpeechRequest,
 } from "../../core/src/ports.ts";
+import type {
+  ImageGenerator,
+  ImageRequest,
+  ImageResult,
+} from "./image.ts";
 import type { ProviderDescriptor } from "./registry.ts";
 
 export class ReplicateError extends Error {

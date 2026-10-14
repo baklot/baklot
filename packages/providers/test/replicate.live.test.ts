@@ -47,25 +47,25 @@ function probeAudio(bytes: Uint8Array): {
 
 describe("Replicate Audio Providers Live", () => {
   it("proves reachability of Replicate API and verifies hosted audio models", async () => {
-    const apiToken = process.env.REPLICATE_API_TOKEN;
-    if (!apiToken || apiToken.trim() === "") {
+    const apiKey = process.env.REPLICATE_API_TOKEN;
+    if (!apiKey || apiKey.trim() === "") {
       throw new Error("REPLICATE_API_TOKEN is not set. Live proof requires REPLICATE_API_TOKEN.");
     }
 
     const resAccount = await fetch("https://api.replicate.com/v1/account", {
-      headers: { Authorization: `Bearer ${apiToken}` },
+      headers: { Authorization: `Bearer ${apiKey}` },
     });
     expect(resAccount.status).toBe(200);
     const account = (await resAccount.json()) as { username?: string };
     expect(account.username).toBeDefined();
 
     const resMusic = await fetch("https://api.replicate.com/v1/models/meta/musicgen", {
-      headers: { Authorization: `Bearer ${apiToken}` },
+      headers: { Authorization: `Bearer ${apiKey}` },
     });
     expect(resMusic.status).toBe(200);
 
     const resSpeech = await fetch("https://api.replicate.com/v1/models/jaaari/kokoro-82m", {
-      headers: { Authorization: `Bearer ${apiToken}` },
+      headers: { Authorization: `Bearer ${apiKey}` },
     });
     expect(resSpeech.status).toBe(200);
 
@@ -77,12 +77,12 @@ describe("Replicate Audio Providers Live", () => {
   });
 
   it("proves capability refusal for MusicGen duration exceeding 30s limit", async () => {
-    const apiToken = process.env.REPLICATE_API_TOKEN;
-    if (!apiToken || apiToken.trim() === "") {
+    const apiKey = process.env.REPLICATE_API_TOKEN;
+    if (!apiKey || apiKey.trim() === "") {
       return;
     }
 
-    const generator = new ReplicateMusicGenerator({ apiToken });
+    const generator = new ReplicateMusicGenerator({ apiKey });
     try {
       await generator.compose({
         prompt: "acoustic guitar",
@@ -99,12 +99,12 @@ describe("Replicate Audio Providers Live", () => {
   });
 
   it("proves live synthesis or records billing quota from real Replicate API", async () => {
-    const apiToken = process.env.REPLICATE_API_TOKEN;
-    if (!apiToken || apiToken.trim() === "") {
+    const apiKey = process.env.REPLICATE_API_TOKEN;
+    if (!apiKey || apiKey.trim() === "") {
       throw new Error("REPLICATE_API_TOKEN is not set. Live proof requires REPLICATE_API_TOKEN.");
     }
 
-    const generator = new ReplicateSpeechGenerator({ apiToken });
+    const generator = new ReplicateSpeechGenerator({ apiKey });
     const text = "Omniopera live speech test on Kokoro.";
 
     try {

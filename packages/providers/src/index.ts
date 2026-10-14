@@ -47,12 +47,16 @@ export {
   type OpenAITTSModel,
 } from "./openai.ts";
 
+// One Replicate client serves speech, music and image. Two branches each wrote
+// their own with different credential field names, and this is the single export.
 export {
-  ReplicateSpeechGenerator,
-  ReplicateMusicGenerator,
-  ReplicateError,
-  REPLICATE_SPEECH_DESCRIPTOR,
+  REPLICATE_FLUX_DESCRIPTOR,
   REPLICATE_MUSIC_DESCRIPTOR,
+  REPLICATE_SPEECH_DESCRIPTOR,
+  ReplicateError,
+  ReplicateFluxImageGenerator,
+  ReplicateMusicGenerator,
+  ReplicateSpeechGenerator,
   type ReplicateConfig,
 } from "./replicate.ts";
 
@@ -161,12 +165,7 @@ export {
   type OpenAIImageConfig,
 } from "./openai-image.ts";
 
-export {
-  ReplicateFluxImageGenerator,
-  REPLICATE_FLUX_DESCRIPTOR,
-  ReplicateError,
-  type ReplicateConfig,
-} from "./replicate.ts";
+
 
 export {
   OpenAISemanticGate,
