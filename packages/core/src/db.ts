@@ -2,6 +2,13 @@ import { Database } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import {
+  migrateDatabase,
+  type Migration,
+  type MigrationReport,
+  CORE_MIGRATIONS,
+} from "./migrations.ts";
+export * from "./migrations.ts";
+import {
   departmentId,
   type ArtifactDigest,
   type CanonVersion,
@@ -104,11 +111,13 @@ export interface RunLockRow {
 export class OmniDatabase {
   readonly db: Database;
 
-  constructor(dbPath: string = ":memory:") {
+  constructor(dbPath: string = ":memory:", options?: { autoMigrate?: boolean }) {
     this.db = new Database(dbPath);
     this.initSchema();
+    if (options?.autoMigrate ?? true) {
+      this.migrate();
+    }
   }
-
   private initSchema(): void {
     const schemaPath = path.join(import.meta.dir, "schema.sql");
     const schemaSql = fs.readFileSync(schemaPath, "utf8");
@@ -118,6 +127,10 @@ export class OmniDatabase {
 
   close(): void {
     this.db.close();
+  }
+
+  migrate(customMigrations?: readonly Migration[]): MigrationReport {
+    return migrateDatabase(this.db, customMigrations);
   }
 
   // ---------------------------------------------------------------------------
@@ -426,8 +439,11 @@ export class OmniDatabase {
   }
 }
 
-export function openDatabase(dbPath: string = ":memory:"): OmniDatabase {
-  return new OmniDatabase(dbPath);
+export function openDatabase(
+  dbPath: string = ":memory:",
+  options?: { autoMigrate?: boolean }
+): OmniDatabase {
+  return new OmniDatabase(dbPath, options);
 }
 
 
