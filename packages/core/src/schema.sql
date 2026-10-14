@@ -10,6 +10,13 @@
 PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
 
+-- Migration history. Append-only ledger of additive schema migrations.
+CREATE TABLE IF NOT EXISTS _migrations (
+  id          TEXT PRIMARY KEY,
+  name        TEXT NOT NULL,
+  applied_at  TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS production (
   id                TEXT PRIMARY KEY,
   title             TEXT NOT NULL,
