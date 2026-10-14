@@ -61,7 +61,11 @@ export function isProvenByControls(
 }
 
 /**
- * Loads gate controls from a directory of JSON manifests (defaults to manifests/gate-controls).
+ * Loads gate controls from a directory of JSON manifests (defaults to
+ * manifests/gate-controls). A missing directory proves nothing, so every
+ * gate reads as unproven. A manifest that cannot be read or does not hold a
+ * `controls` array throws, naming the file: a broken registry must never be
+ * read as a smaller one.
  */
 export function loadControlsRegistry(
   registryDir: string = path.resolve(process.cwd(), "manifests/gate-controls"),
@@ -70,26 +74,21 @@ export function loadControlsRegistry(
     return [];
   }
   const controls: GateControl[] = [];
-  try {
-    const entries = fs.readdirSync(registryDir);
-    for (const entry of entries) {
-      if (entry.endsWith(".json")) {
-        try {
-          const fullPath = path.join(registryDir, entry);
-          const content = fs.readFileSync(fullPath, "utf-8");
-          const parsed = JSON.parse(content);
-          if (parsed && Array.isArray(parsed.controls)) {
-            controls.push(...(parsed.controls as GateControl[]));
-          } else if (Array.isArray(parsed)) {
-            controls.push(...(parsed as GateControl[]));
-          }
-        } catch {
-          // ignore malformed manifest file
-        }
-      }
+  for (const entry of fs.readdirSync(registryDir).sort()) {
+    if (!entry.endsWith(".json")) continue;
+    const fullPath = path.join(registryDir, entry);
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(fs.readFileSync(fullPath, "utf-8"));
+    } catch (err) {
+      throw new Error(`gate-controls registry ${fullPath}: ${err instanceof Error ? err.message : String(err)}`);
     }
-  } catch {
-    // ignore directory read error
+    if (parsed === null || typeof parsed !== "object" || !("controls" in parsed) || !Array.isArray(parsed.controls)) {
+      throw new Error(`gate-controls registry ${fullPath}: expected an object with a controls array`);
+    }
+    // Entries keep the core GateControl shape; the controls runner validates each one before it runs.
+    const entries: readonly GateControl[] = parsed.controls;
+    controls.push(...entries);
   }
   return controls;
 }
