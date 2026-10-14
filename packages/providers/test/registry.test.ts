@@ -22,7 +22,9 @@ describe("ProviderRegistry", () => {
     expect(registry.hasVideoModel("kling/v2-text-to-video")).toBe(true);
     expect(registry.hasVideoModel("bytedance/seedance-2")).toBe(true);
     expect(registry.hasVideoModel("pexels/stock")).toBe(true);
-
+    expect(registry.hasVideoModel("veo-2.0-generate-001")).toBe(true);
+    expect(registry.hasVideoModel("veo-3.0-generate-preview")).toBe(true);
+    expect(registry.hasVideoModel("kling-3.0/video")).toBe(true);
     // Speech models
     expect(registry.hasSpeechModel("fixture-speech")).toBe(true);
     expect(registry.hasSpeechModel("elevenlabs")).toBe(true);
@@ -35,6 +37,12 @@ describe("ProviderRegistry", () => {
     expect(registry.hasMusicModel("suno/v5")).toBe(true);
     expect(registry.hasMusicModel("suno/v5_5")).toBe(true);
 
+    // Review models
+    expect(registry.hasReviewModel("twelvelabs-pegasus")).toBe(true);
+    expect(registry.hasReviewModel("pegasus-1.5")).toBe(true);
+    expect(registry.hasReviewModel("gemini-2.5-flash")).toBe(true);
+    expect(registry.hasReviewModel("gemini-1.5-pro")).toBe(true);
+    expect(registry.hasReviewModel("fixture-review")).toBe(true);
     // Resolves generators
     const fixtureVid = registry.getVideoGenerator("fixture-video");
     expect(fixtureVid.id).toBe("fixture-video");
@@ -50,8 +58,19 @@ describe("ProviderRegistry", () => {
 
     const kieMusic = registry.getMusicGenerator("suno/v4");
     expect(kieMusic.id).toBe("kie-music");
-  });
 
+    const geminiVid = registry.getVideoGenerator("veo-2.0-generate-001");
+    expect(geminiVid.id).toBe("gemini-video");
+
+    const defaultReview = registry.getReviewGate();
+    expect(defaultReview.id).toBe("twelvelabs-pegasus");
+
+    const geminiReview = registry.getReviewGate("gemini-2.5-flash");
+    expect(geminiReview.id).toBe("gemini-review");
+
+    const fixtureReview = registry.getReviewGate("fixture-review");
+    expect(fixtureReview.id).toBe("fixture-review");
+  });
   it("throws typed ModelUnavailableError on missing video model with no implicit fallback", () => {
     const registry = createDefaultRegistry();
     const missingModel = "nonexistent-future-model";
@@ -105,6 +124,51 @@ describe("ProviderRegistry", () => {
       expect(mErr.capability).toBe("music");
       expect(mErr.model).toBe(missingMusic);
     }
+  });
+
+  it("throws typed ModelUnavailableError on missing review model", () => {
+    const registry = createDefaultRegistry();
+    const missingReview = "unsupported-vision-reviewer";
+
+    expect(registry.hasReviewModel(missingReview)).toBe(false);
+
+    try {
+      registry.getReviewGate(missingReview);
+      expect().fail("Expected ModelUnavailableError but call succeeded");
+    } catch (err) {
+      expect(err).toBeInstanceOf(ModelUnavailableError);
+      const mErr = err as ModelUnavailableError;
+      expect(mErr.code).toBe("MODEL_UNAVAILABLE");
+      expect(mErr.capability).toBe("review");
+      expect(mErr.model).toBe(missingReview);
+      expect(mErr.message).toContain("Implicit vendor fallback is prohibited");
+    }
+  });
+
+  it("lists providers and looks up descriptors without naming vendors in types", () => {
+    const registry = createDefaultRegistry();
+
+    const allProviders = registry.listProviders();
+    expect(allProviders.length).toBeGreaterThanOrEqual(7);
+
+    const videoProviders = registry.listProviders("video");
+    expect(videoProviders.map((p) => p.id)).toContain("gemini-video");
+    expect(videoProviders.map((p) => p.id)).toContain("kie-video");
+    expect(videoProviders.map((p) => p.id)).toContain("pexels-stock");
+    expect(videoProviders.map((p) => p.id)).toContain("fixture-video");
+
+    const reviewProviders = registry.listProviders("review");
+    expect(reviewProviders.map((p) => p.id)).toContain("twelvelabs-pegasus");
+    expect(reviewProviders.map((p) => p.id)).toContain("gemini-review");
+    expect(reviewProviders.map((p) => p.id)).toContain("fixture-review");
+
+    // Descriptor lookups
+    const geminiDesc = registry.getProvider("gemini-video");
+    expect(geminiDesc?.credential).toEqual({ envVar: "GEMINI_API_KEY", required: true });
+    expect(geminiDesc?.capabilities?.endFrameConditioning).toBe(false);
+
+    const modelProvider = registry.getProviderForModel("veo-3.0-generate-preview");
+    expect(modelProvider?.id).toBe("gemini-video");
   });
 
   it("supports explicit registration and inspection of custom generators", () => {

@@ -12,7 +12,7 @@
 export type SpeechSource =
   /** A separately recorded cue file (narration or a character line). */
   | "cue"
-  /** The native audio of a generated shot, e.g. Kling dialogue with lip sync. */
+  /** The native audio of a generated shot, e.g. dialogue with lip sync generated directly by the video model. */
   | "native";
 
 export interface SpeechSpan {
@@ -40,7 +40,7 @@ export interface SpeechConflict {
 }
 
 /**
- * A generated shot whose own audio carries a spoken line (Kling owns character
+ * A generated shot whose own audio carries a spoken line (the video model owns character
  * audio). Frames are SOURCE frames of the shot's media; omitted bounds default
  * to the whole trimmed range, which reserves the entire shot for the speaker.
  */

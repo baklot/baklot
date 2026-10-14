@@ -1,4 +1,5 @@
 import type { SpeechGenerator, SpeechRequest } from "../../core/src/ports.ts";
+import type { ProviderDescriptor } from "./registry.ts";
 
 export class ElevenLabsError extends Error {
   readonly status: number;
@@ -11,6 +12,22 @@ export class ElevenLabsError extends Error {
     this.responseBody = responseBody;
   }
 }
+
+export const ELEVENLABS_SPEECH_DESCRIPTOR: ProviderDescriptor = {
+  id: "elevenlabs",
+  label: "ElevenLabs Speech Generator",
+  capability: "speech",
+  models: [
+    "elevenlabs",
+    "eleven_turbo_v2_5",
+    "eleven_multilingual_v2",
+    "eleven_flash_v2_5",
+  ],
+  credential: {
+    envVar: "ELEVENLABS_API_KEY",
+    required: true,
+  },
+};
 
 /** A vendor refusal read out of a non-2xx body. */
 export interface ElevenLabsRefusal {

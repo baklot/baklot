@@ -4,15 +4,22 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import type {
+  DepartmentCheck,
+  Verdict,
+} from "../../core/src/domain.ts";
+import type {
   GenerationOutcome,
   GenerationRequest,
   MusicGenerator,
   MusicRequest,
+  SemanticGate,
+  SemanticGateRequest,
   SpeechGenerator,
   SpeechRequest,
   Submission,
   VideoGenerator,
 } from "../../core/src/ports.ts";
+import type { ProviderDescriptor } from "./registry.ts";
 
 export interface FixtureDepiction {
   readonly subject: string;
@@ -387,5 +394,91 @@ export class FixtureMusicGenerator implements MusicGenerator {
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }
+  }
+}
+
+export const FIXTURE_VIDEO_DESCRIPTOR: ProviderDescriptor = {
+  id: "fixture-video",
+  label: "Fixture Video Generator",
+  capability: "video",
+  models: ["fixture-video", "fixture-video-v1"],
+  credential: "NONE",
+  capabilities: {
+    startFrameConditioning: true,
+    endFrameConditioning: true,
+    imageToVideo: true,
+    textToVideo: true,
+    lipSync: true,
+    elementBinding: true,
+    stockRetrieval: true,
+    durationLimits: {
+      minSeconds: 1,
+      maxSeconds: 60,
+    },
+    resolutionLimits: {
+      maxWidth: 3840,
+      maxHeight: 2160,
+      supportedResolutions: ["720p", "1080p", "4k"],
+      supportedAspectRatios: ["16:9", "9:16", "1:1"],
+    },
+  },
+};
+
+export const FIXTURE_SPEECH_DESCRIPTOR: ProviderDescriptor = {
+  id: "fixture-speech",
+  label: "Fixture Speech Generator",
+  capability: "speech",
+  models: ["fixture-speech", "fixture-speech-v1"],
+  credential: "NONE",
+};
+
+export const FIXTURE_MUSIC_DESCRIPTOR: ProviderDescriptor = {
+  id: "fixture-music",
+  label: "Fixture Music Generator",
+  capability: "music",
+  models: ["fixture-music", "fixture-music-v1"],
+  credential: "NONE",
+};
+
+export const FIXTURE_REVIEW_DESCRIPTOR: ProviderDescriptor = {
+  id: "fixture-review",
+  label: "Fixture Semantic Review Gate",
+  capability: "review",
+  models: ["fixture-review", "fixture-review-v1"],
+  credential: "NONE",
+};
+
+export class FixtureSemanticGate implements SemanticGate {
+  readonly id = "fixture-review";
+  readonly version = "1.0.0";
+  readonly minSeconds = 1.0;
+  readonly maxSeconds = 3600;
+  readonly maxBytes = 2_000_000_000;
+
+  async review(req: SemanticGateRequest): Promise<Verdict> {
+    const checks: DepartmentCheck[] = req.departments.map((d) => ({
+      department: d,
+      result: "pass" as const,
+      criterion: "Conforms to fixture rubric",
+      evidenceStart: 0,
+      evidenceEnd: null,
+      reason: "Fixture semantic gate passing evaluation",
+    }));
+
+    return {
+      shotIds: req.shotIds,
+      artifactDigest: req.artifactDigest,
+      contextDigest: req.artifactDigest,
+      canonVersion: req.canonVersion,
+      rubricVersion: req.rubricVersion,
+      status: "pass",
+      checks,
+      evaluationOffsetFrames: req.window?.offsetFrames ?? 0,
+      evaluationFrames: req.window?.frames ?? 0,
+      evaluator: this.id,
+      evaluatorVersion: this.version,
+      costCents: 0,
+      createdAt: new Date().toISOString(),
+    };
   }
 }

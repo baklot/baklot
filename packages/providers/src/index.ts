@@ -2,6 +2,11 @@ export {
   FixtureVideoGenerator,
   FixtureSpeechGenerator,
   FixtureMusicGenerator,
+  FixtureSemanticGate,
+  FIXTURE_VIDEO_DESCRIPTOR,
+  FIXTURE_SPEECH_DESCRIPTOR,
+  FIXTURE_MUSIC_DESCRIPTOR,
+  FIXTURE_REVIEW_DESCRIPTOR,
   DEPICTIONS,
   type FixtureDepiction,
 } from "./fixture.ts";
@@ -40,6 +45,8 @@ export {
   KieVideoGenerator,
   KieMusicGenerator,
   KieError,
+  KIE_VIDEO_DESCRIPTOR,
+  KIE_MUSIC_DESCRIPTOR,
   type KieConfig,
 } from "./kie.ts";
 
@@ -48,6 +55,7 @@ export {
   PexelsVideoGenerator,
   PexelsError,
   PEXELS_LICENSE_TERMS,
+  PEXELS_VIDEO_DESCRIPTOR,
   type LicensedStockAsset,
   type StockAttribution,
 } from "./pexels.ts";
@@ -56,6 +64,12 @@ export {
   ProviderRegistry,
   ModelUnavailableError,
   createDefaultRegistry,
+  checkShotCapabilities,
+  type ProviderCapability,
+  type ProviderDescriptor,
+  type ProviderCapabilitySet,
+  type ProviderCredentialDescriptor,
+  type RegisteredProvider,
   type RegistryDefaults,
 } from "./registry.ts";
 
@@ -81,3 +95,21 @@ export {
   kieLipSyncMaxCostCents,
   type KieLipSyncConfig,
 } from "./kie-lipsync.ts";
+
+export {
+  GeminiVideoGenerator,
+  GeminiSemanticGate,
+  GeminiError,
+  GEMINI_VIDEO_DESCRIPTOR,
+  GEMINI_REVIEW_DESCRIPTOR,
+  type GeminiConfig,
+} from "./gemini.ts";
+
+export {
+  TWELVELABS_REVIEW_DESCRIPTOR,
+} from "./twelvelabs.ts";
+
+export {
+  KieKlingElementsGenerator,
+  KLING_VIDEO_DESCRIPTOR,
+} from "./kie-kling-elements.ts";
