@@ -6,6 +6,7 @@ import type {
   Submission,
   VideoGenerator,
 } from "../../core/src/ports.ts";
+import type { ProviderDescriptor } from "./registry.ts";
 
 export class KieError extends Error {
   readonly status: number;
@@ -52,6 +53,56 @@ export function kieVideoMaxCostCents(model: string, centsPerCredit = 0.5): numbe
   const credits = model.startsWith("veo") ? 200 : 80;
   return Math.round(credits * centsPerCredit);
 }
+
+export const KIE_VIDEO_DESCRIPTOR: ProviderDescriptor = {
+  id: "kie-video",
+  label: "KIE Video Generator",
+  capability: "video",
+  models: [
+    "wan/2-5-text-to-video",
+    "wan/2-7-image-to-video",
+    "veo3",
+    "veo3_fast",
+    "veo3_lite",
+    "kling/v1-5-text-to-video",
+    "kling/v2-text-to-video",
+    "bytedance/seedance-2",
+  ],
+  credential: {
+    envVar: "KIE_API_KEY",
+    required: true,
+  },
+  capabilities: {
+    textToVideo: true,
+    imageToVideo: true,
+    startFrameConditioning: true,
+    endFrameConditioning: false,
+    elementBinding: false,
+    stockRetrieval: false,
+    lipSync: false,
+    durationLimits: {
+      minSeconds: 5,
+      maxSeconds: 15,
+    },
+    resolutionLimits: {
+      maxWidth: 1920,
+      maxHeight: 1080,
+      supportedResolutions: ["720p", "1080p"],
+      supportedAspectRatios: ["16:9", "9:16", "1:1"],
+    },
+  },
+};
+
+export const KIE_MUSIC_DESCRIPTOR: ProviderDescriptor = {
+  id: "kie-music",
+  label: "KIE Suno Music Generator",
+  capability: "music",
+  models: ["suno/v4", "suno/v5", "suno/v5_5"],
+  credential: {
+    envVar: "KIE_API_KEY",
+    required: true,
+  },
+};
 
 export class KieVideoGenerator implements VideoGenerator {
   readonly id = "kie-video";

@@ -1,23 +1,58 @@
+import type { Verdict } from "../../core/src/domain.ts";
 import type {
   MusicGenerator,
+  SemanticGate,
+  SemanticGateRequest,
   SpeechGenerator,
   VideoGenerator,
 } from "../../core/src/ports.ts";
 import {
   FixtureMusicGenerator,
+  FixtureSemanticGate,
   FixtureSpeechGenerator,
   FixtureVideoGenerator,
+  FIXTURE_MUSIC_DESCRIPTOR,
+  FIXTURE_REVIEW_DESCRIPTOR,
+  FIXTURE_SPEECH_DESCRIPTOR,
+  FIXTURE_VIDEO_DESCRIPTOR,
 } from "./fixture.ts";
-import { ElevenLabsSpeechGenerator } from "./elevenlabs.ts";
-import { KieMusicGenerator, KieVideoGenerator } from "./kie.ts";
-import { PexelsVideoGenerator } from "./pexels.ts";
+import {
+  ElevenLabsSpeechGenerator,
+  ELEVENLABS_SPEECH_DESCRIPTOR,
+} from "./elevenlabs.ts";
+import {
+  KieMusicGenerator,
+  KieVideoGenerator,
+  KIE_MUSIC_DESCRIPTOR,
+  KIE_VIDEO_DESCRIPTOR,
+} from "./kie.ts";
+import {
+  KieKlingElementsGenerator,
+  KLING_VIDEO_DESCRIPTOR,
+} from "./kie-kling-elements.ts";
+import { KieTemporaryAssetHost } from "./kie-upload.ts";
+import { FileSystemArtifactStore } from "../../core/src/store.ts";
+import {
+  PexelsVideoGenerator,
+  PEXELS_VIDEO_DESCRIPTOR,
+} from "./pexels.ts";
+import {
+  GeminiSemanticGate,
+  GeminiVideoGenerator,
+  GEMINI_REVIEW_DESCRIPTOR,
+  GEMINI_VIDEO_DESCRIPTOR,
+} from "./gemini.ts";
+import { TwelveLabsSemanticGate } from "../../gates/src/twelvelabs.ts";
+import { TWELVELABS_REVIEW_DESCRIPTOR } from "./twelvelabs.ts";
+
+export type ProviderCapability = "video" | "speech" | "music" | "review";
 
 export class ModelUnavailableError extends Error {
   readonly code = "MODEL_UNAVAILABLE";
-  readonly capability: "video" | "speech" | "music";
+  readonly capability: ProviderCapability;
   readonly model: string;
 
-  constructor(capability: "video" | "speech" | "music", model: string) {
+  constructor(capability: ProviderCapability, model: string) {
     super(
       `Model unavailable for capability '${capability}': '${model}'. Implicit vendor fallback is prohibited.`
     );
@@ -27,33 +62,308 @@ export class ModelUnavailableError extends Error {
   }
 }
 
+export interface ProviderCredentialDescriptor {
+  readonly envVar: string;
+  readonly required?: boolean;
+}
+
+export interface ProviderCapabilitySet {
+  readonly startFrameConditioning?: boolean;
+  readonly endFrameConditioning?: boolean;
+  readonly imageToVideo?: boolean;
+  readonly textToVideo?: boolean;
+  readonly lipSync?: boolean;
+  readonly elementBinding?: boolean;
+  readonly stockRetrieval?: boolean;
+  readonly durationLimits?: {
+    readonly minSeconds?: number;
+    readonly maxSeconds?: number;
+  };
+  readonly resolutionLimits?: {
+    readonly maxWidth?: number;
+    readonly maxHeight?: number;
+    readonly supportedResolutions?: readonly string[];
+    readonly supportedAspectRatios?: readonly string[];
+  };
+}
+
+export interface ProviderDescriptor {
+  readonly id: string;
+  readonly label: string;
+  readonly capability: ProviderCapability;
+  readonly models: readonly string[];
+  readonly credential: ProviderCredentialDescriptor | string;
+  readonly capabilities?: ProviderCapabilitySet | undefined;
+}
+
+export interface RegisteredProvider<T = unknown> {
+  readonly descriptor: ProviderDescriptor;
+  readonly instance: T;
+}
+
 export interface RegistryDefaults {
-  readonly fixtureVideo?: FixtureVideoGenerator | undefined;
-  readonly fixtureSpeech?: FixtureSpeechGenerator | undefined;
-  readonly fixtureMusic?: FixtureMusicGenerator | undefined;
-  readonly elevenLabs?: ElevenLabsSpeechGenerator | undefined;
-  readonly kieVideo?: KieVideoGenerator | undefined;
-  readonly kieMusic?: KieMusicGenerator | undefined;
-  readonly pexelsVideo?: PexelsVideoGenerator | undefined;
+  readonly providers?: readonly RegisteredProvider[] | undefined;
+}
+
+/**
+ * Validates a shot contract against a provider's declared capabilities.
+ *
+ * Refuses shots requiring capabilities the selected provider does not declare,
+ * mirroring the shape and phrasing of undeclared department refusals.
+ */
+export function checkShotCapabilities(
+  shot: Record<string, unknown>,
+  provider: ProviderDescriptor,
+  fps = 24
+): Array<{ field: string; reason: string }> {
+  const issues: Array<{ field: string; reason: string }> = [];
+  const shotId = String(shot["id"] ?? "unknown");
+  const contract = (shot["contract"] && typeof shot["contract"] === "object"
+    ? shot["contract"]
+    : shot) as Record<string, unknown>;
+
+  const requiredCaps: string[] = [];
+
+  const explicitCaps =
+    contract["requiredCapabilities"] ??
+    contract["required_capabilities"] ??
+    shot["requiredCapabilities"] ??
+    shot["required_capabilities"];
+  if (Array.isArray(explicitCaps)) {
+    for (const cap of explicitCaps) {
+      if (typeof cap === "string" && !requiredCaps.includes(cap)) {
+        requiredCaps.push(cap);
+      }
+    }
+  }
+
+  const settings = (contract["settings"] && typeof contract["settings"] === "object"
+    ? contract["settings"]
+    : {}) as Record<string, unknown>;
+
+  const hasEndFrame =
+    contract["endFrame"] ??
+    contract["end_frame"] ??
+    contract["endFrameDigest"] ??
+    contract["end_frame_digest"] ??
+    contract["endFrameUrl"] ??
+    contract["end_frame_url"] ??
+    shot["endFrame"] ??
+    shot["end_frame"] ??
+    settings["end_frame"] ??
+    settings["end_frame_url"] ??
+    settings["last_frame_url"];
+  if (hasEndFrame && !requiredCaps.includes("end-frame-conditioning")) {
+    requiredCaps.push("end-frame-conditioning");
+  }
+
+  const hasStartFrame =
+    contract["startFrame"] ??
+    contract["start_frame"] ??
+    contract["startFrameDigest"] ??
+    contract["start_frame_digest"] ??
+    contract["startFrameUrl"] ??
+    contract["start_frame_url"] ??
+    shot["startFrame"] ??
+    shot["start_frame"] ??
+    settings["first_frame_url"] ??
+    settings["first_frame_base64"];
+  if (hasStartFrame && !requiredCaps.includes("start-frame-conditioning")) {
+    requiredCaps.push("start-frame-conditioning");
+  }
+
+  const isImageToVideo = Boolean(
+    contract["imageToVideo"] ||
+      contract["image_to_video"] ||
+      contract["kind"] === "image_to_video" ||
+      shot["kind"] === "image_to_video" ||
+      (Array.isArray(contract["referenceImages"]) &&
+        contract["referenceImages"].length > 0 &&
+        contract["kind"] !== "text_to_video")
+  );
+  if (isImageToVideo && !requiredCaps.includes("image-to-video")) {
+    requiredCaps.push("image-to-video");
+  }
+
+  const isTextToVideo = Boolean(
+    contract["textToVideo"] ||
+      contract["text_to_video"] ||
+      contract["kind"] === "text_to_video" ||
+      shot["kind"] === "text_to_video"
+  );
+  if (isTextToVideo && !requiredCaps.includes("text-to-video")) {
+    requiredCaps.push("text-to-video");
+  }
+
+  const hasElements = Boolean(
+    (Array.isArray(contract["elements"]) && contract["elements"].length > 0) ||
+      (Array.isArray(shot["elements"]) && shot["elements"].length > 0) ||
+      settings["elements"]
+  );
+  if (hasElements && !requiredCaps.includes("element-binding")) {
+    requiredCaps.push("element-binding");
+  }
+
+  const hasLipSync = Boolean(
+    contract["lipSync"] ??
+      contract["lip_sync"] ??
+      shot["lipSync"] ??
+      shot["lip_sync"]
+  );
+  if (hasLipSync && !requiredCaps.includes("lip-sync")) {
+    requiredCaps.push("lip-sync");
+  }
+
+  const hasStock = Boolean(
+    contract["stock"] ||
+      contract["kind"] === "stock" ||
+      shot["kind"] === "stock"
+  );
+  if (hasStock && !requiredCaps.includes("stock-retrieval")) {
+    requiredCaps.push("stock-retrieval");
+  }
+
+  const caps = provider.capabilities;
+  for (const cap of requiredCaps) {
+    const norm = cap.toLowerCase().replace(/[-_\s]/g, "");
+    let declared = false;
+    if (caps) {
+      if (norm === "endframeconditioning" || norm === "endframe") {
+        declared = Boolean(caps.endFrameConditioning);
+      } else if (norm === "startframeconditioning" || norm === "startframe") {
+        declared = Boolean(caps.startFrameConditioning);
+      } else if (norm === "imagetovideo" || norm === "i2v") {
+        declared = Boolean(caps.imageToVideo);
+      } else if (norm === "texttovideo" || norm === "t2v") {
+        declared = Boolean(caps.textToVideo);
+      } else if (norm === "lipsync") {
+        declared = Boolean(caps.lipSync);
+      } else if (norm === "elementbinding" || norm === "elements") {
+        declared = Boolean(caps.elementBinding);
+      } else if (norm === "stockretrieval" || norm === "stock") {
+        declared = Boolean(caps.stockRetrieval);
+      }
+    }
+
+    if (!declared) {
+      issues.push({
+        field: `shots[${shotId}].requiredCapabilities`,
+        reason: `Shot "${shotId}" requires capability "${cap}" which selected provider "${provider.id}" does not declare`,
+      });
+    }
+  }
+
+  if (caps?.durationLimits) {
+    const rawFrames =
+      contract["targetFrames"] ??
+      contract["target_frames"] ??
+      contract["frames"] ??
+      contract["durationFrames"];
+    if (typeof rawFrames === "number" && rawFrames > 0) {
+      const durationSeconds = rawFrames / Math.max(1, fps);
+      const { minSeconds, maxSeconds } = caps.durationLimits;
+      if (maxSeconds !== undefined && durationSeconds > maxSeconds) {
+        issues.push({
+          field: `shots[${shotId}].targetFrames`,
+          reason: `Shot "${shotId}" duration of ${durationSeconds}s exceeds maximum duration ${maxSeconds}s which selected provider "${provider.id}" declares`,
+        });
+      }
+      if (minSeconds !== undefined && durationSeconds < minSeconds) {
+        issues.push({
+          field: `shots[${shotId}].targetFrames`,
+          reason: `Shot "${shotId}" duration of ${durationSeconds}s is below minimum duration ${minSeconds}s which selected provider "${provider.id}" declares`,
+        });
+      }
+    }
+  }
+
+  if (caps?.resolutionLimits) {
+    const width = Number(contract["width"] ?? shot["width"] ?? 0);
+    const height = Number(contract["height"] ?? shot["height"] ?? 0);
+    const { maxWidth, maxHeight } = caps.resolutionLimits;
+    if (width > 0 && maxWidth !== undefined && width > maxWidth) {
+      issues.push({
+        field: `shots[${shotId}].resolution`,
+        reason: `Shot "${shotId}" width ${width}px exceeds maximum width ${maxWidth}px which selected provider "${provider.id}" declares`,
+      });
+    }
+    if (height > 0 && maxHeight !== undefined && height > maxHeight) {
+      issues.push({
+        field: `shots[${shotId}].resolution`,
+        reason: `Shot "${shotId}" height ${height}px exceeds maximum height ${maxHeight}px which selected provider "${provider.id}" declares`,
+      });
+    }
+  }
+
+  return issues;
 }
 
 export class ProviderRegistry {
+  private readonly descriptors = new Map<string, ProviderDescriptor>();
+  private readonly modelToProvider = new Map<string, string>();
   private readonly videoRoutes = new Map<string, VideoGenerator>();
   private readonly speechRoutes = new Map<string, SpeechGenerator>();
   private readonly musicRoutes = new Map<string, MusicGenerator>();
+  private readonly reviewRoutes = new Map<string, SemanticGate>();
 
-  registerVideo(model: string, generator: VideoGenerator): this {
+  registerProvider<T>(descriptor: ProviderDescriptor, instance: T): this {
+    this.descriptors.set(descriptor.id, descriptor);
+
+    for (const model of descriptor.models) {
+      this.modelToProvider.set(model, descriptor.id);
+
+      switch (descriptor.capability) {
+        case "video":
+          this.videoRoutes.set(model, instance as unknown as VideoGenerator);
+          break;
+        case "speech":
+          this.speechRoutes.set(model, instance as unknown as SpeechGenerator);
+          break;
+        case "music":
+          this.musicRoutes.set(model, instance as unknown as MusicGenerator);
+          break;
+        case "review":
+          this.reviewRoutes.set(model, instance as unknown as SemanticGate);
+          break;
+      }
+    }
+
+    return this;
+  }
+
+  registerVideo(model: string, generator: VideoGenerator, descriptor?: ProviderDescriptor): this {
     this.videoRoutes.set(model, generator);
+    if (descriptor) {
+      this.descriptors.set(descriptor.id, descriptor);
+      this.modelToProvider.set(model, descriptor.id);
+    }
     return this;
   }
 
-  registerSpeech(model: string, generator: SpeechGenerator): this {
+  registerSpeech(model: string, generator: SpeechGenerator, descriptor?: ProviderDescriptor): this {
     this.speechRoutes.set(model, generator);
+    if (descriptor) {
+      this.descriptors.set(descriptor.id, descriptor);
+      this.modelToProvider.set(model, descriptor.id);
+    }
     return this;
   }
 
-  registerMusic(model: string, generator: MusicGenerator): this {
+  registerMusic(model: string, generator: MusicGenerator, descriptor?: ProviderDescriptor): this {
     this.musicRoutes.set(model, generator);
+    if (descriptor) {
+      this.descriptors.set(descriptor.id, descriptor);
+      this.modelToProvider.set(model, descriptor.id);
+    }
+    return this;
+  }
+
+  registerReview(model: string, gate: SemanticGate, descriptor?: ProviderDescriptor): this {
+    this.reviewRoutes.set(model, gate);
+    if (descriptor) {
+      this.descriptors.set(descriptor.id, descriptor);
+      this.modelToProvider.set(model, descriptor.id);
+    }
     return this;
   }
 
@@ -81,6 +391,43 @@ export class ProviderRegistry {
     return generator;
   }
 
+  getReviewGate(model?: string): SemanticGate {
+    if (model) {
+      const gate = this.reviewRoutes.get(model);
+      if (!gate) {
+        throw new ModelUnavailableError("review", model);
+      }
+      return gate;
+    }
+    const preferred =
+      this.reviewRoutes.get("twelvelabs-pegasus") ??
+      this.reviewRoutes.get("pegasus-1.5") ??
+      this.reviewRoutes.values().next().value;
+    if (!preferred) {
+      throw new ModelUnavailableError("review", "default");
+    }
+    return preferred;
+  }
+
+  getSemanticGate(model?: string): SemanticGate {
+    return this.getReviewGate(model);
+  }
+
+  getProvider(id: string): ProviderDescriptor | undefined {
+    return this.descriptors.get(id);
+  }
+
+  getProviderForModel(model: string): ProviderDescriptor | undefined {
+    const id = this.modelToProvider.get(model);
+    return id ? this.descriptors.get(id) : undefined;
+  }
+
+  listProviders(capability?: ProviderCapability): readonly ProviderDescriptor[] {
+    const all = Array.from(this.descriptors.values());
+    if (!capability) return all;
+    return all.filter((d) => d.capability === capability);
+  }
+
   hasVideoModel(model: string): boolean {
     return this.videoRoutes.has(model);
   }
@@ -91,6 +438,10 @@ export class ProviderRegistry {
 
   hasMusicModel(model: string): boolean {
     return this.musicRoutes.has(model);
+  }
+
+  hasReviewModel(model: string): boolean {
+    return this.reviewRoutes.has(model);
   }
 
   listVideoModels(): readonly string[] {
@@ -104,6 +455,59 @@ export class ProviderRegistry {
   listMusicModels(): readonly string[] {
     return Array.from(this.musicRoutes.keys());
   }
+
+  listReviewModels(): readonly string[] {
+    return Array.from(this.reviewRoutes.keys());
+  }
+}
+
+class LazyTwelveLabsSemanticGate implements SemanticGate {
+  readonly id = "twelvelabs-pegasus";
+  readonly version = "1.5";
+  readonly minSeconds = 4.0;
+  readonly maxSeconds = 3600;
+  readonly maxBytes = 2_000_000_000;
+  private delegate: TwelveLabsSemanticGate | null = null;
+
+  async review(req: SemanticGateRequest): Promise<Verdict> {
+    if (!this.delegate) {
+      this.delegate = new TwelveLabsSemanticGate();
+    }
+    return this.delegate.review(req);
+  }
+}
+
+class LazyKlingElementsVideoGenerator implements VideoGenerator {
+  readonly id = "kie-kling-elements";
+  readonly models = KLING_VIDEO_DESCRIPTOR.models;
+  private delegate: VideoGenerator | null = null;
+
+  maxShotSeconds(_model: string): number {
+    return 15;
+  }
+
+  async submit(model: string, req: Parameters<VideoGenerator["submit"]>[1], idempotencyKey: string) {
+    if (!this.delegate) {
+      const host = new KieTemporaryAssetHost();
+      const store = new FileSystemArtifactStore(process.cwd());
+      this.delegate = new KieKlingElementsGenerator({ host, store });
+    }
+    return this.delegate.submit(model, req, idempotencyKey);
+  }
+
+  async poll(providerJobId: string) {
+    if (!this.delegate) {
+      const host = new KieTemporaryAssetHost();
+      const store = new FileSystemArtifactStore(process.cwd());
+      this.delegate = new KieKlingElementsGenerator({ host, store });
+    }
+    return this.delegate.poll(providerJobId);
+  }
+  async cancel(providerJobId: string) {
+    if (this.delegate) {
+      await this.delegate.cancel(providerJobId);
+    }
+  }
 }
 
 /**
@@ -113,47 +517,34 @@ export class ProviderRegistry {
 export function createDefaultRegistry(defaults: RegistryDefaults = {}): ProviderRegistry {
   const registry = new ProviderRegistry();
 
-  const fixtureVideo = defaults.fixtureVideo ?? new FixtureVideoGenerator();
-  const fixtureSpeech = defaults.fixtureSpeech ?? new FixtureSpeechGenerator();
-  const fixtureMusic = defaults.fixtureMusic ?? new FixtureMusicGenerator();
-  const elevenLabs = defaults.elevenLabs ?? new ElevenLabsSpeechGenerator();
-  const kieVideo = defaults.kieVideo ?? new KieVideoGenerator();
-  const kieMusic = defaults.kieMusic ?? new KieMusicGenerator();
-  const pexelsVideo = defaults.pexelsVideo ?? new PexelsVideoGenerator();
+  // 1. Fixture providers (video, speech, music, review)
+  registry.registerProvider(FIXTURE_VIDEO_DESCRIPTOR, new FixtureVideoGenerator());
+  registry.registerProvider(FIXTURE_SPEECH_DESCRIPTOR, new FixtureSpeechGenerator());
+  registry.registerProvider(FIXTURE_MUSIC_DESCRIPTOR, new FixtureMusicGenerator());
+  registry.registerProvider(FIXTURE_REVIEW_DESCRIPTOR, new FixtureSemanticGate());
 
-  // Fixture video models
-  for (const model of fixtureVideo.models) {
-    registry.registerVideo(model, fixtureVideo);
+  // 2. Video generators
+  registry.registerProvider(KIE_VIDEO_DESCRIPTOR, new KieVideoGenerator());
+  registry.registerProvider(KLING_VIDEO_DESCRIPTOR, new LazyKlingElementsVideoGenerator());
+  registry.registerProvider(PEXELS_VIDEO_DESCRIPTOR, new PexelsVideoGenerator());
+  registry.registerProvider(GEMINI_VIDEO_DESCRIPTOR, new GeminiVideoGenerator());
+
+  // 3. Speech generators
+  registry.registerProvider(ELEVENLABS_SPEECH_DESCRIPTOR, new ElevenLabsSpeechGenerator());
+
+  // 4. Music generators
+  registry.registerProvider(KIE_MUSIC_DESCRIPTOR, new KieMusicGenerator());
+
+  // 5. Semantic review gates
+  registry.registerProvider(TWELVELABS_REVIEW_DESCRIPTOR, new LazyTwelveLabsSemanticGate());
+  registry.registerProvider(GEMINI_REVIEW_DESCRIPTOR, new GeminiSemanticGate());
+
+  // 6. User overrides and custom providers
+  if (defaults.providers) {
+    for (const provider of defaults.providers) {
+      registry.registerProvider(provider.descriptor, provider.instance);
+    }
   }
-
-  // KIE video models
-  for (const model of kieVideo.models) {
-    registry.registerVideo(model, kieVideo);
-  }
-
-  // Pexels stock video models
-  for (const model of pexelsVideo.models) {
-    registry.registerVideo(model, pexelsVideo);
-  }
-
-  // Fixture speech models
-  registry.registerSpeech("fixture-speech", fixtureSpeech);
-  registry.registerSpeech("fixture-speech-v1", fixtureSpeech);
-
-  // ElevenLabs speech models
-  registry.registerSpeech("elevenlabs", elevenLabs);
-  registry.registerSpeech("eleven_turbo_v2_5", elevenLabs);
-  registry.registerSpeech("eleven_multilingual_v2", elevenLabs);
-  registry.registerSpeech("eleven_flash_v2_5", elevenLabs);
-
-  // Fixture music models
-  registry.registerMusic("fixture-music", fixtureMusic);
-  registry.registerMusic("fixture-music-v1", fixtureMusic);
-
-  // KIE / Suno music models
-  registry.registerMusic("suno/v4", kieMusic);
-  registry.registerMusic("suno/v5", kieMusic);
-  registry.registerMusic("suno/v5_5", kieMusic);
 
   return registry;
 }

@@ -10,6 +10,23 @@
  * throws MissingTwelveLabsApiKeyError immediately rather than degrading to a pass.
  */
 
+import type { ProviderDescriptor } from "./registry.ts";
+
+export const TWELVELABS_REVIEW_DESCRIPTOR: ProviderDescriptor = {
+  id: "twelvelabs-pegasus",
+  label: "Twelve Labs Pegasus Semantic Gate",
+  capability: "review",
+  models: [
+    "twelvelabs-pegasus",
+    "pegasus-1.5",
+    "pegasus",
+  ],
+  credential: {
+    envVar: "TWELVELABS_API_KEY",
+    required: true,
+  },
+};
+
 export class MissingTwelveLabsApiKeyError extends Error {
   constructor(
     message = "Twelve Labs API key is missing. Pass options.apiKey or set TWELVELABS_API_KEY."

@@ -23,7 +23,7 @@ const BASE: GenerationFingerprintInput = {
   canonVersion: "v1",
   prompt: "a red delivery van moves left to right",
   negativePrompt: "text, watermark",
-  model: "veo-3.1",
+  model: "custom-diffusion-v1",
   settings: { guidance: 7, style: "cinematic" },
   seed: 42,
   referenceDigests: ["sha256:ref1", "sha256:ref2"],
