@@ -20,7 +20,7 @@ import type {
   VideoGenerator,
 } from "../../core/src/ports.ts";
 import type { ProviderDescriptor } from "./registry.ts";
-
+import type { ImageGenerator, ImageRequest, ImageResult } from "./image.ts";
 export interface FixtureDepiction {
   readonly subject: string;
   readonly action: string;
@@ -447,6 +447,70 @@ export const FIXTURE_REVIEW_DESCRIPTOR: ProviderDescriptor = {
   models: ["fixture-review", "fixture-review-v1"],
   credential: "NONE",
 };
+export const FIXTURE_IMAGE_DESCRIPTOR: ProviderDescriptor = {
+  id: "fixture-image",
+  label: "Fixture Image Generator",
+  capability: "image",
+  models: ["fixture-image", "fixture-image-v1"],
+  credential: "NONE",
+  capabilities: {
+    textToImage: true,
+    resolutionLimits: {
+      maxWidth: 1920,
+      maxHeight: 1080,
+    },
+  },
+};
+
+const FALLBACK_1X1_PNG = new Uint8Array([
+  0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+  0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+  0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00,
+  0x0a, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x00, 0x01, 0x00, 0x00,
+  0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00, 0x00, 0x00, 0x00, 0x49,
+  0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+]);
+
+export class FixtureImageGenerator implements ImageGenerator {
+  readonly id = "fixture-image";
+
+  async generate(req: ImageRequest): Promise<ImageResult> {
+    const width = req.width ?? 512;
+    const height = req.height ?? 512;
+    const ffmpeg = getFfmpegBin();
+    try {
+      const proc = spawnSync(ffmpeg, [
+        "-v", "error",
+        "-f", "lavfi",
+        "-i", `color=c=blue:s=${width}x${height}:d=1`,
+        "-vframes", "1",
+        "-f", "image2",
+        "-c:v", "png",
+        "pipe:1",
+      ]);
+      if (proc.status === 0 && proc.stdout?.length > 0) {
+        return {
+          bytes: new Uint8Array(proc.stdout),
+          mediaType: "image/png",
+          width,
+          height,
+          costCents: 0,
+        };
+      }
+    } catch {
+      // Fall back to 1x1 PNG
+    }
+
+    return {
+      bytes: FALLBACK_1X1_PNG,
+      mediaType: "image/png",
+      width: 1,
+      height: 1,
+      costCents: 0,
+    };
+  }
+}
+
 
 export class FixtureSemanticGate implements SemanticGate {
   readonly id = "fixture-review";
