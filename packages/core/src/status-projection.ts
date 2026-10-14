@@ -220,3 +220,52 @@ export async function readJobStatus(
   }
   return JSON.parse(Buffer.from(res.bytes).toString("utf8")) as JobStatusDocument;
 }
+
+export interface JobStartedDocument {
+  readonly jobId: string;
+  readonly accountId: string;
+  readonly startedAt: string;
+}
+
+export interface RecordJobStartedOptions {
+  readonly bucket: string;
+  readonly accountId: string;
+  readonly jobId: string;
+  readonly driver?: GcsStorageDriver | undefined;
+  readonly now?: Date | undefined;
+}
+
+/**
+ * Records a started marker to storage before the worker performs any risky operations.
+ */
+export async function recordJobStarted(options: RecordJobStartedOptions): Promise<JobStartedDocument> {
+  const driver = options.driver ?? new CloudGcsStorageDriver();
+  const startedDoc: JobStartedDocument = {
+    jobId: options.jobId,
+    accountId: options.accountId,
+    startedAt: (options.now ?? new Date()).toISOString(),
+  };
+  const startedPath = `accounts/${options.accountId}/jobs/${options.jobId}/started.json`;
+  await driver.upload(options.bucket, startedPath, JSON.stringify(startedDoc, null, 2), {
+    contentType: "application/json",
+  });
+  return startedDoc;
+}
+
+/**
+ * Reads the started marker for a job if one exists.
+ */
+export async function readJobStarted(
+  bucket: string,
+  accountId: string,
+  jobId: string,
+  driver?: GcsStorageDriver
+): Promise<JobStartedDocument | null> {
+  const activeDriver = driver ?? new CloudGcsStorageDriver();
+  const startedPath = `accounts/${accountId}/jobs/${jobId}/started.json`;
+  const res = await activeDriver.download(bucket, startedPath);
+  if (!res) {
+    return null;
+  }
+  return JSON.parse(Buffer.from(res.bytes).toString("utf8")) as JobStartedDocument;
+}
