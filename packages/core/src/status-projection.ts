@@ -1,6 +1,6 @@
 import type { OmniDatabase } from "./db.ts";
 import { type GcsStorageDriver, CloudGcsStorageDriver } from "./gcs-driver.ts";
-
+import type { ShotConformanceRecord } from "./domain.ts";
 export type ProductionStage = "intent" | "produce" | "deliver" | "completed" | "failed";
 
 export interface ShotCheckSummary {
@@ -17,6 +17,7 @@ export interface ShotVerdictSummary {
   readonly attempts: number;
   readonly status: "pass" | "reject" | "inconclusive" | "pending";
   readonly checks: readonly ShotCheckSummary[];
+  readonly conformance?: ShotConformanceRecord | null | undefined;
 }
 
 export interface JobStatusDocument {
@@ -73,11 +74,12 @@ export function buildJobStatus(db: OmniDatabase, options: BuildJobStatusOptions)
         ordinal: number;
         state: string;
         selected_digest: string | null;
+        conformance?: string | null;
         attempts: number | null;
       },
       [string]
     >(
-      `SELECT s.id, s.scene_id, s.ordinal, s.state, s.selected_digest, l.generation_attempts as attempts
+      `SELECT s.id, s.scene_id, s.ordinal, s.state, s.selected_digest, s.conformance, l.generation_attempts as attempts
        FROM shot s
        JOIN scene sc ON s.scene_id = sc.id
        LEFT JOIN shot_lineage l ON s.id = l.shot_id
@@ -111,6 +113,15 @@ export function buildJobStatus(db: OmniDatabase, options: BuildJobStatusOptions)
       verdictStatus = "reject";
     }
 
+    let conformanceRecord: ShotConformanceRecord | null = null;
+    if (s.conformance) {
+      try {
+        conformanceRecord = JSON.parse(s.conformance) as ShotConformanceRecord;
+      } catch {
+        // Fallback on corrupt JSON
+      }
+    }
+
     shotVerdicts.push({
       shotId: s.id,
       sceneId: s.scene_id,
@@ -119,6 +130,7 @@ export function buildJobStatus(db: OmniDatabase, options: BuildJobStatusOptions)
       attempts: s.attempts ?? 0,
       status: verdictStatus,
       checks,
+      conformance: conformanceRecord,
     });
   }
 
