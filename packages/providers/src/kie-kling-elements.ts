@@ -8,6 +8,7 @@ import type {
   TemporaryAssetHost,
   VideoGenerator,
 } from "../../core/src/ports.ts";
+import type { ProviderDescriptor } from "./registry.ts";
 import { KieError, kieVideoMaxCostCents, type KieConfig } from "./kie.ts";
 import { KieJobClient } from "./kie-job.ts";
 
@@ -21,6 +22,36 @@ export const KLING_MAX_PROMPT_LENGTH = 2500;
 export const KLING_ELEMENT_MENTION_CHAR_COST = 37;
 export const KLING_MIN_SHOT_SECONDS = 3;
 export const KLING_MAX_SHOT_SECONDS = 15;
+
+export const KLING_VIDEO_DESCRIPTOR: ProviderDescriptor = {
+  id: "kie-kling-elements",
+  label: "KIE Kling Elements Video Generator",
+  capability: "video",
+  models: [KLING_MODEL],
+  credential: {
+    envVar: "KIE_API_KEY",
+    required: true,
+  },
+  capabilities: {
+    textToVideo: true,
+    imageToVideo: true,
+    startFrameConditioning: true,
+    endFrameConditioning: true,
+    elementBinding: true,
+    stockRetrieval: false,
+    lipSync: false,
+    durationLimits: {
+      minSeconds: KLING_MIN_SHOT_SECONDS,
+      maxSeconds: KLING_MAX_SHOT_SECONDS,
+    },
+    resolutionLimits: {
+      maxWidth: 3840,
+      maxHeight: 2160,
+      supportedResolutions: ["720p", "1080p", "4K"],
+      supportedAspectRatios: ["16:9", "9:16", "1:1"],
+    },
+  },
+};
 
 interface ArtifactWithMetadata {
   readonly metadata?: Readonly<Record<string, unknown>>;

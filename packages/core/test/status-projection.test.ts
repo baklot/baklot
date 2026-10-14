@@ -104,7 +104,7 @@ describe("StatusProjection", () => {
       checks: JSON.stringify(checks),
       evaluation_offset_frames: 0,
       evaluation_frames: 60,
-      evaluator: "twelvelabs-pegasus",
+      evaluator: "semantic-evaluator",
       evaluator_version: "1.0",
       cost_cents: 20,
       raw_response: "{}",
