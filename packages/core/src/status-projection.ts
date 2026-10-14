@@ -29,6 +29,7 @@ export interface JobStatusDocument {
   readonly totalSpentCents: number;
   readonly spendCapCents: number;
   readonly updatedAt: string;
+  readonly artifactDigest?: string | undefined;
   readonly error?: string | undefined;
 }
 
@@ -38,6 +39,7 @@ export interface BuildJobStatusOptions {
   readonly productionId: string;
   readonly stage: ProductionStage;
   readonly status?: "running" | "completed" | "failed" | undefined;
+  readonly artifactDigest?: string | undefined;
   readonly error?: string | undefined;
   readonly now?: Date | undefined;
 }
@@ -121,6 +123,33 @@ export function buildJobStatus(db: OmniDatabase, options: BuildJobStatusOptions)
   }
 
   const overallStatus = options.status ?? (options.stage === "completed" ? "completed" : options.stage === "failed" ? "failed" : "running");
+  let artifactDigest = options.artifactDigest;
+  if (!artifactDigest) {
+    try {
+      const renderRow = db.db
+        .query<{ digest: string }, [string]>(
+          `SELECT digest FROM render
+           WHERE production_id = ? AND scope = 'final'
+           ORDER BY created_at DESC LIMIT 1`
+        )
+        .get(options.productionId);
+      if (renderRow?.digest) {
+        artifactDigest = renderRow.digest;
+      } else {
+        const approvalRow = db.db
+          .query<{ artifact_digest: string }, []>(
+            `SELECT artifact_digest FROM creative_approval
+             ORDER BY approved_at DESC LIMIT 1`
+          )
+          .get();
+        if (approvalRow?.artifact_digest) {
+          artifactDigest = approvalRow.artifact_digest;
+        }
+      }
+    } catch {
+      // Tables may not exist in lightweight test schemas
+    }
+  }
 
   return {
     jobId: options.jobId,
@@ -132,6 +161,7 @@ export function buildJobStatus(db: OmniDatabase, options: BuildJobStatusOptions)
     totalSpentCents,
     spendCapCents,
     updatedAt: now.toISOString(),
+    ...(artifactDigest ? { artifactDigest } : {}),
     error: options.error,
   };
 }
