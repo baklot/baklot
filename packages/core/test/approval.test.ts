@@ -357,6 +357,7 @@ describe("Plate approval gate", () => {
         storePath: path.join(tmpDir, "approvals.json"),
         contactSheetPath,
         reviewSheetPath,
+        canonVersion: "1.0.0",
       });
 
       // Verify contact sheet actually exists and is non-empty
@@ -394,6 +395,7 @@ describe("Plate approval gate", () => {
         storePath,
         contactSheetPath,
         reviewSheetPath,
+        canonVersion: "1.0.0",
         approveShots: ["S01"],
       });
 
@@ -408,6 +410,7 @@ describe("Plate approval gate", () => {
         storePath,
         contactSheetPath,
         reviewSheetPath,
+        canonVersion: "1.0.0",
         approveShots: ["S02", "S03"],
       });
 
@@ -421,7 +424,7 @@ describe("Plate approval gate", () => {
       const cliPath = path.resolve(import.meta.dir, "../../cli/src/approve-plates.ts");
 
       // Run against unapproved plates directory: must exit with code 1
-      const runFail = spawnSync("bun", ["run", cliPath, platesDir], {
+      const runFail = spawnSync("bun", ["run", cliPath, platesDir, "--canon-version", "1.0.0"], {
         encoding: "utf8",
       });
       expect(runFail.status).toBe(1);
@@ -429,11 +432,35 @@ describe("Plate approval gate", () => {
       expect(runFail.stdout).toContain("S01");
 
       // Approve all plates via CLI: must exit with code 0
-      const runPass = spawnSync("bun", ["run", cliPath, platesDir, "--approve-all"], {
+      const runPass = spawnSync("bun", ["run", cliPath, platesDir, "--canon-version", "1.0.0", "--approve-all"], {
         encoding: "utf8",
       });
       expect(runPass.status).toBe(0);
       expect(runPass.stdout).toContain("Pipeline Gate:        PASSED");
+    });
+
+    it("refuses with a clear error when canonVersion is absent", () => {
+      const contactSheetPath = path.join(tmpDir, "contact-sheet.png");
+      const reviewSheetPath = path.join(tmpDir, "review-sheet.json");
+
+      // Direct function call
+      expect(() => {
+        runApprovePlates({
+          platesDir,
+          storePath: path.join(tmpDir, "approvals.json"),
+          contactSheetPath,
+          reviewSheetPath,
+          canonVersion: "",
+        });
+      }).toThrow("canonVersion");
+
+      // CLI invocation without --canon-version
+      const cliPath = path.resolve(import.meta.dir, "../../cli/src/approve-plates.ts");
+      const runNoCanon = spawnSync("bun", ["run", cliPath, platesDir], {
+        encoding: "utf8",
+      });
+      expect(runNoCanon.status).toBe(1);
+      expect(runNoCanon.stderr).toContain("Missing canonVersion");
     });
   });
 });

@@ -23,10 +23,16 @@
  * rather than from prose.
  */
 
-import type { TechnicalReport } from "../../core/src/ports.ts";
-import type { Verdict } from "../../core/src/domain.ts";
+import type {
+  ArtifactDigest,
+  GateArming,
+  ShotGateOutcome,
+  ShotGateReport,
+  TechnicalReport,
+  Verdict,
+} from "../../core/src/index.ts";
 
-export type GateStatus = "pass" | "fail" | "env_blocked";
+export type GateStatus = "pass" | "fail" | "env_blocked" | "held";
 
 export interface GateOutcome {
   readonly name: string;
@@ -35,6 +41,13 @@ export interface GateOutcome {
   readonly detail: string;
   /** Machine-readable attribution, so a repair can target the right departments. */
   readonly failedDepartments: readonly string[];
+  /** Underlying ShotGateReport from the runner when available. */
+  readonly report?: ShotGateReport | undefined;
+  readonly decision?: "accepted" | "rejected" | "held" | undefined;
+  readonly outcomes?: readonly ShotGateOutcome[] | undefined;
+  readonly arming?: readonly GateArming[] | undefined;
+  readonly corrections?: readonly string[] | undefined;
+  readonly reviewStripDigest?: ArtifactDigest | undefined;
 }
 
 /**
@@ -103,6 +116,61 @@ export function technicalToGate(name: string, report: TechnicalReport): GateOutc
 export function envBlocked(name: string, reason: string): GateOutcome {
   return { name, status: "env_blocked", detail: `gate could not run: ${reason}`, failedDepartments: [] };
 }
+
+/**
+ * Translate a runner ShotGateReport to a GateOutcome.
+ *
+ * Carries the runner's full ShotGateReport (decision, outcomes with `decides`,
+ * arming, corrections, review strip digest).
+ */
+export function shotReportToGate(name: string, report: ShotGateReport): GateOutcome {
+  let status: GateStatus;
+  if (report.decision === "accepted") {
+    status = "pass";
+  } else if (report.decision === "rejected") {
+    status = "fail";
+  } else {
+    const isEnvBlocked = report.outcomes.some((o) => o.status === "env_blocked");
+    status = isEnvBlocked ? "env_blocked" : "held";
+  }
+
+  const failingOutcomes = report.outcomes.filter(
+    (o) => o.status === "fail" || (o.decides && o.status !== "pass"),
+  );
+  const failedDepartments = failingOutcomes.map((o) => String(o.gate));
+
+  let detail: string;
+  if (status === "pass") {
+    detail = `Shot ${report.shotId} accepted (${report.outcomes.length} gates checked, strip ${report.reviewStripDigest})`;
+  } else if (status === "fail") {
+    const causes =
+      report.corrections.length > 0
+        ? report.corrections.join("; ")
+        : failingOutcomes.map((o) => `${o.gate}: ${o.failures.join(", ")}`).join("; ");
+    detail = `Shot ${report.shotId} rejected: ${causes}`;
+  } else {
+    detail = `Shot ${report.shotId} held: ${
+      report.corrections.length > 0
+        ? report.corrections.join("; ")
+        : "decision held on unconfirmed or human-bound clauses"
+    }`;
+  }
+
+  return {
+    name,
+    status,
+    detail,
+    failedDepartments,
+    report,
+    decision: report.decision,
+    outcomes: report.outcomes,
+    arming: report.arming,
+    corrections: report.corrections,
+    reviewStripDigest: report.reviewStripDigest,
+  };
+}
+
+export const reportToGate = shotReportToGate;
 
 /**
  * A unit may only advance when every declared gate passed.
