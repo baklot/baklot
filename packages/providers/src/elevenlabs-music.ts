@@ -1,5 +1,6 @@
 import type { MusicGenerator, MusicRequest } from "../../core/src/ports.ts";
 import { ElevenLabsError, readElevenLabsRefusal } from "./elevenlabs.ts";
+import type { ProviderDescriptor } from "./registry.ts";
 
 /**
  * ElevenLabs Music: POST /v1/music.
@@ -36,6 +37,28 @@ export const INSTRUMENTAL_NEGATIVE_STYLES: readonly string[] = [
 
 export type ElevenLabsMusicModel = "music_v1" | "music_v2" | "music_v2_5";
 export type ElevenLabsPlanModel = "music_v2" | "music_v2_5";
+
+export const ELEVENLABS_MUSIC_DESCRIPTOR: ProviderDescriptor = {
+  id: "elevenlabs-music",
+  label: "ElevenLabs Music Generator",
+  capability: "music",
+  models: [
+    "elevenlabs-music",
+    "music_v1",
+    "music_v2",
+    "music_v2_5",
+  ],
+  credential: {
+    envVar: "ELEVENLABS_API_KEY",
+    required: true,
+  },
+  capabilities: {
+    durationLimits: {
+      minSeconds: 3,
+      maxSeconds: 600,
+    },
+  },
+};
 
 export class ElevenLabsMusicError extends ElevenLabsError {
   /** Vendor `detail.status` (e.g. `bad_composition_plan`), `validation_error`
@@ -125,6 +148,12 @@ function refusalFromResponse(status: number, statusText: string, responseText: s
 }
 
 export class ElevenLabsMusicGenerator implements MusicGenerator {
+  readonly models = [
+    "elevenlabs-music",
+    "music_v1",
+    "music_v2",
+    "music_v2_5",
+  ] as const;
   readonly id = "elevenlabs-music";
   private readonly apiKey: string | undefined;
   private readonly baseUrl: string;

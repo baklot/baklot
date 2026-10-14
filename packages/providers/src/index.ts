@@ -22,12 +22,37 @@ export {
 export {
   ElevenLabsMusicGenerator,
   ElevenLabsMusicError,
+  ELEVENLABS_MUSIC_DESCRIPTOR,
   elevenLabsMusicMaxCostCents,
   type ElevenLabsMusicConfig,
   type ElevenLabsMusicResult,
   type MusicPlanRequest,
   type MusicSection,
 } from "./elevenlabs-music.ts";
+
+export {
+  OpenAISpeechGenerator,
+  OpenAISpeechError,
+  OPENAI_SPEECH_DESCRIPTOR,
+  OPENAI_SPEECH_CAPABILITIES,
+  OPENAI_TTS_VOICES,
+  OPENAI_TTS_FORMATS,
+  OPENAI_TTS_MODELS,
+  openAISpeechCostCents,
+  type OpenAISpeechConfig,
+  type OpenAITTSVoice,
+  type OpenAITTSFormat,
+  type OpenAITTSModel,
+} from "./openai.ts";
+
+export {
+  ReplicateSpeechGenerator,
+  ReplicateMusicGenerator,
+  ReplicateError,
+  REPLICATE_SPEECH_DESCRIPTOR,
+  REPLICATE_MUSIC_DESCRIPTOR,
+  type ReplicateConfig,
+} from "./replicate.ts";
 
 export {
   ElevenLabsSoundEffectsGenerator,
