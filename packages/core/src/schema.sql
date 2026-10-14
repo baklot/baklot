@@ -52,7 +52,17 @@ CREATE TABLE IF NOT EXISTS shot (
   state             TEXT NOT NULL,
   contract          TEXT NOT NULL,          -- canonical JSON of ShotContract
   selected_digest   TEXT,                   -- the accepted candidate, if any
+  conformance       TEXT,                   -- JSON of ShotConformanceRecord if conformed
   updated_at        TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS shot_conformance (
+  shot_id             TEXT PRIMARY KEY REFERENCES shot(id),
+  raw_digest          TEXT NOT NULL,
+  conformed_digest    TEXT NOT NULL,
+  observed            TEXT NOT NULL,
+  conformed_to        TEXT NOT NULL,
+  created_at          TEXT NOT NULL
 );
 
 -- Retry accounting keyed by shot, NOT by prompt or candidate. A prompt revision

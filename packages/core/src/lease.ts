@@ -210,6 +210,8 @@ export class AccountStateLease {
     const gcsDb = await this.driver.download(this.bucket, dbGcsPath);
     if (gcsDb) {
       await fs.promises.writeFile(localDbPath, gcsDb.bytes);
+    } else {
+      await fs.promises.rm(localDbPath, { force: true });
     }
 
     const db = openDatabase(localDbPath);

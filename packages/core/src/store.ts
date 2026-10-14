@@ -137,6 +137,17 @@ export class FileSystemArtifactStore implements ArtifactStore {
       return false;
     }
   }
+  getBytes(digest: ArtifactDigest): Uint8Array | null {
+    const paths = this.resolvePath(digest);
+    if (!paths || !fs.existsSync(paths.filePath)) {
+      return null;
+    }
+    try {
+      return fs.readFileSync(paths.filePath);
+    } catch {
+      return null;
+    }
+  }
 }
 
 export interface CreateArtifactStoreOptions {

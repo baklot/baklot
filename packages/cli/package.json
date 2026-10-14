@@ -6,7 +6,8 @@
   "types": "./src/cli.ts",
   "exports": {
     ".": "./src/cli.ts",
-    "./path": "./src/path.ts"
+    "./path": "./src/path.ts",
+    "./runner": "./src/production-runner.ts"
   },
   "dependencies": {
     "@remotion/bundler": "4.0.522",
