@@ -40,6 +40,7 @@ export interface ShotRow {
   readonly state: ShotState;
   readonly contract: string;
   readonly selected_digest: string | null;
+  readonly conformance?: string | null;
   readonly updated_at: string;
 }
 
@@ -185,11 +186,12 @@ export class OmniDatabase {
     state: ShotState;
     contract: string;
     selected_digest?: string | null;
+    conformance?: string | null;
     updated_at: string;
   }): void {
     const stmt = this.db.prepare(`
-      INSERT INTO shot (id, scene_id, ordinal, state, contract, selected_digest, updated_at)
-      VALUES ($id, $scene_id, $ordinal, $state, $contract, $selected_digest, $updated_at)
+      INSERT INTO shot (id, scene_id, ordinal, state, contract, selected_digest, conformance, updated_at)
+      VALUES ($id, $scene_id, $ordinal, $state, $contract, $selected_digest, $conformance, $updated_at)
     `);
     stmt.run({
       $id: shot.id,
@@ -198,6 +200,7 @@ export class OmniDatabase {
       $state: shot.state,
       $contract: shot.contract,
       $selected_digest: shot.selected_digest ?? null,
+      $conformance: shot.conformance ?? null,
       $updated_at: shot.updated_at,
     });
   }
@@ -219,6 +222,19 @@ export class OmniDatabase {
       $id: id,
       $state: state,
       $selected_digest: selectedDigest ?? null,
+      $updated_at: new Date().toISOString(),
+    });
+  }
+  updateShotConformance(id: string, conformance: string): void {
+    const stmt = this.db.prepare(`
+      UPDATE shot
+      SET conformance = $conformance,
+          updated_at = $updated_at
+      WHERE id = $id
+    `);
+    stmt.run({
+      $id: id,
+      $conformance: conformance,
       $updated_at: new Date().toISOString(),
     });
   }
