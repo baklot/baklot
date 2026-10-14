@@ -7,6 +7,8 @@ export {
   FIXTURE_SPEECH_DESCRIPTOR,
   FIXTURE_MUSIC_DESCRIPTOR,
   FIXTURE_REVIEW_DESCRIPTOR,
+  FIXTURE_IMAGE_DESCRIPTOR,
+  FixtureImageGenerator,
   DEPICTIONS,
   type FixtureDepiction,
 } from "./fixture.ts";
@@ -113,3 +115,37 @@ export {
   KieKlingElementsGenerator,
   KLING_VIDEO_DESCRIPTOR,
 } from "./kie-kling-elements.ts";
+
+export {
+  type ImageRequest,
+  type ImageResult,
+  type ImageGenerator,
+} from "./image.ts";
+
+export {
+  FalFluxImageGenerator,
+  FAL_FLUX_DESCRIPTOR,
+  FalError,
+  type FalConfig,
+} from "./fal.ts";
+
+export {
+  OpenAIImageGenerator,
+  OPENAI_IMAGE_DESCRIPTOR,
+  OpenAIImageError,
+  type OpenAIImageConfig,
+} from "./openai-image.ts";
+
+export {
+  ReplicateFluxImageGenerator,
+  REPLICATE_FLUX_DESCRIPTOR,
+  ReplicateError,
+  type ReplicateConfig,
+} from "./replicate.ts";
+
+export {
+  OpenAISemanticGate,
+  OPENAI_REVIEW_DESCRIPTOR,
+  OpenAIReviewError,
+  type OpenAIVisionConfig,
+} from "./openai-vision.ts";

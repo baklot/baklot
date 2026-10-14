@@ -6,6 +6,7 @@ import type {
   SpeechGenerator,
   VideoGenerator,
 } from "../../core/src/ports.ts";
+import type { ImageGenerator } from "./image.ts";
 import {
   FixtureMusicGenerator,
   FixtureSemanticGate,
@@ -15,7 +16,13 @@ import {
   FIXTURE_REVIEW_DESCRIPTOR,
   FIXTURE_SPEECH_DESCRIPTOR,
   FIXTURE_VIDEO_DESCRIPTOR,
+  FIXTURE_IMAGE_DESCRIPTOR,
+  FixtureImageGenerator,
 } from "./fixture.ts";
+import { FalFluxImageGenerator, FAL_FLUX_DESCRIPTOR } from "./fal.ts";
+import { OpenAIImageGenerator, OPENAI_IMAGE_DESCRIPTOR } from "./openai-image.ts";
+import { ReplicateFluxImageGenerator, REPLICATE_FLUX_DESCRIPTOR } from "./replicate.ts";
+import { OpenAISemanticGate, OPENAI_REVIEW_DESCRIPTOR } from "./openai-vision.ts";
 import {
   ElevenLabsSpeechGenerator,
   ELEVENLABS_SPEECH_DESCRIPTOR,
@@ -45,7 +52,7 @@ import {
 import { TwelveLabsSemanticGate } from "../../gates/src/twelvelabs.ts";
 import { TWELVELABS_REVIEW_DESCRIPTOR } from "./twelvelabs.ts";
 
-export type ProviderCapability = "video" | "speech" | "music" | "review";
+export type ProviderCapability = "video" | "speech" | "music" | "review" | "image";
 
 export class ModelUnavailableError extends Error {
   readonly code = "MODEL_UNAVAILABLE";
@@ -75,6 +82,8 @@ export interface ProviderCapabilitySet {
   readonly lipSync?: boolean;
   readonly elementBinding?: boolean;
   readonly stockRetrieval?: boolean;
+  readonly textToImage?: boolean;
+  readonly imageToImage?: boolean;
   readonly durationLimits?: {
     readonly minSeconds?: number;
     readonly maxSeconds?: number;
@@ -305,7 +314,7 @@ export class ProviderRegistry {
   private readonly speechRoutes = new Map<string, SpeechGenerator>();
   private readonly musicRoutes = new Map<string, MusicGenerator>();
   private readonly reviewRoutes = new Map<string, SemanticGate>();
-
+  private readonly imageRoutes = new Map<string, ImageGenerator>();
   registerProvider<T>(descriptor: ProviderDescriptor, instance: T): this {
     this.descriptors.set(descriptor.id, descriptor);
 
@@ -324,6 +333,9 @@ export class ProviderRegistry {
           break;
         case "review":
           this.reviewRoutes.set(model, instance as unknown as SemanticGate);
+          break;
+        case "image":
+          this.imageRoutes.set(model, instance as unknown as ImageGenerator);
           break;
       }
     }
@@ -366,6 +378,31 @@ export class ProviderRegistry {
     }
     return this;
   }
+  registerImage(model: string, generator: ImageGenerator, descriptor?: ProviderDescriptor): this {
+    this.imageRoutes.set(model, generator);
+    if (descriptor) {
+      this.descriptors.set(descriptor.id, descriptor);
+      this.modelToProvider.set(model, descriptor.id);
+    }
+    return this;
+  }
+
+  getImageGenerator(model: string): ImageGenerator {
+    const generator = this.imageRoutes.get(model);
+    if (!generator) {
+      throw new ModelUnavailableError("image", model);
+    }
+    return generator;
+  }
+
+  hasImageModel(model: string): boolean {
+    return this.imageRoutes.has(model);
+  }
+
+  listImageModels(): readonly string[] {
+    return Array.from(this.imageRoutes.keys());
+  }
+
 
   getVideoGenerator(model: string): VideoGenerator {
     const generator = this.videoRoutes.get(model);
@@ -522,7 +559,7 @@ export function createDefaultRegistry(defaults: RegistryDefaults = {}): Provider
   registry.registerProvider(FIXTURE_SPEECH_DESCRIPTOR, new FixtureSpeechGenerator());
   registry.registerProvider(FIXTURE_MUSIC_DESCRIPTOR, new FixtureMusicGenerator());
   registry.registerProvider(FIXTURE_REVIEW_DESCRIPTOR, new FixtureSemanticGate());
-
+  registry.registerProvider(FIXTURE_IMAGE_DESCRIPTOR, new FixtureImageGenerator());
   // 2. Video generators
   registry.registerProvider(KIE_VIDEO_DESCRIPTOR, new KieVideoGenerator());
   registry.registerProvider(KLING_VIDEO_DESCRIPTOR, new LazyKlingElementsVideoGenerator());
@@ -538,8 +575,14 @@ export function createDefaultRegistry(defaults: RegistryDefaults = {}): Provider
   // 5. Semantic review gates
   registry.registerProvider(TWELVELABS_REVIEW_DESCRIPTOR, new LazyTwelveLabsSemanticGate());
   registry.registerProvider(GEMINI_REVIEW_DESCRIPTOR, new GeminiSemanticGate());
+  registry.registerProvider(OPENAI_REVIEW_DESCRIPTOR, new OpenAISemanticGate());
 
-  // 6. User overrides and custom providers
+  // 6. Image generators
+  registry.registerProvider(FAL_FLUX_DESCRIPTOR, new FalFluxImageGenerator());
+  registry.registerProvider(OPENAI_IMAGE_DESCRIPTOR, new OpenAIImageGenerator());
+  registry.registerProvider(REPLICATE_FLUX_DESCRIPTOR, new ReplicateFluxImageGenerator());
+
+  // 7. User overrides and custom providers
   if (defaults.providers) {
     for (const provider of defaults.providers) {
       registry.registerProvider(provider.descriptor, provider.instance);
