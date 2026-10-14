@@ -148,6 +148,80 @@ export class MemoryGcsStorageDriver implements GcsStorageDriver {
 }
 
 /**
+ * Local filesystem-backed storage driver for offline execution and CLI dry runs.
+ */
+export class FileSystemGcsStorageDriver implements GcsStorageDriver {
+  readonly baseDir: string;
+  private generationCounter = 1;
+
+  constructor(baseDir: string) {
+    this.baseDir = path.resolve(baseDir);
+  }
+  async download(bucket: string, objectPath: string): Promise<{ bytes: Uint8Array; metadata: GcsObjectMetadata } | null> {
+    const localPath = path.join(this.baseDir, bucket, objectPath.replace(/^\/+/, ""));
+    try {
+      const bytes = await fs.promises.readFile(localPath);
+      const st = await fs.promises.stat(localPath);
+      return {
+        bytes: new Uint8Array(bytes),
+        metadata: {
+          size: st.size,
+          generation: this.generationCounter,
+          updated: st.mtime.toISOString(),
+        },
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  async downloadToFile(bucket: string, objectPath: string, localPath: string): Promise<GcsObjectMetadata | null> {
+    const res = await this.download(bucket, objectPath);
+    if (!res) return null;
+    await fs.promises.mkdir(path.dirname(localPath), { recursive: true });
+    await fs.promises.writeFile(localPath, res.bytes);
+    return res.metadata;
+  }
+
+  async upload(bucket: string, objectPath: string, data: Uint8Array | string, options?: GcsUploadOptions): Promise<{ generation: number }> {
+    const localPath = path.join(this.baseDir, bucket, objectPath.replace(/^\/+/, ""));
+    await fs.promises.mkdir(path.dirname(localPath), { recursive: true });
+    const bytes = typeof data === "string" ? Buffer.from(data, "utf8") : Buffer.from(data);
+    await fs.promises.writeFile(localPath, bytes);
+    return { generation: ++this.generationCounter };
+  }
+
+  async uploadFile(bucket: string, objectPath: string, localFilePath: string, options?: GcsUploadOptions): Promise<{ generation: number }> {
+    const bytes = await fs.promises.readFile(localFilePath);
+    return this.upload(bucket, objectPath, bytes, options);
+  }
+
+  async stat(bucket: string, objectPath: string): Promise<GcsObjectMetadata | null> {
+    const localPath = path.join(this.baseDir, bucket, objectPath.replace(/^\/+/, ""));
+    try {
+      const st = await fs.promises.stat(localPath);
+      return {
+        size: st.size,
+        generation: this.generationCounter,
+        updated: st.mtime.toISOString(),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  async delete(bucket: string, objectPath: string): Promise<boolean> {
+    const localPath = path.join(this.baseDir, bucket, objectPath.replace(/^\/+/, ""));
+    try {
+      await fs.promises.unlink(localPath);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+}
+
+/**
  * Production GCS driver backed by @google-cloud/storage.
  */
 export class CloudGcsStorageDriver implements GcsStorageDriver {

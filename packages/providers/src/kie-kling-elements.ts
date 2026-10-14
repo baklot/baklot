@@ -1,4 +1,5 @@
 import type { ArtifactDigest } from "../../core/src/domain.ts";
+import { MissingReferenceImageError } from "./kie-errors.ts";
 import type {
   ArtifactStore,
   BoundElement,
@@ -8,6 +9,7 @@ import type {
   TemporaryAssetHost,
   VideoGenerator,
 } from "../../core/src/ports.ts";
+import type { ProviderDescriptor } from "./registry.ts";
 import { KieError, kieVideoMaxCostCents, type KieConfig } from "./kie.ts";
 import { KieJobClient } from "./kie-job.ts";
 
@@ -22,20 +24,40 @@ export const KLING_ELEMENT_MENTION_CHAR_COST = 37;
 export const KLING_MIN_SHOT_SECONDS = 3;
 export const KLING_MAX_SHOT_SECONDS = 15;
 
+export const KLING_VIDEO_DESCRIPTOR: ProviderDescriptor = {
+  id: "kie-kling-elements",
+  label: "KIE Kling Elements Video Generator",
+  capability: "video",
+  models: [KLING_MODEL],
+  credential: {
+    envVar: "KIE_API_KEY",
+    required: true,
+  },
+  capabilities: {
+    textToVideo: true,
+    imageToVideo: true,
+    startFrameConditioning: true,
+    endFrameConditioning: true,
+    elementBinding: true,
+    stockRetrieval: false,
+    lipSync: false,
+    durationLimits: {
+      minSeconds: KLING_MIN_SHOT_SECONDS,
+      maxSeconds: KLING_MAX_SHOT_SECONDS,
+    },
+    resolutionLimits: {
+      maxWidth: 3840,
+      maxHeight: 2160,
+      supportedResolutions: ["720p", "1080p", "4K"],
+      supportedAspectRatios: ["16:9", "9:16", "1:1"],
+    },
+  },
+};
+
 interface ArtifactWithMetadata {
   readonly metadata?: Readonly<Record<string, unknown>>;
 }
 
-export class MissingReferenceImageError extends Error {
-  readonly code = "MISSING_REFERENCE_IMAGE";
-
-  constructor(
-    message = "KieKlingElementsGenerator requires referenceImages[0] or settings.first_frame_url / settings.image_urls for image-to-video generation"
-  ) {
-    super(message);
-    this.name = "MissingReferenceImageError";
-  }
-}
 
 export class KlingElementCountError extends Error {
   readonly code = "KLING_ELEMENT_COUNT_EXCEEDED";
@@ -430,7 +452,9 @@ export class KieKlingElementsGenerator implements VideoGenerator {
     }
 
     if (!firstFrameUrl) {
-      throw new MissingReferenceImageError();
+      throw new MissingReferenceImageError(
+        "KieKlingElementsGenerator requires referenceImages[0] or settings.first_frame_url / settings.image_urls for image-to-video generation",
+      );
     }
 
     let lastFrameUrl: string | undefined;
@@ -543,3 +567,5 @@ export class KieKlingElementsGenerator implements VideoGenerator {
     return await this.client.cancel(providerJobId);
   }
 }
+
+export { MissingReferenceImageError };

@@ -9,6 +9,7 @@ import type {
   Submission,
   VideoGenerator,
 } from "../../core/src/ports.ts";
+import type { ProviderDescriptor } from "./registry.ts";
 
 export class PexelsError extends Error {
   readonly status: number;
@@ -47,6 +48,26 @@ export interface LicensedStockAsset {
 
 export const PEXELS_LICENSE_TERMS =
   "Pexels License: All photos and videos on Pexels are free to use for commercial and non-commercial purposes. Modification is allowed. Attribution is appreciated.";
+
+export const PEXELS_VIDEO_DESCRIPTOR: ProviderDescriptor = {
+  id: "pexels-stock",
+  label: "Pexels Stock Video Generator",
+  capability: "video",
+  models: ["pexels/stock"],
+  credential: {
+    envVar: "PEXELS_API_KEY",
+    required: true,
+  },
+  capabilities: {
+    stockRetrieval: true,
+    textToVideo: false,
+    imageToVideo: false,
+    startFrameConditioning: false,
+    endFrameConditioning: false,
+    elementBinding: false,
+    lipSync: false,
+  },
+};
 
 function getFfmpegBin(): string {
   if (process.env.FFMPEG_PATH) return process.env.FFMPEG_PATH;

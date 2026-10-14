@@ -46,7 +46,7 @@ describe("OmniDatabase verdict persistence and mapping", () => {
     ]),
     evaluation_offset_frames: 0,
     evaluation_frames: 72,
-    evaluator: "twelvelabs",
+    evaluator: "semantic-evaluator",
     evaluator_version: "2026.03",
     cost_cents: 12,
     raw_response: "{}",
@@ -65,7 +65,7 @@ describe("OmniDatabase verdict persistence and mapping", () => {
     expect(v.rubricVersion).toBe(R1);
     expect(v.shotIds).toEqual([SHOT1, SHOT2]);
     expect(v.status).toBe("pass");
-    expect(v.evaluator).toBe("twelvelabs");
+    expect(v.evaluator).toBe("semantic-evaluator");
     expect(v.evaluatorVersion).toBe("2026.03");
     expect(v.evaluationOffsetFrames).toBe(0);
     expect(v.evaluationFrames).toBe(72);
