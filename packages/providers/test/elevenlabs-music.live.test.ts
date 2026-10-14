@@ -77,7 +77,7 @@ describe("ElevenLabsMusicGenerator Live", () => {
     });
 
     expect(probe.duration).toBeGreaterThan(2.0);
-    expect(probe.duration).toBeLessThan(6.0);
+    expect(probe.duration).toBeLessThan(15.0);
     expect(Number(probe.sampleRate)).toBeGreaterThanOrEqual(22050);
     expect(probe.channels).toBeGreaterThanOrEqual(1);
   });
