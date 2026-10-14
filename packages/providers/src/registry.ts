@@ -44,6 +44,26 @@ import {
 } from "./gemini.ts";
 import { TwelveLabsSemanticGate } from "../../gates/src/twelvelabs.ts";
 import { TWELVELABS_REVIEW_DESCRIPTOR } from "./twelvelabs.ts";
+import {
+  FalVideoGenerator,
+  FAL_VIDEO_DESCRIPTOR,
+} from "./fal-video.ts";
+import {
+  ReplicateVideoGenerator,
+  REPLICATE_VIDEO_DESCRIPTOR,
+} from "./replicate-video.ts";
+import {
+  LumaVideoGenerator,
+  LUMA_VIDEO_DESCRIPTOR,
+} from "./luma-video.ts";
+import {
+  MinimaxVideoGenerator,
+  MINIMAX_VIDEO_DESCRIPTOR,
+} from "./minimax-video.ts";
+import {
+  RunwayVideoGenerator,
+  RUNWAY_VIDEO_DESCRIPTOR,
+} from "./runway-video.ts";
 
 export type ProviderCapability = "video" | "speech" | "music" | "review";
 
@@ -94,6 +114,7 @@ export interface ProviderDescriptor {
   readonly models: readonly string[];
   readonly credential: ProviderCredentialDescriptor | string;
   readonly capabilities?: ProviderCapabilitySet | undefined;
+  readonly modelCapabilities?: Readonly<Record<string, ProviderCapabilitySet>> | undefined;
 }
 
 export interface RegisteredProvider<T = unknown> {
@@ -223,7 +244,8 @@ export function checkShotCapabilities(
     requiredCaps.push("stock-retrieval");
   }
 
-  const caps = provider.capabilities;
+  const shotModel = String(contract["model"] ?? shot["model"] ?? "");
+  const caps = (shotModel && provider.modelCapabilities?.[shotModel]) || provider.capabilities;
   for (const cap of requiredCaps) {
     const norm = cap.toLowerCase().replace(/[-_\s]/g, "");
     let declared = false;
@@ -528,6 +550,11 @@ export function createDefaultRegistry(defaults: RegistryDefaults = {}): Provider
   registry.registerProvider(KLING_VIDEO_DESCRIPTOR, new LazyKlingElementsVideoGenerator());
   registry.registerProvider(PEXELS_VIDEO_DESCRIPTOR, new PexelsVideoGenerator());
   registry.registerProvider(GEMINI_VIDEO_DESCRIPTOR, new GeminiVideoGenerator());
+  registry.registerProvider(FAL_VIDEO_DESCRIPTOR, new FalVideoGenerator());
+  registry.registerProvider(REPLICATE_VIDEO_DESCRIPTOR, new ReplicateVideoGenerator());
+  registry.registerProvider(LUMA_VIDEO_DESCRIPTOR, new LumaVideoGenerator());
+  registry.registerProvider(MINIMAX_VIDEO_DESCRIPTOR, new MinimaxVideoGenerator());
+  registry.registerProvider(RUNWAY_VIDEO_DESCRIPTOR, new RunwayVideoGenerator());
 
   // 3. Speech generators
   registry.registerProvider(ELEVENLABS_SPEECH_DESCRIPTOR, new ElevenLabsSpeechGenerator());

@@ -25,6 +25,15 @@ describe("ProviderRegistry", () => {
     expect(registry.hasVideoModel("veo-2.0-generate-001")).toBe(true);
     expect(registry.hasVideoModel("veo-3.0-generate-preview")).toBe(true);
     expect(registry.hasVideoModel("kling-3.0/video")).toBe(true);
+    expect(registry.hasVideoModel("fal-ai/ltx-video")).toBe(true);
+    expect(registry.hasVideoModel("fal-ai/luma-dream-machine/image-to-video")).toBe(true);
+    expect(registry.hasVideoModel("fal-ai/fast-svd/text-to-video")).toBe(true);
+    expect(registry.hasVideoModel("minimax/video-01")).toBe(true);
+    expect(registry.hasVideoModel("luma/ray-2-720p")).toBe(true);
+    expect(registry.hasVideoModel("lightricks/ltx-video")).toBe(true);
+    expect(registry.hasVideoModel("luma/dream-machine")).toBe(true);
+    expect(registry.hasVideoModel("video-01")).toBe(true);
+    expect(registry.hasVideoModel("gen3a_turbo")).toBe(true);
     // Speech models
     expect(registry.hasSpeechModel("fixture-speech")).toBe(true);
     expect(registry.hasSpeechModel("elevenlabs")).toBe(true);
@@ -61,6 +70,21 @@ describe("ProviderRegistry", () => {
 
     const geminiVid = registry.getVideoGenerator("veo-2.0-generate-001");
     expect(geminiVid.id).toBe("gemini-video");
+
+    const falVid = registry.getVideoGenerator("fal-ai/ltx-video");
+    expect(falVid.id).toBe("fal-video");
+
+    const repVid = registry.getVideoGenerator("minimax/video-01");
+    expect(repVid.id).toBe("replicate-video");
+
+    const lumaVid = registry.getVideoGenerator("luma/dream-machine");
+    expect(lumaVid.id).toBe("luma-video");
+
+    const minimaxVid = registry.getVideoGenerator("video-01");
+    expect(minimaxVid.id).toBe("minimax-video");
+
+    const runwayVid = registry.getVideoGenerator("gen3a_turbo");
+    expect(runwayVid.id).toBe("runway-video");
 
     const defaultReview = registry.getReviewGate();
     expect(defaultReview.id).toBe("twelvelabs-pegasus");
@@ -156,6 +180,11 @@ describe("ProviderRegistry", () => {
     expect(videoProviders.map((p) => p.id)).toContain("kie-video");
     expect(videoProviders.map((p) => p.id)).toContain("pexels-stock");
     expect(videoProviders.map((p) => p.id)).toContain("fixture-video");
+    expect(videoProviders.map((p) => p.id)).toContain("fal-video");
+    expect(videoProviders.map((p) => p.id)).toContain("replicate-video");
+    expect(videoProviders.map((p) => p.id)).toContain("luma-video");
+    expect(videoProviders.map((p) => p.id)).toContain("minimax-video");
+    expect(videoProviders.map((p) => p.id)).toContain("runway-video");
 
     const reviewProviders = registry.listProviders("review");
     expect(reviewProviders.map((p) => p.id)).toContain("twelvelabs-pegasus");
