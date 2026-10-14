@@ -14,10 +14,11 @@ import { FileSystemArtifactStore } from "../../core/src/store.ts";
 import type {
   ArtifactDigest,
   ShotContract,
+  ShotGateReport,
   ShotId,
   SceneId,
   DepartmentId,
-} from "../../core/src/domain.ts";
+} from "../../core/src/index.ts";
 
 function createDummyContract(id: string): ShotContract {
   return {
@@ -244,5 +245,62 @@ describe("UnitManifest", () => {
     };
 
     expect(resolveManifest(manifest, store)).rejects.toThrow(/drifted/);
+  });
+
+  it("writes and reads back a manifest carrying ShotGateReport", async () => {
+    const sampleReport: ShotGateReport = {
+      shotId: "shot-01" as ShotId,
+      artifactDigest: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" as ArtifactDigest,
+      measuresDigest: "sha256:meas01" as ArtifactDigest,
+      window: null,
+      decision: "accepted",
+      outcomes: [
+        {
+          gate: "technical",
+          status: "pass",
+          decides: true,
+          causes: [],
+          failures: [],
+          citations: [],
+          configDigest: null,
+          reportDigest: null,
+          costCents: 0,
+        },
+      ],
+      arming: [],
+      corrections: [],
+      reviewStripDigest: "sha256:strip01" as ArtifactDigest,
+      costCents: 0,
+    };
+
+    const manifestPath = path.join(tmpDir, "manifest-with-report.json");
+    const manifest: UnitManifest = {
+      version: "1.0.0",
+      target: { fps: 24, width: 1920, height: 1080 },
+      shots: [
+        {
+          id: "shot-01" as ShotId,
+          contract: createDummyContract("shot-01"),
+          asset: {
+            digest: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" as ArtifactDigest,
+            mediaType: "video/mp4",
+            durationFrames: 120,
+            width: 1920,
+            height: 1080,
+            fps: 24,
+          },
+          gateReport: sampleReport,
+        },
+      ],
+      gateReports: [sampleReport],
+    };
+
+    await writeManifest(manifestPath, manifest);
+    const read = await readManifest(manifestPath);
+    expect(read.shots[0]?.gateReport).toBeDefined();
+    expect(read.shots[0]?.gateReport?.decision).toBe("accepted");
+    expect(read.shots[0]?.gateReport?.reviewStripDigest).toBe("sha256:strip01" as ArtifactDigest);
+    expect(read.gateReports?.length).toBe(1);
+    expect(read.gateReports?.[0]?.shotId).toBe("shot-01" as ShotId);
   });
 });
