@@ -60,6 +60,16 @@ export function isProvenByControls(
   return false;
 }
 
+export interface GateControlManifest {
+  readonly schemaVersion: number;
+  readonly gate: Exclude<GateId, "human">;
+  readonly controls: readonly GateControl[];
+}
+
+export function defaultControlsRegistryDir(): string {
+  return path.resolve(process.cwd(), "manifests/gate-controls");
+}
+
 /**
  * Loads gate controls from a directory of JSON manifests (defaults to
  * manifests/gate-controls). A missing directory proves nothing, so every
@@ -68,29 +78,64 @@ export function isProvenByControls(
  * read as a smaller one.
  */
 export function loadControlsRegistry(
-  registryDir: string = path.resolve(process.cwd(), "manifests/gate-controls"),
+  registryDir: string = defaultControlsRegistryDir(),
 ): readonly GateControl[] {
+  const manifests = loadControlsManifests(registryDir);
+  const controls: GateControl[] = [];
+  for (const manifest of manifests) {
+    controls.push(...manifest.controls);
+  }
+  return controls;
+}
+
+/**
+ * Loads and returns all valid gate control manifests from a registry directory.
+ * Throws naming the file if any JSON manifest is unreadable or malformed.
+ */
+export function loadControlsManifests(
+  registryDir: string = defaultControlsRegistryDir(),
+): readonly GateControlManifest[] {
   if (!fs.existsSync(registryDir)) {
     return [];
   }
-  const controls: GateControl[] = [];
+  const manifests: GateControlManifest[] = [];
   for (const entry of fs.readdirSync(registryDir).sort()) {
     if (!entry.endsWith(".json")) continue;
     const fullPath = path.join(registryDir, entry);
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(fs.readFileSync(fullPath, "utf-8"));
-    } catch (err) {
-      throw new Error(`gate-controls registry ${fullPath}: ${err instanceof Error ? err.message : String(err)}`);
-    }
-    if (parsed === null || typeof parsed !== "object" || !("controls" in parsed) || !Array.isArray(parsed.controls)) {
-      throw new Error(`gate-controls registry ${fullPath}: expected an object with a controls array`);
-    }
-    // Entries keep the core GateControl shape; the controls runner validates each one before it runs.
-    const entries: readonly GateControl[] = parsed.controls;
-    controls.push(...entries);
+    manifests.push(loadControlManifestFile(fullPath));
   }
-  return controls;
+  return manifests;
+}
+
+/**
+ * Loads a single manifest file and validates its outer shape.
+ * Throws naming the file if unreadable or malformed.
+ */
+export function loadControlManifestFile(filePath: string): GateControlManifest {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(fs.readFileSync(filePath, "utf-8"));
+  } catch (err) {
+    throw new Error(`gate-controls registry ${filePath}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  if (parsed === null || typeof parsed !== "object") {
+    throw new Error(`gate-controls registry ${filePath}: expected a JSON object`);
+  }
+  const rec = parsed as Record<string, unknown>;
+  if (typeof rec["schemaVersion"] !== "number") {
+    throw new Error(`gate-controls registry ${filePath}: missing or invalid numeric schemaVersion`);
+  }
+  if (typeof rec["gate"] !== "string" || rec["gate"] === "human" || !(rec["gate"] in GATE_MEASURES)) {
+    throw new Error(`gate-controls registry ${filePath}: missing or invalid gate "${String(rec["gate"])}"`);
+  }
+  if (!Array.isArray(rec["controls"])) {
+    throw new Error(`gate-controls registry ${filePath}: expected an object with a controls array`);
+  }
+  return {
+    schemaVersion: rec["schemaVersion"],
+    gate: rec["gate"] as Exclude<GateId, "human">,
+    controls: rec["controls"] as readonly GateControl[],
+  };
 }
 
 /**
