@@ -1,4 +1,5 @@
 import type { ArtifactDigest } from "../../core/src/domain.ts";
+import { MissingReferenceImageError } from "./kie-errors.ts";
 import type {
   ArtifactStore,
   BoundElement,
@@ -57,16 +58,6 @@ interface ArtifactWithMetadata {
   readonly metadata?: Readonly<Record<string, unknown>>;
 }
 
-export class MissingReferenceImageError extends Error {
-  readonly code = "MISSING_REFERENCE_IMAGE";
-
-  constructor(
-    message = "KieKlingElementsGenerator requires referenceImages[0] or settings.first_frame_url / settings.image_urls for image-to-video generation"
-  ) {
-    super(message);
-    this.name = "MissingReferenceImageError";
-  }
-}
 
 export class KlingElementCountError extends Error {
   readonly code = "KLING_ELEMENT_COUNT_EXCEEDED";
@@ -461,7 +452,9 @@ export class KieKlingElementsGenerator implements VideoGenerator {
     }
 
     if (!firstFrameUrl) {
-      throw new MissingReferenceImageError();
+      throw new MissingReferenceImageError(
+        "KieKlingElementsGenerator requires referenceImages[0] or settings.first_frame_url / settings.image_urls for image-to-video generation",
+      );
     }
 
     let lastFrameUrl: string | undefined;
@@ -574,3 +567,5 @@ export class KieKlingElementsGenerator implements VideoGenerator {
     return await this.client.cancel(providerJobId);
   }
 }
+
+export { MissingReferenceImageError };

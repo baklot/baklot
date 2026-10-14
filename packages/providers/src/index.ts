@@ -165,11 +165,62 @@ export {
   type OpenAIImageConfig,
 } from "./openai-image.ts";
 
-
-
 export {
   OpenAISemanticGate,
   OPENAI_REVIEW_DESCRIPTOR,
   OpenAIReviewError,
   type OpenAIVisionConfig,
 } from "./openai-vision.ts";
+
+// FalError and ReplicateError are each defined once, in fal.ts and replicate.ts,
+// and the video modules import them. The barrel exports each name from exactly
+// one module so a second definition cannot reappear unnoticed.
+export {
+  FalVideoGenerator,
+  FAL_VIDEO_DESCRIPTOR,
+  FAL_VIDEO_MODELS,
+  FAL_VIDEO_MODEL_CAPABILITIES,
+  falVideoMaxCostCents,
+  type FalVideoConfig,
+  type FalVideoModel,
+} from "./fal-video.ts";
+
+export {
+  ReplicateVideoGenerator,
+  REPLICATE_VIDEO_DESCRIPTOR,
+  REPLICATE_VIDEO_MODELS,
+  REPLICATE_VIDEO_MODEL_CAPABILITIES,
+  replicateVideoMaxCostCents,
+  type ReplicateVideoConfig,
+  type ReplicateVideoModel,
+} from "./replicate-video.ts";
+
+export {
+  LumaVideoGenerator,
+  LumaError,
+  LUMA_VIDEO_DESCRIPTOR,
+  LUMA_VIDEO_MODELS,
+  lumaVideoMaxCostCents,
+  type LumaVideoConfig,
+  type LumaVideoModel,
+} from "./luma-video.ts";
+
+export {
+  MinimaxVideoGenerator,
+  MinimaxError,
+  MINIMAX_VIDEO_DESCRIPTOR,
+  MINIMAX_VIDEO_MODELS,
+  minimaxVideoMaxCostCents,
+  type MinimaxVideoConfig,
+  type MinimaxVideoModel,
+} from "./minimax-video.ts";
+
+export {
+  RunwayVideoGenerator,
+  RunwayError,
+  RUNWAY_VIDEO_DESCRIPTOR,
+  RUNWAY_VIDEO_MODELS,
+  runwayVideoMaxCostCents,
+  type RunwayVideoConfig,
+  type RunwayVideoModel,
+} from "./runway-video.ts";

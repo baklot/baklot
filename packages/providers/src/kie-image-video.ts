@@ -6,19 +6,10 @@ import type {
   TemporaryAssetHost,
   VideoGenerator,
 } from "../../core/src/ports.ts";
+import { MissingReferenceImageError } from "./kie-errors.ts";
 import { KieError, kieVideoMaxCostCents, type KieConfig } from "./kie.ts";
 import { KieJobClient } from "./kie-job.ts";
 
-export class MissingReferenceImageError extends Error {
-  readonly code = "MISSING_REFERENCE_IMAGE";
-
-  constructor(
-    message = "KieImageVideoGenerator requires referenceImages[0] for image-to-video generation; text-to-video fallback is prohibited"
-  ) {
-    super(message);
-    this.name = "MissingReferenceImageError";
-  }
-}
 
 export interface KieImageVideoConfig extends KieConfig {
   readonly host: TemporaryAssetHost;
@@ -165,3 +156,5 @@ export class KieImageVideoGenerator implements VideoGenerator {
     return await this.client.cancel(providerJobId);
   }
 }
+
+export { MissingReferenceImageError };
