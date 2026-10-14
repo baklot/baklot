@@ -14,8 +14,9 @@ import * as path from "node:path";
 import type {
   ArtifactDigest,
   ShotContract,
+  ShotGateReport,
   ShotId,
-} from "../../core/src/domain.ts";
+} from "../../core/src/index.ts";
 import type { ArtifactStore, StoredArtifact } from "../../core/src/ports.ts";
 
 export interface ManifestAsset {
@@ -32,6 +33,7 @@ export interface ManifestShot {
   readonly id: ShotId;
   readonly contract: ShotContract;
   readonly asset: ManifestAsset;
+  readonly gateReport?: ShotGateReport | undefined;
 }
 
 export interface UnitManifest {
@@ -42,6 +44,7 @@ export interface UnitManifest {
   readonly shots: readonly ManifestShot[];
   readonly auxiliaryAssets?: readonly ManifestAsset[] | undefined;
   readonly metadata?: Readonly<Record<string, unknown>> | undefined;
+  readonly gateReports?: readonly ShotGateReport[] | undefined;
 }
 
 export interface ManifestVerificationIssue {
@@ -71,6 +74,7 @@ export interface ResolvedManifestShot {
   readonly id: ShotId;
   readonly contract: ShotContract;
   readonly asset: ResolvedManifestAsset;
+  readonly gateReport?: ShotGateReport | undefined;
 }
 
 export interface ResolvedManifest {
@@ -215,6 +219,7 @@ export async function resolveManifest(
     id: shot.id,
     contract: shot.contract,
     asset: resolvedAssets.get(shot.asset.digest)!,
+    ...(shot.gateReport ? { gateReport: shot.gateReport } : {}),
   }));
 
   return {
@@ -278,11 +283,17 @@ export async function readManifest(filePath: string): Promise<UnitManifest> {
     version: typeof manifest.version === "string" ? manifest.version : "1.0.0",
     target: manifest.target,
     ...(manifest.unitSlug ? { unitSlug: manifest.unitSlug } : {}),
-    shots: manifest.shots as ManifestShot[],
+    shots: (manifest.shots as Array<ManifestShot & Record<string, unknown>>).map((s) => ({
+      id: s.id,
+      contract: s.contract,
+      asset: s.asset,
+      ...(s.gateReport ? { gateReport: s.gateReport as ShotGateReport } : {}),
+    })),
     ...(manifest.auxiliaryAssets
       ? { auxiliaryAssets: manifest.auxiliaryAssets as ManifestAsset[] }
       : {}),
     ...(manifest.metadata ? { metadata: manifest.metadata } : {}),
+    ...(manifest.gateReports ? { gateReports: manifest.gateReports as ShotGateReport[] } : {}),
   };
 }
 
