@@ -2,6 +2,7 @@ import type { OmniDatabase } from "./db.ts";
 import { type GcsStorageDriver, CloudGcsStorageDriver } from "./gcs-driver.ts";
 import type { ShotConformanceRecord } from "./domain.ts";
 export type ProductionStage = "intent" | "produce" | "deliver" | "completed" | "failed";
+export type JobStatus = "running" | "completed" | "failed" | "awaiting_approval";
 
 export interface ShotCheckSummary {
   readonly department: string;
@@ -18,6 +19,9 @@ export interface ShotVerdictSummary {
   readonly status: "pass" | "reject" | "inconclusive" | "pending";
   readonly checks: readonly ShotCheckSummary[];
   readonly conformance?: ShotConformanceRecord | null | undefined;
+  readonly candidateDigest?: string | null | undefined;
+  readonly reviewStripDigest?: string | null | undefined;
+  readonly holdReasons?: readonly string[] | undefined;
 }
 
 export interface JobStatusDocument {
@@ -25,13 +29,14 @@ export interface JobStatusDocument {
   readonly accountId: string;
   readonly productionId: string;
   readonly stage: ProductionStage;
-  readonly status: "running" | "completed" | "failed";
+  readonly status: JobStatus;
   readonly shotVerdicts: readonly ShotVerdictSummary[];
   readonly totalSpentCents: number;
   readonly spendCapCents: number;
   readonly updatedAt: string;
   readonly artifactDigest?: string | undefined;
   readonly error?: string | undefined;
+  readonly reviewUrl?: string | undefined;
 }
 
 export interface BuildJobStatusOptions {
@@ -39,9 +44,10 @@ export interface BuildJobStatusOptions {
   readonly jobId: string;
   readonly productionId: string;
   readonly stage: ProductionStage;
-  readonly status?: "running" | "completed" | "failed" | undefined;
+  readonly status?: JobStatus | undefined;
   readonly artifactDigest?: string | undefined;
   readonly error?: string | undefined;
+  readonly reviewUrl?: string | undefined;
   readonly now?: Date | undefined;
 }
 
@@ -93,26 +99,84 @@ export function buildJobStatus(db: OmniDatabase, options: BuildJobStatusOptions)
   for (const s of shotRows) {
     let verdictStatus: "pass" | "reject" | "inconclusive" | "pending" = "pending";
     const checks: ShotCheckSummary[] = [];
+    let candidateDigest: string | null = null;
+    let reviewStripDigest: string | null = null;
+    let holdReasons: string[] | undefined = undefined;
 
-    if (s.selected_digest) {
-      const verdicts = db.getVerdictsForArtifact(s.selected_digest);
-      const v = verdicts[0];
-      if (v) {
-        verdictStatus = v.status;
-        for (const c of v.checks) {
-          checks.push({
-            department: c.department,
-            result: c.result,
-            reason: c.reason,
-          });
+    try {
+      const candidateRow = db.db
+        .query<{ digest: string }, [string]>(
+          "SELECT digest FROM candidate WHERE shot_id = ? ORDER BY attempt DESC LIMIT 1"
+        )
+        .get(s.id);
+      if (candidateRow?.digest) {
+        candidateDigest = candidateRow.digest;
+      }
+    } catch {
+      // Candidate table may not exist in lightweight schemas
+    }
+
+    const digestToLookup = s.selected_digest ?? candidateDigest;
+    if (digestToLookup) {
+      try {
+        const vRow = db.db
+          .query<{ status: string; checks: string; raw_response: string | null }, [string]>(
+            "SELECT status, checks, raw_response FROM verdict WHERE artifact_digest = ? ORDER BY created_at DESC LIMIT 1"
+          )
+          .get(digestToLookup);
+        if (vRow) {
+          verdictStatus = vRow.status as "pass" | "reject" | "inconclusive";
+          try {
+            const parsedChecks = JSON.parse(vRow.checks);
+            if (Array.isArray(parsedChecks)) {
+              for (const c of parsedChecks) {
+                checks.push({
+                  department: c.department,
+                  result: c.result,
+                  reason: c.reason,
+                });
+              }
+            }
+          } catch {}
+          if (vRow.raw_response) {
+            try {
+              const raw = JSON.parse(vRow.raw_response);
+              if (raw && typeof raw === "object") {
+                if (typeof raw.reviewStripDigest === "string") {
+                  reviewStripDigest = raw.reviewStripDigest;
+                }
+                if (Array.isArray(raw.holdReasons)) {
+                  holdReasons = raw.holdReasons as string[];
+                }
+              }
+            } catch {}
+          }
+        } else {
+          verdictStatus = s.state === "accepted" ? "pass" : "pending";
         }
-      } else {
-        verdictStatus = s.state === "accepted" ? "pass" : "pending";
+      } catch {
+        const verdicts = db.getVerdictsForArtifact(digestToLookup);
+        const v = verdicts[0];
+        if (v) {
+          verdictStatus = v.status;
+          for (const c of v.checks) {
+            checks.push({
+              department: c.department,
+              result: c.result,
+              reason: c.reason,
+            });
+          }
+        } else {
+          verdictStatus = s.state === "accepted" ? "pass" : "pending";
+        }
       }
     } else if (s.state === "rejected") {
       verdictStatus = "reject";
     }
 
+    if (s.state === "held" && verdictStatus === "pending") {
+      verdictStatus = "inconclusive";
+    }
     let conformanceRecord: ShotConformanceRecord | null = null;
     if (s.conformance) {
       try {
@@ -131,6 +195,9 @@ export function buildJobStatus(db: OmniDatabase, options: BuildJobStatusOptions)
       status: verdictStatus,
       checks,
       conformance: conformanceRecord,
+      ...(candidateDigest ? { candidateDigest } : {}),
+      ...(reviewStripDigest ? { reviewStripDigest } : {}),
+      ...(holdReasons && holdReasons.length > 0 ? { holdReasons } : {}),
     });
   }
 
@@ -174,6 +241,7 @@ export function buildJobStatus(db: OmniDatabase, options: BuildJobStatusOptions)
     spendCapCents,
     updatedAt: now.toISOString(),
     ...(artifactDigest ? { artifactDigest } : {}),
+    ...(options.reviewUrl ? { reviewUrl: options.reviewUrl } : {}),
     error: options.error,
   };
 }
