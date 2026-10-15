@@ -167,6 +167,7 @@ export class LocalRemotionChunkRenderer implements ChunkRenderer {
       serveUrl: context.serveUrl,
       id: context.compositionId,
       inputProps: context.inputProps as unknown as Record<string, unknown>,
+      timeoutInMilliseconds: 120000,
     });
 
     await renderMedia({
@@ -176,6 +177,7 @@ export class LocalRemotionChunkRenderer implements ChunkRenderer {
       outputLocation: chunk.outputFilePath,
       inputProps: context.inputProps as unknown as Record<string, unknown>,
       frameRange: [chunk.startFrame, chunk.endFrame],
+      timeoutInMilliseconds: 120000,
     });
 
     // Immediate check of this chunk's output
