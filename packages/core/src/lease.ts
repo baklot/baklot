@@ -329,13 +329,13 @@ export class AccountStateLease {
         }
         active = false;
 
+        runLock.release(innerLockHandle);
+
         try {
           await handle.writeBack();
         } catch (err) {
           console.error(`Failed to write back account database for ${accountId}:`, err);
         }
-
-        runLock.release(innerLockHandle);
 
         const releasedRecord: AccountLeaseRecord = {
           accountId,
