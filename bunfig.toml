@@ -1,3 +1,2 @@
 [test]
-preload = ["./packages/core/test/setup.ts"]
 pathIgnorePatterns = ["**/*.live.test.ts"]

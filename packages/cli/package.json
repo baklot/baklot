@@ -15,6 +15,6 @@
     "remotion": "4.0.522"
   },
   "scripts": {
-    "test": "bun test"
+    "test": "bun run ../../scripts/run-deterministic-tests.ts"
   }
 }
