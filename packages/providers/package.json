@@ -10,6 +10,6 @@
     "./kie-lipsync": "./src/kie-lipsync.ts"
   },
   "scripts": {
-    "test": "bun test"
+    "test": "bun run ../../scripts/run-deterministic-tests.ts"
   }
 }
