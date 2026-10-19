@@ -15,3 +15,5 @@ store/
 __pycache__/
 *.pyc
 site/dist
+.tmp/
+**/.tmp/
