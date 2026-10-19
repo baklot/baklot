@@ -150,18 +150,32 @@ export function buildAtlas3DPayload(input: Atlas3DInput): Record<string, unknown
   }
 }
 
+function findGlbRecursive(dir: string): string | undefined {
+  const entries = readdirSync(dir, { withFileTypes: true });
+  for (const entry of entries) {
+    const fullPath = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      const nested = findGlbRecursive(fullPath);
+      if (nested) return nested;
+    } else if (entry.name.toLowerCase().endsWith(".glb")) {
+      return fullPath;
+    }
+  }
+  return undefined;
+}
+
 export function extractGlbFromZip(zipBytes: Uint8Array): Uint8Array {
   const dir = mkdtempSync(join(tmpdir(), "atlas3d-unzip-"));
   const zipPath = join(dir, "archive.zip");
   try {
     writeFileSync(zipPath, zipBytes);
     execFileSync("/usr/bin/unzip", ["-q", zipPath, "-d", dir]);
-    const files = readdirSync(dir);
-    const glbFile = files.find((f) => f.toLowerCase().endsWith(".glb"));
+    const glbFile = findGlbRecursive(dir);
     if (!glbFile) {
-      throw new AtlasError(500, "GLB_NOT_FOUND_IN_ZIP", `Zip archive did not contain a .glb file: ${files.join(", ")}`);
+      const allFiles = readdirSync(dir);
+      throw new AtlasError(500, "GLB_NOT_FOUND_IN_ZIP", `Zip archive did not contain a .glb file: ${allFiles.join(", ")}`);
     }
-    return new Uint8Array(readFileSync(join(dir, glbFile)));
+    return new Uint8Array(readFileSync(glbFile));
   } finally {
     try {
       rmSync(dir, { recursive: true, force: true });
@@ -274,7 +288,11 @@ export class Atlas3DClient {
     const dlBytes = new Uint8Array(await dlRes.arrayBuffer());
 
     let glbBytes: Uint8Array;
-    if (resultUrl.toLowerCase().endsWith(".zip") || input.model === "bytedance/seed3d-v2.0/image-to-3d") {
+    const isZip =
+      resultUrl.toLowerCase().endsWith(".zip") ||
+      input.model === "bytedance/seed3d-v2.0/image-to-3d" ||
+      (dlBytes.length >= 4 && dlBytes[0] === 0x50 && dlBytes[1] === 0x4b && dlBytes[2] === 0x03 && dlBytes[3] === 0x04);
+    if (isZip) {
       glbBytes = extractGlbFromZip(dlBytes);
     } else {
       glbBytes = dlBytes;

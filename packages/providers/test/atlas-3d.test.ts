@@ -1,8 +1,13 @@
 import { describe, expect, it } from "bun:test";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   ATLAS_3D_MODELS,
   Atlas3DClient,
   buildAtlas3DPayload,
+  extractGlbFromZip,
   validateAtlas3DInput,
   type Atlas3DInput,
   type Atlas3DModel,
@@ -97,12 +102,37 @@ describe("atlas-3d", () => {
     expect(payload.target_formats).toEqual(["glb"]);
   });
 
+  it("builds seed3d-v2.0 payload", () => {
+    const payload = buildAtlas3DPayload({
+      model: "bytedance/seed3d-v2.0/image-to-3d",
+      images: ["https://example.com/front.jpg"],
+    });
+    expect(payload.model).toBe("bytedance/seed3d-v2.0/image-to-3d");
+    expect(payload.image).toBe("https://example.com/front.jpg");
+    expect(payload.file_format).toBe("glb");
+  });
+
+  it("extracts glb from zip archive", () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "test-zip-create-"));
+    const dummyGlb = new Uint8Array([0x67, 0x6c, 0x54, 0x46, 0x02, 0x00, 0x00, 0x00, 0xaa, 0xbb]);
+    const glbPath = join(tempDir, "model.glb");
+    const zipPath = join(tempDir, "archive.zip");
+    try {
+      writeFileSync(glbPath, dummyGlb);
+      execFileSync("/usr/bin/zip", ["-j", zipPath, glbPath]);
+      const zipBytes = new Uint8Array(readFileSync(zipPath));
+      const extracted = extractGlbFromZip(zipBytes);
+      expect(extracted).toEqual(dummyGlb);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
   it("submits, polls, and generates model with Atlas3DClient", async () => {
     const calls: string[] = [];
     const fakeFetch: FetchFn = async (input, init) => {
       const urlStr = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       calls.push(urlStr);
-
       if (urlStr.includes("/generateImage")) {
         return new Response(
           JSON.stringify({
