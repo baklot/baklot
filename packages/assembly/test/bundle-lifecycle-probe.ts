@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { bundleInSubprocess, type BundleTiming } from "../src/bundle-subprocess.ts";
+import { bundleInSubprocess, type BundleSubprocessResult, type BundleTiming } from "../src/bundle-subprocess.ts";
 
 export interface ProbeFixture {
   readonly fixtureDir: string;
@@ -136,21 +136,22 @@ function assertProcessDead(pid: number): void {
 export async function runPendingCwdProbe(): Promise<void> {
   const initialCwd = process.cwd();
   const fixture = await createHoldingFixture();
+  const controller = new AbortController();
+  let bundlePromise: Promise<BundleSubprocessResult> | undefined;
 
   try {
-    const bundlePromise = bundleInSubprocess({
+    bundlePromise = bundleInSubprocess({
       entryPoint: fixture.entryPath,
       outDir: fixture.outDir,
+      signal: controller.signal,
     });
+    // Attach an immediate rejection handler without replacing the original promise
+    bundlePromise.catch(() => {});
 
     // Wait until child webpack loader announces it is actively holding compilation
     const readyPidStr = await waitForFile(fixture.readyFile);
-    const childPid = parseInt(readyPidStr, 10);
-    if (!Number.isFinite(childPid) || childPid <= 0 || childPid === process.pid) {
-      throw new Error(`Invalid child PID observed: ${readyPidStr}`);
-    }
 
-    // Sample cwd multiple times while compilation is held
+    // Sample cwd multiple times while compilation is held BEFORE validating reported PID
     const samples: string[] = [];
     for (let i = 0; i < 5; i++) {
       samples.push(process.cwd());
@@ -167,6 +168,12 @@ export async function runPendingCwdProbe(): Promise<void> {
       }
     }
 
+    // Validate reported PID AFTER asserting CWD invariant and before release
+    const childPid = parseInt(readyPidStr, 10);
+    if (!Number.isFinite(childPid) || childPid <= 0 || childPid === process.pid) {
+      throw new Error(`Invalid child PID observed: ${readyPidStr}`);
+    }
+
     // Release compilation
     await fs.writeFile(fixture.releaseFile, "release", "utf8");
     const result = await bundlePromise;
@@ -178,8 +185,13 @@ export async function runPendingCwdProbe(): Promise<void> {
       throw new Error("Missing bundle output index.html");
     }
   } finally {
-    // Ensure release file is written so child doesn't hang on unexpected error
+    // 1. Write the release file, absorbing release-write failure during cleanup
     await fs.writeFile(fixture.releaseFile, "release", "utf8").catch(() => {});
+    // 2. Abort the private controller
+    controller.abort();
+    // 3. Await the retained bundle promise, absorbing its cleanup-time rejection
+    await bundlePromise?.catch(() => {});
+    // 4. Delete the fixture
     await fixture.cleanup();
   }
 }
