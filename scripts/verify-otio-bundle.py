@@ -3,6 +3,9 @@
 
 Verification only. This is not a production dependency and it does not claim
 DaVinci Resolve will replay the dissolve the same way Backlot does.
+
+OTIO 0.18.1 exposes timeline and clip metadata as AnyDictionary. That type is a
+Mapping and is not a dict. clip.media_references is a method, not a dict property.
 """
 
 from __future__ import annotations
@@ -11,11 +14,13 @@ import argparse
 import json
 import sys
 import zipfile
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 
 REQUIRED_VERSION = "0.18.1"
 OTIOZ_VERSION_BYTES = b"1.0.0"
+NATIVE_ROLES = {"native", "native_speech", "nativespeech"}
 
 
 def fail(message: str) -> None:
@@ -68,18 +73,61 @@ def kind_name(track) -> str:
     return str(kind).lower()
 
 
+def is_mapping(value) -> bool:
+    # Observed on 0.18.1: type name AnyDictionary, isinstance(dict) is False,
+    # isinstance(Mapping) is True. The type-name check covers a binding that
+    # implements the mapping protocol without registering Mapping.
+    return isinstance(value, Mapping) or type(value).__name__ == "AnyDictionary"
+
+
+def is_sequence(value) -> bool:
+    if isinstance(value, (str, bytes, bytearray)):
+        return False
+    return isinstance(value, Sequence) or type(value).__name__ in {"AnyVector", "SerializableObjectVector"}
+
+
+def mapping_get(value, key: str, default=None):
+    if not is_mapping(value):
+        return default
+    try:
+        if hasattr(value, "get"):
+            found = value.get(key, default)
+            return default if found is None else found
+        return value[key]
+    except (KeyError, TypeError):
+        return default
+
+
+def mapping_items(value):
+    if not is_mapping(value):
+        return []
+    if hasattr(value, "items"):
+        return list(value.items())
+    return [(key, value[key]) for key in value]
+
+
 def target_urls(clip) -> list[str]:
     urls: list[str] = []
-    ref = getattr(clip, "media_reference", None)
-    url = getattr(ref, "target_url", None) if ref is not None else None
-    if isinstance(url, str) and url:
-        urls.append(url)
-    refs = getattr(clip, "media_references", None) or {}
-    if isinstance(refs, dict):
-        for item in refs.values():
-            item_url = getattr(item, "target_url", None)
-            if isinstance(item_url, str) and item_url and item_url not in urls:
-                urls.append(item_url)
+    active = getattr(clip, "media_reference", None)
+    if callable(active):
+        active = active()
+    active_url = getattr(active, "target_url", None) if active is not None else None
+    if isinstance(active_url, str) and active_url:
+        urls.append(active_url)
+
+    # 0.18.1: media_references is a method. Reading it as a dict property drops every URL.
+    refs = getattr(clip, "media_references", None)
+    if callable(refs):
+        refs = refs()
+    items = []
+    if is_mapping(refs):
+        items = list(refs.values()) if hasattr(refs, "values") else [refs[key] for key in refs]
+    elif is_sequence(refs):
+        items = list(refs)
+    for item in items:
+        item_url = getattr(item, "target_url", None)
+        if isinstance(item_url, str) and item_url and item_url not in urls:
+            urls.append(item_url)
     return urls
 
 
@@ -108,36 +156,100 @@ def clip_geometry(index: int, count: int, target: int, handle: int, dissolve: in
 def walk_metadata(value, needle: str) -> bool:
     if isinstance(value, str):
         return needle in value
-    if isinstance(value, dict):
-        return any(walk_metadata(item, needle) for item in value.values())
-    if isinstance(value, (list, tuple)):
+    if is_mapping(value):
+        return any(walk_metadata(item, needle) for _, item in mapping_items(value))
+    if is_sequence(value):
         return any(walk_metadata(item, needle) for item in value)
     return False
 
 
-def timeline_metadata(timeline) -> dict:
-    metadata = getattr(timeline, "metadata", None) or {}
-    backlot = metadata.get("backlot") if isinstance(metadata, dict) else None
-    if not isinstance(backlot, dict):
-        fail("Official parser did not retain metadata.backlot")
+def timeline_metadata(timeline):
+    metadata = getattr(timeline, "metadata", None)
+    if not is_mapping(metadata):
+        fail(
+            f"Official parser metadata is {type(metadata).__name__}, expected a mapping. "
+            "OTIO 0.18.1 uses AnyDictionary, which is not a dict."
+        )
+    backlot = mapping_get(metadata, "backlot")
+    if not is_mapping(backlot):
+        fail(
+            f"Official parser did not retain metadata.backlot as a mapping "
+            f"(got {type(backlot).__name__})"
+        )
     return backlot
+
+
+def clip_backlot(clip):
+    return mapping_get(getattr(clip, "metadata", None), "backlot")
+
+
+def clip_role(clip) -> str:
+    backlot = clip_backlot(clip)
+    if not is_mapping(backlot):
+        return ""
+    role = mapping_get(backlot, "role", mapping_get(backlot, "kind", ""))
+    return str(role).replace("-", "_").lower()
+
+
+def assert_native_speaker(audio_clips, speaker: str, label: str) -> dict:
+    native_clips = [clip for clip in audio_clips if clip_role(clip) in NATIVE_ROLES]
+    if not native_clips:
+        fail(f"{label}: no native-role audio clip. Video-local metadata is not the speech authority.")
+    matched = [clip for clip in native_clips if walk_metadata(clip_backlot(clip), speaker)]
+    if not matched:
+        fail(f"{label}: native-role audio clip does not name speaker {speaker!r}")
+    return {"role": clip_role(matched[0]), "name": matched[0].name, "speaker": speaker}
+
+
+def digest_hex(value) -> str | None:
+    if not isinstance(value, str) or ":" not in value:
+        return None
+    algo, hexhash = value.split(":", 1)
+    if algo != "sha256" or not hexhash:
+        return None
+    return hexhash
+
+
+def file_matches_digest(relative_path: str, digest) -> bool:
+    hexhash = digest_hex(digest)
+    return hexhash is not None and Path(relative_path).stem == hexhash
+
+
+def caption_text_survived(backlot, bundle_dir: Path, caption_text: str, on_disk: list[str]) -> str:
+    if walk_metadata(backlot, caption_text):
+        return "metadata"
+    digest = mapping_get(backlot, "captionsDigest")
+    for relative in on_disk:
+        if not file_matches_digest(relative, digest):
+            continue
+        try:
+            body = (bundle_dir / relative).read_text(encoding="utf-8")
+        except OSError as exc:
+            fail(f"Cannot read caption constituent {relative}: {exc}")
+        if caption_text in body:
+            return relative
+    fail(
+        f"Caption text {caption_text!r} is neither in metadata.backlot nor in the "
+        "media file named by captionsDigest"
+    )
 
 
 def inspect_timeline(otio, timeline, expect: dict, bundle_dir: Path, label: str) -> dict:
     backlot = timeline_metadata(timeline)
-    if backlot.get("schemaVersion") != 1:
-        fail(f"{label}: metadata.backlot.schemaVersion is {backlot.get('schemaVersion')!r}, expected 1")
-    if backlot.get("productionId") != expect["productionId"]:
+    if mapping_get(backlot, "schemaVersion") != 1:
         fail(
-            f"{label}: productionId is {backlot.get('productionId')!r}, "
+            f"{label}: metadata.backlot.schemaVersion is "
+            f"{mapping_get(backlot, 'schemaVersion')!r}, expected 1"
+        )
+    if mapping_get(backlot, "productionId") != expect["productionId"]:
+        fail(
+            f"{label}: productionId is {mapping_get(backlot, 'productionId')!r}, "
             f"expected {expect['productionId']!r}"
         )
-    if backlot.get("fps") != expect["fps"]:
-        fail(f"{label}: fps is {backlot.get('fps')!r}, expected {expect['fps']!r}")
-    if not walk_metadata(backlot.get("provenance"), expect["provenanceMarker"]):
+    if mapping_get(backlot, "fps") != expect["fps"]:
+        fail(f"{label}: fps is {mapping_get(backlot, 'fps')!r}, expected {expect['fps']!r}")
+    if not walk_metadata(mapping_get(backlot, "provenance"), expect["provenanceMarker"]):
         fail(f"{label}: provenance marker {expect['provenanceMarker']!r} did not survive the official load")
-    if not walk_metadata(backlot, expect["captionText"]):
-        fail(f"{label}: caption text did not survive the official load")
     if not walk_metadata(backlot, expect["graphicName"]):
         fail(f"{label}: graphic name did not survive the official load")
 
@@ -151,12 +263,12 @@ def inspect_timeline(otio, timeline, expect: dict, bundle_dir: Path, label: str)
 
     names = list(expect["shotNames"])
     clips = []
+    audio_clips = []
     transitions = []
     referenced: set[str] = set()
     timeline_frames = 0
     for track in video_tracks:
         for child in list(track):
-            schema = type(child).__name__
             if isinstance(child, otio.schema.Transition):
                 transitions.append(child)
                 continue
@@ -175,8 +287,7 @@ def inspect_timeline(otio, timeline, expect: dict, bundle_dir: Path, label: str)
             for url in target_urls(child):
                 assert_relative_media(url)
                 referenced.add(url)
-                media_path = bundle_dir / url
-                if not media_path.is_file():
+                if not (bundle_dir / url).is_file():
                     fail(f"{label}: referenced media is missing in the bundle: {url}")
             clips.append(child)
             timeline_frames += int(round(source_range.duration.value))
@@ -185,11 +296,11 @@ def inspect_timeline(otio, timeline, expect: dict, bundle_dir: Path, label: str)
         for child in list(track):
             if not isinstance(child, otio.schema.Clip):
                 continue
+            audio_clips.append(child)
             for url in target_urls(child):
                 assert_relative_media(url)
                 referenced.add(url)
-                media_path = bundle_dir / url
-                if not media_path.is_file():
+                if not (bundle_dir / url).is_file():
                     fail(f"{label}: referenced audio is missing in the bundle: {url}")
 
     if [clip.name for clip in clips] != names:
@@ -231,11 +342,7 @@ def inspect_timeline(otio, timeline, expect: dict, bundle_dir: Path, label: str)
     if timeline_frames != expected_total:
         fail(f"{label}: summed video timeline frames are {timeline_frames}, expected {expected_total}")
 
-    speaker_found = any(
-        walk_metadata(getattr(clip, "metadata", None) or {}, expect["nativeSpeaker"]) for clip in clips
-    )
-    if not speaker_found:
-        fail(f"{label}: native speaker {expect['nativeSpeaker']!r} is not on a video clip")
+    native = assert_native_speaker(audio_clips, expect["nativeSpeaker"], label)
 
     media_dir = bundle_dir / "media"
     if not media_dir.is_dir():
@@ -245,19 +352,31 @@ def inspect_timeline(otio, timeline, expect: dict, bundle_dir: Path, label: str)
         for path in media_dir.iterdir()
         if path.is_file()
     )
-    unreferenced = [rel for rel in on_disk if rel not in referenced]
+    caption_digest = mapping_get(backlot, "captionsDigest")
+    caption_files = [rel for rel in on_disk if file_matches_digest(rel, caption_digest)]
+    if digest_hex(caption_digest) and not caption_files:
+        fail(f"{label}: captionsDigest {caption_digest!r} has no media constituent")
+    unreferenced = [
+        rel
+        for rel in on_disk
+        if rel not in referenced and not file_matches_digest(rel, caption_digest)
+    ]
     if unreferenced:
-        fail(f"{label}: media files are not referenced by the timeline: {unreferenced}")
+        fail(f"{label}: media files are not referenced by the timeline or captionsDigest: {unreferenced}")
     if not any(rel.endswith(".mp4") for rel in referenced):
         fail(f"{label}: no video media reference")
     if not any(rel.endswith((".wav", ".mp3", ".m4a", ".aac", ".flac")) for rel in referenced):
         fail(f"{label}: no audio media reference")
+    caption_where = caption_text_survived(backlot, bundle_dir, expect["captionText"], on_disk)
 
     return {
         "label": label,
         "timelineFrames": timeline_frames,
         "clips": measured,
         "referenced": sorted(referenced),
+        "native": native,
+        "caption": caption_where,
+        "captionsDigest": caption_digest,
     }
 
 
@@ -302,7 +421,10 @@ def edit_final_clip_and_root(otio, timeline, edit_frames: int, edit_out: Path) -
     stack = timeline.tracks
     root = getattr(stack, "source_range", None)
     if root is None or getattr(root, "duration", None) is None:
-        fail("Root Stack.source_range is missing. It is the authoritative cut duration, so a clip edit alone cannot change the delivery.")
+        fail(
+            "Root Stack.source_range is missing. It is the authoritative cut duration, "
+            "so a clip edit alone cannot change the delivery."
+        )
     root_before = int(round(root.duration.value))
     root_after = root_before + edit_frames
     if root_after <= 0:
