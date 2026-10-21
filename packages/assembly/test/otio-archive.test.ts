@@ -231,6 +231,68 @@ describe("Backlot OTIO Zip (.otioz) Archive Packaging & Extraction", () => {
       });
       expect(replaced.archivePath).toBe(archivePath);
     });
+
+    it("refuses reuse when content and version are intact but media is corrupt or missing", async () => {
+      const bundle = await createTestBundle();
+      const content = await fs.readFile(bundle.contentOtioPath);
+      const mediaNames = await fs.readdir(bundle.mediaDirectory);
+      const kept = mediaNames[0];
+      const dropped = mediaNames[1];
+      if (kept === undefined || dropped === undefined) {
+        throw new Error("expected two referenced media members");
+      }
+      const keptBytes = await fs.readFile(path.join(bundle.mediaDirectory, kept));
+
+      async function writeMembers(
+        targetPath: string,
+        entries: Array<{ path: string; content: Buffer }>,
+      ): Promise<void> {
+        const zip = new yazl.ZipFile();
+        const writeStream = createWriteStream(targetPath);
+        const { promise, resolve, reject } = Promise.withResolvers<void>();
+        writeStream.on("finish", () => resolve());
+        writeStream.on("error", (err) => reject(err));
+        zip.outputStream.on("error", (err) => reject(err));
+        zip.outputStream.pipe(writeStream);
+        for (const entry of entries) {
+          zip.addBuffer(entry.content, entry.path, {
+            mtime: DETERMINISTIC_ZIP_DATE,
+            mode: DETERMINISTIC_FILE_MODE,
+            compress: false,
+            forceZip64Format: true,
+          });
+        }
+        zip.end({ forceZip64Format: true, comment: "" });
+        await promise;
+      }
+
+      const corruptPath = path.join(testRootDir, "reuse-corrupt.otioz");
+      await writeMembers(corruptPath, [
+        { path: "version.txt", content: OTIOZ_VERSION_BYTES },
+        { path: "content.otio", content },
+        { path: `media/${kept}`, content: Buffer.from("corrupt-media-bytes") },
+        { path: `media/${dropped}`, content: keptBytes },
+      ]);
+      const corrupt = await verifyTimelineArchive(corruptPath);
+      expect(corrupt.valid).toBe(false);
+      expect(corrupt.version).toBe("1.0.0");
+      expect(corrupt.contentDigest).toBe(bundle.contentDigest);
+      expect(corrupt.errors.some((error) => error.includes("hash corruption"))).toBe(true);
+      expect(corrupt.valid && corrupt.contentDigest === bundle.contentDigest).toBe(false);
+
+      const missingPath = path.join(testRootDir, "reuse-missing.otioz");
+      await writeMembers(missingPath, [
+        { path: "version.txt", content: OTIOZ_VERSION_BYTES },
+        { path: "content.otio", content },
+        { path: `media/${kept}`, content: keptBytes },
+      ]);
+      const missing = await verifyTimelineArchive(missingPath);
+      expect(missing.valid).toBe(false);
+      expect(missing.version).toBe("1.0.0");
+      expect(missing.contentDigest).toBe(bundle.contentDigest);
+      expect(missing.errors.some((error) => error.includes("missing referenced media"))).toBe(true);
+      expect(missing.valid && missing.contentDigest === bundle.contentDigest).toBe(false);
+    });
   });
 
   describe("Safe extraction & unpacking", () => {

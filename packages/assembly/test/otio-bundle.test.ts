@@ -1,8 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 import type { ArtifactDigest, ShotId } from "../../core/src/domain.ts";
 import {
   assertSafeRelativePath,
@@ -173,45 +175,98 @@ describe("Backlot OTIO Directory (.otiod) Bundle Storage", () => {
   describe("Path safety & naming", () => {
     it("keeps a hostile production id inside the timelines root", async () => {
       const shot1 = createSyntheticMedia("confinement-shot");
-      await store.put(shot1.bytes, "video/mp4");
-      const base = createSampleAssembly({
+      const assembly = createSampleAssembly({
         shot1: shot1.digest,
         shot2: shot1.digest,
         narration: shot1.digest,
         music: shot1.digest,
       });
-      const timelinesRoot = path.join(testRootDir, ".backlot", "timelines");
-      const previous = process.cwd();
-      process.chdir(testRootDir);
-      try {
-        const slipped = await createTimelineBundle({
-          assembly: { ...base, productionId: "prod/movie:2026..cut/../../outside" },
-          store,
-        });
-        const rel = path.relative(timelinesRoot, slipped.directory);
-        expect(rel.startsWith("..") || path.isAbsolute(rel)).toBe(false);
-        expect(slipped.directory.startsWith(timelinesRoot + path.sep)).toBe(true);
-        expect(await fs.stat(path.join(testRootDir, "outside")).catch(() => null)).toBeNull();
+      const here = path.dirname(fileURLToPath(import.meta.url));
+      const scriptPath = path.join(testRootDir, "confine-default-root.ts");
+      const assemblyPath = path.join(testRootDir, "confine-assembly.json");
+      const mediaPath = path.join(testRootDir, "confine-shot.bin");
+      await fs.writeFile(assemblyPath, JSON.stringify(assembly));
+      await fs.writeFile(mediaPath, shot1.bytes);
+      await fs.writeFile(
+        scriptPath,
+        `
+import { createTimelineBundle } from ${JSON.stringify(path.join(here, "../src/otio/bundle.ts"))};
+import { TestArtifactStore } from ${JSON.stringify(path.join(here, "test-store.ts"))};
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
 
-        await expect(
-          createTimelineBundle({
-            assembly: { ...base, productionId: "prod/movie:2026..cut/../../outside" },
-            store,
-          }),
-        ).rejects.toThrow(/already exists/);
-        expect(await fs.stat(slipped.directory).then((stat) => stat.isDirectory())).toBe(true);
+const assembly = JSON.parse(await fs.readFile(process.argv[2], "utf8"));
+const mediaBytes = await fs.readFile(process.argv[3]);
+const store = new TestArtifactStore(path.join(process.cwd(), "cas-store"));
+await store.put(mediaBytes, "video/mp4");
 
-        const dotted = await createTimelineBundle({
-          assembly: { ...base, productionId: "../../outside" },
-          store,
-        });
-        const dottedRel = path.relative(timelinesRoot, dotted.directory);
-        expect(dottedRel.startsWith("..") || path.isAbsolute(dottedRel)).toBe(false);
-        expect(dotted.directory.startsWith(timelinesRoot + path.sep)).toBe(true);
-        expect(dotted.directory).not.toBe(slipped.directory);
-      } finally {
-        process.chdir(previous);
+const slippedId = "prod/movie:2026..cut/../../outside";
+const slipped = await createTimelineBundle({
+  assembly: { ...assembly, productionId: slippedId },
+  store,
+});
+let repeatRefused = false;
+try {
+  await createTimelineBundle({
+    assembly: { ...assembly, productionId: slippedId },
+    store,
+  });
+} catch (err) {
+  repeatRefused = err instanceof Error && /already exists/.test(err.message);
+}
+const dotted = await createTimelineBundle({
+  assembly: { ...assembly, productionId: "../../outside" },
+  store,
+});
+const outside = await fs.stat(path.join(process.cwd(), "outside")).catch(() => null);
+process.stdout.write(JSON.stringify({
+  slipped: slipped.directory,
+  dotted: dotted.directory,
+  repeatRefused,
+  outsideExists: outside !== null,
+}));
+`,
+      );
+
+      const child = spawn(process.execPath, [scriptPath, assemblyPath, mediaPath], {
+        cwd: testRootDir,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let stdout = "";
+      let stderr = "";
+      child.stdout.setEncoding("utf8");
+      child.stderr.setEncoding("utf8");
+      child.stdout.on("data", (chunk: string) => {
+        stdout += chunk;
+      });
+      child.stderr.on("data", (chunk: string) => {
+        stderr += chunk;
+      });
+      const { promise, resolve, reject } = Promise.withResolvers<number>();
+      child.on("error", reject);
+      child.on("close", (code) => resolve(code ?? 1));
+      const exitCode = await promise;
+      if (exitCode !== 0) {
+        throw new Error(`confinement process exited ${exitCode}: ${stderr}`);
       }
+      const result = JSON.parse(stdout) as {
+        slipped: string;
+        dotted: string;
+        repeatRefused: boolean;
+        outsideExists: boolean;
+      };
+      const timelinesRoot = await fs.realpath(path.join(testRootDir, ".backlot", "timelines"));
+      const slippedReal = await fs.realpath(result.slipped);
+      const dottedReal = await fs.realpath(result.dotted);
+      const slippedRel = path.relative(timelinesRoot, slippedReal);
+      const dottedRel = path.relative(timelinesRoot, dottedReal);
+      expect(slippedRel.startsWith("..") || path.isAbsolute(slippedRel)).toBe(false);
+      expect(slippedReal.startsWith(timelinesRoot + path.sep)).toBe(true);
+      expect(dottedRel.startsWith("..") || path.isAbsolute(dottedRel)).toBe(false);
+      expect(dottedReal.startsWith(timelinesRoot + path.sep)).toBe(true);
+      expect(dottedReal).not.toBe(slippedReal);
+      expect(result.repeatRefused).toBe(true);
+      expect(result.outsideExists).toBe(false);
     });
 
     it("formats standard bundle directory name from content digest", () => {

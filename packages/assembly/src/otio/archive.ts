@@ -31,7 +31,7 @@ import {
  type TimelineBundle,
  type TimelineBundleReference,
 } from "./bundle.ts";
-import { deserializeOtio } from "./convert.ts";
+import { deserializeOtio, extractMediaReferences } from "./convert.ts";
 
 async function removeIfPresent(targetPath: string): Promise<void> {
  try {
@@ -529,6 +529,7 @@ export async function readArchiveVersion(archivePath: string): Promise<string> {
 
 /**
  * Inspect and verify an .otioz archive without extracting files to disk.
+ * Media bytes are hashed as they stream. They are not buffered.
  */
 export async function verifyTimelineArchive(
  archivePath: string,
@@ -550,13 +551,21 @@ export async function verifyTimelineArchive(
   const seen = new Set<string>();
   let foundVersion = false;
   let foundContent = false;
+  let contentBytes: Buffer | null = null;
+  const mediaHashes = new Map<string, string>();
+  const unexpected: string[] = [];
 
   try {
    for await (const entry of zipfile.eachEntry()) {
     const name = entry.fileName;
-
-    // Path validation
-    if (name.includes("..") || path.isAbsolute(name) || name.startsWith("/")) {
+    const unsafe =
+     name.includes("\0") ||
+     name.includes("..") ||
+     name.includes("\\") ||
+     path.isAbsolute(name) ||
+     name.startsWith("/") ||
+     /^[a-zA-Z]:/.test(name);
+    if (unsafe) {
      errors.push(`Archive contains malicious path: ${name}`);
     }
 
@@ -571,12 +580,19 @@ export async function verifyTimelineArchive(
     }
     seen.add(name);
 
+    if (unsafe || isSymlink || name.endsWith("/")) {
+     if (name.endsWith("/") && !unsafe && !isSymlink) {
+      unexpected.push(name);
+     }
+     continue;
+    }
+
     if (name === "version.txt") {
      foundVersion = true;
      const stream = await zipfile.openReadStreamPromise(entry);
      const chunks: Buffer[] = [];
      for await (const chunk of stream) {
-      chunks.push(chunk as Buffer);
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
      }
      const buf = Buffer.concat(chunks);
      version = buf.toString("utf8");
@@ -585,28 +601,36 @@ export async function verifyTimelineArchive(
        `version.txt is not exact bytes 1.0.0 (found ${buf.length} bytes: "${version}")`,
       );
      }
-    } else if (name === "content.otio") {
+     continue;
+    }
+
+    if (name === "content.otio") {
      foundContent = true;
      const stream = await zipfile.openReadStreamPromise(entry);
+     const hasher = createHash("sha256");
      const chunks: Buffer[] = [];
      for await (const chunk of stream) {
-      chunks.push(chunk as Buffer);
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      hasher.update(buf);
+      chunks.push(buf);
      }
-     const buf = Buffer.concat(chunks);
-     const hash = createHash("sha256").update(buf).digest("hex");
-     contentDigest = `sha256:${hash}` as ArtifactDigest;
+     contentBytes = Buffer.concat(chunks);
+     contentDigest = `sha256:${hasher.digest("hex")}` as ArtifactDigest;
+     continue;
+    }
 
-     try {
-      deserializeOtio(buf.toString("utf8"));
-     } catch (err: unknown) {
-      errors.push(`content.otio is not valid OTIO JSON: ${err}`);
-     }
-    } else if (name.startsWith("media/") && !name.endsWith("/")) {
-     mediaCount++;
-     // Spec check: media members stored uncompressed
+    const stream = await zipfile.openReadStreamPromise(entry);
+    const hasher = createHash("sha256");
+    for await (const chunk of stream) {
+     hasher.update(chunk);
+    }
+    if (name.startsWith("media/")) {
      if (entry.compressionMethod !== 0) {
       errors.push(`Media member ${name} is compressed (expected uncompressed STORE method)`);
      }
+     mediaHashes.set(name, hasher.digest("hex"));
+    } else {
+     unexpected.push(name);
     }
    }
   } finally {
@@ -616,8 +640,58 @@ export async function verifyTimelineArchive(
   if (!foundVersion) {
    errors.push(`Archive missing version.txt`);
   }
-  if (!foundContent) {
+  if (!foundContent || !contentBytes) {
    errors.push(`Archive missing content.otio`);
+  } else {
+   let required = new Map<string, string>();
+   let contentParsed = false;
+   try {
+    const timeline = deserializeOtio(contentBytes.toString("utf8"));
+    contentParsed = true;
+    for (const ref of extractMediaReferences(timeline)) {
+     let rel: string;
+     try {
+      rel = assertSafeRelativePath(ref.targetUrl, "media");
+     } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      errors.push(`Archive reference is not a canonical media path: ${ref.targetUrl} (${msg})`);
+      continue;
+     }
+     const expected = ref.digest.replace(/^sha256:/, "");
+     const previous = required.get(rel);
+     if (previous !== undefined && previous !== expected) {
+      errors.push(`Archive reference ${rel} has conflicting digests`);
+     }
+     required.set(rel, expected);
+    }
+   } catch (err: unknown) {
+    errors.push(`content.otio is not valid OTIO JSON: ${err}`);
+    required = new Map();
+   }
+
+   if (contentParsed) {
+    for (const [rel, expected] of required) {
+     const actual = mediaHashes.get(rel);
+     if (actual === undefined) {
+      errors.push(`Archive missing referenced media ${rel}`);
+      continue;
+     }
+     mediaCount += 1;
+     if (actual !== expected) {
+      errors.push(
+       `Archive media hash corruption for ${rel}: expected sha256:${expected}, found sha256:${actual}`,
+      );
+     }
+    }
+    for (const name of mediaHashes.keys()) {
+     if (!required.has(name)) {
+      errors.push(`Archive contains unexpected entry: ${name}`);
+     }
+    }
+    for (const name of unexpected) {
+     errors.push(`Archive contains unexpected entry: ${name}`);
+    }
+   }
   }
 
   return {
