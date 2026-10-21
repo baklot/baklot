@@ -147,8 +147,15 @@ await runBundleEntry();
       proc.stdin.end();
 
       const parser = new IncrementalStdoutParser();
-      for await (const chunk of proc.stdout) {
-        parser.append(chunk);
+      const reader = proc.stdout.getReader();
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value) parser.append(value);
+        }
+      } finally {
+        reader.releaseLock();
       }
       await proc.exited;
 
@@ -200,8 +207,15 @@ await runBundleEntry();
       proc.stdin.end();
 
       const parser = new IncrementalStdoutParser();
-      for await (const chunk of proc.stdout) {
-        parser.append(chunk);
+      const reader = proc.stdout.getReader();
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value) parser.append(value);
+        }
+      } finally {
+        reader.releaseLock();
       }
       await proc.exited;
 

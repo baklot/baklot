@@ -25,7 +25,7 @@ describe("bundle-subprocess isolation and bounded protocol", () => {
 
   describe("incremental bounded stream retention", () => {
     function inspectBackingAllocation(bufferInstance: unknown): number {
-      const seenBuffers = new Set<ArrayBuffer>();
+      const seenBuffers = new Set<ArrayBufferLike>();
       let totalBytes = 0;
       const instance = bufferInstance as Record<string, unknown>;
       for (const key of Object.keys(instance)) {
