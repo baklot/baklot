@@ -884,7 +884,10 @@ export class RemotionAssembler implements Assembler {
         );
       }
       archiveDigest = verified.archiveDigest;
-      await this.store.put(archivePath, "application/zip");
+      const storedArchive = await this.store.put(archivePath, "application/zip");
+      if (storedArchive.digest !== archiveDigest || !(await this.store.verify(archiveDigest))) {
+        throw new Error(`Reused timeline archive failed artifact-store verification: ${archiveDigest}`);
+      }
     } else {
       const packed = await packTimelineArchive({
         bundleDirectory: targetDirectory,
