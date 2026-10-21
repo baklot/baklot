@@ -78,7 +78,7 @@ function loose(otio: OtioTimeline): Loose {
 }
 
 function asTimeline(value: Loose): OtioTimeline {
-  return value as OtioTimeline;
+  return value as unknown as OtioTimeline;
 }
 
 function firstVideoChildren(doc: Loose): Loose[] {
@@ -138,8 +138,6 @@ function cut(shots: TimelineShotPlacement[], extra: Partial<ResolvedAssembly> = 
     width: 1920,
     height: 1080,
     fps,
-    totalFrames: timeline.totalFrames,
-    timeline,
     media: extra.media ?? shots.map((shot) => video(shot.digest!, shot.shotId)),
     shots: shots.map((shot) => resolvedShot(shot)),
     narration: extra.narration ?? [],
@@ -194,7 +192,7 @@ describe("OTIO model fidelity", () => {
     expect(videoTracks(otio)).toHaveLength(3);
     expect(videoTracks(otio).map((track) => track.children.filter((child) => child.OTIO_SCHEMA === "Clip.2").map((child) => child.name))).toEqual([["A"], ["B"], ["C"]]);
     const decoded = otioToAssembly(otio);
-    expect(decoded.shots.map((shot) => shot.shotId)).toEqual(["A", "B", "C"]);
+    expect(decoded.shots.map((shot) => shot.shotId)).toEqual([shotId("A"), shotId("B"), shotId("C")]);
     expect(topShot(decoded.shots, 75)?.shotId).toBe("C");
   });
 
@@ -481,7 +479,7 @@ describe("OTIO model fidelity", () => {
   it("refuses unsupported edits instead of dropping them", () => {
     const base = loose(assemblyToOtio(cut([placed("A", D1, 0, 24)])));
     const nested = loose(asTimeline(base));
-    if (nested.tracks) nested.tracks.children = [{ OTIO_SCHEMA: "Stack.1", children: nested.tracks.children }];
+    if (nested.tracks) nested.tracks.children = [{ OTIO_SCHEMA: "Stack.1", children: nested.tracks.children ?? [] }];
     expect(refusal(() => otioToAssembly(asTimeline(nested)))).toMatch(/nested composition/);
 
     const trimmed = loose(asTimeline(base));

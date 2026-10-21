@@ -295,6 +295,9 @@ export interface MediaReferenceDescriptor {
   readonly targetUrl: string;
   readonly kind?: "shot" | "narration" | "music" | "bed" | "effect" | "caption" | undefined;
   readonly mediaType?: string | undefined;
+  readonly shotId?: ShotId | undefined;
+  readonly cueId?: string | undefined;
+  readonly id?: string | undefined;
 }
 
 // Helpers for creating OTIO structures
