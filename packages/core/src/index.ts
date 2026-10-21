@@ -15,3 +15,5 @@ export * from "./secrets.ts";
 export * from "./previz.ts";
 export * from "./measures.ts";
 export * from "./gate-controls.ts";
+export * from "./migrations.ts";
+export * from "./timeline-records.ts";

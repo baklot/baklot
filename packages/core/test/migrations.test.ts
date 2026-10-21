@@ -403,4 +403,61 @@ describe("Database additive migrations", () => {
       await fs.promises.rm(tempDir, { recursive: true, force: true }).catch(() => {});
     }
   });
+
+  test("migrates render table to add timeline_bundle_digest without losing existing render history", () => {
+    // Create older schema with render table lacking timeline_bundle_digest
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS production (
+        id TEXT PRIMARY KEY, title TEXT NOT NULL, kind TEXT NOT NULL,
+        fps INTEGER NOT NULL, width INTEGER NOT NULL, height INTEGER NOT NULL,
+        canon_version TEXT NOT NULL, rubric_version TEXT NOT NULL,
+        spend_cap_cents INTEGER NOT NULL, max_operations INTEGER NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS render (
+        digest            TEXT PRIMARY KEY,
+        production_id     TEXT NOT NULL REFERENCES production(id),
+        scope             TEXT NOT NULL CHECK (scope IN ('scene','act','final')),
+        scope_id          TEXT NOT NULL,
+        constituents      TEXT NOT NULL,
+        frames            INTEGER NOT NULL,
+        created_at        TEXT NOT NULL
+      );
+    `);
+
+    db.run(
+      `INSERT INTO production VALUES ('p_hist', 'History Prod', 'spot', 24, 1920, 1080, 'c1', 'r1', 100, 10, '2026-10-10')`
+    );
+    db.run(
+      `INSERT INTO render VALUES ('sha256:old_render', 'p_hist', 'final', 'final_cut', '["sha256:s1"]', 120, '2026-10-10')`
+    );
+
+    expect(hasColumn(db, "render", "timeline_bundle_digest")).toBe(false);
+
+    // Run migrations
+    const report = migrateDatabase(db, CORE_MIGRATIONS);
+    expect(report.applied).toContain("20261020_01_render_timeline_bundle");
+    expect(hasColumn(db, "render", "timeline_bundle_digest")).toBe(true);
+
+    // Verify historical row is preserved with null timeline_bundle_digest
+    const oldRow = db
+      .query<{ digest: string; timeline_bundle_digest: string | null }, [string]>(
+        "SELECT digest, timeline_bundle_digest FROM render WHERE digest = ?"
+      )
+      .get("sha256:old_render");
+    expect(oldRow).not.toBeNull();
+    expect(oldRow?.digest).toBe("sha256:old_render");
+    expect(oldRow?.timeline_bundle_digest).toBeNull();
+
+    // Verify new row with timeline_bundle_digest can be inserted
+    db.run(
+      `INSERT INTO render VALUES ('sha256:new_render', 'p_hist', 'final', 'final_cut', '["sha256:s2"]', 120, '2026-10-20', 'sha256:bundle_archive_1')`
+    );
+    const newRow = db
+      .query<{ digest: string; timeline_bundle_digest: string | null }, [string]>(
+        "SELECT digest, timeline_bundle_digest FROM render WHERE digest = ?"
+      )
+      .get("sha256:new_render");
+    expect(newRow?.timeline_bundle_digest).toBe("sha256:bundle_archive_1");
+  });
 });

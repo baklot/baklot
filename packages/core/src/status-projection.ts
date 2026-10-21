@@ -35,6 +35,7 @@ export interface JobStatusDocument {
   readonly spendCapCents: number;
   readonly updatedAt: string;
   readonly artifactDigest?: string | undefined;
+  readonly timelineBundleDigest?: string | undefined;
   readonly error?: string | undefined;
   readonly reviewUrl?: string | undefined;
 }
@@ -46,6 +47,7 @@ export interface BuildJobStatusOptions {
   readonly stage: ProductionStage;
   readonly status?: JobStatus | undefined;
   readonly artifactDigest?: string | undefined;
+  readonly timelineBundleDigest?: string | undefined;
   readonly error?: string | undefined;
   readonly reviewUrl?: string | undefined;
   readonly now?: Date | undefined;
@@ -227,18 +229,25 @@ export function buildJobStatus(db: OmniDatabase, options: BuildJobStatusOptions)
 
   const overallStatus = options.status ?? (options.stage === "completed" ? "completed" : options.stage === "failed" ? "failed" : "running");
   let artifactDigest = options.artifactDigest;
-  if (!artifactDigest) {
+  let timelineBundleDigest = options.timelineBundleDigest;
+  if (!artifactDigest || !timelineBundleDigest) {
     try {
       const renderRow = db.db
-        .query<{ digest: string }, [string]>(
-          `SELECT digest FROM render
+        .query<{ digest: string; timeline_bundle_digest?: string | null }, [string]>(
+          `SELECT digest, timeline_bundle_digest FROM render
            WHERE production_id = ? AND scope = 'final'
            ORDER BY created_at DESC LIMIT 1`
         )
         .get(options.productionId);
-      if (renderRow?.digest) {
-        artifactDigest = renderRow.digest;
-      } else {
+      if (renderRow) {
+        if (!artifactDigest && renderRow.digest) {
+          artifactDigest = renderRow.digest;
+        }
+        if (!timelineBundleDigest && renderRow.timeline_bundle_digest) {
+          timelineBundleDigest = renderRow.timeline_bundle_digest;
+        }
+      }
+      if (!artifactDigest) {
         const approvalRow = db.db
           .query<{ artifact_digest: string }, []>(
             `SELECT artifact_digest FROM creative_approval
@@ -265,6 +274,7 @@ export function buildJobStatus(db: OmniDatabase, options: BuildJobStatusOptions)
     spendCapCents,
     updatedAt: now.toISOString(),
     ...(artifactDigest ? { artifactDigest } : {}),
+    ...(timelineBundleDigest ? { timelineBundleDigest } : {}),
     ...(options.reviewUrl ? { reviewUrl: options.reviewUrl } : {}),
     error: options.error,
   };

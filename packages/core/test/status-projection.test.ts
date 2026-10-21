@@ -188,4 +188,41 @@ describe("StatusProjection", () => {
     expect(readBack?.totalSpentCents).toBe(65);
     expect(readBack?.shotVerdicts[0]?.shotId).toBe("S01");
   });
+
+  it("includes timelineBundleDigest in status document when render table has it", async () => {
+    // Insert render with timeline_bundle_digest
+    db.db.run(
+      `INSERT INTO render (digest, production_id, scope, scope_id, constituents, frames, created_at, timeline_bundle_digest)
+       VALUES (?, ?, 'final', 'final_cut', ?, ?, ?, ?)`,
+      [
+        "sha256:render_proj_final",
+        PROD,
+        JSON.stringify(["sha256:digest_shot_1"]),
+        60,
+        "2026-10-13T10:05:00.000Z",
+        "sha256:bundle_archive_proj_999",
+      ]
+    );
+
+    const status = buildJobStatus(db, {
+      accountId: ACCOUNT,
+      jobId: JOB,
+      productionId: PROD,
+      stage: "deliver",
+      status: "completed",
+    });
+
+    expect(status.artifactDigest).toBe("sha256:render_proj_final");
+    expect(status.timelineBundleDigest).toBe("sha256:bundle_archive_proj_999");
+
+    await projectJobStatus({
+      bucket: BUCKET,
+      status,
+      driver,
+    });
+
+    const readBack = await readJobStatus(BUCKET, ACCOUNT, JOB, driver);
+    expect(readBack).not.toBeNull();
+    expect(readBack?.timelineBundleDigest).toBe("sha256:bundle_archive_proj_999");
+  });
 });
