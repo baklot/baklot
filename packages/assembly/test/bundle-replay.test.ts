@@ -185,4 +185,66 @@ describe("timeline bundle replay without original CAS", () => {
     expect(placed && "sourceStartFrame" in placed ? placed.sourceStartFrame : undefined).toBe(0);
     expect(existsSync(path.join(outcome.timelineBundle.directory, "media", `${effect.digest.replace(/^sha256:/, "")}.wav`))).toBe(true);
   });
+
+  it("writes an MP3 descriptor as audio/mpeg with a .mp3 path", async () => {
+    const rawDir = path.join(tmpDir, "raw");
+    await fs.mkdir(rawDir, { recursive: true });
+    const clipPath = path.join(rawDir, "clip.mp4");
+    const musicPath = path.join(rawDir, "bed.mp3");
+    await Bun.spawn(["ffmpeg", "-y", "-f", "lavfi", "-i", "color=c=red:duration=0.2:size=160x120:rate=30", "-c:v", "libx264", "-pix_fmt", "yuv420p", clipPath]).exited;
+    await Bun.spawn(["ffmpeg", "-y", "-f", "lavfi", "-i", "sine=frequency=220:duration=0.2", "-c:a", "libmp3lame", musicPath]).exited;
+    const store = new TestArtifactStore(path.join(tmpDir, "store"));
+    const art = await store.put(clipPath, "video/mp4");
+    const bed = await store.put(musicPath, "audio/mp3");
+    const frames = await probeFrameCount(art.path);
+    const assembler = new RemotionAssembler(store, {
+      maxFramesPerChunk: frames,
+      workDir: path.join(tmpDir, "scratch"),
+      bundleRoot: path.join(tmpDir, "timelines"),
+      chunkRenderer: {
+        async renderChunk(chunk) {
+          await fs.copyFile(art.path, chunk.outputFilePath);
+        },
+      },
+    });
+    const outcome = await assembler.assemble({
+      productionId: "mp3-descriptor",
+      shots: [{ shotId: "shot-01" as ShotId, digest: art.digest, inFrame: 0, outFrame: frames }],
+      narration: [],
+      music: bed.digest,
+      captionsDigest: null,
+      fps: 30,
+      width: 160,
+      height: 120,
+    });
+    expect(outcome.kind).toBe("rendered");
+    if (outcome.kind !== "rendered" || !outcome.timelineBundle) return;
+    const opened = await openTimelineBundle(outcome.timelineBundle.directory);
+    const described = opened.assembly.media.find((item) => item.digest === bed.digest);
+    expect(described?.mediaType).toBe("audio/mpeg");
+    expect(described?.relativePath).toBe(`media/${bed.digest.replace(/^sha256:/, "")}.mp3`);
+  });
+
+  it("refuses an unknown constituent media type", async () => {
+    const rawDir = path.join(tmpDir, "raw");
+    await fs.mkdir(rawDir, { recursive: true });
+    const clipPath = path.join(rawDir, "clip.mp4");
+    await Bun.spawn(["ffmpeg", "-y", "-f", "lavfi", "-i", "color=c=red:duration=0.2:size=160x120:rate=30", "-c:v", "libx264", "-pix_fmt", "yuv420p", clipPath]).exited;
+    const store = new TestArtifactStore(path.join(tmpDir, "store"));
+    const art = await store.put(clipPath, "application/x-unknown");
+    const assembler = new RemotionAssembler(store, {
+      workDir: path.join(tmpDir, "scratch"),
+      bundleRoot: path.join(tmpDir, "timelines"),
+    });
+    await expect(assembler.assemble({
+      productionId: "bad-mime",
+      shots: [{ shotId: "shot-01" as ShotId, digest: art.digest, inFrame: 0, outFrame: 6 }],
+      narration: [],
+      music: null,
+      captionsDigest: null,
+      fps: 30,
+      width: 160,
+      height: 120,
+    })).rejects.toThrow("OTIO_UNSUPPORTED");
+  });
 });

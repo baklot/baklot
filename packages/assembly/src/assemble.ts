@@ -44,7 +44,7 @@ import {
   verifyTimelineBundle,
 } from "./otio/bundle.ts";
 import { packTimelineArchive, unpackTimelineArchive, verifyTimelineArchive } from "./otio/archive.ts";
-import { mediaRelativePath, serializeOtio } from "./otio/convert.ts";
+import { serializeOtio } from "./otio/convert.ts";
 import type { ResolvedAssembly } from "./otio/schema.ts";
 
 
@@ -678,12 +678,11 @@ export class RemotionAssembler implements Assembler {
       const stored = await this.store.get(digest);
       if (!stored) throw new Error(`missing constituent ${digest}`);
       seenMedia.add(digest);
-      const hash = digest.replace(/^sha256:/, "");
-      const ext = path.extname(stored.path).replace(/^\./, "").toLowerCase();
+      const described = canonicalMediaDescriptor(digest, stored.mediaType);
       media.push({
         digest,
-        mediaType: stored.mediaType,
-        relativePath: ext.length > 0 ? `media/${hash}.${ext}` : mediaRelativePath(digest, stored.mediaType),
+        mediaType: described.mediaType,
+        relativePath: described.relativePath,
         kind,
         ...extra,
       });
@@ -711,6 +710,7 @@ export class RemotionAssembler implements Assembler {
       if (!cue.digest) throw new Error(`narration cue '${cue.cueId}' has no media digest`);
       await pushMedia(cue.digest, "narration", { cueId: cue.cueId });
       const source = resolvedCues.find((item) => item.id === cue.cueId);
+      const cueVolume = "volume" in cue && typeof cue.volume === "number" ? cue.volume : undefined;
       resolvedNarration.push({
         cueId: cue.cueId,
         digest: cue.digest,
@@ -718,6 +718,7 @@ export class RemotionAssembler implements Assembler {
         durationFrames: cue.durationInFrames,
         endFrame: cue.endFrame,
         sourceStartFrame: 0,
+        ...(cueVolume !== undefined ? { volume: cueVolume } : {}),
         ...(source?.speakerId !== undefined ? { speakerId: source.speakerId } : {}),
         ...(source?.text !== undefined ? { text: source.text } : {}),
         ...(cue.duckTo !== undefined ? { duckTo: cue.duckTo } : {}),
@@ -773,12 +774,20 @@ export class RemotionAssembler implements Assembler {
     const originalTotalFrames = timeline.totalFrames;
     timeline = {
       ...timeline,
-      narration: timeline.narration.map((cue) => ({ ...cue, sourceStartFrame: 0 })),
+      narration: resolvedNarration.map((cue) => {
+        const placed = timeline.narration.find((item) => item.cueId === cue.cueId);
+        if (!placed) throw new Error(`narration cue '${cue.cueId}' missing from timeline`);
+        return {
+          ...placed,
+          sourceStartFrame: cue.sourceStartFrame,
+          ...(cue.volume !== undefined ? { volume: cue.volume } : {}),
+        };
+      }),
       ...(resolvedBeds.length > 0
         ? {
             ambientBeds: resolvedBeds.map((bed) => ({
               id: bed.id,
-              audioSrc: media.find((item) => item.digest === bed.digest)?.relativePath ?? mediaRelativePath(bed.digest, "audio/wav"),
+              audioSrc: media.find((item) => item.digest === bed.digest)?.relativePath ?? missingDescriptor(bed.digest),
               startFrame: bed.startFrame,
               durationInFrames: bed.durationInFrames,
               sourceStartFrame: bed.sourceStartFrame,
@@ -792,7 +801,7 @@ export class RemotionAssembler implements Assembler {
         ? {
             soundEffects: resolvedEffects.map((effect) => ({
               id: effect.id,
-              audioSrc: media.find((item) => item.digest === effect.digest)?.relativePath ?? mediaRelativePath(effect.digest, "audio/wav"),
+              audioSrc: media.find((item) => item.digest === effect.digest)?.relativePath ?? missingDescriptor(effect.digest),
               triggerFrame: effect.triggerFrame,
               durationInFrames: effect.durationInFrames,
               sourceStartFrame: effect.sourceStartFrame,
@@ -948,8 +957,43 @@ interface BundleRenderResult {
   readonly compositeDigest?: ArtifactDigest | undefined;
 }
 
-function mediaPathFor(assembly: ResolvedAssembly, digest: ArtifactDigest, mediaType: string): string {
-  return assembly.media.find((item) => item.digest === digest)?.relativePath ?? mediaRelativePath(digest, mediaType);
+function canonicalMediaDescriptor(
+  digest: ArtifactDigest,
+  mediaType: string,
+): { readonly mediaType: string; readonly relativePath: string } {
+  const aliases: Record<string, string> = {
+    "audio/mp3": "audio/mpeg",
+    "audio/x-wav": "audio/wav",
+    "audio/wave": "audio/wav",
+  };
+  const canonicalType = aliases[mediaType] ?? mediaType;
+  const extensionByType: Record<string, string> = {
+    "audio/mpeg": "mp3",
+    "audio/wav": "wav",
+    "audio/flac": "flac",
+    "audio/mp4": "m4a",
+    "audio/aac": "m4a",
+    "video/mp4": "mp4",
+    "application/json": "json",
+    "image/png": "png",
+    "image/jpeg": "jpg",
+  };
+  const ext = extensionByType[canonicalType];
+  const hash = digest.replace(/^sha256:/, "").toLowerCase();
+  if (!ext || !/^[0-9a-f]{64}$/.test(hash)) {
+    throw new Error(`OTIO_UNSUPPORTED media/${hash || digest}: unknown media type ${mediaType}`);
+  }
+  return { mediaType: canonicalType, relativePath: `media/${hash}.${ext}` };
+}
+
+function mediaPathFor(assembly: ResolvedAssembly, digest: ArtifactDigest): string {
+  const found = assembly.media.find((item) => item.digest === digest);
+  if (!found) throw new Error(`OTIO_UNSUPPORTED media: missing descriptor for ${digest}`);
+  return found.relativePath;
+}
+
+function missingDescriptor(digest: ArtifactDigest): never {
+  throw new Error(`OTIO_UNSUPPORTED media: missing descriptor for ${digest}`);
 }
 
 function speechFromReopened(assembly: ResolvedAssembly): {
@@ -1027,15 +1071,15 @@ async function executeBundleRender(request: BundleRenderRequest): Promise<Bundle
   const shotMediaMap: Record<string, string> = {};
   for (const shot of assembly.timeline.shots) {
     if (!shot.digest) throw new Error(`reopened shot '${shot.shotId}' has no media digest`);
-    shotMediaMap[shot.shotId] = mediaPathFor(assembly, shot.digest, "video/mp4");
+    shotMediaMap[shot.shotId] = mediaPathFor(assembly, shot.digest);
   }
   const narrationMediaMap: Record<string, string> = {};
   for (const cue of assembly.timeline.narration) {
     if (!cue.digest) throw new Error(`reopened narration cue '${cue.cueId}' has no media digest`);
-    narrationMediaMap[cue.cueId] = mediaPathFor(assembly, cue.digest, "audio/wav");
+    narrationMediaMap[cue.cueId] = mediaPathFor(assembly, cue.digest);
   }
   const musicMediaSrc = assembly.music
-    ? mediaPathFor(assembly, assembly.music.digest, "audio/mpeg")
+    ? mediaPathFor(assembly, assembly.music.digest)
     : null;
   const playbackTimeline = {
     ...assembly.timeline,
@@ -1058,7 +1102,7 @@ async function executeBundleRender(request: BundleRenderRequest): Promise<Bundle
     playbackTimeline.ambientBeds ??
     (assembly.ambientBeds ?? []).map((bed) => ({
       id: bed.id,
-      audioSrc: mediaPathFor(assembly, bed.digest, "audio/wav"),
+      audioSrc: mediaPathFor(assembly, bed.digest),
       startFrame: bed.startFrame,
       durationInFrames: bed.durationInFrames,
       ...(bed.volume !== undefined ? { volume: bed.volume } : {}),
@@ -1077,7 +1121,7 @@ async function executeBundleRender(request: BundleRenderRequest): Promise<Bundle
     playbackTimeline.soundEffects ??
     (assembly.soundEffects ?? []).map((effect) => ({
       id: effect.id,
-      audioSrc: mediaPathFor(assembly, effect.digest, "audio/wav"),
+      audioSrc: mediaPathFor(assembly, effect.digest),
       triggerFrame: effect.triggerFrame,
       durationInFrames: effect.durationInFrames,
       ...(effect.volume !== undefined ? { volume: effect.volume } : {}),
@@ -1093,7 +1137,7 @@ async function executeBundleRender(request: BundleRenderRequest): Promise<Bundle
   let captions: RemotionCaptionSpec[] | null = assembly.captions ? [...assembly.captions] : null;
   if (!captions && assembly.captionsDigest) {
     captions = await readCaptionFile(
-      path.join(request.publicDir, mediaPathFor(assembly, assembly.captionsDigest, "application/json")),
+      path.join(request.publicDir, mediaPathFor(assembly, assembly.captionsDigest)),
     );
   }
 
