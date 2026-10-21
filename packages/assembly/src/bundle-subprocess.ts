@@ -41,23 +41,46 @@ export class BoundedBuffer {
 
   constructor(readonly maxBytes: number = MAX_STREAM_TAIL_BYTES) {}
 
+  get retainedBytes(): number {
+    return this.totalBytes;
+  }
+
   append(chunk: Uint8Array): void {
-    const buf = Buffer.from(chunk);
+    if (chunk.length === 0) return;
+
+    if (chunk.length >= this.maxBytes) {
+      const start = chunk.length - this.maxBytes;
+      const copied = new Uint8Array(chunk.slice(start));
+      this.chunks = [Buffer.from(copied.buffer, copied.byteOffset, copied.byteLength)];
+      this.totalBytes = this.chunks[0]!.length;
+      return;
+    }
+
+    const copied = new Uint8Array(chunk.slice(0));
+    const buf = Buffer.from(copied.buffer, copied.byteOffset, copied.byteLength);
     this.chunks.push(buf);
     this.totalBytes += buf.length;
-    while (this.chunks.length > 1 && this.totalBytes - this.chunks[0]!.length >= this.maxBytes) {
-      this.totalBytes -= this.chunks[0]!.length;
-      this.chunks.shift();
+
+    while (this.chunks.length > 0 && this.totalBytes > this.maxBytes) {
+      const head = this.chunks[0]!;
+      const excess = this.totalBytes - this.maxBytes;
+      if (head.length <= excess) {
+        this.totalBytes -= head.length;
+        this.chunks.shift();
+      } else {
+        const keepFrom = excess;
+        const kept = new Uint8Array(head.slice(keepFrom));
+        this.totalBytes -= excess;
+        this.chunks[0] = Buffer.from(kept.buffer, kept.byteOffset, kept.byteLength);
+        break;
+      }
     }
   }
 
   toBuffer(): Buffer {
     if (this.chunks.length === 0) return Buffer.alloc(0);
-    const concatenated = Buffer.concat(this.chunks, this.totalBytes);
-    if (concatenated.length <= this.maxBytes) {
-      return concatenated;
-    }
-    return concatenated.subarray(concatenated.length - this.maxBytes);
+    if (this.chunks.length === 1) return this.chunks[0]!;
+    return Buffer.concat(this.chunks, this.totalBytes);
   }
 
   toString(): string {
@@ -86,6 +109,10 @@ export class IncrementalStdoutParser {
   ) {
     this.tail = new BoundedBuffer(maxTailBytes);
   }
+  get retainedBytes(): number {
+    return this.tail.retainedBytes;
+  }
+
 
   append(chunk: Uint8Array): void {
     this.tail.append(chunk);

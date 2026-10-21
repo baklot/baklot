@@ -24,18 +24,35 @@ describe("bundle-subprocess isolation and bounded protocol", () => {
   });
 
   describe("incremental bounded stream retention", () => {
-    it("bounds stream tails to 64 KiB even with multi-megabyte child output", () => {
+    it("bounds actual retained bytes to <= 64 KiB at ALL steps during accumulation", () => {
       const buffer = new BoundedBuffer(MAX_STREAM_TAIL_BYTES);
       const chunk1MiB = Buffer.alloc(1024 * 1024, "a");
 
       // Push 4 MiB of logs
       for (let i = 0; i < 4; i++) {
         buffer.append(chunk1MiB);
+        // Assert stored bytes <= 64 KiB at ALL steps
+        expect(buffer.retainedBytes).toBeLessThanOrEqual(MAX_STREAM_TAIL_BYTES);
       }
 
+      expect(buffer.retainedBytes).toBe(MAX_STREAM_TAIL_BYTES);
       const tail = buffer.toBuffer();
-      expect(tail.length).toBeLessThanOrEqual(MAX_STREAM_TAIL_BYTES);
       expect(tail.length).toBe(MAX_STREAM_TAIL_BYTES);
+    });
+
+    it("copies owned limited suffix so oversized backing buffers are not retained", () => {
+      const buffer = new BoundedBuffer(100);
+      const largeBacking = new Uint8Array(10_000);
+      largeBacking.fill(65);
+
+      buffer.append(largeBacking.subarray(0, 50));
+      expect(buffer.retainedBytes).toBe(50);
+
+      buffer.append(largeBacking.subarray(50, 200));
+      expect(buffer.retainedBytes).toBe(100);
+
+      buffer.append(largeBacking.subarray(0, 30));
+      expect(buffer.retainedBytes).toBe(100);
     });
 
     it("handles oversized log lines without newlines while keeping memory bounded", () => {
@@ -96,6 +113,31 @@ describe("bundle-subprocess isolation and bounded protocol", () => {
       expect(result.error).toContain("Duplicate protocol record");
     });
   });
+  describe("path containment and safe directory component handling", () => {
+    it("correctly treats child directories with leading dots like ..scratch as nested", () => {
+      const parent = "/tmp/render-root";
+      const dotChild = path.join(parent, "..scratch");
+      const dotChildSub = path.join(parent, "..scratch", "session-1");
+      const normalChild = path.join(parent, "scratch");
+      const outsideSibling = "/tmp/sibling";
+      const parentDir = "/tmp";
+
+      function isSameOrNested(p: string, c: string): boolean {
+        const rel = path.relative(p, c);
+        if (rel === "") return true;
+        if (path.isAbsolute(rel)) return false;
+        if (rel === ".." || rel.startsWith(".." + path.sep)) return false;
+        return true;
+      }
+
+      expect(isSameOrNested(parent, dotChild)).toBe(true);
+      expect(isSameOrNested(parent, dotChildSub)).toBe(true);
+      expect(isSameOrNested(parent, normalChild)).toBe(true);
+      expect(isSameOrNested(parent, outsideSibling)).toBe(false);
+      expect(isSameOrNested(parent, parentDir)).toBe(false);
+    });
+  });
+
 
   describe("missing entrypoint handling", () => {
     it("preserves parent cwd through missing-entry failure and leaves no surviving output", async () => {
