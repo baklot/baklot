@@ -18,10 +18,11 @@ import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { pipeline } from "node:stream/promises";
+import { Readable } from "node:stream";
 import yazl from "yazl";
 import yauzl from "yauzl";
-import type { ArtifactDigest } from "@backlot/core/src/domain.ts";
-import type { ArtifactStore, StoredArtifact } from "@backlot/core/src/ports.ts";
+import type { ArtifactDigest } from "../../../core/src/domain.ts";
+import type { ArtifactStore, StoredArtifact } from "../../../core/src/ports.ts";
 import {
  assertSafeRelativePath,
  computeFileSha256,
@@ -231,7 +232,7 @@ export async function packTimelineArchive(
    }
   }
 
-  zipfile.end({ forceZip64Format: true });
+  zipfile.end({ forceZip64Format: true, comment: "" });
   await zipPromise;
 
   const archiveRawHash = hasher.digest("hex");
@@ -276,7 +277,7 @@ export async function packTimelineArchive(
   };
  } catch (err) {
   writeStream.destroy();
-  zipfile.outputStream.destroy();
+  if (zipfile.outputStream instanceof Readable) zipfile.outputStream.destroy();
   await removeIfPresent(tempArchivePath);
   throw err;
  }

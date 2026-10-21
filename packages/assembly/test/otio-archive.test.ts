@@ -5,7 +5,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import yazl from "yazl";
-import type { ArtifactDigest, ShotId } from "@backlot/core/src/domain.ts";
+import type { ArtifactDigest, ShotId } from "../../core/src/domain.ts";
 import {
   DETERMINISTIC_FILE_MODE,
   DETERMINISTIC_ZIP_DATE,
@@ -63,29 +63,32 @@ describe("Backlot OTIO Zip (.otioz) Archive Packaging & Extraction", () => {
       totalFrames: 60,
       seed: "archive-seed-99",
       timeline: {
+        fps: 24,
         totalFrames: 60,
-        tracks: {
-          shots: [
-            {
-              shotId: "shot-01" as ShotId,
-              digest: mediaDigests.shot1,
-              timelineStartFrame: 0,
-              durationInFrames: 60,
-              inFrame: 0,
-              outFrame: 60,
-            },
-          ],
-          narration: [
-            {
-              cueId: "cue-01",
-              digest: mediaDigests.narration,
-              startFrame: 0,
-              durationFrames: 60,
-              endFrame: 60,
-            },
-          ],
-          transitions: [],
-        },
+        shots: [
+          {
+            shotId: "shot-01" as ShotId,
+            digest: mediaDigests.shot1,
+            timelineStartFrame: 0,
+            timelineEndFrame: 60,
+            durationInFrames: 60,
+            inFrame: 0,
+            outFrame: 60,
+            incomingDissolveFrames: 0,
+            outgoingDissolveFrames: 0,
+          },
+        ],
+        transitions: [],
+        narration: [
+          {
+            cueId: "cue-01",
+            digest: mediaDigests.narration,
+            startFrame: 0,
+            durationInFrames: 60,
+            endFrame: 60,
+            sourceStartFrame: 0,
+          },
+        ],
       },
       media: [
         {
@@ -111,6 +114,8 @@ describe("Backlot OTIO Zip (.otioz) Archive Packaging & Extraction", () => {
           outFrame: 60,
           timelineStartFrame: 0,
           durationInFrames: 60,
+          incomingDissolveFrames: 0,
+          outgoingDissolveFrames: 0,
         },
       ],
       narration: [
@@ -120,6 +125,7 @@ describe("Backlot OTIO Zip (.otioz) Archive Packaging & Extraction", () => {
           startFrame: 0,
           durationFrames: 60,
           endFrame: 60,
+          sourceStartFrame: 0,
         },
       ],
     };
@@ -163,7 +169,7 @@ describe("Backlot OTIO Zip (.otioz) Archive Packaging & Extraction", () => {
       // Read version string
       const versionStr = await readArchiveVersion(outArchivePath);
       expect(versionStr).toBe("1.0.0");
-      expect(Buffer.from(versionStr, "utf8")).toEqual(OTIOZ_VERSION_BYTES);
+      expect(Buffer.from(versionStr, "utf8").equals(OTIOZ_VERSION_BYTES)).toBe(true);
 
       // Verify archive structure
       const report = await verifyTimelineArchive(outArchivePath);
@@ -321,7 +327,7 @@ describe("Backlot OTIO Zip (.otioz) Archive Packaging & Extraction", () => {
         });
       }
 
-      zip.end({ forceZip64Format: true });
+      zip.end({ forceZip64Format: true, comment: "" });
       await promise;
     }
 
@@ -486,7 +492,9 @@ describe("Backlot OTIO Zip (.otioz) Archive Packaging & Extraction", () => {
   describe("Pack rejects incomplete bundles and relocates cleanly", () => {
     it("does not write an archive when referenced media is missing", async () => {
       const bundle = await createTestBundle();
-      const mediaName = (await fs.readdir(bundle.mediaDirectory))[0];
+      const mediaNames = await fs.readdir(bundle.mediaDirectory);
+      const mediaName = mediaNames[0];
+      if (mediaName === undefined) throw new Error("bundle media directory was empty");
       await fs.rm(path.join(bundle.mediaDirectory, mediaName));
       const out = path.join(testRootDir, "missing-media.otioz");
 
@@ -501,7 +509,9 @@ describe("Backlot OTIO Zip (.otioz) Archive Packaging & Extraction", () => {
 
     it("does not write an archive when referenced media is corrupt", async () => {
       const bundle = await createTestBundle();
-      const mediaName = (await fs.readdir(bundle.mediaDirectory))[0];
+      const mediaNames = await fs.readdir(bundle.mediaDirectory);
+      const mediaName = mediaNames[0];
+      if (mediaName === undefined) throw new Error("bundle media directory was empty");
       await fs.writeFile(path.join(bundle.mediaDirectory, mediaName), "corrupt");
       const out = path.join(testRootDir, "corrupt-media-pack.otioz");
 
@@ -516,7 +526,9 @@ describe("Backlot OTIO Zip (.otioz) Archive Packaging & Extraction", () => {
 
     it("does not write an archive when referenced media is a symlink", async () => {
       const bundle = await createTestBundle();
-      const mediaName = (await fs.readdir(bundle.mediaDirectory))[0];
+      const mediaNames = await fs.readdir(bundle.mediaDirectory);
+      const mediaName = mediaNames[0];
+      if (mediaName === undefined) throw new Error("bundle media directory was empty");
       const mediaPath = path.join(bundle.mediaDirectory, mediaName);
       const outside = path.join(testRootDir, "outside-pack.bin");
       await fs.copyFile(mediaPath, outside);

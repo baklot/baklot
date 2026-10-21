@@ -15,8 +15,8 @@ import { createHash, randomUUID } from "node:crypto";
 import * as fsConstants from "node:constants";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type { ArtifactDigest } from "@backlot/core/src/domain.ts";
-import type { ArtifactStore, TimelineBundleReference } from "@backlot/core/src/ports.ts";
+import type { ArtifactDigest } from "../../../core/src/domain.ts";
+import type { ArtifactStore, TimelineBundleReference } from "../../../core/src/ports.ts";
 import type {
  OtioTimeline,
  ResolvedAssembly,
@@ -34,7 +34,7 @@ import {
  * Core contract for a complete timeline bundle reference.
  * Directory-only bundles expose contentDigest and directory directly.
  */
-export type { TimelineBundleReference } from "@backlot/core/src/ports.ts";
+export type { TimelineBundleReference } from "../../../core/src/ports.ts";
 
 /**
  * An opened or newly created timeline bundle in a local directory.
@@ -262,7 +262,7 @@ export async function createTimelineBundle(
 
  // Collect all constituent media references
  const mediaRefs = extractMediaReferences(timeline);
- const mediaMap = new Map<ArtifactDigest, { digest: ArtifactDigest; relativePath: string; mediaType?: string }>();
+ const mediaMap = new Map<ArtifactDigest, { digest: ArtifactDigest; relativePath: string; mediaType?: string | undefined }>();
 
  for (const ref of mediaRefs) {
   const safeRel = assertSafeRelativePath(ref.targetUrl, "media");

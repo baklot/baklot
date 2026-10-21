@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { ArtifactDigest, ShotId } from "@backlot/core/src/domain.ts";
+import type { ArtifactDigest, ShotId } from "../../core/src/domain.ts";
 import {
   assertSafeRelativePath,
   bundleDirectoryName,
@@ -61,37 +61,43 @@ describe("Backlot OTIO Directory (.otiod) Bundle Storage", () => {
       totalFrames: 120,
       seed: "deterministic-seed-42",
       timeline: {
+        fps: 24,
         totalFrames: 120,
-        tracks: {
-          shots: [
-            {
-              shotId: "shot-01" as ShotId,
-              digest: mediaDigests.shot1,
-              timelineStartFrame: 0,
-              durationInFrames: 60,
-              inFrame: 0,
-              outFrame: 60,
-            },
-            {
-              shotId: "shot-02" as ShotId,
-              digest: mediaDigests.shot2,
-              timelineStartFrame: 60,
-              durationInFrames: 60,
-              inFrame: 0,
-              outFrame: 60,
-            },
-          ],
-          narration: [
-            {
-              cueId: "cue-01",
-              digest: mediaDigests.narration,
-              startFrame: 10,
-              durationFrames: 40,
-              endFrame: 50,
-            },
-          ],
-          transitions: [],
-        },
+        shots: [
+          {
+            shotId: "shot-01" as ShotId,
+            digest: mediaDigests.shot1,
+            timelineStartFrame: 0,
+            timelineEndFrame: 60,
+            durationInFrames: 60,
+            inFrame: 0,
+            outFrame: 60,
+            incomingDissolveFrames: 0,
+            outgoingDissolveFrames: 0,
+          },
+          {
+            shotId: "shot-02" as ShotId,
+            digest: mediaDigests.shot2,
+            timelineStartFrame: 60,
+            timelineEndFrame: 120,
+            durationInFrames: 60,
+            inFrame: 0,
+            outFrame: 60,
+            incomingDissolveFrames: 0,
+            outgoingDissolveFrames: 0,
+          },
+        ],
+        transitions: [],
+        narration: [
+          {
+            cueId: "cue-01",
+            digest: mediaDigests.narration,
+            startFrame: 10,
+            durationInFrames: 40,
+            endFrame: 50,
+            sourceStartFrame: 0,
+          },
+        ],
       },
       media: [
         {
@@ -130,6 +136,8 @@ describe("Backlot OTIO Directory (.otiod) Bundle Storage", () => {
           outFrame: 60,
           timelineStartFrame: 0,
           durationInFrames: 60,
+          incomingDissolveFrames: 0,
+          outgoingDissolveFrames: 0,
         },
         {
           shotId: "shot-02" as ShotId,
@@ -138,6 +146,8 @@ describe("Backlot OTIO Directory (.otiod) Bundle Storage", () => {
           outFrame: 60,
           timelineStartFrame: 60,
           durationInFrames: 60,
+          incomingDissolveFrames: 0,
+          outgoingDissolveFrames: 0,
         },
       ],
       narration: [
@@ -147,10 +157,14 @@ describe("Backlot OTIO Directory (.otiod) Bundle Storage", () => {
           startFrame: 10,
           durationFrames: 40,
           endFrame: 50,
+          sourceStartFrame: 0,
         },
       ],
       music: {
         digest: mediaDigests.music,
+        startFrame: 0,
+        durationInFrames: 120,
+        sourceStartFrame: 0,
         volume: 0.8,
         duckedVolume: 0.3,
       },
@@ -386,7 +400,9 @@ describe("Backlot OTIO Directory (.otiod) Bundle Storage", () => {
 
       // Tamper with the media file in the bundle
       const mediaFiles = await fs.readdir(bundle.mediaDirectory);
-      const targetMediaFile = path.join(bundle.mediaDirectory, mediaFiles[0]);
+      const mediaFileName = mediaFiles[0];
+      if (mediaFileName === undefined) throw new Error("bundle media directory was empty");
+      const targetMediaFile = path.join(bundle.mediaDirectory, mediaFileName);
       await fs.writeFile(targetMediaFile, "corrupted-payload-after-publication");
 
       // openTimelineBundle with verifyDigests: true throws
@@ -424,7 +440,9 @@ describe("Backlot OTIO Directory (.otiod) Bundle Storage", () => {
         store,
         bundleRoot: bundleRootDir,
       });
-      const mediaName = (await fs.readdir(bundle.mediaDirectory))[0];
+      const mediaNames = await fs.readdir(bundle.mediaDirectory);
+      const mediaName = mediaNames[0];
+      if (mediaName === undefined) throw new Error("bundle media directory was empty");
       const mediaPath = path.join(bundle.mediaDirectory, mediaName);
       const outside = path.join(testRootDir, "outside-media.bin");
       await fs.copyFile(mediaPath, outside);
