@@ -38,6 +38,7 @@ module.exports = function (source) {
   const ignoreSigterm = process.env.BACKLOT_LOADER_IGNORE_SIGTERM === "1";
 
   if (ignoreSigterm) {
+    process.removeAllListeners("SIGTERM");
     process.on("SIGTERM", () => {
       // Ignore SIGTERM to test SIGKILL escalation
     });
@@ -308,6 +309,11 @@ export async function runEscalationAbortProbe(): Promise<void> {
       throw new Error(`Expected timing PID ${childPid}, got ${capturedTiming?.pid}`);
     }
 
+    if (capturedTiming.signalCode !== "SIGKILL") {
+      throw new Error(
+        `Expected timing signalCode to identify SIGKILL on escalation abort, got ${capturedTiming.signalCode}`,
+      );
+    }
     assertProcessDead(childPid);
   } finally {
     await fs.writeFile(fixture.releaseFile, "release", "utf8").catch(() => {});

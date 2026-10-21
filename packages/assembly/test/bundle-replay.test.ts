@@ -312,12 +312,13 @@ describe("timeline bundle replay without original CAS", () => {
         }
       }
 
+      function isSameOrNested(parent: string, child: string): boolean {
+        const rel = path.relative(parent, child);
+        return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+      }
+
       function areDisjoint(a: string, b: string): boolean {
-        const relAB = path.relative(a, b);
-        const relBA = path.relative(b, a);
-        const nestedAB = relAB === "" || (!relAB.startsWith("..") && !path.isAbsolute(relAB));
-        const nestedBA = relBA === "" || (!relBA.startsWith("..") && !path.isAbsolute(relBA));
-        return !nestedAB && !nestedBA;
+        return !isSameOrNested(a, b) && !isSameOrNested(b, a);
       }
 
       // 1. Literal nested scratch inside bundleDir
@@ -340,8 +341,9 @@ describe("timeline bundle replay without original CAS", () => {
         expect(areDisjoint(canonicalBundleDir, serveUrl)).toBe(true);
         expect(existsSync(serveUrl)).toBe(false);
       }
+      const canonicalScratchA = await fs.realpath(nestedScratch);
       for (const chunkPath of rendererA.recordedChunkPaths) {
-        expect(chunkPath.startsWith(nestedScratch)).toBe(true);
+        expect(isSameOrNested(canonicalScratchA, chunkPath)).toBe(true);
       }
       expect(existsSync(nestedScratch)).toBe(true);
       const nestedEntries = await fs.readdir(nestedScratch);
@@ -370,9 +372,13 @@ describe("timeline bundle replay without original CAS", () => {
       expect(resultB.frameCount).toBe(30);
       expect(await probeFrameCount(outputPathB)).toBe(30);
       expect(rendererB.recordedServeUrls.length).toBeGreaterThan(0);
+      const canonicalScratchB = await fs.realpath(symlinkScratch);
       for (const serveUrl of rendererB.recordedServeUrls) {
         expect(areDisjoint(canonicalBundleDir, serveUrl)).toBe(true);
         expect(existsSync(serveUrl)).toBe(false);
+      }
+      for (const chunkPath of rendererB.recordedChunkPaths) {
+        expect(isSameOrNested(canonicalScratchB, chunkPath)).toBe(true);
       }
       expect(existsSync(symlinkScratch)).toBe(true);
       const symlinkEntries = await fs.readdir(realTargetScratch);
