@@ -312,20 +312,23 @@ describe("timeline bundle replay without original CAS", () => {
         }
       }
 
-      function isSameOrNested(parent: string, child: string): boolean {
-        const rel = path.relative(parent, child);
-        if (rel === "") return true;
-        if (path.isAbsolute(rel)) return false;
-        if (rel === ".." || rel.startsWith(".." + path.sep)) return false;
-        return true;
+      function isAncestorOrSame(ancestor: string, desc: string): boolean {
+        let curr = path.resolve(desc);
+        const target = path.resolve(ancestor);
+        while (true) {
+          if (curr === target) return true;
+          const next = path.dirname(curr);
+          if (next === curr) return false;
+          curr = next;
+        }
       }
 
-      function areDisjoint(a: string, b: string): boolean {
-        return !isSameOrNested(a, b) && !isSameOrNested(b, a);
+      function areDisjointAncestry(a: string, b: string): boolean {
+        return !isAncestorOrSame(a, b) && !isAncestorOrSame(b, a);
       }
 
-      // 1. Literal nested scratch inside bundleDir
-      const nestedScratch = path.join(bundleDir, "nested-scratch");
+      // 1. Literal nested ..scratch inside bundleDir
+      const nestedScratch = path.join(bundleDir, "..scratch");
       await fs.mkdir(nestedScratch, { recursive: true });
       const outputPathA = path.join(tmpDir, "out-nested.mp4");
       const rendererA = new RecordingChunkRenderer();
@@ -341,12 +344,12 @@ describe("timeline bundle replay without original CAS", () => {
       expect(await probeFrameCount(outputPathA)).toBe(30);
       expect(rendererA.recordedServeUrls.length).toBeGreaterThan(0);
       for (const serveUrl of rendererA.recordedServeUrls) {
-        expect(areDisjoint(canonicalBundleDir, serveUrl)).toBe(true);
+        expect(areDisjointAncestry(canonicalBundleDir, serveUrl)).toBe(true);
         expect(existsSync(serveUrl)).toBe(false);
       }
       const canonicalScratchA = await fs.realpath(nestedScratch);
       for (const chunkPath of rendererA.recordedChunkPaths) {
-        expect(isSameOrNested(canonicalScratchA, chunkPath)).toBe(true);
+        expect(isAncestorOrSame(canonicalScratchA, chunkPath)).toBe(true);
       }
       expect(existsSync(nestedScratch)).toBe(true);
       const nestedEntries = await fs.readdir(nestedScratch);
@@ -356,8 +359,8 @@ describe("timeline bundle replay without original CAS", () => {
       const verifyA = await verifyTimelineBundle(bundleDir);
       expect(verifyA.valid).toBe(true);
 
-      // 2. Symlink scratch whose real target is inside bundleDir
-      const realTargetScratch = path.join(bundleDir, "symlink-target-scratch");
+      // 2. Symlink scratch targeting literal ..scratch-target inside bundleDir
+      const realTargetScratch = path.join(bundleDir, "..scratch-target");
       await fs.mkdir(realTargetScratch, { recursive: true });
       const symlinkScratch = path.join(tmpDir, "symlink-alias-scratch");
       await fs.symlink(realTargetScratch, symlinkScratch);
@@ -377,11 +380,11 @@ describe("timeline bundle replay without original CAS", () => {
       expect(rendererB.recordedServeUrls.length).toBeGreaterThan(0);
       const canonicalScratchB = await fs.realpath(symlinkScratch);
       for (const serveUrl of rendererB.recordedServeUrls) {
-        expect(areDisjoint(canonicalBundleDir, serveUrl)).toBe(true);
+        expect(areDisjointAncestry(canonicalBundleDir, serveUrl)).toBe(true);
         expect(existsSync(serveUrl)).toBe(false);
       }
       for (const chunkPath of rendererB.recordedChunkPaths) {
-        expect(isSameOrNested(canonicalScratchB, chunkPath)).toBe(true);
+        expect(isAncestorOrSame(canonicalScratchB, chunkPath)).toBe(true);
       }
       expect(existsSync(symlinkScratch)).toBe(true);
       const symlinkEntries = await fs.readdir(realTargetScratch);

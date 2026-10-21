@@ -1059,10 +1059,11 @@ async function readCaptionFile(filePath: string): Promise<RemotionCaptionSpec[] 
 }
 function isSameOrNested(parent: string, child: string): boolean {
   const rel = path.relative(parent, child);
-  if (rel === "") return true;
-  if (path.isAbsolute(rel)) return false;
-  if (rel === ".." || rel.startsWith(".." + path.sep)) return false;
-  return true;
+  return (
+    !path.isAbsolute(rel) &&
+    rel !== ".." &&
+    !rel.startsWith(`..${path.sep}`)
+  );
 }
 
 function areDisjoint(dirA: string, dirB: string): boolean {

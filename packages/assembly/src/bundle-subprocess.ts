@@ -36,51 +36,51 @@ export interface BundleSubprocessResult {
  * Retains up to `maxBytes` of recent byte input in an incremental ring buffer.
  */
 export class BoundedBuffer {
-  private chunks: Buffer[] = [];
-  private totalBytes = 0;
+  private readonly storage: Buffer;
+  private used = 0;
+  private next = 0;
 
-  constructor(readonly maxBytes: number = MAX_STREAM_TAIL_BYTES) {}
-
-  get retainedBytes(): number {
-    return this.totalBytes;
+  constructor(readonly maxBytes: number = MAX_STREAM_TAIL_BYTES) {
+    this.storage = Buffer.alloc(maxBytes);
   }
 
   append(chunk: Uint8Array): void {
-    if (chunk.length === 0) return;
+    const N = this.maxBytes;
+    const M = chunk.length;
+    if (N === 0 || M === 0) return;
 
-    if (chunk.length >= this.maxBytes) {
-      const start = chunk.length - this.maxBytes;
-      const copied = new Uint8Array(chunk.slice(start));
-      this.chunks = [Buffer.from(copied.buffer, copied.byteOffset, copied.byteLength)];
-      this.totalBytes = this.chunks[0]!.length;
+    if (M >= N) {
+      const start = M - N;
+      this.storage.set(chunk.subarray(start, M), 0);
+      this.used = N;
+      this.next = 0;
       return;
     }
 
-    const copied = new Uint8Array(chunk.slice(0));
-    const buf = Buffer.from(copied.buffer, copied.byteOffset, copied.byteLength);
-    this.chunks.push(buf);
-    this.totalBytes += buf.length;
-
-    while (this.chunks.length > 0 && this.totalBytes > this.maxBytes) {
-      const head = this.chunks[0]!;
-      const excess = this.totalBytes - this.maxBytes;
-      if (head.length <= excess) {
-        this.totalBytes -= head.length;
-        this.chunks.shift();
-      } else {
-        const keepFrom = excess;
-        const kept = new Uint8Array(head.slice(keepFrom));
-        this.totalBytes -= excess;
-        this.chunks[0] = Buffer.from(kept.buffer, kept.byteOffset, kept.byteLength);
-        break;
-      }
+    const spaceBeforeWrap = N - this.next;
+    if (M <= spaceBeforeWrap) {
+      this.storage.set(chunk, this.next);
+    } else {
+      this.storage.set(chunk.subarray(0, spaceBeforeWrap), this.next);
+      this.storage.set(chunk.subarray(spaceBeforeWrap), 0);
     }
+    this.next = (this.next + M) % N;
+    this.used = Math.min(N, this.used + M);
   }
 
   toBuffer(): Buffer {
-    if (this.chunks.length === 0) return Buffer.alloc(0);
-    if (this.chunks.length === 1) return this.chunks[0]!;
-    return Buffer.concat(this.chunks, this.totalBytes);
+    if (this.used === 0) return Buffer.alloc(0);
+    const out = Buffer.alloc(this.used);
+    if (this.used < this.maxBytes) {
+      this.storage.copy(out, 0, 0, this.used);
+    } else {
+      const firstPartLen = this.maxBytes - this.next;
+      this.storage.copy(out, 0, this.next, this.maxBytes);
+      if (this.next > 0) {
+        this.storage.copy(out, firstPartLen, 0, this.next);
+      }
+    }
+    return out;
   }
 
   toString(): string {
@@ -108,9 +108,6 @@ export class IncrementalStdoutParser {
     private readonly maxPayloadBytes: number = MAX_PROTOCOL_PAYLOAD_BYTES,
   ) {
     this.tail = new BoundedBuffer(maxTailBytes);
-  }
-  get retainedBytes(): number {
-    return this.tail.retainedBytes;
   }
 
 

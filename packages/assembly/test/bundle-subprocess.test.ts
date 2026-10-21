@@ -24,35 +24,92 @@ describe("bundle-subprocess isolation and bounded protocol", () => {
   });
 
   describe("incremental bounded stream retention", () => {
-    it("bounds actual retained bytes to <= 64 KiB at ALL steps during accumulation", () => {
-      const buffer = new BoundedBuffer(MAX_STREAM_TAIL_BYTES);
-      const chunk1MiB = Buffer.alloc(1024 * 1024, "a");
+    function inspectBackingAllocation(bufferInstance: unknown): number {
+      const seenBuffers = new Set<ArrayBuffer>();
+      let totalBytes = 0;
+      const instance = bufferInstance as Record<string, unknown>;
+      for (const key of Object.keys(instance)) {
+        const val = instance[key];
+        if (val && typeof val === "object") {
+          if (Buffer.isBuffer(val) || val instanceof Uint8Array) {
+            if (!seenBuffers.has(val.buffer)) {
+              seenBuffers.add(val.buffer);
+              totalBytes += val.buffer.byteLength;
+            }
+          }
+        }
+      }
+      return totalBytes;
+    }
 
-      // Push 4 MiB of logs
-      for (let i = 0; i < 4; i++) {
-        buffer.append(chunk1MiB);
-        // Assert stored bytes <= 64 KiB at ALL steps
-        expect(buffer.retainedBytes).toBeLessThanOrEqual(MAX_STREAM_TAIL_BYTES);
+    it("retains at most N bytes of backing allocation immediately after appending a patterned 1 MiB chunk", () => {
+      const N = MAX_STREAM_TAIL_BYTES;
+      const buffer = new BoundedBuffer(N);
+      const chunk1MiB = Buffer.alloc(1024 * 1024);
+      for (let i = 0; i < chunk1MiB.length; i++) {
+        chunk1MiB[i] = i % 256;
       }
 
-      expect(buffer.retainedBytes).toBe(MAX_STREAM_TAIL_BYTES);
-      const tail = buffer.toBuffer();
-      expect(tail.length).toBe(MAX_STREAM_TAIL_BYTES);
+      buffer.append(chunk1MiB);
+
+      // Inspect backing allocation BEFORE calling toBuffer()
+      const allocatedBytes = inspectBackingAllocation(buffer);
+      expect(allocatedBytes).toBeLessThanOrEqual(N);
+      expect(allocatedBytes).toBe(N);
+
+      const snapshot = buffer.toBuffer();
+      expect(snapshot.length).toBe(N);
+      // Verify exact suffix
+      const expectedSuffix = chunk1MiB.subarray(chunk1MiB.length - N);
+      expect(snapshot.equals(expectedSuffix)).toBe(true);
     });
 
-    it("copies owned limited suffix so oversized backing buffers are not retained", () => {
-      const buffer = new BoundedBuffer(100);
-      const largeBacking = new Uint8Array(10_000);
-      largeBacking.fill(65);
+    it("maintains backing allocation <= N through wraparound small appends", () => {
+      const N = 100;
+      const buffer = new BoundedBuffer(N);
+      const smallChunk = Buffer.from("1234567890abcdefghijklmnopqrstuvwxyz"); // 36 bytes
 
-      buffer.append(largeBacking.subarray(0, 50));
-      expect(buffer.retainedBytes).toBe(50);
+      for (let i = 0; i < 10; i++) {
+        buffer.append(smallChunk);
+        expect(inspectBackingAllocation(buffer)).toBeLessThanOrEqual(N);
+      }
 
-      buffer.append(largeBacking.subarray(50, 200));
-      expect(buffer.retainedBytes).toBe(100);
+      const snapshot = buffer.toBuffer();
+      expect(snapshot.length).toBe(N);
+    });
 
-      buffer.append(largeBacking.subarray(0, 30));
-      expect(buffer.retainedBytes).toBe(100);
+    it("does not mutate retained bytes when incoming chunk is mutated after append", () => {
+      const N = 64;
+      const buffer = new BoundedBuffer(N);
+      const input = Buffer.from("initial-unmutated-content");
+
+      buffer.append(input);
+      input.fill(0); // mutate source
+
+      const snapshot = buffer.toBuffer();
+      expect(snapshot.toString("utf8")).toBe("initial-unmutated-content");
+    });
+
+    it("does not alter subsequent snapshots when a returned snapshot is mutated", () => {
+      const buffer = new BoundedBuffer(64);
+      buffer.append(Buffer.from("stable-snapshot-data"));
+
+      const snap1 = buffer.toBuffer();
+      snap1.fill(0); // mutate returned buffer
+
+      const snap2 = buffer.toBuffer();
+      expect(snap2.toString("utf8")).toBe("stable-snapshot-data");
+    });
+
+    it("handles zero capacity and exact-capacity inputs safely", () => {
+      const zeroBuffer = new BoundedBuffer(0);
+      zeroBuffer.append(Buffer.from("discarded"));
+      expect(zeroBuffer.toBuffer().length).toBe(0);
+
+      const exactBuffer = new BoundedBuffer(10);
+      exactBuffer.append(Buffer.from("0123456789"));
+      expect(inspectBackingAllocation(exactBuffer)).toBeLessThanOrEqual(10);
+      expect(exactBuffer.toBuffer().toString("utf8")).toBe("0123456789");
     });
 
     it("handles oversized log lines without newlines while keeping memory bounded", () => {
