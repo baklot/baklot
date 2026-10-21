@@ -4,8 +4,15 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { ShotId } from "../../core/src/domain.ts";
 import type { AssemblyRequest } from "../../core/src/ports.ts";
-import { RemotionAssembler, probeFrameCount, renderTimelineBundle } from "../src/assemble.ts";
-import { openTimelineBundle } from "../src/otio/bundle.ts";
+import {
+  LocalRemotionChunkRenderer,
+  RemotionAssembler,
+  probeFrameCount,
+  renderTimelineBundle,
+  type ChunkRenderContext,
+  type RenderChunk,
+} from "../src/assemble.ts";
+import { openTimelineBundle, verifyTimelineBundle } from "../src/otio/bundle.ts";
 import { TestArtifactStore } from "./test-store.ts";
 
 describe("timeline bundle replay without original CAS", () => {
@@ -247,4 +254,134 @@ describe("timeline bundle replay without original CAS", () => {
       height: 120,
     })).rejects.toThrow("OTIO_UNSUPPORTED");
   });
+  it(
+    "renders successfully with scratch nested inside input .otiod or reached via symlink, placing bundle output disjoint and cleaning up",
+    async () => {
+      const fps = 30;
+      const width = 160;
+      const height = 120;
+      const rawDir = path.join(tmpDir, "raw-nested");
+      await fs.mkdir(rawDir, { recursive: true });
+      const clipPath = path.join(rawDir, "clip.mp4");
+      const musicPath = path.join(rawDir, "music.wav");
+      await Bun.spawn([
+        "ffmpeg", "-y", "-f", "lavfi", "-i", "color=c=blue:duration=1:size=160x120:rate=30",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", clipPath,
+      ]).exited;
+      await Bun.spawn([
+        "ffmpeg", "-y", "-f", "lavfi", "-i", "sine=frequency=520:duration=1",
+        "-c:a", "pcm_s16le", musicPath,
+      ]).exited;
+
+      const store = new TestArtifactStore(path.join(tmpDir, "store-nested"));
+      const art = await store.put(clipPath, "video/mp4");
+      const bed = await store.put(musicPath, "audio/wav");
+
+      const bundleRoot = path.join(tmpDir, "timelines-nested");
+      const assembler = new RemotionAssembler(store, {
+        maxFramesPerChunk: 30,
+        workDir: path.join(tmpDir, "scratch-prep"),
+        bundleRoot,
+      });
+
+      const outcome = await assembler.assemble({
+        productionId: "nested-cut",
+        shots: [{ shotId: "shot-01" as ShotId, digest: art.digest, inFrame: 0, outFrame: 30 }],
+        narration: [],
+        music: bed.digest,
+        captionsDigest: null,
+        fps,
+        width,
+        height,
+      });
+
+      expect(outcome.kind).toBe("rendered");
+      if (outcome.kind !== "rendered" || !outcome.timelineBundle) return;
+
+      const bundleDir = outcome.timelineBundle.directory;
+      const canonicalBundleDir = await fs.realpath(bundleDir);
+
+      class RecordingChunkRenderer extends LocalRemotionChunkRenderer {
+        readonly recordedServeUrls: string[] = [];
+        readonly recordedChunkPaths: string[] = [];
+
+        override async renderChunk(chunk: RenderChunk, context: ChunkRenderContext): Promise<void> {
+          this.recordedServeUrls.push(context.serveUrl);
+          this.recordedChunkPaths.push(chunk.outputFilePath);
+          return super.renderChunk(chunk, context);
+        }
+      }
+
+      function areDisjoint(a: string, b: string): boolean {
+        const relAB = path.relative(a, b);
+        const relBA = path.relative(b, a);
+        const nestedAB = relAB === "" || (!relAB.startsWith("..") && !path.isAbsolute(relAB));
+        const nestedBA = relBA === "" || (!relBA.startsWith("..") && !path.isAbsolute(relBA));
+        return !nestedAB && !nestedBA;
+      }
+
+      // 1. Literal nested scratch inside bundleDir
+      const nestedScratch = path.join(bundleDir, "nested-scratch");
+      await fs.mkdir(nestedScratch, { recursive: true });
+      const outputPathA = path.join(tmpDir, "out-nested.mp4");
+      const rendererA = new RecordingChunkRenderer();
+
+      const resultA = await renderTimelineBundle({
+        input: bundleDir,
+        outputPath: outputPathA,
+        workDir: nestedScratch,
+        chunkRenderer: rendererA,
+      });
+
+      expect(resultA.frameCount).toBe(30);
+      expect(await probeFrameCount(outputPathA)).toBe(30);
+      expect(rendererA.recordedServeUrls.length).toBeGreaterThan(0);
+      for (const serveUrl of rendererA.recordedServeUrls) {
+        expect(areDisjoint(canonicalBundleDir, serveUrl)).toBe(true);
+        expect(existsSync(serveUrl)).toBe(false);
+      }
+      for (const chunkPath of rendererA.recordedChunkPaths) {
+        expect(chunkPath.startsWith(nestedScratch)).toBe(true);
+      }
+      expect(existsSync(nestedScratch)).toBe(true);
+      const nestedEntries = await fs.readdir(nestedScratch);
+      expect(nestedEntries.some((name) => name.startsWith("session-"))).toBe(false);
+
+      // Verify input bundle and media remains unchanged
+      const verifyA = await verifyTimelineBundle(bundleDir);
+      expect(verifyA.valid).toBe(true);
+
+      // 2. Symlink scratch whose real target is inside bundleDir
+      const realTargetScratch = path.join(bundleDir, "symlink-target-scratch");
+      await fs.mkdir(realTargetScratch, { recursive: true });
+      const symlinkScratch = path.join(tmpDir, "symlink-alias-scratch");
+      await fs.symlink(realTargetScratch, symlinkScratch);
+
+      const outputPathB = path.join(tmpDir, "out-symlink.mp4");
+      const rendererB = new RecordingChunkRenderer();
+
+      const resultB = await renderTimelineBundle({
+        input: bundleDir,
+        outputPath: outputPathB,
+        workDir: symlinkScratch,
+        chunkRenderer: rendererB,
+      });
+
+      expect(resultB.frameCount).toBe(30);
+      expect(await probeFrameCount(outputPathB)).toBe(30);
+      expect(rendererB.recordedServeUrls.length).toBeGreaterThan(0);
+      for (const serveUrl of rendererB.recordedServeUrls) {
+        expect(areDisjoint(canonicalBundleDir, serveUrl)).toBe(true);
+        expect(existsSync(serveUrl)).toBe(false);
+      }
+      expect(existsSync(symlinkScratch)).toBe(true);
+      const symlinkEntries = await fs.readdir(realTargetScratch);
+      expect(symlinkEntries.some((name) => name.startsWith("session-"))).toBe(false);
+
+      const verifyB = await verifyTimelineBundle(bundleDir);
+      expect(verifyB.valid).toBe(true);
+    },
+    120_000,
+  );
+
 });

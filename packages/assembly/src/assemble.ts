@@ -1,8 +1,9 @@
 import * as crypto from "node:crypto";
 import { existsSync } from "node:fs";
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
-import { bundleInSubprocess, type BundleTiming } from "./bundle-subprocess.ts";
+import { bundleInSubprocess } from "./bundle-subprocess.ts";
 import { renderMedia, selectComposition } from "@remotion/renderer";
 import type { ArtifactDigest, ShotId } from "../../core/src/domain.ts";
 import {
@@ -377,10 +378,6 @@ export interface RemotionAssemblerOptions {
    * store and return its digest, so a proof can measure what post changed.
    */
   readonly persistComposite?: boolean | undefined;
-  /** Optional abort signal to cancel bundling or rendering. */
-  readonly signal?: AbortSignal | undefined;
-  /** Optional callback for bundle timing capture. */
-  readonly onBundleTiming?: ((timing: BundleTiming) => void) | undefined;
 }
 
 export class RemotionAssembler implements Assembler {
@@ -917,8 +914,6 @@ export class RemotionAssembler implements Assembler {
       linearDeliveryLoudness: this.options.linearDeliveryLoudness,
       filmLook: this.options.filmLook,
       persistComposite: this.options.persistComposite,
-      signal: this.options.signal,
-      onBundleTiming: this.options.onBundleTiming,
     });
     if (!rendered.artifactDigest) {
       throw new Error("assembly render did not persist a delivery artifact");
@@ -957,8 +952,6 @@ interface BundleRenderRequest {
   readonly filmLook?: FilmLookOptions | undefined;
   readonly persistComposite?: boolean | undefined;
   readonly outputPath?: string | undefined;
-  readonly signal?: AbortSignal | undefined;
-  readonly onBundleTiming?: ((timing: BundleTiming) => void) | undefined;
 }
 
 interface BundleRenderResult {
@@ -1064,6 +1057,15 @@ async function readCaptionFile(filePath: string): Promise<RemotionCaptionSpec[] 
     return null;
   }
 }
+function isSameOrNested(parent: string, child: string): boolean {
+  const rel = path.relative(parent, child);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+function areDisjoint(dirA: string, dirB: string): boolean {
+  return !isSameOrNested(dirA, dirB) && !isSameOrNested(dirB, dirA);
+}
+
 
 async function executeBundleRender(request: BundleRenderRequest): Promise<BundleRenderResult> {
   const assembly = request.assembly;
@@ -1177,10 +1179,53 @@ async function executeBundleRender(request: BundleRenderRequest): Promise<Bundle
     seed: assembly.seed,
   });
 
-  const baseScratch = request.workDir ?? path.join(process.cwd(), "node_modules", ".remotion-staging");
+  const baseScratch = path.resolve(
+    request.workDir ?? path.join(process.cwd(), "node_modules", ".remotion-staging"),
+  );
   const sessionDir = path.join(baseScratch, `session-${crypto.randomUUID()}`);
   const outputDir = path.join(sessionDir, "out");
-  const bundleDir = path.join(sessionDir, "bundle");
+
+  // Remotion bundle directory must be disjoint from canonical publicDir
+  let detachedBundleDir: string | undefined;
+  let bundleDir: string;
+
+  let canonicalPublicDir: string | null = null;
+  if (request.publicDir) {
+    try {
+      canonicalPublicDir = await fs.realpath(request.publicDir);
+    } catch {
+      canonicalPublicDir = path.resolve(request.publicDir);
+    }
+  }
+
+  const candidateBundleDir = path.join(sessionDir, "bundle");
+
+  if (canonicalPublicDir && !areDisjoint(canonicalPublicDir, candidateBundleDir)) {
+    let allocated = false;
+    try {
+      const canonicalTmp = await fs.realpath(os.tmpdir());
+      if (areDisjoint(canonicalPublicDir, canonicalTmp)) {
+        detachedBundleDir = await fs.mkdtemp(path.join(canonicalTmp, "backlot-bundle-"));
+        allocated = true;
+      }
+    } catch {}
+
+    if (!allocated) {
+      const parentOfPublic = path.dirname(canonicalPublicDir);
+      detachedBundleDir = await fs.mkdtemp(path.join(parentOfPublic, ".backlot-bundle-"));
+    }
+
+    if (!areDisjoint(canonicalPublicDir, detachedBundleDir)) {
+      await fs.rm(detachedBundleDir, { recursive: true, force: true }).catch(() => {});
+      throw new Error(
+        `Cannot allocate disjoint bundle directory outside public source: ${canonicalPublicDir}`,
+      );
+    }
+    bundleDir = detachedBundleDir;
+  } else {
+    bundleDir = candidateBundleDir;
+  }
+
   await fs.mkdir(outputDir, { recursive: true });
   await fs.mkdir(bundleDir, { recursive: true });
 
@@ -1189,15 +1234,6 @@ async function executeBundleRender(request: BundleRenderRequest): Promise<Bundle
       entryPoint: getRemotionRootPath(),
       publicDir: request.publicDir,
       outDir: bundleDir,
-      signal: request.signal,
-      onTiming: (timing) => {
-        request.onBundleTiming?.(timing);
-        if (process.env.BACKLOT_BUNDLE_TIMING === "1") {
-          console.log(
-            `[bundle-subprocess] pid=${timing.pid} start=${timing.startTime} end=${timing.endTime} durationMs=${timing.durationMs} exit=${timing.exitCode ?? timing.signalCode}`,
-          );
-        }
-      },
     });
     const bundleLocation = bundleResult.bundleLocation;
     const maxFramesPerChunk = Math.max(30, request.maxFramesPerChunk ?? 300);
@@ -1225,24 +1261,8 @@ async function executeBundleRender(request: BundleRenderRequest): Promise<Bundle
       height: assembly.height,
       codec: "h264",
     };
-    if (process.env.BACKLOT_RENDER_TIMING === "1" || process.env.BACKLOT_BUNDLE_TIMING === "1") {
-      console.log(
-        `[render-chunks] chunkCount=${chunkCount} totalFrames=${expectedTotalFrames} maxFramesPerChunk=${maxFramesPerChunk}`,
-      );
-    }
     for (const chunk of chunks) {
-      if (request.signal?.aborted) {
-        const abortErr = new Error("Render aborted");
-        abortErr.name = "AbortError";
-        throw abortErr;
-      }
-      const chunkStart = Date.now();
       await chunkRenderer.renderChunk(chunk, chunkContext);
-      if (process.env.BACKLOT_RENDER_TIMING === "1" || process.env.BACKLOT_BUNDLE_TIMING === "1") {
-        console.log(
-          `[render-chunk] chunk=${chunk.chunkIndex + 1}/${chunk.totalChunks} frames=${chunk.frameCount} durationMs=${Date.now() - chunkStart}`,
-        );
-      }
     }
 
     const finalOutputPath = path.join(outputDir, "final.mp4");
@@ -1308,7 +1328,13 @@ async function executeBundleRender(request: BundleRenderRequest): Promise<Bundle
       ...(composite ? { compositeDigest: composite.digest } : {}),
     };
   } finally {
-    await fs.rm(sessionDir, { recursive: true, force: true }).catch(() => {});
+    const cleanups: Promise<unknown>[] = [
+      fs.rm(sessionDir, { recursive: true, force: true }).catch(() => {}),
+    ];
+    if (detachedBundleDir) {
+      cleanups.push(fs.rm(detachedBundleDir, { recursive: true, force: true }).catch(() => {}));
+    }
+    await Promise.all(cleanups);
   }
 }
 
@@ -1331,10 +1357,6 @@ export interface RenderTimelineBundleOptions {
   readonly persistComposite?: boolean | undefined;
   /** Refuse to replace an existing output unless this is true. */
   readonly overwrite?: boolean | undefined;
-  /** Optional abort signal to cancel bundling or rendering. */
-  readonly signal?: AbortSignal | undefined;
-  /** Optional callback receiving bundle subprocess timing metrics. */
-  readonly onBundleTiming?: ((timing: BundleTiming) => void) | undefined;
 }
 
 export interface RenderTimelineBundleResult {
@@ -1388,8 +1410,6 @@ export async function renderTimelineBundle(
       filmLook: options.filmLook,
       persistComposite: options.persistComposite,
       outputPath,
-      signal: options.signal,
-      onBundleTiming: options.onBundleTiming,
     });
     return {
       outputPath,

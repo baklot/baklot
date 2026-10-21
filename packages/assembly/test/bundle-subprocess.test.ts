@@ -1,151 +1,202 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { existsSync } from "node:fs";
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
-import { bundleInSubprocess, type BundleTiming } from "../src/bundle-subprocess.ts";
-import { getRemotionRootPath } from "../src/remotion/project.ts";
+import {
+  BoundedBuffer,
+  IncrementalStdoutParser,
+  MAX_STREAM_TAIL_BYTES,
+  MAX_PROTOCOL_PAYLOAD_BYTES,
+  PROTOCOL_PREFIX,
+  bundleInSubprocess,
+} from "../src/bundle-subprocess.ts";
 
-describe("bundleInSubprocess isolation", () => {
+describe("bundle-subprocess isolation and bounded protocol", () => {
   let tmpDir: string;
 
   beforeEach(async () => {
-    tmpDir = path.join(
-      process.cwd(),
-      "node_modules",
-      `.tmp-bundle-test-${Date.now()}-${Math.random().toString(36).slice(2)}`,
-    );
-    await fs.mkdir(tmpDir, { recursive: true });
+    tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "backlot-bundler-test-"));
   });
 
   afterEach(async () => {
     await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
   });
 
-  it("preserves parent cwd through successful bundling and emits valid bundle output", async () => {
-    const initialCwd = process.cwd();
-    const outDir = path.join(tmpDir, "success-bundle");
-    let observedTiming: BundleTiming | undefined;
+  describe("incremental bounded stream retention", () => {
+    it("bounds stream tails to 64 KiB even with multi-megabyte child output", () => {
+      const buffer = new BoundedBuffer(MAX_STREAM_TAIL_BYTES);
+      const chunk1MiB = Buffer.alloc(1024 * 1024, "a");
 
-    const result = await bundleInSubprocess({
-      entryPoint: getRemotionRootPath(),
-      outDir,
-      onTiming: (timing) => {
-        observedTiming = timing;
-      },
+      // Push 4 MiB of logs
+      for (let i = 0; i < 4; i++) {
+        buffer.append(chunk1MiB);
+      }
+
+      const tail = buffer.toBuffer();
+      expect(tail.length).toBeLessThanOrEqual(MAX_STREAM_TAIL_BYTES);
+      expect(tail.length).toBe(MAX_STREAM_TAIL_BYTES);
     });
 
-    // Parent cwd invariant assertion
-    expect(process.cwd()).toBe(initialCwd);
+    it("handles oversized log lines without newlines while keeping memory bounded", () => {
+      const parser = new IncrementalStdoutParser(MAX_STREAM_TAIL_BYTES, MAX_PROTOCOL_PAYLOAD_BYTES);
+      const longLineChunk = Buffer.alloc(256 * 1024, "x");
 
-    // Bundle location and assets verification
-    expect(result.bundleLocation).toBe(path.resolve(outDir));
-    expect(existsSync(path.join(result.bundleLocation, "index.html"))).toBe(true);
+      for (let i = 0; i < 8; i++) {
+        parser.append(longLineChunk);
+      }
 
-    // Timing metadata assertions
-    expect(result.timing.pid).toBeGreaterThan(0);
-    expect(result.timing.durationMs).toBeGreaterThanOrEqual(0);
-    expect(result.timing.exitCode).toBe(0);
-    expect(result.timing.signalCode).toBeNull();
-    expect(observedTiming).toBeDefined();
-    expect(observedTiming?.pid).toBe(result.timing.pid);
-  }, 120_000);
+      const result = parser.finish();
+      expect(Buffer.byteLength(result.tail, "utf8")).toBeLessThanOrEqual(MAX_STREAM_TAIL_BYTES);
+      expect(result.protocolPayload).toBeNull();
+      expect(result.error).toBeNull();
+    });
 
-  it("preserves parent cwd through missing-entry failure and leaves no surviving output", async () => {
-    const initialCwd = process.cwd();
-    const missingEntry = path.join(tmpDir, "missing-Root.tsx");
-    const outDir = path.join(tmpDir, "missing-bundle");
+    it("parses protocol record across split chunks and split UTF-8 sequences", () => {
+      const parser = new IncrementalStdoutParser();
+      const prefixPart1 = Buffer.from("BACKLOT_BU");
+      const prefixPart2 = Buffer.from("NDLE_RESULT_V1 ");
+      const jsonPayload = Buffer.from('{"ok":true,"bundleLocation":"/tmp/bundle-🚀"}\n', "utf8");
 
-    let thrownError: Error | undefined;
-    try {
-      await bundleInSubprocess({
-        entryPoint: missingEntry,
-        outDir,
-      });
-    } catch (err) {
-      thrownError = err as Error;
-    }
+      parser.append(Buffer.from("some initial noisy log line\n"));
+      parser.append(prefixPart1);
+      parser.append(prefixPart2);
+      // Split jsonPayload in half across multibyte UTF-8 boundary if possible
+      const mid = Math.floor(jsonPayload.length / 2);
+      parser.append(jsonPayload.subarray(0, mid));
+      parser.append(jsonPayload.subarray(mid));
+      parser.append(Buffer.from("trailing noisy logs\n"));
 
-    // Parent cwd invariant assertion
-    expect(process.cwd()).toBe(initialCwd);
+      const result = parser.finish();
+      expect(result.error).toBeNull();
+      expect(result.protocolPayload).toBe('{"ok":true,"bundleLocation":"/tmp/bundle-🚀"}');
+      expect(result.recordCount).toBe(1);
+    });
 
-    // Error propagation assertion
-    expect(thrownError).toBeDefined();
-    expect(thrownError?.message).toContain("Remotion entrypoint does not exist");
+    it("fails when protocol record exceeds 16 KiB limit", () => {
+      const parser = new IncrementalStdoutParser();
+      const largePayload = "a".repeat(MAX_PROTOCOL_PAYLOAD_BYTES + 100);
+      const oversizedLine = Buffer.from(`${PROTOCOL_PREFIX}{"ok":false,"error":"${largePayload}"}\n`, "utf8");
 
-    // No surviving output assertion
-    expect(existsSync(path.join(outDir, "index.html"))).toBe(false);
+      parser.append(oversizedLine);
+      const result = parser.finish();
+      expect(result.error).toContain("exceeded");
+      expect(result.protocolPayload).toBeNull();
+    });
+
+    it("fails on duplicate protocol records", () => {
+      const parser = new IncrementalStdoutParser();
+      const record1 = Buffer.from(`${PROTOCOL_PREFIX}{"ok":true,"bundleLocation":"/tmp/1"}\n`);
+      const record2 = Buffer.from(`${PROTOCOL_PREFIX}{"ok":true,"bundleLocation":"/tmp/2"}\n`);
+
+      parser.append(record1);
+      parser.append(record2);
+
+      const result = parser.finish();
+      expect(result.error).toContain("Duplicate protocol record");
+    });
   });
 
-  it("preserves parent cwd through explicit abort, kills and reaps child, leaving no surviving output", async () => {
-    const initialCwd = process.cwd();
-    const outDir = path.join(tmpDir, "aborted-bundle");
-    const controller = new AbortController();
+  describe("missing entrypoint handling", () => {
+    it("preserves parent cwd through missing-entry failure and leaves no surviving output", async () => {
+      const initialCwd = process.cwd();
+      const missingEntry = path.join(tmpDir, "does-not-exist.tsx");
+      const outDir = path.join(tmpDir, "missing-bundle");
 
-    let capturedTiming: BundleTiming | undefined;
-    const bundlePromise = bundleInSubprocess({
-      entryPoint: getRemotionRootPath(),
-      outDir,
-      signal: controller.signal,
-      onTiming: (timing) => {
-        capturedTiming = timing;
-      },
-    });
-
-    // Abort once bundling is initiated
-    queueMicrotask(() => {
-      controller.abort();
-    });
-
-    let thrownError: Error | undefined;
-    try {
-      await bundlePromise;
-    } catch (err) {
-      thrownError = err as Error;
-    }
-
-    // Parent cwd invariant assertion
-    expect(process.cwd()).toBe(initialCwd);
-
-    // AbortError propagation
-    expect(thrownError).toBeDefined();
-    expect(thrownError?.name).toBe("AbortError");
-
-    // No surviving output in outDir
-    expect(existsSync(path.join(outDir, "index.html"))).toBe(false);
-
-    // Verify child process was reaped (not lingering)
-    if (capturedTiming) {
-      expect(capturedTiming.pid).toBeGreaterThan(0);
-      let isAlive = true;
+      let thrownError: Error | undefined;
       try {
-        process.kill(capturedTiming.pid, 0);
-      } catch {
-        isAlive = false;
+        await bundleInSubprocess({
+          entryPoint: missingEntry,
+          outDir,
+        });
+      } catch (err) {
+        thrownError = err as Error;
       }
-      expect(isAlive).toBe(false);
-    }
-  }, 30_000);
 
-  it("handles pre-aborted signal immediately without spawning child and leaves no surviving output", async () => {
-    const initialCwd = process.cwd();
-    const outDir = path.join(tmpDir, "pre-aborted-bundle");
-    const controller = new AbortController();
-    controller.abort();
+      expect(process.cwd()).toBe(initialCwd);
+      expect(thrownError).toBeDefined();
+      expect(thrownError?.message).toContain("Remotion entrypoint does not exist");
+      expect(existsSync(path.join(outDir, "index.html"))).toBe(false);
+    });
+  });
 
-    let thrownError: Error | undefined;
-    try {
-      await bundleInSubprocess({
-        entryPoint: getRemotionRootPath(),
-        outDir,
-        signal: controller.signal,
+  describe("lifecycle probe execution (separate cwd and holding webpack fixture)", () => {
+    const probeScript = path.resolve(__dirname, "bundle-lifecycle-probe.ts");
+
+    it("proves parent cwd remains invariant while webpack compilation is actively pending", async () => {
+      const proc = Bun.spawn([process.execPath, probeScript, "pending-cwd"], {
+        cwd: tmpDir,
+        stdout: "pipe",
+        stderr: "pipe",
       });
-    } catch (err) {
-      thrownError = err as Error;
-    }
 
-    expect(process.cwd()).toBe(initialCwd);
-    expect(thrownError).toBeDefined();
-    expect(thrownError?.name).toBe("AbortError");
-    expect(existsSync(outDir)).toBe(false);
+      const [stdout, stderr] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+      ]);
+      const exitCode = await proc.exited;
+
+      if (exitCode !== 0) {
+        throw new Error(`pending-cwd probe failed (exit ${exitCode}): ${stderr || stdout}`);
+      }
+      expect(stdout).toContain('"ok":true');
+    }, 120_000);
+
+    it("proves live child is confirmed running before abort and reaped with ESRCH after abort", async () => {
+      const proc = Bun.spawn([process.execPath, probeScript, "live-abort"], {
+        cwd: tmpDir,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+
+      const [stdout, stderr] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+      ]);
+      const exitCode = await proc.exited;
+
+      if (exitCode !== 0) {
+        throw new Error(`live-abort probe failed (exit ${exitCode}): ${stderr || stdout}`);
+      }
+      expect(stdout).toContain('"ok":true');
+    }, 60_000);
+
+    it("proves SIGKILL escalation reaps a child that ignores SIGTERM", async () => {
+      const proc = Bun.spawn([process.execPath, probeScript, "escalation-abort"], {
+        cwd: tmpDir,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+
+      const [stdout, stderr] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+      ]);
+      const exitCode = await proc.exited;
+
+      if (exitCode !== 0) {
+        throw new Error(`escalation-abort probe failed (exit ${exitCode}): ${stderr || stdout}`);
+      }
+      expect(stdout).toContain('"ok":true');
+    }, 60_000);
+
+    it("proves pre-aborted signal cancels without spawning a child", async () => {
+      const proc = Bun.spawn([process.execPath, probeScript, "pre-abort"], {
+        cwd: tmpDir,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+
+      const [stdout, stderr] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+      ]);
+      const exitCode = await proc.exited;
+
+      if (exitCode !== 0) {
+        throw new Error(`pre-abort probe failed (exit ${exitCode}): ${stderr || stdout}`);
+      }
+      expect(stdout).toContain('"ok":true');
+    }, 30_000);
   });
 });

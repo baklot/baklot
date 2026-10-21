@@ -1,6 +1,10 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 
+export const PROTOCOL_PREFIX = "BACKLOT_BUNDLE_RESULT_V1 ";
+export const MAX_STREAM_TAIL_BYTES = 64 * 1024;
+export const MAX_PROTOCOL_PAYLOAD_BYTES = 16 * 1024;
+
 export interface BundleTiming {
   readonly pid: number;
   readonly startTime: number;
@@ -17,19 +21,164 @@ export interface BundleSubprocessOptions {
   readonly outDir: string;
   /** Optional public directory */
   readonly publicDir?: string | null | undefined;
-  /** Package directory for Remotion rootDir and child process cwd. Defaults to packages/assembly */
-  readonly rootDir?: string | undefined;
   /** Optional abort signal to cancel bundling */
   readonly signal?: AbortSignal | undefined;
   /** Optional callback receiving subprocess timing information */
   readonly onTiming?: ((timing: BundleTiming) => void) | undefined;
-  /** Optional custom script entry path (useful for testing or overrides) */
-  readonly entryScriptPath?: string | undefined;
 }
 
 export interface BundleSubprocessResult {
   readonly bundleLocation: string;
   readonly timing: BundleTiming;
+}
+
+/**
+ * Retains up to `maxBytes` of recent byte input in an incremental ring buffer.
+ */
+export class BoundedBuffer {
+  private chunks: Buffer[] = [];
+  private totalBytes = 0;
+
+  constructor(readonly maxBytes: number = MAX_STREAM_TAIL_BYTES) {}
+
+  append(chunk: Uint8Array): void {
+    const buf = Buffer.from(chunk);
+    this.chunks.push(buf);
+    this.totalBytes += buf.length;
+    while (this.chunks.length > 1 && this.totalBytes - this.chunks[0]!.length >= this.maxBytes) {
+      this.totalBytes -= this.chunks[0]!.length;
+      this.chunks.shift();
+    }
+  }
+
+  toBuffer(): Buffer {
+    if (this.chunks.length === 0) return Buffer.alloc(0);
+    const concatenated = Buffer.concat(this.chunks, this.totalBytes);
+    if (concatenated.length <= this.maxBytes) {
+      return concatenated;
+    }
+    return concatenated.subarray(concatenated.length - this.maxBytes);
+  }
+
+  toString(): string {
+    return this.toBuffer().toString("utf8");
+  }
+}
+
+/**
+ * Scans an incoming byte stream for a single valid protocol line starting with
+ * `BACKLOT_BUNDLE_RESULT_V1 `, while retaining a bounded diagnostic tail.
+ */
+export class IncrementalStdoutParser {
+  readonly tail: BoundedBuffer;
+  private currentLine: Buffer[] = [];
+  private currentLineBytes = 0;
+  private isAtLineStart = true;
+  private isPotentialProtocolLine = false;
+
+  private recordCount = 0;
+  private protocolPayload: string | null = null;
+  private protocolError: string | null = null;
+
+  constructor(
+    maxTailBytes: number = MAX_STREAM_TAIL_BYTES,
+    private readonly maxPayloadBytes: number = MAX_PROTOCOL_PAYLOAD_BYTES,
+  ) {
+    this.tail = new BoundedBuffer(maxTailBytes);
+  }
+
+  append(chunk: Uint8Array): void {
+    this.tail.append(chunk);
+
+    for (let i = 0; i < chunk.length; i++) {
+      const byte = chunk[i]!;
+
+      if (this.isAtLineStart) {
+        this.isAtLineStart = false;
+        this.currentLine = [];
+        this.currentLineBytes = 0;
+        this.isPotentialProtocolLine = true;
+      }
+
+      if (byte === 0x0a) {
+        // Line ending '\n'
+        if (this.isPotentialProtocolLine) {
+          const lineBuf = Buffer.concat(this.currentLine, this.currentLineBytes);
+          const lineStr = lineBuf.toString("utf8");
+          if (lineStr.startsWith(PROTOCOL_PREFIX)) {
+            const payload = lineStr.slice(PROTOCOL_PREFIX.length).trim();
+            if (Buffer.byteLength(payload, "utf8") > this.maxPayloadBytes) {
+              this.protocolError = `Protocol record exceeded ${this.maxPayloadBytes} byte limit`;
+            } else if (this.recordCount > 0) {
+              this.protocolError = "Duplicate protocol record received";
+            } else {
+              this.recordCount++;
+              this.protocolPayload = payload;
+            }
+          }
+        }
+        this.isAtLineStart = true;
+        this.isPotentialProtocolLine = false;
+        this.currentLine = [];
+        this.currentLineBytes = 0;
+      } else if (this.isPotentialProtocolLine) {
+        this.currentLine.push(Buffer.from([byte]));
+        this.currentLineBytes++;
+
+        if (this.currentLineBytes <= PROTOCOL_PREFIX.length) {
+          const expectedPrefix = PROTOCOL_PREFIX.slice(0, this.currentLineBytes);
+          const actualPrefix = Buffer.concat(this.currentLine, this.currentLineBytes).toString("utf8");
+          if (actualPrefix !== expectedPrefix) {
+            this.isPotentialProtocolLine = false;
+            this.currentLine = [];
+            this.currentLineBytes = 0;
+          }
+        } else if (this.currentLineBytes > this.maxPayloadBytes + PROTOCOL_PREFIX.length + 64) {
+          this.protocolError = `Protocol record exceeded ${this.maxPayloadBytes} byte limit`;
+          this.isPotentialProtocolLine = false;
+          this.currentLine = [];
+          this.currentLineBytes = 0;
+        }
+      }
+    }
+  }
+
+  finish(): { protocolPayload: string | null; error: string | null; tail: string; recordCount: number } {
+    return {
+      protocolPayload: this.protocolPayload,
+      error: this.protocolError,
+      tail: this.tail.toString(),
+      recordCount: this.recordCount,
+    };
+  }
+}
+
+async function drainStream(
+  stream: ReadableStream<Uint8Array> | NodeJS.ReadableStream,
+  onChunk: (chunk: Uint8Array) => void,
+): Promise<void> {
+  if (stream && Symbol.asyncIterator in stream) {
+    for await (const chunk of stream as AsyncIterable<Uint8Array | Buffer | string>) {
+      const uint8 =
+        typeof chunk === "string"
+          ? Buffer.from(chunk)
+          : chunk instanceof Uint8Array
+            ? chunk
+            : Buffer.from(chunk);
+      onChunk(uint8);
+    }
+    return;
+  }
+  const reader = (stream as ReadableStream<Uint8Array>).getReader();
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) onChunk(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
 }
 
 /**
@@ -44,10 +193,8 @@ export async function bundleInSubprocess(
   const entryPoint = path.resolve(options.entryPoint);
   const outDir = path.resolve(options.outDir);
   const publicDir = options.publicDir ? path.resolve(options.publicDir) : null;
-  const rootDir = options.rootDir ? path.resolve(options.rootDir) : path.resolve(__dirname, "..");
-  const entryScript = options.entryScriptPath
-    ? path.resolve(options.entryScriptPath)
-    : path.resolve(__dirname, "bundle-entry.ts");
+  const rootDir = path.resolve(__dirname, "..");
+  const entryScript = path.resolve(__dirname, "bundle-entry.ts");
 
   await fs.mkdir(outDir, { recursive: true });
 
@@ -94,7 +241,18 @@ export async function bundleInSubprocess(
 
   if (options.signal) {
     options.signal.addEventListener("abort", onAbort, { once: true });
+    // Recheck immediately in case signal aborted between check and listener attachment
+    if (options.signal.aborted) {
+      onAbort();
+    }
   }
+
+  // Start incremental drains concurrently before waiting for stdin flush
+  const stdoutParser = new IncrementalStdoutParser();
+  const stderrBuffer = new BoundedBuffer(MAX_STREAM_TAIL_BYTES);
+
+  const drainStdoutPromise = drainStream(proc.stdout, (chunk) => stdoutParser.append(chunk)).catch(() => {});
+  const drainStderrPromise = drainStream(proc.stderr, (chunk) => stderrBuffer.append(chunk)).catch(() => {});
 
   const payload = JSON.stringify({
     entryPoint,
@@ -108,20 +266,18 @@ export async function bundleInSubprocess(
     await proc.stdin.flush();
     proc.stdin.end();
   } catch {
-    // Child may have already exited before stdin write completed
+    // Stdin error must not prevent stream drain and process reaping
   }
 
-  // Concurrently drain stdout and stderr
-  const [stdoutText, stderrText] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
+  // Always await process exit and both stream drains
+  const [, , exitCode] = await Promise.all([
+    drainStdoutPromise,
+    drainStderrPromise,
+    proc.exited,
   ]);
-
-  const exitCode = await proc.exited;
   const endTime = Date.now();
 
   clearTimeout(killTimer);
-
   if (options.signal) {
     options.signal.removeEventListener("abort", onAbort);
   }
@@ -135,7 +291,11 @@ export async function bundleInSubprocess(
     signalCode: proc.signalCode ? String(proc.signalCode) : null,
   };
 
-  options.onTiming?.(timing);
+  try {
+    options.onTiming?.(timing);
+  } catch {
+    // Observer errors must not bypass reaping or cleanup
+  }
 
   if (killed || options.signal?.aborted) {
     await cleanupOutDir();
@@ -144,45 +304,39 @@ export async function bundleInSubprocess(
     throw abortErr;
   }
 
-  if (exitCode !== 0) {
+  const { protocolPayload, error: parserError, tail: stdoutTail } = stdoutParser.finish();
+  const stderrTail = stderrBuffer.toString();
+
+  if (parserError) {
     await cleanupOutDir();
-    let parsedError: string | undefined;
-    try {
-      const line = stdoutText
-        .split("\n")
-        .map((l) => l.trim())
-        .find((l) => l.startsWith("{") && l.endsWith("}"));
-      if (line) {
-        const parsed = JSON.parse(line);
-        if (parsed && typeof parsed.error === "string") {
-          parsedError = parsed.error;
-        }
-      }
-    } catch {}
-    const errorDetails = parsedError ?? (stderrText.trim() || `Exit code ${exitCode}`);
-    throw new Error(`Bundle failed in subprocess: ${errorDetails}`);
+    throw new Error(`Bundle failed in subprocess: protocol violation: ${parserError}`);
   }
 
-  let parsed: { ok?: boolean; bundleLocation?: string; error?: string };
+  if (!protocolPayload) {
+    await cleanupOutDir();
+    const diagnostic = stderrTail.trim() || stdoutTail.trim() || `exit code ${exitCode}`;
+    throw new Error(`Bundle failed in subprocess: missing result record (${diagnostic})`);
+  }
+
+  let parsed: { ok: boolean; bundleLocation?: string; error?: string };
   try {
-    const line = stdoutText
-      .split("\n")
-      .map((l) => l.trim())
-      .find((l) => l.startsWith("{") && l.endsWith("}"));
-    if (!line) {
-      throw new Error(`Child process stdout did not contain JSON response. Stderr: ${stderrText}`);
-    }
-    parsed = JSON.parse(line);
+    parsed = JSON.parse(protocolPayload);
   } catch (parseErr) {
     await cleanupOutDir();
     throw new Error(
-      `Failed to parse bundle subprocess output: ${parseErr instanceof Error ? parseErr.message : String(parseErr)}. Stdout: ${stdoutText}. Stderr: ${stderrText}`,
+      `Bundle failed in subprocess: malformed protocol JSON: ${parseErr instanceof Error ? parseErr.message : String(parseErr)}`,
     );
   }
 
-  if (!parsed.ok || !parsed.bundleLocation) {
+  if (exitCode !== 0 || !parsed.ok) {
     await cleanupOutDir();
-    throw new Error(`Bundle failed in subprocess: ${parsed.error ?? "unknown error"}`);
+    const errorMsg = parsed.error || stderrTail.trim() || stdoutTail.trim() || `exit code ${exitCode}`;
+    throw new Error(`Bundle failed in subprocess: ${errorMsg}`);
+  }
+
+  if (!parsed.bundleLocation) {
+    await cleanupOutDir();
+    throw new Error("Bundle failed in subprocess: protocol record missing bundleLocation");
   }
 
   return {
