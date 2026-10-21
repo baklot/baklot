@@ -511,19 +511,10 @@ export class RemotionAssembler implements Assembler {
     }
 
     const resolvedNative = new Map<ShotId, NonNullable<TimelineShotPlacement["nativeSpeech"]>>();
-    const speechSpans: SpeechSpan[] = [];
     for (const p of placements) {
       if (!p.native) continue;
       const window = resolveNativeSpeechWindow(p.shotId, p.native, p.inFrame, p.inFrame + p.durationInFrames);
       resolvedNative.set(p.shotId, { speakerId: p.native.speakerId, text: p.native.text, ...window });
-      speechSpans.push({
-        id: `shot:${p.shotId}`,
-        speakerId: p.native.speakerId,
-        source: "native",
-        startFrame: p.timelineStartFrame + (window.fromFrame - p.inFrame),
-        endFrame: p.timelineStartFrame + (window.toFrame - p.inFrame),
-        text: p.native.text,
-      });
     }
     for (const shot of req.shots) {
       if (shot.nativeSpeech && !resolvedNative.has(shot.shotId)) {
@@ -595,22 +586,6 @@ export class RemotionAssembler implements Assembler {
         duckTo: n.duckTo,
       });
 
-      speechSpans.push({
-        id: cueId,
-        speakerId: n.speakerId ?? null,
-        source: "cue",
-        startFrame,
-        endFrame,
-        text: n.text,
-      });
-    }
-
-    const conflicts = findSpeechConflicts(speechSpans);
-    if (conflicts.length > 0) {
-      return {
-        kind: "talk_over",
-        conflicts,
-      };
     }
 
     if (this.options.deliveryLoudness && this.options.linearDeliveryLoudness) {
@@ -694,32 +669,33 @@ export class RemotionAssembler implements Assembler {
 
     const media: ResolvedAssembly["media"][number][] = [];
     const seenMedia = new Set<string>();
-    const pushMedia = (
+    const pushMedia = async (
       digest: ArtifactDigest,
-      mediaType: string,
       kind: ResolvedAssembly["media"][number]["kind"],
       extra?: { readonly shotId?: ShotId; readonly cueId?: string; readonly id?: string },
     ) => {
       if (seenMedia.has(digest)) return;
+      const stored = await this.store.get(digest);
+      if (!stored) throw new Error(`missing constituent ${digest}`);
       seenMedia.add(digest);
+      const hash = digest.replace(/^sha256:/, "");
+      const ext = path.extname(stored.path).replace(/^\./, "").toLowerCase();
       media.push({
         digest,
-        mediaType,
-        relativePath: mediaRelativePath(digest, mediaType),
+        mediaType: stored.mediaType,
+        relativePath: ext.length > 0 ? `media/${hash}.${ext}` : mediaRelativePath(digest, stored.mediaType),
         kind,
         ...extra,
       });
     };
 
-    const resolvedShots = timeline.shots.map((sp) => {
-      if (!sp.digest) {
-        throw new Error(`shot '${sp.shotId}' has no media digest`);
-      }
-      const digest = sp.digest;
-      pushMedia(digest, "video/mp4", "shot", { shotId: sp.shotId });
-      return {
+    const resolvedShots = [];
+    for (const sp of timeline.shots) {
+      if (!sp.digest) throw new Error(`shot '${sp.shotId}' has no media digest`);
+      await pushMedia(sp.digest, "shot", { shotId: sp.shotId });
+      resolvedShots.push({
         shotId: sp.shotId,
-        digest,
+        digest: sp.digest,
         inFrame: sp.inFrame,
         outFrame: sp.outFrame,
         timelineStartFrame: sp.timelineStartFrame,
@@ -727,41 +703,111 @@ export class RemotionAssembler implements Assembler {
         incomingDissolveFrames: sp.incomingDissolveFrames,
         outgoingDissolveFrames: sp.outgoingDissolveFrames,
         ...(sp.nativeSpeech ? { nativeSpeech: sp.nativeSpeech } : {}),
-      };
-    });
+      });
+    }
 
-    const resolvedNarration = timeline.narration.map((cue) => {
-      if (!cue.digest) {
-        throw new Error(`narration cue '${cue.cueId}' has no media digest`);
-      }
-      const digest = cue.digest;
-      pushMedia(digest, "audio/wav", "narration", { cueId: cue.cueId });
-      const source = resolvedCues.find((c) => c.id === cue.cueId);
-      return {
+    const resolvedNarration = [];
+    for (const cue of timeline.narration) {
+      if (!cue.digest) throw new Error(`narration cue '${cue.cueId}' has no media digest`);
+      await pushMedia(cue.digest, "narration", { cueId: cue.cueId });
+      const source = resolvedCues.find((item) => item.id === cue.cueId);
+      resolvedNarration.push({
         cueId: cue.cueId,
-        digest,
+        digest: cue.digest,
         startFrame: cue.startFrame,
         durationFrames: cue.durationInFrames,
         endFrame: cue.endFrame,
+        sourceStartFrame: 0,
         ...(source?.speakerId !== undefined ? { speakerId: source.speakerId } : {}),
         ...(source?.text !== undefined ? { text: source.text } : {}),
         ...(cue.duckTo !== undefined ? { duckTo: cue.duckTo } : {}),
-      };
-    });
-
-    if (req.music) pushMedia(req.music, "audio/mp3", "music");
-    for (const bed of req.ambientBeds ?? []) pushMedia(bed.digest, "audio/wav", "bed", { id: bed.id });
-    for (const effect of req.soundEffects ?? []) {
-      pushMedia(effect.digest, "audio/wav", "effect", { id: effect.id });
+      });
     }
-    if (req.captionsDigest) pushMedia(req.captionsDigest, "application/json", "caption");
+
+    if (req.music) await pushMedia(req.music, "music");
+    const resolvedBeds = [];
+    const bedOrder = timeline.ambientBeds ?? req.ambientBeds ?? [];
+    for (const placed of bedOrder) {
+      const bed = (req.ambientBeds ?? []).find((item) => item.id === placed.id) ?? placed;
+      if (!("digest" in bed) || !bed.digest) throw new Error(`bed '${placed.id}' has no media digest`);
+      await pushMedia(bed.digest, "bed", { id: bed.id });
+      resolvedBeds.push({
+        id: bed.id,
+        digest: bed.digest,
+        startFrame: placed.startFrame,
+        durationInFrames: placed.durationInFrames,
+        sourceStartFrame: 0,
+        ...(placed.volume !== undefined ? { volume: placed.volume } : {}),
+        ...(placed.fadeInFrames !== undefined ? { fadeInFrames: placed.fadeInFrames } : {}),
+        ...(placed.fadeOutFrames !== undefined ? { fadeOutFrames: placed.fadeOutFrames } : {}),
+      });
+    }
+    const resolvedEffects = [];
+    const effectOrder = timeline.soundEffects ?? req.soundEffects ?? [];
+    for (const placed of effectOrder) {
+      const effect = (req.soundEffects ?? []).find((item) => item.id === placed.id) ?? placed;
+      if (!("digest" in effect) || !effect.digest) throw new Error(`effect '${placed.id}' has no media digest`);
+      let durationInFrames = placed.durationInFrames ?? effect.durationInFrames;
+      if (durationInFrames === undefined) {
+        const stored = await this.store.get(effect.digest);
+        if (!stored) throw new Error(`missing effect '${effect.id}'`);
+        const seconds = await probeAudioDurationSeconds(stored.path);
+        if (!Number.isFinite(seconds) || seconds < 0) {
+          throw new Error(`effect '${effect.id}' duration unmeasurable`);
+        }
+        durationInFrames = Math.ceil(seconds * req.fps);
+        if (durationInFrames < 1) throw new Error(`effect '${effect.id}' has no measurable duration`);
+      }
+      await pushMedia(effect.digest, "effect", { id: effect.id });
+      resolvedEffects.push({
+        id: effect.id,
+        digest: effect.digest,
+        triggerFrame: "triggerFrame" in placed ? placed.triggerFrame : effect.triggerFrame,
+        durationInFrames,
+        sourceStartFrame: 0,
+        ...(placed.volume !== undefined ? { volume: placed.volume } : {}),
+      });
+    }
+    if (req.captionsDigest) await pushMedia(req.captionsDigest, "caption");
+
+    const originalTotalFrames = timeline.totalFrames;
+    timeline = {
+      ...timeline,
+      narration: timeline.narration.map((cue) => ({ ...cue, sourceStartFrame: 0 })),
+      ...(resolvedBeds.length > 0
+        ? {
+            ambientBeds: resolvedBeds.map((bed) => ({
+              id: bed.id,
+              audioSrc: media.find((item) => item.digest === bed.digest)?.relativePath ?? mediaRelativePath(bed.digest, "audio/wav"),
+              startFrame: bed.startFrame,
+              durationInFrames: bed.durationInFrames,
+              sourceStartFrame: bed.sourceStartFrame,
+              ...(bed.volume !== undefined ? { volume: bed.volume } : {}),
+              ...(bed.fadeInFrames !== undefined ? { fadeInFrames: bed.fadeInFrames } : {}),
+              ...(bed.fadeOutFrames !== undefined ? { fadeOutFrames: bed.fadeOutFrames } : {}),
+            })),
+          }
+        : {}),
+      ...(resolvedEffects.length > 0
+        ? {
+            soundEffects: resolvedEffects.map((effect) => ({
+              id: effect.id,
+              audioSrc: media.find((item) => item.digest === effect.digest)?.relativePath ?? mediaRelativePath(effect.digest, "audio/wav"),
+              triggerFrame: effect.triggerFrame,
+              durationInFrames: effect.durationInFrames,
+              sourceStartFrame: effect.sourceStartFrame,
+              ...(effect.volume !== undefined ? { volume: effect.volume } : {}),
+            })),
+          }
+        : {}),
+    };
 
     const resolved: ResolvedAssembly = {
       productionId: req.productionId,
       width: req.width,
       height: req.height,
       fps: req.fps,
-      totalFrames: timeline.totalFrames,
+      totalFrames: originalTotalFrames,
       timeline,
       media,
       shots: resolvedShots,
@@ -769,12 +815,15 @@ export class RemotionAssembler implements Assembler {
       music: req.music
         ? {
             digest: req.music,
+            startFrame: 0,
+            durationInFrames: originalTotalFrames,
+            sourceStartFrame: 0,
             ...(req.musicVolume !== undefined ? { volume: req.musicVolume } : {}),
             ...(req.musicDuckedVolume !== undefined ? { duckedVolume: req.musicDuckedVolume } : {}),
           }
         : null,
-      ...(req.ambientBeds ? { ambientBeds: req.ambientBeds } : {}),
-      ...(req.soundEffects ? { soundEffects: req.soundEffects } : {}),
+      ...(resolvedBeds.length > 0 ? { ambientBeds: resolvedBeds } : {}),
+      ...(resolvedEffects.length > 0 ? { soundEffects: resolvedEffects } : {}),
       captions,
       captionsDigest: req.captionsDigest,
       ...(req.graphics ? { graphics: req.graphics } : {}),
@@ -836,6 +885,11 @@ export class RemotionAssembler implements Assembler {
     }
 
     const reopened = await openTimelineBundle(targetDirectory, { verifyDigests: true });
+    const spoken = speechFromReopened(reopened.assembly);
+    const conflicts = findSpeechConflicts(spoken.speech);
+    if (conflicts.length > 0) {
+      return { kind: "talk_over", conflicts };
+    }
     const rendered = await executeBundleRender({
       publicDir: reopened.directory,
       assembly: reopened.assembly,
@@ -851,7 +905,6 @@ export class RemotionAssembler implements Assembler {
     if (!rendered.artifactDigest) {
       throw new Error("assembly render did not persist a delivery artifact");
     }
-    const spoken = speechFromReopened(reopened.assembly);
     return {
       kind: "rendered",
       digest: rendered.artifactDigest,
@@ -904,10 +957,17 @@ function speechFromReopened(assembly: ResolvedAssembly): {
   shotBoundaries: number[];
 } {
   const speech: SpeechSpan[] = [];
+  const cutFrames = assembly.timeline.totalFrames;
+  const pushAudible = (span: SpeechSpan) => {
+    const startFrame = Math.max(0, span.startFrame);
+    const endFrame = Math.min(cutFrames, span.endFrame);
+    if (endFrame <= startFrame) return;
+    speech.push({ ...span, startFrame, endFrame });
+  };
   for (const shot of assembly.timeline.shots) {
     const native = shot.nativeSpeech;
     if (!native) continue;
-    speech.push({
+    pushAudible({
       id: `shot:${shot.shotId}`,
       speakerId: native.speakerId,
       source: "native",
@@ -918,7 +978,7 @@ function speechFromReopened(assembly: ResolvedAssembly): {
   }
   for (const cue of assembly.timeline.narration) {
     const resolved = assembly.narration.find((item) => item.cueId === cue.cueId);
-    speech.push({
+    pushAudible({
       id: cue.cueId,
       speakerId: resolved?.speakerId ?? null,
       source: "cue",
@@ -975,10 +1035,27 @@ async function executeBundleRender(request: BundleRenderRequest): Promise<Bundle
     narrationMediaMap[cue.cueId] = mediaPathFor(assembly, cue.digest, "audio/wav");
   }
   const musicMediaSrc = assembly.music
-    ? mediaPathFor(assembly, assembly.music.digest, "audio/mp3")
+    ? mediaPathFor(assembly, assembly.music.digest, "audio/mpeg")
     : null;
-  const ambientBeds: AmbientBedSpec[] =
-    assembly.timeline.ambientBeds ??
+  const playbackTimeline = {
+    ...assembly.timeline,
+    narration: assembly.timeline.narration.map((cue) => {
+      const resolved = assembly.narration.find((item) => item.cueId === cue.cueId);
+      const sourceStartFrame =
+        resolved && "sourceStartFrame" in resolved && typeof resolved.sourceStartFrame === "number"
+          ? resolved.sourceStartFrame
+          : 0;
+      const volume =
+        resolved && "volume" in resolved && typeof resolved.volume === "number" ? resolved.volume : undefined;
+      return {
+        ...cue,
+        sourceStartFrame,
+        ...(volume !== undefined ? { volume } : {}),
+      };
+    }),
+  };
+  const ambientBeds: AmbientBedSpec[] = (
+    playbackTimeline.ambientBeds ??
     (assembly.ambientBeds ?? []).map((bed) => ({
       id: bed.id,
       audioSrc: mediaPathFor(assembly, bed.digest, "audio/wav"),
@@ -987,16 +1064,31 @@ async function executeBundleRender(request: BundleRenderRequest): Promise<Bundle
       ...(bed.volume !== undefined ? { volume: bed.volume } : {}),
       ...(bed.fadeInFrames !== undefined ? { fadeInFrames: bed.fadeInFrames } : {}),
       ...(bed.fadeOutFrames !== undefined ? { fadeOutFrames: bed.fadeOutFrames } : {}),
-    }));
-  const soundEffects: SoundEffectSpec[] =
-    assembly.timeline.soundEffects ??
+      ...("sourceStartFrame" in bed && typeof bed.sourceStartFrame === "number"
+        ? { sourceStartFrame: bed.sourceStartFrame }
+        : { sourceStartFrame: 0 }),
+    }))
+  ).map((bed) => ({
+    ...bed,
+    sourceStartFrame:
+      "sourceStartFrame" in bed && typeof bed.sourceStartFrame === "number" ? bed.sourceStartFrame : 0,
+  }));
+  const soundEffects: SoundEffectSpec[] = (
+    playbackTimeline.soundEffects ??
     (assembly.soundEffects ?? []).map((effect) => ({
       id: effect.id,
       audioSrc: mediaPathFor(assembly, effect.digest, "audio/wav"),
       triggerFrame: effect.triggerFrame,
-      ...(effect.durationInFrames !== undefined ? { durationInFrames: effect.durationInFrames } : {}),
+      durationInFrames: effect.durationInFrames,
       ...(effect.volume !== undefined ? { volume: effect.volume } : {}),
-    }));
+      sourceStartFrame:
+        "sourceStartFrame" in effect && typeof effect.sourceStartFrame === "number" ? effect.sourceStartFrame : 0,
+    }))
+  ).map((effect) => ({
+    ...effect,
+    sourceStartFrame:
+      "sourceStartFrame" in effect && typeof effect.sourceStartFrame === "number" ? effect.sourceStartFrame : 0,
+  }));
 
   let captions: RemotionCaptionSpec[] | null = assembly.captions ? [...assembly.captions] : null;
   if (!captions && assembly.captionsDigest) {
@@ -1006,7 +1098,7 @@ async function executeBundleRender(request: BundleRenderRequest): Promise<Bundle
   }
 
   const compositionProps = buildCompositionProps({
-    timeline: assembly.timeline,
+    timeline: playbackTimeline,
     width: assembly.width,
     height: assembly.height,
     shotMediaMap,
@@ -1014,6 +1106,13 @@ async function executeBundleRender(request: BundleRenderRequest): Promise<Bundle
     musicMediaSrc,
     musicVolume: assembly.music?.volume,
     musicDuckedVolume: assembly.music?.duckedVolume,
+    ...(assembly.music
+      ? {
+          musicStartFrame: assembly.music.startFrame,
+          musicDurationInFrames: assembly.music.durationInFrames,
+          musicSourceStartFrame: assembly.music.sourceStartFrame,
+        }
+      : {}),
     captions,
     ...(ambientBeds.length > 0 ? { ambientBeds } : {}),
     ...(soundEffects.length > 0 ? { soundEffects } : {}),

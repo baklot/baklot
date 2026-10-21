@@ -5,6 +5,7 @@ import * as path from "node:path";
 import type { ShotId } from "../../core/src/domain.ts";
 import type { AssemblyRequest } from "../../core/src/ports.ts";
 import { RemotionAssembler, probeFrameCount, renderTimelineBundle } from "../src/assemble.ts";
+import { openTimelineBundle } from "../src/otio/bundle.ts";
 import { TestArtifactStore } from "./test-store.ts";
 
 describe("timeline bundle replay without original CAS", () => {
@@ -70,6 +71,7 @@ describe("timeline bundle replay without original CAS", () => {
       if (first.kind !== "rendered" || !first.timelineBundle) return;
       expect(first.frames).toBe(30);
       expect(first.timelineBundle.archiveDigest.startsWith("sha256:")).toBe(true);
+      expect(existsSync(path.join(first.timelineBundle.directory, "media", `${bed.digest.replace(/^sha256:/, "")}.wav`))).toBe(true);
 
       const second = await assembler.assemble(req);
       expect(second.kind).toBe("rendered");
@@ -112,4 +114,75 @@ describe("timeline bundle replay without original CAS", () => {
     },
     120000,
   );
+
+  it("returns talk-over from the reopened audible cut, not a private window", async () => {
+    const rawDir = path.join(tmpDir, "raw");
+    await fs.mkdir(rawDir, { recursive: true });
+    const clipPath = path.join(rawDir, "clip.mp4");
+    const voicePath = path.join(rawDir, "voice.wav");
+    await Bun.spawn(["ffmpeg", "-y", "-f", "lavfi", "-i", "color=c=black:duration=1:size=160x120:rate=30", "-c:v", "libx264", "-pix_fmt", "yuv420p", clipPath]).exited;
+    await Bun.spawn(["ffmpeg", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=1", "-c:a", "pcm_s16le", voicePath]).exited;
+    const store = new TestArtifactStore(path.join(tmpDir, "store"));
+    const art = await store.put(clipPath, "video/mp4");
+    const voice = await store.put(voicePath, "audio/wav");
+    const assembler = new RemotionAssembler(store, {
+      workDir: path.join(tmpDir, "scratch"),
+      bundleRoot: path.join(tmpDir, "timelines"),
+    });
+    const outcome = await assembler.assemble({
+      productionId: "talk-over",
+      shots: [{ shotId: "shot-01" as ShotId, digest: art.digest, inFrame: 0, outFrame: 30 }],
+      narration: [
+        { digest: voice.digest, startFrame: 0, cueId: "a", text: "one" },
+        { digest: voice.digest, startFrame: 0, cueId: "b", text: "two" },
+      ],
+      music: null,
+      captionsDigest: null,
+      fps: 30,
+      width: 160,
+      height: 120,
+    });
+    expect(outcome.kind).toBe("talk_over");
+  });
+
+  it("measures an omitted effect with enough frames for the whole file", async () => {
+    const rawDir = path.join(tmpDir, "raw");
+    await fs.mkdir(rawDir, { recursive: true });
+    const clipPath = path.join(rawDir, "clip.mp4");
+    const effectPath = path.join(rawDir, "hit.wav");
+    await Bun.spawn(["ffmpeg", "-y", "-f", "lavfi", "-i", "color=c=blue:duration=0.2:size=160x120:rate=30", "-c:v", "libx264", "-pix_fmt", "yuv420p", clipPath]).exited;
+    await Bun.spawn(["ffmpeg", "-y", "-f", "lavfi", "-i", "sine=frequency=880:duration=1.04", "-c:a", "pcm_s16le", effectPath]).exited;
+    const store = new TestArtifactStore(path.join(tmpDir, "store"));
+    const art = await store.put(clipPath, "video/mp4");
+    const effect = await store.put(effectPath, "audio/wav");
+    const frames = await probeFrameCount(art.path);
+    const assembler = new RemotionAssembler(store, {
+      maxFramesPerChunk: frames,
+      workDir: path.join(tmpDir, "scratch"),
+      bundleRoot: path.join(tmpDir, "timelines"),
+      chunkRenderer: {
+        async renderChunk(chunk) {
+          await fs.copyFile(art.path, chunk.outputFilePath);
+        },
+      },
+    });
+    const outcome = await assembler.assemble({
+      productionId: "measured-effect",
+      shots: [{ shotId: "shot-01" as ShotId, digest: art.digest, inFrame: 0, outFrame: frames }],
+      narration: [],
+      music: null,
+      captionsDigest: null,
+      fps: 30,
+      width: 160,
+      height: 120,
+      soundEffects: [{ id: "hit", digest: effect.digest, triggerFrame: 0 }],
+    });
+    expect(outcome.kind).toBe("rendered");
+    if (outcome.kind !== "rendered" || !outcome.timelineBundle) return;
+    const opened = await openTimelineBundle(outcome.timelineBundle.directory);
+    const placed = opened.assembly.soundEffects?.find((item) => item.id === "hit");
+    expect(placed?.durationInFrames).toBe(Math.ceil(1.04 * 30));
+    expect(placed && "sourceStartFrame" in placed ? placed.sourceStartFrame : undefined).toBe(0);
+    expect(existsSync(path.join(outcome.timelineBundle.directory, "media", `${effect.digest.replace(/^sha256:/, "")}.wav`))).toBe(true);
+  });
 });
