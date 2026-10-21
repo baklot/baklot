@@ -26,11 +26,19 @@ import {
  assertSafeRelativePath,
  computeFileSha256,
  openTimelineBundle,
+ publishDirectoryAtomically,
  type TimelineBundle,
  type TimelineBundleReference,
 } from "./bundle.ts";
 import { deserializeOtio } from "./convert.ts";
-import type { OtioTimeline } from "./schema.ts";
+
+async function removeIfPresent(targetPath: string): Promise<void> {
+ try {
+  await fs.promises.rm(targetPath, { force: true, recursive: true });
+ } catch {
+  // Ignore cleanup error so the original failure remains.
+ }
+}
 
 /** Exact version bytes specified by OpenTimelineIO OTIOZ standard (no newline) */
 export const OTIOZ_VERSION_STRING = "1.0.0";
@@ -121,21 +129,10 @@ interface ArchiveEntryPlan {
 export async function packTimelineArchive(
  options: PackTimelineArchiveOptions,
 ): Promise<PackTimelineArchiveResult> {
- const bundleDir = path.resolve(options.bundleDirectory);
-
- if (!fs.existsSync(bundleDir)) {
-  throw new Error(`Source bundle directory does not exist: ${bundleDir}`);
- }
-
- const contentOtioPath = path.join(bundleDir, "content.otio");
- if (!fs.existsSync(contentOtioPath)) {
-  throw new Error(`Invalid bundle: missing content.otio at ${contentOtioPath}`);
- }
-
- // Calculate contentDigest from content.otio
- const contentBytes = await fs.promises.readFile(contentOtioPath);
- const contentRawHash = createHash("sha256").update(contentBytes).digest("hex");
- const contentDigest = `sha256:${contentRawHash}` as ArtifactDigest;
+ const bundle = await openTimelineBundle(options.bundleDirectory, { verifyDigests: true });
+ const bundleDir = bundle.directory;
+ const contentOtioPath = bundle.contentOtioPath;
+ const contentDigest = bundle.contentDigest;
 
  // Determine output path
  let targetArchivePath: string;
@@ -157,19 +154,7 @@ export async function packTimelineArchive(
   );
  }
 
- // Gather media files
- const mediaDir = path.join(bundleDir, "media");
- const mediaFiles: string[] = [];
- if (fs.existsSync(mediaDir)) {
-  const entries = await fs.promises.readdir(mediaDir, { withFileTypes: true });
-  for (const entry of entries) {
-   if (entry.isFile()) {
-    mediaFiles.push(entry.name);
-   }
-  }
- }
-
- // Build entry plan
+ // Archive only media the opened bundle references. Extra directory entries are not members.
  const plans: ArchiveEntryPlan[] = [
   {
    metadataPath: "content.otio",
@@ -183,12 +168,15 @@ export async function packTimelineArchive(
   },
  ];
 
- for (const fileName of mediaFiles) {
-  const relPath = assertSafeRelativePath(`media/${fileName}`, "media");
+ const packedMedia = new Set<string>();
+ for (const item of bundle.media) {
+  if (packedMedia.has(item.relativePath)) continue;
+  packedMedia.add(item.relativePath);
+  const relPath = assertSafeRelativePath(item.relativePath, "media");
   plans.push({
    metadataPath: relPath,
-   realPath: path.join(mediaDir, fileName),
-   compress: false, // "media/ members stored uncompressed"
+   realPath: path.join(bundleDir, relPath),
+   compress: false, // media members stored uncompressed
   });
  }
 
@@ -203,81 +191,95 @@ export async function packTimelineArchive(
  const writeStream = fs.createWriteStream(tempArchivePath);
  const hasher = createHash("sha256");
  let totalBytes = 0;
-
- // Pipe output stream through hasher and into target file
  zipfile.outputStream.on("data", (chunk: Buffer) => {
   hasher.update(chunk);
   totalBytes += chunk.length;
  });
-
+ let settled = false;
  const { promise: zipPromise, resolve: resolveZip, reject: rejectZip } =
   Promise.withResolvers<void>();
- writeStream.on("finish", () => resolveZip());
- writeStream.on("error", (err) => rejectZip(err));
- zipfile.outputStream.on("error", (err) => rejectZip(err));
+
+ function fail(err: unknown): void {
+  if (settled) return;
+  settled = true;
+  rejectZip(err instanceof Error ? err : new Error(String(err)));
+ }
+
+ zipfile.on("error", fail);
+ zipfile.outputStream.on("error", fail);
+ writeStream.on("error", fail);
+ writeStream.on("finish", () => {
+  if (settled) return;
+  settled = true;
+  resolveZip();
+ });
  zipfile.outputStream.pipe(writeStream);
 
- // Add all sorted entries with fixed metadata
- for (const plan of plans) {
-  const entryOptions = {
-   mtime: DETERMINISTIC_ZIP_DATE,
-   mode: DETERMINISTIC_FILE_MODE,
-   compress: plan.compress,
-   forceZip64Format: true,
-  };
-
-  if (plan.buffer) {
-   zipfile.addBuffer(plan.buffer, plan.metadataPath, entryOptions);
-  } else if (plan.realPath) {
-   zipfile.addFile(plan.realPath, plan.metadataPath, entryOptions);
-  }
- }
-
- // Finalize zip with ZIP64 format
- zipfile.end({ forceZip64Format: true });
-
  try {
+  for (const plan of plans) {
+   const entryOptions = {
+    mtime: DETERMINISTIC_ZIP_DATE,
+    mode: DETERMINISTIC_FILE_MODE,
+    compress: plan.compress,
+    forceZip64Format: true,
+   };
+
+   if (plan.buffer) {
+    zipfile.addBuffer(plan.buffer, plan.metadataPath, entryOptions);
+   } else if (plan.realPath) {
+    zipfile.addFile(plan.realPath, plan.metadataPath, entryOptions);
+   }
+  }
+
+  zipfile.end({ forceZip64Format: true });
   await zipPromise;
 
-  // Atomic rename into final location
-  if (fs.existsSync(targetArchivePath) && options.overwrite) {
-   await fs.promises.rm(targetArchivePath, { force: true });
+  const archiveRawHash = hasher.digest("hex");
+  const archiveDigest = `sha256:${archiveRawHash}` as ArtifactDigest;
+  const persistedHash = await computeFileSha256(tempArchivePath);
+  if (persistedHash !== archiveRawHash) {
+   throw new Error(
+    `Packed archive digest mismatch: streamed sha256:${archiveRawHash}, file sha256:${persistedHash}`,
+   );
   }
-  await fs.promises.rename(tempArchivePath, targetArchivePath);
- } catch (err) {
-  try {
-   if (fs.existsSync(tempArchivePath)) {
-    await fs.promises.rm(tempArchivePath, { force: true });
+
+  let storedArtifact: StoredArtifact | undefined;
+  if (options.store) {
+   storedArtifact = await options.store.put(tempArchivePath, "application/zip");
+   if (storedArtifact.digest !== archiveDigest) {
+    throw new Error(
+     `Archive store returned digest ${storedArtifact.digest}, expected ${archiveDigest}`,
+    );
    }
-  } catch {
-   // Ignore cleanup error
+   const fresh = await options.store.verify(archiveDigest);
+   if (!fresh) {
+    throw new Error(`Archive store verification failed for ${archiveDigest}`);
+   }
   }
+
+  // Rename replaces an existing file atomically. Do not delete the destination first.
+  await fs.promises.rename(tempArchivePath, targetArchivePath);
+
+  return {
+   archivePath: targetArchivePath,
+   archiveDigest,
+   contentDigest,
+   totalBytes,
+   storedArtifact,
+   toReference(directory = bundleDir): TimelineBundleReference {
+    return {
+     contentDigest,
+     archiveDigest,
+     directory,
+    };
+   },
+  };
+ } catch (err) {
+  writeStream.destroy();
+  zipfile.outputStream.destroy();
+  await removeIfPresent(tempArchivePath);
   throw err;
  }
-
- const archiveRawHash = hasher.digest("hex");
- const archiveDigest = `sha256:${archiveRawHash}` as ArtifactDigest;
-
- // Store in ArtifactStore if requested
- let storedArtifact: StoredArtifact | undefined;
- if (options.store) {
-  storedArtifact = await options.store.put(targetArchivePath, "application/zip");
- }
-
- return {
-  archivePath: targetArchivePath,
-  archiveDigest,
-  contentDigest,
-  totalBytes,
-  storedArtifact,
-  toReference(directory = bundleDir): TimelineBundleReference {
-   return {
-    contentDigest,
-    archiveDigest,
-    directory,
-   };
-  },
- };
 }
 
 /**
@@ -289,8 +291,8 @@ export async function packTimelineArchive(
  * 3. All entry paths must be relative POSIX paths within the bundle root (no ../, no absolute, no escaping).
  * 4. Symlink entries are rejected.
  * 5. Duplicate entries in the archive are rejected.
- * 6. Extraction is atomic via a staging directory; no implicit overwrite.
- * 7. Extracted bundle is opened and all media digests verified.
+ * 6. The extracted bundle is opened and verified in staging before publication.
+ * 7. Publication renames the verified staging directory. An existing destination is not deleted first.
  */
 export async function unpackTimelineArchive(
  options: UnpackTimelineArchiveOptions,
@@ -461,16 +463,27 @@ export async function unpackTimelineArchive(
   throw new Error(`Invalid .otioz archive: missing content.otio at archive root`);
  }
 
- // Atomic move staging directory to final destination
- if (fs.existsSync(destDir) && options.overwrite) {
-  await fs.promises.rm(destDir, { recursive: true, force: true });
+ // Validate fully in staging. Publish only after that succeeds.
+ // Never delete the destination to make the rename succeed.
+ let stagedBundle: TimelineBundle;
+ try {
+  stagedBundle = await openTimelineBundle(stagingDir, {
+   verifyDigests: options.verifyDigests ?? true,
+  });
+  await publishDirectoryAtomically(stagingDir, destDir, options.overwrite ?? false);
+ } catch (err) {
+  await removeIfPresent(stagingDir);
+  throw err;
  }
- await fs.promises.rename(stagingDir, destDir);
 
- // Open and verify bundle constituents
  const bundle = await openTimelineBundle(destDir, {
-  verifyDigests: options.verifyDigests ?? true,
+  verifyDigests: false,
  });
+ if (bundle.contentDigest !== stagedBundle.contentDigest) {
+  throw new Error(
+   `Published bundle content digest ${bundle.contentDigest} does not match staged ${stagedBundle.contentDigest}`,
+  );
+ }
 
  return {
   bundle,

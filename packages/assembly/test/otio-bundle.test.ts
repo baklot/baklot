@@ -403,12 +403,102 @@ describe("Backlot OTIO Directory (.otiod) Bundle Storage", () => {
     it("rejects bundle with missing content.otio", async () => {
       const invalidDir = path.join(testRootDir, "empty.otiod");
       await fs.mkdir(invalidDir, { recursive: true });
-
       await expect(openTimelineBundle(invalidDir)).rejects.toThrow(/missing content\.otio/);
 
       const report = await verifyTimelineBundle(invalidDir);
       expect(report.valid).toBe(false);
       expect(report.errors.some((e) => e.includes("missing content.otio"))).toBe(true);
+    });
+
+    it("rejects symlink media even when the target bytes match the digest", async () => {
+      const shot1 = createSyntheticMedia("symlink-media-bytes");
+      await store.put(shot1.bytes, "video/mp4");
+      const assembly = createSampleAssembly({
+        shot1: shot1.digest,
+        shot2: shot1.digest,
+        narration: shot1.digest,
+        music: shot1.digest,
+      });
+      const bundle = await createTimelineBundle({
+        assembly,
+        store,
+        bundleRoot: bundleRootDir,
+      });
+      const mediaName = (await fs.readdir(bundle.mediaDirectory))[0];
+      const mediaPath = path.join(bundle.mediaDirectory, mediaName);
+      const outside = path.join(testRootDir, "outside-media.bin");
+      await fs.copyFile(mediaPath, outside);
+      await fs.rm(mediaPath);
+      await fs.symlink(outside, mediaPath);
+
+      await expect(openTimelineBundle(bundle.directory)).rejects.toThrow(/symlink/i);
+      const report = await verifyTimelineBundle(bundle.directory);
+      expect(report.valid).toBe(false);
+    });
+
+    it("rejects a symlink content.otio", async () => {
+      const shot1 = createSyntheticMedia("symlink-content-bytes");
+      await store.put(shot1.bytes, "video/mp4");
+      const assembly = createSampleAssembly({
+        shot1: shot1.digest,
+        shot2: shot1.digest,
+        narration: shot1.digest,
+        music: shot1.digest,
+      });
+      const bundle = await createTimelineBundle({
+        assembly,
+        store,
+        bundleRoot: bundleRootDir,
+      });
+      const outside = path.join(testRootDir, "outside-content.otio");
+      await fs.copyFile(bundle.contentOtioPath, outside);
+      await fs.rm(bundle.contentOtioPath);
+      await fs.symlink(outside, bundle.contentOtioPath);
+
+      await expect(openTimelineBundle(bundle.directory)).rejects.toThrow(/symlink/i);
+    });
+
+    it("rejects a symlink bundle directory", async () => {
+      const shot1 = createSyntheticMedia("symlink-dir-bytes");
+      await store.put(shot1.bytes, "video/mp4");
+      const assembly = createSampleAssembly({
+        shot1: shot1.digest,
+        shot2: shot1.digest,
+        narration: shot1.digest,
+        music: shot1.digest,
+      });
+      const bundle = await createTimelineBundle({
+        assembly,
+        store,
+        bundleRoot: bundleRootDir,
+      });
+      const link = path.join(testRootDir, "linked.otiod");
+      await fs.symlink(bundle.directory, link);
+
+      await expect(openTimelineBundle(link)).rejects.toThrow(/symlink/i);
+    });
+
+    it("does not publish a bundle when constituent media is missing", async () => {
+      const shot1 = createSyntheticMedia("never-stored");
+      const assembly = createSampleAssembly({
+        shot1: shot1.digest,
+        shot2: shot1.digest,
+        narration: shot1.digest,
+        music: shot1.digest,
+      });
+      const dest = path.join(bundleRootDir, "missing-media.otiod");
+
+      await expect(
+        createTimelineBundle({
+          assembly,
+          store,
+          bundleDirectory: dest,
+        }),
+      ).rejects.toThrow(/Missing constituent|does not exist/i);
+
+      expect(await fs.stat(dest).catch(() => null)).toBeNull();
+      const leftovers = (await fs.readdir(bundleRootDir)).filter((name) => name.includes(".tmp-"));
+      expect(leftovers).toEqual([]);
     });
   });
 });

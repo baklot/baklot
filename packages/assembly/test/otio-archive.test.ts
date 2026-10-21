@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
 import { createWriteStream } from "node:fs";
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
 import yazl from "yazl";
 import type { ArtifactDigest, ShotId } from "@backlot/core/src/domain.ts";
@@ -15,7 +16,7 @@ import {
   unpackTimelineArchive,
   verifyTimelineArchive,
 } from "../src/otio/archive.ts";
-import { createTimelineBundle } from "../src/otio/bundle.ts";
+import { createTimelineBundle, openTimelineBundle } from "../src/otio/bundle.ts";
 import type { ResolvedAssembly } from "../src/otio/schema.ts";
 import { TestArtifactStore } from "./test-store.ts";
 
@@ -299,7 +300,7 @@ describe("Backlot OTIO Zip (.otioz) Archive Packaging & Extraction", () => {
   describe("Security gates & malicious archive rejection", () => {
     async function craftCustomZip(
       targetPath: string,
-      entries: Array<{ path: string; content: Buffer | string; compress?: boolean }>,
+      entries: Array<{ path: string; content: Buffer | string; compress?: boolean; mode?: number }>,
     ): Promise<void> {
       const zip = new yazl.ZipFile();
       const writeStream = createWriteStream(targetPath);
@@ -314,7 +315,7 @@ describe("Backlot OTIO Zip (.otioz) Archive Packaging & Extraction", () => {
         const buf = typeof entry.content === "string" ? Buffer.from(entry.content, "utf8") : entry.content;
         zip.addBuffer(buf, entry.path, {
           mtime: DETERMINISTIC_ZIP_DATE,
-          mode: DETERMINISTIC_FILE_MODE,
+          mode: entry.mode ?? DETERMINISTIC_FILE_MODE,
           compress: entry.compress ?? false,
           forceZip64Format: true,
         });
@@ -432,6 +433,163 @@ describe("Backlot OTIO Zip (.otioz) Archive Packaging & Extraction", () => {
           destinationDirectory: destDir,
         }),
       ).rejects.toThrow(/missing content\.otio/i);
+      expect(await fs.stat(destDir).catch(() => null)).toBeNull();
+    });
+
+    it("rejects a symlink archive entry and leaves no destination", async () => {
+      const maliciousZip = path.join(testRootDir, "symlink-entry.otioz");
+      await craftCustomZip(maliciousZip, [
+        { path: "version.txt", content: "1.0.0" },
+        { path: "content.otio", content: '{"OTIO_SCHEMA":"Timeline.1"}' },
+        { path: "media/link.mp4", content: "outside", mode: 0o120777 },
+      ]);
+      const destDir = path.join(testRootDir, "symlink-entry.otiod");
+      await expect(
+        unpackTimelineArchive({
+          archivePath: maliciousZip,
+          destinationDirectory: destDir,
+        }),
+      ).rejects.toThrow(/symlink/i);
+      expect(await fs.stat(destDir).catch(() => null)).toBeNull();
+    });
+
+    it("does not replace an existing destination when extracted media is corrupt", async () => {
+      const bundle = await createTestBundle();
+      const content = await fs.readFile(bundle.contentOtioPath);
+      const mediaNames = await fs.readdir(bundle.mediaDirectory);
+      const badZip = path.join(testRootDir, "corrupt-media.otioz");
+      await craftCustomZip(badZip, [
+        { path: "version.txt", content: "1.0.0" },
+        { path: "content.otio", content },
+        ...mediaNames.map((name) => ({ path: `media/${name}`, content: Buffer.from("wrong-bytes") })),
+      ]);
+      const destDir = path.join(testRootDir, "corrupt-unpack.otiod");
+      await fs.mkdir(destDir);
+      await fs.writeFile(path.join(destDir, "marker.txt"), "keep-me");
+
+      await expect(
+        unpackTimelineArchive({
+          archivePath: badZip,
+          destinationDirectory: destDir,
+          overwrite: true,
+        }),
+      ).rejects.toThrow(/corruption/i);
+
+      expect(await fs.readFile(path.join(destDir, "marker.txt"), "utf8")).toBe("keep-me");
+      const leftovers = (await fs.readdir(testRootDir)).filter(
+        (name) => name.includes(".tmp-") || name.includes(".bak-"),
+      );
+      expect(leftovers).toEqual([]);
+    });
+  });
+
+  describe("Pack rejects incomplete bundles and relocates cleanly", () => {
+    it("does not write an archive when referenced media is missing", async () => {
+      const bundle = await createTestBundle();
+      const mediaName = (await fs.readdir(bundle.mediaDirectory))[0];
+      await fs.rm(path.join(bundle.mediaDirectory, mediaName));
+      const out = path.join(testRootDir, "missing-media.otioz");
+
+      await expect(
+        packTimelineArchive({
+          bundleDirectory: bundle.directory,
+          outputArchiveFilePath: out,
+        }),
+      ).rejects.toThrow(/missing/i);
+      expect(await fs.stat(out).catch(() => null)).toBeNull();
+    });
+
+    it("does not write an archive when referenced media is corrupt", async () => {
+      const bundle = await createTestBundle();
+      const mediaName = (await fs.readdir(bundle.mediaDirectory))[0];
+      await fs.writeFile(path.join(bundle.mediaDirectory, mediaName), "corrupt");
+      const out = path.join(testRootDir, "corrupt-media-pack.otioz");
+
+      await expect(
+        packTimelineArchive({
+          bundleDirectory: bundle.directory,
+          outputArchiveFilePath: out,
+        }),
+      ).rejects.toThrow(/corruption/i);
+      expect(await fs.stat(out).catch(() => null)).toBeNull();
+    });
+
+    it("does not write an archive when referenced media is a symlink", async () => {
+      const bundle = await createTestBundle();
+      const mediaName = (await fs.readdir(bundle.mediaDirectory))[0];
+      const mediaPath = path.join(bundle.mediaDirectory, mediaName);
+      const outside = path.join(testRootDir, "outside-pack.bin");
+      await fs.copyFile(mediaPath, outside);
+      await fs.rm(mediaPath);
+      await fs.symlink(outside, mediaPath);
+      const out = path.join(testRootDir, "symlink-pack.otioz");
+
+      await expect(
+        packTimelineArchive({
+          bundleDirectory: bundle.directory,
+          outputArchiveFilePath: out,
+        }),
+      ).rejects.toThrow(/symlink/i);
+      expect(await fs.stat(out).catch(() => null)).toBeNull();
+    });
+
+    it("omits unreferenced media files from the archive", async () => {
+      const bundle = await createTestBundle();
+      await fs.writeFile(path.join(bundle.mediaDirectory, "not-referenced.txt"), "extra");
+      const archivePath = path.join(testRootDir, "canonical.otioz");
+      await packTimelineArchive({
+        bundleDirectory: bundle.directory,
+        outputArchiveFilePath: archivePath,
+      });
+      const dest = path.join(testRootDir, "canonical.otiod");
+      await unpackTimelineArchive({
+        archivePath,
+        destinationDirectory: dest,
+      });
+      const names = await fs.readdir(path.join(dest, "media"));
+      expect(names).not.toContain("not-referenced.txt");
+      expect(names.length).toBe(2);
+    });
+
+    it("does not publish an archive when the store rejects the digest", async () => {
+      const bundle = await createTestBundle();
+      const lying = {
+        put: (source: Uint8Array | string, mediaType: string) => store.put(source, mediaType),
+        get: (digest: ArtifactDigest) => store.get(digest),
+        verify: async () => false,
+      };
+      const out = path.join(testRootDir, "unverified-store.otioz");
+
+      await expect(
+        packTimelineArchive({
+          bundleDirectory: bundle.directory,
+          outputArchiveFilePath: out,
+          store: lying,
+        }),
+      ).rejects.toThrow(/verification failed/i);
+      expect(await fs.stat(out).catch(() => null)).toBeNull();
+    });
+
+    it("opens a relocated unpacked bundle after the archive and original bundle are gone", async () => {
+      const bundle = await createTestBundle();
+      const archivePath = path.join(testRootDir, "reloc.otioz");
+      const packed = await packTimelineArchive({
+        bundleDirectory: bundle.directory,
+        outputArchiveFilePath: archivePath,
+      });
+      const extracted = path.join(testRootDir, "extracted-reloc.otiod");
+      await unpackTimelineArchive({
+        archivePath,
+        destinationDirectory: extracted,
+      });
+      await fs.rm(bundle.directory, { recursive: true, force: true });
+      await fs.rm(archivePath);
+      const moved = path.join(testRootDir, "moved-reloc.otiod");
+      await fs.rename(extracted, moved);
+
+      const opened = await openTimelineBundle(moved);
+      expect(opened.contentDigest).toBe(packed.contentDigest);
+      expect(opened.media.length).toBe(2);
     });
   });
 });

@@ -15,10 +15,9 @@ import { createHash, randomUUID } from "node:crypto";
 import * as fsConstants from "node:constants";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type { ArtifactDigest, ShotId } from "@backlot/core/src/domain.ts";
-import type { ArtifactStore, StoredArtifact } from "@backlot/core/src/ports.ts";
+import type { ArtifactDigest } from "@backlot/core/src/domain.ts";
+import type { ArtifactStore, TimelineBundleReference } from "@backlot/core/src/ports.ts";
 import type {
- MediaReferenceDescriptor,
  OtioTimeline,
  ResolvedAssembly,
  ResolvedMediaDescriptor,
@@ -27,19 +26,15 @@ import {
  assemblyToOtio,
  deserializeOtio,
  extractMediaReferences,
- mediaRelativePath,
  otioToAssembly,
  serializeOtio,
 } from "./convert.ts";
 
 /**
- * Standard reference to a published or located timeline bundle.
+ * Core contract for a complete timeline bundle reference.
+ * Directory-only bundles expose contentDigest and directory directly.
  */
-export interface TimelineBundleReference {
- readonly contentDigest: ArtifactDigest;
- readonly archiveDigest?: ArtifactDigest | undefined;
- readonly directory: string;
-}
+export type { TimelineBundleReference } from "@backlot/core/src/ports.ts";
 
 /**
  * An opened or newly created timeline bundle in a local directory.
@@ -52,8 +47,9 @@ export interface TimelineBundle {
  readonly timeline: OtioTimeline;
  readonly assembly: ResolvedAssembly;
  readonly media: readonly ResolvedMediaDescriptor[];
- toReference(archiveDigest?: ArtifactDigest): TimelineBundleReference;
+ toReference(archiveDigest: ArtifactDigest): TimelineBundleReference;
 }
+
 
 /**
  * Direct constituent media file mapping when assembling without an ArtifactStore.
@@ -164,11 +160,42 @@ export function assertSafeRelativePath(relPath: string, expectedPrefix = "media"
 }
 
 /**
- * Compute the SHA-256 digest of a file on disk.
+ * Compute the SHA-256 digest of a regular file on disk.
+ * Refuses symlinks and non-regular files so hashing cannot follow outside bytes.
  */
 export async function computeFileSha256(filePath: string): Promise<string> {
+ const stat = await fs.promises.lstat(filePath);
+ if (stat.isSymbolicLink()) {
+  throw new Error(`Symlink rejected: ${filePath}`);
+ }
+ if (!stat.isFile()) {
+  throw new Error(`Not a regular file: ${filePath}`);
+ }
  const fileBytes = await fs.promises.readFile(filePath);
  return createHash("sha256").update(fileBytes).digest("hex");
+}
+
+function escapesDirectory(rootDirectory: string, candidatePath: string): boolean {
+ const rel = path.relative(rootDirectory, candidatePath);
+ return rel.startsWith("..") || path.isAbsolute(rel);
+}
+
+async function assertRegularFileInside(
+ filePath: string,
+ rootDirectory: string,
+ label: string,
+): Promise<void> {
+ const stat = await fs.promises.lstat(filePath);
+ if (stat.isSymbolicLink()) {
+  throw new Error(`${label} is a symlink: ${filePath}`);
+ }
+ if (!stat.isFile()) {
+  throw new Error(`${label} is not a regular file: ${filePath}`);
+ }
+ const realFile = await fs.promises.realpath(filePath);
+ if (escapesDirectory(rootDirectory, realFile)) {
+  throw new Error(`${label} escapes directory: ${filePath} resolves to ${realFile}`);
+ }
 }
 
 /**
@@ -348,11 +375,9 @@ export async function createTimelineBundle(
    }
   }
 
-  // Atomic rename to final target directory
-  if (fs.existsSync(targetDirectory) && options.overwrite) {
-   await fs.promises.rm(targetDirectory, { recursive: true, force: true });
-  }
-  await fs.promises.rename(stagingDirectory, targetDirectory);
+  // Publish only after staged bytes are verified. Never delete the destination
+  // first: a failed rename must leave the previous bundle in place.
+  await publishDirectoryAtomically(stagingDirectory, targetDirectory, options.overwrite ?? false);
  } catch (err) {
   // Clean up staging directory on any failure
   try {
@@ -372,12 +397,10 @@ export async function createTimelineBundle(
  * Open and inspect an existing .otiod timeline bundle from disk.
  *
  * Validates:
- * 1. bundleDirectory exists and is a directory.
- * 2. content.otio exists and is valid OTIO document.
- * 3. If verifyDigests is true (default):
- *    - All media files exist under media/
- *    - All media files match their expected SHA-256 digests
- *    - Path safety rules are enforced (no traversal / absolute paths)
+ * 1. bundleDirectory exists, is a real directory, and is not a symlink.
+ * 2. content.otio is a regular file inside that directory and is valid OTIO.
+ * 3. Referenced media are regular files inside media/, never symlinks, and
+ *    their real paths stay inside the bundle. Digests are checked by default.
  */
 export async function openTimelineBundle(
  bundleDirectory: string,
@@ -385,18 +408,34 @@ export async function openTimelineBundle(
 ): Promise<TimelineBundle> {
  const resolvedDir = path.resolve(bundleDirectory);
 
- if (!fs.existsSync(resolvedDir)) {
-  throw new Error(`Timeline bundle directory does not exist: ${resolvedDir}`);
+ let bundleStat: fs.Stats;
+ try {
+  bundleStat = await fs.promises.lstat(resolvedDir);
+ } catch (err: unknown) {
+  const code = (err as NodeJS.ErrnoException).code;
+  if (code === "ENOENT") {
+   throw new Error(`Timeline bundle directory does not exist: ${resolvedDir}`);
+  }
+  throw err;
  }
 
- const stat = await fs.promises.stat(resolvedDir);
- if (!stat.isDirectory()) {
+ if (bundleStat.isSymbolicLink()) {
+  throw new Error(`Timeline bundle path is a symlink: ${resolvedDir}`);
+ }
+ if (!bundleStat.isDirectory()) {
   throw new Error(`Timeline bundle path is not a directory: ${resolvedDir}`);
  }
 
+ const realBundleDir = await fs.promises.realpath(resolvedDir);
  const contentOtioPath = path.join(resolvedDir, "content.otio");
- if (!fs.existsSync(contentOtioPath)) {
-  throw new Error(`Invalid timeline bundle: missing content.otio at ${contentOtioPath}`);
+ try {
+  await assertRegularFileInside(contentOtioPath, realBundleDir, "content.otio");
+ } catch (err: unknown) {
+  const code = (err as NodeJS.ErrnoException).code;
+  if (code === "ENOENT") {
+   throw new Error(`Invalid timeline bundle: missing content.otio at ${contentOtioPath}`);
+  }
+  throw err;
  }
 
  const contentOtioBytes = await fs.promises.readFile(contentOtioPath);
@@ -408,30 +447,59 @@ export async function openTimelineBundle(
  const assembly = otioToAssembly(timeline);
 
  const mediaDirectory = path.join(resolvedDir, "media");
+ const mediaDirStat = await fs.promises.lstat(mediaDirectory).catch((err: unknown) => {
+  if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+  throw err;
+ });
+ if (mediaDirStat?.isSymbolicLink()) {
+  throw new Error(`media directory is a symlink: ${mediaDirectory}`);
+ }
+ if (mediaDirStat && !mediaDirStat.isDirectory()) {
+  throw new Error(`media path is not a directory: ${mediaDirectory}`);
+ }
 
- // Collect media references to verify
+ let realMediaDir: string | null = null;
+ if (mediaDirStat) {
+  realMediaDir = await fs.promises.realpath(mediaDirectory);
+  if (escapesDirectory(realBundleDir, realMediaDir)) {
+   throw new Error(`media directory escapes bundle: ${mediaDirectory} resolves to ${realMediaDir}`);
+  }
+ }
+
  const mediaRefs = extractMediaReferences(timeline);
  const resolvedMedia: ResolvedMediaDescriptor[] = [];
-
  const verifyDigests = options.verifyDigests ?? true;
 
  for (const ref of mediaRefs) {
   const safeRel = assertSafeRelativePath(ref.targetUrl, "media");
   const mediaFilePath = path.join(resolvedDir, safeRel);
 
-  if (verifyDigests) {
-   if (!fs.existsSync(mediaFilePath)) {
-    throw new Error(
-     `Bundle media file missing: ${safeRel} for digest ${ref.digest} in ${resolvedDir}`,
-    );
-   }
+  let mediaStat: fs.Stats | null = null;
+  try {
+   mediaStat = await fs.promises.lstat(mediaFilePath);
+  } catch (err: unknown) {
+   if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
 
-   const actualHash = await computeFileSha256(mediaFilePath);
-   const expectedHash = ref.digest.replace(/^sha256:/, "");
-   if (actualHash !== expectedHash) {
-    throw new Error(
-     `Bundle media hash corruption for ${safeRel}: expected ${ref.digest}, found sha256:${actualHash}`,
-    );
+  if (verifyDigests && !mediaStat) {
+   throw new Error(
+    `Bundle media file missing: ${safeRel} for digest ${ref.digest} in ${resolvedDir}`,
+   );
+  }
+
+  if (mediaStat) {
+   if (!realMediaDir) {
+    throw new Error(`Bundle media file escapes media directory: ${safeRel}`);
+   }
+   await assertRegularFileInside(mediaFilePath, realMediaDir, `Bundle media file ${safeRel}`);
+   if (verifyDigests) {
+    const actualHash = await computeFileSha256(mediaFilePath);
+    const expectedHash = ref.digest.replace(/^sha256:/, "");
+    if (actualHash !== expectedHash) {
+     throw new Error(
+      `Bundle media hash corruption for ${safeRel}: expected ${ref.digest}, found sha256:${actualHash}`,
+     );
+    }
    }
   }
 
@@ -451,7 +519,7 @@ export async function openTimelineBundle(
   timeline,
   assembly,
   media: resolvedMedia,
-  toReference(archiveDigest?: ArtifactDigest): TimelineBundleReference {
+  toReference(archiveDigest: ArtifactDigest): TimelineBundleReference {
    return {
     contentDigest,
     archiveDigest,
@@ -459,6 +527,53 @@ export async function openTimelineBundle(
    };
   },
  };
+}
+
+/**
+ * Move a verified staging directory onto destinationDirectory.
+ * An existing destination is renamed aside and restored if the publish rename fails.
+ * The destination is never deleted to make room.
+ */
+export async function publishDirectoryAtomically(
+ stagingDirectory: string,
+ destinationDirectory: string,
+ overwrite: boolean,
+): Promise<void> {
+ const destStat = await fs.promises.lstat(destinationDirectory).catch((err: unknown) => {
+  if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+  throw err;
+ });
+ if (destStat && !overwrite) {
+  throw new Error(
+   `Destination already exists: ${destinationDirectory} (no implicit overwrite; pass overwrite: true to replace)`,
+  );
+ }
+
+ let backupDirectory: string | null = null;
+ try {
+  if (destStat) {
+   backupDirectory = `${destinationDirectory}.bak-${randomUUID()}`;
+   await fs.promises.rename(destinationDirectory, backupDirectory);
+  }
+  await fs.promises.rename(stagingDirectory, destinationDirectory);
+ } catch (err) {
+  if (backupDirectory) {
+   const published = await fs.promises.lstat(destinationDirectory).catch(() => null);
+   if (!published) {
+    try {
+     await fs.promises.rename(backupDirectory, destinationDirectory);
+     backupDirectory = null;
+    } catch {
+     // Keep the backup and surface the original failure.
+    }
+   }
+  }
+  throw err;
+ }
+
+ if (backupDirectory) {
+  await fs.promises.rm(backupDirectory, { recursive: true, force: true });
+ }
 }
 
 /**
@@ -485,10 +600,11 @@ export async function verifyTimelineBundle(
   const msg = err instanceof Error ? err.message : String(err);
   errors.push(msg);
 
-  // Try reading content.otio to at least report contentDigest if possible
+  // Report a content digest only from a regular file. Do not follow a symlink.
   try {
    const contentPath = path.join(path.resolve(bundleDirectory), "content.otio");
-   if (fs.existsSync(contentPath)) {
+   const contentStat = await fs.promises.lstat(contentPath);
+   if (!contentStat.isSymbolicLink() && contentStat.isFile()) {
     const bytes = await fs.promises.readFile(contentPath);
     const hash = createHash("sha256").update(bytes).digest("hex");
     contentDigest = `sha256:${hash}` as ArtifactDigest;
