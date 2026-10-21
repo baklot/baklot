@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Verify a Backlot timeline bundle with the official OpenTimelineIO parser.
 
-Verification only. This is not a production dependency and it does not claim
-DaVinci Resolve will replay the dissolve the same way Backlot does.
+Verification dependency only. DaVinci Resolve dissolve fidelity remains
+untested by this script.
 
 OTIO 0.18.1 exposes timeline and clip metadata as AnyDictionary. That type is a
 Mapping and is not a dict. clip.media_references is a method, not a dict property.
