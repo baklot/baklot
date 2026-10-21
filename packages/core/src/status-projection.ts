@@ -1,6 +1,7 @@
 import type { OmniDatabase } from "./db.ts";
 import { type GcsStorageDriver, CloudGcsStorageDriver } from "./gcs-driver.ts";
 import type { ShotConformanceRecord } from "./domain.ts";
+import { readProductionCreativeApproval } from "./timeline-records.ts";
 export type ProductionStage = "intent" | "produce" | "deliver" | "completed" | "failed";
 export type JobStatus = "running" | "completed" | "failed" | "awaiting_approval";
 
@@ -230,36 +231,25 @@ export function buildJobStatus(db: OmniDatabase, options: BuildJobStatusOptions)
   const overallStatus = options.status ?? (options.stage === "completed" ? "completed" : options.stage === "failed" ? "failed" : "running");
   let artifactDigest = options.artifactDigest;
   let timelineBundleDigest = options.timelineBundleDigest;
-  if (!artifactDigest || !timelineBundleDigest) {
-    try {
-      const renderRow = db.db
-        .query<{ digest: string; timeline_bundle_digest?: string | null }, [string]>(
-          `SELECT digest, timeline_bundle_digest FROM render
-           WHERE production_id = ? AND scope = 'final'
-           ORDER BY created_at DESC LIMIT 1`
-        )
-        .get(options.productionId);
-      if (renderRow) {
-        if (!artifactDigest && renderRow.digest) {
-          artifactDigest = renderRow.digest;
-        }
-        if (!timelineBundleDigest && renderRow.timeline_bundle_digest) {
-          timelineBundleDigest = renderRow.timeline_bundle_digest;
-        }
+  if (options.artifactDigest) {
+    if (!options.timelineBundleDigest) {
+      const matched = db.getRender(options.artifactDigest);
+      if (matched?.productionId === options.productionId && matched.timelineBundleDigest) {
+        timelineBundleDigest = matched.timelineBundleDigest;
       }
-      if (!artifactDigest) {
-        const approvalRow = db.db
-          .query<{ artifact_digest: string }, []>(
-            `SELECT artifact_digest FROM creative_approval
-             ORDER BY approved_at DESC LIMIT 1`
-          )
-          .get();
-        if (approvalRow?.artifact_digest) {
-          artifactDigest = approvalRow.artifact_digest;
-        }
+    }
+  } else if (!options.timelineBundleDigest) {
+    const latest = db.getLatestFinalRender(options.productionId);
+    if (latest) {
+      artifactDigest = latest.digest;
+      if (latest.timelineBundleDigest) {
+        timelineBundleDigest = latest.timelineBundleDigest;
       }
-    } catch {
-      // Tables may not exist in lightweight test schemas
+    } else {
+      const approval = readProductionCreativeApproval(db, options.productionId);
+      if (approval) {
+        artifactDigest = approval.artifactDigest;
+      }
     }
   }
 

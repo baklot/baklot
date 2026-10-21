@@ -1,10 +1,9 @@
 import type { Database } from "bun:sqlite";
 import type { OmniDatabase } from "./db.ts";
+import { hasColumn } from "./migrations.ts";
 import type {
-  ArtifactDigest,
   ShotConformanceRecord,
   ShotContract,
-  ShotId,
 } from "./domain.ts";
 
 export interface RenderRecord {
@@ -47,6 +46,11 @@ export interface ShotProvenanceRecord {
   readonly verdicts?: readonly unknown[] | undefined;
   readonly technicalReports?: readonly unknown[] | undefined;
   readonly operations?: readonly unknown[] | undefined;
+  readonly prompt?: string | undefined;
+  readonly negativePrompt?: string | null | undefined;
+  readonly referenceImages?: readonly string[] | undefined;
+  readonly settings?: Record<string, unknown> | undefined;
+  readonly gateReport?: unknown;
 }
 
 export interface CommercialProvenanceInput {
@@ -115,6 +119,16 @@ export interface CommercialProvenanceInput {
   readonly isLiveGeneration?: boolean | undefined;
 }
 
+export interface CostReservationProvenanceRecord {
+  readonly id: string;
+  readonly shotId: string | null;
+  readonly kind: string;
+  readonly maxCents: number;
+  readonly settledCents: number | null;
+  readonly state: string;
+  readonly createdAt: string;
+}
+
 export interface TimelineProvenance {
   readonly schemaVersion: 1;
   readonly productionId: string;
@@ -124,13 +138,14 @@ export interface TimelineProvenance {
   readonly shots?: readonly ShotProvenanceRecord[] | undefined;
   readonly commercial?: Record<string, unknown> | undefined;
   readonly creativeApproval?: {
+    readonly artifactDigest: string;
     readonly approvedBy: string;
     readonly canonVersion: string;
     readonly note: string;
     readonly approvedAt: string;
   } | undefined;
   readonly operations?: readonly unknown[] | undefined;
-  readonly costReservations?: readonly unknown[] | undefined;
+  readonly costReservations?: readonly CostReservationProvenanceRecord[] | undefined;
 }
 
 
@@ -158,120 +173,239 @@ export function recordRenderWithBundle(
   );
 }
 
+interface RenderSqlRow {
+  digest: string;
+  production_id: string;
+  scope: string;
+  scope_id: string;
+  constituents: string;
+  frames: number;
+  created_at: string;
+  timeline_bundle_digest?: string | null;
+}
+
+function databaseHandle(dbOrOmni: OmniDatabase | Database): Database {
+  return "db" in dbOrOmni ? dbOrOmni.db : dbOrOmni;
+}
+
+function tableExists(db: Database, name: string): boolean {
+  const row = db
+    .query<{ name: string }, [string]>(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?"
+    )
+    .get(name);
+  return row !== null;
+}
+
+function renderColumnList(db: Database): string {
+  if (hasColumn(db, "render", "timeline_bundle_digest")) {
+    return "digest, production_id, scope, scope_id, constituents, frames, created_at, timeline_bundle_digest";
+  }
+  return "digest, production_id, scope, scope_id, constituents, frames, created_at";
+}
+
+function mapRenderRow(row: RenderSqlRow): RenderRecord {
+  let constituents: string[] = [];
+  try {
+    const parsed: unknown = JSON.parse(row.constituents);
+    if (Array.isArray(parsed)) {
+      constituents = parsed.map(String);
+    }
+  } catch {
+    // A corrupt constituent list is still an existing render.
+  }
+  return {
+    digest: row.digest,
+    productionId: row.production_id,
+    scope: row.scope as RenderRecord["scope"],
+    scopeId: row.scope_id,
+    constituents,
+    frames: row.frames,
+    createdAt: row.created_at,
+    timelineBundleDigest: row.timeline_bundle_digest ?? null,
+  };
+}
+
 /**
  * Retrieves a render record by digest.
+ * A legacy render table without timeline_bundle_digest returns the row with a null archive.
+ * Any other SQL failure propagates instead of looking like a missing render.
  */
 export function getRenderRecord(
   dbOrOmni: OmniDatabase | Database,
   digest: string
 ): RenderRecord | null {
-  const db = "db" in dbOrOmni ? dbOrOmni.db : dbOrOmni;
-  try {
-    const row = db
-      .query<
-        {
-          digest: string;
-          production_id: string;
-          scope: string;
-          scope_id: string;
-          constituents: string;
-          frames: number;
-          created_at: string;
-          timeline_bundle_digest?: string | null;
-        },
-        [string]
-      >(
-        `SELECT digest, production_id, scope, scope_id, constituents, frames, created_at, timeline_bundle_digest
-         FROM render WHERE digest = ?`
-      )
-      .get(digest);
-
-    if (!row) {
-      return null;
-    }
-
-    let constituents: string[] = [];
-    try {
-      const parsed = JSON.parse(row.constituents);
-      if (Array.isArray(parsed)) {
-        constituents = parsed.map(String);
-      }
-    } catch {
-      // Fallback
-    }
-
-    return {
-      digest: row.digest,
-      productionId: row.production_id,
-      scope: row.scope as "scene" | "act" | "final",
-      scopeId: row.scope_id,
-      constituents,
-      frames: row.frames,
-      createdAt: row.created_at,
-      timelineBundleDigest: row.timeline_bundle_digest ?? null,
-    };
-  } catch {
-    return null;
-  }
+  const db = databaseHandle(dbOrOmni);
+  const columns = renderColumnList(db);
+  const row = db
+    .query<RenderSqlRow, [string]>(`SELECT ${columns} FROM render WHERE digest = ?`)
+    .get(digest);
+  return row ? mapRenderRow(row) : null;
 }
 
 /**
  * Retrieves the latest final render record for a production.
+ * A legacy render table without timeline_bundle_digest returns the row with a null archive.
+ * Any other SQL failure propagates instead of looking like a missing render.
  */
 export function getLatestFinalRenderRecord(
   dbOrOmni: OmniDatabase | Database,
   productionId: string
 ): RenderRecord | null {
-  const db = "db" in dbOrOmni ? dbOrOmni.db : dbOrOmni;
-  try {
-    const row = db
-      .query<
-        {
-          digest: string;
-          production_id: string;
-          scope: string;
-          scope_id: string;
-          constituents: string;
-          frames: number;
-          created_at: string;
-          timeline_bundle_digest?: string | null;
-        },
-        [string]
-      >(
-        `SELECT digest, production_id, scope, scope_id, constituents, frames, created_at, timeline_bundle_digest
-         FROM render
-         WHERE production_id = ? AND scope = 'final'
-         ORDER BY created_at DESC LIMIT 1`
-      )
-      .get(productionId);
+  const db = databaseHandle(dbOrOmni);
+  const columns = renderColumnList(db);
+  const row = db
+    .query<RenderSqlRow, [string]>(
+      `SELECT ${columns}
+       FROM render
+       WHERE production_id = ? AND scope = 'final'
+       ORDER BY created_at DESC LIMIT 1`
+    )
+    .get(productionId);
+  return row ? mapRenderRow(row) : null;
+}
 
-    if (!row) {
-      return null;
+
+function productionArtifactDigests(db: Database, productionId: string): string[] {
+  const digests = new Set<string>();
+  if (tableExists(db, "render")) {
+    const renders = db
+      .query<{ digest: string }, [string]>("SELECT digest FROM render WHERE production_id = ?")
+      .all(productionId);
+    for (const row of renders) {
+      digests.add(row.digest);
     }
-
-    let constituents: string[] = [];
-    try {
-      const parsed = JSON.parse(row.constituents);
-      if (Array.isArray(parsed)) {
-        constituents = parsed.map(String);
-      }
-    } catch {
-      // Fallback
-    }
-
-    return {
-      digest: row.digest,
-      productionId: row.production_id,
-      scope: row.scope as "scene" | "act" | "final",
-      scopeId: row.scope_id,
-      constituents,
-      frames: row.frames,
-      createdAt: row.created_at,
-      timelineBundleDigest: row.timeline_bundle_digest ?? null,
-    };
-  } catch {
-    return null;
   }
+  if (tableExists(db, "shot") && tableExists(db, "scene")) {
+    const shots = db
+      .query<{ selected_digest: string | null }, [string]>(
+        `SELECT s.selected_digest AS selected_digest
+         FROM shot s
+         JOIN scene sc ON s.scene_id = sc.id
+         WHERE sc.production_id = ?`
+      )
+      .all(productionId);
+    for (const row of shots) {
+      if (row.selected_digest) {
+        digests.add(row.selected_digest);
+      }
+    }
+  }
+  if (tableExists(db, "candidate") && tableExists(db, "shot") && tableExists(db, "scene")) {
+    const candidates = db
+      .query<{ digest: string }, [string]>(
+        `SELECT c.digest AS digest
+         FROM candidate c
+         JOIN shot s ON s.id = c.shot_id
+         JOIN scene sc ON s.scene_id = sc.id
+         WHERE sc.production_id = ?`
+      )
+      .all(productionId);
+    for (const row of candidates) {
+      digests.add(row.digest);
+    }
+  }
+  if (tableExists(db, "shot_conformance") && tableExists(db, "shot") && tableExists(db, "scene")) {
+    const conformed = db
+      .query<{ raw_digest: string; conformed_digest: string }, [string]>(
+        `SELECT scf.raw_digest AS raw_digest, scf.conformed_digest AS conformed_digest
+         FROM shot_conformance scf
+         JOIN shot s ON s.id = scf.shot_id
+         JOIN scene sc ON s.scene_id = sc.id
+         WHERE sc.production_id = ?`
+      )
+      .all(productionId);
+    for (const row of conformed) {
+      digests.add(row.raw_digest);
+      digests.add(row.conformed_digest);
+    }
+  }
+  return [...digests];
+}
+
+/**
+ * Latest approval whose artifact is a shot or render of this production.
+ * Another production's approval is not copied. A missing table is absence;
+ * a failed query is an error.
+ */
+export function readProductionCreativeApproval(
+  dbOrOmni: OmniDatabase | Database,
+  productionId: string
+): TimelineProvenance["creativeApproval"] {
+  const db = databaseHandle(dbOrOmni);
+  if (!tableExists(db, "creative_approval")) {
+    return undefined;
+  }
+  const digests = productionArtifactDigests(db, productionId);
+  if (digests.length === 0) {
+    return undefined;
+  }
+  const placeholders = digests.map(() => "?").join(", ");
+  const row = db
+    .prepare(
+      `SELECT artifact_digest, approved_by, canon_version, note, approved_at
+       FROM creative_approval
+       WHERE artifact_digest IN (${placeholders})
+       ORDER BY approved_at DESC, artifact_digest ASC
+       LIMIT 1`
+    )
+    .get(...digests) as {
+    artifact_digest: string;
+    approved_by: string;
+    canon_version: string;
+    note: string;
+    approved_at: string;
+  } | null;
+  if (!row) {
+    return undefined;
+  }
+  return {
+    artifactDigest: row.artifact_digest,
+    approvedBy: row.approved_by,
+    canonVersion: row.canon_version,
+    note: row.note,
+    approvedAt: row.approved_at,
+  };
+}
+
+function readProductionCostReservations(
+  db: Database,
+  productionId: string
+): readonly CostReservationProvenanceRecord[] | undefined {
+  if (!tableExists(db, "cost_reservation")) {
+    return undefined;
+  }
+  const rows = db
+    .query<
+      {
+        id: string;
+        shot_id: string | null;
+        kind: string;
+        max_cents: number;
+        settled_cents: number | null;
+        state: string;
+        created_at: string;
+      },
+      [string]
+    >(
+      `SELECT id, shot_id, kind, max_cents, settled_cents, state, created_at
+       FROM cost_reservation
+       WHERE production_id = ?
+       ORDER BY created_at ASC, id ASC`
+    )
+    .all(productionId);
+  if (rows.length === 0) {
+    return undefined;
+  }
+  return rows.map((row) => ({
+    id: row.id,
+    shotId: row.shot_id,
+    kind: row.kind,
+    maxCents: row.max_cents,
+    settledCents: row.settled_cents,
+    state: row.state,
+    createdAt: row.created_at,
+  }));
 }
 
 /**
@@ -282,25 +416,21 @@ export function buildProductionProvenance(
   dbOrOmni: OmniDatabase | Database,
   productionId: string
 ): TimelineProvenance {
-  const db = "db" in dbOrOmni ? dbOrOmni.db : dbOrOmni;
+  const db = databaseHandle(dbOrOmni);
 
   let title: string | undefined;
   let kind: string | undefined;
   let createdAt: string | undefined;
 
-  try {
-    const prodRow = db
-      .query<{ title: string; kind: string; created_at: string }, [string]>(
-        "SELECT title, kind, created_at FROM production WHERE id = ?"
-      )
-      .get(productionId);
-    if (prodRow) {
-      title = prodRow.title;
-      kind = prodRow.kind;
-      createdAt = prodRow.created_at;
-    }
-  } catch {
-    // Production table query may fail in partial mock databases
+  const prodRow = db
+    .query<{ title: string; kind: string; created_at: string }, [string]>(
+      "SELECT title, kind, created_at FROM production WHERE id = ?"
+    )
+    .get(productionId);
+  if (prodRow) {
+    title = prodRow.title;
+    kind = prodRow.kind;
+    createdAt = prodRow.created_at;
   }
 
   const shotRecords: ShotProvenanceRecord[] = [];
@@ -367,11 +497,16 @@ export function buildProductionProvenance(
         conformedDigest = parsedConformance.conformedDigest;
       }
 
-      // Candidate identity lookup: if conformed, the candidate row is usually under raw_digest
+      // The runner stores the candidate under the conformed digest. Use a raw-keyed
+      // row when that row exists, then the selected or conformed digest.
       let candidateRecord: CandidateProvenanceRecord | null = null;
-      const targetCandidateDigest = rawDigest ?? s.selected_digest;
-      if (targetCandidateDigest) {
-        try {
+      if (tableExists(db, "candidate")) {
+        const seenDigests = new Set<string>();
+        for (const digest of [rawDigest, s.selected_digest, conformedDigest]) {
+          if (!digest || seenDigests.has(digest)) {
+            continue;
+          }
+          seenDigests.add(digest);
           const candRow = db
             .query<
               {
@@ -388,22 +523,23 @@ export function buildProductionProvenance(
               `SELECT digest, fingerprint, attempt, provider, model, provider_job_id, created_at
                FROM candidate WHERE digest = ?`
             )
-            .get(targetCandidateDigest);
-          if (candRow) {
-            candidateRecord = {
-              digest: candRow.digest,
-              fingerprint: candRow.fingerprint,
-              attempt: candRow.attempt,
-              provider: candRow.provider,
-              model: candRow.model,
-              providerJobId: candRow.provider_job_id ?? undefined,
-              createdAt: candRow.created_at,
-            };
+            .get(digest);
+          if (!candRow) {
+            continue;
           }
-        } catch {
-          // Table may not exist
+          candidateRecord = {
+            digest: candRow.digest,
+            fingerprint: candRow.fingerprint,
+            attempt: candRow.attempt,
+            provider: candRow.provider,
+            model: candRow.model,
+            providerJobId: candRow.provider_job_id ?? undefined,
+            createdAt: candRow.created_at,
+          };
+          break;
         }
       }
+
 
       // Lineage lookup
       let lineageRecord: ShotLineageProvenanceRecord | null = null;
@@ -546,39 +682,13 @@ export function buildProductionProvenance(
         ...(operations ? { operations } : {}),
       });
     }
-  } catch {
-    // Shot table queries may fail in partial mock databases
+  } catch (error) {
+    // A failed shot read is not an empty production.
+    throw error;
   }
 
-  // Creative approval
-  let creativeApproval: TimelineProvenance["creativeApproval"];
-  try {
-    const appRow = db
-      .query<
-        {
-          approved_by: string;
-          canon_version: string;
-          note: string;
-          approved_at: string;
-        },
-        []
-      >(
-        `SELECT approved_by, canon_version, note, approved_at
-         FROM creative_approval
-         ORDER BY approved_at DESC LIMIT 1`
-      )
-      .get();
-    if (appRow) {
-      creativeApproval = {
-        approvedBy: appRow.approved_by,
-        canonVersion: appRow.canon_version,
-        note: appRow.note,
-        approvedAt: appRow.approved_at,
-      };
-    }
-  } catch {
-    // Table may not exist
-  }
+  const creativeApproval = readProductionCreativeApproval(db, productionId);
+  const costReservations = readProductionCostReservations(db, productionId);
 
   return {
     schemaVersion: 1,
@@ -588,6 +698,7 @@ export function buildProductionProvenance(
     ...(createdAt ? { createdAt } : {}),
     ...(shotRecords.length > 0 ? { shots: shotRecords } : {}),
     ...(creativeApproval ? { creativeApproval } : {}),
+    ...(costReservations ? { costReservations } : {}),
   };
 }
 
@@ -616,6 +727,11 @@ export function buildCommercialProvenance(
         }
       : {}),
     ...(s.contract ? { contract: s.contract as ShotContract } : {}),
+    ...(s.prompt !== undefined ? { prompt: s.prompt } : {}),
+    ...(s.negativePrompt !== undefined ? { negativePrompt: s.negativePrompt } : {}),
+    ...(s.referenceImages !== undefined ? { referenceImages: s.referenceImages } : {}),
+    ...(s.settings !== undefined ? { settings: s.settings } : {}),
+    ...(s.gateReport !== undefined ? { gateReport: s.gateReport } : {}),
   }));
 
   const commercialData: Record<string, unknown> = {
