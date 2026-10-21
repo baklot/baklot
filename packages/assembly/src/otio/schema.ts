@@ -10,13 +10,7 @@ import type {
   RemotionCaptionSpec,
   RemotionGraphicSpec,
 } from "../remotion/types.ts";
-import type {
-  Timeline,
-  TimelineNarrationPlacement,
-  TimelineShotPlacement,
-  TimelineTransitionPlacement,
-  TransitionKind,
-} from "../timeline.ts";
+import type { Timeline } from "../timeline.ts";
 
 // ============================================================================
 // OpenTimelineIO 0.18.1 Schema Definitions
@@ -130,39 +124,78 @@ export interface OtioStack {
 // Backlot Metadata Namespace (metadata.backlot.schemaVersion = 1)
 // ============================================================================
 
+/**
+ * Linear delivery loudness. Mutually exclusive with dynamic `loudness`.
+ * Dynamic conform keeps the full LoudnessExpectation, including range.
+ */
+export type LinearDeliveryLoudness = Pick<
+  LoudnessExpectation,
+  "targetLufs" | "toleranceLu" | "maxTruePeakDbfs"
+>;
+
+export type BacklotClipRole =
+  | "shot"
+  | "narration"
+  | "music"
+  | "bed"
+  | "effect"
+  | "native_speech";
+
+/**
+ * Clip-local replay facts. Geometry lives in the OTIO ranges, not here.
+ * Generation records are nested so they cannot overwrite role or identity.
+ */
+export interface BacklotClipMetadata {
+  readonly schemaVersion: 1;
+  readonly role: BacklotClipRole;
+  readonly shotId?: string;
+  readonly cueId?: string;
+  readonly id?: string;
+  readonly speakerId?: string;
+  readonly text?: string;
+  readonly volume?: number;
+  readonly duckedVolume?: number;
+  readonly duckTo?: number;
+  readonly fadeInFrames?: number;
+  readonly fadeOutFrames?: number;
+  readonly incomingDissolveFrames?: number;
+  readonly outgoingDissolveFrames?: number;
+  readonly tailHandleFrames?: number;
+  readonly generation?: Readonly<Record<string, unknown>>;
+}
+
+export interface BacklotReferenceMetadata {
+  readonly schemaVersion: 1;
+  readonly mediaType: string;
+}
+
+/**
+ * Root replay facts. Playback geometry is not stored here: no music window,
+ * bed/effect placements, shot snapshots, or totalFrames.
+ */
 export interface BacklotMetadata {
   readonly schemaVersion: 1;
   readonly productionId: string;
   readonly width: number;
   readonly height: number;
   readonly fps: number;
-  readonly totalFrames: number;
   readonly seed: string;
   readonly resolveFrames?: number | undefined;
   readonly musicResolveFrames?: number | undefined;
   readonly persistComposite?: boolean | undefined;
   readonly filmLook?: FilmLookOptions | undefined;
   readonly loudness?: LoudnessExpectation | undefined;
+  readonly linearDeliveryLoudness?: LinearDeliveryLoudness | undefined;
   readonly captions?: readonly RemotionCaptionSpec[] | null | undefined;
   readonly captionsDigest?: ArtifactDigest | null | undefined;
   readonly graphics?: readonly RemotionGraphicSpec[] | null | undefined;
   readonly provenance?: Record<string, unknown> | undefined;
-  readonly music?: {
-    readonly digest: ArtifactDigest;
-    readonly volume?: number | undefined;
-    readonly duckedVolume?: number | undefined;
-  } | null | undefined;
-  readonly ambientBeds?: readonly AssemblyBedPlacement[] | undefined;
-  readonly soundEffects?: readonly AssemblyEffectPlacement[] | undefined;
-  readonly shotsMetadata?: Readonly<Record<string, Record<string, unknown>>> | undefined;
-  readonly [key: string]: unknown;
 }
 
 export interface OtioTimeline {
   readonly OTIO_SCHEMA: "Timeline.1";
   readonly metadata: {
     readonly backlot: BacklotMetadata;
-    readonly [key: string]: unknown;
   };
   readonly name: string;
   readonly global_start_time?: OtioRationalTime | null;
@@ -206,6 +239,7 @@ export interface ResolvedAssemblyNarration {
   readonly startFrame: number;
   readonly durationFrames: number;
   readonly endFrame: number;
+  readonly sourceStartFrame: number;
   readonly speakerId?: string | undefined;
   readonly text?: string | undefined;
   readonly volume?: number | undefined;
@@ -214,8 +248,20 @@ export interface ResolvedAssemblyNarration {
 
 export interface ResolvedAssemblyMusic {
   readonly digest: ArtifactDigest;
+  readonly startFrame: number;
+  readonly durationInFrames: number;
+  readonly sourceStartFrame: number;
   readonly volume?: number | undefined;
   readonly duckedVolume?: number | undefined;
+}
+
+export interface ResolvedAssemblyBed extends AssemblyBedPlacement {
+  readonly sourceStartFrame: number;
+}
+
+export interface ResolvedAssemblyEffect extends AssemblyEffectPlacement {
+  readonly sourceStartFrame: number;
+  readonly durationInFrames: number;
 }
 
 export interface ResolvedAssembly {
@@ -229,8 +275,8 @@ export interface ResolvedAssembly {
   readonly shots: readonly ResolvedAssemblyShot[];
   readonly narration: readonly ResolvedAssemblyNarration[];
   readonly music?: ResolvedAssemblyMusic | null | undefined;
-  readonly ambientBeds?: readonly AssemblyBedPlacement[] | undefined;
-  readonly soundEffects?: readonly AssemblyEffectPlacement[] | undefined;
+  readonly ambientBeds?: readonly ResolvedAssemblyBed[] | undefined;
+  readonly soundEffects?: readonly ResolvedAssemblyEffect[] | undefined;
   readonly captions?: readonly RemotionCaptionSpec[] | null | undefined;
   readonly captionsDigest?: ArtifactDigest | null | undefined;
   readonly graphics?: readonly RemotionGraphicSpec[] | null | undefined;
@@ -239,6 +285,7 @@ export interface ResolvedAssembly {
   readonly musicResolveFrames?: number | undefined;
   readonly filmLook?: FilmLookOptions | undefined;
   readonly loudness?: LoudnessExpectation | undefined;
+  readonly linearDeliveryLoudness?: LinearDeliveryLoudness | undefined;
   readonly persistComposite?: boolean | undefined;
   readonly provenance?: Record<string, unknown> | undefined;
 }
@@ -270,3 +317,4 @@ export function createTimeRange(
     duration: createRationalTime(durationValue, rate),
   };
 }
+
