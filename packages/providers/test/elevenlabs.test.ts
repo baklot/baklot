@@ -23,6 +23,15 @@ describe("ElevenLabsSpeechGenerator", () => {
   });
 
   it("throws ElevenLabsError when API key is missing", async () => {
+    let fetchCalled = false;
+    globalThis.fetch = Object.assign(
+      async () => {
+        fetchCalled = true;
+        throw new Error("fetch should not be called when API key is missing");
+      },
+      { preconnect: () => {} }
+    );
+
     const generator = new ElevenLabsSpeechGenerator({ apiKey: "" });
     try {
       await generator.synthesize({
@@ -35,10 +44,20 @@ describe("ElevenLabsSpeechGenerator", () => {
       expect(err).toBeInstanceOf(ElevenLabsError);
       expect((err as ElevenLabsError).status).toBe(401);
     }
+    expect(fetchCalled).toBe(false);
   });
 
   it("throws ElevenLabsError when voiceId is missing", async () => {
-    const generator = new ElevenLabsSpeechGenerator();
+    let fetchCalled = false;
+    globalThis.fetch = Object.assign(
+      async () => {
+        fetchCalled = true;
+        throw new Error("fetch should not be called when voiceId is missing");
+      },
+      { preconnect: () => {} }
+    );
+
+    const generator = new ElevenLabsSpeechGenerator({ apiKey: "test-token" });
     try {
       await generator.synthesize({
         text: "Test without voice",
@@ -50,6 +69,7 @@ describe("ElevenLabsSpeechGenerator", () => {
       expect(err).toBeInstanceOf(ElevenLabsError);
       expect((err as ElevenLabsError).status).toBe(400);
     }
+    expect(fetchCalled).toBe(false);
   });
 
   it("forwards pace and seed only when the caller sets them", async () => {
