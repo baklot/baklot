@@ -416,7 +416,10 @@ def edit_final_clip_and_root(otio, timeline, edit_frames: int, edit_out: Path) -
     after = before + edit_frames
     if after <= 0:
         fail(f"Trim edit would make the final clip body non-positive: {before} + {edit_frames}")
-    clip.source_range.duration.value = after
+    clip.source_range = otio.opentime.TimeRange(
+        clip.source_range.start_time,
+        otio.opentime.RationalTime(after, clip.source_range.duration.rate),
+    )
 
     stack = timeline.tracks
     root = getattr(stack, "source_range", None)
@@ -429,7 +432,10 @@ def edit_final_clip_and_root(otio, timeline, edit_frames: int, edit_out: Path) -
     root_after = root_before + edit_frames
     if root_after <= 0:
         fail(f"Root trim edit would make the cut non-positive: {root_before} + {edit_frames}")
-    root.duration.value = root_after
+    stack.source_range = otio.opentime.TimeRange(
+        root.start_time,
+        otio.opentime.RationalTime(root_after, root.duration.rate),
+    )
 
     try:
         otio.adapters.write_to_file(timeline, str(edit_out), adapter_name="otio_json")
