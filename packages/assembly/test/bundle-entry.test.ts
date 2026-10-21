@@ -2,12 +2,28 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   MAX_CHILD_ERROR_BYTES,
   MAX_PROTOCOL_PAYLOAD_BYTES,
   truncateError,
 } from "../src/bundle-entry.ts";
 import { IncrementalStdoutParser } from "../src/bundle-subprocess.ts";
+
+const assemblyPackageDir = path.resolve(__dirname, "..");
+const resolvedSdkUrl = import.meta.resolve("@remotion/bundler");
+let resolvedSdkPath: string;
+try {
+  resolvedSdkPath = fileURLToPath(resolvedSdkUrl);
+} catch {
+  resolvedSdkPath = resolvedSdkUrl;
+}
+let resolvedRequirePath: string | undefined;
+try {
+  resolvedRequirePath = require.resolve("@remotion/bundler", {
+    paths: [assemblyPackageDir, path.resolve(assemblyPackageDir, "src")],
+  });
+} catch {}
 
 describe("bundle-entry error budgeting and framed output", () => {
   let tmpDir: string;
@@ -116,12 +132,17 @@ describe("bundle-entry error budgeting and framed output", () => {
       const runnerCode = `
 import { mock } from "bun:test";
 
-mock.module("@remotion/bundler", () => ({
+const mockBundle = () => ({
   bundle: async () => {
     process.stdout.write("compilation-progress-no-newline");
     return "/test/owned/bundle-location";
   },
-}));
+});
+
+mock.module("@remotion/bundler", mockBundle);
+mock.module(${JSON.stringify(resolvedSdkUrl)}, mockBundle);
+mock.module(${JSON.stringify(resolvedSdkPath)}, mockBundle);
+${resolvedRequirePath ? `mock.module(${JSON.stringify(resolvedRequirePath)}, mockBundle);` : ""}
 
 // Dynamic import required so mock.module registers before bundle-entry evaluates
 const { runBundleEntry } = await import(${JSON.stringify(path.resolve(__dirname, "../src/bundle-entry.ts"))});
@@ -131,6 +152,7 @@ await runBundleEntry();
       await fs.writeFile(runnerScript, runnerCode, "utf8");
 
       const proc = Bun.spawn([process.execPath, runnerScript], {
+        cwd: assemblyPackageDir,
         stdin: "pipe",
         stdout: "pipe",
         stderr: "pipe",
@@ -177,11 +199,16 @@ await runBundleEntry();
       const runnerCode = `
 import { mock } from "bun:test";
 
-mock.module("@remotion/bundler", () => ({
+const mockBundle = () => ({
   bundle: async () => {
     throw new Error("distinctive-module-not-found: " + "\\0".repeat(8000));
   },
-}));
+});
+
+mock.module("@remotion/bundler", mockBundle);
+mock.module(${JSON.stringify(resolvedSdkUrl)}, mockBundle);
+mock.module(${JSON.stringify(resolvedSdkPath)}, mockBundle);
+${resolvedRequirePath ? `mock.module(${JSON.stringify(resolvedRequirePath)}, mockBundle);` : ""}
 
 // Dynamic import required so mock.module registers before bundle-entry evaluates
 const { runBundleEntry } = await import(${JSON.stringify(path.resolve(__dirname, "../src/bundle-entry.ts"))});
@@ -191,6 +218,7 @@ await runBundleEntry();
       await fs.writeFile(runnerScript, runnerCode, "utf8");
 
       const proc = Bun.spawn([process.execPath, runnerScript], {
+        cwd: assemblyPackageDir,
         stdin: "pipe",
         stdout: "pipe",
         stderr: "pipe",
