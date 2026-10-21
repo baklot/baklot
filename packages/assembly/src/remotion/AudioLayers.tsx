@@ -1,5 +1,5 @@
 import React from "react";
-import { Audio, Sequence, interpolate, staticFile } from "remotion";
+import { Audio, Sequence, interpolate, staticFile, useCurrentFrame } from "remotion";
 import { computeCadence } from "./cadence.ts";
 import type {
   AmbientBedSpec,
@@ -142,11 +142,22 @@ export function computeAmbientVolume(
   return Math.min(fadeIn, fadeOut);
 }
 
+/** Bed fades are timed from the bed's placement, not a trimmed audio callback. */
+export function bedLocalFrame(globalFrame: number, bedStartFrame: number): number {
+  return globalFrame - bedStartFrame;
+}
+
+/** Music ducking and cadence stay on the composition clock. */
+export function musicEnvelopeFrame(globalFrame: number): number {
+  return globalFrame;
+}
+
 /**
  * Multi-track sound design layer for Remotion composition.
  * Renders ducked music, ambient environmental beds, and exact-frame sound effects.
  */
 export const AudioLayers: React.FC<AudioLayersProps> = (props) => {
+  const globalFrame = useCurrentFrame();
   const nativeSpeechCues = React.useMemo(() => {
     if (!props.shots) return undefined;
     const list: { startFrame: number; durationInFrames: number }[] = [];
@@ -162,28 +173,38 @@ export const AudioLayers: React.FC<AudioLayersProps> = (props) => {
     return list;
   }, [props.shots]);
 
+  const musicStart = props.music?.startFrame ?? 0;
+  const musicDuration = props.music?.durationInFrames ?? props.timelineTotalFrames;
+  const envelopeFrame = musicEnvelopeFrame(globalFrame);
+
   return (
     <>
-      {/* 1. Dynamic ducked music layer */}
-      {props.music && (
-        <Audio
-          src={staticFile(props.music.audioSrc)}
-          volume={(frame) =>
-            computeDuckedVolume(
-              frame,
-              props.narration,
-              props.music?.volume ?? DEFAULT_MUSIC_VOLUME,
-              props.music?.duckedVolume ?? DEFAULT_DUCKED_VOLUME,
-              DEFAULT_ATTACK_FRAMES,
-              DEFAULT_RELEASE_FRAMES,
-              nativeSpeechCues,
-            ) *
-            // The bed resolves instead of being severed at the last frame.
-            (props.timelineTotalFrames && props.resolveFrames !== 0
-              ? computeCadence(frame, props.timelineTotalFrames, props.resolveFrames)
-              : 1)
-          }
-        />
+      {/* 1. Dynamic ducked music layer. The window cuts; it does not invent fades. */}
+      {props.music && musicDuration !== 0 && (
+        <Sequence
+          from={musicStart}
+          {...(musicDuration !== undefined ? { durationInFrames: musicDuration } : {})}
+          name="Music"
+        >
+          <Audio
+            src={staticFile(props.music.audioSrc)}
+            startFrom={props.music.sourceStartFrame ?? 0}
+            volume={() =>
+              computeDuckedVolume(
+                envelopeFrame,
+                props.narration,
+                props.music?.volume ?? DEFAULT_MUSIC_VOLUME,
+                props.music?.duckedVolume ?? DEFAULT_DUCKED_VOLUME,
+                DEFAULT_ATTACK_FRAMES,
+                DEFAULT_RELEASE_FRAMES,
+                nativeSpeechCues,
+              ) *
+              (props.timelineTotalFrames && props.resolveFrames !== 0
+                ? computeCadence(envelopeFrame, props.timelineTotalFrames, props.resolveFrames)
+                : 1)
+            }
+          />
+        </Sequence>
       )}
 
       {/* 2. Ambient environmental beds with fade curves */}
@@ -196,7 +217,8 @@ export const AudioLayers: React.FC<AudioLayersProps> = (props) => {
         >
           <Audio
             src={staticFile(bed.audioSrc)}
-            volume={(frame) => computeAmbientVolume(frame, bed)}
+            startFrom={bed.sourceStartFrame ?? 0}
+            volume={() => computeAmbientVolume(bedLocalFrame(globalFrame, bed.startFrame), bed)}
           />
         </Sequence>
       ))}
@@ -209,7 +231,11 @@ export const AudioLayers: React.FC<AudioLayersProps> = (props) => {
           {...(sfx.durationInFrames ? { durationInFrames: sfx.durationInFrames } : {})}
           name={`SFX-${sfx.id}`}
         >
-          <Audio src={staticFile(sfx.audioSrc)} volume={sfx.volume ?? 1} />
+          <Audio
+            src={staticFile(sfx.audioSrc)}
+            startFrom={sfx.sourceStartFrame ?? 0}
+            volume={sfx.volume ?? 1}
+          />
         </Sequence>
       ))}
     </>

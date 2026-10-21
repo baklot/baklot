@@ -5,17 +5,22 @@
   "exports": {
     ".": "./src/index.ts",
     "./timeline": "./src/timeline.ts",
-    "./assemble": "./src/assemble.ts"
+    "./assemble": "./src/assemble.ts",
+    "./otio": "./src/otio/index.ts"
   },
   "dependencies": {
     "@remotion/bundler": "4.0.522",
     "@remotion/renderer": "4.0.522",
     "react": "^19.2.3",
     "react-dom": "^19.2.3",
-    "remotion": "4.0.522"
+    "remotion": "4.0.522",
+    "yauzl": "^3.4.0",
+    "yazl": "^3.3.1"
   },
   "devDependencies": {
     "@types/react": "^19.0.0",
-    "@types/react-dom": "^19.0.0"
+    "@types/react-dom": "^19.0.0",
+    "@types/yauzl": "^3.4.0",
+    "@types/yazl": "^3.3.1"
   }
 }

@@ -67,7 +67,7 @@ export interface GateControlManifest {
 }
 
 export function defaultControlsRegistryDir(): string {
-  return path.resolve(process.cwd(), "manifests/gate-controls");
+  return path.resolve(import.meta.dir, "../../../manifests/gate-controls");
 }
 
 /**

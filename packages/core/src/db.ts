@@ -9,6 +9,13 @@ import {
 } from "./migrations.ts";
 export * from "./migrations.ts";
 import {
+  recordRenderWithBundle,
+  getRenderRecord,
+  getLatestFinalRenderRecord,
+  type RenderRecord,
+} from "./timeline-records.ts";
+export type { RenderRecord } from "./timeline-records.ts";
+import {
   departmentId,
   type ArtifactDigest,
   type CanonVersion,
@@ -436,6 +443,22 @@ export class OmniDatabase {
   getRunLock(productionId: string): RunLockRow | null {
     const stmt = this.db.prepare("SELECT * FROM run_lock WHERE production_id = ?");
     return (stmt.get(productionId) as RunLockRow | null) ?? null;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Render
+  // ---------------------------------------------------------------------------
+
+  insertRender(render: RenderRecord): void {
+    recordRenderWithBundle(this.db, render);
+  }
+
+  getRender(digest: string): RenderRecord | null {
+    return getRenderRecord(this.db, digest);
+  }
+
+  getLatestFinalRender(productionId: string): RenderRecord | null {
+    return getLatestFinalRenderRecord(this.db, productionId);
   }
 }
 

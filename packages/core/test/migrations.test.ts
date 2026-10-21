@@ -50,6 +50,16 @@ CREATE TABLE IF NOT EXISTS shot (
   selected_digest   TEXT,
   updated_at        TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS render (
+  digest            TEXT PRIMARY KEY,
+  production_id     TEXT NOT NULL REFERENCES production(id),
+  scope             TEXT NOT NULL CHECK (scope IN ('scene','act','final')),
+  scope_id          TEXT NOT NULL,
+  constituents      TEXT NOT NULL,
+  frames            INTEGER NOT NULL,
+  created_at        TEXT NOT NULL
+);
 `;
 
 describe("Database additive migrations", () => {
@@ -120,8 +130,15 @@ describe("Database additive migrations", () => {
       ]
     );
 
+    db.run(
+      `INSERT INTO render (digest, production_id, scope, scope_id, constituents, frames, created_at)
+       VALUES (?, ?, 'final', 'final_cut', ?, ?, ?)`,
+      ["sha256:legacy_cut", "prod_legacy", "[\"sha256:shot_01\"]", 90, nowIso]
+    );
+
     // Verify older schema has no shot.conformance and no shot_conformance table
     expect(hasColumn(db, "shot", "conformance")).toBe(false);
+    expect(hasColumn(db, "render", "timeline_bundle_digest")).toBe(false);
     const tableListBefore = db
       .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='shot_conformance'")
       .all();
@@ -130,6 +147,7 @@ describe("Database additive migrations", () => {
     // Run migration
     const report = migrateDatabase(db);
     expect(report.applied).toContain("20261014_01_shot_conformance");
+    expect(report.applied).toContain("20261020_01_render_timeline_bundle");
 
     // Verify shot.conformance column exists and shot_conformance table was created
     expect(hasColumn(db, "shot", "conformance")).toBe(true);
@@ -154,6 +172,16 @@ describe("Database additive migrations", () => {
     expect(row2.state).toBe("completed");
     expect(row2.selected_digest).toBe("sha256:digest02");
     expect(row2.conformance).toBeNull();
+
+    expect(hasColumn(db, "render", "timeline_bundle_digest")).toBe(true);
+    const legacyRender = db
+      .query<{ digest: string; frames: number; timeline_bundle_digest: string | null }, [string]>(
+        "SELECT digest, frames, timeline_bundle_digest FROM render WHERE digest = ?"
+      )
+      .get("sha256:legacy_cut");
+    expect(legacyRender?.digest).toBe("sha256:legacy_cut");
+    expect(legacyRender?.frames).toBe(90);
+    expect(legacyRender?.timeline_bundle_digest).toBeNull();
 
     // Verify writes to the new column succeed
     const confPayload = JSON.stringify({
@@ -402,5 +430,81 @@ describe("Database additive migrations", () => {
     } finally {
       await fs.promises.rm(tempDir, { recursive: true, force: true }).catch(() => {});
     }
+  });
+
+  test("migrates render table to add timeline_bundle_digest without losing existing render history", () => {
+    // Create older schema with render table lacking timeline_bundle_digest
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS production (
+        id TEXT PRIMARY KEY, title TEXT NOT NULL, kind TEXT NOT NULL,
+        fps INTEGER NOT NULL, width INTEGER NOT NULL, height INTEGER NOT NULL,
+        canon_version TEXT NOT NULL, rubric_version TEXT NOT NULL,
+        spend_cap_cents INTEGER NOT NULL, max_operations INTEGER NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS scene (
+        id TEXT PRIMARY KEY,
+        production_id TEXT NOT NULL REFERENCES production(id),
+        sequence_id TEXT NOT NULL,
+        ordinal INTEGER NOT NULL,
+        state TEXT NOT NULL,
+        synopsis TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS shot (
+        id TEXT PRIMARY KEY,
+        scene_id TEXT NOT NULL REFERENCES scene(id),
+        ordinal INTEGER NOT NULL,
+        state TEXT NOT NULL,
+        contract TEXT NOT NULL,
+        selected_digest TEXT,
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS render (
+        digest            TEXT PRIMARY KEY,
+        production_id     TEXT NOT NULL REFERENCES production(id),
+        scope             TEXT NOT NULL CHECK (scope IN ('scene','act','final')),
+        scope_id          TEXT NOT NULL,
+        constituents      TEXT NOT NULL,
+        frames            INTEGER NOT NULL,
+        created_at        TEXT NOT NULL
+      );
+    `);
+
+    db.run(
+      `INSERT INTO production VALUES ('p_hist', 'History Prod', 'spot', 24, 1920, 1080, 'c1', 'r1', 100, 10, '2026-10-10')`
+    );
+    db.run(
+      `INSERT INTO render VALUES ('sha256:old_render', 'p_hist', 'final', 'final_cut', '["sha256:s1"]', 120, '2026-10-10')`
+    );
+
+    expect(hasColumn(db, "render", "timeline_bundle_digest")).toBe(false);
+
+    // Run migrations
+    const report = migrateDatabase(db, CORE_MIGRATIONS);
+    expect(report.applied).toContain("20261014_01_shot_conformance");
+    expect(report.applied).toContain("20261020_01_render_timeline_bundle");
+    expect(hasColumn(db, "shot", "conformance")).toBe(true);
+    expect(hasColumn(db, "render", "timeline_bundle_digest")).toBe(true);
+
+    // Verify historical row is preserved with null timeline_bundle_digest
+    const oldRow = db
+      .query<{ digest: string; timeline_bundle_digest: string | null }, [string]>(
+        "SELECT digest, timeline_bundle_digest FROM render WHERE digest = ?"
+      )
+      .get("sha256:old_render");
+    expect(oldRow).not.toBeNull();
+    expect(oldRow?.digest).toBe("sha256:old_render");
+    expect(oldRow?.timeline_bundle_digest).toBeNull();
+
+    // Verify new row with timeline_bundle_digest can be inserted
+    db.run(
+      `INSERT INTO render VALUES ('sha256:new_render', 'p_hist', 'final', 'final_cut', '["sha256:s2"]', 120, '2026-10-20', 'sha256:bundle_archive_1')`
+    );
+    const newRow = db
+      .query<{ digest: string; timeline_bundle_digest: string | null }, [string]>(
+        "SELECT digest, timeline_bundle_digest FROM render WHERE digest = ?"
+      )
+      .get("sha256:new_render");
+    expect(newRow?.timeline_bundle_digest).toBe("sha256:bundle_archive_1");
   });
 });

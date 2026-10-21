@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { existsSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { ArtifactDigest, ShotId } from "../../core/src/domain.ts";
@@ -147,6 +148,8 @@ describe("real Remotion assembly and rendering (>= 10 seconds)", () => {
       const assembler = new RemotionAssembler(store, {
         maxFramesPerChunk: 150,
         timeline,
+        workDir: path.join(tmpDir, "scratch"),
+        bundleRoot: path.join(tmpDir, "timelines"),
       });
 
       const req: AssemblyRequest = {
@@ -170,7 +173,19 @@ describe("real Remotion assembly and rendering (>= 10 seconds)", () => {
       if (outcome.kind !== "rendered") return;
 
       expect(outcome.frames).toBe(expectedTimelineFrames);
-
+      expect(outcome.timelineBundle?.contentDigest.startsWith("sha256:")).toBe(true);
+      expect(outcome.timelineBundle?.archiveDigest.startsWith("sha256:")).toBe(true);
+      const bundleDir = outcome.timelineBundle?.directory;
+      expect(bundleDir).toBeTruthy();
+      if (!bundleDir || !outcome.timelineBundle) return;
+      expect(bundleDir.startsWith(path.join(tmpDir, "timelines"))).toBe(true);
+      expect(existsSync(path.join(bundleDir, "content.otio"))).toBe(true);
+      expect(existsSync(path.join(bundleDir, "media"))).toBe(true);
+      expect(existsSync(bundleDir.replace(/\.otiod$/, ".otioz"))).toBe(true);
+      const scratchLeft = existsSync(path.join(tmpDir, "scratch"))
+        ? await fs.readdir(path.join(tmpDir, "scratch"))
+        : [];
+      expect(scratchLeft.some((name) => name.startsWith("session-"))).toBe(false);
       // Retrieve the final rendered artifact from the store
       const storedOutput = await store.get(outcome.digest);
       expect(storedOutput).not.toBeNull();

@@ -160,7 +160,8 @@ CREATE TABLE IF NOT EXISTS render (
   -- Ordered constituent digests. An assembler refuses if any has drifted.
   constituents      TEXT NOT NULL,
   frames            INTEGER NOT NULL,
-  created_at        TEXT NOT NULL
+  created_at        TEXT NOT NULL,
+  timeline_bundle_digest TEXT
 );
 
 -- Nothing may be exported without a row here naming a human and a digest.

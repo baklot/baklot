@@ -34,6 +34,13 @@ export const CORE_MIGRATIONS: readonly Migration[] = [
 );`,
     ],
   },
+  {
+    id: "20261020_01_render_timeline_bundle",
+    name: "add_render_timeline_bundle_digest",
+    statements: [
+      "ALTER TABLE render ADD COLUMN timeline_bundle_digest TEXT;",
+    ],
+  },
 ];
 
 export function ensureMigrationsTable(db: Database): void {

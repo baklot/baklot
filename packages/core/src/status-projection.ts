@@ -1,6 +1,7 @@
 import type { OmniDatabase } from "./db.ts";
 import { type GcsStorageDriver, CloudGcsStorageDriver } from "./gcs-driver.ts";
 import type { ShotConformanceRecord } from "./domain.ts";
+import { readProductionCreativeApproval } from "./timeline-records.ts";
 export type ProductionStage = "intent" | "produce" | "deliver" | "completed" | "failed";
 export type JobStatus = "running" | "completed" | "failed" | "awaiting_approval";
 
@@ -35,6 +36,7 @@ export interface JobStatusDocument {
   readonly spendCapCents: number;
   readonly updatedAt: string;
   readonly artifactDigest?: string | undefined;
+  readonly timelineBundleDigest?: string | undefined;
   readonly error?: string | undefined;
   readonly reviewUrl?: string | undefined;
 }
@@ -46,6 +48,7 @@ export interface BuildJobStatusOptions {
   readonly stage: ProductionStage;
   readonly status?: JobStatus | undefined;
   readonly artifactDigest?: string | undefined;
+  readonly timelineBundleDigest?: string | undefined;
   readonly error?: string | undefined;
   readonly reviewUrl?: string | undefined;
   readonly now?: Date | undefined;
@@ -227,30 +230,26 @@ export function buildJobStatus(db: OmniDatabase, options: BuildJobStatusOptions)
 
   const overallStatus = options.status ?? (options.stage === "completed" ? "completed" : options.stage === "failed" ? "failed" : "running");
   let artifactDigest = options.artifactDigest;
-  if (!artifactDigest) {
-    try {
-      const renderRow = db.db
-        .query<{ digest: string }, [string]>(
-          `SELECT digest FROM render
-           WHERE production_id = ? AND scope = 'final'
-           ORDER BY created_at DESC LIMIT 1`
-        )
-        .get(options.productionId);
-      if (renderRow?.digest) {
-        artifactDigest = renderRow.digest;
-      } else {
-        const approvalRow = db.db
-          .query<{ artifact_digest: string }, []>(
-            `SELECT artifact_digest FROM creative_approval
-             ORDER BY approved_at DESC LIMIT 1`
-          )
-          .get();
-        if (approvalRow?.artifact_digest) {
-          artifactDigest = approvalRow.artifact_digest;
-        }
+  let timelineBundleDigest = options.timelineBundleDigest;
+  if (options.artifactDigest) {
+    if (!options.timelineBundleDigest) {
+      const matched = db.getRender(options.artifactDigest);
+      if (matched?.productionId === options.productionId && matched.timelineBundleDigest) {
+        timelineBundleDigest = matched.timelineBundleDigest;
       }
-    } catch {
-      // Tables may not exist in lightweight test schemas
+    }
+  } else if (!options.timelineBundleDigest) {
+    const latest = db.getLatestFinalRender(options.productionId);
+    if (latest) {
+      artifactDigest = latest.digest;
+      if (latest.timelineBundleDigest) {
+        timelineBundleDigest = latest.timelineBundleDigest;
+      }
+    } else {
+      const approval = readProductionCreativeApproval(db, options.productionId);
+      if (approval) {
+        artifactDigest = approval.artifactDigest;
+      }
     }
   }
 
@@ -265,6 +264,7 @@ export function buildJobStatus(db: OmniDatabase, options: BuildJobStatusOptions)
     spendCapCents,
     updatedAt: now.toISOString(),
     ...(artifactDigest ? { artifactDigest } : {}),
+    ...(timelineBundleDigest ? { timelineBundleDigest } : {}),
     ...(options.reviewUrl ? { reviewUrl: options.reviewUrl } : {}),
     error: options.error,
   };

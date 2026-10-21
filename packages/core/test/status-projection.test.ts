@@ -188,4 +188,108 @@ describe("StatusProjection", () => {
     expect(readBack?.totalSpentCents).toBe(65);
     expect(readBack?.shotVerdicts[0]?.shotId).toBe("S01");
   });
+
+  it("includes timelineBundleDigest in status document when render table has it", async () => {
+    // Insert render with timeline_bundle_digest
+    db.db.run(
+      `INSERT INTO render (digest, production_id, scope, scope_id, constituents, frames, created_at, timeline_bundle_digest)
+       VALUES (?, ?, 'final', 'final_cut', ?, ?, ?, ?)`,
+      [
+        "sha256:render_proj_final",
+        PROD,
+        JSON.stringify(["sha256:digest_shot_1"]),
+        60,
+        "2026-10-13T10:05:00.000Z",
+        "sha256:bundle_archive_proj_999",
+      ]
+    );
+
+    const status = buildJobStatus(db, {
+      accountId: ACCOUNT,
+      jobId: JOB,
+      productionId: PROD,
+      stage: "deliver",
+      status: "completed",
+    });
+
+    expect(status.artifactDigest).toBe("sha256:render_proj_final");
+    expect(status.timelineBundleDigest).toBe("sha256:bundle_archive_proj_999");
+
+    await projectJobStatus({
+      bucket: BUCKET,
+      status,
+      driver,
+    });
+
+    const readBack = await readJobStatus(BUCKET, ACCOUNT, JOB, driver);
+    expect(readBack).not.toBeNull();
+    expect(readBack?.timelineBundleDigest).toBe("sha256:bundle_archive_proj_999");
+  });
+
+  it("pairs a requested older render with its own archive", () => {
+    db.insertProduction({
+      id: "prod_other_status",
+      title: "Other production",
+      kind: "spot",
+      fps: 24,
+      width: 1280,
+      height: 720,
+      canon_version: "v1",
+      rubric_version: "r1",
+      spend_cap_cents: 100,
+      max_operations: 5,
+      created_at: "2026-10-13T09:00:00.000Z",
+    });
+    db.db.run(
+      `INSERT INTO render (digest, production_id, scope, scope_id, constituents, frames, created_at, timeline_bundle_digest)
+       VALUES (?, ?, 'final', 'final_cut', ?, ?, ?, ?)`,
+      ["sha256:render_older", PROD, "[]", 60, "2026-10-13T10:00:00.000Z", "sha256:bundle_older"]
+    );
+    db.db.run(
+      `INSERT INTO render (digest, production_id, scope, scope_id, constituents, frames, created_at, timeline_bundle_digest)
+       VALUES (?, ?, 'final', 'final_cut', ?, ?, ?, ?)`,
+      ["sha256:render_newer", PROD, "[]", 60, "2026-10-13T12:00:00.000Z", "sha256:bundle_newer"]
+    );
+    db.db.run(
+      `INSERT INTO render (digest, production_id, scope, scope_id, constituents, frames, created_at, timeline_bundle_digest)
+       VALUES (?, ?, 'final', 'final_cut', ?, ?, ?, ?)`,
+      [
+        "sha256:render_foreign",
+        "prod_other_status",
+        "[]",
+        60,
+        "2026-10-13T13:00:00.000Z",
+        "sha256:bundle_foreign",
+      ]
+    );
+
+    const requested = buildJobStatus(db, {
+      accountId: ACCOUNT,
+      jobId: JOB,
+      productionId: PROD,
+      stage: "deliver",
+      artifactDigest: "sha256:render_older",
+    });
+    expect(requested.artifactDigest).toBe("sha256:render_older");
+    expect(requested.timelineBundleDigest).toBe("sha256:bundle_older");
+
+    const latest = buildJobStatus(db, {
+      accountId: ACCOUNT,
+      jobId: JOB,
+      productionId: PROD,
+      stage: "deliver",
+    });
+    expect(latest.artifactDigest).toBe("sha256:render_newer");
+    expect(latest.timelineBundleDigest).toBe("sha256:bundle_newer");
+
+    const foreign = buildJobStatus(db, {
+      accountId: ACCOUNT,
+      jobId: JOB,
+      productionId: PROD,
+      stage: "deliver",
+      artifactDigest: "sha256:render_foreign",
+    });
+    expect(foreign.artifactDigest).toBe("sha256:render_foreign");
+    expect(foreign.timelineBundleDigest).toBeUndefined();
+  });
 });
