@@ -10,7 +10,6 @@ import {
   createTimelineBundle,
   openTimelineBundle,
   resolveBundleDirectory,
-  safeProductionId,
   verifyTimelineBundle,
 } from "../src/otio/bundle.ts";
 import type { ResolvedAssembly } from "../src/otio/schema.ts";
@@ -172,10 +171,47 @@ describe("Backlot OTIO Directory (.otiod) Bundle Storage", () => {
   }
 
   describe("Path safety & naming", () => {
-    it("sanitizes production IDs for directory paths", () => {
-      expect(safeProductionId("prod/movie:2026..cut")).toBe("prod_movie_2026_cut");
-      expect(safeProductionId("  simple-id  ")).toBe("simple-id");
-      expect(safeProductionId("...")).toBe("default-production");
+    it("keeps a hostile production id inside the timelines root", async () => {
+      const shot1 = createSyntheticMedia("confinement-shot");
+      await store.put(shot1.bytes, "video/mp4");
+      const base = createSampleAssembly({
+        shot1: shot1.digest,
+        shot2: shot1.digest,
+        narration: shot1.digest,
+        music: shot1.digest,
+      });
+      const timelinesRoot = path.join(testRootDir, ".backlot", "timelines");
+      const previous = process.cwd();
+      process.chdir(testRootDir);
+      try {
+        const slipped = await createTimelineBundle({
+          assembly: { ...base, productionId: "prod/movie:2026..cut/../../outside" },
+          store,
+        });
+        const rel = path.relative(timelinesRoot, slipped.directory);
+        expect(rel.startsWith("..") || path.isAbsolute(rel)).toBe(false);
+        expect(slipped.directory.startsWith(timelinesRoot + path.sep)).toBe(true);
+        expect(await fs.stat(path.join(testRootDir, "outside")).catch(() => null)).toBeNull();
+
+        await expect(
+          createTimelineBundle({
+            assembly: { ...base, productionId: "prod/movie:2026..cut/../../outside" },
+            store,
+          }),
+        ).rejects.toThrow(/already exists/);
+        expect(await fs.stat(slipped.directory).then((stat) => stat.isDirectory())).toBe(true);
+
+        const dotted = await createTimelineBundle({
+          assembly: { ...base, productionId: "../../outside" },
+          store,
+        });
+        const dottedRel = path.relative(timelinesRoot, dotted.directory);
+        expect(dottedRel.startsWith("..") || path.isAbsolute(dottedRel)).toBe(false);
+        expect(dotted.directory.startsWith(timelinesRoot + path.sep)).toBe(true);
+        expect(dotted.directory).not.toBe(slipped.directory);
+      } finally {
+        process.chdir(previous);
+      }
     });
 
     it("formats standard bundle directory name from content digest", () => {

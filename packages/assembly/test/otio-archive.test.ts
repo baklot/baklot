@@ -330,35 +330,82 @@ describe("Backlot OTIO Zip (.otioz) Archive Packaging & Extraction", () => {
       zip.end({ forceZip64Format: true, comment: "" });
       await promise;
     }
+    function mutateHeaderFilename(
+      bytes: Buffer,
+      placeholder: string,
+      malicious: string,
+    ): { local: number; central: number } {
+      const needle = Buffer.from(placeholder, "utf8");
+      const replacement = Buffer.from(malicious, "utf8");
+      if (needle.length !== replacement.length) {
+        throw new Error("placeholder and malicious filename must be the same byte length");
+      }
+      let local = 0;
+      let central = 0;
+      let offset = 0;
+      while (offset <= bytes.length - needle.length) {
+        const found = bytes.indexOf(needle, offset);
+        if (found < 0) break;
+        const localHeader = found >= 30 && bytes.readUInt32LE(found - 30) === 0x04034b50;
+        const localNameLen = localHeader ? bytes.readUInt16LE(found - 4) : -1;
+        const centralHeader = found >= 46 && bytes.readUInt32LE(found - 46) === 0x02014b50;
+        const centralNameLen = centralHeader ? bytes.readUInt16LE(found - 18) : -1;
+        if (localHeader && localNameLen === needle.length) {
+          replacement.copy(bytes, found);
+          local += 1;
+        } else if (centralHeader && centralNameLen === needle.length) {
+          replacement.copy(bytes, found);
+          central += 1;
+        }
+        offset = found + 1;
+      }
+      return { local, central };
+    }
+
+    async function craftArchiveWithMaliciousName(
+      targetPath: string,
+      placeholder: string,
+      malicious: string,
+    ): Promise<void> {
+      await craftCustomZip(targetPath, [
+        { path: "version.txt", content: "1.0.0" },
+        { path: "content.otio", content: '{"OTIO_SCHEMA":"Timeline.1"}' },
+        { path: placeholder, content: "evil-payload" },
+      ]);
+      const bytes = await fs.readFile(targetPath);
+      const mutated = mutateHeaderFilename(bytes, placeholder, malicious);
+      expect(mutated.local).toBe(1);
+      expect(mutated.central).toBe(1);
+      expect(bytes.includes(Buffer.from(placeholder, "utf8"))).toBe(false);
+      expect(bytes.includes(Buffer.from(malicious, "utf8"))).toBe(true);
+      await fs.writeFile(targetPath, bytes);
+    }
 
     it("rejects archives with directory traversal paths (zip slip)", async () => {
       const maliciousZip = path.join(testRootDir, "traversal.otioz");
-      await craftCustomZip(maliciousZip, [
-        { path: "version.txt", content: "1.0.0" },
-        { path: "content.otio", content: '{"OTIO_SCHEMA":"Timeline.1"}' },
-        { path: "../outside.txt", content: "evil-payload" },
-      ]);
+      const placeholder = "aa/outside.txt";
+      const malicious = "../outside.txt";
+      await craftArchiveWithMaliciousName(maliciousZip, placeholder, malicious);
 
       const destDir = path.join(testRootDir, "should-not-exist.otiod");
+      const escaped = path.join(testRootDir, "outside.txt");
 
       await expect(
         unpackTimelineArchive({
           archivePath: maliciousZip,
           destinationDirectory: destDir,
         }),
-      ).rejects.toThrow(/Malicious archive path/i);
+      ).rejects.toThrow(/Malicious archive path|invalid relative path/i);
 
-      // Destination directory must NOT exist (atomic cleanup)
       expect(await fs.stat(destDir).catch(() => null)).toBeNull();
+      expect(await fs.stat(escaped).catch(() => null)).toBeNull();
     });
 
     it("rejects archives with absolute entry paths", async () => {
       const maliciousZip = path.join(testRootDir, "absolute.otioz");
-      await craftCustomZip(maliciousZip, [
-        { path: "version.txt", content: "1.0.0" },
-        { path: "content.otio", content: '{"OTIO_SCHEMA":"Timeline.1"}' },
-        { path: "/etc/evil.txt", content: "evil-payload" },
-      ]);
+      const placeholder = "Aetc/evil.txt";
+      const malicious = "/etc/evil.txt";
+      await craftArchiveWithMaliciousName(maliciousZip, placeholder, malicious);
 
       const destDir = path.join(testRootDir, "should-not-exist-abs.otiod");
 
@@ -367,7 +414,9 @@ describe("Backlot OTIO Zip (.otioz) Archive Packaging & Extraction", () => {
           archivePath: maliciousZip,
           destinationDirectory: destDir,
         }),
-      ).rejects.toThrow(/Malicious archive path/i);
+      ).rejects.toThrow(/Malicious archive path|absolute path/i);
+
+      expect(await fs.stat(destDir).catch(() => null)).toBeNull();
     });
 
     it("rejects archives with duplicate entries", async () => {
