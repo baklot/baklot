@@ -2,7 +2,7 @@ import * as crypto from "node:crypto";
 import { existsSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { bundle } from "@remotion/bundler";
+import { bundleInSubprocess, type BundleTiming } from "./bundle-subprocess.ts";
 import { renderMedia, selectComposition } from "@remotion/renderer";
 import type { ArtifactDigest, ShotId } from "../../core/src/domain.ts";
 import {
@@ -377,6 +377,10 @@ export interface RemotionAssemblerOptions {
    * store and return its digest, so a proof can measure what post changed.
    */
   readonly persistComposite?: boolean | undefined;
+  /** Optional abort signal to cancel bundling or rendering. */
+  readonly signal?: AbortSignal | undefined;
+  /** Optional callback for bundle timing capture. */
+  readonly onBundleTiming?: ((timing: BundleTiming) => void) | undefined;
 }
 
 export class RemotionAssembler implements Assembler {
@@ -913,6 +917,8 @@ export class RemotionAssembler implements Assembler {
       linearDeliveryLoudness: this.options.linearDeliveryLoudness,
       filmLook: this.options.filmLook,
       persistComposite: this.options.persistComposite,
+      signal: this.options.signal,
+      onBundleTiming: this.options.onBundleTiming,
     });
     if (!rendered.artifactDigest) {
       throw new Error("assembly render did not persist a delivery artifact");
@@ -951,6 +957,8 @@ interface BundleRenderRequest {
   readonly filmLook?: FilmLookOptions | undefined;
   readonly persistComposite?: boolean | undefined;
   readonly outputPath?: string | undefined;
+  readonly signal?: AbortSignal | undefined;
+  readonly onBundleTiming?: ((timing: BundleTiming) => void) | undefined;
 }
 
 interface BundleRenderResult {
@@ -1172,13 +1180,26 @@ async function executeBundleRender(request: BundleRenderRequest): Promise<Bundle
   const baseScratch = request.workDir ?? path.join(process.cwd(), "node_modules", ".remotion-staging");
   const sessionDir = path.join(baseScratch, `session-${crypto.randomUUID()}`);
   const outputDir = path.join(sessionDir, "out");
+  const bundleDir = path.join(sessionDir, "bundle");
   await fs.mkdir(outputDir, { recursive: true });
+  await fs.mkdir(bundleDir, { recursive: true });
 
   try {
-    const bundleLocation = await bundle({
+    const bundleResult = await bundleInSubprocess({
       entryPoint: getRemotionRootPath(),
       publicDir: request.publicDir,
+      outDir: bundleDir,
+      signal: request.signal,
+      onTiming: (timing) => {
+        request.onBundleTiming?.(timing);
+        if (process.env.BACKLOT_BUNDLE_TIMING === "1") {
+          console.log(
+            `[bundle-subprocess] pid=${timing.pid} start=${timing.startTime} end=${timing.endTime} durationMs=${timing.durationMs} exit=${timing.exitCode ?? timing.signalCode}`,
+          );
+        }
+      },
     });
+    const bundleLocation = bundleResult.bundleLocation;
     const maxFramesPerChunk = Math.max(30, request.maxFramesPerChunk ?? 300);
     const chunkCount = Math.ceil(expectedTotalFrames / maxFramesPerChunk);
     const chunks: RenderChunk[] = [];
@@ -1204,8 +1225,24 @@ async function executeBundleRender(request: BundleRenderRequest): Promise<Bundle
       height: assembly.height,
       codec: "h264",
     };
+    if (process.env.BACKLOT_RENDER_TIMING === "1" || process.env.BACKLOT_BUNDLE_TIMING === "1") {
+      console.log(
+        `[render-chunks] chunkCount=${chunkCount} totalFrames=${expectedTotalFrames} maxFramesPerChunk=${maxFramesPerChunk}`,
+      );
+    }
     for (const chunk of chunks) {
+      if (request.signal?.aborted) {
+        const abortErr = new Error("Render aborted");
+        abortErr.name = "AbortError";
+        throw abortErr;
+      }
+      const chunkStart = Date.now();
       await chunkRenderer.renderChunk(chunk, chunkContext);
+      if (process.env.BACKLOT_RENDER_TIMING === "1" || process.env.BACKLOT_BUNDLE_TIMING === "1") {
+        console.log(
+          `[render-chunk] chunk=${chunk.chunkIndex + 1}/${chunk.totalChunks} frames=${chunk.frameCount} durationMs=${Date.now() - chunkStart}`,
+        );
+      }
     }
 
     const finalOutputPath = path.join(outputDir, "final.mp4");
@@ -1294,6 +1331,10 @@ export interface RenderTimelineBundleOptions {
   readonly persistComposite?: boolean | undefined;
   /** Refuse to replace an existing output unless this is true. */
   readonly overwrite?: boolean | undefined;
+  /** Optional abort signal to cancel bundling or rendering. */
+  readonly signal?: AbortSignal | undefined;
+  /** Optional callback receiving bundle subprocess timing metrics. */
+  readonly onBundleTiming?: ((timing: BundleTiming) => void) | undefined;
 }
 
 export interface RenderTimelineBundleResult {
@@ -1347,6 +1388,8 @@ export async function renderTimelineBundle(
       filmLook: options.filmLook,
       persistComposite: options.persistComposite,
       outputPath,
+      signal: options.signal,
+      onBundleTiming: options.onBundleTiming,
     });
     return {
       outputPath,
