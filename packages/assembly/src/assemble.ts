@@ -1,8 +1,9 @@
 import * as crypto from "node:crypto";
 import { existsSync } from "node:fs";
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
-import { bundle } from "@remotion/bundler";
+import { bundleInSubprocess } from "./bundle-subprocess.ts";
 import { renderMedia, selectComposition } from "@remotion/renderer";
 import type { ArtifactDigest, ShotId } from "../../core/src/domain.ts";
 import {
@@ -1056,6 +1057,19 @@ async function readCaptionFile(filePath: string): Promise<RemotionCaptionSpec[] 
     return null;
   }
 }
+function isSameOrNested(parent: string, child: string): boolean {
+  const rel = path.relative(parent, child);
+  return (
+    !path.isAbsolute(rel) &&
+    rel !== ".." &&
+    !rel.startsWith(`..${path.sep}`)
+  );
+}
+
+function areDisjoint(dirA: string, dirB: string): boolean {
+  return !isSameOrNested(dirA, dirB) && !isSameOrNested(dirB, dirA);
+}
+
 
 async function executeBundleRender(request: BundleRenderRequest): Promise<BundleRenderResult> {
   const assembly = request.assembly;
@@ -1169,16 +1183,66 @@ async function executeBundleRender(request: BundleRenderRequest): Promise<Bundle
     seed: assembly.seed,
   });
 
-  const baseScratch = request.workDir ?? path.join(process.cwd(), "node_modules", ".remotion-staging");
-  const sessionDir = path.join(baseScratch, `session-${crypto.randomUUID()}`);
-  const outputDir = path.join(sessionDir, "out");
-  await fs.mkdir(outputDir, { recursive: true });
+  let sessionDir: string | undefined;
+  let detachedBundleDir: string | undefined;
 
   try {
-    const bundleLocation = await bundle({
+    const requestedScratch = path.resolve(
+      request.workDir ?? path.join(process.cwd(), "node_modules", ".remotion-staging"),
+    );
+    await fs.mkdir(requestedScratch, { recursive: true });
+    const canonicalScratch = await fs.realpath(requestedScratch);
+
+    sessionDir = path.join(canonicalScratch, `session-${crypto.randomUUID()}`);
+    const outputDir = path.join(sessionDir, "out");
+
+    let canonicalPublicDir: string | null = null;
+    if (request.publicDir) {
+      try {
+        canonicalPublicDir = await fs.realpath(request.publicDir);
+      } catch {
+        canonicalPublicDir = path.resolve(request.publicDir);
+      }
+    }
+
+    const candidateBundleDir = path.join(sessionDir, "bundle");
+    let bundleDir: string;
+
+    if (canonicalPublicDir && !areDisjoint(canonicalPublicDir, candidateBundleDir)) {
+      let allocatedDir: string | null = null;
+      try {
+        const canonicalTmp = await fs.realpath(os.tmpdir());
+        if (areDisjoint(canonicalPublicDir, canonicalTmp)) {
+          allocatedDir = await fs.mkdtemp(path.join(canonicalTmp, "backlot-bundle-"));
+        }
+      } catch {}
+
+      if (!allocatedDir) {
+        const parentOfPublic = path.dirname(canonicalPublicDir);
+        allocatedDir = await fs.mkdtemp(path.join(parentOfPublic, ".backlot-bundle-"));
+      }
+
+      detachedBundleDir = allocatedDir;
+
+      if (!areDisjoint(canonicalPublicDir, allocatedDir)) {
+        throw new Error(
+          `Cannot allocate disjoint bundle directory outside public source: ${canonicalPublicDir}`,
+        );
+      }
+      bundleDir = allocatedDir;
+    } else {
+      bundleDir = candidateBundleDir;
+    }
+
+    await fs.mkdir(outputDir, { recursive: true });
+    await fs.mkdir(bundleDir, { recursive: true });
+
+    const bundleResult = await bundleInSubprocess({
       entryPoint: getRemotionRootPath(),
       publicDir: request.publicDir,
+      outDir: bundleDir,
     });
+    const bundleLocation = bundleResult.bundleLocation;
     const maxFramesPerChunk = Math.max(30, request.maxFramesPerChunk ?? 300);
     const chunkCount = Math.ceil(expectedTotalFrames / maxFramesPerChunk);
     const chunks: RenderChunk[] = [];
@@ -1271,7 +1335,14 @@ async function executeBundleRender(request: BundleRenderRequest): Promise<Bundle
       ...(composite ? { compositeDigest: composite.digest } : {}),
     };
   } finally {
-    await fs.rm(sessionDir, { recursive: true, force: true }).catch(() => {});
+    const cleanups: Promise<unknown>[] = [];
+    if (sessionDir) {
+      cleanups.push(fs.rm(sessionDir, { recursive: true, force: true }).catch(() => {}));
+    }
+    if (detachedBundleDir) {
+      cleanups.push(fs.rm(detachedBundleDir, { recursive: true, force: true }).catch(() => {}));
+    }
+    await Promise.all(cleanups);
   }
 }
 

@@ -11,7 +11,11 @@ import { requiredGates, stationGatesMap } from "../src/gates.ts";
 
 describe("pipeline loader and schema", () => {
   it("loads the real factories/film pipeline specification successfully", () => {
-    const result = loadPipeline("factories/film");
+    const factoryDir = join(import.meta.dir, "../../../factories/film");
+    const result = loadPipeline(factoryDir);
+    if (!result.ok) {
+      expect(result.problems).toEqual([]);
+    }
     expect(result.ok).toBe(true);
 
     if (!result.ok) return;
