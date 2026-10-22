@@ -4,7 +4,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { ArtifactDigest, ShotId } from "../../core/src/domain.ts";
 import type { AssemblyRequest } from "../../core/src/ports.ts";
-import { RemotionAssembler, probeFrameCount } from "../src/assemble.ts";
+import { RemotionAssembler, assertStrictTiming, probeFrameCount } from "../src/assemble.ts";
 import { buildTimeline } from "../src/timeline.ts";
 import { TestArtifactStore } from "./test-store.ts";
 
@@ -197,6 +197,8 @@ describe("real Remotion assembly and rendering (>= 10 seconds)", () => {
       // Paste the ffprobe frame count of the output beside the timeline's computed count, equal:
       console.log(`[VERIFICATION] ffprobe frame count: ${actualFfprobeFrames} | timeline computed count: ${expectedTimelineFrames} (EQUAL: ${actualFfprobeFrames === expectedTimelineFrames})`);
       expect(actualFfprobeFrames).toBe(expectedTimelineFrames);
+      // The count alone passed across seams with gaps. Timing proves the frames sit on the 24 fps grid.
+      await assertStrictTiming(storedOutput.path, fps, expectedTimelineFrames);
     },
     60000,
   );

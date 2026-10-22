@@ -126,6 +126,163 @@ export async function probeAudioDurationSeconds(filePath: string): Promise<numbe
 }
 
 /**
+ * What a delivered MP4 was proven to hold by `assertStrictTiming`.
+ */
+export interface StrictTiming {
+  readonly frames: number;
+  readonly timeBase: string;
+  /** Ticks of the stream's time base in one frame. */
+  readonly frameTicks: number;
+  readonly avgFrameRate: string;
+  readonly rFrameRate: string;
+  readonly videoStartSeconds: number;
+  readonly audioStartSeconds: number | null;
+}
+
+interface FfprobeStream {
+  readonly index: number;
+  readonly codec_type?: string;
+  readonly time_base?: string;
+  readonly start_time?: string;
+  readonly avg_frame_rate?: string;
+  readonly r_frame_rate?: string;
+  readonly duration_ts?: number;
+}
+
+interface FfprobePacket {
+  readonly stream_index: number;
+  readonly pts?: number;
+}
+
+interface FfprobeReport {
+  readonly streams?: readonly FfprobeStream[];
+  readonly packets?: readonly FfprobePacket[];
+}
+
+async function ffprobeTimingReport(filePath: string): Promise<FfprobeReport> {
+  const proc = Bun.spawn(
+    [
+      "ffprobe",
+      "-v",
+      "error",
+      "-show_streams",
+      "-show_packets",
+      "-show_entries",
+      "stream=index,codec_type,time_base,start_time,avg_frame_rate,r_frame_rate,duration_ts:packet=stream_index,pts",
+      "-of",
+      "json",
+      filePath,
+    ],
+    { stdout: "pipe", stderr: "pipe" },
+  );
+  const stdout = await new Response(proc.stdout).text();
+  const stderr = await new Response(proc.stderr).text();
+  const exitCode = await proc.exited;
+  if (exitCode !== 0) {
+    throw new Error(`ffprobe failed on ${filePath} with exit code ${exitCode}: ${stderr}`);
+  }
+  return JSON.parse(stdout) as FfprobeReport;
+}
+
+const TIMING_FAILURE = "Render output is not strictly constant frame rate";
+const MAX_IRREGULAR_INTERVALS_SHOWN = 5;
+
+/**
+ * Proves a delivered MP4 holds `frames` frames on the `fps` grid, from ffprobe
+ * JSON alone. Every video packet pts delta must be exactly one frame, the
+ * stream must start at 0 and last `frames` frames, and its rates must read
+ * `fps/1`. When audio is present it must start with the picture. Throws rather
+ * than returning a verdict: a file that misses any of this is not delivered.
+ */
+export async function assertStrictTiming(filePath: string, fps: number, frames: number): Promise<StrictTiming> {
+  if (!Number.isInteger(fps) || fps <= 0) {
+    throw new Error(`strict timing needs a positive integer fps, got ${fps}`);
+  }
+  if (!Number.isInteger(frames) || frames <= 0) {
+    throw new Error(`strict timing needs a positive frame count, got ${frames}`);
+  }
+  const report = await ffprobeTimingReport(filePath);
+  const streams = report.streams ?? [];
+  const video = streams.find((stream) => stream.codec_type === "video");
+  if (!video) {
+    throw new Error(`${TIMING_FAILURE}: no video stream (${filePath})`);
+  }
+  const timeBase = video.time_base ?? "";
+  const [tbNum = NaN, tbDen = NaN] = timeBase.split("/").map(Number);
+  if (!(tbNum > 0 && tbDen > 0) || tbDen % (tbNum * fps) !== 0) {
+    throw new Error(
+      `${TIMING_FAILURE}: time base ${timeBase} does not hold a whole number of ticks per frame at ${fps} fps (${filePath})`,
+    );
+  }
+  const frameTicks = tbDen / (tbNum * fps);
+
+  const problems: string[] = [];
+  const videoPts = (report.packets ?? [])
+    .filter((packet) => packet.stream_index === video.index)
+    .map((packet) => Number(packet.pts));
+  if (videoPts.some((pts) => !Number.isFinite(pts))) {
+    problems.push("a video packet has no pts");
+  }
+  const sorted = [...videoPts].sort((a, b) => a - b);
+  if (sorted.length !== frames) {
+    problems.push(`expected ${frames} frames, got ${sorted.length} video packets`);
+  }
+  const irregular: string[] = [];
+  for (let i = 0; i + 1 < sorted.length; i++) {
+    const delta = sorted[i + 1]! - sorted[i]!;
+    if (delta !== frameTicks) {
+      irregular.push(`after frame ${i}: ${delta} ticks (${((delta * tbNum) / tbDen).toFixed(6)} s)`);
+    }
+  }
+  if (irregular.length > 0) {
+    const shown = irregular.slice(0, MAX_IRREGULAR_INTERVALS_SHOWN).join(", ");
+    const more =
+      irregular.length > MAX_IRREGULAR_INTERVALS_SHOWN
+        ? ` and ${irregular.length - MAX_IRREGULAR_INTERVALS_SHOWN} more`
+        : "";
+    problems.push(`irregular intervals at ${frameTicks} ticks per frame: ${shown}${more}`);
+  }
+  const videoStartSeconds = Number(video.start_time);
+  if (!(Math.abs(videoStartSeconds) <= 1e-6)) {
+    problems.push(`video starts at ${video.start_time} s, not 0`);
+  }
+  const expectedDuration = frames * frameTicks;
+  if (video.duration_ts !== expectedDuration) {
+    problems.push(`video stream lasts ${video.duration_ts ?? "unknown"} ticks, expected ${expectedDuration}`);
+  }
+  const expectedRate = `${fps}/1`;
+  if (video.avg_frame_rate !== expectedRate) {
+    problems.push(`avg_frame_rate is ${video.avg_frame_rate}, expected ${expectedRate}`);
+  }
+  if (video.r_frame_rate !== expectedRate) {
+    problems.push(`r_frame_rate is ${video.r_frame_rate}, expected ${expectedRate}`);
+  }
+  if (problems.length > 0) {
+    throw new Error(`${TIMING_FAILURE}: ${problems.join("; ")} (${filePath})`);
+  }
+
+  const audio = streams.find((stream) => stream.codec_type === "audio");
+  let audioStartSeconds: number | null = null;
+  if (audio) {
+    audioStartSeconds = Number(audio.start_time);
+    if (!(Math.abs(audioStartSeconds - videoStartSeconds) <= 0.001)) {
+      throw new Error(
+        `Render output audio does not start with the picture: audio starts at ${audio.start_time} s, video at ${videoStartSeconds} s (${filePath})`,
+      );
+    }
+  }
+  return {
+    frames,
+    timeBase,
+    frameTicks,
+    avgFrameRate: video.avg_frame_rate ?? "",
+    rFrameRate: video.r_frame_rate ?? "",
+    videoStartSeconds,
+    audioStartSeconds,
+  };
+}
+
+/**
  * Chunk descriptor designed so AWS Lambda or local runners can execute in bounded slices.
  */
 export interface RenderChunk {
