@@ -1,3 +1,5 @@
+// DIAG(PR185 Unit A): process trace import. Synchronous trace only; see process-trace.ts.
+import { traceEvent } from "./process-trace.ts";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 
@@ -277,6 +279,8 @@ export async function bundleInSubprocess(
 
   const drainStdoutPromise = drainStream(proc.stdout, (chunk) => stdoutParser.append(chunk)).catch(() => {});
   const drainStderrPromise = drainStream(proc.stderr, (chunk) => stderrBuffer.append(chunk)).catch(() => {});
+  drainStdoutPromise.then(() => traceEvent("bundle:stdout-eof", { child: pid }));
+  drainStderrPromise.then(() => traceEvent("bundle:stderr-eof", { child: pid }));
 
   const payload = JSON.stringify({
     entryPoint,
@@ -285,6 +289,7 @@ export async function bundleInSubprocess(
     rootDir,
   });
 
+  traceEvent("bundle:stdin-begin", { child: pid });
   try {
     proc.stdin.write(payload + "\n");
     await proc.stdin.flush();
@@ -292,13 +297,16 @@ export async function bundleInSubprocess(
   } catch {
     // Stdin error must not prevent stream drain and process reaping
   }
+  traceEvent("bundle:stdin-done", { child: pid });
 
   // Always await process exit and both stream drains
+  traceEvent("bundle:await-exit-begin", { child: pid });
   const [, , exitCode] = await Promise.all([
     drainStdoutPromise,
     drainStderrPromise,
     proc.exited,
   ]);
+  traceEvent("bundle:await-exit-done", { child: pid, exit: exitCode });
   const endTime = Date.now();
 
   clearTimeout(killTimer);
