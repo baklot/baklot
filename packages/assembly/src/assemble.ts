@@ -79,7 +79,9 @@ export async function probeFrameCount(filePath: string): Promise<number> {
 
   traceEvent("wait:begin", { site: "probeFrameCount", child: proc.pid });
   const stdout = await new Response(proc.stdout).text();
+  traceEvent("stream:eof", { child: proc.pid, stream: "stdout", bytes: stdout.length });
   const stderr = await new Response(proc.stderr).text();
+  traceEvent("stream:eof", { child: proc.pid, stream: "stderr", bytes: stderr.length });
   const exitCode = await proc.exited;
   traceEvent("wait:end", { site: "probeFrameCount", child: proc.pid, exit: exitCode });
 
@@ -117,7 +119,9 @@ export async function probeAudioDurationSeconds(filePath: string): Promise<numbe
 
   traceEvent("wait:begin", { site: "probeAudioDurationSeconds", child: proc.pid });
   const stdout = await new Response(proc.stdout).text();
+  traceEvent("stream:eof", { child: proc.pid, stream: "stdout", bytes: stdout.length });
   const stderr = await new Response(proc.stderr).text();
+  traceEvent("stream:eof", { child: proc.pid, stream: "stderr", bytes: stderr.length });
   const exitCode = await proc.exited;
   traceEvent("wait:end", { site: "probeAudioDurationSeconds", child: proc.pid, exit: exitCode });
 
@@ -191,7 +195,9 @@ async function ffprobeReport(filePath: string, entries: string, withPackets: boo
   );
   traceEvent("wait:begin", { site: "ffprobeReport", child: proc.pid });
   const stdout = await new Response(proc.stdout).text();
+  traceEvent("stream:eof", { child: proc.pid, stream: "stdout", bytes: stdout.length });
   const stderr = await new Response(proc.stderr).text();
+  traceEvent("stream:eof", { child: proc.pid, stream: "stderr", bytes: stderr.length });
   const exitCode = await proc.exited;
   traceEvent("wait:end", { site: "ffprobeReport", child: proc.pid, exit: exitCode });
   if (exitCode !== 0) {
@@ -567,6 +573,7 @@ export async function stitchChunkRenders(options: StitchChunkRendersOptions): Pr
   const proc = Bun.spawn(args, { stdout: "pipe", stderr: "pipe" });
   traceEvent("wait:begin", { site: "stitchChunkRenders", child: proc.pid });
   const stderr = await new Response(proc.stderr).text();
+  traceEvent("stream:eof", { child: proc.pid, stream: "stderr", bytes: stderr.length });
   if ((await proc.exited) !== 0) {
     throw new Error(`chunk stitch failed: ${stderr}`);
   }
@@ -610,6 +617,7 @@ export async function conformDeliveryLoudness(
   );
   traceEvent("wait:begin", { site: "conformDeliveryLoudness", child: proc.pid });
   const stderr = await new Response(proc.stderr).text();
+  traceEvent("stream:eof", { child: proc.pid, stream: "stderr", bytes: stderr.length });
   if ((await proc.exited) !== 0) {
     throw new Error(`delivery mix conformance failed: ${stderr}`);
   }
@@ -681,6 +689,7 @@ export async function conformDeliveryLoudnessLinear(
     );
     traceEvent("wait:begin", { site: "conformDeliveryLoudnessLinear", child: proc.pid });
     const stderr = await new Response(proc.stderr).text();
+    traceEvent("stream:eof", { child: proc.pid, stream: "stderr", bytes: stderr.length });
     if ((await proc.exited) !== 0) {
       throw new Error(`linear delivery conform failed: ${stderr}`);
     }
@@ -709,6 +718,7 @@ async function hasAudioStream(filePath: string): Promise<boolean> {
   );
   traceEvent("wait:begin", { site: "hasAudioStream", child: proc.pid });
   const out = await new Response(proc.stdout).text();
+  traceEvent("stream:eof", { child: proc.pid, stream: "stdout", bytes: out.length });
   await proc.exited;
   traceEvent("wait:end", { site: "hasAudioStream", child: proc.pid });
   return out.trim().length > 0;
@@ -723,6 +733,7 @@ export async function measureIntegratedLoudness(
   );
   traceEvent("wait:begin", { site: "measureIntegratedLoudness", child: proc.pid });
   const stderr = await new Response(proc.stderr).text();
+  traceEvent("stream:eof", { child: proc.pid, stream: "stderr", bytes: stderr.length });
   await proc.exited;
   traceEvent("wait:end", { site: "measureIntegratedLoudness", child: proc.pid });
   const idx = stderr.lastIndexOf("Integrated loudness:");

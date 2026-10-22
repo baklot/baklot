@@ -2,20 +2,23 @@
 """Observe the descendants of one test invocation from outside the Bun worker.
 
 PR185 planner Unit A. The observer is a separate process. It never signals,
-kills, or waits on anything it does not own, and it only tracks processes that
+kills, or waits on anything it does not own. It tracks only processes that
 descend from --root-pid, plus children named in the invocation's own process
-trace (so a child that is reparented to launchd after its parent exits is still
-followed until it dies).
+trace, so a child that is reparented to launchd after its parent exits is still
+followed until it dies.
 
 Every interval it appends one JSON line to observations.jsonl: each tracked
 process's pid, parent, process group, state, RSS, cumulative CPU seconds, elapsed
 seconds, and executable basename. A process that leaves the table is recorded
 once under "exited" with the last time it was seen alive.
 
-When a tracked process has made no CPU progress over the stall window it is
-sampled with /usr/bin/sample (a short native stack, written to samples/) and
-its inherited stdio descriptors are listed with lsof. Both are read-only. A
-failed ps or sample is recorded as unknown, never as absence.
+Two triggers take a native stack with /usr/bin/sample, at a 10 ms interval, and
+list the process's open descriptors 0-2 with lsof (both read-only):
+  - stall: a tracked process made no CPU progress over the stall window;
+  - silence: the invocation's trace has been silent for --silence-seconds while
+    the root is alive. This catches a process that is busy without progress,
+    which the CPU rule cannot see.
+A failed ps or sample is recorded as unknown, never as absence.
 
 Arguments and environment are never read. Only executable basenames are kept.
 """
@@ -30,6 +33,7 @@ import time
 from pathlib import Path
 
 PS_FIELDS = "pid=,ppid=,pgid=,stat=,rss=,time=,etime=,comm="
+SAMPLE_INTERVAL_MS = "10"
 
 
 def parse_clock(text: str) -> float:
@@ -76,12 +80,13 @@ def snapshot() -> tuple[dict[int, dict[str, object]] | None, str | None]:
 
 
 class Trace:
-    """Incremental reader of the invocation's own trace file, for spawned child pids."""
+    """Incremental reader of the invocation's own trace file."""
 
     def __init__(self, path: Path | None) -> None:
         self.path = path
         self.offset = 0
         self.spawned: set[int] = set()
+        self.last_record_at: float | None = None
 
     def poll(self) -> set[int]:
         new: set[int] = set()
@@ -94,6 +99,7 @@ class Trace:
         if complete == -1:
             return new
         self.offset += complete + 1
+        self.last_record_at = time.monotonic()
         for raw in data[: complete + 1].splitlines():
             try:
                 record = json.loads(raw)
@@ -120,11 +126,12 @@ def main() -> int:
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--trace", type=Path, default=None)
     parser.add_argument("--interval", type=float, default=2.0)
-    parser.add_argument("--max-seconds", type=float, default=1800.0)
+    parser.add_argument("--max-seconds", type=float, default=2400.0)
     parser.add_argument("--after-root-seconds", type=float, default=60.0)
     parser.add_argument("--stall-window", type=float, default=10.0)
     parser.add_argument("--stall-cpu-seconds", type=float, default=0.05)
-    parser.add_argument("--sample-budget", type=int, default=60)
+    parser.add_argument("--silence-seconds", type=float, default=20.0)
+    parser.add_argument("--sample-budget", type=int, default=150)
     args = parser.parse_args()
 
     out: Path = args.out
@@ -137,6 +144,7 @@ def main() -> int:
     last_seen: dict[int, dict[str, object]] = {}
     last_sampled_at: dict[int, float] = {}
     last_sample_cpu: dict[int, tuple[float, float]] = {}
+    last_silence_sample_at: dict[int, float] = {}
     exited_pids: set[int] = set()
     samples_taken = 0
     started = time.monotonic()
@@ -147,6 +155,40 @@ def main() -> int:
     def write(record: dict[str, object]) -> None:
         observations.write(json.dumps(record, sort_keys=True) + "\n")
         observations.flush()
+
+    def take_sample(pid: int, exe: object, stat: object, now: float, reason: str, cpu_window: object) -> None:
+        nonlocal samples_taken
+        samples_taken += 1
+        last_sampled_at[pid] = now
+        stamp = f"{int(now):05d}-{pid}-{reason}"
+        code, text = run_capture(
+            [
+                "/usr/bin/sample",
+                str(pid),
+                "2",
+                SAMPLE_INTERVAL_MS,
+                "-file",
+                str(samples_dir / f"{stamp}.sample.txt"),
+            ],
+            timeout=40,
+        )
+        lsof_code, lsof_text = run_capture(["lsof", "-nP", "-p", str(pid), "-a", "-d", "0,1,2"], timeout=20)
+        lines = lsof_text.splitlines()[:40]
+        (samples_dir / f"{stamp}.lsof.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        write(
+            {
+                "t": round(now, 2),
+                "event": "sample",
+                "reason": reason,
+                "pid": pid,
+                "exe": exe,
+                "stat": stat,
+                "cpu_window_s": cpu_window,
+                "sample_exit": code,
+                "sample_output": text[-200:] if code is None else None,
+                "lsof_exit": lsof_code,
+            }
+        )
 
     try:
         while True:
@@ -183,7 +225,7 @@ def main() -> int:
                     continue
                 cpu_now = float(row["cpu_s"])  # type: ignore[arg-type]
                 previous = last_sample_cpu.get(pid)
-                cpu_delta = None if previous is None else round(cpu_now - previous[1], 2)  # since window start
+                cpu_window = None if previous is None else round(cpu_now - previous[1], 2)
                 record = {
                     "pid": pid,
                     "ppid": row["ppid"],
@@ -191,7 +233,7 @@ def main() -> int:
                     "stat": row["stat"],
                     "rss_kb": row["rss_kb"],
                     "cpu_s": cpu_now,
-                    "cpu_window_s": cpu_delta,
+                    "cpu_window_s": cpu_window,
                     "etime_s": row["etime_s"],
                     "exe": row["exe"],
                 }
@@ -203,35 +245,31 @@ def main() -> int:
                     if previous is None:
                         last_sample_cpu[pid] = (now, cpu_now)
                     continue
-                stalled = cpu_delta is not None and cpu_delta < args.stall_cpu_seconds
+                stalled = cpu_window is not None and cpu_window < args.stall_cpu_seconds
                 due = now - last_sampled_at.get(pid, -1e9) >= args.stall_window * 2
                 if stalled and due and samples_taken < args.sample_budget:
-                    samples_taken += 1
-                    last_sampled_at[pid] = now
-                    stamp = f"{int(now):05d}-{pid}"
-                    code, text = run_capture(
-                        ["/usr/bin/sample", str(pid), "2", "-file", str(samples_dir / f"{stamp}.sample.txt")],
-                        timeout=40,
-                    )
-                    lsof_code, lsof_text = run_capture(
-                        ["lsof", "-nP", "-p", str(pid), "-a", "-d", "0,1,2"], timeout=20
-                    )
-                    lines = lsof_text.splitlines()[:40]
-                    (samples_dir / f"{stamp}.lsof.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
-                    write(
-                        {
-                            "t": round(now, 2),
-                            "event": "stall-sample",
-                            "pid": pid,
-                            "exe": row["exe"],
-                            "stat": row["stat"],
-                            "cpu_window_s": cpu_delta,
-                            "sample_exit": code,
-                            "sample_output": text[-200:] if code is None else None,
-                            "lsof_exit": lsof_code,
-                        }
-                    )
+                    take_sample(pid, row["exe"], row["stat"], now, "stall", cpu_window)
                 last_sample_cpu[pid] = (now, cpu_now)
+
+            silent_for = None if trace.last_record_at is None else time.monotonic() - trace.last_record_at
+            if root_alive and silent_for is not None and silent_for >= args.silence_seconds:
+                busy = [r for r in alive_records if str(r["stat"]).startswith("R") or r["exe"] == "bun"][:4]
+                targets = [args.root_pid] + [int(r["pid"]) for r in busy if int(r["pid"]) != args.root_pid]
+                for pid in targets:
+                    if samples_taken >= args.sample_budget:
+                        break
+                    if now - last_silence_sample_at.get(pid, -1e9) < args.silence_seconds:
+                        continue
+                    last_silence_sample_at[pid] = now
+                    record = next((r for r in alive_records if r["pid"] == pid), None)
+                    take_sample(
+                        pid,
+                        record["exe"] if record else "unknown",
+                        record["stat"] if record else "unknown",
+                        now,
+                        "silence",
+                        record["cpu_window_s"] if record else None,
+                    )
 
             max_live = max(max_live, len(alive_records))
             write({"t": round(now, 2), "wall": time.strftime("%H:%M:%S"), "root_alive": root_alive, "procs": alive_records})
@@ -251,7 +289,7 @@ def main() -> int:
                 "max_concurrent_tracked": max_live,
                 "tracked_total": len(tracked),
                 "exited_total": len(exited_pids),
-                "stall_samples_taken": samples_taken,
+                "samples_taken": samples_taken,
                 "root_gone_at_s": None if root_gone_at is None else round(root_gone_at, 2),
             }
         )
