@@ -1,5 +1,3 @@
-// DIAG(PR185 Unit A): process trace import. Synchronous trace only; see process-trace.ts.
-import { traceEvent } from "./process-trace.ts";
 import * as crypto from "node:crypto";
 import { existsSync } from "node:fs";
 import * as fs from "node:fs/promises";
@@ -77,13 +75,9 @@ export async function probeFrameCount(filePath: string): Promise<number> {
     },
   );
 
-  traceEvent("wait:begin", { site: "probeFrameCount", child: proc.pid });
   const stdout = await new Response(proc.stdout).text();
-  traceEvent("stream:eof", { child: proc.pid, stream: "stdout", bytes: stdout.length });
   const stderr = await new Response(proc.stderr).text();
-  traceEvent("stream:eof", { child: proc.pid, stream: "stderr", bytes: stderr.length });
   const exitCode = await proc.exited;
-  traceEvent("wait:end", { site: "probeFrameCount", child: proc.pid, exit: exitCode });
 
   if (exitCode !== 0) {
     throw new Error(`ffprobe failed with exit code ${exitCode}: ${stderr}`);
@@ -117,13 +111,9 @@ export async function probeAudioDurationSeconds(filePath: string): Promise<numbe
     },
   );
 
-  traceEvent("wait:begin", { site: "probeAudioDurationSeconds", child: proc.pid });
   const stdout = await new Response(proc.stdout).text();
-  traceEvent("stream:eof", { child: proc.pid, stream: "stdout", bytes: stdout.length });
   const stderr = await new Response(proc.stderr).text();
-  traceEvent("stream:eof", { child: proc.pid, stream: "stderr", bytes: stderr.length });
   const exitCode = await proc.exited;
-  traceEvent("wait:end", { site: "probeAudioDurationSeconds", child: proc.pid, exit: exitCode });
 
   if (exitCode !== 0) {
     throw new Error(`ffprobe failed to probe audio duration: ${stderr}`);
@@ -193,13 +183,9 @@ async function ffprobeReport(filePath: string, entries: string, withPackets: boo
     ],
     { stdout: "pipe", stderr: "pipe" },
   );
-  traceEvent("wait:begin", { site: "ffprobeReport", child: proc.pid });
   const stdout = await new Response(proc.stdout).text();
-  traceEvent("stream:eof", { child: proc.pid, stream: "stdout", bytes: stdout.length });
   const stderr = await new Response(proc.stderr).text();
-  traceEvent("stream:eof", { child: proc.pid, stream: "stderr", bytes: stderr.length });
   const exitCode = await proc.exited;
-  traceEvent("wait:end", { site: "ffprobeReport", child: proc.pid, exit: exitCode });
   if (exitCode !== 0) {
     throw new Error(`ffprobe failed on ${filePath} with exit code ${exitCode}: ${stderr}`);
   }
@@ -388,16 +374,13 @@ export function planRenderChunks(options: PlanRenderChunksOptions): RenderChunk[
  */
 export class LocalRemotionChunkRenderer implements ChunkRenderer {
   async renderChunk(chunk: RenderChunk, context: ChunkRenderContext): Promise<void> {
-    traceEvent("render:select-begin", { chunk: chunk.chunkIndex });
     const comp = await selectComposition({
       serveUrl: context.serveUrl,
       id: context.compositionId,
       inputProps: context.inputProps as unknown as Record<string, unknown>,
       timeoutInMilliseconds: 120000,
     });
-    traceEvent("render:select-end", { chunk: chunk.chunkIndex });
 
-    traceEvent("render:renderMedia-begin", { chunk: chunk.chunkIndex, audio: chunk.audioOutputFilePath !== null });
     await renderMedia({
       composition: comp,
       serveUrl: context.serveUrl,
@@ -411,17 +394,14 @@ export class LocalRemotionChunkRenderer implements ChunkRenderer {
         ? { audioCodec: "pcm-16" as const, separateAudioTo: chunk.audioOutputFilePath, enforceAudioTrack: true }
         : { muted: true }),
     });
-    traceEvent("render:renderMedia-end", { chunk: chunk.chunkIndex });
 
     // Immediate check of this chunk's output
-    traceEvent("render:probe-begin", { chunk: chunk.chunkIndex });
     const actualChunkFrames = await probeFrameCount(chunk.outputFilePath);
     if (actualChunkFrames !== chunk.frameCount) {
       throw new Error(
         `Chunk ${chunk.chunkIndex} short render: expected ${chunk.frameCount} frames, got ${actualChunkFrames} frames`,
       );
     }
-    traceEvent("render:probe-end", { chunk: chunk.chunkIndex });
   }
 }
 
@@ -571,13 +551,10 @@ export async function stitchChunkRenders(options: StitchChunkRendersOptions): Pr
   args.push("-movflags", "+faststart", outputFilePath);
 
   const proc = Bun.spawn(args, { stdout: "pipe", stderr: "pipe" });
-  traceEvent("wait:begin", { site: "stitchChunkRenders", child: proc.pid });
   const stderr = await new Response(proc.stderr).text();
-  traceEvent("stream:eof", { child: proc.pid, stream: "stderr", bytes: stderr.length });
   if ((await proc.exited) !== 0) {
     throw new Error(`chunk stitch failed: ${stderr}`);
   }
-  traceEvent("wait:end", { site: "stitchChunkRenders", child: proc.pid });
   const totalFrames = chunks[chunks.length - 1]!.endFrame + 1;
   return assertStrictTiming(outputFilePath, fps, totalFrames);
 }
@@ -615,13 +592,10 @@ export async function conformDeliveryLoudness(
     ["ffmpeg", "-y", "-i", inputPath, "-c:v", "copy", "-af", filter, "-c:a", "aac", outputPath],
     { stdout: "pipe", stderr: "pipe" },
   );
-  traceEvent("wait:begin", { site: "conformDeliveryLoudness", child: proc.pid });
   const stderr = await new Response(proc.stderr).text();
-  traceEvent("stream:eof", { child: proc.pid, stream: "stderr", bytes: stderr.length });
   if ((await proc.exited) !== 0) {
     throw new Error(`delivery mix conformance failed: ${stderr}`);
   }
-  traceEvent("wait:end", { site: "conformDeliveryLoudness", child: proc.pid });
 
   const measured = await measureIntegratedLoudness(outputPath);
   if (!measured) {
@@ -687,13 +661,10 @@ export async function conformDeliveryLoudnessLinear(
       ],
       { stdout: "pipe", stderr: "pipe" },
     );
-    traceEvent("wait:begin", { site: "conformDeliveryLoudnessLinear", child: proc.pid });
     const stderr = await new Response(proc.stderr).text();
-    traceEvent("stream:eof", { child: proc.pid, stream: "stderr", bytes: stderr.length });
     if ((await proc.exited) !== 0) {
       throw new Error(`linear delivery conform failed: ${stderr}`);
     }
-    traceEvent("wait:end", { site: "conformDeliveryLoudnessLinear", child: proc.pid });
     const after = await measureIntegratedLoudness(outputPath);
     if (!after) {
       throw new Error("linear delivery conform failed: loudness unmeasurable after conform");
@@ -716,11 +687,8 @@ async function hasAudioStream(filePath: string): Promise<boolean> {
     ["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries", "stream=index", "-of", "csv=p=0", filePath],
     { stdout: "pipe", stderr: "pipe" },
   );
-  traceEvent("wait:begin", { site: "hasAudioStream", child: proc.pid });
   const out = await new Response(proc.stdout).text();
-  traceEvent("stream:eof", { child: proc.pid, stream: "stdout", bytes: out.length });
   await proc.exited;
-  traceEvent("wait:end", { site: "hasAudioStream", child: proc.pid });
   return out.trim().length > 0;
 }
 
@@ -731,11 +699,8 @@ export async function measureIntegratedLoudness(
     ["ffmpeg", "-nostats", "-i", filePath, "-filter_complex", "ebur128=peak=true", "-f", "null", "-"],
     { stdout: "pipe", stderr: "pipe" },
   );
-  traceEvent("wait:begin", { site: "measureIntegratedLoudness", child: proc.pid });
   const stderr = await new Response(proc.stderr).text();
-  traceEvent("stream:eof", { child: proc.pid, stream: "stderr", bytes: stderr.length });
   await proc.exited;
-  traceEvent("wait:end", { site: "measureIntegratedLoudness", child: proc.pid });
   const idx = stderr.lastIndexOf("Integrated loudness:");
   if (idx === -1) return null;
   const tail = stderr.slice(idx);
@@ -1671,11 +1636,9 @@ async function executeBundleRender(request: BundleRenderRequest): Promise<Bundle
       height: assembly.height,
       codec: "h264-ts",
     };
-    traceEvent("chunks:begin", { count: chunks.length });
     for (const chunk of chunks) {
       await chunkRenderer.renderChunk(chunk, chunkContext);
     }
-    traceEvent("chunks:end", { count: chunks.length });
 
     const finalOutputPath = path.join(outputDir, "final.mp4");
     await stitchChunkRenders({ chunks, fps: assembly.fps, outputFilePath: finalOutputPath });
