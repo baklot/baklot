@@ -1625,7 +1625,7 @@ async function executeBundleRender(request: BundleRenderRequest): Promise<Bundle
       maxFramesPerChunk,
       outputDir,
       withAudio: compositionHasAudio(compositionProps),
-      });
+    });
     const chunkRenderer = request.chunkRenderer ?? new LocalRemotionChunkRenderer();
     const chunkContext: ChunkRenderContext = {
       serveUrl: bundleLocation,
