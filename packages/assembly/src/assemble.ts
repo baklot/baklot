@@ -27,6 +27,7 @@ import {
 import { bedCadenceRegions } from "./remotion/cadence.ts";
 import {
   buildCompositionProps,
+  compositionHasAudio,
   getRemotionRootPath,
   pinSeed,
 } from "./remotion/project.ts";
@@ -142,11 +143,14 @@ export interface StrictTiming {
 interface FfprobeStream {
   readonly index: number;
   readonly codec_type?: string;
+  readonly codec_name?: string;
   readonly time_base?: string;
   readonly start_time?: string;
   readonly avg_frame_rate?: string;
   readonly r_frame_rate?: string;
   readonly duration_ts?: number;
+  readonly sample_rate?: string;
+  readonly channels?: number;
 }
 
 interface FfprobePacket {
@@ -159,16 +163,20 @@ interface FfprobeReport {
   readonly packets?: readonly FfprobePacket[];
 }
 
-async function ffprobeTimingReport(filePath: string): Promise<FfprobeReport> {
+const TIMING_ENTRIES =
+  "stream=index,codec_type,time_base,start_time,avg_frame_rate,r_frame_rate,duration_ts:packet=stream_index,pts";
+
+/** Reads ffprobe JSON for the named entries. Packets are read only when asked, since a film has many. */
+async function ffprobeReport(filePath: string, entries: string, withPackets: boolean): Promise<FfprobeReport> {
   const proc = Bun.spawn(
     [
       "ffprobe",
       "-v",
       "error",
       "-show_streams",
-      "-show_packets",
+      ...(withPackets ? ["-show_packets"] : []),
       "-show_entries",
-      "stream=index,codec_type,time_base,start_time,avg_frame_rate,r_frame_rate,duration_ts:packet=stream_index,pts",
+      entries,
       "-of",
       "json",
       filePath,
@@ -201,7 +209,7 @@ export async function assertStrictTiming(filePath: string, fps: number, frames: 
   if (!Number.isInteger(frames) || frames <= 0) {
     throw new Error(`strict timing needs a positive frame count, got ${frames}`);
   }
-  const report = await ffprobeTimingReport(filePath);
+  const report = await ffprobeReport(filePath, TIMING_ENTRIES, true);
   const streams = report.streams ?? [];
   const video = streams.find((stream) => stream.codec_type === "video");
   if (!video) {
@@ -283,15 +291,21 @@ export async function assertStrictTiming(filePath: string, fps: number, frames: 
 }
 
 /**
- * Chunk descriptor designed so AWS Lambda or local runners can execute in bounded slices.
+ * One contiguous, inclusive frame range of a chunked render. Picture and audio
+ * for the range are written separately, so the stitch can place each on the
+ * timeline without decoding or retiming either.
  */
 export interface RenderChunk {
   readonly chunkIndex: number;
   readonly totalChunks: number;
   readonly startFrame: number;
+  /** Inclusive. */
   readonly endFrame: number;
   readonly frameCount: number;
+  /** Video-only H.264 in MPEG-TS for [startFrame, endFrame]. */
   readonly outputFilePath: string;
+  /** 48 kHz PCM WAV for exactly [startFrame, endFrame], or null when the cut has no audio. */
+  readonly audioOutputFilePath: string | null;
 }
 
 export interface ChunkRenderContext {
@@ -301,15 +315,62 @@ export interface ChunkRenderContext {
   readonly fps: number;
   readonly width: number;
   readonly height: number;
-  readonly codec: "h264";
+  readonly codec: "h264-ts";
 }
 
 export interface ChunkRenderer {
   renderChunk(chunk: RenderChunk, context: ChunkRenderContext): Promise<void>;
 }
 
+export interface PlanRenderChunksOptions {
+  readonly totalFrames: number;
+  readonly maxFramesPerChunk: number;
+  readonly outputDir: string;
+  readonly withAudio: boolean;
+}
+
 /**
- * Local Node/Bun chunk renderer using Remotion.
+ * Splits a render into contiguous chunks of at most `maxFramesPerChunk` frames.
+ * The split is as even as it can be: the first `totalFrames mod chunkCount`
+ * chunks get one extra frame, so a render longer than one chunk never has a
+ * chunk shorter than half the maximum.
+ */
+export function planRenderChunks(options: PlanRenderChunksOptions): RenderChunk[] {
+  const { totalFrames, maxFramesPerChunk, outputDir, withAudio } = options;
+  if (!Number.isInteger(totalFrames) || totalFrames < 1) {
+    throw new Error(`chunk plan needs a positive frame count, got ${totalFrames}`);
+  }
+  if (!Number.isInteger(maxFramesPerChunk) || maxFramesPerChunk < 1) {
+    throw new Error(`chunk plan needs a positive frame limit per chunk, got ${maxFramesPerChunk}`);
+  }
+  const chunkCount = Math.ceil(totalFrames / maxFramesPerChunk);
+  const baseFrames = Math.floor(totalFrames / chunkCount);
+  const extraFrames = totalFrames % chunkCount;
+  const chunks: RenderChunk[] = [];
+  let startFrame = 0;
+  for (let index = 0; index < chunkCount; index++) {
+    const frameCount = baseFrames + (index < extraFrames ? 1 : 0);
+    const endFrame = startFrame + frameCount - 1;
+    const stem = path.join(outputDir, `chunk_${String(index).padStart(3, "0")}`);
+    chunks.push({
+      chunkIndex: index,
+      totalChunks: chunkCount,
+      startFrame,
+      endFrame,
+      frameCount,
+      outputFilePath: `${stem}.ts`,
+      audioOutputFilePath: withAudio ? `${stem}.wav` : null,
+    });
+    startFrame = endFrame + 1;
+  }
+  return chunks;
+}
+
+/**
+ * Local Node/Bun chunk renderer using Remotion. A chunk is video-only H.264 in
+ * MPEG-TS, with its own 48 kHz PCM when the cut has audio. The audio is PCM,
+ * not Remotion's padded AAC, so the stitch encodes the mix once with no codec
+ * priming inside the chunks.
  */
 export class LocalRemotionChunkRenderer implements ChunkRenderer {
   async renderChunk(chunk: RenderChunk, context: ChunkRenderContext): Promise<void> {
@@ -327,7 +388,11 @@ export class LocalRemotionChunkRenderer implements ChunkRenderer {
       outputLocation: chunk.outputFilePath,
       inputProps: context.inputProps as unknown as Record<string, unknown>,
       frameRange: [chunk.startFrame, chunk.endFrame],
+      compositionStart: 0,
       timeoutInMilliseconds: 120000,
+      ...(chunk.audioOutputFilePath
+        ? { audioCodec: "pcm-16" as const, separateAudioTo: chunk.audioOutputFilePath, enforceAudioTrack: true }
+        : { muted: true }),
     });
 
     // Immediate check of this chunk's output
@@ -338,6 +403,160 @@ export class LocalRemotionChunkRenderer implements ChunkRenderer {
       );
     }
   }
+}
+
+export interface StitchChunkRendersOptions {
+  readonly chunks: readonly RenderChunk[];
+  readonly fps: number;
+  readonly outputFilePath: string;
+}
+
+interface WavFacts {
+  readonly codecName: string;
+  readonly sampleRate: number;
+  readonly channels: number;
+  readonly samples: number;
+}
+
+async function probeWavFacts(filePath: string): Promise<WavFacts> {
+  const report = await ffprobeReport(
+    filePath,
+    "stream=codec_type,codec_name,sample_rate,channels,time_base,duration_ts",
+    false,
+  );
+  const stream = (report.streams ?? []).find((item) => item.codec_type === "audio");
+  const sampleRate = Number(stream?.sample_rate);
+  if (!stream || !(sampleRate > 0) || stream.time_base !== `1/${sampleRate}` || typeof stream.duration_ts !== "number") {
+    throw new Error(`chunk stitch: ${filePath} is not sample-addressed audio (time base ${stream?.time_base})`);
+  }
+  return {
+    codecName: stream.codec_name ?? "",
+    sampleRate,
+    channels: stream.channels ?? 0,
+    samples: stream.duration_ts,
+  };
+}
+
+/**
+ * Checks each chunk before ffmpeg runs: it holds the frames of its range, its
+ * picture carries no audio, every chunk agrees on whether audio is present, and
+ * with audio each WAV is PCM at the same rate and layout whose samples through
+ * each chunk end land on that frame boundary.
+ */
+async function checkChunks(chunks: readonly RenderChunk[], fps: number, withAudio: boolean): Promise<void> {
+  let expectedStartFrame = 0;
+  let sampleRate: number | null = null;
+  let channels: number | null = null;
+  let cumulativeSamples = 0;
+  for (const chunk of chunks) {
+    const label = `chunk ${chunk.chunkIndex}`;
+    if (chunk.startFrame !== expectedStartFrame || chunk.frameCount !== chunk.endFrame - chunk.startFrame + 1) {
+      throw new Error(
+        `chunk stitch: ${label} covers frames ${chunk.startFrame}-${chunk.endFrame}, expected a range starting at frame ${expectedStartFrame}`,
+      );
+    }
+    expectedStartFrame = chunk.endFrame + 1;
+    if (!existsSync(chunk.outputFilePath)) {
+      throw new Error(`chunk stitch: ${label} video is missing: ${chunk.outputFilePath}`);
+    }
+    const frames = await probeFrameCount(chunk.outputFilePath);
+    if (frames !== chunk.frameCount) {
+      throw new Error(`chunk stitch: ${label} holds ${frames} frames, expected ${chunk.frameCount}`);
+    }
+    if (await hasAudioStream(chunk.outputFilePath)) {
+      throw new Error(`chunk stitch: ${label} video carries an audio stream`);
+    }
+    if ((chunk.audioOutputFilePath !== null) !== withAudio) {
+      throw new Error(`chunk stitch: ${label} ${withAudio ? "has no audio file" : "has an audio file"}, unlike chunk 0`);
+    }
+    if (chunk.audioOutputFilePath === null) continue;
+    if (!existsSync(chunk.audioOutputFilePath)) {
+      throw new Error(`chunk stitch: ${label} audio is missing: ${chunk.audioOutputFilePath}`);
+    }
+    const wav = await probeWavFacts(chunk.audioOutputFilePath);
+    if (!wav.codecName.startsWith("pcm_")) {
+      throw new Error(`chunk stitch: ${label} audio is ${wav.codecName}, not PCM`);
+    }
+    sampleRate ??= wav.sampleRate;
+    channels ??= wav.channels;
+    if (wav.sampleRate !== sampleRate || wav.channels !== channels) {
+      throw new Error(
+        `chunk stitch: ${label} audio is ${wav.sampleRate} Hz with ${wav.channels} channels, expected ${sampleRate} Hz with ${channels}`,
+      );
+    }
+    cumulativeSamples += wav.samples;
+    const expectedSamples = Math.round(((chunk.endFrame + 1) * sampleRate) / fps);
+    const tolerance = Math.round(sampleRate / 1000);
+    if (Math.abs(cumulativeSamples - expectedSamples) > tolerance) {
+      throw new Error(
+        `chunk stitch: audio through ${label} totals ${cumulativeSamples} samples, expected ${expectedSamples} for frame ${chunk.endFrame + 1} at ${fps} fps`,
+      );
+    }
+  }
+}
+
+/** One line of a concat list. Quotes are escaped, and a line break would split the entry, so it is refused. */
+function concatListEntry(filePath: string): string {
+  const absolute = path.resolve(filePath);
+  if (/[\r\n]/.test(absolute)) {
+    throw new Error(`chunk stitch refuses a path with a line break: ${JSON.stringify(absolute)}`);
+  }
+  return `file '${absolute.replace(/'/g, "'\\''")}'`;
+}
+
+/**
+ * Joins the chunks of one render into `outputFilePath` with one ffmpeg call.
+ * The picture is copied, never re-encoded or retimed: the concat demuxer gets
+ * an explicit duration per chunk, so chunk k starts at startFrame/fps exactly.
+ * The audio joins the chunks' PCM the same way and is encoded to AAC once, into
+ * the MP4, so ffmpeg writes the encoder priming as an edit list. The result
+ * must pass `assertStrictTiming`.
+ */
+export async function stitchChunkRenders(options: StitchChunkRendersOptions): Promise<StrictTiming> {
+  const { chunks, fps, outputFilePath } = options;
+  if (chunks.length === 0) {
+    throw new Error("chunk stitch needs at least one chunk");
+  }
+  if (!Number.isInteger(fps) || fps <= 0) {
+    throw new Error(`chunk stitch needs a positive integer fps, got ${fps}`);
+  }
+  const withAudio = chunks[0]!.audioOutputFilePath !== null;
+  await checkChunks(chunks, fps, withAudio);
+
+  const outputDir = path.dirname(outputFilePath);
+  const videoListPath = path.join(outputDir, "video_list.txt");
+  await fs.writeFile(
+    videoListPath,
+    chunks
+      .map((chunk) => {
+        const durationUs = Math.round(((chunk.endFrame + 1) * 1e6) / fps) - Math.round((chunk.startFrame * 1e6) / fps);
+        return `${concatListEntry(chunk.outputFilePath)}\nduration ${durationUs}us\n`;
+      })
+      .join(""),
+    "utf8",
+  );
+  const args = ["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", videoListPath];
+  if (withAudio) {
+    const audioListPath = path.join(outputDir, "audio_list.txt");
+    const audioPaths = chunks.flatMap((chunk) => (chunk.audioOutputFilePath ? [chunk.audioOutputFilePath] : []));
+    await fs.writeFile(audioListPath, audioPaths.map((file) => `${concatListEntry(file)}\n`).join(""), "utf8");
+    args.push("-f", "concat", "-safe", "0", "-i", audioListPath, "-map", "0:v:0", "-map", "1:a:0");
+  } else {
+    args.push("-map", "0:v:0");
+  }
+  args.push("-c:v", "copy", "-r", String(fps));
+  if (withAudio) {
+    args.push("-c:a", "aac", "-b:a", "320k", "-cutoff", "18000");
+  }
+  args.push("-movflags", "+faststart", outputFilePath);
+
+  const proc = Bun.spawn(args, { stdout: "pipe", stderr: "pipe" });
+  const stderr = await new Response(proc.stderr).text();
+  if ((await proc.exited) !== 0) {
+    throw new Error(`chunk stitch failed: ${stderr}`);
+  }
+  const totalFrames = chunks[chunks.length - 1]!.endFrame + 1;
+  return assertStrictTiming(outputFilePath, fps, totalFrames);
 }
 
 /**
@@ -1401,20 +1620,12 @@ async function executeBundleRender(request: BundleRenderRequest): Promise<Bundle
     });
     const bundleLocation = bundleResult.bundleLocation;
     const maxFramesPerChunk = Math.max(30, request.maxFramesPerChunk ?? 300);
-    const chunkCount = Math.ceil(expectedTotalFrames / maxFramesPerChunk);
-    const chunks: RenderChunk[] = [];
-    for (let i = 0; i < chunkCount; i++) {
-      const startFrame = i * maxFramesPerChunk;
-      const endFrame = Math.min(expectedTotalFrames - 1, (i + 1) * maxFramesPerChunk - 1);
-      chunks.push({
-        chunkIndex: i,
-        totalChunks: chunkCount,
-        startFrame,
-        endFrame,
-        frameCount: endFrame - startFrame + 1,
-        outputFilePath: path.join(outputDir, `chunk_${String(i).padStart(3, "0")}.mp4`),
+    const chunks = planRenderChunks({
+      totalFrames: expectedTotalFrames,
+      maxFramesPerChunk,
+      outputDir,
+      withAudio: compositionHasAudio(compositionProps),
       });
-    }
     const chunkRenderer = request.chunkRenderer ?? new LocalRemotionChunkRenderer();
     const chunkContext: ChunkRenderContext = {
       serveUrl: bundleLocation,
@@ -1423,31 +1634,14 @@ async function executeBundleRender(request: BundleRenderRequest): Promise<Bundle
       fps: assembly.fps,
       width: assembly.width,
       height: assembly.height,
-      codec: "h264",
+      codec: "h264-ts",
     };
     for (const chunk of chunks) {
       await chunkRenderer.renderChunk(chunk, chunkContext);
     }
 
     const finalOutputPath = path.join(outputDir, "final.mp4");
-    if (chunks.length === 1) {
-      await fs.copyFile(chunks[0]!.outputFilePath, finalOutputPath);
-    } else {
-      const concatListPath = path.join(outputDir, "concat_list.txt");
-      await fs.writeFile(
-        concatListPath,
-        chunks.map((chunk) => `file '${chunk.outputFilePath}'`).join("\n") + "\n",
-        "utf8",
-      );
-      const concatProc = Bun.spawn(
-        ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", concatListPath, "-c", "copy", finalOutputPath],
-        { stdout: "pipe", stderr: "pipe" },
-      );
-      const concatStderr = await new Response(concatProc.stderr).text();
-      if ((await concatProc.exited) !== 0) {
-        throw new Error(`ffmpeg concat failed: ${concatStderr}`);
-      }
-    }
+    await stitchChunkRenders({ chunks, fps: assembly.fps, outputFilePath: finalOutputPath });
 
     const composite = persistComposite && request.store
       ? await request.store.put(finalOutputPath, "video/mp4")
@@ -1472,12 +1666,7 @@ async function executeBundleRender(request: BundleRenderRequest): Promise<Bundle
     } else if (deliveryLoudness) {
       deliveryPath = await conformDeliveryLoudness(deliveryPath, conformedPath, deliveryLoudness);
     }
-    const actualFrames = await probeFrameCount(deliveryPath);
-    if (actualFrames !== expectedTotalFrames) {
-      throw new Error(
-        `Render output frame count mismatch: expected ${expectedTotalFrames} frames, got ${actualFrames} frames (short by ${expectedTotalFrames - actualFrames})`,
-      );
-    }
+    const delivered = await assertStrictTiming(deliveryPath, assembly.fps, expectedTotalFrames);
     if (request.outputPath) {
       await fs.mkdir(path.dirname(request.outputPath), { recursive: true });
       await fs.copyFile(deliveryPath, request.outputPath);
@@ -1486,7 +1675,7 @@ async function executeBundleRender(request: BundleRenderRequest): Promise<Bundle
     const sizeBytes = (await fs.stat(measuredPath)).size;
     const stored = request.store ? await request.store.put(measuredPath, "video/mp4") : null;
     return {
-      frames: actualFrames,
+      frames: delivered.frames,
       sizeBytes,
       ...(stored ? { artifactDigest: stored.digest } : {}),
       ...(composite ? { compositeDigest: composite.digest } : {}),

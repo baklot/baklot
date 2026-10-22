@@ -177,6 +177,7 @@ export const AudioLayers: React.FC<AudioLayersProps> = (props) => {
   const musicDuration = props.music?.durationInFrames ?? props.timelineTotalFrames;
   const envelopeFrame = musicEnvelopeFrame(globalFrame);
 
+  // Each audio element here is mirrored by compositionHasAudio in remotion/project.ts. Keep them in step.
   return (
     <>
       {/* 1. Dynamic ducked music layer. The window cuts; it does not invent fades. */}

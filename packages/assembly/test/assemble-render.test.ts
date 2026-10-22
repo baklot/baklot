@@ -140,11 +140,9 @@ describe("real Remotion assembly and rendering (>= 10 seconds)", () => {
       expect(expectedTimelineFrames).toBe(330);
 
       // 3. Assemble with RemotionAssembler using chunking (maxFramesPerChunk: 150)
-      // 330 frames with chunk size 150 renders across 3 chunks:
-      // Chunk 0: [0, 149] (150 frames)
-      // Chunk 1: [150, 299] (150 frames)
-      // Chunk 2: [300, 329] (30 frames)
-      // Total concatenated: 150 + 150 + 30 = 330 frames.
+      // 330 frames with a limit of 150 render as three even chunks of 110 frames:
+      // Chunk 0: [0, 109], chunk 1: [110, 219], chunk 2: [220, 329].
+      // The stitch joins them on the frame grid, so the output holds all 330 frames on it.
       const assembler = new RemotionAssembler(store, {
         maxFramesPerChunk: 150,
         timeline,
