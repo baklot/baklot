@@ -1,4 +1,5 @@
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
 
 export const PROTOCOL_PREFIX = "BACKLOT_BUNDLE_RESULT_V1 ";
@@ -233,12 +234,69 @@ export async function bundleInSubprocess(
     throw abortErr;
   }
 
+  // The child's stderr goes to a private file rather than a pipe. Hosted run
+  // 39983048850 showed Bun releasing the parent's stderr pipe descriptor after
+  // the child exited without ever settling the stream read, so awaiting a piped
+  // stderr could hang the bundle forever. A file has no reader to lose.
+  const stderrDir = await fs.mkdtemp(path.join(os.tmpdir(), "backlot-bundle-stderr-"));
+  try {
+    const stderrFile = await fs.open(path.join(stderrDir, "stderr.log"), "wx+", 0o600);
+    try {
+      return await runBundleChild(options, {
+        entryScript,
+        rootDir,
+        entryPoint,
+        publicDir,
+        outDir,
+        cleanupOutDir,
+        stderrFile,
+      });
+    } finally {
+      await stderrFile.close().catch(() => {});
+    }
+  } finally {
+    await fs.rm(stderrDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+/**
+ * Reads at most `maxBytes` from the end of a file the caller holds open.
+ */
+export async function readFileTail(file: fs.FileHandle, maxBytes: number = MAX_STREAM_TAIL_BYTES): Promise<string> {
+  const { size } = await file.stat();
+  const length = Math.min(size, maxBytes);
+  if (length <= 0) return "";
+  const tail = Buffer.alloc(length);
+  let offset = 0;
+  while (offset < length) {
+    const { bytesRead } = await file.read(tail, offset, length - offset, size - length + offset);
+    if (bytesRead === 0) break;
+    offset += bytesRead;
+  }
+  return tail.subarray(0, offset).toString("utf8");
+}
+
+interface BundleChildContext {
+  readonly entryScript: string;
+  readonly rootDir: string;
+  readonly entryPoint: string;
+  readonly publicDir: string | null;
+  readonly outDir: string;
+  readonly cleanupOutDir: () => Promise<void>;
+  readonly stderrFile: fs.FileHandle;
+}
+
+async function runBundleChild(
+  options: BundleSubprocessOptions,
+  context: BundleChildContext,
+): Promise<BundleSubprocessResult> {
+  const { entryScript, rootDir, entryPoint, publicDir, outDir, cleanupOutDir, stderrFile } = context;
   const startTime = Date.now();
   const proc = Bun.spawn([process.execPath, entryScript], {
     cwd: rootDir,
     stdin: "pipe",
     stdout: "pipe",
-    stderr: "pipe",
+    stderr: stderrFile.fd,
     env: {
       ...process.env,
     },
@@ -271,12 +329,9 @@ export async function bundleInSubprocess(
     }
   }
 
-  // Start incremental drains concurrently before waiting for stdin flush
+  // Start the incremental stdout drain before waiting for stdin flush
   const stdoutParser = new IncrementalStdoutParser();
-  const stderrBuffer = new BoundedBuffer(MAX_STREAM_TAIL_BYTES);
-
   const drainStdoutPromise = drainStream(proc.stdout, (chunk) => stdoutParser.append(chunk)).catch(() => {});
-  const drainStderrPromise = drainStream(proc.stderr, (chunk) => stderrBuffer.append(chunk)).catch(() => {});
 
   const payload = JSON.stringify({
     entryPoint,
@@ -293,12 +348,8 @@ export async function bundleInSubprocess(
     // Stdin error must not prevent stream drain and process reaping
   }
 
-  // Always await process exit and both stream drains
-  const [, , exitCode] = await Promise.all([
-    drainStdoutPromise,
-    drainStderrPromise,
-    proc.exited,
-  ]);
+  // Always await process exit and the stdout drain
+  const [, exitCode] = await Promise.all([drainStdoutPromise, proc.exited]);
   const endTime = Date.now();
 
   clearTimeout(killTimer);
@@ -329,7 +380,7 @@ export async function bundleInSubprocess(
   }
 
   const { protocolPayload, error: parserError, tail: stdoutTail } = stdoutParser.finish();
-  const stderrTail = stderrBuffer.toString();
+  const stderrTail = await readFileTail(stderrFile).catch(() => "");
 
   if (parserError) {
     await cleanupOutDir();

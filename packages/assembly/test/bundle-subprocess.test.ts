@@ -10,6 +10,7 @@ import {
   MAX_PROTOCOL_PAYLOAD_BYTES,
   PROTOCOL_PREFIX,
   bundleInSubprocess,
+  readFileTail,
 } from "../src/bundle-subprocess.ts";
 
 describe("bundle-subprocess isolation and bounded protocol", () => {
@@ -195,12 +196,40 @@ describe("bundle-subprocess isolation and bounded protocol", () => {
     });
   });
 
+  describe("stderr file capture", () => {
+    it("returns the whole file when it is under the bound and only the last bytes when over", async () => {
+      const small = await fs.open(path.join(tmpDir, "small.log"), "wx+");
+      const large = await fs.open(path.join(tmpDir, "large.log"), "wx+");
+      try {
+        await small.write("short diagnostic\n");
+        expect(await readFileTail(small, 64)).toBe("short diagnostic\n");
+
+        await large.write("a".repeat(1000) + "TAIL-MARKER");
+        const tail = await readFileTail(large, 32);
+        expect(tail.length).toBe(32);
+        expect(tail.endsWith("TAIL-MARKER")).toBe(true);
+
+        const empty = await fs.open(path.join(tmpDir, "empty.log"), "wx+");
+        try {
+          expect(await readFileTail(empty, 64)).toBe("");
+        } finally {
+          await empty.close();
+        }
+      } finally {
+        await small.close();
+        await large.close();
+      }
+    });
+  });
 
   describe("missing entrypoint handling", () => {
     it("preserves parent cwd through missing-entry failure and leaves no surviving output", async () => {
       const initialCwd = process.cwd();
       const missingEntry = path.join(tmpDir, "does-not-exist.tsx");
       const outDir = path.join(tmpDir, "missing-bundle");
+      const stderrDirs = async () =>
+        (await fs.readdir(os.tmpdir())).filter((name) => name.startsWith("backlot-bundle-stderr-")).sort();
+      const stderrDirsBefore = await stderrDirs();
 
       let thrownError: Error | undefined;
       try {
@@ -216,6 +245,7 @@ describe("bundle-subprocess isolation and bounded protocol", () => {
       expect(thrownError).toBeDefined();
       expect(thrownError?.message).toContain("Remotion entrypoint does not exist");
       expect(existsSync(path.join(outDir, "index.html"))).toBe(false);
+      expect(await stderrDirs()).toEqual(stderrDirsBefore);
     });
   });
 
