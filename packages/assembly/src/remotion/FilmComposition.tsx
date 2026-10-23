@@ -114,6 +114,7 @@ export const FilmComposition: React.FC<FilmCompositionProps> = (props) => {
         </Sequence>
       ))}
 
+      {/* Every audio element below is mirrored by compositionHasAudio in remotion/project.ts. Keep them in step. */}
       {/* 2. Narration Audio Layer */}
       {props.narration?.map((cue) => (
         <Sequence
