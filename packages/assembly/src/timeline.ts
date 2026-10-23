@@ -76,7 +76,9 @@ export interface TransitionSpec {
   readonly frames: number;
 }
 
-export interface ShotTimelineInput {
+export type ShotTimelineInput =
+  | {
+    readonly renderKind?: "media" | undefined;
   readonly id: ShotId;
   /** Target visible duration in frames at the production fps. */
   readonly targetFrames: number;
@@ -89,6 +91,16 @@ export interface ShotTimelineInput {
   readonly narrationCueId?: string | null;
   readonly nativeSpeech?: NativeSpeech | undefined;
 }
+  | {
+    readonly renderKind: "composed";
+    readonly id: ShotId;
+    readonly targetFrames: number;
+    /** Composed shots need no media handles but keep the field for uniform transition validation. */
+    readonly handleFrames: number;
+    readonly compositionId: string;
+    readonly props: unknown;
+    readonly narrationCueId?: string | null;
+  };
 
 export interface MeasuredNarrationCueInput {
   readonly id: string;
@@ -134,11 +146,15 @@ export interface TimelineTransitionPlacement {
 }
 
 export interface TimelineShotPlacement {
+  readonly renderKind?: "media" | "composed" | undefined;
   readonly shotId: ShotId;
   readonly digest?: ArtifactDigest | undefined;
+  readonly compositionId?: string | undefined;
+  readonly props?: unknown;
   readonly timelineStartFrame: number;
   readonly timelineEndFrame: number;
   readonly durationInFrames: number;
+  /** Media trim points. Composed shots carry 0 and their duration for compatibility with OTIO geometry. */
   readonly inFrame: number;
   readonly outFrame: number;
   readonly incomingDissolveFrames: number;
@@ -309,6 +325,21 @@ export function buildTimeline(options: BuildTimelineOptions): TimelineResult {
     const timelineStartFrame = currentStartFrame;
     const timelineEndFrame = timelineStartFrame + durationInFrames;
 
+    if (shot.renderKind === "composed") {
+      shotPlacements.push({
+        renderKind: "composed",
+        shotId: shot.id,
+        compositionId: shot.compositionId,
+        props: shot.props,
+        timelineStartFrame,
+        timelineEndFrame,
+        durationInFrames,
+        inFrame: 0,
+        outFrame: durationInFrames,
+        incomingDissolveFrames: incomingDissolve,
+        outgoingDissolveFrames: outgoingDissolve,
+      });
+    } else {
     // Source candidate trim offsets:
     // When handles exist, the center is the target duration.
     // In-point starts at handleFrames - incomingDissolve.
@@ -316,7 +347,7 @@ export function buildTimeline(options: BuildTimelineOptions): TimelineResult {
     const inFrame = Math.max(0, shot.handleFrames - incomingDissolve);
     const outFrame = inFrame + durationInFrames + outgoingDissolve;
 
-    let placedNativeSpeech: TimelineShotPlacement["nativeSpeech"];
+      let placedNativeSpeech: NativeSpeech & { readonly fromFrame: number; readonly toFrame: number; readonly volume: number } | undefined;
     if (shot.nativeSpeech) {
       const window = resolveNativeSpeechWindow(shot.id, shot.nativeSpeech, inFrame, inFrame + durationInFrames);
       placedNativeSpeech = {
@@ -338,6 +369,7 @@ export function buildTimeline(options: BuildTimelineOptions): TimelineResult {
       outgoingDissolveFrames: outgoingDissolve,
       ...(placedNativeSpeech ? { nativeSpeech: placedNativeSpeech } : {}),
     });
+    }
 
     if (outgoingT) {
       const dissolveOverlap = outgoingT.kind === "dissolve" ? outgoingT.frames : 0;
@@ -429,7 +461,7 @@ export function buildTimeline(options: BuildTimelineOptions): TimelineResult {
   }));
 
   for (const sp of shotPlacements) {
-    if (sp.nativeSpeech) {
+    if (sp.renderKind === "composed" || !sp.nativeSpeech) continue;
       const nativeStart = sp.timelineStartFrame + (sp.nativeSpeech.fromFrame - sp.inFrame);
       const nativeEnd = sp.timelineStartFrame + (sp.nativeSpeech.toFrame - sp.inFrame);
       speechSpans.push({
@@ -440,7 +472,6 @@ export function buildTimeline(options: BuildTimelineOptions): TimelineResult {
         endFrame: nativeEnd,
         text: sp.nativeSpeech.text,
       });
-    }
   }
 
   const conflicts = findSpeechConflicts(speechSpans);
