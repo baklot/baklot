@@ -13,6 +13,7 @@ import { GraphicsLayer } from "./GraphicsLayer.tsx";
 import { computeResolveCover } from "./cadence.ts";
 import type { FilmCompositionProps, RemotionShotSpec } from "./types.ts";
 import { AudioLayers } from "./AudioLayers.tsx";
+import { getComposedShotComposition } from "./compositions.tsx";
 
 /**
  * Individual shot renderer handling trim points (inFrame, outFrame)
@@ -43,6 +44,19 @@ const ShotItem: React.FC<{
   }
 
   const opacity = Math.min(fadeIn, fadeOut);
+
+  if (shot.renderKind === "composed") {
+    const definition = getComposedShotComposition(shot.compositionId);
+    if (!definition) {
+      throw new Error(`Composed shot '${shot.shotId}' names unknown composition '${shot.compositionId}'`);
+    }
+    const Component = definition.component as React.ComponentType<typeof shot.props>;
+    return (
+      <AbsoluteFill style={{ opacity }}>
+        <Component {...shot.props} />
+      </AbsoluteFill>
+    );
+  }
 
   if (!shot.nativeSpeech) {
     return (
