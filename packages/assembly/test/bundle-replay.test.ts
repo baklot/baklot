@@ -14,6 +14,7 @@ import {
 } from "../src/assemble.ts";
 import { openTimelineBundle, verifyTimelineBundle } from "../src/otio/bundle.ts";
 import { TestArtifactStore } from "./test-store.ts";
+import { writeMockChunk } from "./mock-chunks.ts";
 
 describe("timeline bundle replay without original CAS", () => {
   let tmpDir: string;
@@ -169,7 +170,7 @@ describe("timeline bundle replay without original CAS", () => {
       bundleRoot: path.join(tmpDir, "timelines"),
       chunkRenderer: {
         async renderChunk(chunk) {
-          await fs.copyFile(art.path, chunk.outputFilePath);
+          await writeMockChunk(chunk, { fps: 30, width: 160, height: 120, videoPath: art.path });
         },
       },
     });
@@ -210,7 +211,7 @@ describe("timeline bundle replay without original CAS", () => {
       bundleRoot: path.join(tmpDir, "timelines"),
       chunkRenderer: {
         async renderChunk(chunk) {
-          await fs.copyFile(art.path, chunk.outputFilePath);
+          await writeMockChunk(chunk, { fps: 30, width: 160, height: 120, videoPath: art.path });
         },
       },
     });

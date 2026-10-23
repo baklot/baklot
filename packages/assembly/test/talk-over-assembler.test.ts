@@ -11,6 +11,7 @@ import {
   type RenderChunk,
   RemotionAssembler,
 } from "../src/assemble.ts";
+import { writeMockChunk } from "./mock-chunks.ts";
 
 describe("RemotionAssembler talk-over prevention and speech tracking", () => {
   let tempDir: string;
@@ -210,19 +211,7 @@ describe("RemotionAssembler talk-over prevention and speech tracking", () => {
   it("renders successfully when speech cues and native dialogue abut cleanly without overlap", async () => {
     const mockFastRenderer: ChunkRenderer = {
       renderChunk: async (chunk: RenderChunk) => {
-        await Bun.spawn([
-          "ffmpeg",
-          "-y",
-          "-f",
-          "lavfi",
-          "-i",
-          `color=c=black:duration=${chunk.frameCount / 30}:size=320x240:rate=30`,
-          "-c:v",
-          "libx264",
-          "-pix_fmt",
-          "yuv420p",
-          chunk.outputFilePath,
-        ], { stdout: "ignore", stderr: "ignore" }).exited;
+        await writeMockChunk(chunk, { fps: 30, width: 320, height: 240 });
       },
     };
 
@@ -366,19 +355,7 @@ describe("RemotionAssembler talk-over prevention and speech tracking", () => {
     const renderer: ChunkRenderer = {
       renderChunk: async (chunk, context) => {
         observedContext = context;
-        await Bun.spawn([
-          "ffmpeg",
-          "-y",
-          "-f",
-          "lavfi",
-          "-i",
-          "color=c=black:duration=" + (chunk.frameCount / 30) + ":size=320x240:rate=30",
-          "-c:v",
-          "libx264",
-          "-pix_fmt",
-          "yuv420p",
-          chunk.outputFilePath,
-        ], { stdout: "ignore", stderr: "ignore" }).exited;
+        await writeMockChunk(chunk, { fps: 30, width: 320, height: 240 });
       },
     };
     const timeline = {

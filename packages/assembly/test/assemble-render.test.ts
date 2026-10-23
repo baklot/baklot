@@ -4,7 +4,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { ArtifactDigest, ShotId } from "../../core/src/domain.ts";
 import type { AssemblyRequest } from "../../core/src/ports.ts";
-import { RemotionAssembler, probeFrameCount } from "../src/assemble.ts";
+import { RemotionAssembler, assertStrictTiming, probeFrameCount } from "../src/assemble.ts";
 import { buildTimeline } from "../src/timeline.ts";
 import { TestArtifactStore } from "./test-store.ts";
 
@@ -140,11 +140,9 @@ describe("real Remotion assembly and rendering (>= 10 seconds)", () => {
       expect(expectedTimelineFrames).toBe(330);
 
       // 3. Assemble with RemotionAssembler using chunking (maxFramesPerChunk: 150)
-      // 330 frames with chunk size 150 renders across 3 chunks:
-      // Chunk 0: [0, 149] (150 frames)
-      // Chunk 1: [150, 299] (150 frames)
-      // Chunk 2: [300, 329] (30 frames)
-      // Total concatenated: 150 + 150 + 30 = 330 frames.
+      // 330 frames with a limit of 150 render as three even chunks of 110 frames:
+      // Chunk 0: [0, 109], chunk 1: [110, 219], chunk 2: [220, 329].
+      // The stitch joins them on the frame grid, so the output holds all 330 frames on it.
       const assembler = new RemotionAssembler(store, {
         maxFramesPerChunk: 150,
         timeline,
@@ -197,6 +195,8 @@ describe("real Remotion assembly and rendering (>= 10 seconds)", () => {
       // Paste the ffprobe frame count of the output beside the timeline's computed count, equal:
       console.log(`[VERIFICATION] ffprobe frame count: ${actualFfprobeFrames} | timeline computed count: ${expectedTimelineFrames} (EQUAL: ${actualFfprobeFrames === expectedTimelineFrames})`);
       expect(actualFfprobeFrames).toBe(expectedTimelineFrames);
+      // The count alone passed across seams with gaps. Timing proves the frames sit on the 24 fps grid.
+      await assertStrictTiming(storedOutput.path, fps, expectedTimelineFrames);
     },
     60000,
   );
