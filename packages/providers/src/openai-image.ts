@@ -78,6 +78,10 @@ export class OpenAIImageGenerator implements ImageGenerator {
     return 4.0;
   }
 
+  maxCostCents(req: ImageRequest): number {
+    return this.calculateCostCents(req.model ?? this.defaultModel, this.resolveSize(req));
+  }
+
   async generate(req: ImageRequest): Promise<ImageResult> {
     const key = this.apiKey;
     if (!key || key.trim() === "") {

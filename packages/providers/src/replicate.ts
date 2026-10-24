@@ -439,6 +439,10 @@ export class ReplicateFluxImageGenerator implements ImageGenerator {
     return 0.3;
   }
 
+  maxCostCents(req: ImageRequest): number {
+    return this.calculateCostCents(req.model ?? this.defaultModel);
+  }
+
   async generate(req: ImageRequest): Promise<ImageResult> {
     const key = this.apiKey;
     if (!key || key.trim() === "") {
