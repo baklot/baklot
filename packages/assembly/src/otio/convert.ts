@@ -1,5 +1,5 @@
 import type { ArtifactDigest, ShotId } from "../../../core/src/domain.ts";
-import { resolveNativeSpeechWindow } from "../../../core/src/speech.ts";
+import { resolveNativeSpeechWindow, type NativeSpeech } from "../../../core/src/speech.ts";
 import type { LoudnessExpectation } from "../../../core/src/ports.ts";
 import type { RemotionCaptionSpec, RemotionGraphicSpec } from "../remotion/types.ts";
 import type {
@@ -72,6 +72,7 @@ const EXTENSION_MIME: Readonly<Record<string, string>> = {
 
 const CLIP_ROLES: readonly BacklotClipRole[] = [
   "shot",
+  "composition",
   "narration",
   "music",
   "bed",
@@ -256,6 +257,8 @@ function readClipMetadata(raw: unknown, documentPath: string): BacklotClipMetada
     ...optionalFrame(backlot, "incomingDissolveFrames", documentPath),
     ...optionalFrame(backlot, "outgoingDissolveFrames", documentPath),
     ...optionalFrame(backlot, "tailHandleFrames", documentPath),
+    ...optionalString(backlot, "compositionId"),
+    ...(backlot.compositionProps !== undefined ? { compositionProps: backlot.compositionProps } : {}),
     ...(generation ? { generation } : {}),
   };
 }
@@ -339,6 +342,7 @@ export function extractMediaReferences(timeline: OtioTimeline): readonly MediaRe
   const clips = collectClips(tracks, documentPath);
   for (const clip of clips) {
     const metadata = isRecord(clip.metadata) ? readClipMetadata(clip.metadata, documentPath) : undefined;
+    if (metadata?.role === "composition") continue;
     const kind = metadata ? roleKind(metadata.role) : undefined;
     const refs = clip.media_references;
     if (!isRecord(refs)) refuse(documentPath, "clip is missing media references");
@@ -360,7 +364,7 @@ export function extractMediaReferences(timeline: OtioTimeline): readonly MediaRe
 }
 
 function roleKind(role: BacklotClipRole): MediaReferenceDescriptor["kind"] {
-  if (role === "native_speech") return "shot";
+  if (role === "native_speech" || role === "composition") return "shot";
   return role;
 }
 
@@ -489,9 +493,11 @@ function assertConsistent(assembly: ResolvedAssembly, documentPath: string): voi
     }
     requireFrame(shot.timelineStartFrame, documentPath, shot.shotId);
     requireFrame(shot.durationInFrames, documentPath, shot.shotId);
+    if (shot.durationInFrames <= 0) refuse(documentPath, `invalid source handles for ${shot.shotId}`);
+    if (shot.renderKind === "composed") return;
     requireFrame(shot.inFrame, documentPath, shot.shotId);
     requireFrame(shot.outFrame, documentPath, shot.shotId);
-    if (shot.durationInFrames <= 0 || shot.inFrame < 0) refuse(documentPath, `invalid source handles for ${shot.shotId}`);
+    if (shot.inFrame < 0) refuse(documentPath, `invalid source handles for ${shot.shotId}`);
     const tail = shot.outFrame - shot.inFrame - shot.durationInFrames;
     if (!isFrame(tail) || tail < 0) refuse(documentPath, `invalid source handles for ${shot.shotId}`);
   });
@@ -523,6 +529,17 @@ function assertConsistent(assembly: ResolvedAssembly, documentPath: string): voi
 }
 
 function shotAgrees(shot: TimelineShotPlacement, resolved: ResolvedAssemblyShot): boolean {
+  if (shot.renderKind === "composed" || resolved.renderKind === "composed") {
+    return shot.renderKind === "composed"
+      && resolved.renderKind === "composed"
+      && shot.shotId === resolved.shotId
+      && shot.compositionId === resolved.compositionId
+      && JSON.stringify(shot.props) === JSON.stringify(resolved.props)
+      && shot.timelineStartFrame === resolved.timelineStartFrame
+      && shot.durationInFrames === resolved.durationInFrames
+      && (shot.incomingDissolveFrames ?? 0) === (resolved.incomingDissolveFrames ?? 0)
+      && (shot.outgoingDissolveFrames ?? 0) === (resolved.outgoingDissolveFrames ?? 0);
+  }
   return shot.shotId === resolved.shotId
     && (shot.digest === undefined || shot.digest === resolved.digest)
     && shot.timelineStartFrame === resolved.timelineStartFrame
@@ -535,8 +552,8 @@ function shotAgrees(shot: TimelineShotPlacement, resolved: ResolvedAssemblyShot)
 }
 
 function speechEqual(
-  left: TimelineShotPlacement["nativeSpeech"],
-  right: ResolvedAssemblyShot["nativeSpeech"],
+  left: NativeSpeech & { readonly fromFrame: number; readonly toFrame: number; readonly volume: number } | undefined,
+  right: NativeSpeech & { readonly fromFrame: number; readonly toFrame: number; readonly volume: number } | undefined,
 ): boolean {
   if (!left && !right) return true;
   if (!left || !right) return false;
@@ -600,7 +617,7 @@ function compositionOrigin(assembly: ResolvedAssembly): number {
   const starts = [0];
   for (const shot of assembly.timeline.shots) {
     starts.push(shot.timelineStartFrame);
-    if (shot.nativeSpeech) {
+    if (shot.renderKind !== "composed" && shot.nativeSpeech) {
       starts.push(shot.timelineStartFrame + shot.nativeSpeech.fromFrame - shot.inFrame);
     }
   }
@@ -683,6 +700,26 @@ function clipShell(
   };
 }
 
+function compositionClipShell(
+  name: string,
+  metadata: BacklotClipMetadata,
+  duration: number,
+  fps: number,
+): OtioClip {
+  return {
+    OTIO_SCHEMA: "Clip.2",
+    name,
+    metadata: { backlot: metadata },
+    source_range: createTimeRange(0, duration, fps),
+    effects: [],
+    markers: [],
+    enabled: true,
+    color: null,
+    media_references: {},
+    active_media_reference_key: "",
+  };
+}
+
 function pairBetween(
   prev: ShotGeom,
   next: ShotGeom,
@@ -726,7 +763,7 @@ function encodeVideo(
   const geoms = assembly.timeline.shots.map((shot, index) => ({
     shot,
     resolved: assembly.shots[index]!,
-    tail: shot.outFrame - shot.inFrame - shot.durationInFrames,
+    tail: shot.renderKind === "composed" ? 0 : shot.outFrame - shot.inFrame - shot.durationInFrames,
   }));
   const runs: ShotGeom[][] = [];
   let current: ShotGeom[] = [];
@@ -760,22 +797,45 @@ function encodeVideo(
       if (bodyStart > cursor) children.push(gap(bodyStart - cursor, fps));
       const isolatedIn = incoming ? undefined : geom.shot.incomingDissolveFrames;
       const isolatedOut = outgoing ? undefined : geom.shot.outgoingDissolveFrames;
-      children.push(clipShell(
-        geom.shot.shotId,
-        {
+      const metadata: BacklotClipMetadata = {
           schemaVersion: 1,
-          role: "shot",
+        role: geom.shot.renderKind === "composed" ? "composition" : "shot",
           shotId: geom.shot.shotId,
           ...(isolatedIn ? { incomingDissolveFrames: isolatedIn } : {}),
           ...(isolatedOut ? { outgoingDissolveFrames: isolatedOut } : {}),
           ...(geom.tail > 0 ? { tailHandleFrames: geom.tail } : {}),
-          ...(geom.resolved.metadata ? { generation: geom.resolved.metadata } : {}),
+      };
+      if (geom.shot.renderKind === "composed") {
+        if (!geom.shot.compositionId || geom.shot.props === undefined) {
+          refuse(documentPath, `missing composition declaration for ${geom.shot.shotId}`);
+        }
+        children.push(compositionClipShell(
+          geom.shot.shotId,
+          {
+            ...metadata,
+            compositionId: geom.shot.compositionId,
+            compositionProps: geom.shot.props,
+          },
+          bodyDuration,
+          fps,
+        ));
+      } else {
+        children.push(clipShell(
+          geom.shot.shotId,
+          {
+            ...metadata,
+            ...(geom.resolved.renderKind !== "composed" && geom.resolved.metadata
+              ? { generation: geom.resolved.metadata }
+              : {}),
         },
         geom.shot.inFrame + aPrev,
         bodyDuration,
         fps,
-        descriptorFor(assembly, geom.resolved.digest, documentPath),
+          descriptorFor(assembly, geom.resolved.renderKind !== "composed"
+            ? geom.resolved.digest
+            : refuse(documentPath, `composition ${geom.shot.shotId} has no media digest`), documentPath),
       ));
+      }
       cursor = bodyStart + bodyDuration;
       if (outgoing) {
         const transition: OtioTransition = {
@@ -843,7 +903,8 @@ function encodeAudio(
   for (let index = 0; index < assembly.timeline.shots.length; index++) {
     const shot = assembly.timeline.shots[index]!;
     const resolved = assembly.shots[index]!;
-    if (!shot.nativeSpeech) continue;
+    if (shot.renderKind === "composed" || !shot.nativeSpeech) continue;
+    if (resolved.renderKind === "composed") refuse(documentPath, `invalid media source for ${shot.shotId}`);
     const speech = shot.nativeSpeech;
     const duration = speech.toFrame - speech.fromFrame;
     if (
@@ -988,7 +1049,9 @@ function encodeRootMetadata(assembly: ResolvedAssembly, origin: number): Backlot
 // Decoder
 // ============================================================================
 
-interface DecodedShot {
+type DecodedShot =
+  | {
+    readonly renderKind: "media";
   readonly shotId: ShotId;
   readonly digest: ArtifactDigest;
   readonly timelineStartFrame: number;
@@ -997,10 +1060,21 @@ interface DecodedShot {
   readonly outFrame: number;
   readonly incomingDissolveFrames: number;
   readonly outgoingDissolveFrames: number;
+    readonly nativeSpeech?: NativeSpeech & { readonly fromFrame: number; readonly toFrame: number; readonly volume: number };
   readonly metadata?: Record<string, unknown> | undefined;
   readonly mediaType: string;
   readonly relativePath: string;
 }
+  | {
+    readonly renderKind: "composed";
+    readonly shotId: ShotId;
+    readonly compositionId: string;
+    readonly props: unknown;
+    readonly timelineStartFrame: number;
+    readonly durationInFrames: number;
+    readonly incomingDissolveFrames: number;
+    readonly outgoingDissolveFrames: number;
+  };
 
 interface NativeClip {
   readonly shotId: string;
@@ -1091,7 +1165,23 @@ export function otioToAssembly(timeline: OtioTimeline): ResolvedAssembly {
   const graphics = shiftGraphics(meta.graphics, -trimStart);
   const media = mediaFromReferences(references, meta.captionsDigest, documentPath);
 
-  const timelineShots: TimelineShotPlacement[] = placedShots.map((shot) => ({
+  const timelineShots: TimelineShotPlacement[] = placedShots.map((shot) => {
+    if (shot.renderKind === "composed") {
+      return {
+        renderKind: "composed",
+        shotId: shot.shotId,
+        compositionId: shot.compositionId,
+        props: shot.props,
+        timelineStartFrame: shot.timelineStartFrame,
+        timelineEndFrame: shot.timelineStartFrame + shot.durationInFrames,
+        durationInFrames: shot.durationInFrames,
+        inFrame: 0,
+        outFrame: shot.durationInFrames,
+        incomingDissolveFrames: shot.incomingDissolveFrames,
+        outgoingDissolveFrames: shot.outgoingDissolveFrames,
+      };
+    }
+    return {
     shotId: shot.shotId,
     digest: shot.digest,
     timelineStartFrame: shot.timelineStartFrame,
@@ -1102,7 +1192,8 @@ export function otioToAssembly(timeline: OtioTimeline): ResolvedAssembly {
     incomingDissolveFrames: shot.incomingDissolveFrames,
     outgoingDissolveFrames: shot.outgoingDissolveFrames,
     ...(shot.nativeSpeech ? { nativeSpeech: shot.nativeSpeech } : {}),
-  }));
+    };
+  });
   const timelineObj: Timeline = {
     fps,
     totalFrames,
@@ -1296,7 +1387,9 @@ function decodeVideoTrack(
     }
     if (child.OTIO_SCHEMA !== "Clip.2") refuse(documentPath, "unsupported video child");
     const metadata = readClipMetadata(child.metadata, documentPath);
-    if (metadata.role !== "shot" || !metadata.shotId) refuse(documentPath, "missing shot identity");
+    if ((metadata.role !== "shot" && metadata.role !== "composition") || !metadata.shotId) {
+      refuse(documentPath, "missing shot identity");
+    }
     if (shots.some((shot) => shot.shotId === metadata.shotId)) refuse(documentPath, `duplicate identity ${metadata.shotId}`);
     const prev = i > 0 ? children[i - 1] : undefined;
     const next = i + 1 < children.length ? children[i + 1] : undefined;
@@ -1309,12 +1402,29 @@ function decodeVideoTrack(
     const visibleStart = cursor - aPrev;
     const visibleDuration = body.duration + aPrev + bNext;
     const visibleSource = body.start - aPrev;
-    if (visibleSource < 0 || visibleDuration <= 0) refuse(documentPath, "invalid source handles");
+    if (visibleDuration <= 0) refuse(documentPath, "invalid source handles");
+    if (metadata.role === "composition") {
+      if (!metadata.compositionId || metadata.compositionProps === undefined) {
+        refuse(documentPath, `missing composition declaration for ${metadata.shotId}`);
+      }
+      shots.push({
+        renderKind: "composed",
+        shotId: metadata.shotId as ShotId,
+        compositionId: metadata.compositionId,
+        props: metadata.compositionProps,
+        timelineStartFrame: visibleStart,
+        durationInFrames: visibleDuration,
+        incomingDissolveFrames: incoming ? incoming.inOffset + incoming.outOffset : metadata.incomingDissolveFrames ?? 0,
+        outgoingDissolveFrames: outgoing ? outgoing.inOffset + outgoing.outOffset : metadata.outgoingDissolveFrames ?? 0,
+      });
+    } else {
+      if (visibleSource < 0) refuse(documentPath, "invalid source handles");
     const tail = metadata.tailHandleFrames ?? 0;
     const active = activeTarget(child, documentPath);
     retainClipReferences(child, references, metadata, documentPath);
     const digest = digestFromTargetUrl(active.targetUrl);
     shots.push({
+        renderKind: "media",
       shotId: metadata.shotId as ShotId,
       digest,
       timelineStartFrame: visibleStart,
@@ -1327,6 +1437,7 @@ function decodeVideoTrack(
       mediaType: active.mediaType,
       relativePath: active.targetUrl,
     });
+    }
     if (outgoing) {
       const nextClip = children[i + 2];
       const toShotId = nextClip && isRecord(nextClip) ? readClipMetadata(nextClip.metadata, documentPath).shotId : undefined;
@@ -1443,7 +1554,9 @@ function applyNativeSpeech(
   shots: readonly DecodedShot[],
   audio: readonly AudioClip[],
   documentPath: string,
-): Array<DecodedShot & { nativeSpeech?: TimelineShotPlacement["nativeSpeech"] }> {
+): Array<DecodedShot | (Extract<DecodedShot, { renderKind: "media" }> & {
+  nativeSpeech: NativeSpeech & { readonly fromFrame: number; readonly toFrame: number; readonly volume: number };
+})> {
   const native = audio.filter((item) => item.role === "native_speech");
   const seen = new Set<string>();
   const byShot = new Map<string, NativeClip>();
@@ -1452,7 +1565,7 @@ function applyNativeSpeech(
     if (seen.has(clip.metadata.shotId)) refuse(documentPath, "multiple native windows for one shot");
     seen.add(clip.metadata.shotId);
     const shot = shots.find((item) => item.shotId === clip.metadata.shotId);
-    if (!shot) refuse(documentPath, "orphan native speech");
+    if (!shot || shot.renderKind === "composed") refuse(documentPath, "native speech requires a media shot");
     if (clip.digest !== shot.digest) refuse(documentPath, "native speech media does not match its shot");
     const fromFrame = clip.sourceStart;
     const toFrame = clip.sourceStart + clip.duration;
@@ -1487,7 +1600,7 @@ function applyNativeSpeech(
   }
   return shots.map((shot) => {
     const speech = byShot.get(shot.shotId);
-    if (!speech) return shot;
+    if (!speech || shot.renderKind === "composed") return shot;
     return {
       ...shot,
       nativeSpeech: {
