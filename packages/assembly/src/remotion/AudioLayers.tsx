@@ -162,12 +162,11 @@ export const AudioLayers: React.FC<AudioLayersProps> = (props) => {
     if (!props.shots) return undefined;
     const list: { startFrame: number; durationInFrames: number }[] = [];
     for (const s of props.shots) {
-      if (s.nativeSpeech) {
+      if (s.renderKind === "composed" || !s.nativeSpeech) continue;
         const start = s.timelineStartFrame + (s.nativeSpeech.fromFrame - s.inFrame);
         const end = s.timelineStartFrame + (s.nativeSpeech.toFrame - s.inFrame);
         if (end > start) {
           list.push({ startFrame: start, durationInFrames: end - start });
-        }
       }
     }
     return list;
@@ -177,6 +176,7 @@ export const AudioLayers: React.FC<AudioLayersProps> = (props) => {
   const musicDuration = props.music?.durationInFrames ?? props.timelineTotalFrames;
   const envelopeFrame = musicEnvelopeFrame(globalFrame);
 
+  // Each audio element here is mirrored by compositionHasAudio in remotion/project.ts. Keep them in step.
   return (
     <>
       {/* 1. Dynamic ducked music layer. The window cuts; it does not invent fades. */}

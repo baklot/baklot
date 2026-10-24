@@ -135,6 +135,7 @@ export type LinearDeliveryLoudness = Pick<
 
 export type BacklotClipRole =
   | "shot"
+  | "composition"
   | "narration"
   | "music"
   | "bed"
@@ -161,6 +162,8 @@ export interface BacklotClipMetadata {
   readonly incomingDissolveFrames?: number;
   readonly outgoingDissolveFrames?: number;
   readonly tailHandleFrames?: number;
+  readonly compositionId?: string;
+  readonly compositionProps?: unknown;
   readonly generation?: Readonly<Record<string, unknown>>;
 }
 
@@ -216,7 +219,9 @@ export interface ResolvedMediaDescriptor {
   readonly id?: string | undefined;
 }
 
-export interface ResolvedAssemblyShot {
+export type ResolvedAssemblyShot =
+  | {
+    readonly renderKind?: "media" | undefined;
   readonly shotId: ShotId;
   readonly digest: ArtifactDigest;
   readonly inFrame: number;
@@ -232,6 +237,21 @@ export interface ResolvedAssemblyShot {
   }) | undefined;
   readonly metadata?: Record<string, unknown> | undefined;
 }
+  | {
+    readonly renderKind: "composed";
+    readonly shotId: ShotId;
+    readonly compositionId: string;
+    readonly props: unknown;
+    /** Absent at render time. Kept optional for inspection-code compatibility. */
+    readonly digest?: ArtifactDigest | undefined;
+    readonly inFrame?: number | undefined;
+    readonly outFrame?: number | undefined;
+    readonly nativeSpeech?: undefined;
+    readonly timelineStartFrame: number;
+    readonly durationInFrames: number;
+    readonly incomingDissolveFrames?: number | undefined;
+    readonly outgoingDissolveFrames?: number | undefined;
+  };
 
 export interface ResolvedAssemblyNarration {
   readonly cueId: string;
