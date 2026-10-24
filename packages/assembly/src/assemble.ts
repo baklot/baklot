@@ -1,7 +1,9 @@
 import * as crypto from "node:crypto";
+import { existsSync } from "node:fs";
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
-import { bundle } from "@remotion/bundler";
+import { bundleInSubprocess } from "./bundle-subprocess.ts";
 import { renderMedia, selectComposition } from "@remotion/renderer";
 import type { ArtifactDigest, ShotId } from "../../core/src/domain.ts";
 import {
@@ -16,6 +18,7 @@ import type {
   AssemblyRequest,
   LoudnessExpectation,
   ArtifactStore,
+  TimelineBundleReference,
 } from "../../core/src/ports.ts";
 import { applyFilmLook, type FilmLookOptions } from "./film-look.ts";
 import {
@@ -24,6 +27,7 @@ import {
 import { bedCadenceRegions } from "./remotion/cadence.ts";
 import {
   buildCompositionProps,
+  compositionHasAudio,
   getRemotionRootPath,
   pinSeed,
 } from "./remotion/project.ts";
@@ -34,27 +38,17 @@ import type {
   SoundEffectSpec,
 } from "./remotion/types.ts";
 import type { Timeline, TimelineNarrationPlacement, TimelineShotPlacement } from "./timeline.ts";
+import {
+  createTimelineBundle,
+  openTimelineBundle,
+  resolveBundleDirectory,
+  safeProductionId,
+  verifyTimelineBundle,
+} from "./otio/bundle.ts";
+import { packTimelineArchive, unpackTimelineArchive, verifyTimelineArchive } from "./otio/archive.ts";
+import { serializeOtio } from "./otio/convert.ts";
+import type { ResolvedAssembly } from "./otio/schema.ts";
 
-/** File extension Remotion's ffmpeg and the browser both recognise for a staged medium. */
-function stagedExtension(mediaType: string, fallback: string): string {
-  switch (mediaType) {
-    case "audio/mpeg":
-      return "mp3";
-    case "audio/wav":
-    case "audio/x-wav":
-    case "audio/wave":
-      return "wav";
-    case "audio/flac":
-      return "flac";
-    case "audio/mp4":
-    case "audio/aac":
-      return "m4a";
-    case "video/mp4":
-      return "mp4";
-    default:
-      return fallback;
-  }
-}
 
 /**
  * Probe actual video frame count using ffprobe.
@@ -133,15 +127,185 @@ export async function probeAudioDurationSeconds(filePath: string): Promise<numbe
 }
 
 /**
- * Chunk descriptor designed so AWS Lambda or local runners can execute in bounded slices.
+ * What a delivered MP4 was proven to hold by `assertStrictTiming`.
+ */
+export interface StrictTiming {
+  readonly frames: number;
+  readonly timeBase: string;
+  /** Ticks of the stream's time base in one frame. */
+  readonly frameTicks: number;
+  readonly avgFrameRate: string;
+  readonly rFrameRate: string;
+  readonly videoStartSeconds: number;
+  readonly audioStartSeconds: number | null;
+}
+
+interface FfprobeStream {
+  readonly index: number;
+  readonly codec_type?: string;
+  readonly codec_name?: string;
+  readonly time_base?: string;
+  readonly start_time?: string;
+  readonly avg_frame_rate?: string;
+  readonly r_frame_rate?: string;
+  readonly duration_ts?: number;
+  readonly sample_rate?: string;
+  readonly channels?: number;
+}
+
+interface FfprobePacket {
+  readonly stream_index: number;
+  readonly pts?: number;
+}
+
+interface FfprobeReport {
+  readonly streams?: readonly FfprobeStream[];
+  readonly packets?: readonly FfprobePacket[];
+}
+
+const TIMING_ENTRIES =
+  "stream=index,codec_type,time_base,start_time,avg_frame_rate,r_frame_rate,duration_ts:packet=stream_index,pts";
+
+/** Reads ffprobe JSON for the named entries. Packets are read only when asked, since a film has many. */
+async function ffprobeReport(filePath: string, entries: string, withPackets: boolean): Promise<FfprobeReport> {
+  const proc = Bun.spawn(
+    [
+      "ffprobe",
+      "-v",
+      "error",
+      "-show_streams",
+      ...(withPackets ? ["-show_packets"] : []),
+      "-show_entries",
+      entries,
+      "-of",
+      "json",
+      filePath,
+    ],
+    { stdout: "pipe", stderr: "pipe" },
+  );
+  const stdout = await new Response(proc.stdout).text();
+  const stderr = await new Response(proc.stderr).text();
+  const exitCode = await proc.exited;
+  if (exitCode !== 0) {
+    throw new Error(`ffprobe failed on ${filePath} with exit code ${exitCode}: ${stderr}`);
+  }
+  return JSON.parse(stdout) as FfprobeReport;
+}
+
+const TIMING_FAILURE = "Render output is not strictly constant frame rate";
+const MAX_IRREGULAR_INTERVALS_SHOWN = 5;
+
+/**
+ * Proves a delivered MP4 holds `frames` frames on the `fps` grid, from ffprobe
+ * JSON alone. Every video packet pts delta must be exactly one frame, the
+ * stream must start at 0 and last `frames` frames, and its rates must read
+ * `fps/1`. When audio is present it must start with the picture. Throws rather
+ * than returning a verdict: a file that misses any of this is not delivered.
+ */
+export async function assertStrictTiming(filePath: string, fps: number, frames: number): Promise<StrictTiming> {
+  if (!Number.isInteger(fps) || fps <= 0) {
+    throw new Error(`strict timing needs a positive integer fps, got ${fps}`);
+  }
+  if (!Number.isInteger(frames) || frames <= 0) {
+    throw new Error(`strict timing needs a positive frame count, got ${frames}`);
+  }
+  const report = await ffprobeReport(filePath, TIMING_ENTRIES, true);
+  const streams = report.streams ?? [];
+  const video = streams.find((stream) => stream.codec_type === "video");
+  if (!video) {
+    throw new Error(`${TIMING_FAILURE}: no video stream (${filePath})`);
+  }
+  const timeBase = video.time_base ?? "";
+  const [tbNum = NaN, tbDen = NaN] = timeBase.split("/").map(Number);
+  if (!(tbNum > 0 && tbDen > 0) || tbDen % (tbNum * fps) !== 0) {
+    throw new Error(
+      `${TIMING_FAILURE}: time base ${timeBase} does not hold a whole number of ticks per frame at ${fps} fps (${filePath})`,
+    );
+  }
+  const frameTicks = tbDen / (tbNum * fps);
+
+  const problems: string[] = [];
+  const videoPts = (report.packets ?? [])
+    .filter((packet) => packet.stream_index === video.index)
+    .map((packet) => Number(packet.pts));
+  if (videoPts.some((pts) => !Number.isFinite(pts))) {
+    problems.push("a video packet has no pts");
+  }
+  const sorted = [...videoPts].sort((a, b) => a - b);
+  if (sorted.length !== frames) {
+    problems.push(`expected ${frames} frames, got ${sorted.length} video packets`);
+  }
+  const irregular: string[] = [];
+  for (let i = 0; i + 1 < sorted.length; i++) {
+    const delta = sorted[i + 1]! - sorted[i]!;
+    if (delta !== frameTicks) {
+      irregular.push(`after frame ${i}: ${delta} ticks (${((delta * tbNum) / tbDen).toFixed(6)} s)`);
+    }
+  }
+  if (irregular.length > 0) {
+    const shown = irregular.slice(0, MAX_IRREGULAR_INTERVALS_SHOWN).join(", ");
+    const more =
+      irregular.length > MAX_IRREGULAR_INTERVALS_SHOWN
+        ? ` and ${irregular.length - MAX_IRREGULAR_INTERVALS_SHOWN} more`
+        : "";
+    problems.push(`irregular intervals at ${frameTicks} ticks per frame: ${shown}${more}`);
+  }
+  const videoStartSeconds = Number(video.start_time);
+  if (!(Math.abs(videoStartSeconds) <= 1e-6)) {
+    problems.push(`video starts at ${video.start_time} s, not 0`);
+  }
+  const expectedDuration = frames * frameTicks;
+  if (video.duration_ts !== expectedDuration) {
+    problems.push(`video stream lasts ${video.duration_ts ?? "unknown"} ticks, expected ${expectedDuration}`);
+  }
+  const expectedRate = `${fps}/1`;
+  if (video.avg_frame_rate !== expectedRate) {
+    problems.push(`avg_frame_rate is ${video.avg_frame_rate}, expected ${expectedRate}`);
+  }
+  if (video.r_frame_rate !== expectedRate) {
+    problems.push(`r_frame_rate is ${video.r_frame_rate}, expected ${expectedRate}`);
+  }
+  if (problems.length > 0) {
+    throw new Error(`${TIMING_FAILURE}: ${problems.join("; ")} (${filePath})`);
+  }
+
+  const audio = streams.find((stream) => stream.codec_type === "audio");
+  let audioStartSeconds: number | null = null;
+  if (audio) {
+    audioStartSeconds = Number(audio.start_time);
+    if (!(Math.abs(audioStartSeconds - videoStartSeconds) <= 0.001)) {
+      throw new Error(
+        `Render output audio does not start with the picture: audio starts at ${audio.start_time} s, video at ${videoStartSeconds} s (${filePath})`,
+      );
+    }
+  }
+  return {
+    frames,
+    timeBase,
+    frameTicks,
+    avgFrameRate: video.avg_frame_rate ?? "",
+    rFrameRate: video.r_frame_rate ?? "",
+    videoStartSeconds,
+    audioStartSeconds,
+  };
+}
+
+/**
+ * One contiguous, inclusive frame range of a chunked render. Picture and audio
+ * for the range are written separately, so the stitch can place each on the
+ * timeline without decoding or retiming either.
  */
 export interface RenderChunk {
   readonly chunkIndex: number;
   readonly totalChunks: number;
   readonly startFrame: number;
+  /** Inclusive. */
   readonly endFrame: number;
   readonly frameCount: number;
+  /** Video-only H.264 in MPEG-TS for [startFrame, endFrame]. */
   readonly outputFilePath: string;
+  /** 48 kHz PCM WAV for exactly [startFrame, endFrame], or null when the cut has no audio. */
+  readonly audioOutputFilePath: string | null;
 }
 
 export interface ChunkRenderContext {
@@ -151,15 +315,62 @@ export interface ChunkRenderContext {
   readonly fps: number;
   readonly width: number;
   readonly height: number;
-  readonly codec: "h264";
+  readonly codec: "h264-ts";
 }
 
 export interface ChunkRenderer {
   renderChunk(chunk: RenderChunk, context: ChunkRenderContext): Promise<void>;
 }
 
+export interface PlanRenderChunksOptions {
+  readonly totalFrames: number;
+  readonly maxFramesPerChunk: number;
+  readonly outputDir: string;
+  readonly withAudio: boolean;
+}
+
 /**
- * Local Node/Bun chunk renderer using Remotion.
+ * Splits a render into contiguous chunks of at most `maxFramesPerChunk` frames.
+ * The split is as even as it can be: the first `totalFrames mod chunkCount`
+ * chunks get one extra frame, so a render longer than one chunk never has a
+ * chunk shorter than half the maximum.
+ */
+export function planRenderChunks(options: PlanRenderChunksOptions): RenderChunk[] {
+  const { totalFrames, maxFramesPerChunk, outputDir, withAudio } = options;
+  if (!Number.isInteger(totalFrames) || totalFrames < 1) {
+    throw new Error(`chunk plan needs a positive frame count, got ${totalFrames}`);
+  }
+  if (!Number.isInteger(maxFramesPerChunk) || maxFramesPerChunk < 1) {
+    throw new Error(`chunk plan needs a positive frame limit per chunk, got ${maxFramesPerChunk}`);
+  }
+  const chunkCount = Math.ceil(totalFrames / maxFramesPerChunk);
+  const baseFrames = Math.floor(totalFrames / chunkCount);
+  const extraFrames = totalFrames % chunkCount;
+  const chunks: RenderChunk[] = [];
+  let startFrame = 0;
+  for (let index = 0; index < chunkCount; index++) {
+    const frameCount = baseFrames + (index < extraFrames ? 1 : 0);
+    const endFrame = startFrame + frameCount - 1;
+    const stem = path.join(outputDir, `chunk_${String(index).padStart(3, "0")}`);
+    chunks.push({
+      chunkIndex: index,
+      totalChunks: chunkCount,
+      startFrame,
+      endFrame,
+      frameCount,
+      outputFilePath: `${stem}.ts`,
+      audioOutputFilePath: withAudio ? `${stem}.wav` : null,
+    });
+    startFrame = endFrame + 1;
+  }
+  return chunks;
+}
+
+/**
+ * Local Node/Bun chunk renderer using Remotion. A chunk is video-only H.264 in
+ * MPEG-TS, with its own 48 kHz PCM when the cut has audio. The audio is PCM,
+ * not Remotion's padded AAC, so the stitch encodes the mix once with no codec
+ * priming inside the chunks.
  */
 export class LocalRemotionChunkRenderer implements ChunkRenderer {
   async renderChunk(chunk: RenderChunk, context: ChunkRenderContext): Promise<void> {
@@ -177,7 +388,11 @@ export class LocalRemotionChunkRenderer implements ChunkRenderer {
       outputLocation: chunk.outputFilePath,
       inputProps: context.inputProps as unknown as Record<string, unknown>,
       frameRange: [chunk.startFrame, chunk.endFrame],
+      compositionStart: 0,
       timeoutInMilliseconds: 120000,
+      ...(chunk.audioOutputFilePath
+        ? { audioCodec: "pcm-16" as const, separateAudioTo: chunk.audioOutputFilePath, enforceAudioTrack: true }
+        : { muted: true }),
     });
 
     // Immediate check of this chunk's output
@@ -188,6 +403,160 @@ export class LocalRemotionChunkRenderer implements ChunkRenderer {
       );
     }
   }
+}
+
+export interface StitchChunkRendersOptions {
+  readonly chunks: readonly RenderChunk[];
+  readonly fps: number;
+  readonly outputFilePath: string;
+}
+
+interface WavFacts {
+  readonly codecName: string;
+  readonly sampleRate: number;
+  readonly channels: number;
+  readonly samples: number;
+}
+
+async function probeWavFacts(filePath: string): Promise<WavFacts> {
+  const report = await ffprobeReport(
+    filePath,
+    "stream=codec_type,codec_name,sample_rate,channels,time_base,duration_ts",
+    false,
+  );
+  const stream = (report.streams ?? []).find((item) => item.codec_type === "audio");
+  const sampleRate = Number(stream?.sample_rate);
+  if (!stream || !(sampleRate > 0) || stream.time_base !== `1/${sampleRate}` || typeof stream.duration_ts !== "number") {
+    throw new Error(`chunk stitch: ${filePath} is not sample-addressed audio (time base ${stream?.time_base})`);
+  }
+  return {
+    codecName: stream.codec_name ?? "",
+    sampleRate,
+    channels: stream.channels ?? 0,
+    samples: stream.duration_ts,
+  };
+}
+
+/**
+ * Checks each chunk before ffmpeg runs: it holds the frames of its range, its
+ * picture carries no audio, every chunk agrees on whether audio is present, and
+ * with audio each WAV is PCM at the same rate and layout whose samples through
+ * each chunk end land on that frame boundary.
+ */
+async function checkChunks(chunks: readonly RenderChunk[], fps: number, withAudio: boolean): Promise<void> {
+  let expectedStartFrame = 0;
+  let sampleRate: number | null = null;
+  let channels: number | null = null;
+  let cumulativeSamples = 0;
+  for (const chunk of chunks) {
+    const label = `chunk ${chunk.chunkIndex}`;
+    if (chunk.startFrame !== expectedStartFrame || chunk.frameCount !== chunk.endFrame - chunk.startFrame + 1) {
+      throw new Error(
+        `chunk stitch: ${label} covers frames ${chunk.startFrame}-${chunk.endFrame}, expected a range starting at frame ${expectedStartFrame}`,
+      );
+    }
+    expectedStartFrame = chunk.endFrame + 1;
+    if (!existsSync(chunk.outputFilePath)) {
+      throw new Error(`chunk stitch: ${label} video is missing: ${chunk.outputFilePath}`);
+    }
+    const frames = await probeFrameCount(chunk.outputFilePath);
+    if (frames !== chunk.frameCount) {
+      throw new Error(`chunk stitch: ${label} holds ${frames} frames, expected ${chunk.frameCount}`);
+    }
+    if (await hasAudioStream(chunk.outputFilePath)) {
+      throw new Error(`chunk stitch: ${label} video carries an audio stream`);
+    }
+    if ((chunk.audioOutputFilePath !== null) !== withAudio) {
+      throw new Error(`chunk stitch: ${label} ${withAudio ? "has no audio file" : "has an audio file"}, unlike chunk 0`);
+    }
+    if (chunk.audioOutputFilePath === null) continue;
+    if (!existsSync(chunk.audioOutputFilePath)) {
+      throw new Error(`chunk stitch: ${label} audio is missing: ${chunk.audioOutputFilePath}`);
+    }
+    const wav = await probeWavFacts(chunk.audioOutputFilePath);
+    if (!wav.codecName.startsWith("pcm_")) {
+      throw new Error(`chunk stitch: ${label} audio is ${wav.codecName}, not PCM`);
+    }
+    sampleRate ??= wav.sampleRate;
+    channels ??= wav.channels;
+    if (wav.sampleRate !== sampleRate || wav.channels !== channels) {
+      throw new Error(
+        `chunk stitch: ${label} audio is ${wav.sampleRate} Hz with ${wav.channels} channels, expected ${sampleRate} Hz with ${channels}`,
+      );
+    }
+    cumulativeSamples += wav.samples;
+    const expectedSamples = Math.round(((chunk.endFrame + 1) * sampleRate) / fps);
+    const tolerance = Math.round(sampleRate / 1000);
+    if (Math.abs(cumulativeSamples - expectedSamples) > tolerance) {
+      throw new Error(
+        `chunk stitch: audio through ${label} totals ${cumulativeSamples} samples, expected ${expectedSamples} for frame ${chunk.endFrame + 1} at ${fps} fps`,
+      );
+    }
+  }
+}
+
+/** One line of a concat list. Quotes are escaped, and a line break would split the entry, so it is refused. */
+function concatListEntry(filePath: string): string {
+  const absolute = path.resolve(filePath);
+  if (/[\r\n]/.test(absolute)) {
+    throw new Error(`chunk stitch refuses a path with a line break: ${JSON.stringify(absolute)}`);
+  }
+  return `file '${absolute.replace(/'/g, "'\\''")}'`;
+}
+
+/**
+ * Joins the chunks of one render into `outputFilePath` with one ffmpeg call.
+ * The picture is copied, never re-encoded or retimed: the concat demuxer gets
+ * an explicit duration per chunk, so chunk k starts at startFrame/fps exactly.
+ * The audio joins the chunks' PCM the same way and is encoded to AAC once, into
+ * the MP4, so ffmpeg writes the encoder priming as an edit list. The result
+ * must pass `assertStrictTiming`.
+ */
+export async function stitchChunkRenders(options: StitchChunkRendersOptions): Promise<StrictTiming> {
+  const { chunks, fps, outputFilePath } = options;
+  if (chunks.length === 0) {
+    throw new Error("chunk stitch needs at least one chunk");
+  }
+  if (!Number.isInteger(fps) || fps <= 0) {
+    throw new Error(`chunk stitch needs a positive integer fps, got ${fps}`);
+  }
+  const withAudio = chunks[0]!.audioOutputFilePath !== null;
+  await checkChunks(chunks, fps, withAudio);
+
+  const outputDir = path.dirname(outputFilePath);
+  const videoListPath = path.join(outputDir, "video_list.txt");
+  await fs.writeFile(
+    videoListPath,
+    chunks
+      .map((chunk) => {
+        const durationUs = Math.round(((chunk.endFrame + 1) * 1e6) / fps) - Math.round((chunk.startFrame * 1e6) / fps);
+        return `${concatListEntry(chunk.outputFilePath)}\nduration ${durationUs}us\n`;
+      })
+      .join(""),
+    "utf8",
+  );
+  const args = ["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", videoListPath];
+  if (withAudio) {
+    const audioListPath = path.join(outputDir, "audio_list.txt");
+    const audioPaths = chunks.flatMap((chunk) => (chunk.audioOutputFilePath ? [chunk.audioOutputFilePath] : []));
+    await fs.writeFile(audioListPath, audioPaths.map((file) => `${concatListEntry(file)}\n`).join(""), "utf8");
+    args.push("-f", "concat", "-safe", "0", "-i", audioListPath, "-map", "0:v:0", "-map", "1:a:0");
+  } else {
+    args.push("-map", "0:v:0");
+  }
+  args.push("-c:v", "copy", "-r", String(fps));
+  if (withAudio) {
+    args.push("-c:a", "aac", "-b:a", "320k", "-cutoff", "18000");
+  }
+  args.push("-movflags", "+faststart", outputFilePath);
+
+  const proc = Bun.spawn(args, { stdout: "pipe", stderr: "pipe" });
+  const stderr = await new Response(proc.stderr).text();
+  if ((await proc.exited) !== 0) {
+    throw new Error(`chunk stitch failed: ${stderr}`);
+  }
+  const totalFrames = chunks[chunks.length - 1]!.endFrame + 1;
+  return assertStrictTiming(outputFilePath, fps, totalFrames);
 }
 
 /**
@@ -353,8 +722,13 @@ export interface RemotionAssemblerOptions {
   readonly chunkRenderer?: ChunkRenderer;
   /** Optional timeline if precomputed with transitions. */
   readonly timeline?: Timeline;
-  /** Working scratch directory for Remotion publicDir staging. */
+  /** Disposable directory for chunk output and concat. Not the timeline bundle. */
   readonly workDir?: string;
+  /**
+   * Persistent parent for `<content-digest>.otiod` bundles. Defaults to
+   * `<cwd>/.backlot/timelines/<production-id>`, outside `workDir`.
+   */
+  readonly bundleRoot?: string | undefined;
   /**
    * Delivery loudness envelope. When set and the cut carries audio, the
    * assembler conforms the mix deterministically to this envelope and refuses
@@ -512,22 +886,12 @@ export class RemotionAssembler implements Assembler {
         runningStart += durationInFrames;
       }
     }
-    const shotBoundaries = placements.slice(1).map((p) => p.timelineStartFrame);
 
     const resolvedNative = new Map<ShotId, NonNullable<TimelineShotPlacement["nativeSpeech"]>>();
-    const speechSpans: SpeechSpan[] = [];
     for (const p of placements) {
       if (!p.native) continue;
       const window = resolveNativeSpeechWindow(p.shotId, p.native, p.inFrame, p.inFrame + p.durationInFrames);
       resolvedNative.set(p.shotId, { speakerId: p.native.speakerId, text: p.native.text, ...window });
-      speechSpans.push({
-        id: `shot:${p.shotId}`,
-        speakerId: p.native.speakerId,
-        source: "native",
-        startFrame: p.timelineStartFrame + (window.fromFrame - p.inFrame),
-        endFrame: p.timelineStartFrame + (window.toFrame - p.inFrame),
-        text: p.native.text,
-      });
     }
     for (const shot of req.shots) {
       if (shot.nativeSpeech && !resolvedNative.has(shot.shotId)) {
@@ -599,358 +963,821 @@ export class RemotionAssembler implements Assembler {
         duckTo: n.duckTo,
       });
 
-      speechSpans.push({
-        id: cueId,
-        speakerId: n.speakerId ?? null,
-        source: "cue",
-        startFrame,
-        endFrame,
-        text: n.text,
-      });
     }
 
-    const conflicts = findSpeechConflicts(speechSpans);
-    if (conflicts.length > 0) {
-      return {
-        kind: "talk_over",
-        conflicts,
+    if (this.options.deliveryLoudness && this.options.linearDeliveryLoudness) {
+      throw new Error("deliveryLoudness and linearDeliveryLoudness are mutually exclusive");
+    }
+
+    let timeline: Timeline;
+    if (this.options.timeline) {
+      timeline = {
+        ...this.options.timeline,
+        shots: this.options.timeline.shots.map((sp) => {
+          const native = resolvedNative.get(sp.shotId);
+          return native ? { ...sp, nativeSpeech: native } : sp;
+        }),
+      };
+    } else {
+      const shotPlacements: TimelineShotPlacement[] = [];
+      let runningStart = 0;
+      for (const shot of req.shots) {
+        const duration = Math.max(1, shot.outFrame - shot.inFrame);
+        shotPlacements.push({
+          shotId: shot.shotId,
+          digest: shot.digest,
+          timelineStartFrame: runningStart,
+          timelineEndFrame: runningStart + duration,
+          durationInFrames: duration,
+          inFrame: shot.inFrame,
+          outFrame: shot.outFrame,
+          incomingDissolveFrames: 0,
+          outgoingDissolveFrames: 0,
+          ...(resolvedNative.has(shot.shotId) ? { nativeSpeech: resolvedNative.get(shot.shotId) } : {}),
+        });
+        runningStart += duration;
+      }
+      const narrationPlacements: TimelineNarrationPlacement[] = [];
+      for (const cue of resolvedCues) {
+        narrationPlacements.push({
+          cueId: cue.id,
+          digest: cue.digest,
+          startFrame: cue.startFrame,
+          durationInFrames: cue.durationFrames,
+          endFrame: cue.endFrame,
+          ...(cue.duckTo !== undefined ? { duckTo: cue.duckTo } : {}),
+        });
+      }
+      timeline = {
+        fps: req.fps,
+        totalFrames: runningStart,
+        shots: shotPlacements,
+        transitions: [],
+        narration: narrationPlacements,
       };
     }
 
-    // -------------------------------------------------------------------------
-    // Step 2: Set up staging directory for Remotion publicDir
-    // -------------------------------------------------------------------------
-    const baseScratch = this.options.workDir ?? path.join(process.cwd(), "node_modules", ".remotion-staging");
-    const sessionDir = path.join(baseScratch, `session-${crypto.randomUUID()}`);
-    const publicDir = path.join(sessionDir, "public");
+    if (timeline.totalFrames <= 0) {
+      throw new Error("Computed timeline has zero frames to render");
+    }
+
+    let captions: RemotionCaptionSpec[] | null = null;
+    if (req.captionsDigest) {
+      const stored = await this.store.get(req.captionsDigest);
+      if (stored) {
+        try {
+          const content = await fs.readFile(stored.path, "utf8");
+          const parsed = JSON.parse(content) as unknown;
+          if (Array.isArray(parsed)) {
+            captions = parsed.map((c) => {
+              const row = c as { startFrame?: unknown; endFrame?: unknown; text?: unknown };
+              return {
+                startFrame: Number(row.startFrame ?? 0),
+                endFrame: Number(row.endFrame ?? 30),
+                text: String(row.text ?? ""),
+              };
+            });
+          }
+        } catch {
+          // Ignore non-JSON captions for now
+        }
+      }
+    }
+
+    const media: ResolvedAssembly["media"][number][] = [];
+    const seenMedia = new Set<string>();
+    const pushMedia = async (
+      digest: ArtifactDigest,
+      kind: ResolvedAssembly["media"][number]["kind"],
+      extra?: { readonly shotId?: ShotId; readonly cueId?: string; readonly id?: string },
+    ) => {
+      if (seenMedia.has(digest)) return;
+      const stored = await this.store.get(digest);
+      if (!stored) throw new Error(`missing constituent ${digest}`);
+      seenMedia.add(digest);
+      const described = canonicalMediaDescriptor(digest, stored.mediaType);
+      media.push({
+        digest,
+        mediaType: described.mediaType,
+        relativePath: described.relativePath,
+        kind,
+        ...extra,
+      });
+    };
+
+    const resolvedShots = [];
+    for (const sp of timeline.shots) {
+      if (!sp.digest) throw new Error(`shot '${sp.shotId}' has no media digest`);
+      await pushMedia(sp.digest, "shot", { shotId: sp.shotId });
+      resolvedShots.push({
+        shotId: sp.shotId,
+        digest: sp.digest,
+        inFrame: sp.inFrame,
+        outFrame: sp.outFrame,
+        timelineStartFrame: sp.timelineStartFrame,
+        durationInFrames: sp.durationInFrames,
+        incomingDissolveFrames: sp.incomingDissolveFrames,
+        outgoingDissolveFrames: sp.outgoingDissolveFrames,
+        ...(sp.nativeSpeech ? { nativeSpeech: sp.nativeSpeech } : {}),
+      });
+    }
+
+    const resolvedNarration = [];
+    for (const cue of timeline.narration) {
+      if (!cue.digest) throw new Error(`narration cue '${cue.cueId}' has no media digest`);
+      await pushMedia(cue.digest, "narration", { cueId: cue.cueId });
+      const source = resolvedCues.find((item) => item.id === cue.cueId);
+      const cueVolume = "volume" in cue && typeof cue.volume === "number" ? cue.volume : undefined;
+      resolvedNarration.push({
+        cueId: cue.cueId,
+        digest: cue.digest,
+        startFrame: cue.startFrame,
+        durationFrames: cue.durationInFrames,
+        endFrame: cue.endFrame,
+        sourceStartFrame: 0,
+        ...(cueVolume !== undefined ? { volume: cueVolume } : {}),
+        ...(source?.speakerId !== undefined ? { speakerId: source.speakerId } : {}),
+        ...(source?.text !== undefined ? { text: source.text } : {}),
+        ...(cue.duckTo !== undefined ? { duckTo: cue.duckTo } : {}),
+      });
+    }
+
+    if (req.music) await pushMedia(req.music, "music");
+    const resolvedBeds = [];
+    const bedOrder = timeline.ambientBeds ?? req.ambientBeds ?? [];
+    for (const placed of bedOrder) {
+      const bed = (req.ambientBeds ?? []).find((item) => item.id === placed.id) ?? placed;
+      if (!("digest" in bed) || !bed.digest) throw new Error(`bed '${placed.id}' has no media digest`);
+      await pushMedia(bed.digest, "bed", { id: bed.id });
+      resolvedBeds.push({
+        id: bed.id,
+        digest: bed.digest,
+        startFrame: placed.startFrame,
+        durationInFrames: placed.durationInFrames,
+        sourceStartFrame: 0,
+        ...(placed.volume !== undefined ? { volume: placed.volume } : {}),
+        ...(placed.fadeInFrames !== undefined ? { fadeInFrames: placed.fadeInFrames } : {}),
+        ...(placed.fadeOutFrames !== undefined ? { fadeOutFrames: placed.fadeOutFrames } : {}),
+      });
+    }
+    const resolvedEffects = [];
+    const effectOrder = timeline.soundEffects ?? req.soundEffects ?? [];
+    for (const placed of effectOrder) {
+      const effect = (req.soundEffects ?? []).find((item) => item.id === placed.id) ?? placed;
+      if (!("digest" in effect) || !effect.digest) throw new Error(`effect '${placed.id}' has no media digest`);
+      let durationInFrames = placed.durationInFrames ?? effect.durationInFrames;
+      if (durationInFrames === undefined) {
+        const stored = await this.store.get(effect.digest);
+        if (!stored) throw new Error(`missing effect '${effect.id}'`);
+        const seconds = await probeAudioDurationSeconds(stored.path);
+        if (!Number.isFinite(seconds) || seconds < 0) {
+          throw new Error(`effect '${effect.id}' duration unmeasurable`);
+        }
+        durationInFrames = Math.ceil(seconds * req.fps);
+        if (durationInFrames < 1) throw new Error(`effect '${effect.id}' has no measurable duration`);
+      }
+      await pushMedia(effect.digest, "effect", { id: effect.id });
+      resolvedEffects.push({
+        id: effect.id,
+        digest: effect.digest,
+        triggerFrame: "triggerFrame" in placed ? placed.triggerFrame : effect.triggerFrame,
+        durationInFrames,
+        sourceStartFrame: 0,
+        ...(placed.volume !== undefined ? { volume: placed.volume } : {}),
+      });
+    }
+    if (req.captionsDigest) await pushMedia(req.captionsDigest, "caption");
+
+    const originalTotalFrames = timeline.totalFrames;
+    timeline = {
+      ...timeline,
+      narration: resolvedNarration.map((cue) => {
+        const placed = timeline.narration.find((item) => item.cueId === cue.cueId);
+        if (!placed) throw new Error(`narration cue '${cue.cueId}' missing from timeline`);
+        return {
+          ...placed,
+          sourceStartFrame: cue.sourceStartFrame,
+          ...(cue.volume !== undefined ? { volume: cue.volume } : {}),
+        };
+      }),
+      ...(resolvedBeds.length > 0
+        ? {
+            ambientBeds: resolvedBeds.map((bed) => ({
+              id: bed.id,
+              audioSrc: media.find((item) => item.digest === bed.digest)?.relativePath ?? missingDescriptor(bed.digest),
+              startFrame: bed.startFrame,
+              durationInFrames: bed.durationInFrames,
+              sourceStartFrame: bed.sourceStartFrame,
+              ...(bed.volume !== undefined ? { volume: bed.volume } : {}),
+              ...(bed.fadeInFrames !== undefined ? { fadeInFrames: bed.fadeInFrames } : {}),
+              ...(bed.fadeOutFrames !== undefined ? { fadeOutFrames: bed.fadeOutFrames } : {}),
+            })),
+          }
+        : {}),
+      ...(resolvedEffects.length > 0
+        ? {
+            soundEffects: resolvedEffects.map((effect) => ({
+              id: effect.id,
+              audioSrc: media.find((item) => item.digest === effect.digest)?.relativePath ?? missingDescriptor(effect.digest),
+              triggerFrame: effect.triggerFrame,
+              durationInFrames: effect.durationInFrames,
+              sourceStartFrame: effect.sourceStartFrame,
+              ...(effect.volume !== undefined ? { volume: effect.volume } : {}),
+            })),
+          }
+        : {}),
+    };
+
+    const resolved: ResolvedAssembly = {
+      productionId: req.productionId,
+      width: req.width,
+      height: req.height,
+      fps: req.fps,
+      totalFrames: originalTotalFrames,
+      timeline,
+      media,
+      shots: resolvedShots,
+      narration: resolvedNarration,
+      music: req.music
+        ? {
+            digest: req.music,
+            startFrame: 0,
+            durationInFrames: originalTotalFrames,
+            sourceStartFrame: 0,
+            ...(req.musicVolume !== undefined ? { volume: req.musicVolume } : {}),
+            ...(req.musicDuckedVolume !== undefined ? { duckedVolume: req.musicDuckedVolume } : {}),
+          }
+        : null,
+      ...(resolvedBeds.length > 0 ? { ambientBeds: resolvedBeds } : {}),
+      ...(resolvedEffects.length > 0 ? { soundEffects: resolvedEffects } : {}),
+      captions,
+      captionsDigest: req.captionsDigest,
+      ...(req.graphics ? { graphics: req.graphics } : {}),
+      seed: pinSeed(req.productionId, "render"),
+      ...(req.resolveFrames !== undefined ? { resolveFrames: req.resolveFrames } : {}),
+      ...(req.musicResolveFrames !== undefined ? { musicResolveFrames: req.musicResolveFrames } : {}),
+      ...(this.options.filmLook ? { filmLook: this.options.filmLook } : {}),
+      ...(this.options.deliveryLoudness ? { loudness: this.options.deliveryLoudness } : {}),
+      ...(this.options.linearDeliveryLoudness
+        ? { linearDeliveryLoudness: this.options.linearDeliveryLoudness }
+        : {}),
+      ...(this.options.persistComposite !== undefined
+        ? { persistComposite: this.options.persistComposite }
+        : {}),
+      ...(req.provenance ? { provenance: req.provenance } : {}),
+    };
+
+    const contentJson = serializeOtio(resolved);
+    const contentDigest = `sha256:${crypto.createHash("sha256").update(Buffer.from(contentJson, "utf8")).digest("hex")}` as ArtifactDigest;
+    const bundleRoot =
+      this.options.bundleRoot ??
+      path.resolve(process.cwd(), ".backlot", "timelines", safeProductionId(req.productionId));
+    const targetDirectory = resolveBundleDirectory(bundleRoot, contentDigest);
+
+    if (existsSync(targetDirectory)) {
+      const verification = await verifyTimelineBundle(targetDirectory);
+      if (!verification.valid || verification.contentDigest !== contentDigest) {
+        throw new Error(
+          `Existing timeline bundle at ${targetDirectory} does not match this assembly: ${verification.errors.join("; ")}`,
+        );
+      }
+    } else {
+      await createTimelineBundle({
+        assembly: resolved,
+        store: this.store,
+        bundleDirectory: targetDirectory,
+      });
+    }
+
+    const archivePath = targetDirectory.endsWith(".otiod")
+      ? `${targetDirectory.slice(0, -".otiod".length)}.otioz`
+      : `${targetDirectory}.otioz`;
+    let archiveDigest: ArtifactDigest;
+    if (existsSync(archivePath)) {
+      const verified = await verifyTimelineArchive(archivePath);
+      if (!verified.valid || verified.contentDigest !== contentDigest) {
+        throw new Error(
+          `Existing timeline archive at ${archivePath} does not match this assembly: ${verified.errors.join("; ")}`,
+        );
+      }
+      archiveDigest = verified.archiveDigest;
+      const storedArchive = await this.store.put(archivePath, "application/zip");
+      if (storedArchive.digest !== archiveDigest || !(await this.store.verify(archiveDigest))) {
+        throw new Error(`Reused timeline archive failed artifact-store verification: ${archiveDigest}`);
+      }
+    } else {
+      const packed = await packTimelineArchive({
+        bundleDirectory: targetDirectory,
+        store: this.store,
+      });
+      archiveDigest = packed.archiveDigest;
+    }
+
+    const reopened = await openTimelineBundle(targetDirectory, { verifyDigests: true });
+    const spoken = speechFromReopened(reopened.assembly);
+    const conflicts = findSpeechConflicts(spoken.speech);
+    if (conflicts.length > 0) {
+      return { kind: "talk_over", conflicts };
+    }
+    const rendered = await executeBundleRender({
+      publicDir: reopened.directory,
+      assembly: reopened.assembly,
+      store: this.store,
+      workDir: this.options.workDir,
+      maxFramesPerChunk: this.options.maxFramesPerChunk,
+      chunkRenderer: this.options.chunkRenderer,
+      deliveryLoudness: this.options.deliveryLoudness,
+      linearDeliveryLoudness: this.options.linearDeliveryLoudness,
+      filmLook: this.options.filmLook,
+      persistComposite: this.options.persistComposite,
+    });
+    if (!rendered.artifactDigest) {
+      throw new Error("assembly render did not persist a delivery artifact");
+    }
+    return {
+      kind: "rendered",
+      digest: rendered.artifactDigest,
+      frames: rendered.frames,
+      speech: spoken.speech,
+      shotBoundaries: spoken.shotBoundaries,
+      cadence: bedCadenceRegions(
+        reopened.assembly.totalFrames,
+        reopened.assembly.musicResolveFrames ?? reopened.assembly.resolveFrames,
+      ),
+      ...(rendered.compositeDigest ? { composite: rendered.compositeDigest } : {}),
+      timelineBundle: {
+        contentDigest: reopened.contentDigest,
+        archiveDigest,
+        directory: reopened.directory,
+      },
+    };
+  }
+}
+
+interface BundleRenderRequest {
+  readonly publicDir: string;
+  readonly assembly: ResolvedAssembly;
+  readonly store?: ArtifactStore | undefined;
+  readonly workDir?: string | undefined;
+  readonly maxFramesPerChunk?: number | undefined;
+  readonly chunkRenderer?: ChunkRenderer | undefined;
+  readonly deliveryLoudness?: LoudnessExpectation | undefined;
+  readonly linearDeliveryLoudness?:
+    | Pick<LoudnessExpectation, "targetLufs" | "toleranceLu" | "maxTruePeakDbfs">
+    | undefined;
+  readonly filmLook?: FilmLookOptions | undefined;
+  readonly persistComposite?: boolean | undefined;
+  readonly outputPath?: string | undefined;
+}
+
+interface BundleRenderResult {
+  readonly frames: number;
+  readonly sizeBytes: number;
+  readonly artifactDigest?: ArtifactDigest | undefined;
+  readonly compositeDigest?: ArtifactDigest | undefined;
+}
+
+function canonicalMediaDescriptor(
+  digest: ArtifactDigest,
+  mediaType: string,
+): { readonly mediaType: string; readonly relativePath: string } {
+  const aliases: Record<string, string> = {
+    "audio/mp3": "audio/mpeg",
+    "audio/x-wav": "audio/wav",
+    "audio/wave": "audio/wav",
+  };
+  const canonicalType = aliases[mediaType] ?? mediaType;
+  const extensionByType: Record<string, string> = {
+    "audio/mpeg": "mp3",
+    "audio/wav": "wav",
+    "audio/flac": "flac",
+    "audio/mp4": "m4a",
+    "audio/aac": "m4a",
+    "video/mp4": "mp4",
+    "application/json": "json",
+    "image/png": "png",
+    "image/jpeg": "jpg",
+  };
+  const ext = extensionByType[canonicalType];
+  const hash = digest.replace(/^sha256:/, "").toLowerCase();
+  if (!ext || !/^[0-9a-f]{64}$/.test(hash)) {
+    throw new Error(`OTIO_UNSUPPORTED media/${hash || digest}: unknown media type ${mediaType}`);
+  }
+  return { mediaType: canonicalType, relativePath: `media/${hash}.${ext}` };
+}
+
+function mediaPathFor(assembly: ResolvedAssembly, digest: ArtifactDigest): string {
+  const found = assembly.media.find((item) => item.digest === digest);
+  if (!found) throw new Error(`OTIO_UNSUPPORTED media: missing descriptor for ${digest}`);
+  return found.relativePath;
+}
+
+function missingDescriptor(digest: ArtifactDigest): never {
+  throw new Error(`OTIO_UNSUPPORTED media: missing descriptor for ${digest}`);
+}
+
+function speechFromReopened(assembly: ResolvedAssembly): {
+  speech: SpeechSpan[];
+  shotBoundaries: number[];
+} {
+  const speech: SpeechSpan[] = [];
+  const cutFrames = assembly.timeline.totalFrames;
+  const pushAudible = (span: SpeechSpan) => {
+    const startFrame = Math.max(0, span.startFrame);
+    const endFrame = Math.min(cutFrames, span.endFrame);
+    if (endFrame <= startFrame) return;
+    speech.push({ ...span, startFrame, endFrame });
+  };
+  for (const shot of assembly.timeline.shots) {
+    const native = shot.nativeSpeech;
+    if (!native) continue;
+    pushAudible({
+      id: `shot:${shot.shotId}`,
+      speakerId: native.speakerId,
+      source: "native",
+      startFrame: shot.timelineStartFrame + (native.fromFrame - shot.inFrame),
+      endFrame: shot.timelineStartFrame + (native.toFrame - shot.inFrame),
+      text: native.text,
+    });
+  }
+  for (const cue of assembly.timeline.narration) {
+    const resolved = assembly.narration.find((item) => item.cueId === cue.cueId);
+    pushAudible({
+      id: cue.cueId,
+      speakerId: resolved?.speakerId ?? null,
+      source: "cue",
+      startFrame: cue.startFrame,
+      endFrame: cue.endFrame,
+      ...(resolved?.text !== undefined ? { text: resolved.text } : {}),
+    });
+  }
+  return {
+    speech,
+    shotBoundaries: assembly.timeline.shots.slice(1).map((shot) => shot.timelineStartFrame),
+  };
+}
+
+async function readCaptionFile(filePath: string): Promise<RemotionCaptionSpec[] | null> {
+  try {
+    const parsed = JSON.parse(await fs.readFile(filePath, "utf8")) as unknown;
+    if (!Array.isArray(parsed)) return null;
+    return parsed.map((c) => {
+      const row = c as { startFrame?: unknown; endFrame?: unknown; text?: unknown };
+      return {
+        startFrame: Number(row.startFrame ?? 0),
+        endFrame: Number(row.endFrame ?? 30),
+        text: String(row.text ?? ""),
+      };
+    });
+  } catch {
+    return null;
+  }
+}
+function isSameOrNested(parent: string, child: string): boolean {
+  const rel = path.relative(parent, child);
+  return (
+    !path.isAbsolute(rel) &&
+    rel !== ".." &&
+    !rel.startsWith(`..${path.sep}`)
+  );
+}
+
+function areDisjoint(dirA: string, dirB: string): boolean {
+  return !isSameOrNested(dirA, dirB) && !isSameOrNested(dirB, dirA);
+}
+
+
+async function executeBundleRender(request: BundleRenderRequest): Promise<BundleRenderResult> {
+  const assembly = request.assembly;
+  const expectedTotalFrames = assembly.timeline.totalFrames;
+  if (expectedTotalFrames <= 0) {
+    throw new Error("Computed timeline has zero frames to render");
+  }
+  const deliveryLoudness = request.deliveryLoudness ?? assembly.loudness;
+  const linearDeliveryLoudness = request.linearDeliveryLoudness ?? assembly.linearDeliveryLoudness;
+  if (deliveryLoudness && linearDeliveryLoudness) {
+    throw new Error("deliveryLoudness and linearDeliveryLoudness are mutually exclusive");
+  }
+  const filmLook = request.filmLook ?? assembly.filmLook;
+  const persistComposite = request.persistComposite ?? assembly.persistComposite ?? false;
+
+  const shotMediaMap: Record<string, string> = {};
+  for (const shot of assembly.timeline.shots) {
+    if (!shot.digest) throw new Error(`reopened shot '${shot.shotId}' has no media digest`);
+    shotMediaMap[shot.shotId] = mediaPathFor(assembly, shot.digest);
+  }
+  const narrationMediaMap: Record<string, string> = {};
+  for (const cue of assembly.timeline.narration) {
+    if (!cue.digest) throw new Error(`reopened narration cue '${cue.cueId}' has no media digest`);
+    narrationMediaMap[cue.cueId] = mediaPathFor(assembly, cue.digest);
+  }
+  const musicMediaSrc = assembly.music
+    ? mediaPathFor(assembly, assembly.music.digest)
+    : null;
+  const playbackTimeline = {
+    ...assembly.timeline,
+    narration: assembly.timeline.narration.map((cue) => {
+      const resolved = assembly.narration.find((item) => item.cueId === cue.cueId);
+      const sourceStartFrame =
+        resolved && "sourceStartFrame" in resolved && typeof resolved.sourceStartFrame === "number"
+          ? resolved.sourceStartFrame
+          : 0;
+      const volume =
+        resolved && "volume" in resolved && typeof resolved.volume === "number" ? resolved.volume : undefined;
+      return {
+        ...cue,
+        sourceStartFrame,
+        ...(volume !== undefined ? { volume } : {}),
+      };
+    }),
+  };
+  const ambientBeds: AmbientBedSpec[] = (
+    playbackTimeline.ambientBeds ??
+    (assembly.ambientBeds ?? []).map((bed) => ({
+      id: bed.id,
+      audioSrc: mediaPathFor(assembly, bed.digest),
+      startFrame: bed.startFrame,
+      durationInFrames: bed.durationInFrames,
+      ...(bed.volume !== undefined ? { volume: bed.volume } : {}),
+      ...(bed.fadeInFrames !== undefined ? { fadeInFrames: bed.fadeInFrames } : {}),
+      ...(bed.fadeOutFrames !== undefined ? { fadeOutFrames: bed.fadeOutFrames } : {}),
+      ...("sourceStartFrame" in bed && typeof bed.sourceStartFrame === "number"
+        ? { sourceStartFrame: bed.sourceStartFrame }
+        : { sourceStartFrame: 0 }),
+    }))
+  ).map((bed) => ({
+    ...bed,
+    sourceStartFrame:
+      "sourceStartFrame" in bed && typeof bed.sourceStartFrame === "number" ? bed.sourceStartFrame : 0,
+  }));
+  const soundEffects: SoundEffectSpec[] = (
+    playbackTimeline.soundEffects ??
+    (assembly.soundEffects ?? []).map((effect) => ({
+      id: effect.id,
+      audioSrc: mediaPathFor(assembly, effect.digest),
+      triggerFrame: effect.triggerFrame,
+      durationInFrames: effect.durationInFrames,
+      ...(effect.volume !== undefined ? { volume: effect.volume } : {}),
+      sourceStartFrame:
+        "sourceStartFrame" in effect && typeof effect.sourceStartFrame === "number" ? effect.sourceStartFrame : 0,
+    }))
+  ).map((effect) => ({
+    ...effect,
+    sourceStartFrame:
+      "sourceStartFrame" in effect && typeof effect.sourceStartFrame === "number" ? effect.sourceStartFrame : 0,
+  }));
+
+  let captions: RemotionCaptionSpec[] | null = assembly.captions ? [...assembly.captions] : null;
+  if (!captions && assembly.captionsDigest) {
+    captions = await readCaptionFile(
+      path.join(request.publicDir, mediaPathFor(assembly, assembly.captionsDigest)),
+    );
+  }
+
+  const compositionProps = buildCompositionProps({
+    timeline: playbackTimeline,
+    width: assembly.width,
+    height: assembly.height,
+    shotMediaMap,
+    narrationMediaMap,
+    musicMediaSrc,
+    musicVolume: assembly.music?.volume,
+    musicDuckedVolume: assembly.music?.duckedVolume,
+    ...(assembly.music
+      ? {
+          musicStartFrame: assembly.music.startFrame,
+          musicDurationInFrames: assembly.music.durationInFrames,
+          musicSourceStartFrame: assembly.music.sourceStartFrame,
+        }
+      : {}),
+    captions,
+    ...(ambientBeds.length > 0 ? { ambientBeds } : {}),
+    ...(soundEffects.length > 0 ? { soundEffects } : {}),
+    graphics: assembly.graphics ?? undefined,
+    resolveFrames: assembly.resolveFrames,
+    musicResolveFrames: assembly.musicResolveFrames,
+    seed: assembly.seed,
+  });
+
+  let sessionDir: string | undefined;
+  let detachedBundleDir: string | undefined;
+
+  try {
+    const requestedScratch = path.resolve(
+      request.workDir ?? path.join(process.cwd(), "node_modules", ".remotion-staging"),
+    );
+    await fs.mkdir(requestedScratch, { recursive: true });
+    const canonicalScratch = await fs.realpath(requestedScratch);
+
+    sessionDir = path.join(canonicalScratch, `session-${crypto.randomUUID()}`);
     const outputDir = path.join(sessionDir, "out");
 
-    await fs.mkdir(publicDir, { recursive: true });
-    await fs.mkdir(outputDir, { recursive: true });
+    let canonicalPublicDir: string | null = null;
+    if (request.publicDir) {
+      try {
+        canonicalPublicDir = await fs.realpath(request.publicDir);
+      } catch {
+        canonicalPublicDir = path.resolve(request.publicDir);
+      }
+    }
 
-    try {
-      // Stage shot media files into publicDir
-      const shotMediaMap: Record<string, string> = {};
-      for (const shot of req.shots) {
-        const stored = await this.store.get(shot.digest);
-        if (!stored) {
-          throw new Error(`Unexpected missing artifact for digest ${shot.digest}`);
+    const candidateBundleDir = path.join(sessionDir, "bundle");
+    let bundleDir: string;
+
+    if (canonicalPublicDir && !areDisjoint(canonicalPublicDir, candidateBundleDir)) {
+      let allocatedDir: string | null = null;
+      try {
+        const canonicalTmp = await fs.realpath(os.tmpdir());
+        if (areDisjoint(canonicalPublicDir, canonicalTmp)) {
+          allocatedDir = await fs.mkdtemp(path.join(canonicalTmp, "backlot-bundle-"));
         }
-        const safeName = `shot_${shot.shotId}_${shot.digest.replace(/[^a-zA-Z0-9]/g, "_")}.mp4`;
-        const destPath = path.join(publicDir, safeName);
-        await fs.copyFile(stored.path, destPath);
-        shotMediaMap[shot.shotId] = safeName;
+      } catch {}
+
+      if (!allocatedDir) {
+        const parentOfPublic = path.dirname(canonicalPublicDir);
+        allocatedDir = await fs.mkdtemp(path.join(parentOfPublic, ".backlot-bundle-"));
       }
 
-      // Stage narration audio files
-      const narrationMediaMap: Record<string, string> = {};
-      for (const cue of resolvedCues) {
-        const stored = await this.store.get(cue.digest);
-        if (stored) {
-          const safeId = cue.id.replace(/[^a-zA-Z0-9_-]/g, "_");
-          const ext = stagedExtension(stored.mediaType, "mp3");
-          const safeName = `narration_${safeId}_${cue.digest.replace(/[^a-zA-Z0-9]/g, "_")}.${ext}`;
-          const destPath = path.join(publicDir, safeName);
-          await fs.copyFile(stored.path, destPath);
-          narrationMediaMap[cue.id] = safeName;
-        }
-      }
+      detachedBundleDir = allocatedDir;
 
-      // Stage music
-      let musicMediaSrc: string | null = null;
-      if (req.music) {
-        const stored = await this.store.get(req.music);
-        if (stored) {
-          const ext = stagedExtension(stored.mediaType, "mp3");
-          musicMediaSrc = `music_${req.music.replace(/[^a-zA-Z0-9]/g, "_")}.${ext}`;
-          await fs.copyFile(stored.path, path.join(publicDir, musicMediaSrc));
-        }
-      }
-
-      // Stage beds and effects
-      const stageAudio = async (prefix: string, index: number, digest: ArtifactDigest): Promise<string> => {
-        const stored = await this.store.get(digest);
-        if (!stored) {
-          throw new Error(`Unexpected missing artifact for digest ${digest}`);
-        }
-        const ext = stagedExtension(stored.mediaType, "wav");
-        const safeName = `${prefix}_${index}_${digest.replace(/[^a-zA-Z0-9]/g, "_")}.${ext}`;
-        await fs.copyFile(stored.path, path.join(publicDir, safeName));
-        return safeName;
-      };
-      const ambientBeds: AmbientBedSpec[] = [];
-      for (const [i, bed] of (req.ambientBeds ?? []).entries()) {
-        ambientBeds.push({
-          id: bed.id,
-          audioSrc: await stageAudio("bed", i, bed.digest),
-          startFrame: bed.startFrame,
-          durationInFrames: bed.durationInFrames,
-          ...(bed.volume !== undefined ? { volume: bed.volume } : {}),
-          ...(bed.fadeInFrames !== undefined ? { fadeInFrames: bed.fadeInFrames } : {}),
-          ...(bed.fadeOutFrames !== undefined ? { fadeOutFrames: bed.fadeOutFrames } : {}),
-        });
-      }
-      const soundEffects: SoundEffectSpec[] = [];
-      for (const [i, sfx] of (req.soundEffects ?? []).entries()) {
-        soundEffects.push({
-          id: sfx.id,
-          audioSrc: await stageAudio("sfx", i, sfx.digest),
-          triggerFrame: sfx.triggerFrame,
-          ...(sfx.durationInFrames !== undefined ? { durationInFrames: sfx.durationInFrames } : {}),
-          ...(sfx.volume !== undefined ? { volume: sfx.volume } : {}),
-        });
-      }
-
-      // Load captions if present
-      let captions: RemotionCaptionSpec[] | null = null;
-      if (req.captionsDigest) {
-        const stored = await this.store.get(req.captionsDigest);
-        if (stored) {
-          try {
-            const content = await fs.readFile(stored.path, "utf8");
-            const parsed = JSON.parse(content);
-            if (Array.isArray(parsed)) {
-              captions = parsed.map((c) => ({
-                startFrame: Number(c.startFrame ?? 0),
-                endFrame: Number(c.endFrame ?? 30),
-                text: String(c.text ?? ""),
-              }));
-            }
-          } catch {
-            // Ignore non-JSON captions for now
-          }
-        }
-      }
-
-      // -----------------------------------------------------------------------
-      // Step 3: Compute Timeline and Composition Props
-      // -----------------------------------------------------------------------
-      let timeline: Timeline;
-      if (this.options.timeline) {
-        timeline = {
-          ...this.options.timeline,
-          shots: this.options.timeline.shots.map((sp) => {
-            const native = resolvedNative.get(sp.shotId);
-            return native ? { ...sp, nativeSpeech: native } : sp;
-          }),
-        };
-      } else {
-        // Derive timeline directly from req.shots
-        const shotPlacements: TimelineShotPlacement[] = [];
-        let runningStart = 0;
-
-        for (const shot of req.shots) {
-          const duration = Math.max(1, shot.outFrame - shot.inFrame);
-          shotPlacements.push({
-            shotId: shot.shotId,
-            digest: shot.digest,
-            timelineStartFrame: runningStart,
-            timelineEndFrame: runningStart + duration,
-            durationInFrames: duration,
-            inFrame: shot.inFrame,
-            outFrame: shot.outFrame,
-            incomingDissolveFrames: 0,
-            outgoingDissolveFrames: 0,
-            ...(resolvedNative.has(shot.shotId) ? { nativeSpeech: resolvedNative.get(shot.shotId) } : {}),
-          });
-          runningStart += duration;
-        }
-
-        const narrationPlacements: TimelineNarrationPlacement[] = [];
-        for (const cue of resolvedCues) {
-          narrationPlacements.push({
-            cueId: cue.id,
-            digest: cue.digest,
-            startFrame: cue.startFrame,
-            durationInFrames: cue.durationFrames,
-            endFrame: cue.endFrame,
-            ...(cue.duckTo !== undefined ? { duckTo: cue.duckTo } : {}),
-          });
-        }
-
-        timeline = {
-          fps: req.fps,
-          totalFrames: runningStart,
-          shots: shotPlacements,
-          transitions: [],
-          narration: narrationPlacements,
-        };
-      }
-
-      const expectedTotalFrames = timeline.totalFrames;
-      if (expectedTotalFrames <= 0) {
-        throw new Error("Computed timeline has zero frames to render");
-      }
-
-      const compositionProps = buildCompositionProps({
-        timeline,
-        width: req.width,
-        height: req.height,
-        shotMediaMap,
-        narrationMediaMap,
-        musicMediaSrc,
-        musicVolume: req.musicVolume,
-        musicDuckedVolume: req.musicDuckedVolume,
-        captions,
-        ...(ambientBeds.length > 0 ? { ambientBeds } : {}),
-        ...(soundEffects.length > 0 ? { soundEffects } : {}),
-        graphics: req.graphics ?? undefined,
-        resolveFrames: req.resolveFrames,
-        musicResolveFrames: req.musicResolveFrames,
-        seed: pinSeed(req.productionId, "render"),
-      });
-
-      // -----------------------------------------------------------------------
-      // Step 4: Bundle Remotion Project
-      // -----------------------------------------------------------------------
-      const bundleLocation = await bundle({
-        entryPoint: getRemotionRootPath(),
-        publicDir,
-      });
-
-      // -----------------------------------------------------------------------
-      // Step 5: Chunked Rendering
-      // -----------------------------------------------------------------------
-      const maxFramesPerChunk = Math.max(30, this.options.maxFramesPerChunk ?? 300);
-      const chunkCount = Math.ceil(expectedTotalFrames / maxFramesPerChunk);
-      const chunks: RenderChunk[] = [];
-
-      for (let i = 0; i < chunkCount; i++) {
-        const startFrame = i * maxFramesPerChunk;
-        const endFrame = Math.min(expectedTotalFrames - 1, (i + 1) * maxFramesPerChunk - 1);
-        const frameCount = endFrame - startFrame + 1;
-        const outputFilePath = path.join(outputDir, `chunk_${String(i).padStart(3, "0")}.mp4`);
-
-        chunks.push({
-          chunkIndex: i,
-          totalChunks: chunkCount,
-          startFrame,
-          endFrame,
-          frameCount,
-          outputFilePath,
-        });
-      }
-
-      const chunkRenderer = this.options.chunkRenderer ?? new LocalRemotionChunkRenderer();
-      const chunkContext: ChunkRenderContext = {
-        serveUrl: bundleLocation,
-        compositionId: COMPOSITION_ID,
-        inputProps: compositionProps,
-        fps: req.fps,
-        width: req.width,
-        height: req.height,
-        codec: "h264",
-      };
-
-      for (const chunk of chunks) {
-        await chunkRenderer.renderChunk(chunk, chunkContext);
-      }
-
-      // -----------------------------------------------------------------------
-      // Step 6: Concatenate Chunks & Verify with ffprobe
-      // -----------------------------------------------------------------------
-      const finalOutputPath = path.join(outputDir, "final.mp4");
-
-      if (chunks.length === 1) {
-        await fs.copyFile(chunks[0]!.outputFilePath, finalOutputPath);
-      } else {
-        const concatListPath = path.join(outputDir, "concat_list.txt");
-        const listContent = chunks.map((c) => `file '${c.outputFilePath}'`).join("\n") + "\n";
-        await fs.writeFile(concatListPath, listContent, "utf8");
-
-        const concatProc = Bun.spawn(
-          [
-            "ffmpeg",
-            "-y",
-            "-f",
-            "concat",
-            "-safe",
-            "0",
-            "-i",
-            concatListPath,
-            "-c",
-            "copy",
-            finalOutputPath,
-          ],
-          {
-            stdout: "pipe",
-            stderr: "pipe",
-          },
-        );
-
-        const concatStderr = await new Response(concatProc.stderr).text();
-        const concatExit = await concatProc.exited;
-        if (concatExit !== 0) {
-          throw new Error(`ffmpeg concat failed: ${concatStderr}`);
-        }
-      }
-
-      // The clean composite, before any post step, is kept on request so a
-      // proof can measure exactly what the film look and the conform changed.
-      const composite = this.options.persistComposite
-        ? await this.store.put(finalOutputPath, "video/mp4")
-        : null;
-
-      // -----------------------------------------------------------------------
-      // Step 6b: Film look, once over the whole cut
-      // -----------------------------------------------------------------------
-      let deliveryPath = finalOutputPath;
-      if (this.options.filmLook) {
-        const lookPath = path.join(outputDir, "final-look.mp4");
-        await applyFilmLook({
-          inputPath: finalOutputPath,
-          outputPath: lookPath,
-          fps: req.fps,
-          frames: expectedTotalFrames,
-          width: req.width,
-          height: req.height,
-          look: this.options.filmLook,
-        });
-        deliveryPath = lookPath;
-      }
-
-      // -----------------------------------------------------------------------
-      // Step 6c: Conform Delivery Mix
-      // -----------------------------------------------------------------------
-      if (this.options.deliveryLoudness && this.options.linearDeliveryLoudness) {
-        throw new Error("deliveryLoudness and linearDeliveryLoudness are mutually exclusive");
-      }
-      const conformedPath = path.join(outputDir, "final-conformed.mp4");
-      if (this.options.linearDeliveryLoudness) {
-        deliveryPath = await conformDeliveryLoudnessLinear(
-          deliveryPath,
-          conformedPath,
-          this.options.linearDeliveryLoudness,
-        );
-      } else if (this.options.deliveryLoudness) {
-        deliveryPath = await conformDeliveryLoudness(deliveryPath, conformedPath, this.options.deliveryLoudness);
-      }
-
-      // Exact frame count check with ffprobe
-      const actualFrames = await probeFrameCount(deliveryPath);
-      if (actualFrames !== expectedTotalFrames) {
+      if (!areDisjoint(canonicalPublicDir, allocatedDir)) {
         throw new Error(
-          `Render output frame count mismatch: expected ${expectedTotalFrames} frames, got ${actualFrames} frames (short by ${expectedTotalFrames - actualFrames})`,
+          `Cannot allocate disjoint bundle directory outside public source: ${canonicalPublicDir}`,
         );
       }
+      bundleDir = allocatedDir;
+    } else {
+      bundleDir = candidateBundleDir;
+    }
 
-      // -----------------------------------------------------------------------
-      // Step 7: Persist Output Artifact to Store
-      // -----------------------------------------------------------------------
-      const stored = await this.store.put(deliveryPath, "video/mp4");
+    await fs.mkdir(outputDir, { recursive: true });
+    await fs.mkdir(bundleDir, { recursive: true });
 
-      return {
-        kind: "rendered",
-        digest: stored.digest,
-        frames: actualFrames,
-        speech: speechSpans,
-        shotBoundaries,
-        cadence: bedCadenceRegions(expectedTotalFrames, req.musicResolveFrames ?? req.resolveFrames),
-        ...(composite ? { composite: composite.digest } : {}),
-      };
-    } finally {
-      // Clean up scratch files
-      await fs.rm(sessionDir, { recursive: true, force: true }).catch(() => {});
+    const bundleResult = await bundleInSubprocess({
+      entryPoint: getRemotionRootPath(),
+      publicDir: request.publicDir,
+      outDir: bundleDir,
+    });
+    const bundleLocation = bundleResult.bundleLocation;
+    const maxFramesPerChunk = Math.max(30, request.maxFramesPerChunk ?? 300);
+    const chunks = planRenderChunks({
+      totalFrames: expectedTotalFrames,
+      maxFramesPerChunk,
+      outputDir,
+      withAudio: compositionHasAudio(compositionProps),
+    });
+    const chunkRenderer = request.chunkRenderer ?? new LocalRemotionChunkRenderer();
+    const chunkContext: ChunkRenderContext = {
+      serveUrl: bundleLocation,
+      compositionId: COMPOSITION_ID,
+      inputProps: compositionProps,
+      fps: assembly.fps,
+      width: assembly.width,
+      height: assembly.height,
+      codec: "h264-ts",
+    };
+    for (const chunk of chunks) {
+      await chunkRenderer.renderChunk(chunk, chunkContext);
+    }
+
+    const finalOutputPath = path.join(outputDir, "final.mp4");
+    await stitchChunkRenders({ chunks, fps: assembly.fps, outputFilePath: finalOutputPath });
+
+    const composite = persistComposite && request.store
+      ? await request.store.put(finalOutputPath, "video/mp4")
+      : null;
+    let deliveryPath = finalOutputPath;
+    if (filmLook) {
+      const lookPath = path.join(outputDir, "final-look.mp4");
+      await applyFilmLook({
+        inputPath: finalOutputPath,
+        outputPath: lookPath,
+        fps: assembly.fps,
+        frames: expectedTotalFrames,
+        width: assembly.width,
+        height: assembly.height,
+        look: filmLook,
+      });
+      deliveryPath = lookPath;
+    }
+    const conformedPath = path.join(outputDir, "final-conformed.mp4");
+    if (linearDeliveryLoudness) {
+      deliveryPath = await conformDeliveryLoudnessLinear(deliveryPath, conformedPath, linearDeliveryLoudness);
+    } else if (deliveryLoudness) {
+      deliveryPath = await conformDeliveryLoudness(deliveryPath, conformedPath, deliveryLoudness);
+    }
+    const delivered = await assertStrictTiming(deliveryPath, assembly.fps, expectedTotalFrames);
+    if (request.outputPath) {
+      await fs.mkdir(path.dirname(request.outputPath), { recursive: true });
+      await fs.copyFile(deliveryPath, request.outputPath);
+    }
+    const measuredPath = request.outputPath ?? deliveryPath;
+    const sizeBytes = (await fs.stat(measuredPath)).size;
+    const stored = request.store ? await request.store.put(measuredPath, "video/mp4") : null;
+    return {
+      frames: delivered.frames,
+      sizeBytes,
+      ...(stored ? { artifactDigest: stored.digest } : {}),
+      ...(composite ? { compositeDigest: composite.digest } : {}),
+    };
+  } finally {
+    const cleanups: Promise<unknown>[] = [];
+    if (sessionDir) {
+      cleanups.push(fs.rm(sessionDir, { recursive: true, force: true }).catch(() => {}));
+    }
+    if (detachedBundleDir) {
+      cleanups.push(fs.rm(detachedBundleDir, { recursive: true, force: true }).catch(() => {}));
+    }
+    await Promise.all(cleanups);
+  }
+}
+
+export interface RenderTimelineBundleOptions {
+  /** Local .otiod directory or .otioz archive. */
+  readonly input: string;
+  /** Explicit MP4 destination. */
+  readonly outputPath: string;
+  /** Disposable scratch for chunks and archive unpack. */
+  readonly workDir?: string | undefined;
+  /** Optional store for the delivery MP4 and clean composite. Not required to render. */
+  readonly store?: ArtifactStore | undefined;
+  readonly maxFramesPerChunk?: number | undefined;
+  readonly chunkRenderer?: ChunkRenderer | undefined;
+  readonly deliveryLoudness?: LoudnessExpectation | undefined;
+  readonly linearDeliveryLoudness?:
+    | Pick<LoudnessExpectation, "targetLufs" | "toleranceLu" | "maxTruePeakDbfs">
+    | undefined;
+  readonly filmLook?: FilmLookOptions | undefined;
+  readonly persistComposite?: boolean | undefined;
+  /** Refuse to replace an existing output unless this is true. */
+  readonly overwrite?: boolean | undefined;
+}
+
+export interface RenderTimelineBundleResult {
+  readonly outputPath: string;
+  readonly contentDigest: ArtifactDigest;
+  readonly archiveDigest?: ArtifactDigest | undefined;
+  readonly frameCount: number;
+  readonly durationSeconds: number;
+  readonly sizeBytes: number;
+  readonly artifactDigest?: ArtifactDigest | undefined;
+  readonly compositeDigest?: ArtifactDigest | undefined;
+}
+
+/**
+ * Reopens a local timeline bundle and renders it. No original CAS and no generation.
+ * An .otioz is unpacked into disposable scratch. An .otiod is mounted as Remotion's publicDir.
+ */
+export async function renderTimelineBundle(
+  options: RenderTimelineBundleOptions,
+): Promise<RenderTimelineBundleResult> {
+  const input = path.resolve(options.input);
+  const outputPath = path.resolve(options.outputPath);
+  if (existsSync(outputPath) && !options.overwrite) {
+    throw new Error(`Output already exists: ${outputPath} (no implicit overwrite)`);
+  }
+  const scratch = options.workDir ?? path.join(process.cwd(), "node_modules", ".remotion-staging");
+  const stat = await fs.stat(input);
+  let bundleDir = input;
+  let archiveDigest: ArtifactDigest | undefined;
+  let unpackDir: string | undefined;
+  if (stat.isFile()) {
+    unpackDir = path.join(scratch, `unpack-${crypto.randomUUID()}`);
+    const unpacked = await unpackTimelineArchive({
+      archivePath: input,
+      destinationDirectory: unpackDir,
+    });
+    bundleDir = unpacked.bundle.directory;
+    archiveDigest = unpacked.archiveDigest;
+  }
+  try {
+    const opened = await openTimelineBundle(bundleDir, { verifyDigests: true });
+    const rendered = await executeBundleRender({
+      publicDir: opened.directory,
+      assembly: opened.assembly,
+      store: options.store,
+      workDir: scratch,
+      maxFramesPerChunk: options.maxFramesPerChunk,
+      chunkRenderer: options.chunkRenderer,
+      deliveryLoudness: options.deliveryLoudness,
+      linearDeliveryLoudness: options.linearDeliveryLoudness,
+      filmLook: options.filmLook,
+      persistComposite: options.persistComposite,
+      outputPath,
+    });
+    return {
+      outputPath,
+      contentDigest: opened.contentDigest,
+      ...(archiveDigest ? { archiveDigest } : {}),
+      frameCount: rendered.frames,
+      durationSeconds: rendered.frames / opened.assembly.fps,
+      sizeBytes: rendered.sizeBytes,
+      ...(rendered.artifactDigest ? { artifactDigest: rendered.artifactDigest } : {}),
+      ...(rendered.compositeDigest ? { compositeDigest: rendered.compositeDigest } : {}),
+    };
+  } finally {
+    if (unpackDir) {
+      await fs.rm(unpackDir, { recursive: true, force: true }).catch(() => {});
     }
   }
 }

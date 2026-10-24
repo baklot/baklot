@@ -102,7 +102,7 @@ export const FilmComposition: React.FC<FilmCompositionProps> = (props) => {
 
   return (
     <AbsoluteFill style={{ backgroundColor: "black" }}>
-      {/* 1. Video Shots Layer */}
+      {/* Later entries paint above earlier ones. Track order is this array order. */}
       {props.shots.map((shot) => (
         <Sequence
           key={`shot-${shot.shotId}`}
@@ -114,6 +114,7 @@ export const FilmComposition: React.FC<FilmCompositionProps> = (props) => {
         </Sequence>
       ))}
 
+      {/* Every audio element below is mirrored by compositionHasAudio in remotion/project.ts. Keep them in step. */}
       {/* 2. Narration Audio Layer */}
       {props.narration?.map((cue) => (
         <Sequence
@@ -122,7 +123,11 @@ export const FilmComposition: React.FC<FilmCompositionProps> = (props) => {
           durationInFrames={cue.durationInFrames}
           name={`Narration-${cue.cueId}`}
         >
-          <Audio src={staticFile(cue.audioSrc)} volume={cue.volume ?? 1} />
+          <Audio
+            src={staticFile(cue.audioSrc)}
+            startFrom={cue.sourceStartFrame ?? 0}
+            volume={cue.volume ?? 1}
+          />
         </Sequence>
       ))}
 

@@ -11,6 +11,7 @@ import {
   type RenderChunk,
   RemotionAssembler,
 } from "../src/assemble.ts";
+import { writeMockChunk } from "./mock-chunks.ts";
 
 describe("RemotionAssembler talk-over prevention and speech tracking", () => {
   let tempDir: string;
@@ -210,19 +211,7 @@ describe("RemotionAssembler talk-over prevention and speech tracking", () => {
   it("renders successfully when speech cues and native dialogue abut cleanly without overlap", async () => {
     const mockFastRenderer: ChunkRenderer = {
       renderChunk: async (chunk: RenderChunk) => {
-        await Bun.spawn([
-          "ffmpeg",
-          "-y",
-          "-f",
-          "lavfi",
-          "-i",
-          `color=c=black:duration=${chunk.frameCount / 30}:size=320x240:rate=30`,
-          "-c:v",
-          "libx264",
-          "-pix_fmt",
-          "yuv420p",
-          chunk.outputFilePath,
-        ], { stdout: "ignore", stderr: "ignore" }).exited;
+        await writeMockChunk(chunk, { fps: 30, width: 320, height: 240 });
       },
     };
 
@@ -366,19 +355,7 @@ describe("RemotionAssembler talk-over prevention and speech tracking", () => {
     const renderer: ChunkRenderer = {
       renderChunk: async (chunk, context) => {
         observedContext = context;
-        await Bun.spawn([
-          "ffmpeg",
-          "-y",
-          "-f",
-          "lavfi",
-          "-i",
-          "color=c=black:duration=" + (chunk.frameCount / 30) + ":size=320x240:rate=30",
-          "-c:v",
-          "libx264",
-          "-pix_fmt",
-          "yuv420p",
-          chunk.outputFilePath,
-        ], { stdout: "ignore", stderr: "ignore" }).exited;
+        await writeMockChunk(chunk, { fps: 30, width: 320, height: 240 });
       },
     };
     const timeline = {
@@ -423,9 +400,22 @@ describe("RemotionAssembler talk-over prevention and speech tracking", () => {
 
     expect(outcome.kind).toBe("rendered");
     expect(observedContext?.inputProps.narration).toEqual([
-      expect.objectContaining({ cueId: "script_early", startFrame: 0, durationInFrames: 30, audioSrc: expect.stringContaining("narration_script_early_") }),
-      expect.objectContaining({ cueId: "script_later", startFrame: 60, durationInFrames: 60, audioSrc: expect.stringContaining("narration_script_later_") }),
+      expect.objectContaining({ cueId: "script_early", startFrame: 0, durationInFrames: 30 }),
+      expect.objectContaining({ cueId: "script_later", startFrame: 60, durationInFrames: 60 }),
     ]);
+    if (outcome.kind !== "rendered" || !outcome.timelineBundle || !observedContext) {
+      throw new Error("Expected a stored timeline and observed narration");
+    }
+    for (const [cueId, expectedDigest] of [
+      ["script_early", cue30Digest],
+      ["script_later", cue60Digest],
+    ] as const) {
+      const cue = observedContext.inputProps.narration?.find((item) => item.cueId === cueId);
+      if (!cue) throw new Error(`Missing narration ${cueId}`);
+      const bytes = await fs.readFile(path.join(outcome.timelineBundle.directory, cue.audioSrc));
+      const digest = `sha256:${new Bun.CryptoHasher("sha256").update(bytes).digest("hex")}`;
+      expect(digest).toBe(String(expectedDigest));
+    }
   }, 120_000);
 
   it("refuses an out-of-order script cue whose real timeline placement overlaps native speech", async () => {

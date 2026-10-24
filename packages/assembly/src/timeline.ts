@@ -128,6 +128,9 @@ export interface TimelineTransitionPlacement {
   readonly kind: TransitionKind;
   readonly frames: number;
   readonly startFrame: number;
+  /** Actual SMPTE offsets. Supply both or neither. Omitted offsets use floor(D/2) and D-floor(D/2). */
+  readonly inOffsetFrames?: number | undefined;
+  readonly outOffsetFrames?: number | undefined;
 }
 
 export interface TimelineShotPlacement {
@@ -150,6 +153,8 @@ export interface TimelineNarrationPlacement {
   readonly startFrame: number;
   readonly durationInFrames: number;
   readonly endFrame: number;
+  readonly sourceStartFrame?: number | undefined;
+  readonly volume?: number | undefined;
   /** Music level while this cue speaks. Omit for the bed's ducked level. */
   readonly duckTo?: number | undefined;
 }

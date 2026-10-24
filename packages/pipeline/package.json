@@ -13,6 +13,6 @@
     "@backlot/core": "workspace:*"
   },
   "scripts": {
-    "test": "bun test"
+    "test": "bun run ../../scripts/run-deterministic-tests.ts"
   }
 }
