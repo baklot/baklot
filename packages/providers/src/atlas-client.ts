@@ -125,6 +125,53 @@ export interface AtlasPollDoneResult {
   readonly rawResponse: unknown;
 }
 
+/** Where to poll a submitted prediction: the URL its response names under `urls.get`, else its id. */
+export function atlasPollTarget(rawResponse: unknown, predictionId: string): string {
+  if (rawResponse && typeof rawResponse === "object") {
+    if ("data" in rawResponse && rawResponse.data && typeof rawResponse.data === "object") {
+      const dataObj = rawResponse.data;
+      if ("urls" in dataObj && dataObj.urls && typeof dataObj.urls === "object") {
+        const urlsObj = dataObj.urls;
+        if ("get" in urlsObj && typeof urlsObj.get === "string" && urlsObj.get.length > 0) {
+          return urlsObj.get;
+        }
+      }
+    }
+    if ("urls" in rawResponse && rawResponse.urls && typeof rawResponse.urls === "object") {
+      const urlsObj = rawResponse.urls;
+      if ("get" in urlsObj && typeof urlsObj.get === "string" && urlsObj.get.length > 0) {
+        return urlsObj.get;
+      }
+    }
+  }
+  return predictionId;
+}
+
+/** The price a completed prediction reports it settled at, in dollars, or undefined when it reports none. */
+export function atlasSettledPriceDollars(rawResponse: unknown): number | undefined {
+  if (
+    rawResponse &&
+    typeof rawResponse === "object" &&
+    "data" in rawResponse &&
+    rawResponse.data &&
+    typeof rawResponse.data === "object"
+  ) {
+    const dataObj = rawResponse.data;
+    if ("price" in dataObj && dataObj.price !== undefined) {
+      const p =
+        typeof dataObj.price === "string"
+          ? parseFloat(dataObj.price)
+          : typeof dataObj.price === "number"
+            ? dataObj.price
+            : NaN;
+      if (Number.isFinite(p) && p >= 0) {
+        return p;
+      }
+    }
+  }
+  return undefined;
+}
+
 export class AtlasClient {
   readonly baseUrl: string;
   private readonly apiKeyOverride?: string | undefined;

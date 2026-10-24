@@ -28,10 +28,10 @@ describe("FalFluxImageGenerator", () => {
     }
   });
 
-  it("prices a call before making it, without touching the network", () => {
+  it("prices a call before making it, without touching the network", async () => {
     const generator = new FalFluxImageGenerator({ apiKey: "test-fal-key", fetchFn: async () => { throw new Error("no call expected"); } });
-    expect(generator.maxCostCents({ prompt: "A film frame" })).toBe(0.35);
-    expect(generator.maxCostCents({ prompt: "A film frame", model: "flux-dev" })).toBe(2.5);
+    expect(await generator.maxCostCents({ prompt: "A film frame" })).toBe(0.35);
+    expect(await generator.maxCostCents({ prompt: "A film frame", model: "flux-dev" })).toBe(2.5);
   });
 
   it("submits generation request to fal and fetches image bytes", async () => {

@@ -439,7 +439,7 @@ export class ReplicateFluxImageGenerator implements ImageGenerator {
     return 0.3;
   }
 
-  maxCostCents(req: ImageRequest): number {
+  async maxCostCents(req: ImageRequest): Promise<number> {
     return this.calculateCostCents(req.model ?? this.defaultModel);
   }
 

@@ -510,7 +510,7 @@ export class FixtureImageGenerator implements ImageGenerator {
     };
   }
 
-  maxCostCents(_req: ImageRequest): number {
+  async maxCostCents(_req: ImageRequest): Promise<number> {
     return 0;
   }
 }

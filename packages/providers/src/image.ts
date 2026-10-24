@@ -27,5 +27,5 @@ export interface ImageGenerator {
   readonly id: string;
   generate(req: ImageRequest): Promise<ImageResult>;
   /** The most one generate() call for this request costs, in cents, known before the call so a spend cap can refuse it. */
-  maxCostCents(req: ImageRequest): number;
+  maxCostCents(req: ImageRequest): Promise<number>;
 }

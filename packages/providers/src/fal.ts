@@ -73,7 +73,7 @@ export class FalFluxImageGenerator implements ImageGenerator {
     return 0.35;
   }
 
-  maxCostCents(req: ImageRequest): number {
+  async maxCostCents(req: ImageRequest): Promise<number> {
     return this.calculateCostCents(this.resolveModel(req.model));
   }
 
