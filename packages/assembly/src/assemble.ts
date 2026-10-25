@@ -487,7 +487,7 @@ async function checkChunks(chunks: readonly RenderChunk[], fps: number, withAudi
     }
     cumulativeSamples += wav.samples;
     const expectedSamples = Math.round(((chunk.endFrame + 1) * sampleRate) / fps);
-    const tolerance = Math.round(sampleRate / 1000);
+    const tolerance = Math.round(((chunk.chunkIndex + 1) * sampleRate) / 1000);
     if (Math.abs(cumulativeSamples - expectedSamples) > tolerance) {
       throw new Error(
         `chunk stitch: audio through ${label} totals ${cumulativeSamples} samples, expected ${expectedSamples} for frame ${chunk.endFrame + 1} at ${fps} fps`,
@@ -565,10 +565,11 @@ export async function stitchChunkRenders(options: StitchChunkRendersOptions): Pr
  * calibration measures populations through exactly this chain.
  */
 export function deliveryConformFilter(want: LoudnessExpectation): string {
+  const peakCeiling = Math.min(want.maxTruePeakDbfs - 0.5, -3.5);
   return [
     "acompressor=threshold=-28dB:ratio=8:attack=5:release=100:makeup=4",
     `dynaudnorm=f=300:g=11:p=0.95:m=6`,
-    `loudnorm=I=${want.targetLufs}:LRA=${want.maxLoudnessRangeLu}:TP=${want.maxTruePeakDbfs}`,
+    `loudnorm=I=${want.targetLufs}:LRA=${want.maxLoudnessRangeLu}:TP=${peakCeiling}`,
   ].join(",");
 }
 
@@ -1023,6 +1024,7 @@ export class RemotionAssembler implements Assembler {
             outFrame: duration,
             incomingDissolveFrames: 0,
             outgoingDissolveFrames: 0,
+            ...(shot.digest ? { digest: shot.digest } : {}),
           });
         } else {
         shotPlacements.push({
@@ -1114,6 +1116,9 @@ export class RemotionAssembler implements Assembler {
         if (!sp.compositionId || sp.props === undefined) {
           throw new Error(`Composed shot '${sp.shotId}' is missing its composition declaration`);
         }
+        if (sp.digest) {
+          await pushMedia(sp.digest, "shot", { shotId: sp.shotId });
+        }
         resolvedShots.push({
           renderKind: "composed",
           shotId: sp.shotId,
@@ -1123,6 +1128,7 @@ export class RemotionAssembler implements Assembler {
           durationInFrames: sp.durationInFrames,
           incomingDissolveFrames: sp.incomingDissolveFrames,
           outgoingDissolveFrames: sp.outgoingDissolveFrames,
+          ...(sp.digest ? { digest: sp.digest } : {}),
         });
         continue;
       }

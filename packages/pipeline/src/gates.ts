@@ -11,6 +11,12 @@ export const GATE_COMMANDS: Readonly<Record<string, readonly string[]>> = {
   board: ["packages/cli/src/essay-film/run.ts board"],
   panel: ["packages/cli/src/essay-film/panel.ts check"],
   greenlight: ["packages/cli/src/essay-film/greenlight.ts"],
+  animatic: [
+    "packages/cli/src/essay-film/run.ts animatic",
+    "packages/cli/src/essay-film/run.ts animatic-score",
+    "packages/cli/src/essay-film/run.ts animatic-deliver",
+  ],
+  screening: ["packages/cli/src/essay-film/screen.ts"],
   technical: ["packages/cli/src/verbs/gate.ts technical"],
   review: ["packages/cli/src/verbs/gate.ts review"],
   assembly: ["packages/cli/src/verbs/gate.ts assembly"],
