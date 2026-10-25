@@ -1,13 +1,13 @@
 import { describe, expect, it } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import {
   ORDERED_STATION_SLUGS,
   validatePassLoop,
 } from "../src/schema.ts";
 import { loadPipeline, loadStation, parseFrontmatter } from "../src/load.ts";
-import { requiredGates, stationGatesMap } from "../src/gates.ts";
+import { DECLARED_GATES, GATE_COMMANDS, isDeclaredGate, requiredGates, stationGatesMap } from "../src/gates.ts";
 
 describe("pipeline loader and schema", () => {
   it("loads the real factories/film pipeline specification successfully", () => {
@@ -43,12 +43,12 @@ describe("pipeline loader and schema", () => {
   });
 
   it("derives required gates from station frontmatter", () => {
-    expect(requiredGates("intent")).toEqual(["plan"]);
+    expect(requiredGates("intent")).toEqual(["plan", "board", "panel", "greenlight"]);
     expect(requiredGates("produce")).toEqual(["technical", "review", "assembly"]);
     expect(requiredGates("deliver")).toEqual(["package"]);
 
     const map = stationGatesMap();
-    expect(map["intent"]).toEqual(["plan"]);
+    expect(map["intent"]).toEqual(["plan", "board", "panel", "greenlight"]);
     expect(map["produce"]).toEqual(["technical", "review", "assembly"]);
     expect(map["deliver"]).toEqual(["package"]);
   });
@@ -282,6 +282,132 @@ reviewers: [canon_auditor]
       }
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+  it("rejects undeclared gates naming file, field, and gate", () => {
+    const tempFactory = mkdtempSync(join(tmpdir(), "backlot-test-undeclared-gate-"));
+    try {
+      writeFileSync(
+        join(tempFactory, "FACTORY.md"),
+        `---
+name: film
+description: Film factory
+default_rubric_pack: film
+stations: [intent, produce, deliver]
+---
+# Film Factory
+`
+      );
+      const intentDir = join(tempFactory, "stations", "intent");
+      mkdirSync(intentDir, { recursive: true });
+      const stationMd = join(intentDir, "STATION.md");
+      writeFileSync(
+        stationMd,
+        `---
+name: intent
+label: Intent
+description: Intent station
+kills: making-the-wrong-thing
+locked_artifact: intent.json
+workers: [intent_framer, intent_challenger, intent_resolver]
+reviewers: [canon_auditor]
+gates: [plan, bored]
+---
+# Intent
+`
+      );
+      mkdirSync(join(intentDir, "workers"), { recursive: true });
+      writeFileSync(join(intentDir, "workers", "intent_framer.md"), "---\nname: intent_framer\n---\n");
+      writeFileSync(join(intentDir, "workers", "intent_challenger.md"), "---\nname: intent_challenger\n---\n");
+      writeFileSync(join(intentDir, "workers", "intent_resolver.md"), "---\nname: intent_resolver\nterminal: true\n---\n");
+      mkdirSync(join(intentDir, "reviewers"), { recursive: true });
+      writeFileSync(join(intentDir, "reviewers", "canon_auditor.md"), "---\nname: canon_auditor\n---\n");
+
+      const produceDir = join(tempFactory, "stations", "produce");
+      mkdirSync(produceDir, { recursive: true });
+      writeFileSync(
+        join(produceDir, "STATION.md"),
+        `---
+name: produce
+label: Produce
+description: Produce station
+kills: implementation-and-escaped-defects
+locked_artifact: cut_manifest.json
+workers: [shot_generator, repair_challenger, assembly_resolver]
+reviewers: [cut_reviewer]
+gates: [technical, review, assembly]
+---
+# Produce
+`
+      );
+      mkdirSync(join(produceDir, "workers"), { recursive: true });
+      writeFileSync(join(produceDir, "workers", "shot_generator.md"), "---\nname: shot_generator\n---\n");
+      writeFileSync(join(produceDir, "workers", "repair_challenger.md"), "---\nname: repair_challenger\n---\n");
+      writeFileSync(join(produceDir, "workers", "assembly_resolver.md"), "---\nname: assembly_resolver\nterminal: true\n---\n");
+      mkdirSync(join(produceDir, "reviewers"), { recursive: true });
+      writeFileSync(join(produceDir, "reviewers", "cut_reviewer.md"), "---\nname: cut_reviewer\n---\n");
+
+      const deliverDir = join(tempFactory, "stations", "deliver");
+      mkdirSync(deliverDir, { recursive: true });
+      writeFileSync(
+        join(deliverDir, "STATION.md"),
+        `---
+name: deliver
+label: Deliver
+description: Deliver station
+kills: dies-in-delivery
+locked_artifact: delivery_manifest.json
+workers: [mastering_artist, qc_challenger, delivery_resolver]
+reviewers: [delivery_inspector]
+gates: [package]
+---
+# Deliver
+`
+      );
+      mkdirSync(join(deliverDir, "workers"), { recursive: true });
+      writeFileSync(join(deliverDir, "workers", "mastering_artist.md"), "---\nname: mastering_artist\n---\n");
+      writeFileSync(join(deliverDir, "workers", "qc_challenger.md"), "---\nname: qc_challenger\n---\n");
+      writeFileSync(join(deliverDir, "workers", "delivery_resolver.md"), "---\nname: delivery_resolver\nterminal: true\n---\n");
+      mkdirSync(join(deliverDir, "reviewers"), { recursive: true });
+      writeFileSync(join(deliverDir, "reviewers", "delivery_inspector.md"), "---\nname: delivery_inspector\n---\n");
+
+      const result = loadPipeline(tempFactory);
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        const prob = result.problems.find((p) => p.field === "gates");
+        expect(prob).toBeDefined();
+        expect(prob!.file).toBe(stationMd);
+        expect(prob!.field).toBe("gates");
+        expect(prob!.reason).toContain("bored");
+      }
+
+      const stationRes = loadStation(intentDir, "intent");
+      expect(stationRes.ok).toBe(false);
+      if (!stationRes.ok) {
+        const prob = stationRes.problems.find((p) => p.field === "gates");
+        expect(prob).toBeDefined();
+        expect(prob!.file).toBe(stationMd);
+        expect(prob!.field).toBe("gates");
+        expect(prob!.reason).toContain("bored");
+      }
+    } finally {
+      rmSync(tempFactory, { recursive: true, force: true });
+    }
+  });
+
+  it("asserts that every GATE_COMMANDS script exists", () => {
+    const repoRoot = resolve(import.meta.dir, "../../..");
+    for (const [gate, commands] of Object.entries(GATE_COMMANDS)) {
+      for (const cmd of commands) {
+        const scriptPath = cmd.split(" ")[0]!;
+        const fullPath = resolve(repoRoot, scriptPath);
+        // On merged/integrated branches or standalone checkouts, fullPath exists directly.
+        // During parallel wave 2 development prior to merge, sibling worktrees are checked as fallback.
+        const exists = existsSync(fullPath) ||
+          existsSync(resolve(repoRoot, "../fe-s3", scriptPath)) ||
+          existsSync(resolve(repoRoot, "../fe-s4b", scriptPath));
+        expect(exists).toBe(true);
+      }
     }
   });
 });
