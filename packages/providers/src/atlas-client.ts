@@ -118,6 +118,7 @@ export interface AtlasPollStatus {
 export interface AtlasPollUntilDoneOptions {
   readonly pollIntervalMs?: number | undefined;
   readonly pollTimeoutMs?: number | undefined;
+  readonly endpointId?: string | undefined;
 }
 
 export interface AtlasPollDoneResult {
@@ -296,11 +297,14 @@ export class AtlasClient {
     };
   }
 
-  async calculate(input: AtlasCalculateInput): Promise<AtlasCalculateQuote> {
+  async calculate(
+    input: AtlasCalculateInput,
+    options: { readonly endpointId?: string | undefined } = {},
+  ): Promise<AtlasCalculateQuote> {
     const apiKey = this.getApiKey();
 
     const res = await paidFetch(
-      "atlas.image",
+      options.endpointId ?? "atlas.image",
       `${this.baseUrl}/api/v1/model/calculate`,
       {
         method: "POST",
@@ -450,7 +454,10 @@ export class AtlasClient {
     };
   }
 
-  async poll(predictionIdOrUrl: string): Promise<AtlasPollStatus> {
+  async poll(
+    predictionIdOrUrl: string,
+    options: { readonly endpointId?: string | undefined } = {},
+  ): Promise<AtlasPollStatus> {
     const apiKey = this.getApiKey();
 
     const targetUrl = predictionIdOrUrl.startsWith("http")
@@ -458,7 +465,7 @@ export class AtlasClient {
       : `${this.baseUrl}/api/v1/model/prediction/${encodeURIComponent(predictionIdOrUrl)}`;
 
     const res = await paidFetch(
-      "atlas.image",
+      options.endpointId ?? "atlas.image",
       targetUrl,
       {
         headers: {
@@ -579,7 +586,10 @@ export class AtlasClient {
         await new Promise<void>((resolve) => setTimeout(resolve, pollIntervalMs));
       }
 
-      const status = await this.poll(predictionIdOrUrl);
+      const status = await this.poll(
+        predictionIdOrUrl,
+        options.endpointId !== undefined ? { endpointId: options.endpointId } : {},
+      );
 
       if (status.status === "failed") {
         throw new AtlasError(200, "GENERATION_FAILED", status.error ?? "Atlas generation failed");
