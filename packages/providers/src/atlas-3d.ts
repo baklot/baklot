@@ -5,6 +5,8 @@ import { join } from "node:path";
 import {
   AtlasClient,
   AtlasError,
+  atlasPollTarget,
+  atlasSettledPriceDollars,
   type AtlasClientConfig,
   type AtlasPollDoneResult,
   type AtlasPollStatus,
@@ -179,53 +181,8 @@ export function extractGlbFromZip(zipBytes: Uint8Array): Uint8Array {
   } finally {
     try {
       rmSync(dir, { recursive: true, force: true });
-    } catch {}
+    } catch { }
   }
-}
-
-function extractPollUrl(rawResponse: unknown, fallbackId: string): string {
-  if (rawResponse && typeof rawResponse === "object") {
-    if ("data" in rawResponse && rawResponse.data && typeof rawResponse.data === "object") {
-      const dataObj = rawResponse.data;
-      if ("urls" in dataObj && dataObj.urls && typeof dataObj.urls === "object") {
-        const urlsObj = dataObj.urls;
-        if ("get" in urlsObj && typeof urlsObj.get === "string" && urlsObj.get.length > 0) {
-          return urlsObj.get;
-        }
-      }
-    }
-    if ("urls" in rawResponse && rawResponse.urls && typeof rawResponse.urls === "object") {
-      const urlsObj = rawResponse.urls;
-      if ("get" in urlsObj && typeof urlsObj.get === "string" && urlsObj.get.length > 0) {
-        return urlsObj.get;
-      }
-    }
-  }
-  return fallbackId;
-}
-
-function extractPriceFromResponse(rawResponse: unknown, fallbackPrice: number): number {
-  if (
-    rawResponse &&
-    typeof rawResponse === "object" &&
-    "data" in rawResponse &&
-    rawResponse.data &&
-    typeof rawResponse.data === "object"
-  ) {
-    const dataObj = rawResponse.data;
-    if ("price" in dataObj && dataObj.price !== undefined) {
-      const p =
-        typeof dataObj.price === "string"
-          ? parseFloat(dataObj.price)
-          : typeof dataObj.price === "number"
-            ? dataObj.price
-            : NaN;
-      if (Number.isFinite(p) && p >= 0) {
-        return p;
-      }
-    }
-  }
-  return fallbackPrice;
 }
 
 export class Atlas3DClient {
@@ -239,8 +196,8 @@ export class Atlas3DClient {
 
   async submit(input: Atlas3DInput): Promise<Atlas3DSubmitResult> {
     const payload = buildAtlas3DPayload(input);
-    const submitRes = await this.client.submit("/api/v1/model/generateImage", payload);
-    const pollUrl = extractPollUrl(submitRes.rawResponse, submitRes.predictionId);
+    const submitRes = await this.client.submit("/api/v1/model/generateImage", payload, { endpointId: "atlas.3d" });
+    const pollUrl = atlasPollTarget(submitRes.rawResponse, submitRes.predictionId);
 
     return {
       predictionId: submitRes.predictionId,
@@ -299,10 +256,7 @@ export class Atlas3DClient {
     }
 
     // Parse cost
-    const costDollars = extractPriceFromResponse(
-      done.rawResponse,
-      RECORDED_ATLAS_3D_PRICES[input.model] ?? 0.02,
-    );
+    const costDollars = atlasSettledPriceDollars(done.rawResponse) ?? RECORDED_ATLAS_3D_PRICES[input.model] ?? 0.02;
 
     return {
       predictionId: done.predictionId,

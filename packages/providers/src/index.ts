@@ -159,6 +159,13 @@ export {
 } from "./fal.ts";
 
 export {
+  AtlasImageGenerator,
+  ATLAS_IMAGE_DESCRIPTOR,
+  ATLAS_IMAGE_PREFIX,
+  type AtlasImageConfig,
+} from "./atlas-image.ts";
+
+export {
   OpenAIImageGenerator,
   OPENAI_IMAGE_DESCRIPTOR,
   OpenAIImageError,

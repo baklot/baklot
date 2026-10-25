@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { KieError, KieVideoGenerator, kieVideoMaxCostCents } from "../src/kie.ts";
+import { enterSpendGrant, SpendRefused } from "../../core/src/spend-authority.ts";
 import type { GenerationRequest } from "../../core/src/ports.ts";
 import type { ShotContract, ShotId, SceneId } from "../../core/src/domain.ts";
 
@@ -26,7 +27,7 @@ type FetchHandler = (input: RequestInfo | URL, init?: RequestInit) => Promise<Re
 function createMockFetch(handler: FetchHandler): typeof fetch {
   const fn = (input: RequestInfo | URL, init?: RequestInit) => handler(input, init);
   return Object.assign(fn, {
-    preconnect: () => {},
+    preconnect: () => { },
   });
 }
 
@@ -53,6 +54,24 @@ describe("KieVideoGenerator", () => {
     // Unverified/unknown model falls back to conservative 5-second floor
     expect(generator.maxShotSeconds("unknown-future-model")).toBe(5);
   });
+  it("asserts that a call outside grantTestSpend throws SpendRefused", async () => {
+    enterSpendGrant(undefined);
+    const generator = new KieVideoGenerator({ apiKey: "test-key" });
+    const req: GenerationRequest = {
+      shot: makeMockContract("S01"),
+      prompt: "test",
+      negativePrompt: "",
+      referenceImages: [],
+      frames: 120,
+      fps: 24,
+      width: 1920,
+      height: 1080,
+      seed: 777,
+      settings: {},
+    };
+    await expect(generator.submit("kling/v2-text-to-video", req, "idemp-no-grant")).rejects.toBeInstanceOf(SpendRefused);
+  });
+
 
   it("constructs valid submit requests conforming to KIE.ai OpenAPI schema", async () => {
     let capturedUrl = "";
