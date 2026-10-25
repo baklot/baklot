@@ -8,6 +8,7 @@ import {
   type StationSpec,
   validatePassLoop,
 } from "./schema.ts";
+import { DECLARED_GATES, isDeclaredGate } from "./gates.ts";
 
 /**
  * Pipeline problem describing why a factory or station failed validation.
@@ -300,7 +301,28 @@ export function loadStation(
   // Extract optional/defaulted arrays
   const inputs = Array.isArray(data["inputs"]) ? data["inputs"].map(String) : [];
   const reviewers = Array.isArray(data["reviewers"]) ? data["reviewers"].map(String) : [];
-  const gates = Array.isArray(data["gates"]) ? data["gates"].map(String) : [];
+  const gatesRaw = data["gates"];
+  let gates: string[] = [];
+  if (gatesRaw !== undefined) {
+    if (!Array.isArray(gatesRaw)) {
+      problems.push({
+        file: stationMdPath,
+        field: "gates",
+        reason: "Field 'gates' must be an array of gate names",
+      });
+    } else {
+      gates = gatesRaw.map(String);
+      for (const gate of gates) {
+        if (!isDeclaredGate(gate)) {
+          problems.push({
+            file: stationMdPath,
+            field: "gates",
+            reason: `Undeclared gate '${gate}'. Supported gates: ${DECLARED_GATES.join(", ")}`,
+          });
+        }
+      }
+    }
+  }
 
   if (data["explorers"] !== undefined) {
     problems.push({
