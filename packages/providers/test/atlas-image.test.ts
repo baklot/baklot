@@ -1,6 +1,11 @@
-import { describe, expect, it } from "bun:test";
+import { beforeEach, describe, expect, it } from "bun:test";
+import { enterSpendGrant, grantTestSpend } from "../../core/src/spend-authority.ts";
 import { AtlasError } from "../src/atlas-client.ts";
 import { AtlasImageGenerator, ATLAS_IMAGE_DESCRIPTOR, createDefaultRegistry } from "../src/index.ts";
+
+beforeEach(() => {
+  enterSpendGrant(grantTestSpend());
+});
 
 interface WireCall {
   readonly url: string;

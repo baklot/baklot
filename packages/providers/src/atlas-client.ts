@@ -10,6 +10,7 @@ import {
   resolveCredential,
   type ResolveCredentialOptions,
 } from "./credentials.ts";
+import { paidFetch } from "../../core/src/spend-authority.ts";
 
 export type FetchFn = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
@@ -93,6 +94,7 @@ export interface AtlasCalculateQuote extends AtlasQuoteResult {
 
 export interface AtlasSubmitOptions {
   readonly idempotencyKey?: string | undefined;
+  readonly endpointId?: string | undefined;
 }
 
 export interface AtlasSubmitResult {
@@ -239,20 +241,25 @@ export class AtlasClient {
     const formData = new FormData();
     formData.append("file", blob, filename);
 
-    const res = await this.fetchFn(`${this.baseUrl}/api/v1/model/uploadMedia`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
+    const res = await paidFetch(
+      "atlas.upload",
+      `${this.baseUrl}/api/v1/model/uploadMedia`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: formData,
       },
-      body: formData,
-    });
+      this.fetchFn
+    );
 
     const text = await res.text();
     if (!res.ok) {
       let parsed: Record<string, unknown> | undefined;
       try {
         parsed = JSON.parse(text) as Record<string, unknown>;
-      } catch {}
+      } catch { }
       const code = (parsed?.code as number | string | undefined) ?? res.status;
       const msg = (parsed?.msg as string | undefined) ?? (parsed?.message as string | undefined) ?? text;
       throw new AtlasError(res.status, code, msg, text);
@@ -292,21 +299,26 @@ export class AtlasClient {
   async calculate(input: AtlasCalculateInput): Promise<AtlasCalculateQuote> {
     const apiKey = this.getApiKey();
 
-    const res = await this.fetchFn(`${this.baseUrl}/api/v1/model/calculate`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        "Content-Type": "application/json",
+    const res = await paidFetch(
+      "atlas.image",
+      `${this.baseUrl}/api/v1/model/calculate`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(input),
       },
-      body: JSON.stringify(input),
-    });
+      this.fetchFn
+    );
 
     const text = await res.text();
     if (!res.ok) {
       let parsed: Record<string, unknown> | undefined;
       try {
         parsed = JSON.parse(text) as Record<string, unknown>;
-      } catch {}
+      } catch { }
       const code = (parsed?.code as number | string | undefined) ?? res.status;
       const msg = (parsed?.msg as string | undefined) ?? (parsed?.message as string | undefined) ?? text;
       throw new AtlasError(res.status, code, msg, text);
@@ -386,18 +398,23 @@ export class AtlasClient {
       ? endpoint
       : `${this.baseUrl}${endpoint.startsWith("/") ? "" : "/"}${endpoint}`;
 
-    const res = await this.fetchFn(targetUrl, {
-      method: "POST",
-      headers,
-      body: JSON.stringify(body),
-    });
+    const res = await paidFetch(
+      options.endpointId ?? "atlas.image",
+      targetUrl,
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify(body),
+      },
+      this.fetchFn
+    );
 
     const text = await res.text();
     if (!res.ok) {
       let parsed: Record<string, unknown> | undefined;
       try {
         parsed = JSON.parse(text) as Record<string, unknown>;
-      } catch {}
+      } catch { }
       const code = (parsed?.code as number | string | undefined) ?? res.status;
       const msg = (parsed?.msg as string | undefined) ?? (parsed?.message as string | undefined) ?? text;
       throw new AtlasError(res.status, code, msg, text);
@@ -440,18 +457,23 @@ export class AtlasClient {
       ? predictionIdOrUrl
       : `${this.baseUrl}/api/v1/model/prediction/${encodeURIComponent(predictionIdOrUrl)}`;
 
-    const res = await this.fetchFn(targetUrl, {
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
+    const res = await paidFetch(
+      "atlas.image",
+      targetUrl,
+      {
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+        },
       },
-    });
+      this.fetchFn
+    );
 
     const text = await res.text();
     if (!res.ok) {
       let parsed: Record<string, unknown> | undefined;
       try {
         parsed = JSON.parse(text) as Record<string, unknown>;
-      } catch {}
+      } catch { }
       const code = (parsed?.code as number | string | undefined) ?? res.status;
       const msg = (parsed?.msg as string | undefined) ?? (parsed?.message as string | undefined) ?? text;
       throw new AtlasError(res.status, code, msg, text);
@@ -591,11 +613,16 @@ export class AtlasClient {
   async getBalance(): Promise<AtlasBalanceInfo> {
     const apiKey = this.getApiKey();
 
-    const res = await this.fetchFn(`${this.baseUrl}/public/v1/balance`, {
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
+    const res = await paidFetch(
+      "atlas.balance",
+      `${this.baseUrl}/public/v1/balance`,
+      {
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+        },
       },
-    });
+      this.fetchFn
+    );
 
     const text = await res.text();
     if (!res.ok) {
