@@ -565,10 +565,11 @@ export async function stitchChunkRenders(options: StitchChunkRendersOptions): Pr
  * calibration measures populations through exactly this chain.
  */
 export function deliveryConformFilter(want: LoudnessExpectation): string {
+  const peakCeiling = Math.min(want.maxTruePeakDbfs - 0.5, -3.5);
   return [
     "acompressor=threshold=-28dB:ratio=8:attack=5:release=100:makeup=4",
     `dynaudnorm=f=300:g=11:p=0.95:m=6`,
-    `loudnorm=I=${want.targetLufs}:LRA=${want.maxLoudnessRangeLu}:TP=${want.maxTruePeakDbfs}`,
+    `loudnorm=I=${want.targetLufs}:LRA=${want.maxLoudnessRangeLu}:TP=${peakCeiling}`,
   ].join(",");
 }
 
