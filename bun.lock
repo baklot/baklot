@@ -118,7 +118,7 @@
       "dependencies": {
         "@backlot/core": "workspace:*",
         "@backlot/shotgrammar": "workspace:*",
-        "relic-mcp": "0.13.0",
+        "relic-mcp": "0.14.0",
       },
     },
     "packages/lipsync": {
@@ -708,7 +708,7 @@
 
     "recast": ["recast@0.23.21", "", { "dependencies": { "ast-types": "^0.16.1", "esprima": "~4.0.0", "source-map": "~0.6.1", "tiny-invariant": "^1.3.3", "tslib": "^2.0.1" } }, "sha512-mFAyJq9vUbSTARLZUvAEf1z3YxlvAwswbmxMx2mPA/MSm4KmpwvwvhsH/NIrZhyOuwD60Lzyw2qh83uCbgTPYw=="],
 
-    "relic-mcp": ["relic-mcp@0.13.0", "", { "bin": { "relic-mcp": "dist/relic-mcp.js" } }, "sha512-rBVHjM1xc5YkRu5ZdGYZBkEeTkY+xR0KMIcAnwzFO0SW53H7B3AiOmdarCRU0pezyTRw8qBD0WRF2vhS5v9Tjg=="],
+    "relic-mcp": ["relic-mcp@0.14.0", "", { "bin": { "relic-mcp": "dist/relic-mcp.js" } }, "sha512-Qr73Cidr2l8J2t0Y/ld5X0UY1F8kXTyCujnTkPVpM0vk7w0MXCoxZyQxzKyzhSdKS42Qi0ViTujOGZT4pVRdIg=="],
 
     "remotion": ["remotion@4.0.522", "", { "peerDependencies": { "react": ">=16.8.0", "react-dom": ">=16.8.0" } }, "sha512-f80OmFU4xUE2iTj/kcFSmb63+p5jbYXJ31qUEy/yQKZYKoVW2gMvAwDSDvUjsJKSRehfe5TG+EvHvZ+UGog1Jg=="],
 
