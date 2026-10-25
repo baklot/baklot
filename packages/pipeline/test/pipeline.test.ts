@@ -43,12 +43,26 @@ describe("pipeline loader and schema", () => {
   });
 
   it("derives required gates from station frontmatter", () => {
-    expect(requiredGates("intent")).toEqual(["plan", "board", "panel", "greenlight"]);
+    expect(requiredGates("intent")).toEqual([
+      "plan",
+      "board",
+      "panel",
+      "greenlight",
+      "animatic",
+      "screening",
+    ]);
     expect(requiredGates("produce")).toEqual(["technical", "review", "assembly"]);
     expect(requiredGates("deliver")).toEqual(["package"]);
 
     const map = stationGatesMap();
-    expect(map["intent"]).toEqual(["plan", "board", "panel", "greenlight"]);
+    expect(map["intent"]).toEqual([
+      "plan",
+      "board",
+      "panel",
+      "greenlight",
+      "animatic",
+      "screening",
+    ]);
     expect(map["produce"]).toEqual(["technical", "review", "assembly"]);
     expect(map["deliver"]).toEqual(["package"]);
   });
