@@ -5,6 +5,7 @@ import {
   type Submission,
   type VideoGenerator,
 } from "../../core/src/ports.ts";
+import { paidFetch } from "../../core/src/spend-authority.ts";
 import { ReplicateError } from "./replicate.ts";
 import {
   ModelUnavailableError,
@@ -279,14 +280,19 @@ export class ReplicateVideoGenerator implements VideoGenerator {
     const endpoint = version ? `${this.baseUrl}/predictions` : `${this.baseUrl}/models/${model}/predictions`;
     const bodyPayload = version ? { version, input } : { input };
 
-    const res = await this.fetchFn(endpoint, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${token}`,
-        "Content-Type": "application/json",
+    const res = await paidFetch(
+      "replicate.video",
+      endpoint,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(bodyPayload),
       },
-      body: JSON.stringify(bodyPayload),
-    });
+      this.fetchFn
+    );
 
     if (!res.ok) {
       const text = await res.text();
@@ -331,11 +337,16 @@ export class ReplicateVideoGenerator implements VideoGenerator {
     const predictionId = parts[1]!;
     const endpoint = `${this.baseUrl}/predictions/${predictionId}`;
 
-    const res = await this.fetchFn(endpoint, {
-      headers: {
-        Authorization: `Bearer ${token}`,
+    const res = await paidFetch(
+      "replicate.video",
+      endpoint,
+      {
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
       },
-    });
+      this.fetchFn
+    );
 
     if (res.status === 404) {
       return {
@@ -426,12 +437,17 @@ export class ReplicateVideoGenerator implements VideoGenerator {
     const endpoint = `${this.baseUrl}/predictions/${predictionId}/cancel`;
 
     try {
-      await this.fetchFn(endpoint, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${token}`,
+      await paidFetch(
+        "replicate.video",
+        endpoint,
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${token}`,
+          },
         },
-      });
+        this.fetchFn
+      );
     } catch {
       // Best-effort cancellation
     }

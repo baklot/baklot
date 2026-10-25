@@ -3,6 +3,26 @@ import { resolve } from "node:path";
 import { loadPipeline } from "./load.ts";
 import type { PipelineSpec, StationSlug } from "./schema.ts";
 
+export const GATE_COMMANDS: Readonly<Record<string, readonly string[]>> = {
+  plan: [
+    "packages/cli/src/verbs/gate.ts plan",
+    "packages/cli/src/essay-film/run.ts plan",
+  ],
+  board: ["packages/cli/src/essay-film/run.ts board"],
+  panel: ["packages/cli/src/essay-film/panel.ts check"],
+  greenlight: ["packages/cli/src/essay-film/greenlight.ts"],
+  technical: ["packages/cli/src/verbs/gate.ts technical"],
+  review: ["packages/cli/src/verbs/gate.ts review"],
+  assembly: ["packages/cli/src/verbs/gate.ts assembly"],
+  package: ["packages/cli/src/verbs/gate.ts package"],
+} as const;
+
+export const DECLARED_GATES = Object.keys(GATE_COMMANDS) as readonly string[];
+
+export function isDeclaredGate(gate: string): boolean {
+  return Object.prototype.hasOwnProperty.call(GATE_COMMANDS, gate);
+}
+
 let cachedDefaultSpec: PipelineSpec | null = null;
 
 export function resolveDefaultFactoryDir(): string {

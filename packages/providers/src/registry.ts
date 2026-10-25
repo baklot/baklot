@@ -19,6 +19,7 @@ import {
   FIXTURE_IMAGE_DESCRIPTOR,
   FixtureImageGenerator,
 } from "./fixture.ts";
+import { AtlasImageGenerator, ATLAS_IMAGE_DESCRIPTOR } from "./atlas-image.ts";
 import { FalFluxImageGenerator, FAL_FLUX_DESCRIPTOR } from "./fal.ts";
 import { OpenAIImageGenerator, OPENAI_IMAGE_DESCRIPTOR } from "./openai-image.ts";
 import { ReplicateFluxImageGenerator, REPLICATE_FLUX_DESCRIPTOR } from "./replicate.ts";
@@ -626,6 +627,7 @@ export function createDefaultRegistry(defaults: RegistryDefaults = {}): Provider
   registry.registerProvider(FAL_FLUX_DESCRIPTOR, new FalFluxImageGenerator());
   registry.registerProvider(OPENAI_IMAGE_DESCRIPTOR, new OpenAIImageGenerator());
   registry.registerProvider(REPLICATE_FLUX_DESCRIPTOR, new ReplicateFluxImageGenerator());
+  registry.registerProvider(ATLAS_IMAGE_DESCRIPTOR, new AtlasImageGenerator());
 
   // 7. User overrides and custom providers
   if (defaults.providers) {

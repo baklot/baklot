@@ -37,6 +37,7 @@ import type {
   RemotionCaptionSpec,
   SoundEffectSpec,
 } from "./remotion/types.ts";
+import { validateComposedShot } from "./remotion/compositions.tsx";
 import type { Timeline, TimelineNarrationPlacement, TimelineShotPlacement } from "./timeline.ts";
 import {
   createTimelineBundle,
@@ -774,6 +775,7 @@ export class RemotionAssembler implements Assembler {
     const stale: ShotId[] = [];
 
     for (const shot of req.shots) {
+      if (shot.renderKind === "composed") continue;
       const stored = await this.store.get(shot.digest);
       if (!stored) {
         missing.push(shot.shotId);
@@ -784,6 +786,11 @@ export class RemotionAssembler implements Assembler {
       const isFresh = await this.store.verify(shot.digest);
       if (!isFresh) {
         stale.push(shot.shotId);
+      }
+    }
+    for (const shot of req.shots) {
+      if (shot.renderKind === "composed") {
+        validateComposedShot(shot.shotId, shot.compositionId, shot.props);
       }
     }
 
@@ -867,34 +874,51 @@ export class RemotionAssembler implements Assembler {
     if (this.options.timeline) {
       for (const sp of this.options.timeline.shots) {
         const reqShot = req.shots.find((s) => s.shotId === sp.shotId);
+        if (sp.renderKind === "composed") {
+          placements.push({
+            shotId: sp.shotId,
+            timelineStartFrame: sp.timelineStartFrame,
+            inFrame: 0,
+            outFrame: sp.durationInFrames,
+            durationInFrames: sp.durationInFrames,
+          });
+          continue;
+        }
         placements.push({
           ...sp,
           durationInFrames: sp.durationInFrames,
-          native: sp.nativeSpeech ?? reqShot?.nativeSpeech,
+          native: sp.nativeSpeech ?? (reqShot?.renderKind !== "composed" ? reqShot?.nativeSpeech : undefined),
         });
       }
     } else {
       let runningStart = 0;
       for (const shot of req.shots) {
-        const durationInFrames = Math.max(1, shot.outFrame - shot.inFrame);
+        const durationInFrames = shot.renderKind === "composed"
+          ? shot.durationInFrames
+          : Math.max(1, shot.outFrame - shot.inFrame);
         placements.push({
-          ...shot,
+          shotId: shot.shotId,
           timelineStartFrame: runningStart,
+          inFrame: shot.renderKind === "composed" ? 0 : shot.inFrame,
+          outFrame: shot.renderKind === "composed" ? durationInFrames : shot.outFrame,
           durationInFrames,
-          native: shot.nativeSpeech,
+          native: shot.renderKind === "composed" ? undefined : shot.nativeSpeech,
         });
         runningStart += durationInFrames;
       }
     }
 
-    const resolvedNative = new Map<ShotId, NonNullable<TimelineShotPlacement["nativeSpeech"]>>();
+    const resolvedNative = new Map<
+      ShotId,
+      NativeSpeech & { readonly fromFrame: number; readonly toFrame: number; readonly volume: number }
+    >();
     for (const p of placements) {
       if (!p.native) continue;
       const window = resolveNativeSpeechWindow(p.shotId, p.native, p.inFrame, p.inFrame + p.durationInFrames);
       resolvedNative.set(p.shotId, { speakerId: p.native.speakerId, text: p.native.text, ...window });
     }
     for (const shot of req.shots) {
-      if (shot.nativeSpeech && !resolvedNative.has(shot.shotId)) {
+      if (shot.renderKind !== "composed" && shot.nativeSpeech && !resolvedNative.has(shot.shotId)) {
         throw new Error(`nativeSpeech shot '${shot.shotId}' has no placement on the timeline`);
       }
     }
@@ -974,6 +998,7 @@ export class RemotionAssembler implements Assembler {
       timeline = {
         ...this.options.timeline,
         shots: this.options.timeline.shots.map((sp) => {
+          if (sp.renderKind === "composed") return sp;
           const native = resolvedNative.get(sp.shotId);
           return native ? { ...sp, nativeSpeech: native } : sp;
         }),
@@ -982,7 +1007,24 @@ export class RemotionAssembler implements Assembler {
       const shotPlacements: TimelineShotPlacement[] = [];
       let runningStart = 0;
       for (const shot of req.shots) {
-        const duration = Math.max(1, shot.outFrame - shot.inFrame);
+        const duration = shot.renderKind === "composed"
+          ? shot.durationInFrames
+          : Math.max(1, shot.outFrame - shot.inFrame);
+        if (shot.renderKind === "composed") {
+          shotPlacements.push({
+            renderKind: "composed",
+            shotId: shot.shotId,
+            compositionId: shot.compositionId,
+            props: shot.props,
+            timelineStartFrame: runningStart,
+            timelineEndFrame: runningStart + duration,
+            durationInFrames: duration,
+            inFrame: 0,
+            outFrame: duration,
+            incomingDissolveFrames: 0,
+            outgoingDissolveFrames: 0,
+          });
+        } else {
         shotPlacements.push({
           shotId: shot.shotId,
           digest: shot.digest,
@@ -995,6 +1037,7 @@ export class RemotionAssembler implements Assembler {
           outgoingDissolveFrames: 0,
           ...(resolvedNative.has(shot.shotId) ? { nativeSpeech: resolvedNative.get(shot.shotId) } : {}),
         });
+        }
         runningStart += duration;
       }
       const narrationPlacements: TimelineNarrationPlacement[] = [];
@@ -1065,11 +1108,28 @@ export class RemotionAssembler implements Assembler {
       });
     };
 
-    const resolvedShots = [];
+    const resolvedShots: ResolvedAssembly["shots"][number][] = [];
     for (const sp of timeline.shots) {
+      if (sp.renderKind === "composed") {
+        if (!sp.compositionId || sp.props === undefined) {
+          throw new Error(`Composed shot '${sp.shotId}' is missing its composition declaration`);
+        }
+        resolvedShots.push({
+          renderKind: "composed",
+          shotId: sp.shotId,
+          compositionId: sp.compositionId,
+          props: sp.props,
+          timelineStartFrame: sp.timelineStartFrame,
+          durationInFrames: sp.durationInFrames,
+          incomingDissolveFrames: sp.incomingDissolveFrames,
+          outgoingDissolveFrames: sp.outgoingDissolveFrames,
+        });
+        continue;
+      }
       if (!sp.digest) throw new Error(`shot '${sp.shotId}' has no media digest`);
       await pushMedia(sp.digest, "shot", { shotId: sp.shotId });
       resolvedShots.push({
+        renderKind: "media",
         shotId: sp.shotId,
         digest: sp.digest,
         inFrame: sp.inFrame,
@@ -1389,6 +1449,7 @@ function speechFromReopened(assembly: ResolvedAssembly): {
     speech.push({ ...span, startFrame, endFrame });
   };
   for (const shot of assembly.timeline.shots) {
+    if (shot.renderKind === "composed") continue;
     const native = shot.nativeSpeech;
     if (!native) continue;
     pushAudible({
@@ -1463,6 +1524,7 @@ async function executeBundleRender(request: BundleRenderRequest): Promise<Bundle
 
   const shotMediaMap: Record<string, string> = {};
   for (const shot of assembly.timeline.shots) {
+    if (shot.renderKind === "composed") continue;
     if (!shot.digest) throw new Error(`reopened shot '${shot.shotId}' has no media digest`);
     shotMediaMap[shot.shotId] = mediaPathFor(assembly, shot.digest);
   }

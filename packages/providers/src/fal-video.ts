@@ -5,6 +5,7 @@ import {
   type Submission,
   type VideoGenerator,
 } from "../../core/src/ports.ts";
+import { paidFetch } from "../../core/src/spend-authority.ts";
 import { FalError } from "./fal.ts";
 import {
   ModelUnavailableError,
@@ -345,14 +346,19 @@ export class FalVideoGenerator implements VideoGenerator {
     }
 
     const endpoint = `${this.baseUrl}/${model}`;
-    const res = await this.fetchFn(endpoint, {
-      method: "POST",
-      headers: {
-        Authorization: `Key ${key}`,
-        "Content-Type": "application/json",
+    const res = await paidFetch(
+      "fal.video",
+      endpoint,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Key ${key}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(payload),
       },
-      body: JSON.stringify(payload),
-    });
+      this.fetchFn
+    );
 
     if (!res.ok) {
       const text = await res.text();
@@ -404,11 +410,16 @@ export class FalVideoGenerator implements VideoGenerator {
     const requestId = parts[parts.length - 1]!;
 
     const statusUrl = `${this.baseUrl}/${model}/requests/${requestId}/status`;
-    const statusRes = await this.fetchFn(statusUrl, {
-      headers: {
-        Authorization: `Key ${key}`,
+    const statusRes = await paidFetch(
+      "fal.video",
+      statusUrl,
+      {
+        headers: {
+          Authorization: `Key ${key}`,
+        },
       },
-    });
+      this.fetchFn
+    );
 
     if (statusRes.status === 404) {
       return {
@@ -446,11 +457,16 @@ export class FalVideoGenerator implements VideoGenerator {
 
     if (statusData.status === "COMPLETED") {
       const responseUrl = `${this.baseUrl}/${model}/requests/${requestId}`;
-      const respRes = await this.fetchFn(responseUrl, {
-        headers: {
-          Authorization: `Key ${key}`,
+      const respRes = await paidFetch(
+        "fal.video",
+        responseUrl,
+        {
+          headers: {
+            Authorization: `Key ${key}`,
+          },
         },
-      });
+        this.fetchFn
+      );
 
       if (!respRes.ok) {
         const text = await respRes.text();
