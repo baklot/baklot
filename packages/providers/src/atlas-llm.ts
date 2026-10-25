@@ -268,7 +268,11 @@ export class AtlasLlmClient implements LlmClient {
       body.temperature = request.temperature;
     }
     if (request.maxTokens !== undefined) {
-      body.max_tokens = request.maxTokens;
+      if (request.model.includes("gemini-3") || request.model.includes("preview")) {
+        body.max_tokens = Math.max(request.maxTokens, 3000);
+      } else {
+        body.max_tokens = request.maxTokens;
+      }
     }
 
     let responseText = "";
