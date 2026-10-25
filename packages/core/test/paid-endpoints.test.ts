@@ -175,6 +175,24 @@ export function scanRuleG(files: readonly string[], paidHosts: readonly string[]
   return violations;
 }
 
+export function scanRuleH(files: readonly string[]): string[] {
+  const violations: string[] = [];
+  for (const f of files) {
+    if (!f.endsWith(".ts") && !f.endsWith(".tsx")) continue;
+    const rel = path.relative(repoRoot, f);
+    if (rel === "packages/core/src/spend-authority.ts") continue;
+
+    const content = fs.readFileSync(f, "utf8");
+    if (content.includes("grantAnimaticScoreSpend(")) {
+      const isAllowed = rel.includes("essay-film/run.ts") || (rel.includes(".test.") && !rel.includes(".live.test."));
+      if (!isAllowed) {
+        violations.push(rel);
+      }
+    }
+  }
+  return violations;
+}
+
 describe("Paid Endpoints and Static Spend Authority Scan", () => {
   const allRepoFiles = [
     ...walkFiles(path.join(repoRoot, "packages")),
@@ -235,7 +253,7 @@ describe("Paid Endpoints and Static Spend Authority Scan", () => {
     });
   });
 
-  describe("Scan Rules (a)-(g)", () => {
+  describe("Scan Rules (a)-(h)", () => {
     it("Rule (a): A paid host can appear in non-test source or a *.live.test.ts only in files that use paidFetch", () => {
       const violations = scanRuleA(allRepoFiles, paidHosts);
       expect(violations).toEqual([]);
@@ -268,6 +286,11 @@ describe("Paid Endpoints and Static Spend Authority Scan", () => {
 
     it("Rule (g): .sh and .py files contain no paid host", () => {
       const violations = scanRuleG(allRepoFiles, paidHosts);
+      expect(violations).toEqual([]);
+    });
+
+    it("Rule (h): grantAnimaticScoreSpend( appears only in essay-film/run.ts and in non-live tests", () => {
+      const violations = scanRuleH(allRepoFiles);
       expect(violations).toEqual([]);
     });
   });
@@ -360,6 +383,19 @@ describe("Paid Endpoints and Static Spend Authority Scan", () => {
       try {
         fs.writeFileSync(mockFile, "curl https://api.kie.ai/v1/jobs\n", "utf8");
         const violations = scanRuleG([mockFile], ["api.kie.ai"]);
+        expect(violations.length).toBeGreaterThan(0);
+      } finally {
+        fs.rmSync(mockDir, { recursive: true, force: true });
+      }
+    });
+
+    it("Rule (h) discriminates when grantAnimaticScoreSpend appears in an unauthorized non-test file", () => {
+      const mockDir = path.join(repoRoot, "packages/core/test/fixtures/planted-h");
+      fs.mkdirSync(mockDir, { recursive: true });
+      const mockFile = path.join(mockDir, "unauthorized-worker.ts");
+      try {
+        fs.writeFileSync(mockFile, "grantAnimaticScoreSpend(lock, 100);\n", "utf8");
+        const violations = scanRuleH([mockFile]);
         expect(violations.length).toBeGreaterThan(0);
       } finally {
         fs.rmSync(mockDir, { recursive: true, force: true });
