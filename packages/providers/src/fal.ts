@@ -1,5 +1,6 @@
 import type { ImageGenerator, ImageRequest, ImageResult } from "./image.ts";
 import type { ProviderDescriptor } from "./registry.ts";
+import { paidFetch } from "../../core/src/spend-authority.ts";
 
 export class FalError extends Error {
   readonly status: number;
@@ -112,14 +113,19 @@ export class FalFluxImageGenerator implements ImageGenerator {
     let response: Response;
     let responseText = "";
     try {
-      response = await this.fetchFn(url, {
-        method: "POST",
-        headers: {
-          Authorization: `Key ${key}`,
-          "Content-Type": "application/json",
+      response = await paidFetch(
+        "fal.flux",
+        url,
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Key ${key}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify(body),
         },
-        body: JSON.stringify(body),
-      });
+        this.fetchFn
+      );
       responseText = await response.text();
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);

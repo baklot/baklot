@@ -181,7 +181,7 @@ export function extractGlbFromZip(zipBytes: Uint8Array): Uint8Array {
   } finally {
     try {
       rmSync(dir, { recursive: true, force: true });
-    } catch {}
+    } catch { }
   }
 }
 
@@ -196,7 +196,7 @@ export class Atlas3DClient {
 
   async submit(input: Atlas3DInput): Promise<Atlas3DSubmitResult> {
     const payload = buildAtlas3DPayload(input);
-    const submitRes = await this.client.submit("/api/v1/model/generateImage", payload);
+    const submitRes = await this.client.submit("/api/v1/model/generateImage", payload, { endpointId: "atlas.3d" });
     const pollUrl = atlasPollTarget(submitRes.rawResponse, submitRes.predictionId);
 
     return {

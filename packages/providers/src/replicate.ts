@@ -4,6 +4,7 @@ import type {
   SpeechGenerator,
   SpeechRequest,
 } from "../../core/src/ports.ts";
+import { paidFetch } from "../../core/src/spend-authority.ts";
 import type {
   ImageGenerator,
   ImageRequest,
@@ -187,7 +188,7 @@ export class ReplicateSpeechGenerator implements SpeechGenerator {
   private async runPrediction(model: string, input: Record<string, unknown>): Promise<ReplicatePrediction> {
     const version = REPLICATE_MODEL_VERSIONS[model] ?? model;
     const createUrl = `${this.baseUrl}/predictions`;
-    const res = await fetch(createUrl, {
+    const res = await paidFetch("replicate.speech", createUrl, {
       method: "POST",
       headers: {
         Authorization: `Bearer ${this.apiKey}`,
@@ -223,7 +224,7 @@ export class ReplicateSpeechGenerator implements SpeechGenerator {
         await promise;
       }
 
-      const pollRes = await fetch(pollUrl, {
+      const pollRes = await paidFetch("replicate.speech", pollUrl, {
         headers: {
           Authorization: `Bearer ${this.apiKey}`,
         },
@@ -321,7 +322,7 @@ export class ReplicateMusicGenerator implements MusicGenerator {
   private async runPrediction(model: string, input: Record<string, unknown>): Promise<ReplicatePrediction> {
     const version = REPLICATE_MODEL_VERSIONS[model] ?? model;
     const createUrl = `${this.baseUrl}/predictions`;
-    const res = await fetch(createUrl, {
+    const res = await paidFetch("replicate.music", createUrl, {
       method: "POST",
       headers: {
         Authorization: `Bearer ${this.apiKey}`,
@@ -357,7 +358,7 @@ export class ReplicateMusicGenerator implements MusicGenerator {
         await promise;
       }
 
-      const pollRes = await fetch(pollUrl, {
+      const pollRes = await paidFetch("replicate.music", pollUrl, {
         headers: {
           Authorization: `Bearer ${this.apiKey}`,
         },
@@ -465,15 +466,20 @@ export class ReplicateFluxImageGenerator implements ImageGenerator {
     let response: Response;
     let responseText = "";
     try {
-      response = await this.fetchFn(url, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${key}`,
-          "Content-Type": "application/json",
-          Prefer: "wait",
+      response = await paidFetch(
+        "replicate.flux",
+        url,
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${key}`,
+            "Content-Type": "application/json",
+            Prefer: "wait",
+          },
+          body: JSON.stringify({ input }),
         },
-        body: JSON.stringify({ input }),
-      });
+        this.fetchFn
+      );
       responseText = await response.text();
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -519,9 +525,9 @@ export class ReplicateFluxImageGenerator implements ImageGenerator {
       await promise;
 
       const pollUrl = prediction.urls?.get ?? `${this.baseUrl}/predictions/${prediction.id}`;
-      const pollRes = await this.fetchFn(pollUrl, {
+      const pollRes = await paidFetch("replicate.flux", pollUrl, {
         headers: { Authorization: `Bearer ${key}` },
-      });
+      }, this.fetchFn);
       const pollText = await pollRes.text();
       if (!pollRes.ok) {
         throw new ReplicateError(pollRes.status, "POLL_ERROR", pollText, pollText);
