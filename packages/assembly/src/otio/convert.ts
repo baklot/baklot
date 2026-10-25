@@ -1074,6 +1074,7 @@ type DecodedShot =
     readonly durationInFrames: number;
     readonly incomingDissolveFrames: number;
     readonly outgoingDissolveFrames: number;
+    readonly digest?: ArtifactDigest | undefined;
   };
 
 interface NativeClip {
@@ -1179,6 +1180,7 @@ export function otioToAssembly(timeline: OtioTimeline): ResolvedAssembly {
         outFrame: shot.durationInFrames,
         incomingDissolveFrames: shot.incomingDissolveFrames,
         outgoingDissolveFrames: shot.outgoingDissolveFrames,
+        ...(shot.digest ? { digest: shot.digest } : {}),
       };
     }
     return {
