@@ -100,6 +100,7 @@ export type ShotTimelineInput =
     readonly compositionId: string;
     readonly props: unknown;
     readonly narrationCueId?: string | null;
+    readonly digest?: ArtifactDigest | undefined;
   };
 
 export interface MeasuredNarrationCueInput {
@@ -338,6 +339,7 @@ export function buildTimeline(options: BuildTimelineOptions): TimelineResult {
         outFrame: durationInFrames,
         incomingDissolveFrames: incomingDissolve,
         outgoingDissolveFrames: outgoingDissolve,
+        ...(shot.digest ? { digest: shot.digest } : {}),
       });
     } else {
     // Source candidate trim offsets:
