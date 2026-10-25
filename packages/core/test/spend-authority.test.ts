@@ -163,10 +163,10 @@ describe("Spend authority", () => {
           return new Response("ok", { status: 200 });
         };
 
-        // fal.any-llm is analysis
+        // atlas.llm is analysis
         const res = await paidFetch(
-          "fal.any-llm",
-          "https://fal.run/fal-ai/any-llm",
+          "atlas.llm",
+          "https://api.atlascloud.ai/v1/chat/completions",
           undefined,
           mockFetch as unknown as typeof fetch
         );
@@ -198,8 +198,8 @@ describe("Spend authority", () => {
 
         // Analysis endpoint
         await paidFetch(
-          "fal.any-llm",
-          "https://fal.run/fal-ai/any-llm",
+          "atlas.llm",
+          "https://api.atlascloud.ai/v1/chat/completions",
           undefined,
           mockFetch as unknown as typeof fetch
         );
