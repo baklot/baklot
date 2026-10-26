@@ -249,6 +249,7 @@ export class AtlasClient {
         method: "POST",
         headers: {
           Authorization: `Bearer ${apiKey}`,
+          "User-Agent": "backlot",
         },
         body: formData,
       },
@@ -311,6 +312,7 @@ export class AtlasClient {
         headers: {
           Authorization: `Bearer ${apiKey}`,
           "Content-Type": "application/json",
+          "User-Agent": "backlot",
         },
         body: JSON.stringify(input),
       },
@@ -393,6 +395,7 @@ export class AtlasClient {
     const headers: Record<string, string> = {
       Authorization: `Bearer ${apiKey}`,
       "Content-Type": "application/json",
+      "User-Agent": "backlot",
     };
     if (options.idempotencyKey) {
       headers["Idempotency-Key"] = options.idempotencyKey;
@@ -470,6 +473,7 @@ export class AtlasClient {
       {
         headers: {
           Authorization: `Bearer ${apiKey}`,
+          "User-Agent": "backlot",
         },
       },
       this.fetchFn
@@ -629,6 +633,7 @@ export class AtlasClient {
       {
         headers: {
           Authorization: `Bearer ${apiKey}`,
+          "User-Agent": "backlot",
         },
       },
       this.fetchFn

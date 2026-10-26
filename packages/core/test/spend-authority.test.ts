@@ -3,6 +3,7 @@ import {
   currentSpendGrant,
   enterSpendGrant,
   grantAnalysisSpend,
+  grantAnimaticNarrationSpend,
   grantAnimaticScoreSpend,
   grantProductionSpend,
   grantSketchSpend,
@@ -73,6 +74,29 @@ describe("Spend authority", () => {
       expect(() => grantAnimaticScoreSpend(validLock, 0)).toThrow(SpendRefused);
       expect(() => grantAnimaticScoreSpend(validLock, -1)).toThrow(SpendRefused);
       expect(() => grantAnimaticScoreSpend(validLock, 1.5)).toThrow(SpendRefused);
+    });
+
+    it("grantAnimaticNarrationSpend allows valid essay-film lock and positive safe integer cap, and refuses non-essay-film and invalid caps", () => {
+      const grant = grantAnimaticNarrationSpend(validLock, 100);
+      expect(grant.kind).toBe("animatic-narration");
+      if (grant.kind === "animatic-narration") {
+        expect(grant.lock).toEqual(validLock);
+        expect(grant.capCents).toBe(100);
+      }
+
+      // Refuses lock kind other than essay-film
+      expect(() => {
+        grantAnimaticNarrationSpend({ ...validLock, kind: "commercial" as unknown as "essay-film" }, 100);
+      }).toThrow(SpendRefused);
+
+      expect(() => {
+        grantAnimaticNarrationSpend(null as unknown as VerifiedIntentLock, 100);
+      }).toThrow(SpendRefused);
+
+      // Refuses caps of 0, -1, and 1.5
+      expect(() => grantAnimaticNarrationSpend(validLock, 0)).toThrow(SpendRefused);
+      expect(() => grantAnimaticNarrationSpend(validLock, -1)).toThrow(SpendRefused);
+      expect(() => grantAnimaticNarrationSpend(validLock, 1.5)).toThrow(SpendRefused);
     });
 
     it("grantTestSpend allows when guard marker is present and throws when BACKLOT_TEST_LIVE is set", () => {
@@ -222,7 +246,6 @@ describe("Spend authority", () => {
         expect(res.status).toBe(200);
         expect(mockCalled).toBe(true);
 
-        // atlas.image, atlas.video, atlas.balance, kie.music, elevenlabs.music, replicate.music each throw SpendRefused naming endpoint and 0010
         const forbiddenEndpoints: Array<{ id: string; url: string }> = [
           { id: "atlas.image", url: "https://api.atlascloud.ai/api/v1/model/generateImage" },
           { id: "atlas.video", url: "https://api.atlascloud.ai/api/v1/model/generateVideo" },
@@ -246,6 +269,52 @@ describe("Spend authority", () => {
           expect(spendErr.message).toContain("0010");
           expect(spendErr.message).toBe(
             `Paid call to ${ep.id} refused under animatic-score grant: only atlas.audio is permitted (docs/decisions/0010).`,
+          );
+        }
+      });
+
+    });
+
+    it("animatic-narration grant allows atlas.audio and refuses other endpoints with 0010", async () => {
+      const forbiddenEndpoints: Array<{ id: string; url: string }> = [
+        { id: "atlas.image", url: "https://api.atlascloud.ai/api/v1/model/generateImage" },
+        { id: "atlas.video", url: "https://api.atlascloud.ai/api/v1/model/generateVideo" },
+        { id: "atlas.balance", url: "https://api.atlascloud.ai/public/v1/balance" },
+        { id: "kie.music", url: "https://api.kie.ai/api/v1/generate" },
+        { id: "elevenlabs.music", url: "https://api.elevenlabs.io/v1/music" },
+        { id: "replicate.music", url: "https://api.replicate.com/v1" },
+      ];
+      const narrationGrant = grantAnimaticNarrationSpend(validLock, 100);
+      await withSpendGrant(narrationGrant, async () => {
+        let mockCalled = false;
+        const mockFetch = async () => {
+          mockCalled = true;
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        };
+
+        const res = await paidFetch(
+          "atlas.audio",
+          "https://api.atlascloud.ai/api/v1/model/generateAudio",
+          { method: "POST" },
+          mockFetch as unknown as typeof fetch,
+        );
+        expect(res.status).toBe(200);
+        expect(mockCalled).toBe(true);
+
+        for (const ep of forbiddenEndpoints) {
+          let caught: unknown = null;
+          try {
+            await paidFetch(ep.id, ep.url);
+          } catch (err) {
+            caught = err;
+          }
+          expect(caught).toBeInstanceOf(SpendRefused);
+          const spendErr = caught as SpendRefused;
+          expect(spendErr.endpointId).toBe(ep.id);
+          expect(spendErr.message).toContain(ep.id);
+          expect(spendErr.message).toContain("0010");
+          expect(spendErr.message).toBe(
+            `Paid call to ${ep.id} refused under animatic-narration grant: only atlas.audio is permitted (docs/decisions/0010).`,
           );
         }
       });

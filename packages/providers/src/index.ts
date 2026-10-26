@@ -166,6 +166,13 @@ export {
 } from "./atlas-image.ts";
 
 export {
+  AtlasSpeechGenerator,
+  type AtlasSpeechConfig,
+  type AtlasSpeechRequest,
+  type AtlasSpeechResult,
+} from "./atlas-speech.ts";
+
+export {
   OpenAIImageGenerator,
   OPENAI_IMAGE_DESCRIPTOR,
   OpenAIImageError,
