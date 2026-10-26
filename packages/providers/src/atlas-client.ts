@@ -152,20 +152,28 @@ export function atlasPollTarget(rawResponse: unknown, predictionId: string): str
 
 /** The price a completed prediction reports it settled at, in dollars, or undefined when it reports none. */
 export function atlasSettledPriceDollars(rawResponse: unknown): number | undefined {
-  if (
-    rawResponse &&
-    typeof rawResponse === "object" &&
-    "data" in rawResponse &&
-    rawResponse.data &&
-    typeof rawResponse.data === "object"
-  ) {
-    const dataObj = rawResponse.data;
-    if ("price" in dataObj && dataObj.price !== undefined) {
+  if (rawResponse && typeof rawResponse === "object") {
+    if ("data" in rawResponse && rawResponse.data && typeof rawResponse.data === "object") {
+      const dataObj = rawResponse.data as Record<string, unknown>;
+      if ("price" in dataObj && dataObj.price !== undefined && dataObj.price !== null) {
+        const p =
+          typeof dataObj.price === "string"
+            ? parseFloat(dataObj.price)
+            : typeof dataObj.price === "number"
+              ? dataObj.price
+              : NaN;
+        if (Number.isFinite(p) && p >= 0) {
+          return p;
+        }
+      }
+    }
+    if ("price" in rawResponse && (rawResponse as Record<string, unknown>).price !== undefined) {
+      const rawPrice = (rawResponse as Record<string, unknown>).price;
       const p =
-        typeof dataObj.price === "string"
-          ? parseFloat(dataObj.price)
-          : typeof dataObj.price === "number"
-            ? dataObj.price
+        typeof rawPrice === "string"
+          ? parseFloat(rawPrice)
+          : typeof rawPrice === "number"
+            ? rawPrice
             : NaN;
       if (Number.isFinite(p) && p >= 0) {
         return p;
@@ -249,6 +257,7 @@ export class AtlasClient {
         method: "POST",
         headers: {
           Authorization: `Bearer ${apiKey}`,
+          "User-Agent": "backlot",
         },
         body: formData,
       },
@@ -311,6 +320,7 @@ export class AtlasClient {
         headers: {
           Authorization: `Bearer ${apiKey}`,
           "Content-Type": "application/json",
+          "User-Agent": "backlot",
         },
         body: JSON.stringify(input),
       },
@@ -393,6 +403,7 @@ export class AtlasClient {
     const headers: Record<string, string> = {
       Authorization: `Bearer ${apiKey}`,
       "Content-Type": "application/json",
+      "User-Agent": "backlot",
     };
     if (options.idempotencyKey) {
       headers["Idempotency-Key"] = options.idempotencyKey;
@@ -470,6 +481,7 @@ export class AtlasClient {
       {
         headers: {
           Authorization: `Bearer ${apiKey}`,
+          "User-Agent": "backlot",
         },
       },
       this.fetchFn
@@ -629,6 +641,7 @@ export class AtlasClient {
       {
         headers: {
           Authorization: `Bearer ${apiKey}`,
+          "User-Agent": "backlot",
         },
       },
       this.fetchFn
