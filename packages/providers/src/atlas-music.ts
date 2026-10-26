@@ -42,6 +42,10 @@ export class AtlasMusicGenerator {
   }
 
   private buildBody(request: AtlasMusicRequest): Record<string, unknown> {
+    // Atlas's chirp endpoint takes whole seconds and rejects a fractional duration.
+    if (!Number.isSafeInteger(request.duration) || request.duration <= 0) {
+      throw new RangeError(`Atlas music duration must be a positive whole number of seconds, got ${request.duration}`);
+    }
     return {
       model: request.model,
       custom: true,
