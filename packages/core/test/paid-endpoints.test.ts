@@ -210,6 +210,66 @@ export function scanRuleI(files: readonly string[]): string[] {
   }
   return violations;
 }
+export function scanRuleJ(files: readonly string[]): string[] {
+  const violations: string[] = [];
+  for (const f of files) {
+    if (!f.endsWith(".ts") && !f.endsWith(".tsx")) continue;
+    const rel = path.relative(repoRoot, f);
+    if (
+      rel === "packages/core/src/spend-authority.ts" ||
+      rel === "packages/core/test/spend-authority.test.ts" ||
+      rel === "packages/core/test/paid-endpoints.test.ts"
+    ) {
+      continue;
+    }
+
+    const content = fs.readFileSync(f, "utf8");
+
+    const grantKindRegex = /kind:\s*["'](production|animatic-narration)["']/g;
+    if (grantKindRegex.test(content)) {
+      violations.push(rel);
+      continue;
+    }
+
+    const scoreGrantRegex = /kind:\s*["']animatic-score["']/g;
+    let match: RegExpExecArray | null;
+    while ((match = scoreGrantRegex.exec(content)) !== null) {
+      const startIdx = Math.max(0, match.index - 200);
+      const endIdx = Math.min(content.length, match.index + 200);
+      const snippet = content.slice(startIdx, endIdx);
+      if (!snippet.includes("schemaVersion")) {
+        violations.push(rel);
+        break;
+      }
+    }
+  }
+  return violations;
+}
+
+export function scanRuleLiveTestSpend(files: readonly string[]): string[] {
+  const violations: string[] = [];
+  for (const f of files) {
+    if (!f.endsWith(".ts") && !f.endsWith(".tsx")) continue;
+    const rel = path.relative(repoRoot, f);
+    if (
+      rel === "packages/core/src/spend-authority.ts" ||
+      rel === "packages/core/test/spend-authority.test.ts" ||
+      rel === "packages/core/test/paid-endpoints.test.ts"
+    ) {
+      continue;
+    }
+
+    const content = fs.readFileSync(f, "utf8");
+    if (content.includes("grantLiveTestSpend(")) {
+      const isLiveTest = rel.endsWith(".live.test.ts");
+      if (!isLiveTest) {
+        violations.push(rel);
+      }
+    }
+  }
+  return violations;
+}
+
 
 describe("Paid Endpoints and Static Spend Authority Scan", () => {
   const allRepoFiles = [
@@ -314,6 +374,16 @@ describe("Paid Endpoints and Static Spend Authority Scan", () => {
 
     it("Rule (i): grantAnimaticNarrationSpend( appears only in essay-film/run.ts and in non-live tests", () => {
       const violations = scanRuleI(allRepoFiles);
+      expect(violations).toEqual([]);
+    });
+
+    it("Rule (j): spend grant object literals appear only in spend-authority.ts and its tests", () => {
+      const violations = scanRuleJ(allRepoFiles);
+      expect(violations).toEqual([]);
+    });
+
+    it("grantLiveTestSpend appears only in *.live.test.ts files", () => {
+      const violations = scanRuleLiveTestSpend(allRepoFiles);
       expect(violations).toEqual([]);
     });
   });
@@ -432,6 +502,31 @@ describe("Paid Endpoints and Static Spend Authority Scan", () => {
       try {
         fs.writeFileSync(mockFile, "grantAnimaticNarrationSpend(lock, 100);\n", "utf8");
         const violations = scanRuleI([mockFile]);
+        expect(violations.length).toBeGreaterThan(0);
+      } finally {
+        fs.rmSync(mockDir, { recursive: true, force: true });
+      }
+    });
+    it("Rule (j) discriminates when an unauthorized spend grant object literal appears", () => {
+      const mockDir = path.join(repoRoot, "packages/core/test/fixtures/planted-j");
+      fs.mkdirSync(mockDir, { recursive: true });
+      const mockFile = path.join(mockDir, "bypassed-grant.ts");
+      try {
+        fs.writeFileSync(mockFile, "const grant = { kind: 'animatic-narration', lock: fakeLock, capCents: 10 };\n", "utf8");
+        const violations = scanRuleJ([mockFile]);
+        expect(violations.length).toBeGreaterThan(0);
+      } finally {
+        fs.rmSync(mockDir, { recursive: true, force: true });
+      }
+    });
+
+    it("scanRuleLiveTestSpend discriminates when grantLiveTestSpend appears in a non-live-test file", () => {
+      const mockDir = path.join(repoRoot, "packages/core/test/fixtures/planted-live-spend");
+      fs.mkdirSync(mockDir, { recursive: true });
+      const mockFile = path.join(mockDir, "regular.test.ts");
+      try {
+        fs.writeFileSync(mockFile, "grantLiveTestSpend('animatic-score', 20);\n", "utf8");
+        const violations = scanRuleLiveTestSpend([mockFile]);
         expect(violations.length).toBeGreaterThan(0);
       } finally {
         fs.rmSync(mockDir, { recursive: true, force: true });

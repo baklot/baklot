@@ -5,6 +5,7 @@ import {
   grantAnalysisSpend,
   grantAnimaticNarrationSpend,
   grantAnimaticScoreSpend,
+  grantLiveTestSpend,
   grantProductionSpend,
   grantSketchSpend,
   grantTestSpend,
@@ -107,6 +108,38 @@ describe("Spend authority", () => {
       process.env.BACKLOT_TEST_LIVE = "1";
       try {
         expect(() => grantTestSpend()).toThrow(SpendRefused);
+      } finally {
+        delete process.env.BACKLOT_TEST_LIVE;
+      }
+    });
+    it("grantLiveTestSpend allows when BACKLOT_TEST_LIVE is set and cap is <= 20, and refuses otherwise", () => {
+      delete process.env.BACKLOT_TEST_LIVE;
+      expect(() => grantLiveTestSpend("animatic-score", 20)).toThrow(SpendRefused);
+
+      process.env.BACKLOT_TEST_LIVE = "1";
+      try {
+        expect(() => grantLiveTestSpend("animatic-score", 25)).toThrow(SpendRefused);
+        expect(() => grantLiveTestSpend("animatic-score", 0)).toThrow(SpendRefused);
+        expect(() => grantLiveTestSpend("animatic-score", -5)).toThrow(SpendRefused);
+        expect(() => grantLiveTestSpend("animatic-score", 10.5)).toThrow(SpendRefused);
+
+        expect(() =>
+          grantLiveTestSpend("animatic-score", 20, { ...validLock, kind: "commercial" as unknown as "essay-film" })
+        ).toThrow(SpendRefused);
+
+        const scoreGrant = grantLiveTestSpend("animatic-score", 20);
+        expect(scoreGrant.kind).toBe("animatic-score");
+        if (scoreGrant.kind === "animatic-score") {
+          expect(scoreGrant.capCents).toBe(20);
+          expect(scoreGrant.lock.kind).toBe("essay-film");
+        }
+
+        const narrationGrant = grantLiveTestSpend("animatic-narration", 15);
+        expect(narrationGrant.kind).toBe("animatic-narration");
+        if (narrationGrant.kind === "animatic-narration") {
+          expect(narrationGrant.capCents).toBe(15);
+          expect(narrationGrant.lock.kind).toBe("essay-film");
+        }
       } finally {
         delete process.env.BACKLOT_TEST_LIVE;
       }
