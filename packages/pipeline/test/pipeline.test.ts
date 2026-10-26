@@ -46,7 +46,6 @@ describe("pipeline loader and schema", () => {
     expect(requiredGates("intent")).toEqual([
       "plan",
       "board",
-      "panel",
       "greenlight",
       "animatic",
       "screening",
@@ -58,7 +57,6 @@ describe("pipeline loader and schema", () => {
     expect(map["intent"]).toEqual([
       "plan",
       "board",
-      "panel",
       "greenlight",
       "animatic",
       "screening",

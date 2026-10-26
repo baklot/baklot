@@ -9,7 +9,6 @@ export const GATE_COMMANDS: Readonly<Record<string, readonly string[]>> = {
     "packages/cli/src/essay-film/run.ts plan",
   ],
   board: ["packages/cli/src/essay-film/run.ts board"],
-  panel: ["packages/cli/src/essay-film/panel.ts check"],
   greenlight: ["packages/cli/src/essay-film/greenlight.ts"],
   animatic: [
     "packages/cli/src/essay-film/run.ts animatic",
