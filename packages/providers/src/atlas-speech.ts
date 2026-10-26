@@ -113,7 +113,19 @@ export class AtlasSpeechGenerator {
       throw new AtlasError(200, "EMPTY_AUDIO", `Prediction ${done.predictionId} returned empty audio`);
     }
 
-    const settledDollars = atlasSettledPriceDollars(done.rawResponse);
+    let settledDollars = atlasSettledPriceDollars(done.rawResponse);
+    if (settledDollars === undefined) {
+      for (let i = 0; i < 3; i++) {
+        await Bun.sleep(1000);
+        const finalStatus = await this.client.poll(
+          atlasPollTarget(submission.rawResponse, submission.predictionId),
+          { endpointId: "atlas.audio" },
+        );
+        settledDollars = atlasSettledPriceDollars(finalStatus.rawResponse);
+        if (settledDollars !== undefined) break;
+      }
+    }
+
     if (settledDollars === undefined) {
       throw new AtlasError(
         200,
