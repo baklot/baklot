@@ -127,7 +127,12 @@ export class AtlasMusicGenerator {
       });
     }
 
-    const settledDollars = atlasSettledPriceDollars(done.rawResponse);
+    let settledDollars = atlasSettledPriceDollars(done.rawResponse);
+    if (settledDollars === undefined) {
+      await Bun.sleep(1000);
+      const finalCheck = await this.client.poll(done.predictionId, { endpointId: "atlas.audio" });
+      settledDollars = atlasSettledPriceDollars(finalCheck.rawResponse);
+    }
     if (settledDollars === undefined) {
       throw new AtlasError(
         200,
