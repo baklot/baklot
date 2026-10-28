@@ -131,7 +131,7 @@ export async function probeAudioDurationSeconds(filePath: string): Promise<numbe
  * Probe video duration in seconds using ffprobe.
  * Returns null when the file has no video stream or an invalid video duration.
  */
-export async function probeVideoDurationSeconds(filePath: string): Promise<number | null> {
+async function probeVideoDurationSeconds(filePath: string): Promise<number | null> {
   const proc = Bun.spawn(
     [
       "ffprobe",
