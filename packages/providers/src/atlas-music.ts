@@ -18,11 +18,19 @@ export interface AtlasMusicRequest {
   readonly idempotencyKey?: string | undefined;
 }
 
+export interface AtlasMusicTrack {
+  readonly bytes: Uint8Array;
+  readonly mediaType: string;
+  readonly outputUrl: string;
+}
+
 export interface AtlasMusicResult {
   readonly bytes: Uint8Array;
   readonly mediaType: string;
   readonly predictionId: string;
   readonly outputUrl: string;
+  readonly outputUrls: readonly string[];
+  readonly tracks: readonly AtlasMusicTrack[];
   readonly settledCents: number;
   readonly rawResponse: unknown;
 }
@@ -81,7 +89,10 @@ export class AtlasMusicGenerator {
       { endpointId: "atlas.audio" },
     );
 
-    if (!done.outputs || done.outputs.length === 0 || !done.outputs[0]) {
+    const outputUrls = (done.outputs ?? []).filter(
+      (u): u is string => typeof u === "string" && u.trim().length > 0,
+    );
+    if (outputUrls.length === 0) {
       throw new AtlasError(
         200,
         "EMPTY_OUTPUTS",
@@ -89,22 +100,39 @@ export class AtlasMusicGenerator {
       );
     }
 
-    const outputUrl = done.outputs[0];
-    const download = await this.fetchFn(outputUrl);
-    if (!download.ok) {
-      throw new AtlasError(
-        download.status,
-        "DOWNLOAD_FAILED",
-        `Failed to download audio from ${outputUrl}: HTTP ${download.status}`,
-      );
+    const tracks: AtlasMusicTrack[] = [];
+    for (const url of outputUrls) {
+      const download = await this.fetchFn(url);
+      if (!download.ok) {
+        throw new AtlasError(
+          download.status,
+          "DOWNLOAD_FAILED",
+          `Failed to download audio from ${url}: HTTP ${download.status}`,
+        );
+      }
+
+      const trackBytes = new Uint8Array(await download.arrayBuffer());
+      if (trackBytes.length === 0) {
+        throw new AtlasError(
+          200,
+          "EMPTY_AUDIO",
+          `Prediction ${done.predictionId} returned empty audio from ${url}`,
+        );
+      }
+
+      tracks.push({
+        bytes: trackBytes,
+        mediaType: download.headers.get("content-type") ?? "audio/mpeg",
+        outputUrl: url,
+      });
     }
 
-    const bytes = new Uint8Array(await download.arrayBuffer());
-    if (bytes.length === 0) {
-      throw new AtlasError(200, "EMPTY_AUDIO", `Prediction ${done.predictionId} returned empty audio`);
+    let settledDollars = atlasSettledPriceDollars(done.rawResponse);
+    if (settledDollars === undefined) {
+      await Bun.sleep(1000);
+      const finalCheck = await this.client.poll(done.predictionId, { endpointId: "atlas.audio" });
+      settledDollars = atlasSettledPriceDollars(finalCheck.rawResponse);
     }
-
-    const settledDollars = atlasSettledPriceDollars(done.rawResponse);
     if (settledDollars === undefined) {
       throw new AtlasError(
         200,
@@ -114,11 +142,14 @@ export class AtlasMusicGenerator {
     }
     const settledCents = Math.round(settledDollars * 100 * 1000) / 1000;
 
+    const firstTrack = tracks[0]!;
     return {
-      bytes,
-      mediaType: download.headers.get("content-type") ?? "audio/mpeg",
+      bytes: firstTrack.bytes,
+      mediaType: firstTrack.mediaType,
       predictionId: done.predictionId,
-      outputUrl,
+      outputUrl: firstTrack.outputUrl,
+      outputUrls,
+      tracks,
       settledCents,
       rawResponse: done.rawResponse,
     };
