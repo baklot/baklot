@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { conformDeliveryLoudness } from "../src/assemble.ts";
+import { conformDeliveryLoudness, probeFrameCount } from "../src/assemble.ts";
 
 const FFMPEG = process.env.FFMPEG_PATH ?? "/opt/homebrew/bin/ffmpeg";
 const ENVELOPE = { targetLufs: -22.5, toleranceLu: 1.5, maxLoudnessRangeLu: 3, maxTruePeakDbfs: -6 } as const;
@@ -17,6 +17,18 @@ function measure(file: string): number {
   const out = proc.stderr.toString();
   const tail = out.slice(out.lastIndexOf("Integrated loudness:"));
   return Number(/I:\s*(-?[\d.]+)\s*LUFS/.exec(tail)![1]);
+}
+
+function durations(file: string): { video: number; audio: number } {
+  const out = execFileSync(
+    FFMPEG.replace(/ffmpeg$/, "ffprobe"),
+    ["-v", "error", "-show_entries", "stream=codec_type,duration", "-of", "json", file],
+  ).toString();
+  const streams = JSON.parse(out).streams as { codec_type: string; duration: string }[];
+  return {
+    video: Number(streams.find((s) => s.codec_type === "video")!.duration),
+    audio: Number(streams.find((s) => s.codec_type === "audio")!.duration),
+  };
 }
 
 beforeAll(() => {
@@ -50,17 +62,6 @@ describe("delivery mix conformance", () => {
   });
 
   test("conformed audio never outlives the picture by more than a frame", async () => {
-    const durations = (file: string) => {
-      const out = execFileSync(
-        FFMPEG.replace(/ffmpeg$/, "ffprobe"),
-        ["-v", "error", "-show_entries", "stream=codec_type,duration", "-of", "json", file],
-      ).toString();
-      const streams = JSON.parse(out).streams as { codec_type: string; duration: string }[];
-      return {
-        video: Number(streams.find((s) => s.codec_type === "video")!.duration),
-        audio: Number(streams.find((s) => s.codec_type === "audio")!.duration),
-      };
-    };
     execFileSync(
       FFMPEG,
       [
@@ -75,6 +76,64 @@ describe("delivery mix conformance", () => {
     const { video, audio } = durations(out);
     expect(video).toBeCloseTo(5, 3);
     expect(audio - video).toBeLessThanOrEqual(1 / 30);
+  });
+
+  test("preserves complete video when audio is materially shorter than picture", async () => {
+    execFileSync(
+      FFMPEG,
+      [
+        "-y", "-f", "lavfi", "-i", "color=c=blue:s=64x64:d=5:r=30",
+        "-f", "lavfi", "-i", "sine=frequency=440:duration=3",
+        "-af", "loudnorm=I=-13:LRA=3:TP=-2",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", path.join(dir, "short-audio.mp4"),
+      ],
+      { stdio: "ignore" },
+    );
+    const out = await conformDeliveryLoudness(
+      path.join(dir, "short-audio.mp4"),
+      path.join(dir, "short-out.mp4"),
+      ENVELOPE,
+    );
+    const { video, audio } = durations(out);
+    expect(video).toBeCloseTo(5, 3);
+    expect(await probeFrameCount(out)).toBe(150);
+    expect(audio).toBeLessThan(4);
+    expect(audio).toBeGreaterThan(2.5);
+  });
+
+  test("trims excess audio when input audio overruns picture by 100ms", async () => {
+    execFileSync(
+      FFMPEG,
+      [
+        "-y", "-f", "lavfi", "-i", "color=c=blue:s=64x64:d=5:r=30",
+        "-f", "lavfi", "-i", "sine=frequency=440:duration=5.1",
+        "-af", "loudnorm=I=-13:LRA=3:TP=-2",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", path.join(dir, "overrun.mp4"),
+      ],
+      { stdio: "ignore" },
+    );
+    const out = await conformDeliveryLoudness(
+      path.join(dir, "overrun.mp4"),
+      path.join(dir, "overrun-out.mp4"),
+      ENVELOPE,
+    );
+    const { video, audio } = durations(out);
+    expect(video).toBeCloseTo(5, 3);
+    expect(audio - video).toBeLessThanOrEqual(1 / 30);
+  });
+
+  test("refuses to conform when input has audio but no picture to preserve", async () => {
+    execFileSync(
+      FFMPEG,
+      [
+        "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=3",
+        "-c:a", "aac", path.join(dir, "audio-only.m4a"),
+      ],
+      { stdio: "ignore" },
+    );
+    await expect(
+      conformDeliveryLoudness(path.join(dir, "audio-only.m4a"), path.join(dir, "audio-only-out.m4a"), ENVELOPE),
+    ).rejects.toThrow(/cannot preserve picture/);
   });
 
   test("leaves a silent cut untouched rather than inventing a mix", async () => {

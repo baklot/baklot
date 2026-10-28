@@ -128,6 +128,63 @@ export async function probeAudioDurationSeconds(filePath: string): Promise<numbe
 }
 
 /**
+ * Probe video duration in seconds using ffprobe.
+ * Returns null when the file has no video stream or an invalid video duration.
+ */
+export async function probeVideoDurationSeconds(filePath: string): Promise<number | null> {
+  const proc = Bun.spawn(
+    [
+      "ffprobe",
+      "-v",
+      "error",
+      "-select_streams",
+      "v:0",
+      "-show_entries",
+      "stream=duration,time_base,duration_ts",
+      "-of",
+      "json",
+      filePath,
+    ],
+    {
+      stdout: "pipe",
+      stderr: "pipe",
+    },
+  );
+
+  const stdout = await new Response(proc.stdout).text();
+  const stderr = await new Response(proc.stderr).text();
+  const exitCode = await proc.exited;
+
+  if (exitCode !== 0) {
+    throw new Error(`ffprobe failed to probe video duration: ${stderr}`);
+  }
+
+  try {
+    const report = JSON.parse(stdout) as {
+      streams?: Array<{
+        duration?: string;
+        time_base?: string;
+        duration_ts?: number;
+      }>;
+    };
+    const stream = report.streams?.[0];
+    if (!stream) return null;
+    const sec = parseFloat(stream.duration ?? "");
+    if (Number.isFinite(sec) && sec > 0) return sec;
+    if (stream.duration_ts && stream.time_base) {
+      const [num, den] = stream.time_base.split("/").map(Number);
+      if (num && den && num > 0 && den > 0) {
+        const tsSec = (stream.duration_ts * num) / den;
+        if (Number.isFinite(tsSec) && tsSec > 0) return tsSec;
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+/**
  * What a delivered MP4 was proven to hold by `assertStrictTiming`.
  */
 export interface StrictTiming {
@@ -576,6 +633,10 @@ export function deliveryConformFilter(want: LoudnessExpectation): string {
 /**
  * Deterministically conform a cut's mix to a delivery envelope.
  *
+ * Trims excess audio to the actual picture endpoint so audio never outlives
+ * the picture, while preserving the full video duration when audio is shorter.
+ * Rejects explicitly if the picture cannot be preserved.
+ *
  * Returns the original path unchanged when the cut carries no audio: a silent
  * cut has no mix to conform, and inventing one would hide the omission.
  * Throws when the conformed result still misses the envelope, because a
@@ -588,10 +649,16 @@ export async function conformDeliveryLoudness(
 ): Promise<string> {
   if (!(await hasAudioStream(inputPath))) return inputPath;
 
-  const filter = deliveryConformFilter(want);
+  const pictureDuration = await probeVideoDurationSeconds(inputPath);
+  if (pictureDuration === null || pictureDuration <= 0) {
+    throw new Error(`delivery mix conformance failed: cannot preserve picture: no video stream found in ${inputPath}`);
+  }
+
+  const conformFilter = deliveryConformFilter(want);
+  const filter = `${conformFilter},atrim=end=${pictureDuration}`;
 
   const proc = Bun.spawn(
-    ["ffmpeg", "-y", "-i", inputPath, "-c:v", "copy", "-af", filter, "-c:a", "aac", "-shortest", outputPath],
+    ["ffmpeg", "-y", "-i", inputPath, "-c:v", "copy", "-af", filter, "-c:a", "aac", outputPath],
     { stdout: "pipe", stderr: "pipe" },
   );
   const stderr = await new Response(proc.stderr).text();
@@ -608,6 +675,14 @@ export async function conformDeliveryLoudness(
       `delivery mix conformance failed: ${measured.integratedLufs.toFixed(1)} LUFS is outside ${want.targetLufs} +/- ${want.toleranceLu} LU`,
     );
   }
+
+  const conformedPictureDuration = await probeVideoDurationSeconds(outputPath);
+  if (conformedPictureDuration === null || Math.abs(conformedPictureDuration - pictureDuration) > 0.05) {
+    throw new Error(
+      `delivery mix conformance failed: picture endpoint corrupted: expected ${pictureDuration.toFixed(3)}s, got ${conformedPictureDuration?.toFixed(3) ?? "none"}s`,
+    );
+  }
+
   return outputPath;
 }
 
