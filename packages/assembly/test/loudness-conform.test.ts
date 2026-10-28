@@ -49,6 +49,34 @@ describe("delivery mix conformance", () => {
     expect(Math.abs(measure(out) - ENVELOPE.targetLufs)).toBeLessThanOrEqual(ENVELOPE.toleranceLu);
   });
 
+  test("conformed audio never outlives the picture by more than a frame", async () => {
+    const durations = (file: string) => {
+      const out = execFileSync(
+        FFMPEG.replace(/ffmpeg$/, "ffprobe"),
+        ["-v", "error", "-show_entries", "stream=codec_type,duration", "-of", "json", file],
+      ).toString();
+      const streams = JSON.parse(out).streams as { codec_type: string; duration: string }[];
+      return {
+        video: Number(streams.find((s) => s.codec_type === "video")!.duration),
+        audio: Number(streams.find((s) => s.codec_type === "audio")!.duration),
+      };
+    };
+    execFileSync(
+      FFMPEG,
+      [
+        "-y", "-f", "lavfi", "-i", "color=c=blue:s=64x64:d=5:r=30",
+        "-f", "lavfi", "-i", "sine=frequency=440:duration=5",
+        "-af", "loudnorm=I=-13:LRA=3:TP=-2",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", path.join(dir, "five.mp4"),
+      ],
+      { stdio: "ignore" },
+    );
+    const out = await conformDeliveryLoudness(path.join(dir, "five.mp4"), path.join(dir, "frame-out.mp4"), ENVELOPE);
+    const { video, audio } = durations(out);
+    expect(video).toBeCloseTo(5, 3);
+    expect(audio - video).toBeLessThanOrEqual(1 / 30);
+  });
+
   test("leaves a silent cut untouched rather than inventing a mix", async () => {
     const out = await conformDeliveryLoudness(path.join(dir, "silent.mp4"), path.join(dir, "silent-out.mp4"), ENVELOPE);
     expect(out).toBe(path.join(dir, "silent.mp4"));

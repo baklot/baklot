@@ -591,7 +591,7 @@ export async function conformDeliveryLoudness(
   const filter = deliveryConformFilter(want);
 
   const proc = Bun.spawn(
-    ["ffmpeg", "-y", "-i", inputPath, "-c:v", "copy", "-af", filter, "-c:a", "aac", outputPath],
+    ["ffmpeg", "-y", "-i", inputPath, "-c:v", "copy", "-af", filter, "-c:a", "aac", "-shortest", outputPath],
     { stdout: "pipe", stderr: "pipe" },
   );
   const stderr = await new Response(proc.stderr).text();
