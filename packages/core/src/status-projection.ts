@@ -75,7 +75,7 @@ export function buildJobStatus(db: OmniDatabase, options: BuildJobStatusOptions)
   const totalSpentCents = spendRow?.total ?? 0;
 
   // Retrieve shots belonging to this production
-  let shotRows = db.db
+  const shotRows = db.db
     .query<
       {
         id: string;
@@ -97,29 +97,6 @@ export function buildJobStatus(db: OmniDatabase, options: BuildJobStatusOptions)
     )
     .all(options.productionId);
 
-  if (shotRows.length === 0) {
-    try {
-      shotRows = db.db
-        .query<
-          {
-            id: string;
-            scene_id: string;
-            ordinal: number;
-            state: string;
-            selected_digest: string | null;
-            conformance?: string | null;
-            attempts: number | null;
-          },
-          []
-        >(
-          `SELECT s.id, s.scene_id, s.ordinal, s.state, s.selected_digest, s.conformance, l.generation_attempts as attempts
-           FROM shot s
-           LEFT JOIN shot_lineage l ON s.id = l.shot_id
-           ORDER BY s.ordinal ASC`
-        )
-        .all();
-    } catch {}
-  }
 
   const shotVerdicts: ShotVerdictSummary[] = [];
 

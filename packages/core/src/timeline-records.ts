@@ -111,8 +111,8 @@ export interface CommercialProvenanceInput {
     readonly generationCents: number;
     readonly speechCents: number;
     readonly musicCents: number;
-    readonly semanticEvaluationCents: number;
-    readonly totalCents: number;
+    readonly semanticEvaluationCents: number | null;
+    readonly totalCents: number | null;
     readonly spendCapCents: number;
   } | undefined;
   readonly provenance?: "fixture-backed" | "live" | undefined;

@@ -6,7 +6,7 @@ import { FileSystemArtifactStore } from "../../core/src/store.ts";
 import { MemoryStateDatabase } from "../src/hosted/memory-state.ts";
 import { BudgetRepository } from "../src/hosted/budget-state.ts";
 import { ProductionRepository } from "../src/hosted/production-state.ts";
-import { OperationRepository } from "../src/hosted/operation-state.ts";
+import { emptyActionOperationIndex, hostedActionOperationIndexPath, OperationRepository } from "../src/hosted/operation-state.ts";
 import { captureProviderPollEvidence } from "../src/hosted/provider-poll-evidence.ts";
 
 describe("private provider poll evidence", () => {
@@ -17,8 +17,9 @@ describe("private provider poll evidence", () => {
    const productions = new ProductionRepository(db, accountId, { maxClockSkewMs: 0 });
    await budget.createAccountBudget(100); await productions.create("film", null); await budget.createProductionBudget("film", 100);
    await productions.enqueue({ productionId: "film", expectedRevision: 0, nextStatus: "active", nextState: null, action: { id: "action", kind: "shot-generation", paid: false, payload: null } });
+   await db.transaction(async (tx) => { const path = hostedActionOperationIndexPath(accountId, "action"); if (!await tx.get(path)) tx.create(path, emptyActionOperationIndex("film", "action")); });
    const lease = await productions.claim("film", "action", 1, "worker", "claim", 60_000); if (!lease) throw new Error("claim failed");
-   const operations = new OperationRepository(db, accountId, { maxClockSkewMs: 0, authority: { quote: async () => ({ provider: "kie.video", model: "model", credentialRevision: 1, requestDigest: "request", quoteDigest: "quote", maximumMicros: 50 }), dispatch: async () => {}, cost: async () => 0 } });
+   const operations = new OperationRepository(db, accountId, { maxClockSkewMs: 0, authority: { quote: async () => ({ provider: "kie.video", model: "model", credentialRevision: 1, requestDigest: "request", quoteDigest: "quote", maximumMicros: 50 }), dispatch: async () => { }, cost: async () => 0 } });
    const begun = await operations.beginOperation({ productionId: "film", expectedRevision: 1, lease, logicalStepId: "shot", inputBindingDigest: "binding" });
    const permit = await operations.authorizeDispatch({ operationId: begun.operation.id, productionId: "film", expectedRevision: 1, lease });
    await operations.recordAcknowledgement(permit, "job", "ack");

@@ -70,6 +70,7 @@ import {
   FalVideoGenerator,
   FAL_VIDEO_DESCRIPTOR,
 } from "./fal-video.ts";
+import { ATLAS_VIDEO_DESCRIPTOR } from "./atlas-video.ts";
 import {
   ReplicateVideoGenerator,
   REPLICATE_VIDEO_DESCRIPTOR,
@@ -352,6 +353,12 @@ export class ProviderRegistry {
   private readonly musicRoutes = new Map<string, MusicGenerator>();
   private readonly reviewRoutes = new Map<string, SemanticGate>();
   private readonly imageRoutes = new Map<string, ImageGenerator>();
+  /** Register capabilities without exposing an incompatible local execution route. */
+  registerDescriptor(descriptor: ProviderDescriptor): this {
+    this.descriptors.set(descriptor.id, descriptor);
+    for (const model of descriptor.models) this.modelToProvider.set(model, descriptor.id);
+    return this;
+  }
   registerProvider<T>(descriptor: ProviderDescriptor, instance: T): this {
     this.descriptors.set(descriptor.id, descriptor);
 
@@ -598,6 +605,9 @@ export function createDefaultRegistry(defaults: RegistryDefaults = {}): Provider
   registry.registerProvider(FIXTURE_REVIEW_DESCRIPTOR, new FixtureSemanticGate());
   registry.registerProvider(FIXTURE_IMAGE_DESCRIPTOR, new FixtureImageGenerator());
   // 2. Video generators
+  // Hosted Atlas uses an account-scoped executor and reports unknown cost;
+  // the legacy VideoGenerator route cannot represent that result safely.
+  registry.registerDescriptor(ATLAS_VIDEO_DESCRIPTOR);
   registry.registerProvider(KIE_VIDEO_DESCRIPTOR, new KieVideoGenerator());
   registry.registerProvider(KLING_VIDEO_DESCRIPTOR, new LazyKlingElementsVideoGenerator());
   registry.registerProvider(PEXELS_VIDEO_DESCRIPTOR, new PexelsVideoGenerator());

@@ -1,10 +1,9 @@
 import { ElementsUnsupportedError, type GenerationRequest, type Submission } from "../../core/src/ports.ts";
-import { AtlasClient, AtlasError, type FetchFn } from "./atlas-client.ts";
+import { ATLAS_API_BASE_URL, AtlasClient, AtlasError, type FetchFn } from "./atlas-client.ts";
 import type { HostedMediaDownloader, HostedProviderOperation, PreparedProviderRequest } from "./kie.ts";
 import type { ProviderDescriptor } from "./registry.ts";
 
-/** Model-specific contracts: https://www.atlascloud.ai/models/kwaivgi/kling-v3.0-pro/image-to-video/llms.txt
- * and https://www.atlascloud.ai/models/kwaivgi/kling-v3.0-pro/text-to-video/llms.txt */
+/** Contracts: Atlas Cloud Kling v3.0 Pro text-to-video and image-to-video model pages. */
 export const ATLAS_KLING_TEXT = "kwaivgi/kling-v3.0-pro/text-to-video";
 export const ATLAS_KLING_IMAGE = "kwaivgi/kling-v3.0-pro/image-to-video";
 export const ATLAS_VIDEO_DESCRIPTOR: ProviderDescriptor = {
@@ -62,7 +61,7 @@ export class AtlasVideoGenerator {
                 !Number.isSafeInteger(config.operation.credentialRevision) || config.operation.credentialRevision < 1 || !config.operation.execute)) {
             throw new AtlasError(401, "HOSTED_CONFIG", "Hosted Atlas requires an account key and operation context");
         }
-        this.baseUrl = (config.baseUrl ?? "https://api.atlascloud.ai").replace(/\/+$/, "");
+        this.baseUrl = (config.baseUrl ?? ATLAS_API_BASE_URL).replace(/\/+$/, "");
         this.fetchFn = config.fetchFn ?? globalThis.fetch;
         this.hosted = config.credentialMode === "hosted";
         this.downloadMedia = config.downloadMedia;

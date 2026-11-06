@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { createServer } from "node:http";
 import { createHash } from "node:crypto";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -91,6 +92,53 @@ describe("media inspection", () => {
       return re * re + im * im;
     };
     expect(power(880)).toBeGreaterThan(power(440) * 10);
+  });
+
+  it("rejects playlists and external data references", async () => {
+    let requests = 0;
+    const server = createServer((_req, res) => { requests++; res.end("unexpected"); });
+    await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
+    try {
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("Missing listener address");
+      const marker = join(dir, "sensitive-marker.txt");
+      await writeFile(marker, "local-file-marker-never-include-in-output");
+      const ftyp = Buffer.from([0, 0, 0, 16, 102, 116, 121, 112, 105, 115, 111, 109, 0, 0, 0, 0]);
+      const references = [
+        `#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nhttp://127.0.0.1:${address.port}/segment\n`,
+        `ffconcat version 1.0\nfile '${marker}'\n`,
+      ];
+      for (let i = 0; i < references.length; i++) {
+        for (const prefix of [Buffer.alloc(0), ftyp]) {
+          const content = Buffer.concat([prefix, Buffer.from(references[i]!)]);
+          const path = join(dir, `indirect-${i}-${prefix.length}.mp4`);
+          await writeFile(path, content);
+          const sourceDigest = digestOf(content);
+          const inspector = createMediaInspector(async () => ({ path, digest: sourceDigest }));
+          await expect(inspector.frame(sourceDigest, 0)).rejects.toThrow();
+        }
+      }
+      const external = Buffer.from(await readFile(video));
+      const url = external.indexOf(Buffer.from("url "));
+      expect(url).toBeGreaterThan(0);
+      external.writeUInt32BE(0, url + 4);
+      const path = join(dir, "external-reference.mp4");
+      await writeFile(path, external);
+      const sourceDigest = digestOf(external);
+      const inspector = createMediaInspector(async () => ({ path, digest: sourceDigest }));
+      await expect(inspector.frame(sourceDigest, 0)).rejects.toThrow("External ISO-BMFF data references");
+      const alias = Buffer.from(await readFile(video));
+      alias.write("alis", url, "ascii");
+      const aliasPath = join(dir, "alias-reference.mp4");
+      await writeFile(aliasPath, alias);
+      const aliasDigest = digestOf(alias);
+      const aliasInspector = createMediaInspector(async () => ({ path: aliasPath, digest: aliasDigest }));
+      await expect(aliasInspector.frame(aliasDigest, 0)).rejects.toThrow("External ISO-BMFF data references");
+      expect(requests).toBe(0);
+      expect(await readFile(marker, "utf8")).toBe("local-file-marker-never-include-in-output");
+    } finally {
+      await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+    }
   });
 
   it("rejects unauthorized, malformed, missing, undecodable, and out-of-range inputs", async () => {

@@ -9,7 +9,8 @@
   },
   "dependencies": {
     "@backlot/core": "workspace:*",
-    "@backlot/gates": "workspace:*"
+    "@backlot/gates": "workspace:*",
+    "google-auth-library": "^9.15.1"
   },
   "scripts": {
     "test": "bun run ../../scripts/run-deterministic-tests.ts"

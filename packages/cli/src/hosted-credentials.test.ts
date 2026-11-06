@@ -7,7 +7,7 @@ import { CLD_CREDENTIAL_VAULT_SHA256, createHostedCredentialReader } from "./hos
 import { MemoryStateDatabase } from "../../pipeline/src/hosted/memory-state.ts";
 import { BudgetRepository } from "../../pipeline/src/hosted/budget-state.ts";
 import { ProductionRepository } from "../../pipeline/src/hosted/production-state.ts";
-import { OperationRepository } from "../../pipeline/src/hosted/operation-state.ts";
+import { emptyActionOperationIndex, hostedActionOperationIndexPath, OperationRepository } from "../../pipeline/src/hosted/operation-state.ts";
 
 describe("hosted worker credential reader", () => {
  test("canonical codec remains pinned", async () => {
@@ -24,6 +24,7 @@ describe("hosted worker credential reader", () => {
   const productions = new ProductionRepository(state, "account", { maxClockSkewMs: 0 });
   await budget.createAccountBudget(100); await productions.create("film", null); await budget.createProductionBudget("film", 100);
   await productions.enqueue({ productionId: "film", expectedRevision: 0, nextStatus: "active", nextState: null, action: { id: "action", kind: "shot-generation", paid: false, payload: null } });
+  await state.transaction(async (tx) => { const path = hostedActionOperationIndexPath("account", "action"); if (!await tx.get(path)) tx.create(path, emptyActionOperationIndex("film", "action")); });
   const lease = await productions.claim("film", "action", 1, "worker", "claim", 60_000); if (!lease) throw new Error("claim failed");
   const operations = new OperationRepository(state, "account", { maxClockSkewMs: 0, authority: { quote: async () => ({ provider: "kie.video", model: "model", credentialRevision: 1, requestDigest: "request", quoteDigest: "quote", maximumMicros: 50 }), dispatch: async () => { }, cost: async () => 0 } });
   const { operation } = await operations.beginOperation({ productionId: "film", expectedRevision: 1, lease, logicalStepId: "shot", inputBindingDigest: "binding" });

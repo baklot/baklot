@@ -4,7 +4,7 @@ import { MemoryStateDatabase } from "../src/hosted/memory-state.ts";
 import { hostedActionPath, hostedProductionPath, type Action, type Lease, type Production } from "../src/hosted/production-state.ts";
 import { AgentReviewRepository, agentReviewWakeId, wakeHostedAgentReview, type PersistedAgentReview } from "../src/hosted/agent-actions/repository.ts";
 import type { HostedControllerRecord } from "../src/hosted/controller-state.ts";
-import type { PipelineSpec } from "../src/schema.ts";
+import { ORDERED_STATION_SLUGS, type PipelineSpec } from "../src/schema.ts";
 import type { HostedIntentInput } from "../src/hosted/intent.ts";
 
 const bytes = new TextEncoder().encode("bound evidence");
@@ -138,9 +138,9 @@ describe("transactional hosted review", () => {
       } as unknown as HostedIntentInput["policy"],
       graphInput: {
         productionId: "film",
-        pipeline: { id: "p", stations: [{ slug: "intent", name: "Intent", gates: ["screening"] }] } as unknown as PipelineSpec,
-        run: { schemaVersion: 1, id: "r", pipelineId: "p", status: "active", activeStationIndex: 0, stations: [{ slug: "intent", status: "pending", lockedAt: null, units: [{ id: "intent-unit", outputs: [], requiredGates: ["screening"], beats: [], gates: {} }] }], createdAt: "2026-11-05T00:00:00Z", updatedAt: "2026-11-05T00:00:00Z" },
-        units: [{ station: "intent", unitId: "intent-unit", dependsOn: [], status: "pending", bindings: { screening: { artifactDigest: digest, inputDigest: digest, rubricDigest: digest, configDigest: digest, controlDigest: digest, implementationDigest: digest } } }],
+        pipeline: { id: "p", stations: ORDERED_STATION_SLUGS.map((slug) => ({ slug, label: slug, lockedArtifact: `${slug}-artifact`, gates: ["screening"] })) } as unknown as PipelineSpec,
+        run: { schemaVersion: 1, id: "r", pipelineId: "p", status: "active", activeStationIndex: 0, stations: ORDERED_STATION_SLUGS.map((slug) => ({ slug, status: "pending", lockedAt: null, units: [{ id: `${slug}-unit`, outputs: [], requiredGates: ["screening"], beats: [], gates: {} }] })), createdAt: "2026-11-05T00:00:00Z", updatedAt: "2026-11-05T00:00:00Z" },
+        units: ORDERED_STATION_SLUGS.map((station) => ({ station, unitId: `${station}-unit`, dependsOn: [], status: "pending", bindings: { screening: { artifactDigest: digest, inputDigest: digest, rubricDigest: digest, configDigest: digest, controlDigest: digest, implementationDigest: digest } } })),
         evidence: [],
         policies: [{ station: "intent", gate: "screening", authorities: ["instrument", "agent"] }],
       },
@@ -152,9 +152,9 @@ describe("transactional hosted review", () => {
     };
 
     await db.transaction(async (tx) => {
-      tx.create(`${path}/controller/current`, record);
       const wake = await tx.get<Action>(hostedActionPath("owner", wakeId));
       if (!wake) throw new Error("wake missing");
+      tx.create(`${path}/controller/current`, record);
       tx.set(hostedActionPath("owner", wakeId), {
         ...wake,
         status: "running",

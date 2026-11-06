@@ -166,6 +166,18 @@ describe("StatusProjection", () => {
     expect(s01.checks[0]!.result).toBe("pass");
   });
 
+  it("does not show another production's shots when this production has none", () => {
+    db.insertProduction({
+      id: "empty", title: "Empty", kind: "spot", fps: 30, width: 1920, height: 1080,
+      canon_version: "v1", rubric_version: "r1", spend_cap_cents: 0,
+      max_operations: 1, created_at: "2026-10-13T10:00:00.000Z",
+    });
+    const status = buildJobStatus(db, {
+      accountId: ACCOUNT, jobId: JOB, productionId: "empty", stage: "intent",
+    });
+    expect(status.shotVerdicts).toEqual([]);
+  });
+
   it("projects status document to storage and reads it back", async () => {
     const status = buildJobStatus(db, {
       accountId: ACCOUNT,

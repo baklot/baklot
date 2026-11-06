@@ -172,8 +172,8 @@ describe("IsolatedMediaClient", () => {
               contentType: "image/png",
               bytes: fakeSheetPng.toString("base64"),
               index: [
-                { shotId: "shot_1", sceneId: "scene_1", ordinal: 0, digest: img1.digest },
-                { shotId: "shot_2", sceneId: "scene_1", ordinal: 1, digest: img2.digest },
+                { shotId: "shot_1", sceneId: "scene_1", ordinal: 0, digest: img1.digest, tileIndex: 0 },
+                { shotId: "shot_2", sceneId: "scene_1", ordinal: 1, digest: img2.digest, tileIndex: 1 },
               ],
             })
           );
@@ -193,6 +193,33 @@ describe("IsolatedMediaClient", () => {
       expect(storedSheet).not.toBeNull();
       const storedIndex = await store.get(result.indexDigest);
       expect(storedIndex).not.toBeNull();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects altered contact-sheet index bindings", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "test-store-"));
+    try {
+      const store = new MemoryTestStore(dir);
+      const image = await store.put(Buffer.from("study"), "image/png");
+      const item = { shotId: "shot_1", sceneId: "scene_1", ordinal: 0, digest: image.digest };
+      for (const [field, value] of [["tileIndex", 1], ["shotId", "other"], ["sceneId", "other"], ["ordinal", 1], ["digest", digest(Buffer.from("other"))]] as const) {
+        const client = new IsolatedMediaClient(store, {
+          localRunner: async (_op, metadata) => {
+            const { sourceDigest } = metadata as { sourceDigest: string };
+            const bytes = Buffer.from("sheet");
+            return Buffer.from(JSON.stringify({
+              sourceDigest,
+              digest: digest(bytes),
+              contentType: "image/png",
+              bytes: bytes.toString("base64"),
+              index: [{ ...item, tileIndex: 0, [field]: value }],
+            }));
+          },
+        });
+        await expect(client.contactSheet({ items: [item] })).rejects.toThrow(`${field} mismatch`);
+      }
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

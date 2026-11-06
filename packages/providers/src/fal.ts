@@ -1,6 +1,7 @@
 import type { ImageGenerator, ImageRequest, ImageResult } from "./image.ts";
 import type { ProviderDescriptor } from "./registry.ts";
 import { paidFetch } from "../../core/src/spend-authority.ts";
+import type { HostedMediaDownloader, HostedProviderOperation, PreparedProviderRequest } from "./kie.ts";
 
 export class FalError extends Error {
   readonly status: number;
@@ -18,9 +19,17 @@ export class FalError extends Error {
 
 export interface FalConfig {
   readonly apiKey?: string | undefined;
+  readonly credentialMode?: "local" | "hosted" | "prepare";
+  readonly operation?: HostedProviderOperation;
+  readonly downloadMedia?: HostedMediaDownloader;
   readonly baseUrl?: string | undefined;
   readonly defaultModel?: string | undefined;
   readonly fetchFn?: ((input: string | URL | Request, init?: RequestInit) => Promise<Response>) | undefined;
+}
+
+export interface PreparedFalImageRequest extends PreparedProviderRequest {
+  readonly width: number | undefined;
+  readonly height: number | undefined;
 }
 
 export const FAL_FLUX_DESCRIPTOR: ProviderDescriptor = {
@@ -54,9 +63,26 @@ export class FalFluxImageGenerator implements ImageGenerator {
   private readonly baseUrl: string;
   private readonly defaultModel: string;
   private readonly fetchFn: (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
+  private readonly operation: HostedProviderOperation | undefined;
+  private readonly hosted: boolean;
+  private readonly preparationOnly: boolean;
+  private readonly downloadMedia: HostedMediaDownloader | undefined;
 
   constructor(config: FalConfig = {}) {
-    this.apiKey = config.apiKey ?? process.env.FAL_KEY;
+    this.hosted = config.credentialMode === "hosted";
+    this.preparationOnly = config.credentialMode === "prepare";
+    if (this.preparationOnly && !config.defaultModel?.trim()) {
+      throw new FalError(400, "MODEL_REQUIRED", "Image preparation requires a configured model", "");
+    }
+    if (this.hosted &&
+      (!config.apiKey?.trim() || !config.defaultModel?.trim() || !config.operation?.accountId ||
+        !config.operation.operationId || !Number.isSafeInteger(config.operation.credentialRevision) ||
+        config.operation.credentialRevision < 1 || !config.operation.execute)) {
+      throw new FalError(401, "HOSTED_CONFIG", "Hosted fal requires an account key, configured model and operation context", "");
+    }
+    this.apiKey = this.preparationOnly ? undefined : this.hosted ? config.apiKey : config.apiKey ?? process.env.FAL_KEY;
+    this.operation = config.operation;
+    this.downloadMedia = config.downloadMedia;
     this.baseUrl = (config.baseUrl ?? "https://fal.run").replace(/\/+$/, "");
     this.defaultModel = config.defaultModel ?? "fal-ai/flux/schnell";
     this.fetchFn = config.fetchFn ?? fetch;
@@ -78,13 +104,12 @@ export class FalFluxImageGenerator implements ImageGenerator {
     return this.calculateCostCents(this.resolveModel(req.model));
   }
 
-  async generate(req: ImageRequest): Promise<ImageResult> {
-    const key = this.apiKey;
-    if (!key || key.trim() === "") {
-      throw new FalError(401, "UNAUTHORIZED", "FAL_KEY is not configured", "");
-    }
+  prepare(req: ImageRequest): PreparedFalImageRequest {
 
     const model = this.resolveModel(req.model);
+    if ((this.hosted || this.preparationOnly) && model !== this.defaultModel) {
+      throw new FalError(400, "MODEL_MISMATCH", "Requested model differs from the hosted operation model", "");
+    }
     const url = `${this.baseUrl}/${model}`;
 
     const body: Record<string, unknown> = {
@@ -110,69 +135,102 @@ export class FalFluxImageGenerator implements ImageGenerator {
       body.seed = req.seed;
     }
 
-    let response: Response;
-    let responseText = "";
-    try {
-      response = await paidFetch(
-        "fal.flux",
-        url,
-        {
-          method: "POST",
-          headers: {
-            Authorization: `Key ${key}`,
-            "Content-Type": "application/json",
+    return Object.freeze({
+      endpointId: "fal.flux", url, method: "POST", body: JSON.stringify(body),
+      model, maxCostCents: this.calculateCostCents(model), width: req.width, height: req.height,
+    });
+  }
+
+  async generate(req: ImageRequest): Promise<ImageResult> {
+    if (!this.apiKey) throw new FalError(401, "UNAUTHORIZED", "FAL_KEY is not configured", "");
+    return this.generatePrepared(this.prepare(req));
+  }
+
+  async generatePrepared(request: PreparedFalImageRequest): Promise<ImageResult> {
+    const key = this.apiKey;
+    if (!key || key.trim() === "") throw new FalError(401, "UNAUTHORIZED", "FAL_KEY is not configured", "");
+    if (this.hosted && !this.downloadMedia) throw new FalError(500, "MEDIA_BROKER_REQUIRED", "Hosted image generation requires a safe media broker", "");
+    const prepared = Object.freeze({ ...request });
+    if (prepared.endpointId !== "fal.flux" || prepared.method !== "POST" ||
+      (this.hosted && prepared.model !== this.defaultModel)) {
+      throw new FalError(400, "INVALID_TRANSPORT", "Invalid hosted image transport", "");
+    }
+    const dispatch = async (): Promise<{ value: ImageResult }> => {
+      let response: Response;
+      let responseText = "";
+      try {
+        response = await paidFetch(
+          prepared.endpointId,
+          prepared.url,
+          {
+            method: prepared.method,
+            headers: {
+              Authorization: `Key ${key}`,
+              "Content-Type": "application/json",
+            },
+            body: prepared.body,
           },
-          body: JSON.stringify(body),
-        },
-        this.fetchFn
-      );
-      responseText = await response.text();
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      throw new FalError(0, "NETWORK_ERROR", msg, "");
-    }
+          this.fetchFn
+        );
+        responseText = await response.text();
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        throw new FalError(0, "NETWORK_ERROR", msg, "");
+      }
 
-    if (!response.ok) {
-      throw new FalError(response.status, "API_ERROR", responseText, responseText);
-    }
+      if (!response.ok) {
+        throw new FalError(response.status, "API_ERROR", responseText, responseText);
+      }
 
-    let parsed: {
-      images?: Array<{ url: string; width?: number; height?: number; content_type?: string }>;
+      let parsed: {
+        images?: Array<{ url: string; width?: number; height?: number; content_type?: string }>;
+      };
+      try {
+        parsed = JSON.parse(responseText);
+      } catch {
+        throw new FalError(response.status, "PARSE_ERROR", "Invalid JSON from fal API", responseText);
+      }
+
+      const firstImage = parsed.images?.[0];
+      if (!firstImage?.url) {
+        throw new FalError(response.status, "EMPTY_OUTPUT", "fal response contained no images", responseText);
+      }
+
+      let bytes: Uint8Array;
+      let mediaType: string;
+      if (this.hosted) {
+        const media = await this.downloadMedia!(firstImage.url);
+        bytes = media.bytes;
+        mediaType = media.mediaType;
+      } else {
+        let imageResponse: Response;
+        let imageBuffer: ArrayBuffer;
+        try {
+          imageResponse = await this.fetchFn(firstImage.url);
+          if (!imageResponse.ok) {
+            throw new FalError(imageResponse.status, "IMAGE_FETCH_ERROR", "Failed to download generated image", "");
+          }
+          imageBuffer = await imageResponse.arrayBuffer();
+        } catch (err: unknown) {
+          const msg = err instanceof Error ? err.message : String(err);
+          throw new FalError(0, "IMAGE_FETCH_ERROR", `Failed to download image: ${msg}`, "");
+        }
+        bytes = new Uint8Array(imageBuffer);
+        mediaType = firstImage.content_type ?? imageResponse.headers?.get("content-type") ?? "image/jpeg";
+      }
+      const width = firstImage.width ?? prepared.width ?? 1024;
+      const height = firstImage.height ?? prepared.height ?? 1024;
+      const costCents = this.calculateCostCents(prepared.model);
+
+      return { value: { bytes, mediaType, width, height, costCents } };
     };
-    try {
-      parsed = JSON.parse(responseText);
-    } catch {
-      throw new FalError(response.status, "PARSE_ERROR", "Invalid JSON from fal API", responseText);
+    if (this.operation) {
+      return this.operation.execute({
+        accountId: this.operation.accountId, operationId: this.operation.operationId,
+        credentialRevision: this.operation.credentialRevision, provider: "fal.flux",
+        model: prepared.model, maxCostCents: prepared.maxCostCents, phase: "request",
+      }, dispatch);
     }
-
-    const firstImage = parsed.images?.[0];
-    if (!firstImage?.url) {
-      throw new FalError(response.status, "EMPTY_OUTPUT", "fal response contained no images", responseText);
-    }
-
-    // Fetch the image bytes from the returned URL
-    let imageResponse: Response;
-    let imageBuffer: ArrayBuffer;
-    try {
-      imageResponse = await this.fetchFn(firstImage.url);
-      imageBuffer = await imageResponse.arrayBuffer();
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      throw new FalError(0, "IMAGE_FETCH_ERROR", `Failed to download image from ${firstImage.url}: ${msg}`, "");
-    }
-
-    const bytes = new Uint8Array(imageBuffer);
-    const mediaType = firstImage.content_type ?? imageResponse.headers?.get("content-type") ?? "image/jpeg";
-    const width = firstImage.width ?? req.width ?? 1024;
-    const height = firstImage.height ?? req.height ?? 1024;
-    const costCents = this.calculateCostCents(model);
-
-    return {
-      bytes,
-      mediaType,
-      width,
-      height,
-      costCents,
-    };
+    return (await dispatch()).value;
   }
 }
