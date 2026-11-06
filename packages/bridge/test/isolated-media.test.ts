@@ -1,303 +1,411 @@
 import { describe, expect, it } from "bun:test";
 import { createHash } from "node:crypto";
+import { deflateSync } from "node:zlib";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { IsolatedMediaClient } from "../src/isolated-media.ts";
-import type { ArtifactDigest } from "../../core/src/domain.ts";
-import type { ArtifactStore, StoredArtifact, TechnicalExpectation } from "../../core/src/ports.ts";
+import { Readable } from "node:stream";
+import { frameTimelineInspection, IsolatedMediaClient } from "../src/isolated-media.ts";
+import type { ArtifactDigest, ShotId } from "../../core/src/domain.ts";
+import type { ArtifactStore, AssemblyRequest, StoredArtifact, TechnicalExpectation } from "../../core/src/ports.ts";
+import { hostedContentDigest } from "../../pipeline/src/hosted/intent.ts";
 
 const digest = (bytes: Uint8Array) => `sha256:${createHash("sha256").update(bytes).digest("hex")}` as ArtifactDigest;
+function fixturePng(width: number, height: number, options?: { colorType?: number; emptyIdat?: boolean }): Buffer {
+ const chunk = (type: string, body: Buffer) => {
+  const name = Buffer.from(type), data = Buffer.concat([name, body]), length = Buffer.alloc(4), checksum = Buffer.alloc(4);
+  let crc = 0xffffffff;
+  for (const byte of data) { crc ^= byte; for (let i = 0; i < 8; i++) crc = (crc >>> 1) ^ (-(crc & 1) & 0xedb88320); }
+  length.writeUInt32BE(body.length); checksum.writeUInt32BE((crc ^ 0xffffffff) >>> 0);
+  return Buffer.concat([length, data, checksum]);
+ };
+ const header = Buffer.alloc(13); header.writeUInt32BE(width); header.writeUInt32BE(height, 4); header[8] = 8; header[9] = options?.colorType ?? 2;
+ return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk("IHDR", header), chunk("IDAT", options?.emptyIdat ? Buffer.alloc(0) : deflateSync(Buffer.alloc((width * 3 + 1) * height))), chunk("IEND", Buffer.alloc(0))]);
+}
 
 class MemoryTestStore implements ArtifactStore {
-  private readonly items = new Map<string, { bytes: Buffer; mediaType: string; path: string }>();
+ private readonly items = new Map<string, { bytes: Buffer; mediaType: string; path: string }>();
 
-  constructor(private readonly dir: string) { }
+ constructor(private readonly dir: string) { }
 
-  async put(source: Uint8Array | string, mediaType: string): Promise<StoredArtifact> {
-    const bytes = typeof source === "string" ? await readFile(source) : Buffer.from(source);
-    const d = digest(bytes);
-    const p = join(this.dir, d.replace("sha256:", ""));
-    await writeFile(p, bytes);
-    this.items.set(d, { bytes, mediaType, path: p });
-    return { digest: d, path: p, bytes: bytes.length, mediaType };
-  }
+ async put(source: Uint8Array | string, mediaType: string): Promise<StoredArtifact> {
+  const bytes = typeof source === "string" ? await readFile(source) : Buffer.from(source);
+  const d = digest(bytes);
+  const p = join(this.dir, d.replace("sha256:", ""));
+  await writeFile(p, bytes);
+  this.items.set(d, { bytes, mediaType, path: p });
+  return { digest: d, path: p, bytes: bytes.length, mediaType };
+ }
 
-  async get(d: ArtifactDigest): Promise<StoredArtifact | null> {
-    const item = this.items.get(d);
-    if (!item) return null;
-    return { digest: d, path: item.path, bytes: item.bytes.length, mediaType: item.mediaType };
-  }
+ async get(d: ArtifactDigest): Promise<StoredArtifact | null> {
+  const item = this.items.get(d);
+  if (!item) return null;
+  return { digest: d, path: item.path, bytes: item.bytes.length, mediaType: item.mediaType };
+ }
 
-  async verify(d: ArtifactDigest): Promise<boolean> {
-    return this.items.has(d);
-  }
+ async verify(d: ArtifactDigest): Promise<boolean> {
+  return this.items.has(d);
+ }
 }
 
 describe("IsolatedMediaClient", () => {
-  it("routes audio probing to isolated runner and checks digest", async () => {
-    const dir = await mkdtemp(join(tmpdir(), "test-store-"));
-    try {
-      const store = new MemoryTestStore(dir);
-      const audioBytes = Buffer.from("fake-audio-bytes");
-      const stored = await store.put(audioBytes, "audio/mp3");
+ it("routes audio probing to isolated runner and checks digest", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "test-store-"));
+  try {
+   const store = new MemoryTestStore(dir);
+   const audioBytes = Buffer.from("fake-audio-bytes");
+   const stored = await store.put(audioBytes, "audio/mp3");
 
-      let receivedOp = "";
-      const client = new IsolatedMediaClient(store, {
-        localRunner: async (op, metadata, bytes) => {
-          receivedOp = op;
-          expect(bytes).toEqual(audioBytes);
-          return Buffer.from(JSON.stringify({ sourceDigest: stored.digest, durationSeconds: 42.5 }));
-        },
-      });
+   let receivedOp = "";
+   const client = new IsolatedMediaClient(store, {
+    localRunner: async (op, metadata, bytes) => {
+     receivedOp = op;
+     expect(bytes).toEqual(audioBytes);
+     return Buffer.from(JSON.stringify({ sourceDigest: stored.digest, durationSeconds: 42.5 }));
+    },
+   });
 
-      const duration = await client.probeAudio(stored.digest);
-      expect(duration).toBe(42.5);
-      expect(receivedOp).toBe("probe_audio");
-    } finally {
-      await rm(dir, { recursive: true, force: true });
-    }
-  });
+   const duration = await client.probeAudio(stored.digest);
+   expect(duration).toBe(42.5);
+   expect(receivedOp).toBe("probe_audio");
+  } finally {
+   await rm(dir, { recursive: true, force: true });
+  }
+ });
 
-  it("routes technical inspection to isolated runner and preserves report", async () => {
-    const dir = await mkdtemp(join(tmpdir(), "test-store-"));
-    try {
-      const store = new MemoryTestStore(dir);
-      const videoBytes = Buffer.from("fake-video-bytes");
-      const stored = await store.put(videoBytes, "video/mp4");
+ it("routes technical inspection to isolated runner and preserves report", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "test-store-"));
+  try {
+   const store = new MemoryTestStore(dir);
+   const videoBytes = Buffer.from("fake-video-bytes");
+   const stored = await store.put(videoBytes, "video/mp4");
 
-      const client = new IsolatedMediaClient(store, {
-        localRunner: async (op, metadata, bytes) => {
-          expect(op).toBe("technical_gate");
-          expect(bytes).toEqual(videoBytes);
-          return Buffer.from(
-            JSON.stringify({
-              ok: true,
-              digest: stored.digest,
-              durationFrames: 24,
-              fps: 24,
-              width: 1280,
-              height: 720,
-              hasAudio: false,
-              meanLuma: 0.5,
-              loudness: null,
-              failures: [],
-            })
-          );
-        },
-      });
+   const client = new IsolatedMediaClient(store, {
+    localRunner: async (op, metadata, bytes) => {
+     expect(op).toBe("technical_gate");
+     expect(bytes).toEqual(videoBytes);
+     return Buffer.from(
+      JSON.stringify({
+       ok: true,
+       digest: stored.digest,
+       durationFrames: 24,
+       fps: 24,
+       width: 1280,
+       height: 720,
+       hasAudio: false,
+       meanLuma: 0.5,
+       loudness: null,
+       failures: [],
+      })
+     );
+    },
+   });
 
-      const gate = client.technicalGate(store);
-      const report = await gate.inspect(stored.digest, {
-        frames: 24,
-        fps: 24,
-        width: 1280,
-        height: 720,
-        requireAudio: false,
-        allowStatic: false,
-        allowDark: false,
-      });
+   const gate = client.technicalGate(store);
+   const report = await gate.inspect(stored.digest, {
+    frames: 24,
+    fps: 24,
+    width: 1280,
+    height: 720,
+    requireAudio: false,
+    allowStatic: false,
+    allowDark: false,
+   });
 
-      expect(report.ok).toBe(true);
-      expect(report.digest).toBe(stored.digest);
-      expect(report.durationFrames).toBe(24);
-      expect(report.width).toBe(1280);
-      expect(report.failures).toEqual([]);
-    } finally {
-      await rm(dir, { recursive: true, force: true });
-    }
-  });
+   expect(report.ok).toBe(true);
+   expect(report.digest).toBe(stored.digest);
+   expect(report.durationFrames).toBe(24);
+   expect(report.width).toBe(1280);
+   expect(report.failures).toEqual([]);
+  } finally {
+   await rm(dir, { recursive: true, force: true });
+  }
+ });
 
-  it("converts image to video in isolated runner and verifies returned digest", async () => {
-    const dir = await mkdtemp(join(tmpdir(), "test-store-"));
-    try {
-      const store = new MemoryTestStore(dir);
-      const imgBytes = Buffer.from("fake-image-bytes");
-      const stored = await store.put(imgBytes, "image/png");
+ it("converts image to video in isolated runner and verifies returned digest", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "test-store-"));
+  try {
+   const store = new MemoryTestStore(dir);
+   const imgBytes = Buffer.from("fake-image-bytes");
+   const stored = await store.put(imgBytes, "image/png");
 
-      const generatedVideoBytes = Buffer.from("fake-generated-video-mp4");
-      const expectedDigest = digest(generatedVideoBytes);
+   const generatedVideoBytes = Buffer.from("fake-generated-video-mp4");
+   const expectedDigest = digest(generatedVideoBytes);
 
-      const client = new IsolatedMediaClient(store, {
-        localRunner: async (op, metadata, bytes) => {
-          expect(op).toBe("image_to_video");
-          return Buffer.from(
-            JSON.stringify({
-              sourceDigest: stored.digest,
-              digest: expectedDigest,
-              contentType: "video/mp4",
-              bytes: generatedVideoBytes.toString("base64"),
-            })
-          );
-        },
-      });
+   const client = new IsolatedMediaClient(store, {
+    localRunner: async (op, metadata, bytes) => {
+     expect(op).toBe("image_to_video");
+     return Buffer.from(
+      JSON.stringify({
+       sourceDigest: stored.digest,
+       digest: expectedDigest,
+       contentType: "video/mp4",
+       bytes: generatedVideoBytes.toString("base64"),
+      })
+     );
+    },
+   });
 
-      const outDigest = await client.imageToVideo({
-        sourceDigest: stored.digest,
-        frames: 24,
-        fps: 24,
-        width: 1280,
-        height: 720,
-      });
+   const outDigest = await client.imageToVideo({
+    sourceDigest: stored.digest,
+    frames: 24,
+    fps: 24,
+    width: 1280,
+    height: 720,
+   });
 
-      expect(outDigest).toBe(expectedDigest);
-      const storedVideo = await store.get(outDigest);
-      expect(storedVideo).not.toBeNull();
-      expect(storedVideo?.digest).toBe(expectedDigest);
-    } finally {
-      await rm(dir, { recursive: true, force: true });
-    }
-  });
+   expect(outDigest).toBe(expectedDigest);
+   const storedVideo = await store.get(outDigest);
+   expect(storedVideo).not.toBeNull();
+   expect(storedVideo?.digest).toBe(expectedDigest);
+  } finally {
+   await rm(dir, { recursive: true, force: true });
+  }
+ });
 
-  it("generates contact sheet PNG and index via isolated runner", async () => {
-    const dir = await mkdtemp(join(tmpdir(), "test-store-"));
-    try {
-      const store = new MemoryTestStore(dir);
-      const img1 = await store.put(Buffer.from("shot1-pixels"), "image/png");
-      const img2 = await store.put(Buffer.from("shot2-pixels"), "image/png");
+ it("generates contact sheet PNG and index via isolated runner", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "test-store-"));
+  try {
+   const store = new MemoryTestStore(dir);
+   const img1 = await store.put(Buffer.from("shot1-pixels"), "image/png");
+   const img2 = await store.put(Buffer.from("shot2-pixels"), "image/png");
 
-      const fakeSheetPng = Buffer.from("fake-contact-sheet-png");
-      const expectedSheetDigest = digest(fakeSheetPng);
+   const fakeSheetPng = Buffer.from("fake-contact-sheet-png");
+   const expectedSheetDigest = digest(fakeSheetPng);
 
-      const client = new IsolatedMediaClient(store, {
-        localRunner: async (op, metadata, bytes) => {
-          expect(op).toBe("contact_sheet");
-          const parsed = JSON.parse(bytes.toString("utf8")) as { images: Array<{ digest: string }> };
-          expect(parsed.images.length).toBe(2);
-          const meta = metadata as { sourceDigest: string; items: Array<{ shotId: string }> };
-          return Buffer.from(
-            JSON.stringify({
-              sourceDigest: meta.sourceDigest,
-              digest: expectedSheetDigest,
-              contentType: "image/png",
-              bytes: fakeSheetPng.toString("base64"),
-              index: [
-                { shotId: "shot_1", sceneId: "scene_1", ordinal: 0, digest: img1.digest, tileIndex: 0 },
-                { shotId: "shot_2", sceneId: "scene_1", ordinal: 1, digest: img2.digest, tileIndex: 1 },
-              ],
-            })
-          );
-        },
-      });
+   const client = new IsolatedMediaClient(store, {
+    localRunner: async (op, metadata, bytes) => {
+     expect(op).toBe("contact_sheet");
+     const parsed = JSON.parse(bytes.toString("utf8")) as { images: Array<{ digest: string }> };
+     expect(parsed.images.length).toBe(2);
+     const meta = metadata as { sourceDigest: string; items: Array<{ shotId: string }> };
+     return Buffer.from(
+      JSON.stringify({
+       sourceDigest: meta.sourceDigest,
+       digest: expectedSheetDigest,
+       contentType: "image/png",
+       bytes: fakeSheetPng.toString("base64"),
+       index: [
+        { shotId: "shot_1", sceneId: "scene_1", ordinal: 0, digest: img1.digest, tileIndex: 0 },
+        { shotId: "shot_2", sceneId: "scene_1", ordinal: 1, digest: img2.digest, tileIndex: 1 },
+       ],
+      })
+     );
+    },
+   });
 
-      const result = await client.contactSheet({
-        items: [
-          { shotId: "shot_1", sceneId: "scene_1", ordinal: 0, digest: img1.digest },
-          { shotId: "shot_2", sceneId: "scene_1", ordinal: 1, digest: img2.digest },
-        ],
-      });
+   const result = await client.contactSheet({
+    items: [
+     { shotId: "shot_1", sceneId: "scene_1", ordinal: 0, digest: img1.digest },
+     { shotId: "shot_2", sceneId: "scene_1", ordinal: 1, digest: img2.digest },
+    ],
+   });
 
-      expect(result.pngDigest).toBe(expectedSheetDigest);
-      expect(result.index.length).toBe(2);
-      const storedSheet = await store.get(result.pngDigest);
-      expect(storedSheet).not.toBeNull();
-      const storedIndex = await store.get(result.indexDigest);
-      expect(storedIndex).not.toBeNull();
-    } finally {
-      await rm(dir, { recursive: true, force: true });
-    }
-  });
+   expect(result.pngDigest).toBe(expectedSheetDigest);
+   expect(result.index.length).toBe(2);
+   const storedSheet = await store.get(result.pngDigest);
+   expect(storedSheet).not.toBeNull();
+   const storedIndex = await store.get(result.indexDigest);
+   expect(storedIndex).not.toBeNull();
+  } finally {
+   await rm(dir, { recursive: true, force: true });
+  }
+ });
 
-  it("rejects altered contact-sheet index bindings", async () => {
-    const dir = await mkdtemp(join(tmpdir(), "test-store-"));
-    try {
-      const store = new MemoryTestStore(dir);
-      const image = await store.put(Buffer.from("study"), "image/png");
-      const item = { shotId: "shot_1", sceneId: "scene_1", ordinal: 0, digest: image.digest };
-      for (const [field, value] of [["tileIndex", 1], ["shotId", "other"], ["sceneId", "other"], ["ordinal", 1], ["digest", digest(Buffer.from("other"))]] as const) {
-        const client = new IsolatedMediaClient(store, {
-          localRunner: async (_op, metadata) => {
-            const { sourceDigest } = metadata as { sourceDigest: string };
-            const bytes = Buffer.from("sheet");
-            return Buffer.from(JSON.stringify({
-              sourceDigest,
-              digest: digest(bytes),
-              contentType: "image/png",
-              bytes: bytes.toString("base64"),
-              index: [{ ...item, tileIndex: 0, [field]: value }],
-            }));
-          },
-        });
-        await expect(client.contactSheet({ items: [item] })).rejects.toThrow(`${field} mismatch`);
-      }
-    } finally {
-      await rm(dir, { recursive: true, force: true });
-    }
-  });
+ it("rejects altered contact-sheet index bindings", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "test-store-"));
+  try {
+   const store = new MemoryTestStore(dir);
+   const image = await store.put(Buffer.from("study"), "image/png");
+   const item = { shotId: "shot_1", sceneId: "scene_1", ordinal: 0, digest: image.digest };
+   for (const [field, value] of [["tileIndex", 1], ["shotId", "other"], ["sceneId", "other"], ["ordinal", 1], ["digest", digest(Buffer.from("other"))]] as const) {
+    const client = new IsolatedMediaClient(store, {
+     localRunner: async (_op, metadata) => {
+      const { sourceDigest } = metadata as { sourceDigest: string };
+      const bytes = Buffer.from("sheet");
+      return Buffer.from(JSON.stringify({
+       sourceDigest,
+       digest: digest(bytes),
+       contentType: "image/png",
+       bytes: bytes.toString("base64"),
+       index: [{ ...item, tileIndex: 0, [field]: value }],
+      }));
+     },
+    });
+    await expect(client.contactSheet({ items: [item] })).rejects.toThrow(`${field} mismatch`);
+   }
+  } finally {
+   await rm(dir, { recursive: true, force: true });
+  }
+ });
 
-  it("refuses package inspection before invoking a decoder", async () => {
-    const dir = await mkdtemp(join(tmpdir(), "test-store-"));
-    try {
-      const store = new MemoryTestStore(dir);
-      let invoked = false;
-      const client = new IsolatedMediaClient(store, {
-        localRunner: async () => { invoked = true; return Buffer.from("{}"); },
-      });
-      const value = digest(Buffer.from("package"));
-      await expect(client.inspectPackage({ packageDigest: value, expectedCutDigest: value }))
-        .rejects.toThrow("Package inspection unavailable");
-      expect(invoked).toBe(false);
-    } finally {
-      await rm(dir, { recursive: true, force: true });
-    }
-  });
+ it("refuses package inspection before invoking a decoder", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "test-store-"));
+  try {
+   const store = new MemoryTestStore(dir);
+   let invoked = false;
+   const client = new IsolatedMediaClient(store, {
+    localRunner: async () => { invoked = true; return Buffer.from("{}"); },
+   });
+   const value = digest(Buffer.from("package"));
+   await expect(client.inspectPackage({ packageDigest: value, expectedCutDigest: value }))
+    .rejects.toThrow("Package inspection unavailable");
+   expect(invoked).toBe(false);
+  } finally {
+   await rm(dir, { recursive: true, force: true });
+  }
+ });
 
-  it("refuses in-process Remotion assembly when unconfigured", async () => {
-    const dir = await mkdtemp(join(tmpdir(), "test-store-"));
-    try {
-      const store = new MemoryTestStore(dir);
-      const client = new IsolatedMediaClient(store);
-      const assembler = client.assembler(store);
+ it("refuses in-process Remotion assembly when unconfigured", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "test-store-"));
+  try {
+   const store = new MemoryTestStore(dir);
+   const client = new IsolatedMediaClient(store);
+   const assembler = client.assembler(store);
 
-      expect(
-        assembler.assemble({
-          productionId: "test-prod",
-          shots: [],
-          narration: [],
-          music: null,
-          captionsDigest: null,
-          fps: 24,
-          width: 1280,
-          height: 720,
-        })
-      ).rejects.toThrow("In-process Remotion assembly is strictly refused");
-    } finally {
-      await rm(dir, { recursive: true, force: true });
-    }
-  });
+   expect(
+    assembler.assemble({
+     productionId: "test-prod",
+     shots: [],
+     narration: [],
+     music: null,
+     captionsDigest: null,
+     fps: 24,
+     width: 1280,
+     height: 720,
+    })
+   ).rejects.toThrow("In-process Remotion assembly is strictly refused");
+  } finally {
+   await rm(dir, { recursive: true, force: true });
+  }
+ });
 
-  it("delegates to assembleRunner when configured", async () => {
-    const dir = await mkdtemp(join(tmpdir(), "test-store-"));
-    try {
-      const store = new MemoryTestStore(dir);
-      const client = new IsolatedMediaClient(store, {
-        assembleRunner: async (req, st) => {
-          return {
-            kind: "rendered",
-            digest: "sha256:1111111111111111111111111111111111111111111111111111111111111111" as ArtifactDigest,
-            frames: 24,
-            speech: [],
-            shotBoundaries: [0, 24],
-            cadence: { establishFrames: 0, resolveFrames: 24 },
-          };
-        },
-      });
-      const assembler = client.assembler(store);
+ it("delegates to assembleRunner when configured", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "test-store-"));
+  try {
+   const store = new MemoryTestStore(dir);
+   const client = new IsolatedMediaClient(store, {
+    assembleRunner: async (req, st) => {
+     return {
+      kind: "rendered",
+      digest: "sha256:1111111111111111111111111111111111111111111111111111111111111111" as ArtifactDigest,
+      frames: 24,
+      speech: [],
+      shotBoundaries: [0, 24],
+      cadence: { establishFrames: 0, resolveFrames: 24 },
+     };
+    },
+   });
+   const assembler = client.assembler(store);
 
-      const outcome = await assembler.assemble({
-        productionId: "test-prod",
-        shots: [],
-        narration: [],
-        music: null,
-        captionsDigest: null,
-        fps: 24,
-        width: 1280,
-        height: 720,
-      });
+   const outcome = await assembler.assemble({
+    productionId: "test-prod",
+    shots: [],
+    narration: [],
+    music: null,
+    captionsDigest: null,
+    fps: 24,
+    width: 1280,
+    height: 720,
+   });
 
-      expect(outcome.kind).toBe("rendered");
-    } finally {
-      await rm(dir, { recursive: true, force: true });
-    }
-  });
+   expect(outcome.kind).toBe("rendered");
+  } finally {
+   await rm(dir, { recursive: true, force: true });
+  }
+ });
+ it("binds isolated shot reports to exact source, controls and canonical evidence bytes", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "shot-gates-"));
+  try {
+   const store = new MemoryTestStore(dir), source = await store.put(Buffer.from("shot bytes"), "video/mp4");
+   const controlDigest = `sha256:${"a".repeat(64)}`, medium = "cel_animation";
+   const expectation: TechnicalExpectation = { frames: 24, fps: 24, width: 1280, height: 720, requireAudio: false, allowStatic: false, allowDark: false };
+   const gates = ["technical", "motion_presence", "shot_continuity", "camera_stability"] as const;
+   const reports = { technical: { ok: true, digest: source.digest, durationFrames: 24, fps: 24, width: 1280, height: 720, hasAudio: false, meanLuma: 0.5, loudness: null, failures: [] }, motion_presence: { ok: true, failures: [], metrics: {} }, shot_continuity: { ok: true, failures: [], metrics: {} }, camera_stability: { ok: true, failures: [], exemptions: [] } };
+   const controlResults = gates.flatMap(gate => ["pass", "fail"].map(expected => ({ gate, controlId: `${gate}-${expected}`, clipDigest: `sha256:${"b".repeat(64)}`, expected, report: { ok: expected === "pass", failures: expected === "pass" ? [] : ["measured"], metrics: {} } })));
+   const canonical = (value: unknown): string => {
+    if (value === null || typeof value !== "object") return JSON.stringify(value);
+    if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
+    const obj = value as Record<string, unknown>;
+    return `{${Object.keys(obj).sort().map(key => `${JSON.stringify(key)}:${canonical(obj[key])}`).join(",")}}`;
+   };
+   const evidence = gates.map(gate => {
+    const bytes = canonical({ gate, sourceDigest: source.digest, controlDigest, medium, expectation, report: reports[gate], controls: controlResults.filter(item => item.gate === gate) });
+    return { gate, bytes, digest: digest(Buffer.from(bytes)) };
+   });
+   const png = fixturePng(1280, 108);
+   const reviewStrip = { sourceDigest: source.digest, digest: digest(png), contentType: "image/png", bytes: png.toString("base64"), frames: [0, 5, 10, 15, 20, 23], columns: 8, rows: 1, cellWidth: 160, cellHeight: 108 };
+   const response = { sourceDigest: source.digest, controlDigest, expectation, ...reports, controlResults, evidence, reviewStrip };
+   let next: unknown = response;
+   const client = new IsolatedMediaClient(store, { localRunner: async (op, _, bytes) => { expect(op).toBe("shot_gates"); expect(bytes.toString()).toBe("shot bytes"); return Buffer.from(JSON.stringify(next)); } });
+   const request = { sourceDigest: source.digest, controlDigest, medium, expectation };
+   const result = await client.shotGates(request);
+   expect(result.evidence).toHaveLength(4);
+   expect(result.technical.ok).toBe(true);
+   expect(result.reviewStrip.digest).toBe(reviewStrip.digest);
+   expect(await store.verify(result.reviewStrip.digest)).toBe(true);
+   next = { ...response, sourceDigest: `sha256:${"c".repeat(64)}` };
+   await expect(client.shotGates(request)).rejects.toThrow("binding mismatch");
+   next = { ...response, evidence: evidence.slice(1) };
+   await expect(client.shotGates(request)).rejects.toThrow("incomplete");
+   next = { ...response, evidence: evidence.map((item, i) => i ? item : { ...item, bytes: `${item.bytes} ` }) };
+   await expect(client.shotGates(request)).rejects.toThrow("Invalid shot measurement evidence");
+   const rebound = canonical({ gate: "technical", sourceDigest: source.digest, controlDigest, medium: "different", expectation, report: reports.technical, controls: controlResults.filter(item => item.gate === "technical") });
+   next = { ...response, evidence: evidence.map((item, i) => i ? item : { ...item, bytes: rebound, digest: digest(Buffer.from(rebound)) }) };
+   await expect(client.shotGates(request)).rejects.toThrow("evidence binding mismatch");
+   next = { ...response, controlResults: controlResults.filter(item => item.expected === "pass") };
+   await expect(client.shotGates(request)).rejects.toThrow("control coverage");
+   next = { ...response, reviewStrip: { ...reviewStrip, frames: [0, 5, 10, 15, 20] } };
+   await expect(client.shotGates(request)).rejects.toThrow("frame mismatch");
+   const corruptedPng = Buffer.from(png); corruptedPng[30] = corruptedPng[30]! ^ 1;
+   next = { ...response, reviewStrip: { ...reviewStrip, bytes: corruptedPng.toString("base64"), digest: digest(corruptedPng) } };
+   await expect(client.shotGates(request)).rejects.toThrow("PNG CRC mismatch");
+   const emptyPng = fixturePng(1280, 108, { emptyIdat: true });
+   next = { ...response, reviewStrip: { ...reviewStrip, bytes: emptyPng.toString("base64"), digest: digest(emptyPng) } };
+   await expect(client.shotGates(request)).rejects.toThrow("Invalid shot strip PNG end");
+   const invalidHeaderPng = fixturePng(1280, 108, { colorType: 6 });
+   next = { ...response, reviewStrip: { ...reviewStrip, bytes: invalidHeaderPng.toString("base64"), digest: digest(invalidHeaderPng) } };
+   await expect(client.shotGates(request)).rejects.toThrow("PNG geometry mismatch");
+   next = { ...response, reviewStrip: { ...reviewStrip, sourceDigest: `sha256:${"d".repeat(64)}` } };
+   await expect(client.shotGates(request)).rejects.toThrow("Invalid shot review strip");
+  } finally { await rm(dir, { recursive: true, force: true }); }
+ });
+ it("requires exact isolated timeline archive and approved source-set bindings", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "timeline-bindings-"));
+  try {
+   const store = new MemoryTestStore(dir), archive = await store.put(Buffer.from("timeline archive"), "application/zip");
+   const contentDigest = digest(Buffer.from("content")), source = digest(Buffer.from("source"));
+   const expectedRequest: AssemblyRequest = { productionId: "film", shots: [{ shotId: "s1" as ShotId, digest: source, inFrame: 0, outFrame: 24 }], narration: [], music: null, captionsDigest: null, fps: 24, width: 1280, height: 720 };
+   const expectedOutcome = { kind: "rendered" as const, digest: source, frames: 24, speech: [], shotBoundaries: [], cadence: { establishFrames: 0, resolveFrames: 0 }, timelineBundle: { archiveDigest: archive.digest, contentDigest } };
+   const measurements = { narrationMeasurements: [], effectMeasurements: [], bedMeasurements: [], scoreMeasurement: null };
+   const request = { archiveDigest: archive.digest, contentDigest, expectedSourceDigests: [source], expectedRequest, expectedOutcome, ...measurements };
+   const authority = { requestDigest: hostedContentDigest(expectedRequest), outcomeDigest: hostedContentDigest(expectedOutcome), measurementDigest: hostedContentDigest(measurements) };
+   let response: unknown = { sourceDigest: archive.digest, archiveDigest: archive.digest, contentDigest, expectedSourceDigests: [source], verified: true, ...authority };
+   const client = new IsolatedMediaClient(store, { localRunner: async (operation, metadata, bytes) => { expect(operation).toBe("inspect_timeline_archive"); expect(bytes.toString()).toBe("timeline archive"); expect(metadata).toMatchObject({ sourceDigest: archive.digest, contentDigest, expectedSourceDigests: [source] }); return Buffer.from(JSON.stringify(response)); } });
+   expect((await client.inspectTimelineArchive(request)).verified).toBe(true);
+   response = { sourceDigest: archive.digest, archiveDigest: archive.digest, contentDigest, expectedSourceDigests: [digest(Buffer.from("other"))], verified: true, ...authority };
+   await expect(client.inspectTimelineArchive(request)).rejects.toThrow("binding mismatch");
+   response = { sourceDigest: archive.digest, archiveDigest: archive.digest, contentDigest, expectedSourceDigests: [source], verified: false, ...authority };
+   await expect(client.inspectTimelineArchive(request)).rejects.toThrow("binding mismatch");
+   response = { sourceDigest: archive.digest, archiveDigest: archive.digest, contentDigest, expectedSourceDigests: [source], verified: true, ...authority, requestDigest: digest(Buffer.from("reordered request")) };
+   await expect(client.inspectTimelineArchive(request)).rejects.toThrow("binding mismatch");
+   response = { sourceDigest: archive.digest, archiveDigest: archive.digest, contentDigest, expectedSourceDigests: [source], verified: true, ...authority, outcomeDigest: digest(Buffer.from("changed outcome")) };
+   await expect(client.inspectTimelineArchive(request)).rejects.toThrow("binding mismatch");
+   response = { sourceDigest: archive.digest, archiveDigest: archive.digest, contentDigest, expectedSourceDigests: [source], verified: true, ...authority, measurementDigest: digest(Buffer.from("changed measurements")) };
+   await expect(client.inspectTimelineArchive(request)).rejects.toThrow("binding mismatch");
+   await expect(client.inspectTimelineArchive({ ...request, expectedSourceDigests: [source, source] })).rejects.toThrow("Invalid timeline archive binding");
+   await expect(client.inspectTimelineArchive({ ...request, expectedSourceDigests: [digest(Buffer.from("different source"))] })).rejects.toThrow("source set does not match");
+  } finally { await rm(dir, { recursive: true, force: true }); }
+ });
+ it("frames large timeline metadata without mixing it into source bytes", async () => {
+  const metadata = { operation: "inspect_timeline_archive", text: "x".repeat(12_000) }, source = Buffer.from("archive bytes");
+  const framed = frameTimelineInspection(metadata, Readable.from([source.subarray(0, 3), source.subarray(3)]));
+  const parts: Buffer[] = []; for await (const chunk of framed.stream) parts.push(Buffer.from(chunk));
+  const wire = Buffer.concat(parts), length = wire.readUInt32BE(0);
+  expect(length).toBe(framed.metadataBytes);
+  expect(length).toBeGreaterThan(4096);
+  expect(JSON.parse(wire.subarray(4, 4 + length).toString("utf8"))).toEqual(metadata);
+  expect(wire.subarray(4 + length)).toEqual(source);
+  expect(() => frameTimelineInspection({ value: "x".repeat(1024 * 1024) }, Readable.from([]))).toThrow("metadata exceeds");
+ });
 });

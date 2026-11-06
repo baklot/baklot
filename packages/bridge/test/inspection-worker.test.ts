@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { createHash } from "node:crypto";
 import { resolve } from "node:path";
 import type { TechnicalExpectation } from "../../core/src/ports.ts";
+import { isArtifactDigest } from "../inspection-worker/decode.ts";
 
 const decoder = resolve(import.meta.dir, "../inspection-worker/decode.ts");
 const digest = (bytes: Uint8Array) => `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
@@ -14,6 +15,11 @@ function decode(request: object, input: Buffer) {
 describe("inspection streaming decoder protocol (not an isolation proof)", () => {
   it("rejects mismatched digest, empty source, and unknown operations", () => {
     const bytes = Buffer.from("not video");
+    expect(isArtifactDigest(digest(bytes))).toBe(true);
+    for (const invalid of ["sha256:short", `sha256:${"G".repeat(64)}`, `SHA256:${"0".repeat(64)}`, "", null]) {
+      expect(isArtifactDigest(invalid)).toBe(false);
+      expect(decode({ operation: "technical_gate", sourceDigest: invalid }, bytes).exitCode).not.toBe(0);
+    }
     expect(decode({ operation: "probe", sourceDigest: `sha256:${"0".repeat(64)}` }, bytes).exitCode).not.toBe(0);
     expect(decode({ operation: "probe", sourceDigest: digest(Buffer.alloc(0)) }, Buffer.alloc(0)).exitCode).not.toBe(0);
     expect(decode({ operation: "other", sourceDigest: digest(bytes) }, bytes).exitCode).not.toBe(0);
@@ -51,6 +57,16 @@ describe("inspection streaming decoder protocol (not an isolation proof)", () =>
     expect(parsed.sourceDigest).toBe(sourceDigest);
     expect(typeof parsed.durationSeconds).toBe("number");
     expect(parsed.durationSeconds).toBeGreaterThan(0.8);
+  });
+
+  it("refuses video without an audio stream as an audio duration", () => {
+    const video = Bun.spawnSync(
+      ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=blue:size=64x64:rate=1:duration=1", "-an", "-c:v", "mpeg4", "-movflags", "frag_keyframe+empty_moov", "-f", "mp4", "pipe:1"],
+      { stdout: "pipe", stderr: "pipe" }
+    );
+    expect(video.exitCode).toBe(0);
+    expect(video.stdout.length).toBeGreaterThan(0);
+    expect(decode({ operation: "probe_audio", sourceDigest: digest(video.stdout) }, Buffer.from(video.stdout)).exitCode).not.toBe(0);
   });
 
   it("runs technical gate inspection on media", () => {

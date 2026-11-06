@@ -1,153 +1,103 @@
 import { createHash } from "node:crypto";
-import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
-import { mkdtemp } from "node:fs/promises";
+import { createReadStream, existsSync } from "node:fs";
+import { copyFile, mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { RemotionAssembler } from "../../assembly/src/assemble.ts";
-import {
-  readFramedMediaStream,
-  writeFramedMediaStream,
-  writeFramedOutcome,
-  type ConstituentFile,
-} from "../src/media-framing.ts";
-import type { ArtifactDigest, ShotId } from "../../core/src/domain.ts";
-import type {
-  ArtifactStore,
-  AssemblyOutcome,
-  AssemblyRequest,
-  StoredArtifact,
-} from "../../core/src/ports.ts";
+import { readFramedMediaStream, writeFramedMediaStream, writeFramedOutcome, type ConstituentFile } from "../src/media-framing.ts";
+import type { ArtifactDigest } from "../../core/src/domain.ts";
+import type { ArtifactStore, AssemblyRequest, StoredArtifact } from "../../core/src/ports.ts";
 
-export interface IsolatedAssemblyInput {
-  readonly request: AssemblyRequest;
-  readonly inputDir: string;
-  readonly outputDir: string;
+export interface AssemblyConstituent { readonly digest: string; readonly size: number; readonly mediaType: string }
+const DIGEST = /^sha256:[0-9a-f]{64}$/;
+const MEDIA = /^(?:video\/mp4|audio\/(?:mpeg|mp3|wav|x-wav|wave|flac|mp4|aac)|application\/json|image\/(?:png|jpeg))$/;
+
+async function hashFile(path: string): Promise<string> {
+ const hash = createHash("sha256");
+ for await (const chunk of createReadStream(path)) hash.update(chunk);
+ return `sha256:${hash.digest("hex")}`;
 }
 
-class EphemeralScopedStore implements ArtifactStore {
-  constructor(private readonly dir: string) { }
+/** Maps the exact received paths to their declared, authorized media types. */
+export class EphemeralScopedStore implements ArtifactStore {
+ private readonly items = new Map<string, StoredArtifact>();
+ constructor(private readonly outputDir: string) { }
 
-  async put(source: Uint8Array | string, mediaType: string): Promise<StoredArtifact> {
-    const bytes = typeof source === "string" ? await readFile(source) : Buffer.from(source);
-    const digest = `sha256:${createHash("sha256").update(bytes).digest("hex")}` as ArtifactDigest;
-    const dest = join(this.dir, digest.replace("sha256:", ""));
-    await writeFile(dest, bytes);
-    return {
-      digest,
-      path: dest,
-      bytes: bytes.length,
-      mediaType,
-    };
+ async addInputs(descriptors: readonly AssemblyConstituent[], paths: ReadonlyMap<string, string>): Promise<void> {
+  if (descriptors.length !== paths.size) throw new Error("Constituent count mismatch");
+  for (const descriptor of descriptors) {
+   if (!DIGEST.test(descriptor.digest) || !MEDIA.test(descriptor.mediaType) || !Number.isSafeInteger(descriptor.size) || descriptor.size < 1 || this.items.has(descriptor.digest)) throw new Error("Invalid or duplicate constituent descriptor");
+   const path = paths.get(descriptor.digest);
+   if (!path) throw new Error("Missing framed constituent");
+   const info = await stat(path);
+   if (!info.isFile() || info.size !== descriptor.size || await hashFile(path) !== descriptor.digest) throw new Error("Constituent integrity mismatch");
+   this.items.set(descriptor.digest, { digest: descriptor.digest as ArtifactDigest, path, bytes: info.size, mediaType: descriptor.mediaType });
   }
+ }
 
-  async get(digest: ArtifactDigest): Promise<StoredArtifact | null> {
-    const dest = join(this.dir, digest.replace("sha256:", ""));
-    const info = await stat(dest).catch(() => null);
-    if (!info?.isFile()) return null;
-    return {
-      digest,
-      path: dest,
-      bytes: info.size,
-      mediaType: "application/octet-stream",
-    };
-  }
-
-  async verify(digest: ArtifactDigest): Promise<boolean> {
-    const dest = join(this.dir, digest.replace("sha256:", ""));
-    try {
-      const bytes = await readFile(dest);
-      const computed = `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
-      return computed === digest;
-    } catch {
-      return false;
-    }
-  }
+ async put(source: Uint8Array | string, mediaType: string): Promise<StoredArtifact> {
+  await mkdir(this.outputDir, { recursive: true });
+  const scratch = join(this.outputDir, `tmp-${crypto.randomUUID()}`);
+  try {
+   if (typeof source === "string" && existsSync(source)) await copyFile(source, scratch);
+   else await writeFile(scratch, source);
+   const digest = await hashFile(scratch) as ArtifactDigest;
+   const info = await stat(scratch);
+   const existing = this.items.get(digest);
+   if (existing) return existing;
+   const path = join(this.outputDir, digest.slice(7));
+   await copyFile(scratch, path);
+   const stored = { digest, path, bytes: info.size, mediaType };
+   this.items.set(digest, stored);
+   return stored;
+  } finally { await rm(scratch, { force: true }); }
+ }
+ async get(digest: ArtifactDigest): Promise<StoredArtifact | null> { return this.items.get(digest) ?? null; }
+ async verify(digest: ArtifactDigest): Promise<boolean> {
+  const item = this.items.get(digest);
+  if (!item) return false;
+  try { const info = await stat(item.path); return info.isFile() && info.size === item.bytes && await hashFile(item.path) === digest; } catch { return false; }
+ }
 }
 
-export async function runIsolatedAssembly(input: IsolatedAssemblyInput): Promise<AssemblyOutcome> {
-  const { request, inputDir, outputDir } = input;
-  await mkdir(outputDir, { recursive: true });
-
-  const store = new EphemeralScopedStore(inputDir);
-  const assembler = new RemotionAssembler(store, {
-    workDir: join(outputDir, "render"),
-    bundleRoot: join(outputDir, "bundles"),
-  });
-
-  const outcome = await assembler.assemble(request);
-  return outcome;
+function expectedDigests(request: AssemblyRequest): Set<string> {
+ return new Set([
+  ...request.shots.flatMap(shot => shot.renderKind === "composed" ? [] : [shot.digest]),
+  ...request.narration.map(narration => narration.digest),
+  ...(request.music ? [request.music] : []),
+  ...(request.captionsDigest ? [request.captionsDigest] : []),
+  ...(request.ambientBeds ?? []).map(bed => bed.digest),
+  ...(request.soundEffects ?? []).map(effect => effect.digest),
+ ]);
 }
 
 async function main() {
-  const metaHeader = process.argv[2];
-  if (!metaHeader) throw new Error("Missing metadata header parameter");
-
-  const { request, constituentCount } = JSON.parse(
-    Buffer.from(metaHeader, "base64url").toString("utf8")
-  ) as { request: AssemblyRequest; constituentCount: number };
-
-  if (!request || !Number.isSafeInteger(constituentCount) || constituentCount < 0) {
-    throw new Error("Invalid assembly metadata");
+ const metaHeader = process.argv[2];
+ if (!metaHeader || metaHeader.length > 16_384 || !/^[A-Za-z0-9_-]+$/.test(metaHeader)) throw new Error("Invalid assembly metadata");
+ const parsed = JSON.parse(Buffer.from(metaHeader, "base64url").toString("utf8")) as { request: AssemblyRequest; constituentCount: number; constituents: AssemblyConstituent[] };
+ if (!parsed.request || !Array.isArray(parsed.constituents) || parsed.constituents.length !== parsed.constituentCount || parsed.constituents.length > 256) throw new Error("Invalid assembly constituents");
+ const expected = expectedDigests(parsed.request);
+ if (expected.size !== parsed.constituents.length || parsed.constituents.some(item => !expected.has(item.digest))) throw new Error("Assembly request and constituent descriptors differ");
+ const workDir = await mkdtemp(join(tmpdir(), "sandbox-assembly-"));
+ const inputDir = join(workDir, "inputs"), outputDir = join(workDir, "outputs");
+ await mkdir(inputDir); await mkdir(outputDir);
+ try {
+  const paths = await readFramedMediaStream(process.stdin, inputDir, parsed.constituentCount);
+  const store = new EphemeralScopedStore(join(outputDir, "objects"));
+  await store.addInputs(parsed.constituents, paths);
+  const assembler = new RemotionAssembler(store, { workDir: join(outputDir, "render"), bundleRoot: join(outputDir, "bundles") });
+  const outcome = await assembler.assemble(parsed.request);
+  const outputFiles: ConstituentFile[] = [];
+  if (outcome.kind === "rendered") {
+   for (const digest of [outcome.digest, ...(outcome.timelineBundle?.archiveDigest ? [outcome.timelineBundle.archiveDigest] : [])]) {
+    const item = await store.get(digest);
+    if (!item || !await store.verify(digest)) throw new Error(`Declared assembly output unavailable: ${digest}`);
+    outputFiles.push({ digest, path: item.path, size: item.bytes });
+   }
   }
-
-  // Materialize inside ephemeral scratch strictly private to this gVisor sandbox instance
-  const workDir = await mkdtemp(join(tmpdir(), "sandbox-assembly-"));
-  const inputDir = join(workDir, "inputs");
-  const outputDir = join(workDir, "outputs");
-  await mkdir(inputDir, { recursive: true });
-  await mkdir(outputDir, { recursive: true });
-
-  try {
-    // 1. Read framed media constituents directly from process.stdin into sandbox scratch
-    await readFramedMediaStream(process.stdin, inputDir, constituentCount);
-
-    // 2. Execute Remotion assembly with zero credentials and blocked network
-    const outcome = await runIsolatedAssembly({
-      request,
-      inputDir,
-      outputDir,
-    });
-
-    // 3. Write outcome header/JSON to process.stdout
-    writeFramedOutcome(outcome, process.stdout);
-
-    // 4. If rendered, stream back the output files to process.stdout
-    if (outcome.kind === "rendered") {
-      const outputFiles: ConstituentFile[] = [];
-
-      const cutPath = join(outputDir, `${outcome.digest.replace("sha256:", "")}.mp4`);
-      const cutStat = await stat(cutPath).catch(() => null);
-      if (!cutStat?.isFile()) {
-        throw new Error(`Rendered cut file not found at ${cutPath}`);
-      }
-      outputFiles.push({
-        digest: outcome.digest,
-        path: cutPath,
-        size: cutStat.size,
-      });
-
-      if (outcome.timelineBundle?.archiveDigest) {
-        const archPath = join(outputDir, `${outcome.timelineBundle.archiveDigest.replace("sha256:", "")}.zip`);
-        const archStat = await stat(archPath).catch(() => null);
-        if (archStat?.isFile()) {
-          outputFiles.push({
-            digest: outcome.timelineBundle.archiveDigest,
-            path: archPath,
-            size: archStat.size,
-          });
-        }
-      }
-
-      await writeFramedMediaStream(outputFiles, process.stdout);
-    }
-  } finally {
-    await rm(workDir, { recursive: true, force: true });
-  }
+  writeFramedOutcome(outcome, process.stdout);
+  await writeFramedMediaStream(outputFiles, process.stdout);
+ } finally { await rm(workDir, { recursive: true, force: true }); }
 }
 
-if (import.meta.main) {
-  main().catch((err: unknown) => {
-    console.error("Isolated assembly worker failed:", err);
-    process.exitCode = 1;
-  });
-}
+if (import.meta.main) main().catch(() => { console.error("Isolated assembly worker failed"); process.exitCode = 1; });

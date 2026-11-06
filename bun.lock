@@ -51,9 +51,14 @@
       "name": "@backlot/bridge",
       "version": "0.1.0",
       "dependencies": {
+        "@backlot/assembly": "workspace:*",
         "@backlot/core": "workspace:*",
         "@backlot/gates": "workspace:*",
         "google-auth-library": "^9.15.1",
+        "yauzl": "^3.4.0",
+      },
+      "devDependencies": {
+        "@types/yauzl": "^3.4.0",
       },
     },
     "packages/canon": {

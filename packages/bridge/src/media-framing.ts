@@ -1,9 +1,15 @@
 import { createHash } from "node:crypto";
+import { once } from "node:events";
 import { createReadStream, createWriteStream } from "node:fs";
 import { join } from "node:path";
 import { Readable, Writable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type { AssemblyOutcome } from "../../core/src/ports.ts";
+
+const MAX_FILE_BYTES = 2 * 1024 * 1024 * 1024;
+const MAX_TOTAL_BYTES = 4 * 1024 * 1024 * 1024;
+const MAX_FILES = 256;
+const DIGEST = /^sha256:[0-9a-f]{64}$/;
 
 export interface ConstituentFile {
  readonly digest: string;
@@ -22,13 +28,16 @@ export async function writeFramedMediaStream(
  files: readonly ConstituentFile[],
  destination: Writable
 ): Promise<void> {
+ if (files.length > MAX_FILES) throw new Error("Too many framed files");
+ let total = 0;
  for (const file of files) {
+  if (!DIGEST.test(file.digest) || !Number.isSafeInteger(file.size) || file.size < 1 || file.size > MAX_FILE_BYTES || (total += file.size) > MAX_TOTAL_BYTES) throw new Error("Invalid framed file");
   const digestBuf = Buffer.from(file.digest, "utf8");
   const header = Buffer.alloc(4 + digestBuf.length + 8);
   header.writeUInt32BE(digestBuf.length, 0);
   digestBuf.copy(header, 4);
   header.writeBigUInt64BE(BigInt(file.size), 4 + digestBuf.length);
-  destination.write(header);
+  if (!destination.write(header)) await once(destination, "drain");
 
   const source = createReadStream(file.path);
   await pipeline(source, destination, { end: false });
@@ -102,7 +111,7 @@ export class FramedMediaStreamParser {
     const chunk = Buffer.from(this.buffer.subarray(0, toTake));
     this.buffer = Buffer.from(this.buffer.subarray(toTake));
     hash.update(chunk);
-    out.write(chunk);
+    if (!out.write(chunk)) await once(out, "drain");
     remaining -= BigInt(toTake);
    } else {
     const chunk = this.source.read() as Buffer | null;
@@ -110,7 +119,7 @@ export class FramedMediaStreamParser {
      const toTake = Number(remaining < BigInt(chunk.length) ? remaining : BigInt(chunk.length));
      const sub = Buffer.from(chunk.subarray(0, toTake));
      hash.update(sub);
-     out.write(sub);
+     if (!out.write(sub)) await once(out, "drain");
      remaining -= BigInt(toTake);
      if (toTake < chunk.length) {
       this.buffer = Buffer.from(chunk.subarray(toTake));
@@ -155,6 +164,8 @@ export class FramedMediaStreamParser {
  }
 
  async readFiles(targetDir: string, expectedCount: number): Promise<Map<string, string>> {
+  if (!Number.isSafeInteger(expectedCount) || expectedCount < 0 || expectedCount > MAX_FILES) throw new Error("Invalid framed file count");
+  let total = 0;
   const result = new Map<string, string>();
   for (let i = 0; i < expectedCount; i++) {
    const lenBuf = await this.getExactBytes(4);
@@ -163,12 +174,13 @@ export class FramedMediaStreamParser {
 
    const digestBuf = await this.getExactBytes(digestLen);
    const digest = digestBuf.toString("utf8");
+   if (!DIGEST.test(digest) || result.has(digest)) throw new Error("Invalid or duplicate framed digest");
 
    const sizeBuf = await this.getExactBytes(8);
    const payloadSize = sizeBuf.readBigUInt64BE(0);
+   if (payloadSize < 1n || payloadSize > BigInt(MAX_FILE_BYTES) || (total += Number(payloadSize)) > MAX_TOTAL_BYTES) throw new Error("Framed file exceeds limit");
 
-   const safeName = digest.replace(/[^a-zA-Z0-9_\-]/g, "_");
-   const filePath = join(targetDir, safeName);
+   const filePath = join(targetDir, digest.slice(7));
 
    await this.pipeExactBytesToFile(payloadSize, filePath, digest);
    result.set(digest, filePath);

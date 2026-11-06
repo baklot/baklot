@@ -44,7 +44,7 @@ function progress(snapshot: HostedControllerSnapshot, allowReviews = true): stri
    const artifact = inputs !== null && typeof inputs === "object" && !Array.isArray(inputs) && typeof inputs.artifactDigest === "string" ? inputs.artifactDigest : hostedContentDigest(inputs);
    markGate(snapshot, next.payload.unit.gate, artifact, hostedContentDigest(inputs));
   }
-  (snapshot.events as HostedUnitEvent[]).push({ logicalStepId: next.payload.logicalStepId, inputDigest: next.payload.inputDigest, status: "succeeded", outputDigest: d("f"), ...(next.payload.unit.type === "animatic" ? { timelineDigest: d("4") } : {}), ...(next.payload.unit.type === "delivery-package" ? { packageDigest: d("5") } : {}), ...(next.payload.unit.type === "board-assembly" ? { boardIndexDigest: d("6") } : {}) });
+  (snapshot.events as HostedUnitEvent[]).push({ logicalStepId: next.payload.logicalStepId, inputDigest: next.payload.inputDigest, status: "succeeded", outputDigest: d("f"), ...(next.payload.unit.type === "animatic" ? { timelineDigest: d("4"), animaticEvidenceDigest: d("7") } : {}), ...(next.payload.unit.type === "assembly" ? { assemblyEvidenceDigest: d("8") } : {}), ...(next.payload.unit.type === "delivery-package" ? { packageDigest: d("5") } : {}), ...(next.payload.unit.type === "board-assembly" ? { boardIndexDigest: d("6") } : {}) });
  }
  return types;
 }
@@ -142,4 +142,35 @@ describe("hosted work controller", () => {
   const gate = deriveHostedWorkUnit(snapshot);
   expect(gate.kind === "action" && gate.payload.unit.type === "gate" && gate.payload.unit.gate === "plan" && typeof gate.payload.unit.inputs === "object" && gate.payload.unit.inputs !== null && !Array.isArray(gate.payload.unit.inputs) && gate.payload.unit.inputs.assessmentDigest === d("f")).toBe(true);
  });
+});
+
+test("changing package bytes invalidates the final review input", () => {
+ const snapshot = fixture();
+ progress(snapshot);
+ const previous = snapshot.humanReviews.package;
+ if (!previous) throw new Error("fixture did not reach package review");
+ const event = snapshot.events.find((item) => item.logicalStepId === "delivery/package");
+ if (!event) throw new Error("fixture did not produce package");
+ event.packageDigest = d("9");
+ const next = deriveHostedWorkUnit(snapshot);
+ if (next.kind !== "action" || next.payload.unit.type !== "gate" || next.payload.unit.gate !== "package" || !next.payload.unit.reviewBinding) throw new Error("expected refreshed package instrument");
+ expect(next.payload.unit.reviewBinding.inputDigest).not.toBe(previous.inputDigest);
+});
+
+test("changing animatic evidence invalidates screening approval", () => {
+ const snapshot = fixture();
+ progress(snapshot);
+ const previous = snapshot.humanReviews.screening;
+ if (!previous) throw new Error("fixture did not reach screening review");
+ const event = snapshot.events.find((item) => item.logicalStepId === "animatic");
+ if (!event) throw new Error("fixture did not produce animatic");
+ event.animaticEvidenceDigest = d("9");
+ const animatic = deriveHostedWorkUnit(snapshot);
+ if (animatic.kind !== "action" || animatic.payload.unit.type !== "gate" || animatic.payload.unit.gate !== "animatic") throw new Error("expected refreshed animatic gate");
+ const inputs = animatic.payload.unit.inputs;
+ if (!inputs || typeof inputs !== "object" || Array.isArray(inputs) || typeof inputs.artifactDigest !== "string") throw new Error("animatic binding unavailable");
+ markGate(snapshot, "animatic", inputs.artifactDigest, hostedContentDigest(inputs));
+ const screening = deriveHostedWorkUnit(snapshot);
+ if (screening.kind !== "action" || screening.payload.unit.type !== "gate" || screening.payload.unit.gate !== "screening" || !screening.payload.unit.reviewBinding) throw new Error("expected refreshed screening instrument");
+ expect(screening.payload.unit.reviewBinding.inputDigest).not.toBe(previous.inputDigest);
 });

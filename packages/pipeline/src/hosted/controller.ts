@@ -6,6 +6,7 @@ import type { HumanReviewBinding } from "./workflow-graph.ts";
 import { evaluateWorkflowGraph, type GateView, type WorkflowGraphInput, type WorkflowGraphView } from "./workflow-graph.ts";
 import { planSourceRequestDigest, type HostedPlanEvidenceV1, type PlanSourceRequest } from "./plan-evidence.ts";
 import { derivePlanCitationAction, type PlanCitationAction, type PlanCitationCapture } from "./plan-citation-proposal.ts";
+import { canonicalStateJson } from "./state-values.ts";
 
 /** All inputs are read by the server from a single authoritative transaction. They
  * are not an API for accepting a proposed action, gate result, or approval. The
@@ -47,6 +48,8 @@ export interface HostedUnitEvent {
  timelineDigest?: string;
  packageDigest?: string;
  boardIndexDigest?: string;
+ assemblyEvidenceDigest?: string;
+ animaticEvidenceDigest?: string;
  sourceCapture?: { sourceId: string; receiptDigest: string; textDigest: string; requestDigest: string };
  reason?: string;
 }
@@ -133,14 +136,14 @@ export function deriveHostedWorkUnit(snapshot: HostedControllerSnapshot): Hosted
  }
  const context = { implementationDigest: snapshot.implementationDigest, controlDigest: snapshot.controlDigest };
  const find = (step: string, inputDigest: string) => snapshot.events.filter((event) => event.logicalStepId === step && event.inputDigest === inputDigest);
- function unit(step: string, value: Unit): { digest: string; timelineDigest?: string; packageDigest?: string; boardIndexDigest?: string } | HostedControllerDecision {
+ function unit(step: string, value: Unit): { digest: string; timelineDigest?: string; packageDigest?: string; boardIndexDigest?: string; assemblyEvidenceDigest?: string; animaticEvidenceDigest?: string } | HostedControllerDecision {
   const inputDigest = hash({ context, unit: value });
   const matching = find(step, inputDigest);
   if (matching.length > 1) return { kind: "held", reason: `Conflicting events for ${step}` };
   const event = matching[0];
   if (event?.status === "succeeded") {
    if (!isDigest(event.outputDigest)) return { kind: "held", reason: `Missing output evidence for ${step}` };
-   return { digest: event.outputDigest, ...(event.timelineDigest !== undefined ? { timelineDigest: event.timelineDigest } : {}), ...(event.packageDigest !== undefined ? { packageDigest: event.packageDigest } : {}), ...(event.boardIndexDigest !== undefined ? { boardIndexDigest: event.boardIndexDigest } : {}) };
+   return { digest: event.outputDigest, ...(event.timelineDigest !== undefined ? { timelineDigest: event.timelineDigest } : {}), ...(event.packageDigest !== undefined ? { packageDigest: event.packageDigest } : {}), ...(event.boardIndexDigest !== undefined ? { boardIndexDigest: event.boardIndexDigest } : {}), ...(event.assemblyEvidenceDigest !== undefined ? { assemblyEvidenceDigest: event.assemblyEvidenceDigest } : {}), ...(event.animaticEvidenceDigest !== undefined ? { animaticEvidenceDigest: event.animaticEvidenceDigest } : {}) };
   }
   if (event?.status === "failed" || event?.status === "held") return { kind: "held", reason: event.reason || `${step} ${event.status}` };
   if (event) return { kind: "waiting", reason: `${step} is ${event.status}` };
@@ -158,21 +161,21 @@ export function deriveHostedWorkUnit(snapshot: HostedControllerSnapshot): Hosted
   if (!("digest" in result)) return result;
   return { kind: "held", reason: `${station}/${name} has no current passing graph evidence` };
  }
- function review(name: "greenlight" | "screening" | "package", artifactDigest: string, station: "intent" | "deliver", boardDigest?: string, timelineDigest?: string, packageDigest?: string): HostedControllerDecision | null {
+ function review(name: "greenlight" | "screening" | "package", artifactDigest: string, station: "intent" | "deliver", boardDigest?: string, timelineDigest?: string, packageDigest?: string, animaticEvidenceDigest?: string): HostedControllerDecision | null {
   const views = gates.get(`${station}/${name}`);
   if (!views?.length) return { kind: "held", reason: `Required ${station}/${name} review is missing` };
   if (views.some((view) => view.status === "failed" || view.status === "cancelled")) return { kind: "held", reason: `${name} review rejected or cancelled` };
   const policy = snapshot.policy!;
   const eligibleReviewers = name === "screening" ? policy.screeners : policy.approvers;
   if (!eligibleReviewers.length || new Set(eligibleReviewers).size !== eligibleReviewers.length || eligibleReviewers.some((reviewer) => !reviewer.trim()) || !policy.version || !isDigest(policy.digest) || !isDigest(policy.rubricDigest) || !isDigest(policy.configDigest)) return { kind: "held", reason: "Native review policy is unavailable" };
-  if (name === "screening" && (!isDigest(boardDigest) || !isDigest(timelineDigest))) return { kind: "held", reason: "Screening timeline or board binding is unavailable" };
+  if (name === "screening" && (!isDigest(boardDigest) || !isDigest(timelineDigest) || !isDigest(animaticEvidenceDigest))) return { kind: "held", reason: "Screening timeline, board or animatic evidence is unavailable" };
   if (name === "package" && !isDigest(packageDigest)) return { kind: "held", reason: "Delivery package binding is unavailable" };
-  const digestInput = { accountId: snapshot.accountId, productionId: production.id, planDigest: snapshot.planDigest, policy, ...(boardDigest ? { board: { artifactDigest: boardDigest } } : {}), ...(timelineDigest ? { animatic: { artifactDigest, timelineDigest } } : {}) };
-  const inputDigest = name === "package" ? hash({ ...digestInput, artifactDigest, stage: name }) : hostedStageInputDigest(digestInput as Parameters<typeof hostedStageInputDigest>[0], name === "greenlight" ? "board" : "screening", plan.readout!.digest);
+  const digestInput = { accountId: snapshot.accountId, productionId: production.id, planDigest: snapshot.planDigest, policy, ...(boardDigest ? { board: { artifactDigest: boardDigest } } : {}), ...(timelineDigest ? { animatic: { artifactDigest, timelineDigest, ...(animaticEvidenceDigest ? { evidenceDigest: animaticEvidenceDigest } : {}) } } : {}) };
+  const inputDigest = name === "package" ? hash({ ...digestInput, artifactDigest, packageDigest, stage: name }) : hostedStageInputDigest(digestInput as Parameters<typeof hostedStageInputDigest>[0], name === "greenlight" ? "board" : "screening", plan.readout!.digest);
   const humanReview: HumanReviewBinding = { stageId: name === "greenlight" ? "board" : name, artifactDigest, inputDigest, rubricDigest: policy.rubricDigest, configDigest: policy.configDigest, eligibleReviewers: [...eligibleReviewers], ownerId: snapshot.accountId, policyVersion: policy.version };
   if (views.every((view) => view.status === "passed" && view.binding && view.binding.artifactDigest === humanReview.artifactDigest && view.binding.inputDigest === humanReview.inputDigest && view.binding.rubricDigest === humanReview.rubricDigest && view.binding.configDigest === humanReview.configDigest && view.binding.controlDigest === snapshot.controlDigest && view.binding.implementationDigest === snapshot.implementationDigest) && snapshot.humanReviews[name] && canonical(snapshot.humanReviews[name]) === canonical(humanReview)) return null;
   if (name !== "greenlight") {
-   const instrument = unit(`gate/${station}/${name}/instrument`, { type: "gate", station, gate: name, inputs: { artifactDigest, ...(boardDigest ? { boardDigest } : {}), ...(timelineDigest ? { timelineDigest } : {}), ...(packageDigest ? { packageDigest } : {}) }, reviewBinding: humanReview });
+   const instrument = unit(`gate/${station}/${name}/instrument`, { type: "gate", station, gate: name, inputs: { artifactDigest, ...(boardDigest ? { boardDigest } : {}), ...(timelineDigest ? { timelineDigest } : {}), ...(packageDigest ? { packageDigest } : {}), ...(animaticEvidenceDigest ? { animaticEvidenceDigest } : {}) }, reviewBinding: humanReview });
    if (!("digest" in instrument)) return instrument;
   }
   const result = unit(`review/${name}`, { type: "review", gate: name, binding: humanReview });
@@ -234,8 +237,9 @@ export function deriveHostedWorkUnit(snapshot: HostedControllerSnapshot): Hosted
  if (!Number.isSafeInteger(totalFrames)) return { kind: "held", reason: "Film duration exceeds supported frame count" };
  const score = unit("score", { type: "score", music: snapshot.sound.music, fps: plan.fps, totalFrames }); if (!("digest" in score)) return score;
  const animatic = unit("animatic", { type: "animatic", shots: studies, narration, scoreDigest: score.digest, sound: snapshot.sound, fps: plan.fps, aspectRatio: plan.aspectRatio, resolution: plan.resolution }); if (!("digest" in animatic)) return animatic;
- const animaticGate = gate("intent", "animatic", { artifactDigest: animatic.digest }); if (animaticGate) return animaticGate;
- const screening = review("screening", animatic.digest, "intent", board.digest, animatic.timelineDigest); if (screening) return screening;
+ if (!isDigest(animatic.timelineDigest) || !isDigest(animatic.animaticEvidenceDigest)) return { kind: "held", reason: "Animatic timeline or evidence is unavailable" };
+ const animaticGate = gate("intent", "animatic", { artifactDigest: animatic.digest, timelineDigest: animatic.timelineDigest, animaticEvidenceDigest: animatic.animaticEvidenceDigest }); if (animaticGate) return animaticGate;
+ const screening = review("screening", animatic.digest, "intent", board.digest, animatic.timelineDigest, undefined, animatic.animaticEvidenceDigest); if (screening) return screening;
  if (snapshot.graph.stations.find((station) => station.id === "intent")?.status !== "passed") return { kind: "held", reason: "Intent station is not locked with all dependencies satisfied" };
  const shots: Json[] = [];
  for (const shot of plan.shots) {
@@ -265,7 +269,9 @@ export function deriveHostedWorkUnit(snapshot: HostedControllerSnapshot): Hosted
  }
  for (const name of ["technical", "review"] as const) { const result = gate("produce", name, shots); if (result) return result; }
  const assembly = unit("assembly", { type: "assembly", shots, narration, scoreDigest: score.digest, sound: snapshot.sound, fps: plan.fps, aspectRatio: plan.aspectRatio, resolution: plan.resolution }); if (!("digest" in assembly)) return assembly;
- const assemblyGate = gate("produce", "assembly", { artifactDigest: assembly.digest }); if (assemblyGate) return assemblyGate;
+ if (!isDigest(assembly.assemblyEvidenceDigest)) return { kind: "held", reason: "Assembly evidence is unavailable" };
+ const sound: Json = JSON.parse(canonicalStateJson(snapshot.sound));
+ const assemblyGate = gate("produce", "assembly", { artifactDigest: assembly.digest, assemblyEvidenceDigest: assembly.assemblyEvidenceDigest, shots, narration, scoreDigest: score.digest, sound, fps: plan.fps, aspectRatio: plan.aspectRatio, resolution: plan.resolution }); if (assemblyGate) return assemblyGate;
  if (snapshot.graph.stations.find((station) => station.id === "produce")?.status !== "passed") return { kind: "held", reason: "Produce station is not locked with all dependencies satisfied" };
  const delivery = unit("delivery/package", { type: "delivery-package", assemblyDigest: assembly.digest, fps: plan.fps, aspectRatio: plan.aspectRatio, resolution: plan.resolution }); if (!("digest" in delivery)) return delivery;
  if (delivery.digest !== assembly.digest || !isDigest(delivery.packageDigest)) return { kind: "held", reason: "Delivery package does not bind the approved playable cut" };

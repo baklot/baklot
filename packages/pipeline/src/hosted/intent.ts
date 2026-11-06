@@ -28,7 +28,7 @@ export interface HostedIntentInput {
  readout: { text: string; version: number; currentVersion: number; approval?: { kind: "hosted-readout-approval"; approvalId: string; approvedAt: string; accountId: string; readoutDigest: string; version: number; email: string } };
  policy: { version: string; reviewMode: "connected-agent" | "hosted-model"; digest: string; rubricDigest: string; configDigest: string; implementationDigest: string; approvers: string[]; screeners: string[]; minimumScreeners: number; independentScreeners: boolean };
  board?: { artifactDigest: string; review: StageReview };
- animatic?: { artifactDigest: string; timelineDigest: string; review: StageReview };
+ animatic?: { artifactDigest: string; timelineDigest: string; evidenceDigest?: string; review: StageReview };
  nativeReview?: NativeReview;
  /** Current controller-owned action. Required for paid analysis. */
  action?: { id: string; stage: "board" | "animatic" | "production"; status: string };
@@ -51,7 +51,7 @@ function canonical(v: unknown): string {
 export function hostedContentDigest(value: unknown): string { return hash(canonical(value)); }
 /** Input digests are derived, never supplied by a reviewer or a client. */
 export function hostedStageInputDigest(input: Pick<HostedIntentInput, "accountId" | "productionId" | "planDigest" | "policy" | "board" | "animatic">, stage: "board" | "screening", readoutDigest: string): string {
- return hostedContentDigest({ accountId: input.accountId, productionId: input.productionId, planDigest: input.planDigest, readoutDigest, policy: input.policy, ...(stage === "screening" ? { boardDigest: input.board?.artifactDigest, animaticDigest: input.animatic?.artifactDigest, timelineDigest: input.animatic?.timelineDigest } : {}) });
+ return hostedContentDigest({ accountId: input.accountId, productionId: input.productionId, planDigest: input.planDigest, readoutDigest, policy: input.policy, ...(stage === "screening" ? { boardDigest: input.board?.artifactDigest, animaticDigest: input.animatic?.artifactDigest, timelineDigest: input.animatic?.timelineDigest, ...(input.animatic?.evidenceDigest !== undefined ? { animaticEvidenceDigest: input.animatic.evidenceDigest } : {}) } : {}) });
 }
 
 interface Speech { cue: string; text: string; anchor: string; index: number }
