@@ -1,0 +1,92 @@
+{
+  "schemaVersion": 2,
+  "title": "Rejected independent character TTS workflow",
+  "brief": "Regression corpus: the old ROOM workflow generated a character shot without native scene audio, then layered separate TTS.",
+  "canonVersion": "canon-v2",
+  "rubricVersion": "rubric-v2",
+  "fps": 24,
+  "durationEnvelope": { "minFrames": 120, "maxFrames": 120 },
+  "resolution": { "width": 1920, "height": 1080 },
+  "cast": [
+    {
+      "id": "room-speaker",
+      "role": "character",
+      "visualIdentity": "fictional adult speaker",
+      "voiceDescription": "speaking character"
+    }
+  ],
+  "narration": [],
+  "shots": [
+    {
+      "id": "room-c01",
+      "sceneId": "room-scene",
+      "ordinal": 0,
+      "narrativePurpose": "Exercise rejection of independent character audio.",
+      "prompt": "A character speaks in a room.",
+      "targetFrames": 120,
+      "handleFrames": 0,
+      "requiredVisible": [
+        "speaker"
+      ],
+      "prohibited": [],
+      "canonRefs": [],
+      "requiredDepartments": [
+        "technical"
+      ],
+      "waivedDepartments": [],
+      "permittedSubstitutions": [],
+      "narrationCueId": null,
+      "generator": {
+        "provider": "fal",
+        "model": "kling-v3-pro",
+        "negativePrompt": null,
+        "referenceImages": [],
+        "seed": null,
+        "settings": {}
+      },
+      "performance": {
+        "source": {
+          "kind": "generated"
+        },
+        "characters": {
+          "kind": "present",
+          "ids": [
+            "room-speaker"
+          ]
+        },
+        "audio": {
+          "mode": "none"
+        }
+      },
+      "measures": {
+        "medium": "cel_animation",
+        "renderStyle": "animated_line_art",
+        "forbidText": true,
+        "clauses": [
+          {
+            "clause": "speaker",
+            "kind": "presence",
+            "measuredBy": [
+              {
+                "gate": "state_sequence",
+                "subject": "room-speaker"
+              }
+            ]
+          }
+        ],
+        "tracks": [
+          {
+            "subject": "room-speaker",
+            "states": [
+              "present"
+            ],
+            "motion": "held",
+            "observed": "throughout"
+          }
+        ]
+      }
+    }
+  ],
+  "aspectRatio": "16:9",
+  "rubricPack": "film"
+}
