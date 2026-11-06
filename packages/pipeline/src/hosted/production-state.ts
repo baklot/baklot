@@ -1,0 +1,312 @@
+import { createHash } from "node:crypto";
+
+/** Account IDs must come from the server's authenticated principal, never request data. */
+export type AccountId = string;
+export type ProductionStatus = "active" | "awaiting_review" | "completed" | "cancelled";
+export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
+
+export interface Production {
+ id: string;
+ revision: number;
+ status: ProductionStatus;
+ state: Json;
+ updatedAtMs: number;
+}
+export type ActionStatus = "pending" | "running" | "succeeded" | "failed";
+export interface Action {
+ id: string;
+ productionId: string;
+ kind: string;
+ paid: boolean;
+ payload: Json;
+ fingerprint: string;
+ status: ActionStatus;
+ epoch: number;
+ owner: string | null;
+ claimId: string | null;
+ expiresAtMs: number | null;
+ createdAtMs: number;
+ updatedAtMs: number;
+ result: Json | null;
+}
+export interface Lease {
+ actionId: string;
+ productionId: string;
+ owner: string;
+ claimId: string;
+ epoch: number;
+ expiresAtMs: number;
+}
+export interface ActionSpec { id: string; kind: string; paid: boolean; payload: Json }
+export interface EnqueueRequest {
+ productionId: string;
+ expectedRevision: number;
+ nextStatus: "active" | "awaiting_review";
+ nextState: Json;
+ action: ActionSpec;
+}
+export interface FinishRequest {
+ productionId: string;
+ expectedRevision: number;
+ lease: Lease;
+ outcome: "succeeded" | "failed";
+ result: Json;
+ nextStatus: Exclude<ProductionStatus, "cancelled">;
+ nextState: Json;
+ /** Optional next outbox entry, fenced by this action's lease. */
+ nextAction?: ActionSpec;
+}
+
+/** These storage primitives must provide serializable, retryable transactions. */
+export interface StateTransaction {
+ get<T>(path: string): Promise<T | null>;
+ create<T>(path: string, value: T): void;
+ set<T>(path: string, value: T): void;
+}
+export interface StateDatabase {
+ transaction<T>(body: (tx: StateTransaction) => Promise<T>): Promise<T>;
+ get<T>(path: string): Promise<T | null>;
+ listActions(accountKey: string): Promise<Action[]>;
+}
+
+/** Called inside the enqueue transaction, before an outbox action is created.
+ * It must reserve the operation's maximum cost or throw, using only this
+ * transaction. Firestore may retry the callback, so no external side effects.
+ */
+export type PaidReservation = (tx: StateTransaction, input: {
+ accountKey: string; production: Production; action: Action;
+}) => Promise<void>;
+export interface RepositoryOptions {
+ maxClockSkewMs: number;
+ clock?: () => number;
+ reservePaid?: PaidReservation;
+}
+
+export class StateConflict extends Error {
+ constructor(message: string) { super(message); this.name = "StateConflict"; }
+}
+
+function nonempty(value: string, name: string): void {
+ if (typeof value !== "string" || value.length === 0 || Buffer.byteLength(value, "utf8") > 500) throw new Error(`invalid ${name}`);
+}
+function key(value: string, name: string): string {
+ nonempty(value, name);
+ return Buffer.from(value, "utf8").toString("base64url");
+}
+function canonical(value: Json): string {
+ if (value === null || typeof value === "string" || typeof value === "boolean") return JSON.stringify(value);
+ if (typeof value === "number") {
+  if (!Number.isFinite(value)) throw new Error("invalid JSON number");
+  return JSON.stringify(value);
+ }
+ if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
+ if (typeof value !== "object" || Object.getPrototypeOf(value) !== Object.prototype) throw new Error("invalid JSON value");
+ return `{${Object.keys(value).sort().map((k) => `${JSON.stringify(k)}:${canonical(value[k]!)}`).join(",")}}`;
+}
+function digest(value: Json): string { return createHash("sha256").update(canonical(value)).digest("hex"); }
+function productionPath(account: string, id: string): string { return `hostedAccounts/${account}/productions/${key(id, "production id")}`; }
+function actionPath(account: string, id: string): string { return `hostedAccounts/${account}/actions/${key(id, "action id")}`; }
+
+/** Helpers for other trusted control-plane transactions. */
+export function hostedAccountKey(accountId: AccountId): string { return key(accountId, "account id"); }
+export function hostedProductionPath(accountId: AccountId, productionId: string): string { return productionPath(hostedAccountKey(accountId), productionId); }
+export function hostedActionPath(accountId: AccountId, actionId: string): string { return actionPath(hostedAccountKey(accountId), actionId); }
+function revision(production: Production | null, expected: number): asserts production is Production {
+ if (!production) throw new StateConflict("production not found");
+ if (!Number.isSafeInteger(expected) || expected < 0 || production.revision !== expected) throw new StateConflict("production revision conflict");
+}
+function active(production: Production): void {
+ if (production.status === "cancelled" || production.status === "completed") throw new StateConflict("production is terminal");
+}
+function currentLease(action: Action | null, productionId: string, lease: Lease, now: number, skew: number): asserts action is Action & { expiresAtMs: number } {
+ if (!action || lease.productionId !== productionId || action.id !== lease.actionId || action.productionId !== productionId || action.status !== "running" || action.epoch !== lease.epoch || action.owner !== lease.owner || action.claimId !== lease.claimId || action.expiresAtMs === null || action.expiresAtMs !== lease.expiresAtMs || action.expiresAtMs <= now + skew) throw new StateConflict("stale or expired lease");
+}
+
+/** Account identity, clock and maximum clock error are trusted server configuration.
+ * Every host must stay within maxClockSkewMs of the same time source. Lease use
+ * ends early and reclaim starts late by that bound; if the bound cannot be
+ * guaranteed, the service must not run workers. Firestore does not expose
+ * server time for a conditional read and write in the same transaction.
+ */
+export class ProductionRepository {
+ private readonly accountKey: string;
+ private readonly clock: () => number;
+ private readonly skew: number;
+ private readonly reservePaid: PaidReservation | undefined;
+ constructor(private readonly db: StateDatabase, accountId: AccountId, options: RepositoryOptions) {
+  if (!Number.isSafeInteger(options.maxClockSkewMs) || options.maxClockSkewMs < 0) throw new Error("invalid clock skew bound");
+  this.skew = options.maxClockSkewMs;
+  this.clock = options.clock ?? Date.now;
+  this.reservePaid = options.reservePaid;
+  this.accountKey = key(accountId, "account id");
+ }
+ private now(): number {
+  const now = this.clock();
+  if (!Number.isSafeInteger(now) || now < 0) throw new Error("invalid server clock");
+  return now;
+ }
+ async create(id: string, state: Json): Promise<Production> {
+  canonical(state);
+  const path = productionPath(this.accountKey, id);
+  return this.db.transaction(async (tx) => {
+   if (await tx.get<Production>(path)) throw new StateConflict("production already exists");
+   const production: Production = { id, revision: 0, status: "active", state, updatedAtMs: this.now() };
+   tx.create(path, production);
+   return production;
+  });
+ }
+ getProduction(id: string): Promise<Production | null> { return this.db.get(productionPath(this.accountKey, id)); }
+ getAction(id: string): Promise<Action | null> { return this.db.get(actionPath(this.accountKey, id)); }
+
+ /** The action ID is an account-scoped dispatch idempotency key. */
+ async enqueue(request: EnqueueRequest): Promise<{ production: Production; action: Action }> {
+  nonempty(request.action.kind, "action kind");
+  if (typeof request.action.paid !== "boolean") throw new Error("invalid paid flag");
+  if (request.nextStatus !== "active" && request.nextStatus !== "awaiting_review") throw new Error("invalid next status");
+  const pp = productionPath(this.accountKey, request.productionId);
+  const ap = actionPath(this.accountKey, request.action.id);
+  const fingerprint = digest({ productionId: request.productionId, expectedRevision: request.expectedRevision, nextStatus: request.nextStatus, nextState: request.nextState, kind: request.action.kind, paid: request.action.paid, payload: request.action.payload });
+  return this.db.transaction(async (tx) => {
+   const production = await tx.get<Production>(pp);
+   const existing = await tx.get<Action>(ap);
+   if (existing) {
+    if (existing.fingerprint !== fingerprint || existing.productionId !== request.productionId) throw new StateConflict("action id reused with different request");
+    if (!production) throw new StateConflict("production not found");
+    return { production, action: existing };
+   }
+   revision(production, request.expectedRevision);
+   active(production);
+   const now = this.now();
+   const next: Production = { ...production, revision: production.revision + 1, status: request.nextStatus, state: request.nextState, updatedAtMs: now };
+   const action: Action = { id: request.action.id, productionId: request.productionId, kind: request.action.kind, paid: request.action.paid, payload: request.action.payload, fingerprint, status: "pending", epoch: 0, owner: null, claimId: null, expiresAtMs: null, createdAtMs: now, updatedAtMs: now, result: null };
+   if (action.paid) {
+    if (!this.reservePaid) throw new StateConflict("paid reservation authority not configured");
+    await this.reservePaid(tx, { accountKey: this.accountKey, production, action });
+   }
+   tx.set(pp, next);
+   tx.create(ap, action);
+   return { production: next, action };
+  });
+ }
+
+ /** A claim ID is unique to one dispatch attempt and can be retried safely. */
+ async claim(productionId: string, actionId: string, expectedRevision: number, owner: string, claimId: string, leaseMs: number): Promise<Lease | null> {
+  nonempty(owner, "owner"); nonempty(claimId, "claim id");
+  if (!Number.isSafeInteger(leaseMs) || leaseMs <= this.skew * 2) throw new Error("invalid lease duration");
+  const pp = productionPath(this.accountKey, productionId), ap = actionPath(this.accountKey, actionId);
+  return this.db.transaction(async (tx) => {
+   const production = await tx.get<Production>(pp);
+   const action = await tx.get<Action>(ap);
+   revision(production, expectedRevision);
+   if (!action || action.productionId !== productionId) throw new StateConflict("action not found");
+   active(production);
+   const now = this.now();
+   if (action.status === "succeeded" || action.status === "failed") return null;
+   if (action.status === "running" && action.expiresAtMs !== null && action.expiresAtMs > now - this.skew) {
+    if (action.expiresAtMs <= now + this.skew || action.owner !== owner || action.claimId !== claimId) return null;
+    return { actionId, productionId, owner, claimId, epoch: action.epoch, expiresAtMs: action.expiresAtMs };
+   }
+   // A paid dispatch may already have reached its provider. Expiry alone is
+   // never evidence that it is safe to submit it again.
+   if (action.status === "running" && action.paid) return null;
+   const expiresAtMs = now + leaseMs;
+   if (!Number.isSafeInteger(expiresAtMs) || !Number.isSafeInteger(action.epoch + 1)) throw new Error("lease overflow");
+   const next: Action = { ...action, status: "running", owner, claimId, epoch: action.epoch + 1, expiresAtMs, updatedAtMs: now };
+   tx.set(ap, next);
+   return { actionId, productionId, owner, claimId, epoch: next.epoch, expiresAtMs };
+  });
+ }
+
+ /** Renew with the exact current token. Each successful renewal invalidates it. */
+ async renew(productionId: string, expectedRevision: number, lease: Lease, leaseMs: number): Promise<Lease> {
+  if (!Number.isSafeInteger(leaseMs) || leaseMs <= this.skew * 2) throw new Error("invalid lease duration");
+  const pp = productionPath(this.accountKey, productionId), ap = actionPath(this.accountKey, lease.actionId);
+  return this.db.transaction(async (tx) => {
+   const production = await tx.get<Production>(pp);
+   const action = await tx.get<Action>(ap);
+   revision(production, expectedRevision);
+   active(production);
+   const now = this.now();
+   currentLease(action, productionId, lease, now, this.skew);
+   const expiresAtMs = Math.max(action.expiresAtMs + 1, now + leaseMs);
+   if (!Number.isSafeInteger(expiresAtMs)) throw new Error("lease overflow");
+   tx.set(ap, { ...action, expiresAtMs, updatedAtMs: now });
+   return { ...lease, expiresAtMs };
+  });
+ }
+
+ /** Paid work may already have reached its provider. Suspending it preserves
+  * the liability and requires reconciliation; it never returns to pending. */
+ async release(productionId: string, expectedRevision: number, lease: Lease): Promise<Action> {
+  const pp = productionPath(this.accountKey, productionId), ap = actionPath(this.accountKey, lease.actionId);
+  return this.db.transaction(async (tx) => {
+   const production = await tx.get<Production>(pp);
+   const action = await tx.get<Action>(ap);
+   revision(production, expectedRevision);
+   active(production);
+   const now = this.now();
+   currentLease(action, productionId, lease, now, this.skew);
+   const next: Action = { ...action, status: action.paid ? "running" : "pending", owner: null, claimId: null, expiresAtMs: action.paid ? now : null, updatedAtMs: now };
+   tx.set(ap, next);
+   return next;
+  });
+ }
+
+ async finish(request: FinishRequest): Promise<{ production: Production; action: Action; nextAction: Action | null }> {
+  canonical(request.result); canonical(request.nextState);
+  if (!(request.outcome === "succeeded" || request.outcome === "failed")) throw new Error("invalid action outcome");
+  if (!(request.nextStatus === "active" || request.nextStatus === "awaiting_review" || request.nextStatus === "completed")) throw new Error("invalid next status");
+  if (request.lease.productionId !== request.productionId) throw new StateConflict("lease production mismatch");
+  if (request.nextAction) {
+   nonempty(request.nextAction.kind, "action kind");
+   if (typeof request.nextAction.paid !== "boolean") throw new Error("invalid paid flag");
+   if (request.nextStatus === "completed") throw new StateConflict("terminal production cannot enqueue");
+  }
+  const pp = productionPath(this.accountKey, request.productionId), ap = actionPath(this.accountKey, request.lease.actionId);
+  const nextActionPath = request.nextAction ? actionPath(this.accountKey, request.nextAction.id) : null;
+  return this.db.transaction(async (tx) => {
+   const production = await tx.get<Production>(pp);
+   const action = await tx.get<Action>(ap);
+   const existingNext = nextActionPath ? await tx.get<Action>(nextActionPath) : null;
+   revision(production, request.expectedRevision);
+   active(production);
+   const now = this.now();
+   currentLease(action, request.productionId, request.lease, now, this.skew);
+   const next: Production = { ...production, revision: production.revision + 1, status: request.nextStatus, state: request.nextState, updatedAtMs: now };
+   const done: Action = { ...action, status: request.outcome, result: request.result, owner: null, claimId: null, expiresAtMs: null, updatedAtMs: now };
+   let nextAction: Action | null = null;
+   if (request.nextAction && nextActionPath) {
+    if (existingNext) throw new StateConflict("next action id already exists");
+    const spec = request.nextAction;
+    const fingerprint = digest({ productionId: request.productionId, expectedRevision: request.expectedRevision, sourceActionId: action.id, sourceEpoch: action.epoch, nextStatus: request.nextStatus, nextState: request.nextState, kind: spec.kind, paid: spec.paid, payload: spec.payload });
+    nextAction = { id: spec.id, productionId: request.productionId, kind: spec.kind, paid: spec.paid, payload: spec.payload, fingerprint, status: "pending", epoch: 0, owner: null, claimId: null, expiresAtMs: null, createdAtMs: now, updatedAtMs: now, result: null };
+    if (nextAction.paid) {
+     if (!this.reservePaid) throw new StateConflict("paid reservation authority not configured");
+     await this.reservePaid(tx, { accountKey: this.accountKey, production, action: nextAction });
+    }
+    tx.create(nextActionPath, nextAction);
+   }
+   tx.set(pp, next); tx.set(ap, done);
+   return { production: next, action: done, nextAction };
+  });
+ }
+ async cancel(id: string, expectedRevision: number): Promise<Production> {
+  const pp = productionPath(this.accountKey, id);
+  return this.db.transaction(async (tx) => {
+   const production = await tx.get<Production>(pp);
+   revision(production, expectedRevision); active(production);
+   const next: Production = { ...production, status: "cancelled", revision: production.revision + 1, updatedAtMs: this.now() };
+   tx.set(pp, next);
+   return next;
+  });
+ }
+ /** Advisory snapshot only. A transaction-backed claim is required before doing work. */
+ async recoverable(): Promise<Action[]> {
+  const now = this.now();
+  const actions = await this.db.listActions(this.accountKey);
+  const candidates = actions.filter((a) => a.status === "pending" || (a.status === "running" && a.expiresAtMs !== null && a.expiresAtMs <= now - this.skew));
+  const productions = new Map<string, Production | null>();
+  for (const action of candidates) if (!productions.has(action.productionId)) productions.set(action.productionId, await this.getProduction(action.productionId));
+  return candidates.filter((a) => { const p = productions.get(a.productionId); return p && p.status !== "cancelled" && p.status !== "completed"; });
+ }
+}
