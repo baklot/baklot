@@ -6,7 +6,7 @@ import { CredentialVault, type CredentialRecord, type CredentialRepository } fro
 import { CLD_CREDENTIAL_VAULT_SHA256, createHostedCredentialReader } from "./hosted-credentials.ts";
 import { MemoryStateDatabase } from "../../pipeline/src/hosted/memory-state.ts";
 import { BudgetRepository } from "../../pipeline/src/hosted/budget-state.ts";
-import { ProductionRepository } from "../../pipeline/src/hosted/production-state.ts";
+import { ProductionRepository, hostedActionPath, hostedProductionPath, type Action, type Production } from "../../pipeline/src/hosted/production-state.ts";
 import { emptyActionOperationIndex, hostedActionOperationIndexPath, OperationRepository } from "../../pipeline/src/hosted/operation-state.ts";
 
 describe("hosted worker credential reader", () => {
@@ -34,9 +34,52 @@ describe("hosted worker credential reader", () => {
   expect(await read("kie.video", 2, operation.id)).toBeNull();
   expect(await read("kie.music", 1, operation.id)).toBeNull();
   expect(await read("kie.video", 1, "wrong")).toBeNull();
+  const setFence = async (status: Production["status"], kind: string) => state.transaction(async (tx) => {
+   const production = await tx.get<Production>(hostedProductionPath("account", "film"));
+   const action = await tx.get<Action>(hostedActionPath("account", "action"));
+   if (!production || !action) throw new Error("credential fence fixture missing");
+   tx.set(hostedProductionPath("account", "film"), { ...production, status });
+   tx.set(hostedActionPath("account", "action"), { ...action, kind });
+  });
+  await setFence("awaiting_review", "shot-generation");
+  expect(await read("kie.video", 1, operation.id)).toBeNull();
+  await setFence("awaiting_review", "model_review");
+  expect(await read("kie.video", 1, operation.id)).toBe("account-secret");
+  await setFence("active", "model_review");
+  expect(await read("kie.video", 1, operation.id)).toBeNull();
+  await setFence("active", "shot-generation");
   let rotated = false;
   const rotatingMaster = { getMaster: async () => { if (!rotated) { rotated = true; await vault.save("account", "kie", "new-secret"); } return { material: Buffer.alloc(32, 17), version: "1" }; } };
   expect(await createHostedCredentialReader({ ...settings, master: rotatingMaster })("kie.video", 1, operation.id)).toBeNull();
   expect(await read("kie.video", 1, operation.id)).toBeNull();
+ });
+ test.each([
+  ["atlas.video", "atlasCloud"],
+  ["openai.chat", "openai"],
+  ["openai.vision", "openai"],
+ ] as const)("retrieves only the reserved %s account credential", async (provider, vaultProvider) => {
+  const records = new Map<string, CredentialRecord>();
+  const repository: CredentialRepository = { read: async id => records.get(id), compareAndSet: async (id, revision, record) => { if ((records.get(id)?.revision ?? 0) !== revision) return false; records.set(id, record); return true; } };
+  const master = { getMaster: async () => ({ material: Buffer.alloc(32, 17), version: "1" }) };
+  const vault = new CredentialVault(repository, master, async (account: string) => account);
+  await vault.save("account", vaultProvider, "account-selected-key");
+  await vault.save("other", vaultProvider, "other-account-key");
+  const state = new MemoryStateDatabase(), budget = new BudgetRepository(state, "account");
+  const productions = new ProductionRepository(state, "account", { maxClockSkewMs: 0 });
+  await budget.createAccountBudget(100); await productions.create("film", null); await budget.createProductionBudget("film", 100);
+  await productions.enqueue({ productionId: "film", expectedRevision: 0, nextStatus: "active", nextState: null, action: { id: "action", kind: "shot-generation", paid: false, payload: null } });
+  await state.transaction(async (tx) => { const path = hostedActionOperationIndexPath("account", "action"); if (!await tx.get(path)) tx.create(path, emptyActionOperationIndex("film", "action")); });
+  const lease = await productions.claim("film", "action", 1, "worker", "claim", 60_000);
+  if (!lease) throw new Error("claim failed");
+  const operations = new OperationRepository(state, "account", { maxClockSkewMs: 0, authority: { quote: async () => ({ provider, model: "model", credentialRevision: 1, requestDigest: "request", quoteDigest: "quote", maximumMicros: 50 }), dispatch: async () => { }, cost: async () => 0 } });
+  const { operation } = await operations.beginOperation({ productionId: "film", expectedRevision: 1, lease, logicalStepId: "shot", inputBindingDigest: "binding" });
+  const read = createHostedCredentialReader({ accountId: "account", productionId: "film", expectedRevision: 1, lease, state, firestore: {} as Firestore, projectId: "project", masterSecretName: "master", maxClockSkewMs: 0, repository, master });
+  expect(await read(provider, 1, operation.id)).toBe("account-selected-key");
+  expect(await read(provider, 2, operation.id)).toBeNull();
+  expect(await read(provider, 1, "another-operation")).toBeNull();
+  const wrongProvider = provider === "atlas.video" ? "openai.chat" : "atlas.video";
+  expect(await read(wrongProvider, 1, operation.id)).toBeNull();
+  await vault.save("account", vaultProvider, "rotated-key");
+  expect(await read(provider, 1, operation.id)).toBeNull();
  });
 });
