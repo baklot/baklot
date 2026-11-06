@@ -3,7 +3,7 @@ import { Firestore } from "@google-cloud/firestore";
 import { BudgetRepository } from "../src/hosted/budget-state.ts";
 import { FirestoreStateDatabase } from "../src/hosted/firestore-state.ts";
 import { MemoryStateDatabase } from "../src/hosted/memory-state.ts";
-import { OperationRepository, operationInputDigest } from "../src/hosted/operation-state.ts";
+import { emptyActionOperationIndex, hostedActionOperationIndexPath, OperationRepository, operationInputDigest, prepareActionOperationMembership, readActionOperationIndexInTransaction, verifyPreparedActionOperationMembershipInTransaction } from "../src/hosted/operation-state.ts";
 import type { OperationAuthority } from "../src/hosted/operation-state.ts";
 import { ProductionRepository } from "../src/hosted/production-state.ts";
 import type { StateDatabase } from "../src/hosted/production-state.ts";
@@ -31,6 +31,7 @@ function cases(name: string, database: () => StateDatabase): void {
    async function create(id: string, kind = "generate", status: "active" | "awaiting_review" = "active") {
     await productions.create(id, null); await budget.createProductionBudget(id, productionLimit);
     await productions.enqueue({ productionId: id, expectedRevision: 0, nextStatus: status, nextState: null, action: { id: `action-${id}`, kind, paid: false, payload: null } });
+    await db.transaction(async (tx) => { const path = hostedActionOperationIndexPath("account", `action-${id}`); if (!await tx.get(path)) tx.create(path, emptyActionOperationIndex(id, `action-${id}`)); });
     const lease = await productions.claim(id, `action-${id}`, 1, "worker", `claim-${id}`, 1000);
     if (!lease) throw new Error("claim failed");
     return { productionId: id, expectedRevision: 1, lease, logicalStepId: "shot/1/attempt/1", inputBindingDigest: operationInputDigest(["start", "end"]) };
@@ -70,6 +71,32 @@ function cases(name: string, database: () => StateDatabase): void {
    expect(pair.filter((r) => r.status === "fulfilled")).toHaveLength(1);
    expect((await t.budget.getProductionBudget("film"))?.reservedMicros).toBe(60);
   });
+  test("concurrent admissions append distinct operations to the parent index exactly once", async () => {
+   const s = await setup(1000, 1000); const request = await s.create("film");
+   const [a, b, retry] = await Promise.all([s.operations.beginOperation(request), s.operations.beginOperation({ ...request, logicalStepId: "shot/2" }), s.operations.beginOperation(request)]);
+   const prepared = await prepareActionOperationMembership(s.db, "account", "film", request.lease.actionId);
+   expect(prepared.head.productionId).toBe("film"); expect(prepared.head.actionId).toBe(request.lease.actionId);
+   expect(a.operation.id).toBe(retry.operation.id);
+   expect(prepared.operationIds).toHaveLength(2);
+   expect(new Set(prepared.operationIds)).toEqual(new Set([a.operation.id, b.operation.id]));
+   expect((await s.budget.getAccountBudget())?.reservedMicros).toBe(120);
+  });
+  test("resume inspection requires current authenticated membership and preserves ambiguous state", async () => {
+   const s = await setup(); const request = await s.create("film");
+   await expect(s.db.transaction((tx) => readActionOperationIndexInTransaction(tx, "account", "film", "missing"))).rejects.toThrow("index missing");
+   const admitted = await s.operations.beginOperation(request);
+   const prepared = await prepareActionOperationMembership(s.db, "account", "film", request.lease.actionId);
+   await s.db.transaction((tx) => verifyPreparedActionOperationMembershipInTransaction(tx, "account", prepared));
+   await expect(s.db.transaction((tx) => verifyPreparedActionOperationMembershipInTransaction(tx, "account", { ...prepared, operationIds: [] }))).rejects.toThrow("not prepared");
+   await expect(s.db.transaction((tx) => verifyPreparedActionOperationMembershipInTransaction(tx, "other", prepared))).rejects.toThrow("not prepared");
+   const permit = await s.operations.authorizeDispatch({ ...request, operationId: admitted.operation.id });
+   await expect(s.db.transaction((tx) => verifyPreparedActionOperationMembershipInTransaction(tx, "account", prepared))).rejects.toThrow("stale");
+   let head = await s.db.transaction((tx) => readActionOperationIndexInTransaction(tx, "account", "film", request.lease.actionId));
+   expect(head.stateCounts.dispatching).toBe(1);
+   await s.operations.markUnknown(permit);
+   head = await s.db.transaction((tx) => readActionOperationIndexInTransaction(tx, "account", "film", request.lease.actionId));
+   expect(head.stateCounts.unknown).toBe(1); expect(head.stateCounts.dispatching).toBe(0);
+  });
   test("repeated step freezes routing and reserves once; ordered inputs matter", async () => {
    const s = await setup(); const request = await s.create("film");
    const [a, b] = await Promise.all([s.operations.beginOperation(request), s.operations.beginOperation(request)]);
@@ -78,6 +105,26 @@ function cases(name: string, database: () => StateDatabase): void {
    expect(operationInputDigest(["start", "end"])).not.toBe(operationInputDigest(["end", "start"]));
    await expect(s.operations.beginOperation({ ...request, inputBindingDigest: operationInputDigest(["end", "start"]) })).rejects.toThrow("binding conflict");
    const before = s.quotes(); await s.operations.beginOperation(request); expect(s.quotes()).toBe(before);
+  });
+  test("authority prepares outside the transaction and rechecks its snapshot inside", async () => {
+   const db = database(), budget = new BudgetRepository(db, "account");
+   const productions = new ProductionRepository(db, "account", { maxClockSkewMs: 0 });
+   await budget.createAccountBudget(100); await productions.create("film", null); await budget.createProductionBudget("film", 100);
+   await productions.enqueue({ productionId: "film", expectedRevision: 0, nextStatus: "active", nextState: null, action: { id: "action", kind: "generate", paid: false, payload: null } });
+   await db.transaction(async (tx) => { const path = hostedActionOperationIndexPath("account", "action"); if (!await tx.get(path)) tx.create(path, emptyActionOperationIndex("film", "action")); tx.create("preparation/test", { revision: 1 }); });
+   const lease = await productions.claim("film", "action", 1, "worker", "claim", 10_000); if (!lease) throw new Error("missing lease");
+   let preparations = 0;
+   const authority: OperationAuthority = {
+    prepare: async () => { preparations++; return db.get("preparation/test"); },
+    quote: async (tx, context) => { expect(context.preparedAuthority).toEqual(await tx.get("preparation/test")); return { provider: "kie.video", model: "model", credentialRevision: 1, requestDigest: "request", quoteDigest: "quote", maximumMicros: 10 }; },
+    dispatch: async (tx, context) => { expect(context.preparedAuthority).toEqual(await tx.get("preparation/test")); },
+    cost: async () => 0,
+   };
+   const operations = new OperationRepository(db, "account", { maxClockSkewMs: 0, authority });
+   const request = { productionId: "film", expectedRevision: 1, lease, logicalStepId: "shot", inputBindingDigest: "input" };
+   const op = await operations.beginOperation(request);
+   await operations.authorizeDispatch({ ...request, operationId: op.operation.id });
+   expect(preparations).toBe(2);
   });
   test("dispatch is single-use, lease fenced and rechecks authority", async () => {
    const s = await setup(1000, 1000); const request = await s.create("film");
@@ -108,7 +155,10 @@ function cases(name: string, database: () => StateDatabase): void {
    await expect(s.operations.recordResultAndSettle(permit, "cas-result", "untrusted")).rejects.toThrow("untrusted");
    expect((await s.budget.getAccountBudget())?.reservedMicros).toBe(60);
    await s.operations.recordResultAndSettle(permit, "cas-result", "verified");
+   const settledHead = await s.db.transaction((tx) => readActionOperationIndexInTransaction(tx, "account", "film", request.lease.actionId));
+   expect(settledHead.stateCounts.settled).toBe(1); expect(settledHead.stateCounts.result_ready).toBe(0);
    await s.operations.recordResultAndSettle(permit, "cas-result", "verified");
+   expect((await s.db.transaction((tx) => readActionOperationIndexInTransaction(tx, "account", "film", request.lease.actionId))).revision).toBe(settledHead.revision);
    await expect(s.operations.recordResultAndSettle(permit, "different", "verified")).rejects.toThrow("conflict");
    expect(await s.budget.getAccountBudget()).toEqual({ limitMicros: 100, reservedMicros: 0, spentMicros: 40, breached: false, revision: 2 });
    expect((await s.operations.beginOperation(request)).disposition).toBe("reuse");

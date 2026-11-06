@@ -66,7 +66,7 @@ export interface StateTransaction {
 export interface StateDatabase {
  transaction<T>(body: (tx: StateTransaction) => Promise<T>): Promise<T>;
  get<T>(path: string): Promise<T | null>;
- listActions(accountKey: string): Promise<Action[]>;
+ listActions(accountKey: string, productionId?: string): Promise<Action[]>;
 }
 
 /** Called inside the enqueue transaction, before an outbox action is created.
@@ -301,10 +301,16 @@ export class ProductionRepository {
   });
  }
  /** Advisory snapshot only. A transaction-backed claim is required before doing work. */
- async recoverable(): Promise<Action[]> {
+ async recoverable(productionId?: string): Promise<Action[]> {
   const now = this.now();
-  const actions = await this.db.listActions(this.accountKey);
+  if (productionId !== undefined) {
+   nonempty(productionId, "production id");
+   const p = await this.getProduction(productionId);
+   if (!p || p.status === "cancelled" || p.status === "completed") return [];
+  }
+  const actions = await this.db.listActions(this.accountKey, productionId);
   const candidates = actions.filter((a) => a.status === "pending" || (a.status === "running" && a.expiresAtMs !== null && a.expiresAtMs <= now - this.skew));
+  if (productionId !== undefined) return candidates;
   const productions = new Map<string, Production | null>();
   for (const action of candidates) if (!productions.has(action.productionId)) productions.set(action.productionId, await this.getProduction(action.productionId));
   return candidates.filter((a) => { const p = productions.get(a.productionId); return p && p.status !== "cancelled" && p.status !== "completed"; });

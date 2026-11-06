@@ -10,7 +10,10 @@
     "./run": "./src/run.ts"
   },
   "dependencies": {
-    "@backlot/core": "workspace:*"
+    "@backlot/core": "workspace:*",
+    "@google-cloud/firestore": "^7.11.0",
+    "@google-cloud/kms": "^4.5.0",
+    "zod": "^3.25.0"
   },
   "scripts": {
     "test": "bun run ../../scripts/run-deterministic-tests.ts"

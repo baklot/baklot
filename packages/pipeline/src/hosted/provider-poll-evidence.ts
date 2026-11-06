@@ -1,0 +1,33 @@
+import { createHash } from "node:crypto";
+import type { ArtifactStore } from "../../../core/src/ports.ts";
+import { createOwnedArtifactStore } from "./artifact-registry-v2.ts";
+import { hostedAccountKey, StateConflict, type StateDatabase } from "./production-state.ts";
+import { hostedOperationPath, type ProviderOperation } from "./operation-state.ts";
+
+export interface ProviderPollEvidence {
+ accountId: string; operationId: string; productionId: string; logicalStepId: string;
+ provider: string; providerJobId: string; dispatchNonce: string; credentialRevision: number;
+ httpStatus: number; responseDigest: string;
+}
+/** Captures the exact authenticated provider response privately. The digest is
+ * evidence of receipt, not a USD cost or authorization to settle a reservation. */
+export async function captureProviderPollEvidence(input: { db: StateDatabase; store: ArtifactStore; accountId: string; operation: ProviderOperation; providerJobId: string; httpStatus: number; responseBytes: Uint8Array; assertLeaseActive?: () => void }): Promise<string> {
+ const { operation, accountId } = input;
+ if (!operation.dispatchNonce || !operation.providerJobId || operation.providerJobId !== input.providerJobId || !["kie.video", "kie.music"].includes(operation.provider) || !Number.isSafeInteger(input.httpStatus) || input.httpStatus < 100 || input.httpStatus > 599 || !(input.responseBytes instanceof Uint8Array) || input.responseBytes.byteLength < 1 || input.responseBytes.byteLength > 1024 * 1024) throw new StateConflict("invalid provider poll evidence");
+ const artifacts = createOwnedArtifactStore({ accountId, state: input.db, store: input.store, source: { productionId: operation.productionId, unitId: operation.logicalStepId, operation: "provider-poll" } });
+ input.assertLeaseActive?.();
+ const artifact = await artifacts.put(input.responseBytes, "application/octet-stream");
+ input.assertLeaseActive?.();
+ const evidence: ProviderPollEvidence = { accountId, operationId: operation.id, productionId: operation.productionId, logicalStepId: operation.logicalStepId, provider: operation.provider, providerJobId: operation.providerJobId, dispatchNonce: operation.dispatchNonce, credentialRevision: operation.credentialRevision, httpStatus: input.httpStatus, responseDigest: artifact.digest };
+ const id = createHash("sha256").update(JSON.stringify(evidence)).digest("hex");
+ const path = `hostedAccounts/${hostedAccountKey(accountId)}/providerPollEvidence/${id}`;
+ await input.db.transaction(async tx => {
+  const current = await tx.get<ProviderOperation>(hostedOperationPath(accountId, operation.id));
+  const existing = await tx.get<ProviderPollEvidence>(path);
+  if (!current || current.productionId !== operation.productionId || current.logicalStepId !== operation.logicalStepId || current.provider !== operation.provider || current.providerJobId !== operation.providerJobId || current.dispatchNonce !== operation.dispatchNonce || current.credentialRevision !== operation.credentialRevision || current.state !== "acknowledged") throw new StateConflict("provider poll evidence operation changed");
+  if (existing && JSON.stringify(existing) !== JSON.stringify(evidence)) throw new StateConflict("provider poll evidence conflict");
+  input.assertLeaseActive?.();
+  if (!existing) tx.create(path, evidence);
+ });
+ return `sha256:${id}`;
+}

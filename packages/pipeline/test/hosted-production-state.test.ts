@@ -76,9 +76,12 @@ function behavior(name: string, database: () => StateDatabase): void {
       await repo.claim("film", "paid", 1, "worker", "first", 100);
       now = 5_121;
       const recreated = new ProductionRepository(db, "recovery-account", { maxClockSkewMs: 20, clock: () => now });
-      const recovered = await recreated.recoverable();
-      expect(recovered.map((a) => a.id)).toEqual(["paid"]);
-      expect(recovered[0]?.status).toBe("running");
+      const recoveredAll = await recreated.recoverable();
+      expect(recoveredAll.map((a) => a.id)).toEqual(["paid"]);
+      const recoveredProduction = await recreated.recoverable("film");
+      expect(recoveredProduction.map((a) => a.id)).toEqual(["paid"]);
+      expect(await recreated.recoverable("other-film")).toEqual([]);
+      expect(recoveredProduction[0]?.status).toBe("running");
       expect(await recreated.claim("film", "paid", 1, "new-worker", "second", 100)).toBeNull();
       expect(await new ProductionRepository(db, "other-account", { maxClockSkewMs: 20 }).getProduction("film")).toBeNull();
     });

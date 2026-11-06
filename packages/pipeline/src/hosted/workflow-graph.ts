@@ -1,0 +1,261 @@
+import { ORDERED_STATION_SLUGS, type PipelineSpec, type StationSlug } from "../schema.ts";
+import type { BacklotRunState, RunGateStatus } from "../run.ts";
+
+/** Current server-owned bindings, not values copied from a verdict. */
+export interface WorkflowBinding {
+ readonly artifactDigest: string;
+ readonly inputDigest: string;
+ readonly rubricDigest: string;
+ readonly configDigest: string;
+ readonly controlDigest: string;
+ readonly implementationDigest: string;
+}
+
+/** Matches production.state.humanReview. Only the server may supply this policy. */
+export interface HumanReviewBinding {
+ readonly stageId: string;
+ readonly artifactDigest: string;
+ readonly inputDigest: string;
+ readonly rubricDigest: string;
+ readonly configDigest: string;
+ readonly eligibleReviewers: readonly string[];
+ readonly ownerId: string;
+ readonly policyVersion: string;
+}
+
+export type WorkflowStatus = "pending" | "running" | "waiting_provider" | "waiting_agent" | "waiting_human" | "held" | "passed" | "failed" | "stale" | "cancelled";
+export type WorkStatus = Exclude<WorkflowStatus, "passed" | "failed" | "stale">;
+export type Authority = "instrument" | "agent" | "human";
+
+/** One entry per declared run unit. Dependencies are unit IDs within the same station. */
+export interface WorkflowUnitInput {
+ readonly station: StationSlug;
+ readonly unitId: string;
+ readonly dependsOn: readonly string[];
+ readonly bindings: Readonly<Record<string, WorkflowBinding>>;
+ readonly status: WorkflowStatus;
+}
+
+export interface WorkflowEvidence {
+ readonly station: StationSlug;
+ readonly unitId: string;
+ readonly gate: string;
+ readonly binding: WorkflowBinding;
+ readonly evidenceId: string;
+ readonly instrumentAvailable: boolean;
+ readonly result: RunGateStatus;
+ readonly authority: Authority;
+ /** Required for human decisions; never populated from an agent verdict. */
+ readonly reviewerId?: string;
+ readonly policyVersion?: string;
+ readonly productionId?: string;
+ readonly productionRevision?: number;
+ readonly reviewVersion?: string;
+ readonly recordedAt?: string;
+}
+
+/** Persisted review version and policy snapshot for this gate, verified by the adapter. */
+export interface WorkflowHumanReview {
+ readonly station: StationSlug;
+ readonly unitId: string;
+ readonly gate: string;
+ readonly binding: HumanReviewBinding;
+ readonly productionId: string;
+ readonly productionRevision: number;
+ readonly reviewVersion: string;
+ readonly currentReviewVersion: string;
+}
+
+export interface WorkflowProduction {
+ readonly id: string;
+ readonly revision: number;
+ readonly ownerId: string;
+ readonly humanReview?: HumanReviewBinding;
+}
+/*
+ * Human review snapshots must come from native review records, never an agent
+ * result. The current production policy is also checked when it targets the gate.
+ */
+export interface WorkflowHumanAuthority {
+ readonly production: WorkflowProduction;
+ readonly reviews: readonly WorkflowHumanReview[];
+}
+
+export interface GatePolicy {
+ readonly gate: string;
+ readonly station: StationSlug;
+ /** Every listed authority must supply a passing, current record. */
+ readonly authorities: readonly Authority[];
+ /** For a human gate, the required count of distinct eligible approvals. */
+ readonly minimumHumanApprovals?: number;
+ readonly humanStageId?: string;
+}
+
+export interface WorkflowGraphInput {
+ readonly productionId: string;
+ readonly pipeline: PipelineSpec;
+ readonly run: BacklotRunState;
+ readonly units: readonly WorkflowUnitInput[];
+ readonly evidence: readonly WorkflowEvidence[];
+ readonly policies: readonly GatePolicy[];
+ readonly humanAuthority?: WorkflowHumanAuthority;
+}
+
+export interface GateView { readonly id: string; readonly status: WorkflowStatus; readonly reason: string; readonly binding?: WorkflowBinding; readonly recordedAt?: string; }
+export interface UnitView { readonly id: string; readonly status: WorkflowStatus; readonly gates: readonly GateView[]; readonly reason: string; }
+export interface StationView { readonly id: StationSlug; readonly label: string; readonly lockedArtifact: string; readonly status: WorkflowStatus; readonly units: readonly UnitView[]; readonly missingGates: readonly string[]; }
+export interface WorkflowGraphView { readonly productionId: string; readonly runId: string; readonly pipelineId: string; readonly stations: readonly StationView[]; readonly status: WorkflowStatus; }
+
+const digest = /^sha256:[0-9a-f]{64}$/;
+const bindingKeys: readonly (keyof WorkflowBinding)[] = ["artifactDigest", "inputDigest", "rubricDigest", "configDigest", "controlDigest", "implementationDigest"];
+const validBinding = (value: WorkflowBinding | undefined): value is WorkflowBinding =>
+ !!value && bindingKeys.every((key) => typeof value[key] === "string" && digest.test(value[key]));
+const sameBinding = (a: WorkflowBinding, b: WorkflowBinding): boolean => bindingKeys.every((key) => a[key] === b[key]);
+const nonempty = (value: unknown): value is string => typeof value === "string" && value.trim().length > 0;
+
+function unique<T>(items: readonly T[]): boolean { return new Set(items).size === items.length; }
+
+function humanPolicyMatches(review: HumanReviewBinding | undefined, stageId: string, binding: WorkflowBinding): review is HumanReviewBinding {
+ return !!review && review.stageId === stageId && nonempty(review.ownerId) && nonempty(review.policyVersion)
+  && Buffer.byteLength(review.policyVersion, "utf8") <= 500
+  && review.eligibleReviewers.length > 0 && unique(review.eligibleReviewers)
+  && review.eligibleReviewers.every(nonempty)
+  && review.artifactDigest === binding.artifactDigest && review.inputDigest === binding.inputDigest
+  && review.rubricDigest === binding.rubricDigest && review.configDigest === binding.configDigest;
+}
+
+function gateView(input: WorkflowGraphInput, station: StationSlug, unitId: string, gate: string, binding: WorkflowBinding | undefined, runStatus: RunGateStatus | undefined): GateView {
+ const policy = input.policies.find((p) => p.station === station && p.gate === gate);
+ if (!policy || policy.authorities.length === 0 || !unique(policy.authorities)
+  || policy.authorities.some((a) => !["instrument", "agent", "human"].includes(a))) {
+  return { id: gate, status: "held", reason: "Gate authority policy unavailable or invalid" };
+ }
+ // These authority requirements are part of the film station contracts, not verdict metadata.
+ const filmHumanStage = input.pipeline.id !== "film" ? undefined
+  : station === "intent" && gate === "greenlight" ? "board"
+   : station === "intent" && gate === "screening" ? "screening"
+    : station === "deliver" && gate === "package" ? "package" : undefined;
+ if (filmHumanStage && (!policy.authorities.includes("human") || policy.humanStageId !== filmHumanStage
+  || ((gate === "screening" || gate === "package") && !policy.authorities.includes("instrument")))) {
+  return { id: gate, status: "held", reason: "Film factory human or instrument authority policy is incomplete" };
+ }
+ if (!validBinding(binding)) return { id: gate, status: "held", reason: "Current evidence binding unavailable or invalid" };
+ const records = input.evidence.filter((e) => e.station === station && e.unitId === unitId && e.gate === gate);
+ if (runStatus === "fail") return { id: gate, status: "failed", reason: "Persisted gate failed" };
+ if (runStatus === "env_blocked") return { id: gate, status: "held", reason: "Gate instrument unavailable" };
+ if (!runStatus) return { id: gate, status: "pending", reason: "Gate has not run" };
+ if (!records.length) return { id: gate, status: "held", reason: "Gate evidence is missing" };
+ const current = records.filter((record) => validBinding(record.binding) && sameBinding(record.binding, binding));
+ if (!current.length) return { id: gate, status: "stale", reason: "Evidence does not match current bindings" };
+ for (const authority of policy.authorities) {
+  const candidates = current.filter((record) => record.authority === authority && nonempty(record.evidenceId));
+  if (authority === "human") {
+   const minimum = policy.minimumHumanApprovals;
+   if (!Number.isSafeInteger(minimum) || !minimum || minimum < 1 || !nonempty(policy.humanStageId)) return { id: gate, status: "held", reason: "Human approval threshold or stage unavailable" };
+   const context = input.humanAuthority;
+   const reviews = context?.reviews.filter((r) => r.station === station && r.unitId === unitId && r.gate === gate) ?? [];
+   const review = reviews.length === 1 ? reviews[0] : undefined;
+   if (!context || !review || !humanPolicyMatches(review.binding, policy.humanStageId, binding)
+    || !nonempty(context.production.id) || !Number.isSafeInteger(context.production.revision)
+    || context.production.revision < 0 || review.productionId !== context.production.id
+    || !Number.isSafeInteger(review.productionRevision) || review.productionRevision < 0
+    || review.productionRevision > context.production.revision || review.binding.ownerId !== context.production.ownerId
+    || !nonempty(review.reviewVersion) || review.reviewVersion !== review.currentReviewVersion
+    || (context.production.humanReview?.stageId === policy.humanStageId
+     && (!humanPolicyMatches(context.production.humanReview, policy.humanStageId, binding)
+      || context.production.humanReview.ownerId !== review.binding.ownerId
+      || context.production.humanReview.policyVersion !== review.binding.policyVersion
+      || context.production.humanReview.eligibleReviewers.length !== review.binding.eligibleReviewers.length
+      || context.production.humanReview.eligibleReviewers.some((id) => !review.binding.eligibleReviewers.includes(id))))) {
+    return { id: gate, status: "waiting_human", reason: "Current human review policy or version unavailable or stale" };
+   }
+   const eligible = candidates.filter((r) => r.instrumentAvailable && r.policyVersion === review.binding.policyVersion
+    && r.productionId === review.productionId && r.productionRevision === review.productionRevision
+    && r.reviewVersion === review.reviewVersion && nonempty(r.reviewerId) && review.binding.eligibleReviewers.includes(r.reviewerId));
+   if (eligible.some((r) => r.result === "fail")) return { id: gate, status: "failed", reason: "Human review rejected" };
+   if (new Set(eligible.filter((r) => r.result === "pass").map((r) => r.reviewerId)).size < minimum) return { id: gate, status: "waiting_human", reason: "Required eligible human approvals missing" };
+  } else {
+   if (candidates.some((r) => r.instrumentAvailable && r.result === "fail")) return { id: gate, status: "failed", reason: `${authority} evidence failed` };
+   if (!candidates.some((r) => r.instrumentAvailable && r.result === "pass")) return { id: gate, status: candidates.length ? "held" : authority === "agent" ? "waiting_agent" : "held", reason: `${authority} evidence or instrument unavailable` };
+  }
+ }
+ return { id: gate, status: "passed", reason: "All required evidence matches current bindings" };
+}
+
+const priority: readonly WorkflowStatus[] = ["failed", "stale", "held", "cancelled", "waiting_human", "waiting_provider", "waiting_agent", "running", "pending", "passed"];
+function combined(statuses: readonly WorkflowStatus[]): WorkflowStatus {
+ return priority.find((status) => statuses.includes(status)) ?? "pending";
+}
+
+/** Project persisted run state plus independently persisted bindings and evidence into a fail-closed view. */
+export function evaluateWorkflowGraph(input: WorkflowGraphInput): WorkflowGraphView {
+ const { pipeline, run } = input;
+ if (!nonempty(input.productionId) || (input.humanAuthority && input.humanAuthority.production.id !== input.productionId)) throw new Error("Workflow production identity mismatch");
+ if (pipeline.id !== run.pipelineId || pipeline.stations.length !== ORDERED_STATION_SLUGS.length
+  || run.stations.length !== ORDERED_STATION_SLUGS.length
+  || ORDERED_STATION_SLUGS.some((slug, index) => pipeline.stations[index]?.slug !== slug || run.stations[index]?.slug !== slug)) {
+  throw new Error("Run and factory stations do not match the ordered workflow");
+ }
+ if (!unique(input.units.map((u) => `${u.station}\0${u.unitId}`)) || !unique(input.policies.map((p) => `${p.station}\0${p.gate}`))) throw new Error("Duplicate workflow unit or gate policy");
+ const stations: StationView[] = [];
+ for (let index = 0; index < pipeline.stations.length; index++) {
+  const spec = pipeline.stations[index]!;
+  const state = run.stations[index]!;
+  if (!unique(state.units.map((u) => u.id)) || !unique(spec.gates) || spec.gates.length === 0) throw new Error(`Invalid unit or gate declarations for ${spec.slug}`);
+  const unitIds = new Set(state.units.map((u) => u.id));
+  const declared = new Set(state.units.flatMap((u) => [...u.requiredGates]));
+  const missingGates = spec.gates.filter((gate) => !declared.has(gate));
+  const views = new Map<string, UnitView>();
+  const visiting = new Set<string>();
+  const evaluateUnit = (id: string): UnitView => {
+   const cached = views.get(id); if (cached) return cached;
+   const record = state.units.find((unit) => unit.id === id)!;
+   const current = input.units.find((unit) => unit.station === spec.slug && unit.unitId === id);
+   if (visiting.has(id)) throw new Error(`Cyclic unit dependencies in ${spec.slug}`);
+   visiting.add(id);
+   if (current && (!unique(current.dependsOn) || current.dependsOn.some((dependency) => !unitIds.has(dependency)))) throw new Error(`Invalid unit dependencies for ${id}`);
+   if (!unique(record.requiredGates)) throw new Error(`Duplicate gate for ${id}`);
+   const gates = record.requiredGates.map((gate) => {
+    const binding = current?.bindings[gate];
+    const view = gateView(input, spec.slug, id, gate, binding, record.gates[gate]?.status);
+    if (!validBinding(binding)) return view;
+    const policy = input.policies.find((item) => item.station === spec.slug && item.gate === gate);
+    const review = input.humanAuthority?.reviews.find((item) => item.station === spec.slug && item.unitId === id && item.gate === gate);
+    const records = input.evidence.filter((item) => item.station === spec.slug && item.unitId === id && item.gate === gate
+     && validBinding(item.binding) && sameBinding(item.binding, binding) && item.instrumentAvailable
+     && item.result === "pass" && nonempty(item.evidenceId) && policy?.authorities.includes(item.authority)
+     && (item.authority !== "human" || (!!review && item.productionId === review.productionId
+      && item.productionRevision === review.productionRevision && item.reviewVersion === review.reviewVersion
+      && item.policyVersion === review.binding.policyVersion && nonempty(item.reviewerId)
+      && review.binding.eligibleReviewers.includes(item.reviewerId))));
+    const dated = records.filter((item) => typeof item.recordedAt === "string"
+     && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/.test(item.recordedAt)
+     && Number.isFinite(Date.parse(item.recordedAt)));
+    const recordedAt = view.status === "passed" && records.length > 0 && dated.length === records.length
+     ? dated.map((item) => item.recordedAt!).sort((a, b) => Date.parse(a) - Date.parse(b)).at(-1) : undefined;
+    return { ...view, binding: { ...binding }, ...(recordedAt ? { recordedAt } : {}) };
+   });
+   const dependencies = (current?.dependsOn ?? []).map(evaluateUnit);
+   const gateStatus = gates.length ? combined(gates.map((gate) => gate.status)) : "held";
+   const hasProgress = Object.keys(record.gates).length > 0 || record.beats.length > 0;
+   let status: WorkflowStatus = !current ? "held" : gateStatus === "passed" ? current.status : gateStatus === "pending" && current.status !== "passed" ? current.status : gateStatus === "pending" ? "held" : gateStatus;
+   let reason = !current ? "Current unit bindings unavailable" : gates.length === 0 ? "Unit declares no gates" : "Current gate evaluation";
+   if (status === "passed" && (record.outputs.length === 0 || record.outputs.some((output) => !nonempty(output))
+    || record.beats.map((beat) => beat.kind).join(",") !== "make,challenge,resolve")) {
+    status = "held"; reason = "Persisted unit outputs or pass loop are incomplete";
+   }
+   if (dependencies.some((dependency) => dependency.status !== "passed")) {
+    status = hasProgress ? "stale" : "pending"; reason = "A prerequisite unit has not passed with current evidence";
+   }
+   if (index > 0 && stations[index - 1]?.status !== "passed") {
+    status = hasProgress ? "stale" : "pending"; reason = "Previous station has not passed with current evidence";
+   }
+   const view: UnitView = { id, status, gates, reason }; views.set(id, view); visiting.delete(id); return view;
+  };
+  const units = state.units.map((unit) => evaluateUnit(unit.id));
+  let status: WorkflowStatus = missingGates.length || !units.length ? "held" : combined(units.map((unit) => unit.status));
+  if (status === "passed" && (state.status !== "locked" || !nonempty(state.lockedAt))) status = "held";
+  stations.push({ id: spec.slug, label: spec.label, lockedArtifact: spec.lockedArtifact, status, units, missingGates });
+ }
+ return { productionId: input.productionId, runId: run.id, pipelineId: pipeline.id, stations, status: combined(stations.map((station) => station.status)) };
+}
