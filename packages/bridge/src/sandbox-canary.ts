@@ -44,7 +44,8 @@ export function proveSandboxConfinement(profile: SandboxProfile): void {
     throw new Error("Service launch would lift confinement");
   }
 
-  const dir = mkdtempSync("/tmp/backlot-canary-sentinel-");
+  // Each sandbox gets a private /tmp, even with the default parent rootfs.
+  const dir = mkdtempSync("/backlot-canary-sentinels/sentinel-");
   const sentinelPath = join(dir, "unrelated-secret");
   const secret = `host-only-canary-${randomUUID()}`;
   writeFileSync(sentinelPath, secret, { mode: 0o644 });
