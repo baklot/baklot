@@ -100,7 +100,7 @@ function canonical(value: Json): string {
   return JSON.stringify(value);
  }
  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
- if (typeof value !== "object" || Object.getPrototypeOf(value) !== Object.prototype) throw new Error("invalid JSON value");
+ if (typeof value !== "object" || (Object.getPrototypeOf(value) !== Object.prototype && Object.getPrototypeOf(value) !== null)) throw new Error("invalid JSON value");
  return `{${Object.keys(value).sort().map((k) => `${JSON.stringify(k)}:${canonical(value[k]!)}`).join(",")}}`;
 }
 function digest(value: Json): string { return createHash("sha256").update(canonical(value)).digest("hex"); }

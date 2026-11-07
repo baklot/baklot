@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { encodeFirestoreDocument, decodeFirestoreDocument, FIRESTORE_SAFE_DOCUMENT_BUDGET } from "../src/hosted/firestore-codec.ts";
+import { operationInputDigest } from "../src/hosted/operation-state.ts";
+import type { Json } from "../src/hosted/production-state.ts";
 
 function hasDirectNestedArray(value: unknown): boolean {
  if (Array.isArray(value)) return value.some((entry) => Array.isArray(entry) || hasDirectNestedArray(entry));
@@ -19,6 +21,13 @@ describe("Firestore JSON document codec", () => {
   }
   const query = encodeFirestoreDocument(examples[0]);
   expect(query.status).toBe("pending"); expect(query.productionId).toBe("p");
+ });
+ test("keeps operation bindings stable after Firestore decoding", () => {
+  const settings = { revision: 1, settings: { allowedProviders: ["fal"], selections: { image: { mode: "cost", enabled: true } } } };
+  const decoded = decodeFirestoreDocument(encodeFirestoreDocument(settings)) as Json;
+  expect(Object.getPrototypeOf(decoded)).toBeNull();
+  expect(operationInputDigest(decoded)).toBe(operationInputDigest(settings));
+  expect(() => operationInputDigest({ invalid: new Date() } as unknown as Json)).toThrow("invalid JSON value");
  });
  test("unmarked records remain readable and non-JSON inputs refuse", () => {
   const old = { status: "active", values: [1, 2] };
