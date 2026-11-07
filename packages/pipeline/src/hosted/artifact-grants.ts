@@ -1,0 +1,29 @@
+import { createHash } from "node:crypto";
+import { hostedAccountKey, type StateTransaction } from "./production-state.ts";
+
+export interface ArtifactSource { productionId: string; unitId: string; operation: string; sourceDigest?: string }
+export interface ArtifactProductionGrant { digest: string; productionId: string }
+export interface ArtifactSourceGrant extends ArtifactProductionGrant { unitId: string; operation: string; sourceDigest?: string }
+const digestPattern = /^sha256:[a-f0-9]{64}$/;
+const text = (value: unknown): value is string => typeof value === "string" && value.trim().length > 0 && Buffer.byteLength(value, "utf8") <= 500;
+export function hostedArtifactPath(accountId: string, digest: string): string {
+ if (!digestPattern.test(digest)) throw new Error("Invalid artifact digest");
+ return `hostedAccounts/${hostedAccountKey(accountId)}/artifacts/${digest.slice(7)}`;
+}
+function tupleKey(values: string[]): string { return createHash("sha256").update(JSON.stringify(values)).digest("hex"); }
+export function hostedArtifactProductionGrantPath(accountId: string, digest: string, productionId: string): string {
+ if (!text(productionId)) throw new Error("Invalid artifact production");
+ return `${hostedArtifactPath(accountId, digest)}/productionGrants/${tupleKey([productionId])}`;
+}
+export function hostedArtifactSourceGrantPath(accountId: string, digest: string, source: Pick<ArtifactSource, "productionId" | "unitId" | "operation">): string {
+ if (!text(source.productionId) || !text(source.unitId) || !text(source.operation)) throw new Error("Invalid artifact source");
+ return `${hostedArtifactPath(accountId, digest)}/sourceGrants/${tupleKey([source.productionId, source.unitId, source.operation])}`;
+}
+export async function hasArtifactProductionGrant(tx: StateTransaction, accountId: string, digest: string, productionId: string): Promise<boolean> {
+ const grant = await tx.get<ArtifactProductionGrant>(hostedArtifactProductionGrantPath(accountId, digest, productionId));
+ return !!grant && grant.digest === digest && grant.productionId === productionId;
+}
+export async function hasArtifactSourceGrant(tx: StateTransaction, accountId: string, digest: string, source: Pick<ArtifactSource, "productionId" | "unitId" | "operation">): Promise<boolean> {
+ const grant = await tx.get<ArtifactSourceGrant>(hostedArtifactSourceGrantPath(accountId, digest, source));
+ return !!grant && grant.digest === digest && grant.productionId === source.productionId && grant.unitId === source.unitId && grant.operation === source.operation;
+}

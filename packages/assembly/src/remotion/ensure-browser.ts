@@ -13,13 +13,9 @@ console.log(`Remotion browser installed at: ${browserPath}`);
 
 const targetSymlink = "/usr/local/bin/chrome-headless-shell";
 try {
-  if (fs.existsSync(browserPath)) {
-    if (fs.existsSync(targetSymlink)) {
-      fs.unlinkSync(targetSymlink);
-    }
-    fs.symlinkSync(browserPath, targetSymlink);
-    console.log(`Symlinked ${browserPath} to ${targetSymlink}`);
-  }
+  if (!fs.existsSync(browserPath)) throw new Error(`browser missing at ${browserPath}`);
+  if (fs.existsSync(targetSymlink)) fs.unlinkSync(targetSymlink);
+  fs.symlinkSync(browserPath, targetSymlink);
 } catch (err) {
-  console.warn("Could not create symlink to /usr/local/bin/chrome-headless-shell:", err);
+  throw new Error(`Remotion browser was not linked at /usr/local/bin/chrome-headless-shell: ${err instanceof Error ? err.message : String(err)}`);
 }

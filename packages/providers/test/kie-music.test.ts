@@ -1,13 +1,16 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { KieError, KieMusicGenerator } from "../src/kie.ts";
+import { KieError, KieMusicGenerator, type HostedProviderOperation } from "../src/kie.ts";
 import type { MusicRequest } from "../../core/src/ports.ts";
+import { grantTestSpend, withSpendGrant } from "../../core/src/spend-authority.ts";
+
+const downloadMedia = async (_url: string) => ({ bytes: new Uint8Array([1, 2]), mediaType: "audio/mpeg" });
 
 type FetchHandler = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 
 function createMockFetch(handler: FetchHandler): typeof fetch {
   const fn = (input: RequestInfo | URL, init?: RequestInit) => handler(input, init);
   return Object.assign(fn, {
-    preconnect: () => {},
+    preconnect: () => { },
   });
 }
 
@@ -22,6 +25,148 @@ describe("KieMusicGenerator", () => {
     } else {
       delete process.env.KIE_API_KEY;
     }
+  });
+
+  it("separates hosted account submissions from polling and reports lost acknowledgements as unknown", async () => {
+    const events: string[] = [];
+    const auth: string[] = [];
+    const operation = (accountId: string): HostedProviderOperation => ({
+      accountId, operationId: `op-${accountId}`, credentialRevision: 1,
+      async execute(request, dispatch) {
+        events.push(`reserve:${request.accountId}:${request.operationId}`);
+        try {
+          const result = await dispatch();
+          events.push(`ack:${result.acknowledgement?.providerJobId}`);
+          return result.value;
+        } catch (error) {
+          events.push(`unknown:${request.operationId}`);
+          throw error;
+        }
+      },
+    });
+    globalThis.fetch = createMockFetch(async (input, init) => {
+      auth.push(new Headers(init?.headers).get("authorization") ?? "");
+      if (String(input).includes("recordInfo")) {
+        events.push("poll");
+        return new Response(JSON.stringify({ code: 200, data: { state: "waiting" } }));
+      }
+      if (auth.at(-1) === "Bearer lost") throw new Error("response lost");
+      return new Response(JSON.stringify({ code: 200, data: { taskId: `job-${auth.length}` } }));
+    });
+    const req: MusicRequest = { prompt: "score", seconds: 30, instrumental: true, model: "suno/v6" };
+    const callbackUrl = "https://callbacks.example/kie";
+    const a = new KieMusicGenerator({ credentialMode: "hosted", apiKey: "key-a", operation: operation("a"), callbackUrl, downloadMedia });
+    const b = new KieMusicGenerator({ credentialMode: "hosted", apiKey: "key-b", operation: operation("b"), callbackUrl, downloadMedia });
+    const first = await a.submit(req);
+    await a.poll(first.providerJobId);
+    await b.submit(req);
+    expect(auth).toEqual(["Bearer key-a", "Bearer key-a", "Bearer key-b"]);
+    expect(events.indexOf("ack:job-1")).toBeLessThan(events.indexOf("poll"));
+    const lost = new KieMusicGenerator({ credentialMode: "hosted", apiKey: "lost", operation: operation("lost"), callbackUrl, downloadMedia });
+    await expect(lost.submit(req)).rejects.toThrow("response lost");
+    expect(events).toContain("unknown:op-lost");
+    expect(events).not.toContain("ack:undefined");
+    process.env.KIE_API_KEY = "ambient";
+    expect(() => new KieMusicGenerator({ credentialMode: "hosted", operation: operation("missing"), callbackUrl })).toThrow();
+    await expect(a.compose(req)).rejects.toThrow("separate submit and poll");
+  });
+
+  it("submits V6 without a callback and polls the acknowledged task without resubmitting", async () => {
+    const requests: { url: string; method: string; body?: string }[] = [];
+    const operation: HostedProviderOperation = {
+      accountId: "account", operationId: "music-op", credentialRevision: 1,
+      async execute(_request, dispatch) { return (await dispatch()).value; },
+    };
+    globalThis.fetch = createMockFetch(async (url, init) => {
+      requests.push({ url: String(url), method: init?.method ?? "GET", ...(typeof init?.body === "string" ? { body: init.body } : {}) });
+      return new Response(JSON.stringify(String(url).includes("recordInfo")
+        ? { code: 200, data: { state: "waiting" } }
+        : { code: 200, data: { taskId: "task-1" } }));
+    });
+    const music = new KieMusicGenerator({ credentialMode: "hosted", apiKey: "key", operation, downloadMedia });
+    const submitted = await withSpendGrant(grantTestSpend(), () => music.submit({ prompt: "Instrumental", seconds: 30, instrumental: true, model: "suno/v6" }));
+    expect(submitted.providerJobId).toBe("task-1");
+    expect(JSON.parse(requests[0]!.body!)).not.toHaveProperty("callBackUrl");
+    expect(await withSpendGrant(grantTestSpend(), () => music.poll(submitted.providerJobId))).toEqual({ kind: "pending" });
+    expect(requests.map(r => [r.method, new URL(r.url).pathname])).toEqual([["POST", "/api/v1/jobs/createTask"], ["GET", "/api/v1/jobs/recordInfo"]]);
+  });
+
+  it("prepares immutable music bytes and dispatches them only with the configured callback", async () => {
+    const callbackUrl = "https://callbacks.example/kie";
+    const req: MusicRequest = { prompt: "Instrumental score", seconds: 30, instrumental: true, model: "suno/v6" };
+    const pollOnly = new KieMusicGenerator({ credentialMode: "prepare" }).prepareSubmission(req);
+    expect(JSON.parse(pollOnly.body)).not.toHaveProperty("callBackUrl");
+    expect(() => new KieMusicGenerator({ credentialMode: "prepare", callbackUrl: "http://unsafe.example/kie" })).toThrow("HTTPS");
+    const preparer = new KieMusicGenerator({ credentialMode: "prepare", apiKey: "ignored", callbackUrl });
+    const prepared = preparer.prepareSubmission(req);
+    expect(Object.isFrozen(prepared)).toBe(true);
+    expect(prepared.model).toBe("suno/v6");
+    expect(prepared.maxCostCents).toBeNull();
+    expect(JSON.parse(prepared.body)).toMatchObject({
+      model: "ai-music-api/generate", callBackUrl: callbackUrl,
+      input: { model: "V6", custom_mode: true, duration: 30, style: req.prompt },
+    });
+    await expect(preparer.submitPrepared(prepared)).rejects.toThrow("KIE_API_KEY");
+    const operation: HostedProviderOperation = {
+      accountId: "account", operationId: "music-op", credentialRevision: 1,
+      async execute(request, dispatch) {
+        expect(request.model).toBe("suno/v6");
+        return (await dispatch()).value;
+      },
+    };
+    let sent: { url: string; method: string | undefined; body: BodyInit | null | undefined } | undefined;
+    globalThis.fetch = createMockFetch(async (url, init) => {
+      sent = { url: String(url), method: init?.method, body: init?.body };
+      return new Response(JSON.stringify({ code: 200, data: { taskId: "music-task" } }));
+    });
+    const client = new KieMusicGenerator({ credentialMode: "hosted", apiKey: "key", operation, callbackUrl, downloadMedia });
+    await withSpendGrant(grantTestSpend(), () => client.submitPrepared(prepared));
+    expect(sent).toEqual({ url: prepared.url, method: prepared.method, body: prepared.body });
+    const other = new KieMusicGenerator({ credentialMode: "hosted", apiKey: "key", operation, callbackUrl: "https://other.example/kie", downloadMedia });
+    await expect(other.submitPrepared(prepared)).rejects.toThrow("callback");
+    const pollingClient = new KieMusicGenerator({ credentialMode: "hosted", apiKey: "key", operation, downloadMedia });
+    await withSpendGrant(grantTestSpend(), () => pollingClient.submitPrepared(pollOnly));
+    expect(sent).toEqual({ url: pollOnly.url, method: pollOnly.method, body: pollOnly.body });
+    await expect(pollingClient.submitPrepared(prepared)).rejects.toThrow("callback");
+  });
+
+  it("routes selected V6 variants without substituting and keeps unknown costs unknown", async () => {
+    const callbackUrl = "https://callbacks.example/kie";
+    const preparer = new KieMusicGenerator({ credentialMode: "prepare", callbackUrl });
+    const req: MusicRequest = { prompt: "A quiet piano score", seconds: 45, instrumental: true };
+    for (const [model, wireModel] of [["suno/v6", "V6"], ["suno/v6_mini", "V6_MINI"], ["suno/v6_wild", "V6_WILD"]] as const) {
+      const prepared = preparer.prepareSubmission({ ...req, model });
+      expect(prepared.model).toBe(model);
+      expect(prepared.url).toBe("https://api.kie.ai/api/v1/jobs/createTask");
+      expect(JSON.parse(prepared.body).input.model).toBe(wireModel);
+      expect(prepared.maxCostCents).toBeNull();
+    }
+    expect(() => preparer.prepareSubmission(req)).toThrow("Select a supported");
+    expect(() => preparer.prepareSubmission({ ...req, model: "suno/v5" })).toThrow("discontinued");
+    const operation: HostedProviderOperation = {
+      accountId: "account", operationId: "music-op", credentialRevision: 1,
+      async execute(_request, dispatch) { return (await dispatch()).value; },
+    };
+    const evidence: Array<{ providerJobId: string; httpStatus: number; responseBytes: Uint8Array }> = [];
+    const responseText = JSON.stringify({ code: 200, data: { taskId: "task", state: "success", creditsConsumed: 15, response: { data: [{ audio_url: "https://assets.example/audio" }] } } });
+    globalThis.fetch = createMockFetch(async (url) => {
+      if (String(url).includes("jobs/recordInfo")) {
+        return new Response(responseText);
+      }
+      return new Response(new Uint8Array([1, 2]), { headers: { "content-type": "audio/mpeg" } });
+    });
+    const client = new KieMusicGenerator({
+      credentialMode: "hosted", apiKey: "key", operation, callbackUrl, downloadMedia,
+      recordPollEvidence: async (record) => { evidence.push(record); },
+    });
+    const result = await withSpendGrant(grantTestSpend(), () => client.poll("task"));
+    expect(result).toEqual({ kind: "ready", bytes: new Uint8Array([1, 2]), mediaType: "audio/mpeg", costCents: null });
+    expect(evidence).toEqual([{ providerJobId: "task", httpStatus: 200, responseBytes: new TextEncoder().encode(responseText) }]);
+    const failedSink = new KieMusicGenerator({
+      credentialMode: "hosted", apiKey: "key", operation, callbackUrl, downloadMedia,
+      recordPollEvidence: async () => { throw new Error("evidence store failed"); },
+    });
+    await expect(withSpendGrant(grantTestSpend(), () => failedSink.poll("task"))).rejects.toThrow("evidence store failed");
   });
 
   it("successfully generates music when callbackUrl is omitted, using default placeholder", async () => {

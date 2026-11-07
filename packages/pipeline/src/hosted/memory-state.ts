@@ -1,0 +1,48 @@
+import type { Action, StateDatabase, StateTransaction } from "./production-state.ts";
+import { assertOutsideStateTransaction, runStateTransactionBody } from "./state-transaction-guard.ts";
+
+/** Local test adapter only. Share one instance between clients to model durable state. */
+export class MemoryStateDatabase implements StateDatabase {
+  private documents = new Map<string, unknown>();
+  private queue: Promise<void> = Promise.resolve();
+
+  async transaction<T>(body: (tx: StateTransaction) => Promise<T>): Promise<T> {
+    assertOutsideStateTransaction();
+    const { promise, resolve: release } = Promise.withResolvers<void>();
+    const prior = this.queue;
+    this.queue = promise;
+    await prior;
+    try {
+      const documents = structuredClone(this.documents);
+      let wrote = false;
+      const result = await runStateTransactionBody(() => body({
+        get: async <V>(path: string): Promise<V | null> => {
+          if (wrote) throw new Error("Firestore transactions require all reads before writes");
+          return documents.has(path) ? structuredClone(documents.get(path)) as V : null;
+        },
+        create: <V>(path: string, value: V): void => {
+          wrote = true;
+          if (documents.has(path)) throw new Error("document already exists");
+          documents.set(path, structuredClone(value));
+        },
+        set: <V>(path: string, value: V): void => { wrote = true; documents.set(path, structuredClone(value)); },
+      }));
+      this.documents = documents;
+      return structuredClone(result);
+    } finally { release(); }
+  }
+  async get<T>(path: string): Promise<T | null> {
+    assertOutsideStateTransaction();
+    await this.queue;
+    return this.documents.has(path) ? structuredClone(this.documents.get(path)) as T : null;
+  }
+  async listActions(accountKey: string, productionId?: string): Promise<Action[]> {
+    assertOutsideStateTransaction();
+    await this.queue;
+    const prefix = `hostedAccounts/${accountKey}/actions/`;
+    return [...this.documents.entries()]
+      .filter(([path]) => path.startsWith(prefix))
+      .map(([, value]) => structuredClone(value) as Action)
+      .filter((action) => (action.status === "pending" || action.status === "running") && (productionId === undefined || action.productionId === productionId));
+  }
+}

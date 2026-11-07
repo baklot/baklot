@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { parse as parseYaml } from "yaml";
 import {
   ORDERED_STATION_SLUGS,
   type PipelineSpec,
@@ -96,7 +97,7 @@ export function parseFrontmatter(
 
   let parsed: unknown;
   try {
-    parsed = Bun.YAML.parse(yamlContent);
+    parsed = parseYaml(yamlContent);
   } catch (err: unknown) {
     const message = (err as Error).message || String(err);
 

@@ -79,7 +79,21 @@ export {
   KIE_VIDEO_DESCRIPTOR,
   KIE_MUSIC_DESCRIPTOR,
   type KieConfig,
+  type KiePollEvidence,
+  type HostedMediaDownloader,
+  type HostedProviderOperation,
+  type PreparedProviderRequest,
+  type PreparedKieVideoRequest,
 } from "./kie.ts";
+
+export {
+  ATLAS_KLING_TEXT,
+  ATLAS_KLING_IMAGE,
+  ATLAS_VIDEO_DESCRIPTOR,
+  AtlasVideoGenerator,
+  type AtlasVideoConfig,
+  type AtlasVideoPollResult,
+} from "./atlas-video.ts";
 
 export {
   PexelsClient,

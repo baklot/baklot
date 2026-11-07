@@ -79,7 +79,7 @@ export interface GateControlRun {
   readonly citations: readonly Citation[];
   readonly matched: boolean;
   readonly reportDigest: ArtifactDigest;
-  readonly costCents: number;
+  readonly costCents: number | null;
   readonly at: string;
 }
 

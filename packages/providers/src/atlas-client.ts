@@ -12,6 +12,8 @@ import {
 } from "./credentials.ts";
 import { paidFetch } from "../../core/src/spend-authority.ts";
 
+export const ATLAS_API_BASE_URL = "https://api.atlascloud.ai";
+
 export type FetchFn = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
 export class AtlasError extends Error {
@@ -193,7 +195,7 @@ export class AtlasClient {
 
   constructor(config: AtlasClientConfig = {}) {
     this.apiKeyOverride = config.apiKey;
-    this.baseUrl = (config.baseUrl ?? "https://api.atlascloud.ai").replace(/\/+$/, "");
+    this.baseUrl = (config.baseUrl ?? ATLAS_API_BASE_URL).replace(/\/+$/, "");
     this.disableKeychain = config.disableKeychain ?? false;
     this.pollIntervalMs = config.pollIntervalMs ?? 2000;
     this.pollTimeoutMs = config.pollTimeoutMs ?? 600000;
@@ -395,7 +397,7 @@ export class AtlasClient {
 
   async submit(
     endpoint: string,
-    body: Record<string, unknown>,
+    body: Record<string, unknown> | string,
     options: AtlasSubmitOptions = {},
   ): Promise<AtlasSubmitResult> {
     const apiKey = this.getApiKey();
@@ -419,7 +421,7 @@ export class AtlasClient {
       {
         method: "POST",
         headers,
-        body: JSON.stringify(body),
+        body: typeof body === "string" ? body : JSON.stringify(body),
       },
       this.fetchFn
     );

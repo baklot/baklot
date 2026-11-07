@@ -1,0 +1,404 @@
+import { createHash, randomUUID } from "node:crypto";
+import { accountBudgetPath, BudgetRepository, productionBudgetPath, reservationPath, type Budget, type Reservation } from "./budget-state.ts";
+import { hostedAccountKey, hostedActionPath, hostedProductionPath, StateConflict } from "./production-state.ts";
+import type { Action, Json, Lease, Production, StateDatabase, StateTransaction } from "./production-state.ts";
+import { prepareOperationIndexAppend, prepareOperationIndexTransition, readActionOperationIndexInTransaction } from "./operation-index.ts";
+import { parseOpenAIReviewReceipt } from "./review-receipt.ts";
+export { emptyActionOperationIndex, hostedActionOperationIndexPath, prepareActionOperationMembership, readActionOperationIndexInTransaction, verifyPreparedActionOperationMembershipInTransaction } from "./operation-index.ts";
+export type { ActionOperationIndex, PreparedActionOperationMembership } from "./operation-index.ts";
+
+/** Ordered arrays are significant: e.g. start and end reference plates differ. */
+function canonical(value: Json): string {
+ if (value === null || typeof value === "string" || typeof value === "boolean") return JSON.stringify(value);
+ if (typeof value === "number" && Number.isFinite(value)) return JSON.stringify(value);
+ if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
+ if (typeof value === "object" && value !== null && (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null)) return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${canonical(value[key]!)}`).join(",")}}`;
+ throw new Error("invalid JSON value");
+}
+export function operationInputDigest(value: Json): string { return createHash("sha256").update(canonical(value)).digest("hex"); }
+function required(value: string, name: string): void {
+ if (typeof value !== "string" || !value.trim() || Buffer.byteLength(value, "utf8") > 500) throw new Error(`invalid ${name}`);
+}
+function operationId(productionId: string, logicalStepId: string): string {
+ required(productionId, "production id"); required(logicalStepId, "logical step id");
+ return `operation-${operationInputDigest([productionId, logicalStepId])}`;
+}
+export function hostedOperationPath(accountId: string, id: string): string {
+ required(id, "operation id");
+ return `hostedAccounts/${hostedAccountKey(accountId)}/operations/${Buffer.from(id).toString("base64url")}`;
+}
+/** Evidence captured by the trusted quote authority at admission, not inferred
+ * from the current settings when a result is consumed. */
+export interface ReviewEstimateConsent {
+ version: 1; accountId: string; productionId: string; actionId: string;
+ operation: "model_review"; subtype: string; settingsRevision: number; credentialRevision: number;
+ provider: string; model: string; requestDigest: string; transportDigest: string;
+ pricingEvidenceDigest: string; countEvidenceDigest: string; modelFactsDigest: string; settingsDigest: string;
+ maximumMicros: number; allowEstimatedQuotes: true;
+}
+export function reviewEstimateConsentDigest(consent: ReviewEstimateConsent): string {
+ return operationInputDigest(consent as unknown as Json);
+}
+export interface MediaEstimateConsent {
+ version: 1; accountId: string; productionId: string; actionId: string;
+ operation: string; capability: "image" | "video" | "speech" | "music";
+ settingsRevision: number; settingsDigest: string; credentialRevision: number;
+ provider: string; model: string; requestDigest: string; transportDigest: string;
+ maximumMicros: number; allowEstimatedQuotes: true; estimateDigest: string;
+}
+export function mediaEstimateConsentDigest(consent: MediaEstimateConsent): string {
+ return operationInputDigest(consent as unknown as Json);
+}
+export type EstimateConsent = ReviewEstimateConsent | MediaEstimateConsent;
+
+export interface TrustedQuote {
+ provider: string; model: string; credentialRevision: number;
+ requestDigest: string; quoteDigest: string; maximumMicros: number;
+ /** Estimate is a reservation amount, not a guarantee of the final charge. */
+ quoteKind?: "bounded" | "estimate";
+ quoteSource?: "attested" | "provider_facts" | "provider_estimate" | "account_estimate";
+ /** Digest of the exact credential-free HTTP transport, prepared before quoting. */
+ transportDigest?: string;
+ estimateConsent?: EstimateConsent;
+}
+export interface ProviderOperation extends TrustedQuote {
+ id: string; productionId: string; parentActionId: string; logicalStepId: string; inputBindingDigest: string;
+ state: "reserved" | "dispatching" | "acknowledged" | "result_ready" | "settled" | "unknown" | "not_submitted";
+ dispatchNonce: string | null; providerJobId: string | null; acknowledgementDigest: string | null;
+ resultDigest: string | null; costEvidenceDigest: string | null; actualMicros: number | null;
+ indexOrdinal?: number;
+ dispatchConsumed?: boolean;
+ createdAtMs?: number;
+}
+export interface OperationContext { production: Production; action: Omit<Action, "payload" | "result"> & Partial<Pick<Action, "payload" | "result">>; lease: Lease; preparedAuthority?: unknown }
+export interface OperationAuthority {
+ /** Prepare controller content outside the transaction; the handle is produced
+  * by trusted server code and revalidated by quote/dispatch inside the tx. */
+ prepare?(input: { productionId: string; operationId: string; expectedRevision: number; lease: Lease; phase: "begin" | "observe" | "dispatch" | "poll" }): Promise<unknown>;
+ /** Trusted server implementation checks current intent/reviews, credential metadata,
+  * and resolves a bounded tariff. For model_review, rederive the current review
+  * action and verify the exact input binding, request bytes, gate, evidence and
+  * selected provider/model/credential revision. Read only; Firestore can retry. */
+ quote(tx: StateTransaction, context: OperationContext & { logicalStepId: string; inputBindingDigest: string }): Promise<TrustedQuote>;
+ /** Recheck the same authority, bindings and credential revision on dispatch or
+  * model-review replay. */
+ dispatch(tx: StateTransaction, context: OperationContext & { operation: ProviderOperation; phase?: "dispatch" | "poll" | "replay" }): Promise<void>;
+ /** Verify final provider billing evidence or authoritative non-submission evidence. */
+ cost(tx: StateTransaction, operation: ProviderOperation, evidenceDigest: string, kind: "result" | "not_submitted"): Promise<number>;
+}
+export interface OperationOptions { maxClockSkewMs: number; clock?: () => number; authority: OperationAuthority }
+export interface BeginOperationRequest { productionId: string; expectedRevision: number; lease: Lease; logicalStepId: string; inputBindingDigest: string }
+export interface DispatchPermit { operationId: string; nonce: string }
+export interface OperationTransport { endpointId: string; url: string; method: string; bodyDigest: string }
+export function operationTransportDigest(transport: OperationTransport): string {
+ return operationInputDigest([transport.endpointId, transport.url, transport.method, transport.bodyDigest]);
+}
+export type OperationDisposition = "send" | "poll" | "reuse" | "held";
+function disposition(operation: ProviderOperation): OperationDisposition {
+ switch (operation.state) {
+  case "reserved": return "send";
+  case "acknowledged": return "poll";
+  case "settled": return "reuse";
+  default: return "held";
+ }
+}
+function quoteValid(quote: TrustedQuote): void {
+ required(quote.provider, "provider"); required(quote.model, "model"); required(quote.requestDigest, "request digest"); required(quote.quoteDigest, "quote digest");
+ if (!Number.isSafeInteger(quote.credentialRevision) || quote.credentialRevision < 1 || !Number.isSafeInteger(quote.maximumMicros) || quote.maximumMicros < 1 || (quote.quoteKind !== undefined && quote.quoteKind !== "bounded" && quote.quoteKind !== "estimate")) throw new StateConflict("invalid trusted quote");
+}
+
+export function isReviewEstimateConsent(consent: EstimateConsent | undefined): consent is ReviewEstimateConsent {
+ return !!consent && "subtype" in consent && consent.operation === "model_review";
+}
+export function isMediaEstimateConsent(consent: EstimateConsent | undefined): consent is MediaEstimateConsent {
+ return !!consent && !("subtype" in consent) && typeof consent.operation === "string";
+}
+
+function validReviewEstimateConsent(accountId: string, operation: ProviderOperation, subtype: string): boolean {
+ const c = operation.estimateConsent;
+ if (!isReviewEstimateConsent(c)) return false;
+ return c.version === 1 && c.allowEstimatedQuotes === true && c.accountId === accountId &&
+  c.productionId === operation.productionId && c.actionId === operation.parentActionId && c.operation === "model_review" &&
+  c.subtype === subtype && Number.isSafeInteger(c.settingsRevision) && c.settingsRevision > 0 &&
+  c.credentialRevision === operation.credentialRevision && c.provider === operation.provider && c.model === operation.model &&
+  c.requestDigest === operation.requestDigest && operation.inputBindingDigest === operation.requestDigest && c.transportDigest === operation.transportDigest &&
+  c.maximumMicros === operation.maximumMicros && [c.pricingEvidenceDigest, c.countEvidenceDigest, c.modelFactsDigest, c.settingsDigest, c.transportDigest, c.requestDigest].every(v => typeof v === "string" && v.length > 0) &&
+  operation.quoteDigest === reviewEstimateConsentDigest(c);
+}
+function validMediaEstimateConsent(accountId: string, operation: ProviderOperation, unitType: string): boolean {
+ const c = operation.estimateConsent;
+ if (!isMediaEstimateConsent(c)) return false;
+ return c.version === 1 &&
+  c.allowEstimatedQuotes === true &&
+  c.accountId === accountId &&
+  c.productionId === operation.productionId &&
+  c.actionId === operation.parentActionId &&
+  c.operation === unitType &&
+  Number.isSafeInteger(c.settingsRevision) && c.settingsRevision > 0 &&
+  typeof c.settingsDigest === "string" && c.settingsDigest.length > 0 &&
+  c.credentialRevision === operation.credentialRevision &&
+  c.provider === operation.provider &&
+  c.model === operation.model &&
+  c.requestDigest === operation.requestDigest &&
+  operation.inputBindingDigest === operation.requestDigest &&
+  c.transportDigest === operation.transportDigest &&
+  c.maximumMicros === operation.maximumMicros &&
+  c.estimateDigest === operation.quoteDigest;
+}
+
+/** Only server-recorded media generation results under explicit user estimate
+ * consent may advance with unknown cost. Reservations remain held. */
+export async function verifyPendingMediaResultInTransaction(tx: StateTransaction, input: {
+ accountId: string; productionId: string; actionId: string; unitType: string;
+ operationId: string; outputDigest: string;
+}): Promise<ProviderOperation> {
+ const operation = await tx.get<ProviderOperation>(hostedOperationPath(input.accountId, input.operationId));
+ if (!operation || operation.id !== input.operationId || operation.productionId !== input.productionId || operation.parentActionId !== input.actionId ||
+  operation.state !== "result_ready" || operation.quoteKind !== "estimate" || operation.actualMicros !== null || operation.costEvidenceDigest !== null ||
+  !operation.dispatchNonce || operation.dispatchConsumed !== true || operation.resultDigest !== input.outputDigest || (!operation.providerJobId && !["elevenlabs.tts", "fal.flux"].includes(operation.provider)) ||
+  !validMediaEstimateConsent(input.accountId, operation, input.unitType)) throw new StateConflict("pending media operation not authorized");
+ const reservation = await tx.get<Reservation>(reservationPath(input.accountId, operation.id));
+ const account = await tx.get<Budget>(accountBudgetPath(input.accountId));
+ const production = await tx.get<Budget>(productionBudgetPath(input.accountId, input.productionId));
+ if (!reservation || reservation.actionId !== operation.id || reservation.productionId !== input.productionId || reservation.status !== "reserved" ||
+  reservation.maximumMicros !== operation.maximumMicros || reservation.actualMicros !== null || reservation.settlementEvidence !== null ||
+  !account || !production || !Number.isSafeInteger(account.reservedMicros) || !Number.isSafeInteger(production.reservedMicros) ||
+  account.reservedMicros < operation.maximumMicros || production.reservedMicros < operation.maximumMicros) throw new StateConflict("pending media reservation unavailable");
+ return operation;
+}
+
+/** Only server-recorded, consumed review responses may advance with unknown cost.
+ * Semantic challenge/result and content grants are verified by the caller. */
+export async function verifyPendingReviewResultInTransaction(tx: StateTransaction, input: {
+ accountId: string; productionId: string; actionId: string; subtype: string;
+ operationId: string; resultDigest: string; requestDigest?: string;
+}): Promise<ProviderOperation> {
+ const operation = await tx.get<ProviderOperation>(hostedOperationPath(input.accountId, input.operationId));
+ if (!operation || operation.id !== input.operationId || operation.productionId !== input.productionId || operation.parentActionId !== input.actionId ||
+  operation.state !== "result_ready" || operation.quoteKind !== "estimate" || operation.actualMicros !== null || operation.costEvidenceDigest !== null ||
+  !operation.dispatchNonce || operation.dispatchConsumed !== true || !operation.providerJobId || operation.resultDigest !== input.resultDigest ||
+  (input.requestDigest !== undefined && operation.requestDigest !== input.requestDigest) || !validReviewEstimateConsent(input.accountId, operation, input.subtype)) throw new StateConflict("pending review operation not authorized");
+ const path = `hostedAccounts/${hostedAccountKey(input.accountId)}/reviewResponses/${Buffer.from(operation.id).toString("base64url")}`;
+ const saved = await tx.get<{ operationId: string; nonce: string; digest: string; response: { body: string; receipt: string; providerJobId: string } }>(path);
+ if (!saved || saved.operationId !== operation.id || saved.nonce !== operation.dispatchNonce || saved.digest !== operation.resultDigest ||
+  !saved.response || typeof saved.response.body !== "string" || !saved.response.body || typeof saved.response.receipt !== "string" || !saved.response.receipt ||
+  Buffer.from(saved.response.receipt, "base64").toString("base64") !== saved.response.receipt || saved.response.providerJobId !== operation.providerJobId ||
+  `sha256:${createHash("sha256").update(JSON.stringify(saved.response)).digest("hex")}` !== operation.resultDigest) throw new StateConflict("pending review response unavailable");
+ if (operation.provider !== "openai.responses") throw new StateConflict("pending review receipt provider unsupported");
+ try {
+  const receipt = parseOpenAIReviewReceipt(Buffer.from(saved.response.receipt, "base64"));
+  if (receipt.id !== operation.providerJobId || receipt.model !== operation.model || receipt.status !== "completed" || receipt.body !== saved.response.body) throw new Error("receipt mismatch");
+ } catch { throw new StateConflict("pending review response receipt invalid"); }
+ const reservation = await tx.get<Reservation>(reservationPath(input.accountId, operation.id));
+ const account = await tx.get<Budget>(accountBudgetPath(input.accountId));
+ const production = await tx.get<Budget>(productionBudgetPath(input.accountId, input.productionId));
+ if (!reservation || reservation.actionId !== operation.id || reservation.productionId !== input.productionId || reservation.status !== "reserved" ||
+  reservation.maximumMicros !== operation.maximumMicros || reservation.actualMicros !== null || reservation.settlementEvidence !== null ||
+  !account || !production || !Number.isSafeInteger(account.reservedMicros) || !Number.isSafeInteger(production.reservedMicros) ||
+  account.reservedMicros < operation.maximumMicros || production.reservedMicros < operation.maximumMicros) throw new StateConflict("pending review reservation unavailable");
+ return operation;
+}
+
+/** A repository is scoped to the authenticated account, not request-supplied ownership.
+ * Authority callbacks are server-owned and perform only transaction reads. */
+export class OperationRepository {
+ private readonly budget: BudgetRepository;
+ private readonly clock: () => number;
+ constructor(private readonly db: StateDatabase, private readonly accountId: string, private readonly options: OperationOptions) {
+  hostedAccountKey(accountId);
+  if (!Number.isSafeInteger(options.maxClockSkewMs) || options.maxClockSkewMs < 0 || !options.authority) throw new Error("invalid operation authority");
+  this.budget = new BudgetRepository(db, accountId); this.clock = options.clock ?? Date.now;
+ }
+ private now(): number {
+  const now = this.clock(); if (!Number.isSafeInteger(now) || now < 0) throw new Error("invalid server clock"); return now;
+ }
+ private async context(tx: StateTransaction, productionId: string, expectedRevision: number, lease: Lease, preparedAuthority: unknown): Promise<OperationContext> {
+  const production = await tx.get<Production>(hostedProductionPath(this.accountId, productionId));
+  const action = await tx.get<OperationContext["action"]>(hostedActionPath(this.accountId, lease.actionId));
+  if (!production || !Number.isSafeInteger(expectedRevision) || production.revision !== expectedRevision) throw new StateConflict("production revision or status conflict");
+  if (lease.productionId !== productionId || !action || action.productionId !== productionId || action.status !== "running" || action.owner !== lease.owner || action.claimId !== lease.claimId || action.epoch !== lease.epoch || action.expiresAtMs === null || action.expiresAtMs <= this.now() + this.options.maxClockSkewMs) throw new StateConflict("stale or expired lease");
+  if (action.kind === "model_review" ? production.status !== "awaiting_review" : production.status !== "active") throw new StateConflict("production revision or status conflict");
+  if (action.paid) throw new StateConflict("child operation requires unreserved parent action");
+  return { production, action, lease, preparedAuthority };
+ }
+ getOperation(id: string): Promise<ProviderOperation | null> { return this.db.get(hostedOperationPath(this.accountId, id)); }
+ async beginOperation(request: BeginOperationRequest): Promise<{ disposition: OperationDisposition; operation: ProviderOperation }> {
+  required(request.inputBindingDigest, "input binding digest");
+  const id = operationId(request.productionId, request.logicalStepId), path = hostedOperationPath(this.accountId, id);
+  const observed = this.options.authority.prepare ? await this.db.get<ProviderOperation>(path) : null;
+  const prepared = await this.options.authority.prepare?.({ productionId: request.productionId, operationId: id, expectedRevision: request.expectedRevision, lease: request.lease, phase: observed ? "observe" : "begin" });
+  return this.db.transaction(async (tx) => {
+   const context = await this.context(tx, request.productionId, request.expectedRevision, request.lease, prepared);
+   const existing = await tx.get<ProviderOperation>(path);
+   const index = await readActionOperationIndexInTransaction(tx, this.accountId, request.productionId, context.action.id);
+   if (existing) {
+    await prepareOperationIndexTransition(tx, this.accountId, existing, existing.state);
+    if (existing.productionId !== request.productionId || existing.logicalStepId !== request.logicalStepId || existing.parentActionId !== context.action.id || existing.inputBindingDigest !== request.inputBindingDigest) throw new StateConflict("operation binding conflict");
+    if (context.action.kind === "model_review") await this.options.authority.dispatch(tx, { ...context, operation: existing, phase: "replay" });
+    return { disposition: disposition(existing), operation: existing };
+   }
+   const append = await prepareOperationIndexAppend(tx, this.accountId, index, id);
+   const quote = await this.options.authority.quote(tx, { ...context, logicalStepId: request.logicalStepId, inputBindingDigest: request.inputBindingDigest });
+   quoteValid(quote);
+   const operation: ProviderOperation = { ...quote, id, productionId: request.productionId, parentActionId: context.action.id, logicalStepId: request.logicalStepId, inputBindingDigest: request.inputBindingDigest, indexOrdinal: append.ordinal, state: "reserved", dispatchNonce: null, providerJobId: null, acknowledgementDigest: null, resultDigest: null, costEvidenceDigest: null, actualMicros: null, createdAtMs: this.now() };
+   if (operation.estimateConsent) {
+    if (operation.quoteKind !== "estimate") throw new StateConflict("estimate consent requires estimate quoteKind");
+    const valid = isReviewEstimateConsent(operation.estimateConsent)
+     ? validReviewEstimateConsent(this.accountId, operation, operation.estimateConsent.subtype)
+     : validMediaEstimateConsent(this.accountId, operation, operation.estimateConsent.operation);
+    if (!valid) throw new StateConflict("estimate consent invalid");
+   }
+   await this.budget.reserveInTransaction(tx, request.productionId, id, quote.maximumMicros);
+   tx.create(path, operation);
+   append.commit();
+   return { disposition: "send", operation };
+  });
+ }
+ /** The transaction is the dispatch linearization point. A permit cannot be
+  * reissued, even after a crash. Cancellation cannot revoke an issued permit. */
+ async authorizeDispatch(request: { operationId: string; productionId: string; expectedRevision: number; lease: Lease }): Promise<DispatchPermit> {
+  const nonce = randomUUID(), path = hostedOperationPath(this.accountId, request.operationId);
+  const prepared = await this.options.authority.prepare?.({ productionId: request.productionId, operationId: request.operationId, expectedRevision: request.expectedRevision, lease: request.lease, phase: "dispatch" });
+  return this.db.transaction(async (tx) => {
+   const context = await this.context(tx, request.productionId, request.expectedRevision, request.lease, prepared);
+   const operation = await tx.get<ProviderOperation>(path);
+   if (!operation || operation.id !== request.operationId || operation.productionId !== request.productionId || operation.parentActionId !== context.action.id || operation.state !== "reserved") throw new StateConflict("operation not dispatchable");
+   const transition = await prepareOperationIndexTransition(tx, this.accountId, operation, "dispatching");
+   await this.options.authority.dispatch(tx, { ...context, operation, phase: "dispatch" });
+   tx.set(path, { ...operation, state: "dispatching", dispatchNonce: nonce, dispatchConsumed: false } satisfies ProviderOperation);
+   transition();
+   return { operationId: operation.id, nonce };
+  });
+ }
+ /** Atomically consume the issued nonce only for the exact transport selected
+  * by trusted quote authority. This check precedes the external HTTP call. */
+ async consumeDispatch(request: { permit: DispatchPermit; productionId: string; expectedRevision: number; lease: Lease; transport: OperationTransport }): Promise<void> {
+  const path = hostedOperationPath(this.accountId, request.permit.operationId);
+  const prepared = await this.options.authority.prepare?.({ productionId: request.productionId, operationId: request.permit.operationId, expectedRevision: request.expectedRevision, lease: request.lease, phase: "dispatch" });
+  await this.db.transaction(async (tx) => {
+   const context = await this.context(tx, request.productionId, request.expectedRevision, request.lease, prepared);
+   const operation = await this.observation(tx, request.permit);
+   if (operation.productionId !== request.productionId || operation.parentActionId !== context.action.id || operation.state !== "dispatching" || operation.dispatchConsumed !== false) throw new StateConflict("dispatch permit unavailable");
+   if (!operation.transportDigest || operation.transportDigest !== operationTransportDigest(request.transport)) throw new StateConflict("dispatch transport binding conflict");
+   const transition = await prepareOperationIndexTransition(tx, this.accountId, operation, "dispatching");
+   await this.options.authority.dispatch(tx, { ...context, operation, phase: "dispatch" });
+   tx.set(path, { ...operation, dispatchConsumed: true } satisfies ProviderOperation);
+   transition();
+  });
+ }
+ /** Poll only exact acknowledged KIE, Fal or Atlas job routes, never a URL
+  * returned by a provider. Each GET receives its own scoped check. */
+ async authorizePoll(request: { operationId: string; productionId: string; expectedRevision: number; lease: Lease; transport: OperationTransport }): Promise<void> {
+  const prepared = await this.options.authority.prepare?.({ productionId: request.productionId, operationId: request.operationId, expectedRevision: request.expectedRevision, lease: request.lease, phase: "poll" });
+  await this.db.transaction(async (tx) => {
+   const context = await this.context(tx, request.productionId, request.expectedRevision, request.lease, prepared);
+   const operation = await tx.get<ProviderOperation>(hostedOperationPath(this.accountId, request.operationId));
+   if (!operation || operation.productionId !== request.productionId || operation.parentActionId !== context.action.id || operation.state !== "acknowledged" || !operation.providerJobId) throw new StateConflict("operation not pollable");
+   const transport = request.transport;
+   let url: URL;
+   try { url = new URL(transport.url); } catch { throw new StateConflict("invalid poll URL"); }
+   const emptyBody = createHash("sha256").update("").digest("hex");
+   const kie = (operation.provider === "kie.video" || operation.provider === "kie.music") && url.host === "api.kie.ai" && url.pathname === "/api/v1/jobs/recordInfo" && [...url.searchParams.keys()].length === 1 && url.searchParams.get("taskId") === operation.providerJobId;
+   const parts = operation.model.split("/");
+   const falRoot = parts.length >= 2 && parts.slice(0, 2).every((part) => /^[a-zA-Z0-9_-]+$/.test(part)) ? `/${parts[0]}/${parts[1]}/requests/${operation.providerJobId}` : "";
+   const fal = operation.provider === "fal.video" && url.host === "queue.fal.run" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(operation.providerJobId) && !url.search && (url.pathname === falRoot || url.pathname === `${falRoot}/status`);
+   const atlas = operation.provider === "atlas.video" && url.host === "api.atlascloud.ai" && /^[a-zA-Z0-9_-]{1,500}$/.test(operation.providerJobId) && !url.search && url.pathname === `/api/v1/model/prediction/${operation.providerJobId}`;
+   if ((!kie && !fal && !atlas) || transport.endpointId !== operation.provider || transport.method !== "GET" || transport.bodyDigest !== emptyBody || url.protocol !== "https:" || url.username || url.password || url.hash) throw new StateConflict("poll transport binding conflict");
+   await this.options.authority.dispatch(tx, { ...context, operation, phase: "poll" });
+  });
+ }
+ private async observation(tx: StateTransaction, permit: DispatchPermit): Promise<ProviderOperation> {
+  required(permit.nonce, "dispatch nonce");
+  const operation = await tx.get<ProviderOperation>(hostedOperationPath(this.accountId, permit.operationId));
+  if (!operation || operation.dispatchNonce !== permit.nonce) throw new StateConflict("operation nonce conflict");
+  return operation;
+ }
+ async recordAcknowledgement(permit: DispatchPermit, providerJobId: string, acknowledgementDigest: string): Promise<void> {
+  required(providerJobId, "provider job id"); required(acknowledgementDigest, "acknowledgement digest");
+  await this.db.transaction(async (tx) => {
+   const operation = await this.observation(tx, permit);
+   if (operation.providerJobId !== null) {
+    if (operation.providerJobId !== providerJobId || operation.acknowledgementDigest !== acknowledgementDigest) throw new StateConflict("acknowledgement conflict");
+    return;
+   }
+   if (operation.state !== "dispatching" && operation.state !== "unknown") throw new StateConflict("operation cannot acknowledge");
+   const transition = await prepareOperationIndexTransition(tx, this.accountId, operation, "acknowledged");
+   tx.set(hostedOperationPath(this.accountId, operation.id), { ...operation, state: "acknowledged", providerJobId, acknowledgementDigest } satisfies ProviderOperation);
+   transition();
+  });
+ }
+ async markUnknown(permit: DispatchPermit): Promise<void> {
+  await this.db.transaction(async (tx) => {
+   const operation = await this.observation(tx, permit);
+   if (operation.state === "unknown") return;
+   if (operation.state !== "dispatching") throw new StateConflict("operation is not awaiting submission");
+   const transition = await prepareOperationIndexTransition(tx, this.accountId, operation, "unknown");
+   tx.set(hostedOperationPath(this.accountId, operation.id), { ...operation, state: "unknown" } satisfies ProviderOperation);
+   transition();
+  });
+ }
+ /** Store a result whose cost remains unknown without releasing its reservation. */
+ async recordResultPendingCost(permit: DispatchPermit, resultDigest: string): Promise<void> {
+  required(resultDigest, "result digest");
+  await this.db.transaction(async (tx) => {
+   const operation = await this.observation(tx, permit);
+   if (operation.resultDigest !== null && operation.resultDigest !== resultDigest) throw new StateConflict("result conflict");
+   if (operation.state === "result_ready" || operation.state === "settled") return;
+   if (!["dispatching", "acknowledged", "unknown"].includes(operation.state)) throw new StateConflict("operation cannot record result");
+   const transition = await prepareOperationIndexTransition(tx, this.accountId, operation, "result_ready");
+   tx.set(hostedOperationPath(this.accountId, operation.id), { ...operation, resultDigest, state: "result_ready" } satisfies ProviderOperation);
+   transition();
+  });
+ }
+ async recordResultAndSettle(permit: DispatchPermit, resultDigest: string, costEvidenceDigest: string): Promise<void> {
+  required(resultDigest, "result digest"); required(costEvidenceDigest, "cost evidence digest");
+  await this.db.transaction(async (tx) => {
+   const operation = await this.observation(tx, permit);
+   if (operation.state === "settled") {
+    if (operation.resultDigest !== resultDigest || operation.costEvidenceDigest !== costEvidenceDigest) throw new StateConflict("settlement conflict");
+    return;
+   }
+   if (!["dispatching", "acknowledged", "unknown", "result_ready"].includes(operation.state) || (operation.resultDigest !== null && operation.resultDigest !== resultDigest)) throw new StateConflict("operation result conflict");
+   const transition = await prepareOperationIndexTransition(tx, this.accountId, operation, "settled");
+   const actualMicros = await this.options.authority.cost(tx, operation, costEvidenceDigest, "result");
+   await this.budget.settleInTransaction(tx, operation.id, actualMicros, costEvidenceDigest);
+   tx.set(hostedOperationPath(this.accountId, operation.id), { ...operation, resultDigest, costEvidenceDigest, actualMicros, state: "settled" } satisfies ProviderOperation);
+   transition();
+  });
+ }
+ /** A never-authorized operation is known not to have been submitted. Racing
+  * dispatch and cancellation conflict on the same operation document. */
+ async cancelReservedOperation(id: string): Promise<void> {
+  const path = hostedOperationPath(this.accountId, id);
+  const evidence = "hosted:cancelled-before-dispatch";
+  await this.db.transaction(async (tx) => {
+   const operation = await tx.get<ProviderOperation>(path);
+   if (!operation) throw new StateConflict("operation not found");
+   if (operation.state === "not_submitted" && operation.costEvidenceDigest === evidence) return;
+   if (operation.state !== "reserved" || operation.dispatchNonce !== null) throw new StateConflict("operation already dispatched");
+   const transition = await prepareOperationIndexTransition(tx, this.accountId, operation, "not_submitted");
+   await this.budget.settleInTransaction(tx, operation.id, 0, evidence);
+   tx.set(path, { ...operation, state: "not_submitted", actualMicros: 0, costEvidenceDigest: evidence } satisfies ProviderOperation);
+   transition();
+  });
+ }
+ /** Only trusted authoritative non-submission evidence can release an uncertain
+  * dispatched request. The operation is terminal, never silently resubmitted. */
+ async reconcileOperation(permit: DispatchPermit, evidenceDigest: string): Promise<void> {
+  required(evidenceDigest, "non-submission evidence digest");
+  await this.db.transaction(async (tx) => {
+   const operation = await this.observation(tx, permit);
+   if (operation.state === "not_submitted") {
+    if (operation.costEvidenceDigest !== evidenceDigest) throw new StateConflict("reconciliation conflict");
+    return;
+   }
+   if (!["dispatching", "unknown"].includes(operation.state)) throw new StateConflict("operation cannot be reconciled as not submitted");
+   const transition = await prepareOperationIndexTransition(tx, this.accountId, operation, "not_submitted");
+   const actualMicros = await this.options.authority.cost(tx, operation, evidenceDigest, "not_submitted");
+   if (actualMicros !== 0) throw new StateConflict("non-submission must have zero cost");
+   await this.budget.settleInTransaction(tx, operation.id, 0, evidenceDigest);
+   tx.set(hostedOperationPath(this.accountId, operation.id), { ...operation, costEvidenceDigest: evidenceDigest, actualMicros: 0, state: "not_submitted" } satisfies ProviderOperation);
+   transition();
+  });
+ }
+}

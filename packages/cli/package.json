@@ -10,8 +10,12 @@
     "./runner": "./src/production-runner.ts"
   },
   "dependencies": {
+    "@google-cloud/firestore": "^7.11.0",
+    "@google-cloud/secret-manager": "^5.6.0",
+    "@google-cloud/storage": "^8.4.0",
     "@remotion/bundler": "4.0.522",
     "@remotion/renderer": "4.0.522",
+    "google-auth-library": "^9.15.1",
     "remotion": "4.0.522"
   },
   "scripts": {

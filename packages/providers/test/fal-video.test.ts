@@ -10,6 +10,9 @@ import { ModelUnavailableError } from "../src/registry.ts";
 import { ElementsUnsupportedError } from "../../core/src/ports.ts";
 import type { GenerationRequest } from "../../core/src/ports.ts";
 import type { ShotContract, ShotId, SceneId } from "../../core/src/domain.ts";
+import type { HostedProviderOperation } from "../src/kie.ts";
+import type { ArtifactDigest } from "../../core/src/domain.ts";
+import { grantTestSpend, withSpendGrant } from "../../core/src/spend-authority.ts";
 
 function makeMockContract(id = "S01-fal"): ShotContract {
   return {
@@ -57,6 +60,67 @@ describe("FalVideoGenerator", () => {
     expect(FAL_VIDEO_DESCRIPTOR.modelCapabilities?.["fal-ai/kling-video/v1/standard/image-to-video"]?.endFrameConditioning).toBe(true);
     expect(FAL_VIDEO_DESCRIPTOR.modelCapabilities?.["fal-ai/fast-svd/text-to-video"]?.textToVideo).toBe(true);
     expect(FAL_VIDEO_DESCRIPTOR.modelCapabilities?.["fal-ai/fast-svd/text-to-video"]?.imageToVideo).toBe(false);
+  });
+
+  it("prepares account-bound fal queue bytes and resumes with separately authorized GETs", async () => {
+    const previousKey = process.env.FAL_KEY;
+    const model = "fal-ai/hunyuan-video";
+    const requestId = "764cabcf-b745-4b3e-ae38-1200304cf45b";
+    const urlRoot = `https://queue.fal.run/fal-ai/hunyuan-video/requests/${requestId}`;
+    const req = makeMockRequest({ frames: 129, settings: { aspect_ratio: "16:9" } });
+    const prepare = new FalVideoGenerator({ credentialMode: "prepare", apiKey: "ignored", resolveAssetUrl: async (id) => `https://assets.example/${id}` });
+    const prepared = await prepare.prepareSubmission(model, req);
+    expect(Object.isFrozen(prepared)).toBe(true);
+    expect(prepared.maxCostCents).toBeNull();
+    expect(JSON.parse(prepared.body)).toMatchObject({ num_frames: 129, aspect_ratio: "16:9", resolution: "720p", prompt: `${req.prompt}\nAvoid: ${req.negativePrompt}` });
+    await expect(prepare.prepareSubmission(model, { ...req, settings: { aspect_ratio: "9:16" } })).rejects.toThrow("conflicts");
+    await expect(prepare.submitPrepared(prepared)).rejects.toThrow("FAL_KEY");
+    await expect(prepare.prepareSubmission("fal-ai/luma-dream-machine/image-to-video", req)).rejects.toThrow("no longer supported");
+    const imageReq = makeMockRequest({ referenceImages: ["first" as ArtifactDigest] });
+    const imagePrepared = await prepare.prepareSubmission("fal-ai/ltx-video/image-to-video", imageReq);
+    expect(JSON.parse(imagePrepared.body).image_url).toBe("https://assets.example/first");
+    const calls: Array<{ url: string; method: string; body: BodyInit | null | undefined; auth: string | null }> = [];
+    const operation: HostedProviderOperation = {
+      accountId: "account-a", operationId: "fal-video-1", credentialRevision: 1,
+      async execute(_request, dispatch) {
+        const result = await dispatch();
+        expect(result.acknowledgement?.providerJobId).toBe(requestId);
+        return result.value;
+      },
+    };
+    process.env.FAL_KEY = "ambient-key";
+    try {
+      expect(() => new FalVideoGenerator({ credentialMode: "hosted", operation })).toThrow();
+      const client = new FalVideoGenerator({
+        credentialMode: "hosted", apiKey: "account-key", operation,
+        downloadMedia: async (url) => {
+          expect(url).toBe("https://assets.example/result");
+          return { bytes: new Uint8Array([1, 2]), mediaType: "video/mp4" };
+        },
+        fetchFn: async (input, init) => {
+          const url = String(input);
+          calls.push({ url, method: init?.method ?? "GET", body: init?.body, auth: new Headers(init?.headers).get("authorization") });
+          if (url === prepared.url) return new Response(JSON.stringify({ request_id: requestId }));
+          if (url === `${urlRoot}/status`) return new Response(JSON.stringify({ status: "COMPLETED" }));
+          if (url === urlRoot) return new Response(JSON.stringify({ video: { url: "https://assets.example/result", content_type: "video/mp4" } }));
+          if (url === "https://assets.example/result") return new Response(new Uint8Array([1, 2]));
+          return new Response("not found", { status: 404 });
+        },
+      });
+      const submitted = await withSpendGrant(grantTestSpend(), () => client.submitPrepared(prepared));
+      expect(submitted).toEqual({ providerJobId: requestId, maxCents: null });
+      expect((await client.poll(requestId)).kind).toBe("failed");
+      expect(await withSpendGrant(grantTestSpend(), () => client.pollStatus(requestId, model))).toEqual({ kind: "result_ready" });
+      const result = await withSpendGrant(grantTestSpend(), () => client.fetchResult(requestId, model));
+      expect(result).toEqual({ kind: "ready", bytes: new Uint8Array([1, 2]), mediaType: "video/mp4", costCents: null });
+      expect(calls.map((call) => call.url)).toEqual([prepared.url, `${urlRoot}/status`, urlRoot]);
+      expect(calls[0]).toEqual({ url: prepared.url, method: "POST", body: prepared.body, auth: "Key account-key" });
+      expect(calls[1]?.auth).toBe("Key account-key");
+      expect(calls[2]?.auth).toBe("Key account-key");
+    } finally {
+      if (previousKey === undefined) delete process.env.FAL_KEY;
+      else process.env.FAL_KEY = previousKey;
+    }
   });
 
   it("calculates realistic max cost in cents per model", () => {

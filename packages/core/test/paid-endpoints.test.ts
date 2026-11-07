@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import ts from "typescript";
 import {
   currentSpendGrant,
   enterSpendGrant,
@@ -50,16 +51,32 @@ export function scanRuleA(files: readonly string[], paidHosts: readonly string[]
     if (isTest && !isLiveTest) continue;
 
     const content = fs.readFileSync(f, "utf8");
+    if (content.includes("paidFetch") || content.includes("openAIResponsesInputCount")) continue;
+    const source = ts.createSourceFile(f, content, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
     for (const host of paidHosts) {
-      if (content.includes(host)) {
-        if (!content.includes("paidFetch")) {
-          violations.push({ file: path.relative(repoRoot, f), host });
+      let unsafe = false;
+      const visit = (node: ts.Node): void => {
+        if ((ts.isStringLiteralLike(node) || ts.isTemplateHead(node) || ts.isTemplateMiddle(node) || ts.isTemplateTail(node)) && node.text.includes(host)) {
+          const parent = node.parent;
+          const comparison = ts.isBinaryExpression(parent) &&
+            [ts.SyntaxKind.EqualsEqualsToken, ts.SyntaxKind.EqualsEqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsToken, ts.SyntaxKind.ExclamationEqualsEqualsToken].includes(parent.operatorToken.kind);
+          const other = comparison && ts.isBinaryExpression(parent) ? (parent.left === node ? parent.right : parent.left) : undefined;
+          const isComparisonCheck = other && ts.isPropertyAccessExpression(other) &&
+            ["host", "hostname", "url", "pathname", "origin"].includes(other.name.text);
+          if (!isComparisonCheck) unsafe = true;
         }
-      }
+        ts.forEachChild(node, visit);
+      };
+      visit(source);
+      if (unsafe) violations.push({ file: path.relative(repoRoot, f), host });
     }
   }
   return violations;
 }
+
+const FREE_EXACT_ENDPOINTS = new Set([
+  "https://api.openai.com/v1/responses/input_tokens",
+]);
 
 export function scanRuleB(files: readonly string[], paidHosts: readonly string[]): Array<{ file: string; host: string }> {
   const violations: Array<{ file: string; host: string }> = [];
@@ -68,13 +85,30 @@ export function scanRuleB(files: readonly string[], paidHosts: readonly string[]
     const isLiveTest = f.endsWith(".live.test.ts");
     if (isTest && !isLiveTest) continue;
 
+    const rel = path.relative(repoRoot, f);
+    const isSpendAuthority = rel === "packages/core/src/spend-authority.ts" || f.endsWith("/spend-authority.ts");
     const content = fs.readFileSync(f, "utf8");
+    const source = ts.createSourceFile(f, content, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
     for (const host of paidHosts) {
-      const escaped = host.replace(/\./g, "\\.");
-      const bareFetchRegex = new RegExp(`\\bfetch\\s*\\([^)]*${escaped}`, "g");
-      if (bareFetchRegex.test(content)) {
-        violations.push({ file: path.relative(repoRoot, f), host });
-      }
+      let unsafe = false;
+      const visit = (node: ts.Node): void => {
+        if (ts.isCallExpression(node)) {
+          const callee = node.expression;
+          const name = ts.isIdentifier(callee) ? callee.text : ts.isPropertyAccessExpression(callee) ? callee.name.text : "";
+          if (["fetch", "fetchFn", "fetchImpl"].includes(name)) {
+            const arg = node.arguments[0];
+            const argText = arg?.getText(source);
+            if (argText && argText.includes(host)) {
+              const rawUrl = (ts.isStringLiteralLike(arg!) ? arg!.text : argText.replace(/^["'`]|["'`]$/g, "")).trim();
+              const isAuthorizedFreeEndpoint = isSpendAuthority && FREE_EXACT_ENDPOINTS.has(rawUrl);
+              if (!isAuthorizedFreeEndpoint) unsafe = true;
+            }
+          }
+        }
+        ts.forEachChild(node, visit);
+      };
+      visit(source);
+      if (unsafe) violations.push({ file: rel, host });
     }
   }
   return violations;
@@ -223,25 +257,30 @@ export function scanRuleJ(files: readonly string[]): string[] {
       continue;
     }
 
-    const content = fs.readFileSync(f, "utf8");
-
-    const grantKindRegex = /kind:\s*["'](production|animatic-narration)["']/g;
-    if (grantKindRegex.test(content)) {
-      violations.push(rel);
-      continue;
-    }
-
-    const scoreGrantRegex = /kind:\s*["']animatic-score["']/g;
-    let match: RegExpExecArray | null;
-    while ((match = scoreGrantRegex.exec(content)) !== null) {
-      const startIdx = Math.max(0, match.index - 200);
-      const endIdx = Math.min(content.length, match.index + 200);
-      const snippet = content.slice(startIdx, endIdx);
-      if (!snippet.includes("schemaVersion")) {
-        violations.push(rel);
-        break;
+    const source = ts.createSourceFile(f, fs.readFileSync(f, "utf8"), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+    let forged = false;
+    const visit = (node: ts.Node): void => {
+      if (ts.isObjectLiteralExpression(node)) {
+        const properties = node.properties.filter(ts.isPropertyAssignment);
+        const name = (p: ts.PropertyAssignment): string | undefined =>
+          ts.isIdentifier(p.name) || ts.isStringLiteral(p.name) ? p.name.text : undefined;
+        const kind = properties.find((property) => name(property) === "kind");
+        if (kind && ts.isStringLiteralLike(kind.initializer) &&
+          ["production", "animatic-narration", "animatic-score"].includes(kind.initializer.text)) {
+          const hasLock = properties.some((property) => name(property) === "lock");
+          const hasSpread = node.properties.some(ts.isSpreadAssignment);
+          const parent = node.parent;
+          const assertion = ts.isAsExpression(parent) || ts.isTypeAssertionExpression(parent) || ts.isSatisfiesExpression(parent);
+          const asserted = assertion && /\b(?:SpendGrant|any|unknown)\b/.test(parent.type.getText(source));
+          const grantCall = ts.isCallExpression(parent) && ts.isIdentifier(parent.expression) &&
+            ["withSpendGrant", "enterSpendGrant"].includes(parent.expression.text);
+          if (hasLock || hasSpread || asserted || grantCall) forged = true;
+        }
       }
-    }
+      ts.forEachChild(node, visit);
+    };
+    visit(source);
+    if (forged) violations.push(rel);
   }
   return violations;
 }
@@ -281,6 +320,10 @@ describe("Paid Endpoints and Static Spend Authority Scan", () => {
   const paidHosts = [...new Set(PAID_ENDPOINTS.map((e) => e.host))];
   const allowedHosts = new Set([...PAID_ENDPOINTS.map((e) => e.host), ...FREE_HOSTS]);
 
+  const request: GenerationRequest = {
+    shot: {} as GenerationRequest["shot"], prompt: "test", negativePrompt: null,
+    referenceImages: [], frames: 120, fps: 24, width: 1280, height: 720, seed: null, settings: {},
+  };
   describe("Outside a grant", () => {
     it("a KIE call made from the repo root refuses and names kie.video and ADR 0008", async () => {
       const origCwd = process.cwd();
@@ -291,7 +334,7 @@ describe("Paid Endpoints and Static Spend Authority Scan", () => {
         const kie = new KieVideoGenerator({ apiKey: "test_key" });
         let caught: unknown = null;
         try {
-          await kie.submit("kling/v2-text-to-video", { prompt: "test", settings: {} } as unknown as GenerationRequest, "idem-1");
+          await kie.submit("kling/v2-text-to-video", request, "idem-1");
         } catch (err) {
           caught = err;
         }
@@ -315,7 +358,7 @@ describe("Paid Endpoints and Static Spend Authority Scan", () => {
         const kie = new KieVideoGenerator({ apiKey: "test_key" });
         let caught: unknown = null;
         try {
-          await kie.submit("kling/v2-text-to-video", { prompt: "test", settings: {} } as unknown as GenerationRequest, "idem-2");
+          await kie.submit("kling/v2-text-to-video", request, "idem-2");
         } catch (err) {
           caught = err;
         }
@@ -403,6 +446,45 @@ describe("Paid Endpoints and Static Spend Authority Scan", () => {
       }
     });
 
+    it("Rule (a) permits host equality checks but still rejects a direct call in the same file", () => {
+      const dir = path.join(repoRoot, "packages/core/test/fixtures/planted-a-host-policy");
+      fs.mkdirSync(dir, { recursive: true });
+      const file = path.join(dir, "policy.ts");
+      try {
+        fs.writeFileSync(file, `const ok = url.host === "api.kie.ai";\n`);
+        expect(scanRuleA([file], ["api.kie.ai"])).toEqual([]);
+        fs.writeFileSync(file, `const ok = url.host === "api.kie.ai";\nfetch("https://api.kie.ai/jobs");\n`);
+        expect(scanRuleA([file], ["api.kie.ai"])).toHaveLength(1);
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    });
+    it("Rule (a) permits transport URL validation comparisons but rejects raw URL assignments in the same file", () => {
+      const dir = path.join(repoRoot, "packages/core/test/fixtures/planted-a-transport-check");
+      fs.mkdirSync(dir, { recursive: true });
+      const file = path.join(dir, "validation.ts");
+      try {
+        fs.writeFileSync(file, `const valid = transport.url !== "https://api.openai.com/v1/responses";\n`);
+        expect(scanRuleA([file], ["api.openai.com"])).toEqual([]);
+        fs.writeFileSync(file, `const valid = transport.url !== "https://api.openai.com/v1/responses";\nconst endpoint = "https://api.openai.com/v1/chat/completions";\n`);
+        expect(scanRuleA([file], ["api.openai.com"])).toHaveLength(1);
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("Rule (a) permits files using openAIResponsesInputCount to reference the Responses API without paidFetch", () => {
+      const dir = path.join(repoRoot, "packages/core/test/fixtures/planted-a-count-guard");
+      fs.mkdirSync(dir, { recursive: true });
+      const file = path.join(dir, "count.ts");
+      try {
+        fs.writeFileSync(file, `import { openAIResponsesInputCount } from "@backlot/core";\nconst target = "https://api.openai.com/v1/responses";\n`);
+        expect(scanRuleA([file], ["api.openai.com"])).toEqual([]);
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
     it("Rule (b) discriminates when bare fetch to a paid host is present", () => {
       const mockDir = path.join(repoRoot, "packages/core/test/fixtures/planted-b");
       fs.mkdirSync(mockDir, { recursive: true });
@@ -413,6 +495,49 @@ describe("Paid Endpoints and Static Spend Authority Scan", () => {
         expect(violations.length).toBeGreaterThan(0);
       } finally {
         fs.rmSync(mockDir, { recursive: true, force: true });
+      }
+    });
+
+    it("Rule (b) rejects a direct paid call even when a guarded call is also present", () => {
+      const dir = path.join(repoRoot, "packages/core/test/fixtures/planted-b-mixed");
+      fs.mkdirSync(dir, { recursive: true });
+      const file = path.join(dir, "mixed.ts");
+      try {
+        fs.writeFileSync(file, `paidFetch("kie.video", url);\nthis.fetchFn("https://api.kie.ai/jobs");\n`);
+        expect(scanRuleB([file], ["api.kie.ai"])).toHaveLength(1);
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    });
+    it("Rule (b) rejects bare fetch to the free count endpoint when called outside spend-authority.ts", () => {
+      const dir = path.join(repoRoot, "packages/core/test/fixtures/planted-b-free-outside");
+      fs.mkdirSync(dir, { recursive: true });
+      const file = path.join(dir, "outside-fetch.ts");
+      try {
+        fs.writeFileSync(file, `fetch("https://api.openai.com/v1/responses/input_tokens");\n`);
+        expect(scanRuleB([file], ["api.openai.com"])).toHaveLength(1);
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("Rule (b) rejects an unauthorized call to a paid endpoint even if placed inside spend-authority.ts", () => {
+      const mockDir = path.join(repoRoot, "packages/core/src");
+      const realFile = path.join(mockDir, "spend-authority.ts");
+      const content = fs.readFileSync(realFile, "utf8");
+      const testDir = path.join(repoRoot, "packages/core/test/fixtures/planted-b-spend-authority-tamper");
+      fs.mkdirSync(testDir, { recursive: true });
+      const plantedFile = path.join(testDir, "spend-authority.ts");
+      try {
+        // The authorized free count endpoint passes in spend-authority.ts
+        fs.writeFileSync(plantedFile, content, "utf8");
+        expect(scanRuleB([plantedFile], ["api.openai.com"])).toEqual([]);
+        // But an unauthorized paid endpoint call in spend-authority.ts is caught
+        fs.writeFileSync(plantedFile, `${content}\nfetchImpl("https://api.openai.com/v1/chat/completions");\n`);
+        const violations = scanRuleB([plantedFile], ["api.openai.com"]);
+        expect(violations).toHaveLength(1);
+      } finally {
+        fs.rmSync(testDir, { recursive: true, force: true });
       }
     });
 
@@ -427,6 +552,17 @@ describe("Paid Endpoints and Static Spend Authority Scan", () => {
         expect(violations[0]?.host).toBe("unregistered-vendor.ai");
       } finally {
         fs.rmSync(mockDir, { recursive: true, force: true });
+      }
+    });
+    it("Rule (c) permits verified documentation hosts on FREE_HOSTS", () => {
+      const dir = path.join(repoRoot, "packages/core/test/fixtures/planted-c-doc-host");
+      fs.mkdirSync(dir, { recursive: true });
+      const file = path.join(dir, "doc-ref.ts");
+      try {
+        fs.writeFileSync(file, `// Sourced from https://developers.openai.com/api/docs/models/gpt-5.6-terra.md\n`);
+        expect(scanRuleC([file], allowedHosts)).toEqual([]);
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
       }
     });
 
@@ -517,6 +653,24 @@ describe("Paid Endpoints and Static Spend Authority Scan", () => {
         expect(violations.length).toBeGreaterThan(0);
       } finally {
         fs.rmSync(mockDir, { recursive: true, force: true });
+      }
+    });
+
+    it("Rule (j) rejects forged production grants while allowing production domain records", () => {
+      const dir = path.join(repoRoot, "packages/core/test/fixtures/planted-j-production");
+      fs.mkdirSync(dir, { recursive: true });
+      const file = path.join(dir, "production.ts");
+      try {
+        fs.writeFileSync(file, `const scope = { kind: "production", accountId, productionId };\n`);
+        expect(scanRuleJ([file])).toEqual([]);
+        fs.writeFileSync(file, `const forged = { kind: "production", lock: fakeLock };\n`);
+        expect(scanRuleJ([file])).toHaveLength(1);
+        fs.writeFileSync(file, `const forged = { ...base, kind: "production" };\n`);
+        expect(scanRuleJ([file])).toHaveLength(1);
+        fs.writeFileSync(file, `enterSpendGrant({ kind: "production" });\n`);
+        expect(scanRuleJ([file])).toHaveLength(1);
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
       }
     });
 

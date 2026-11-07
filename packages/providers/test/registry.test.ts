@@ -5,11 +5,18 @@ import {
   ProviderRegistry,
 } from "../src/registry.ts";
 import { FixtureVideoGenerator } from "../src/fixture.ts";
+import { ATLAS_KLING_IMAGE, ATLAS_KLING_TEXT, ATLAS_VIDEO_DESCRIPTOR } from "../src/atlas-video.ts";
 
 describe("ProviderRegistry", () => {
   it("creates default registry with explicit routes for all supported models", () => {
     const registry = createDefaultRegistry();
 
+    expect(registry.getProvider("atlas-video")).toEqual(ATLAS_VIDEO_DESCRIPTOR);
+    expect(registry.getProviderForModel(ATLAS_KLING_TEXT)?.id).toBe("atlas-video");
+    expect(registry.getProviderForModel(ATLAS_KLING_IMAGE)?.modelCapabilities?.[ATLAS_KLING_IMAGE]?.elementBinding).toBe(true);
+    // Descriptor lookup does not pretend that the numeric-cost legacy route is usable.
+    expect(registry.hasVideoModel(ATLAS_KLING_TEXT)).toBe(false);
+    expect(() => registry.getVideoGenerator(ATLAS_KLING_TEXT)).toThrow(ModelUnavailableError);
     // Video models
     expect(registry.hasVideoModel("fixture-video")).toBe(true);
     expect(registry.hasVideoModel("fixture-video-v1")).toBe(true);
@@ -48,9 +55,12 @@ describe("ProviderRegistry", () => {
 
     // Music models
     expect(registry.hasMusicModel("fixture-music")).toBe(true);
-    expect(registry.hasMusicModel("suno/v4")).toBe(true);
-    expect(registry.hasMusicModel("suno/v5")).toBe(true);
-    expect(registry.hasMusicModel("suno/v5_5")).toBe(true);
+    expect(registry.hasMusicModel("suno/v6")).toBe(true);
+    expect(registry.hasMusicModel("suno/v6_mini")).toBe(true);
+    expect(registry.hasMusicModel("suno/v6_wild")).toBe(true);
+    expect(registry.hasMusicModel("suno/v4")).toBe(false);
+    expect(registry.hasMusicModel("suno/v5")).toBe(false);
+    expect(registry.hasMusicModel("suno/v5_5")).toBe(false);
     expect(registry.hasMusicModel("elevenlabs-music")).toBe(true);
     expect(registry.hasMusicModel("music_v1")).toBe(true);
     expect(registry.hasMusicModel("music_v2")).toBe(true);
@@ -90,7 +100,7 @@ describe("ProviderRegistry", () => {
     const repMusic = registry.getMusicGenerator("meta/musicgen");
     expect(repMusic.id).toBe("replicate-music");
 
-    const kieMusic = registry.getMusicGenerator("suno/v4");
+    const kieMusic = registry.getMusicGenerator("suno/v6");
     expect(kieMusic.id).toBe("kie-music");
 
     const geminiVid = registry.getVideoGenerator("veo-2.0-generate-001");

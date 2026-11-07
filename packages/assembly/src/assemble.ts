@@ -432,11 +432,16 @@ export function planRenderChunks(options: PlanRenderChunksOptions): RenderChunk[
  */
 export class LocalRemotionChunkRenderer implements ChunkRenderer {
   async renderChunk(chunk: RenderChunk, context: ChunkRenderContext): Promise<void> {
+  const browserExecutable = process.env.BACKLOT_BROWSER_EXECUTABLE;
+  const browser = browserExecutable
+   ? { browserExecutable, chromiumOptions: { gl: "swangle" as const } }
+   : {};
     const comp = await selectComposition({
       serveUrl: context.serveUrl,
       id: context.compositionId,
       inputProps: context.inputProps as unknown as Record<string, unknown>,
       timeoutInMilliseconds: 120000,
+   ...browser,
     });
 
     await renderMedia({
@@ -448,6 +453,7 @@ export class LocalRemotionChunkRenderer implements ChunkRenderer {
       frameRange: [chunk.startFrame, chunk.endFrame],
       compositionStart: 0,
       timeoutInMilliseconds: 120000,
+   ...browser,
       ...(chunk.audioOutputFilePath
         ? { audioCodec: "pcm-16" as const, separateAudioTo: chunk.audioOutputFilePath, enforceAudioTrack: true }
         : { muted: true }),

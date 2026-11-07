@@ -211,6 +211,19 @@ describe("Spend authority", () => {
       });
     });
 
+    it("allows only the two current KIE music job paths", async () => {
+      let calls = 0;
+      const fake = async () => { calls++; return new Response("ok"); };
+      await withSpendGrant(grantProductionSpend(validLock), async () => {
+        await paidFetch("kie.music", "https://api.kie.ai/api/v1/jobs/createTask", { method: "POST" }, fake);
+        await paidFetch("kie.music", "https://api.kie.ai/api/v1/jobs/recordInfo?taskId=job", undefined, fake);
+        await expect(paidFetch("kie.music", "https://api.kie.ai/api/v1/jobs/createTask/extra", undefined, fake)).rejects.toThrow(SpendRefused);
+        await expect(paidFetch("kie.music", "https://api.kie.ai/api/v1/jobs/deleteTask", undefined, fake)).rejects.toThrow(SpendRefused);
+        await expect(paidFetch("kie.music", "https://other.example/api/v1/jobs/createTask", undefined, fake)).rejects.toThrow(SpendRefused);
+      });
+      expect(calls).toBe(2);
+    });
+
     it("sketch grant allows sketch models and refuses video generation", async () => {
       await withSpendGrant(grantSketchSpend(), async () => {
         // atlas.image has sketchModel: true

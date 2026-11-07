@@ -51,6 +51,7 @@ export const OPENAI_REVIEW_DESCRIPTOR: ProviderDescriptor = {
  label: "OpenAI Vision Semantic Reviewer",
  capability: "review",
  models: [
+  "gpt-5.6-terra",
   "gpt-4o",
   "gpt-4o-mini",
   "openai-vision",
