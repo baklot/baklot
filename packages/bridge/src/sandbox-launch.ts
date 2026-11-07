@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
+import { randomBytes } from "node:crypto";
 
 /** Cloud Run injects this binary only when sandboxLauncher is enabled. */
 export const SANDBOX_LAUNCHER = "/usr/local/gcp/bin/sandbox";
@@ -41,7 +42,7 @@ export type SandboxProfile = "decoder" | "assembler";
 export interface SandboxLaunch {
  readonly command: string;
  readonly args: readonly string[];
- /** Launcher process environment. Empty so parent credentials are not inherited. */
+ /** Constant launcher environment, never inherited from the parent. */
  readonly env: Readonly<Record<string, string>>;
 }
 
@@ -68,65 +69,62 @@ export function sandboxChildEnv(profile: SandboxProfile): readonly string[] {
  return assertAllowlisted(env);
 }
 
-function assertConfined(args: readonly string[]): readonly string[] {
- if (args.includes("--allow-egress") || args.includes("--mount") || args.includes("--import-tar") || args.includes("--sync-tar")) {
-  throw new Error("Confined sandbox launch refused an egress or host mount flag");
- }
+export const SANDBOX_LAUNCHER_ENV = Object.freeze({ PATH: "/usr/bin:/bin" });
+export const DECODER_TIMEOUT_MS = 600_000;
+export const ASSEMBLY_TIMEOUT_MS = 1_800_000;
+export const PARENT_ROOT_MARKER = "parent-root";
+
+export interface SandboxSession {
+ readonly name: string;
+ readonly nonce: string;
+ readonly start: SandboxLaunch;
+ readonly ready: SandboxLaunch;
+ readonly exec: SandboxLaunch;
+ readonly remove: SandboxLaunch;
+}
+
+export function assertConfined(args: readonly string[]): void {
+ if (["--allow-egress", "--mount", "--import-tar", "--export-tar", "--sync-tar"].some(flag => args.includes(flag))) throw new Error("Confined sandbox launch refused an egress or host mount flag");
  const root = args.indexOf("--rootfs");
- if (root < 0 || args[root + 1] !== SANDBOX_ROOTFS) {
-  throw new Error("Confined sandbox launch is missing the isolated rootfs");
- }
- return args;
+ if (root < 0 || args[root + 1] !== SANDBOX_ROOTFS || !args.includes("--detach")) throw new Error("Confined sandbox launch is missing the isolated detached rootfs");
 }
 
-/** Service and canary negative controls. No network, no host mounts, no credentials. */
-export function confinedSandboxLaunch(
- profile: SandboxProfile,
- child: readonly string[],
- options: { readonly writeOverlay?: boolean } = {},
-): SandboxLaunch {
- if (child.length === 0 || child.some(part => part.length === 0)) throw new Error("Sandbox command refused");
- const args = ["do", "--rootfs", SANDBOX_ROOTFS];
- if (options.writeOverlay) args.push("--write");
- for (const entry of sandboxChildEnv(profile)) args.push("--env", entry);
- args.push("--", ...child);
- return { command: SANDBOX_LAUNCHER, args: assertConfined(args), env: {} };
+function session(profile: SandboxProfile | "exposure", child: readonly string[], options: { readonly timeoutMs: number; readonly writeOverlay?: boolean; readonly exposure?: "file" | "network" }): SandboxSession {
+ if (!child.length || child.some(part => !part.length) || !Number.isSafeInteger(options.timeoutMs) || options.timeoutMs < 1) throw new Error("Sandbox command refused");
+ const name = `backlot-${profile}-${randomBytes(12).toString("hex")}`;
+ const nonce = randomBytes(16).toString("hex");
+ const startArgs = ["run", name];
+ if (options.exposure !== "file") startArgs.push("--rootfs", SANDBOX_ROOTFS);
+ if (options.writeOverlay) startArgs.push("--write");
+ if (options.exposure === "network") startArgs.push("--allow-egress");
+ startArgs.push("--detach", "--", "/usr/bin/sleep", String(Math.ceil(options.timeoutMs / 1000) + 60));
+ if (!options.exposure) assertConfined(startArgs);
+ const marker = options.exposure === "file" ? 'printf %s "$1"' : 'if [ -e /sandbox-root ]; then printf parent-root; else printf %s "$1"; fi';
+ const readyArgs = ["exec", name, "--", "/bin/sh", "-c", marker, "sh", nonce];
+ const entries = profile === "exposure" ? (options.exposure === "network" ? [PATH_ENV] : []) : sandboxChildEnv(profile);
+ const execArgs = ["exec", name, ...assertAllowlisted(entries).flatMap(entry => ["--env", entry]), "--", ...child];
+ const wrap = (args: string[]): SandboxLaunch => ({ command: SANDBOX_LAUNCHER, args, env: SANDBOX_LAUNCHER_ENV });
+ return { name, nonce, start: wrap(startArgs), ready: wrap(readyArgs), exec: wrap(execArgs), remove: wrap(["delete", "--force", name]) };
 }
 
-/**
- * Canary-only. Default rootfs is the parent container, so a removed --rootfs
- * confinement must be able to read the parent sentinel. Never use this for a service.
- */
-export function exposureFileLaunch(child: readonly string[]): SandboxLaunch {
- if (child.length === 0) throw new Error("Sandbox command refused");
- return { command: SANDBOX_LAUNCHER, args: ["do", "--", ...child], env: { PATH: "/usr/bin:/bin" } };
+export function confinedSandboxSession(profile: SandboxProfile, child: readonly string[], options: { readonly timeoutMs: number; readonly writeOverlay?: boolean }): SandboxSession {
+ return session(profile, child, options);
 }
 
-/**
- * Canary-only. Proves a sandbox with egress can reach the selected HTTPS endpoint,
- * so a later denial is not a missing curl or a dead network namespace.
- */
-export function exposureNetworkLaunch(child: readonly string[]): SandboxLaunch {
- if (child.length === 0) throw new Error("Sandbox command refused");
- return {
-  command: SANDBOX_LAUNCHER,
-  args: ["do", "--rootfs", SANDBOX_ROOTFS, "--allow-egress", "--env", PATH_ENV, "--", ...child],
-  env: { PATH: "/usr/bin:/bin" },
- };
+export function exposureFileSession(child: readonly string[], timeoutMs: number): SandboxSession {
+ return session("exposure", child, { timeoutMs, exposure: "file" });
+}
+
+export function exposureNetworkSession(child: readonly string[], timeoutMs: number): SandboxSession {
+ return session("exposure", child, { timeoutMs, exposure: "network" });
 }
 
 export function deployedLauncherRefusal(): string | null {
- if (!existsSync(SANDBOX_LAUNCHER)) {
-  return "REFUSED host-only execution is not deployed confinement proof";
- }
- const help = spawnSync(SANDBOX_LAUNCHER, ["do", "--help"], {
-  timeout: 15_000,
-  encoding: "utf8",
-  env: { PATH: "/usr/bin:/bin" },
- });
- const text = `${help.stdout ?? ""}\n${help.stderr ?? ""}`;
- if (help.error || (!text.includes("--rootfs") || !text.includes("--allow-egress"))) {
-  return "REFUSED sandbox launcher does not expose confinement flags; host-only fake is not deployed proof";
+ if (!existsSync(SANDBOX_LAUNCHER)) return "REFUSED host-only execution is not deployed confinement proof";
+ for (const [command, flags] of [["run", ["--rootfs", "--detach", "--write", "--allow-egress"]], ["exec", ["--env"]], ["delete", ["--force"]]] as const) {
+  const help = spawnSync(SANDBOX_LAUNCHER, [command, "--help"], { timeout: 15_000, encoding: "utf8", env: SANDBOX_LAUNCHER_ENV });
+  const text = `${help.stdout ?? ""}\n${help.stderr ?? ""}`;
+  if (help.error || flags.some(flag => !text.includes(flag))) return "REFUSED sandbox launcher does not expose confinement flags; host-only fake is not deployed proof";
  }
  return null;
 }
