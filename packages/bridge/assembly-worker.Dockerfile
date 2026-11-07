@@ -1,7 +1,7 @@
 # Dedicated unprivileged Remotion assembly runner.
 # Holds no service account keys, cloud credentials, or access to Secret Manager/Firestore.
 # All inputs are strictly authorized by content digest and passed explicitly.
-FROM oven/bun:1.3.14-slim AS assembler-root
+FROM oven/bun:1.4.4-slim AS assembler-root
 
 ENV DEBIAN_FRONTEND=noninteractive
 
