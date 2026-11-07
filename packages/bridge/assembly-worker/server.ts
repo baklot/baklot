@@ -257,8 +257,11 @@ export function createAssemblyServer(
     }
     handleAssemble(stream, headers, spawnChild, onRemovalFailure).catch(() => {
       if (!stream.closed && !stream.destroyed) {
-        stream.respond({ ":status": 500 });
-        stream.end("Assembly process failed");
+        if (stream.headersSent) stream.close(constants.NGHTTP2_INTERNAL_ERROR);
+        else {
+          stream.respond({ ":status": 500 });
+          stream.end("Assembly process failed");
+        }
       }
     });
   });
