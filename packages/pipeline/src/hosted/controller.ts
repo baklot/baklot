@@ -14,6 +14,7 @@ import { canonicalStateJson } from "./state-values.ts";
  * every provider operation at its own dispatch boundary. */
 export interface HostedControllerSnapshot {
  production: Pick<Production, "id" | "revision" | "status">;
+ semanticReviewContract?: "media-assessment-v1";
  accountId: string;
  planDigest: string;
  policy: HostedIntentInput["policy"] | null;
@@ -55,7 +56,7 @@ export interface HostedUnitEvent {
 }
 
 type Unit =
- | { type: "gate"; station: "intent" | "produce" | "deliver"; gate: string; inputs: Json; reviewMode?: "connected-agent" | "hosted-model"; reviewBinding?: HumanReviewBinding }
+ | { type: "gate"; station: "intent" | "produce" | "deliver"; gate: string; inputs: Json; reviewMode?: "connected-agent" | "hosted-model"; reviewBinding?: HumanReviewBinding; assessmentDigest?: string }
  | { type: "review"; gate: "greenlight" | "screening" | "package"; binding: HumanReviewBinding }
  | { type: "source-acquisition"; source: PlanSourceRequest; planDigest: string; policyDigest: string; requestDigest: string }
  | { type: "plan-citation-proposal"; action: Omit<PlanCitationAction, "productionVersion">; reviewMode: "connected-agent" | "hosted-model" }
@@ -67,7 +68,10 @@ type Unit =
  | { type: "animatic"; shots: readonly Json[]; narration: readonly Json[]; scoreDigest: string; sound: HostedSoundPlan; fps: number; aspectRatio: ProductionPlanV2["aspectRatio"]; resolution: ProductionPlanV2["resolution"] }
  | { type: "shot-generation"; shot: ProductionPlanShotV2; cast: ProductionPlanV2["cast"]; narration: ProductionPlanV2["narration"]; fps: number; aspectRatio: ProductionPlanV2["aspectRatio"]; resolution: ProductionPlanV2["resolution"]; attempt: number }
  | { type: "source-ingest"; shot: ProductionPlanShotV2; fps: number; aspectRatio: ProductionPlanV2["aspectRatio"]; resolution: ProductionPlanV2["resolution"] }
- | { type: "shot-inspection"; shot: ProductionPlanShotV2; artifactDigest: string; canonVersion: string; rubricVersion: string; rubricPack: string; resolution: ProductionPlanV2["resolution"]; attempt: number }
+ | { type: "shot-measurement"; shot: ProductionPlanShotV2; artifactDigest: string; fps: number; resolution: ProductionPlanV2["resolution"]; attempt: number }
+ | { type: "shot-semantic-review"; shot: ProductionPlanShotV2; artifactDigest: string; measurementDigest: string; attempt: number; reviewMode: "connected-agent" | "hosted-model" }
+ | { type: "shot-inspection"; shot: ProductionPlanShotV2; artifactDigest: string; canonVersion: string; rubricVersion: string; rubricPack: string; resolution: ProductionPlanV2["resolution"]; attempt: number; measurementDigest?: string; semanticAssessmentDigest?: string | null }
+ | { type: "produce-assessment"; shots: readonly Json[]; technicalReceiptDigest: string; reviewMode: "connected-agent" | "hosted-model" }
  | { type: "assembly"; shots: readonly Json[]; narration: readonly Json[]; scoreDigest: string; sound: HostedSoundPlan; fps: number; aspectRatio: ProductionPlanV2["aspectRatio"]; resolution: ProductionPlanV2["resolution"] }
  | { type: "delivery-package"; assemblyDigest: string; fps: number; aspectRatio: ProductionPlanV2["aspectRatio"]; resolution: ProductionPlanV2["resolution"] };
 
@@ -150,14 +154,14 @@ export function deriveHostedWorkUnit(snapshot: HostedControllerSnapshot): Hosted
   const payload: HostedActionPayload = { version: 1, logicalStepId: step, inputDigest, unit: value };
   return { kind: "action", expectedRevision: production.revision, action: { id: hostedActionId(production.id, step, inputDigest), kind: value.type, paid: false, payload: payload as unknown as Json }, payload };
  }
- function gate(station: "intent" | "produce" | "deliver", name: string, inputs: Json): HostedControllerDecision | null {
+ function gate(station: "intent" | "produce" | "deliver", name: string, inputs: Json, assessmentDigest?: string): HostedControllerDecision | null {
   const views = gates.get(`${station}/${name}`);
   if (!views?.length) return { kind: "held", reason: `Required ${station}/${name} gate is missing` };
   const artifact = !Array.isArray(inputs) && inputs !== null && typeof inputs === "object" && isDigest(inputs.artifactDigest) ? inputs.artifactDigest : hash(inputs);
   const expected = { artifactDigest: artifact, inputDigest: hash(inputs), rubricDigest: snapshot.policy!.rubricDigest, configDigest: snapshot.policy!.configDigest, controlDigest: snapshot.controlDigest, implementationDigest: snapshot.implementationDigest };
   if (views.every((view) => view.status === "passed" && view.binding && canonical(view.binding) === canonical(expected))) return null;
   if (views.some((view) => view.status === "failed" || view.status === "cancelled")) return { kind: "held", reason: `${station}/${name} did not pass` };
-  const result = unit(`gate/${station}/${name}`, { type: "gate", station, gate: name, inputs, ...(station === "produce" && name === "review" ? { reviewMode: snapshot.policy!.reviewMode } : {}) });
+  const result = unit(`gate/${station}/${name}`, { type: "gate", station, gate: name, inputs, ...(station === "produce" && name === "review" ? { reviewMode: snapshot.policy!.reviewMode, ...(assessmentDigest ? { assessmentDigest } : {}) } : {}) });
   if (!("digest" in result)) return result;
   return { kind: "held", reason: `${station}/${name} has no current passing graph evidence` };
  }
@@ -263,11 +267,32 @@ export function deriveHostedWorkUnit(snapshot: HostedControllerSnapshot): Hosted
    generation = unit(`${prefix}${attempt}`, value);
   }
   if (!("digest" in generation)) return generation;
-  const inspection = unit(`shot/${segment(shot.id)}/inspection/${attempt}`, { type: "shot-inspection", shot, artifactDigest: generation.digest, canonVersion: plan.canonVersion, rubricVersion: plan.rubricVersion, rubricPack: plan.rubricPack, resolution: plan.resolution, attempt });
+  let measurementDigest: string | undefined, semanticAssessmentDigest: string | null = null;
+  if (snapshot.semanticReviewContract === "media-assessment-v1") {
+   const measured = unit(`shot/${segment(shot.id)}/measurement/${attempt}`, { type: "shot-measurement", shot, artifactDigest: generation.digest, fps: plan.fps, resolution: plan.resolution, attempt });
+   if (!("digest" in measured)) return measured;
+   measurementDigest = measured.digest;
+   const needsSemantic = shot.requiredDepartments.length > 0 || shot.requiredVisible.length > 0 || shot.prohibited.length > 0 || (shot.measures?.clauses.length ?? 0) > 0 || shot.performance.audio.mode !== "none";
+   if (needsSemantic) {
+    const semantic = unit(`shot/${segment(shot.id)}/semantic-review`, { type: "shot-semantic-review", shot, artifactDigest: generation.digest, measurementDigest, attempt, reviewMode: snapshot.policy!.reviewMode });
+    if (!("digest" in semantic)) return semantic;
+    semanticAssessmentDigest = semantic.digest;
+   }
+  }
+  const inspection = unit(`shot/${segment(shot.id)}/inspection/${attempt}`, { type: "shot-inspection", shot, artifactDigest: generation.digest, canonVersion: plan.canonVersion, rubricVersion: plan.rubricVersion, rubricPack: plan.rubricPack, resolution: plan.resolution, attempt, ...(measurementDigest ? { measurementDigest, semanticAssessmentDigest } : {}) });
   if (!("digest" in inspection)) return inspection;
   shots.push({ shotId: shot.id, sceneId: shot.sceneId, ordinal: shot.ordinal, artifactDigest: generation.digest, inspectionDigest: inspection.digest, targetFrames: shot.targetFrames, handleFrames: shot.handleFrames });
  }
- for (const name of ["technical", "review"] as const) { const result = gate("produce", name, shots); if (result) return result; }
+ const technical = gate("produce", "technical", shots); if (technical) return technical;
+ let produceAssessmentDigest: string | undefined;
+ if (snapshot.semanticReviewContract === "media-assessment-v1") {
+  const technicalEvent = snapshot.events.filter(event => event.logicalStepId === "gate/produce/technical" && event.status === "succeeded" && event.inputDigest === hash({ context, unit: { type: "gate", station: "produce", gate: "technical", inputs: shots } }));
+  if (technicalEvent.length !== 1 || !isDigest(technicalEvent[0]!.outputDigest)) return { kind: "held", reason: "Current signed technical receipt unavailable" };
+  const assessment = unit("produce/assessment", { type: "produce-assessment", shots, technicalReceiptDigest: technicalEvent[0]!.outputDigest, reviewMode: snapshot.policy!.reviewMode });
+  if (!("digest" in assessment)) return assessment;
+  produceAssessmentDigest = assessment.digest;
+ }
+ const produceReview = gate("produce", "review", shots, produceAssessmentDigest); if (produceReview) return produceReview;
  const assembly = unit("assembly", { type: "assembly", shots, narration, scoreDigest: score.digest, sound: snapshot.sound, fps: plan.fps, aspectRatio: plan.aspectRatio, resolution: plan.resolution }); if (!("digest" in assembly)) return assembly;
  if (!isDigest(assembly.assemblyEvidenceDigest)) return { kind: "held", reason: "Assembly evidence is unavailable" };
  const sound: Json = JSON.parse(canonicalStateJson(snapshot.sound));

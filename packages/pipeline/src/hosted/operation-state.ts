@@ -1,8 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
-import { BudgetRepository } from "./budget-state.ts";
+import { accountBudgetPath, BudgetRepository, productionBudgetPath, reservationPath, type Budget, type Reservation } from "./budget-state.ts";
 import { hostedAccountKey, hostedActionPath, hostedProductionPath, StateConflict } from "./production-state.ts";
 import type { Action, Json, Lease, Production, StateDatabase, StateTransaction } from "./production-state.ts";
 import { prepareOperationIndexAppend, prepareOperationIndexTransition, readActionOperationIndexInTransaction } from "./operation-index.ts";
+import { parseOpenAIReviewReceipt } from "./review-receipt.ts";
 export { emptyActionOperationIndex, hostedActionOperationIndexPath, prepareActionOperationMembership, readActionOperationIndexInTransaction, verifyPreparedActionOperationMembershipInTransaction } from "./operation-index.ts";
 export type { ActionOperationIndex, PreparedActionOperationMembership } from "./operation-index.ts";
 
@@ -26,14 +27,39 @@ export function hostedOperationPath(accountId: string, id: string): string {
  required(id, "operation id");
  return `hostedAccounts/${hostedAccountKey(accountId)}/operations/${Buffer.from(id).toString("base64url")}`;
 }
+/** Evidence captured by the trusted quote authority at admission, not inferred
+ * from the current settings when a result is consumed. */
+export interface ReviewEstimateConsent {
+ version: 1; accountId: string; productionId: string; actionId: string;
+ operation: "model_review"; subtype: string; settingsRevision: number; credentialRevision: number;
+ provider: string; model: string; requestDigest: string; transportDigest: string;
+ pricingEvidenceDigest: string; countEvidenceDigest: string; modelFactsDigest: string; settingsDigest: string;
+ maximumMicros: number; allowEstimatedQuotes: true;
+}
+export function reviewEstimateConsentDigest(consent: ReviewEstimateConsent): string {
+ return operationInputDigest(consent as unknown as Json);
+}
+export interface MediaEstimateConsent {
+ version: 1; accountId: string; productionId: string; actionId: string;
+ operation: string; capability: "image" | "video" | "speech" | "music";
+ settingsRevision: number; settingsDigest: string; credentialRevision: number;
+ provider: string; model: string; requestDigest: string; transportDigest: string;
+ maximumMicros: number; allowEstimatedQuotes: true; estimateDigest: string;
+}
+export function mediaEstimateConsentDigest(consent: MediaEstimateConsent): string {
+ return operationInputDigest(consent as unknown as Json);
+}
+export type EstimateConsent = ReviewEstimateConsent | MediaEstimateConsent;
+
 export interface TrustedQuote {
  provider: string; model: string; credentialRevision: number;
  requestDigest: string; quoteDigest: string; maximumMicros: number;
  /** Estimate is a reservation amount, not a guarantee of the final charge. */
  quoteKind?: "bounded" | "estimate";
- quoteSource?: "attested" | "provider_estimate" | "account_estimate";
+ quoteSource?: "attested" | "provider_facts" | "provider_estimate" | "account_estimate";
  /** Digest of the exact credential-free HTTP transport, prepared before quoting. */
  transportDigest?: string;
+ estimateConsent?: EstimateConsent;
 }
 export interface ProviderOperation extends TrustedQuote {
  id: string; productionId: string; parentActionId: string; logicalStepId: string; inputBindingDigest: string;
@@ -42,6 +68,7 @@ export interface ProviderOperation extends TrustedQuote {
  resultDigest: string | null; costEvidenceDigest: string | null; actualMicros: number | null;
  indexOrdinal?: number;
  dispatchConsumed?: boolean;
+ createdAtMs?: number;
 }
 export interface OperationContext { production: Production; action: Omit<Action, "payload" | "result"> & Partial<Pick<Action, "payload" | "result">>; lease: Lease; preparedAuthority?: unknown }
 export interface OperationAuthority {
@@ -78,6 +105,98 @@ function disposition(operation: ProviderOperation): OperationDisposition {
 function quoteValid(quote: TrustedQuote): void {
  required(quote.provider, "provider"); required(quote.model, "model"); required(quote.requestDigest, "request digest"); required(quote.quoteDigest, "quote digest");
  if (!Number.isSafeInteger(quote.credentialRevision) || quote.credentialRevision < 1 || !Number.isSafeInteger(quote.maximumMicros) || quote.maximumMicros < 1 || (quote.quoteKind !== undefined && quote.quoteKind !== "bounded" && quote.quoteKind !== "estimate")) throw new StateConflict("invalid trusted quote");
+}
+
+export function isReviewEstimateConsent(consent: EstimateConsent | undefined): consent is ReviewEstimateConsent {
+ return !!consent && "subtype" in consent && consent.operation === "model_review";
+}
+export function isMediaEstimateConsent(consent: EstimateConsent | undefined): consent is MediaEstimateConsent {
+ return !!consent && !("subtype" in consent) && typeof consent.operation === "string";
+}
+
+function validReviewEstimateConsent(accountId: string, operation: ProviderOperation, subtype: string): boolean {
+ const c = operation.estimateConsent;
+ if (!isReviewEstimateConsent(c)) return false;
+ return c.version === 1 && c.allowEstimatedQuotes === true && c.accountId === accountId &&
+  c.productionId === operation.productionId && c.actionId === operation.parentActionId && c.operation === "model_review" &&
+  c.subtype === subtype && Number.isSafeInteger(c.settingsRevision) && c.settingsRevision > 0 &&
+  c.credentialRevision === operation.credentialRevision && c.provider === operation.provider && c.model === operation.model &&
+  c.requestDigest === operation.requestDigest && operation.inputBindingDigest === operation.requestDigest && c.transportDigest === operation.transportDigest &&
+  c.maximumMicros === operation.maximumMicros && [c.pricingEvidenceDigest, c.countEvidenceDigest, c.modelFactsDigest, c.settingsDigest, c.transportDigest, c.requestDigest].every(v => typeof v === "string" && v.length > 0) &&
+  operation.quoteDigest === reviewEstimateConsentDigest(c);
+}
+function validMediaEstimateConsent(accountId: string, operation: ProviderOperation, unitType: string): boolean {
+ const c = operation.estimateConsent;
+ if (!isMediaEstimateConsent(c)) return false;
+ return c.version === 1 &&
+  c.allowEstimatedQuotes === true &&
+  c.accountId === accountId &&
+  c.productionId === operation.productionId &&
+  c.actionId === operation.parentActionId &&
+  c.operation === unitType &&
+  Number.isSafeInteger(c.settingsRevision) && c.settingsRevision > 0 &&
+  typeof c.settingsDigest === "string" && c.settingsDigest.length > 0 &&
+  c.credentialRevision === operation.credentialRevision &&
+  c.provider === operation.provider &&
+  c.model === operation.model &&
+  c.requestDigest === operation.requestDigest &&
+  operation.inputBindingDigest === operation.requestDigest &&
+  c.transportDigest === operation.transportDigest &&
+  c.maximumMicros === operation.maximumMicros &&
+  c.estimateDigest === operation.quoteDigest;
+}
+
+/** Only server-recorded media generation results under explicit user estimate
+ * consent may advance with unknown cost. Reservations remain held. */
+export async function verifyPendingMediaResultInTransaction(tx: StateTransaction, input: {
+ accountId: string; productionId: string; actionId: string; unitType: string;
+ operationId: string; outputDigest: string;
+}): Promise<ProviderOperation> {
+ const operation = await tx.get<ProviderOperation>(hostedOperationPath(input.accountId, input.operationId));
+ if (!operation || operation.id !== input.operationId || operation.productionId !== input.productionId || operation.parentActionId !== input.actionId ||
+  operation.state !== "result_ready" || operation.quoteKind !== "estimate" || operation.actualMicros !== null || operation.costEvidenceDigest !== null ||
+  !operation.dispatchNonce || operation.dispatchConsumed !== true || operation.resultDigest !== input.outputDigest || (!operation.providerJobId && !["elevenlabs.tts", "fal.flux"].includes(operation.provider)) ||
+  !validMediaEstimateConsent(input.accountId, operation, input.unitType)) throw new StateConflict("pending media operation not authorized");
+ const reservation = await tx.get<Reservation>(reservationPath(input.accountId, operation.id));
+ const account = await tx.get<Budget>(accountBudgetPath(input.accountId));
+ const production = await tx.get<Budget>(productionBudgetPath(input.accountId, input.productionId));
+ if (!reservation || reservation.actionId !== operation.id || reservation.productionId !== input.productionId || reservation.status !== "reserved" ||
+  reservation.maximumMicros !== operation.maximumMicros || reservation.actualMicros !== null || reservation.settlementEvidence !== null ||
+  !account || !production || !Number.isSafeInteger(account.reservedMicros) || !Number.isSafeInteger(production.reservedMicros) ||
+  account.reservedMicros < operation.maximumMicros || production.reservedMicros < operation.maximumMicros) throw new StateConflict("pending media reservation unavailable");
+ return operation;
+}
+
+/** Only server-recorded, consumed review responses may advance with unknown cost.
+ * Semantic challenge/result and content grants are verified by the caller. */
+export async function verifyPendingReviewResultInTransaction(tx: StateTransaction, input: {
+ accountId: string; productionId: string; actionId: string; subtype: string;
+ operationId: string; resultDigest: string; requestDigest?: string;
+}): Promise<ProviderOperation> {
+ const operation = await tx.get<ProviderOperation>(hostedOperationPath(input.accountId, input.operationId));
+ if (!operation || operation.id !== input.operationId || operation.productionId !== input.productionId || operation.parentActionId !== input.actionId ||
+  operation.state !== "result_ready" || operation.quoteKind !== "estimate" || operation.actualMicros !== null || operation.costEvidenceDigest !== null ||
+  !operation.dispatchNonce || operation.dispatchConsumed !== true || !operation.providerJobId || operation.resultDigest !== input.resultDigest ||
+  (input.requestDigest !== undefined && operation.requestDigest !== input.requestDigest) || !validReviewEstimateConsent(input.accountId, operation, input.subtype)) throw new StateConflict("pending review operation not authorized");
+ const path = `hostedAccounts/${hostedAccountKey(input.accountId)}/reviewResponses/${Buffer.from(operation.id).toString("base64url")}`;
+ const saved = await tx.get<{ operationId: string; nonce: string; digest: string; response: { body: string; receipt: string; providerJobId: string } }>(path);
+ if (!saved || saved.operationId !== operation.id || saved.nonce !== operation.dispatchNonce || saved.digest !== operation.resultDigest ||
+  !saved.response || typeof saved.response.body !== "string" || !saved.response.body || typeof saved.response.receipt !== "string" || !saved.response.receipt ||
+  Buffer.from(saved.response.receipt, "base64").toString("base64") !== saved.response.receipt || saved.response.providerJobId !== operation.providerJobId ||
+  `sha256:${createHash("sha256").update(JSON.stringify(saved.response)).digest("hex")}` !== operation.resultDigest) throw new StateConflict("pending review response unavailable");
+ if (operation.provider !== "openai.responses") throw new StateConflict("pending review receipt provider unsupported");
+ try {
+  const receipt = parseOpenAIReviewReceipt(Buffer.from(saved.response.receipt, "base64"));
+  if (receipt.id !== operation.providerJobId || receipt.model !== operation.model || receipt.status !== "completed" || receipt.body !== saved.response.body) throw new Error("receipt mismatch");
+ } catch { throw new StateConflict("pending review response receipt invalid"); }
+ const reservation = await tx.get<Reservation>(reservationPath(input.accountId, operation.id));
+ const account = await tx.get<Budget>(accountBudgetPath(input.accountId));
+ const production = await tx.get<Budget>(productionBudgetPath(input.accountId, input.productionId));
+ if (!reservation || reservation.actionId !== operation.id || reservation.productionId !== input.productionId || reservation.status !== "reserved" ||
+  reservation.maximumMicros !== operation.maximumMicros || reservation.actualMicros !== null || reservation.settlementEvidence !== null ||
+  !account || !production || !Number.isSafeInteger(account.reservedMicros) || !Number.isSafeInteger(production.reservedMicros) ||
+  account.reservedMicros < operation.maximumMicros || production.reservedMicros < operation.maximumMicros) throw new StateConflict("pending review reservation unavailable");
+ return operation;
 }
 
 /** A repository is scoped to the authenticated account, not request-supplied ownership.
@@ -121,7 +240,14 @@ export class OperationRepository {
    const append = await prepareOperationIndexAppend(tx, this.accountId, index, id);
    const quote = await this.options.authority.quote(tx, { ...context, logicalStepId: request.logicalStepId, inputBindingDigest: request.inputBindingDigest });
    quoteValid(quote);
-   const operation: ProviderOperation = { ...quote, id, productionId: request.productionId, parentActionId: context.action.id, logicalStepId: request.logicalStepId, inputBindingDigest: request.inputBindingDigest, indexOrdinal: append.ordinal, state: "reserved", dispatchNonce: null, providerJobId: null, acknowledgementDigest: null, resultDigest: null, costEvidenceDigest: null, actualMicros: null };
+   const operation: ProviderOperation = { ...quote, id, productionId: request.productionId, parentActionId: context.action.id, logicalStepId: request.logicalStepId, inputBindingDigest: request.inputBindingDigest, indexOrdinal: append.ordinal, state: "reserved", dispatchNonce: null, providerJobId: null, acknowledgementDigest: null, resultDigest: null, costEvidenceDigest: null, actualMicros: null, createdAtMs: this.now() };
+   if (operation.estimateConsent) {
+    if (operation.quoteKind !== "estimate") throw new StateConflict("estimate consent requires estimate quoteKind");
+    const valid = isReviewEstimateConsent(operation.estimateConsent)
+     ? validReviewEstimateConsent(this.accountId, operation, operation.estimateConsent.subtype)
+     : validMediaEstimateConsent(this.accountId, operation, operation.estimateConsent.operation);
+    if (!valid) throw new StateConflict("estimate consent invalid");
+   }
    await this.budget.reserveInTransaction(tx, request.productionId, id, quote.maximumMicros);
    tx.create(path, operation);
    append.commit();

@@ -1,16 +1,54 @@
 import { describe, expect, it } from "bun:test";
 import { createHash } from "node:crypto";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { mkdtemp, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable, Writable } from "node:stream";
 import { EphemeralScopedStore } from "../assembly-worker/assemble.ts";
+import { createAssemblyServer, isServerHttp2Stream } from "../assembly-worker/server.ts";
+import { postHttp2 } from "../src/sandbox-canary.ts";
 import { FramedMediaStreamParser, writeFramedMediaStream } from "../src/media-framing.ts";
 import type { ArtifactDigest } from "../../core/src/domain.ts";
 
 const digest = (bytes: Uint8Array) => `sha256:${createHash("sha256").update(bytes).digest("hex")}` as ArtifactDigest;
 
 describe("assembly constituent transport", () => {
+ it("streams a valid HTTP/2 request into the child and returns its output", async () => {
+  // This exercises the service transport on the host, not sandbox confinement.
+  let spawned = false;
+  const spawnChild = ((_command: string, _args: readonly string[], options: Parameters<typeof spawn>[2]) => {
+   spawned = true;
+   return spawn(process.execPath, ["-e", "process.stdin.pipe(process.stdout)"], {
+    ...options,
+    env: process.env,
+   });
+  }) as typeof spawn;
+  const server = createAssemblyServer(spawnChild);
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  try {
+   const address = server.address();
+   if (!address || typeof address === "string") throw new Error("Missing test server address");
+   const header = Buffer.from(JSON.stringify({ request: {}, constituentCount: 0 })).toString("base64url");
+   const body = Buffer.from("framed input reaches child");
+   const response = await postHttp2(address.port, "/assemble", { "x-backlot-assembly": header }, body);
+   expect(spawned).toBe(true);
+   expect(response.status).toBe(200);
+   expect(response.body).toEqual(body);
+  } finally {
+   const closed = once(server, "close");
+   server.close();
+   await closed;
+  }
+ });
+ it("discriminates ServerHttp2Stream from base Http2Stream via type guard", () => {
+  const withRespond = { respond: () => { } } as unknown as Parameters<typeof isServerHttp2Stream>[0];
+  const withoutRespond = { close: () => { } } as unknown as Parameters<typeof isServerHttp2Stream>[0];
+  expect(isServerHttp2Stream(withRespond)).toBe(true);
+  expect(isServerHttp2Stream(withoutRespond)).toBe(false);
+ });
  it("preserves verified received paths and declared media types; outputs are read from the store", async () => {
   const dir = await mkdtemp(join(tmpdir(), "assembly-transport-"));
   try {

@@ -291,3 +291,27 @@ export async function wakeHostedAgentReview(input: WakeHostedAgentReviewInput): 
   return { production: nextProduction, nextAction: null };
  });
 }
+
+/** Paged productions keep the immutable controller head. This wake only verifies
+ * the already stored agent result and completes the wake action. It does not
+ * write a human review or replace controller/current. */
+export async function wakeHostedAgentReviewV2(input: WakeHostedAgentReviewInput): Promise<{ production: Production }> {
+ const nowMs = (input.clock ?? Date.now)();
+ if (!Number.isSafeInteger(nowMs) || !Number.isSafeInteger(input.maxClockSkewMs) || input.maxClockSkewMs < 0) throw new StateConflict("invalid controller clock");
+ const path = hostedProductionPath(input.accountId, input.lease.productionId);
+ const actionPath = hostedActionPath(input.accountId, input.lease.actionId);
+ return input.db.transaction(async (tx) => {
+  const production = await tx.get<Production>(path);
+  const action = await tx.get<Action>(actionPath);
+  const state = production && object(production.state) ? production.state : null;
+  if (!production || !action || !state || state.hostedAdmission !== "outbox-v2" || state.stateFormat !== "immutable-pages-v1" || production.revision !== input.expectedRevision || production.id !== input.lease.productionId || action.productionId !== production.id || action.kind !== "hosted.agent-review-wake" || action.status !== "running" || action.owner !== input.lease.owner || action.claimId !== input.lease.claimId || action.epoch !== input.lease.epoch || action.expiresAtMs === null || action.expiresAtMs <= nowMs + input.maxClockSkewMs) throw new StateConflict("stale paged agent review wake");
+  const payload = object(action.payload) ? action.payload : null;
+  const agentReview = object(state.agentReview) ? state.agentReview : null;
+  const agentResult = agentReview && object(agentReview.agentResult) ? agentReview.agentResult : null;
+  if (!payload || payload.version !== 1 || payload.productionId !== production.id || typeof payload.actionId !== "string" || typeof payload.resultDigest !== "string" || typeof payload.outcome !== "string" || !agentResult || agentResult.actionId !== payload.actionId || agentResult.productionVersion !== production.revision || agentResult.outcome !== payload.outcome || `sha256:${createHash("sha256").update(JSON.stringify(agentResult)).digest("hex")}` !== payload.resultDigest || action.id !== agentReviewWakeId(input.accountId, production.id, payload.actionId, payload.resultDigest)) throw new StateConflict("paged agent review result does not match wake");
+  input.assertLeaseActive?.();
+  const finished: Action = { ...action, status: "succeeded", owner: null, claimId: null, expiresAtMs: null, updatedAtMs: nowMs, result: { actionId: payload.actionId, resultDigest: payload.resultDigest, outcome: payload.outcome, humanApproval: false } as unknown as Json };
+  tx.set(actionPath, finished);
+  return { production };
+ });
+}

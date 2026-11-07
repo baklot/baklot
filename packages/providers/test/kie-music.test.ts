@@ -10,7 +10,7 @@ type FetchHandler = (input: RequestInfo | URL, init?: RequestInit) => Promise<Re
 function createMockFetch(handler: FetchHandler): typeof fetch {
   const fn = (input: RequestInfo | URL, init?: RequestInit) => handler(input, init);
   return Object.assign(fn, {
-    preconnect: () => {},
+    preconnect: () => { },
   });
 }
 
@@ -71,10 +71,32 @@ describe("KieMusicGenerator", () => {
     await expect(a.compose(req)).rejects.toThrow("separate submit and poll");
   });
 
+  it("submits V6 without a callback and polls the acknowledged task without resubmitting", async () => {
+    const requests: { url: string; method: string; body?: string }[] = [];
+    const operation: HostedProviderOperation = {
+      accountId: "account", operationId: "music-op", credentialRevision: 1,
+      async execute(_request, dispatch) { return (await dispatch()).value; },
+    };
+    globalThis.fetch = createMockFetch(async (url, init) => {
+      requests.push({ url: String(url), method: init?.method ?? "GET", ...(typeof init?.body === "string" ? { body: init.body } : {}) });
+      return new Response(JSON.stringify(String(url).includes("recordInfo")
+        ? { code: 200, data: { state: "waiting" } }
+        : { code: 200, data: { taskId: "task-1" } }));
+    });
+    const music = new KieMusicGenerator({ credentialMode: "hosted", apiKey: "key", operation, downloadMedia });
+    const submitted = await withSpendGrant(grantTestSpend(), () => music.submit({ prompt: "Instrumental", seconds: 30, instrumental: true, model: "suno/v6" }));
+    expect(submitted.providerJobId).toBe("task-1");
+    expect(JSON.parse(requests[0]!.body!)).not.toHaveProperty("callBackUrl");
+    expect(await withSpendGrant(grantTestSpend(), () => music.poll(submitted.providerJobId))).toEqual({ kind: "pending" });
+    expect(requests.map(r => [r.method, new URL(r.url).pathname])).toEqual([["POST", "/api/v1/jobs/createTask"], ["GET", "/api/v1/jobs/recordInfo"]]);
+  });
+
   it("prepares immutable music bytes and dispatches them only with the configured callback", async () => {
     const callbackUrl = "https://callbacks.example/kie";
     const req: MusicRequest = { prompt: "Instrumental score", seconds: 30, instrumental: true, model: "suno/v6" };
-    expect(() => new KieMusicGenerator({ credentialMode: "prepare" })).toThrow("callback");
+    const pollOnly = new KieMusicGenerator({ credentialMode: "prepare" }).prepareSubmission(req);
+    expect(JSON.parse(pollOnly.body)).not.toHaveProperty("callBackUrl");
+    expect(() => new KieMusicGenerator({ credentialMode: "prepare", callbackUrl: "http://unsafe.example/kie" })).toThrow("HTTPS");
     const preparer = new KieMusicGenerator({ credentialMode: "prepare", apiKey: "ignored", callbackUrl });
     const prepared = preparer.prepareSubmission(req);
     expect(Object.isFrozen(prepared)).toBe(true);
@@ -102,6 +124,10 @@ describe("KieMusicGenerator", () => {
     expect(sent).toEqual({ url: prepared.url, method: prepared.method, body: prepared.body });
     const other = new KieMusicGenerator({ credentialMode: "hosted", apiKey: "key", operation, callbackUrl: "https://other.example/kie", downloadMedia });
     await expect(other.submitPrepared(prepared)).rejects.toThrow("callback");
+    const pollingClient = new KieMusicGenerator({ credentialMode: "hosted", apiKey: "key", operation, downloadMedia });
+    await withSpendGrant(grantTestSpend(), () => pollingClient.submitPrepared(pollOnly));
+    expect(sent).toEqual({ url: pollOnly.url, method: pollOnly.method, body: pollOnly.body });
+    await expect(pollingClient.submitPrepared(prepared)).rejects.toThrow("callback");
   });
 
   it("routes selected V6 variants without substituting and keeps unknown costs unknown", async () => {

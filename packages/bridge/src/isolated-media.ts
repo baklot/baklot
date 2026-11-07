@@ -13,6 +13,7 @@ import {
  writeFramedMediaStream,
  type ConstituentFile,
 } from "./media-framing.ts";
+import { ASSEMBLY_METADATA_LIMIT } from "./sandbox-launch.ts";
 import type { ArtifactDigest, ShotId } from "../../core/src/domain.ts";
 import type {
  ArtifactStore,
@@ -120,6 +121,13 @@ export interface IsolatedMediaPort {
  inspectPackage(req: {
   readonly packageDigest: ArtifactDigest;
   readonly expectedCutDigest: ArtifactDigest;
+  readonly productionId: string;
+  readonly planDigest: string;
+  readonly fps: number;
+  readonly frames: number;
+  readonly width: number;
+  readonly height: number;
+  readonly aspectRatio: string;
  }): Promise<PackageInspectionResult>;
 }
 
@@ -766,8 +774,26 @@ export class IsolatedMediaClient implements IsolatedMediaPort {
  async inspectPackage(req: {
   readonly packageDigest: ArtifactDigest;
   readonly expectedCutDigest: ArtifactDigest;
+  readonly productionId: string;
+  readonly planDigest: string;
+  readonly fps: number;
+  readonly frames: number;
+  readonly width: number;
+  readonly height: number;
+  readonly aspectRatio: string;
  }): Promise<PackageInspectionResult> {
-  throw new Error("Package inspection unavailable: archive confinement has not been established");
+  if (!DIGEST_REGEX.test(req.packageDigest) || !DIGEST_REGEX.test(req.expectedCutDigest) || !DIGEST_REGEX.test(req.planDigest) || !req.productionId || Buffer.byteLength(req.productionId) > 500 || !Number.isFinite(req.fps) || req.fps <= 0 || req.fps > 240 || !Number.isSafeInteger(req.frames) || req.frames < 1 || !Number.isSafeInteger(req.width) || req.width < 1 || req.width > 8192 || !Number.isSafeInteger(req.height) || req.height < 1 || req.height > 8192 || !/^\d{1,4}:\d{1,4}$/.test(req.aspectRatio)) throw new Error("Invalid package inspection binding");
+  const item = await this.store.get(req.packageDigest);
+  if (!item || item.digest !== req.packageDigest || !await this.store.verify(req.packageDigest)) throw new Error("Package artifact unavailable");
+  const info = await stat(item.path).catch(() => null);
+  if (!info?.isFile() || info.size < 1 || info.size > MAX_SOURCE_BYTES || info.size !== item.bytes) throw new Error("Package artifact invalid size");
+  const packageExpectation = { productionId: req.productionId, planDigest: req.planDigest, expectedCutDigest: req.expectedCutDigest, fps: req.fps, frames: req.frames, width: req.width, height: req.height, aspectRatio: req.aspectRatio };
+  const raw = await this.callDecoderStream("inspect_package", { operation: "inspect_package", sourceDigest: req.packageDigest, packageExpectation }, createReadStream(item.path), info.size);
+  if (!measurementRecord(raw) || raw.kind !== "delivery-archive-structure-v1" || raw.archiveStructureValid !== true || raw.requiresIndependentTechnicalMeasurement !== true || raw.packageDigest !== req.packageDigest || raw.expectedCutDigest !== req.expectedCutDigest || raw.actualCutDigest !== req.expectedCutDigest || !Array.isArray(raw.entries) || raw.entries.length !== 2 || raw.entries[0] !== "film.mp4" || raw.entries[1] !== "manifest.json") throw new Error("Package inspection binding mismatch");
+  const manifest = raw.manifest;
+  const report = measurementRecord(manifest) ? manifest.technicalReport : undefined;
+  if (!measurementRecord(manifest) || !measurementRecord(report) || manifest.productionId !== req.productionId || manifest.planDigest !== req.planDigest || manifest.assemblyDigest !== req.expectedCutDigest || manifest.fps !== req.fps || manifest.frames !== req.frames || manifest.aspectRatio !== req.aspectRatio || manifest.approval !== "separate-native-review" || report.digest !== req.expectedCutDigest || report.ok !== true || report.width !== req.width || report.height !== req.height || report.durationFrames !== req.frames || report.fps !== req.fps || report.hasAudio !== true) throw new Error("Package inspection ownership mismatch");
+  return { ok: true, packageDigest: req.packageDigest, expectedCutDigest: req.expectedCutDigest, actualCutDigest: req.expectedCutDigest, entries: ["film.mp4", "manifest.json"], failures: [] };
  }
 
  assembler(store: ArtifactStore): Assembler {
@@ -860,10 +886,6 @@ export class IsolatedMediaClient implements IsolatedMediaPort {
      if (!fileStat.isFile() || fileStat.size !== item.bytes || !await store.verify(d)) throw new Error(`Assembly constituent ${d} failed verification`);
      constituentFiles.push({ digest: d, path: item.path, size: fileStat.size, mediaType: item.mediaType });
     }
-
-    const session = this.dial(audience);
-    session.on("error", () => { });
-
     const metaHeader = Buffer.from(
      JSON.stringify({
       request: req,
@@ -871,7 +893,11 @@ export class IsolatedMediaClient implements IsolatedMediaPort {
       constituents: constituentFiles.map(({ digest, size, mediaType }) => ({ digest, size, mediaType })),
      })
     ).toString("base64url");
-
+    if (metaHeader.length > ASSEMBLY_METADATA_LIMIT || !/^[A-Za-z0-9_-]+$/.test(metaHeader)) {
+     throw new Error("Assembly request metadata exceeds the service header limit");
+    }
+    const session = this.dial(audience);
+    session.on("error", () => { });
     const stream = session.request({
      ":method": "POST",
      ":path": "/assemble",

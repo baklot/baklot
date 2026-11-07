@@ -223,8 +223,9 @@ export class ElevenLabsSpeechGenerator implements SpeechGenerator {
 
    const calculatedCents = Math.round(characterCount * this.centsPerCredit);
    const costCents = characterCount > 0 ? Math.max(1, calculatedCents) : 0;
-
-   return { value: { bytes, mediaType, costCents } };
+   const requestId = res.headers.get("request-id");
+   const acknowledgement = requestId ? { providerJobId: requestId } : undefined;
+   return { value: { bytes, mediaType, costCents }, ...(acknowledgement ? { acknowledgement } : {}) };
   };
   if (this.operation) {
    return this.operation.execute({

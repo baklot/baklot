@@ -3,6 +3,7 @@ import { SecretManagerServiceClient } from "@google-cloud/secret-manager";
 import { CredentialVault, FirestoreCredentialRepository, type CredentialMasterProvider, type CredentialProvider, type CredentialRepository } from "./hosted-vault/credential-vault.ts";
 import { hostedAccountKey, hostedActionPath, hostedProductionPath, type Action, type Lease, type Production, type StateDatabase, type StateTransaction } from "../../pipeline/src/hosted/production-state.ts";
 import { hostedOperationPath, type ProviderOperation } from "../../pipeline/src/hosted/operation-state.ts";
+import { reservationPath, type Reservation } from "../../pipeline/src/hosted/budget-state.ts";
 import { prepareHostedControllerSnapshot, verifyPreparedHostedControllerInTransaction } from "../../pipeline/src/hosted/controller-paged.ts";
 import { deriveHostedWorkUnit } from "../../pipeline/src/hosted/controller.ts";
 import { hostedCredentialDocumentId } from "../../pipeline/src/hosted/credential-identity.ts";
@@ -11,9 +12,16 @@ import { FalPricingRepository, type FalPriceEvidence } from "../../pipeline/src/
 /** Exact source snapshot: CLD services/backlot-mcp/src/credential-vault.ts.
  * The pinned file is tested byte-for-byte; update the hash with any upstream change. */
 export const CLD_CREDENTIAL_VAULT_SHA256 = "75a3a4ee74b1527d928e6742ae257bf96ccfa9ea2ad82b5c7799edc814159eb7";
-const providers: Readonly<Record<string, CredentialProvider>> = { "kie.video": "kie", "kie.music": "kie", "elevenlabs.tts": "elevenLabs", "fal.flux": "fal", "fal.video": "fal", "fal.vision": "fal", "twelvelabs": "twelveLabs", "gemini": "gemini", "gemini.generate-content": "gemini", "openai.vision": "openai", "openai.chat": "openai", "atlas.video": "atlasCloud", "atlascloud": "atlasCloud", "pexels": "pexels" };
+const providers: Readonly<Record<string, CredentialProvider>> = { "kie.video": "kie", "kie.music": "kie", "elevenlabs.tts": "elevenLabs", "fal.flux": "fal", "fal.video": "fal", "fal.vision": "fal", "twelvelabs": "twelveLabs", "gemini": "gemini", "gemini.generate-content": "gemini", "openai.vision": "openai", "openai.chat": "openai", "openai.responses": "openai", "atlas.video": "atlasCloud", "atlascloud": "atlasCloud", "pexels": "pexels" };
 
-export interface HostedCredentialReaderOptions {
+export interface HostedMasterSecretOptions {
+ projectId: string;
+ masterSecretName: string;
+ secretManager?: SecretManagerServiceClient;
+ master?: CredentialMasterProvider;
+}
+
+export interface HostedCredentialReaderOptions extends HostedMasterSecretOptions {
  /** The account and lease are supplied by the authenticated worker dispatch. */
  accountId: string;
  productionId: string;
@@ -21,16 +29,12 @@ export interface HostedCredentialReaderOptions {
  lease: Lease;
  state: StateDatabase;
  firestore: Firestore;
- projectId: string;
- masterSecretName: string;
  maxClockSkewMs: number;
- secretManager?: SecretManagerServiceClient;
  clock?: () => number;
  /** Server-owned seams for local tests, never selected by the caller. */
  repository?: CredentialRepository;
- master?: CredentialMasterProvider;
 }
-function credentialMaster(options: HostedCredentialReaderOptions): CredentialMasterProvider {
+function credentialMaster(options: HostedMasterSecretOptions): CredentialMasterProvider {
  const client = options.secretManager ?? new SecretManagerServiceClient();
  return options.master ?? {
   async getMaster(version) {
@@ -59,7 +63,7 @@ export function createHostedCredentialReader(options: HostedCredentialReaderOpti
   const production = await tx.get<Production>(hostedProductionPath(accountId, productionId));
   const action = await tx.get<Action>(hostedActionPath(accountId, lease.actionId));
   const operation = await tx.get<ProviderOperation>(hostedOperationPath(accountId, operationId));
-  return !!production && production.id === productionId && production.revision === expectedRevision && !!action && (action.kind === "model_review" ? production.status === "awaiting_review" : production.status === "active") && action.productionId === productionId && action.status === "running" && action.owner === lease.owner && action.claimId === lease.claimId && action.epoch === lease.epoch && action.expiresAtMs !== null && action.expiresAtMs > clock() + options.maxClockSkewMs && !!operation && operation.id === operationId && operation.productionId === productionId && operation.parentActionId === action.id && operation.provider === provider && operation.credentialRevision === revision && (operation.state === "reserved" || operation.state === "acknowledged");
+  return !!production && production.id === productionId && production.revision === expectedRevision && !!action && (action.kind === "model_review" ? production.status === "awaiting_review" : production.status === "active") && action.productionId === productionId && action.status === "running" && action.owner === lease.owner && action.claimId === lease.claimId && action.epoch === lease.epoch && action.expiresAtMs !== null && action.expiresAtMs > clock() + options.maxClockSkewMs && !!operation && operation.id === operationId && operation.productionId === productionId && operation.parentActionId === action.id && operation.provider === provider && operation.credentialRevision === revision && (operation.state === "reserved" || operation.state === "acknowledged" || operation.state === "result_ready");
  });
  return async (provider: string, revision: number, operationId: string): Promise<string | null> => {
   const vaultProvider = providers[provider];
@@ -98,4 +102,67 @@ export async function refreshHostedFalPricing(options: HostedCredentialReaderOpt
  await state.transaction(authorize);
  const pricing = new FalPricingRepository(state, accountId, options.maxPriceAgeMs, options.clock ?? Date.now, options.fetcher ?? fetch);
  return pricing.refresh(endpointId, credentialRevision, credential, authorize);
+}
+
+/** Scoped pre-reservation access for the fixed, free Responses count endpoint.
+ * The returned authorization checks are repeated around credential decryption
+ * and the network call; no operation or spend grant is fabricated. */
+export async function createHostedReviewPreflightReader(options: HostedCredentialReaderOptions & { model: string; credentialRevision: number; settingsRevision: number; assertLeaseActive?: () => void; currentLease?: () => Lease }): Promise<{ authorize(): Promise<void>; resolveCredential(): Promise<string | null> }> {
+ const { accountId, productionId, lease, expectedRevision, state, model, credentialRevision, settingsRevision } = options;
+ if (productionId !== lease.productionId || !/^[A-Za-z0-9._-]{1,150}$/.test(model) || !Number.isSafeInteger(credentialRevision) || credentialRevision < 1 || !Number.isSafeInteger(settingsRevision) || settingsRevision < 1) throw new Error("Invalid review preflight");
+ const prepared = await prepareHostedControllerSnapshot(state, accountId, productionId, lease.actionId);
+ const authorize = async () => state.transaction(async (tx: StateTransaction) => {
+  const currentLease = options.currentLease?.() ?? lease;
+  if (currentLease.actionId !== lease.actionId || currentLease.productionId !== lease.productionId || currentLease.owner !== lease.owner || currentLease.claimId !== lease.claimId || currentLease.epoch !== lease.epoch) throw new Error("Review preflight lease changed");
+  const snapshot = await verifyPreparedHostedControllerInTransaction(tx, { accountId, productionId, lease: currentLease, expectedRevision, maxClockSkewMs: options.maxClockSkewMs, ...(options.clock ? { clock: options.clock } : {}) }, prepared);
+  const decision = deriveHostedWorkUnit(snapshot);
+  if (snapshot.policy?.reviewMode !== "hosted-model" || decision.kind !== "action" || decision.action.id !== lease.actionId || !["plan-citation-proposal", "plan-assessment", "shot-semantic-review", "produce-assessment"].includes(decision.payload.unit.type)) throw new Error("Review preflight action is not authorized");
+  const stored = await tx.get<{ revision: number; settings: { allowedProviders: string[]; allowedModels: { provider: string; model: string }[]; selections: { review?: { mode: string; provider?: string; model?: string; enabled?: boolean } } } }>(`hostedAccounts/${hostedAccountKey(accountId)}/settings/providers`);
+  const selection = stored?.settings?.selections?.review, credential = await tx.get<{ schema: number; state: string; revision: number }>(`providerCredentials/${hostedCredentialDocumentId(accountId, "openai")}`);
+  if (!stored || stored.revision !== settingsRevision || !Array.isArray(stored.settings?.allowedProviders) || !stored.settings.allowedProviders.includes("openai") || !Array.isArray(stored.settings.allowedModels) || !stored.settings.allowedModels.some(item => item.provider === "openai" && item.model === model) || !selection || !((selection.mode === "pinned" && selection.provider === "openai" && selection.model === model) || (selection.mode === "cost" && selection.enabled === true)) || !credential || credential.schema !== 1 || credential.state !== "active" || credential.revision !== credentialRevision) throw new Error("Review preflight account authority changed");
+  options.assertLeaseActive?.();
+ });
+ const vault = new CredentialVault(options.repository ?? new FirestoreCredentialRepository(options.firestore), credentialMaster(options), async () => { await authorize(); return accountId; });
+ return { authorize, async resolveCredential() { await authorize(); const credential = await vault.retrieveForWorker(null, "openai", credentialRevision); await authorize(); return credential; } };
+}
+export interface HostedSettlementCredentialReaderOptions extends HostedMasterSecretOptions {
+ accountId: string;
+ state: StateDatabase;
+ firestore: Firestore;
+ maxClockSkewMs?: number;
+ clock?: () => number;
+ repository?: CredentialRepository;
+}
+
+/** Server-owned credential reader for post-generation billing settlement.
+ * Authorizes only operations that are in result_ready, hold an active budget
+ * reservation, and match an active credential record in the account vault.
+ * Does not require a running action lease or current production revision. */
+export function createHostedSettlementCredentialReader(options: HostedSettlementCredentialReaderOptions) {
+ const { accountId, state } = options;
+ const master = options.master ?? credentialMaster(options);
+
+ const valid = async (operationId: string, provider: string, revision: number): Promise<boolean> => state.transaction(async tx => {
+  const operation = await tx.get<ProviderOperation>(hostedOperationPath(accountId, operationId));
+  if (!operation || operation.id !== operationId || operation.provider !== provider || operation.credentialRevision !== revision) return false;
+  if (operation.state !== "result_ready" || !operation.dispatchConsumed || !operation.dispatchNonce || !operation.providerJobId || operation.actualMicros !== null || operation.costEvidenceDigest !== null) return false;
+  const reservation = await tx.get<Reservation>(reservationPath(accountId, operationId));
+  if (!reservation || reservation.status !== "reserved" || reservation.maximumMicros !== operation.maximumMicros) return false;
+  const vaultProvider = providers[provider];
+  if (!vaultProvider) return false;
+  const credential = await tx.get<{ schema: number; state: string; revision: number }>(`providerCredentials/${hostedCredentialDocumentId(accountId, vaultProvider)}`);
+  if (!credential || credential.schema !== 1 || credential.state !== "active" || credential.revision !== revision) return false;
+  return true;
+ });
+
+ return async (provider: string, revision: number, operationId: string): Promise<string | null> => {
+  const vaultProvider = providers[provider];
+  if (!vaultProvider || !Number.isSafeInteger(revision) || revision < 1 || !operationId || !await valid(operationId, provider, revision)) return null;
+  const vault = new CredentialVault(options.repository ?? new FirestoreCredentialRepository(options.firestore), master, async () => {
+   if (!await valid(operationId, provider, revision)) throw new Error("Settlement credential authorization expired");
+   return accountId;
+  });
+  const value = await vault.retrieveForWorker(null, vaultProvider, revision);
+  return value && await valid(operationId, provider, revision) ? value : null;
+ };
 }

@@ -5,12 +5,17 @@ import type { StateDatabase, StateTransaction } from "./production-state.ts";
 /** A signed statement is an attestation by an operator-configured verifier, not
  * an adapter estimate. The signer must establish the provider's absolute maximum
  * charge for every accepted request in this exact route/model scope. */
-export interface VerifiedTariffStatement {
- schema: 1; accountId: string; provider: string; model: string; revision: number;
+interface TariffStatementBase {
+ accountId: string; provider: string; model: string; revision: number;
  capability: string; maximumMicros: number; coverage: "all-provider-accepted-requests";
  validFromMs: number; validUntilMs: number; evidenceUrl: string; evidenceDigest: string;
  signerId: string;
 }
+export type VerifiedTariffStatement = TariffStatementBase & (
+ | { schema: 1 }
+ | { schema: 2; reviewRates: { serviceTier: string; inputMicrosPerMillion: number; outputMicrosPerMillion: number } }
+ | { schema: 3; reviewRates: { serviceTier: string; inputMicrosPerMillion: number; outputMicrosPerMillion: number }; reviewCapacity: { contextTokens: number; maxOutputTokens: number; maxImageTokens: number; requestOverheadTokens: number; evidenceUrl: string; evidenceDigest: string } }
+);
 export interface SignedTariff { statement: VerifiedTariffStatement; signature: string }
 interface CurrentTariff { revision: number; digest: string }
 
@@ -19,7 +24,10 @@ function tariffKey(provider: string, model: string): string {
  return createHash("sha256").update(JSON.stringify([provider, model])).digest("hex");
 }
 function payload(statement: VerifiedTariffStatement): string {
- return JSON.stringify(["backlot-verified-tariff-v1", statement.schema, statement.accountId, statement.provider, statement.model, statement.revision, statement.capability, statement.maximumMicros, statement.coverage, statement.validFromMs, statement.validUntilMs, statement.evidenceUrl, statement.evidenceDigest, statement.signerId]);
+ const common = [statement.schema, statement.accountId, statement.provider, statement.model, statement.revision, statement.capability, statement.maximumMicros, statement.coverage, statement.validFromMs, statement.validUntilMs, statement.evidenceUrl, statement.evidenceDigest, statement.signerId];
+ if (statement.schema === 1) return JSON.stringify(["backlot-verified-tariff-v1", ...common]);
+ if (statement.schema === 2) return JSON.stringify(["backlot-verified-tariff-v2", ...common, statement.reviewRates.serviceTier, statement.reviewRates.inputMicrosPerMillion, statement.reviewRates.outputMicrosPerMillion]);
+ return JSON.stringify(["backlot-verified-tariff-v3", ...common, statement.reviewRates.serviceTier, statement.reviewRates.inputMicrosPerMillion, statement.reviewRates.outputMicrosPerMillion, statement.reviewCapacity.contextTokens, statement.reviewCapacity.maxOutputTokens, statement.reviewCapacity.maxImageTokens, statement.reviewCapacity.requestOverheadTokens, statement.reviewCapacity.evidenceUrl, statement.reviewCapacity.evidenceDigest]);
 }
 export function tariffSigningBytes(statement: VerifiedTariffStatement): Buffer { return Buffer.from(payload(statement)); }
 export function tariffDigest(tariff: SignedTariff): string { return createHash("sha256").update(tariffSigningBytes(tariff.statement)).update(tariff.signature).digest("hex"); }
@@ -29,7 +37,14 @@ function paths(accountId: string, provider: string, model: string, revision: num
 }
 function validate(tariff: SignedTariff, keys: Readonly<Record<string, KeyLike>>, now: number): void {
  const s = tariff?.statement;
- if (!s || s.schema !== 1 || !s.accountId || !s.provider || !s.model || !s.capability || !s.signerId || !Number.isSafeInteger(s.revision) || s.revision < 1 || !Number.isSafeInteger(s.maximumMicros) || s.maximumMicros < 1 || s.coverage !== "all-provider-accepted-requests" || !Number.isSafeInteger(s.validFromMs) || !Number.isSafeInteger(s.validUntilMs) || s.validFromMs < 0 || s.validUntilMs <= s.validFromMs || !Number.isSafeInteger(now) || now < s.validFromMs || now >= s.validUntilMs || !/^sha256:[0-9a-f]{64}$/.test(s.evidenceDigest)) throw new StateConflict("invalid or expired tariff evidence");
+ if (!s || (s.schema !== 1 && s.schema !== 2 && s.schema !== 3) || !s.accountId || !s.provider || !s.model || !s.capability || !s.signerId || !Number.isSafeInteger(s.revision) || s.revision < 1 || !Number.isSafeInteger(s.maximumMicros) || s.maximumMicros < 1 || s.coverage !== "all-provider-accepted-requests" || !Number.isSafeInteger(s.validFromMs) || !Number.isSafeInteger(s.validUntilMs) || s.validFromMs < 0 || s.validUntilMs <= s.validFromMs || !Number.isSafeInteger(now) || now < s.validFromMs || now >= s.validUntilMs || !/^sha256:[0-9a-f]{64}$/.test(s.evidenceDigest)) throw new StateConflict("invalid or expired tariff evidence");
+ if ((s.schema === 2 || s.schema === 3) && (s.capability !== "review" || !s.reviewRates || typeof s.reviewRates.serviceTier !== "string" || !s.reviewRates.serviceTier.trim() || !Number.isSafeInteger(s.reviewRates.inputMicrosPerMillion) || s.reviewRates.inputMicrosPerMillion < 0 || !Number.isSafeInteger(s.reviewRates.outputMicrosPerMillion) || s.reviewRates.outputMicrosPerMillion < 0)) throw new StateConflict("invalid review tariff rates");
+ if (s.schema === 3 && (!s.reviewCapacity || !Number.isSafeInteger(s.reviewCapacity.contextTokens) || s.reviewCapacity.contextTokens < 1 || !Number.isSafeInteger(s.reviewCapacity.maxOutputTokens) || s.reviewCapacity.maxOutputTokens < 1 || !Number.isSafeInteger(s.reviewCapacity.maxImageTokens) || s.reviewCapacity.maxImageTokens < 0 || !Number.isSafeInteger(s.reviewCapacity.requestOverheadTokens) || s.reviewCapacity.requestOverheadTokens < 0)) throw new StateConflict("invalid review model capacity");
+ if (s.schema === 3) {
+  let capacityEvidence: URL;
+  try { capacityEvidence = new URL(s.reviewCapacity.evidenceUrl); } catch { throw new StateConflict("invalid model capacity evidence URL"); }
+  if (capacityEvidence.protocol !== "https:" || capacityEvidence.username || capacityEvidence.password || capacityEvidence.hash || !/^sha256:[0-9a-f]{64}$/.test(s.reviewCapacity.evidenceDigest)) throw new StateConflict("invalid model capacity evidence");
+ }
  let evidence: URL;
  try { evidence = new URL(s.evidenceUrl); } catch { throw new StateConflict("invalid tariff evidence URL"); }
  if (evidence.protocol !== "https:" || evidence.username || evidence.password || evidence.hash) throw new StateConflict("invalid tariff evidence URL");

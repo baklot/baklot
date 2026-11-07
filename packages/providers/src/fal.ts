@@ -155,7 +155,7 @@ export class FalFluxImageGenerator implements ImageGenerator {
       (this.hosted && prepared.model !== this.defaultModel)) {
       throw new FalError(400, "INVALID_TRANSPORT", "Invalid hosted image transport", "");
     }
-    const dispatch = async (): Promise<{ value: ImageResult }> => {
+    const dispatch = async (): Promise<{ value: ImageResult; acknowledgement?: { providerJobId: string } }> => {
       let response: Response;
       let responseText = "";
       try {
@@ -221,8 +221,9 @@ export class FalFluxImageGenerator implements ImageGenerator {
       const width = firstImage.width ?? prepared.width ?? 1024;
       const height = firstImage.height ?? prepared.height ?? 1024;
       const costCents = this.calculateCostCents(prepared.model);
-
-      return { value: { bytes, mediaType, width, height, costCents } };
+      const requestId = response.headers.get("x-fal-request-id") ?? response.headers.get("x-request-id");
+      const acknowledgement = requestId ? { providerJobId: requestId } : undefined;
+      return { value: { bytes, mediaType, width, height, costCents }, ...(acknowledgement ? { acknowledgement } : {}) };
     };
     if (this.operation) {
       return this.operation.execute({

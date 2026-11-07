@@ -37,4 +37,4 @@ for (const mode of ['cpu', 'memory', 'wall', 'output', 'abort']) {
  if (mode !== 'wall' && caught.message === 'extractor wall deadline exceeded') throw new Error(`${mode} limit did not terminate child before wall timeout`);
  assertReaped(caught.pid);
 }
-console.log('document extractor canary passed');
+console.log('document extractor canary passed; resource limits only, not Cloud Run sandbox confinement proof');

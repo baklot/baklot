@@ -118,4 +118,18 @@ describe("inspection streaming decoder protocol (not an isolation proof)", () =>
     const outBytes = Buffer.from(parsed.bytes, "base64");
     expect(parsed.digest).toBe(digest(outBytes));
   });
+
+  it("refuses a path-traversal package through the decoder protocol", () => {
+    const movie = Buffer.from("cut");
+    const name = Buffer.from("../film.mp4");
+    const header = Buffer.alloc(30);
+    header.writeUInt32LE(0x04034b50);
+    header.writeUInt16LE(20, 4);
+    header.writeUInt32LE(movie.length, 18);
+    header.writeUInt32LE(movie.length, 22);
+    header.writeUInt16LE(name.length, 26);
+    const bytes = Buffer.concat([header, name, movie]);
+    const result = decode({ operation: "inspect_package", sourceDigest: digest(bytes), packageExpectation: { productionId: "film", planDigest: `sha256:${"a".repeat(64)}`, expectedCutDigest: digest(movie), fps: 24, frames: 1, width: 16, height: 16, aspectRatio: "1:1" } }, bytes);
+    expect(result.exitCode).not.toBe(0);
+  });
 });

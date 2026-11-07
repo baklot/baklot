@@ -30,6 +30,25 @@ describe("trusted hosted tariff records", () => {
   await expect(s.repo.install(s.signed({ ...s.statement, coverage: "estimate" as VerifiedTariffStatement["coverage"] }), 0)).rejects.toThrow("invalid");
   await expect(s.db.transaction((tx) => s.repo.currentInTransaction(tx, "kie.video", "model"))).rejects.toThrow("unavailable");
  });
+ test("review rates are covered by the versioned signature", async () => {
+  const s = fixture();
+  const statement: VerifiedTariffStatement = { ...s.statement, schema: 2, capability: "review", reviewRates: { serviceTier: "default", inputMicrosPerMillion: 100, outputMicrosPerMillion: 200 } };
+  const signed = s.signed(statement);
+  if (signed.statement.schema !== 2) throw new Error("expected review tariff");
+  await expect(s.repo.install({ ...signed, statement: { ...signed.statement, reviewRates: { ...signed.statement.reviewRates, inputMicrosPerMillion: 1 } } }, 0)).rejects.toThrow("signature");
+  await s.repo.install(signed, 0);
+  const loaded = await s.db.transaction(tx => s.repo.currentInTransaction(tx, statement.provider, statement.model));
+  expect(loaded.statement.schema).toBe(2);
+ });
+ test("review model capacity and its documentation are covered by the signature", async () => {
+  const s = fixture();
+  const statement: VerifiedTariffStatement = { ...s.statement, schema: 3, capability: "review", reviewRates: { serviceTier: "default", inputMicrosPerMillion: 100, outputMicrosPerMillion: 200 }, reviewCapacity: { contextTokens: 10000, maxOutputTokens: 1000, maxImageTokens: 500, requestOverheadTokens: 200, evidenceUrl: "https://provider.example/model-capacity", evidenceDigest } };
+  const signed = s.signed(statement);
+  if (signed.statement.schema !== 3) throw new Error("expected capacity tariff");
+  await expect(s.repo.install({ ...signed, statement: { ...signed.statement, reviewCapacity: { ...signed.statement.reviewCapacity, contextTokens: 99999 } } }, 0)).rejects.toThrow("signature");
+  await expect(s.repo.install(s.signed({ ...signed.statement, reviewCapacity: { ...signed.statement.reviewCapacity, evidenceUrl: "http://provider.example/capacity" } }), 0)).rejects.toThrow("capacity evidence");
+  await s.repo.install(signed, 0);
+ });
  test("expired or unverified source is refused and a different route cannot reuse it", async () => {
   const s = fixture();
   await expect(s.repo.install(s.signed({ ...s.statement, validUntilMs: 999 }), 0)).rejects.toThrow("expired");

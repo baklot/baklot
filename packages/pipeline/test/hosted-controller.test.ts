@@ -66,6 +66,15 @@ describe("hosted work controller", () => {
   expect(rest).toContain("delivery-package");
   expect(deriveHostedWorkUnit(snapshot).kind).toBe("completed");
  });
+ test("new admissions schedule measurement and assessment before signed gates", () => {
+  const snapshot = fixture();
+  snapshot.semanticReviewContract = "media-assessment-v1";
+  const kinds = progress(snapshot);
+  const firstMeasurement = kinds.indexOf("shot-measurement");
+  expect(firstMeasurement).toBeGreaterThan(kinds.indexOf("shot-generation"));
+  expect(kinds.indexOf("shot-inspection")).toBeGreaterThan(firstMeasurement);
+  expect(kinds.indexOf("produce-assessment")).toBeGreaterThan(kinds.lastIndexOf("shot-inspection"));
+ });
  test("missing evidence, terminal cancellation and changing unrelated revision", () => {
   const snapshot = fixture();
   const first = deriveHostedWorkUnit(snapshot);

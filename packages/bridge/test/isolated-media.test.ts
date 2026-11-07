@@ -239,21 +239,37 @@ describe("IsolatedMediaClient", () => {
   }
  });
 
- it("refuses package inspection before invoking a decoder", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "test-store-"));
+ it("sends package bytes to the isolated decoder and refuses a forged or unbound result", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "package-client-"));
   try {
    const store = new MemoryTestStore(dir);
-   let invoked = false;
+   const bytes = Buffer.from("package-bytes");
+   const stored = await store.put(bytes, "application/zip");
+   const plan = digest(Buffer.from("plan"));
+   const request = { packageDigest: stored.digest, expectedCutDigest: digest(Buffer.from("cut")), productionId: "film", planDigest: plan, fps: 24, frames: 24, width: 1280, height: 720, aspectRatio: "16:9" };
+   let seen = false;
+   const child = { kind: "delivery-archive-structure-v1", archiveStructureValid: true, requiresIndependentTechnicalMeasurement: true, packageDigest: stored.digest, expectedCutDigest: request.expectedCutDigest, actualCutDigest: request.expectedCutDigest, entries: ["film.mp4", "manifest.json"], manifest: { productionId: "film", planDigest: plan, assemblyDigest: request.expectedCutDigest, fps: 24, frames: 24, aspectRatio: "16:9", approval: "separate-native-review", technicalReport: { digest: request.expectedCutDigest, ok: true, width: 1280, height: 720, durationFrames: 24, fps: 24, hasAudio: true } } };
    const client = new IsolatedMediaClient(store, {
-    localRunner: async () => { invoked = true; return Buffer.from("{}"); },
+    localRunner: async (operation, metadata, body) => {
+     seen = true;
+     expect(operation).toBe("inspect_package");
+     expect(body).toEqual(bytes);
+     expect(metadata).toMatchObject({ sourceDigest: stored.digest, packageExpectation: { productionId: "film", planDigest: plan, expectedCutDigest: request.expectedCutDigest } });
+     return Buffer.from(JSON.stringify(child));
+    },
    });
-   const value = digest(Buffer.from("package"));
-   await expect(client.inspectPackage({ packageDigest: value, expectedCutDigest: value }))
-    .rejects.toThrow("Package inspection unavailable");
-   expect(invoked).toBe(false);
-  } finally {
-   await rm(dir, { recursive: true, force: true });
-  }
+   const result = await client.inspectPackage(request);
+   expect(seen).toBe(true);
+   expect(result.ok).toBe(true);
+   expect(result.failures).toEqual([]);
+   expect(result.entries).toEqual(["film.mp4", "manifest.json"]);
+   const forged = new IsolatedMediaClient(store, { localRunner: async () => Buffer.from(JSON.stringify({ ...child, packageDigest: plan })) });
+   await expect(forged.inspectPackage(request)).rejects.toThrow("binding mismatch");
+   const otherOwner = new IsolatedMediaClient(store, { localRunner: async () => Buffer.from(JSON.stringify({ ...child, manifest: { ...child.manifest, productionId: "other" } })) });
+   await expect(otherOwner.inspectPackage(request)).rejects.toThrow("ownership mismatch");
+   const unconfigured = new IsolatedMediaClient(store);
+   await expect(unconfigured.inspectPackage(request)).rejects.toThrow("Isolated decoder service URL is not configured");
+  } finally { await rm(dir, { recursive: true, force: true }); }
  });
 
  it("refuses in-process Remotion assembly when unconfigured", async () => {

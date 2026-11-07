@@ -136,8 +136,8 @@ export interface KieConfig {
   */
  readonly centsPerCredit?: number | undefined;
  /**
-  * Optional callback URL for KIE music generation.
-  * Defaults to "https://api.kie.ai/callback/backlot-suno" when omitted.
+  * Optional callback URL for KIE music generation. Modern music jobs may be
+  * polled without one; the legacy local V4 route keeps its existing default.
   */
  readonly callbackUrl?: string | undefined;
  /** Optional polling interval in ms (default 3000ms). */
@@ -441,12 +441,12 @@ export class KieVideoGenerator implements VideoGenerator {
   if (model === "kling-3.0/video") {
    for (const k of Object.keys(req.settings)) {
     if (!["aspect_ratio", "mode", "sound"].includes(k)) throw new KieError(400, "UNSUPPORTED_SETTING", `Kling 3 setting '${k}' is not supported`, "");
-  }
+   }
    const sound = req.settings["sound"] ?? false;
    const mode = req.settings["mode"] ?? (resolution === "1080p" ? "pro" : "std");
    if (typeof sound !== "boolean" || (mode !== "std" && mode !== "pro" && mode !== "4K") || !["16:9", "9:16", "1:1"].includes(aspectRatio)) {
     throw new KieError(400, "INVALID_KLING_SETTINGS", "Invalid Kling 3 sound, mode, or aspect ratio", "");
-  }
+   }
    const prompt = req.negativePrompt ? `${req.prompt}\nAvoid: ${req.negativePrompt}` : req.prompt;
    const names = new Set<string>();
    for (const element of elements) {
@@ -474,7 +474,7 @@ export class KieVideoGenerator implements VideoGenerator {
    payloadInput = { prompt: req.prompt, duration: model === "wan/2-7-image-to-video" ? targetDuration : String(targetDuration), aspect_ratio: aspectRatio, resolution };
    if (req.negativePrompt) payloadInput["negative_prompt"] = req.negativePrompt;
    if (typeof req.seed === "number") payloadInput["seed"] = req.seed;
-  for (const [k, v] of Object.entries(req.settings)) {
+   for (const [k, v] of Object.entries(req.settings)) {
     if (k === "sound" && model === "wan/2-7-image-to-video") continue;
     if (k !== "aspect_ratio" && k !== "resolution") payloadInput[k] = v;
    }
@@ -681,10 +681,10 @@ export class KieVideoGenerator implements VideoGenerator {
      if (!this.downloadMedia) throw new KieError(500, "MEDIA_BROKER_REQUIRED", "Hosted video requires a safe media broker", "");
      ({ bytes, mediaType } = await this.downloadMedia(fileUrl));
     } else {
-    const fileRes = await fetch(fileUrl);
-    if (!fileRes.ok) {
+     const fileRes = await fetch(fileUrl);
+     if (!fileRes.ok) {
       return { kind: "failed", reason: `Failed to download generated video from KIE URL (${fileRes.status})`, retryable: true };
-    }
+     }
      bytes = new Uint8Array(await fileRes.arrayBuffer());
      mediaType = fileRes.headers.get("content-type") || "video/mp4";
     }
@@ -754,7 +754,7 @@ export class KieMusicGenerator implements MusicGenerator {
  private readonly apiKey: string | undefined;
  private readonly baseUrl: string;
  private readonly centsPerCredit: number;
- private readonly callbackUrl: string;
+ private readonly callbackUrl: string | undefined;
  private readonly pollIntervalMs: number;
  private readonly pollTimeoutMs: number;
  private readonly operation: HostedProviderOperation | undefined;
@@ -774,18 +774,17 @@ export class KieMusicGenerator implements MusicGenerator {
   this.downloadMedia = config.downloadMedia;
   this.baseUrl = config.baseUrl ?? "https://api.kie.ai";
   this.centsPerCredit = config.centsPerCredit ?? 0.5;
-  if (config.credentialMode === "hosted" || config.credentialMode === "prepare") {
+  if ((this.hosted || this.preparationOnly) && config.callbackUrl !== undefined) {
    let callback: URL;
-   try { callback = new URL(config.callbackUrl ?? ""); }
-   catch { throw new KieError(400, "CALLBACK_REQUIRED", "Hosted KIE music requires a configured HTTPS callback", ""); }
+   try { callback = new URL(config.callbackUrl); }
+   catch { throw new KieError(400, "CALLBACK_INVALID", "Hosted KIE music callback must be an HTTPS URL", ""); }
    if (callback.protocol !== "https:" || callback.username || callback.password) {
-    throw new KieError(400, "CALLBACK_REQUIRED", "Hosted KIE music requires a configured HTTPS callback", "");
+    throw new KieError(400, "CALLBACK_INVALID", "Hosted KIE music callback must be an HTTPS URL", "");
    }
   }
-  this.callbackUrl =
-   config.callbackUrl && config.callbackUrl.trim() !== ""
-    ? config.callbackUrl
-    : "https://api.kie.ai/callback/backlot-suno";
+  this.callbackUrl = config.callbackUrl && config.callbackUrl.trim() !== ""
+   ? config.callbackUrl
+   : this.hosted || this.preparationOnly ? undefined : "https://api.kie.ai/callback/backlot-suno";
   this.pollIntervalMs = config.pollIntervalMs ?? 3000;
   this.pollTimeoutMs = config.pollTimeoutMs ?? 5 * 60 * 1000;
  }
@@ -809,6 +808,8 @@ export class KieMusicGenerator implements MusicGenerator {
   if (!Number.isFinite(req.seconds) || req.seconds < 10 || req.seconds > 360) {
    throw new KieError(400, "INVALID_DURATION", "Suno V6 duration must be between 10 and 360 seconds", "");
   }
+  // V6 permits omitting callBackUrl and polling jobs/recordInfo instead:
+  // https://docs.kie.ai/suno-api/generate-music
   // Custom mode accepts both style and the requested target duration.
   return Object.freeze({
    endpointId: "kie.music", url: `${this.baseUrl}/api/v1/jobs/createTask`, method: "POST",
@@ -818,7 +819,7 @@ export class KieMusicGenerator implements MusicGenerator {
     input: { model: wireModel, custom_mode: true, instrumental: req.instrumental, title: req.prompt.trim().slice(0, 80), style: req.prompt, duration: req.seconds },
    }),
   });
-  }
+ }
 
  async submit(req: MusicRequest): Promise<Submission> {
   return this.submitPrepared(this.prepareSubmission(req));
@@ -889,8 +890,8 @@ export class KieMusicGenerator implements MusicGenerator {
   }
   const path = modern ? "/api/v1/jobs/recordInfo" : "/api/v1/generate/record-info";
   const pollRes = await paidFetch("kie.music", `${this.baseUrl}${path}?taskId=${encodeURIComponent(taskId)}`, {
-    headers: { Authorization: `Bearer ${key}` },
-   });
+   headers: { Authorization: `Bearer ${key}` },
+  });
   const pollText = await readPollResponse(pollRes, taskId, this.recordPollEvidence);
   if (!pollRes.ok) {
    if (pollRes.status === 429 || pollRes.status >= 500) return { kind: "pending" };

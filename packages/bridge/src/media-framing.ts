@@ -152,13 +152,11 @@ export class FramedMediaStreamParser {
   }
 
   const { promise, resolve, reject } = Promise.withResolvers<void>();
+  out.once("error", reject);
   out.end(() => {
    const computed = `sha256:${hash.digest("hex")}`;
-   if (computed !== expectedDigest) {
-    reject(new Error(`Framed constituent digest mismatch: expected ${expectedDigest}, computed ${computed}`));
-   } else {
-    resolve();
-   }
+   if (computed !== expectedDigest) reject(new Error(`Framed constituent digest mismatch: expected ${expectedDigest}, computed ${computed}`));
+   else resolve();
   });
   await promise;
  }
