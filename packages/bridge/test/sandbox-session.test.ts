@@ -12,8 +12,8 @@ const [log, op, output, behavior] = process.argv.slice(1);
 fs.appendFileSync(log, op + '\\n');
 // A real child must remain alive to exercise close racing process creation.
 if (op === 'run' && behavior === 'slow') await new Promise(r => setTimeout(r, 250));
-if (op === 'run' && behavior === 'fail-start') process.exit(2);
-if (op === 'delete' && behavior === 'fail-delete') process.exit(3);
+if (op === 'run' && behavior.includes('fail-start')) process.exit(2);
+if (op === 'delete' && behavior.includes('fail-delete')) process.exit(3);
 if (op === 'ready') {
   const n = fs.readFileSync(log, 'utf8').split('\\n').filter(x => x === 'ready').length;
   if (behavior === 'retry' && n < 3) process.exit(4);
@@ -55,7 +55,7 @@ describe("sandbox session lifecycle", () => {
   } finally { await rm(fixture.dir, { recursive: true, force: true }); }
  });
  it("fails closed on start and deletion failures", async () => {
-  for (const behavior of ["fail-start", "fail-delete"]) {
+  for (const behavior of ["fail-start", "fail-delete", "fail-start,fail-delete"]) {
    const fixture = await setup(behavior);
    try {
     const result = await runSession(fixture.session, { spawnChild: fixture.fakeSpawn });

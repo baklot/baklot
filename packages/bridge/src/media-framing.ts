@@ -5,11 +5,25 @@ import { join } from "node:path";
 import { Readable, Writable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type { AssemblyOutcome } from "../../core/src/ports.ts";
+import { isRecord } from "./validation.ts";
 
 const MAX_FILE_BYTES = 2 * 1024 * 1024 * 1024;
 const MAX_TOTAL_BYTES = 4 * 1024 * 1024 * 1024;
 const MAX_FILES = 256;
 const DIGEST = /^sha256:[0-9a-f]{64}$/;
+
+function isAssemblyOutcome(value: unknown): value is AssemblyOutcome {
+ if (!isRecord(value)) return false;
+ const integer = (n: unknown) => Number.isSafeInteger(n) && Number(n) >= 0;
+ const digest = (v: unknown) => typeof v === "string" && DIGEST.test(v);
+ if (value.kind === "incomplete") return Array.isArray(value.missing) && value.missing.every(v => typeof v === "string") && Array.isArray(value.stale) && value.stale.every(v => typeof v === "string");
+ if (value.kind === "talk_over") return Array.isArray(value.conflicts) && value.conflicts.every(v => isRecord(v) && typeof v.first === "string" && typeof v.second === "string" && integer(v.startFrame) && integer(v.endFrame) && integer(v.overlapFrames));
+ if (value.kind !== "rendered" || !digest(value.digest) || !integer(value.frames) || value.frames === 0 || !Array.isArray(value.speech) || !Array.isArray(value.shotBoundaries) || !value.shotBoundaries.every(integer) || !isRecord(value.cadence) || !integer(value.cadence.establishFrames) || !integer(value.cadence.resolveFrames)) return false;
+ if (!value.speech.every(v => isRecord(v) && typeof v.id === "string" && (typeof v.speakerId === "string" || v.speakerId === null) && (v.source === "cue" || v.source === "native") && integer(v.startFrame) && integer(v.endFrame) && (v.text === undefined || typeof v.text === "string"))) return false;
+ if (value.composite !== undefined && !digest(value.composite)) return false;
+ if (value.timelineBundle !== undefined && (!isRecord(value.timelineBundle) || !digest(value.timelineBundle.contentDigest) || !digest(value.timelineBundle.archiveDigest) || typeof value.timelineBundle.directory !== "string")) return false;
+ return true;
+}
 
 export interface ConstituentFile {
  readonly digest: string;
@@ -57,12 +71,29 @@ export class FramedMediaStreamParser {
 
  constructor(private readonly source: Readable) { }
 
+ private isSourceTerminated(): boolean {
+  return this.source.closed || this.source.destroyed || this.source.readableEnded;
+ }
+
+ assertNoTrailingBytes(): void {
+  if (this.buffer.length > 0) {
+   throw new Error(`Unexpected trailing bytes in framed stream buffer: ${this.buffer.length} bytes`);
+  }
+  const extra = this.source.read() as Buffer | null;
+  if (extra !== null && extra.length > 0) {
+   throw new Error(`Unexpected trailing bytes on framed stream: ${extra.length} bytes`);
+  }
+ }
+
  async getExactBytes(needed: number): Promise<Buffer> {
   while (this.buffer.length < needed) {
    const chunk = this.source.read() as Buffer | null;
    if (chunk !== null) {
     this.buffer = Buffer.concat([this.buffer, chunk]);
    } else {
+    if (this.isSourceTerminated()) {
+     throw new Error("Stream ended prematurely while reading framed media");
+    }
     const { promise, resolve, reject } = Promise.withResolvers<void>();
     const onReadable = () => {
      cleanup();
@@ -76,14 +107,20 @@ export class FramedMediaStreamParser {
      cleanup();
      reject(err);
     };
+    const onClose = () => {
+     cleanup();
+     reject(new Error("Stream closed prematurely while reading framed media"));
+    };
     const cleanup = () => {
      this.source.off("readable", onReadable);
      this.source.off("end", onEnd);
      this.source.off("error", onError);
+     this.source.off("close", onClose);
     };
     this.source.once("readable", onReadable);
     this.source.once("end", onEnd);
     this.source.once("error", onError);
+    this.source.once("close", onClose);
     await promise;
    }
   }
@@ -97,7 +134,9 @@ export class FramedMediaStreamParser {
   const len = lenBuf.readUInt32BE(0);
   if (len < 1 || len > 1024 * 1024) throw new Error("Invalid outcome payload size");
   const jsonBuf = await this.getExactBytes(len);
-  return JSON.parse(jsonBuf.toString("utf8")) as AssemblyOutcome;
+  const result: unknown = JSON.parse(jsonBuf.toString("utf8"));
+  if (!isAssemblyOutcome(result)) throw new Error("Invalid assembly outcome");
+  return result;
  }
 
  private async pipeExactBytesToFile(needed: bigint, destPath: string, expectedDigest: string): Promise<void> {
@@ -125,6 +164,9 @@ export class FramedMediaStreamParser {
       this.buffer = Buffer.from(chunk.subarray(toTake));
      }
     } else {
+     if (this.isSourceTerminated()) {
+      throw new Error("Stream ended while reading payload bytes");
+     }
      const { promise, resolve, reject } = Promise.withResolvers<void>();
      const onReadable = () => {
       cleanup();
@@ -138,14 +180,20 @@ export class FramedMediaStreamParser {
       cleanup();
       reject(err);
      };
+     const onClose = () => {
+      cleanup();
+      reject(new Error("Stream closed while reading payload bytes"));
+     };
      const cleanup = () => {
       this.source.off("readable", onReadable);
       this.source.off("end", onEnd);
       this.source.off("error", onError);
+      this.source.off("close", onClose);
      };
      this.source.once("readable", onReadable);
      this.source.once("end", onEnd);
      this.source.once("error", onError);
+     this.source.once("close", onClose);
      await promise;
     }
    }

@@ -7,12 +7,18 @@ export const SANDBOX_READY_DEADLINE_MS = 5_000;
 type SpawnChild = typeof spawn;
 type ControlResult = { code: number | null; signal: NodeJS.Signals | null; stdout: Buffer; stderr: Buffer; error?: Error };
 
-async function control(launch: SandboxLaunch, spawnChild: SpawnChild): Promise<ControlResult> {
+async function control(launch: SandboxLaunch, spawnChild: SpawnChild, timeoutMs = SANDBOX_CONTROL_TIMEOUT_MS): Promise<ControlResult> {
  const child = spawnChild(launch.command, [...launch.args], { stdio: ["ignore", "pipe", "pipe"], env: launch.env });
  const stdout: Buffer[] = [], stderr: Buffer[] = [];
  let size = 0, error: Error | undefined;
  const done = Promise.withResolvers<ControlResult>();
- const timer = setTimeout(() => { error = new Error("Sandbox control timed out"); child.kill("SIGKILL"); }, SANDBOX_CONTROL_TIMEOUT_MS);
+ const timer = setTimeout(() => {
+  error = new Error("Sandbox control timed out");
+  child.kill("SIGKILL");
+  child.stdout?.destroy();
+  child.stderr?.destroy();
+  done.resolve({ code: null, signal: "SIGKILL", stdout: Buffer.concat(stdout), stderr: Buffer.concat(stderr), error });
+ }, timeoutMs);
  for (const [stream, sink] of [[child.stdout, stdout], [child.stderr, stderr]] as const) stream?.on("data", (chunk: Buffer) => {
   size += chunk.length;
   if (size > 65_536) { error = new Error("Sandbox control output exceeded limit"); child.kill("SIGKILL"); }
@@ -45,12 +51,14 @@ export class SandboxRun {
   const deadline = Date.now() + SANDBOX_READY_DEADLINE_MS;
   while (!this.closed && Date.now() < deadline) {
    this.readyAttempts++;
-   const ready = await control(this.session.ready, this.spawnChild);
+   const ready = await control(this.session.ready, this.spawnChild, Math.max(1, deadline - Date.now()));
    if (this.closed) break;
    const value = ready.stdout.toString();
    if (ready.code === 0 && value === PARENT_ROOT_MARKER) throw new Error("Sandbox root identity refused");
    if (ready.code === 0 && value === this.session.nonce) { this.state = "verified"; return; }
-   await new Promise<void>(resolve => setTimeout(resolve, 100));
+   const pause = Promise.withResolvers<void>();
+   setTimeout(pause.resolve, 100);
+   await pause.promise;
   }
   throw new Error(this.closed ? "Sandbox session closed" : "Sandbox readiness failed");
  }
@@ -70,7 +78,7 @@ export class SandboxRun {
   try { await this.starting; } catch { /* Failed starts may still have created a sandbox. */ }
   if (this.state === "idle") return;
   const removed = await control(this.session.remove, this.spawnChild);
-  if ((removed.code !== 0 || removed.signal || removed.error) && this.state !== "failed") throw new Error(`Sandbox removal failed: ${removed.error?.message ?? removed.stderr.toString().slice(-1024)}`);
+  if (removed.code !== 0 || removed.signal || removed.error) throw new Error(`Sandbox removal failed: ${removed.error?.message ?? removed.stderr.toString().slice(-1024)}`);
  }
 }
 
@@ -79,7 +87,7 @@ export async function runSession(session: SandboxSession, options: { input?: Buf
  let status: number | null = null, signal: NodeJS.Signals | null = null, error: Error | undefined;
  const stdout: Buffer[] = [], stderr: Buffer[] = [];
  let size = 0;
- const timer = setTimeout(() => { error = new Error("Sandbox session timed out"); void run.close().catch(() => {}); }, options.timeoutMs ?? 60_000);
+ const timer = setTimeout(() => { error = new Error("Sandbox session timed out"); void run.close().catch(() => { }); }, options.timeoutMs ?? 60_000);
  try {
   await run.start();
   const child = run.exec();
