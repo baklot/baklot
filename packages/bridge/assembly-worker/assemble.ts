@@ -3,10 +3,13 @@ import { createReadStream, existsSync } from "node:fs";
 import { copyFile, mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Readable } from "node:stream";
 import { RemotionAssembler } from "../../assembly/src/assemble.ts";
 import { readFramedMediaStream, writeFramedMediaStream, writeFramedOutcome, type ConstituentFile } from "../src/media-framing.ts";
 import type { ArtifactDigest } from "../../core/src/domain.ts";
 import type { ArtifactStore, AssemblyRequest, StoredArtifact } from "../../core/src/ports.ts";
+
+let phase = "init";
 
 export interface AssemblyConstituent { readonly digest: string; readonly size: number; readonly mediaType: string }
 const DIGEST = /^sha256:[0-9a-f]{64}$/;
@@ -72,6 +75,7 @@ function expectedDigests(request: AssemblyRequest): Set<string> {
 }
 
 async function main() {
+ phase = "init";
  const metaHeader = process.argv[2];
  if (!metaHeader || metaHeader.length > 16_384 || !/^[A-Za-z0-9_-]+$/.test(metaHeader)) throw new Error("Invalid assembly metadata");
  const parsed = JSON.parse(Buffer.from(metaHeader, "base64url").toString("utf8")) as { request: AssemblyRequest; constituentCount: number; constituents: AssemblyConstituent[] };
@@ -82,11 +86,21 @@ async function main() {
  const inputDir = join(workDir, "inputs"), outputDir = join(workDir, "outputs");
  await mkdir(inputDir); await mkdir(outputDir);
  try {
-  const paths = await readFramedMediaStream(process.stdin, inputDir, parsed.constituentCount);
+  phase = "read_inputs";
+  const stdinSource = typeof Bun !== "undefined" && Bun.stdin
+   ? Readable.fromWeb(Bun.stdin.stream() as unknown as Parameters<typeof Readable.fromWeb>[0])
+   : process.stdin;
+  const paths = await readFramedMediaStream(stdinSource, inputDir, parsed.constituentCount);
+
+  phase = "store_inputs";
   const store = new EphemeralScopedStore(join(outputDir, "objects"));
   await store.addInputs(parsed.constituents, paths);
+
+  phase = "render";
   const assembler = new RemotionAssembler(store, { workDir: join(outputDir, "render"), bundleRoot: join(outputDir, "bundles") });
   const outcome = await assembler.assemble(parsed.request);
+
+  phase = "verify_outputs";
   const outputFiles: ConstituentFile[] = [];
   if (outcome.kind === "rendered") {
    for (const digest of [outcome.digest, ...(outcome.timelineBundle?.archiveDigest ? [outcome.timelineBundle.archiveDigest] : [])]) {
@@ -95,9 +109,16 @@ async function main() {
     outputFiles.push({ digest, path: item.path, size: item.bytes });
    }
   }
+
+  phase = "write_outputs";
   writeFramedOutcome(outcome, process.stdout);
   await writeFramedMediaStream(outputFiles, process.stdout);
  } finally { await rm(workDir, { recursive: true, force: true }); }
 }
 
-if (import.meta.main) main().catch(() => { console.error("Isolated assembly worker failed"); process.exitCode = 1; });
+if (import.meta.main) {
+ main().catch(() => {
+  console.error(`Isolated assembly worker failed: phase=${phase}`);
+  process.exitCode = 1;
+ });
+}
