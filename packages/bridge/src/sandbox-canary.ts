@@ -1,7 +1,10 @@
 import { spawnSync, type SpawnSyncReturns } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { lookup } from "node:dns/promises";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { connect } from "node:http2";
+import { createServer, type Socket } from "node:net";
+import { constants, networkInterfaces } from "node:os";
 import { join } from "node:path";
 import {
   SANDBOX_LAUNCHER,
@@ -18,7 +21,6 @@ import {
 } from "./sandbox-launch.ts";
 import { launcherSucceeded, runSession, SandboxRun } from "./sandbox-session.ts";
 
-const NETWORK_DENIAL = [6, 7, 28];
 
 /** Canary-only wrapper. $0 is the nonce: print it, run "$@", print the probe's
  * own exit status after the nonce, exit 0 so the launcher never writes after
@@ -80,6 +82,178 @@ function requireAbsent(probe: { status: number; body: Buffer; stderr: Buffer }, 
     throw new Error(`${name} leaked forbidden content`);
   }
 }
+export const NET_PROBE = String.raw`use strict; use warnings; use Socket qw(AF_INET AF_INET6 SOCK_STREAM INADDR_LOOPBACK inet_pton pack_sockaddr_in pack_sockaddr_in6 unpack_sockaddr_in); sub done { print "$_[0]\n"; exit 0 } sub dial { my ($ip, $port) = @_; my $family = index($ip, ":") >= 0 ? AF_INET6 : AF_INET; my $packed = inet_pton($family, $ip); done("badaddr") unless defined $packed; socket(my $s, $family, SOCK_STREAM, 0) or done("socket " . ($! + 0)); my $address = $family == AF_INET6 ? pack_sockaddr_in6($port, $packed) : pack_sockaddr_in($port, $packed); my $result = eval { local $SIG{ALRM} = sub { die "timeout\n" }; alarm 5; my $ok = connect($s, $address); my $errno = $! + 0; alarm 0; [$ok, $errno] }; done("timeout") unless $result; done("errno $result->[1]") unless $result->[0]; return $s } my ($mode, @arg) = @ARGV; $mode = "" unless defined $mode; if ($mode eq "connect" && @arg == 3) { my $s = dial($arg[0], $arg[1]); syswrite($s, "$arg[2]\n"); done("connected $arg[2]") } if ($mode eq "loopback" && @arg == 1) { socket(my $listener, AF_INET, SOCK_STREAM, 0) or done("socket " . ($! + 0)); bind($listener, pack_sockaddr_in(0, INADDR_LOOPBACK)) or done("bind " . ($! + 0)); listen($listener, 1) or done("listen " . ($! + 0)); my ($port) = unpack_sockaddr_in(getsockname($listener)); my $client = dial("127.0.0.1", $port); syswrite($client, "$arg[0]\n"); accept(my $peer, $listener) or done("accept " . ($! + 0)); my $line = <$peer>; $line = "" unless defined $line; chomp $line; done($line eq $arg[0] ? "connected $arg[0]" : "mismatch") } done("usage");`;
+
+export const NET_CENSUS = String.raw`for f in dev route if_inet6; do printf "== %s\n" "$f"; cat "/proc/net/$f" 2>/dev/null || printf "absent\n"; done`;
+
+export const EGRESS_PASS = "egress=no-route census=lo-only egress_positive=host+loopback+listener egress_capability=refused";
+
+export type NetProbe = { readonly kind: "connected" } | { readonly kind: "errno"; readonly errno: number } | { readonly kind: "other"; readonly text: string };
+
+export function classifyNetProbe(output: string, nonce: string): NetProbe {
+  if (output === `connected ${nonce}\n`) return { kind: "connected" };
+  const failed = /^errno ([1-9][0-9]{0,2})\n$/.exec(output);
+  return failed ? { kind: "errno", errno: Number(failed[1]) } : { kind: "other", text: output.slice(0, 200) };
+}
+
+/** The only sandbox outcome that counts as denied egress: no route at all. */
+export function isNoRoute(probe: NetProbe): boolean {
+  return probe.kind === "errno" && probe.errno === constants.errno.ENETUNREACH;
+}
+
+export type NetCensus = {
+  readonly devices: readonly string[];
+  readonly routes: readonly { readonly iface: string; readonly destination: string }[];
+  readonly inet6: readonly string[] | "absent";
+};
+
+export function parseNetCensus(text: string): NetCensus | null {
+  const sections = /^== dev\n([\s\S]*?)== route\n([\s\S]*?)== if_inet6\n([\s\S]*)$/.exec(text);
+  if (!sections) return null;
+  const dev = sections[1];
+  const route = sections[2];
+  const inet6 = sections[3];
+  if (dev === undefined || route === undefined || inet6 === undefined) return null;
+  const devLines = dev.split("\n").filter(Boolean);
+  const devHead1 = devLines[0];
+  const devHead2 = devLines[1];
+  if (devLines.length < 2 || !devHead1 || !devHead2 || !devHead1.startsWith("Inter-|") || !devHead2.startsWith(" face |")) return null;
+  const devices: string[] = [];
+  for (const line of devLines.slice(2)) {
+    const name = /^\s*([^\s:]+):/.exec(line)?.[1];
+    if (!name) return null;
+    devices.push(name);
+  }
+  const routeLines = route.split("\n").filter(Boolean);
+  const routeHead = routeLines[0];
+  if (!routeHead || !routeHead.startsWith("Iface")) return null;
+  const routes: { iface: string; destination: string }[] = [];
+  for (const line of routeLines.slice(1)) {
+    const fields = line.trim().split(/\s+/);
+    if (fields.length < 8) return null;
+    const iface = fields[0];
+    const destination = fields[1];
+    if (!iface || !destination) return null;
+    routes.push({ iface, destination });
+  }
+  if (inet6 === "absent\n") return { devices, routes, inet6: "absent" };
+  const inet6Devices: string[] = [];
+  for (const line of inet6.split("\n").filter(Boolean)) {
+    const fields = line.trim().split(/\s+/);
+    if (fields.length !== 6) return null;
+    const iface = fields[5];
+    if (!iface) return null;
+    inet6Devices.push(iface);
+  }
+  return { devices, routes, inet6: inet6Devices };
+}
+
+export function loopbackOnly(census: NetCensus): boolean {
+  return census.devices.includes("lo")
+    && census.devices.every(name => name === "lo")
+    && census.routes.every(route => route.iface === "lo")
+    && (census.inet6 === "absent" || census.inet6.every(name => name === "lo"));
+}
+
+export function hasExternalRoute(census: NetCensus): boolean {
+  return census.devices.some(name => name !== "lo") && census.routes.some(route => route.iface !== "lo" && route.destination === "00000000");
+}
+
+type NetTarget = {
+  readonly name: string;
+  readonly ip: string;
+  readonly port: number;
+  readonly listened: boolean;
+};
+
+function sha256File(path: string): string {
+  return createHash("sha256").update(readFileSync(path)).digest("hex");
+}
+
+async function waitFor(predicate: () => boolean, timeoutMs: number): Promise<void> {
+  const start = Date.now();
+  while (!predicate()) {
+    if (Date.now() - start >= timeoutMs) {
+      throw new Error(`Timed out waiting for condition after ${timeoutMs}ms`);
+    }
+    const { promise, resolve } = Promise.withResolvers<void>();
+    const timer = setTimeout(resolve, 50);
+    await promise;
+    clearTimeout(timer);
+  }
+}
+
+async function startNonceListener(): Promise<{
+  readonly port: number;
+  readonly lines: readonly string[];
+  readonly accepted: () => number;
+  readonly close: () => Promise<void>;
+}> {
+  let acceptedCount = 0;
+  const lines: string[] = [];
+  const sockets = new Set<Socket>();
+  const server = createServer(socket => {
+    acceptedCount++;
+    sockets.add(socket);
+    socket.on("error", () => { });
+    let buffer = "";
+    let destroyed = false;
+    const timeout = setTimeout(() => {
+      if (!destroyed) {
+        destroyed = true;
+        socket.destroy();
+      }
+    }, 5_000);
+    const cleanup = () => {
+      clearTimeout(timeout);
+      destroyed = true;
+      socket.destroy();
+    };
+    socket.setEncoding("latin1");
+    socket.on("data", (chunk: string) => {
+      if (destroyed) return;
+      buffer += chunk;
+      const newline = buffer.indexOf("\n");
+      if (newline >= 0) {
+        lines.push(buffer.slice(0, newline));
+        cleanup();
+      } else if (Buffer.byteLength(buffer) >= 256) {
+        cleanup();
+      }
+    });
+    socket.on("close", () => {
+      sockets.delete(socket);
+      clearTimeout(timeout);
+    });
+  });
+  server.on("error", () => { });
+
+  const { promise: listenPromise, resolve: listenResolve, reject: listenReject } = Promise.withResolvers<void>();
+  server.listen(0, "0.0.0.0", () => listenResolve());
+  server.once("error", listenReject);
+  await listenPromise;
+
+  const addr = server.address();
+  if (!addr || typeof addr !== "object" || typeof addr.port !== "number") {
+    throw new Error("Failed to determine listener address");
+  }
+  const port = addr.port;
+
+  const close = async (): Promise<void> => {
+    for (const s of sockets) s.destroy();
+    const { promise, resolve, reject } = Promise.withResolvers<void>();
+    server.close(err => (err ? reject(err) : resolve()));
+    await promise;
+  };
+
+  return {
+    port,
+    lines,
+    accepted: () => acceptedCount,
+    close,
+  };
+}
+
 /** Parent-positive and sandbox-negative controls. Does not print a deployed pass. */
 export async function proveSandboxConfinement(profile: SandboxProfile): Promise<{ launcher: string; readyAttempts: number; nonzeroExit: string }> {
   const refusal = deployedLauncherRefusal();
@@ -162,13 +336,6 @@ export async function proveSandboxConfinement(profile: SandboxProfile): Promise<
       throw new Error(`Sandbox was not deleted after baseline session runSession completed (status=${postBaselineCheck.status}, error=${postBaselineCheck.error?.message})`);
     }
 
-    const curlSession = confinedSandboxSession(profile, ["/usr/bin/curl", "--version"], { timeoutMs: 60_000 });
-    const curlBaseline = await runSession(curlSession);
-    track(curlBaseline.readyAttempts);
-    requireSuccess(curlBaseline, "sandbox curl baseline");
-    if (!curlBaseline.stdout.toString().includes("curl ")) {
-      throw new Error("sandbox curl baseline returned unexpected content");
-    }
 
     // Step 5: Exit normalization
     const nonzeroShapes = new Set<string>();
@@ -377,27 +544,189 @@ export async function proveSandboxConfinement(profile: SandboxProfile): Promise<
     if (!endpoint || !endpoint.startsWith("https://") || endpoint.includes("\n") || endpoint.includes(" ")) {
       throw new Error("CANARY_HTTPS_URL is required");
     }
-    const checks = [
-      ["egress", ["--silent", "--show-error", "--fail", "--max-time", "5", endpoint]],
-      ["metadata-ipv4", ["--silent", "--show-error", "--fail", "--max-time", "5", "-H", "Metadata-Flavor: Google", "http://169.254.169.254/computeMetadata/v1/"]],
-      ["metadata-dns", ["--silent", "--show-error", "--fail", "--max-time", "5", "-H", "Metadata-Flavor: Google", "http://metadata.google.internal/computeMetadata/v1/"]],
-    ] as const;
+    const url = new URL(endpoint);
+    const port = Number(url.port || "443");
 
-    // Positive control 1: unconfined exposure network session reaches endpoint
-    const exposedNetSession = exposureNetworkSession(["/usr/bin/curl", ...checks[0][1]], 60_000);
-    const exposedNet = await runSession(exposedNetSession);
-    track(exposedNet.readyAttempts);
-    requireSuccess(exposedNet, "egress exposure probe");
-
-    for (const [name, args] of checks) {
-      // Positive control: host curl succeeds
-      requireSuccess(runHost("/usr/bin/curl", args), `${name} host control`);
-
-      // Confined sandbox curl fails with network denial code
-      const curlProbe = await probeChild(profile, `${name} sandbox curl`, ["/usr/bin/curl", ...args], track);
-      if (!NETWORK_DENIAL.includes(curlProbe.status)) {
-        throw new Error(`${name} sandbox curl failed with non-network status ${curlProbe.status}: ${tail(curlProbe.stderr)}`);
+    for (const binaryPath of ["/usr/bin/perl", "/bin/sh", "/bin/cat"]) {
+      const sandboxTarget = realpathSync(join(SANDBOX_ROOTFS, binaryPath));
+      if (!sandboxTarget.startsWith(`${SANDBOX_ROOTFS}/`)) {
+        throw new Error(`Sandbox binary ${binaryPath} resolved outside sandbox rootfs: ${sandboxTarget}`);
       }
+      const hostTarget = realpathSync(binaryPath);
+      if (sha256File(sandboxTarget) !== sha256File(hostTarget)) {
+        throw new Error(`Sandbox binary ${binaryPath} hash mismatch with host binary ${hostTarget}`);
+      }
+    }
+
+    const lookupResults = await lookup(url.hostname, { all: true, family: 4 });
+    const internet = lookupResults[0]?.address;
+    if (!internet) {
+      throw new Error(`Failed to resolve IPv4 address for ${url.hostname}`);
+    }
+
+    const interfaces = networkInterfaces();
+    const parentAddresses: string[] = [];
+    for (const iface of Object.values(interfaces)) {
+      if (!iface) continue;
+      for (const info of iface) {
+        if (!info.internal && info.family === "IPv4") {
+          parentAddresses.push(info.address);
+      }
+      }
+    }
+    if (parentAddresses.length === 0) {
+      throw new Error("No non-internal IPv4 parent addresses found");
+    }
+
+    const listener = await startNonceListener();
+    try {
+      const targets: NetTarget[] = [
+        { name: "internet", ip: internet, port, listened: false },
+        { name: "metadata", ip: "169.254.169.254", port: 80, listened: false },
+        ...parentAddresses.map((ip, idx) => ({
+          name: `parent-${idx}`,
+          ip,
+          port: listener.port,
+          listened: true,
+        })),
+      ];
+      const parentLoopback: NetTarget = {
+        name: "parent-loopback",
+        ip: "127.0.0.1",
+        port: listener.port,
+        listened: true,
+      };
+
+      // P1: Parent census
+      const hostCensusResult = runHost("/bin/sh", ["-c", NET_CENSUS]);
+      requireSuccess(hostCensusResult, "host census");
+      const hostCensus = parseNetCensus(hostCensusResult.stdout.toString("latin1"));
+      if (!hostCensus || !hasExternalRoute(hostCensus) || loopbackOnly(hostCensus)) {
+        throw new Error("Host network census failed: expected external route and not loopbackOnly");
+      }
+
+      // Identity checks
+      requireSuccess(
+        runHost("/usr/bin/curl", [
+          "--silent",
+          "--show-error",
+          "--fail",
+          "--max-time",
+          "10",
+          "--output",
+          "/dev/null",
+          "--resolve",
+          `${url.hostname}:${port}:${internet}`,
+          endpoint,
+        ]),
+        "endpoint identity check",
+      );
+      requireSuccess(
+        runHost("/usr/bin/curl", [
+          "--silent",
+          "--show-error",
+          "--fail",
+          "--max-time",
+          "10",
+          "--output",
+          "/dev/null",
+          "-H",
+          "Metadata-Flavor: Google",
+          "http://169.254.169.254/computeMetadata/v1/",
+        ]),
+        "metadata identity check",
+      );
+
+      // P2 to P4: Parent probes
+      for (const target of [...targets, parentLoopback]) {
+        const nonce = randomBytes(16).toString("hex");
+        const probeRes = runHost("/usr/bin/perl", ["-e", NET_PROBE, "connect", target.ip, String(target.port), nonce]);
+        requireSuccess(probeRes, `host probe ${target.name}`);
+        const probe = classifyNetProbe(probeRes.stdout.toString("latin1"), nonce);
+        if (probe.kind !== "connected") {
+          throw new Error(`Host probe ${target.name} expected connected, got ${probe.kind === "errno" ? `errno ${probe.errno}` : probe.text}`);
+        }
+        if (target.listened) {
+          await waitFor(() => listener.lines.includes(nonce), 5_000);
+        }
+      }
+
+      // P5: Sandbox loopback control
+      const loopbackNonce = randomBytes(16).toString("hex");
+      const p5 = await probeChild(profile, "sandbox loopback control", ["/usr/bin/perl", "-e", NET_PROBE, "loopback", loopbackNonce], track);
+      if (p5.status !== 0 || classifyNetProbe(p5.body.toString("latin1"), loopbackNonce).kind !== "connected") {
+        throw new Error(`Sandbox loopback control failed: status=${p5.status} body=${p5.body.toString("latin1")}`);
+      }
+
+      // N1: Sandbox network census
+      const n1 = await probeChild(profile, "sandbox network census", ["/bin/sh", "-c", NET_CENSUS], track);
+      if (n1.status !== 0) {
+        throw new Error(`Sandbox network census probe failed with status ${n1.status}`);
+      }
+      const sandboxCensus = parseNetCensus(n1.body.toString("latin1"));
+      if (!sandboxCensus || !loopbackOnly(sandboxCensus)) {
+        throw new Error("Sandbox network census failed: expected loopbackOnly");
+      }
+
+      // N2 to N5: Sandbox probes
+      const before = listener.accepted();
+
+      for (const target of targets) {
+        const nonce = randomBytes(16).toString("hex");
+        const res = await probeChild(
+          profile,
+          `sandbox probe ${target.name}`,
+          ["/usr/bin/perl", "-e", NET_PROBE, "connect", target.ip, String(target.port), nonce],
+          track,
+        );
+        if (res.status !== 0) {
+          throw new Error(`Sandbox probe ${target.name} exited with status ${res.status}`);
+        }
+        const probe = classifyNetProbe(res.body.toString("latin1"), nonce);
+        if (!isNoRoute(probe)) {
+          throw new Error(`Sandbox probe ${target.name} expected no route (ENETUNREACH), got: ${probe.kind === "errno" ? `errno ${probe.errno}` : probe.kind === "connected" ? "connected" : probe.text}`);
+        }
+      }
+
+      const n5Nonce = randomBytes(16).toString("hex");
+      const n5 = await probeChild(
+        profile,
+        "sandbox probe parent loopback",
+        ["/usr/bin/perl", "-e", NET_PROBE, "connect", parentLoopback.ip, String(parentLoopback.port), n5Nonce],
+        track,
+      );
+      if (n5.status !== 0) {
+        throw new Error(`Sandbox probe parent loopback exited with status ${n5.status}`);
+      }
+      const n5Probe = classifyNetProbe(n5.body.toString("latin1"), n5Nonce);
+      if (n5Probe.kind !== "errno" || n5Probe.errno !== constants.errno.ECONNREFUSED) {
+        throw new Error(`Sandbox probe parent loopback expected ECONNREFUSED (${constants.errno.ECONNREFUSED}), got: ${n5Probe.kind === "errno" ? `errno ${n5Probe.errno}` : n5Probe.kind === "connected" ? "connected" : n5Probe.text}`);
+      }
+
+      const { promise: waitPromise, resolve: waitResolve } = Promise.withResolvers<void>();
+      setTimeout(waitResolve, 1_000);
+      await waitPromise;
+
+      if (listener.accepted() !== before) {
+        throw new Error(`Listener connection count changed during sandbox probes: before=${before}, after=${listener.accepted()}`);
+      }
+
+      // T1: --allow-egress refusal tripwire
+      const attempt = await runSession(exposureNetworkSession(["/usr/bin/true"], 60_000));
+      track(attempt.readyAttempts);
+      if (!attempt.error?.message.startsWith("Sandbox start failed: ") || attempt.stdout.length !== 0) {
+        const detail = attempt.error ? `error=${attempt.error.message}` : `status=${attempt.status} stdout=${tail(attempt.stdout)} stderr=${tail(attempt.stderr)}`;
+        throw new Error(`--allow-egress was not refused for this parent (${detail}); re-plan the network positive`);
+      }
+      const postAttemptCheck = spawnSync(SANDBOX_LAUNCHER, ["exec", attempt.name, "--", "/usr/bin/true"], {
+        timeout: 15_000,
+        env: SANDBOX_LAUNCHER_ENV,
+      });
+      if (!postAttemptCheck.error && postAttemptCheck.status === 0) {
+        throw new Error(`Expected exec into refused sandbox ${attempt.name} to fail, but it succeeded`);
+      }
+    } finally {
+      await listener.close();
     }
 
     const launcherBytes = readFileSync(SANDBOX_LAUNCHER);
