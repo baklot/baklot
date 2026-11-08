@@ -917,7 +917,28 @@ export class IsolatedMediaClient implements IsolatedMediaPort {
 
     const workDir = await mkdtemp(join(tmpdir(), "backlot-client-assembly-"));
     const parser = new FramedMediaStreamParser(stream);
-
+    const { promise: streamEndedCleanly, resolve: resolveStreamEnd, reject: rejectStreamEnd } = Promise.withResolvers<void>();
+    streamEndedCleanly.catch(() => { });
+    let cleanTrailersReceived = false;
+    let trailingBytesDetected = false;
+    stream.on("trailers", (trailers) => {
+     if (trailers["x-backlot-status"] === "ok") {
+      cleanTrailersReceived = true;
+     }
+    });
+    stream.on("end", () => resolveStreamEnd());
+    stream.on("error", (err) => rejectStreamEnd(err));
+    stream.on("aborted", () => rejectStreamEnd(new Error("Assembly stream aborted by server")));
+    stream.on("frameError", (_type, code) => rejectStreamEnd(new Error(`Assembly stream frame error: ${code}`)));
+    stream.on("close", () => {
+     if (stream.rstCode && stream.rstCode !== 0) {
+      rejectStreamEnd(new Error(`Assembly stream reset with error code: ${stream.rstCode}`));
+     } else if (!stream.readableEnded) {
+      rejectStreamEnd(new Error("Assembly stream closed prematurely without clean end"));
+     } else {
+      resolveStreamEnd();
+     }
+    });
     try {
      // Stream framed constituents to remote assembler and parse framed response
      const [, outcome] = await Promise.all([
@@ -933,13 +954,26 @@ export class IsolatedMediaClient implements IsolatedMediaPort {
      }
 
      if (outcome.kind !== "rendered") {
+      parser.assertNoTrailingBytes();
+      stream.on("data", (chunk: Buffer) => { if (chunk.length) trailingBytesDetected = true; });
+      stream.resume();
+      await streamEndedCleanly;
+      if (!cleanTrailersReceived || trailingBytesDetected) {
+       throw new Error("Assembly stream reset or closed without verified completion");
+      }
       return outcome;
      }
 
      // Read back the rendered video and timeline archive
      const expectedOutputs = outcome.timelineBundle?.archiveDigest ? 2 : 1;
      const outputMap = await parser.readFiles(workDir, expectedOutputs);
-     // Verify and persist rendered cut
+     parser.assertNoTrailingBytes();
+     stream.on("data", (chunk: Buffer) => { if (chunk.length) trailingBytesDetected = true; });
+     stream.resume();
+     await streamEndedCleanly;
+     if (!cleanTrailersReceived || trailingBytesDetected) {
+      throw new Error("Assembly stream reset or closed without verified completion");
+     }
      const cutPath = outputMap.get(outcome.digest);
      if (!cutPath) {
       throw new Error(`Missing rendered cut artifact in assembler response: expected ${outcome.digest}`);
