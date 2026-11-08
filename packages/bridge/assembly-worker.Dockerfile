@@ -59,6 +59,7 @@ RUN bun run packages/assembly/src/remotion/ensure-browser.ts
 
 FROM assembler-root AS service
 COPY --from=assembler-root / /sandbox-root/
+RUN printf '127.0.0.1 localhost\n::1 localhost\n' > /sandbox-root/etc/hosts
 RUN mkdir /backlot-canary-sentinels && chown 1000:1000 /backlot-canary-sentinels
 USER 1000:1000
 ENTRYPOINT ["bun", "run", "packages/bridge/assembly-worker/server.ts"]
