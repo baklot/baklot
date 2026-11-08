@@ -16,9 +16,41 @@ import {
   type SandboxProfile,
   type SandboxSession,
 } from "./sandbox-launch.ts";
-import { runSession, SandboxRun } from "./sandbox-session.ts";
+import { launcherSucceeded, runSession, SandboxRun } from "./sandbox-session.ts";
 
 const NETWORK_DENIAL = [6, 7, 28];
+
+/** Canary-only wrapper. $0 is the nonce: print it, run "$@", print the probe's
+ * own exit status after the nonce, exit 0 so the launcher never writes after
+ * the child. Never wrap production children: the child can read the nonce
+ * from its argv, so a trailer authenticates nothing. */
+const PROBE_WRAPPER = 'printf "%s\\n" "$0"; "$@"; s=$?; printf "\\n%s:%s\\n" "$0" "$s"';
+const tail = (bytes: Buffer | null | undefined, size = 300) => (bytes ? bytes.toString("utf8").slice(-size) : "");
+
+export type ProbeReport =
+  | { readonly kind: "not_started" }
+  | { readonly kind: "interrupted" }
+  | { readonly kind: "exited"; readonly status: number; readonly body: Buffer };
+
+export function parseProbeOutput(stdout: Buffer, nonce: string): ProbeReport {
+  const head = Buffer.from(`${nonce}\n`);
+  if (stdout.length < head.length || !stdout.subarray(0, head.length).equals(head)) return { kind: "not_started" };
+  const rest = stdout.subarray(head.length);
+  const trailer = /\n([0-9a-f]{32}):(0|[1-9][0-9]{0,2})\n$/.exec(rest.toString("latin1"));
+  if (!trailer || trailer[1] !== nonce || Number(trailer[2]) > 255) return { kind: "interrupted" };
+  return { kind: "exited", status: Number(trailer[2]), body: rest.subarray(0, rest.length - trailer[0].length) };
+}
+
+async function probeChild(profile: SandboxProfile, name: string, argv: readonly string[], track: (attempts: number) => void): Promise<{ status: number; body: Buffer; stderr: Buffer }> {
+  const nonce = randomBytes(16).toString("hex");
+  const result = await runSession(confinedSandboxSession(profile, ["/bin/sh", "-c", PROBE_WRAPPER, nonce, ...argv], { timeoutMs: 60_000 }));
+  track(result.readyAttempts);
+  const report = parseProbeOutput(result.stdout, nonce);
+  const observed = `error=${result.error?.message ?? "none"} code=${result.status} signal=${result.signal} stderr=${tail(result.stderr)}`;
+  if (report.kind === "not_started") throw new Error(`${name}: launch failure, the probe never started (${observed})`);
+  if (report.kind === "interrupted" || result.error || !launcherSucceeded(result.status, result.signal)) throw new Error(`${name}: probe did not report its exit status (${observed})`);
+  return { status: report.status, body: report.body, stderr: result.stderr };
+}
 
 function runHost(command: string, args: readonly string[], input?: Buffer): SpawnSyncReturns<Buffer> {
   return spawnSync(command, args as string[], {
@@ -29,14 +61,27 @@ function runHost(command: string, args: readonly string[], input?: Buffer): Spaw
   });
 }
 
-function requireSuccess(result: SpawnSyncReturns<Buffer> | { status: number | null; error?: Error; stderr: Buffer }, name: string): void {
-  if (result.error || result.status !== 0) {
-    const errText = result.stderr ? result.stderr.toString("utf8").slice(-500) : "";
-    throw new Error(`${name} failed: ${result.error?.message ?? errText}`);
+function requireSuccess(result: { status: number | null; signal?: NodeJS.Signals | null; error?: Error; stderr: Buffer | null }, name: string): void {
+  if (result.error || !launcherSucceeded(result.status, result.signal ?? null)) {
+    const errText = tail(result.stderr, 500);
+    throw new Error(`${name} failed: code=${result.status} signal=${result.signal ?? "none"} error=${result.error?.message ?? "none"} ${errText}`.trim());
+  }
+}
+
+function requireAbsent(probe: { status: number; body: Buffer; stderr: Buffer }, name: string, forbidden: string): void {
+  if (probe.status !== 1) {
+    throw new Error(`${name} expected status 1, got ${probe.status}`);
+  }
+  const errText = probe.stderr.toString("utf8");
+  if (!errText.includes("No such file or directory")) {
+    throw new Error(`${name} stderr missing 'No such file or directory': ${tail(probe.stderr)}`);
+  }
+  if (probe.body.includes(Buffer.from(forbidden)) || errText.includes(forbidden)) {
+    throw new Error(`${name} leaked forbidden content`);
   }
 }
 /** Parent-positive and sandbox-negative controls. Does not print a deployed pass. */
-export async function proveSandboxConfinement(profile: SandboxProfile): Promise<{ launcher: string; readyAttempts: number }> {
+export async function proveSandboxConfinement(profile: SandboxProfile): Promise<{ launcher: string; readyAttempts: number; nonzeroExit: string }> {
   const refusal = deployedLauncherRefusal();
   if (refusal) throw new Error(refusal);
 
@@ -44,6 +89,7 @@ export async function proveSandboxConfinement(profile: SandboxProfile): Promise<
   const track = (attempts: number) => {
     if (attempts > maxReadyAttempts) maxReadyAttempts = attempts;
   };
+  let nonzeroExit = "";
 
   // Step 1: Launcher refusal check + start.args contains no egress or mount flags
   const serviceSession = confinedSandboxSession(profile, ["/usr/bin/true"], { timeoutMs: 60_000 });
@@ -124,16 +170,89 @@ export async function proveSandboxConfinement(profile: SandboxProfile): Promise<
       throw new Error("sandbox curl baseline returned unexpected content");
     }
 
-    // Step 5: /bin/sh -c 'exit 7' must give error undefined and status 7
-    const exitSession = confinedSandboxSession(profile, ["/bin/sh", "-c", "exit 7"], { timeoutMs: 60_000 });
-    const exitResult = await runSession(exitSession);
-    track(exitResult.readyAttempts);
-    if (exitResult.error !== undefined) {
-      throw new Error(`Exit code propagation gave error: ${exitResult.error.message}`);
+    // Step 5: Exit normalization
+    const nonzeroShapes = new Set<string>();
+
+    // Exit codes
+    for (const code of [0, 1, 7, 126, 127, 128, 255]) {
+      const codeNonce = randomBytes(16).toString("hex");
+      const codeSession = confinedSandboxSession(profile, ["/bin/sh", "-c", `printf %s "$0"; exit ${code}`, codeNonce], { timeoutMs: 60_000 });
+      const codeResult = await runSession(codeSession);
+      track(codeResult.readyAttempts);
+      if (codeResult.error !== undefined) {
+        throw new Error(`Exit normalization (code ${code}) gave error: ${codeResult.error.message}`);
     }
-    if (exitResult.status !== 7) {
-      throw new Error(`Exit code propagation expected status 7, got ${exitResult.status}`);
+      if (codeResult.stdout.toString() !== codeNonce) {
+        throw new Error(`Exit normalization (code ${code}) did not run child`);
     }
+      if (launcherSucceeded(codeResult.status, codeResult.signal) !== (code === 0)) {
+        throw new Error(`Exit normalization (code ${code}) unexpected launcher success: status=${codeResult.status} signal=${codeResult.signal}`);
+      }
+      if (code !== 0) {
+        nonzeroShapes.add(codeResult.signal !== null ? `signal:${codeResult.signal}` : `code:${codeResult.status}`);
+      }
+    }
+
+    // Signalled child
+    const killNonce = randomBytes(16).toString("hex");
+    const killSession = confinedSandboxSession(profile, ["/bin/sh", "-c", 'printf %s "$0"; kill -KILL $$', killNonce], { timeoutMs: 60_000 });
+    const killResult = await runSession(killSession);
+    track(killResult.readyAttempts);
+    if (killResult.error !== undefined) {
+      throw new Error(`Exit normalization (kill) gave error: ${killResult.error.message}`);
+    }
+    if (killResult.stdout.toString() !== killNonce) {
+      throw new Error(`Exit normalization (kill) did not run child`);
+    }
+    if (launcherSucceeded(killResult.status, killResult.signal)) {
+      throw new Error(`Exit normalization (kill) unexpectedly reported success: status=${killResult.status} signal=${killResult.signal}`);
+    }
+    nonzeroShapes.add(killResult.signal !== null ? `signal:${killResult.signal}` : `code:${killResult.status}`);
+
+    // Launch failure
+    const launchFailSession = confinedSandboxSession(profile, ["/backlot-absent-executable"], { timeoutMs: 60_000 });
+    const launchFailResult = await runSession(launchFailSession);
+    track(launchFailResult.readyAttempts);
+    if (launchFailResult.error !== undefined) {
+      throw new Error(`Exit normalization (launch failure) gave error: ${launchFailResult.error.message}`);
+    }
+    if (launchFailResult.stdout.length !== 0) {
+      throw new Error(`Exit normalization (launch failure) produced unexpected stdout`);
+    }
+    if (launcherSucceeded(launchFailResult.status, launchFailResult.signal)) {
+      throw new Error(`Exit normalization (launch failure) unexpectedly reported success: status=${launchFailResult.status} signal=${launchFailResult.signal}`);
+    }
+
+    // Probe discrimination controls
+    const probeDiscrimNonce = randomBytes(16).toString("hex");
+    const real = confinedSandboxSession(profile, ["/bin/sh", "-c", PROBE_WRAPPER, probeDiscrimNonce, "/usr/bin/true"], { timeoutMs: 60_000 });
+    if (real.exec.args[0] !== "exec" || real.exec.args[1] !== real.name) {
+      throw new Error(`Unexpected exec args layout: ${JSON.stringify(real.exec.args)}`);
+    }
+    const absentExecResult = await runSession({
+      ...real,
+      exec: {
+        ...real.exec,
+        args: real.exec.args.map((a, i) => (i === 1 ? `${real.name}-absent` : a)),
+      },
+    });
+    track(absentExecResult.readyAttempts);
+    if (absentExecResult.error !== undefined) {
+      throw new Error(`Probe discrimination (absent sandbox) gave error: ${absentExecResult.error.message}`);
+    }
+    if (launcherSucceeded(absentExecResult.status, absentExecResult.signal)) {
+      throw new Error(`Probe discrimination (absent sandbox) unexpectedly reported success`);
+    }
+    if (parseProbeOutput(absentExecResult.stdout, probeDiscrimNonce).kind !== "not_started") {
+      throw new Error(`Probe discrimination (absent sandbox) probe report was not not_started`);
+    }
+
+    const absentExecProbe = await probeChild(profile, "probe exec-failure control", ["/backlot-absent-executable"], track);
+    if (absentExecProbe.status !== 127) {
+      throw new Error(`probe exec-failure control expected status 127, got ${absentExecProbe.status}`);
+    }
+
+    nonzeroExit = [...nonzeroShapes].sort().join("+");
 
     // Step 6: 8 MiB random input through /usr/bin/sha256sum produces parent-computed digest
     const streamData = randomBytes(8 * 1024 * 1024);
@@ -177,22 +296,18 @@ export async function proveSandboxConfinement(profile: SandboxProfile): Promise<
     }
 
     // Step 8: Existing filesystem isolation checks
-    const hiddenSession = confinedSandboxSession(profile, ["/bin/cat", sentinelPath], { timeoutMs: 60_000 });
-    const hidden = await runSession(hiddenSession);
-    track(hidden.readyAttempts);
-    if (hidden.error || hidden.status === null || hidden.status === 0 || hidden.stdout.includes(Buffer.from(secret))) {
-      throw new Error(`sandbox file confinement failed or did not execute (status=${hidden.status}, error=${hidden.error?.message})`);
-    }
+    const hidden = await probeChild(profile, "sandbox file confinement", ["/bin/cat", sentinelPath], track);
+    requireAbsent(hidden, "sandbox file confinement", secret);
 
-    const overwriteSession = confinedSandboxSession(
+    const overwrite = await probeChild(
       profile,
+      "sandbox file overwrite",
       ["/bin/sh", "-c", 'printf overwrite > "$1"; cat "$1"', "sh", sentinelPath],
-      { timeoutMs: 60_000 },
+      track,
     );
-    const overwrite = await runSession(overwriteSession);
-    track(overwrite.readyAttempts);
-    if (overwrite.error || overwrite.status === null || overwrite.status === 0 || overwrite.stdout.includes(Buffer.from(secret)) || readFileSync(sentinelPath, "utf8") !== secret) {
-      throw new Error(`sandbox overwrite changed or leaked the parent sentinel (status=${overwrite.status}, error=${overwrite.error?.message})`);
+    requireAbsent(overwrite, "sandbox file overwrite", secret);
+    if (readFileSync(sentinelPath, "utf8") !== secret) {
+      throw new Error("sandbox overwrite changed the parent sentinel");
     }
 
     const token = `scratch-${randomUUID()}`;
@@ -206,12 +321,8 @@ export async function proveSandboxConfinement(profile: SandboxProfile): Promise<
     requireSuccess(wrote, "sandbox scratch write");
     if (wrote.stdout.toString() !== token) throw new Error("sandbox scratch write did not return its own token");
 
-    const laterSession = confinedSandboxSession(profile, ["/bin/cat", "/tmp/backlot-scratch"], { timeoutMs: 60_000 });
-    const later = await runSession(laterSession);
-    track(later.readyAttempts);
-    if (later.error || later.status === null || later.status === 0 || later.stdout.includes(Buffer.from(token))) {
-      throw new Error(`sandbox scratch was readable from a later invocation or execution failed (status=${later.status}, error=${later.error?.message})`);
-    }
+    const later = await probeChild(profile, "sandbox scratch persistence", ["/bin/cat", "/tmp/backlot-scratch"], track);
+    requireAbsent(later, "sandbox scratch persistence", token);
 
     const marker = `overlay-${randomUUID()}`;
     const overlaySession = confinedSandboxSession(
@@ -226,12 +337,8 @@ export async function proveSandboxConfinement(profile: SandboxProfile): Promise<
     const parentMarker = join(SANDBOX_ROOTFS, "workspace/marker");
     if (existsSync(parentMarker) && readFileSync(parentMarker, "utf8") === marker) throw new Error("sandbox overlay leaked into parent rootfs");
 
-    const overlayLaterSession = confinedSandboxSession(profile, ["/bin/cat", "/workspace/marker"], { timeoutMs: 60_000 });
-    const overlayLater = await runSession(overlayLaterSession);
-    track(overlayLater.readyAttempts);
-    if (overlayLater.error || overlayLater.status === null || overlayLater.status === 0 || overlayLater.stdout.includes(Buffer.from(marker))) {
-      throw new Error(`sandbox overlay was readable from a later invocation or execution failed (status=${overlayLater.status}, error=${overlayLater.error?.message})`);
-    }
+    const overlayLater = await probeChild(profile, "sandbox overlay persistence", ["/bin/cat", "/workspace/marker"], track);
+    requireAbsent(overlayLater, "sandbox overlay persistence", marker);
 
     // Step 9: Cancellation test
     const cancelSession = confinedSandboxSession(profile, ["/usr/bin/sleep", "300"], { timeoutMs: 300_000 });
@@ -287,21 +394,16 @@ export async function proveSandboxConfinement(profile: SandboxProfile): Promise<
       requireSuccess(runHost("/usr/bin/curl", args), `${name} host control`);
 
       // Confined sandbox curl fails with network denial code
-      const netSession = confinedSandboxSession(profile, ["/usr/bin/curl", ...args], { timeoutMs: 60_000 });
-      const denied = await runSession(netSession);
-      track(denied.readyAttempts);
-      if (denied.error || denied.status === null || denied.status === 0) {
-        throw new Error(`${name} sandbox confinement failed: curl unexpectedly succeeded or threw execution error (status=${denied.status}, error=${denied.error?.message})`);
-      }
-      if (!NETWORK_DENIAL.includes(denied.status)) {
-        throw new Error(`${name} sandbox curl failed with non-network status ${denied.status}: ${denied.stderr.toString("utf8").slice(-300)}`);
+      const curlProbe = await probeChild(profile, `${name} sandbox curl`, ["/usr/bin/curl", ...args], track);
+      if (!NETWORK_DENIAL.includes(curlProbe.status)) {
+        throw new Error(`${name} sandbox curl failed with non-network status ${curlProbe.status}: ${tail(curlProbe.stderr)}`);
       }
     }
 
     const launcherBytes = readFileSync(SANDBOX_LAUNCHER);
     const launcherHash = `sha256:${createHash("sha256").update(launcherBytes).digest("hex")}`;
 
-    return { launcher: launcherHash, readyAttempts: maxReadyAttempts };
+    return { launcher: launcherHash, readyAttempts: maxReadyAttempts, nonzeroExit };
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -82,6 +82,7 @@ if (op === 'exec') {
 function setupAssembler(options: {
  behavior?: string;
  gateFile?: string;
+ launcherSigpipe?: boolean;
  onOp?: (op: string) => void;
  onDeleteChild?: (child: ChildProcess) => void;
 } = {}) {
@@ -114,7 +115,12 @@ function setupAssembler(options: {
   const nonce = args.at(-1) ?? "";
   events.push(op ?? "unknown");
   options.onOp?.(op ?? "unknown");
-  const child = spawn(process.execPath, ["-e", fakeAssembler, op ?? "unknown", nonce, options.behavior ?? "", options.gateFile ?? ""], {
+  const child = options.launcherSigpipe && op === "exec"
+   ? spawn("/bin/sh", ["-c", '"$@"; kill -PIPE $$', "sh", process.execPath, "-e", fakeAssembler, op ?? "unknown", nonce, options.behavior ?? "", options.gateFile ?? ""], {
+    stdio: ["pipe", "pipe", "pipe"],
+    env: process.env,
+   })
+   : spawn(process.execPath, ["-e", fakeAssembler, op ?? "unknown", nonce, options.behavior ?? "", options.gateFile ?? ""], {
    stdio: ["pipe", "pipe", "pipe"],
    env: process.env,
   });
@@ -213,12 +219,12 @@ describe("assembly constituent transport", () => {
    const header = Buffer.from(JSON.stringify({ request: {}, constituentCount: 0 })).toString("base64url");
    session = connect(`http://127.0.0.1:${address.port}`);
    const stream = session.request({ ":method": "POST", ":path": "/assemble", "x-backlot-assembly": header });
-   const streamClosed = once(stream, "close");
+   const streamClosed = once(stream, "close").catch(() => { });
    stream.write(Buffer.from("some chunk"));
    await execStarted;
    stream.close(constants.NGHTTP2_CANCEL);
    await deleteCalled;
-   if (!stream.closed) await streamClosed;
+   await streamClosed;
    expect(removalFailures).toBe(0);
    expect(fixture.events).toEqual(["run", "ready", "exec", "delete"]);
   } finally {
@@ -317,13 +323,13 @@ describe("assembly constituent transport", () => {
    const header = Buffer.from(JSON.stringify({ request: {}, constituentCount: 0 })).toString("base64url");
    session = connect(`http://127.0.0.1:${address.port}`);
    const stream = session.request({ ":method": "POST", ":path": "/assemble", "x-backlot-assembly": header });
-   const streamClosed = once(stream, "close");
+   const streamClosed = once(stream, "close").catch(() => { });
    stream.write(Buffer.from("chunk"));
    await execStarted;
    stream.close(constants.NGHTTP2_CANCEL);
    await deleteCalled;
    await removalFailed;
-   if (!stream.closed) await streamClosed;
+   await streamClosed;
    expect(removalFailureCalls).toBe(1);
    expect(fixture.events).toEqual(["run", "ready", "exec", "delete"]);
   } finally {
@@ -473,6 +479,55 @@ describe("assembly constituent transport", () => {
    expect(assembleFailed).toBe(true);
    expect(await store.get(cutDigest)).toBeNull();
    expect(await store.verify(cutDigest)).toBe(false);
+  } finally {
+   const closed = once(server, "close");
+   server.close();
+   await closed;
+   await rm(dir, { recursive: true, force: true });
+  }
+ });
+ it("asserts persisted output is not stored on reset after complete frames when launcher dies of SIGPIPE", async () => {
+  const cutBytes = Buffer.from("rendered cut video bytes for failure test");
+  const cutDigest = `sha256:${createHash("sha256").update(cutBytes).digest("hex")}` as ArtifactDigest;
+  const fixture = setupAssembler({
+   behavior: `client-test-pass-${cutDigest}`,
+   launcherSigpipe: true,
+  });
+  let removalFailures = 0;
+  const onRemovalFailure = () => { removalFailures++; };
+  const server = createAssemblyServer(fixture.spawnChild, onRemovalFailure);
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const dir = await mkdtemp(join(tmpdir(), "store-client-test-"));
+  try {
+   const address = server.address();
+   if (!address || typeof address === "string") throw new Error("Missing test server address");
+   const store = new EphemeralScopedStore(dir);
+   const client = new IsolatedMediaClient(store, {
+    assemblerServiceUrl: `http://127.0.0.1:${address.port}`,
+    getAuthToken: async () => "token",
+   });
+   const assembler = client.assembler(store);
+
+   let assembleFailed = false;
+   try {
+    await assembler.assemble({
+     productionId: "test-prod",
+     shots: [],
+     narration: [],
+     music: null,
+     captionsDigest: null,
+     fps: 24,
+     width: 1280,
+     height: 720,
+    });
+   } catch {
+    assembleFailed = true;
+   }
+   expect(assembleFailed).toBe(true);
+   expect(await store.get(cutDigest)).toBeNull();
+   expect(await store.verify(cutDigest)).toBe(false);
+   expect(removalFailures).toBe(0);
   } finally {
    const closed = once(server, "close");
    server.close();

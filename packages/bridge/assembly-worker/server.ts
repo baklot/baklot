@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { createServer, constants, type IncomingHttpHeaders, type Http2Stream, type ServerHttp2Stream } from "node:http2";
 import type { AssemblyRequest } from "../../core/src/ports.ts";
 import { ASSEMBLY_METADATA_LIMIT, ASSEMBLY_TIMEOUT_MS, confinedSandboxSession } from "../src/sandbox-launch.ts";
-import { SandboxRun } from "../src/sandbox-session.ts";
+import { launcherSucceeded, SandboxRun } from "../src/sandbox-session.ts";
 
 // Deploy as a dedicated IAM-authenticated second-generation Cloud Run service
 // with HTTP/2 end-to-end and sandboxLauncher. Runs untrusted execution inside
@@ -45,6 +45,7 @@ async function handleAssemble(
     return;
   }
 
+  stream.pause();
   const session = confinedSandboxSession(
     "assembler",
     [
@@ -188,7 +189,7 @@ async function handleAssemble(
     }
     try {
       const [, , exit] = await Promise.all([inputEnded, stdoutEnded, exitPromise]);
-      if (failed || exit.code !== 0 || exit.signal !== null) {
+      if (failed || !launcherSucceeded(exit.code, exit.signal)) {
         fail();
       } else if (!headersSent && !stream.closed && !stream.destroyed) {
         headersSent = true;

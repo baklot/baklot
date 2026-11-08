@@ -177,6 +177,7 @@ if (op === 'exec') {
 function setupDecoder(options: {
   behavior?: string;
   gateFile?: string;
+  launcherSigpipe?: boolean;
   onOp?: (op: string) => void;
   onDeleteChild?: (child: ChildProcess) => void;
 } = {}) {
@@ -209,7 +210,12 @@ function setupDecoder(options: {
     const nonce = args.at(-1) ?? "";
     events.push(op ?? "unknown");
     options.onOp?.(op ?? "unknown");
-    const child = spawn(process.execPath, ["-e", fakeDecoder, op ?? "unknown", nonce, options.behavior ?? "", options.gateFile ?? ""], {
+    const child = options.launcherSigpipe && op === "exec"
+      ? spawn("/bin/sh", ["-c", '"$@"; kill -PIPE $$', "sh", process.execPath, "-e", fakeDecoder, op ?? "unknown", nonce, options.behavior ?? "", options.gateFile ?? ""], {
+        stdio: ["pipe", "pipe", "pipe"],
+        env: process.env,
+      })
+      : spawn(process.execPath, ["-e", fakeDecoder, op ?? "unknown", nonce, options.behavior ?? "", options.gateFile ?? ""], {
       stdio: ["pipe", "pipe", "pipe"],
       env: process.env,
     });
@@ -262,6 +268,31 @@ describe("decoder transport", () => {
     }
   });
 
+  it("withholds success and responds 503 when launcher dies of SIGPIPE on exec", async () => {
+    const fixture = setupDecoder({ launcherSigpipe: true });
+    let removalFailures = 0;
+    const onRemovalFailure = () => { removalFailures++; };
+    const server = createInspectionServer(fixture.spawnChild, onRemovalFailure);
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    try {
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("Missing test server address");
+      const metadata = Buffer.from(JSON.stringify({ operation: "probe", sourceDigest: "sha256:123" })).toString("base64url");
+      const response = await postHttp2(address.port, "/inspect", { "x-backlot-inspection": metadata }, Buffer.from("video bytes"));
+      expect(response.status).toBe(503);
+      const body = response.body.toString("utf8");
+      expect(body).toContain("inspection unavailable: decode");
+      expect(body).not.toContain("sha256:abc");
+      expect(removalFailures).toBe(0);
+      expect(fixture.events.at(-1)).toBe("delete");
+    } finally {
+      const closed = once(server, "close");
+      server.close();
+      await closed;
+    }
+  });
+
   it("deletes sandbox when stream is aborted mid-flight", async () => {
     const { promise: execStarted, resolve: signalExecStarted } = Promise.withResolvers<void>();
     const { promise: deleteCalled, resolve: signalDeleteCalled } = Promise.withResolvers<void>();
@@ -284,12 +315,12 @@ describe("decoder transport", () => {
       const metadata = Buffer.from(JSON.stringify({ operation: "probe", sourceDigest: "sha256:123" })).toString("base64url");
       session = connect(`http://127.0.0.1:${address.port}`);
       const stream = session.request({ ":method": "POST", ":path": "/inspect", "x-backlot-inspection": metadata });
-      const streamClosed = once(stream, "close");
+      const streamClosed = once(stream, "close").catch(() => { });
       stream.write(Buffer.from("partial video"));
       await execStarted;
       stream.close(constants.NGHTTP2_CANCEL);
       await deleteCalled;
-      if (!stream.closed) await streamClosed;
+      await streamClosed;
       expect(removalFailures).toBe(0);
       expect(fixture.events).toEqual(["run", "ready", "exec", "delete"]);
     } finally {
@@ -412,13 +443,13 @@ describe("decoder transport", () => {
       const metadata = Buffer.from(JSON.stringify({ operation: "probe", sourceDigest: "sha256:123" })).toString("base64url");
       session = connect(`http://127.0.0.1:${address.port}`);
       const stream = session.request({ ":method": "POST", ":path": "/inspect", "x-backlot-inspection": metadata });
-      const streamClosed = once(stream, "close");
+      const streamClosed = once(stream, "close").catch(() => { });
       stream.write(Buffer.from("partial video"));
       await execStarted;
       stream.close(constants.NGHTTP2_CANCEL);
       await deleteCalled;
       await removalFailed;
-      if (!stream.closed) await streamClosed;
+      await streamClosed;
       expect(removalFailureCalls).toBe(1);
       expect(fixture.events).toEqual(["run", "ready", "exec", "delete"]);
     } finally {

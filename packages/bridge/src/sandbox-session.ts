@@ -4,6 +4,19 @@ import { PARENT_ROOT_MARKER, type SandboxLaunch, type SandboxSession } from "./s
 export const SANDBOX_CONTROL_TIMEOUT_MS = 30_000;
 export const SANDBOX_READY_DEADLINE_MS = 5_000;
 
+
+/**
+ * The only success a launcher process can report. The deployed launcher does
+ * not propagate the child's exit code: a zero child gives (0, null); a nonzero
+ * or signalled child gives (1, null) on pipe or file stdio and (null, "SIGPIPE")
+ * on Bun's socketpair stdio, where the launcher's own error line meets sockets
+ * the sandbox runtime shut down when the child exited. A launch failure is
+ * nonzero too. Never derive a child status from launcher stderr: the child
+ * writes to the same stream and can print any line.
+ */
+export function launcherSucceeded(code: number | null, signal: NodeJS.Signals | null): boolean {
+ return code === 0 && signal === null;
+}
 type SpawnChild = typeof spawn;
 type ControlResult = { code: number | null; signal: NodeJS.Signals | null; stdout: Buffer; stderr: Buffer; error?: Error };
 
@@ -46,7 +59,7 @@ export class SandboxRun {
  }
  private async create(): Promise<void> {
   const started = await control(this.session.start, this.spawnChild);
-  if (started.code !== 0 || started.signal || started.error) { this.state = "failed"; throw new Error(`Sandbox start failed: ${started.error?.message ?? started.stderr.toString().slice(-1024)}`); }
+  if (started.error || !launcherSucceeded(started.code, started.signal)) { this.state = "failed"; throw new Error(`Sandbox start failed: ${started.error?.message ?? started.stderr.toString().slice(-1024)}`); }
   this.state = "created";
   const deadline = Date.now() + SANDBOX_READY_DEADLINE_MS;
   while (!this.closed && Date.now() < deadline) {
@@ -54,8 +67,8 @@ export class SandboxRun {
    const ready = await control(this.session.ready, this.spawnChild, Math.max(1, deadline - Date.now()));
    if (this.closed) break;
    const value = ready.stdout.toString();
-   if (ready.code === 0 && value === PARENT_ROOT_MARKER) throw new Error("Sandbox root identity refused");
-   if (ready.code === 0 && value === this.session.nonce) { this.state = "verified"; return; }
+   if (launcherSucceeded(ready.code, ready.signal) && value === PARENT_ROOT_MARKER) throw new Error("Sandbox root identity refused");
+   if (launcherSucceeded(ready.code, ready.signal) && value === this.session.nonce) { this.state = "verified"; return; }
    const pause = Promise.withResolvers<void>();
    setTimeout(pause.resolve, 100);
    await pause.promise;
@@ -78,10 +91,14 @@ export class SandboxRun {
   try { await this.starting; } catch { /* Failed starts may still have created a sandbox. */ }
   if (this.state === "idle") return;
   const removed = await control(this.session.remove, this.spawnChild);
-  if (removed.code !== 0 || removed.signal || removed.error) throw new Error(`Sandbox removal failed: ${removed.error?.message ?? removed.stderr.toString().slice(-1024)}`);
+  if (removed.error || !launcherSucceeded(removed.code, removed.signal)) throw new Error(`Sandbox removal failed: ${removed.error?.message ?? removed.stderr.toString().slice(-1024)}`);
  }
 }
 
+/**
+ * Executes a sandboxed session and returns the launcher process result.
+ * Note: `status` and `signal` describe the launcher process, never the child.
+ */
 export async function runSession(session: SandboxSession, options: { input?: Buffer; maxBuffer?: number; timeoutMs?: number; spawnChild?: SpawnChild } = {}): Promise<{ name: string; status: number | null; signal: NodeJS.Signals | null; stdout: Buffer; stderr: Buffer; error?: Error; readyAttempts: number }> {
  const run = new SandboxRun(session, options.spawnChild);
  let status: number | null = null, signal: NodeJS.Signals | null = null, error: Error | undefined;
