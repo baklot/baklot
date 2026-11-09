@@ -7,7 +7,8 @@ import { CLD_CREDENTIAL_VAULT_SHA256, createHostedCredentialReader, createHosted
 import { MemoryStateDatabase } from "../../pipeline/src/hosted/memory-state.ts";
 import { BudgetRepository } from "../../pipeline/src/hosted/budget-state.ts";
 import { ProductionRepository, hostedActionPath, hostedProductionPath, type Action, type Production } from "../../pipeline/src/hosted/production-state.ts";
-import { emptyActionOperationIndex, hostedActionOperationIndexPath, OperationRepository } from "../../pipeline/src/hosted/operation-state.ts";
+import { emptyActionOperationIndex, hostedActionOperationIndexPath, OperationRepository, operationTransportDigest } from "../../pipeline/src/hosted/operation-state.ts";
+import { hostedCredentialDocumentId } from "../../pipeline/src/hosted/credential-identity.ts";
 
 describe("hosted worker credential reader", () => {
  test("canonical codec remains pinned", async () => {
@@ -93,21 +94,27 @@ describe("hosted worker credential reader", () => {
   const productions = new ProductionRepository(state, "account", { maxClockSkewMs: 0 });
   await budget.createAccountBudget(100); await productions.create("film", null); await budget.createProductionBudget("film", 100);
   await productions.enqueue({ productionId: "film", expectedRevision: 0, nextStatus: "active", nextState: null, action: { id: "action", kind: "shot-generation", paid: false, payload: null } });
-  await state.transaction(async (tx) => { const path = hostedActionOperationIndexPath("account", "action"); if (!await tx.get(path)) tx.create(path, emptyActionOperationIndex("film", "action")); });
+  await state.transaction(async (tx) => {
+   const path = hostedActionOperationIndexPath("account", "action");
+   if (!await tx.get(path)) tx.create(path, emptyActionOperationIndex("film", "action"));
+   tx.set(`providerCredentials/${hostedCredentialDocumentId("account", "fal")}`, { schema: 1, state: "active", revision: 1 });
+  });
   const lease = await productions.claim("film", "action", 1, "worker", "claim", 60_000);
   if (!lease) throw new Error("claim failed");
 
+  const transport = { endpointId: "fal.flux", url: "https://example.com", method: "POST", bodyDigest: "b" };
+  const transportDigest = operationTransportDigest(transport);
   const operations = new OperationRepository(state, "account", {
    maxClockSkewMs: 0,
    authority: {
-    quote: async () => ({ provider: "fal.flux", model: "fal-ai/flux/schnell", credentialRevision: 1, requestDigest: "req", quoteDigest: "q", maximumMicros: 50 }),
+    quote: async () => ({ provider: "fal.flux", model: "fal-ai/flux/schnell", credentialRevision: 1, requestDigest: "b", quoteDigest: "q", maximumMicros: 50, transportDigest }),
     dispatch: async () => { },
     cost: async (_tx, _o, d) => ({ basis: "metered_list_price", micros: 30, evidenceDigest: d }),
    },
   });
   const { operation } = await operations.beginOperation({ productionId: "film", expectedRevision: 1, lease, logicalStepId: "shot", inputBindingDigest: "b" });
   const permit = await operations.authorizeDispatch({ productionId: "film", expectedRevision: 1, lease, operationId: operation.id });
-  await operations.consumeDispatch({ permit, productionId: "film", expectedRevision: 1, lease, transport: { endpointId: "fal.flux", url: "https://example.com", method: "POST", bodyDigest: "b" } });
+  await operations.consumeDispatch({ permit, productionId: "film", expectedRevision: 1, lease, transport });
   await operations.recordAcknowledgement(permit, "fal-job-1", "ack");
   await operations.recordResultPendingCost(permit, "result-digest");
 

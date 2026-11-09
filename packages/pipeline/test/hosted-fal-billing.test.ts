@@ -359,6 +359,94 @@ describe("Fal first-party billing reconciliation", () => {
   expect(op?.actualMicros).toBe(3500);
   expect(op?.accounting?.basis).toBe("provider_billed");
  });
+ test("rejects subtle contradiction between cost_total and cost_estimate_nano_usd below 1 micro", async () => {
+  const { db, accountId, operationId, baseTime } = await setup();
+
+  const fetchImpl = async (): Promise<Response> => {
+   return new Response(JSON.stringify({
+    billing_events: [
+     {
+      request_id: "fal-req-12345",
+      endpoint_id: "fal-ai/flux/schnell",
+      cost_estimate_nano_usd: 1000, // 1,000 nano-USD = 0.000001 USD
+      cost_total: 0.000002, // 2,000 nano-USD = 0.000002 USD
+     },
+    ],
+   }), { status: 200 });
+  };
+
+  const result = await reconcileHostedFalBilling({
+   db,
+   accountId,
+   operationId,
+   resolveCredential: async () => "fake-fal-key",
+   fetchImpl,
+   clock: () => baseTime + 10_000,
+  });
+
+  expect(result.status).toBe("held");
+  if (result.status === "held") {
+   expect(result.reason).toBe("fal_billing_cost_mismatch");
+  }
+ });
+
+ test("present invalid cost field holds without falling through to other field", async () => {
+  const { db, accountId, operationId, baseTime } = await setup();
+
+  // Valid nano paired with negative cost_total holds
+  const fetchImpl1 = async (): Promise<Response> => {
+   return new Response(JSON.stringify({
+    billing_events: [
+     {
+      request_id: "fal-req-12345",
+      endpoint_id: "fal-ai/flux/schnell",
+      cost_estimate_nano_usd: 3_500_000,
+      cost_total: -0.005,
+     },
+    ],
+   }), { status: 200 });
+  };
+
+  const result1 = await reconcileHostedFalBilling({
+   db,
+   accountId,
+   operationId,
+   resolveCredential: async () => "fake-fal-key",
+   fetchImpl: fetchImpl1,
+   clock: () => baseTime + 10_000,
+  });
+  expect(result1.status).toBe("held");
+  if (result1.status === "held") {
+   expect(result1.reason).toBe("invalid_fal_billing_cost");
+  }
+
+  // Valid cost_total paired with negative nano holds
+  const fetchImpl2 = async (): Promise<Response> => {
+   return new Response(JSON.stringify({
+    billing_events: [
+     {
+      request_id: "fal-req-12345",
+      endpoint_id: "fal-ai/flux/schnell",
+      cost_estimate_nano_usd: -500,
+      cost_total: 0.0035,
+     },
+    ],
+   }), { status: 200 });
+  };
+
+  const result2 = await reconcileHostedFalBilling({
+   db,
+   accountId,
+   operationId,
+   resolveCredential: async () => "fake-fal-key",
+   fetchImpl: fetchImpl2,
+   clock: () => baseTime + 10_000,
+  });
+  expect(result2.status).toBe("held");
+  if (result2.status === "held") {
+   expect(result2.reason).toBe("invalid_fal_billing_cost");
+  }
+ });
 
  test("queries bounded interval for operations older than 24h (>24h)", async () => {
   const { db, accountId, operationId, baseTime } = await setup();

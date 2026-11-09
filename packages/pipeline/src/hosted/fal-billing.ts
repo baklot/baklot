@@ -56,6 +56,17 @@ function usdToMicros(value: unknown): number {
  if (micros < 0n || micros > BigInt(Number.MAX_SAFE_INTEGER)) throw new StateConflict("fal price overflow");
  return Number(micros);
 }
+function usdToNano(value: unknown): bigint | null {
+ if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return null;
+ if (value === 0) return 0n;
+ const match = value.toString().match(/^(\d+)(?:\.(\d+))?(?:e([+-]?\d+))?$/i);
+ if (!match) return null;
+ const fraction = match[2] ?? "", exponent = Number(match[3] ?? 0) + 9 - fraction.length;
+ if (!Number.isSafeInteger(exponent) || Math.abs(exponent) > 100) return null;
+ const integer = BigInt(match[1]! + fraction);
+ const nanos = exponent >= 0 ? integer * 10n ** BigInt(exponent) : (integer + 10n ** BigInt(-exponent) - 1n) / 10n ** BigInt(-exponent);
+ return nanos;
+}
 
 function isJsonObject(value: unknown): value is Record<string, unknown> {
  return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -144,11 +155,10 @@ export async function validatePostActionFalOperation(
  if (!operation.dispatchConsumed || !operation.dispatchNonce || !operation.providerJobId || !operation.resultDigest) {
   throw new StateConflict("operation dispatch incomplete or missing digests");
  }
- if (operation.actualMicros !== null || operation.costEvidenceDigest !== null) {
-  throw new StateConflict("operation unsettled cost fields must be null");
- }
- if (operation.state !== "result_ready") {
-  throw new StateConflict(`operation state is not result_ready: ${operation.state}`);
+ const isResultReady = operation.state === "result_ready" && operation.actualMicros === null && operation.costEvidenceDigest === null;
+ const isMetered = operation.state === "settled" && operation.accounting?.schema === 1 && operation.accounting.basis === "metered_list_price" && operation.actualMicros === null && typeof operation.costEvidenceDigest === "string";
+ if (!isResultReady && !isMetered) {
+  throw new StateConflict(`operation state or accounting invalid for post-action validation: ${operation.state}`);
  }
 
  if (snapshot) {
@@ -200,12 +210,28 @@ export async function validatePostActionFalOperation(
   !reservation ||
   reservation.actionId !== operation.id ||
   reservation.productionId !== expectedProductionId ||
-  reservation.maximumMicros !== operation.maximumMicros ||
-  reservation.status !== "reserved" ||
-  reservation.actualMicros !== null ||
-  reservation.settlementEvidence !== null
+  reservation.maximumMicros !== operation.maximumMicros
  ) {
-  throw new StateConflict("reservation missing, mismatch or not in reserved state");
+  throw new StateConflict("reservation missing, mismatch or invalid");
+ }
+ if (isResultReady) {
+  if (
+   reservation.status !== "reserved" ||
+   reservation.actualMicros !== null ||
+   reservation.settlementEvidence !== null
+  ) {
+   throw new StateConflict("reservation not in reserved state");
+  }
+ } else {
+  if (
+   reservation.status !== "settled" ||
+   reservation.actualMicros !== null ||
+   reservation.settlementEvidence !== operation.costEvidenceDigest ||
+   reservation.accounting?.schema !== 1 ||
+   reservation.accounting.basis !== "metered_list_price"
+  ) {
+   throw new StateConflict("reservation does not mirror metered operation");
+  }
  }
 
  return { operation };
@@ -275,7 +301,10 @@ export async function reconcileHostedFalBilling(options: ReconcileHostedFalBilli
    return { status: "held", operationId, reason: error instanceof Error ? error.message : "validation_failed" };
   }
  }
- if (operation.state !== "result_ready") {
+ const isReconcilable =
+  operation.state === "result_ready" ||
+  (operation.state === "settled" && operation.accounting?.schema === 1 && operation.accounting.basis === "metered_list_price");
+ if (!isReconcilable) {
   return { status: "held", operationId: operation.id, reason: `operation_state_${operation.state}` };
  }
  if (operation.provider !== "fal.flux" && operation.provider !== "fal.video") {
@@ -393,25 +422,47 @@ export async function reconcileHostedFalBilling(options: ReconcileHostedFalBilli
 
  let actualMicros: number;
  let nanoUsd: number;
- const hasNano = typeof matchingEvent.cost_estimate_nano_usd === "number" && Number.isFinite(matchingEvent.cost_estimate_nano_usd) && matchingEvent.cost_estimate_nano_usd >= 0;
- const hasTotal = typeof matchingEvent.cost_total === "number" && Number.isFinite(matchingEvent.cost_total) && matchingEvent.cost_total >= 0;
+ const nanoFieldPresent = matchingEvent.cost_estimate_nano_usd !== undefined && matchingEvent.cost_estimate_nano_usd !== null;
+ const totalFieldPresent = matchingEvent.cost_total !== undefined && matchingEvent.cost_total !== null;
 
- if (hasNano && hasTotal) {
-  nanoUsd = Math.round(matchingEvent.cost_estimate_nano_usd!);
-  const nanoMicros = Number((BigInt(nanoUsd) + 999n) / 1000n);
-  const totalMicros = usdToMicros(matchingEvent.cost_total!);
-  if (Math.abs(nanoMicros - totalMicros) > 1) {
+ if (!nanoFieldPresent && !totalFieldPresent) {
+  return { status: "held", operationId: operation.id, reason: "invalid_fal_billing_cost" };
+ }
+
+ if (nanoFieldPresent) {
+  if (
+   typeof matchingEvent.cost_estimate_nano_usd !== "number" ||
+   !Number.isFinite(matchingEvent.cost_estimate_nano_usd) ||
+   matchingEvent.cost_estimate_nano_usd < 0
+  ) {
+   return { status: "held", operationId: operation.id, reason: "invalid_fal_billing_cost" };
+  }
+ }
+
+ if (totalFieldPresent) {
+  if (
+   typeof matchingEvent.cost_total !== "number" ||
+   !Number.isFinite(matchingEvent.cost_total) ||
+   matchingEvent.cost_total < 0
+  ) {
+   return { status: "held", operationId: operation.id, reason: "invalid_fal_billing_cost" };
+  }
+ }
+
+ if (nanoFieldPresent && totalFieldPresent) {
+  const nanoInt = BigInt(Math.round(matchingEvent.cost_estimate_nano_usd!));
+  const totalNanoInt = usdToNano(matchingEvent.cost_total!);
+  if (totalNanoInt === null || nanoInt !== totalNanoInt) {
    return { status: "held", operationId: operation.id, reason: "fal_billing_cost_mismatch" };
   }
-  actualMicros = nanoMicros;
- } else if (hasNano) {
+  nanoUsd = Number(nanoInt);
+  actualMicros = Number((nanoInt + 999n) / 1000n);
+ } else if (nanoFieldPresent) {
   nanoUsd = Math.round(matchingEvent.cost_estimate_nano_usd!);
   actualMicros = Number((BigInt(nanoUsd) + 999n) / 1000n);
- } else if (hasTotal) {
-  actualMicros = usdToMicros(matchingEvent.cost_total!);
-  nanoUsd = Math.round(matchingEvent.cost_total! * 1_000_000_000);
  } else {
-  return { status: "held", operationId: operation.id, reason: "invalid_fal_billing_cost" };
+  actualMicros = usdToMicros(matchingEvent.cost_total!);
+  nanoUsd = Number(usdToNano(matchingEvent.cost_total!) ?? BigInt(Math.round(matchingEvent.cost_total! * 1_000_000_000)));
  }
 
  const evidenceDigest = `sha256:${createHash("sha256").update(JSON.stringify(["fal-billing-event-v1", accountId, operation.id, operation.providerJobId, rawText])).digest("hex")}`;

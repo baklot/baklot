@@ -94,6 +94,9 @@ export function validateAccountedOperation(
   throw new StateConflict("invalid operation");
  }
 
+ if (reservation === null) {
+  throw new StateConflict("missing reservation document for accounted operation");
+ }
  if (operation.accounting === undefined) {
   // Legacy unclassified record
   if (reservation && reservation.accounting !== undefined) {

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { Firestore } from "@google-cloud/firestore";
-import { accountBudgetPath, BudgetRepository } from "../src/hosted/budget-state.ts";
+import { accountBudgetPath, BudgetRepository, reservationPath } from "../src/hosted/budget-state.ts";
 import type { Budget } from "../src/hosted/budget-state.ts";
 import { FirestoreStateDatabase } from "../src/hosted/firestore-state.ts";
 import { MemoryStateDatabase } from "../src/hosted/memory-state.ts";
@@ -191,6 +191,9 @@ function cases(name: string, database: () => StateDatabase): void {
       const db = database(); const budget = new BudgetRepository(db, "account");
       const path = reservationPath("account", "legacy-res");
       await budget.createAccountBudget(100);
+      const repo = new ProductionRepository(db, "account", { maxClockSkewMs: 0 });
+      await repo.create("film", null);
+      await budget.createProductionBudget("film", 100);
       await db.transaction(async (tx) => {
         tx.create(path, {
           actionId: "legacy-res",

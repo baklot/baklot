@@ -132,7 +132,8 @@ describe("hosted operation accounting core", () => {
       };
 
       expect(() => validateAccountedOperation(op, res)).not.toThrow();
-      expect(() => validateAccountedOperation(op, null)).not.toThrow();
+      expect(() => validateAccountedOperation(op)).not.toThrow();
+      expect(() => validateAccountedOperation(op, null)).toThrow("missing reservation document for accounted operation");
 
       // Invariant: metered_list_price MUST have actualMicros: null
       expect(() =>

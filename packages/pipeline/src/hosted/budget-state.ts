@@ -134,12 +134,14 @@ export class BudgetRepository {
   const path = reservationPath(this.accountId, reservationId), accountPath = accountBudgetPath(this.accountId);
   const reservation = await tx.get<Reservation>(path);
   if (!reservation) throw new StateConflict("reservation not found");
+  if (reservation.accounting === undefined || (expectedOperation && expectedOperation.accounting === undefined)) {
+   throw new StateConflict("accounting_legacy_unclassified");
+  }
   const filmPath = productionBudgetPath(this.accountId, reservation.productionId);
   const account = await tx.get<Budget>(accountPath);
   const film = await tx.get<Budget>(filmPath);
   validBudget(account); validBudget(film);
   if (!money(reservation.maximumMicros) || reservation.maximumMicros === 0) throw new StateConflict("invalid reservation");
-
   if (expectedOperation) {
    if (
     reservation.actionId !== expectedOperation.id ||

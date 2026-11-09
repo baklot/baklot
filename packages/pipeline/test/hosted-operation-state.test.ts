@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { Firestore } from "@google-cloud/firestore";
-import { BudgetRepository } from "../src/hosted/budget-state.ts";
+import { BudgetRepository, reservationPath } from "../src/hosted/budget-state.ts";
 import { FirestoreStateDatabase } from "../src/hosted/firestore-state.ts";
 import { MemoryStateDatabase } from "../src/hosted/memory-state.ts";
 import { emptyActionOperationIndex, hostedActionOperationIndexPath, OperationRepository, operationInputDigest, prepareActionOperationMembership, readActionOperationIndexInTransaction, verifyPreparedActionOperationMembershipInTransaction } from "../src/hosted/operation-state.ts";
@@ -277,7 +277,7 @@ function cases(name: string, database: () => StateDatabase): void {
 
    // Tamper with reservation to have mismatched basis
    await s.db.transaction(async (tx) => {
-    const path = `hostedAccounts/account/reservations/${Buffer.from(op.operation.id, "utf8").toString("base64url")}`;
+    const path = reservationPath("account", op.operation.id);
     const res = await tx.get<{ actionId: string; productionId: string; maximumMicros: number; status: string; actualMicros: number | null; settlementEvidence: string | null; accounting?: unknown }>(path);
     tx.set(path, { ...res!, accounting: { schema: 1, basis: "provider_billed", priorMetered: null } });
    });
