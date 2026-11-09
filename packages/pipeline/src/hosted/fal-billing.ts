@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { FetchImpl } from "../../../core/src/spend-authority.ts";
-import { OperationRepository, hostedOperationPath, operationInputDigest, type ProviderOperation } from "./operation-state.ts";
+import { OperationRepository, hostedOperationPath, operationInputDigest, type ProviderOperation, type VerifiedAccountingObservation } from "./operation-state.ts";
 import { prepareActionOperationMembership, hostedActionOperationIndexPath, type ActionOperationIndex } from "./operation-index.ts";
 import { reservationPath, type Reservation } from "./budget-state.ts";
 import { hostedAccountKey, hostedActionPath, hostedProductionPath, StateConflict, type Action, type Production, type StateDatabase, type StateTransaction } from "./production-state.ts";
@@ -236,7 +236,7 @@ export async function reconcileHostedFalBilling(options: ReconcileHostedFalBilli
  if (!operation) {
   return { status: "held", operationId, reason: "operation_not_found" };
  }
- if (operation.state === "settled") {
+ if (operation.state === "settled" && operation.accounting?.basis !== "metered_list_price") {
   if (typeof operation.actualMicros !== "number" || !Number.isSafeInteger(operation.actualMicros) || operation.actualMicros < 0 || !operation.costEvidenceDigest) {
    return { status: "held", operationId: operation.id, reason: "settled_operation_missing_cost_evidence" };
   }
@@ -393,12 +393,23 @@ export async function reconcileHostedFalBilling(options: ReconcileHostedFalBilli
 
  let actualMicros: number;
  let nanoUsd: number;
- if (typeof matchingEvent.cost_estimate_nano_usd === "number" && Number.isFinite(matchingEvent.cost_estimate_nano_usd) && matchingEvent.cost_estimate_nano_usd >= 0) {
-  nanoUsd = matchingEvent.cost_estimate_nano_usd;
-  actualMicros = Number((BigInt(Math.round(nanoUsd)) + 999n) / 1000n);
- } else if (typeof matchingEvent.cost_total === "number" && Number.isFinite(matchingEvent.cost_total) && matchingEvent.cost_total >= 0) {
-  actualMicros = usdToMicros(matchingEvent.cost_total);
-  nanoUsd = Math.round(matchingEvent.cost_total * 1_000_000_000);
+ const hasNano = typeof matchingEvent.cost_estimate_nano_usd === "number" && Number.isFinite(matchingEvent.cost_estimate_nano_usd) && matchingEvent.cost_estimate_nano_usd >= 0;
+ const hasTotal = typeof matchingEvent.cost_total === "number" && Number.isFinite(matchingEvent.cost_total) && matchingEvent.cost_total >= 0;
+
+ if (hasNano && hasTotal) {
+  nanoUsd = Math.round(matchingEvent.cost_estimate_nano_usd!);
+  const nanoMicros = Number((BigInt(nanoUsd) + 999n) / 1000n);
+  const totalMicros = usdToMicros(matchingEvent.cost_total!);
+  if (Math.abs(nanoMicros - totalMicros) > 1) {
+   return { status: "held", operationId: operation.id, reason: "fal_billing_cost_mismatch" };
+  }
+  actualMicros = nanoMicros;
+ } else if (hasNano) {
+  nanoUsd = Math.round(matchingEvent.cost_estimate_nano_usd!);
+  actualMicros = Number((BigInt(nanoUsd) + 999n) / 1000n);
+ } else if (hasTotal) {
+  actualMicros = usdToMicros(matchingEvent.cost_total!);
+  nanoUsd = Math.round(matchingEvent.cost_total! * 1_000_000_000);
  } else {
   return { status: "held", operationId: operation.id, reason: "invalid_fal_billing_cost" };
  }
@@ -440,16 +451,21 @@ export async function reconcileHostedFalBilling(options: ReconcileHostedFalBilli
   authority: {
    quote: async () => { throw new StateConflict("billing reconciliation cannot quote"); },
    dispatch: async () => { throw new StateConflict("billing reconciliation cannot dispatch"); },
-   cost: async (tx, op, d, kind) => {
+   cost: async (tx, op, d, kind): Promise<VerifiedAccountingObservation> => {
     if (options.expectedProductionId && snapshot) {
      await validatePostActionFalOperation(tx, accountId, options.expectedProductionId, op.id, snapshot);
     }
-    return verifyFalBillingCostInTransaction(tx, accountId, op, d, kind);
+    const micros = await verifyFalBillingCostInTransaction(tx, accountId, op, d, kind);
+    return {
+     basis: "provider_billed",
+     micros,
+     evidenceDigest: d,
+    };
    },
   },
  });
 
- await operations.recordResultAndSettle(
+ await operations.recordResultAndAccount(
   { operationId: operation.id, nonce: operation.dispatchNonce },
   operation.resultDigest,
   evidenceDigest

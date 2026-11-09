@@ -1,6 +1,14 @@
 import { hostedAccountKey, hostedProductionPath, StateConflict } from "./production-state.ts";
 import type { Action, PaidReservation, Production, StateDatabase, StateTransaction } from "./production-state.ts";
-
+import {
+ applyAccountingBudgetChange,
+ computeAccountingTransition,
+ validateAccountedOperation,
+ validateOperationAccounting,
+ type OperationAccounting,
+ type VerifiedAccountingObservation,
+} from "./operation-accounting.ts";
+export type { OperationAccounting, VerifiedAccountingObservation };
 /** All amounts are integer micro-USD. Budgets are lifetime totals until a
  * separately authorized budget policy changes them; no balance is process-local. */
 export interface Budget {
@@ -18,6 +26,7 @@ export interface Reservation {
  status: "reserved" | "settled";
  actualMicros: number | null;
  settlementEvidence: string | null;
+ accounting?: OperationAccounting;
 }
 /** The resolver must use trusted pricing/configuration and must not trust a
  * model-provided amount. Its reads use tx and occur before any tx writes. */
@@ -89,7 +98,7 @@ export class BudgetRepository {
   const accountReserved = add(account.reservedMicros, maximumMicros);
   const productionReserved = add(film.reservedMicros, maximumMicros);
   if (add(account.spentMicros, accountReserved) > account.limitMicros || add(film.spentMicros, productionReserved) > film.limitMicros) throw new StateConflict("budget cap exceeded");
-  const reservation: Reservation = { actionId: reservationId, productionId, maximumMicros, status: "reserved", actualMicros: null, settlementEvidence: null };
+  const reservation: Reservation = { actionId: reservationId, productionId, maximumMicros, status: "reserved", actualMicros: null, settlementEvidence: null, accounting: { schema: 1, basis: "pending" } };
   tx.set(accountPath, { ...account, reservedMicros: accountReserved, revision: add(account.revision ?? 0, 1) });
   tx.set(productionPath, { ...film, reservedMicros: productionReserved, revision: add(film.revision ?? 0, 1) });
   tx.create(path, reservation);
@@ -108,8 +117,20 @@ export class BudgetRepository {
 
  /** Call only on authoritative provider evidence of final cost, including a
   * proven zero-cost non-submission. Unknown outcomes must remain reserved. */
- async settleInTransaction(tx: StateTransaction, reservationId: string, actualMicros: number, evidence: string): Promise<Reservation> {
-  if (!money(actualMicros) || typeof evidence !== "string" || evidence.trim().length === 0) throw new Error("invalid settlement");
+ async accountInTransaction(
+  tx: StateTransaction,
+  reservationId: string,
+  observation: VerifiedAccountingObservation,
+  expectedOperation?: {
+   id: string;
+   productionId: string;
+   maximumMicros: number;
+   state: string;
+   actualMicros: number | null;
+   costEvidenceDigest: string | null;
+   accounting?: OperationAccounting;
+  },
+ ): Promise<Reservation> {
   const path = reservationPath(this.accountId, reservationId), accountPath = accountBudgetPath(this.accountId);
   const reservation = await tx.get<Reservation>(path);
   if (!reservation) throw new StateConflict("reservation not found");
@@ -117,21 +138,77 @@ export class BudgetRepository {
   const account = await tx.get<Budget>(accountPath);
   const film = await tx.get<Budget>(filmPath);
   validBudget(account); validBudget(film);
-  if (reservation.status === "settled") {
-   if (reservation.actualMicros !== actualMicros || reservation.settlementEvidence !== evidence) throw new StateConflict("settlement conflict");
+  if (!money(reservation.maximumMicros) || reservation.maximumMicros === 0) throw new StateConflict("invalid reservation");
+
+  if (expectedOperation) {
+   if (
+    reservation.actionId !== expectedOperation.id ||
+    reservation.productionId !== expectedOperation.productionId ||
+    reservation.maximumMicros !== expectedOperation.maximumMicros
+   ) {
+    throw new StateConflict("reservation does not match operation identity");
+   }
+   if (expectedOperation.accounting === undefined || reservation.accounting === undefined) {
+    throw new StateConflict("accounting_legacy_unclassified");
+   }
+   validateAccountedOperation(expectedOperation, reservation);
+  } else {
+   if (reservation.accounting === undefined) {
+    throw new StateConflict("accounting_legacy_unclassified");
+   }
+   validateOperationAccounting(reservation.accounting);
+  }
+
+  const transition = computeAccountingTransition(
+   reservation.accounting,
+   reservation.status,
+   reservation.actualMicros,
+   reservation.settlementEvidence,
+   observation,
+   reservation.maximumMicros,
+  );
+
+  if (transition.isNoop) {
    return reservation;
   }
-  if (reservation.status !== "reserved" || !money(reservation.maximumMicros) || reservation.maximumMicros === 0 || account.reservedMicros < reservation.maximumMicros || film.reservedMicros < reservation.maximumMicros) throw new StateConflict("invalid reservation");
-  const accountSpent = add(account.spentMicros, actualMicros), filmSpent = add(film.spentMicros, actualMicros);
-  const accountReserved = account.reservedMicros - reservation.maximumMicros, filmReserved = film.reservedMicros - reservation.maximumMicros;
-  const breach = actualMicros > reservation.maximumMicros;
-  const settled: Reservation = { ...reservation, status: "settled", actualMicros, settlementEvidence: evidence };
-  tx.set(accountPath, { ...account, spentMicros: accountSpent, reservedMicros: accountReserved, breached: account.breached || breach || add(accountSpent, accountReserved) > account.limitMicros, revision: add(account.revision ?? 0, 1) });
-  tx.set(filmPath, { ...film, spentMicros: filmSpent, reservedMicros: filmReserved, breached: film.breached || breach || add(filmSpent, filmReserved) > film.limitMicros, revision: add(film.revision ?? 0, 1) });
-  tx.set(path, settled);
-  return settled;
+
+  const deltaReserved = transition.releaseReservation ? -reservation.maximumMicros : 0;
+  if (transition.releaseReservation) {
+   if (reservation.status !== "reserved" || account.reservedMicros < reservation.maximumMicros || film.reservedMicros < reservation.maximumMicros) {
+    throw new StateConflict("invalid reservation");
+   }
+  }
+
+  const nextAccount = applyAccountingBudgetChange(
+   account,
+   transition.deltaUsed,
+   deltaReserved,
+   observation.micros,
+   reservation.maximumMicros,
+   transition.provisionalDebitToCover,
+  );
+  const nextFilm = applyAccountingBudgetChange(
+   film,
+   transition.deltaUsed,
+   deltaReserved,
+   observation.micros,
+   reservation.maximumMicros,
+   transition.provisionalDebitToCover,
+  );
+  const updated: Reservation = {
+   ...reservation,
+   status: "settled",
+   actualMicros: transition.nextActualMicros,
+   settlementEvidence: transition.nextEvidenceDigest,
+   accounting: transition.nextAccounting,
+  };
+
+  tx.set(accountPath, nextAccount);
+  tx.set(filmPath, nextFilm);
+  tx.set(path, updated);
+  return updated;
  }
- async settle(actionId: string, actualMicros: number, evidence: string): Promise<Reservation> {
-  return this.db.transaction((tx) => this.settleInTransaction(tx, actionId, actualMicros, evidence));
+ async account(actionId: string, observation: VerifiedAccountingObservation): Promise<Reservation> {
+  return this.db.transaction((tx) => this.accountInTransaction(tx, actionId, observation));
  }
 }

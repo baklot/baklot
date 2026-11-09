@@ -133,7 +133,11 @@ describe("Fal first-party billing reconciliation", () => {
   expect(settledOp?.state).toBe("settled");
   expect(settledOp?.actualMicros).toBe(3500);
   expect(settledOp?.costEvidenceDigest).toBe(result.evidenceDigest);
-
+  expect(settledOp?.accounting).toEqual({
+   schema: 1,
+   basis: "provider_billed",
+   priorMetered: null,
+  });
   // Idempotent retry returns settled immediately without network call
   let calls = 0;
   const noCallsFetch = async () => { calls++; return new Response("{}", { status: 200 }); };
@@ -232,6 +236,128 @@ describe("Fal first-party billing reconciliation", () => {
 
   expect(results.length).toBe(1);
   expect(results[0]?.status).toBe("settled");
+ });
+ test("reconciles operation from metered_list_price to provider_billed with delta", async () => {
+  const { db, accountId, operationId, budgets, baseTime } = await setup();
+
+  // Settle as metered_list_price first (3000 micros)
+  const op = await db.get<ProviderOperation>(hostedOperationPath(accountId, operationId));
+  const ops = new OperationRepository(db, accountId, {
+   maxClockSkewMs: 0,
+   authority: {
+    quote: async () => { throw new Error("no quote"); },
+    dispatch: async () => { },
+    cost: async (_tx, _o, d) => ({ basis: "metered_list_price", micros: 3000, evidenceDigest: d }),
+   },
+  });
+  await ops.recordResultAndAccount({ operationId, nonce: op!.dispatchNonce! }, op!.resultDigest!, "sha256:metered-fal");
+
+  expect((await budgets.getAccountBudget())?.spentMicros).toBe(3000);
+  const meteredOp = await db.get<ProviderOperation>(hostedOperationPath(accountId, operationId));
+  expect(meteredOp?.state).toBe("settled");
+  expect(meteredOp?.actualMicros).toBeNull();
+  expect(meteredOp?.accounting?.basis).toBe("metered_list_price");
+
+  // Now reconcile with Fal billing event (3500 micros)
+  const fetchImpl = async (): Promise<Response> => {
+   return new Response(JSON.stringify({
+    billing_events: [
+     {
+      request_id: "fal-req-12345",
+      endpoint_id: "fal-ai/flux/schnell",
+      cost_estimate_nano_usd: 3_500_000,
+      cost_total: 0.0035,
+     },
+    ],
+   }), { status: 200 });
+  };
+
+  const result = await reconcileHostedFalBilling({
+   db,
+   accountId,
+   operationId,
+   resolveCredential: async () => "fake-fal-key",
+   fetchImpl,
+   clock: () => baseTime + 10_000,
+  });
+
+  expect(result.status).toBe("settled");
+  expect(result.actualMicros).toBe(3500);
+
+  const billedOp = await db.get<ProviderOperation>(hostedOperationPath(accountId, operationId));
+  expect(billedOp?.state).toBe("settled");
+  expect(billedOp?.actualMicros).toBe(3500);
+  expect(billedOp?.accounting).toEqual({
+   schema: 1,
+   basis: "provider_billed",
+   priorMetered: { micros: 3000, evidenceDigest: "sha256:metered-fal" },
+  });
+  // Budget spent updated by delta: 3000 + (3500 - 3000) = 3500
+  expect((await budgets.getAccountBudget())?.spentMicros).toBe(3500);
+ });
+ test("rejects contradictory cost_total and cost_estimate_nano_usd", async () => {
+  const { db, accountId, operationId, baseTime } = await setup();
+
+  const fetchImpl = async (): Promise<Response> => {
+   return new Response(JSON.stringify({
+    billing_events: [
+     {
+      request_id: "fal-req-12345",
+      endpoint_id: "fal-ai/flux/schnell",
+      cost_estimate_nano_usd: 3_500_000, // 3,500 micro-USD
+      cost_total: 0.005, // 5,000 micro-USD (contradictory!)
+     },
+    ],
+   }), { status: 200 });
+  };
+
+  const result = await reconcileHostedFalBilling({
+   db,
+   accountId,
+   operationId,
+   resolveCredential: async () => "fake-fal-key",
+   fetchImpl,
+   clock: () => baseTime + 10_000,
+  });
+
+  expect(result.status).toBe("held");
+  if (result.status === "held") {
+   expect(result.reason).toBe("fal_billing_cost_mismatch");
+  }
+ });
+
+ test("preserves valid nano-only billed events", async () => {
+  const { db, accountId, operationId, baseTime } = await setup();
+
+  const fetchImpl = async (): Promise<Response> => {
+   return new Response(JSON.stringify({
+    billing_events: [
+     {
+      request_id: "fal-req-12345",
+      endpoint_id: "fal-ai/flux/schnell",
+      cost_estimate_nano_usd: 3_500_000, // only nano present
+     },
+    ],
+   }), { status: 200 });
+  };
+
+  const result = await reconcileHostedFalBilling({
+   db,
+   accountId,
+   operationId,
+   resolveCredential: async () => "fake-fal-key",
+   fetchImpl,
+   clock: () => baseTime + 10_000,
+  });
+
+  expect(result.status).toBe("settled");
+  if (result.status === "settled") {
+   expect(result.actualMicros).toBe(3500);
+  }
+  const op = await db.get<ProviderOperation>(hostedOperationPath(accountId, operationId));
+  expect(op?.state).toBe("settled");
+  expect(op?.actualMicros).toBe(3500);
+  expect(op?.accounting?.basis).toBe("provider_billed");
  });
 
  test("queries bounded interval for operations older than 24h (>24h)", async () => {

@@ -4,7 +4,7 @@ import { BudgetRepository } from "../src/hosted/budget-state.ts";
 import { FirestoreStateDatabase } from "../src/hosted/firestore-state.ts";
 import { MemoryStateDatabase } from "../src/hosted/memory-state.ts";
 import { emptyActionOperationIndex, hostedActionOperationIndexPath, OperationRepository, operationInputDigest, prepareActionOperationMembership, readActionOperationIndexInTransaction, verifyPreparedActionOperationMembershipInTransaction } from "../src/hosted/operation-state.ts";
-import type { OperationAuthority } from "../src/hosted/operation-state.ts";
+import type { OperationAuthority, VerifiedAccountingObservation } from "../src/hosted/operation-state.ts";
 import { ProductionRepository } from "../src/hosted/production-state.ts";
 import type { StateDatabase } from "../src/hosted/production-state.ts";
 
@@ -14,6 +14,7 @@ function cases(name: string, database: () => StateDatabase): void {
    const db = database(); const budget = new BudgetRepository(db, "account");
    let now = 1000; let dispatchAllowed = true; let actual = 40; let quotes = 0;
    let reviewBinding = operationInputDigest(["start", "end"]);
+   let customCost: ((evidence: string, kind: "result" | "not_submitted") => VerifiedAccountingObservation) | null = null;
    const authority: OperationAuthority = {
     quote: async (_tx, context) => {
      if (context.action.kind === "model_review" && context.inputBindingDigest !== reviewBinding) throw new Error("review binding stale");
@@ -23,7 +24,13 @@ function cases(name: string, database: () => StateDatabase): void {
      if (!dispatchAllowed) throw new Error("authority revoked");
      if (context.action.kind === "model_review" && context.operation.inputBindingDigest !== reviewBinding) throw new Error("review binding stale");
     },
-    cost: async (_tx, _operation, evidence, kind) => { if (evidence !== "verified") throw new Error("untrusted evidence"); return kind === "not_submitted" ? 0 : actual; },
+    cost: async (_tx, _operation, evidence, kind) => {
+     if (customCost) return customCost(evidence, kind);
+     if (evidence !== "verified") throw new Error("untrusted evidence");
+     return kind === "not_submitted"
+      ? { basis: "proven_not_submitted", micros: 0, evidenceDigest: evidence }
+      : { basis: "provider_billed", micros: actual, evidenceDigest: evidence };
+    },
    };
    const productions = new ProductionRepository(db, "account", { maxClockSkewMs: 0, clock: () => now });
    const operations = new OperationRepository(db, "account", { maxClockSkewMs: 0, clock: () => now, authority });
@@ -36,7 +43,7 @@ function cases(name: string, database: () => StateDatabase): void {
     if (!lease) throw new Error("claim failed");
     return { productionId: id, expectedRevision: 1, lease, logicalStepId: "shot/1/attempt/1", inputBindingDigest: operationInputDigest(["start", "end"]) };
    }
-   return { db, budget, productions, operations, create, setNow: (n: number) => { now = n; }, revoke: () => { dispatchAllowed = false; }, setReviewBinding: (value: string) => { reviewBinding = value; }, setActual: (n: number) => { actual = n; }, quotes: () => quotes };
+   return { db, budget, productions, operations, create, setNow: (n: number) => { now = n; }, revoke: () => { dispatchAllowed = false; }, setReviewBinding: (value: string) => { reviewBinding = value; }, setActual: (n: number) => { actual = n; }, setCost: (fn: (evidence: string, kind: "result" | "not_submitted") => VerifiedAccountingObservation) => { customCost = fn; }, quotes: () => quotes };
   }
   test("awaiting review permits only bound model-review operations", async () => {
    const s = await setup(1000, 1000);
@@ -118,7 +125,7 @@ function cases(name: string, database: () => StateDatabase): void {
     prepare: async () => { preparations++; return db.get("preparation/test"); },
     quote: async (tx, context) => { expect(context.preparedAuthority).toEqual(await tx.get("preparation/test")); return { provider: "kie.video", model: "model", credentialRevision: 1, requestDigest: "request", quoteDigest: "quote", maximumMicros: 10 }; },
     dispatch: async (tx, context) => { expect(context.preparedAuthority).toEqual(await tx.get("preparation/test")); },
-    cost: async () => 0,
+    cost: async () => ({ basis: "proven_not_submitted", micros: 0, evidenceDigest: "none" }),
    };
    const operations = new OperationRepository(db, "account", { maxClockSkewMs: 0, authority });
    const request = { productionId: "film", expectedRevision: 1, lease, logicalStepId: "shot", inputBindingDigest: "input" };
@@ -152,14 +159,14 @@ function cases(name: string, database: () => StateDatabase): void {
    const permit = await s.operations.authorizeDispatch({ ...request, operationId: op.operation.id });
    await s.operations.recordResultPendingCost(permit, "cas-result");
    expect((await s.operations.beginOperation(request)).disposition).toBe("held");
-   await expect(s.operations.recordResultAndSettle(permit, "cas-result", "untrusted")).rejects.toThrow("untrusted");
+   await expect(s.operations.recordResultAndAccount(permit, "cas-result", "untrusted")).rejects.toThrow("untrusted");
    expect((await s.budget.getAccountBudget())?.reservedMicros).toBe(60);
-   await s.operations.recordResultAndSettle(permit, "cas-result", "verified");
+   await s.operations.recordResultAndAccount(permit, "cas-result", "verified");
    const settledHead = await s.db.transaction((tx) => readActionOperationIndexInTransaction(tx, "account", "film", request.lease.actionId));
    expect(settledHead.stateCounts.settled).toBe(1); expect(settledHead.stateCounts.result_ready).toBe(0);
-   await s.operations.recordResultAndSettle(permit, "cas-result", "verified");
+   await s.operations.recordResultAndAccount(permit, "cas-result", "verified");
    expect((await s.db.transaction((tx) => readActionOperationIndexInTransaction(tx, "account", "film", request.lease.actionId))).revision).toBe(settledHead.revision);
-   await expect(s.operations.recordResultAndSettle(permit, "different", "verified")).rejects.toThrow("conflict");
+   await expect(s.operations.recordResultAndAccount(permit, "different", "verified")).rejects.toThrow("conflict");
    expect(await s.budget.getAccountBudget()).toEqual({ limitMicros: 100, reservedMicros: 0, spentMicros: 40, breached: false, revision: 2 });
    expect((await s.operations.beginOperation(request)).disposition).toBe("reuse");
   });
@@ -169,7 +176,7 @@ function cases(name: string, database: () => StateDatabase): void {
    const permit = await s.operations.authorizeDispatch({ ...request, operationId: first.operation.id });
    await s.productions.cancel("film", 1);
    await expect(s.operations.authorizeDispatch({ ...request, operationId: pending.operation.id })).rejects.toThrow("production");
-   await s.operations.recordAcknowledgement(permit, "job", "ack"); await s.operations.recordResultAndSettle(permit, "result", "verified");
+   await s.operations.recordAcknowledgement(permit, "job", "ack"); await s.operations.recordResultAndAccount(permit, "result", "verified");
    expect((await s.productions.getProduction("film"))?.status).toBe("cancelled");
    expect((await s.productions.getProduction("film"))?.revision).toBe(2);
    expect((await s.budget.getAccountBudget())?.reservedMicros).toBe(60);
@@ -191,9 +198,94 @@ function cases(name: string, database: () => StateDatabase): void {
    expect((await s.operations.beginOperation(request)).disposition).toBe("held");
    const other = await s.operations.beginOperation({ ...request, logicalStepId: "second" });
    const permit2 = await s.operations.authorizeDispatch({ ...request, operationId: other.operation.id });
-   s.setActual(61); await s.operations.recordResultAndSettle(permit2, "result", "verified");
+   s.setActual(61); await s.operations.recordResultAndAccount(permit2, "result", "verified");
    expect((await s.budget.getAccountBudget())?.breached).toBe(true); expect((await s.budget.getProductionBudget("film"))?.breached).toBe(true);
    await expect(s.operations.beginOperation({ ...request, logicalStepId: "third" })).rejects.toThrow("budget breached");
+  });
+  test("provisional metered operation consumes budget with actualMicros null and transitions to billed with delta", async () => {
+   const s = await setup(1000, 1000);
+   const request = await s.create("film");
+   const op = await s.operations.beginOperation(request);
+   const permit = await s.operations.authorizeDispatch({ ...request, operationId: op.operation.id });
+
+   // 1. Metered list price settlement
+   s.setCost((evidence) => ({ basis: "metered_list_price", micros: 35, evidenceDigest: evidence }));
+   await s.operations.recordResultAndAccount(permit, "result-1", "sha256:metered-evidence");
+   const settledOp = await s.operations.getOperation(op.operation.id);
+   expect(settledOp?.state).toBe("settled");
+   expect(settledOp?.actualMicros).toBeNull();
+   expect(settledOp?.costEvidenceDigest).toBe("sha256:metered-evidence");
+   expect(settledOp?.accounting).toEqual({
+    schema: 1,
+    basis: "metered_list_price",
+    provisionalMicros: 35,
+   });
+
+   const reservation = await s.budget.getReservation(op.operation.id);
+   expect(reservation?.status).toBe("settled");
+   expect(reservation?.actualMicros).toBeNull();
+   expect(reservation?.settlementEvidence).toBe("sha256:metered-evidence");
+   expect(reservation?.accounting).toEqual({
+    schema: 1,
+    basis: "metered_list_price",
+    provisionalMicros: 35,
+   });
+
+   const acctBudget = await s.budget.getAccountBudget();
+   expect(acctBudget?.spentMicros).toBe(35);
+   expect(acctBudget?.reservedMicros).toBe(0);
+   const indexRev1 = (await s.db.transaction((tx) => readActionOperationIndexInTransaction(tx, "account", "film", request.lease.actionId))).revision;
+
+   // 2. Idempotent replay: changes no counter, no reservation, no index revision
+   await s.operations.recordResultAndAccount(permit, "result-1", "sha256:metered-evidence");
+   expect((await s.budget.getAccountBudget())?.spentMicros).toBe(35);
+   expect((await s.db.transaction((tx) => readActionOperationIndexInTransaction(tx, "account", "film", request.lease.actionId))).revision).toBe(indexRev1);
+
+   // 3. Late bill replaces debit once: delta (B - M = 45 - 35 = 10)
+   s.setCost((evidence) => ({ basis: "provider_billed", micros: 45, evidenceDigest: evidence }));
+   await s.operations.recordResultAndAccount(permit, "result-1", "sha256:late-bill");
+
+   const billedOp = await s.operations.getOperation(op.operation.id);
+   expect(billedOp?.state).toBe("settled");
+   expect(billedOp?.actualMicros).toBe(45);
+   expect(billedOp?.costEvidenceDigest).toBe("sha256:late-bill");
+   expect(billedOp?.accounting).toEqual({
+    schema: 1,
+    basis: "provider_billed",
+    priorMetered: { micros: 35, evidenceDigest: "sha256:metered-evidence" },
+   });
+
+   const billedRes = await s.budget.getReservation(op.operation.id);
+   expect(billedRes?.actualMicros).toBe(45);
+   expect(billedRes?.settlementEvidence).toBe("sha256:late-bill");
+   expect(billedRes?.accounting).toEqual(billedOp?.accounting);
+
+   const billedAcct = await s.budget.getAccountBudget();
+   expect(billedAcct?.spentMicros).toBe(45);
+   // Index revision did not change on metered -> billed transition
+   expect((await s.db.transaction((tx) => readActionOperationIndexInTransaction(tx, "account", "film", request.lease.actionId))).revision).toBe(indexRev1);
+
+   // 4. Conflicting bill rejected
+   s.setCost((evidence) => ({ basis: "provider_billed", micros: 50, evidenceDigest: evidence }));
+   await expect(s.operations.recordResultAndAccount(permit, "result-1", "sha256:conflict-bill")).rejects.toThrow("billed accounting conflict");
+  });
+  test("recordResultAndAccount rejects when reservation does not match operation identity or basis mirror", async () => {
+   const s = await setup(1000, 1000);
+   const request = await s.create("film");
+   const op = await s.operations.beginOperation(request);
+   const permit = await s.operations.authorizeDispatch({ ...request, operationId: op.operation.id });
+
+   // Tamper with reservation to have mismatched basis
+   await s.db.transaction(async (tx) => {
+    const path = `hostedAccounts/account/reservations/${Buffer.from(op.operation.id, "utf8").toString("base64url")}`;
+    const res = await tx.get<{ actionId: string; productionId: string; maximumMicros: number; status: string; actualMicros: number | null; settlementEvidence: string | null; accounting?: unknown }>(path);
+    tx.set(path, { ...res!, accounting: { schema: 1, basis: "provider_billed", priorMetered: null } });
+   });
+
+   s.setCost((evidence) => ({ basis: "metered_list_price", micros: 35, evidenceDigest: evidence }));
+   await expect(
+    s.operations.recordResultAndAccount(permit, "result-1", "sha256:metered-evidence"),
+   ).rejects.toThrow();
   });
  });
 }
