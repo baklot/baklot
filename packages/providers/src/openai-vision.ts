@@ -52,6 +52,7 @@ export const OPENAI_REVIEW_DESCRIPTOR: ProviderDescriptor = {
  capability: "review",
  models: [
   "gpt-5.6-terra",
+  "gpt-5.4-mini-2026-03-17",
   "gpt-4o",
   "gpt-4o-mini",
   "openai-vision",
