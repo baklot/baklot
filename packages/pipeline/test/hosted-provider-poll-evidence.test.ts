@@ -19,7 +19,7 @@ describe("private provider poll evidence", () => {
    await productions.enqueue({ productionId: "film", expectedRevision: 0, nextStatus: "active", nextState: null, action: { id: "action", kind: "shot-generation", paid: false, payload: null } });
    await db.transaction(async (tx) => { const path = hostedActionOperationIndexPath(accountId, "action"); if (!await tx.get(path)) tx.create(path, emptyActionOperationIndex("film", "action")); });
    const lease = await productions.claim("film", "action", 1, "worker", "claim", 60_000); if (!lease) throw new Error("claim failed");
-   const operations = new OperationRepository(db, accountId, { maxClockSkewMs: 0, authority: { quote: async () => ({ provider: "kie.video", model: "model", credentialRevision: 1, requestDigest: "request", quoteDigest: "quote", maximumMicros: 50 }), dispatch: async () => { }, cost: async () => 0 } });
+   const operations = new OperationRepository(db, accountId, { maxClockSkewMs: 0, authority: { quote: async () => ({ provider: "kie.video", model: "model", credentialRevision: 1, requestDigest: "request", quoteDigest: "quote", maximumMicros: 50 }), dispatch: async () => { }, cost: async () => ({ basis: "proven_not_submitted", micros: 0, evidenceDigest: "none" }) } });
    const begun = await operations.beginOperation({ productionId: "film", expectedRevision: 1, lease, logicalStepId: "shot", inputBindingDigest: "binding" });
    const permit = await operations.authorizeDispatch({ operationId: begun.operation.id, productionId: "film", expectedRevision: 1, lease });
    await operations.recordAcknowledgement(permit, "job", "ack");
