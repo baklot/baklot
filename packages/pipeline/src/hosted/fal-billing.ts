@@ -279,6 +279,7 @@ export async function validatePostActionFalOperation(
    reservation.actualMicros !== operation.actualMicros ||
    reservation.settlementEvidence !== operation.costEvidenceDigest ||
    reservation.accounting?.schema !== 1 ||
+   !operation.accounting ||
    reservation.accounting.basis !== operation.accounting.basis
   ) {
    throw new StateConflict("reservation does not mirror billed operation");

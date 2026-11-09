@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { describe, expect, test } from "bun:test";
 import { MemoryStateDatabase } from "../src/hosted/memory-state.ts";
-import { BudgetRepository, reservationPath } from "../src/hosted/budget-state.ts";
+import { BudgetRepository, reservationPath, type Reservation } from "../src/hosted/budget-state.ts";
 import { ProductionRepository, hostedProductionPath, hostedActionPath, type Action, type Production, type StateTransaction } from "../src/hosted/production-state.ts";
 import { emptyActionOperationIndex, hostedActionOperationIndexPath, OperationRepository, hostedOperationPath, operationTransportDigest, type ProviderOperation } from "../src/hosted/operation-state.ts";
 import { reconcileHostedFalBilling, reconcileHostedFalBillingForAction, validatePostActionFalOperation, verifyFalBillingCostInTransaction } from "../src/hosted/fal-billing.ts";
@@ -282,6 +282,7 @@ describe("Fal first-party billing reconciliation", () => {
   });
 
   expect(result.status).toBe("settled");
+  if (result.status !== "settled") throw new Error("not settled");
   expect(result.actualMicros).toBe(3500);
 
   const billedOp = await db.get<ProviderOperation>(hostedOperationPath(accountId, operationId));

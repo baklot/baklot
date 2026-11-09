@@ -382,8 +382,8 @@ export class OperationRepository {
     resultDigest,
     costEvidenceDigest: reservation.settlementEvidence,
     actualMicros: reservation.actualMicros,
-    accounting: reservation.accounting,
     state: "settled",
+    ...(reservation.accounting ? { accounting: reservation.accounting } : {}),
    } satisfies ProviderOperation);
    transitionCommit?.();
   });
@@ -410,7 +410,7 @@ export class OperationRepository {
     state: "not_submitted",
     actualMicros: reservation.actualMicros,
     costEvidenceDigest: reservation.settlementEvidence,
-    accounting: reservation.accounting,
+    ...(reservation.accounting ? { accounting: reservation.accounting } : {}),
    } satisfies ProviderOperation);
    transition();
   });
@@ -435,8 +435,8 @@ export class OperationRepository {
     ...operation,
     costEvidenceDigest: reservation.settlementEvidence,
     actualMicros: reservation.actualMicros,
-    accounting: reservation.accounting,
     state: "not_submitted",
+    ...(reservation.accounting ? { accounting: reservation.accounting } : {}),
    } satisfies ProviderOperation);
    transition();
   });
