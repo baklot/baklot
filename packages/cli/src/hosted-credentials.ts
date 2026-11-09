@@ -145,9 +145,11 @@ export function createHostedSettlementCredentialReader(options: HostedSettlement
  const valid = async (operationId: string, provider: string, revision: number): Promise<boolean> => state.transaction(async tx => {
   const operation = await tx.get<ProviderOperation>(hostedOperationPath(accountId, operationId));
   if (!operation || operation.id !== operationId || operation.provider !== provider || operation.credentialRevision !== revision) return false;
-  if (operation.state !== "result_ready" || !operation.dispatchConsumed || !operation.dispatchNonce || !operation.providerJobId || operation.actualMicros !== null || operation.costEvidenceDigest !== null) return false;
   const reservation = await tx.get<Reservation>(reservationPath(accountId, operationId));
-  if (!reservation || reservation.status !== "reserved" || reservation.maximumMicros !== operation.maximumMicros) return false;
+  if (!reservation || reservation.maximumMicros !== operation.maximumMicros) return false;
+  const isResultReady = operation.state === "result_ready" && !!operation.dispatchConsumed && !!operation.dispatchNonce && !!operation.providerJobId && operation.actualMicros === null && operation.costEvidenceDigest === null && reservation.status === "reserved";
+  const isMeteredSettled = operation.state === "settled" && operation.accounting?.schema === 1 && operation.accounting.basis === "metered_list_price" && !!operation.dispatchConsumed && !!operation.dispatchNonce && !!operation.providerJobId && operation.actualMicros === null && typeof operation.costEvidenceDigest === "string" && reservation.status === "settled" && reservation.actualMicros === null && reservation.accounting?.schema === 1 && reservation.accounting.basis === "metered_list_price";
+  if (!isResultReady && !isMeteredSettled) return false;
   const vaultProvider = providers[provider];
   if (!vaultProvider) return false;
   const credential = await tx.get<{ schema: number; state: string; revision: number }>(`providerCredentials/${hostedCredentialDocumentId(accountId, vaultProvider)}`);

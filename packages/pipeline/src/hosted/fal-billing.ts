@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { FetchImpl } from "../../../core/src/spend-authority.ts";
-import { OperationRepository, hostedOperationPath, operationInputDigest, type ProviderOperation } from "./operation-state.ts";
+import { OperationRepository, hostedOperationPath, operationInputDigest, type ProviderOperation, type VerifiedAccountingObservation } from "./operation-state.ts";
 import { prepareActionOperationMembership, hostedActionOperationIndexPath, type ActionOperationIndex } from "./operation-index.ts";
 import { reservationPath, type Reservation } from "./budget-state.ts";
 import { hostedAccountKey, hostedActionPath, hostedProductionPath, StateConflict, type Action, type Production, type StateDatabase, type StateTransaction } from "./production-state.ts";
@@ -56,6 +56,21 @@ function usdToMicros(value: unknown): number {
  if (micros < 0n || micros > BigInt(Number.MAX_SAFE_INTEGER)) throw new StateConflict("fal price overflow");
  return Number(micros);
 }
+function usdToExactNano(value: unknown): bigint | null {
+ if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return null;
+ if (value === 0) return 0n;
+ const match = value.toString().match(/^(\d+)(?:\.(\d+))?(?:e([+-]?\d+))?$/i);
+ if (!match) return null;
+ const fraction = match[2] ?? "", exponent = Number(match[3] ?? 0) + 9 - fraction.length;
+ if (!Number.isSafeInteger(exponent) || Math.abs(exponent) > 100) return null;
+ const integer = BigInt(match[1]! + fraction);
+ if (exponent >= 0) {
+  return integer * 10n ** BigInt(exponent);
+ }
+ const divisor = 10n ** BigInt(-exponent);
+ if (integer % divisor !== 0n) return null;
+ return integer / divisor;
+}
 
 function isJsonObject(value: unknown): value is Record<string, unknown> {
  return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -103,12 +118,17 @@ export interface PostActionV2ValidationSnapshot {
 }
 
 export async function validatePostActionFalOperation(
- getter: { get<T>(path: string): Promise<T | null> },
+ getter: { get<T>(path: string): Promise<T | null>; transaction?: StateDatabase["transaction"] },
  accountId: string,
  expectedProductionId: string,
  operationId: string,
  snapshot?: PostActionV2ValidationSnapshot
 ): Promise<{ operation: ProviderOperation }> {
+ if (typeof getter.transaction === "function") {
+  return getter.transaction((tx) =>
+   validatePostActionFalOperation(tx, accountId, expectedProductionId, operationId, snapshot),
+  );
+ }
  const markerDocId = createHash("sha256").update(JSON.stringify([accountId, expectedProductionId])).digest("hex");
  const marker = await getter.get<{
   accountId?: string;
@@ -130,7 +150,7 @@ export async function validatePostActionFalOperation(
   throw new StateConflict("hosted production invalid or not outbox-v2");
  }
 
- const operation = await getter.get<ProviderOperation>(hostedOperationPath(accountId, operationId));
+ let operation = await getter.get<ProviderOperation>(hostedOperationPath(accountId, operationId));
  if (!operation || operation.id !== operationId || operation.productionId !== expectedProductionId) {
   throw new StateConflict("hosted operation not found or production mismatch");
  }
@@ -144,11 +164,11 @@ export async function validatePostActionFalOperation(
  if (!operation.dispatchConsumed || !operation.dispatchNonce || !operation.providerJobId || !operation.resultDigest) {
   throw new StateConflict("operation dispatch incomplete or missing digests");
  }
- if (operation.actualMicros !== null || operation.costEvidenceDigest !== null) {
-  throw new StateConflict("operation unsettled cost fields must be null");
- }
- if (operation.state !== "result_ready") {
-  throw new StateConflict(`operation state is not result_ready: ${operation.state}`);
+ const isResultReady = operation.state === "result_ready" && operation.actualMicros === null && operation.costEvidenceDigest === null;
+ const isMetered = operation.state === "settled" && operation.accounting?.schema === 1 && operation.accounting.basis === "metered_list_price" && operation.actualMicros === null && typeof operation.costEvidenceDigest === "string";
+ const isBilledReplay = operation.state === "settled" && operation.accounting?.schema === 1 && (operation.accounting.basis === "provider_billed" || operation.accounting.basis === "operator_invoice") && typeof operation.actualMicros === "number" && typeof operation.costEvidenceDigest === "string";
+ if (!isResultReady && !isMetered && !isBilledReplay) {
+  throw new StateConflict(`operation state or accounting invalid for post-action validation: ${operation.state}`);
  }
 
  if (snapshot) {
@@ -200,12 +220,70 @@ export async function validatePostActionFalOperation(
   !reservation ||
   reservation.actionId !== operation.id ||
   reservation.productionId !== expectedProductionId ||
-  reservation.maximumMicros !== operation.maximumMicros ||
-  reservation.status !== "reserved" ||
-  reservation.actualMicros !== null ||
-  reservation.settlementEvidence !== null
+  reservation.maximumMicros !== operation.maximumMicros
  ) {
-  throw new StateConflict("reservation missing, mismatch or not in reserved state");
+  throw new StateConflict("reservation missing, mismatch or invalid");
+ }
+ if (
+  reservation.status === "settled" &&
+  reservation.accounting?.schema === 1 &&
+  (reservation.accounting.basis === "provider_billed" || reservation.accounting.basis === "operator_invoice") &&
+  operation.accounting?.basis !== reservation.accounting.basis
+ ) {
+  const refreshedOp = await getter.get<ProviderOperation>(hostedOperationPath(accountId, operationId));
+  if (refreshedOp && refreshedOp.accounting?.basis === reservation.accounting.basis) {
+   operation = refreshedOp;
+  }
+ }
+ const finalIsResultReady = operation.state === "result_ready" && operation.actualMicros === null && operation.costEvidenceDigest === null;
+ const finalIsMetered = operation.state === "settled" && operation.accounting?.schema === 1 && operation.accounting.basis === "metered_list_price" && operation.actualMicros === null && typeof operation.costEvidenceDigest === "string";
+ const finalIsBilled = operation.state === "settled" && operation.accounting?.schema === 1 && (operation.accounting.basis === "provider_billed" || operation.accounting.basis === "operator_invoice") && typeof operation.actualMicros === "number" && typeof operation.costEvidenceDigest === "string";
+ if (!finalIsResultReady && !finalIsMetered && !finalIsBilled) {
+  throw new StateConflict(`operation state or accounting invalid for post-action validation: ${operation.state}`);
+ }
+ if (snapshot) {
+  if (
+   operation.provider !== snapshot.provider ||
+   operation.model !== snapshot.model ||
+   operation.credentialRevision !== snapshot.credentialRevision ||
+   operation.dispatchNonce !== snapshot.dispatchNonce ||
+   operation.providerJobId !== snapshot.providerJobId ||
+   operation.resultDigest !== snapshot.resultDigest ||
+   operation.parentActionId !== snapshot.parentActionId ||
+   operation.productionId !== snapshot.productionId
+  ) {
+   throw new StateConflict("operation identity or binding changed during settlement");
+  }
+ }
+ if (finalIsResultReady) {
+  if (
+   reservation.status !== "reserved" ||
+   reservation.actualMicros !== null ||
+   reservation.settlementEvidence !== null
+  ) {
+   throw new StateConflict("reservation not in reserved state");
+  }
+ } else if (finalIsMetered) {
+  if (
+   reservation.status !== "settled" ||
+   reservation.actualMicros !== null ||
+   reservation.settlementEvidence !== operation.costEvidenceDigest ||
+   reservation.accounting?.schema !== 1 ||
+   reservation.accounting.basis !== "metered_list_price"
+  ) {
+   throw new StateConflict("reservation does not mirror metered operation");
+  }
+ } else {
+  if (
+   reservation.status !== "settled" ||
+   reservation.actualMicros !== operation.actualMicros ||
+   reservation.settlementEvidence !== operation.costEvidenceDigest ||
+   reservation.accounting?.schema !== 1 ||
+   !operation.accounting ||
+   reservation.accounting.basis !== operation.accounting.basis
+  ) {
+   throw new StateConflict("reservation does not mirror billed operation");
+  }
  }
 
  return { operation };
@@ -236,7 +314,7 @@ export async function reconcileHostedFalBilling(options: ReconcileHostedFalBilli
  if (!operation) {
   return { status: "held", operationId, reason: "operation_not_found" };
  }
- if (operation.state === "settled") {
+ if (operation.state === "settled" && operation.accounting?.basis !== "metered_list_price") {
   if (typeof operation.actualMicros !== "number" || !Number.isSafeInteger(operation.actualMicros) || operation.actualMicros < 0 || !operation.costEvidenceDigest) {
    return { status: "held", operationId: operation.id, reason: "settled_operation_missing_cost_evidence" };
   }
@@ -275,7 +353,10 @@ export async function reconcileHostedFalBilling(options: ReconcileHostedFalBilli
    return { status: "held", operationId, reason: error instanceof Error ? error.message : "validation_failed" };
   }
  }
- if (operation.state !== "result_ready") {
+ const isReconcilable =
+  operation.state === "result_ready" ||
+  (operation.state === "settled" && operation.accounting?.schema === 1 && operation.accounting.basis === "metered_list_price");
+ if (!isReconcilable) {
   return { status: "held", operationId: operation.id, reason: `operation_state_${operation.state}` };
  }
  if (operation.provider !== "fal.flux" && operation.provider !== "fal.video") {
@@ -393,14 +474,47 @@ export async function reconcileHostedFalBilling(options: ReconcileHostedFalBilli
 
  let actualMicros: number;
  let nanoUsd: number;
- if (typeof matchingEvent.cost_estimate_nano_usd === "number" && Number.isFinite(matchingEvent.cost_estimate_nano_usd) && matchingEvent.cost_estimate_nano_usd >= 0) {
-  nanoUsd = matchingEvent.cost_estimate_nano_usd;
-  actualMicros = Number((BigInt(Math.round(nanoUsd)) + 999n) / 1000n);
- } else if (typeof matchingEvent.cost_total === "number" && Number.isFinite(matchingEvent.cost_total) && matchingEvent.cost_total >= 0) {
-  actualMicros = usdToMicros(matchingEvent.cost_total);
-  nanoUsd = Math.round(matchingEvent.cost_total * 1_000_000_000);
- } else {
+ const nanoFieldPresent = matchingEvent.cost_estimate_nano_usd !== undefined && matchingEvent.cost_estimate_nano_usd !== null;
+ const totalFieldPresent = matchingEvent.cost_total !== undefined && matchingEvent.cost_total !== null;
+
+ if (!nanoFieldPresent && !totalFieldPresent) {
   return { status: "held", operationId: operation.id, reason: "invalid_fal_billing_cost" };
+ }
+
+ if (nanoFieldPresent) {
+  if (
+   typeof matchingEvent.cost_estimate_nano_usd !== "number" ||
+   !Number.isSafeInteger(matchingEvent.cost_estimate_nano_usd) ||
+   matchingEvent.cost_estimate_nano_usd < 0
+  ) {
+   return { status: "held", operationId: operation.id, reason: "invalid_fal_billing_cost" };
+  }
+ }
+
+ if (totalFieldPresent) {
+  if (
+   typeof matchingEvent.cost_total !== "number" ||
+   !Number.isFinite(matchingEvent.cost_total) ||
+   matchingEvent.cost_total < 0
+  ) {
+   return { status: "held", operationId: operation.id, reason: "invalid_fal_billing_cost" };
+  }
+ }
+
+ if (nanoFieldPresent && totalFieldPresent) {
+  const nanoInt = BigInt(matchingEvent.cost_estimate_nano_usd!);
+  const totalNanoInt = usdToExactNano(matchingEvent.cost_total!);
+  if (totalNanoInt === null || nanoInt !== totalNanoInt) {
+   return { status: "held", operationId: operation.id, reason: "fal_billing_cost_mismatch" };
+  }
+  nanoUsd = Number(nanoInt);
+  actualMicros = Number((nanoInt + 999n) / 1000n);
+ } else if (nanoFieldPresent) {
+  nanoUsd = matchingEvent.cost_estimate_nano_usd!;
+  actualMicros = Number((BigInt(nanoUsd) + 999n) / 1000n);
+ } else {
+  actualMicros = usdToMicros(matchingEvent.cost_total!);
+  nanoUsd = Number(usdToExactNano(matchingEvent.cost_total!) ?? BigInt(Math.round(matchingEvent.cost_total! * 1_000_000_000)));
  }
 
  const evidenceDigest = `sha256:${createHash("sha256").update(JSON.stringify(["fal-billing-event-v1", accountId, operation.id, operation.providerJobId, rawText])).digest("hex")}`;
@@ -440,16 +554,21 @@ export async function reconcileHostedFalBilling(options: ReconcileHostedFalBilli
   authority: {
    quote: async () => { throw new StateConflict("billing reconciliation cannot quote"); },
    dispatch: async () => { throw new StateConflict("billing reconciliation cannot dispatch"); },
-   cost: async (tx, op, d, kind) => {
+   cost: async (tx, op, d, kind): Promise<VerifiedAccountingObservation> => {
     if (options.expectedProductionId && snapshot) {
      await validatePostActionFalOperation(tx, accountId, options.expectedProductionId, op.id, snapshot);
     }
-    return verifyFalBillingCostInTransaction(tx, accountId, op, d, kind);
+    const micros = await verifyFalBillingCostInTransaction(tx, accountId, op, d, kind);
+    return {
+     basis: "provider_billed",
+     micros,
+     evidenceDigest: d,
+    };
    },
   },
  });
 
- await operations.recordResultAndSettle(
+ await operations.recordResultAndAccount(
   { operationId: operation.id, nonce: operation.dispatchNonce },
   operation.resultDigest,
   evidenceDigest

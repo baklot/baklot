@@ -1,5 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { accountBudgetPath, BudgetRepository, productionBudgetPath, reservationPath, type Budget, type Reservation } from "./budget-state.ts";
+import type { OperationAccounting, VerifiedAccountingObservation } from "./operation-accounting.ts";
+export type { OperationAccounting, VerifiedAccountingObservation };
 import { hostedAccountKey, hostedActionPath, hostedProductionPath, StateConflict } from "./production-state.ts";
 import type { Action, Json, Lease, Production, StateDatabase, StateTransaction } from "./production-state.ts";
 import { prepareOperationIndexAppend, prepareOperationIndexTransition, readActionOperationIndexInTransaction } from "./operation-index.ts";
@@ -69,6 +71,7 @@ export interface ProviderOperation extends TrustedQuote {
  indexOrdinal?: number;
  dispatchConsumed?: boolean;
  createdAtMs?: number;
+ accounting?: OperationAccounting;
 }
 export interface OperationContext { production: Production; action: Omit<Action, "payload" | "result"> & Partial<Pick<Action, "payload" | "result">>; lease: Lease; preparedAuthority?: unknown }
 export interface OperationAuthority {
@@ -84,7 +87,7 @@ export interface OperationAuthority {
   * model-review replay. */
  dispatch(tx: StateTransaction, context: OperationContext & { operation: ProviderOperation; phase?: "dispatch" | "poll" | "replay" }): Promise<void>;
  /** Verify final provider billing evidence or authoritative non-submission evidence. */
- cost(tx: StateTransaction, operation: ProviderOperation, evidenceDigest: string, kind: "result" | "not_submitted"): Promise<number>;
+ cost(tx: StateTransaction, operation: ProviderOperation, evidenceDigest: string, kind: "result" | "not_submitted"): Promise<VerifiedAccountingObservation>;
 }
 export interface OperationOptions { maxClockSkewMs: number; clock?: () => number; authority: OperationAuthority }
 export interface BeginOperationRequest { productionId: string; expectedRevision: number; lease: Lease; logicalStepId: string; inputBindingDigest: string }
@@ -240,7 +243,7 @@ export class OperationRepository {
    const append = await prepareOperationIndexAppend(tx, this.accountId, index, id);
    const quote = await this.options.authority.quote(tx, { ...context, logicalStepId: request.logicalStepId, inputBindingDigest: request.inputBindingDigest });
    quoteValid(quote);
-   const operation: ProviderOperation = { ...quote, id, productionId: request.productionId, parentActionId: context.action.id, logicalStepId: request.logicalStepId, inputBindingDigest: request.inputBindingDigest, indexOrdinal: append.ordinal, state: "reserved", dispatchNonce: null, providerJobId: null, acknowledgementDigest: null, resultDigest: null, costEvidenceDigest: null, actualMicros: null, createdAtMs: this.now() };
+   const operation: ProviderOperation = { ...quote, id, productionId: request.productionId, parentActionId: context.action.id, logicalStepId: request.logicalStepId, inputBindingDigest: request.inputBindingDigest, indexOrdinal: append.ordinal, state: "reserved", dispatchNonce: null, providerJobId: null, acknowledgementDigest: null, resultDigest: null, costEvidenceDigest: null, actualMicros: null, createdAtMs: this.now(), accounting: { schema: 1, basis: "pending" } };
    if (operation.estimateConsent) {
     if (operation.quoteKind !== "estimate") throw new StateConflict("estimate consent requires estimate quoteKind");
     const valid = isReviewEstimateConsent(operation.estimateConsent)
@@ -350,20 +353,39 @@ export class OperationRepository {
    transition();
   });
  }
- async recordResultAndSettle(permit: DispatchPermit, resultDigest: string, costEvidenceDigest: string): Promise<void> {
+ async recordResultAndAccount(permit: DispatchPermit, resultDigest: string, costEvidenceDigest: string): Promise<void> {
   required(resultDigest, "result digest"); required(costEvidenceDigest, "cost evidence digest");
   await this.db.transaction(async (tx) => {
    const operation = await this.observation(tx, permit);
-   if (operation.state === "settled") {
-    if (operation.resultDigest !== resultDigest || operation.costEvidenceDigest !== costEvidenceDigest) throw new StateConflict("settlement conflict");
+   if (operation.resultDigest !== null && operation.resultDigest !== resultDigest) throw new StateConflict("operation result conflict");
+   if (operation.state !== "settled" && !["dispatching", "acknowledged", "unknown", "result_ready"].includes(operation.state)) {
+    throw new StateConflict("operation cannot record result");
+   }
+   const observation = await this.options.authority.cost(tx, operation, costEvidenceDigest, "result");
+   if (observation.evidenceDigest !== costEvidenceDigest) throw new StateConflict("cost evidence digest mismatch");
+   let transitionCommit: (() => void) | undefined;
+   if (operation.state !== "settled") {
+    const transition = await prepareOperationIndexTransition(tx, this.accountId, operation, "settled");
+    transitionCommit = transition;
+   }
+   const reservation = await this.budget.accountInTransaction(tx, operation.id, observation, operation);
+   if (
+    operation.state === "settled" &&
+    operation.costEvidenceDigest === reservation.settlementEvidence &&
+    operation.actualMicros === reservation.actualMicros &&
+    JSON.stringify(operation.accounting) === JSON.stringify(reservation.accounting)
+   ) {
     return;
    }
-   if (!["dispatching", "acknowledged", "unknown", "result_ready"].includes(operation.state) || (operation.resultDigest !== null && operation.resultDigest !== resultDigest)) throw new StateConflict("operation result conflict");
-   const transition = await prepareOperationIndexTransition(tx, this.accountId, operation, "settled");
-   const actualMicros = await this.options.authority.cost(tx, operation, costEvidenceDigest, "result");
-   await this.budget.settleInTransaction(tx, operation.id, actualMicros, costEvidenceDigest);
-   tx.set(hostedOperationPath(this.accountId, operation.id), { ...operation, resultDigest, costEvidenceDigest, actualMicros, state: "settled" } satisfies ProviderOperation);
-   transition();
+   tx.set(hostedOperationPath(this.accountId, operation.id), {
+    ...operation,
+    resultDigest,
+    costEvidenceDigest: reservation.settlementEvidence,
+    actualMicros: reservation.actualMicros,
+    state: "settled",
+    ...(reservation.accounting ? { accounting: reservation.accounting } : {}),
+   } satisfies ProviderOperation);
+   transitionCommit?.();
   });
  }
  /** A never-authorized operation is known not to have been submitted. Racing
@@ -377,8 +399,19 @@ export class OperationRepository {
    if (operation.state === "not_submitted" && operation.costEvidenceDigest === evidence) return;
    if (operation.state !== "reserved" || operation.dispatchNonce !== null) throw new StateConflict("operation already dispatched");
    const transition = await prepareOperationIndexTransition(tx, this.accountId, operation, "not_submitted");
-   await this.budget.settleInTransaction(tx, operation.id, 0, evidence);
-   tx.set(path, { ...operation, state: "not_submitted", actualMicros: 0, costEvidenceDigest: evidence } satisfies ProviderOperation);
+   const observation: VerifiedAccountingObservation = {
+    basis: "proven_not_submitted",
+    micros: 0,
+    evidenceDigest: evidence,
+   };
+   const reservation = await this.budget.accountInTransaction(tx, operation.id, observation, operation);
+   tx.set(path, {
+    ...operation,
+    state: "not_submitted",
+    actualMicros: reservation.actualMicros,
+    costEvidenceDigest: reservation.settlementEvidence,
+    ...(reservation.accounting ? { accounting: reservation.accounting } : {}),
+   } satisfies ProviderOperation);
    transition();
   });
  }
@@ -394,10 +427,17 @@ export class OperationRepository {
    }
    if (!["dispatching", "unknown"].includes(operation.state)) throw new StateConflict("operation cannot be reconciled as not submitted");
    const transition = await prepareOperationIndexTransition(tx, this.accountId, operation, "not_submitted");
-   const actualMicros = await this.options.authority.cost(tx, operation, evidenceDigest, "not_submitted");
-   if (actualMicros !== 0) throw new StateConflict("non-submission must have zero cost");
-   await this.budget.settleInTransaction(tx, operation.id, 0, evidenceDigest);
-   tx.set(hostedOperationPath(this.accountId, operation.id), { ...operation, costEvidenceDigest: evidenceDigest, actualMicros: 0, state: "not_submitted" } satisfies ProviderOperation);
+   const observation = await this.options.authority.cost(tx, operation, evidenceDigest, "not_submitted");
+   if (observation.basis !== "proven_not_submitted" || observation.micros !== 0) throw new StateConflict("non-submission must have zero cost");
+   if (observation.evidenceDigest !== evidenceDigest) throw new StateConflict("non-submission evidence digest mismatch");
+   const reservation = await this.budget.accountInTransaction(tx, operation.id, observation, operation);
+   tx.set(hostedOperationPath(this.accountId, operation.id), {
+    ...operation,
+    costEvidenceDigest: reservation.settlementEvidence,
+    actualMicros: reservation.actualMicros,
+    state: "not_submitted",
+    ...(reservation.accounting ? { accounting: reservation.accounting } : {}),
+   } satisfies ProviderOperation);
    transition();
   });
  }
