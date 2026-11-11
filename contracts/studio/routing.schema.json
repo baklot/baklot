@@ -1,0 +1,231 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backlot.local/contracts/studio/routing.schema.json",
+  "title": "Routing record",
+  "description": "A routing record says which models are permitted for an operation class or for one shot (09-providers-cost section 4). It is not a contract document: changing it voids no decision. An operation records the routing revision it was admitted under.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "scope",
+    "rules"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "scope": {
+      "description": "A class record covers every operation of one class in the production. A shot record overrides the class record for that shot's still and video (routing/class/<operationClass> and routing/shot/<shotId>, SD7).",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "operationClass"
+          ],
+          "properties": {
+            "kind": {
+              "const": "class"
+            },
+            "operationClass": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/operationClass"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "shotId"
+          ],
+          "properties": {
+            "kind": {
+              "const": "shot"
+            },
+            "shotId": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/localId"
+            }
+          }
+        }
+      ]
+    },
+    "rules": {
+      "description": "For a class record, one rule. For a shot record, rules keyed by shot-still, shot-video or lip-sync (see the allOf below)."
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "type": "object",
+        "required": [
+          "scope"
+        ],
+        "properties": {
+          "scope": {
+            "type": "object",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "const": "class"
+              }
+            },
+            "additionalProperties": true,
+            "description": "Tests for a class scope."
+          }
+        }
+      },
+      "then": {
+        "type": "object",
+        "properties": {
+          "rules": {
+            "$ref": "https://backlot.local/contracts/studio/routing.schema.json#/$defs/rule"
+          }
+        },
+        "additionalProperties": true,
+        "description": "A class record holds a single rule."
+      },
+      "else": {
+        "type": "object",
+        "properties": {
+          "rules": {
+            "$ref": "https://backlot.local/contracts/studio/routing.schema.json#/$defs/shotRules"
+          }
+        },
+        "additionalProperties": true,
+        "description": "A shot record holds rules keyed by shot-still, shot-video or lip-sync."
+      }
+    }
+  ],
+  "$defs": {
+    "shotRules": {
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "properties": {
+        "shot-still": {
+          "$ref": "https://backlot.local/contracts/studio/routing.schema.json#/$defs/rule"
+        },
+        "shot-video": {
+          "$ref": "https://backlot.local/contracts/studio/routing.schema.json#/$defs/rule"
+        },
+        "lip-sync": {
+          "$ref": "https://backlot.local/contracts/studio/routing.schema.json#/$defs/rule"
+        }
+      }
+    },
+    "weights": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "The balanced-mode weights between price and quality. Their shape is open. Required when mode is balanced.",
+      "x-finding": {
+        "ref": "docs/plans/studio-application/09-providers-cost.md (section 6) and docs/plans/studio-application/15-open-findings.md (section 4)",
+        "status": "open",
+        "note": "The shape of the balanced-mode weights is not specified, so this admits any object."
+      }
+    },
+    "rule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "permitted",
+        "mode",
+        "fallback",
+        "estimates"
+      ],
+      "properties": {
+        "permitted": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "description": "The models this scope may use, at least one. Eligibility (prohibitions, capabilities, licence, deprecation, credential, quote, caps) is applied after this list (09-providers-cost section 5).",
+          "items": {
+            "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/modelRef"
+          }
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "pinned",
+            "cheapest_eligible",
+            "best_quality_eligible",
+            "balanced",
+            "comparison_run"
+          ]
+        },
+        "fallback": {
+          "type": "boolean",
+          "description": "Whether the next eligible candidate may be used, and only when the chosen one was proven not submitted (09-providers-cost section 6)."
+        },
+        "estimates": {
+          "type": "boolean",
+          "description": "Whether estimated quotes are allowed for this scope, with an explicit consent record (09-providers-cost section 7)."
+        },
+        "pin": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/modelRef",
+          "description": "Required when mode is pinned. The pin must be one of permitted. JSON Schema cannot express that membership, so the zod mirror checks it."
+        },
+        "weights": {
+          "$ref": "https://backlot.local/contracts/studio/routing.schema.json#/$defs/weights"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "type": "object",
+            "required": [
+              "mode"
+            ],
+            "properties": {
+              "mode": {
+                "const": "pinned"
+              }
+            }
+          },
+          "then": {
+            "type": "object",
+            "required": [
+              "pin"
+            ],
+            "properties": {
+              "pin": {
+                "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/modelRef"
+              }
+            },
+            "additionalProperties": true,
+            "description": "A pinned rule names its model."
+          }
+        },
+        {
+          "if": {
+            "type": "object",
+            "required": [
+              "mode"
+            ],
+            "properties": {
+              "mode": {
+                "const": "balanced"
+              }
+            }
+          },
+          "then": {
+            "type": "object",
+            "required": [
+              "weights"
+            ],
+            "properties": {
+              "weights": {
+                "$ref": "https://backlot.local/contracts/studio/routing.schema.json#/$defs/weights"
+              }
+            },
+            "additionalProperties": true,
+            "description": "A balanced rule carries its weights."
+          }
+        }
+      ]
+    }
+  }
+}

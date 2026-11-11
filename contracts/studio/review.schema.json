@@ -1,0 +1,976 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backlot.local/contracts/studio/review.schema.json",
+  "title": "Review version, decision, challenge and comment",
+  "description": "A review version is immutable and bound to exact digests (02-contracts section 7.4, 08-review sections 2 and 4). Its stage sets the decisions it can carry. A decision belongs to one version; a batch round of shot stills is one version with a per-shot decision vector signed by one challenge. Comments are records of their own.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "productionId",
+    "stage",
+    "subject",
+    "version",
+    "binding",
+    "eligibleReviewersByRole",
+    "viewingDigests",
+    "workingDocumentsShown",
+    "policySnapshotVersion",
+    "createdAt"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "productionId": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/productionId"
+    },
+    "stage": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/humanStage"
+    },
+    "subject": {
+      "$ref": "https://backlot.local/contracts/studio/review.schema.json#/$defs/subject"
+    },
+    "version": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger"
+    },
+    "binding": {
+      "$ref": "https://backlot.local/contracts/studio/review.schema.json#/$defs/binding"
+    },
+    "eligibleReviewersByRole": {
+      "type": "object",
+      "description": "The reviewers who may decide this stage and subject, read from the policy snapshot when the version was opened. Keys are roles; values are person principals only.",
+      "propertyNames": {
+        "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/role"
+      },
+      "additionalProperties": {
+        "type": "array",
+        "uniqueItems": true,
+        "items": {
+          "$ref": "https://backlot.local/contracts/studio/review.schema.json#/$defs/reviewer"
+        }
+      }
+    },
+    "viewingDigests": {
+      "type": "array",
+      "uniqueItems": true,
+      "description": "The digests of the proxies or windows a reviewer watched. Playback is separate from binding (02-contracts section 7.5).",
+      "items": {
+        "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+      }
+    },
+    "workingDocumentsShown": {
+      "type": "array",
+      "uniqueItems": true,
+      "description": "The working-document revisions shown to reviewers when the version was opened (08-review section 2).",
+      "items": {
+        "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/artifactRef"
+      }
+    },
+    "policySnapshotVersion": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger"
+    },
+    "createdAt": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/timestamp"
+    },
+    "round": {
+      "$ref": "https://backlot.local/contracts/studio/review.schema.json#/$defs/round"
+    },
+    "imported": {
+      "const": true,
+      "x-finding": {
+        "ref": "docs/plans/studio-application/08-review.md (section 2) and 03-station-map section 7",
+        "status": "open",
+        "note": "The spec names an imported flag for versions built from imported artifacts but gives it no shape; the schema admits only the flag set to true."
+      }
+    }
+  },
+  "x-finding": {
+    "ref": "docs/plans/studio-application/02-contracts.md (sections 4.3 and 7.4) and 08-review.md (section 6)",
+    "status": "open",
+    "note": "The subject of a round of shot stills is not stated. Section 4.3 gives the shot for a still, and section 7.4 gives one version for a batch of shots, so a round version admits the production subject here."
+  },
+  "allOf": [
+    {
+      "if": {
+        "type": "object",
+        "required": [
+          "stage"
+        ],
+        "properties": {
+          "stage": {
+            "const": "escalation"
+          }
+        }
+      },
+      "then": {
+        "type": "object",
+        "required": [
+          "subject"
+        ],
+        "properties": {
+          "subject": {
+            "type": "object",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "const": "shot"
+              }
+            },
+            "additionalProperties": true,
+            "description": "A shot escalation is bound to a shot."
+          }
+        },
+        "additionalProperties": true,
+        "description": "An escalation version is for a shot (03-station-map section 4.6, 0015 D6)."
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "required": [
+          "stage"
+        ],
+        "properties": {
+          "stage": {
+            "enum": [
+              "board",
+              "plan",
+              "screening",
+              "cut",
+              "package"
+            ]
+          }
+        }
+      },
+      "then": {
+        "type": "object",
+        "required": [
+          "subject"
+        ],
+        "properties": {
+          "subject": {
+            "type": "object",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "const": "production"
+              }
+            },
+            "additionalProperties": true,
+            "description": "Greenlight, screening, cut lock and release are decided on the production (02-contracts section 4.3)."
+          }
+        },
+        "additionalProperties": true,
+        "description": "A production-level stage is bound to the production."
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "required": [
+          "round"
+        ],
+        "properties": {
+          "round": {
+            "$ref": "https://backlot.local/contracts/studio/review.schema.json#/$defs/round"
+          }
+        }
+      },
+      "then": {
+        "type": "object",
+        "required": [
+          "stage"
+        ],
+        "properties": {
+          "stage": {
+            "const": "still"
+          }
+        },
+        "additionalProperties": true,
+        "description": "A round of shot stills is a still-stage version (0015 D3)."
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "required": [
+          "stage"
+        ],
+        "properties": {
+          "stage": {
+            "const": "still"
+          }
+        },
+        "not": {
+          "type": "object",
+          "required": [
+            "round"
+          ],
+          "properties": {
+            "round": {
+              "$ref": "https://backlot.local/contracts/studio/review.schema.json#/$defs/round"
+            }
+          },
+          "additionalProperties": true,
+          "description": "Tests for a round."
+        }
+      },
+      "then": {
+        "type": "object",
+        "required": [
+          "subject"
+        ],
+        "properties": {
+          "subject": {
+            "type": "object",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "const": "shot"
+              }
+            },
+            "additionalProperties": true,
+            "description": "A single-shot still version is bound to its shot (02-contracts section 4.3)."
+          }
+        },
+        "additionalProperties": true,
+        "description": "A still version without a round is for one shot."
+      }
+    }
+  ],
+  "$defs": {
+    "subject": {
+      "description": "The production for production-level stages, or one shot.",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "const": "production"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "shotId"
+          ],
+          "properties": {
+            "kind": {
+              "const": "shot"
+            },
+            "shotId": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/localId"
+            }
+          }
+        }
+      ]
+    },
+    "binding": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The six digests of 02-contracts section 8.1, under their hosted names. canonVersion is part of inputDigest, and the bytes judged are artifactDigest.",
+      "required": [
+        "artifactDigest",
+        "inputDigest",
+        "rubricDigest",
+        "configDigest",
+        "controlDigest",
+        "implementationDigest"
+      ],
+      "properties": {
+        "artifactDigest": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+        },
+        "inputDigest": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+        },
+        "rubricDigest": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+        },
+        "configDigest": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+        },
+        "controlDigest": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+        },
+        "implementationDigest": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+        }
+      }
+    },
+    "reviewer": {
+      "description": "A reviewer, and so any decider, is a person.",
+      "allOf": [
+        {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/principal"
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "const": "person"
+            }
+          },
+          "additionalProperties": true,
+          "description": "A model or a connected agent never holds a decision (08-review section 3.7)."
+        }
+      ]
+    },
+    "round": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "items"
+      ],
+      "description": "A batch of still decisions. The version's binding.artifactDigest is the digest of this sorted set of (shotId, stillDigest, contractDigest, canonRefsDigest).",
+      "properties": {
+        "items": {
+          "type": "array",
+          "minItems": 1,
+          "description": "One item per shot whose still is decided in this round. Items are sorted by shotId and unique by shotId, a cross-item invariant the zod mirror enforces.",
+          "items": {
+            "$ref": "https://backlot.local/contracts/studio/review.schema.json#/$defs/roundItem"
+          }
+        }
+      }
+    },
+    "roundItem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "shotId",
+        "stillDigest",
+        "contractDigest",
+        "canonRefsDigest"
+      ],
+      "properties": {
+        "shotId": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/localId"
+        },
+        "stillDigest": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+        },
+        "contractDigest": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+        },
+        "canonRefsDigest": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+        }
+      }
+    },
+    "decision": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "A human decision on one review version (02-contracts section 7.4). Its challengeId names the passkey challenge that signed it. Each shot in a batch gets its own decision record that carries the batch's challengeId.",
+      "required": [
+        "schemaVersion",
+        "id",
+        "version",
+        "digests",
+        "actor",
+        "createdAt",
+        "committedSequence",
+        "subject",
+        "stage",
+        "policySnapshotVersion",
+        "eligibilityAtDecision",
+        "credentialId",
+        "challengeId"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 1
+        },
+        "id": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/recordId"
+        },
+        "version": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger"
+        },
+        "digests": {
+          "$ref": "https://backlot.local/contracts/studio/review.schema.json#/$defs/binding"
+        },
+        "actor": {
+          "$ref": "https://backlot.local/contracts/studio/review.schema.json#/$defs/reviewer"
+        },
+        "createdAt": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/timestamp"
+        },
+        "committedSequence": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger"
+        },
+        "subject": {
+          "$ref": "https://backlot.local/contracts/studio/review.schema.json#/$defs/subject"
+        },
+        "stage": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/humanStage"
+        },
+        "policySnapshotVersion": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger"
+        },
+        "eligibilityAtDecision": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "role",
+            "scope",
+            "grantedAt"
+          ],
+          "properties": {
+            "role": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/role"
+            },
+            "scope": {
+              "type": "string",
+              "enum": [
+                "account",
+                "production"
+              ]
+            },
+            "grantedAt": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/timestamp"
+            }
+          },
+          "x-finding": {
+            "ref": "docs/plans/studio-application/02-contracts.md (section 7.4)",
+            "status": "closed_by_schema",
+            "note": "The deciding person's role, the scope of the membership they decided under, and when it was granted, so a decision binds eligibility at decision time (02-contracts section 4.5)."
+          }
+        },
+        "credentialId": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString",
+          "x-finding": {
+            "ref": "docs/plans/studio-application/02-contracts.md (section 7.4)",
+            "status": "open",
+            "note": "The passkey credential identifier is named but its format is not specified, so the schema admits any non-empty string."
+          }
+        },
+        "challengeId": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/recordId"
+        },
+        "decision": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/decisionValue"
+        },
+        "reason": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString",
+          "description": "Required when the decision is reject."
+        },
+        "outcome": {
+          "$ref": "https://backlot.local/contracts/studio/review.schema.json#/$defs/outcome"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "type": "object",
+            "required": [
+              "stage"
+            ],
+            "properties": {
+              "stage": {
+                "const": "escalation"
+              }
+            }
+          },
+          "then": {
+            "type": "object",
+            "required": [
+              "outcome"
+            ],
+            "properties": {
+              "outcome": {
+                "$ref": "https://backlot.local/contracts/studio/review.schema.json#/$defs/outcome"
+              },
+              "decision": {
+                "not": {}
+              },
+              "reason": {
+                "not": {}
+              }
+            },
+            "additionalProperties": true,
+            "description": "An escalation decision carries an outcome and no approve or reject."
+          },
+          "else": {
+            "type": "object",
+            "required": [
+              "decision"
+            ],
+            "properties": {
+              "decision": {
+                "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/decisionValue"
+              },
+              "outcome": {
+                "not": {}
+              }
+            },
+            "additionalProperties": true,
+            "description": "Every other stage carries decision and no outcome."
+          }
+        },
+        {
+          "if": {
+            "type": "object",
+            "required": [
+              "decision"
+            ],
+            "properties": {
+              "decision": {
+                "const": "reject"
+              }
+            }
+          },
+          "then": {
+            "type": "object",
+            "required": [
+              "reason"
+            ],
+            "properties": {
+              "reason": {
+                "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+              }
+            },
+            "additionalProperties": true,
+            "description": "A reject carries its reason."
+          }
+        }
+      ]
+    },
+    "outcome": {
+      "description": "The escalation outcome. Exactly one of three kinds, and no approve or reject (0015 D6).",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "substitution"
+          ],
+          "properties": {
+            "kind": {
+              "const": "execute_substitution"
+            },
+            "substitution": {
+              "type": "string",
+              "enum": [
+                "same_family",
+                "alternate_model",
+                "still_frame",
+                "stock"
+              ],
+              "x-finding": {
+                "ref": "docs/plans/studio-application/03-station-map.md (section 4.6) and the SD1 conflict in phase-b/DISPATCH.md (section 3.8)",
+                "status": "open",
+                "note": "Section 4.6 lists same_family and alternate_model as substitutions, while plan v3 limits permittedSubstitutions to still_frame, stock and human_escalation. This set follows section 4.6 until the conflict is decided."
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "const": "amend_contract"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "const": "stop_shot"
+            }
+          }
+        }
+      ]
+    },
+    "vectorItem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "shotId",
+        "decision"
+      ],
+      "properties": {
+        "shotId": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/localId"
+        },
+        "decision": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/decisionValue"
+        },
+        "reason": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+        }
+      },
+      "if": {
+        "type": "object",
+        "required": [
+          "decision"
+        ],
+        "properties": {
+          "decision": {
+            "const": "reject"
+          }
+        }
+      },
+      "then": {
+        "type": "object",
+        "required": [
+          "reason"
+        ],
+        "properties": {
+          "reason": {
+            "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+          }
+        },
+        "additionalProperties": true,
+        "description": "A reject in the vector carries its reason."
+      }
+    },
+    "challenge": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The signed payload of one passkey assertion: the stage, the version, the digests, and either one decision or a per-shot decision vector (02-contracts section 7.4).",
+      "required": [
+        "schemaVersion",
+        "id",
+        "stage",
+        "version",
+        "digests"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 1
+        },
+        "id": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/recordId"
+        },
+        "stage": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/humanStage"
+        },
+        "version": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger"
+        },
+        "digests": {
+          "$ref": "https://backlot.local/contracts/studio/review.schema.json#/$defs/binding"
+        },
+        "decision": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/decisionValue"
+        },
+        "vector": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "description": "One item per shot, sorted by shotId and unique by shotId (a cross-item invariant the zod mirror enforces).",
+          "items": {
+            "$ref": "https://backlot.local/contracts/studio/review.schema.json#/$defs/vectorItem"
+          }
+        }
+      },
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "decision"
+          ],
+          "properties": {
+            "decision": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/decisionValue"
+            }
+          },
+          "not": {
+            "type": "object",
+            "required": [
+              "vector"
+            ],
+            "properties": {
+              "vector": {
+                "type": "array"
+              }
+            },
+            "additionalProperties": true,
+            "description": "A challenge with one decision carries no vector."
+          },
+          "additionalProperties": true,
+          "description": "One decision."
+        },
+        {
+          "type": "object",
+          "required": [
+            "vector"
+          ],
+          "properties": {
+            "vector": {
+              "type": "array"
+            }
+          },
+          "not": {
+            "type": "object",
+            "required": [
+              "decision"
+            ],
+            "properties": {
+              "decision": {
+                "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/decisionValue"
+              }
+            },
+            "additionalProperties": true,
+            "description": "A challenge with a vector carries no single decision."
+          },
+          "additionalProperties": true,
+          "description": "A per-shot decision vector."
+        }
+      ],
+      "x-finding": {
+        "ref": "docs/plans/studio-application/02-contracts.md (section 7.4)",
+        "status": "open",
+        "note": "The signed payload for a shot escalation is not specified (its outcome is not a decision), so the schema admits only a decision or a vector."
+      }
+    },
+    "comment": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "A comment on a review version, anchored to a frame, time, region, line or object (08-review section 5). It is a record of its own, and it carries the digest of what it was made on.",
+      "required": [
+        "schemaVersion",
+        "id",
+        "version",
+        "author",
+        "body",
+        "anchor",
+        "madeOnDigest",
+        "createdAt"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 1
+        },
+        "id": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/recordId"
+        },
+        "version": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger"
+        },
+        "author": {
+          "$ref": "https://backlot.local/contracts/studio/review.schema.json#/$defs/reviewer"
+        },
+        "body": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000,
+          "description": "At most 2000 characters (08-review section 1)."
+        },
+        "anchor": {
+          "$ref": "https://backlot.local/contracts/studio/review.schema.json#/$defs/anchor"
+        },
+        "replyTo": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/recordId"
+        },
+        "madeOnDigest": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+        },
+        "createdAt": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/timestamp"
+        },
+        "resolution": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "by",
+            "at"
+          ],
+          "properties": {
+            "by": {
+              "$ref": "https://backlot.local/contracts/studio/review.schema.json#/$defs/reviewer"
+            },
+            "at": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/timestamp"
+            }
+          },
+          "x-finding": {
+            "ref": "docs/plans/studio-application/08-review.md (section 1)",
+            "status": "closed_by_schema",
+            "note": "A comment is resolved by its author or a resolution delegate, and the resolution records who and when. Reopening removes the resolution."
+          }
+        }
+      }
+    },
+    "anchor": {
+      "description": "Where a comment points (08-review section 5).",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "frame"
+          ],
+          "properties": {
+            "kind": {
+              "const": "frame"
+            },
+            "frame": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonNegativeInteger"
+            },
+            "sourceShotId": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/localId"
+            },
+            "sourceFrame": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonNegativeInteger"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "ms"
+          ],
+          "properties": {
+            "kind": {
+              "const": "time"
+            },
+            "ms": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonNegativeInteger"
+            },
+            "sourceCueId": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/localId"
+            },
+            "sourceShotId": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/localId"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "frame",
+            "x",
+            "y",
+            "width",
+            "height"
+          ],
+          "properties": {
+            "kind": {
+              "const": "region"
+            },
+            "frame": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonNegativeInteger"
+            },
+            "x": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1,
+              "description": "A normalized rectangle on the frame, with x and y from the top left."
+            },
+            "y": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "width": {
+              "type": "number",
+              "exclusiveMinimum": 0,
+              "maximum": 1
+            },
+            "height": {
+              "type": "number",
+              "exclusiveMinimum": 0,
+              "maximum": 1
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "artifactId",
+            "path",
+            "range",
+            "revision"
+          ],
+          "properties": {
+            "kind": {
+              "const": "line"
+            },
+            "artifactId": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/artifactId"
+            },
+            "path": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+            },
+            "range": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "from",
+                "to"
+              ],
+              "properties": {
+                "from": {
+                  "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonNegativeInteger"
+                },
+                "to": {
+                  "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonNegativeInteger"
+                }
+              },
+              "description": "A character range in the reviewed revision."
+            },
+            "revision": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "objectId",
+            "digest"
+          ],
+          "properties": {
+            "kind": {
+              "const": "object"
+            },
+            "objectId": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+            },
+            "digest": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+            }
+          }
+        }
+      ]
+    }
+  }
+}
