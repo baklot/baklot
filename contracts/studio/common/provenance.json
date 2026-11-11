@@ -1,0 +1,167 @@
+{
+  "schemaVersion": 1,
+  "fixtures": {
+    "invalid-artifact-ref-zero-revision.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/common.schema.json#/$defs/artifactRef"
+      ],
+      "assumptions": [
+        "One change from valid-artifact-ref.json: the revision is 0, below the positive integer minimum."
+      ],
+      "dropped": [],
+      "target": "#/$defs/artifactRef",
+      "rejects": {
+        "layer": "schema",
+        "instancePath": "/revision",
+        "keyword": "minimum"
+      }
+    },
+    "invalid-artifact-type-typo.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/common.schema.json#/$defs/artifactType"
+      ],
+      "assumptions": [
+        "One change from valid-artifact-type-script.json: the spelling is wrong."
+      ],
+      "dropped": [],
+      "target": "#/$defs/artifactType",
+      "rejects": {
+        "layer": "schema",
+        "instancePath": "",
+        "keyword": "enum"
+      }
+    },
+    "invalid-digest-uppercase.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/common.schema.json#/$defs/digest"
+      ],
+      "assumptions": [
+        "One change from valid-digest.json: the hex digits are uppercase."
+      ],
+      "dropped": [],
+      "target": "#/$defs/digest",
+      "rejects": {
+        "layer": "schema",
+        "instancePath": "",
+        "keyword": "pattern"
+      }
+    },
+    "invalid-local-id-slash.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/common.schema.json#/$defs/localId"
+      ],
+      "assumptions": [
+        "One change from valid-local-id.json: a slash is inserted, which a local id forbids."
+      ],
+      "dropped": [],
+      "target": "#/$defs/localId",
+      "rejects": {
+        "layer": "schema",
+        "instancePath": "",
+        "keyword": "pattern"
+      }
+    },
+    "invalid-principal-extra-key.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/common.schema.json#/$defs/principal"
+      ],
+      "assumptions": [
+        "One change from valid-principal-person.json: an email key is added, which a person principal may not carry (SD14)."
+      ],
+      "dropped": [],
+      "target": "#/$defs/principal",
+      "rejects": {
+        "layer": "schema",
+        "instancePath": "",
+        "keyword": "additionalProperties"
+      }
+    },
+    "invalid-transition-id-no-separator.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/common.schema.json#/$defs/transitionId"
+      ],
+      "assumptions": [
+        "One change from valid-transition-id.json: the tilde is removed."
+      ],
+      "dropped": [],
+      "target": "#/$defs/transitionId",
+      "rejects": {
+        "layer": "schema",
+        "instancePath": "",
+        "keyword": "pattern"
+      }
+    },
+    "valid-artifact-ref.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/common.schema.json#/$defs/artifactRef"
+      ],
+      "assumptions": [
+        "The artifact id, revision and digest are example values; the digest is the sha256 of the empty string."
+      ],
+      "dropped": [],
+      "target": "#/$defs/artifactRef"
+    },
+    "valid-artifact-type-script.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/common.schema.json#/$defs/artifactType"
+      ],
+      "assumptions": [
+        "script is one of the 45 artifact types of section 3.9."
+      ],
+      "dropped": [],
+      "target": "#/$defs/artifactType"
+    },
+    "valid-digest.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/common.schema.json#/$defs/digest"
+      ],
+      "assumptions": [
+        "The hex value is the sha256 of the empty string; no artifact supplies it."
+      ],
+      "dropped": [],
+      "target": "#/$defs/digest"
+    },
+    "valid-local-id.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/common.schema.json#/$defs/localId"
+      ],
+      "assumptions": [
+        "The value is a shot id in the episode's naming, used as an example."
+      ],
+      "dropped": [],
+      "target": "#/$defs/localId"
+    },
+    "valid-principal-person.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/common.schema.json#/$defs/principal"
+      ],
+      "assumptions": [
+        "The account id is an example value; its format is open (opaqueAccountId)."
+      ],
+      "dropped": [],
+      "target": "#/$defs/principal"
+    },
+    "valid-transition-id.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/common.schema.json#/$defs/transitionId"
+      ],
+      "assumptions": [
+        "The two ids are shots SH065 and SH066 of the episode, used as example values."
+      ],
+      "dropped": [],
+      "target": "#/$defs/transitionId"
+    }
+  }
+}
