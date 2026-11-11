@@ -1,0 +1,34 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backlot.local/contracts/studio/documents/directions.schema.json",
+  "title": "Creative directions",
+  "description": "The alternative approaches considered for the production and the one the Owner chose (station 02 section 6). A working document. The chosen alternative is set by a person's edit, never by a model (06 section 2.6).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "alternatives"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "alternatives": {
+      "type": "object",
+      "description": "Keyed by alternative id, a local id. The keys are unique by construction. Each alternative carries its text, and the chosen property names the chosen one.",
+      "propertyNames": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/localId" },
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["text"],
+        "properties": {
+          "text": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" }
+        }
+      }
+    },
+    "chosen": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/localId",
+      "description": "The id of the chosen alternative. Absent when no direction is chosen, which the station shows as an absence and not a status. Cross-item invariant, enforced by the zod mirror: when present it is a key of alternatives."
+    }
+  },
+  "x-finding": {
+    "ref": "stations/02-concept-and-premise.md, section 6 field 4",
+    "status": "open",
+    "note": "The foundation does not say whether a proposal may set the chosen field, or whether the server refuses such a proposal (O3)."
+  }
+}

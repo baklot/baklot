@@ -1,0 +1,55 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backlot.local/contracts/studio/documents/brief.schema.json",
+  "title": "Brief",
+  "description": "The brief states what the production is for (station 01 section 1; 02 section 3.4). It is a contract document: an edit after greenlight voids the greenlight. It carries no medium, because medium is set at commission and never changes (station 01 field 2).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "title", "purpose", "subject", "reason", "decision", "scope", "form", "story", "container"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "title": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString",
+      "x-finding": {
+        "ref": "docs/plans/studio-application/phase-b/DISPATCH.md, 4 B1",
+        "status": "closed_by_schema",
+        "note": "The stations name no brief title field; the schema makes it a required non-empty string."
+      }
+    },
+    "purpose": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString",
+      "description": "What the production is for, in the author's words (station 01 field 1)."
+    },
+    "subject": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString",
+      "description": "What the production is about (station 01 field 4, may touch the subject)."
+    },
+    "reason": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString",
+      "description": "The reason the production should exist (station 01 field 1)."
+    },
+    "decision": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString",
+      "description": "The decision the piece is meant to support (station 01 field 4)."
+    },
+    "scope": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString",
+      "description": "The stated scope of the production (station 01 field 4)."
+    },
+    "form": {
+      "type": "string",
+      "enum": ["film", "commercial", "episodic", "podcast"],
+      "description": "Profile fact: form (02 section 1)."
+    },
+    "story": {
+      "type": "string",
+      "enum": ["scripted fiction", "factual essay", "documentary", "interview"],
+      "description": "Profile fact: story (02 section 1)."
+    },
+    "container": {
+      "type": "string",
+      "enum": ["standalone", "campaign", "series", "episode"],
+      "description": "Profile fact: container (02 section 1)."
+    }
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "members": [
+    {
+      "role": "known_person",
+      "id": "guest",
+      "name": "Example guest",
+      "personId": "person-example-01",
+      "rightsRequired": {
+        "likeness": true,
+        "voice": true
+      }
+    }
+  ]
+}
