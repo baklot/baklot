@@ -167,9 +167,9 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
 
 /**
- * A write that may have landed. `object`, `seq` and `sha256` name the slot and the bytes this call tried to create.
- * `pending` never authorises a send. Resolve it with `view(pin)`. Absent means no object this call wrote can be in
- * the ledger.
+ * A write that may have landed. `object`, `seq` and `sha256` name the slot and bytes this call tried to create.
+ * `pending` never authorizes a send. Its absence does not prove that a transient or replaced object never existed.
+ * Resolve ambiguous outcomes with `view(pin)` and retain exposure until independently reconciled.
  */
 export interface DispatchPending {
   readonly object: string;
@@ -494,9 +494,8 @@ export class DispatchLedger {
    * Only an unavailable create may retry the same bytes after an empty readback. An unreadable slot is
    * OUTCOME_UNKNOWN, which never authorises a send.
    *
-   * Any refusal after a create that may have landed carries `pending`. A bucket that is missing on the first create
-   * carries none, because no object can have landed in it. A slot another writer holds carries none, because our
-   * bytes never landed there.
+   * A refusal after a create that may have landed carries `pending`. A conflicting slot is retried from a fresh
+   * snapshot; it does not establish whether a transient earlier write existed before the conflicting bytes.
    */
   private async writeExclusive(object: string, seq: number, bytes: Uint8Array): Promise<"created" | "present" | "lost"> {
     const pending: DispatchPending = { object, seq, sha256: sha256Hex(bytes) };
@@ -513,12 +512,14 @@ export class DispatchLedger {
           refuse("STORAGE_UNAVAILABLE", `bucket ${this.bucket} does not exist`, createError, mayHaveLanded ? pending : undefined);
         }
         mayHaveLanded = true;
-        const existing = await this.store
-          .readLive(this.bucket, object)
-          .catch((readError: unknown): never =>
-            refuse("OUTCOME_UNKNOWN", `write of ${object} is unknown: readback failed`, readError, pending),
-          );
-        if (existing !== null) return sameBytes(existing, bytes) ? "present" : "lost";
+        let existing: Uint8Array | null;
+        try {
+          existing = await this.store.readLive(this.bucket, object);
+          if (existing !== null && !(existing instanceof Uint8Array)) throw new TypeError("invalid readback bytes");
+          if (existing !== null) return sameBytes(existing, bytes) ? "present" : "lost";
+        } catch (readError) {
+          refuse("OUTCOME_UNKNOWN", `write of ${object} is unknown: readback failed`, readError, pending);
+        }
         if (failure !== "unavailable") {
           refuse(
             "OUTCOME_UNKNOWN",

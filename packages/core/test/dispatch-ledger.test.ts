@@ -1462,6 +1462,22 @@ describe("C: pending on claims", () => {
     expect((await ledger.claim(pin, claimRequest("k1"), ADMIT)).seq).toBe(1);
   });
 
+  it("refuses with pending when a store breaks its readback contract", async () => {
+    const implementations: DispatchLedgerStore["readLive"][] = [
+      () => { throw new Error("synchronous read failure"); },
+      (() => ({ invalid: true })) as unknown as DispatchLedgerStore["readLive"],
+    ];
+    for (const readLive of implementations) {
+      const { ledger, store, pin } = await enrolled();
+      store.createFailures.push(new DispatchLedgerStoreError("unavailable", "ambiguous create"));
+      store.readLive = readLive;
+      const refusal = await refusalOf(() => ledger.claim(pin, claimRequest("k1"), ADMIT));
+      expect(refusal.code).toBe("OUTCOME_UNKNOWN");
+      expect(refusal.pending?.seq).toBe(1);
+      expect(store.calls.create).toBe(2);
+    }
+  });
+
   it("C3: refusals before the create carry no pending, including the lost race of T5d", async () => {
     const { ledger, store, pin } = await enrolled();
 
