@@ -494,8 +494,8 @@ export class DispatchLedger {
    * Only an unavailable create may retry the same bytes after an empty readback. An unreadable slot is
    * OUTCOME_UNKNOWN, which never authorises a send.
    *
-   * A refusal after a create that may have landed carries `pending`. A conflicting slot is retried from a fresh
-   * snapshot; it does not establish whether a transient earlier write existed before the conflicting bytes.
+   * Indeterminate create and post-create refusals carry `pending`. A conflicting slot is retried from a fresh
+   * snapshot; absence of `pending` does not prove that an earlier transient write never existed.
    */
   private async writeExclusive(object: string, seq: number, bytes: Uint8Array): Promise<"created" | "present" | "lost"> {
     const pending: DispatchPending = { object, seq, sha256: sha256Hex(bytes) };
