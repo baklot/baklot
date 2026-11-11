@@ -1,0 +1,16 @@
+{
+  "artifactId": "brief",
+  "type": "brief",
+  "revision": 1,
+  "digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "parentRevision": null,
+  "baseDigest": null,
+  "schemaVersion": 1,
+  "createdAt": "2026-11-09T14:12:00Z",
+  "author": {
+    "kind": "person",
+    "accountId": "acct_jw"
+  },
+  "origin": "human_edit",
+  "summary": "First version of the brief."
+}

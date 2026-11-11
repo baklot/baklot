@@ -1,0 +1,139 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backlot.local/contracts/studio/rights.schema.json",
+  "title": "Rights ledger entry",
+  "description": "One evidenced right to use a person's likeness or voice, or a licensed source or music, bound to a use (02 section 3.4). The contract states the requirement; this ledger holds the evidence, so renewing a licence is not a contract edit.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "useId",
+    "kind",
+    "subject",
+    "scope",
+    "evidenceDigest",
+    "terms",
+    "recordedBy",
+    "recordedAt"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "useId": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/recordId"
+    },
+    "kind": {
+      "type": "string",
+      "enum": [
+        "likeness",
+        "voice",
+        "consent",
+        "source_licence",
+        "music_licence"
+      ]
+    },
+    "subject": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString",
+      "x-finding": {
+        "ref": "docs/plans/studio-application/phase-b/DISPATCH.md section A2, undefined fields; 02 section 3.4",
+        "status": "open",
+        "note": "The typing of subject for each kind is not defined, so subject is a non-empty string."
+      }
+    },
+    "scope": {
+      "type": "string",
+      "enum": [
+        "production",
+        "shot",
+        "cue"
+      ]
+    },
+    "scopeId": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/localId",
+      "x-finding": {
+        "ref": "docs/plans/studio-application/02-contracts.md section 3.4",
+        "status": "closed_by_schema",
+        "note": "A shot or cue scope names that shot or cue by its local id. The rule that requires it is in allOf."
+      }
+    },
+    "evidenceDigest": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+    },
+    "terms": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "commercialUse"
+      ],
+      "properties": {
+        "commercialUse": {
+          "type": "string",
+          "enum": [
+            "allowed",
+            "prohibited"
+          ],
+          "description": "The catalog licence vocabulary (09 section 2.1). The catalog's unknown is not recorded here: an entry with unknown terms is not eligible for a commercial production."
+        },
+        "territory": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString",
+          "x-finding": {
+            "ref": "docs/plans/studio-application/phase-b/DISPATCH.md section A2, undefined fields",
+            "status": "open",
+            "note": "The territory vocabulary is not defined, so territory is a non-empty string."
+          }
+        },
+        "expires": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/date"
+        }
+      }
+    },
+    "recordedBy": {
+      "description": "The principal who recorded the entry.",
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/principal",
+      "x-finding": {
+        "ref": "docs/plans/studio-application/phase-b/DISPATCH.md section A2, undefined fields (station 03, P-4)",
+        "status": "open",
+        "note": "Whether an agent may record an entry is open, so the principal admits every kind."
+      }
+    },
+    "recordedAt": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/timestamp"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "scope": {
+            "not": {
+              "const": "production"
+            }
+          }
+        },
+        "required": [
+          "scope"
+        ]
+      },
+      "then": {
+        "additionalProperties": true,
+        "description": "Conditional rule on this same object: a shot or cue entry names its scope.",
+        "required": [
+          "scopeId"
+        ],
+        "properties": {
+          "scopeId": {
+            "description": "Required when scope is not production."
+          }
+        }
+      }
+    }
+  ],
+  "x-finding": [
+    {
+      "ref": "docs/plans/studio-application/phase-b/DISPATCH.md section A2, undefined fields (station 03, P-5)",
+      "status": "open",
+      "note": "Revocation of an entry is not defined, so the schema has no revoked state and no revocation field."
+    }
+  ]
+}

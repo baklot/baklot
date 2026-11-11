@@ -1,0 +1,17 @@
+{
+  "artifactId": "production-plan",
+  "type": "production-plan",
+  "revision": 5,
+  "digest": "sha256:00ff00ff11ee11ee00ff00ff11ee11ee00ff00ff11ee11ee00ff00ff11ee11ee",
+  "parentRevision": 4,
+  "baseDigest": "sha256:9f8e7d6c5b4a39209f8e7d6c5b4a39209f8e7d6c5b4a39209f8e7d6c5b4a3920",
+  "schemaVersion": 3,
+  "createdAt": "2026-11-10T16:30:00Z",
+  "author": {
+    "kind": "system",
+    "component": "compile"
+  },
+  "origin": "transform",
+  "inputDigest": "sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+  "summary": "Compiled the production plan from the current contract documents."
+}

@@ -1,0 +1,606 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backlot.local/contracts/studio/change-proposal.schema.json",
+  "title": "Change proposal",
+  "description": "A typed proposal from an interpreter (06 section 2.3). A proposal is never a revision: it becomes one only when a person accepts it (06 section 2.6). The $defs/request record is the request it answers (06 section 2.1).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "proposalId",
+    "requestId",
+    "target",
+    "status",
+    "operations",
+    "expectedEffects",
+    "confidence",
+    "interpreter"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "proposalId": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/recordId"
+    },
+    "requestId": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/recordId"
+    },
+    "target": {
+      "$ref": "https://backlot.local/contracts/studio/change-proposal.schema.json#/$defs/target"
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "proposed",
+        "needs_clarification",
+        "refused",
+        "expired"
+      ],
+      "description": "expired means the target gained a revision before the proposal was accepted (06 section 5)."
+    },
+    "operations": {
+      "type": "array",
+      "description": "Edits to field paths inside the target. Empty for a generation request, which carries generation instead.",
+      "items": {
+        "$ref": "https://backlot.local/contracts/studio/change-proposal.schema.json#/$defs/operation"
+      }
+    },
+    "generation": {
+      "$ref": "https://backlot.local/contracts/studio/change-proposal.schema.json#/$defs/generation"
+    },
+    "expectedEffects": {
+      "type": "array",
+      "description": "Text describing what the edit should change. Shown in the preview; the server computes the real consequences (06 section 2.3).",
+      "items": {
+        "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+      }
+    },
+    "clarification": {
+      "$ref": "https://backlot.local/contracts/studio/change-proposal.schema.json#/$defs/clarification"
+    },
+    "refusal": {
+      "$ref": "https://backlot.local/contracts/studio/change-proposal.schema.json#/$defs/refusal"
+    },
+    "confidence": {
+      "type": "string",
+      "enum": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "description": "The interpreter's own statement. It is shown and never used by the system (06 section 2.3)."
+    },
+    "interpreter": {
+      "$ref": "https://backlot.local/contracts/studio/change-proposal.schema.json#/$defs/interpreter"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "const": "refused"
+          }
+        },
+        "required": [
+          "status"
+        ]
+      },
+      "then": {
+        "additionalProperties": true,
+        "description": "Conditional rule on this same object: a refused proposal carries its refusal (06 section 4.2).",
+        "required": [
+          "refusal"
+        ],
+        "properties": {
+          "refusal": {
+            "description": "Required when status is refused."
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "const": "needs_clarification"
+          }
+        },
+        "required": [
+          "status"
+        ]
+      },
+      "then": {
+        "additionalProperties": true,
+        "description": "Conditional rule on this same object: a proposal that needs clarification carries the question (06 section 4.1).",
+        "required": [
+          "clarification"
+        ],
+        "properties": {
+          "clarification": {
+            "description": "Required when status is needs_clarification."
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "generation": {
+            "description": "Present on a generation request."
+          }
+        },
+        "required": [
+          "generation"
+        ]
+      },
+      "then": {
+        "not": {
+          "additionalProperties": true,
+          "description": "Conditional rule on this same object: a generation proposal excludes non-empty operations (06 section 6).",
+          "properties": {
+            "operations": {
+              "type": "array",
+              "minItems": 1
+            }
+          },
+          "required": [
+            "operations"
+          ]
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "target": {
+      "description": "The artifact open in the station, at its base revision. A proposal is bound to this base and expires when the base moves (06 sections 2.1 and 5).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "artifactId",
+        "baseRevision",
+        "baseDigest"
+      ],
+      "properties": {
+        "artifactId": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/artifactId"
+        },
+        "baseRevision": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger"
+        },
+        "baseDigest": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+        }
+      }
+    },
+    "operation": {
+      "description": "One edit to a field path inside the target (06 section 2.3).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "op",
+        "path"
+      ],
+      "properties": {
+        "op": {
+          "type": "string",
+          "enum": [
+            "set",
+            "insert",
+            "remove",
+            "move",
+            "replace_text"
+          ],
+          "x-finding": {
+            "ref": "docs/plans/studio-application/06-change-pipeline.md section 2.3, and section 4.2 of the phase B dispatch (undefined fields)",
+            "status": "open",
+            "note": "The semantics of replace_text are not defined, so its before and value are only constrained to JSON values."
+          }
+        },
+        "path": {
+          "type": "string",
+          "pattern": "^(/([^/~]|~[01])*)*$",
+          "x-finding": {
+            "ref": "docs/plans/studio-application/06-change-pipeline.md section 2.3",
+            "status": "closed_by_schema",
+            "note": "Paths are RFC 6901 JSON Pointers into the target; the pattern is that grammar."
+          }
+        },
+        "from": {
+          "type": "string",
+          "pattern": "^(/([^/~]|~[01])*)*$",
+          "description": "The source pointer of a move. Required when op is move."
+        },
+        "before": {
+          "description": "What the interpreter believes is at path now. The server checks it against the current bytes (06 section 2.4)."
+        },
+        "value": {
+          "description": "The JSON value to write at path."
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "op": {
+                "const": "move"
+              }
+            },
+            "required": [
+              "op"
+            ]
+          },
+          "then": {
+            "additionalProperties": true,
+            "description": "Conditional rule on this same operation: a move carries the pointer it moves from.",
+            "required": [
+              "from"
+            ],
+            "properties": {
+              "from": {
+                "description": "Required when op is move."
+              }
+            }
+          }
+        }
+      ]
+    },
+    "generation": {
+      "description": "A request to make or remake media, not a document edit (06 section 6). The steering note is bound to this one attempt and never written into the contract.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "operationClass",
+        "unit",
+        "steeringNote"
+      ],
+      "properties": {
+        "operationClass": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/operationClass"
+        },
+        "unit": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString",
+          "x-finding": {
+            "ref": "docs/plans/studio-application/02-contracts.md section 4.1",
+            "status": "open",
+            "note": "The unit id format for a generation is not defined; 02 section 4.1 writes selectors such as shot/{shotId}."
+          }
+        },
+        "steeringNote": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+        }
+      }
+    },
+    "clarification": {
+      "description": "The question and the candidate readings, when the request is ambiguous (06 section 4.1). Each reading is a complete candidate with its own operations.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "question",
+        "readings"
+      ],
+      "properties": {
+        "question": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+        },
+        "readings": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "summary",
+              "operations"
+            ],
+            "properties": {
+              "id": {
+                "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/localId",
+                "x-finding": {
+                  "ref": "docs/plans/studio-application/06-change-pipeline.md section 4.1",
+                  "status": "closed_by_schema",
+                  "note": "A reading id is local to one clarification, so it takes the local id charset."
+                }
+              },
+              "summary": {
+                "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+              },
+              "operations": {
+                "type": "array",
+                "items": {
+                  "$ref": "https://backlot.local/contracts/studio/change-proposal.schema.json#/$defs/operation"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "refusal": {
+      "description": "A refusal shown to the person with the server's reason (06 section 4.2).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "code",
+        "detail"
+      ],
+      "properties": {
+        "code": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/refusalCode"
+        },
+        "detail": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+        },
+        "pointer": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString",
+          "x-finding": {
+            "ref": "docs/plans/studio-application/06-change-pipeline.md section 4.2",
+            "status": "open",
+            "note": "Where a refusal points the person (a station, a field or a route) is not defined, so the pointer is a non-empty string."
+          }
+        }
+      }
+    },
+    "interpreter": {
+      "description": "Who interpreted the request (06 section 1). The hosted interpreter records provider, model and parameters digest; the connected agent records its client id.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "promptDigest",
+        "contextDigest"
+      ],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "hosted",
+            "connected_agent"
+          ]
+        },
+        "provider": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/providerId"
+        },
+        "model": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+        },
+        "parametersDigest": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+        },
+        "promptDigest": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+        },
+        "contextDigest": {
+          "description": "The digest of the context manifest the interpreter saw (06 section 2.2).",
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+        },
+        "clientId": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "hosted"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "additionalProperties": true,
+            "description": "Conditional rule on this same interpreter: a hosted interpreter names its provider, model and parameters.",
+            "required": [
+              "provider",
+              "model",
+              "parametersDigest"
+            ],
+            "properties": {
+              "provider": {
+                "description": "Required when the interpreter is hosted."
+              },
+              "model": {
+                "description": "Required when the interpreter is hosted."
+              },
+              "parametersDigest": {
+                "description": "Required when the interpreter is hosted."
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "connected_agent"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "additionalProperties": true,
+            "description": "Conditional rule on this same interpreter: a connected agent names its client id.",
+            "required": [
+              "clientId"
+            ],
+            "properties": {
+              "clientId": {
+                "description": "Required when the interpreter is a connected agent."
+              }
+            }
+          }
+        }
+      ]
+    },
+    "request": {
+      "description": "A person's change request (06 section 2.1). The target is the artifact open in the station, and the request is authored by a person, never an agent's session.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "requestId",
+        "productionId",
+        "target",
+        "text",
+        "author",
+        "createdAt"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 1
+        },
+        "requestId": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/recordId"
+        },
+        "productionId": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/productionId"
+        },
+        "target": {
+          "$ref": "https://backlot.local/contracts/studio/change-proposal.schema.json#/$defs/target"
+        },
+        "selection": {
+          "description": "Narrows the target (06 section 2.1).",
+          "x-finding": {
+            "ref": "docs/plans/studio-application/06-change-pipeline.md section 2.1, and the phase B dispatch section A2",
+            "status": "closed_by_schema",
+            "note": "Each selection is a tagged object with a kind, the closest shape to the five forms 06 section 2.1 names."
+          },
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "kind",
+                "path"
+              ],
+              "properties": {
+                "kind": {
+                  "const": "field"
+                },
+                "path": {
+                  "type": "string",
+                  "pattern": "^(/([^/~]|~[01])*)*$"
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "kind",
+                "fromLineId",
+                "toLineId"
+              ],
+              "properties": {
+                "kind": {
+                  "const": "lines"
+                },
+                "fromLineId": {
+                  "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/localId"
+                },
+                "toLineId": {
+                  "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/localId"
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "kind",
+                "shotIds"
+              ],
+              "properties": {
+                "kind": {
+                  "const": "shots"
+                },
+                "shotIds": {
+                  "type": "array",
+                  "minItems": 1,
+                  "uniqueItems": true,
+                  "items": {
+                    "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/localId"
+                  }
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "kind",
+                "from",
+                "to"
+              ],
+              "properties": {
+                "kind": {
+                  "const": "frames"
+                },
+                "from": {
+                  "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonNegativeInteger"
+                },
+                "to": {
+                  "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonNegativeInteger"
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "kind",
+                "fromMs",
+                "toMs"
+              ],
+              "properties": {
+                "kind": {
+                  "const": "time"
+                },
+                "fromMs": {
+                  "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonNegativeInteger"
+                },
+                "toMs": {
+                  "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonNegativeInteger"
+                }
+              }
+            }
+          ]
+        },
+        "text": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+        },
+        "author": {
+          "type": "object",
+          "additionalProperties": true,
+          "description": "The authenticated person who made the request.",
+          "allOf": [
+            {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/principal"
+            },
+            {
+              "additionalProperties": true,
+              "description": "Narrows the principal to a person. The other two kinds are refused here.",
+              "properties": {
+                "kind": {
+                  "const": "person"
+                }
+              },
+              "required": [
+                "kind"
+              ]
+            }
+          ]
+        },
+        "createdAt": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/timestamp"
+        }
+      }
+    }
+  }
+}
