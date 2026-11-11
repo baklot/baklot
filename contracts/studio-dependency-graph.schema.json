@@ -1,0 +1,367 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backlot.local/contracts/studio-dependency-graph.schema.json",
+  "title": "Studio dependency graph (studio-v1)",
+  "description": "The one dependency graph of the studio-v1 engine model (02-contracts section 4.1; decision SD15). Staleness is computed from it, never stored. This schema checks structure. Rules that span items (declared projections and qualifiers, cycles, gate coverage, decision bindings, the still-first walk) are checked by the mirror in packages/core/test/contracts/dependency-graph.test.ts, because JSON Schema cannot express them across items.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "artifactTypes",
+    "evidence",
+    "decisions",
+    "projections",
+    "qualifiers",
+    "findings"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "artifactTypes": {
+      "type": "object",
+      "description": "Keyed by artifact type. The keys must equal the common artifactType enum exactly: propertyNames restricts each key to that enum here, and the mirror checks that every enum value is present.",
+      "propertyNames": {
+        "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/artifactType"
+      },
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "idPatterns",
+          "class",
+          "form",
+          "scopes",
+          "schema",
+          "inputs"
+        ],
+        "properties": {
+          "idPatterns": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9-]*(?:/(?:\\{[A-Za-z]+\\}|[a-z0-9-]+)|~\\{[A-Za-z]+\\})*$"
+            }
+          },
+          "class": {
+            "type": "string",
+            "enum": [
+              "C",
+              "R",
+              "W",
+              "P",
+              "D"
+            ]
+          },
+          "form": {
+            "type": "string",
+            "enum": [
+              "document",
+              "media"
+            ],
+            "x-finding": {
+              "ref": "docs/plans/studio-application/02-contracts.md section 4.1 (artifactTypes entry shape)",
+              "status": "open",
+              "note": "The spec names the form field but does not define its values; document means a JSON document with a schema, and media means file bytes with no schema."
+            }
+          },
+          "scopes": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "enum": [
+                "production",
+                "series"
+              ]
+            }
+          },
+          "schema": {
+            "anyOf": [
+              {
+                "type": "null"
+              },
+              {
+                "type": "string",
+                "pattern": "^(?:contracts/|https://backlot\\.local/contracts/)[a-z0-9/-]+\\.schema\\.json$"
+              }
+            ]
+          },
+          "inputs": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "selector",
+                "edge"
+              ],
+              "properties": {
+                "selector": {
+                  "type": "string",
+                  "pattern": "^(?:series:)?[a-z][a-z0-9-]*(?:/(?:\\{[A-Za-z]+\\}|[a-z0-9-]+)|~\\{[A-Za-z]+\\})*(?:@(?:approved|accepted|locked))?(?:#[a-z-]*(?:\\([A-Za-z0-9_{},./-]*\\))?)?$"
+                },
+                "edge": {
+                  "type": "string",
+                  "enum": [
+                    "derives",
+                    "generated_from",
+                    "binds",
+                    "references"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "evidence": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "station",
+          "unitKind",
+          "unit",
+          "gate",
+          "instrument",
+          "authority",
+          "inputs"
+        ],
+        "properties": {
+          "station": {
+            "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+          },
+          "unitKind": {
+            "type": "string",
+            "enum": [
+              "intent",
+              "shot",
+              "audio",
+              "passage",
+              "bridge",
+              "cut",
+              "deliver"
+            ]
+          },
+          "unit": {
+            "type": "string",
+            "pattern": "^(?:intent|audio|cut|deliver|shot/\\{shotId\\}|passage/\\{id\\}|bridge/\\{id\\})$"
+          },
+          "gate": {
+            "type": "string",
+            "enum": [
+              "plan",
+              "board",
+              "greenlight",
+              "animatic",
+              "screening",
+              "still",
+              "technical",
+              "review",
+              "cut_lock",
+              "assembly",
+              "package",
+              "bridge_continuity"
+            ]
+          },
+          "instrument": {
+            "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString",
+            "x-finding": {
+              "ref": "docs/plans/studio-application/03-station-map.md section 8",
+              "status": "open",
+              "note": "The spec names each instrument in prose and gives no instrument ids; these values are short names chosen for this graph."
+            }
+          },
+          "authority": {
+            "type": "string",
+            "enum": [
+              "instrument",
+              "agent",
+              "human"
+            ]
+          },
+          "inputs": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "selector",
+                "edge"
+              ],
+              "properties": {
+                "selector": {
+                  "type": "string",
+                  "pattern": "^(?:series:)?[a-z][a-z0-9-]*(?:/(?:\\{[A-Za-z]+\\}|[a-z0-9-]+)|~\\{[A-Za-z]+\\})*(?:@(?:approved|accepted|locked))?(?:#[a-z-]*(?:\\([A-Za-z0-9_{},./-]*\\))?)?$"
+                },
+                "edge": {
+                  "type": "string",
+                  "enum": [
+                    "binds",
+                    "references"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "decisions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "stage",
+          "gate",
+          "subject",
+          "inputs",
+          "voidedBy"
+        ],
+        "properties": {
+          "stage": {
+            "type": "string",
+            "enum": [
+              "board",
+              "plan",
+              "screening",
+              "still",
+              "escalation",
+              "cut",
+              "package"
+            ]
+          },
+          "gate": {
+            "type": "string",
+            "enum": [
+              "plan",
+              "board",
+              "greenlight",
+              "animatic",
+              "screening",
+              "still",
+              "technical",
+              "review",
+              "cut_lock",
+              "assembly",
+              "package",
+              "bridge_continuity"
+            ]
+          },
+          "subject": {
+            "type": "string",
+            "enum": [
+              "production",
+              "shot"
+            ]
+          },
+          "inputs": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "selector",
+                "edge"
+              ],
+              "properties": {
+                "selector": {
+                  "type": "string",
+                  "pattern": "^(?:series:)?[a-z][a-z0-9-]*(?:/(?:\\{[A-Za-z]+\\}|[a-z0-9-]+)|~\\{[A-Za-z]+\\})*(?:@(?:approved|accepted|locked))?(?:#[a-z-]*(?:\\([A-Za-z0-9_{},./-]*\\))?)?$"
+                },
+                "edge": {
+                  "type": "string",
+                  "enum": [
+                    "binds",
+                    "references"
+                  ]
+                }
+              }
+            }
+          },
+          "voidedBy": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "description": "Input selectors whose change voids this decision. Each must be one of this decision's inputs.",
+            "items": {
+              "type": "string",
+              "pattern": "^(?:series:)?[a-z][a-z0-9-]*(?:/(?:\\{[A-Za-z]+\\}|[a-z0-9-]+)|~\\{[A-Za-z]+\\})*(?:@(?:approved|accepted|locked))?(?:#[a-z-]*(?:\\([A-Za-z0-9_{},./-]*\\))?)?$"
+            }
+          }
+        }
+      }
+    },
+    "projections": {
+      "type": "object",
+      "description": "Keyed by projection key: the selector's artifact or policy name, then # and the projection name (empty for a bare argument list). A pattern with no # is keyed by its bare name, which is how a policy input such as rubric is declared.",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "source",
+          "args",
+          "description"
+        ],
+        "properties": {
+          "source": {
+            "type": "string",
+            "enum": [
+              "artifact",
+              "policy"
+            ]
+          },
+          "args": {
+            "type": "string",
+            "enum": [
+              "none",
+              "names",
+              "selector"
+            ]
+          },
+          "description": {
+            "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+          }
+        }
+      }
+    },
+    "qualifiers": {
+      "type": "object",
+      "description": "Keyed by qualifier name. The three qualifiers are the only ones a selector may name.",
+      "propertyNames": {
+        "enum": [
+          "approved",
+          "accepted",
+          "locked"
+        ]
+      },
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "description"
+        ],
+        "properties": {
+          "description": {
+            "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+          }
+        }
+      }
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/finding"
+      }
+    }
+  }
+}
