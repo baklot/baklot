@@ -1,0 +1,175 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backlot.local/contracts/change-refusals.schema.json",
+  "title": "Change refusals",
+  "description": "Every refusal a change request can receive: its code, how it is detected, the message the person is told, and where it points them (06-change-pipeline section 4.2). The data file contracts/change-refusals.json is the real instance. Its keys are the refusalCode enum exactly.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "refusals",
+    "findings"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "refusals": {
+      "type": "object",
+      "description": "Keyed by refusal code. Each code is a named property, required, and no other key is allowed, so the key set equals the refusalCode enum exactly.",
+      "propertyNames": {
+        "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/refusalCode"
+      },
+      "additionalProperties": false,
+      "required": [
+        "authority_request",
+        "out_of_scope",
+        "prohibited_content",
+        "canon_conflict",
+        "likeness_or_identity",
+        "claim_without_source",
+        "simulated_audience",
+        "needs_contract_change",
+        "missing_requirements",
+        "over_budget",
+        "locked",
+        "read_only",
+        "too_large",
+        "expired",
+        "unsupported"
+      ],
+      "properties": {
+        "authority_request": {
+          "$ref": "https://backlot.local/contracts/change-refusals.schema.json#/$defs/refusal"
+        },
+        "out_of_scope": {
+          "$ref": "https://backlot.local/contracts/change-refusals.schema.json#/$defs/refusal"
+        },
+        "prohibited_content": {
+          "$ref": "https://backlot.local/contracts/change-refusals.schema.json#/$defs/refusal"
+        },
+        "canon_conflict": {
+          "$ref": "https://backlot.local/contracts/change-refusals.schema.json#/$defs/refusal"
+        },
+        "likeness_or_identity": {
+          "$ref": "https://backlot.local/contracts/change-refusals.schema.json#/$defs/refusal"
+        },
+        "claim_without_source": {
+          "$ref": "https://backlot.local/contracts/change-refusals.schema.json#/$defs/refusal"
+        },
+        "simulated_audience": {
+          "$ref": "https://backlot.local/contracts/change-refusals.schema.json#/$defs/refusal"
+        },
+        "needs_contract_change": {
+          "$ref": "https://backlot.local/contracts/change-refusals.schema.json#/$defs/refusal"
+        },
+        "missing_requirements": {
+          "$ref": "https://backlot.local/contracts/change-refusals.schema.json#/$defs/refusal"
+        },
+        "over_budget": {
+          "$ref": "https://backlot.local/contracts/change-refusals.schema.json#/$defs/refusal"
+        },
+        "locked": {
+          "$ref": "https://backlot.local/contracts/change-refusals.schema.json#/$defs/refusal"
+        },
+        "read_only": {
+          "$ref": "https://backlot.local/contracts/change-refusals.schema.json#/$defs/refusal"
+        },
+        "too_large": {
+          "$ref": "https://backlot.local/contracts/change-refusals.schema.json#/$defs/refusal"
+        },
+        "expired": {
+          "$ref": "https://backlot.local/contracts/change-refusals.schema.json#/$defs/refusal"
+        },
+        "unsupported": {
+          "$ref": "https://backlot.local/contracts/change-refusals.schema.json#/$defs/refusal"
+        }
+      }
+    },
+    "findings": {
+      "type": "array",
+      "description": "Open items the spec leaves undefined for refusals. Each names the station or section that raised it.",
+      "items": {
+        "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/finding"
+      }
+    }
+  },
+  "$defs": {
+    "refusal": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "detectedBy",
+        "message",
+        "pointsTo"
+      ],
+      "properties": {
+        "detectedBy": {
+          "type": "array",
+          "description": "Each detection that can raise this refusal. A refusal raised by two checks lists both, in the order they run.",
+          "minItems": 1,
+          "items": {
+            "$ref": "https://backlot.local/contracts/change-refusals.schema.json#/$defs/detection"
+          }
+        },
+        "message": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString",
+          "description": "What the person is told, as 06-change-pipeline section 4.2 states it. This is the spec's statement of the message, not final copy."
+        },
+        "pointsTo": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString",
+          "x-finding": {
+            "ref": "06-change-pipeline.md 4.2",
+            "status": "open",
+            "note": "Section 4.2 names a destination for some codes only; the others say none is named, and the destination screens are not defined yet."
+          }
+        }
+      }
+    },
+    "detection": {
+      "type": "object",
+      "description": "One way a refusal is detected. serverValidation is the numbered check in 06 section 2.4, and is only present on a server detection.",
+      "additionalProperties": false,
+      "required": [
+        "layer",
+        "rule"
+      ],
+      "properties": {
+        "layer": {
+          "type": "string",
+          "enum": [
+            "server",
+            "interpreter"
+          ]
+        },
+        "rule": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+        },
+        "serverValidation": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 8
+        }
+      },
+      "if": {
+        "type": "object",
+        "properties": {
+          "layer": {
+            "const": "interpreter"
+          }
+        },
+        "required": [
+          "layer"
+        ]
+      },
+      "then": {
+        "type": "object",
+        "additionalProperties": true,
+        "description": "Within an interpreter detection, serverValidation is forbidden. Every other key stays governed by the detection's own additionalProperties.",
+        "properties": {
+          "serverValidation": false
+        }
+      }
+    }
+  }
+}

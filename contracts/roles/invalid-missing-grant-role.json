@@ -1,0 +1,284 @@
+{
+  "schemaVersion": 1,
+  "roles": {
+    "owner": {
+      "scope": "account",
+      "grantableAtLaunch": true,
+      "purpose": "The person the account belongs to. One per account"
+    },
+    "approver": {
+      "scope": "production",
+      "grantableAtLaunch": true,
+      "purpose": "Makes the decisions that need an approver"
+    },
+    "screener": {
+      "scope": "production",
+      "grantableAtLaunch": true,
+      "purpose": "Decides screening. Independent: never the owner or an approver of the same production"
+    },
+    "delegate": {
+      "scope": "production",
+      "grantableAtLaunch": true,
+      "purpose": "Resolves and reopens feedback on the owner's behalf"
+    },
+    "director": {
+      "scope": "production",
+      "grantableAtLaunch": false,
+      "purpose": "Edits creative documents and directs generation inside budgets the owner set"
+    },
+    "editor": {
+      "scope": "production",
+      "grantableAtLaunch": false,
+      "purpose": "Edits the timeline, sound edit, and titles"
+    },
+    "agent": {
+      "scope": "account",
+      "grantableAtLaunch": true,
+      "purpose": "A connected agent acting under the owner's authorization"
+    }
+  },
+  "actions": {
+    "read_production": {
+      "grants": {
+        "owner": "yes",
+        "approver": "eligible_versions",
+        "screener": "eligible_versions",
+        "delegate": "owner_view_read_only",
+        "director": "yes",
+        "editor": "yes"
+      },
+      "browserOnly": false,
+      "passkey": false
+    },
+    "comment": {
+      "grants": {
+        "owner": "yes",
+        "approver": "yes",
+        "screener": "yes",
+        "delegate": "yes",
+        "director": "yes",
+        "editor": "yes",
+        "agent": "no"
+      },
+      "browserOnly": false,
+      "passkey": false
+    },
+    "resolve_feedback": {
+      "grants": {
+        "owner": "yes",
+        "approver": "own",
+        "screener": "own",
+        "delegate": "yes",
+        "director": "own",
+        "editor": "own",
+        "agent": "no"
+      },
+      "browserOnly": false,
+      "passkey": false
+    },
+    "edit_authoring_document": {
+      "grants": {
+        "owner": "yes",
+        "approver": "no",
+        "screener": "no",
+        "delegate": "no",
+        "director": "yes",
+        "editor": "no",
+        "agent": "proposes"
+      },
+      "browserOnly": false,
+      "passkey": false
+    },
+    "edit_editorial_document": {
+      "grants": {
+        "owner": "yes",
+        "approver": "no",
+        "screener": "no",
+        "delegate": "no",
+        "director": "no",
+        "editor": "yes",
+        "agent": "proposes"
+      },
+      "browserOnly": false,
+      "passkey": false
+    },
+    "open_change_request": {
+      "grants": {
+        "owner": "yes",
+        "approver": "no",
+        "screener": "no",
+        "delegate": "no",
+        "director": "editable_scope",
+        "editor": "editable_scope",
+        "agent": "proposes"
+      },
+      "browserOnly": false,
+      "passkey": false
+    },
+    "accept_proposal": {
+      "grants": {
+        "owner": "yes",
+        "approver": "no",
+        "screener": "no",
+        "delegate": "no",
+        "director": "editable_scope",
+        "editor": "editable_scope",
+        "agent": "no"
+      },
+      "browserOnly": false,
+      "passkey": false
+    },
+    "operate_paid_operation": {
+      "grants": {
+        "owner": "yes",
+        "approver": "no",
+        "screener": "no",
+        "delegate": "no",
+        "director": "within_station_budgets",
+        "editor": "no",
+        "agent": "proposes"
+      },
+      "browserOnly": false,
+      "passkey": false
+    },
+    "decide_approval": {
+      "grants": {
+        "owner": "yes",
+        "approver": "yes",
+        "screener": "no",
+        "delegate": "no",
+        "director": "no",
+        "editor": "no",
+        "agent": "no"
+      },
+      "browserOnly": true,
+      "passkey": true
+    },
+    "decide_screening": {
+      "grants": {
+        "owner": "no",
+        "approver": "no",
+        "screener": "yes",
+        "delegate": "no",
+        "director": "no",
+        "editor": "no",
+        "agent": "no"
+      },
+      "browserOnly": true,
+      "passkey": true
+    },
+    "edit_routing": {
+      "grants": {
+        "owner": "yes",
+        "approver": "no",
+        "screener": "no",
+        "delegate": "no",
+        "director": "no",
+        "editor": "no",
+        "agent": "proposes"
+      },
+      "browserOnly": false,
+      "passkey": false
+    },
+    "change_budget_or_cap": {
+      "grants": {
+        "owner": "yes",
+        "approver": "no",
+        "screener": "no",
+        "delegate": "no",
+        "director": "no",
+        "editor": "no",
+        "agent": "no"
+      },
+      "browserOnly": true,
+      "passkey": true
+    },
+    "write_provider_key": {
+      "grants": {
+        "owner": "yes",
+        "approver": "no",
+        "screener": "no",
+        "delegate": "no",
+        "director": "no",
+        "editor": "no",
+        "agent": "no"
+      },
+      "browserOnly": true,
+      "passkey": true
+    },
+    "revoke_provider_key": {
+      "grants": {
+        "owner": "yes",
+        "approver": "no",
+        "screener": "no",
+        "delegate": "no",
+        "director": "no",
+        "editor": "no",
+        "agent": "yes"
+      },
+      "browserOnly": false,
+      "passkey": false
+    },
+    "manage_membership": {
+      "grants": {
+        "owner": "yes",
+        "approver": "no",
+        "screener": "no",
+        "delegate": "no",
+        "director": "no",
+        "editor": "no",
+        "agent": "no"
+      },
+      "browserOnly": false,
+      "passkey": false
+    },
+    "clear_breach_or_write_off": {
+      "grants": {
+        "owner": "yes",
+        "approver": "no",
+        "screener": "no",
+        "delegate": "no",
+        "director": "no",
+        "editor": "no",
+        "agent": "no"
+      },
+      "browserOnly": true,
+      "passkey": true
+    },
+    "import_production": {
+      "grants": {
+        "owner": "yes",
+        "approver": "no",
+        "screener": "no",
+        "delegate": "no",
+        "director": "no",
+        "editor": "no",
+        "agent": "no"
+      },
+      "browserOnly": false,
+      "passkey": false
+    }
+  },
+  "exclusions": [
+    {
+      "role": "screener",
+      "excludes": [
+        "owner",
+        "approver"
+      ],
+      "scope": "production"
+    }
+  ],
+  "findings": [
+    {
+      "ref": "stations/03-world-people-constitution.md P-4",
+      "status": "open",
+      "note": "Who may write a guest's consent (a rights ledger entry for a podcast guest) is not stated."
+    },
+    {
+      "ref": "stations/09-finishing.md O13",
+      "status": "open",
+      "note": "Who may run qc without a paid operation is not stated; 07 section 4 covers paid operations and edits, not a non-paid check run."
+    }
+  ]
+}

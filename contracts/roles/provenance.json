@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "fixtures": {
+    "invalid-missing-grant-role.json": {
+      "class": "upgraded",
+      "sources": [
+        "contracts/roles.json#/actions/read_production/grants"
+      ],
+      "assumptions": [
+        "The agent grant is removed from read_production, the single known-bad change, made to a copy of contracts/roles.json"
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "schema",
+        "instancePath": "/actions/read_production/grants",
+        "keyword": "required"
+      }
+    }
+  }
+}

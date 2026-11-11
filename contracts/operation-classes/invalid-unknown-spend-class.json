@@ -1,0 +1,200 @@
+{
+  "schemaVersion": 1,
+  "classes": {
+    "poc-study": {
+      "serviceCapabilities": [
+        "image"
+      ],
+      "spendClass": "budget",
+      "owningStation": {
+        "kind": "fixed",
+        "station": "proof-of-concept"
+      },
+      "routedByPrice": true,
+      "launchProviders": [
+        "fal",
+        "atlasCloud"
+      ]
+    },
+    "board-study": {
+      "serviceCapabilities": [
+        "image"
+      ],
+      "spendClass": "sketch",
+      "owningStation": {
+        "kind": "fixed",
+        "station": "storyboard"
+      },
+      "routedByPrice": true,
+      "launchProviders": [
+        "fal",
+        "atlasCloud"
+      ]
+    },
+    "shot-still": {
+      "serviceCapabilities": [
+        "image"
+      ],
+      "spendClass": "still",
+      "owningStation": {
+        "kind": "fixed",
+        "station": "sources"
+      },
+      "routedByPrice": true,
+      "launchProviders": [
+        "fal",
+        "atlasCloud"
+      ]
+    },
+    "shot-video": {
+      "serviceCapabilities": [
+        "video"
+      ],
+      "spendClass": "production",
+      "owningStation": {
+        "kind": "fixed",
+        "station": "takes"
+      },
+      "routedByPrice": true,
+      "launchProviders": [
+        "kie",
+        "atlasCloud"
+      ]
+    },
+    "scratch-narration": {
+      "serviceCapabilities": [
+        "speech"
+      ],
+      "spendClass": "animatic",
+      "owningStation": {
+        "kind": "fixed",
+        "station": "animatic"
+      },
+      "routedByPrice": true,
+      "launchProviders": [
+        "elevenLabs",
+        "atlasCloud"
+      ]
+    },
+    "final-voice": {
+      "serviceCapabilities": [
+        "speech"
+      ],
+      "spendClass": "production",
+      "owningStation": {
+        "kind": "fixed",
+        "station": "voice"
+      },
+      "routedByPrice": true,
+      "launchProviders": [
+        "elevenLabs",
+        "atlasCloud"
+      ]
+    },
+    "temp-score": {
+      "serviceCapabilities": [
+        "music"
+      ],
+      "spendClass": "animatic",
+      "owningStation": {
+        "kind": "fixed",
+        "station": "animatic"
+      },
+      "routedByPrice": true,
+      "launchProviders": [
+        "kie",
+        "atlasCloud"
+      ]
+    },
+    "score": {
+      "serviceCapabilities": [
+        "music"
+      ],
+      "spendClass": "production",
+      "owningStation": {
+        "kind": "fixed",
+        "station": "score"
+      },
+      "routedByPrice": true,
+      "launchProviders": [
+        "kie",
+        "atlasCloud"
+      ]
+    },
+    "sound-effect": {
+      "serviceCapabilities": [
+        "sound_effect"
+      ],
+      "spendClass": "production",
+      "owningStation": {
+        "kind": "fixed",
+        "station": "sound"
+      },
+      "routedByPrice": true,
+      "launchProviders": [
+        "elevenLabs"
+      ]
+    },
+    "lip-sync": {
+      "serviceCapabilities": [
+        "lip_sync"
+      ],
+      "spendClass": "production",
+      "owningStation": {
+        "kind": "fixed",
+        "station": "takes"
+      },
+      "routedByPrice": true,
+      "launchProviders": [
+        "kie"
+      ]
+    },
+    "model-review": {
+      "serviceCapabilities": [
+        "review"
+      ],
+      "spendClass": "analysis",
+      "owningStation": {
+        "kind": "requesting"
+      },
+      "routedByPrice": true,
+      "launchProviders": [
+        "openai"
+      ]
+    },
+    "gate-instrument": {
+      "serviceCapabilities": [
+        "vision",
+        "video_understanding",
+        "speech_recognition"
+      ],
+      "spendClass": "analysis",
+      "owningStation": {
+        "kind": "requesting"
+      },
+      "routedByPrice": false,
+      "launchProviders": [
+        "fal",
+        "twelveLabs"
+      ]
+    },
+    "change-interpretation": {
+      "serviceCapabilities": [
+        "text"
+      ],
+      "spendClass": "analysis",
+      "owningStation": {
+        "kind": "requesting"
+      },
+      "routedByPrice": false,
+      "launchProviders": []
+    }
+  },
+  "findings": [
+    {
+      "ref": "15-open-findings.md 4a",
+      "status": "open",
+      "note": "No launch provider is available for change-interpretation: the hosted catalog has no text-capable model, so launchProviders is empty."
+    }
+  ]
+}

@@ -1,0 +1,174 @@
+{
+  "schemaVersion": 1,
+  "reasons": {
+    "evidence_missing": {
+      "statuses": [
+        "held"
+      ],
+      "meaning": "A declared gate has run but no outcome is recorded",
+      "engineSource": "Gate evidence is missing"
+    },
+    "instrument_unavailable": {
+      "statuses": [
+        "held"
+      ],
+      "meaning": "The instrument could not run. No judgment occurred",
+      "engineSource": "env_blocked"
+    },
+    "unarmed": {
+      "statuses": [
+        "held"
+      ],
+      "meaning": "A required gate has no matching real pass and fail controls for this medium",
+      "engineSource": "gate arming"
+    },
+    "inconclusive": {
+      "statuses": [
+        "held"
+      ],
+      "meaning": "A reviewer answered without a decision, or the answer was malformed, truncated, or timed out",
+      "engineSource": "Verdict.status inconclusive"
+    },
+    "policy_invalid": {
+      "statuses": [
+        "held"
+      ],
+      "meaning": "The gate's authority policy is missing or incomplete",
+      "engineSource": "Gate authority policy unavailable or invalid"
+    },
+    "binding_unavailable": {
+      "statuses": [
+        "held"
+      ],
+      "meaning": "The current digests could not be derived",
+      "engineSource": "Current evidence binding unavailable or invalid"
+    },
+    "outputs_incomplete": {
+      "statuses": [
+        "held"
+      ],
+      "meaning": "The unit passed its gates but its outputs or pass loop are incomplete",
+      "engineSource": "workflow-graph.ts:243-245"
+    },
+    "clause_unmeasured": {
+      "statuses": [
+        "held"
+      ],
+      "meaning": "A shot requirement has no armed gate that can prove it",
+      "engineSource": "unmeasured()"
+    },
+    "prohibition": {
+      "statuses": [
+        "held"
+      ],
+      "meaning": "The requested content is forbidden by the contract",
+      "engineSource": "typed prohibitions"
+    },
+    "rights_missing": {
+      "statuses": [
+        "held"
+      ],
+      "meaning": "A likeness, voice, or source licence is not on record for this use",
+      "engineSource": "rights ledger"
+    },
+    "handle_deficit": {
+      "statuses": [
+        "held"
+      ],
+      "meaning": "A transition needs more handle than its neighbours have",
+      "engineSource": "insufficient_handle"
+    },
+    "spend_refused": {
+      "statuses": [
+        "held"
+      ],
+      "meaning": "A cap would be exceeded",
+      "engineSource": "budget refusal"
+    },
+    "budget_breached": {
+      "statuses": [
+        "held"
+      ],
+      "meaning": "A settlement exceeded its reservation or a limit. No reservation is accepted until the breach is cleared",
+      "engineSource": "budget-state.ts:97"
+    },
+    "quote_unavailable": {
+      "statuses": [
+        "held"
+      ],
+      "meaning": "No current, verifiable quote exists for any permitted route",
+      "engineSource": "authorized provider pricing unavailable"
+    },
+    "route_unavailable": {
+      "statuses": [
+        "held"
+      ],
+      "meaning": "No permitted model satisfies capability, credential, and policy",
+      "engineSource": "no allowed provider model"
+    },
+    "credential_unavailable": {
+      "statuses": [
+        "held"
+      ],
+      "meaning": "The account's key is missing, revoked, or changed revision",
+      "engineSource": "credential metadata"
+    },
+    "provider_unavailable": {
+      "statuses": [
+        "held"
+      ],
+      "meaning": "The provider is down or rate limiting beyond the retry window",
+      "engineSource": "this spec, F13"
+    },
+    "submission_unknown": {
+      "statuses": [
+        "held"
+      ],
+      "meaning": "A paid request may have reached the provider. Reconcile before anything else",
+      "engineSource": "operation unknown"
+    },
+    "feedback_unresolved": {
+      "statuses": [
+        "held"
+      ],
+      "meaning": "Open comments on the review version",
+      "engineSource": "feedback_unresolved"
+    },
+    "not_started": {
+      "statuses": [
+        "pending"
+      ],
+      "meaning": "The gate has not run",
+      "engineSource": "Gate has not run"
+    },
+    "upstream_not_passed": {
+      "statuses": [
+        "pending",
+        "stale"
+      ],
+      "meaning": "A prerequisite unit or the previous station has not passed with current evidence. Pending, or stale if the unit has progress",
+      "engineSource": "workflow-graph.ts:247-252"
+    },
+    "decision_required": {
+      "statuses": [
+        "waiting_human"
+      ],
+      "meaning": "Required eligible human approvals are missing",
+      "engineSource": "workflow-graph.ts:176"
+    },
+    "binding_moved": {
+      "statuses": [
+        "stale"
+      ],
+      "meaning": "Evidence exists for other bytes",
+      "engineSource": "Evidence does not match current bindings"
+    },
+    "gate_failed": {
+      "statuses": [
+        "failed"
+      ],
+      "meaning": "An armed instrument or a human rejected",
+      "engineSource": "Persisted gate failed, Human review rejected"
+    }
+  }
+}
