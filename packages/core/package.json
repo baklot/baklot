@@ -17,6 +17,7 @@
     "./secrets": "./src/secrets.ts",
     "./gcs-driver": "./src/gcs-driver.ts",
     "./gcs-store": "./src/gcs-store.ts",
+    "./dispatch-ledger": "./src/dispatch-ledger.ts",
     "./production-plan-v2": "./src/production-plan-v2.ts"
   },
   "dependencies": {
