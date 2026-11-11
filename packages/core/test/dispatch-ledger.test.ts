@@ -1466,6 +1466,8 @@ describe("C: pending on claims", () => {
     const implementations: DispatchLedgerStore["readLive"][] = [
       () => { throw new Error("synchronous read failure"); },
       (() => ({ invalid: true })) as unknown as DispatchLedgerStore["readLive"],
+      (() => "coercible bytes") as unknown as DispatchLedgerStore["readLive"],
+      (() => [1, 2, 3]) as unknown as DispatchLedgerStore["readLive"],
     ];
     for (const readLive of implementations) {
       const { ledger, store, pin } = await enrolled();
