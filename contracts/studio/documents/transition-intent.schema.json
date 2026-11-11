@@ -1,0 +1,109 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backlot.local/contracts/studio/documents/transition-intent.schema.json",
+  "title": "Transition intent (phase 6, bridges station 23, working)",
+  "description": "A working cut, dissolve or effect between two shots, with editorial methods only (12 section 2.1). Working intents do not compile (station 23). A plain cut or dissolve may change on the timeline within handles with no contract edit.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "id",
+    "from",
+    "to",
+    "intent",
+    "method",
+    "frames",
+    "audioRelation"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "id": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/transitionId",
+      "description": "Equals from and to joined by ~ (12 section 2.1). JSON Schema cannot compare two fields, so the mirror checks it."
+    },
+    "from": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/localId"
+    },
+    "to": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/localId"
+    },
+    "intent": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+    },
+    "method": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/editorialTransitionMethod"
+    },
+    "frames": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonNegativeInteger"
+    },
+    "audioRelation": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/audioRelation"
+    },
+    "effect": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "parameters"
+      ],
+      "description": "Rendered and baked into media (12 section 6). Required for method effect and absent otherwise.",
+      "properties": {
+        "kind": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+        },
+        "parameters": {
+          "type": "object",
+          "additionalProperties": true,
+          "description": "Open: the effect parameters are not defined by the spec."
+        }
+      },
+      "x-finding": {
+        "ref": "docs/plans/studio-application/12-transitions-passages.md section 2.1 and section 6",
+        "status": "open",
+        "note": "The effect vocabulary (kind and parameters) is not defined; effect rendering is a build item."
+      }
+    }
+  },
+  "allOf": [
+    {
+      "description": "effect is required for method effect and absent otherwise (12 section 2.1).",
+      "if": {
+        "type": "object",
+        "required": [
+          "method"
+        ],
+        "properties": {
+          "method": {
+            "const": "effect"
+          }
+        }
+      },
+      "then": {
+        "type": "object",
+        "additionalProperties": true,
+        "description": "method effect requires effect (12 section 2.1)",
+        "required": [
+          "effect"
+        ],
+        "properties": {
+          "effect": {}
+        }
+      },
+      "else": {
+        "not": {
+          "type": "object",
+          "additionalProperties": true,
+          "description": "only method effect carries effect (12 section 2.1)",
+          "required": [
+            "effect"
+          ],
+          "properties": {
+            "effect": {}
+          }
+        }
+      }
+    }
+  ]
+}

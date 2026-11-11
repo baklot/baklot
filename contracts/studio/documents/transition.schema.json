@@ -1,0 +1,97 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backlot.local/contracts/studio/documents/transition.schema.json",
+  "title": "Transition (phase 6, bridges station 23, contract)",
+  "description": "A contract transition between two shots: a match or a generated bridge (12 section 2.1). A plain cut or dissolve is a transition-intent, not a contract object.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "id",
+    "from",
+    "to",
+    "intent",
+    "method",
+    "frames",
+    "audioRelation"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "id": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/transitionId",
+      "description": "Equals from and to joined by ~ (12 section 2.1). JSON Schema cannot compare two fields, so the mirror checks it."
+    },
+    "from": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/localId"
+    },
+    "to": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/localId"
+    },
+    "intent": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+    },
+    "method": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/contractTransitionMethod"
+    },
+    "frames": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonNegativeInteger"
+    },
+    "correspondence": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/correspondence"
+    },
+    "audioRelation": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/audioRelation"
+    },
+    "prompt": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString",
+      "description": "The prompt of a generated bridge. Its name is a choice, not a spec field.",
+      "x-finding": {
+        "ref": "docs/plans/studio-application/stations/06-direction-and-preproduction.md station 23, change loop (06:161)",
+        "status": "open",
+        "note": "The bridge prompt fields are named in the spec but not defined; this optional string is the narrowest shape, and its name needs review."
+      }
+    }
+  },
+  "allOf": [
+    {
+      "description": "correspondence is required for a match and absent otherwise (12 section 2.1).",
+      "if": {
+        "type": "object",
+        "required": [
+          "method"
+        ],
+        "properties": {
+          "method": {
+            "const": "match"
+          }
+        }
+      },
+      "then": {
+        "type": "object",
+        "additionalProperties": true,
+        "description": "match requires correspondence (12 section 2.1)",
+        "required": [
+          "correspondence"
+        ],
+        "properties": {
+          "correspondence": {}
+        }
+      },
+      "else": {
+        "not": {
+          "type": "object",
+          "additionalProperties": true,
+          "description": "non-match must not carry correspondence (12 section 2.1)",
+          "required": [
+            "correspondence"
+          ],
+          "properties": {
+            "correspondence": {}
+          }
+        }
+      }
+    }
+  ]
+}

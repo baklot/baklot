@@ -1,0 +1,83 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backlot.local/contracts/studio/documents/direction-book.schema.json",
+  "title": "Direction book (phase 6, direction-book station 20)",
+  "description": "The production's look, camera language and grade intent. Its rules compile deterministically into canon entries and shot defaults (station 20).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "look",
+    "cameraLanguage",
+    "shotTypes",
+    "rules",
+    "shotDefaults"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "look": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+    },
+    "gradeIntent": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+    },
+    "cameraLanguage": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "description": "Camera language uses the elaboration move set (packages/core/src/elaboration.ts, ALLOWED_CAMERA_MOVES; station 20).",
+      "items": {
+        "enum": [
+          "static",
+          "push_in",
+          "pull_back",
+          "pan_left",
+          "pan_right",
+          "tilt_up",
+          "tilt_down",
+          "orbit",
+          "tracking"
+        ]
+      }
+    },
+    "shotTypes": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "description": "A ShotType id from the shotgrammar catalog (packages/shotgrammar/src/catalog.ts, SHOT_TYPES). This schema checks the string is non-empty; getShotType checks it is a catalog id."
+      }
+    },
+    "rules": {
+      "type": "array",
+      "items": {
+        "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+      },
+      "x-finding": {
+        "ref": "docs/plans/studio-application/stations/06-direction-and-preproduction.md station 20, section 2 (rules compile into canon)",
+        "status": "open",
+        "note": "The shape of a direction rule that compiles into canon is not defined; the narrowest shape is a non-empty string."
+      }
+    },
+    "shotDefaults": {
+      "type": "array",
+      "items": {
+        "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+      },
+      "x-finding": {
+        "ref": "docs/plans/studio-application/stations/06-direction-and-preproduction.md station 20, section 2 (shot defaults compile into the plan)",
+        "status": "open",
+        "note": "The shape of a shot default that compiles from the direction book is not defined; the narrowest shape is a non-empty string."
+      }
+    }
+  },
+  "x-finding": {
+    "ref": "docs/plans/studio-application/stations/06-direction-and-preproduction.md station 20, open finding O1",
+    "status": "open",
+    "note": "The scope of the direction book, per episode or per series, is not decided."
+  }
+}

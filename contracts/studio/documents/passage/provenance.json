@@ -1,0 +1,57 @@
+{
+  "schemaVersion": 1,
+  "fixtures": {
+    "invalid-stitched-one-segment.json": {
+      "class": "upgraded",
+      "sources": [
+        "contracts/studio/documents/passage/valid-synthetic-stitched.json"
+      ],
+      "assumptions": [
+        "Single minimal change to valid-synthetic-stitched.json: one segment removed from a stitched passage."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "schema",
+        "instancePath": "/segments",
+        "keyword": "minItems"
+      }
+    },
+    "invalid-whole-two-segments.json": {
+      "class": "upgraded",
+      "sources": [
+        "contracts/studio/documents/passage/valid-synthetic-whole.json"
+      ],
+      "assumptions": [
+        "Single minimal change to valid-synthetic-whole.json: a second segment added to a whole passage."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "schema",
+        "instancePath": "/segments",
+        "keyword": "maxItems"
+      }
+    },
+    "valid-synthetic-stitched.json": {
+      "class": "synthetic",
+      "sources": [
+        "docs/plans/studio-application/stations/06-direction-and-preproduction.md"
+      ],
+      "assumptions": [
+        "Every value is invented for the schema proof: id, intent, the two segments, and every continuity value.",
+        "The episode has no match, bridge or passage (station 23), so the instance is synthetic."
+      ],
+      "dropped": []
+    },
+    "valid-synthetic-whole.json": {
+      "class": "synthetic",
+      "sources": [
+        "docs/plans/studio-application/stations/06-direction-and-preproduction.md"
+      ],
+      "assumptions": [
+        "Every value is invented for the schema proof: id, intent, the single segment, and every continuity value.",
+        "The episode has no match, bridge or passage (station 23), so the instance is synthetic."
+      ],
+      "dropped": []
+    }
+  }
+}
