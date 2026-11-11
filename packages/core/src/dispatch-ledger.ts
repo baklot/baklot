@@ -28,6 +28,7 @@ import {
 export const DISPATCH_LEDGER_PREFIX = "dispatch-ledger/v2";
 export const DISPATCH_LEDGER_BUCKET_ENV = "BACKLOT_DISPATCH_LEDGER_BUCKET";
 export const DISPATCH_ADMITTED: unique symbol = Symbol.for("backlot.dispatch-ledger.admitted");
+export const DISPATCH_PIN_RECORDED: unique symbol = Symbol.for("backlot.dispatch-ledger.pin-recorded");
 
 export type DispatchLedgerRefusalCode =
   | "INVALID_INPUT"
@@ -39,7 +40,8 @@ export type DispatchLedgerRefusalCode =
   | "KEY_USED"
   | "ADMISSION_REFUSED"
   | "CONTENTION"
-  | "OUTCOME_UNKNOWN";
+  | "OUTCOME_UNKNOWN"
+  | "PIN_NOT_RECORDED";
 
 export interface DispatchLedgerPin {
   readonly scope: string;
@@ -79,6 +81,23 @@ export interface DispatchAdmission {
 export type DispatchAdmit = (
   admission: DispatchAdmission,
 ) => typeof DISPATCH_ADMITTED | PromiseLike<typeof DISPATCH_ADMITTED>;
+
+/** The pin a caller must hold before enrollment creates anything. Deeply frozen when passed to the recorder. */
+export interface DispatchRecordedPin {
+  readonly bucket: string;
+  readonly scope: string;
+  readonly genesisSha256: string;
+}
+
+/**
+ * Called once per enrollment, after the empty-prefix check and before the genesis is created. It must return
+ * DISPATCH_PIN_RECORDED only once the pin is held by an independently durable, create-once authority outside the
+ * ledger bucket, with its own protection. This module cannot verify any of that. A throw, a rejection or any other
+ * return refuses with PIN_NOT_RECORDED before any create.
+ */
+export type DispatchRecordPin = (
+  pin: DispatchRecordedPin,
+) => typeof DISPATCH_PIN_RECORDED | PromiseLike<typeof DISPATCH_PIN_RECORDED>;
 
 export interface DispatchClaimRecord {
   readonly key: string;
@@ -147,13 +166,29 @@ const CONTROL_PATTERN = /\p{Cc}/u;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
 
+/**
+ * A write that may have landed. `object`, `seq` and `sha256` name the slot and the bytes this call tried to create.
+ * `pending` never authorises a send. Resolve it with `view(pin)`. Absent means no object this call wrote can be in
+ * the ledger.
+ */
+export interface DispatchPending {
+  readonly object: string;
+  readonly seq: number;
+  readonly sha256: string;
+}
+
 export class DispatchLedgerRefused extends Error {
   readonly code: DispatchLedgerRefusalCode;
+  /** The message without its code prefix. */
+  readonly reason: string;
+  readonly pending: DispatchPending | undefined;
 
-  constructor(code: DispatchLedgerRefusalCode, message: string, cause?: unknown) {
+  constructor(code: DispatchLedgerRefusalCode, message: string, cause?: unknown, pending?: DispatchPending) {
     super(`${code}: ${message}`, cause === undefined ? undefined : { cause });
     this.name = "DispatchLedgerRefused";
     this.code = code;
+    this.reason = message;
+    this.pending = pending === undefined ? undefined : deepFreeze({ ...pending });
   }
 }
 
@@ -214,9 +249,15 @@ export class DispatchLedger {
   /**
    * Enrolls a scope once. The genesis nonce is generated here and never supplied, so no earlier pin can match a
    * new genesis. The prefix must be empty in every state: a live, noncurrent, soft-deleted or foreign object refuses
-   * with zero creates. A racing enrollment that lands first is SCOPE_ALREADY_ENROLLED.
+   * with zero creates and no recorder call. A racing enrollment that lands first is SCOPE_ALREADY_ENROLLED.
+   *
+   * `record` runs once, after the empty-prefix check and before the create. The genesis is not created unless it
+   * returns DISPATCH_PIN_RECORDED. A recorder that is not a function is INVALID_INPUT with zero I/O. A recorder that
+   * fails is PIN_NOT_RECORDED with zero creates. Recovery after any later failure goes through view(pin) with the
+   * recorded pin, never through inspect.
    */
-  async enroll(scope: string, enrollment: DispatchEnrollment): Promise<DispatchLedgerPin> {
+  async enroll(scope: string, enrollment: DispatchEnrollment, record: DispatchRecordPin): Promise<DispatchLedgerPin> {
+    if (typeof record !== "function") invalid("record must be a function");
     const checkedScope = scopeOf(scope);
     const genesis = buildGenesis(checkedScope, this.bucket, enrollment, randomBytes(16).toString("hex"));
     const listing = await this.listing(checkedScope);
@@ -226,10 +267,12 @@ export class DispatchLedger {
         `scope ${checkedScope} already holds ${listing.objects.length} ledger object(s); a scope is enrolled once`,
       );
     }
-    if ((await this.writeExclusive(genesis.object, genesis.bytes)) === "lost") {
+    await this.recordPin({ bucket: this.bucket, scope: checkedScope, genesisSha256: genesis.sha256 }, record);
+    if ((await this.writeExclusive(genesis.object, 0, genesis.bytes)) === "lost") {
       refuse("SCOPE_ALREADY_ENROLLED", `scope ${checkedScope} was enrolled by another writer`);
     }
-    await this.snapshot(checkedScope, genesis.sha256);
+    const pending: DispatchPending = { object: genesis.object, seq: 0, sha256: genesis.sha256 };
+    await afterWrite(pending, () => this.snapshot(checkedScope, genesis.sha256));
     return { scope: checkedScope, genesisSha256: genesis.sha256 };
   }
 
@@ -285,23 +328,39 @@ export class DispatchLedger {
           nonce: randomBytes(16).toString("hex"),
         }),
       );
-      const outcome = await this.writeExclusive(object, bytes);
+      const outcome = await this.writeExclusive(object, seq, bytes);
       if (outcome === "lost") continue;
 
       // A create that succeeded, or a 412 that read back our bytes, is not a ticket yet. Re-read the pinned chain
       // and require our bytes to be the live entry at seq. A deletion that raced the create refuses here.
-      const after = await this.snapshot(scope, checkedPin.genesisSha256);
       const sha256 = sha256Hex(bytes);
-      if (after.shas[seq] !== sha256) {
-        refuse("LEDGER_INVALID", `claim ${r.key} is not the live entry at seq ${seq} after its write in scope ${scope}`);
-      }
-      return { scope, key: r.key, seq, object, sha256 };
+      return afterWrite({ object, seq, sha256 }, async () => {
+        const after = await this.snapshot(scope, checkedPin.genesisSha256);
+        if (after.shas[seq] !== sha256) {
+          refuse("LEDGER_INVALID", `claim ${r.key} is not the live entry at seq ${seq} after its write in scope ${scope}`);
+        }
+        return { scope, key: r.key, seq, object, sha256 };
+      });
     }
     refuse("CONTENTION", `claim ${r.key} lost ${this.maxAttempts} append races in scope ${checkedPin.scope}`);
   }
 
   private stamp(): string {
     return this.clock().toISOString();
+  }
+
+  /** Calls the recorder with a frozen pin. A failure, or any return other than the sentinel, refuses before any create. */
+  private async recordPin(pin: DispatchRecordedPin, record: DispatchRecordPin): Promise<void> {
+    const frozen = deepFreeze({ bucket: pin.bucket, scope: pin.scope, genesisSha256: pin.genesisSha256 });
+    let verdict: unknown;
+    try {
+      verdict = await record(frozen);
+    } catch (cause) {
+      refuse("PIN_NOT_RECORDED", `the pin for scope ${pin.scope} was not recorded: ${messageOf(cause)}`, cause);
+    }
+    if (verdict !== DISPATCH_PIN_RECORDED) {
+      refuse("PIN_NOT_RECORDED", `the pin for scope ${pin.scope} was not recorded: the recorder did not return the sentinel`);
+    }
   }
 
   /** Lists every object under the scope prefix and refuses when deleted versions are not retained. */
@@ -434,33 +493,43 @@ export class DispatchLedger {
    * failure means the occupant was deleted before we read it, so the outcome is unknown and nothing is retried.
    * Only an unavailable create may retry the same bytes after an empty readback. An unreadable slot is
    * OUTCOME_UNKNOWN, which never authorises a send.
+   *
+   * Any refusal after a create that may have landed carries `pending`. A bucket that is missing on the first create
+   * carries none, because no object can have landed in it. A slot another writer holds carries none, because our
+   * bytes never landed there.
    */
-  private async writeExclusive(object: string, bytes: Uint8Array): Promise<"created" | "present" | "lost"> {
+  private async writeExclusive(object: string, seq: number, bytes: Uint8Array): Promise<"created" | "present" | "lost"> {
+    const pending: DispatchPending = { object, seq, sha256: sha256Hex(bytes) };
+    let mayHaveLanded = false;
     let lastError: unknown;
     for (let attempt = 1; attempt <= this.maxAttempts; attempt++) {
-      let createError: unknown;
       try {
         await this.store.create(this.bucket, object, bytes);
         return "created";
-      } catch (error) {
-        createError = error;
-      }
-      lastError = createError;
-      const failure = createError instanceof DispatchLedgerStoreError ? createError.failure : "other";
-      if (failure === "bucket-missing") {
-        refuse("STORAGE_UNAVAILABLE", `bucket ${this.bucket} does not exist`, createError);
-      }
-      const existing = await this.store
-        .readLive(this.bucket, object)
-        .catch((readError: unknown): never =>
-          refuse("OUTCOME_UNKNOWN", `write of ${object} is unknown: readback failed`, readError),
-        );
-      if (existing !== null) return sameBytes(existing, bytes) ? "present" : "lost";
-      if (failure !== "unavailable") {
-        refuse("OUTCOME_UNKNOWN", `write of ${object} is unknown: ${failure} was followed by no readable object`, createError);
+      } catch (createError) {
+        lastError = createError;
+        const failure = createError instanceof DispatchLedgerStoreError ? createError.failure : "other";
+        if (failure === "bucket-missing") {
+          refuse("STORAGE_UNAVAILABLE", `bucket ${this.bucket} does not exist`, createError, mayHaveLanded ? pending : undefined);
+        }
+        mayHaveLanded = true;
+        const existing = await this.store
+          .readLive(this.bucket, object)
+          .catch((readError: unknown): never =>
+            refuse("OUTCOME_UNKNOWN", `write of ${object} is unknown: readback failed`, readError, pending),
+          );
+        if (existing !== null) return sameBytes(existing, bytes) ? "present" : "lost";
+        if (failure !== "unavailable") {
+          refuse(
+            "OUTCOME_UNKNOWN",
+            `write of ${object} is unknown: ${failure} was followed by no readable object`,
+            createError,
+            pending,
+          );
+        }
       }
     }
-    refuse("OUTCOME_UNKNOWN", `write of ${object} is unknown after ${this.maxAttempts} attempts`, lastError);
+    refuse("OUTCOME_UNKNOWN", `write of ${object} is unknown after ${this.maxAttempts} attempts`, lastError, pending);
   }
 }
 
@@ -476,8 +545,28 @@ export function configuredDispatchLedger(
   return new DispatchLedger({ bucket, store: new GcsDispatchLedgerStore() });
 }
 
-function refuse(code: DispatchLedgerRefusalCode, message: string, cause?: unknown): never {
-  throw new DispatchLedgerRefused(code, message, cause);
+function refuse(code: DispatchLedgerRefusalCode, message: string, cause?: unknown, pending?: DispatchPending): never {
+  throw new DispatchLedgerRefused(code, message, cause, pending);
+}
+
+/**
+ * Runs the phase that follows a create that may have landed. Every refusal in it carries the pending write. Any
+ * other error is OUTCOME_UNKNOWN, because the outcome of that create is what could not be settled.
+ */
+async function afterWrite<T>(pending: DispatchPending, run: () => Promise<T>): Promise<T> {
+  try {
+    return await run();
+  } catch (cause) {
+    if (cause instanceof DispatchLedgerRefused) {
+      throw new DispatchLedgerRefused(cause.code, cause.reason, cause, cause.pending ?? pending);
+    }
+    throw new DispatchLedgerRefused(
+      "OUTCOME_UNKNOWN",
+      `write of ${pending.object} is unknown: ${messageOf(cause)}`,
+      cause,
+      pending,
+    );
+  }
 }
 
 function invalid(message: string): never {

@@ -1,10 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
+import * as http from "node:http";
+import type { AddressInfo } from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
-import type { Storage } from "@google-cloud/storage";
+import { Storage, type StorageOptions } from "@google-cloud/storage";
 import { DispatchLedgerStoreError, GcsDispatchLedgerStore } from "../src/dispatch-ledger-store.ts";
 import { ExclusiveFileDispatchLedgerStore, MemoryDispatchLedgerStore } from "./dispatch-ledger-stores.ts";
 
@@ -34,7 +36,7 @@ type FailureKey = "getFiles:versions" | "getFiles:softDeleted" | "download" | "s
 type FakeState = "live" | "noncurrent" | "soft-deleted";
 
 interface FakeRecord {
-  readonly op: "getFiles" | "file" | "download" | "save";
+  readonly op: "getFiles" | "file" | "download" | "save" | "delete";
   readonly bucket: string;
   readonly options: unknown;
 }
@@ -231,11 +233,18 @@ class FakeFile {
     return [Buffer.from(object.bytes)];
   }
 
-  async save(data: Uint8Array, options: { preconditionOpts?: { ifGenerationMatch?: number } }): Promise<void> {
+  async save(data: Uint8Array, options: { preconditionOpts?: { ifGenerationMatch?: number }; validation?: unknown }): Promise<void> {
     this.storage.record({ op: "save", bucket: this.bucket, options });
     this.storage.takeFailure("save");
     const object = this.storage.insert(this.bucket, this.name, data, options.preconditionOpts?.ifGenerationMatch === 0);
     this.metadata = { generation: this.storage.saveGenerationReply(object.id) };
+    // Mirrors the SDK's post-upload check. With validation on (the default), a reply without crc32c makes the SDK
+    // delete the object it just wrote, with no generation, and fail. validation false skips both.
+    if (options.validation !== false) {
+      this.storage.record({ op: "delete", bucket: this.bucket, options: this.name });
+      this.storage.deleteLive(this.bucket, this.name, true);
+      throw Object.assign(new Error("FILE_NO_UPLOAD"), { code: "FILE_NO_UPLOAD" });
+    }
   }
 }
 
@@ -278,8 +287,9 @@ describe("GcsDispatchLedgerStore over a fake SDK", () => {
       const { fake, store } = setup();
       const result = await store.create("ledger", "claims/1.json", BYTES);
       expect(fake.optionsOf("save")).toStrictEqual([
-        { resumable: false, contentType: "application/json", preconditionOpts: { ifGenerationMatch: 0 } },
+        { resumable: false, contentType: "application/json", validation: false, preconditionOpts: { ifGenerationMatch: 0 } },
       ]);
+      expect(fake.optionsOf("delete")).toStrictEqual([]);
       const generation = fake.liveGeneration("ledger", "claims/1.json");
       expect(generation).toBeDefined();
       expect(result).toStrictEqual({ generation: String(generation) });
@@ -331,6 +341,14 @@ describe("GcsDispatchLedgerStore over a fake SDK", () => {
       const { fake, store } = setup();
       fake.saveGenerationReply = () => undefined;
       expect((await failureOf(store.create("ledger", "claims/1.json", BYTES))).failure).toBe("unavailable");
+    });
+
+    it("models the SDK's unconditioned delete when validation is left on (control)", async () => {
+      const { fake } = setup();
+      const file = fake.bucket("ledger").file("claims/1.json");
+      await expect(file.save(BYTES, { preconditionOpts: { ifGenerationMatch: 0 } })).rejects.toThrow("FILE_NO_UPLOAD");
+      expect(fake.records.filter((record) => record.op === "delete")).toHaveLength(1);
+      expect(fake.liveGeneration("ledger", "claims/1.json")).toBeUndefined();
     });
 
     for (const generation of UNSAFE_GENERATIONS) {
@@ -771,4 +789,151 @@ describe("ExclusiveFileDispatchLedgerStore (test double)", () => {
     const listing = await new ExclusiveFileDispatchLedgerStore(dir).list("ledger", "claims/");
     expect(listing.objects.map((object) => object.name)).toStrictEqual(["claims/contended.json"]);
   }, 30_000);
+});
+
+/** Variables that would send the SDK's requests somewhere other than the loopback server. */
+const TRAFFIC_ENV = [
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "ALL_PROXY",
+  "NO_PROXY",
+  "http_proxy",
+  "https_proxy",
+  "all_proxy",
+  "no_proxy",
+  "STORAGE_EMULATOR_HOST",
+] as const;
+
+interface LoopbackRequest {
+  readonly method: string;
+  readonly path: string;
+  readonly query: URLSearchParams;
+}
+
+interface LoopbackGcs {
+  readonly endpoint: string;
+  readonly requests: LoopbackRequest[];
+  close(): Promise<void>;
+}
+
+/**
+ * A GCS stand-in bound to 127.0.0.1 and nothing else. A simple upload is answered with object metadata that omits
+ * crc32c and md5Hash, the reply shape that makes the SDK delete what it just wrote. Every other request gets 404.
+ */
+async function startLoopbackGcs(): Promise<LoopbackGcs> {
+  const requests: LoopbackRequest[] = [];
+  const server = http.createServer((req, res) => {
+    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    requests.push({ method: req.method ?? "", path: url.pathname, query: url.searchParams });
+    req.resume();
+    req.on("end", () => {
+      if (req.method === "POST" && url.pathname.startsWith("/upload/storage/v1/b/")) {
+        const bucket = url.pathname.split("/")[5] ?? "";
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({
+          kind: "storage#object",
+          bucket,
+          name: url.searchParams.get("name") ?? "",
+          generation: "7001",
+          size: String(BYTES.length),
+        }));
+        return;
+      }
+      if (req.method === "DELETE" && url.pathname.startsWith("/storage/v1/b/")) {
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+      res.writeHead(404, { "content-type": "application/json" });
+      res.end("{}");
+    });
+  });
+  const listening = Promise.withResolvers<void>();
+  server.listen(0, "127.0.0.1", () => listening.resolve());
+  await listening.promise;
+  const { port } = server.address() as AddressInfo;
+  return {
+    endpoint: `http://127.0.0.1:${port}`,
+    requests,
+    close: () => {
+      if (!server.listening) return Promise.resolve();
+      const closed = Promise.withResolvers<void>();
+      server.close((error) => (error ? closed.reject(error) : closed.resolve()));
+      return closed.promise;
+    },
+  };
+}
+
+/**
+ * The installed SDK pinned to the loopback endpoint. Auth is refused outright, so a credential lookup (which would
+ * reach a metadata server) fails the test instead of leaving the machine.
+ */
+function loopbackStorage(endpoint: string): Storage {
+  const refuse = (): never => {
+    throw new Error("loopback test: the SDK attempted authentication");
+  };
+  const options: StorageOptions = {
+    apiEndpoint: endpoint,
+    projectId: "loopback-test",
+    useAuthWithCustomEndpoint: false,
+    authClient: { getRequestHeaders: refuse, authorizeRequest: refuse, request: refuse } as unknown as NonNullable<StorageOptions["authClient"]>,
+    retryOptions: { autoRetry: false },
+  };
+  return new Storage(options);
+}
+
+describe("GcsDispatchLedgerStore over the installed SDK on loopback", () => {
+  let saved: Array<[string, string | undefined]> = [];
+
+  beforeEach(() => {
+    saved = TRAFFIC_ENV.map((key): [string, string | undefined] => [key, process.env[key]]);
+    for (const key of TRAFFIC_ENV) delete process.env[key];
+  });
+
+  afterEach(() => {
+    for (const [key, value] of saved) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+
+  it("sends one upload and no DELETE with validation off, though the reply omits integrity metadata", async () => {
+    const gcs = await startLoopbackGcs();
+    try {
+      expect(new URL(gcs.endpoint).hostname).toBe("127.0.0.1");
+      const store = new GcsDispatchLedgerStore(loopbackStorage(gcs.endpoint));
+      expect(await store.create("ledger", "claims/1.json", BYTES)).toStrictEqual({ generation: "7001" });
+      expect(gcs.requests.map((request) => request.method)).toStrictEqual(["POST"]);
+      const upload = gcs.requests[0]!;
+      expect(upload.path).toBe("/upload/storage/v1/b/ledger/o");
+      expect(upload.query.get("name")).toBe("claims/1.json");
+      expect(upload.query.get("ifGenerationMatch")).toBe("0");
+    } finally {
+      await gcs.close();
+    }
+  });
+
+  it("control: the old options send an unconditioned DELETE and fail when the reply omits integrity metadata", async () => {
+    const gcs = await startLoopbackGcs();
+    try {
+      const file = loopbackStorage(gcs.endpoint).bucket("ledger").file("claims/1.json");
+      const error: unknown = await file
+        .save(Buffer.from(BYTES), {
+          resumable: false,
+          contentType: "application/json",
+          preconditionOpts: { ifGenerationMatch: 0 },
+        })
+        .then(
+          () => undefined,
+          (caught: unknown) => caught,
+        );
+      expect((error as { code?: unknown } | undefined)?.code).toBe("FILE_NO_UPLOAD");
+      expect(gcs.requests.map((request) => request.method)).toStrictEqual(["POST", "DELETE"]);
+      const deletion = gcs.requests[1]!;
+      expect(deletion.path.startsWith("/storage/v1/b/ledger/o/")).toBe(true);
+      expect(deletion.query.has("generation")).toBe(false);
+    } finally {
+      await gcs.close();
+    }
+  });
 });

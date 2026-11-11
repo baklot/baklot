@@ -8,6 +8,7 @@ import {
   DISPATCH_ADMITTED,
   DISPATCH_LEDGER_BUCKET_ENV,
   DISPATCH_LEDGER_PREFIX,
+  DISPATCH_PIN_RECORDED,
   DispatchLedger,
   configuredDispatchLedger,
   type DispatchAdmission,
@@ -15,6 +16,9 @@ import {
   type DispatchClaimRequest,
   type DispatchEnrollment,
   type DispatchLedgerPin,
+  type DispatchPending,
+  type DispatchRecordPin,
+  type DispatchRecordedPin,
 } from "../src/dispatch-ledger.ts";
 import {
   DispatchLedgerStoreError,
@@ -92,6 +96,7 @@ function claimRequest(key: string, exposure = 10): DispatchClaimRequest {
 }
 
 const ADMIT: DispatchAdmit = () => DISPATCH_ADMITTED;
+const RECORD: DispatchRecordPin = () => DISPATCH_PIN_RECORDED;
 
 function claimFields(prevSha256: string, seq: number, overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
@@ -201,7 +206,7 @@ async function enrolledOn(
   extra: { readonly maxAttempts?: number; readonly clock?: () => Date } = {},
 ): Promise<Fixture> {
   const ledger = new DispatchLedger({ bucket: BUCKET, store, ...extra });
-  const pin = await ledger.enroll(SCOPE, ENROLLMENT);
+  const pin = await ledger.enroll(SCOPE, ENROLLMENT, RECORD);
   return { ledger, store, pin };
 }
 
@@ -209,7 +214,7 @@ function enrolled(extra?: { readonly maxAttempts?: number; readonly clock?: () =
   return enrolledOn(durable(), extra);
 }
 
-type Refusal = Error & { readonly code: string };
+type Refusal = Error & { readonly code: string; readonly pending?: DispatchPending };
 
 function codeOf(error: unknown): string | undefined {
   return error instanceof Error && "code" in error && typeof error.code === "string" ? error.code : undefined;
@@ -257,7 +262,7 @@ async function headShaOf(
 describe("T1: genesis and enrollment", () => {
   it("T1a: enrollment writes the genesis at seq 0 with the bucket, a fresh nonce and the baseline in key order", async () => {
     const store = durable();
-    const pin = await new DispatchLedger({ bucket: BUCKET, store }).enroll(SCOPE, enrollmentOf([...BASELINE].reverse()));
+    const pin = await new DispatchLedger({ bucket: BUCKET, store }).enroll(SCOPE, enrollmentOf([...BASELINE].reverse()), RECORD);
     const bytes = await bytesOf(store, objectFor(SCOPE, 0));
     const genesis = JSON.parse(decoder.decode(bytes)) as {
       readonly bucket: string;
@@ -272,17 +277,17 @@ describe("T1: genesis and enrollment", () => {
   });
 
   it("T1a2: two enrollments with identical input draw different nonces, so their genesis digests differ", async () => {
-    const first = await new DispatchLedger({ bucket: BUCKET, store: durable() }).enroll(SCOPE, ENROLLMENT);
-    const second = await new DispatchLedger({ bucket: BUCKET, store: durable() }).enroll(SCOPE, ENROLLMENT);
+    const first = await new DispatchLedger({ bucket: BUCKET, store: durable() }).enroll(SCOPE, ENROLLMENT, RECORD);
+    const second = await new DispatchLedger({ bucket: BUCKET, store: durable() }).enroll(SCOPE, ENROLLMENT, RECORD);
     expect(first.genesisSha256).not.toBe(second.genesisSha256);
   });
 
   it("T1b: enroll creates once, and a second enrollment of the same scope refuses with zero creates", async () => {
     const store = durable();
     const ledger = new DispatchLedger({ bucket: BUCKET, store });
-    const pin = await ledger.enroll(SCOPE, ENROLLMENT);
+    const pin = await ledger.enroll(SCOPE, ENROLLMENT, RECORD);
     expect((await ledger.view(pin)).headSeq).toBe(0);
-    expect((await refusalOf(() => ledger.enroll(SCOPE, ENROLLMENT))).code).toBe("SCOPE_ALREADY_ENROLLED");
+    expect((await refusalOf(() => ledger.enroll(SCOPE, ENROLLMENT, RECORD))).code).toBe("SCOPE_ALREADY_ENROLLED");
     expect(store.calls.create).toBe(1);
     expect((await objectsOf(store)).length).toBe(1);
   });
@@ -290,7 +295,7 @@ describe("T1: genesis and enrollment", () => {
   it("T1c: a bucket that retains no deleted versions refuses enrollment with zero creates", async () => {
     const store = new OverrideStore(new MemoryDispatchLedgerStore({ versioning: false, softDelete: false }));
     const ledger = new DispatchLedger({ bucket: BUCKET, store });
-    expect((await refusalOf(() => ledger.enroll(SCOPE, ENROLLMENT))).code).toBe("STORAGE_NOT_DURABLE");
+    expect((await refusalOf(() => ledger.enroll(SCOPE, ENROLLMENT, RECORD))).code).toBe("STORAGE_NOT_DURABLE");
     expect(store.calls.create).toBe(0);
   });
 
@@ -304,7 +309,7 @@ describe("T1: genesis and enrollment", () => {
     for (const [label, enrollment] of malformed) {
       const store = durable();
       const ledger = new DispatchLedger({ bucket: BUCKET, store });
-      expect((await refusalOf(() => ledger.enroll(SCOPE, enrollment))).code, label).toBe("INVALID_INPUT");
+      expect((await refusalOf(() => ledger.enroll(SCOPE, enrollment, RECORD))).code, label).toBe("INVALID_INPUT");
       expect(portCalls(store), label).toBe(0);
     }
   });
@@ -313,7 +318,7 @@ describe("T1: genesis and enrollment", () => {
     const store = durable();
     store.inner.putForeign(BUCKET, `${prefixFor(SCOPE)}notes.json`, encoder.encode("{}"));
     const ledger = new DispatchLedger({ bucket: BUCKET, store });
-    expect((await refusalOf(() => ledger.enroll(SCOPE, ENROLLMENT))).code).toBe("SCOPE_ALREADY_ENROLLED");
+    expect((await refusalOf(() => ledger.enroll(SCOPE, ENROLLMENT, RECORD))).code).toBe("SCOPE_ALREADY_ENROLLED");
     expect(store.calls.create).toBe(0);
   });
 
@@ -321,7 +326,10 @@ describe("T1: genesis and enrollment", () => {
     const store = durable();
     const first = new DispatchLedger({ bucket: BUCKET, store });
     const second = new DispatchLedger({ bucket: BUCKET, store });
-    const results = await Promise.allSettled([first.enroll(SCOPE, ENROLLMENT), second.enroll(SCOPE, ENROLLMENT)]);
+    const results = await Promise.allSettled([
+      first.enroll(SCOPE, ENROLLMENT, RECORD),
+      second.enroll(SCOPE, ENROLLMENT, RECORD),
+    ]);
     const won = results.flatMap((result) => (result.status === "fulfilled" ? [result.value] : []));
     const lost = results.flatMap((result) => (result.status === "rejected" ? [codeOf(result.reason)] : []));
     expect(won.length).toBe(1);
@@ -348,7 +356,7 @@ describe("T2: pins", () => {
     store.inner.deleteLive(BUCKET, objectFor(SCOPE, 0));
     expect((await refusalOf(() => ledger.view(pin))).code).toBe("LEDGER_INVALID");
     const creates = store.calls.create;
-    expect((await refusalOf(() => ledger.enroll(SCOPE, ENROLLMENT))).code).toBe("SCOPE_ALREADY_ENROLLED");
+    expect((await refusalOf(() => ledger.enroll(SCOPE, ENROLLMENT, RECORD))).code).toBe("SCOPE_ALREADY_ENROLLED");
     expect(store.calls.create).toBe(creates);
   });
 
@@ -376,7 +384,7 @@ describe("T2: pins", () => {
     store.inner.deleteLive(BUCKET, objectFor(SCOPE, 1));
     store.inner.deleteLive(BUCKET, objectFor(SCOPE, 0));
 
-    const newPin = await ledger.enroll(SCOPE, ENROLLMENT);
+    const newPin = await ledger.enroll(SCOPE, ENROLLMENT, RECORD);
     expect(newPin.genesisSha256).not.toBe(oldPin.genesisSha256);
     expect((await refusalOf(() => ledger.view(oldPin))).code).toBe("LEDGER_INVALID");
     const creates = store.calls.create;
@@ -749,7 +757,7 @@ try {
       const racerPath = path.join(dir, "racer.ts");
       fs.writeFileSync(racerPath, RACER_SOURCE);
       const seed = new DispatchLedger({ bucket: BUCKET, store: new ExclusiveFileDispatchLedgerStore(storeDir) });
-      const { genesisSha256: sha256 } = await seed.enroll(SCOPE, ENROLLMENT);
+      const { genesisSha256: sha256 } = await seed.enroll(SCOPE, ENROLLMENT, RECORD);
 
       const same = await Promise.all([
         runRacer(racerPath, storeDir, sha256, claimRequest("shared-key")),
@@ -1177,7 +1185,7 @@ describe("T13: validation before any I/O", () => {
         ),
     ],
     ["a non-function admit", (ledger, pin) => ledger.claim(pin, claimRequest("ok"), 42 as unknown as DispatchAdmit)],
-    ["an enroll with a bad scope", (ledger) => ledger.enroll("bad scope!", ENROLLMENT)],
+    ["an enroll with a bad scope", (ledger) => ledger.enroll("bad scope!", ENROLLMENT, RECORD)],
   ];
   for (const [label, run] of cases) {
     it(`T13: ${label} is INVALID_INPUT with zero store calls`, async () => {
@@ -1211,5 +1219,307 @@ describe("T14: configuration", () => {
     // The store is private by design. Reading the field is the only way to check that the factory wired the GCS store.
     const wiring: { readonly store: unknown } = ledger as unknown as { readonly store: unknown };
     expect(wiring.store).toBeInstanceOf(GcsDispatchLedgerStore);
+  });
+});
+
+/** Replaces the store's create so the next create writes other bytes into the slot, then returns success. */
+function otherBytesOnNextCreate(store: OverrideStore): void {
+  const create = store.create.bind(store);
+  let armed = true;
+  store.create = (bucket: string, name: string, bytes: Uint8Array) => {
+    if (!armed) return create(bucket, name, bytes);
+    armed = false;
+    return create(bucket, name, encoder.encode(`${decoder.decode(bytes)} `));
+  };
+}
+
+describe("E: pin recorder", () => {
+  it("E1: the recorder sees the pin before any create, and the pin is the stored genesis digest", async () => {
+    const store = durable();
+    const ledger = new DispatchLedger({ bucket: BUCKET, store });
+    const seen: Array<{ readonly pin: DispatchRecordedPin; readonly creates: number; readonly frozen: boolean }> = [];
+    const record: DispatchRecordPin = (pin) => {
+      seen.push({ pin, creates: store.calls.create, frozen: Object.isFrozen(pin) });
+      return DISPATCH_PIN_RECORDED;
+    };
+    const pin = await ledger.enroll(SCOPE, ENROLLMENT, record);
+    expect(seen.length).toBe(1);
+    expect(seen[0]?.creates).toBe(0);
+    expect(seen[0]?.frozen).toBe(true);
+    expect(seen[0]?.pin).toEqual({ bucket: BUCKET, scope: SCOPE, genesisSha256: pin.genesisSha256 });
+    expect(pin.genesisSha256).toBe(shaBytes(await bytesOf(store, objectFor(SCOPE, 0))));
+  });
+
+  it("E2: a recorder that throws, rejects, or does not return the sentinel refuses PIN_NOT_RECORDED with zero creates and no pending", async () => {
+    const recorders: Array<[string, DispatchRecordPin]> = [
+      ["throws", () => { throw new Error("disk full"); }],
+      ["rejects", (async () => { throw new Error("disk full"); }) as unknown as DispatchRecordPin],
+      ["returns true", (() => true) as unknown as DispatchRecordPin],
+      ["returns undefined", (() => undefined) as unknown as DispatchRecordPin],
+      ["resolves another symbol", (async () => Symbol("other")) as unknown as DispatchRecordPin],
+    ];
+    for (const [label, record] of recorders) {
+      const store = durable();
+      const ledger = new DispatchLedger({ bucket: BUCKET, store });
+      const refusal = await refusalOf(() => ledger.enroll(SCOPE, ENROLLMENT, record));
+      expect(refusal.code, label).toBe("PIN_NOT_RECORDED");
+      expect(refusal.pending, label).toBeUndefined();
+      expect(store.calls.create, label).toBe(0);
+      expect((await objectsOf(store)).length, label).toBe(0);
+    }
+  });
+
+  it("E2b: a recorder that is not a function is INVALID_INPUT with zero store calls", async () => {
+    const store = durable();
+    const ledger = new DispatchLedger({ bucket: BUCKET, store });
+    const refusal = await refusalOf(() => ledger.enroll(SCOPE, ENROLLMENT, 42 as unknown as DispatchRecordPin));
+    expect(refusal.code).toBe("INVALID_INPUT");
+    expect(portCalls(store)).toBe(0);
+  });
+
+  it("E3: a create that lands and then loses the post-create read refuses STORAGE_UNAVAILABLE with pending, and the recorded pin views cleanly with zero creates", async () => {
+    const store = durable();
+    const ledger = new DispatchLedger({ bucket: BUCKET, store });
+    const recorded: DispatchRecordedPin[] = [];
+    const record: DispatchRecordPin = (pin) => {
+      recorded.push(pin);
+      store.inner.failNextList("unavailable");
+      return DISPATCH_PIN_RECORDED;
+    };
+    const refusal = await refusalOf(() => ledger.enroll(SCOPE, ENROLLMENT, record));
+    expect(refusal.code).toBe("STORAGE_UNAVAILABLE");
+    const pin = recorded[0];
+    if (!pin) throw new Error("expected the pin to be recorded");
+    expect(refusal.pending).toEqual({ object: objectFor(SCOPE, 0), seq: 0, sha256: pin.genesisSha256 });
+    expect(store.calls.create).toBe(1);
+    const fresh = new DispatchLedger({ bucket: BUCKET, store });
+    expect((await fresh.view({ scope: pin.scope, genesisSha256: pin.genesisSha256 })).headSeq).toBe(0);
+    expect(store.calls.create).toBe(1);
+  });
+
+  it("E4: a create whose slot cannot be read back refuses OUTCOME_UNKNOWN with pending, and the recorded pin views LEDGER_INVALID", async () => {
+    const store = durable();
+    const ledger = new DispatchLedger({ bucket: BUCKET, store });
+    const recorded: DispatchRecordedPin[] = [];
+    store.inner.failNextCreate("throw-then-readLive-fails");
+    const refusal = await refusalOf(() =>
+      ledger.enroll(SCOPE, ENROLLMENT, (pin) => {
+        recorded.push(pin);
+        return DISPATCH_PIN_RECORDED;
+      }),
+    );
+    expect(refusal.code).toBe("OUTCOME_UNKNOWN");
+    const pin = recorded[0];
+    if (!pin) throw new Error("expected the pin to be recorded");
+    expect(refusal.pending).toEqual({ object: objectFor(SCOPE, 0), seq: 0, sha256: pin.genesisSha256 });
+    expect((await refusalOf(() => ledger.view({ scope: pin.scope, genesisSha256: pin.genesisSha256 }))).code).toBe(
+      "LEDGER_INVALID",
+    );
+  });
+
+  it("E5: with a create-once recorder, a purged scope cannot be re-enrolled, so the old genesis never validates a new one", async () => {
+    const store = new OverrideStore(
+      new MemoryDispatchLedgerStore({ versioning: false, softDelete: false, reportRetainsDeleted: true }),
+    );
+    const ledger = new DispatchLedger({ bucket: BUCKET, store });
+    const authority = new Map<string, DispatchRecordedPin>();
+    const createOnce: DispatchRecordPin = (pin) => {
+      if (authority.has(pin.scope)) throw new Error(`scope ${pin.scope} already has a recorded pin`);
+      authority.set(pin.scope, pin);
+      return DISPATCH_PIN_RECORDED;
+    };
+    const oldPin = await ledger.enroll(SCOPE, ENROLLMENT, createOnce);
+    await ledger.claim(oldPin, claimRequest("k1"), ADMIT);
+    store.inner.deleteLive(BUCKET, objectFor(SCOPE, 1));
+    store.inner.deleteLive(BUCKET, objectFor(SCOPE, 0));
+    const creates = store.calls.create;
+    expect((await refusalOf(() => ledger.enroll(SCOPE, ENROLLMENT, createOnce))).code).toBe("PIN_NOT_RECORDED");
+    expect(store.calls.create).toBe(creates);
+    expect((await refusalOf(() => ledger.view(oldPin))).code).toBe("LEDGER_INVALID");
+    expect((await objectsOf(store)).length).toBe(0);
+  });
+});
+
+describe("E6: pin recorder across a crash, in separate processes", () => {
+  const LEDGER_MODULE = path.resolve(import.meta.dir, "../src/dispatch-ledger.ts");
+  const STORES_MODULE = path.resolve(import.meta.dir, "dispatch-ledger-stores.ts");
+  const ENROLL_CHILD = `
+import * as fs from "node:fs";
+import { DISPATCH_PIN_RECORDED, DispatchLedger } from ${JSON.stringify(LEDGER_MODULE)};
+import { ExclusiveFileDispatchLedgerStore } from ${JSON.stringify(STORES_MODULE)};
+const [storeDir, pinFile, crash] = process.argv.slice(2);
+const real = new ExclusiveFileDispatchLedgerStore(storeDir);
+const store = {
+  list: (bucket, prefix) => real.list(bucket, prefix),
+  read: (bucket, name, generation) => real.read(bucket, name, generation),
+  readLive: (bucket, name) => real.readLive(bucket, name),
+  create: async (bucket, name, bytes) => {
+    await real.create(bucket, name, bytes);
+    if (crash === "after-create") process.exit(137);
+  },
+};
+const record = (pin) => {
+  const fd = fs.openSync(pinFile, "wx");
+  fs.writeSync(fd, JSON.stringify(pin));
+  fs.fsyncSync(fd);
+  fs.closeSync(fd);
+  if (crash === "before-create") process.exit(137);
+  return DISPATCH_PIN_RECORDED;
+};
+const ledger = new DispatchLedger({ bucket: ${JSON.stringify(BUCKET)}, store });
+await ledger.enroll(${JSON.stringify(SCOPE)}, ${JSON.stringify(ENROLLMENT)}, record);
+`;
+
+  /** A create-once recorder in this process: the pin file is created exclusively and fsynced before the sentinel. */
+  function recordOnce(pinFile: string): DispatchRecordPin {
+    return (pin) => {
+      const fd = fs.openSync(pinFile, "wx");
+      fs.writeSync(fd, JSON.stringify(pin));
+      fs.fsyncSync(fd);
+      fs.closeSync(fd);
+      return DISPATCH_PIN_RECORDED;
+    };
+  }
+
+  async function runEnrollChild(childPath: string, storeDir: string, pinFile: string, crash: string): Promise<number | null> {
+    const proc = Bun.spawn([process.execPath, childPath, storeDir, pinFile, crash], {
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    const stderr = await new Response(proc.stderr).text();
+    await proc.exited;
+    expect(stderr).toBe("");
+    return proc.exitCode;
+  }
+
+  it("E6a: a crash after the create lands leaves one object; the recorded pin views cleanly and re-enrollment refuses", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dispatch-ledger-enroll-"));
+    try {
+      const storeDir = path.join(dir, "store");
+      const pinFile = path.join(dir, "pin.json");
+      const childPath = path.join(dir, "enroll-child.ts");
+      fs.writeFileSync(childPath, ENROLL_CHILD);
+      expect(await runEnrollChild(childPath, storeDir, pinFile, "after-create")).toBe(137);
+      const recorded = JSON.parse(fs.readFileSync(pinFile, "utf8")) as DispatchRecordedPin;
+      const store = new ExclusiveFileDispatchLedgerStore(storeDir);
+      const ledger = new DispatchLedger({ bucket: BUCKET, store });
+      expect((await ledger.view({ scope: recorded.scope, genesisSha256: recorded.genesisSha256 })).headSeq).toBe(0);
+      expect((await store.list(BUCKET, prefixFor(SCOPE))).objects.length).toBe(1);
+      const refusal = await refusalOf(() => ledger.enroll(SCOPE, ENROLLMENT, recordOnce(pinFile)));
+      expect(refusal.code).toBe("SCOPE_ALREADY_ENROLLED");
+      expect((await store.list(BUCKET, prefixFor(SCOPE))).objects.length).toBe(1);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("E6b: a crash after the recorder and before the create leaves the pin with no objects; re-enrollment is refused by the recorder with zero creates", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dispatch-ledger-enroll-"));
+    try {
+      const storeDir = path.join(dir, "store");
+      const pinFile = path.join(dir, "pin.json");
+      const childPath = path.join(dir, "enroll-child.ts");
+      fs.writeFileSync(childPath, ENROLL_CHILD);
+      expect(await runEnrollChild(childPath, storeDir, pinFile, "before-create")).toBe(137);
+      const recorded = JSON.parse(fs.readFileSync(pinFile, "utf8")) as DispatchRecordedPin;
+      const store = new ExclusiveFileDispatchLedgerStore(storeDir);
+      const ledger = new DispatchLedger({ bucket: BUCKET, store });
+      expect((await refusalOf(() => ledger.view({ scope: recorded.scope, genesisSha256: recorded.genesisSha256 }))).code).toBe(
+        "LEDGER_INVALID",
+      );
+      const refusal = await refusalOf(() => ledger.enroll(SCOPE, ENROLLMENT, recordOnce(pinFile)));
+      expect(refusal.code).toBe("PIN_NOT_RECORDED");
+      expect(refusal.pending).toBeUndefined();
+      expect((await store.list(BUCKET, prefixFor(SCOPE))).objects.length).toBe(0);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("C: pending on claims", () => {
+  it("C1: a claim whose post-create read is unavailable refuses with pending at its seq, and the retry is KEY_USED", async () => {
+    const { ledger, store, pin } = await enrolled();
+    const admit: DispatchAdmit = () => {
+      store.inner.failNextList("unavailable");
+      return DISPATCH_ADMITTED;
+    };
+    const refusal = await refusalOf(() => ledger.claim(pin, claimRequest("k1"), admit));
+    expect(refusal.code).toBe("STORAGE_UNAVAILABLE");
+    expect(refusal.pending?.seq).toBe(1);
+    expect(refusal.pending?.object).toBe(objectFor(SCOPE, 1));
+    expect(refusal.pending?.sha256).toBe(shaBytes(await bytesOf(store, objectFor(SCOPE, 1))));
+    expect((await refusalOf(() => ledger.claim(pin, claimRequest("k1"), ADMIT))).code).toBe("KEY_USED");
+  });
+
+  it("C2: an unreadable slot after a failed create refuses OUTCOME_UNKNOWN with pending, and a retry gets the ticket", async () => {
+    const { ledger, store, pin } = await enrolled();
+    store.inner.failNextCreate("throw-then-readLive-fails");
+    const refusal = await refusalOf(() => ledger.claim(pin, claimRequest("k1"), ADMIT));
+    expect(refusal.code).toBe("OUTCOME_UNKNOWN");
+    expect(refusal.pending?.seq).toBe(1);
+    expect(refusal.pending?.object).toBe(objectFor(SCOPE, 1));
+    expect((await ledger.claim(pin, claimRequest("k1"), ADMIT)).seq).toBe(1);
+  });
+
+  it("C3: refusals before the create carry no pending, including the lost race of T5d", async () => {
+    const { ledger, store, pin } = await enrolled();
+
+    store.inner.failNextList("unavailable");
+    const listing = await refusalOf(() => ledger.claim(pin, claimRequest("k1"), ADMIT));
+    expect(listing.code).toBe("STORAGE_UNAVAILABLE");
+    expect(listing.pending).toBeUndefined();
+
+    const declined: DispatchAdmit = async () => {
+      throw new Error("declined");
+    };
+    const admission = await refusalOf(() => ledger.claim(pin, claimRequest("k2"), declined as DispatchAdmit));
+    expect(admission.code).toBe("ADMISSION_REFUSED");
+    expect(admission.pending).toBeUndefined();
+
+    store.createFailures.push(new DispatchLedgerStoreError("bucket-missing", "no bucket"));
+    const missing = await refusalOf(() => ledger.claim(pin, claimRequest("k3"), ADMIT));
+    expect(missing.code).toBe("STORAGE_UNAVAILABLE");
+    expect(missing.pending).toBeUndefined();
+
+    let placed = false;
+    const rival: DispatchAdmit = async ({ view }): Promise<typeof DISPATCH_ADMITTED> => {
+      if (!placed) {
+        placed = true;
+        const seq = view.headSeq + 1;
+        store.inner.putForeign(BUCKET, objectFor(SCOPE, seq), claimBytes(await headShaOf(store, view), seq, { key: "k-ours" }));
+      }
+      return DISPATCH_ADMITTED;
+    };
+    const raced = await refusalOf(() => ledger.claim(pin, claimRequest("k-ours"), rival));
+    expect(raced.code).toBe("KEY_USED");
+    expect(raced.pending).toBeUndefined();
+  });
+});
+
+describe("X1: a create that writes other bytes", () => {
+  it("X1: enroll and claim refuse LEDGER_INVALID with pending, and no ticket is issued", async () => {
+    const store = durable();
+    const ledger = new DispatchLedger({ bucket: BUCKET, store });
+    otherBytesOnNextCreate(store);
+    const recorded: DispatchRecordedPin[] = [];
+    const enrollRefusal = await refusalOf(() =>
+      ledger.enroll(SCOPE, ENROLLMENT, (pin) => {
+        recorded.push(pin);
+        return DISPATCH_PIN_RECORDED;
+      }),
+    );
+    expect(enrollRefusal.code).toBe("LEDGER_INVALID");
+    const pin = recorded[0];
+    if (!pin) throw new Error("expected the pin to be recorded");
+    expect(enrollRefusal.pending).toEqual({ object: objectFor(SCOPE, 0), seq: 0, sha256: pin.genesisSha256 });
+
+    const other = await enrolled();
+    otherBytesOnNextCreate(other.store);
+    const claimRefusal = await refusalOf(() => other.ledger.claim(other.pin, claimRequest("k1"), ADMIT));
+    expect(claimRefusal.code).toBe("LEDGER_INVALID");
+    expect(claimRefusal.pending?.seq).toBe(1);
+    expect(claimRefusal.pending?.object).toBe(objectFor(SCOPE, 1));
+    expect(claimRefusal.pending?.sha256).not.toBe(shaBytes(await bytesOf(other.store, objectFor(SCOPE, 1))));
   });
 });

@@ -164,9 +164,13 @@ export class GcsDispatchLedgerStore implements DispatchLedgerStore {
     const file = this.storage.bucket(bucketName).file(name);
     try {
       // One request: resumable is off, and ifGenerationMatch 0 admits the write only when no live object exists.
+      // validation false turns off the SDK's post-upload integrity check. With it on, a reply without crc32c makes the
+      // SDK delete the object it just wrote, with no generation, and then fail. The ledger's post-write snapshot then
+      // reads the bytes by generation and checks them against the listed md5 and the expected sha256.
       await file.save(Buffer.from(bytes), {
         resumable: false,
         contentType: "application/json",
+        validation: false,
         preconditionOpts: { ifGenerationMatch: 0 },
       });
     } catch (error) {
