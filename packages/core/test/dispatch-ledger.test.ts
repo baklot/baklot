@@ -792,6 +792,19 @@ describe("T11: integrity of the stored chain", () => {
     expect((await refusalOf(() => ledger.view(pin))).code).toBe("LEDGER_INVALID");
   });
 
+  it("refuses an interior gap even after deleted versions expire", async () => {
+    const store = new OverrideStore(
+      new MemoryDispatchLedgerStore({ versioning: false, softDelete: false, reportRetainsDeleted: true }),
+    );
+    const { ledger, pin } = await enrolledOn(store);
+    await ledger.claim(pin, claimRequest("k1"), ADMIT);
+    await ledger.claim(pin, claimRequest("k2"), ADMIT);
+    await ledger.claim(pin, claimRequest("k3"), ADMIT);
+    store.inner.deleteLive(BUCKET, objectFor(SCOPE, 1));
+    store.inner.deleteLive(BUCKET, objectFor(SCOPE, 2));
+    expect((await refusalOf(() => ledger.view(pin))).code).toBe("LEDGER_INVALID");
+  });
+
   it("T11f: a deleted genesis and seq 1, with seq 2 and later live, is refused", async () => {
     const { ledger, store, pin } = await enrolled();
     await ledger.claim(pin, claimRequest("k1"), ADMIT);
