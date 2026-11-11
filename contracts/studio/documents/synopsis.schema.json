@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backlot.local/contracts/studio/documents/synopsis.schema.json",
+  "title": "Synopsis (station 12, phase 4)",
+  "description": "The one-paragraph statement of what the production is, for its owner and reviewers. A working document: no gate reads it, so it binds nothing (station 04, rows 2 and 5).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "text"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "text": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString",
+      "x-finding": {
+        "ref": "docs/plans/studio-application/stations/04-story-architecture.md (station 12; open item 5)",
+        "status": "closed_by_schema",
+        "note": "The content schema for synopsis is left to the schema; one text field is the answer, reviewed in the Phase B pull request."
+      }
+    }
+  }
+}
