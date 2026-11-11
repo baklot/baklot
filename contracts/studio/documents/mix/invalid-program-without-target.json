@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "program": {
+    "toleranceLu": 1.5,
+    "maxLoudnessRangeLu": 6,
+    "maxTruePeakDbfs": -3
+  },
+  "rule": "normalize"
+}

@@ -1,0 +1,37 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backlot.local/contracts/studio/documents/mix.schema.json",
+  "title": "Mix specification",
+  "description": "The mix specification: the program loudness target and the loudness rule the rendered mix is measured against (phase 9, station 37). The program target uses the field names of LoudnessExpectation (packages/core/src/ports.ts:259-264), per SD10. loudnessExpectation below is shared with master-spec, and no other slice needs it.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "program", "rule"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "program": { "$ref": "https://backlot.local/contracts/studio/documents/mix.schema.json#/$defs/loudnessExpectation" },
+    "rule": {
+      "type": "string",
+      "enum": ["normalize", "linear"],
+      "description": "normalize is dynamic normalization then two-pass loudnorm (assemble.ts:630-636). linear is one static gain under a true-peak ceiling, which keeps ducking (assemble.ts:699-707, 823-827).",
+      "x-finding": {
+        "ref": "docs/plans/studio-application/stations/09-finishing.md open item O5 and 03-station-map section 9",
+        "status": "open",
+        "note": "The default loudness and the default rule are not stated; the enum names the two renders the mix may use, and the choice for a production is open."
+      }
+    }
+  },
+  "$defs": {
+    "loudnessExpectation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["targetLufs", "toleranceLu", "maxLoudnessRangeLu", "maxTruePeakDbfs"],
+      "description": "Mirrors LoudnessExpectation (packages/core/src/ports.ts:259-264).",
+      "properties": {
+        "targetLufs": { "type": "number" },
+        "toleranceLu": { "type": "number", "minimum": 0 },
+        "maxLoudnessRangeLu": { "type": "number", "minimum": 0 },
+        "maxTruePeakDbfs": { "type": "number" }
+      }
+    }
+  }
+}

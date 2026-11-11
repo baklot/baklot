@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "deliverableId": "16x9",
+  "container": "mp4",
+  "codec": "h264",
+  "raster": {
+    "width": 1920,
+    "height": 1080
+  },
+  "fps": 0,
+  "loudness": {
+    "targetLufs": -22.5,
+    "toleranceLu": 1.5,
+    "maxLoudnessRangeLu": 6,
+    "maxTruePeakDbfs": -3
+  }
+}

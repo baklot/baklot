@@ -1,0 +1,44 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backlot.local/contracts/studio/documents/picture-treatment.schema.json",
+  "title": "Picture treatment (grade specification)",
+  "description": "The grade specification the graded render is derived from (phase 9, station 36; BUILD-3). It names a look and a grade intent for each shot, and optionally a LUT by digest. Keyed by shot id. Synthetic only: the episode has no grade, so every instance here is a labelled placeholder.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "grades"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "grades": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": false,
+      "description": "Keyed by shot id.",
+      "patternProperties": {
+        "^[A-Za-z0-9][A-Za-z0-9._-]*$": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["look", "gradeIntent"],
+          "properties": {
+            "look": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString",
+              "x-finding": {
+                "ref": "docs/plans/studio-application/stations/09-finishing.md field 1 and open item O15",
+                "status": "open",
+                "note": "The vocabulary of looks is not defined, so the value is free text."
+              }
+            },
+            "gradeIntent": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" },
+            "lutDigest": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest",
+              "x-finding": {
+                "ref": "docs/plans/studio-application/stations/09-finishing.md open item O3",
+                "status": "open",
+                "note": "Whether the grade specification references a LUT by digest is not stated in the foundation; the phase brief names it, so the digest form is the narrowest shape admitted."
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
