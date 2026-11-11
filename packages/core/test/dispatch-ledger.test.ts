@@ -10,7 +10,6 @@ import {
   DISPATCH_LEDGER_PREFIX,
   DispatchLedger,
   configuredDispatchLedger,
-  dispatchGenesis,
   type DispatchAdmission,
   type DispatchAdmit,
   type DispatchClaimRequest,
@@ -29,7 +28,6 @@ const BUCKET = "test-dispatch-bucket";
 const OTHER_BUCKET = "other-dispatch-bucket";
 const SCOPE = "scope-alpha";
 const UNIT = "usd-1e-8";
-const NONCE = "0123456789abcdef0123456789abcdef";
 const OTHER_NONCE = "fedcba9876543210fedcba9876543210";
 const CLOCK_TIME = "2026-01-01T00:00:00.000Z";
 const BASELINE_EXPOSURE = 150;
@@ -79,7 +77,8 @@ function enrollmentOf(baseline: DispatchEnrollment["baseline"], unit = UNIT): Di
 }
 
 const ENROLLMENT = enrollmentOf(BASELINE);
-const GENESIS_SHA = dispatchGenesis(SCOPE, BUCKET, ENROLLMENT, NONCE).sha256;
+/** A genesis digest that no enrollment produces. Used where a pin only has to be well formed. */
+const PIN_SHA = sha("pin-that-was-never-enrolled");
 const FIXED_CLOCK = (): Date => new Date(CLOCK_TIME);
 
 function claimRequest(key: string, exposure = 10): DispatchClaimRequest {
@@ -137,10 +136,15 @@ function releaseBytes(prevSha256: string): Uint8Array {
  * Store under test: the planner's memory double behind a wrapper. The wrapper queues create failures that never
  * reach the double, makes a create fail as a missing bucket, makes a read fail, and can make the store report
  * no retained deletions. It counts every port call itself, because queued failures never reach the double.
+ * Hooks in beforeReadLive run once each, just before the next readLive, so a test can change the slot between a
+ * failed create and its readback.
  */
 class OverrideStore implements DispatchLedgerStore {
   readonly calls = { list: 0, read: 0, readLive: 0, create: 0 };
   readonly createFailures: DispatchLedgerStoreError[] = [];
+  readonly beforeReadLive: Array<() => void> = [];
+  /** Runs once, after the next list has answered and before the caller sees it. The listing keeps its old states. */
+  readonly afterList: Array<() => void | Promise<void>> = [];
   readError: DispatchLedgerStoreError | null = null;
   /** When set, listings report this retainsDeleted flag instead of the double's. */
   retainsDeletedOverride: boolean | null = null;
@@ -152,6 +156,7 @@ class OverrideStore implements DispatchLedgerStore {
   async list(bucket: string, prefix: string): Promise<DispatchLedgerListing> {
     this.calls.list += 1;
     const listing = await this.inner.list(bucket, prefix);
+    await this.afterList.shift()?.();
     return this.retainsDeletedOverride === null ? listing : { ...listing, retainsDeleted: this.retainsDeletedOverride };
   }
 
@@ -164,6 +169,7 @@ class OverrideStore implements DispatchLedgerStore {
 
   async readLive(bucket: string, name: string): Promise<Uint8Array | null> {
     this.calls.readLive += 1;
+    this.beforeReadLive.shift()?.();
     return this.inner.readLive(bucket, name);
   }
 
@@ -195,8 +201,8 @@ async function enrolledOn(
   extra: { readonly maxAttempts?: number; readonly clock?: () => Date } = {},
 ): Promise<Fixture> {
   const ledger = new DispatchLedger({ bucket: BUCKET, store, ...extra });
-  const { sha256 } = await ledger.enroll(SCOPE, ENROLLMENT, NONCE);
-  return { ledger, store, pin: { scope: SCOPE, genesisSha256: sha256 } };
+  const pin = await ledger.enroll(SCOPE, ENROLLMENT);
+  return { ledger, store, pin };
 }
 
 function enrolled(extra?: { readonly maxAttempts?: number; readonly clock?: () => Date }): Promise<Fixture> {
@@ -249,57 +255,80 @@ async function headShaOf(
 }
 
 describe("T1: genesis and enrollment", () => {
-  it("T1a: the genesis bytes carry the bucket and nonce, and the digest follows every input except baseline order", () => {
-    const base = dispatchGenesis(SCOPE, BUCKET, ENROLLMENT, NONCE);
-    const text = decoder.decode(base.bytes);
-    expect(text).toContain(BUCKET);
-    expect(text).toContain(NONCE);
-    expect(base.object).toBe(objectFor(SCOPE, 0));
-    expect(dispatchGenesis(SCOPE, BUCKET, ENROLLMENT, NONCE).sha256).toBe(base.sha256);
-    expect(dispatchGenesis(SCOPE, BUCKET, ENROLLMENT, OTHER_NONCE).sha256).not.toBe(base.sha256);
-    expect(dispatchGenesis(SCOPE, OTHER_BUCKET, ENROLLMENT, NONCE).sha256).not.toBe(base.sha256);
-    expect(dispatchGenesis(SCOPE, BUCKET, enrollmentOf([...BASELINE].reverse()), NONCE).sha256).toBe(base.sha256);
+  it("T1a: enrollment writes the genesis at seq 0 with the bucket, a fresh nonce and the baseline in key order", async () => {
+    const store = durable();
+    const pin = await new DispatchLedger({ bucket: BUCKET, store }).enroll(SCOPE, enrollmentOf([...BASELINE].reverse()));
+    const bytes = await bytesOf(store, objectFor(SCOPE, 0));
+    const genesis = JSON.parse(decoder.decode(bytes)) as {
+      readonly bucket: string;
+      readonly nonce: string;
+      readonly baseline: ReadonlyArray<{ readonly key: string }>;
+    };
+    expect(genesis.bucket).toBe(BUCKET);
+    expect(genesis.nonce).toMatch(/^[a-f0-9]{32}$/);
+    expect(genesis.baseline.map((entry) => entry.key)).toEqual(["base-1", "base-2"]);
+    expect(pin.scope).toBe(SCOPE);
+    expect(pin.genesisSha256).toBe(shaBytes(bytes));
   });
 
-  it("T1b: enroll creates once, is idempotent for the same nonce, and refuses a different nonce", async () => {
+  it("T1a2: two enrollments with identical input draw different nonces, so their genesis digests differ", async () => {
+    const first = await new DispatchLedger({ bucket: BUCKET, store: durable() }).enroll(SCOPE, ENROLLMENT);
+    const second = await new DispatchLedger({ bucket: BUCKET, store: durable() }).enroll(SCOPE, ENROLLMENT);
+    expect(first.genesisSha256).not.toBe(second.genesisSha256);
+  });
+
+  it("T1b: enroll creates once, and a second enrollment of the same scope refuses with zero creates", async () => {
     const store = durable();
     const ledger = new DispatchLedger({ bucket: BUCKET, store });
-    expect((await ledger.enroll(SCOPE, ENROLLMENT, NONCE)).status).toBe("created");
-    expect((await ledger.enroll(SCOPE, ENROLLMENT, NONCE)).status).toBe("already-enrolled");
-    expect((await refusalOf(() => ledger.enroll(SCOPE, ENROLLMENT, OTHER_NONCE))).code).toBe("SCOPE_ALREADY_ENROLLED");
+    const pin = await ledger.enroll(SCOPE, ENROLLMENT);
+    expect((await ledger.view(pin)).headSeq).toBe(0);
+    expect((await refusalOf(() => ledger.enroll(SCOPE, ENROLLMENT))).code).toBe("SCOPE_ALREADY_ENROLLED");
+    expect(store.calls.create).toBe(1);
     expect((await objectsOf(store)).length).toBe(1);
   });
 
   it("T1c: a bucket that retains no deleted versions refuses enrollment with zero creates", async () => {
     const store = new OverrideStore(new MemoryDispatchLedgerStore({ versioning: false, softDelete: false }));
     const ledger = new DispatchLedger({ bucket: BUCKET, store });
-    expect((await refusalOf(() => ledger.enroll(SCOPE, ENROLLMENT, NONCE))).code).toBe("STORAGE_NOT_DURABLE");
+    expect((await refusalOf(() => ledger.enroll(SCOPE, ENROLLMENT))).code).toBe("STORAGE_NOT_DURABLE");
     expect(store.calls.create).toBe(0);
   });
 
-  for (const nonce of ["ABCDEF0123456789ABCDEF0123456789", "short", "not-hex-but-thirty-two-characters!"]) {
-    it(`T1d: the nonce ${JSON.stringify(nonce)} is refused before any store call`, async () => {
+  it("T1e: enrollment with a malformed baseline or unit is refused before any store call", async () => {
+    const malformed: Array<[string, DispatchEnrollment]> = [
+      ["a duplicate baseline key", enrollmentOf([{ key: "base-1", requestSha256: null, exposure: 1 }, { key: "base-1", requestSha256: null, exposure: 1 }])],
+      ["a negative baseline exposure", enrollmentOf([{ key: "base-x", requestSha256: null, exposure: -1 }])],
+      ["an upper-case unit", enrollmentOf(BASELINE, "USD")],
+      ["a baseline digest that is not hex", enrollmentOf([{ key: "base-x", requestSha256: "nope", exposure: 1 }])],
+    ];
+    for (const [label, enrollment] of malformed) {
       const store = durable();
       const ledger = new DispatchLedger({ bucket: BUCKET, store });
-      expect((await refusalOf(() => ledger.enroll(SCOPE, ENROLLMENT, nonce))).code).toBe("INVALID_INPUT");
-      expect(portCalls(store)).toBe(0);
-    });
-  }
+      expect((await refusalOf(() => ledger.enroll(SCOPE, enrollment))).code, label).toBe("INVALID_INPUT");
+      expect(portCalls(store), label).toBe(0);
+    }
+  });
 
-  const malformedEnrollments: Array<[string, DispatchEnrollment]> = [
-    ["a duplicate baseline key", enrollmentOf([{ key: "base-1", requestSha256: null, exposure: 1 }, { key: "base-1", requestSha256: null, exposure: 1 }])],
-    ["a negative baseline exposure", enrollmentOf([{ key: "base-x", requestSha256: null, exposure: -1 }])],
-    ["an upper-case unit", enrollmentOf(BASELINE, "USD")],
-    ["a baseline digest that is not hex", enrollmentOf([{ key: "base-x", requestSha256: "nope", exposure: 1 }])],
-  ];
-  for (const [label, enrollment] of malformedEnrollments) {
-    it(`T1e: enrollment with ${label} is refused before any store call`, async () => {
-      const store = durable();
-      const ledger = new DispatchLedger({ bucket: BUCKET, store });
-      expect((await refusalOf(() => ledger.enroll(SCOPE, enrollment, NONCE))).code).toBe("INVALID_INPUT");
-      expect(portCalls(store)).toBe(0);
-    });
-  }
+  it("T1g: a foreign object under the scope prefix refuses enrollment with zero creates", async () => {
+    const store = durable();
+    store.inner.putForeign(BUCKET, `${prefixFor(SCOPE)}notes.json`, encoder.encode("{}"));
+    const ledger = new DispatchLedger({ bucket: BUCKET, store });
+    expect((await refusalOf(() => ledger.enroll(SCOPE, ENROLLMENT))).code).toBe("SCOPE_ALREADY_ENROLLED");
+    expect(store.calls.create).toBe(0);
+  });
+
+  it("T1i: racing enrollments yield one pin, and the loser refuses with SCOPE_ALREADY_ENROLLED", async () => {
+    const store = durable();
+    const first = new DispatchLedger({ bucket: BUCKET, store });
+    const second = new DispatchLedger({ bucket: BUCKET, store });
+    const results = await Promise.allSettled([first.enroll(SCOPE, ENROLLMENT), second.enroll(SCOPE, ENROLLMENT)]);
+    const won = results.flatMap((result) => (result.status === "fulfilled" ? [result.value] : []));
+    const lost = results.flatMap((result) => (result.status === "rejected" ? [codeOf(result.reason)] : []));
+    expect(won.length).toBe(1);
+    expect(lost).toEqual(["SCOPE_ALREADY_ENROLLED"]);
+    expect((await first.view(won[0] as DispatchLedgerPin)).headSeq).toBe(0);
+    expect((await objectsOf(store)).length).toBe(1);
+  });
 });
 
 describe("T2: pins", () => {
@@ -312,18 +341,21 @@ describe("T2: pins", () => {
     expect(store.calls.create).toBe(creates);
   });
 
-  it("T2b: after a re-enrollment with a new nonce, the old pin is refused", async () => {
-    const { pin: oldPin } = await enrolled();
-    const ledger = new DispatchLedger({ bucket: BUCKET, store: durable() });
-    await ledger.enroll(SCOPE, ENROLLMENT, OTHER_NONCE);
-    expect((await refusalOf(() => ledger.view(oldPin))).code).toBe("LEDGER_INVALID");
+  it("T2b: deleting the genesis and its entry within retention refuses the old pin and re-enrollment, with zero creates", async () => {
+    const { ledger, store, pin } = await enrolled();
+    await ledger.claim(pin, claimRequest("k1"), ADMIT);
+    store.inner.deleteLive(BUCKET, objectFor(SCOPE, 1));
+    store.inner.deleteLive(BUCKET, objectFor(SCOPE, 0));
+    expect((await refusalOf(() => ledger.view(pin))).code).toBe("LEDGER_INVALID");
+    const creates = store.calls.create;
+    expect((await refusalOf(() => ledger.enroll(SCOPE, ENROLLMENT))).code).toBe("SCOPE_ALREADY_ENROLLED");
+    expect(store.calls.create).toBe(creates);
   });
 
   it("T2c: a genesis copied byte for byte into another bucket is refused by inspect and by view", async () => {
-    const { pin } = await enrolled();
-    const genesis = dispatchGenesis(SCOPE, BUCKET, ENROLLMENT, NONCE);
+    const { pin, store: source } = await enrolled();
     const copy = durable();
-    copy.inner.putForeign(OTHER_BUCKET, objectFor(SCOPE, 0), genesis.bytes);
+    copy.inner.putForeign(OTHER_BUCKET, objectFor(SCOPE, 0), await bytesOf(source, objectFor(SCOPE, 0)));
     const elsewhere = new DispatchLedger({ bucket: OTHER_BUCKET, store: copy });
     expect((await refusalOf(() => elsewhere.inspect(SCOPE))).code).toBe("LEDGER_INVALID");
     expect((await refusalOf(() => elsewhere.view(pin))).code).toBe("LEDGER_INVALID");
@@ -331,10 +363,27 @@ describe("T2: pins", () => {
 
   it("T2d: a pinned read of an empty prefix is LEDGER_INVALID, and inspect of the same prefix is SCOPE_UNENROLLED", async () => {
     const ledger = new DispatchLedger({ bucket: BUCKET, store: durable() });
-    expect((await refusalOf(() => ledger.view({ scope: SCOPE, genesisSha256: GENESIS_SHA }))).code).toBe(
-      "LEDGER_INVALID",
-    );
+    expect((await refusalOf(() => ledger.view({ scope: SCOPE, genesisSha256: PIN_SHA }))).code).toBe("LEDGER_INVALID");
     expect((await refusalOf(() => ledger.inspect(SCOPE))).code).toBe("SCOPE_UNENROLLED");
+  });
+
+  it("T2e RESIDUAL, not closed: after the prefix is purged, the old pin never validates the new genesis, but a new pin can reclaim a key", async () => {
+    const store = new OverrideStore(
+      new MemoryDispatchLedgerStore({ versioning: false, softDelete: false, reportRetainsDeleted: true }),
+    );
+    const { ledger, pin: oldPin } = await enrolledOn(store);
+    await ledger.claim(oldPin, claimRequest("k1"), ADMIT);
+    store.inner.deleteLive(BUCKET, objectFor(SCOPE, 1));
+    store.inner.deleteLive(BUCKET, objectFor(SCOPE, 0));
+
+    const newPin = await ledger.enroll(SCOPE, ENROLLMENT);
+    expect(newPin.genesisSha256).not.toBe(oldPin.genesisSha256);
+    expect((await refusalOf(() => ledger.view(oldPin))).code).toBe("LEDGER_INVALID");
+    const creates = store.calls.create;
+    expect((await refusalOf(() => ledger.claim(oldPin, claimRequest("k2"), ADMIT))).code).toBe("LEDGER_INVALID");
+    expect(store.calls.create).toBe(creates);
+    // The erased ledger is indistinguishable from a new scope, so the key claimed under the old genesis is open again.
+    expect((await ledger.claim(newPin, claimRequest("k1"), ADMIT)).seq).toBe(1);
   });
 });
 
@@ -497,6 +546,87 @@ describe("T4: admission", () => {
     );
     expect(calls).toBe(0);
   });
+
+  it("T4m: a hook that mutates every field of its copy is ignored, and the ticket and exposure match the validated claim", async () => {
+    const { ledger, store, pin } = await enrolled();
+    let mutations = 0;
+    const hostile: DispatchAdmit = (admission) => {
+      const attempts: Array<() => void> = [
+        () => { (admission.view as { scope: string }).scope = "scope-beta"; },
+        () => { (admission.view as { headSeq: number }).headSeq = 7; },
+        () => { (admission.view as { exposure: number }).exposure = 0; },
+        () => { (admission.request as { key: string }).key = "base-1"; },
+        () => { (admission.request as { exposure: number }).exposure = 1; },
+        () => { (admission.request.attributes as Record<string, string>).provider = "other"; },
+        () => { (admission as { exposureAfter: number }).exposureAfter = 1; },
+      ];
+      for (const attempt of attempts) {
+        try {
+          attempt();
+          mutations += 1;
+        } catch {
+          // Refused: the hook holds a frozen copy.
+        }
+      }
+      return DISPATCH_ADMITTED;
+    };
+    const ticket = await ledger.claim(pin, claimRequest("k1", 10), hostile);
+    expect(mutations).toBe(0);
+    expect(ticket.scope).toBe(SCOPE);
+    expect(ticket.seq).toBe(1);
+    expect((await objectsOf(store, "scope-beta")).length).toBe(0);
+    const view = await ledger.view(pin);
+    expect(view.claims[0]?.key).toBe("k1");
+    expect(view.claims[0]?.exposure).toBe(10);
+    expect(view.claims[0]?.attributes.provider).toBe("provider.endpoint");
+    expect(view.exposure).toBe(BASELINE_EXPOSURE + 10);
+    expect((await refusalOf(() => ledger.claim(pin, claimRequest("k1"), ADMIT))).code).toBe("KEY_USED");
+  });
+
+  it("T4n: a hook that writes to its frozen copy without catching the TypeError is ADMISSION_REFUSED with zero creates", async () => {
+    const { ledger, store, pin } = await enrolled();
+    const creates = store.calls.create;
+    const careless: DispatchAdmit = (admission) => {
+      (admission.view as { scope: string }).scope = "scope-beta";
+      return DISPATCH_ADMITTED;
+    };
+    expect((await refusalOf(() => ledger.claim(pin, claimRequest("k1"), careless))).code).toBe("ADMISSION_REFUSED");
+    expect(store.calls.create).toBe(creates);
+    expect((await ledger.view(pin)).claims.length).toBe(0);
+  });
+
+  it("T4o: the admission the hook receives is deep frozen, including its arrays and attributes", async () => {
+    const { ledger, pin } = await enrolled();
+    let frozen = false;
+    const inspect: DispatchAdmit = (admission) => {
+      frozen = [
+        admission,
+        admission.view,
+        admission.view.baseline,
+        admission.view.claims,
+        admission.request,
+        admission.request.attributes,
+      ].every((value) => Object.isFrozen(value));
+      return DISPATCH_ADMITTED;
+    };
+    await ledger.claim(pin, claimRequest("k1"), inspect);
+    expect(frozen).toBe(true);
+  });
+
+  it("T4p: the hook runs once per attempt, so a claim displaced by a rival runs it again", async () => {
+    const { ledger, store, pin } = await enrolled();
+    let calls = 0;
+    const hook: DispatchAdmit = async ({ view }): Promise<typeof DISPATCH_ADMITTED> => {
+      calls += 1;
+      if (calls === 1) {
+        const seq = view.headSeq + 1;
+        store.inner.putForeign(BUCKET, objectFor(SCOPE, seq), claimBytes(await headShaOf(store, view), seq, { key: "rival-key" }));
+      }
+      return DISPATCH_ADMITTED;
+    };
+    expect((await ledger.claim(pin, claimRequest("k-ours"), hook)).seq).toBe(2);
+    expect(calls).toBe(2);
+  });
 });
 
 describe("T5: concurrency in one process", () => {
@@ -619,7 +749,7 @@ try {
       const racerPath = path.join(dir, "racer.ts");
       fs.writeFileSync(racerPath, RACER_SOURCE);
       const seed = new DispatchLedger({ bucket: BUCKET, store: new ExclusiveFileDispatchLedgerStore(storeDir) });
-      const { sha256 } = await seed.enroll(SCOPE, ENROLLMENT, NONCE);
+      const { genesisSha256: sha256 } = await seed.enroll(SCOPE, ENROLLMENT);
 
       const same = await Promise.all([
         runRacer(racerPath, storeDir, sha256, claimRequest("shared-key")),
@@ -657,6 +787,91 @@ describe("T7 to T9: write ambiguity", () => {
     store.inner.failNextCreate("write-then-precondition");
     expect((await ledger.claim(pin, claimRequest("k1"), ADMIT)).seq).toBe(1);
     expect((await objectsOf(store)).length).toBe(2);
+  });
+
+  it("T7c: a 412 whose readback is empty is OUTCOME_UNKNOWN, with one create, no ticket and no retry", async () => {
+    const { ledger, store, pin } = await enrolled();
+    const occupy: DispatchAdmit = async ({ view }): Promise<typeof DISPATCH_ADMITTED> => {
+      const seq = view.headSeq + 1;
+      store.inner.putForeign(BUCKET, objectFor(SCOPE, seq), claimBytes(await headShaOf(store, view), seq, { key: "occupant" }));
+      // The occupant is deleted after our create fails and before our readback reads the slot.
+      store.beforeReadLive.push(() => store.inner.deleteLive(BUCKET, objectFor(SCOPE, seq)));
+      return DISPATCH_ADMITTED;
+    };
+    store.createFailures.push(new DispatchLedgerStoreError("precondition-failed", "slot occupied"));
+    const creates = store.calls.create;
+    expect((await refusalOf(() => ledger.claim(pin, claimRequest("k1"), occupy))).code).toBe("OUTCOME_UNKNOWN");
+    expect(store.calls.create - creates).toBe(1);
+  });
+
+  it("T7d: a rival deleted before our create lands at its slot; the post-create read refuses LEDGER_INVALID with no ticket", async () => {
+    const { ledger, store, pin } = await enrolled();
+    const rivalThenDelete: DispatchAdmit = async ({ view }): Promise<typeof DISPATCH_ADMITTED> => {
+      const seq = view.headSeq + 1;
+      store.inner.putForeign(BUCKET, objectFor(SCOPE, seq), claimBytes(await headShaOf(store, view), seq, { key: "k1" }));
+      store.inner.deleteLive(BUCKET, objectFor(SCOPE, seq));
+      return DISPATCH_ADMITTED;
+    };
+    const creates = store.calls.create;
+    expect((await refusalOf(() => ledger.claim(pin, claimRequest("k1"), rivalThenDelete))).code).toBe("LEDGER_INVALID");
+    expect(store.calls.create - creates).toBe(1);
+    expect((await refusalOf(() => ledger.view(pin))).code).toBe("LEDGER_INVALID");
+  });
+
+  it("T7e: a queued unavailable create whose slot is emptied before the readback refuses LEDGER_INVALID after the retry", async () => {
+    const { ledger, store, pin } = await enrolled();
+    const rivalThenUnavailable: DispatchAdmit = async ({ view }): Promise<typeof DISPATCH_ADMITTED> => {
+      const seq = view.headSeq + 1;
+      store.inner.putForeign(BUCKET, objectFor(SCOPE, seq), claimBytes(await headShaOf(store, view), seq, { key: "rival" }));
+      store.createFailures.push(new DispatchLedgerStoreError("unavailable", "timeout"));
+      store.beforeReadLive.push(() => store.inner.deleteLive(BUCKET, objectFor(SCOPE, seq)));
+      return DISPATCH_ADMITTED;
+    };
+    const creates = store.calls.create;
+    expect((await refusalOf(() => ledger.claim(pin, claimRequest("k1"), rivalThenUnavailable))).code).toBe("LEDGER_INVALID");
+    expect(store.calls.create - creates).toBe(2);
+  });
+
+  it("T7f: a landed write that is deleted before its retry is reinstated by the identical twin, and yields a ticket", async () => {
+    const { ledger, store, pin } = await enrolled();
+    store.inner.failNextCreate("write-then-throw");
+    store.beforeReadLive.push(() => store.inner.deleteLive(BUCKET, objectFor(SCOPE, 1)));
+    const creates = store.calls.create;
+    const ticket = await ledger.claim(pin, claimRequest("k1"), ADMIT);
+    expect(ticket.seq).toBe(1);
+    expect(store.calls.create - creates).toBe(2);
+    expect(ticket.sha256).toBe(shaBytes(await bytesOf(store, objectFor(SCOPE, 1))));
+    expect((await ledger.view(pin)).claims.map((claim) => claim.key)).toEqual(["k1"]);
+  });
+
+  it("T7g: a versioned delete of a rival during admission leaves the post-create read refusing LEDGER_INVALID, with no ticket", async () => {
+    const store = new OverrideStore(
+      new MemoryDispatchLedgerStore({ versioning: true, softDelete: false, reportRetainsDeleted: true }),
+    );
+    const { ledger, pin } = await enrolledOn(store);
+    const rivalThenVersionedDelete: DispatchAdmit = async ({ view }): Promise<typeof DISPATCH_ADMITTED> => {
+      const seq = view.headSeq + 1;
+      store.inner.putForeign(BUCKET, objectFor(SCOPE, seq), claimBytes(await headShaOf(store, view), seq, { key: "k1" }));
+      store.inner.deleteLive(BUCKET, objectFor(SCOPE, seq));
+      return DISPATCH_ADMITTED;
+    };
+    const creates = store.calls.create;
+    expect((await refusalOf(() => ledger.claim(pin, claimRequest("k1"), rivalThenVersionedDelete))).code).toBe("LEDGER_INVALID");
+    expect(store.calls.create - creates).toBe(1);
+    expect((await refusalOf(() => ledger.view(pin))).code).toBe("LEDGER_INVALID");
+  });
+
+  it("T7h: a claimed head versioned-deleted during admission of the next claim refuses it with no ticket", async () => {
+    const { ledger, store, pin } = await enrolled();
+    await ledger.claim(pin, claimRequest("k1"), ADMIT);
+    const deleteHead: DispatchAdmit = () => {
+      store.inner.deleteLive(BUCKET, objectFor(SCOPE, 1));
+      return DISPATCH_ADMITTED;
+    };
+    const creates = store.calls.create;
+    expect((await refusalOf(() => ledger.claim(pin, claimRequest("k2"), deleteHead))).code).toBe("LEDGER_INVALID");
+    expect(store.calls.create - creates).toBe(1);
+    expect((await refusalOf(() => ledger.view(pin))).code).toBe("LEDGER_INVALID");
   });
 
   it("T8a: three failures before any write land once, after four creates", async () => {
@@ -717,6 +932,34 @@ describe("T10: storage errors on reads", () => {
     store.readError = new DispatchLedgerStoreError("unavailable", "read timeout");
     expect((await refusalOf(() => ledger.view(pin))).code).toBe("STORAGE_UNAVAILABLE");
   });
+
+  it("T10e: a head soft-deleted between its listing and its pinned read is LEDGER_INVALID through the null read", async () => {
+    const { ledger, store, pin } = await enrolled();
+    await ledger.claim(pin, claimRequest("k1"), ADMIT);
+    store.afterList.push(async () => {
+      store.inner.deleteLive(BUCKET, objectFor(SCOPE, 1));
+      const noncurrent = (await objectsOf(store)).find((object) => object.name === objectFor(SCOPE, 1) && object.state === "noncurrent");
+      if (!noncurrent) throw new Error("expected a noncurrent head");
+      store.inner.deleteNoncurrent(BUCKET, objectFor(SCOPE, 1), noncurrent.generation);
+    });
+    const refusal = await refusalOf(() => ledger.view(pin));
+    expect(refusal.code).toBe("LEDGER_INVALID");
+    expect(refusal.message).toContain("changed after listing");
+  });
+
+  it("T10f: a head soft-deleted between a claim's listing and its read refuses the claim with zero creates", async () => {
+    const { ledger, store, pin } = await enrolled();
+    await ledger.claim(pin, claimRequest("k1"), ADMIT);
+    store.afterList.push(async () => {
+      store.inner.deleteLive(BUCKET, objectFor(SCOPE, 1));
+      const noncurrent = (await objectsOf(store)).find((object) => object.name === objectFor(SCOPE, 1) && object.state === "noncurrent");
+      if (!noncurrent) throw new Error("expected a noncurrent head");
+      store.inner.deleteNoncurrent(BUCKET, objectFor(SCOPE, 1), noncurrent.generation);
+    });
+    const creates = store.calls.create;
+    expect((await refusalOf(() => ledger.claim(pin, claimRequest("k2"), ADMIT))).code).toBe("LEDGER_INVALID");
+    expect(store.calls.create).toBe(creates);
+  });
 });
 
 describe("T11: integrity of the stored chain", () => {
@@ -734,6 +977,10 @@ describe("T11: integrity of the stored chain", () => {
     const { ledger, store, pin } = await enrolled();
     await ledger.claim(pin, claimRequest("k1"), ADMIT);
     store.inner.deleteLive(BUCKET, objectFor(SCOPE, 1));
+    const noncurrent = (await objectsOf(store)).find((object) => object.name === objectFor(SCOPE, 1) && object.state === "noncurrent");
+    if (!noncurrent) throw new Error("expected a noncurrent tail");
+    store.inner.deleteNoncurrent(BUCKET, objectFor(SCOPE, 1), noncurrent.generation);
+    expect((await objectsOf(store)).some((object) => object.name === objectFor(SCOPE, 1) && object.state === "soft-deleted")).toBe(true);
     expect((await refusalOf(() => ledger.view(pin))).code).toBe("LEDGER_INVALID");
     const creates = store.calls.create;
     expect((await refusalOf(() => ledger.claim(pin, claimRequest("k1"), ADMIT))).code).toBe("LEDGER_INVALID");
@@ -745,6 +992,9 @@ describe("T11: integrity of the stored chain", () => {
     await ledger.claim(pin, claimRequest("k1"), ADMIT);
     const name = objectFor(SCOPE, 1);
     store.inner.deleteLive(BUCKET, name);
+    const noncurrent = (await objectsOf(store)).find((object) => object.name === name && object.state === "noncurrent");
+    if (!noncurrent) throw new Error("expected a noncurrent tail");
+    store.inner.deleteNoncurrent(BUCKET, name, noncurrent.generation);
     const deleted = (await objectsOf(store)).find((object) => object.name === name && object.state === "soft-deleted");
     if (!deleted) throw new Error("expected a soft-deleted tail");
     store.inner.restore(BUCKET, name, deleted.generation);
@@ -755,7 +1005,7 @@ describe("T11: integrity of the stored chain", () => {
   it("T11d: a head overwritten by a well-formed claim with the correct prevSha256 is refused", async () => {
     const { ledger, store, pin } = await enrolled();
     await ledger.claim(pin, claimRequest("k1"), ADMIT);
-    store.inner.overwrite(BUCKET, objectFor(SCOPE, 1), claimBytes(GENESIS_SHA, 1, { key: "forged" }));
+    store.inner.overwrite(BUCKET, objectFor(SCOPE, 1), claimBytes(pin.genesisSha256, 1, { key: "forged" }));
     expect((await refusalOf(() => ledger.view(pin))).code).toBe("LEDGER_INVALID");
     const creates = store.calls.create;
     expect((await refusalOf(() => ledger.claim(pin, claimRequest("k2"), ADMIT))).code).toBe("LEDGER_INVALID");
@@ -778,7 +1028,7 @@ describe("T11: integrity of the stored chain", () => {
     );
     const { ledger, pin } = await enrolledOn(store);
     await ledger.claim(pin, claimRequest("k1"), ADMIT);
-    store.inner.overwrite(BUCKET, objectFor(SCOPE, 1), claimBytes(GENESIS_SHA, 1, { key: "forged" }));
+    store.inner.overwrite(BUCKET, objectFor(SCOPE, 1), claimBytes(pin.genesisSha256, 1, { key: "forged" }));
     expect((await refusalOf(() => ledger.view(pin))).code).toBe("LEDGER_INVALID");
   });
 
@@ -820,28 +1070,28 @@ describe("T11: integrity of the stored chain", () => {
     expect((await refusalOf(() => ledger.view(pin))).code).toBe("LEDGER_INVALID");
   });
 
-  const tampers: Array<[string, () => Uint8Array]> = [
+  const tampers: Array<[string, (genesis: string) => Uint8Array]> = [
     ["a prevSha256 that does not chain", () => claimBytes(sha("not-the-genesis"), 1)],
-    ["a seq field that disagrees with its name", () => claimBytes(GENESIS_SHA, 1, { seq: 2 })],
-    ["a scope field that names another scope", () => claimBytes(GENESIS_SHA, 1, { scope: "scope-beta" })],
-    ["a unit that differs from the genesis", () => claimBytes(GENESIS_SHA, 1, { unit: "usd-1e-9" })],
-    ["an extra key", () => claimBytes(GENESIS_SHA, 1, { extra: "x" })],
-    ["zero exposure", () => claimBytes(GENESIS_SHA, 1, { exposure: 0 })],
-    ["a key reusing a baseline key", () => claimBytes(GENESIS_SHA, 1, { key: "base-1" })],
-    ["a timestamp that is not ISO 8601", () => claimBytes(GENESIS_SHA, 1, { at: "yesterday" })],
-    ["a short nonce", () => claimBytes(GENESIS_SHA, 1, { nonce: "abcd" })],
-    ["a request digest that is not hex", () => claimBytes(GENESIS_SHA, 1, { requestSha256: "zz" })],
-    ["the v1 schema", () => claimBytes(GENESIS_SHA, 1, { schema: "backlot.dispatch-ledger.entry.v1" })],
-    ["an invalid attribute name", () => claimBytes(GENESIS_SHA, 1, { attributes: { "1bad": "x" } })],
+    ["a seq field that disagrees with its name", (genesis) => claimBytes(genesis, 1, { seq: 2 })],
+    ["a scope field that names another scope", (genesis) => claimBytes(genesis, 1, { scope: "scope-beta" })],
+    ["a unit that differs from the genesis", (genesis) => claimBytes(genesis, 1, { unit: "usd-1e-9" })],
+    ["an extra key", (genesis) => claimBytes(genesis, 1, { extra: "x" })],
+    ["zero exposure", (genesis) => claimBytes(genesis, 1, { exposure: 0 })],
+    ["a key reusing a baseline key", (genesis) => claimBytes(genesis, 1, { key: "base-1" })],
+    ["a timestamp that is not ISO 8601", (genesis) => claimBytes(genesis, 1, { at: "yesterday" })],
+    ["a short nonce", (genesis) => claimBytes(genesis, 1, { nonce: "abcd" })],
+    ["a request digest that is not hex", (genesis) => claimBytes(genesis, 1, { requestSha256: "zz" })],
+    ["the v1 schema", (genesis) => claimBytes(genesis, 1, { schema: "backlot.dispatch-ledger.entry.v1" })],
+    ["an invalid attribute name", (genesis) => claimBytes(genesis, 1, { attributes: { "1bad": "x" } })],
     [
       "non-canonical whitespace",
-      () => encoder.encode(JSON.stringify(JSON.parse(canonicalText(claimFields(GENESIS_SHA, 1))), null, 2)),
+      (genesis) => encoder.encode(JSON.stringify(JSON.parse(canonicalText(claimFields(genesis, 1))), null, 2)),
     ],
   ];
   for (const [label, make] of tampers) {
     it(`T11h: a live entry with ${label} is refused by view and by claim, with zero creates`, async () => {
       const { ledger, store, pin } = await enrolled();
-      store.inner.putForeign(BUCKET, objectFor(SCOPE, 1), make());
+      store.inner.putForeign(BUCKET, objectFor(SCOPE, 1), make(pin.genesisSha256));
       expect((await refusalOf(() => ledger.view(pin))).code).toBe("LEDGER_INVALID");
       const creates = store.calls.create;
       expect((await refusalOf(() => ledger.claim(pin, claimRequest("fresh-key"), ADMIT))).code).toBe("LEDGER_INVALID");
@@ -851,14 +1101,14 @@ describe("T11: integrity of the stored chain", () => {
 
   it("T11i: a release entry at the next seq is refused", async () => {
     const { ledger, store, pin } = await enrolled();
-    store.inner.putForeign(BUCKET, objectFor(SCOPE, 1), releaseBytes(GENESIS_SHA));
+    store.inner.putForeign(BUCKET, objectFor(SCOPE, 1), releaseBytes(pin.genesisSha256));
     expect((await refusalOf(() => ledger.view(pin))).code).toBe("LEDGER_INVALID");
   });
 
   it("T11 checksum: a listed checksum that differs from the bytes read is refused", async () => {
     const { ledger, store, pin } = await enrolled();
     await ledger.claim(pin, claimRequest("k1"), ADMIT);
-    store.tamperedRead = claimBytes(GENESIS_SHA, 1, { key: "k1" });
+    store.tamperedRead = claimBytes(pin.genesisSha256, 1, { key: "k1" });
     expect((await refusalOf(() => ledger.view(pin))).code).toBe("LEDGER_INVALID");
   });
 
@@ -888,7 +1138,7 @@ describe("T12: no release surface", () => {
 
 describe("T13: validation before any I/O", () => {
   const cases: Array<[string, (ledger: DispatchLedger, pin: DispatchLedgerPin) => Promise<unknown>]> = [
-    ["a scope with spaces", (ledger) => ledger.view({ scope: "bad scope!", genesisSha256: GENESIS_SHA })],
+    ["a scope with spaces", (ledger) => ledger.view({ scope: "bad scope!", genesisSha256: PIN_SHA })],
     ["a short pin digest", (ledger) => ledger.view({ scope: SCOPE, genesisSha256: "abc" })],
     ["an empty inspect scope", (ledger) => ledger.inspect("")],
     ["an empty key", (ledger, pin) => ledger.claim(pin, { ...claimRequest("ok"), key: "" }, ADMIT)],
@@ -927,7 +1177,7 @@ describe("T13: validation before any I/O", () => {
         ),
     ],
     ["a non-function admit", (ledger, pin) => ledger.claim(pin, claimRequest("ok"), 42 as unknown as DispatchAdmit)],
-    ["an enroll with a bad nonce", (ledger) => ledger.enroll(SCOPE, ENROLLMENT, "ABCDEF")],
+    ["an enroll with a bad scope", (ledger) => ledger.enroll("bad scope!", ENROLLMENT)],
   ];
   for (const [label, run] of cases) {
     it(`T13: ${label} is INVALID_INPUT with zero store calls`, async () => {

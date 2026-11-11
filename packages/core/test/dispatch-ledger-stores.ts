@@ -21,9 +21,15 @@ function isCode(error: unknown, code: string): boolean {
 }
 
 export interface MemoryDispatchLedgerStoreOptions {
-  /** Overwritten and deleted live objects stay as noncurrent versions when no soft-delete retains them. */
+  /**
+   * Versioned bucket: deleting or overwriting a live object leaves it as a noncurrent version, which is still
+   * readable by generation. A versioned delete is not a soft delete.
+   */
   readonly versioning: boolean;
-  /** Overwritten and deleted live objects stay as soft-deleted versions. */
+  /**
+   * Soft-delete policy: a version that is deleted without versioning, or a noncurrent version that is deleted, is
+   * kept as soft-deleted. Soft-deleted generations are listed but are not downloadable.
+   */
   readonly softDelete: boolean;
   /** The retainsDeleted flag that list reports. Defaults to softDelete. Set it to lie on purpose. */
   readonly reportRetainsDeleted?: boolean;
@@ -83,11 +89,21 @@ export class MemoryDispatchLedgerStore implements DispatchLedgerStore {
 
   // Test-only mutators. The port cannot reach these.
 
+  /** A delete with no generation, as a client sends it: the live object is retired per the bucket policy. */
   deleteLive(bucket: string, name: string): void {
     const versions = this.existing(bucket, name);
     const live = this.liveVersion(versions);
     if (!live) throw new Error(`deleteLive: no live object ${name}`);
     this.retire(versions, live);
+  }
+
+  /** A delete of one noncurrent generation. Soft delete keeps it soft-deleted; otherwise it is gone. */
+  deleteNoncurrent(bucket: string, name: string, generation: string): void {
+    const versions = this.existing(bucket, name);
+    const target = versions.find((version) => version.generation === generation && version.state === "noncurrent");
+    if (!target) throw new Error(`deleteNoncurrent: no noncurrent generation ${generation} of ${name}`);
+    if (this.options.softDelete) target.state = "soft-deleted";
+    else versions.splice(versions.indexOf(target), 1);
   }
 
   overwrite(bucket: string, name: string, bytes: Uint8Array): string {
@@ -131,11 +147,12 @@ export class MemoryDispatchLedgerStore implements DispatchLedgerStore {
     return { objects, retainsDeleted: this.options.reportRetainsDeleted ?? this.options.softDelete };
   }
 
+  /** A soft-deleted generation is not downloadable, so it reads as null, as GCS answers 404. */
   async read(bucket: string, name: string, generation: string): Promise<Uint8Array | null> {
     this.calls.read += 1;
     if (this.nullReads.has(`${bucket}\n${name}\n${generation}`)) return null;
     const version = this.existing(bucket, name).find((candidate) => candidate.generation === generation);
-    return version ? new Uint8Array(version.bytes) : null;
+    return version && version.state !== "soft-deleted" ? new Uint8Array(version.bytes) : null;
   }
 
   async readLive(bucket: string, name: string): Promise<Uint8Array | null> {
@@ -206,10 +223,14 @@ export class MemoryDispatchLedgerStore implements DispatchLedgerStore {
     return version;
   }
 
-  /** Overwritten and deleted versions follow the bucket policy: soft-deleted, noncurrent, or dropped. */
+  /**
+   * A live object leaves the live slot by the bucket policy. A versioned bucket keeps it noncurrent, even when soft
+   * delete is also on, because the deletion is a versioned delete. Otherwise soft delete keeps it soft-deleted, and
+   * with neither it is dropped.
+   */
   private retire(versions: MemoryVersion[], live: MemoryVersion): void {
-    if (this.options.softDelete) live.state = "soft-deleted";
-    else if (this.options.versioning) live.state = "noncurrent";
+    if (this.options.versioning) live.state = "noncurrent";
+    else if (this.options.softDelete) live.state = "soft-deleted";
     else versions.splice(versions.indexOf(live), 1);
   }
 }

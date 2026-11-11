@@ -7,6 +7,10 @@ export interface DispatchLedgerObject {
   readonly name: string;
   /** Decimal string of the object generation. */
   readonly generation: string;
+  /**
+   * Base64 md5 of the bytes. The GCS store never returns null: an object whose listing lacks a valid md5 fails the
+   * whole listing as unavailable.
+   */
   readonly md5Hash: string | null;
   readonly state: DispatchLedgerObjectState;
 }
@@ -34,7 +38,10 @@ export class DispatchLedgerStoreError extends Error {
 export interface DispatchLedgerStore {
   /** Every version under prefix: live, noncurrent, and soft-deleted where the bucket retains them. */
   list(bucket: string, prefix: string): Promise<DispatchLedgerListing>;
-  /** The bytes of exactly that generation. Null only when that generation no longer exists. */
+  /**
+   * The bytes of exactly that generation. Null when that generation no longer exists or is soft-deleted, because
+   * GCS does not serve a soft-deleted generation. Rejects an absent or malformed generation without a request.
+   */
   read(bucket: string, name: string, generation: string): Promise<Uint8Array | null>;
   /** The live object's bytes. Null when no live object exists. */
   readLive(bucket: string, name: string): Promise<Uint8Array | null>;
@@ -54,6 +61,28 @@ function statusOf(error: unknown): number | undefined {
   return undefined;
 }
 
+/** A canonical positive decimal integer, as GCS writes generations. */
+const GENERATION = /^[1-9][0-9]*$/;
+/** Base64 of 16 bytes: 22 symbols and "==" padding. */
+const MD5_BASE64 = /^[A-Za-z0-9+/]{22}==$/;
+
+/**
+ * The generation as a string the SDK can address, or undefined. It must be a canonical positive decimal integer
+ * that is exact as a JS number. A number is accepted only when its decimal form passes the same test.
+ */
+function generationOf(value: unknown): string | undefined {
+  const text = typeof value === "number" ? String(value) : value;
+  if (typeof text !== "string" || !GENERATION.test(text) || !Number.isSafeInteger(Number(text))) return undefined;
+  return text;
+}
+
+/** The md5 as canonical base64 of exactly 16 bytes, or undefined. */
+function md5Of(value: unknown): string | undefined {
+  if (typeof value !== "string" || !MD5_BASE64.test(value)) return undefined;
+  const bytes = Buffer.from(value, "base64");
+  return bytes.length === 16 && bytes.toString("base64") === value ? value : undefined;
+}
+
 function unavailable(message: string, cause: unknown): DispatchLedgerStoreError {
   return new DispatchLedgerStoreError("unavailable", message, cause);
 }
@@ -67,12 +96,13 @@ function listFailure(bucket: string, error: unknown): DispatchLedgerStoreError {
 
 function toObject(file: File, state: DispatchLedgerObjectState): DispatchLedgerObject {
   const { generation, md5Hash } = file.metadata;
-  return {
-    name: file.name,
-    generation: String(generation),
-    md5Hash: typeof md5Hash === "string" ? md5Hash : null,
-    state,
-  };
+  const pinned = generationOf(generation);
+  const md5 = md5Of(md5Hash);
+  // Fail closed: an object the ledger cannot pin or verify fails the listing rather than being dropped or guessed.
+  if (pinned === undefined || md5 === undefined) {
+    throw unavailable(`Listing of ${file.name} has no valid generation or md5Hash`, undefined);
+  }
+  return { name: file.name, generation: pinned, md5Hash: md5, state };
 }
 
 /** GCS-backed ledger store. All state lives in the bucket; nothing is read from or written to Git. */
@@ -93,24 +123,30 @@ export class GcsDispatchLedgerStore implements DispatchLedgerStore {
     }
     const objects: DispatchLedgerObject[] = versioned.map((file) =>
       toObject(file, file.metadata.timeDeleted ? "noncurrent" : "live"));
+    let softDeleted: File[] = [];
+    let retainsDeleted = true;
     try {
-      const [softDeleted] = await bucket.getFiles({ prefix, softDeleted: true, autoPaginate: true });
-      objects.push(...softDeleted.map((file) => toObject(file, "soft-deleted")));
-      return { objects, retainsDeleted: true };
+      [softDeleted] = await bucket.getFiles({ prefix, softDeleted: true, autoPaginate: true });
     } catch (error) {
       // 400: the bucket has no soft-delete policy, so deleted versions are not retained and none are listed.
-      if (statusOf(error) === 400) return { objects, retainsDeleted: false };
-      throw listFailure(bucketName, error);
+      if (statusOf(error) !== 400) throw listFailure(bucketName, error);
+      retainsDeleted = false;
     }
+    objects.push(...softDeleted.map((file) => toObject(file, "soft-deleted")));
+    return { objects, retainsDeleted };
   }
 
   async read(bucketName: string, name: string, generation: string): Promise<Uint8Array | null> {
+    // Refuse before any generation-specific request: an absent or malformed generation must never reach the SDK,
+    // which would drop it and download the live object.
+    const pinned = generationOf(generation);
+    if (pinned === undefined) throw unavailable(`Read of ${name} refused: generation is not a safe integer`, undefined);
     try {
-      const [bytes] = await this.storage.bucket(bucketName).file(name, { generation }).download();
+      const [bytes] = await this.storage.bucket(bucketName).file(name, { generation: pinned }).download();
       return new Uint8Array(bytes);
     } catch (error) {
       if (statusOf(error) === 404) return null;
-      throw unavailable(`Read of ${name} generation ${generation} failed`, error);
+      throw unavailable(`Read of ${name} generation ${pinned} failed`, error);
     }
   }
 
@@ -139,11 +175,10 @@ export class GcsDispatchLedgerStore implements DispatchLedgerStore {
       if (status === 404) throw new DispatchLedgerStoreError("bucket-missing", `Bucket not found for ${name}`, error);
       throw unavailable(`Create of ${name} failed`, error);
     }
-    // The simple upload fills file.metadata from its response. A write without a generation cannot be pinned, so it is not a success.
-    const generation: unknown = file.metadata.generation;
-    if (typeof generation !== "string" && typeof generation !== "number") {
-      throw unavailable(`Create of ${name} returned no generation`, undefined);
-    }
-    return { generation: String(generation) };
+    // The simple upload fills file.metadata from its response. A write whose generation cannot be pinned is not a
+    // success: it may have landed, so the caller must treat the outcome as unknown.
+    const generation = generationOf(file.metadata.generation);
+    if (generation === undefined) throw unavailable(`Create of ${name} returned no valid generation`, undefined);
+    return { generation };
   }
 }

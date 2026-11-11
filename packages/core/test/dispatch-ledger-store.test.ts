@@ -34,7 +34,7 @@ type FailureKey = "getFiles:versions" | "getFiles:softDeleted" | "download" | "s
 type FakeState = "live" | "noncurrent" | "soft-deleted";
 
 interface FakeRecord {
-  readonly op: "getFiles" | "file" | "save";
+  readonly op: "getFiles" | "file" | "download" | "save";
   readonly bucket: string;
   readonly options: unknown;
 }
@@ -42,26 +42,32 @@ interface FakeRecord {
 interface FakeObject {
   readonly bucket: string;
   readonly name: string;
-  readonly generation: number;
+  /** The generation the fake assigns. Reads address the object by it. */
+  readonly id: number;
   readonly bytes: Uint8Array;
-  readonly md5Hash: string | null;
-  readonly state: FakeState;
+  /** The generation metadata reports. Tests replace it to seed malformed values. */
+  reportedGeneration: unknown;
+  /** The md5 metadata reports. Tests replace it to seed malformed values. */
+  md5Hash: unknown;
+  state: FakeState;
 }
 
 interface FakeMetadata {
   generation?: unknown;
-  md5Hash?: string | null;
+  md5Hash?: unknown;
   timeDeleted?: string;
 }
 
 /**
  * Fake of the Storage client. It records the options each call receives and answers from seeded objects, so the
- * tests check the exact requests the store sends and how it maps each reply.
+ * tests check the exact requests the store sends and how it maps each reply. Its retention follows GCS: a deleted
+ * live object in a versioned bucket becomes noncurrent, a head deleted without versioning becomes soft-deleted,
+ * and a soft-deleted generation is listed but cannot be downloaded (404).
  */
 class FakeStorage {
   readonly records: FakeRecord[] = [];
-  /** When set, save leaves metadata.generation unset, as a response without one would. */
-  omitSaveGeneration = false;
+  /** Maps the generation a save is answered with. Returning undefined leaves the reply without one. */
+  saveGenerationReply: (generation: number) => unknown = (generation) => generation;
   private readonly objects: FakeObject[] = [];
   private readonly failures = new Map<FailureKey, unknown>();
   private generation = 1000;
@@ -75,8 +81,21 @@ class FakeStorage {
     this.failures.set(key, error);
   }
 
-  seed(bucket: string, name: string, bytes: Uint8Array, state: FakeState, md5Hash: string | null = md5Of(bytes)): number {
-    return this.add(bucket, name, bytes, state, md5Hash);
+  seed(bucket: string, name: string, bytes: Uint8Array, state: FakeState, md5Hash: unknown = md5Of(bytes)): number {
+    return this.add(bucket, name, bytes, state, md5Hash).id;
+  }
+
+  /** Seeds an object whose listing metadata is given as is, to test that malformed values fail closed. */
+  seedRaw(
+    bucket: string,
+    name: string,
+    bytes: Uint8Array,
+    state: FakeState,
+    metadata: { generation: unknown; md5Hash: unknown },
+  ): number {
+    const object = this.add(bucket, name, bytes, state, metadata.md5Hash);
+    object.reportedGeneration = metadata.generation;
+    return object.id;
   }
 
   optionsOf(op: FakeRecord["op"]): unknown[] {
@@ -85,12 +104,29 @@ class FakeStorage {
 
   liveGeneration(bucket: string, name: string): number | undefined {
     return this.objects.find((object) => object.bucket === bucket && object.name === name && object.state === "live")
-      ?.generation;
+      ?.id;
   }
 
   liveBytes(bucket: string, name: string): Uint8Array | undefined {
     return this.objects.find((object) => object.bucket === bucket && object.name === name && object.state === "live")
       ?.bytes;
+  }
+
+  /**
+   * A delete with no generation. In a versioned bucket the live object becomes noncurrent, as GCS keeps it. Without
+   * versioning it becomes soft-deleted.
+   */
+  deleteLive(bucket: string, name: string, versioned: boolean): void {
+    const live = this.objects.find((object) => object.bucket === bucket && object.name === name && object.state === "live");
+    if (!live) throw new Error(`deleteLive: no live object ${name}`);
+    live.state = versioned ? "noncurrent" : "soft-deleted";
+  }
+
+  /** A delete of one noncurrent generation. Soft delete keeps it soft-deleted. */
+  softDeleteGeneration(bucket: string, name: string, id: number): void {
+    const version = this.objects.find((object) => object.bucket === bucket && object.name === name && object.id === id);
+    if (!version || version.state !== "noncurrent") throw new Error(`softDeleteGeneration: no noncurrent ${id}`);
+    version.state = "soft-deleted";
   }
 
   // Used by the fake's bucket and file objects.
@@ -115,29 +151,39 @@ class FakeStorage {
         return options.versions === true || object.state === "live";
       })
       .map((object) => new FakeFile(this, bucket, object.name, undefined, {
-        generation: object.generation,
+        generation: object.reportedGeneration,
         md5Hash: object.md5Hash,
         ...(object.state === "noncurrent" ? { timeDeleted: "2026-11-01T00:00:00Z" } : {}),
       }));
   }
 
-  findObject(bucket: string, name: string, generation: string | undefined): FakeObject | undefined {
+  /** A download of a soft-deleted generation finds nothing, as GCS answers 404. */
+  findDownloadable(bucket: string, name: string, generation: string | undefined): FakeObject | undefined {
     return this.objects.find((object) => {
-      if (object.bucket !== bucket || object.name !== name) return false;
-      return generation === undefined ? object.state === "live" : String(object.generation) === generation;
+      if (object.bucket !== bucket || object.name !== name || object.state === "soft-deleted") return false;
+      return generation === undefined ? object.state === "live" : String(object.id) === generation;
     });
   }
 
   /** Mirrors a simple upload. With ifGenerationMatch 0 it refuses when a live object exists. */
-  insert(bucket: string, name: string, bytes: Uint8Array, createOnly: boolean): number {
+  insert(bucket: string, name: string, bytes: Uint8Array, createOnly: boolean): FakeObject {
     if (createOnly && this.liveGeneration(bucket, name) !== undefined) throw sdkError(412);
     return this.add(bucket, name, bytes, "live", md5Of(bytes));
   }
 
-  private add(bucket: string, name: string, bytes: Uint8Array, state: FakeState, md5Hash: string | null): number {
+  private add(bucket: string, name: string, bytes: Uint8Array, state: FakeState, md5Hash: unknown): FakeObject {
     this.generation += 1;
-    this.objects.push({ bucket, name, generation: this.generation, bytes: new Uint8Array(bytes), md5Hash, state });
-    return this.generation;
+    const object: FakeObject = {
+      bucket,
+      name,
+      id: this.generation,
+      bytes: new Uint8Array(bytes),
+      reportedGeneration: this.generation,
+      md5Hash,
+      state,
+    };
+    this.objects.push(object);
+    return object;
   }
 }
 
@@ -178,8 +224,9 @@ class FakeFile {
   }
 
   async download(): Promise<[Buffer]> {
+    this.storage.record({ op: "download", bucket: this.bucket, options: this.generation });
     this.storage.takeFailure("download");
-    const object = this.storage.findObject(this.bucket, this.name, this.generation);
+    const object = this.storage.findDownloadable(this.bucket, this.name, this.generation);
     if (!object) throw sdkError(404);
     return [Buffer.from(object.bytes)];
   }
@@ -187,8 +234,8 @@ class FakeFile {
   async save(data: Uint8Array, options: { preconditionOpts?: { ifGenerationMatch?: number } }): Promise<void> {
     this.storage.record({ op: "save", bucket: this.bucket, options });
     this.storage.takeFailure("save");
-    const generation = this.storage.insert(this.bucket, this.name, data, options.preconditionOpts?.ifGenerationMatch === 0);
-    this.metadata = this.storage.omitSaveGeneration ? {} : { generation };
+    const object = this.storage.insert(this.bucket, this.name, data, options.preconditionOpts?.ifGenerationMatch === 0);
+    this.metadata = { generation: this.storage.saveGenerationReply(object.id) };
   }
 }
 
@@ -196,6 +243,34 @@ function setup(): { fake: FakeStorage; store: GcsDispatchLedgerStore } {
   const fake = new FakeStorage();
   return { fake, store: new GcsDispatchLedgerStore(fake as unknown as Storage) };
 }
+
+/** Generations the SDK cannot address exactly, or at all. None may reach a generation-specific request. */
+const UNSAFE_GENERATIONS: readonly unknown[] = [
+  "",
+  "abc",
+  "0",
+  "-1",
+  "01",
+  "1.5",
+  "9007199254740993",
+  undefined,
+  null,
+  12.5,
+  Number.NaN,
+];
+
+/** md5 metadata that is not canonical base64 of 16 bytes. */
+const UNSAFE_MD5S: readonly unknown[] = [
+  "",
+  "not base64!!",
+  "AAAA",
+  "AAAAAAAAAAAAAAAAAAAAAAAA",
+  "AAAAAAAAAAAAAAAAAAAAAB==",
+  `${"A".repeat(40)}==`,
+  null,
+  undefined,
+  12,
+];
 
 describe("GcsDispatchLedgerStore over a fake SDK", () => {
   describe("create", () => {
@@ -254,9 +329,17 @@ describe("GcsDispatchLedgerStore over a fake SDK", () => {
 
     it("fails closed to unavailable when the write returns no generation", async () => {
       const { fake, store } = setup();
-      fake.omitSaveGeneration = true;
+      fake.saveGenerationReply = () => undefined;
       expect((await failureOf(store.create("ledger", "claims/1.json", BYTES))).failure).toBe("unavailable");
     });
+
+    for (const generation of UNSAFE_GENERATIONS) {
+      it(`fails closed to unavailable when the write returns generation ${String(generation)} (S-d)`, async () => {
+        const { fake, store } = setup();
+        fake.saveGenerationReply = () => generation;
+        expect((await failureOf(store.create("ledger", "claims/1.json", BYTES))).failure).toBe("unavailable");
+      });
+    }
   });
 
   describe("list", () => {
@@ -283,14 +366,64 @@ describe("GcsDispatchLedgerStore over a fake SDK", () => {
       });
     });
 
-    it("passes md5Hash through as null when the listing has none (S-b)", async () => {
+    it("lists a deleted versioned live object as noncurrent, readable by generation, with no live object", async () => {
       const { fake, store } = setup();
-      const generation = fake.seed("ledger", "claims/live.json", BYTES, "live", null);
+      const generation = fake.seed("ledger", "claims/1.json", BYTES, "live");
+      fake.deleteLive("ledger", "claims/1.json", true);
+
+      expect(await store.list("ledger", "claims/")).toStrictEqual({
+        objects: [{ name: "claims/1.json", generation: String(generation), md5Hash: md5Of(BYTES), state: "noncurrent" }],
+        retainsDeleted: true,
+      });
+      expect(await store.readLive("ledger", "claims/1.json")).toBeNull();
+      expect(await store.read("ledger", "claims/1.json", String(generation))).toStrictEqual(BYTES);
+    });
+
+    it("lists a head deleted without versioning as soft-deleted, and never downloads it (S-b)", async () => {
+      const { fake, store } = setup();
+      const generation = fake.seed("ledger", "claims/1.json", BYTES, "live");
+      fake.deleteLive("ledger", "claims/1.json", false);
+
+      expect(await store.list("ledger", "claims/")).toStrictEqual({
+        objects: [{ name: "claims/1.json", generation: String(generation), md5Hash: md5Of(BYTES), state: "soft-deleted" }],
+        retainsDeleted: true,
+      });
+      expect(await store.read("ledger", "claims/1.json", String(generation))).toBeNull();
+      expect(await store.readLive("ledger", "claims/1.json")).toBeNull();
+    });
+
+    it("passes md5Hash through when it is canonical base64 of 16 bytes (S-b)", async () => {
+      const { fake, store } = setup();
+      const generation = fake.seed("ledger", "claims/live.json", BYTES, "live", md5Of(BYTES));
       const listing = await store.list("ledger", "claims/");
       expect(listing.objects).toStrictEqual([
-        { name: "claims/live.json", generation: String(generation), md5Hash: null, state: "live" },
+        { name: "claims/live.json", generation: String(generation), md5Hash: md5Of(BYTES), state: "live" },
       ]);
     });
+
+    for (const md5Hash of UNSAFE_MD5S) {
+      it(`fails the whole listing as unavailable when an object's md5 is ${JSON.stringify(md5Hash)} (S-b)`, async () => {
+        const { fake, store } = setup();
+        fake.seed("ledger", "claims/good.json", BYTES, "live");
+        fake.seedRaw("ledger", "claims/bad.json", OTHER, "live", { generation: "2000", md5Hash });
+        const error = await failureOf(store.list("ledger", "claims/"));
+        expect(error.failure).toBe("unavailable");
+      });
+    }
+
+    it("fails the listing as unavailable when a soft-deleted object's md5 is missing (S-b)", async () => {
+      const { fake, store } = setup();
+      fake.seed("ledger", "claims/gone.json", BYTES, "soft-deleted", null);
+      expect((await failureOf(store.list("ledger", "claims/"))).failure).toBe("unavailable");
+    });
+
+    for (const generation of UNSAFE_GENERATIONS) {
+      it(`fails the listing as unavailable when an object's generation is ${String(generation)} (S-b)`, async () => {
+        const { fake, store } = setup();
+        fake.seedRaw("ledger", "claims/bad.json", BYTES, "live", { generation, md5Hash: md5Of(BYTES) });
+        expect((await failureOf(store.list("ledger", "claims/"))).failure).toBe("unavailable");
+      });
+    }
 
     it("reports retainsDeleted false and adds no soft-deleted objects when the soft-delete query answers 400 (S-c)", async () => {
       const { fake, store } = setup();
@@ -350,6 +483,38 @@ describe("GcsDispatchLedgerStore over a fake SDK", () => {
       expect(await store.read("ledger", "claims/1.json", "999999")).toBeNull();
     });
 
+    it("reads a noncurrent generation by number", async () => {
+      const { fake, store } = setup();
+      const generation = fake.seed("ledger", "claims/1.json", OTHER, "noncurrent");
+      expect(await store.read("ledger", "claims/1.json", String(generation))).toStrictEqual(OTHER);
+    });
+
+    it("returns null for a soft-deleted generation, which GCS does not serve (S-e)", async () => {
+      const { fake, store } = setup();
+      const generation = fake.seed("ledger", "claims/1.json", BYTES, "noncurrent");
+      fake.softDeleteGeneration("ledger", "claims/1.json", generation);
+      expect(await store.read("ledger", "claims/1.json", String(generation))).toBeNull();
+    });
+
+    it("returns null when the head is soft-deleted between a listing and its read (S-e)", async () => {
+      const { fake, store } = setup();
+      const generation = fake.seed("ledger", "claims/1.json", BYTES, "live");
+      expect((await store.list("ledger", "claims/")).objects[0]?.state).toBe("live");
+      fake.deleteLive("ledger", "claims/1.json", false);
+      expect(await store.read("ledger", "claims/1.json", String(generation))).toBeNull();
+    });
+
+    for (const generation of UNSAFE_GENERATIONS) {
+      it(`rejects generation ${String(generation)} as unavailable before any SDK request (S-e)`, async () => {
+        const { fake, store } = setup();
+        fake.seed("ledger", "claims/1.json", BYTES, "live");
+        const error = await failureOf(store.read("ledger", "claims/1.json", generation as string));
+        expect(error.failure).toBe("unavailable");
+        expect(fake.optionsOf("file")).toStrictEqual([]);
+        expect(fake.optionsOf("download")).toStrictEqual([]);
+      });
+    }
+
     it("keeps any other read error as unavailable, with the cause (S-e)", async () => {
       const { fake, store } = setup();
       const generation = fake.seed("ledger", "claims/1.json", BYTES, "live");
@@ -397,7 +562,7 @@ describe("MemoryDispatchLedgerStore (test double)", () => {
     expect(await store.readLive("ledger", "claims/1.json")).toStrictEqual(BYTES);
   });
 
-  it("soft delete keeps a deleted object for listing and generation reads", async () => {
+  it("soft delete keeps a deleted object listed, but not downloadable", async () => {
     const store = new MemoryDispatchLedgerStore({ versioning: false, softDelete: true });
     const { generation } = await store.create("ledger", "claims/1.json", BYTES);
     store.deleteLive("ledger", "claims/1.json");
@@ -406,7 +571,23 @@ describe("MemoryDispatchLedgerStore (test double)", () => {
       objects: [{ name: "claims/1.json", generation, md5Hash: md5Of(BYTES), state: "soft-deleted" }],
       retainsDeleted: true,
     });
+    expect(await store.read("ledger", "claims/1.json", generation)).toBeNull();
+  });
+
+  it("a versioned delete under soft delete leaves the object noncurrent and readable, and a later generation delete soft-deletes it", async () => {
+    const store = new MemoryDispatchLedgerStore({ versioning: true, softDelete: true });
+    const { generation } = await store.create("ledger", "claims/1.json", BYTES);
+    store.deleteLive("ledger", "claims/1.json");
+    expect(await store.readLive("ledger", "claims/1.json")).toBeNull();
+    expect(await store.list("ledger", "claims/")).toStrictEqual({
+      objects: [{ name: "claims/1.json", generation, md5Hash: md5Of(BYTES), state: "noncurrent" }],
+      retainsDeleted: true,
+    });
     expect(await store.read("ledger", "claims/1.json", generation)).toStrictEqual(BYTES);
+
+    store.deleteNoncurrent("ledger", "claims/1.json", generation);
+    expect((await store.list("ledger", "claims/")).objects[0]?.state).toBe("soft-deleted");
+    expect(await store.read("ledger", "claims/1.json", generation)).toBeNull();
   });
 
   it("without soft delete or versioning, a deleted object is gone", async () => {
@@ -415,6 +596,14 @@ describe("MemoryDispatchLedgerStore (test double)", () => {
     store.deleteLive("ledger", "claims/1.json");
     expect(await store.list("ledger", "claims/")).toStrictEqual({ objects: [], retainsDeleted: false });
     expect(await store.read("ledger", "claims/1.json", generation)).toBeNull();
+  });
+
+  it("deleting a noncurrent generation under versioning alone drops it", async () => {
+    const store = new MemoryDispatchLedgerStore({ versioning: true, softDelete: false });
+    const { generation } = await store.create("ledger", "claims/1.json", BYTES);
+    store.deleteLive("ledger", "claims/1.json");
+    store.deleteNoncurrent("ledger", "claims/1.json", generation);
+    expect(await store.list("ledger", "claims/")).toStrictEqual({ objects: [], retainsDeleted: false });
   });
 
   it("versioning keeps an overwritten generation as noncurrent and readable", async () => {

@@ -72,6 +72,10 @@ export interface DispatchAdmission {
   readonly exposureAfter: number;
 }
 
+/**
+ * Runs once per attempt, so up to maxAttempts times per claim. It receives a deep frozen copy of the view and
+ * request. Writes to that copy throw, and the claim is written only from values captured before the call.
+ */
 export type DispatchAdmit = (
   admission: DispatchAdmission,
 ) => typeof DISPATCH_ADMITTED | PromiseLike<typeof DISPATCH_ADMITTED>;
@@ -178,16 +182,8 @@ interface ClaimEntry {
 interface Snapshot {
   readonly view: DispatchLedgerView;
   readonly headSha256: string;
-}
-
-export function dispatchGenesis(
-  scope: string,
-  bucket: string,
-  enrollment: DispatchEnrollment,
-  nonce: string,
-): { readonly object: string; readonly bytes: Uint8Array; readonly sha256: string } {
-  const genesis = buildGenesis(scope, bucket, enrollment, nonce);
-  return { object: genesis.object, bytes: genesis.bytes, sha256: genesis.sha256 };
+  /** The sha256 of the live entry at each seq. Index 0 is the genesis. */
+  readonly shas: readonly string[];
 }
 
 export class DispatchLedger {
@@ -215,21 +211,26 @@ export class DispatchLedger {
     this.maxAttempts = maxAttempts;
   }
 
-  async enroll(
-    scope: string,
-    enrollment: DispatchEnrollment,
-    nonce: string,
-  ): Promise<{ readonly status: "created" | "already-enrolled"; readonly object: string; readonly sha256: string }> {
-    const genesis = buildGenesis(scope, this.bucket, enrollment, nonce);
-    await this.listing(scope);
-    const outcome = await this.writeExclusive(genesis.object, genesis.bytes);
-    if (outcome === "lost") refuse("SCOPE_ALREADY_ENROLLED", `scope ${scope} is enrolled with a different baseline`);
-    await this.snapshot(scope, genesis.sha256);
-    return {
-      status: outcome === "created" ? "created" : "already-enrolled",
-      object: genesis.object,
-      sha256: genesis.sha256,
-    };
+  /**
+   * Enrolls a scope once. The genesis nonce is generated here and never supplied, so no earlier pin can match a
+   * new genesis. The prefix must be empty in every state: a live, noncurrent, soft-deleted or foreign object refuses
+   * with zero creates. A racing enrollment that lands first is SCOPE_ALREADY_ENROLLED.
+   */
+  async enroll(scope: string, enrollment: DispatchEnrollment): Promise<DispatchLedgerPin> {
+    const checkedScope = scopeOf(scope);
+    const genesis = buildGenesis(checkedScope, this.bucket, enrollment, randomBytes(16).toString("hex"));
+    const listing = await this.listing(checkedScope);
+    if (listing.objects.length > 0) {
+      refuse(
+        "SCOPE_ALREADY_ENROLLED",
+        `scope ${checkedScope} already holds ${listing.objects.length} ledger object(s); a scope is enrolled once`,
+      );
+    }
+    if ((await this.writeExclusive(genesis.object, genesis.bytes)) === "lost") {
+      refuse("SCOPE_ALREADY_ENROLLED", `scope ${checkedScope} was enrolled by another writer`);
+    }
+    await this.snapshot(checkedScope, genesis.sha256);
+    return { scope: checkedScope, genesisSha256: genesis.sha256 };
   }
 
   /** Unpinned and read-only, for operators. It proves nothing about which genesis a consumer relies on. */
@@ -258,7 +259,11 @@ export class DispatchLedger {
       const exposureAfter = view.exposure + r.exposure;
       if (!Number.isSafeInteger(exposureAfter)) invalid(`claim ${r.key} would push exposure past a safe integer`);
 
-      const admission: DispatchAdmission = { view, request: r, exposureAfter };
+      // The hook sees a deep frozen copy. The claim is written only from the values captured here, so the hook
+      // cannot move it to another scope or seq, change its key or exposure, or alter the validated request.
+      const scope = view.scope;
+      const seq = view.headSeq + 1;
+      const admission: DispatchAdmission = deepFreeze(structuredClone({ view, request: r, exposureAfter }));
       let verdict: unknown;
       try {
         verdict = await admit(admission);
@@ -269,10 +274,9 @@ export class DispatchLedger {
         refuse("ADMISSION_REFUSED", `admission refused claim ${r.key}: the hook did not return DISPATCH_ADMITTED`);
       }
 
-      const seq = view.headSeq + 1;
-      const object = objectName(view.scope, seq);
+      const object = objectName(scope, seq);
       const bytes = encodeCanonical(
-        claimObject(view.scope, seq, headSha256, r.unit, {
+        claimObject(scope, seq, headSha256, r.unit, {
           key: r.key,
           requestSha256: r.requestSha256,
           exposure: r.exposure,
@@ -282,9 +286,16 @@ export class DispatchLedger {
         }),
       );
       const outcome = await this.writeExclusive(object, bytes);
-      if (outcome !== "lost") {
-        return { scope: view.scope, key: r.key, seq, object, sha256: sha256Hex(bytes) };
+      if (outcome === "lost") continue;
+
+      // A create that succeeded, or a 412 that read back our bytes, is not a ticket yet. Re-read the pinned chain
+      // and require our bytes to be the live entry at seq. A deletion that raced the create refuses here.
+      const after = await this.snapshot(scope, checkedPin.genesisSha256);
+      const sha256 = sha256Hex(bytes);
+      if (after.shas[seq] !== sha256) {
+        refuse("LEDGER_INVALID", `claim ${r.key} is not the live entry at seq ${seq} after its write in scope ${scope}`);
       }
+      return { scope, key: r.key, seq, object, sha256 };
     }
     refuse("CONTENTION", `claim ${r.key} lost ${this.maxAttempts} append races in scope ${checkedPin.scope}`);
   }
@@ -378,6 +389,7 @@ export class DispatchLedger {
     const keys = new Set(genesis.baseline.map((entry) => entry.key));
     let exposure = genesis.exposure;
     let prev = genesis.sha256;
+    const shas: string[] = [genesis.sha256];
     const claims: DispatchClaimRecord[] = [];
     for (const [seq, raw] of bytes.entries()) {
       if (seq === 0) continue;
@@ -397,6 +409,7 @@ export class DispatchLedger {
         claimedAt: entry.at,
       });
       prev = sha256Hex(raw);
+      shas.push(prev);
     }
 
     return {
@@ -411,33 +424,41 @@ export class DispatchLedger {
         exposure,
       },
       headSha256: prev,
+      shas,
     };
   }
 
   /**
-   * Create-only write. A success has landed. A failed create is resolved by an exact readback. Equal bytes mean our
-   * write landed. A missing object means it did not, so the same bytes are retried. Other bytes mean another writer
-   * took the slot. An unreadable slot is OUTCOME_UNKNOWN, which never authorises a send.
+   * Create-only write. A create that succeeds has landed. After a failed create, one readback decides: equal bytes
+   * mean our write landed, other bytes mean another writer holds the slot. An empty readback after a precondition
+   * failure means the occupant was deleted before we read it, so the outcome is unknown and nothing is retried.
+   * Only an unavailable create may retry the same bytes after an empty readback. An unreadable slot is
+   * OUTCOME_UNKNOWN, which never authorises a send.
    */
   private async writeExclusive(object: string, bytes: Uint8Array): Promise<"created" | "present" | "lost"> {
     let lastError: unknown;
     for (let attempt = 1; attempt <= this.maxAttempts; attempt++) {
+      let createError: unknown;
       try {
         await this.store.create(this.bucket, object, bytes);
         return "created";
-      } catch (createError) {
-        lastError = createError;
-        if (createError instanceof DispatchLedgerStoreError && createError.failure === "bucket-missing") {
-          refuse("STORAGE_UNAVAILABLE", `bucket ${this.bucket} does not exist`, createError);
-        }
+      } catch (error) {
+        createError = error;
+      }
+      lastError = createError;
+      const failure = createError instanceof DispatchLedgerStoreError ? createError.failure : "other";
+      if (failure === "bucket-missing") {
+        refuse("STORAGE_UNAVAILABLE", `bucket ${this.bucket} does not exist`, createError);
       }
       const existing = await this.store
         .readLive(this.bucket, object)
         .catch((readError: unknown): never =>
           refuse("OUTCOME_UNKNOWN", `write of ${object} is unknown: readback failed`, readError),
         );
-      if (existing === null) continue;
-      return sameBytes(existing, bytes) ? "present" : "lost";
+      if (existing !== null) return sameBytes(existing, bytes) ? "present" : "lost";
+      if (failure !== "unavailable") {
+        refuse("OUTCOME_UNKNOWN", `write of ${object} is unknown: ${failure} was followed by no readable object`, createError);
+      }
     }
     refuse("OUTCOME_UNKNOWN", `write of ${object} is unknown after ${this.maxAttempts} attempts`, lastError);
   }
@@ -521,6 +542,14 @@ function sha256Hex(data: Uint8Array | string): string {
 
 function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
   return Buffer.compare(Buffer.from(a), Buffer.from(b)) === 0;
+}
+
+function deepFreeze<T>(value: T): T {
+  if (typeof value === "object" && value !== null) {
+    for (const child of Object.values(value)) deepFreeze(child);
+    Object.freeze(value);
+  }
+  return value;
 }
 
 function prefixFor(scope: string): string {
