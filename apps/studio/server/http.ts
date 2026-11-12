@@ -46,6 +46,8 @@ export interface StudioContext {
   readonly url: URL;
   readonly params: Readonly<Record<string, string>>;
   readonly headers: IncomingHttpHeaders;
+  /** The socket address of the connection, which a client cannot forge. Behind the https origin it is the platform's address. */
+  readonly remoteAddress: string | undefined;
   /** The bounded request body. Empty for GET. */
   readonly body: Buffer;
   readonly deps: StudioServerDeps;
@@ -157,6 +159,7 @@ export function createContext(input: ContextInput): StudioContext {
     url: input.url,
     params: input.params,
     headers: input.req.headers,
+    remoteAddress: input.req.socket.remoteAddress,
     body: input.body,
     deps: input.deps,
     readJson() {

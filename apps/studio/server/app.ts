@@ -1,24 +1,59 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { createIsProvenFromRegistry, loadControlsRegistry, type IsProvenPredicate } from "../../../packages/core/src/measurability.ts";
+import type { StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/front-door.ts";
 import type { StudioServerDeps } from "./deps.ts";
 import { CONTENT_SECURITY_POLICY, compileRoutes, dispatchRequest, sendJson, type StudioRouteModule } from "./http.ts";
+import { authRoutes } from "./routes/auth.ts";
+import { passkeyRoutes } from "./routes/passkeys.ts";
+import { studioRoutes } from "./routes/studio.ts";
+import { browserSessionOf } from "./session.ts";
 
 const healthRoutes: StudioRouteModule = [
   { method: "GET", path: "/healthz", handle: (ctx) => ctx.json(200, { status: "ok" }) },
 ];
 
+/** The lease and skew the studio controller reads (front-door.ts). M1 carries them and does not use them. */
+const LEASE_MS = 30_000;
+const MAX_CLOCK_SKEW_MS = 1_000;
+
 /**
- * The production route table. A slice exports its route module and the owner of this file mounts it here with one
- * line. Test and probe routes never come through here; they arrive as createStudioServer's extra modules.
+ * The studio runtime one server is built over (front-door.ts). The measurability registry loads on first use, so a start
+ * that never asks a gate reads no file (L101).
  */
-const productionModules: readonly StudioRouteModule[] = [
-  healthRoutes,
-];
+export function studioRuntimeOf(deps: StudioServerDeps): StudioRuntime {
+  let predicate: IsProvenPredicate | undefined;
+  return {
+    db: deps.db,
+    clock: () => deps.clock.now(),
+    leaseMs: LEASE_MS,
+    maxClockSkewMs: MAX_CLOCK_SKEW_MS,
+    isProven: (gate, kind, medium) => {
+      predicate ??= createIsProvenFromRegistry(loadControlsRegistry());
+      return predicate(gate, kind, medium);
+    },
+    interpreter: null,
+  };
+}
+
+/**
+ * A route an extra module names replaces the production route with the same method and path. Production passes no extra
+ * module, so only a test or a probe can replace one (the passkey tests supply their own session).
+ */
+function withoutReplaced(modules: readonly StudioRouteModule[], replacements: readonly StudioRouteModule[]): readonly StudioRouteModule[] {
+  const replaced = new Set(replacements.flatMap((module) => module.map((route) => `${route.method} ${route.path}`)));
+  return modules.map((module) => module.filter((route) => !replaced.has(`${route.method} ${route.path}`)));
+}
 
 export type StudioRequestListener = (req: IncomingMessage, res: ServerResponse) => void;
 
-/** Builds the request listener. Every response, including a 404, a 405, a 413 and a 500, carries the CSP of L73 and the served revision (L101). */
+/**
+ * Builds the request listener. The production table is health, sign-in, passkeys and the studio routes; each reads the
+ * session through browserSessionOf, so an account comes from the session and never from the request.
+ */
 export function createStudioRequestListener(deps: StudioServerDeps, extraModules: readonly StudioRouteModule[] = []): StudioRequestListener {
-  const compiled = compileRoutes([...productionModules, ...extraModules]);
+  const runtime = studioRuntimeOf(deps);
+  const production: readonly StudioRouteModule[] = [healthRoutes, authRoutes, passkeyRoutes(browserSessionOf), studioRoutes(runtime)];
+  const compiled = compileRoutes([...withoutReplaced(production, extraModules), ...extraModules]);
   return (req, res) => {
     res.setHeader("content-security-policy", CONTENT_SECURITY_POLICY);
     res.setHeader("x-content-type-options", "nosniff");

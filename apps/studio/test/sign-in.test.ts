@@ -160,8 +160,9 @@ describe("sign-in codes", () => {
     expect(eleventh.status).toBe(429);
     expect(jsonOf(eleventh)).toEqual({ error: "rate_limited", retryAfterSeconds: 900 });
     expect(client.resend.messages()).toHaveLength(0);
+    // The limit counts the socket address on plain http: a forged X-Forwarded-For opens no new client (L69).
     const other = await requestCode(client, "visitor11@example.com", "198.51.100.10");
-    expect(other.status).toBe(202);
+    expect(other.status).toBe(429);
   });
 
   test("the same address gets a fresh code: the newest one signs in and the older is refused", async () => {

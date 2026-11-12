@@ -38,6 +38,10 @@ export interface LiveSession {
   readonly accountId: string;
   readonly email: string;
   readonly fresh: boolean;
+  /** Epoch milliseconds the fresh window closes; 0 when the sign-in was never fresh. */
+  readonly freshUntil: number;
+  /** True when an operator issued the session (L75). */
+  readonly operatorIssued: boolean;
 }
 
 export function sessionPath(token: string): string {
@@ -98,7 +102,33 @@ export async function loadSession(deps: StudioServerDeps, token: string, now: nu
     accountId: record.accountId,
     email: record.email,
     fresh: record.freshUntil !== undefined && now < record.freshUntil,
+    freshUntil: record.freshUntil ?? 0,
+    operatorIssued: record.origin === "operator",
   };
+}
+
+/** The browser session a route acts for: its account, its fresh window, whether an operator issued it, and its CSRF token (D-L61). */
+export interface BrowserSession {
+  readonly accountId: string;
+  /** Epoch milliseconds the fresh window closes; 0 when the sign-in was never fresh. */
+  readonly freshUntil: number;
+  readonly operatorIssued: boolean;
+  readonly csrfToken: string;
+}
+
+/** The browser session of the request, or null. The one reader the passkey and studio routes share (SV1's session). */
+export async function browserSessionOf(ctx: StudioContext): Promise<BrowserSession | null> {
+  const token = sessionTokenOf(ctx.headers, sessionCookieName(ctx.deps.config));
+  const session = token === undefined ? null : await loadSession(ctx.deps, token, ctx.deps.clock.now());
+  if (session === null) return null;
+  return { accountId: session.accountId, freshUntil: session.freshUntil, operatorIssued: session.operatorIssued, csrfToken: csrfTokenFor(session.token) };
+}
+
+/** The browser session a read acts for: 401 when there is none. */
+export async function requireBrowserSession(ctx: StudioContext): Promise<BrowserSession> {
+  const session = await browserSessionOf(ctx);
+  if (session === null) throw new HttpError(401, "unauthenticated");
+  return session;
 }
 
 export async function revokeSession(deps: StudioServerDeps, token: string, now: number): Promise<void> {

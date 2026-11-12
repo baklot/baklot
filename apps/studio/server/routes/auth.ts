@@ -1,5 +1,5 @@
 import { HttpError, type StudioContext, type StudioRouteModule } from "../http.ts";
-import { loadSession, requireOrigin, requireSignedInWrite, revokeSession, sessionCookieName, sessionCookieOptions, sessionTokenOf, SESSION_TTL_SECONDS } from "../session.ts";
+import { csrfTokenFor, loadSession, requireOrigin, requireSignedInWrite, revokeSession, sessionCookieName, sessionCookieOptions, sessionTokenOf, SESSION_TTL_SECONDS } from "../session.ts";
 import { requestSignInCode, verifySignInCode } from "../sign-in.ts";
 
 /** The browser sign-in routes (SV1). The owner of app.ts mounts this module. */
@@ -11,14 +11,17 @@ export const authRoutes: StudioRouteModule = [
 ];
 
 /**
- * The client a rate limit counts. Cloud Run appends the address it saw as the last X-Forwarded-For entry, so the last
- * entry cannot be forged by the client. A request without the header shares one bucket, which is the local case.
+ * The client a rate limit counts. A direct connection is keyed by its socket address, which a client cannot forge. Behind
+ * the https origin the socket address is the platform's, so the last X-Forwarded-For entry (the address the platform
+ * appended) names the client (L69).
  */
 function clientOf(ctx: StudioContext): string {
-  const forwarded = ctx.headers["x-forwarded-for"];
-  if (typeof forwarded !== "string") return "direct";
-  const last = forwarded.split(",").at(-1)?.trim();
-  return last === undefined || last === "" ? "direct" : last;
+  if (ctx.deps.config.https) {
+    const forwarded = ctx.headers["x-forwarded-for"];
+    const last = typeof forwarded === "string" ? forwarded.split(",").at(-1)?.trim() : undefined;
+    if (last !== undefined && last !== "") return last;
+  }
+  return ctx.remoteAddress ?? "direct";
 }
 
 function jsonBody(ctx: StudioContext): unknown {
@@ -60,7 +63,7 @@ async function currentSession(ctx: StudioContext): Promise<void> {
   const token = sessionTokenOf(ctx.headers, sessionCookieName(ctx.deps.config));
   const session = token === undefined ? null : await loadSession(ctx.deps, token, ctx.deps.clock.now());
   if (session === null) throw new HttpError(401, "unauthenticated");
-  ctx.json(200, { accountId: session.accountId, fresh: session.fresh });
+  ctx.json(200, { accountId: session.accountId, fresh: session.fresh, csrfToken: csrfTokenFor(session.token) });
 }
 
 async function signOut(ctx: StudioContext): Promise<void> {
