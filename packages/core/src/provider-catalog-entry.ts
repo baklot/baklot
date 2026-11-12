@@ -10,7 +10,7 @@ import { OPERATION_CLASS_IDS, type OperationClass } from "./operation-classes.ts
  * start-frame fact is not eligible for a generated shot, whose video must start from its approved still.
  */
 
-export const BACKLOT_PROVIDER_CATALOG_ENTRY_SCHEMA_SHA256 = "2510aa919d67e611edbb7d624c28f12b5a5f188c18a926ad13017608d654f877";
+export const BACKLOT_PROVIDER_CATALOG_ENTRY_SCHEMA_SHA256 = "3b3e53e18664599a5f7bf4a9ddb36ac57dcc00e2e4f054e0b8b1c89049399fdd";
 
 /** The ten capability names, in schema order (the modelCapability enum of common.schema.json). */
 export const MODEL_CAPABILITIES = [
