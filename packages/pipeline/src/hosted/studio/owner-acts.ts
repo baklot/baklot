@@ -58,11 +58,14 @@ export interface OwnerClassCap {
  readonly maxOperationMicroUsd: number;
 }
 
-/** One owner act. `set_limit` takes either a budget list or a class cap; the two arms differ by their fields. */
+/** One entry of a set_limit list: a budget target with its limit, or a class cap (L81: one act, four targets). */
+export type OwnerLimitEntry = OwnerTargetLimit | OwnerClassCap;
+
+/** One owner act. `set_limit` takes a list of entries, or one class cap; the two arms differ by their fields. */
 export type OwnerAct =
  | { readonly kind: "write_off"; readonly operationId: string }
  | { readonly kind: "clear_breach"; readonly target: BudgetTarget; readonly limitMicros: number; readonly evidence: OwnerBreachEvidence }
- | { readonly kind: "set_limit"; readonly targets: readonly OwnerTargetLimit[] }
+ | { readonly kind: "set_limit"; readonly targets: readonly OwnerLimitEntry[] }
  | ({ readonly kind: "set_limit" } & OwnerClassCap);
 
 const nonEmpty = z.string().min(1);
@@ -80,7 +83,7 @@ const operationClassSchema = z.enum(OPERATION_CLASS_IDS as unknown as [Operation
 const actSchema = z.union([
  z.object({ kind: z.literal("write_off"), operationId: nonEmpty }).strict(),
  z.object({ kind: z.literal("clear_breach"), target: budgetTargetSchema, limitMicros: money, evidence: evidenceSchema }).strict(),
- z.object({ kind: z.literal("set_limit"), targets: z.array(z.object({ target: budgetTargetSchema, limitMicros: money }).strict()).min(1) }).strict(),
+ z.object({ kind: z.literal("set_limit"), targets: z.array(z.union([z.object({ target: budgetTargetSchema, limitMicros: money }).strict(), z.object({ operationClass: operationClassSchema, maxOperationMicroUsd: z.number().int().safe().min(1) }).strict()])).min(1) }).strict(),
  z.object({ kind: z.literal("set_limit"), operationClass: operationClassSchema, maxOperationMicroUsd: z.number().int().safe().min(1) }).strict(),
 ]);
 
@@ -93,8 +96,8 @@ function parseAct(value: unknown): OwnerAct {
  if (!parsed.success) refuse("invalid_payload", `owner act does not validate: ${parsed.error.issues.map((issue) => `${issue.path.join(".") || "(root)"} ${issue.message}`).join("; ")}`);
  const act = parsed.data as OwnerAct;
  if (act.kind === "set_limit" && "targets" in act) {
-  const keys = new Set(act.targets.map((entry) => canonicalStateJson(jsonOf(entry.target))));
-  if (keys.size !== act.targets.length) refuse("invalid_payload", "a set_limit names each budget target once");
+  const keys = new Set(act.targets.map((entry) => canonicalStateJson(jsonOf("target" in entry ? entry.target : { operationClass: entry.operationClass }))));
+  if (keys.size !== act.targets.length) refuse("invalid_payload", "a set_limit names each target once");
  }
  return act;
 }
@@ -117,10 +120,15 @@ export interface OwnerOperationState {
  readonly stationId: string | null;
 }
 
+/** The state of one entry of a set_limit list: a budget's figures and its production, or a class cap and its settings revision. */
+export type OwnerLimitBound =
+ | { readonly kind: "budget"; readonly budget: OwnerBudgetState | null; readonly productionExists: boolean | null }
+ | { readonly kind: "cap"; readonly revision: number; readonly cap: OperationCap };
+
 export type OwnerBound =
  | { readonly kind: "write_off"; readonly operation: OwnerOperationState | null; readonly studio: boolean }
  | { readonly kind: "clear_breach"; readonly budget: OwnerBudgetState | null; readonly evidence: readonly (OwnerOperationState | null)[] }
- | { readonly kind: "set_limit_budgets"; readonly budgets: readonly { readonly budget: OwnerBudgetState | null; readonly productionExists: boolean | null }[] }
+ | { readonly kind: "set_limit_entries"; readonly entries: readonly OwnerLimitBound[] }
  | { readonly kind: "set_limit_cap"; readonly revision: number; readonly cap: OperationCap };
 
 export interface OwnerActChallengeRecord {
@@ -213,12 +221,17 @@ async function readBound(tx: StateTransaction, accountId: string, act: OwnerAct)
   return { kind: "clear_breach", budget: await readBudget(tx, accountId, act.target), evidence };
  }
  if ("targets" in act) {
-  const budgets: { budget: OwnerBudgetState | null; productionExists: boolean | null }[] = [];
+  const settings = act.targets.some((entry) => "operationClass" in entry) ? await readOperationClassSettingsInTransaction(tx, accountId) : null;
+  const entries: OwnerLimitBound[] = [];
   for (const entry of act.targets) {
+   if ("operationClass" in entry) {
+    entries.push({ kind: "cap", revision: settings?.revision ?? 0, cap: operationCapFor(settings, entry.operationClass) });
+    continue;
+   }
    const productionExists = entry.target.kind === "account" ? null : (await tx.get<Production>(hostedProductionPath(accountId, entry.target.productionId))) !== null;
-   budgets.push({ budget: await readBudget(tx, accountId, entry.target), productionExists });
+   entries.push({ kind: "budget", budget: await readBudget(tx, accountId, entry.target), productionExists });
   }
-  return { kind: "set_limit_budgets", budgets };
+  return { kind: "set_limit_entries", entries };
  }
  const settings = await readOperationClassSettingsInTransaction(tx, accountId);
  return { kind: "set_limit_cap", revision: settings?.revision ?? 0, cap: operationCapFor(settings, act.operationClass) };
@@ -255,10 +268,15 @@ async function validateAct(act: OwnerAct, bound: OwnerBound): Promise<void> {
   }
   return;
  }
- if (act.kind === "set_limit" && "targets" in act && bound.kind === "set_limit_budgets") {
+ if (act.kind === "set_limit" && "targets" in act && bound.kind === "set_limit_entries") {
   for (const [index, entry] of act.targets.entries()) {
-   const current = bound.budgets[index];
+   const current = bound.entries[index];
    if (current === undefined) throw new StateConflict("owner act bound state does not match its targets");
+   if ("operationClass" in entry) {
+    if (current.kind !== "cap") throw new StateConflict("owner act bound state does not match its targets");
+    continue;
+   }
+   if (current.kind !== "budget") throw new StateConflict("owner act bound state does not match its targets");
    if (current.productionExists === false) refuse("not_found", "the production does not exist");
    if (current.budget !== null && entry.limitMicros < current.budget.spentMicros + current.budget.reservedMicros) refuse("invalid_payload", "the limit is below spent plus reserved");
   }
@@ -291,11 +309,23 @@ async function applyAct(db: StateDatabase, tx: StateTransaction, accountId: stri
   };
  }
  if ("targets" in act) {
-  if (bound.kind !== "set_limit_budgets") mismatch();
+  if (bound.kind !== "set_limit_entries") mismatch();
+  // Every read comes before the first write: a cap entry's settings are read here, then the budgets and the cap write.
+  const settings = act.targets.some((entry) => "operationClass" in entry) ? await readOperationClassSettingsInTransaction(tx, accountId) : null;
+  const caps: Partial<Record<OperationClass, { maxOperationMicroUsd: number }>> = {};
+  let capRevision: number | null = null;
   const after: Json[] = [];
   for (const [index, entry] of act.targets.entries()) {
-   const current = bound.budgets[index];
+   const current = bound.entries[index];
    if (current === undefined) mismatch();
+   if ("operationClass" in entry) {
+    if (current.kind !== "cap") mismatch();
+    capRevision = current.revision;
+    caps[entry.operationClass] = { maxOperationMicroUsd: entry.maxOperationMicroUsd };
+    after.push(jsonOf({ operationClass: entry.operationClass, revision: current.revision + 1, maxOperationMicroUsd: entry.maxOperationMicroUsd }));
+    continue;
+   }
+   if (current.kind !== "budget") mismatch();
    const path = budgetPathOf(accountId, entry.target);
    if (current.budget === null) {
     tx.create(path, jsonOf({ limitMicros: entry.limitMicros, reservedMicros: 0, spentMicros: 0, breached: false, revision: 1 } satisfies Budget));
@@ -307,7 +337,13 @@ async function applyAct(db: StateDatabase, tx: StateTransaction, accountId: stri
     after.push(jsonOf({ target: entry.target, revision: budget.revision + 1, limitMicros: entry.limitMicros }));
    }
   }
-  return { subject: jsonOf({ kind: "budgets", targets: act.targets.map((entry) => entry.target) }), after: jsonOf(after), evidence: jsonOf({}) };
+  if (capRevision !== null) {
+   // The class settings move once, at the revision the act bound, so every cap entry of the act lands in one document.
+   const document = { schemaVersion: 1, revision: capRevision + 1, classes: { ...(settings?.classes ?? {}), ...caps } };
+   if (settings === null) tx.create(operationClassSettingsPath(accountId), jsonOf(document));
+   else tx.set(operationClassSettingsPath(accountId), jsonOf(document));
+  }
+  return { subject: jsonOf({ kind: "limits", targets: act.targets.map((entry) => ("target" in entry ? entry.target : { operationClass: entry.operationClass })) }), after: jsonOf(after), evidence: jsonOf({}) };
  }
  if (act.kind !== "set_limit" || !("operationClass" in act) || bound.kind !== "set_limit_cap") mismatch();
  const settings = await readOperationClassSettingsInTransaction(tx, accountId);
