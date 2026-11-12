@@ -338,3 +338,22 @@ describe("hosted studio seams: studio Atlas routes", () => {
     });
   }
 });
+
+describe("hosted studio seams: quote validation is not weakened", () => {
+  const outbox: Partial<TrustedQuote> = {};
+  const studio: Partial<TrustedQuote> = { provider: "oxen", model: "oxen-model/video", endpointId: "oxen.video" };
+  const bad: Array<[string, Record<string, unknown>]> = [
+    ["credentialRevision 0", { credentialRevision: 0 }],
+    ["a non-integer maximum", { maximumMicros: 1.5 }],
+    ["a non-positive maximum", { maximumMicros: 0 }],
+    ["an invalid quoteKind", { quoteKind: "guess" }],
+  ];
+  for (const [origin, base] of [["an outbox operation (no endpointId)", outbox], ["a studio operation", studio]] as const) {
+    for (const [label, change] of bad) {
+      test(`refuses ${label} on ${origin} with invalid trusted quote`, async () => {
+        const s = await fixture({ ...base, ...change } as Partial<TrustedQuote>);
+        await expect(s.operations.beginOperation({ ...s.binding, ...beginRequest })).rejects.toThrow("invalid trusted quote");
+      });
+    }
+  }
+});

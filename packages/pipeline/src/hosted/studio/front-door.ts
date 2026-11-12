@@ -1,9 +1,9 @@
 /**
- * The studio service facade (Phase D slice B11, milestones M1 and M2): the functions the studio server calls, over the
- * starter (starter.ts) and the views (views.ts). M1 exports `createStudioProduction`, `studioHomeItem`, `studioHomeList`,
- * `studioNewView`, `studioPagesView` and `studioProductionIdOf`. M2 adds `studioRequestChange`, `studioProposalView`,
- * `studioAcceptProposal`, `studioRejectProposal`, `studioKeysView` and `studioLimitsView`. Later milestones add exports;
- * isolation.test.ts and front-door.test.ts pin this list.
+ * The studio service facade (Phase D slice B11, milestones M1 to M3): the functions the studio server calls, over the
+ * starter (starter.ts), the views (views.ts) and the loop (loop.ts). M1 exports `createStudioProduction`, `studioHomeItem`,
+ * `studioHomeList`, `studioNewView`, `studioPagesView` and `studioProductionIdOf`. M2 adds `studioRequestChange`,
+ * `studioProposalView`, `studioAcceptProposal`, `studioRejectProposal`, `studioKeysView` and `studioLimitsView`. M3 adds
+ * `studioAgentsView`. Create and accept advance the intent after their writes. isolation.test.ts and front-door.test.ts pin this list.
  *
  * Every call that names a production refuses an outbox-v2 production before it reads a view or writes a record. The
  * import closure of this module excludes admission.ts, generation.ts and every media transport: a studio production is
@@ -19,6 +19,8 @@ import { recompileStudioPlan } from "./controller.ts";
 import { isStudioState } from "./kind.ts";
 import { seedStudioStarter } from "./starter.ts";
 import { acceptStudioProposal, loadStudioProposal, rejectStudioProposal, requestStudioChange, studioProposalPreview, type DecideStudioProposalInput, type RequestStudioChangeInput, type RequestStudioChangeResult } from "./change.ts";
+import { advanceStudio } from "./loop.ts";
+import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import {
  parseStudioIndex,
  parseStudioTitle,
@@ -27,26 +29,31 @@ import {
  readStudioKeysView,
  readStudioLimitsView,
  readStudioPagesView,
+ studioAgentsViewOf,
  StudioViewRefused,
  STUDIO_PRODUCTION_INDEX_FORMAT,
  STUDIO_TITLE_FORMAT,
  studioIndexPath,
  studioProposalViewOf,
  studioTitlePath,
+ type StudioAgentGrant,
+ type StudioAgentsView,
  type StudioHomeItem,
  type StudioHomeList,
  type StudioKeysView,
  type StudioLimitsView,
  type StudioPagesView,
  type StudioProposalView,
+ type StudioReads,
 } from "./views.ts";
 
 export { studioNewView } from "./views.ts";
-export type { StudioHomeItem, StudioHomeList, StudioKeysView, StudioLimitsView, StudioNewView, StudioPagesView, StudioProposalView } from "./views.ts";
+export type { StudioAgentGrant, StudioAgentsView, StudioHomeItem, StudioHomeList, StudioKeysView, StudioLimitsView, StudioNewView, StudioPagesView, StudioProposalView } from "./views.ts";
 
 /**
  * The runtime the server builds once per process (spec section 5). `interpreter` is the hosted change interpreter, or null
- * when Change is unavailable. `isProven` and the lease fields are carried for the controller and unused by the views.
+ * when Change is unavailable. `isProven`, the lease fields and `release` are the loop's (loop.ts): create and accept advance
+ * the intent with them.
  */
 export interface StudioRuntime {
  readonly db: StateDatabase;
@@ -56,6 +63,13 @@ export interface StudioRuntime {
  readonly isProven: IsProvenPredicate;
  /** Null means Change is unavailable for this account. */
  readonly interpreter: StudioChangeInterpreter | null;
+ /** The gate release the bindings read. Absent: the generated release (release-data.ts). */
+ readonly release?: StudioGateRelease;
+}
+
+/** The options a view call takes: the account's agent grants, which the server reads (oauth.ts listAgentGrants). */
+export interface StudioViewOptions {
+ readonly agentGrants?: readonly StudioAgentGrant[];
 }
 
 export interface CreateStudioProductionInput {
@@ -100,22 +114,33 @@ export async function createStudioProduction(rt: StudioRuntime, input: CreateStu
  if (compiled.failures.length > 0) throw new StudioViewRefused("conflict", "the starter does not compile");
  await ensureTitle(rt.db, address, title);
  await ensureIndexEntry(rt.db, input.accountId, productionId, new Date(clock()).toISOString());
+ await advanceIntent(rt, address);
  return { productionId };
 }
 
 /** The studio home row of one production. Refuses an outbox-v2 production. */
-export async function studioHomeItem(rt: StudioRuntime, address: StudioAddress): Promise<StudioHomeItem> {
- return readStudioHomeItem(rt.db, address);
+export async function studioHomeItem(rt: StudioRuntime, address: StudioAddress, options: StudioViewOptions = {}): Promise<StudioHomeItem> {
+ return readStudioHomeItem(rt.db, address, readsOf(rt, options));
 }
 
 /** The studio home list of an account, newest first. Lists only the account's studio productions. */
-export async function studioHomeList(rt: StudioRuntime, accountId: string): Promise<StudioHomeList> {
- return readStudioHomeList(rt.db, accountId);
+export async function studioHomeList(rt: StudioRuntime, accountId: string, options: StudioViewOptions = {}): Promise<StudioHomeList> {
+ return readStudioHomeList(rt.db, accountId, readsOf(rt, options));
 }
 
 /** The pages screen of one production for a signed-in person. Refuses an outbox-v2 production and another account's person. */
-export async function studioPagesView(rt: StudioRuntime, address: StudioAddress, person: StudioPerson): Promise<StudioPagesView> {
- return readStudioPagesView(rt.db, address, person, { interpreter: rt.interpreter !== null });
+export async function studioPagesView(rt: StudioRuntime, address: StudioAddress, person: StudioPerson, options: StudioViewOptions = {}): Promise<StudioPagesView> {
+ return readStudioPagesView(rt.db, address, person, { interpreter: rt.interpreter !== null, reads: readsOf(rt, options) });
+}
+
+/** The gate release and the account's grants a view reads. The release is the runtime's, else the generated release. */
+function readsOf(rt: StudioRuntime, options: StudioViewOptions): StudioReads {
+ return { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants: options.agentGrants ?? [] };
+}
+
+/** Advances the production's intent after a write (loop.ts): the plan and board instruments run, and the agent assessment is enqueued. */
+async function advanceIntent(rt: StudioRuntime, address: StudioAddress): Promise<void> {
+ await advanceStudio(rt.db, address, { isProven: rt.isProven, clock: rt.clock, release: rt.release ?? STUDIO_GATE_RELEASE, leaseMs: rt.leaseMs, maxClockSkewMs: rt.maxClockSkewMs });
 }
 
 function boundedText(value: string): boolean {
@@ -181,7 +206,9 @@ export async function studioProposalView(
 
 /** Accepts a proposal (L59). A replay returns the revision it wrote. */
 export async function studioAcceptProposal(rt: StudioRuntime, address: StudioAddress, input: DecideStudioProposalInput): Promise<{ readonly revision: number }> {
- return acceptStudioProposal(rt, address, input);
+ const accepted = await acceptStudioProposal(rt, address, input);
+ await advanceIntent(rt, address);
+ return accepted;
 }
 
 /** Rejects a proposal. It writes only the decision marker. */
@@ -197,6 +224,12 @@ export async function studioKeysView(rt: StudioRuntime, person: StudioPerson): P
 /** The limits screen of a signed-in person's account. Records only: no write. */
 export async function studioLimitsView(rt: StudioRuntime, person: StudioPerson): Promise<StudioLimitsView> {
  return readStudioLimitsView(rt.db, accountOf(person));
+}
+
+/** The Connected agents screen (screen 10) of a signed-in person's account. Reads nothing: the server passes the account's grants. */
+export function studioAgentsView(person: StudioPerson, grants: readonly StudioAgentGrant[]): StudioAgentsView {
+ accountOf(person);
+ return studioAgentsViewOf(grants);
 }
 
 function accountOf(person: StudioPerson): string {

@@ -166,9 +166,10 @@ function disposition(operation: ProviderOperation): OperationDisposition {
 const endpointIdPattern = /^[a-z0-9]+(\.[a-z0-9-]+)+$/;
 function quoteValid(quote: TrustedQuote): void {
  required(quote.provider, "provider"); required(quote.model, "model"); required(quote.requestDigest, "request digest"); required(quote.quoteDigest, "quote digest");
+ if (!Number.isSafeInteger(quote.credentialRevision) || quote.credentialRevision < 1 || !Number.isSafeInteger(quote.maximumMicros) || quote.maximumMicros < 1 || (quote.quoteKind !== undefined && quote.quoteKind !== "bounded" && quote.quoteKind !== "estimate")) throw new StateConflict("invalid trusted quote");
+ if (quote.stationId !== undefined && (typeof quote.stationId !== "string" || !/^[a-z][a-z0-9-]{0,63}$/.test(quote.stationId))) throw new StateConflict("invalid trusted quote");
  if (quote.endpointId !== undefined && (typeof quote.endpointId !== "string" || !endpointIdPattern.test(quote.endpointId))) throw new StateConflict("invalid trusted quote");
  if (quote.quoteSource !== undefined && !["attested", "provider_quote", "provider_facts", "provider_estimate", "account_estimate"].includes(quote.quoteSource)) throw new StateConflict("invalid trusted quote");
- if (quote.stationId !== undefined && (typeof quote.stationId !== "string" || !/^[a-z][a-z0-9-]{0,63}$/.test(quote.stationId))) throw new StateConflict("invalid trusted quote");
 }
 
 export function isReviewEstimateConsent(consent: EstimateConsent | undefined): consent is ReviewEstimateConsent {

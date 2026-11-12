@@ -4,13 +4,15 @@
  * `db.listActions` and nothing else, so a recording store sees no write. No view carries a key, a code, a token or an
  * email. The client sets every string a person reads through textContent.
  *
- * M1 reads productions whose intent has not started, so the gate statuses are `not_started` and no run, review or
- * evaluation is read. M2 adds the Change availability on the pages view, the keys and limits views and the proposal view.
- * M3 adds the plan checks and the agent row, M4 the greenlight. Each addition is a new field or a new view, never a change to a field an earlier milestone names.
+ * M1 reads productions whose intent has not started. From M3 the intent gates are read from the run and the evaluation, on the
+ * live binding only: each gate's status, its checks, the instruments the form does not require, and the plan gate's agent row.
+ * M2 adds the Change availability on the pages view, the keys and limits views and the proposal view. M3 adds the connected
+ * agents view. M4 adds the greenlight. Each addition is a new field or a new view, never a change to a field an earlier
+ * milestone names; the one widening is the gate status, which before intent started was always `not_started`.
  */
-import { hostedAccountKey, hostedProductionPath, type Json, type Production, type StateDatabase } from "../production-state.ts";
+import { hostedAccountKey, hostedActionPath, hostedProductionPath, type Action, type Json, type Production, type StateDatabase } from "../production-state.ts";
 import { readStudioArtifact, type StudioArtifactRead } from "./artifact-store.ts";
-import type { StudioPerson, StudioProposalRecord } from "./contract.ts";
+import { INTENT_UNIT, studioDigest, type StudioGateActionPayload, type StudioGateOutcome, type StudioPerson, type StudioProposalRecord, type StudioRunValue } from "./contract.ts";
 import { outstandingStudioActions, readStudioPlanPointer, type StudioAddress } from "./controller-core.ts";
 import { isStudioState } from "./kind.ts";
 import { STUDIO_STARTER } from "./starter.ts";
@@ -22,6 +24,10 @@ import { hostedCredentialDocumentId } from "../credential-identity.ts";
 import { operationClassSettingsPath } from "../operation-class-settings.ts";
 import type { StudioProposalPreview } from "./change.ts";
 import { INTERPRETATION_CLASS, PAGES_STATION, studioInterpretationAvailability } from "./interpretation-availability.ts";
+import { readStudioProductionView, unitViewOf, type StudioProductionView } from "./controller.ts";
+import { studioGateBinding } from "./graph.ts";
+import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
+import type { WorkflowBinding, WorkflowGraphView, WorkflowStatus } from "../workflow-graph.ts";
 
 /** `format` of a production's title record at `<production>/title/current`. */
 export const STUDIO_TITLE_FORMAT = "studio-title-v1";
@@ -50,7 +56,7 @@ export class StudioViewRefused extends Error {
  }
 }
 
-/** One check of a plan gate's latest evidence. M1 has no evidence, so every checks list is empty. */
+/** One check of a gate's newest instrument evidence on the live binding. */
 export interface StudioCheckView {
  /** The instrument that ran the check, as its id. */
  readonly instrument: string;
@@ -62,18 +68,80 @@ export interface StudioCheckView {
  readonly reasons: readonly string[];
 }
 
-/** An intent gate as M1 shows it. M1 never starts intent, so the status is always `not_started`. */
+/** A gate's status as the graph reports it, or `not_started` while intent has not started. */
+export type StudioGateStatus = "not_started" | WorkflowStatus;
+
+/** An instrument the form does not require. It is listed and never counted as passed (L84). */
+export interface StudioNotRequiredView {
+ /** The instrument's id. */
+ readonly instrument: string;
+ /** The form the production takes, which does not require the instrument. */
+ readonly form: string;
+}
+
+/** The plan gate's agent row (screen 7): waiting for a connected agent, connect one, or the agent's finished assessment. */
+export interface StudioAgentRowView {
+ /** `waiting`: an agent is connected and has not assessed the live plan. `connect`: no agent is connected. `assessed`: an agent finished an assessment on the live binding. */
+ readonly state: "waiting" | "connect" | "assessed";
+ /** Whether the finished assessment passed. Null unless `state` is `assessed`. */
+ readonly passed: boolean | null;
+ /** The row's line, verbatim. */
+ readonly text: string;
+}
+
+/** An intent gate as the screens show it (screens 5 and 7). Read from the run and the evaluation, on the live binding only. */
 export interface StudioGateView {
  /** The gate: the plan gate or the board gate. */
  readonly gate: "plan" | "board";
  /** The gate's status. */
- readonly status: "not_started";
+ readonly status: StudioGateStatus;
  /** The reason code for the status. */
- readonly reason: "intent_not_started";
+ readonly reason: string;
  /** The current plan revision, or null when no plan exists yet. */
  readonly planRevision: number | null;
- /** The checks of the latest evidence for the live binding. Always empty in M1. */
+ /** The checks of the newest instrument evidence on the live binding. Empty when none sits on it. */
  readonly checks: readonly StudioCheckView[];
+ /** The instruments the form does not require. Listed, never counted as passed. */
+ readonly notRequired: readonly StudioNotRequiredView[];
+ /** The agent row of the plan gate. Null on the board gate and before intent starts. */
+ readonly agent: StudioAgentRowView | null;
+}
+
+/** One agent grant of the account, as the server reads it from the grant records (oauth.ts listAgentGrants). */
+export interface StudioAgentGrant {
+ readonly grantId: string;
+ /** The OAuth client the grant names. An assessment carries the same id. */
+ readonly clientId: string;
+ /** The client's registered name. */
+ readonly clientName: string;
+ /** When the grant was made, as epoch milliseconds. */
+ readonly createdAt: number;
+ /** When the grant was revoked, as epoch milliseconds, or null while it is connected. */
+ readonly revokedAt: number | null;
+}
+
+/** What a view that shows an intent gate reads beyond the store: the gate release the bindings read and the account's grants. */
+export interface StudioReads {
+ readonly release: StudioGateRelease;
+ readonly agentGrants: readonly StudioAgentGrant[];
+}
+
+/** One connected agent on the Connected agents screen (screen 10). */
+export interface StudioAgentView {
+ readonly grantId: string;
+ readonly clientId: string;
+ /** The client's registered name. */
+ readonly client: string;
+ /** When the grant was made, as an ISO timestamp. */
+ readonly grantedAt: string;
+ readonly status: "connected" | "revoked";
+ /** The revoke control's request, or null when the grant is already revoked. */
+ readonly revoke: { readonly method: "POST"; readonly path: string } | null;
+}
+
+/** The Connected agents screen (screen 10): every grant of the account, in the order the server supplies them. */
+export interface StudioAgentsView {
+ readonly agents: readonly StudioAgentView[];
 }
 
 /** The greenlight row of a production. M1 cannot open a review, so it is always not decided. */
@@ -250,24 +318,25 @@ export async function readStudioIndexNewestFirst(db: StateDatabase, accountId: s
 }
 
 /** The studio home row of one production. */
-export async function readStudioHomeItem(db: StateDatabase, address: StudioAddress): Promise<StudioHomeItem> {
+export async function readStudioHomeItem(db: StateDatabase, address: StudioAddress, reads: StudioReads): Promise<StudioHomeItem> {
  const core = await readCore(db, address);
+ const intent = await readIntent(db, address, reads);
  return {
   productionId: address.productionId,
   title: core.title,
   scriptRevision: core.script.pointer.revision,
   planRevision: core.planRevision,
-  planGate: intentGate("plan", core.planRevision),
-  boardGate: intentGate("board", core.planRevision),
+  planGate: intent.planGate,
+  boardGate: intent.boardGate,
   greenlight: notDecided(),
  };
 }
 
 /** The studio home list of an account, newest first. */
-export async function readStudioHomeList(db: StateDatabase, accountId: string): Promise<StudioHomeList> {
+export async function readStudioHomeList(db: StateDatabase, accountId: string, reads: StudioReads): Promise<StudioHomeList> {
  const items: StudioHomeItem[] = [];
  for (const entry of await readStudioIndexNewestFirst(db, accountId)) {
-  items.push(await readStudioHomeItem(db, { accountId, productionId: entry.productionId }));
+  items.push(await readStudioHomeItem(db, { accountId, productionId: entry.productionId }, reads));
  }
  return { items };
 }
@@ -277,10 +346,11 @@ export async function readStudioPagesView(
  db: StateDatabase,
  address: StudioAddress,
  person: StudioPerson,
- options: { readonly interpreter: boolean },
+ options: { readonly interpreter: boolean; readonly reads: StudioReads },
 ): Promise<StudioPagesView> {
  if (person.accountId !== address.accountId) throw new StudioViewRefused("not_found", "studio production not found");
  const core = await readCore(db, address);
+ const intent = await readIntent(db, address, options.reads);
  const script = objectOf(core.script.content, "script content");
  const scene = sceneOf(script, STUDIO_STARTER.sceneId);
  const line = lineOf(script, STUDIO_STARTER.beatId);
@@ -303,8 +373,8 @@ export async function readStudioPagesView(
   line,
   change: await changeControl(db, address, options.interpreter),
   intent: {
-   planGate: intentGate("plan", core.planRevision),
-   boardGate: intentGate("board", core.planRevision),
+   planGate: intent.planGate,
+   boardGate: intent.boardGate,
    boardText: { shotId: STUDIO_STARTER.shotId, textOnly: generatedImageryProhibited(objectOf(shot.content, "shot contract")) },
    greenlight: notDecided(),
   },
@@ -348,13 +418,9 @@ interface StudioCore {
  readonly planRevision: number | null;
 }
 
-/** What every M1 view reads. Refuses a started production: M1 shows no run, review or evaluation. */
+/** What every view reads: the title, the script and the plan pointer. Refuses anything that is not a studio production. */
 async function readCore(db: StateDatabase, address: StudioAddress): Promise<StudioCore> {
- const production = await studioProductionOf(db, address);
- const engine = objectOf(production.state, "production state").engine;
- if (engine !== null && engine !== undefined) {
-  throw new StudioViewRefused("unsupported_in_m1", "intent has started; M1 shows productions before intent");
- }
+ await studioProductionOf(db, address);
  const title = await readStudioTitle(db, address);
  if (title === null) throw new Error("studio production has no title record");
  const script = await readStudioArtifact(db, { accountId: address.accountId, productionId: address.productionId, artifactId: SCRIPT_ARTIFACT });
@@ -363,8 +429,88 @@ async function readCore(db: StateDatabase, address: StudioAddress): Promise<Stud
  return { title, script, planRevision: plan === null ? null : plan.revision };
 }
 
-function intentGate(gate: "plan" | "board", planRevision: number | null): StudioGateView {
- return { gate, status: "not_started", reason: "intent_not_started", planRevision, checks: [] };
+/** The gate read from the run: the view it sits in, its evidence, its graph and the account's grants. */
+interface GateRead {
+ readonly view: StudioProductionView;
+ readonly run: StudioRunValue;
+ readonly graph: WorkflowGraphView;
+ readonly planRevision: number | null;
+ readonly agentGrants: readonly StudioAgentGrant[];
+}
+
+/** Both intent gates of a production. */
+interface StudioIntentGates {
+ readonly planGate: StudioGateView;
+ readonly boardGate: StudioGateView;
+}
+
+/** The two intent gates. Before intent starts both read `not_started`; after, each reads from the run and the evaluation. */
+async function readIntent(db: StateDatabase, address: StudioAddress, reads: StudioReads): Promise<StudioIntentGates> {
+ const plan = await readStudioPlanPointer(db, address);
+ const planRevision = plan === null ? null : plan.revision;
+ const view = await readStudioProductionView(db, address, reads.release);
+ if (view.run === null || view.evaluation === null) {
+  return {
+   planGate: { gate: "plan", status: "not_started", reason: "intent_not_started", planRevision, checks: [], notRequired: [], agent: null },
+   boardGate: { gate: "board", status: "not_started", reason: "intent_not_started", planRevision, checks: [], notRequired: [], agent: null },
+  };
+ }
+ const read: GateRead = { view, run: view.run, graph: view.evaluation.graph, planRevision, agentGrants: reads.agentGrants };
+ return { planGate: await gateViewOf(db, address, read, "plan"), boardGate: await gateViewOf(db, address, read, "board") };
+}
+
+/** One intent gate: its status from the evaluation, its checks and not-required rows from the newest instrument evidence on the live binding, and the plan gate's agent row. */
+async function gateViewOf(db: StateDatabase, address: StudioAddress, read: GateRead, gate: "plan" | "board"): Promise<StudioGateView> {
+ const node = gateNodeOf(read.graph, gate);
+ const bound = studioGateBinding(read.view.state, INTENT_UNIT, gate);
+ const instrument = bound.ok ? await finishedOn(db, address.accountId, read.run, gate, "instrument", bound.binding) : null;
+ return {
+  gate,
+  status: node.status,
+  reason: node.reason,
+  planRevision: read.planRevision,
+  checks: (instrument?.outcome.checks ?? []).map((check) => ({ instrument: check.instrument, check: check.check, result: check.result, reasons: [...check.reasons] })),
+  notRequired: (instrument?.outcome.notRequired ?? []).map((item) => ({ instrument: item.instrument, form: item.form })),
+  agent: gate === "plan" ? await agentRowOf(db, address, read, bound.ok ? bound.binding : null) : null,
+ };
+}
+
+/** The agent row (screen 7): the agent's finished assessment on the live binding, else whether an agent is connected. */
+async function agentRowOf(db: StateDatabase, address: StudioAddress, read: GateRead, binding: WorkflowBinding | null): Promise<StudioAgentRowView> {
+ const assessed = binding === null ? null : await finishedOn(db, address.accountId, read.run, "plan", "agent", binding);
+ const actor = assessed?.outcome.actor;
+ if (assessed !== null && actor?.kind === "agent") {
+  const passed = assessed.outcome.result === "pass";
+  const client = read.agentGrants.find((grant) => grant.clientId === actor.clientId)?.clientName ?? actor.clientId;
+  const person = actor.onBehalfOf === address.accountId ? "you" : "a person";
+  return { state: "assessed", passed, text: `Assessed by ${client} for ${person}: ${passed ? "passed" : "not passed"} on plan revision ${assessed.payload.planRevision}` };
+ }
+ if (read.agentGrants.some((grant) => grant.revokedAt === null)) return { state: "waiting", passed: null, text: "Waiting for a connected agent" };
+ return { state: "connect", passed: null, text: "Connect an agent" };
+}
+
+/** A gate's status and reason in the evaluation's graph. */
+function gateNodeOf(graph: WorkflowGraphView, gate: "plan" | "board"): { readonly status: WorkflowStatus; readonly reason: string } {
+ const node = unitViewOf(graph, INTENT_UNIT.id)?.gates.find((item) => item.id === gate);
+ if (node === undefined) throw new Error(`the evaluation holds no ${gate} gate on the intent unit`);
+ return { status: node.status, reason: node.reason };
+}
+
+/** A finished gate action read from its record: its payload and its recorded outcome. */
+interface FinishedGate {
+ readonly payload: StudioGateActionPayload;
+ readonly outcome: StudioGateOutcome;
+}
+
+/** The newest evidence of one gate, authority and binding, read with its action's record. Null when no evidence sits on that binding. */
+async function finishedOn(db: StateDatabase, accountId: string, run: StudioRunValue, gate: "plan" | "board", authority: "instrument" | "agent", binding: WorkflowBinding): Promise<FinishedGate | null> {
+ const key = studioDigest(binding);
+ const matches = run.evidence.filter((item) => item.unitId === INTENT_UNIT.id && item.gate === gate && item.authority === authority && studioDigest(item.binding) === key);
+ const newest = matches[matches.length - 1];
+ if (newest === undefined) return null;
+ const action = await db.get<Action>(hostedActionPath(accountId, newest.evidenceId));
+ if (action === null || action.result === null) throw new Error(`the finished action of the ${gate} gate is absent`);
+ return { payload: action.payload as unknown as StudioGateActionPayload, outcome: action.result as unknown as StudioGateOutcome };
 }
 
 function notDecided(): StudioGreenlightRow {
@@ -635,5 +781,22 @@ export function studioProposalViewOf(preview: StudioProposalPreview, record: Stu
   clarification: preview.clarification,
   diff: preview.diff.map((row) => ({ op: row.op, path: row.path, before: row.before, after: row.after })),
   preflight: preview.preflight === null ? null : preview.preflight.checks.map((check) => ({ instrument: check.instrument, check: check.check, result: check.result, reasons: check.reasons })),
+ };
+}
+
+/** The Connected agents screen (screen 10), built from the account's grants. Pure: the server reads the grants. */
+export function studioAgentsViewOf(grants: readonly StudioAgentGrant[]): StudioAgentsView {
+ return {
+  agents: grants.map((grant): StudioAgentView => {
+   const connected = grant.revokedAt === null;
+   return {
+    grantId: grant.grantId,
+    clientId: grant.clientId,
+    client: grant.clientName,
+    grantedAt: new Date(grant.createdAt).toISOString(),
+    status: connected ? "connected" : "revoked",
+    revoke: connected ? { method: "POST", path: `/account/agents/${encodeURIComponent(grant.grantId)}/revoke` } : null,
+   };
+  }),
  };
 }
