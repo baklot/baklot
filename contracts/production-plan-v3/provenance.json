@@ -1,0 +1,196 @@
+{
+  "schemaVersion": 1,
+  "fixtures": {
+    "valid-upgraded-native-joint.json": {
+      "class": "upgraded",
+      "sources": [
+        "contracts/production-plan-v2/valid-native-joint.json#"
+      ],
+      "assumptions": [
+        "The generated shot is a still-first generated shot: its stillSource is generated and its start frame is required (03 section 4.3), because v2's source kind generated implies it.",
+        "requirements.capabilities is [imageToVideo], the GENERATED_CAPABILITIES of the phase 6 converter; the v2 fixture names no capability.",
+        "requirements.durationSeconds is 5, from targetFrames 120 and handleFrames 0 at 24 fps (SD4); requirements.audioMode is native_joint, the performance audio mode.",
+        "canonVersion is the digest of the canon document {schemaVersion 1, scope production, entries}, because SD3 makes canonVersion a digest; v2's label canon-v2 has no content.",
+        "Each canon referenceAssets entry carries sha256 of its bytes as its digest; the bytes leave the plan (SD3, canon document shape).",
+        "contractDocuments lists the canon document and the shot-contract document for s01, rebuilt from the v2 shot as a shot-contract object; their digests are canonicalDigest of those objects.",
+        "referenceImages is the v2 generator referenceImages, moved to the shot (SD1)."
+      ],
+      "dropped": [
+        "generator.provider, generator.model, generator.negativePrompt, generator.seed and generator.settings: the generator is dropped (SD1).",
+        "shots[0].prohibited: empty in v2, so no plan prohibition is created.",
+        "readout: absent in v2 and retired in v3.",
+        "shots[0].generator.elements: absent in v2."
+      ]
+    },
+    "valid-feature-coverage.json": {
+      "class": "synthetic",
+      "sources": [],
+      "assumptions": [
+        "No source exists. The fixture is written to use each plan v3 construct once: a composite shot, a match transition, a stitched passage, prohibitions at both scopes and a 9:16 deliverable.",
+        "Digests are sha256 of labels, standing in for contract documents that do not exist.",
+        "Durations: s01 is (72 + 2 x 6) / 24 = 3.5 seconds; s02 is 48 / 24 = 2 seconds."
+      ],
+      "dropped": []
+    },
+    "invalid-generator-present.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/production-plan-v3/valid-upgraded-native-joint.json"
+      ],
+      "assumptions": [
+        "Single minimal change to the named valid fixture: Adds the v2 generator object to a shot, which v3 drops (SD1)."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "schema",
+        "instancePath": "/shots/0",
+        "keyword": "additionalProperties"
+      }
+    },
+    "invalid-readout-present.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/production-plan-v3/valid-upgraded-native-joint.json"
+      ],
+      "assumptions": [
+        "Single minimal change to the named valid fixture: Adds the v2 readout object at plan level, which v3 retires (SD1)."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "schema",
+        "instancePath": "",
+        "keyword": "additionalProperties"
+      }
+    },
+    "invalid-shot-prohibition-without-shot-id.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/production-plan-v3/valid-upgraded-native-joint.json"
+      ],
+      "assumptions": [
+        "Single minimal change to the named valid fixture: Adds a shot-scope prohibition that names no shotId (SD1)."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "schema",
+        "instancePath": "/prohibitions/0",
+        "keyword": "required"
+      }
+    },
+    "invalid-same-family-substitution.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/production-plan-v3/valid-upgraded-native-joint.json"
+      ],
+      "assumptions": [
+        "Single minimal change to the named valid fixture: Permits a same_family substitution, which a contract may not permit (SD1)."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "schema",
+        "instancePath": "/shots/0/permittedSubstitutions/0",
+        "keyword": "oneOf"
+      }
+    },
+    "invalid-generated-without-start-frame.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/production-plan-v3/valid-upgraded-native-joint.json"
+      ],
+      "assumptions": [
+        "Single minimal change to the named valid fixture: Sets a generated shot's startFrame to none, so it does not start from its approved still (03 section 4.3)."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "schema",
+        "instancePath": "/shots/0/requirements/startFrame",
+        "keyword": "const"
+      }
+    },
+    "invalid-missing-still-source.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/production-plan-v3/valid-upgraded-native-joint.json"
+      ],
+      "assumptions": [
+        "Single minimal change to the named valid fixture: Removes stillSource from a shot, which every shot must carry."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "schema",
+        "instancePath": "/shots/0",
+        "keyword": "required"
+      }
+    },
+    "invalid-still-source-mismatch.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/production-plan-v3/valid-upgraded-native-joint.json"
+      ],
+      "assumptions": [
+        "Single minimal change to the named valid fixture: Sets stillSource to source_excerpt while performance.source.kind stays generated (SD4)."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "mirror",
+        "field": "shots[0].stillSource"
+      }
+    },
+    "invalid-duration-seconds.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/production-plan-v3/valid-upgraded-native-joint.json"
+      ],
+      "assumptions": [
+        "Single minimal change to the named valid fixture: Sets durationSeconds to 4.5 where (120 + 2 x 0) / 24 is 5 (SD4)."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "mirror",
+        "field": "shots[0].requirements.durationSeconds"
+      }
+    },
+    "invalid-audio-mode-mismatch.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/production-plan-v3/valid-upgraded-native-joint.json"
+      ],
+      "assumptions": [
+        "Single minimal change to the named valid fixture: Sets requirements.audioMode to none while performance.audio.mode is native_joint (SD4)."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "mirror",
+        "field": "shots[0].requirements.audioMode"
+      }
+    },
+    "invalid-transition-id.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/production-plan-v3/valid-feature-coverage.json"
+      ],
+      "assumptions": [
+        "Single minimal change to the named valid fixture: Sets a transition id to s01~s03 for a transition from s01 to s02, where the id must equal from~to (12 section 2.1)."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "mirror",
+        "field": "transitions[0].id"
+      }
+    },
+    "invalid-prohibition-unknown-shot.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/production-plan-v3/valid-feature-coverage.json"
+      ],
+      "assumptions": [
+        "Single minimal change to the named valid fixture: Names shot s09 in a shot-scope prohibition, where the plan has no such shot."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "mirror",
+        "field": "prohibitions[1].shotId"
+      }
+    }
+  }
+}

@@ -54,9 +54,9 @@ const narratorCastMemberSchema = z
     voiceId: nonEmptyString,
   })
   .strict();
-const castMemberSchema = z.discriminatedUnion("role", [characterCastMemberSchema, narratorCastMemberSchema]);
+export const castMemberSchema = z.discriminatedUnion("role", [characterCastMemberSchema, narratorCastMemberSchema]);
 
-const narrationCueSchema = z
+export const narrationCueSchema = z
   .object({
     id: nonEmptyString,
     kind: z.literal("narration"),
@@ -71,11 +71,11 @@ const sourceSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("ui_capture"), artifactDigest: digest, captureReceiptDigest: digest }).strict(),
   z.object({ kind: z.literal("source_excerpt"), artifactDigest: digest, evidenceDigest: digest }).strict(),
 ]);
-const charactersSchema = z.discriminatedUnion("kind", [
+export const charactersSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("none") }).strict(),
   z.object({ kind: z.literal("present"), ids: z.array(nonEmptyString).min(1) }).strict(),
 ]);
-const dialogueLineSchema = z
+export const dialogueLineSchema = z
   .object({
     id: nonEmptyString,
     speakerId: nonEmptyString,

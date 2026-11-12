@@ -19,3 +19,4 @@ export * from "./migrations.ts";
 export * from "./timeline-records.ts";
 export * from "./spend-authority.ts";
 export * from "./production-plan-v2.ts";
+export * from "./production-plan-v3.ts";
