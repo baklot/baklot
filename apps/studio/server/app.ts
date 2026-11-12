@@ -5,6 +5,8 @@ import type { StudioServerDeps } from "./deps.ts";
 import { CONTENT_SECURITY_POLICY, compileRoutes, dispatchRequest, sendJson, type StudioRouteModule } from "./http.ts";
 import { authRoutes } from "./routes/auth.ts";
 import { passkeyRoutes } from "./routes/passkeys.ts";
+import { keysRoutes } from "./routes/keys.ts";
+import { limitsRoutes } from "./routes/limits.ts";
 import { studioRoutes } from "./routes/studio.ts";
 import { browserSessionOf } from "./session.ts";
 
@@ -52,7 +54,7 @@ export type StudioRequestListener = (req: IncomingMessage, res: ServerResponse) 
  */
 export function createStudioRequestListener(deps: StudioServerDeps, extraModules: readonly StudioRouteModule[] = []): StudioRequestListener {
   const runtime = studioRuntimeOf(deps);
-  const production: readonly StudioRouteModule[] = [healthRoutes, authRoutes, passkeyRoutes(browserSessionOf), studioRoutes(runtime)];
+  const production: readonly StudioRouteModule[] = [healthRoutes, authRoutes, passkeyRoutes(browserSessionOf), keysRoutes(browserSessionOf), limitsRoutes(browserSessionOf), studioRoutes(runtime)];
   const compiled = compileRoutes([...withoutReplaced(production, extraModules), ...extraModules]);
   return (req, res) => {
     res.setHeader("content-security-policy", CONTENT_SECURITY_POLICY);
