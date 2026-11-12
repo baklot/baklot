@@ -2,12 +2,18 @@
  * Commission of a studio-v1 production (Phase C1 slice S7). Commission is the only write that creates a studio production.
  * The production, its production budget and its policy snapshot are created in one transaction, before any plan exists.
  * Nothing here writes outbox-v2 state (`controllerConfig`, `mcp_readouts`, `stateFormat: "immutable-pages-v1"`).
+ *
+ * Class routing records (Phase E, decision L13) are written after that transaction, by commissionClassRouting: an artifact's
+ * content is published outside any transaction (artifact-store.ts), so the records cannot join it.
  */
+import type { Principal } from "../../../../core/src/studio/common.ts";
 import { validateStudioPolicySnapshot, type StudioPolicySnapshot } from "../../../../core/src/studio/policy.ts";
+import { routingArtifactId, validateRoutingRecord, type ClassRoutingRecord } from "../../../../core/src/routing-record.ts";
 import { productionBudgetPath, type Budget } from "../budget-state.ts";
 import { hostedAccountKey, hostedProductionPath, StateConflict, type Json, type Production, type StateDatabase } from "../production-state.ts";
 import { canonicalStateJson, StateValueIntegrityError } from "../state-values.ts";
-import { studioPolicyPath } from "./contract.ts";
+import { loadStudioArtifacts, readStudioArtifact, StudioArtifactConflict, writeStudioArtifact } from "./artifact-store.ts";
+import { studioDigest, studioPolicyPath } from "./contract.ts";
 import { STUDIO_ADMISSION, STUDIO_STATE_FORMAT } from "./kind.ts";
 
 export type StudioFailure = { readonly field: string; readonly reason: string };
@@ -26,6 +32,16 @@ export interface CommissionInput {
   readonly budgetLimitMicros: number;
   /** Validated by the policy mirror before any write. */
   readonly policy: unknown;
+  /**
+   * The class routing records to write, each as revision 1 of routing/class/<operationClass>. The records come from the
+   * catalog (defaultClassRoutingRecords). Omitted: no class records are written and commission behaves as before.
+   */
+  readonly classRouting?: readonly unknown[];
+  /**
+   * Permits a class record whose mode is not cheapest_eligible. A person's pin is a routing edit after commission, so
+   * a commission never sets this in the normal path.
+   */
+  readonly allowNonCheapest?: boolean;
 }
 
 export interface StudioProductionOptions {
@@ -48,9 +64,103 @@ function policyVersionOf(state: Json): number {
   return version;
 }
 
+const DIFFERENT_ROUTING = "class routing already commissioned with a different input";
+
+/** The author of commission's routing writes. The system derives them from the catalog and no person authored them. */
+const COMMISSION_AUTHOR: Principal = { kind: "system", component: "commission" };
+
+/** A class routing record that commission writes: the artifact it is stored under and the digest of its content. */
+interface ClassRouteWrite {
+  readonly artifactId: string;
+  readonly record: ClassRoutingRecord;
+  readonly digest: string;
+}
+
+/**
+ * Refuses a class routing input that is not a set of valid class records, before any write. A record whose mode is not
+ * cheapest_eligible is refused unless the caller passes allowNonCheapest.
+ */
+function checkClassRouting(records: readonly unknown[], allowNonCheapest: boolean): ClassRouteWrite[] {
+  const failures: StudioFailure[] = [];
+  const seen = new Set<string>();
+  const writes: ClassRouteWrite[] = [];
+  records.forEach((value, index) => {
+    const field = `classRouting.${index}`;
+    const checked = validateRoutingRecord(value);
+    if (!checked.valid) {
+      for (const failure of checked.failures) failures.push({ field: `${field}.${failure.field}`, reason: failure.reason });
+      return;
+    }
+    if (checked.record.scope.kind !== "class") {
+      failures.push({ field: `${field}.scope`, reason: "must be a class scope" });
+      return;
+    }
+    const record = checked.record as ClassRoutingRecord;
+    if (record.rules.mode !== "cheapest_eligible" && !allowNonCheapest) {
+      failures.push({ field: `${field}.rules.mode`, reason: `must be cheapest_eligible at commission, not ${record.rules.mode}` });
+    }
+    const artifactId = routingArtifactId(record.scope);
+    if (seen.has(artifactId)) failures.push({ field: `${field}.scope`, reason: "names an operation class that another record already routes" });
+    seen.add(artifactId);
+    writes.push({ artifactId, record, digest: studioDigest(record) });
+  });
+  if (failures.length > 0) throw new StudioCommissionRefused("class routing is not valid", failures);
+  return writes;
+}
+
+/** Writes one class record as revision 1. A concurrent writer that stored the same content first is accepted. */
+async function writeClassRoute(db: StateDatabase, address: StudioProductionAddress, route: ClassRouteWrite, inputDigest: string, options: StudioProductionOptions): Promise<void> {
+  try {
+    await writeStudioArtifact(
+      db,
+      {
+        accountId: address.accountId,
+        productionId: address.productionId,
+        artifactId: route.artifactId,
+        type: "routing",
+        baseRevision: null,
+        content: route.record as unknown as Json,
+        author: COMMISSION_AUTHOR,
+        origin: "transform",
+        summary: "class routing committed with the production",
+        inputs: [],
+        inputDigest,
+      },
+      options,
+    );
+  } catch (error) {
+    if (!(error instanceof StudioArtifactConflict)) throw error;
+    const current = await readStudioArtifact(db, { ...address, artifactId: route.artifactId });
+    if (current?.pointer.digest !== route.digest) throw new StateConflict(DIFFERENT_ROUTING);
+  }
+}
+
+/**
+ * Writes the class routing records of a commission, after the production's own transaction. Replay-safe: a record already
+ * stored with the same digest is not written again. A stored class record the input does not name, or one with a different
+ * digest, throws StateConflict. A replay that completes a commission whose routing write failed writes only what is missing.
+ */
+async function commissionClassRouting(db: StateDatabase, address: StudioProductionAddress, writes: readonly ClassRouteWrite[], options: StudioProductionOptions): Promise<void> {
+  const stored = new Map<string, string>();
+  for (const snapshot of await loadStudioArtifacts(db, address)) {
+    if (snapshot.type === "routing" && snapshot.artifactId.startsWith("routing/class/")) stored.set(snapshot.artifactId, snapshot.digest);
+  }
+  const ordered = [...writes].sort((a, b) => (a.artifactId < b.artifactId ? -1 : a.artifactId > b.artifactId ? 1 : 0));
+  const named = new Set(ordered.map((write) => write.artifactId));
+  if ([...stored.keys()].some((artifactId) => !named.has(artifactId))) throw new StateConflict(DIFFERENT_ROUTING);
+  const inputDigest = studioDigest(ordered.map((write) => write.digest));
+  for (const write of ordered) {
+    const digest = stored.get(write.artifactId);
+    if (digest === write.digest) continue;
+    if (digest !== undefined) throw new StateConflict(DIFFERENT_ROUTING);
+    await writeClassRoute(db, address, write, inputDigest, options);
+  }
+}
+
 /**
  * Creates the production, its production budget and policy version 1 in one transaction. A replay with the same policy and
- * budget limit returns the existing production; any other input for the same production throws StateConflict.
+ * budget limit returns the existing production; any other input for the same production throws StateConflict. Class routing
+ * records, when given, are written after that transaction under the same replay rule.
  */
 export async function commissionStudioProduction(db: StateDatabase, input: CommissionInput, options: StudioProductionOptions = {}): Promise<Production> {
   hostedAccountKey(input.accountId);
@@ -63,6 +173,7 @@ export async function commissionStudioProduction(db: StateDatabase, input: Commi
   if (policy.value.productionId !== productionId) throw new StudioCommissionRefused("policy names a different production", [{ field: "productionId", reason: "must equal the production id" }]);
   if (policy.value.version !== 1) throw new StudioCommissionRefused("a commission takes policy version 1", [{ field: "version", reason: "must be 1" }]);
   const policyCanonical = canonicalStateJson(input.policy);
+  const routes = input.classRouting === undefined ? undefined : checkClassRouting(input.classRouting, input.allowNonCheapest === true);
 
   const nowMs = (options.clock ?? Date.now)();
   if (!Number.isSafeInteger(nowMs) || nowMs < 0) throw new Error("invalid server clock");
@@ -70,7 +181,7 @@ export async function commissionStudioProduction(db: StateDatabase, input: Commi
   const productionPath = hostedProductionPath(accountId, productionId);
   const budgetPath = productionBudgetPath(accountId, productionId);
   const policyPath = studioPolicyPath(accountId, productionId, 1);
-  return db.transaction(async (tx) => {
+  const committed = await db.transaction(async (tx) => {
     const existing = await tx.get<Production>(productionPath);
     const storedPolicy = await tx.get<Json>(policyPath);
     const storedBudget = await tx.get<Budget>(budgetPath);
@@ -83,7 +194,7 @@ export async function commissionStudioProduction(db: StateDatabase, input: Commi
         storedBudget !== null &&
         storedBudget.limitMicros === budgetLimitMicros;
       if (!same) throw new StateConflict("production already commissioned with a different input");
-      return existing;
+      return { production: existing, created: false };
     }
     if (storedPolicy !== null || storedBudget !== null) throw new StateConflict("production records exist without their production");
 
@@ -93,8 +204,12 @@ export async function commissionStudioProduction(db: StateDatabase, input: Commi
     tx.create(productionPath, production);
     tx.create(budgetPath, budget);
     tx.create(policyPath, input.policy as Json);
-    return production;
+    return { production, created: true };
   });
+  // A new production without routing input is the commission as it was before class routing existed. Any other path
+  // checks the routing, so a replay that names different routing, or none where routing exists, is refused.
+  if (routes !== undefined || !committed.created) await commissionClassRouting(db, { accountId, productionId }, routes ?? [], options);
+  return committed.production;
 }
 
 export async function readStudioProduction(db: StateDatabase, address: StudioProductionAddress): Promise<Production | null> {
