@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, test } from "bun:test";
-import { studioDigest } from "../../src/hosted/studio/contract.ts";
+import { SHOT_CONTRACT_INHERITS, studioDigest } from "../../src/hosted/studio/contract.ts";
+import { derivedShotContractInherits } from "./parity/oracle.ts";
 import { studioGateBinding } from "../../src/hosted/studio/graph.ts";
 import { FILM_GATES, ORACLE_GRAPH, runParity, type BindingFn, type DisagreementRow } from "./parity/harness.ts";
 import { f1ParityFixture, planMutations } from "./parity/perturb.ts";
@@ -145,5 +146,11 @@ describe("binding parity self-tests: the oracle's independence", () => {
     const text = readFileSync(ORACLE_FILE, "utf8");
     expect(/^\s*import\b/m.test(text)).toBe(false);
     expect(/\bfrom\s+["']/.test(text)).toBe(false);
+  });
+});
+
+describe("binding parity self-tests: the oracle's shot-contract inheritance (S9)", () => {
+  test("the inheritance the oracle derives from the graph's shot-contract inputs equals the engine's SHOT_CONTRACT_INHERITS", () => {
+    expect(derivedShotContractInherits(ORACLE_GRAPH)).toEqual(SHOT_CONTRACT_INHERITS);
   });
 });
