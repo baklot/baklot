@@ -68,7 +68,7 @@
         "input": {
           "type": "object",
           "additionalProperties": true,
-          "description": "The input the instrument reads: a plan document for plan-preflight, a binding-state fixture for board-index. Its keys are the instrument's, so the schema does not restate them."
+          "description": "The input the instrument reads, by its kind. plan-preflight: the compiled plan v3. plan-preflight-new-checks (bundle): {plan, brief, cast, beats, script, commercial?}, the plan and the documents it was compiled from. canon-guard (plan+canon): {plan, canon}, the compiled plan and the canon document content. board-index (state): {productionId, artifacts, policy}, a binding-state fixture. series-inheritance-digest (series): {episode, series}, the production's series-state and the series it names. Its keys are the instrument's, so the schema does not restate them."
         },
         "provenance": {
           "$ref": "https://backlot.local/contracts/studio/document-controls.schema.json#/$defs/controlProvenance"
