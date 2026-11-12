@@ -371,8 +371,27 @@ function resolveQualified(state: StudioBindingState, parsed: StudioSelector, qua
 }
 
 /**
+ * A series selector (L95) resolves against the series the production's own series-state names, never against the production's
+ * artifacts. A production with no episode state has no series, so every series selector resolves to the empty list. A
+ * qualifier or a projection on a series selector is unavailable. A literal id names that one artifact (series:series-state is
+ * the bible alone); a pattern with a placeholder resolves like any artifact selector (series:series-state/{episodeNumber} is
+ * every lock).
+ */
+function resolveSeriesSelector(state: StudioBindingState, parsed: StudioSelector, params: Params, text: string): Outcome {
+ if (parsed.qualifier !== undefined || parsed.projection !== undefined) {
+  return unavailable(`${text}: a series selector takes a plain pattern, with no qualifier or projection`);
+ }
+ if (state.series === undefined || state.series === null) return { selector: text, entries: [] };
+ const { artifacts } = state.series;
+ if (parsed.pattern.includes("{")) return resolveArtifactSelector({ ...state, artifacts }, parsed, params, text);
+ const artifact = artifacts.get(parsed.pattern);
+ const entries = artifact === undefined || artifact.type !== parsed.type ? [] : [{ id: artifact.artifactId, digest: artifact.digest }];
+ return { selector: text, entries };
+}
+
+/**
  * Resolves one selector against the binding state. Params substitute the selector's placeholders. The result's
- * `selector` is the substituted text. A series selector resolves to the empty list (C1 is standalone, L10).
+ * `selector` is the substituted text. A series selector resolves against the series the production's series-state names (L95).
  * A qualifier (`@approved`, `@accepted`, `@locked`) is resolved from the qualified table, and is unavailable where the table
  * holds no entry for its unit. A policy or release slot is unavailable as a resolution: studioGateBinding reads it from the
  * gate record or the release (L3, L19).
@@ -384,7 +403,7 @@ export function resolveStudioSelector(
 ): StudioResolution | { unavailable: string } {
  const parsed = parseStudioSelector(selector);
  const text = substitute(selector, params);
- if (parsed.series) return { selector: text, entries: [] };
+ if (parsed.series) return resolveSeriesSelector(state, parsed, params, text);
  const projection = projectionNode(parsed.projectionKey);
  if (parsed.projection !== undefined && projection === undefined) {
   return unavailable(`${parsed.projectionKey} is not a declared projection`);
