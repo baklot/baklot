@@ -9,7 +9,8 @@
  * `{unavailable}`, and an unavailable input makes every binding and input digest that reads it unavailable.
  */
 
-import type { EngineGate } from "../../../../core/src/studio/common.ts";
+import type { ControlMedium, EngineGate } from "../../../../core/src/studio/common.ts";
+import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
 import type { Json } from "../production-state.ts";
 import {
  studioDigest,
@@ -25,6 +26,7 @@ import {
  STUDIO_DEPENDENCY_GRAPH,
  type StudioArtifactTypeNode,
  type StudioDependencyGraph,
+ type StudioEvidenceNode,
  type StudioProjectionNode,
 } from "./dependency-graph.ts";
 import type { WorkflowBinding } from "../workflow-graph.ts";
@@ -309,7 +311,7 @@ function resolveArtifactSelector(state: StudioBindingState, parsed: StudioSelect
  * Resolves one selector against the binding state. Params substitute the selector's placeholders. The result's
  * `selector` is the substituted text. A series selector resolves to the empty list (C1 is standalone, L10).
  * A qualifier (`@approved`, `@accepted`, `@locked`) and a policy slot are unavailable: the binding state holds no
- * approval record (C3 and C4 add one), and a policy slot is read from the gate record by studioGateBinding (L3).
+ * approval record (C3 and C4 add one), and a policy or release slot is read by studioGateBinding (L3, L19).
  */
 export function resolveStudioSelector(
  state: StudioBindingState,
@@ -323,8 +325,9 @@ export function resolveStudioSelector(
  if (parsed.projection !== undefined && projection === undefined) {
   return unavailable(`${parsed.projectionKey} is not a declared projection`);
  }
- if (projection?.source === "policy") {
-  return unavailable(`${parsed.projectionKey} is a policy slot, which studioGateBinding reads from the gate record (L3)`);
+ if (projection !== undefined && projection.source !== "artifact") {
+  const home = projection.source === "policy" ? "the gate record (L3)" : "the release the process runs (L19)";
+  return unavailable(`${parsed.projectionKey} is a ${projection.source} slot, which studioGateBinding reads from ${home}`);
  }
  if (parsed.qualifier !== undefined) {
   return unavailable(`@${parsed.qualifier} is resolved from C3 or C4: the binding state holds no ${parsed.qualifier} record`);
@@ -337,16 +340,56 @@ export function resolveStudioSelector(
  return resolveArtifactSelector(state, parsed, params, text);
 }
 
-function sortedControls(controls: readonly { medium: string; controlDigest: string }[]): Json {
- return [...controls]
-  .map((control) => ({ medium: control.medium, controlDigest: control.controlDigest }))
-  .sort((a, b) => (a.medium < b.medium ? -1 : a.medium > b.medium ? 1 : 0));
+type InstrumentRelease = StudioGateRelease["instruments"][string];
+type ReleaseSlots = { readonly implementationDigest: string; readonly controlDigest: string };
+
+const NO_RELEASE = "no release value: the process supplies the release it runs";
+
+const byText = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
+
+/** A bind selector whose projection is a policy or release slot. studioGateBinding reads slots, never as inputs (L21). */
+function isSlot(selector: string): boolean {
+ const source = projectionNode(parseStudioSelector(selector).projectionKey)?.source;
+ return source !== undefined && source !== "artifact";
 }
 
 /**
- * The binding of one gate for one unit (02 section 8.1, L3, L4, L11). The nodes are the evidence nodes of the unit kind
- * and gate, in graph order. The gate record is the policy record for (UNIT_KIND_STATION[unit.kind], unit.kind, gate).
- * Policy slots are not inputs: they come from the record, so changing a membership moves no binding.
+ * The release slots of a gate (L19), over its non-human evidence nodes. The implementation slot digests each instrument's
+ * implementation digest, sorted by instrument. The control slot digests each judged medium of each node, sorted by
+ * instrument then medium; a judged medium the release holds no digest for contributes null. An instrument the release
+ * does not name makes the slots unavailable, and the reason names it.
+ */
+function releaseSlots(release: StudioGateRelease, nodes: readonly StudioEvidenceNode[]): ReleaseSlots | { readonly unavailable: string[] } {
+ const judging = nodes.filter((node) => node.authority !== "human");
+ const entries = new Map<string, InstrumentRelease>();
+ const missing: string[] = [];
+ for (const instrument of [...new Set(judging.map((node) => node.instrument))].sort(byText)) {
+  const entry = Object.hasOwn(release.instruments, instrument) ? release.instruments[instrument] : undefined;
+  if (entry === undefined) missing.push(instrument);
+  else entries.set(instrument, entry);
+ }
+ if (missing.length > 0) return { unavailable: missing.map((instrument) => `release has no entry for instrument ${instrument}`) };
+
+ const implementation = [...entries]
+  .sort(([a], [b]) => byText(a, b))
+  .map(([instrument, entry]) => ({ instrument, implementationDigest: entry.implementationDigest }));
+ const controls = new Map<string, { instrument: string; medium: ControlMedium; controlDigest: string | null }>();
+ for (const node of judging) {
+  for (const medium of node.media) {
+   const key = `${node.instrument}/${medium}`;
+   if (controls.has(key)) continue;
+   controls.set(key, { instrument: node.instrument, medium, controlDigest: entries.get(node.instrument)?.controls[medium] ?? null });
+  }
+ }
+ const controlSlot = [...controls.values()].sort((a, b) => byText(a.instrument, b.instrument) || byText(a.medium, b.medium));
+ return { implementationDigest: studioDigest(implementation), controlDigest: studioDigest(controlSlot) };
+}
+
+/**
+ * The binding of one gate for one unit (02 section 8.1, L3, L4, L11, L19). The nodes are the evidence nodes of the unit kind
+ * and gate, in graph order. The rubric and config come from the gate record of (UNIT_KIND_STATION[unit.kind], unit.kind,
+ * gate). The implementation and control slots come from the release the process runs. Slots are not inputs: a membership
+ * moves no binding, and a release moves only the slots it names.
  */
 export function studioGateBinding(state: StudioBindingState, unit: StudioUnitRef, gate: EngineGate): StudioGateBindingResult {
  const nodes = GRAPH.evidence.filter((node) => node.unitKind === unit.kind && node.gate === gate);
@@ -366,7 +409,7 @@ export function studioGateBinding(state: StudioBindingState, unit: StudioUnitRef
    continue;
   }
   for (const raw of binds) {
-   if (projectionNode(parseStudioSelector(raw).projectionKey)?.source === "policy") continue;
+   if (isSlot(raw)) continue;
    const outcome = resolveStudioSelector(state, raw, unit.params);
    if ("unavailable" in outcome) reasons.add(`${substitute(raw, unit.params)}: ${outcome.unavailable}`);
    else inputs.set(substitute(raw, unit.params), outcome);
@@ -375,7 +418,10 @@ export function studioGateBinding(state: StudioBindingState, unit: StudioUnitRef
   if ("unavailable" in judged) reasons.add(`${substitute(first, unit.params)}: ${judged.unavailable}`);
   else firstResolutions.push(judged);
  }
- if (reasons.size > 0) return { ok: false, reasons: [...reasons] };
+
+ const slots: ReleaseSlots | { readonly unavailable: string[] } = state.release === null ? { unavailable: [NO_RELEASE] } : releaseSlots(state.release, nodes);
+ if ("unavailable" in slots) for (const reason of slots.unavailable) reasons.add(reason);
+ if (reasons.size > 0 || "unavailable" in slots) return { ok: false, reasons: [...reasons] };
 
  const resolutions = sortResolutions([...inputs.values()]);
  const binding: WorkflowBinding = {
@@ -383,8 +429,8 @@ export function studioGateBinding(state: StudioBindingState, unit: StudioUnitRef
   inputDigest: studioDigest(resolutions.map(resolutionJson)),
   rubricDigest: record.rubricDigest,
   configDigest: record.configDigest,
-  controlDigest: studioDigest(sortedControls(record.controls)),
-  implementationDigest: record.implementationDigest,
+  controlDigest: slots.controlDigest,
+  implementationDigest: slots.implementationDigest,
  };
  return { ok: true, binding, resolutions };
 }

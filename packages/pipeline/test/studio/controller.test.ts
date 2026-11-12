@@ -18,7 +18,7 @@ import {
   startStudioIntent,
 } from "../../src/hosted/studio/controller.ts";
 import { studioGateBinding } from "../../src/hosted/studio/graph.ts";
-import { F1_PRODUCTION_ID, f1Artifacts, f1Documents, f1Policy } from "./fixtures/synthetic-production.ts";
+import { F1_PRODUCTION_ID, f1Artifacts, f1Documents, f1Policy, f1Release } from "./fixtures/synthetic-production.ts";
 
 /** Phase C1 slice S8: the controller's refusals, its fences and its view, on fixture F1 in MemoryStateDatabase. */
 
@@ -31,6 +31,9 @@ const clock = () => CLOCK_MS;
 const SKEW_MS = 1_000;
 const LEASE_MS = 60_000;
 const OPTIONS = { clock, maxClockSkewMs: SKEW_MS };
+const RELEASE = f1Release();
+const GATE = { ...OPTIONS, release: RELEASE };
+const WORKFLOW = { release: RELEASE };
 const PERSON: Principal = { kind: "person", accountId: "f1-owner" };
 
 /** Commissions F1 and writes its contract documents. Nothing is compiled yet. */
@@ -120,7 +123,7 @@ describe("controller", () => {
     await startStudioIntent(db, ADDRESS, { clock });
     expect((await replanStudioProduction(db, ADDRESS, { clock })).replanned).toBe(false);
 
-    const enqueued = await enqueueStudioGateAction(db, ADDRESS, { unit: INTENT_UNIT, gate: "plan", authority: "instrument" }, OPTIONS);
+    const enqueued = await enqueueStudioGateAction(db, ADDRESS, { unit: INTENT_UNIT, gate: "plan", authority: "instrument" }, GATE);
     // An autosave and a recompile make the head stale while the action is still pending.
     const script = (await loadStudioArtifacts(db, ADDRESS)).find((artifact) => artifact.artifactId === "script")!;
     // The script's content is the F1 fixture's own document, validated by the store when it was written.
@@ -137,20 +140,20 @@ describe("controller", () => {
     await expect(replanStudioProduction(db, ADDRESS, { clock })).rejects.toBeInstanceOf(StateConflict);
   });
 
-  test("enqueue refuses when re-plan is required or an action is outstanding, and its payload binding equals studioGateBinding(loadStudioBindingState(db))", async () => {
+  test("enqueue refuses when re-plan is required or an action is outstanding, and its payload binding equals studioGateBinding(loadStudioBindingState(db, release))", async () => {
     const db = new MemoryStateDatabase();
     await seedF1(db);
     await recompileStudioPlan(db, ADDRESS, { clock });
     await startStudioIntent(db, ADDRESS, { clock });
 
-    const enqueued = await enqueueStudioGateAction(db, ADDRESS, { unit: INTENT_UNIT, gate: "plan", authority: "instrument" }, OPTIONS);
-    const expected = studioGateBinding(await loadStudioBindingState(db, ADDRESS), INTENT_UNIT, "plan");
+    const enqueued = await enqueueStudioGateAction(db, ADDRESS, { unit: INTENT_UNIT, gate: "plan", authority: "instrument" }, GATE);
+    const expected = studioGateBinding(await loadStudioBindingState(db, ADDRESS, RELEASE), INTENT_UNIT, "plan");
     if (!expected.ok) throw new Error(`plan binding unavailable: ${expected.reasons.join("; ")}`);
     const payload = enqueued.action.payload as Record<string, Json>;
     expect(payload.format).toBe(STUDIO_GATE_ACTION_FORMAT);
     expect(payload.binding).toEqual(JSON.parse(JSON.stringify(expected.binding)) as Json);
 
-    await expect(enqueueStudioGateAction(db, ADDRESS, { unit: INTENT_UNIT, gate: "board", authority: "instrument" }, OPTIONS)).rejects.toBeInstanceOf(StateConflict);
+    await expect(enqueueStudioGateAction(db, ADDRESS, { unit: INTENT_UNIT, gate: "board", authority: "instrument" }, GATE)).rejects.toBeInstanceOf(StateConflict);
 
     const lease = await new ProductionRepository(db, ACCOUNT, { maxClockSkewMs: SKEW_MS, clock }).claim(PRODUCTION, enqueued.action.id, enqueued.production.revision, "runner", "claim-1", LEASE_MS);
     await finishStudioGateAction(db, ADDRESS, { lease: lease!, expectedRevision: enqueued.production.revision, outcome: PASS("ev-plan") }, OPTIONS);
@@ -164,7 +167,7 @@ describe("controller", () => {
       { clock },
     );
     await recompileStudioPlan(db, ADDRESS, { clock });
-    await expect(enqueueStudioGateAction(db, ADDRESS, { unit: INTENT_UNIT, gate: "board", authority: "instrument" }, OPTIONS)).rejects.toThrow("re-plan required");
+    await expect(enqueueStudioGateAction(db, ADDRESS, { unit: INTENT_UNIT, gate: "board", authority: "instrument" }, GATE)).rejects.toThrow("re-plan required");
   });
 
   test("finish with an expired or stolen lease throws and leaves every document byte-identical", async () => {
@@ -174,7 +177,7 @@ describe("controller", () => {
     await seedF1(base);
     await recompileStudioPlan(base, ADDRESS, { clock });
     await startStudioIntent(base, ADDRESS, { clock });
-    const enqueued = await enqueueStudioGateAction(base, ADDRESS, { unit: INTENT_UNIT, gate: "plan", authority: "instrument" }, movable);
+    const enqueued = await enqueueStudioGateAction(base, ADDRESS, { unit: INTENT_UNIT, gate: "plan", authority: "instrument" }, { ...movable, release: RELEASE });
     const repository = new ProductionRepository(base, ACCOUNT, { maxClockSkewMs: SKEW_MS, clock: movable.clock });
     const lease = (await repository.claim(PRODUCTION, enqueued.action.id, enqueued.production.revision, "runner", "claim-1", LEASE_MS))!;
 
@@ -204,7 +207,7 @@ describe("controller", () => {
     await recompileStudioPlan(db, ADDRESS, { clock });
     await startStudioIntent(db, ADDRESS, { clock });
 
-    const pending = intentGates(await readStudioWorkflow(db, ADDRESS));
+    const pending = intentGates(await readStudioWorkflow(db, ADDRESS, WORKFLOW));
     expect(pending.find((gate) => gate.id === "board")!.status).toBe("pending");
     expect(pending.find((gate) => gate.id === "plan")!.status).toBe("pending");
 
@@ -222,7 +225,7 @@ describe("controller", () => {
     expect(recompiled.changed).toBe(false);
     expect(recompiled.failures.length).toBeGreaterThan(0);
 
-    const broken = await readStudioWorkflow(db, ADDRESS);
+    const broken = await readStudioWorkflow(db, ADDRESS, WORKFLOW);
     expect(broken.plan.ok).toBe(false);
     const plan = intentGates(broken).find((gate) => gate.id === "plan")!;
     expect(plan.status).toBe("held");
@@ -238,7 +241,7 @@ describe("controller", () => {
     await startStudioIntent(db, ADDRESS, { clock });
 
     const shot: StudioUnitRef = { kind: "shot", id: "f1-s1", params: { shotId: "f1-s1" } };
-    const state = await loadStudioBindingState(db, ADDRESS);
+    const state = await loadStudioBindingState(db, ADDRESS, RELEASE);
     // The still gate binds shot-still/{shotId}/{n} with no approval qualifier, so its binding resolves with no still. C1
     // refuses the shot unit itself. The gates that bind shot-still@approved (technical, review) are unavailable in C1.
     expect(studioGateBinding(state, shot, "still").ok).toBe(true);
@@ -249,9 +252,9 @@ describe("controller", () => {
       expect(bound.reasons.some((reason) => reason.includes("C3 or C4"))).toBe(true);
     }
 
-    const still = await refusalOf(enqueueStudioGateAction(db, ADDRESS, { unit: shot, gate: "still", authority: "instrument" }, OPTIONS));
+    const still = await refusalOf(enqueueStudioGateAction(db, ADDRESS, { unit: shot, gate: "still", authority: "instrument" }, GATE));
     expect(still.reasons).toEqual(["a shot unit is not admitted before C3"]);
-    const technical = await refusalOf(enqueueStudioGateAction(db, ADDRESS, { unit: shot, gate: "technical", authority: "instrument" }, OPTIONS));
+    const technical = await refusalOf(enqueueStudioGateAction(db, ADDRESS, { unit: shot, gate: "technical", authority: "instrument" }, GATE));
     expect(technical.reasons).toContain("a shot unit is not admitted before C3");
     expect(technical.reasons.some((reason) => reason.includes("C3 or C4"))).toBe(true);
     expect(await db.listActions(hostedAccountKey(ACCOUNT), PRODUCTION)).toEqual([]);
@@ -267,10 +270,24 @@ describe("controller", () => {
       const types = STUDIO_DEPENDENCY_GRAPH.artifactTypes as Readonly<Record<string, { readonly inputs: readonly unknown[] }>>;
       return types[type]!.inputs.length > 0;
     };
-    const view = await readStudioWorkflow(db, ADDRESS);
+    const view = await readStudioWorkflow(db, ADDRESS, WORKFLOW);
     const expected = (await loadStudioArtifacts(db, ADDRESS)).filter((artifact) => withInputs(artifact.type)).map((artifact) => artifact.artifactId).sort();
     expect(view.currency.map((entry) => entry.artifactId)).toEqual(expected);
     expect(view.currency.some((entry) => entry.artifactId === "production-plan")).toBe(true);
     expect(view.currency.some((entry) => entry.artifactId === "brief")).toBe(false);
+  });
+
+  test("enqueue with a release missing a plan instrument is refused, names it, and writes nothing", async () => {
+    const base = new MemoryStateDatabase();
+    await seedF1(base);
+    await recompileStudioPlan(base, ADDRESS, { clock });
+    await startStudioIntent(base, ADDRESS, { clock });
+    const counter = { writes: 0 };
+    const db = countingDb(base, counter);
+    const missing = { ...RELEASE, instruments: Object.fromEntries(Object.entries(RELEASE.instruments).filter(([id]) => id !== "plan-preflight")) };
+    const refused = await refusalOf(enqueueStudioGateAction(db, ADDRESS, { unit: INTENT_UNIT, gate: "plan", authority: "instrument" }, { ...OPTIONS, release: missing }));
+    expect(refused.reasons.some((reason) => reason.includes("plan-preflight"))).toBe(true);
+    expect(counter.writes).toBe(0);
+    expect(await db.listActions(hostedAccountKey(ACCOUNT), PRODUCTION)).toEqual([]);
   });
 });

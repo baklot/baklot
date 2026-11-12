@@ -1,4 +1,5 @@
 import type { StudioPolicySnapshot } from "../../../../core/src/studio/policy.ts";
+import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
 import type { Json } from "../production-state.ts";
 import { StateValueIntegrityError } from "../state-values.ts";
 import {
@@ -8,6 +9,7 @@ import {
   type StudioCompiledShotContract,
   type StudioPlanResolution,
 } from "./contract.ts";
+import { STUDIO_DEPENDENCY_GRAPH_SHA256 } from "./dependency-graph.ts";
 import { compiledShotContract, compileStudioPlan, type StudioCompileDocument } from "./plan-compile.ts";
 
 const SHOT_PREFIX = "shot-contract/";
@@ -21,7 +23,12 @@ export function buildStudioBindingState(input: {
   readonly productionId: string;
   readonly artifacts: readonly StudioArtifactSnapshot[];
   readonly policy: StudioPolicySnapshot;
+  readonly release?: StudioGateRelease | null;
 }): StudioBindingState {
+  const release = input.release ?? null;
+  if (release !== null && release.graphSha256 !== STUDIO_DEPENDENCY_GRAPH_SHA256) {
+    throw new StateValueIntegrityError(`release names graph ${release.graphSha256}, not ${STUDIO_DEPENDENCY_GRAPH_SHA256}`);
+  }
   const artifacts = new Map<string, StudioArtifactSnapshot>();
   for (const artifact of input.artifacts) {
     if (artifacts.has(artifact.artifactId)) throw new StateValueIntegrityError(`artifact ${artifact.artifactId} appears twice in the binding input`);
@@ -70,7 +77,7 @@ export function buildStudioBindingState(input: {
     }
   }
 
-  return { productionId: input.productionId, artifacts, policy: input.policy, plan, shotContracts };
+  return { productionId: input.productionId, artifacts, policy: input.policy, release, plan, shotContracts };
 }
 
 function findContent(artifacts: readonly StudioArtifactSnapshot[], type: StudioArtifactSnapshot["type"]): Json | null {

@@ -27,7 +27,7 @@ import {
 } from "../../src/hosted/studio/controller.ts";
 import { commissionStudioProduction } from "../../src/hosted/studio/production.ts";
 import { studioArtifactCurrency, studioArtifactInputDigest } from "../../src/hosted/studio/graph.ts";
-import { F1_PRODUCTION_ID, f1Artifacts, f1Documents, f1Policy } from "./fixtures/synthetic-production.ts";
+import { F1_PRODUCTION_ID, f1Artifacts, f1Documents, f1Policy, f1Release } from "./fixtures/synthetic-production.ts";
 
 /**
  * The done-when of Phase C1 (14-build-plan.md C1), on fixture F1 in MemoryStateDatabase, with no vendor call. The seven
@@ -43,6 +43,9 @@ const clock = () => CLOCK_MS;
 const SKEW_MS = 1_000;
 const LEASE_MS = 60_000;
 const OPTIONS = { clock, maxClockSkewMs: SKEW_MS };
+const RELEASE = f1Release();
+const GATE = { ...OPTIONS, release: RELEASE };
+const WORKFLOW = { release: RELEASE };
 const PERSON: Principal = { kind: "person", accountId: "f1-owner" };
 const RENDERER: Principal = { kind: "system", component: "studio.render" };
 const COMPOSER: Principal = { kind: "system", component: "studio.compose" };
@@ -103,7 +106,7 @@ const mediaDigest = (artifactId: string): string => studioDigest({ media: artifa
 const operationId = (text: string): string => `operation-${studioDigest(text).slice(7)}`;
 
 async function inputDigestOf(artifactId: string): Promise<string> {
-  const result = studioArtifactInputDigest(await loadStudioBindingState(db, ADDRESS), artifactId);
+  const result = studioArtifactInputDigest(await loadStudioBindingState(db, ADDRESS, RELEASE), artifactId);
   if (!result.ok) throw new Error(`${artifactId} has no input digest: ${result.reasons.join("; ")}`);
   return result.digest;
 }
@@ -128,7 +131,7 @@ async function fenceOf(actionId: string): Promise<Json> {
 
 /** Enqueues one intent gate action, claims it, and finishes it with a pass. Nothing else is outstanding. */
 async function passGate(gate: EngineGate, authority: "instrument" | "agent"): Promise<void> {
-  const enqueued = await enqueueStudioGateAction(db, ADDRESS, { unit: INTENT_UNIT, gate, authority }, OPTIONS);
+  const enqueued = await enqueueStudioGateAction(db, ADDRESS, { unit: INTENT_UNIT, gate, authority }, GATE);
   const lease = await new ProductionRepository(db, ACCOUNT, { maxClockSkewMs: SKEW_MS, clock }).claim(
     PRODUCTION,
     enqueued.action.id,
@@ -243,7 +246,7 @@ describe("Phase C1 done-when: a production that can change (F1)", () => {
       { clock },
     );
 
-    const state = await loadStudioBindingState(db, ADDRESS);
+    const state = await loadStudioBindingState(db, ADDRESS, RELEASE);
     for (const artifactId of [...SHOTS.map((shot) => `board-study/${shot}`), "board", "animatic"]) {
       expect(studioArtifactCurrency(state, artifactId).current).toBe(true);
     }
@@ -254,13 +257,13 @@ describe("Phase C1 done-when: a production that can change (F1)", () => {
     await passGate("plan", "agent");
     await passGate("board", "instrument");
 
-    const view = await readStudioWorkflow(db, ADDRESS);
+    const view = await readStudioWorkflow(db, ADDRESS, WORKFLOW);
     expect(intentGate(view, "plan").status).toBe("passed");
     expect(intentGate(view, "board").status).toBe("passed");
   });
 
   test("step 4: an autosave and a recompile during the animatic run move no fence; renew holds; finish re-plans", async () => {
-    const enqueued = await enqueueStudioGateAction(db, ADDRESS, { unit: INTENT_UNIT, gate: "animatic", authority: "instrument" }, OPTIONS);
+    const enqueued = await enqueueStudioGateAction(db, ADDRESS, { unit: INTENT_UNIT, gate: "animatic", authority: "instrument" }, GATE);
     const lease = await new ProductionRepository(db, ACCOUNT, { maxClockSkewMs: SKEW_MS, clock }).claim(PRODUCTION, enqueued.action.id, enqueued.production.revision, "runner", "claim-animatic", LEASE_MS);
     expect(lease).not.toBeNull();
     const fenceBefore = await fenceOf(enqueued.action.id);
@@ -295,7 +298,7 @@ describe("Phase C1 done-when: a production that can change (F1)", () => {
   });
 
   test("step 5: plan stale; board and animatic passed; every board study and the board current; animatic stale", async () => {
-    const view = await readStudioWorkflow(db, ADDRESS);
+    const view = await readStudioWorkflow(db, ADDRESS, WORKFLOW);
     expect(intentGate(view, "plan").status).toBe("stale");
     expect(intentGate(view, "plan").reason).toBe("Evidence does not match current bindings");
     expect(intentGate(view, "board").status).toBe("passed");
@@ -319,7 +322,7 @@ describe("Phase C1 done-when: a production that can change (F1)", () => {
     expect(replanned.replanned).toBe(true);
     expect(replanned.head.planRevision).toBe(3);
 
-    const view = await readStudioWorkflow(db, ADDRESS);
+    const view = await readStudioWorkflow(db, ADDRESS, WORKFLOW);
     expect(intentGate(view, "board").status).toBe("stale");
     expect(currentOf(view, "board-study/f1-s2")).toBe(false);
     expect(currentOf(view, "board")).toBe(false);
@@ -340,7 +343,7 @@ describe("Phase C1 done-when: a production that can change (F1)", () => {
     expect(replanned.replanned).toBe(true);
     expect(replanned.head.planDigest).toBe(planDigestAtStep4);
 
-    const view = await readStudioWorkflow(db, ADDRESS);
+    const view = await readStudioWorkflow(db, ADDRESS, WORKFLOW);
     expect(intentGate(view, "board").status).toBe("passed");
     expect(currentOf(view, "board-study/f1-s2")).toBe(true);
   });
@@ -390,7 +393,7 @@ describe("the fence", () => {
     await writeF1Documents(store);
     await recompileStudioPlan(store, ADDRESS, { clock });
     await startStudioIntent(store, ADDRESS, { clock });
-    const enqueued = await enqueueStudioGateAction(store, ADDRESS, { unit: INTENT_UNIT, gate: "animatic", authority: "instrument" }, OPTIONS);
+    const enqueued = await enqueueStudioGateAction(store, ADDRESS, { unit: INTENT_UNIT, gate: "animatic", authority: "instrument" }, GATE);
     const lease = await new ProductionRepository(store, ACCOUNT, { maxClockSkewMs: SKEW_MS, clock }).claim(PRODUCTION, enqueued.action.id, enqueued.production.revision, "runner", "claim-fence", LEASE_MS);
     expect(lease).not.toBeNull();
 
