@@ -9,7 +9,7 @@ import * as frontDoor from "../../src/hosted/studio/front-door.ts";
 import { createStudioProduction, studioProductionIdOf, type StudioRuntime } from "../../src/hosted/studio/front-door.ts";
 
 /**
- * Phase D slice B11, milestone M1: the facade's export list and import closure, and create's refusals and replays.
+ * Phase D slice B11, milestones M1 and M2: the facade's export list and import closure, and create's refusals and replays.
  */
 
 const FRONT_DOOR = fileURLToPath(new URL("../../src/hosted/studio/front-door.ts", import.meta.url));
@@ -17,14 +17,20 @@ const ACCOUNT = "acct_facade_owner";
 const OWNER: StudioPerson = { kind: "person", accountId: ACCOUNT };
 const CLOCK_MS = Date.UTC(2026, 10, 12, 9, 0, 0);
 
-/** The M1 export list: the functions of the milestone. Types are erased and not listed. */
-const M1_EXPORTS = [
+/** The M2 export list: the functions of milestones M1 and M2. Types are erased and not listed. */
+const M2_EXPORTS = [
   "createStudioProduction",
+  "studioAcceptProposal",
   "studioHomeItem",
   "studioHomeList",
+  "studioKeysView",
+  "studioLimitsView",
   "studioNewView",
   "studioPagesView",
   "studioProductionIdOf",
+  "studioProposalView",
+  "studioRejectProposal",
+  "studioRequestChange",
 ];
 
 function runtime(db: StateDatabase): StudioRuntime {
@@ -78,7 +84,7 @@ function importClosure(entry: string): Set<string> {
 
 describe("the facade's export list", () => {
   test("equals the milestone's list", () => {
-    expect(Object.keys(frontDoor).sort()).toEqual([...M1_EXPORTS].sort());
+    expect(Object.keys(frontDoor).sort()).toEqual([...M2_EXPORTS].sort());
   });
 });
 

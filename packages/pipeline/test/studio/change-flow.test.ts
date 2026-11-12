@@ -1,0 +1,124 @@
+import { describe, expect, test } from "bun:test";
+import { StudioChangeRefused, requestStudioChange } from "../../src/hosted/studio/change.ts";
+import { studioProposalView } from "../../src/hosted/studio/front-door.ts";
+import type { StudioChangeInterpreter, StudioInterpretation } from "../../src/hosted/studio/contract.ts";
+import { StudioInterpretationRefused } from "../../src/hosted/studio/interpretation.ts";
+import { hostedOperationPath } from "../../src/hosted/operation-state.ts";
+import type { Json, StateDatabase } from "../../src/hosted/production-state.ts";
+import { ACCOUNT, ADDRESS, OWNER, PRODUCTION, releaseForTests, runtimeOver, STARTER_SCRIPT, countingWrites, startedProduction } from "./fixtures/change-harness.ts";
+import { literalReplace, prose, scriptedInterpreter } from "./fixtures/scripted-interpreter.ts";
+
+/**
+ * Phase D slice B7 seam and B10/B11 at milestone M2. The interpreter's unresolved send is refused by name, and nothing is
+ * written or resent. The proposal view reads its interpreter line from the proposal's operations.
+ */
+
+const OLD = "Energy storage";
+const NEW = "Battery storage";
+const TEXT = `Replace "${OLD}" with "${NEW}"`;
+const REQUEST = { person: OWNER, artifactId: "script", baseRevision: 1, text: TEXT };
+
+/** An interpreter whose every call throws the given error; it counts the calls it receives. */
+function failingInterpreter(error: Error): StudioChangeInterpreter & { readonly sent: () => number } {
+ let sent = 0;
+ return {
+  id: "failing",
+  contextLimitBytes: 65_536,
+  interpret: async () => {
+   sent += 1;
+   throw error;
+  },
+  sent: () => sent,
+ };
+}
+
+/** The same answer with the operations it names recorded on the proposal. A held answer is returned unchanged. */
+function withOperations(answer: StudioInterpretation, operationIds: readonly string[]): StudioInterpretation {
+ return answer.kind === "proposal" ? { ...answer, operationIds } : answer;
+}
+
+describe("an unresolved send is refused by name, never resent, and writes nothing", () => {
+ test("submission_unknown names the operation, is a StudioChangeRefused, and is not sent again", async () => {
+  const counted = countingWrites(await startedProduction());
+  const interpreter = failingInterpreter(new StudioInterpretationRefused("submission_unknown", "operation op_sent was sent and its result is not recorded", "op_sent"));
+  const error = await requestStudioChange(runtimeOver(counted.db, interpreter), ADDRESS, REQUEST).catch((caught: unknown) => caught);
+  expect(error).toBeInstanceOf(StudioChangeRefused);
+  expect(error).toMatchObject({ code: "submission_unknown", operationId: "op_sent", message: expect.stringContaining("op_sent") });
+  expect(interpreter.sent()).toBe(1);
+  expect(counted.writes()).toBe(0);
+ });
+
+ test("any other interpreter error passes through unchanged", async () => {
+  const counted = countingWrites(await startedProduction());
+  const interpreter = failingInterpreter(new Error("the network dropped before the send"));
+  const error = await requestStudioChange(runtimeOver(counted.db, interpreter), ADDRESS, REQUEST).catch((caught: unknown) => caught);
+  expect(error).not.toBeInstanceOf(StudioChangeRefused);
+  expect(error).toMatchObject({ message: "the network dropped before the send" });
+  expect(counted.writes()).toBe(0);
+ });
+});
+
+describe("the proposal view (screen 8) reads its interpreter line from the proposal's operations", () => {
+ test("the line names the provider, model, reserved maximum and settled cost; the view holds exactly screen 8's fields", async () => {
+  const db = await startedProduction();
+  const answered = scriptedInterpreter(() => withOperations(literalReplace(TEXT, STARTER_SCRIPT), ["change-op-1"]));
+  await seedSettledOperation(db, "change-op-1", 3_700, 4_000);
+  const result = await requestStudioChange(runtimeOver(db, answered), ADDRESS, REQUEST);
+  if (result.kind !== "proposal") throw new Error("expected a proposal");
+  const view = await studioProposalView(runtimeOver(db, answered), ADDRESS, { person: OWNER, proposalId: result.proposalId, release: releaseForTests() });
+  expect(Object.keys(view).sort()).toEqual(["clarification", "diff", "interpreterLine", "preflight", "proposalId", "refusal", "request", "status"]);
+  expect(view.interpreterLine).toBe("Hosted · openai gpt-5.4-mini · reserved up to $0.0040 · cost $0.0037 (provisional, from the provider's reported usage)");
+  expect(view.request).toEqual({ text: TEXT, baseRevision: 1 });
+  expect(view.refusal).toBeNull();
+  expect(view.clarification).toBeNull();
+ });
+
+ test("a proposal with no recorded operation has no interpreter line", async () => {
+  const db = await startedProduction();
+  const answered = scriptedInterpreter(() => literalReplace(TEXT, STARTER_SCRIPT));
+  const result = await requestStudioChange(runtimeOver(db, answered), ADDRESS, REQUEST);
+  if (result.kind !== "proposal") throw new Error("expected a proposal");
+  const view = await studioProposalView(runtimeOver(db, answered), ADDRESS, { person: OWNER, proposalId: result.proposalId, release: releaseForTests() });
+  expect(view.interpreterLine).toBeNull();
+ });
+
+ test("a refused proposal shows its status refused, with the refusal's code and a message", async () => {
+  const db = await startedProduction();
+  const answered = scriptedInterpreter(() => prose());
+  const result = await requestStudioChange(runtimeOver(db, answered), ADDRESS, REQUEST);
+  if (result.kind !== "proposal") throw new Error("expected a proposal");
+  const view = await studioProposalView(runtimeOver(db, answered), ADDRESS, { person: OWNER, proposalId: result.proposalId, release: releaseForTests() });
+  expect(view.status).toBe("refused");
+  expect(view.refusal).toMatchObject({ code: "unsupported", message: expect.stringContaining("typed proposal") });
+  expect(view.diff).toEqual([]);
+ });
+});
+
+/** A settled operation of the proposal's account: the record the interpreter line reads. Its usage is the metered amount. */
+async function seedSettledOperation(db: StateDatabase, id: string, actualMicros: number, maximumMicros: number): Promise<void> {
+ const operation: Json = {
+  id,
+  productionId: PRODUCTION,
+  parentActionId: "action-change",
+  logicalStepId: "interpret/change",
+  inputBindingDigest: `sha256:${id}-input`,
+  state: "settled",
+  dispatchNonce: null,
+  providerJobId: null,
+  acknowledgementDigest: null,
+  resultDigest: null,
+  costEvidenceDigest: null,
+  actualMicros,
+  provider: "openai",
+  model: "gpt-5.4-mini",
+  credentialRevision: 1,
+  requestDigest: `sha256:${id}-request`,
+  transportDigest: `sha256:${id}-transport`,
+  quoteDigest: `sha256:${id}-quote`,
+  quoteKind: "bounded",
+  quoteSource: "provider_facts",
+  endpointId: "openai.responses",
+  maximumMicros,
+ };
+ await db.transaction(async (tx) => tx.create(hostedOperationPath(ACCOUNT, id), operation));
+}

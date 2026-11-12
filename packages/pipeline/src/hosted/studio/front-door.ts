@@ -1,8 +1,9 @@
 /**
- * The studio service facade (Phase D slice B11, milestone M1): the functions the studio server calls, over the starter
- * (starter.ts) and the views (views.ts). M1 exports `createStudioProduction`, `studioHomeItem`, `studioHomeList`,
- * `studioNewView`, `studioPagesView` and `studioProductionIdOf`. Later milestones add exports; isolation.test.ts and
- * front-door.test.ts pin this list.
+ * The studio service facade (Phase D slice B11, milestones M1 and M2): the functions the studio server calls, over the
+ * starter (starter.ts) and the views (views.ts). M1 exports `createStudioProduction`, `studioHomeItem`, `studioHomeList`,
+ * `studioNewView`, `studioPagesView` and `studioProductionIdOf`. M2 adds `studioRequestChange`, `studioProposalView`,
+ * `studioAcceptProposal`, `studioRejectProposal`, `studioKeysView` and `studioLimitsView`. Later milestones add exports;
+ * isolation.test.ts and front-door.test.ts pin this list.
  *
  * Every call that names a production refuses an outbox-v2 production before it reads a view or writes a record. The
  * import closure of this module excludes admission.ts, generation.ts and every media transport: a studio production is
@@ -10,34 +11,42 @@
  */
 import { createHash } from "node:crypto";
 import type { IsProvenPredicate } from "../../../../core/src/measurability.ts";
+import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
 import { hostedProductionPath, type Json, type Production, type StateDatabase } from "../production-state.ts";
 import type { StudioChangeInterpreter, StudioPerson } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { recompileStudioPlan } from "./controller.ts";
 import { isStudioState } from "./kind.ts";
 import { seedStudioStarter } from "./starter.ts";
+import { acceptStudioProposal, loadStudioProposal, rejectStudioProposal, requestStudioChange, studioProposalPreview, type DecideStudioProposalInput, type RequestStudioChangeInput, type RequestStudioChangeResult } from "./change.ts";
 import {
  parseStudioIndex,
  parseStudioTitle,
  readStudioHomeItem,
  readStudioHomeList,
+ readStudioKeysView,
+ readStudioLimitsView,
  readStudioPagesView,
  StudioViewRefused,
  STUDIO_PRODUCTION_INDEX_FORMAT,
  STUDIO_TITLE_FORMAT,
  studioIndexPath,
+ studioProposalViewOf,
  studioTitlePath,
  type StudioHomeItem,
  type StudioHomeList,
+ type StudioKeysView,
+ type StudioLimitsView,
  type StudioPagesView,
+ type StudioProposalView,
 } from "./views.ts";
 
 export { studioNewView } from "./views.ts";
-export type { StudioHomeItem, StudioHomeList, StudioNewView, StudioPagesView } from "./views.ts";
+export type { StudioHomeItem, StudioHomeList, StudioKeysView, StudioLimitsView, StudioNewView, StudioPagesView, StudioProposalView } from "./views.ts";
 
 /**
- * The runtime the server builds once per process (spec section 5). M1 reads the database and the clock, and the change
- * interpreter slot is null until M2. `isProven` and the lease fields are carried for M2's controller and unused here.
+ * The runtime the server builds once per process (spec section 5). `interpreter` is the hosted change interpreter, or null
+ * when Change is unavailable. `isProven` and the lease fields are carried for the controller and unused by the views.
  */
 export interface StudioRuntime {
  readonly db: StateDatabase;
@@ -151,4 +160,46 @@ function base32(bytes: Uint8Array): string {
  }
  if (bits > 0) out += BASE32_ALPHABET[(buffered << (5 - bits)) & 31];
  return out;
+}
+
+/** Requests a change to the script at a revision the person saw (L78 to L82). A held interpretation returns its hold and writes nothing. */
+export async function studioRequestChange(rt: StudioRuntime, address: StudioAddress, input: RequestStudioChangeInput): Promise<RequestStudioChangeResult> {
+ return requestStudioChange(rt, address, input);
+}
+
+/** The proposal screen (screen 8) for a signed-in person. Reads the record, the current revisions and the operations; writes nothing. */
+export async function studioProposalView(
+ rt: StudioRuntime,
+ address: StudioAddress,
+ input: { readonly person: StudioPerson; readonly proposalId: string; readonly readingId?: string; readonly release?: StudioGateRelease | null },
+): Promise<StudioProposalView> {
+ const record = await loadStudioProposal(rt.db, address, input.proposalId);
+ if (record === null) throw new StudioViewRefused("not_found", "proposal not found");
+ const preview = await studioProposalPreview(rt, address, input);
+ return studioProposalViewOf(preview, record);
+}
+
+/** Accepts a proposal (L59). A replay returns the revision it wrote. */
+export async function studioAcceptProposal(rt: StudioRuntime, address: StudioAddress, input: DecideStudioProposalInput): Promise<{ readonly revision: number }> {
+ return acceptStudioProposal(rt, address, input);
+}
+
+/** Rejects a proposal. It writes only the decision marker. */
+export async function studioRejectProposal(rt: StudioRuntime, address: StudioAddress, input: DecideStudioProposalInput & { readonly reason?: string }): Promise<void> {
+ return rejectStudioProposal(rt, address, input);
+}
+
+/** The keys screen of a signed-in person's account. Records only: no key, no digest of a key, no write. */
+export async function studioKeysView(rt: StudioRuntime, person: StudioPerson): Promise<StudioKeysView> {
+ return readStudioKeysView(rt.db, accountOf(person));
+}
+
+/** The limits screen of a signed-in person's account. Records only: no write. */
+export async function studioLimitsView(rt: StudioRuntime, person: StudioPerson): Promise<StudioLimitsView> {
+ return readStudioLimitsView(rt.db, accountOf(person));
+}
+
+function accountOf(person: StudioPerson): string {
+ if (person.kind !== "person") throw new StudioViewRefused("forbidden", "only a person of the account sees its keys and limits");
+ return person.accountId;
 }

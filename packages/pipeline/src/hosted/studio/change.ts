@@ -44,6 +44,7 @@ import {
  type StudioChangeContextItem,
  type StudioInstrumentResult,
  type StudioInterpretation,
+ type StudioChangeInterpreter,
  type StudioPerson,
  type StudioProposalDecision,
  type StudioProposalRecord,
@@ -55,13 +56,14 @@ const NO_INTERPRETER = "No interpreter is available for this account yet.";
 const NOT_PERMITTED = "A change is requested, accepted or rejected by a person of this production's account.";
 
 /** Why a change call refused. `not_permitted` and `no_interpreter` are not refusals of a change; they say who may act. */
-export type StudioChangeCode = RefusalCode | "not_permitted" | "no_interpreter";
+export type StudioChangeCode = RefusalCode | "not_permitted" | "no_interpreter" | "submission_unknown";
 
 /** A change call refused before it writes a proposal, or an accept or reject refused with nothing written. */
 export class StudioChangeRefused extends Error {
  constructor(
   readonly code: StudioChangeCode,
   message: string,
+  readonly operationId?: string,
  ) {
   super(message);
   this.name = "StudioChangeRefused";
@@ -533,7 +535,7 @@ export async function requestStudioChange(rt: StudioRuntime, address: StudioAddr
  }
 
  const context = await assembleContext(rt.db, address, target, interpreter.contextLimitBytes);
- const ask = (): Promise<StudioInterpretation> => interpreter.interpret({ address, stationId: target.scope.stationId, person: input.person, request, context });
+ const ask = (): Promise<StudioInterpretation> => interpretOnce(interpreter, { address, stationId: target.scope.stationId, person: input.person, request, context });
  const operationIds: string[] = [];
 
  const first = await ask();
@@ -571,6 +573,25 @@ export async function requestStudioChange(rt: StudioRuntime, address: StudioAddr
   operationIds,
  });
  return { kind: "proposal", proposalId };
+}
+
+/**
+ * Interprets once. A send the interpreter could not resolve arrives as its `submission_unknown` error, which names the
+ * operation; it is refused by name here. The interpreter has already recorded that operation, so this writes nothing and
+ * never resends (L78, L79).
+ */
+async function interpretOnce(interpreter: StudioChangeInterpreter, input: Parameters<StudioChangeInterpreter["interpret"]>[0]): Promise<StudioInterpretation> {
+ try {
+  return await interpreter.interpret(input);
+ } catch (error) {
+  if (isSubmissionUnknown(error)) throw new StudioChangeRefused("submission_unknown", error.message, error.operationId);
+  throw error;
+ }
+}
+
+/** The structural test for the interpreter's refusal. The class lives in interpretation.ts, which admission imports, so this module cannot import it. */
+function isSubmissionUnknown(error: unknown): error is Error & { readonly code: "submission_unknown"; readonly operationId: string } {
+ return error instanceof Error && "code" in error && error.code === "submission_unknown" && "operationId" in error && typeof error.operationId === "string";
 }
 
 function manifestOf(context: StudioChangeContext): { readonly kind: string; readonly id: string; readonly digest: string }[] {

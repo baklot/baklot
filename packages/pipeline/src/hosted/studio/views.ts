@@ -5,16 +5,23 @@
  * email. The client sets every string a person reads through textContent.
  *
  * M1 reads productions whose intent has not started, so the gate statuses are `not_started` and no run, review or
- * evaluation is read. M2 adds the proposal and the Change availability, M3 the plan checks and the agent row, M4 the
- * greenlight. Each addition is a new field or a new view, never a change to a field M1 already names.
+ * evaluation is read. M2 adds the Change availability on the pages view, the keys and limits views and the proposal view.
+ * M3 adds the plan checks and the agent row, M4 the greenlight. Each addition is a new field or a new view, never a change to a field an earlier milestone names.
  */
 import { hostedAccountKey, hostedProductionPath, type Json, type Production, type StateDatabase } from "../production-state.ts";
 import { readStudioArtifact, type StudioArtifactRead } from "./artifact-store.ts";
-import type { StudioPerson } from "./contract.ts";
+import type { StudioPerson, StudioProposalRecord } from "./contract.ts";
 import { outstandingStudioActions, readStudioPlanPointer, type StudioAddress } from "./controller-core.ts";
 import { isStudioState } from "./kind.ts";
 import { STUDIO_STARTER } from "./starter.ts";
 import type { Principal } from "../../../../core/src/studio/common.ts";
+import type { ChangeProposal } from "../../../../core/src/studio/change-proposal.ts";
+import { operationCapFor, validateOperationClassSettings, type OperationClassSettings } from "../../../../core/src/operation-class-settings.ts";
+import { BudgetRepository, type Budget } from "../budget-state.ts";
+import { hostedCredentialDocumentId } from "../credential-identity.ts";
+import { operationClassSettingsPath } from "../operation-class-settings.ts";
+import type { StudioProposalPreview } from "./change.ts";
+import { INTERPRETATION_CLASS, PAGES_STATION, studioInterpretationAvailability } from "./interpretation-availability.ts";
 
 /** `format` of a production's title record at `<production>/title/current`. */
 export const STUDIO_TITLE_FORMAT = "studio-title-v1";
@@ -135,12 +142,14 @@ export interface StudioNewView {
  readonly creating: string;
 }
 
-/** The Change control of the pages screen. Unavailable in M1: no interpreter is configured. */
+/** The Change control of the pages screen (L80). `hold` is the disabled control's line; `link` is the page that clears it. */
 export interface StudioChangeControl {
  /** True when a change can be requested. */
  readonly available: boolean;
  /** The line the disabled control shows, or null when available. */
  readonly hold: string | null;
+ /** The page that clears the hold, or null when no page does or the control is available. */
+ readonly link: StudioHoldLink | null;
 }
 
 /** The pages screen (screen 7): the script revision the person sees, its scene and line, and the intent strip. */
@@ -292,7 +301,7 @@ export async function readStudioPagesView(
   },
   scene,
   line,
-  change: options.interpreter ? { available: true, hold: null } : { available: false, hold: STUDIO_COPY.changeUnavailable },
+  change: await changeControl(db, address, options.interpreter),
   intent: {
    planGate: intentGate("plan", core.planRevision),
    boardGate: intentGate("board", core.planRevision),
@@ -422,4 +431,208 @@ function textOf(value: unknown, what: string): string {
 function countOf(value: unknown, what: string): number {
  if (typeof value !== "number" || !Number.isSafeInteger(value)) throw new Error(`${what} is not an integer`);
  return value;
+}
+
+/** The page a Change hold links to (L80). */
+export type StudioHoldLink = "/account/keys" | "/account/limits";
+
+/** The copy the keys screen shows above its rows (screen 3), verbatim. */
+export const STUDIO_KEYS_TEXT = "Change runs on your own model key. A saved key is sealed and used only for the changes you ask for.";
+/** The copy the disabled Change control shows when no OpenAI or Gemini key is saved (L80), verbatim. */
+export const STUDIO_NO_KEY_TEXT = "Change runs on your own model key. Save an OpenAI or Gemini key to use it.";
+
+/** One provider row of the keys screen (screen 3). Records only: never a key, a digest of a key, or a probe's detail. */
+export interface StudioKeyRow {
+ /** The provider's id. */
+ readonly provider: "openai" | "gemini";
+ /** The provider's name as the screen shows it. */
+ readonly label: "OpenAI" | "Gemini";
+ /** `saved` when an active key is stored; `not_saved` otherwise. */
+ readonly status: "saved" | "not_saved";
+ /** The stored key's revision, or null when not saved. */
+ readonly revision: number | null;
+ /** When the key was saved, as an ISO timestamp, or null when the stored record carries no date. */
+ readonly savedAt: string | null;
+}
+
+/** The keys screen (screen 3): one row per provider, then the copy. Account-level. */
+export interface StudioKeysView {
+ /** The rows, OpenAI then Gemini. */
+ readonly rows: readonly StudioKeyRow[];
+ /** The copy above the rows, verbatim. */
+ readonly text: string;
+}
+
+/** One budget as the limits screen shows it (screen 4): its limit, spent and reserved. Null fields when no budget is set. */
+export interface StudioBudgetRow {
+ /** The limit in micro-USD, or null when no budget is set. */
+ readonly limitMicros: number | null;
+ /** Spent in micro-USD, or null when no budget is set. */
+ readonly spentMicros: number | null;
+ /** Reserved in micro-USD, or null when no budget is set. */
+ readonly reservedMicros: number | null;
+ /** True when the budget is breached. */
+ readonly breached: boolean;
+}
+
+/** One production's budgets on the limits screen: its budget and its pages station budget. */
+export interface StudioLimitsProduction {
+ /** The production's id. */
+ readonly productionId: string;
+ /** The production's title, or null when it has none. */
+ readonly title: string | null;
+ /** The production budget. */
+ readonly budget: StudioBudgetRow;
+ /** The pages station budget. */
+ readonly pages: StudioBudgetRow;
+}
+
+/** The limits screen (screen 4): the account budget, the change-interpretation cap per request and each production. Account-level. */
+export interface StudioLimitsView {
+ /** The account budget. */
+ readonly account: StudioBudgetRow;
+ /** The change-interpretation cap per request in micro-USD, or null when unset. */
+ readonly changeCapMicros: number | null;
+ /** The account's productions, newest first. */
+ readonly productions: readonly StudioLimitsProduction[];
+}
+
+/** A proposal's status as the proposal screen shows it: the change pipeline's status, or the decision once one is made. */
+export type StudioProposalStatus = ChangeProposal["status"] | "accepted" | "rejected";
+
+/** One operation of a proposal's diff: the path it changes, and the value before and after. */
+export interface StudioDiffRow {
+ /** The operation's name. */
+ readonly op: string;
+ /** The JSON pointer the operation changes. */
+ readonly path: string;
+ /** The value before the change, or null when there is none. */
+ readonly before: Json | null;
+ /** The value after the change, or null for a removal. */
+ readonly after: Json | null;
+}
+
+/** The proposal screen (screen 8). Built from the change preview and the record on read; nothing is stored. */
+export interface StudioProposalView {
+ /** The proposal's id. */
+ readonly proposalId: string;
+ /** The status: proposed, needs_clarification, refused, expired, or the decision (accepted, rejected). */
+ readonly status: StudioProposalStatus;
+ /** The person's request text and the revision it names. */
+ readonly request: { readonly text: string; readonly baseRevision: number };
+ /** "Hosted · <provider> <model> · reserved up to $<max> · cost $<settled> (provisional, from the provider's reported usage)", or null when the proposal records no operation. */
+ readonly interpreterLine: string | null;
+ /** The refusal's code and message, or null. */
+ readonly refusal: { readonly code: string; readonly message: string } | null;
+ /** The clarification question and its readings, or null when none is needed. */
+ readonly clarification: { readonly question: string; readonly readings: readonly { readonly id: string; readonly summary: string }[] } | null;
+ /** The operations the proposal would apply, with the value before and after. */
+ readonly diff: readonly StudioDiffRow[];
+ /** The four plan preflight checks on the proposed plan, or null when the proposed plan does not compile. */
+ readonly preflight: readonly StudioCheckView[] | null;
+}
+
+const KEY_ROWS = [
+ { provider: "openai", label: "OpenAI" },
+ { provider: "gemini", label: "Gemini" },
+] as const;
+
+/** The revision of an active credential record, or null when the record is not an active one. Reads no key material. */
+function activeRevisionOf(value: Json): number | null {
+ const fields = objectOf(value, "credential record");
+ const { revision } = fields;
+ if (fields.schema !== 1 || fields.state !== "active" || typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 1) return null;
+ return revision;
+}
+
+/** The save date a credential record carries, or null when it carries none. */
+function savedAtOf(value: Json): string | null {
+ const { savedAt } = objectOf(value, "credential record");
+ return typeof savedAt === "string" ? savedAt : null;
+}
+
+/** The keys screen, read from the credential records only. Never reads or returns a key, a digest of a key, or a probe's detail. */
+export async function readStudioKeysView(db: StateDatabase, accountId: string): Promise<StudioKeysView> {
+ const rows: StudioKeyRow[] = [];
+ for (const { provider, label } of KEY_ROWS) {
+  const record = await db.get<Json>(`providerCredentials/${hostedCredentialDocumentId(accountId, provider)}`);
+  const revision = record === null ? null : activeRevisionOf(record);
+  rows.push({
+   provider,
+   label,
+   status: revision === null ? "not_saved" : "saved",
+   revision,
+   savedAt: record === null || revision === null ? null : savedAtOf(record),
+  });
+ }
+ return { rows, text: STUDIO_KEYS_TEXT };
+}
+
+function budgetRowOf(budget: Budget | null): StudioBudgetRow {
+ if (budget === null) return { limitMicros: null, spentMicros: null, reservedMicros: null, breached: false };
+ return { limitMicros: budget.limitMicros, spentMicros: budget.spentMicros, reservedMicros: budget.reservedMicros, breached: budget.breached };
+}
+
+/** The change-interpretation cap per request, or null when unset. Throws when the stored settings are invalid. */
+async function readChangeCap(db: StateDatabase, accountId: string): Promise<number | null> {
+ const stored = await db.get<OperationClassSettings>(operationClassSettingsPath(accountId));
+ const checked = stored === null ? null : validateOperationClassSettings(stored);
+ if (checked !== null && !checked.valid) throw new Error("operation class settings are invalid");
+ const cap = operationCapFor(checked?.valid ? checked.settings : null, INTERPRETATION_CLASS);
+ return cap.kind === "set" ? cap.maxOperationMicroUsd : null;
+}
+
+/** The limits screen, read from the budget and settings records only. Writes nothing. */
+export async function readStudioLimitsView(db: StateDatabase, accountId: string): Promise<StudioLimitsView> {
+ const budgets = new BudgetRepository(db, accountId);
+ const productions: StudioLimitsProduction[] = [];
+ for (const entry of await readStudioIndexNewestFirst(db, accountId)) {
+  const address = { accountId, productionId: entry.productionId };
+  productions.push({
+   productionId: entry.productionId,
+   title: await readStudioTitle(db, address),
+   budget: budgetRowOf(await budgets.getProductionBudget(entry.productionId)),
+   pages: budgetRowOf(await budgets.getStationBudget(entry.productionId, PAGES_STATION)),
+  });
+ }
+ return { account: budgetRowOf(await budgets.getAccountBudget()), changeCapMicros: await readChangeCap(db, accountId), productions };
+}
+
+/** The Change control of the pages screen (L80): available, or held with the copy and the page that clears it. Reads only. */
+async function changeControl(db: StateDatabase, address: StudioAddress, interpreter: boolean): Promise<StudioChangeControl> {
+ if (!interpreter) return { available: false, hold: STUDIO_COPY.changeUnavailable, link: null };
+ const availability = await studioInterpretationAvailability(db, address, PAGES_STATION);
+ if (availability.status === "available") return { available: true, hold: null, link: null };
+ const { hold } = availability;
+ return {
+  available: false,
+  hold: hold.reason === "credential_unavailable" ? STUDIO_NO_KEY_TEXT : `${hold.why} ${hold.clears}`,
+  link: hold.link === "keys" ? "/account/keys" : hold.link === "limits" ? "/account/limits" : null,
+ };
+}
+
+const usd = (micros: number): string => `$${(micros / 1_000_000).toFixed(4)}`;
+
+/** The interpreter line of a proposal, read from its operations. Null when the proposal records none. */
+function interpreterLineOf(interpreter: StudioProposalPreview["interpreter"]): string | null {
+ if (interpreter.operationCount === 0 || interpreter.provider === null || interpreter.model === null) return null;
+ const cost = interpreter.settledMicros === null ? "cost pending" : `cost ${usd(interpreter.settledMicros)}`;
+ return `Hosted · ${interpreter.provider} ${interpreter.model} · reserved up to ${usd(interpreter.reservedMaximumMicros)} · ${cost} (provisional, from the provider's reported usage)`;
+}
+
+/** The proposal view of a change preview and its record (screen 8). Pure: reads nothing and writes nothing. */
+export function studioProposalViewOf(preview: StudioProposalPreview, record: StudioProposalRecord): StudioProposalView {
+ const refusal = preview.refusal ?? (preview.validation.ok ? null : preview.validation.refusal);
+ const status: StudioProposalStatus =
+  preview.decision !== null ? (preview.decision.outcome === "accepted" ? "accepted" : "rejected") : preview.expired ? "expired" : preview.status;
+ return {
+  proposalId: preview.proposalId,
+  status,
+  request: { text: record.request.text, baseRevision: record.request.target.baseRevision },
+  interpreterLine: interpreterLineOf(preview.interpreter),
+  refusal: refusal === null ? null : { code: refusal.code, message: refusal.detail },
+  clarification: preview.clarification,
+  diff: preview.diff.map((row) => ({ op: row.op, path: row.path, before: row.before, after: row.after })),
+  preflight: preview.preflight === null ? null : preview.preflight.checks.map((check) => ({ instrument: check.instrument, check: check.check, result: check.result, reasons: check.reasons })),
+ };
 }
