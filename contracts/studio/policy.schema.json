@@ -111,6 +111,10 @@
         "status": "open",
         "note": "The animatic sound plan is today's account sound block carried as open JSON; the music, effect and bed shapes are not typed here."
       }
+    },
+    "nonCommercial": {
+      "const": true,
+      "description": "The owner's non-commercial mark (phase C3 decision L38). Absent means commercial, so the only value admitted is true. The mark moves no binding and changes no gate."
     }
   },
   "x-finding": {

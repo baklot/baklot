@@ -87,8 +87,8 @@
   },
   "x-finding": {
     "ref": "docs/plans/studio-application/02-contracts.md (sections 4.3 and 7.4) and 08-review.md (section 6)",
-    "status": "open",
-    "note": "The subject of a round of shot stills is not stated. Section 4.3 gives the shot for a still, and section 7.4 gives one version for a batch of shots, so a round version admits the production subject here."
+    "status": "closed_by_schema",
+    "note": "A round version's subject is the production, and its items name the shots it decides (phase C3 decision L24). Currency is per (stage, subject), so a later round naming other shots supersedes nothing."
   },
   "allOf": [
     {
@@ -184,15 +184,29 @@
       "then": {
         "type": "object",
         "required": [
-          "stage"
+          "stage",
+          "subject"
         ],
         "properties": {
           "stage": {
             "const": "still"
+          },
+          "subject": {
+            "type": "object",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "const": "production"
+              }
+            },
+            "additionalProperties": true,
+            "description": "A round's subject is the production (phase C3 decision L24)."
           }
         },
         "additionalProperties": true,
-        "description": "A round of shot stills is a still-stage version (0015 D3)."
+        "description": "A round of shot stills is a still-stage version for the production (0015 D3; phase C3 decision L24)."
       }
     },
     {
@@ -358,9 +372,14 @@
         "shotId",
         "stillDigest",
         "contractDigest",
-        "canonRefsDigest"
+        "canonRefsDigest",
+        "binding"
       ],
       "properties": {
+        "binding": {
+          "$ref": "https://backlot.local/contracts/studio/review.schema.json#/$defs/binding",
+          "description": "The still-gate binding of this shot (phase C3 decision L25): every still and take attempt the shot's still gate covers. A decision on this item is checked against the live binding."
+        },
         "shotId": {
           "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/localId"
         },
@@ -655,7 +674,7 @@
     "challenge": {
       "type": "object",
       "additionalProperties": false,
-      "description": "The signed payload of one passkey assertion: the stage, the version, the digests, and either one decision or a per-shot decision vector (02-contracts section 7.4).",
+      "description": "The signed payload of one passkey assertion: the stage, the version, the digests, and one decision, a per-shot decision vector or an escalation outcome (02-contracts section 7.4; phase C3 decision L27).",
       "required": [
         "schemaVersion",
         "id",
@@ -690,6 +709,10 @@
           "items": {
             "$ref": "https://backlot.local/contracts/studio/review.schema.json#/$defs/vectorItem"
           }
+        },
+        "outcome": {
+          "$ref": "https://backlot.local/contracts/studio/review.schema.json#/$defs/outcome",
+          "description": "An escalation outcome, signed by a challenge at stage escalation (0015 D6)."
         }
       },
       "oneOf": [
@@ -704,17 +727,47 @@
             }
           },
           "not": {
-            "type": "object",
-            "required": [
-              "vector"
-            ],
-            "properties": {
-              "vector": {
-                "type": "array"
+            "anyOf": [
+              {
+                "type": "object",
+                "required": [
+                  "vector"
+                ],
+                "properties": {
+                  "vector": {
+                    "type": "array"
+                  }
+                },
+                "additionalProperties": true,
+                "description": "A test for one named key. The challenge's other keys stay open in this test."
+              },
+              {
+                "required": [
+                  "outcome"
+                ],
+                "properties": {
+                  "outcome": {
+                    "$ref": "https://backlot.local/contracts/studio/review.schema.json#/$defs/outcome"
+                  }
+                },
+                "additionalProperties": true,
+                "description": "A test for one named key. The challenge's other keys stay open in this test."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "stage"
+                ],
+                "properties": {
+                  "stage": {
+                    "const": "escalation"
+                  }
+                },
+                "additionalProperties": true,
+                "description": "A test for one named key. The challenge's other keys stay open in this test."
               }
-            },
-            "additionalProperties": true,
-            "description": "A challenge with one decision carries no vector."
+            ],
+            "description": "A challenge with one decision carries no vector, no outcome and no escalation stage."
           },
           "additionalProperties": true,
           "description": "One decision."
@@ -730,26 +783,103 @@
             }
           },
           "not": {
-            "type": "object",
-            "required": [
-              "decision"
-            ],
-            "properties": {
-              "decision": {
-                "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/decisionValue"
+            "anyOf": [
+              {
+                "type": "object",
+                "required": [
+                  "decision"
+                ],
+                "properties": {
+                  "decision": {
+                    "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/decisionValue"
+                  }
+                },
+                "additionalProperties": true,
+                "description": "A test for one named key. The challenge's other keys stay open in this test."
+              },
+              {
+                "required": [
+                  "outcome"
+                ],
+                "properties": {
+                  "outcome": {
+                    "$ref": "https://backlot.local/contracts/studio/review.schema.json#/$defs/outcome"
+                  }
+                },
+                "additionalProperties": true,
+                "description": "A test for one named key. The challenge's other keys stay open in this test."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "stage"
+                ],
+                "properties": {
+                  "stage": {
+                    "const": "escalation"
+                  }
+                },
+                "additionalProperties": true,
+                "description": "A test for one named key. The challenge's other keys stay open in this test."
               }
-            },
-            "additionalProperties": true,
-            "description": "A challenge with a vector carries no single decision."
+            ],
+            "description": "A challenge with a vector carries no single decision, no outcome and no escalation stage."
           },
           "additionalProperties": true,
           "description": "A per-shot decision vector."
+        },
+        {
+          "type": "object",
+          "required": [
+            "outcome",
+            "stage"
+          ],
+          "properties": {
+            "outcome": {
+              "$ref": "https://backlot.local/contracts/studio/review.schema.json#/$defs/outcome"
+            },
+            "stage": {
+              "const": "escalation"
+            }
+          },
+          "not": {
+            "anyOf": [
+              {
+                "type": "object",
+                "required": [
+                  "decision"
+                ],
+                "properties": {
+                  "decision": {
+                    "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/decisionValue"
+                  }
+                },
+                "additionalProperties": true,
+                "description": "A test for one named key. The challenge's other keys stay open in this test."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "vector"
+                ],
+                "properties": {
+                  "vector": {
+                    "type": "array"
+                  }
+                },
+                "additionalProperties": true,
+                "description": "A test for one named key. The challenge's other keys stay open in this test."
+              }
+            ]
+          },
+          "additionalProperties": true,
+          "description": "An escalation outcome. It carries no decision and no vector (0015 D6)."
         }
       ],
       "x-finding": {
         "ref": "docs/plans/studio-application/02-contracts.md (section 7.4)",
-        "status": "open",
-        "note": "The signed payload for a shot escalation is not specified (its outcome is not a decision), so the schema admits only a decision or a vector."
+        "status": "closed_by_schema",
+        "note": "The signed payload of a shot escalation is its outcome. The third arm admits an outcome only at stage escalation, and a decision or a vector is never an escalation outcome."
       }
     },
     "comment": {

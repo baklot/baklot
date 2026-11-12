@@ -19,7 +19,7 @@ import {
 import { validateWithZod, type StudioValidationResult } from "./validation.ts";
 
 /** The sha256 of contracts/studio/policy.schema.json. The mirror agreement test checks this pin. */
-export const STUDIO_POLICY_SCHEMA_SHA256 = "6352861bbf963a44b1c354b6108e7dee48d3996efc2b86912da27ec4f8e4fe5e";
+export const STUDIO_POLICY_SCHEMA_SHA256 = "70c71e4679ab1586fa50ff056297fde4c1c9de2c98f5899f26b1e44c071e9e06";
 
 const MAX_SAFE = Number.MAX_SAFE_INTEGER;
 
@@ -112,6 +112,7 @@ export const studioPolicySnapshotSchema = z
     maxEvaluationsPerArtifact: positiveIntegerSchema,
     interpreterPin: modelRefSchema.optional(),
     animaticSound: animaticSoundSchema,
+    nonCommercial: z.literal(true).optional(),
   })
   .strict()
   .superRefine((policy, ctx) => {

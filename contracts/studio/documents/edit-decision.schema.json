@@ -82,7 +82,7 @@
           "x-finding": {
             "ref": "docs/plans/studio-application/stations/35-cut-review (Findings, open item 8)",
             "status": "open",
-            "note": "No digest composition is defined for the caption timing source; the converter composes it from the voice placements and the schema cannot check the composition."
+            "note": "The composition is the canonical digest of the voice placements as [{digest, startFrame, durationInFrames}], in cut order (sorted by startFrame, then by digest, as the converter sorts them). The schema cannot check it, so the document mirror must recompute it from the placements."
           }
         }
       }
