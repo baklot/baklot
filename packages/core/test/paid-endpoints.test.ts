@@ -6,8 +6,12 @@ import {
   currentSpendGrant,
   enterSpendGrant,
   FREE_HOSTS,
+  grantAnalysisSpend,
   IntentRequired,
   PAID_ENDPOINTS,
+  paidFetch,
+  SpendRefused,
+  withSpendGrant,
 } from "../src/spend-authority.ts";
 import { KieVideoGenerator } from "../../providers/src/kie.ts";
 import type { GenerationRequest } from "../src/ports.ts";
@@ -43,33 +47,92 @@ export function walkFiles(dir: string, out: string[] = []): string[] {
   return out;
 }
 
+/** The one generated module that Rule (a) exempts, by exact repository path. It is data: vendor URLs as source facts. */
+export const CATALOG_DATA_MODULE = "packages/pipeline/src/hosted/provider-catalog-data.ts";
+const WIRE_FAKE_DIR = "packages/providers/test/wire-fakes/";
+const WIRE_FAKE_CALLEES: Record<string, true> = { fetch: true, fetchFn: true, fetchImpl: true, paidFetch: true, openAIResponsesInputCount: true };
+const WIRE_FAKE_GLOBALS: Record<string, true> = { XMLHttpRequest: true, WebSocket: true, paidFetch: true };
+const NETWORK_MODULES: Record<string, true> = { http: true, https: true, net: true, "node:http": true, "node:https": true, "node:net": true };
+
+function calleeName(callee: ts.Expression): string {
+  if (ts.isIdentifier(callee)) return callee.text;
+  if (ts.isPropertyAccessExpression(callee)) return callee.name.text;
+  return "";
+}
+
+/**
+ * A wire fake answers requests and never makes one, so it is exempt from Rule (a) only while no node in it could reach
+ * the network: no fetch-shaped call, no Bun.connect, no network-module import or require, no XMLHttpRequest or WebSocket.
+ * Checked on the AST, so a `fetch` getter or an assignment to globalThis.fetch is not a call.
+ */
+export function isWireFakeWithoutNetwork(rel: string, source: ts.SourceFile): boolean {
+  if (!rel.startsWith(WIRE_FAKE_DIR)) return false;
+  let reachable = false;
+  const visit = (node: ts.Node): void => {
+    if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier) && NETWORK_MODULES[node.moduleSpecifier.text] === true) reachable = true;
+    if (ts.isIdentifier(node) && WIRE_FAKE_GLOBALS[node.text] === true) reachable = true;
+    if (ts.isCallExpression(node)) {
+      const callee = node.expression;
+      const specifier = node.arguments[0];
+      const loadsModule = (ts.isIdentifier(callee) && callee.text === "require") || callee.kind === ts.SyntaxKind.ImportKeyword;
+      if (WIRE_FAKE_CALLEES[calleeName(callee)] === true) reachable = true;
+      if (ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression) && callee.expression.text === "Bun" && callee.name.text === "connect") reachable = true;
+      if (loadsModule && specifier !== undefined && ts.isStringLiteralLike(specifier) && NETWORK_MODULES[specifier.text] === true) reachable = true;
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  return !reachable;
+}
+
+/**
+ * The generated data module is exempt by exact path, and only while it holds no call, construction or tagged template.
+ * The generator emits JSON.stringify output and nothing else, so no call form is allowed; Object.freeze would be refused.
+ */
+export function isCatalogDataWithoutCalls(rel: string, source: ts.SourceFile): boolean {
+  if (rel !== CATALOG_DATA_MODULE) return false;
+  let callLike = false;
+  const visit = (node: ts.Node): void => {
+    if (ts.isCallExpression(node) || ts.isNewExpression(node) || ts.isTaggedTemplateExpression(node)) callLike = true;
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  return !callLike;
+}
+
+/** Rule (a) for one file's text, named by its repository-relative path. */
+export function ruleAViolationsIn(rel: string, content: string, paidHosts: readonly string[]): Array<{ file: string; host: string }> {
+  if (content.includes("paidFetch") || content.includes("openAIResponsesInputCount")) return [];
+  const source = ts.createSourceFile(rel, content, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  if (isWireFakeWithoutNetwork(rel, source) || isCatalogDataWithoutCalls(rel, source)) return [];
+  const violations: Array<{ file: string; host: string }> = [];
+  for (const host of paidHosts) {
+    let unsafe = false;
+    const visit = (node: ts.Node): void => {
+      if ((ts.isStringLiteralLike(node) || ts.isTemplateHead(node) || ts.isTemplateMiddle(node) || ts.isTemplateTail(node)) && node.text.includes(host)) {
+        const parent = node.parent;
+        const comparison = ts.isBinaryExpression(parent) &&
+          [ts.SyntaxKind.EqualsEqualsToken, ts.SyntaxKind.EqualsEqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsToken, ts.SyntaxKind.ExclamationEqualsEqualsToken].includes(parent.operatorToken.kind);
+        const other = comparison && ts.isBinaryExpression(parent) ? (parent.left === node ? parent.right : parent.left) : undefined;
+        const isComparisonCheck = other && ts.isPropertyAccessExpression(other) &&
+          ["host", "hostname", "url", "pathname", "origin"].includes(other.name.text);
+        if (!isComparisonCheck) unsafe = true;
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(source);
+    if (unsafe) violations.push({ file: rel, host });
+  }
+  return violations;
+}
+
 export function scanRuleA(files: readonly string[], paidHosts: readonly string[]): Array<{ file: string; host: string }> {
   const violations: Array<{ file: string; host: string }> = [];
   for (const f of files) {
     const isTest = f.endsWith(".test.ts") || f.endsWith(".test.tsx");
     const isLiveTest = f.endsWith(".live.test.ts");
     if (isTest && !isLiveTest) continue;
-
-    const content = fs.readFileSync(f, "utf8");
-    if (content.includes("paidFetch") || content.includes("openAIResponsesInputCount")) continue;
-    const source = ts.createSourceFile(f, content, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-    for (const host of paidHosts) {
-      let unsafe = false;
-      const visit = (node: ts.Node): void => {
-        if ((ts.isStringLiteralLike(node) || ts.isTemplateHead(node) || ts.isTemplateMiddle(node) || ts.isTemplateTail(node)) && node.text.includes(host)) {
-          const parent = node.parent;
-          const comparison = ts.isBinaryExpression(parent) &&
-            [ts.SyntaxKind.EqualsEqualsToken, ts.SyntaxKind.EqualsEqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsToken, ts.SyntaxKind.ExclamationEqualsEqualsToken].includes(parent.operatorToken.kind);
-          const other = comparison && ts.isBinaryExpression(parent) ? (parent.left === node ? parent.right : parent.left) : undefined;
-          const isComparisonCheck = other && ts.isPropertyAccessExpression(other) &&
-            ["host", "hostname", "url", "pathname", "origin"].includes(other.name.text);
-          if (!isComparisonCheck) unsafe = true;
-        }
-        ts.forEachChild(node, visit);
-      };
-      visit(source);
-      if (unsafe) violations.push({ file: path.relative(repoRoot, f), host });
-    }
+    violations.push(...ruleAViolationsIn(path.relative(repoRoot, f), fs.readFileSync(f, "utf8"), paidHosts));
   }
   return violations;
 }
@@ -374,6 +437,58 @@ describe("Paid Endpoints and Static Spend Authority Scan", () => {
     });
   });
 
+  describe("Public model-list rows", () => {
+    function recorder(): { seen: string[]; answer: (input: RequestInfo | URL | string) => Promise<Response> } {
+      const seen: string[] = [];
+      const answer = async (input: RequestInfo | URL | string): Promise<Response> => {
+        seen.push(String(input));
+        return new Response("{}");
+      };
+      return { seen, answer };
+    }
+
+    it("the Atlas and Oxen model-list rows are analysis rows on their own host and path", () => {
+      expect(PAID_ENDPOINTS.find((e) => e.id === "atlas.models")).toEqual({ id: "atlas.models", host: "api.atlascloud.ai", pathPrefix: "/api/v1/models", class: "analysis" });
+      expect(PAID_ENDPOINTS.find((e) => e.id === "oxen.models")).toEqual({ id: "oxen.models", host: "hub.oxen.ai", pathPrefix: "/api/ai/models", class: "analysis" });
+    });
+
+    it("atlas.models passes the public list and refuses a generation path and a static host under the same id", async () => {
+      const { seen, answer } = recorder();
+      await withSpendGrant(grantAnalysisSpend(), async () => {
+        await paidFetch("atlas.models", "https://api.atlascloud.ai/api/v1/models", { method: "GET", redirect: "error" }, answer);
+        await expect(paidFetch("atlas.models", "https://api.atlascloud.ai/api/v1/model/generateVideo", { method: "POST", body: "{}" }, answer)).rejects.toBeInstanceOf(SpendRefused);
+        await expect(paidFetch("atlas.models", "https://static.atlascloud.ai/api/v1/models", { method: "GET" }, answer)).rejects.toBeInstanceOf(SpendRefused);
+      });
+      expect(seen).toEqual(["https://api.atlascloud.ai/api/v1/models"]);
+    });
+
+    it("the generation rows keep their paths and classes, and an analysis grant refuses them", async () => {
+      expect(PAID_ENDPOINTS.filter((e) => e.id.startsWith("atlas.") && e.id !== "atlas.models").map((e) => [e.id, e.pathPrefix, e.class])).toEqual([
+        ["atlas.image", "/api/v1/model", "generation"],
+        ["atlas.audio", "/api/v1/model", "generation"],
+        ["atlas.video", "/api/v1/model", "generation"],
+        ["atlas.3d", "/api/v1/model", "generation"],
+        ["atlas.upload", "/api/v1/model/uploadMedia", "generation"],
+        ["atlas.balance", "/public/v1/balance", "generation"],
+      ]);
+      const { seen, answer } = recorder();
+      await withSpendGrant(grantAnalysisSpend(), async () => {
+        await expect(paidFetch("atlas.video", "https://api.atlascloud.ai/api/v1/model/generateVideo", { method: "POST", body: "{}" }, answer)).rejects.toBeInstanceOf(SpendRefused);
+      });
+      expect(seen).toEqual([]);
+    });
+
+    it("oxen.models passes the public list, refuses the Oxen queue under its id, and the queue rows refuse analysis", async () => {
+      const { seen, answer } = recorder();
+      await withSpendGrant(grantAnalysisSpend(), async () => {
+        await paidFetch("oxen.models", "https://hub.oxen.ai/api/ai/models", { method: "GET", redirect: "error" }, answer);
+        await expect(paidFetch("oxen.models", "https://hub.oxen.ai/api/ai/queue/enqueue", { method: "POST", body: "{}" }, answer)).rejects.toBeInstanceOf(SpendRefused);
+        await expect(paidFetch("oxen.video", "https://hub.oxen.ai/api/ai/queue/enqueue", { method: "POST", body: "{}" }, answer)).rejects.toBeInstanceOf(SpendRefused);
+      });
+      expect(seen).toEqual(["https://hub.oxen.ai/api/ai/models"]);
+    });
+  });
+
   describe("Scan Rules (a)-(i)", () => {
     it("Rule (a): A paid host can appear in non-test source or a *.live.test.ts only in files that use paidFetch", () => {
       const violations = scanRuleA(allRepoFiles, paidHosts);
@@ -483,6 +598,47 @@ describe("Paid Endpoints and Static Spend Authority Scan", () => {
       } finally {
         fs.rmSync(dir, { recursive: true, force: true });
       }
+    });
+
+    it("Rule (a) exempts a wire fake under wire-fakes only while it makes no network call", () => {
+      const rel = "packages/providers/test/wire-fakes/planted-fake.ts";
+      const answers = `export const HOST = "https://api.kie.ai";\nconst fake = { get fetch() { return serve; } };\nexport function serve(): Response { return new Response("{}"); }\nexport function install(): void { globalThis.fetch = serve as typeof fetch; }\n`;
+      expect(ruleAViolationsIn(rel, answers, ["api.kie.ai"])).toEqual([]);
+      expect(ruleAViolationsIn(rel, `${answers}export async function call() { return fetch("https://api.kie.ai/jobs"); }\n`, ["api.kie.ai"])).toHaveLength(1);
+      for (const networked of [
+        `import net from "node:net";\n`,
+        `const tls = require("node:https");\n`,
+        `const link = new WebSocket("wss://api.kie.ai/socket");\n`,
+        `const xhr = new XMLHttpRequest();\n`,
+        `Bun.connect({ hostname: "api.kie.ai", port: 443 });\n`,
+      ]) {
+        expect(ruleAViolationsIn(rel, `${answers}${networked}`, ["api.kie.ai"])).toHaveLength(1);
+      }
+    });
+
+    it("Rule (a) flags the same wire-fake content under any other test/ path", () => {
+      const answers = `export const HOST = "https://api.kie.ai";\nexport function serve(): Response { return new Response("{}"); }\n`;
+      expect(ruleAViolationsIn("packages/providers/test/wire-fakes/planted-fake.ts", answers, ["api.kie.ai"])).toEqual([]);
+      const dir = path.join(repoRoot, "packages/providers/test/planted-other-fake");
+      fs.mkdirSync(dir, { recursive: true });
+      const file = path.join(dir, "fake.ts");
+      try {
+        fs.writeFileSync(file, answers, "utf8");
+        expect(scanRuleA([file], ["api.kie.ai"])).toHaveLength(1);
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("Rule (a) exempts the generated catalog data module by exact path, and only while it makes no call", () => {
+      const hosts = ["api.atlascloud.ai", "hub.oxen.ai"];
+      const data = `// Generated by scripts/provider-catalog/generate.ts. Do not edit.\nexport const PROVIDER_CATALOG_REVISION = "sha256:abc";\nexport const PROVIDER_CATALOG_FILES: Readonly<Record<string, unknown>> = {\n  "contracts/provider-catalog/catalog/atlasCloud.json": { "source": "https://api.atlascloud.ai/api/v1/models" },\n};\n`;
+      expect(ruleAViolationsIn(CATALOG_DATA_MODULE, data, hosts)).toEqual([]);
+      expect(ruleAViolationsIn(CATALOG_DATA_MODULE, `${data}await fetch("https://api.atlascloud.ai/api/v1/models");\n`, hosts)).toHaveLength(1);
+      expect(ruleAViolationsIn(CATALOG_DATA_MODULE, `${data}export const frozen = Object.freeze({});\n`, hosts)).toHaveLength(1);
+      expect(ruleAViolationsIn(CATALOG_DATA_MODULE, `${data}export const when = new Date();\n`, hosts)).toHaveLength(1);
+      expect(ruleAViolationsIn("packages/pipeline/src/hosted/provider-catalog-data-copy.ts", data, hosts)).toHaveLength(1);
+      expect(ruleAViolationsIn("packages/pipeline/src/hosted/nested/provider-catalog-data.ts", data, hosts)).toHaveLength(1);
     });
 
     it("Rule (b) discriminates when bare fetch to a paid host is present", () => {
