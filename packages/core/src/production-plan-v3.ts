@@ -109,11 +109,11 @@ const performanceSourceSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("ui_capture"), artifactDigest: digest, captureReceiptDigest: digest }).strict(),
   z.object({ kind: z.literal("source_excerpt"), artifactDigest: digest, evidenceDigest: digest }).strict(),
 ]);
-const performanceSchema = z
+export const performanceSchema = z
   .object({ source: performanceSourceSchema, characters: charactersSchema, audio: audioSchema })
   .strict();
 
-const contractSubstitutionSchema = z.discriminatedUnion("kind", [
+export const contractSubstitutionSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("still_frame"), note: nonEmptyString }).strict(),
   z.object({ kind: z.literal("stock"), licensedSource: nonEmptyString }).strict(),
   z.object({ kind: z.literal("human_escalation") }).strict(),
@@ -129,14 +129,14 @@ const planRequirementsSchema = z
   })
   .strict();
 
-const continuitySchema = z
+export const continuitySchema = z
   .object({
     withinShot: z.array(nonEmptyString),
     fromPrevious: z.array(nonEmptyString).optional(),
     toNext: z.array(nonEmptyString).optional(),
   })
   .strict();
-const grammarRequestSchema = z
+export const grammarRequestSchema = z
   .object({ shotType: nonEmptyString, beat: nonEmptyString.optional(), scene: nonEmptyString.optional() })
   .strict();
 
