@@ -18,3 +18,4 @@ site/dist
 .tmp/
 **/.tmp/
 apps/studio/dist/
+infra/studio/.terraform/
