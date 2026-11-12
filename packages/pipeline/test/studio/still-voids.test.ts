@@ -2,7 +2,7 @@ import { lockStudioIntent } from "../../src/hosted/studio/lock.ts";
 import { openStudioIntentReview } from "../../src/hosted/studio/controller.ts";
 import { APPROVER, SCREENER, decide, opening, runGate } from "./fixtures/produce-flow.ts";
 import { describe, expect, test } from "bun:test";
-import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
+import type { StudioGateRelease } from "../../../core/src/studio/gate-release.ts";
 import type { StateDatabase } from "../../src/hosted/production-state.ts";
 import { INTENT_UNIT, shotUnit, studioDigest } from "../../src/hosted/studio/contract.ts";
 import { enqueueStudioGeneration } from "../../src/hosted/studio/generation.ts";
@@ -19,7 +19,6 @@ import {
   clock,
   editDocument,
   generate,
-  judgeStillGate,
   lockIntent,
   ownMedia,
   refusalOf,
@@ -30,6 +29,11 @@ import {
   viewOf,
   type Runtime,
 } from "./fixtures/produce-flow.ts";
+import { grantTestSpend, withSpendGrant } from "../../../core/src/spend-authority.ts";
+import type { Spend } from "./fixtures/produce-flow.ts";
+
+/** A still send needs a spend grant. The grant is made here, in the test file, never in the shared fixture (paid-endpoints rule f). */
+const spend: Spend = (run) => withSpendGrant(grantTestSpend(), run);
 
 const SHOTS = ["SH01", "SH02", "SH03", "SH04"] as const;
 
@@ -54,7 +58,7 @@ function intentGateStatus(view: StudioWorkflowView, gate: string): string {
 async function approvedWorld(): Promise<{ readonly db: StateDatabase; readonly release: StudioGateRelease; readonly runtime: Runtime }> {
   const { db, release } = await seedWorld();
   await lockIntent(db, release);
-  const runtime = runtimeOf(release);
+  const runtime = runtimeOf(release, spend);
   await approveAllStills(db, runtime, release);
   return { db, release, runtime };
 }

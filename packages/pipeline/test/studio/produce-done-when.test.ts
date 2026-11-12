@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
+import type { StudioGateRelease } from "../../../core/src/studio/gate-release.ts";
 import type { StateDatabase } from "../../src/hosted/production-state.ts";
 import { AUDIO_UNIT, CUT_UNIT, shotUnit } from "../../src/hosted/studio/contract.ts";
 import { enqueueStudioGateAction, finishStudioGateAction, openStudioStillRound } from "../../src/hosted/studio/controller.ts";
@@ -15,16 +15,27 @@ import {
   generate,
   judgeStillGate,
   lockIntent,
+  passAssembly,
+  passAudio,
+  passCutLock,
   produceUnitViews,
   refusalOf,
+  revisionOf,
   reviewStills,
   runGate,
   runtimeOf,
   seedWorld,
   shotGateStatuses,
   stillOpening,
+  takeRefs,
+  writeCut,
   type Runtime,
 } from "./fixtures/produce-flow.ts";
+import { grantTestSpend, withSpendGrant } from "../../../core/src/spend-authority.ts";
+import type { Spend } from "./fixtures/produce-flow.ts";
+
+/** A still send needs a spend grant. The grant is made here, in the test file, never in the shared fixture (paid-endpoints rule f). */
+const spend: Spend = (run) => withSpendGrant(grantTestSpend(), run);
 
 /**
  * The C3 done-when of DISPATCH slice S10 (section 7): the produce units of fixture F3, driven through the real functions.
@@ -38,7 +49,7 @@ async function stillOf(db: StateDatabase, runtime: Runtime, release: StudioGateR
   await judgeStillGate(db, runtime, release, shotId);
 }
 
-/** Drives every shot to a passed produce unit: a judged still, one approval round, then its take and its two gates. */
+/** Drives every shot to a passed produce unit: a judged still, one approval round, then its take and its two gates, then resolves. */
 async function passAllShots(db: StateDatabase, runtime: Runtime, release: StudioGateRelease): Promise<void> {
   for (const shotId of F3_SHOT_IDS) await stillOf(db, runtime, release, shotId);
   await reviewStills(db, release, F3_SHOT_IDS, Object.fromEntries(F3_SHOT_IDS.map((shotId) => [shotId, "approve" as const])));
@@ -62,7 +73,7 @@ describe("C3: the produce units of fixture F3", () => {
   test("produce with four shot units locks only when every unit has passed: refused before, naming each unit that has not passed", async () => {
     const { db, release } = await seedWorld();
     await lockIntent(db, release);
-    const runtime = runtimeOf(release);
+    const runtime = runtimeOf(release, spend);
 
     const before = await refusalOf(lockStudioProduce(db, ADDRESS, { ...OPTIONS, release }));
     for (const shotId of F3_SHOT_IDS) expect(before.reasons.some((reason) => reason.startsWith(`shot/${shotId} is `))).toBe(true);
@@ -75,10 +86,27 @@ describe("C3: the produce units of fixture F3", () => {
     expect(after.reasons.some((reason) => reason.startsWith(`${AUDIO_UNIT.id} is `))).toBe(true);
   });
 
+  test("with every shot, audio and cut unit passed, the produce lock is admitted once and moves the revision by one", async () => {
+    const { db, release } = await seedWorld();
+    await lockIntent(db, release);
+    const runtime = runtimeOf(release, spend);
+    await passAllShots(db, runtime, release);
+    await passAudio(db, release);
+    const takes = await takeRefs(db, ["SH02", "SH03", "SH04"]);
+    await writeCut(db, takes);
+    await passCutLock(db, release, takes);
+    await passAssembly(db, release);
+    await resolveStudioUnits(db, ADDRESS, { ...OPTIONS, release });
+
+    const before = await revisionOf(db);
+    await lockStudioProduce(db, ADDRESS, { ...OPTIONS, release });
+    expect(await revisionOf(db)).toBe(before + 1);
+  });
+
   test("SH03's failed technical holds SH03 and no other: the other units' views deep-equal before and after, and their admissions are still allowed", async () => {
     const { db, release } = await seedWorld();
     await lockIntent(db, release);
-    const runtime = runtimeOf(release);
+    const runtime = runtimeOf(release, spend);
     for (const shotId of F3_SHOT_IDS) await stillOf(db, runtime, release, shotId);
     await reviewStills(db, release, F3_SHOT_IDS, Object.fromEntries(F3_SHOT_IDS.map((shotId) => [shotId, "approve" as const])));
     for (const shotId of F3_SHOT_IDS) await generate(db, runtime, shotId, "take");
@@ -89,16 +117,18 @@ describe("C3: the produce units of fixture F3", () => {
 
     expect((await shotGateStatuses(db, release, "SH03")).technical).toBe("failed");
     for (const unit of ["shot/SH01", "shot/SH02", "shot/SH04"]) expect(afterViews[unit]).toEqual(beforeViews[unit]);
-    const review = await enqueueStudioGateAction(db, ADDRESS, { unit: shotUnit("SH02"), gate: "review", authority: "agent" }, { ...OPTIONS, release });
-    expect(review.action.id).toBeTruthy();
-    const lease = await claimAction(db, review.action.id, review.production.revision);
-    await finishStudioGateAction(db, ADDRESS, { lease, expectedRevision: review.production.revision, outcome: { result: "pass", evidenceId: "ev-sh02-review", instrumentAvailable: true, detail: "agent verdict" } }, OPTIONS);
+    for (const shotId of ["SH01", "SH02", "SH04"] as const) {
+      const review = await enqueueStudioGateAction(db, ADDRESS, { unit: shotUnit(shotId), gate: "review", authority: "agent" }, { ...OPTIONS, release });
+      expect(review.action.id).toBeTruthy();
+      const lease = await claimAction(db, review.action.id, review.production.revision);
+      await finishStudioGateAction(db, ADDRESS, { lease, expectedRevision: review.production.revision, outcome: { result: "pass", evidenceId: `ev-${shotId}-review`, instrumentAvailable: true, detail: "agent verdict" } }, OPTIONS);
+    }
   });
 
   test("a still round open on SH03 leaves SH02's and SH04's views deep-equal, and SH02's take admissible", async () => {
     const { db, release } = await seedWorld();
     await lockIntent(db, release);
-    const runtime = runtimeOf(release);
+    const runtime = runtimeOf(release, spend);
     for (const shotId of F3_SHOT_IDS) await stillOf(db, runtime, release, shotId);
     await reviewStills(db, release, ["SH01", "SH02", "SH04"], { SH01: "approve", SH02: "approve", SH04: "approve" });
 
@@ -117,8 +147,8 @@ describe("selection end to end under the test quotes", () => {
   test("SH02's still goes to fal, SH04's still goes to Atlas flux-dev because its quote is lowest, and SH02's take goes to Oxen, the cheapest of KIE, Atlas and Oxen", async () => {
     const { db, release } = await seedWorld();
     await lockIntent(db, release);
-    const routed = new RoutedTransport();
-    const runtime = runtimeOf(release, routed);
+    const routed = new RoutedTransport(spend);
+    const runtime = runtimeOf(release, spend, routed);
 
     const before02 = postsOf(routed);
     await generate(db, runtime, "SH02", "shot-still");

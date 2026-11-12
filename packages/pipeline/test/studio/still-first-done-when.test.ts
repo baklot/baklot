@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
+import type { StudioGateRelease } from "../../../core/src/studio/gate-release.ts";
 import type { StateDatabase } from "../../src/hosted/production-state.ts";
 import { studioSubjectKey } from "../../src/hosted/studio/contract.ts";
 import { openStudioEscalation } from "../../src/hosted/studio/controller.ts";
@@ -24,6 +24,11 @@ import {
   viewOf,
   type Runtime,
 } from "./fixtures/produce-flow.ts";
+import { grantTestSpend, withSpendGrant } from "../../../core/src/spend-authority.ts";
+import type { Spend } from "./fixtures/produce-flow.ts";
+
+/** A still send needs a spend grant. The grant is made here, in the test file, never in the shared fixture (paid-endpoints rule f). */
+const spend: Spend = (run) => withSpendGrant(grantTestSpend(), run);
 
 /**
  * The C4 done-when of DISPATCH slice S10 (section 7): still first, rounds, the budget and the escalation, on fixture F3
@@ -50,7 +55,7 @@ describe("C4: still first", () => {
   test("one round approves SH01, SH02 and SH04 and rejects SH03: the approved takes are admitted, and SH03's second still waits for its round", async () => {
     const { db, release } = await seedWorld();
     await lockIntent(db, release);
-    const runtime = runtimeOf(release);
+    const runtime = runtimeOf(release, spend);
     await judgedStills(db, runtime, release);
     await reviewStills(db, release, F3_SHOT_IDS, { SH01: "approve", SH02: "approve", SH03: "reject", SH04: "approve" });
 
@@ -68,7 +73,7 @@ describe("C4: still first", () => {
   test("a second round approves SH03 without touching the first round's currency: SH01, SH02 and SH04 keep their approvals and their round's current version", async () => {
     const { db, release } = await seedWorld();
     await lockIntent(db, release);
-    const runtime = runtimeOf(release);
+    const runtime = runtimeOf(release, spend);
     await judgedStills(db, runtime, release);
     const firstRound = await reviewStills(db, release, F3_SHOT_IDS, { SH01: "approve", SH02: "approve", SH03: "reject", SH04: "approve" });
     const before = await viewOf(db, release);
@@ -89,7 +94,7 @@ describe("the budget and the escalation (03 section 4.4, L21, L22)", () => {
   test("two generated and rejected stills use SH03's budget of 4; a third still is refused; an escalation opens; stop_shot is recorded; produce cannot lock while the shot stands", async () => {
     const { db, release } = await seedWorld();
     await lockIntent(db, release);
-    const runtime = runtimeOf(release);
+    const runtime = runtimeOf(release, spend);
 
     for (const reason of ["the hand is wrong", "the light is wrong"]) {
       await generate(db, runtime, "SH03", "shot-still");
