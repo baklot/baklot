@@ -23,7 +23,7 @@ import { studioShotAttempts } from "./attempts.ts";
 import { StudioControllerRefused, studioProduction, type StudioAddress } from "./controller-core.ts";
 import { shotUnit, studioReviewHeadPath, type StudioBindingState, type StudioGenerateActionPayload, type StudioGenerationRequest, type StudioMediaTransport, type StudioPreparedTransport, type StudioPricing, type StudioQuoteSource, type StudioRunValue, type StudioStartFrame } from "./contract.ts";
 import { STUDIO_GENERATE_ACTION_FORMAT, STUDIO_GENERATE_ACTION_KIND } from "./kind.ts";
-import { studioArtifactFence } from "./artifact-store.ts";
+import { readStudioArtifact, studioArtifactFence } from "./artifact-store.ts";
 import { authorizeStudioQuoteRead, studioQuoteDigest, verifyStudioQuoteInTransaction, type StudioQuoteBinding, type StudioQuoteSourceKind } from "./quotes.ts";
 import { probeCredentialState, readProviderProbe } from "./probe-record.ts";
 import type { StudioReviewHead, StudioReviewState } from "./review.ts";
@@ -90,7 +90,7 @@ function credentialStateOf(state: string): CredentialState["state"] {
 }
 
 /** The cap of one class as it stands in the settings document. A stored document that does not validate is refused. */
-async function capIn(reader: Pick<StateTransaction, "get">, accountId: string, operationClass: OperationClass): Promise<OperationCap> {
+export async function capIn(reader: Pick<StateTransaction, "get">, accountId: string, operationClass: OperationClass): Promise<OperationCap> {
  const stored = await reader.get<OperationClassSettings>(operationClassSettingsPath(accountId));
  if (stored === null) return operationCapFor(null, operationClass);
  const checked = validateOperationClassSettings(stored);
@@ -103,7 +103,7 @@ async function capIn(reader: Pick<StateTransaction, "get">, accountId: string, o
  * metadata of its providers with the state the latest probe implies (L53), and the account, production and owning-station
  * budgets. The catalog is the one given, or the process catalog, and the date is the clock's.
  */
-export async function loadStudioAdmissionFacts(db: StateDatabase, address: StudioAddress, operationClass: OperationClass, clock: () => number = Date.now, catalog: ProviderCatalog = loadProviderCatalog()): Promise<StudioAdmissionFacts> {
+export async function loadStudioAdmissionFacts(db: StateDatabase, address: StudioAddress, operationClass: OperationClass, clock: () => number = Date.now, catalog: ProviderCatalog = loadProviderCatalog(), requestingStation?: string): Promise<StudioAdmissionFacts> {
  await studioProduction(db, address);
  const providers = [...new Set(catalog.forClass(operationClass).map((entry) => entry.provider))].sort();
  const credentials = new Map<string, { readonly revision: number; readonly state: string }>();
@@ -116,7 +116,7 @@ export async function loadStudioAdmissionFacts(db: StateDatabase, address: Studi
   }
  }
  const budgets = new BudgetRepository(db, address.accountId);
- const stationId = owningStation(operationClass);
+ const stationId = owningStation(operationClass, requestingStation);
  return {
   accountId: address.accountId,
   productionId: address.productionId,
@@ -153,6 +153,16 @@ function routingOf(state: StudioBindingState, artifactId: string): RoutingRecord
  const checked = validateRoutingRecord(snapshot.content);
  if (!checked.valid) throw new StudioControllerRefused(`${artifactId} is not a valid routing record`, checked.failures.map((failure) => `${failure.field}: ${failure.reason}`));
  return { record: checked.record, revision: snapshot.revision, digest: snapshot.digest };
+}
+
+/** The class routing record stored in the production at `artifactId`, read from storage. Absent is null; an invalid record is refused. */
+export async function storedRoutingOf(db: StateDatabase, address: StudioAddress, artifactId: string): Promise<RoutingRecordRevision | null> {
+ const read = await readStudioArtifact(db, { accountId: address.accountId, productionId: address.productionId, artifactId });
+ if (read === null || read.content === null) return null;
+ if (read.revision.type !== "routing") throw new StudioControllerRefused(`${artifactId} is not a routing record`, []);
+ const checked = validateRoutingRecord(read.content);
+ if (!checked.valid) throw new StudioControllerRefused(`${artifactId} is not a valid routing record`, checked.failures.map((failure) => `${failure.field}: ${failure.reason}`));
+ return { record: checked.record, revision: read.pointer.revision, digest: read.pointer.digest };
 }
 
 /** The approved still of a shot, from the qualified table: its artifact and digest, or the reason it is absent. */
@@ -222,20 +232,8 @@ export function studioSelectionInput(input: { readonly state: StudioBindingState
  const plan = planOf(input.state);
  const shot = shotOf(plan, input.shotId);
  if (shot.stillSource !== "generated") throw new StudioControllerRefused(`${input.shotId} is a ${shot.stillSource} shot, which never selects a model`, []);
- const { facts, operationClass } = input;
- const cap = facts.cap;
- if (cap.kind === "unset") return { status: "held", reason: "spend_refused", detail: `no operation cap is set for ${operationClass} at station ${facts.stationId}` };
- const resolution = resolveRoutingRule({
-  operationClass,
-  shotId: input.shotId,
-  classRecord: routingOf(input.state, `routing/class/${operationClass}`),
-  shotRecord: routingOf(input.state, `routing/shot/${input.shotId}`),
- });
- if (resolution.status === "unrouted") return { status: "held", reason: "route_unavailable", detail: `no routing record permits ${operationClass} for ${input.shotId}` };
- const rule = resolution.rule;
-
  // A still needs no video capability: image models never carry the plan's video capabilities.
- const video = operationClass === "shot-video";
+ const video = input.operationClass === "shot-video";
  const names: string[] = video ? [...shot.requirements.capabilities] : [];
  if (video && shot.requirements.startFrame === "required") names.push("startFrame");
  const requirements: UnitRequirements = {
@@ -244,6 +242,35 @@ export function studioSelectionInput(input: { readonly state: StudioBindingState
   limits: { aspectRatio: plan.aspectRatio, resolution: plan.resolution, ...(video ? { durationSeconds: shot.requirements.durationSeconds } : {}) },
   commercialUse: input.state.policy.nonCommercial !== true,
  };
+ return selectionDraftOver({
+  accountId: input.accountId,
+  operationClass: input.operationClass,
+  facts: input.facts,
+  requirements,
+  routing: () => ({ classRecord: routingOf(input.state, `routing/class/${input.operationClass}`), shotRecord: routingOf(input.state, `routing/shot/${input.shotId}`), shotId: input.shotId }),
+ });
+}
+
+/**
+ * The selection of one operation class from the facts it reads and its routing (L28, L80). The cap is checked first, then the
+ * routing rule, then the class's catalog members, each with the credentials, the budgets and the models the rule permits. The
+ * caller gives the requirements of its request. A held selection names its reason before any quote is asked for.
+ */
+export function selectionDraftOver(input: {
+ readonly accountId: string;
+ readonly operationClass: OperationClass;
+ readonly facts: StudioAdmissionFacts;
+ readonly requirements: UnitRequirements;
+ /** Read only once the cap is set, so a class with no cap never reads its routing. */
+ readonly routing: () => { readonly classRecord: RoutingRecordRevision | null; readonly shotRecord: RoutingRecordRevision | null; readonly shotId?: string };
+}): StudioSelectionPlan {
+ const { facts, operationClass } = input;
+ const cap = facts.cap;
+ if (cap.kind === "unset") return { status: "held", reason: "spend_refused", detail: `no operation cap is set for ${operationClass} at station ${facts.stationId}` };
+ const routing = input.routing();
+ const resolution = resolveRoutingRule({ operationClass, shotId: routing.shotId, classRecord: routing.classRecord, shotRecord: routing.shotRecord });
+ if (resolution.status === "unrouted") return { status: "held", reason: "route_unavailable", detail: `no routing record permits ${operationClass}${routing.shotId === undefined ? "" : ` for ${routing.shotId}`}` };
+ const rule = resolution.rule;
 
  const entries = facts.catalog.forClass(operationClass);
  const candidates: ModelRef[] = entries.map((entry) => ({ provider: entry.provider, model: entry.model }));
@@ -259,7 +286,7 @@ export function studioSelectionInput(input: { readonly state: StudioBindingState
   accountId: input.accountId,
   candidates,
   rule: selectionRule,
-  requirements,
+  requirements: input.requirements,
   catalog: { kind: "consulted", revision: facts.catalog.revision, entries, nowDate: facts.nowDate },
   credentials: [...facts.credentials].map(([provider, record]) => ({ provider, state: credentialStateOf(record.state) })),
   maxOperationMicroUsd: cap.maxOperationMicroUsd,
