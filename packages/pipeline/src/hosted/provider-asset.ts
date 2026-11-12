@@ -27,11 +27,14 @@ function currentLease(options: HostedProviderAssetOptions): Lease {
  if (current.actionId !== original.actionId || current.productionId !== original.productionId || current.owner !== original.owner || current.claimId !== original.claimId || current.epoch !== original.epoch) throw new StateConflict("provider asset lease changed");
  return current;
 }
-function validateUrl(options: HostedProviderAssetOptions, value: HostedProviderAssetBinding): void {
+/** A provider asset URL is usable when it is https on an allowed host and outlives the minimum validity plus clock skew. */
+export function assertProviderAssetUrl(value: { readonly url: string; readonly expiresAtMs: number }, policy: { readonly allowedHosts: readonly string[]; readonly minValidityMs: number; readonly maxClockSkewMs: number; readonly now: number }): void {
  let url: URL;
  try { url = new URL(value.url); } catch { throw new StateConflict("invalid provider asset URL"); }
- const now = (options.clock ?? Date.now)();
- if (url.protocol !== "https:" || url.username || url.password || url.hash || !options.allowedHosts.includes(url.host) || !Number.isSafeInteger(value.expiresAtMs) || value.expiresAtMs <= now + options.minValidityMs + options.maxClockSkewMs) throw new StateConflict("provider asset URL expired or not authorized");
+ if (url.protocol !== "https:" || url.username || url.password || url.hash || !policy.allowedHosts.includes(url.host) || !Number.isSafeInteger(value.expiresAtMs) || value.expiresAtMs <= policy.now + policy.minValidityMs + policy.maxClockSkewMs) throw new StateConflict("provider asset URL expired or not authorized");
+}
+function validateUrl(options: HostedProviderAssetOptions, value: HostedProviderAssetBinding): void {
+ assertProviderAssetUrl(value, { allowedHosts: options.allowedHosts, minValidityMs: options.minValidityMs, maxClockSkewMs: options.maxClockSkewMs, now: (options.clock ?? Date.now)() });
 }
 function references(prepared: PreparedHostedControllerSnapshot): { inputDigest: string; values: string[] } {
  const decision = prepared.decision;
