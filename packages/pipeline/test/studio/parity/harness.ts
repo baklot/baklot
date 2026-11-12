@@ -67,7 +67,7 @@ export type ParityRun = {
 };
 
 export type RunOptions = {
-  /** Restricts the perturbed leaves to these artifact types or artifact ids, plus "policy" and "media". Undefined perturbs all. */
+  /** Restricts the perturbed leaves to these artifact types or artifact ids, plus "policy", "release" and "media". Undefined perturbs all. */
   readonly groups?: readonly string[];
 };
 
@@ -84,8 +84,9 @@ export function runParity(fixture: ParityFixture, bindingFn: BindingFn = studioG
     compileMap: ORACLE_COMPILE_MAP,
     artifacts: fixture.artifacts.map((artifact) => ({ artifactId: artifact.artifactId, type: artifact.type, content: artifact.content })),
     policy: fixture.policy,
+    release: fixture.release,
   };
-  const baseState = buildStudioBindingState({ productionId: fixture.productionId, artifacts: fixture.artifacts, policy: fixture.policy });
+  const baseState = buildStudioBindingState({ productionId: fixture.productionId, artifacts: fixture.artifacts, policy: fixture.policy, release: fixture.release });
   const targets = targetsFor(fixture, oracleInput, bindingFn, artifactFn);
 
   const baseline = new Map<string, Outcome>();
@@ -106,7 +107,7 @@ export function runParity(fixture: ParityFixture, bindingFn: BindingFn = studioG
   const rows: DisagreementRow[] = [];
   for (const mutation of plan.mutations) {
     const next = applyMutation(fixture, mutation);
-    const state = buildStudioBindingState({ productionId: fixture.productionId, artifacts: next.artifacts, policy: next.policy });
+    const state = buildStudioBindingState({ productionId: fixture.productionId, artifacts: next.artifacts, policy: next.policy, release: next.release });
     for (const target of targets) {
       const before = baseline.get(target.label);
       if (before === undefined) throw new Error(`parity: no baseline for ${target.label}`);
