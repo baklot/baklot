@@ -21,6 +21,10 @@ export const STUDIO_GATE_ACTION_FORMAT = "studio-gate-action-v1";
 export const STUDIO_GENERATE_ACTION_KIND = "studio.generate";
 /** `payload.format` of a studio generation action. */
 export const STUDIO_GENERATE_ACTION_FORMAT = "studio-generate-action-v1";
+/** `kind` of a studio interpretation action: one hosted change interpretation, one operation (L78). */
+export const STUDIO_INTERPRET_ACTION_KIND = "studio.interpret";
+/** `payload.format` of a studio interpretation action. */
+export const STUDIO_INTERPRET_ACTION_FORMAT = "studio-interpret-action-v1";
 /** `format` of the review head at `<production>/review/head`. */
 export const STUDIO_REVIEW_HEAD_FORMAT = "studio-review-v1";
 /** `format` of a review version's state at `<production>/reviewVersionStates/<version>`. */

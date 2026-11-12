@@ -260,7 +260,7 @@ async function world(options: { readonly intent?: boolean } = {}): Promise<World
   const seeded = await seedF3(db, { clock });
   if (options.intent !== false) await installProduce(db, seeded.release);
   const transport = new RecordingTransport();
-  const runtime: StudioGenerationRuntime = { release: seeded.release, transport, quotes, renderer, artifacts: new MemoryArtifacts(), maxClockSkewMs: 0, clock };
+  const runtime: StudioGenerationRuntime = { release: seeded.release, transport, quotes, renderer, artifacts: new MemoryArtifacts(), credentials: { forOperation: async () => "test-key", forRead: async () => "test-key" }, downloadMedia: async () => { throw new Error("the 10a fixture downloads nothing through the broker"); }, pricing: { trustedTariffKeys: {}, quoteMaxAgeMs: null }, maxClockSkewMs: 0, clock };
   return { db, seeded, transport, runtime };
 }
 
@@ -429,7 +429,7 @@ describe("cancel, failure, transforms and the outstanding action (L29, L30, L37)
     expect(readmitted!.state).toBe("result_ready");
   });
 
-  test("a provider failure finishes with a failed attempt and no revision; the next still is attempt 2", async () => {
+  test("a provider failure finishes with a failed attempt and no revision; the operation is unknown and the shot refuses its next still (L47)", async () => {
     const w = await world();
     const first = await enqueueStudioGeneration(w.db, ADDRESS, { shotId: "SH02", artifact: "shot-still" }, { release: w.seeded.release, clock });
     w.transport.failNext = "upstream returned 500";
@@ -442,9 +442,9 @@ describe("cancel, failure, transforms and the outstanding action (L29, L30, L37)
     expect((await operationOf(w.db, "shot/SH02/still/1"))!.state).toBe("unknown");
     expect((await w.db.get<Action>(hostedActionPath(ACCOUNT, first.actionId)))!.status).toBe("failed");
 
-    const next = await enqueueStudioGeneration(w.db, ADDRESS, { shotId: "SH02", artifact: "shot-still" }, { release: w.seeded.release, clock });
-    expect(next.payload.attempt).toBe(2);
-    expect(next.payload.logicalStepId).toBe("shot/SH02/still/2");
+    const refusal = await refusalOf(enqueueStudioGeneration(w.db, ADDRESS, { shotId: "SH02", artifact: "shot-still" }, { release: w.seeded.release, clock }));
+    expect(refusal.reasons).toContain("submission_unknown");
+    expect(refusal.message).toContain((await operationOf(w.db, "shot/SH02/still/1"))!.id);
   });
 
   test("the composite still for SH01 is a transform: no selection, no operation; the renderer's bytes become shot-still/SH01/1 with origin transform", async () => {
@@ -688,7 +688,8 @@ describe("recovery, retries and fences: a provider answer is never lost or resen
     const enqueued = await enqueueStudioGeneration(w.db, ADDRESS, STILL, { release: w.seeded.release, clock });
     const finished = await executeStudioGeneration(w.db, ADDRESS, await claim(w.db, enqueued.actionId, enqueued.production.revision), { ...w.runtime, transport: nonced });
     expect(finished.outcome).toMatchObject({ outcome: "result" });
-    expect(nonced.prepared).toHaveLength(1);
+    // L45: admission prepares each eligible candidate; the one bound is the one sent.
+    expect(nonced.prepared.length).toBeGreaterThanOrEqual(1);
     expect(nonced.sent).toHaveLength(1);
   });
 

@@ -7,18 +7,24 @@ import { hostedOperationPath, type ProviderOperation } from "./operation-state.t
 export interface ProviderPollEvidence {
  accountId: string; operationId: string; productionId: string; logicalStepId: string;
  provider: string; providerJobId: string; dispatchNonce: string; credentialRevision: number;
- httpStatus: number; responseDigest: string;
+ httpStatus: number; responseDigest: string; endpointId?: string;
+}
+
+/** Outbox operations (no endpointId) keep the KIE pair they always had. A studio operation names its endpoint (L42, L46). */
+const STUDIO_POLL_EVIDENCE_ENDPOINTS: readonly string[] = ["kie.video", "kie.music", "atlas.image", "atlas.video", "atlas.audio", "oxen.video"];
+function pollEvidenceEndpoint(operation: ProviderOperation): boolean {
+ return operation.endpointId === undefined ? ["kie.video", "kie.music"].includes(operation.provider) : STUDIO_POLL_EVIDENCE_ENDPOINTS.includes(operation.endpointId);
 }
 /** Captures the exact authenticated provider response privately. The digest is
  * evidence of receipt, not a USD cost or authorization to settle a reservation. */
 export async function captureProviderPollEvidence(input: { db: StateDatabase; store: ArtifactStore; accountId: string; operation: ProviderOperation; providerJobId: string; httpStatus: number; responseBytes: Uint8Array; assertLeaseActive?: () => void }): Promise<string> {
  const { operation, accountId } = input;
- if (!operation.dispatchNonce || !operation.providerJobId || operation.providerJobId !== input.providerJobId || !["kie.video", "kie.music"].includes(operation.provider) || !Number.isSafeInteger(input.httpStatus) || input.httpStatus < 100 || input.httpStatus > 599 || !(input.responseBytes instanceof Uint8Array) || input.responseBytes.byteLength < 1 || input.responseBytes.byteLength > 1024 * 1024) throw new StateConflict("invalid provider poll evidence");
+ if (!operation.dispatchNonce || !operation.providerJobId || operation.providerJobId !== input.providerJobId || !pollEvidenceEndpoint(operation) || !Number.isSafeInteger(input.httpStatus) || input.httpStatus < 100 || input.httpStatus > 599 || !(input.responseBytes instanceof Uint8Array) || input.responseBytes.byteLength < 1 || input.responseBytes.byteLength > 1024 * 1024) throw new StateConflict("invalid provider poll evidence");
  const artifacts = createOwnedArtifactStore({ accountId, state: input.db, store: input.store, source: { productionId: operation.productionId, unitId: operation.logicalStepId, operation: "provider-poll" } });
  input.assertLeaseActive?.();
  const artifact = await artifacts.put(input.responseBytes, "application/octet-stream");
  input.assertLeaseActive?.();
- const evidence: ProviderPollEvidence = { accountId, operationId: operation.id, productionId: operation.productionId, logicalStepId: operation.logicalStepId, provider: operation.provider, providerJobId: operation.providerJobId, dispatchNonce: operation.dispatchNonce, credentialRevision: operation.credentialRevision, httpStatus: input.httpStatus, responseDigest: artifact.digest };
+ const evidence: ProviderPollEvidence = { accountId, operationId: operation.id, productionId: operation.productionId, logicalStepId: operation.logicalStepId, provider: operation.provider, providerJobId: operation.providerJobId, dispatchNonce: operation.dispatchNonce, credentialRevision: operation.credentialRevision, httpStatus: input.httpStatus, responseDigest: artifact.digest, ...(operation.endpointId === undefined ? {} : { endpointId: operation.endpointId }) };
  const id = createHash("sha256").update(JSON.stringify(evidence)).digest("hex");
  const path = `hostedAccounts/${hostedAccountKey(accountId)}/providerPollEvidence/${id}`;
  await input.db.transaction(async tx => {
