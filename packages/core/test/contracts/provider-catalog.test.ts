@@ -151,4 +151,37 @@ describe("provider catalog entry: rejections written inline", () => {
     entry.operationClasses = ["shot-animation"];
     expectRejected(ID, entry, { instancePath: "/operationClasses/0", keyword: "enum" });
   });
+
+  const DECISION = "docs/decisions/0017-provider-routing-and-selection.md#D6";
+  const ownerDecision = (basis: string, decision: string = DECISION): Obj => ({ kind: "owner_decision", observedAt: "2026-11-12", basis, decision });
+
+  test("an owner_decision source is refused on any fact but commercialUse", () => {
+    const entry = clone(fixture(KIE));
+    asObject(entry.capabilities).startFrame = { value: true, source: ownerDecision("owner_accepted_terms_silent") };
+    expectRejected(ID, entry, { instancePath: "/capabilities/startFrame/source/kind", keyword: "enum" });
+  });
+
+  test("a published-terms owner decision without termsUrl and termsDigest is rejected", () => {
+    const entry = clone(fixture(KIE));
+    entry.licence = { commercialUse: { value: "allowed", source: ownerDecision("published_terms") } };
+    expectRejected(ID, entry, { instancePath: "/licence", keyword: "required" });
+  });
+
+  test("a published-terms owner decision with an address but no digest is rejected", () => {
+    const entry = clone(fixture(KIE));
+    entry.licence = { commercialUse: { value: "allowed", source: ownerDecision("published_terms") }, termsUrl: "https://cdn.openai.com/osa/openai-services-agreement.pdf" };
+    expectRejected(ID, entry, { instancePath: "/licence", keyword: "required" });
+  });
+
+  test("an owner decision on a basis outside the two decided bases is rejected", () => {
+    const entry = clone(fixture(KIE));
+    entry.licence = { commercialUse: { value: "allowed", source: ownerDecision("vendor_says") } };
+    expectRejected(ID, entry, { instancePath: "/licence/commercialUse/source/basis", keyword: "enum" });
+  });
+
+  test("an owner decision that names no decision record is rejected", () => {
+    const entry = clone(fixture(KIE));
+    entry.licence = { commercialUse: { value: "allowed", source: ownerDecision("owner_accepted_terms_silent", "a chat message") } };
+    expectRejected(ID, entry, { instancePath: "/licence/commercialUse/source/decision", keyword: "pattern" });
+  });
 });

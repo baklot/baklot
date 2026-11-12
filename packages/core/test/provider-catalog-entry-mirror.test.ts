@@ -74,4 +74,28 @@ describe("provider catalog entry mirror", () => {
     if (result.valid) throw new Error("unreachable");
     expect(result.failures).toEqual([{ field: "limits.durationSeconds.value", reason: "min must not be above max" }]);
   });
+
+  test("the mirror refuses an owner decision on any fact but commercialUse", () => {
+    const entry = clone(fixture(KIE));
+    asObject(entry.capabilities).startFrame = {
+      value: true,
+      source: { kind: "owner_decision", observedAt: "2026-11-12", basis: "owner_accepted_terms_silent", decision: "docs/decisions/0017-provider-routing-and-selection.md#D6" },
+    };
+    expect(validateCatalogEntry(entry).valid).toBe(false);
+  });
+
+  test("the mirror requires termsUrl and termsDigest when the owner decision rests on published terms", () => {
+    const entry = clone(fixture(KIE));
+    entry.licence = {
+      commercialUse: {
+        value: "allowed",
+        source: { kind: "owner_decision", observedAt: "2026-11-12", basis: "published_terms", decision: "docs/decisions/0017-provider-routing-and-selection.md#D6" },
+      },
+    };
+    const result = validateCatalogEntry(entry);
+    expect(result.valid).toBe(false);
+    if (result.valid) throw new Error("unreachable");
+    expect(result.failures.map((failure) => failure.field)).toContain("licence.termsUrl");
+    expect(result.failures.map((failure) => failure.field)).toContain("licence.termsDigest");
+  });
 });
