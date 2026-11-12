@@ -22,6 +22,10 @@ export type OperationAccounting =
  | {
   schema: 1;
   basis: "proven_not_submitted";
+ }
+ | {
+  schema: 1;
+  basis: "owner_write_off";
  };
 
 export interface VerifiedAccountingObservation {
@@ -29,7 +33,8 @@ export interface VerifiedAccountingObservation {
  | "metered_list_price"
  | "provider_billed"
  | "operator_invoice"
- | "proven_not_submitted";
+ | "proven_not_submitted"
+ | "owner_write_off";
  micros: number;
  evidenceDigest: string;
 }
@@ -56,6 +61,7 @@ export function isOperationAccounting(value: unknown): value is OperationAccount
    );
   }
   case "proven_not_submitted":
+  case "owner_write_off":
    return true;
   default:
    return false;
@@ -70,6 +76,8 @@ export function validateOperationAccounting(accounting: unknown): asserts accoun
 
 export interface AccountedOperationLike {
  state: string;
+ /** Reserved maximum. Checked only for an owner write-off, which must settle at exactly this amount. */
+ maximumMicros?: number;
  actualMicros: number | null;
  costEvidenceDigest: string | null;
  accounting?: OperationAccounting;
@@ -285,6 +293,34 @@ export function validateAccountedOperation(
    }
    break;
   }
+
+  case "owner_write_off": {
+   if (operation.state !== "settled") {
+    throw new StateConflict("owner_write_off accounting requires settled operation state");
+   }
+   if (operation.actualMicros === null || !Number.isSafeInteger(operation.actualMicros) || operation.actualMicros < 1) {
+    throw new StateConflict("owner_write_off accounting requires a positive safe integer actualMicros");
+   }
+   if (operation.maximumMicros !== undefined && operation.actualMicros !== operation.maximumMicros) {
+    throw new StateConflict("owner_write_off accounting requires actualMicros equal to the reserved maximum");
+   }
+   if (typeof operation.costEvidenceDigest !== "string" || operation.costEvidenceDigest.trim().length === 0) {
+    throw new StateConflict("owner_write_off accounting requires non-empty costEvidenceDigest");
+   }
+   if (reservation) {
+    if (
+     reservation.status !== "settled" ||
+     reservation.actualMicros !== operation.actualMicros ||
+     reservation.settlementEvidence !== operation.costEvidenceDigest
+    ) {
+     throw new StateConflict("reservation does not mirror owner_write_off operation");
+    }
+    if (reservation.accounting!.basis !== "owner_write_off") {
+     throw new StateConflict("reservation accounting does not mirror owner_write_off");
+    }
+   }
+   break;
+  }
  }
 }
 
@@ -377,6 +413,25 @@ export function computeAccountingTransition(
      nextEvidenceDigest: observation.evidenceDigest,
      nextState: "not_submitted",
      deltaUsed: 0,
+     releaseReservation: true,
+     breach: false,
+     provisionalDebitToCover: null,
+    };
+   }
+   if (observation.basis === "owner_write_off") {
+    if (observation.micros !== maximumMicros) {
+     throw new StateConflict("owner write-off must settle at the reserved maximum");
+    }
+    return {
+     isNoop: false,
+     nextAccounting: {
+      schema: 1,
+      basis: "owner_write_off",
+     },
+     nextActualMicros: maximumMicros,
+     nextEvidenceDigest: observation.evidenceDigest,
+     nextState: "settled",
+     deltaUsed: maximumMicros,
      releaseReservation: true,
      breach: false,
      provisionalDebitToCover: null,
@@ -500,6 +555,27 @@ export function computeAccountingTransition(
     };
    }
    throw new StateConflict("non-submission accounting conflict");
+  }
+
+  case "owner_write_off": {
+   if (
+    observation.basis === "owner_write_off" &&
+    observation.micros === existingActualMicros &&
+    observation.evidenceDigest === existingEvidenceDigest
+   ) {
+    return {
+     isNoop: true,
+     nextAccounting: existingAccounting,
+     nextActualMicros: existingActualMicros,
+     nextEvidenceDigest: existingEvidenceDigest!,
+     nextState: "settled",
+     deltaUsed: 0,
+     releaseReservation: false,
+     breach: false,
+     provisionalDebitToCover: null,
+    };
+   }
+   throw new StateConflict("owner write-off accounting conflict");
   }
  }
 }

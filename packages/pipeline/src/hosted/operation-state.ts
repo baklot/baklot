@@ -104,9 +104,11 @@ export interface TrustedQuote {
  requestDigest: string; quoteDigest: string; maximumMicros: number;
  /** Estimate is a reservation amount, not a guarantee of the final charge. */
  quoteKind?: "bounded" | "estimate";
- quoteSource?: "attested" | "provider_facts" | "provider_estimate" | "account_estimate";
+ quoteSource?: "attested" | "provider_quote" | "provider_facts" | "provider_estimate" | "account_estimate";
  /** Digest of the exact credential-free HTTP transport, prepared before quoting. */
  transportDigest?: string;
+ /** Studio operations name their exact endpoint, e.g. `atlas.video` or `oxen.video`. Outbox operations omit it and use `provider`. */
+ endpointId?: string;
  estimateConsent?: EstimateConsent;
  /** Studio admission only: the station whose budget the reservation also draws on. Absent on every other authority. */
  stationId?: string;
@@ -161,9 +163,11 @@ function disposition(operation: ProviderOperation): OperationDisposition {
   default: return "held";
  }
 }
+const endpointIdPattern = /^[a-z0-9]+(\.[a-z0-9-]+)+$/;
 function quoteValid(quote: TrustedQuote): void {
  required(quote.provider, "provider"); required(quote.model, "model"); required(quote.requestDigest, "request digest"); required(quote.quoteDigest, "quote digest");
- if (!Number.isSafeInteger(quote.credentialRevision) || quote.credentialRevision < 1 || !Number.isSafeInteger(quote.maximumMicros) || quote.maximumMicros < 1 || (quote.quoteKind !== undefined && quote.quoteKind !== "bounded" && quote.quoteKind !== "estimate")) throw new StateConflict("invalid trusted quote");
+ if (quote.endpointId !== undefined && (typeof quote.endpointId !== "string" || !endpointIdPattern.test(quote.endpointId))) throw new StateConflict("invalid trusted quote");
+ if (quote.quoteSource !== undefined && !["attested", "provider_quote", "provider_facts", "provider_estimate", "account_estimate"].includes(quote.quoteSource)) throw new StateConflict("invalid trusted quote");
  if (quote.stationId !== undefined && (typeof quote.stationId !== "string" || !/^[a-z][a-z0-9-]{0,63}$/.test(quote.stationId))) throw new StateConflict("invalid trusted quote");
 }
 
@@ -369,12 +373,15 @@ export class OperationRepository {
    let url: URL;
    try { url = new URL(transport.url); } catch { throw new StateConflict("invalid poll URL"); }
    const emptyBody = createHash("sha256").update("").digest("hex");
-   const kie = (operation.provider === "kie.video" || operation.provider === "kie.music") && url.host === "api.kie.ai" && url.pathname === "/api/v1/jobs/recordInfo" && [...url.searchParams.keys()].length === 1 && url.searchParams.get("taskId") === operation.providerJobId;
+   const endpoint = operation.endpointId ?? operation.provider;
+   const kie = (endpoint === "kie.video" || endpoint === "kie.music") && url.host === "api.kie.ai" && url.pathname === "/api/v1/jobs/recordInfo" && [...url.searchParams.keys()].length === 1 && url.searchParams.get("taskId") === operation.providerJobId;
    const parts = operation.model.split("/");
    const falRoot = parts.length >= 2 && parts.slice(0, 2).every((part) => /^[a-zA-Z0-9_-]+$/.test(part)) ? `/${parts[0]}/${parts[1]}/requests/${operation.providerJobId}` : "";
    const fal = operation.provider === "fal.video" && url.host === "queue.fal.run" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(operation.providerJobId) && !url.search && (url.pathname === falRoot || url.pathname === `${falRoot}/status`);
-   const atlas = operation.provider === "atlas.video" && url.host === "api.atlascloud.ai" && /^[a-zA-Z0-9_-]{1,500}$/.test(operation.providerJobId) && !url.search && url.pathname === `/api/v1/model/prediction/${operation.providerJobId}`;
-   if ((!kie && !fal && !atlas) || transport.endpointId !== operation.provider || transport.method !== "GET" || transport.bodyDigest !== emptyBody || url.protocol !== "https:" || url.username || url.password || url.hash) throw new StateConflict("poll transport binding conflict");
+   const atlas = (endpoint === "atlas.video" || endpoint === "atlas.image" || endpoint === "atlas.audio") && url.host === "api.atlascloud.ai" && /^[a-zA-Z0-9_-]{1,500}$/.test(operation.providerJobId) && !url.search && url.pathname === `/api/v1/model/prediction/${operation.providerJobId}`;
+   const oxen = endpoint === "oxen.video" && url.host === "hub.oxen.ai" && /^[A-Za-z0-9_-]+$/.test(operation.providerJobId) && !url.search && url.pathname === `/api/ai/queue/${operation.providerJobId}`;
+   const expectedTransport = endpoint === "oxen.video" ? "oxen.video.poll" : endpoint;
+   if ((!kie && !fal && !atlas && !oxen) || transport.endpointId !== expectedTransport || transport.method !== "GET" || transport.bodyDigest !== emptyBody || url.protocol !== "https:" || url.username || url.password || url.hash) throw new StateConflict("poll transport binding conflict");
    await this.options.authority.dispatch(tx, { ...context, operation, phase: "poll" });
   });
  }
@@ -506,6 +513,30 @@ export class OperationRepository {
     costEvidenceDigest: reservation.settlementEvidence,
     actualMicros: reservation.actualMicros,
     state: "not_submitted",
+    ...(reservation.accounting ? { accounting: reservation.accounting } : {}),
+   } satisfies ProviderOperation);
+   transition();
+  });
+ }
+ /** Owner write-off of an operation whose cost is unknowable: it settles at its reserved maximum, so the
+  * account, production and station never underpay. `states` is the caller's list of states it may write off
+  * from. The guard runs first, inside the same transaction. The budget breach flag is never changed. */
+ async writeOffOperation(request: { operationId: string; evidenceDigest: string; states: readonly ProviderOperation["state"][]; guard?: (tx: StateTransaction, operation: ProviderOperation) => Promise<void> }): Promise<void> {
+  required(request.evidenceDigest, "owner write-off evidence digest");
+  const path = hostedOperationPath(this.accountId, request.operationId);
+  await this.db.transaction(async (tx) => {
+   const operation = await tx.get<ProviderOperation>(path);
+   if (!operation) throw new StateConflict("operation not found");
+   if (request.guard) await request.guard(tx, operation);
+   if (!request.states.includes(operation.state)) throw new StateConflict("operation cannot be written off from its state");
+   const transition = await prepareOperationIndexTransition(tx, this.accountId, operation, "settled");
+   const observation: VerifiedAccountingObservation = { basis: "owner_write_off", micros: operation.maximumMicros, evidenceDigest: request.evidenceDigest };
+   const reservation = await this.budget.accountInTransaction(tx, operation.id, observation, operation);
+   tx.set(path, {
+    ...operation,
+    state: "settled",
+    costEvidenceDigest: reservation.settlementEvidence,
+    actualMicros: reservation.actualMicros,
     ...(reservation.accounting ? { accounting: reservation.accounting } : {}),
    } satisfies ProviderOperation);
    transition();
