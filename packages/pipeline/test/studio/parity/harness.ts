@@ -15,13 +15,14 @@ import type { EngineGate } from "../../../../core/src/studio/common.ts";
 import {
   declareArtifact,
   declareGate,
-  selectorsDeclaring,
+  indexDeclaration,
+  type DeclarationIndex,
   type Declaration,
   type OracleCompileMap,
   type OracleGraph,
   type OracleInput,
 } from "./oracle.ts";
-import { applyMutation, planMutations, type ParityFixture, type Unperturbable } from "./perturb.ts";
+import { applyMutation, planMutations, type MutationPlan, type ParityFixture, type Unperturbable } from "./perturb.ts";
 import { withQualified, type ProduceContext } from "./produce-state.ts";
 
 const GRAPH_FILE = new URL("../../../../../contracts/studio-dependency-graph.json", import.meta.url);
@@ -70,7 +71,46 @@ export type ParityRun = {
 export type RunOptions = {
   /** Restricts the perturbed leaves to these artifact types or artifact ids, plus "policy", "release" and "media". Undefined perturbs all. */
   readonly groups?: readonly string[];
+  /**
+   * Takes one of `count` contiguous slices of the plan of `groups`, in plan order. Slices of one plan partition it, so the
+   * slices of a group together perturb exactly what the group does. Undefined takes the whole plan.
+   */
+  readonly slice?: { readonly index: number; readonly count: number };
 };
+
+type PlanEntry = { readonly policy: ParityFixture["policy"]; readonly release: ParityFixture["release"]; readonly plans: Map<string, MutationPlan> };
+/** The planned mutations per fixture artifact list and group selection: slices of one group plan it once, not once per slice. */
+const plansByArtifacts = new WeakMap<ParityFixture["artifacts"], PlanEntry>();
+
+function groupPlanOf(fixture: ParityFixture, groups: readonly string[] | undefined): MutationPlan {
+  let entry = plansByArtifacts.get(fixture.artifacts);
+  if (entry === undefined || entry.policy !== fixture.policy || entry.release !== fixture.release) {
+    entry = { policy: fixture.policy, release: fixture.release, plans: new Map() };
+    plansByArtifacts.set(fixture.artifacts, entry);
+  }
+  const key = `${fixture.sampled ? "sampled" : "full"}|${groups === undefined ? "*" : groups.join(",")}`;
+  const held = entry.plans.get(key);
+  if (held !== undefined) return held;
+  const plan = planMutations(fixture, groups === undefined ? undefined : [...groups]);
+  entry.plans.set(key, plan);
+  return plan;
+}
+
+/**
+ * The mutations one run perturbs (see RunOptions). The unperturbable leaves of the groups are reported by slice 0 only, so
+ * merging the slices of a group does not repeat them.
+ */
+export function planForRun(fixture: ParityFixture, options: RunOptions = {}): MutationPlan {
+  const plan = groupPlanOf(fixture, options.groups);
+  if (options.slice === undefined) return plan;
+  const { index, count } = options.slice;
+  if (!Number.isInteger(index) || !Number.isInteger(count) || count < 1 || index < 0 || index >= count) throw new Error(`parity: slice ${index} of ${count} is not a slice`);
+  const total = plan.mutations.length;
+  return {
+    mutations: plan.mutations.slice(Math.floor((index * total) / count), Math.floor(((index + 1) * total) / count)),
+    unperturbable: index === 0 ? plan.unperturbable : [],
+  };
+}
 
 type Slots = Readonly<Record<string, string>>;
 type Outcome = { readonly ok: true; readonly slots: Slots } | { readonly ok: false; readonly reasons: readonly string[] };
@@ -78,8 +118,32 @@ type Target = { readonly label: string; readonly declaration: Declaration; reado
 
 const GATE_SLOTS = ["artifactDigest", "inputDigest", "rubricDigest", "configDigest", "controlDigest", "implementationDigest"] as const;
 
-/** Runs the parity proof for one fixture against one binding function. */
-export function runParity(fixture: ParityFixture, bindingFn: BindingFn = studioGateBinding, artifactFn: ArtifactFn = studioArtifactInputDigest, options: RunOptions = {}): ParityRun {
+type Prepared = {
+  readonly checks: readonly { readonly target: Target; readonly index: DeclarationIndex }[];
+  readonly baseline: ReadonlyMap<string, Outcome>;
+};
+type PreparedEntry = {
+  readonly productionId: string;
+  readonly policy: ParityFixture["policy"];
+  readonly release: ParityFixture["release"];
+  readonly produce: ParityFixture["produce"];
+  readonly bindingFn: BindingFn;
+  readonly artifactFn: ArtifactFn;
+  readonly prepared: Prepared;
+};
+
+/**
+ * The per-fixture work every run of one fixture shares: the oracle's declarations, the engine's baseline, and each target's
+ * declaration index. A split parity suite runs the same fixture in many tests, so this is built once per fixture and binding
+ * function, and reused by every run of it. Keyed by the artifact list, then checked against the other inputs it was built from.
+ */
+const preparedByArtifacts = new WeakMap<ParityFixture["artifacts"], PreparedEntry>();
+
+function preparedFor(fixture: ParityFixture, bindingFn: BindingFn, artifactFn: ArtifactFn): Prepared {
+  const held = preparedByArtifacts.get(fixture.artifacts);
+  if (held !== undefined && held.productionId === fixture.productionId && held.policy === fixture.policy && held.release === fixture.release && held.produce === fixture.produce && held.bindingFn === bindingFn && held.artifactFn === artifactFn) {
+    return held.prepared;
+  }
   const oracleInput: OracleInput = {
     graph: ORACLE_GRAPH,
     compileMap: ORACLE_COMPILE_MAP,
@@ -89,17 +153,23 @@ export function runParity(fixture: ParityFixture, bindingFn: BindingFn = studioG
   };
   const baseState = buildStudioBindingState({ productionId: fixture.productionId, artifacts: fixture.artifacts, policy: fixture.policy, release: fixture.release });
   const targets = targetsFor(fixture, oracleInput, bindingFn, artifactFn);
-
   const baseline = new Map<string, Outcome>();
   for (const target of targets) {
     const outcome = target.evaluate(baseState);
     if (!outcome.ok) throw new Error(`parity baseline does not bind ${target.label}: ${outcome.reasons.join("; ")}`);
     baseline.set(target.label, outcome);
   }
+  const prepared: Prepared = { checks: targets.map((target) => ({ target, index: indexDeclaration(target.declaration) })), baseline };
+  preparedByArtifacts.set(fixture.artifacts, { productionId: fixture.productionId, policy: fixture.policy, release: fixture.release, produce: fixture.produce, bindingFn, artifactFn, prepared });
+  return prepared;
+}
 
-  const plan = planMutations(fixture, options.groups);
+/** Runs the parity proof for one fixture against one binding function. */
+export function runParity(fixture: ParityFixture, bindingFn: BindingFn = studioGateBinding, artifactFn: ArtifactFn = studioArtifactInputDigest, options: RunOptions = {}): ParityRun {
+  const { checks, baseline } = preparedFor(fixture, bindingFn, artifactFn);
+  const plan = planForRun(fixture, options);
   const coverage = new Map<string, { target: string; selector: string; entries: number; movedBy: number }>();
-  for (const target of targets) {
+  for (const { target } of checks) {
     for (const selector of target.declaration.selectors) {
       coverage.set(`${target.label}\u0000${selector.name}`, { target: target.label, selector: selector.name, entries: selector.entries.length, movedBy: 0 });
     }
@@ -109,11 +179,11 @@ export function runParity(fixture: ParityFixture, bindingFn: BindingFn = studioG
   for (const mutation of plan.mutations) {
     const next = applyMutation(fixture, mutation);
     const state = buildStudioBindingState({ productionId: fixture.productionId, artifacts: next.artifacts, policy: next.policy, release: next.release });
-    for (const target of targets) {
+    for (const { target, index } of checks) {
       const before = baseline.get(target.label);
       if (before === undefined) throw new Error(`parity: no baseline for ${target.label}`);
       const { moved, changed } = compareOutcomes(before, target.evaluate(state));
-      const names = selectorsDeclaring(target.declaration, mutation.artifact, mutation.pointer);
+      const names = index.namesFor(mutation.artifact, mutation.pointer);
       if (moved) {
         for (const name of names) {
           const entry = coverage.get(`${target.label}\u0000${name}`);

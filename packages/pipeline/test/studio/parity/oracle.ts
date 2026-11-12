@@ -157,6 +157,29 @@ export function selectorsDeclaring(declaration: Declaration, artifact: string, p
     .map((selector) => selector.name);
 }
 
+/**
+ * The same answer as selectorsDeclaring, from an index built once per declaration: the entries of each artifact, with the
+ * index of their selector. A parity run asks this for every mutation and every target, so the scan is not repeated.
+ */
+export type DeclarationIndex = { readonly namesFor: (artifact: string, pointer: string) => string[] };
+export function indexDeclaration(declaration: Declaration): DeclarationIndex {
+  const byArtifact = new Map<string, { readonly selector: number; readonly pointer: string }[]>();
+  declaration.selectors.forEach((selector, selectorIndex) => {
+    for (const entry of selector.entries) {
+      const items = byArtifact.get(entry.artifact) ?? [];
+      items.push({ selector: selectorIndex, pointer: entry.pointer });
+      byArtifact.set(entry.artifact, items);
+    }
+  });
+  return {
+    namesFor: (artifact, pointer) => {
+      const hits = new Set<number>();
+      for (const item of byArtifact.get(artifact) ?? []) if (covers(item.pointer, pointer)) hits.add(item.selector);
+      return [...hits].sort((a, b) => a - b).map((selectorIndex) => declaration.selectors[selectorIndex]?.name ?? "");
+    },
+  };
+}
+
 function covers(declaredPointer: string, leafPointer: string): boolean {
   if (declaredPointer === "") return true;
   return leafPointer === declaredPointer || leafPointer.startsWith(`${declaredPointer}/`);
