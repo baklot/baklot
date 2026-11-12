@@ -19,7 +19,7 @@ import { OPERATION_CLASS_IDS, type OperationClass } from "../../../../core/src/o
 import { accountBudgetPath, BudgetRepository, productionBudgetPath, reservationPath, stationBudgetPath, type Budget, type BudgetTarget, type Reservation } from "../budget-state.ts";
 import { operationClassSettingsPath, readOperationClassSettingsInTransaction } from "../operation-class-settings.ts";
 import { hostedOperationPath, OperationRepository, type OperationAuthority, type ProviderOperation } from "../operation-state.ts";
-import { hostedAccountKey, hostedProductionPath, StateConflict, type Json, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
+import { hostedAccountKey, hostedActionPath, hostedProductionPath, StateConflict, type Action, type ActionStatus, type Json, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { canonicalStateJson } from "../state-values.ts";
 import { studioDigest, type StudioAccountAuthority, type StudioAssertionVerifier } from "./contract.ts";
 import { nowOf, type StudioClockOptions } from "./controller-core.ts";
@@ -116,8 +116,11 @@ export interface OwnerOperationState {
  readonly state: ProviderOperation["state"];
  readonly dispatchNonce: string | null;
  readonly maximumMicros: number;
- readonly actualMicros: number | null;
+ /** What the operation settled at: its actual cost, or a metered settlement's provisional list price. Null until it settles. */
+ readonly settledMicros: number | null;
  readonly stationId: string | null;
+ /** The status of the action that admitted the operation; null when that action is absent. */
+ readonly parentActionStatus: ActionStatus | null;
 }
 
 /** The state of one entry of a set_limit list: a budget's figures and its production, or a class cap and its settings revision. */
@@ -190,17 +193,26 @@ async function readBudget(tx: StateTransaction, accountId: string, target: Budge
  return { revision: budget.revision ?? 0, limitMicros: budget.limitMicros, spentMicros: budget.spentMicros, reservedMicros: budget.reservedMicros, breached: budget.breached };
 }
 
+/** What an operation settled at: its actual cost, or the provisional list price of a metered settlement (null until settled). */
+function settledMicrosOf(operation: ProviderOperation, reservation: Reservation | null): number | null {
+ if (operation.actualMicros !== null) return operation.actualMicros;
+ const accounting = reservation?.accounting ?? operation.accounting;
+ return accounting?.basis === "metered_list_price" ? accounting.provisionalMicros : null;
+}
+
 async function readOperation(tx: StateTransaction, accountId: string, operationId: string): Promise<OwnerOperationState | null> {
  const operation = await tx.get<ProviderOperation>(hostedOperationPath(accountId, operationId));
  if (operation === null) return null;
  const reservation = await tx.get<Reservation>(reservationPath(accountId, operationId));
+ const action = await tx.get<Action>(hostedActionPath(accountId, operation.parentActionId));
  return {
   productionId: operation.productionId,
   state: operation.state,
   dispatchNonce: operation.dispatchNonce,
   maximumMicros: operation.maximumMicros,
-  actualMicros: operation.actualMicros,
+  settledMicros: settledMicrosOf(operation, reservation),
   stationId: reservation?.stationId ?? null,
+  parentActionStatus: action?.status ?? null,
  };
 }
 
@@ -248,7 +260,7 @@ async function validateAct(act: OwnerAct, bound: OwnerBound): Promise<void> {
  if (act.kind === "write_off" && bound.kind === "write_off") {
   if (bound.operation === null) refuse("not_found", "no operation has that id");
   if (!bound.studio) refuse("invalid_payload", "an outbox-v2 operation cannot be written off");
-  if (!WRITE_OFF_STATES.includes(bound.operation.state)) refuse("invalid_payload", `an operation in state ${bound.operation.state} cannot be written off`);
+  if (bound.operation.parentActionStatus === "pending" || bound.operation.parentActionStatus === "running") refuse("invalid_payload", "the generation action that admitted this operation is still outstanding; it can be written off once that action finishes");
   return;
  }
  if (act.kind === "clear_breach" && bound.kind === "clear_breach") {
@@ -263,7 +275,7 @@ async function validateAct(act: OwnerAct, bound: OwnerBound): Promise<void> {
   for (const [index, id] of act.evidence.operationIds.entries()) {
    const operation = bound.evidence[index] ?? null;
    if (operation === null) refuse("invalid_payload", `evidence operation ${id} does not exist`);
-   if (operation.state !== "settled" || operation.actualMicros === null || operation.actualMicros <= operation.maximumMicros) refuse("invalid_payload", `evidence operation ${id} does not exceed its maximum`);
+   if (operation.state !== "settled" || operation.settledMicros === null || operation.settledMicros <= operation.maximumMicros) refuse("invalid_payload", `evidence operation ${id} does not exceed its maximum`);
    if (!inScope(operation, act.target)) refuse("invalid_payload", `evidence operation ${id} is outside the budget`);
   }
   return;

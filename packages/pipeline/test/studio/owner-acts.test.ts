@@ -1,11 +1,17 @@
+import { createHash } from "node:crypto";
 import { describe, expect, test } from "bun:test";
+import type { ArtifactDigest } from "../../../core/src/domain.ts";
+import type { ArtifactStore, StoredArtifact } from "../../../core/src/ports.ts";
 import type { Principal } from "../../../core/src/studio/common.ts";
-import { accountBudgetPath, BudgetRepository, productionBudgetPath, stationBudgetPath, type Budget, type BudgetTarget } from "../../src/hosted/budget-state.ts";
+import { accountBudgetPath, BudgetRepository, productionBudgetPath, reservationPath, stationBudgetPath, type Budget, type BudgetTarget, type Reservation } from "../../src/hosted/budget-state.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
+import { captureProviderPollEvidence } from "../../src/hosted/provider-poll-evidence.ts";
+import { prepareOperationIndexAppend, readActionOperationIndexInTransaction, type ActionOperationIndex, type IndexedOperationState } from "../../src/hosted/operation-index.ts";
 import { operationClassSettingsPath } from "../../src/hosted/operation-class-settings.ts";
-import { emptyActionOperationIndex, hostedActionOperationIndexPath, OperationRepository, type DispatchPermit, type TrustedQuote } from "../../src/hosted/operation-state.ts";
-import { ProductionRepository, type Json, type Lease } from "../../src/hosted/production-state.ts";
+import { emptyActionOperationIndex, hostedActionOperationIndexPath, hostedOperationPath, OperationRepository, type DispatchPermit, type ProviderOperation, type TrustedQuote } from "../../src/hosted/operation-state.ts";
+import { hostedActionPath, hostedProductionPath, ProductionRepository, type Action, type ActionStatus, type Json, type Lease, type StateDatabase } from "../../src/hosted/production-state.ts";
 import type { StudioAccountAuthority, StudioAssertionVerifier } from "../../src/hosted/studio/contract.ts";
+import { recordStudioPollEvidence, settleStudioOperation, type StudioSettlementOptions } from "../../src/hosted/studio/settlement.ts";
 import { STUDIO_ADMISSION, STUDIO_STATE_FORMAT } from "../../src/hosted/studio/kind.ts";
 import {
   ownerActConsumedPath,
@@ -90,6 +96,8 @@ async function dispatching(s: Fixture, logicalStepId: string): Promise<{ id: str
 async function unknown(s: Fixture, logicalStepId = "shot"): Promise<string> {
   const { id, permit } = await dispatching(s, logicalStepId);
   await s.operations.markUnknown(permit);
+  // dispatchedUnresolved finishes the dispatching action as failed (generation.ts), so the owner writes off after it finishes.
+  await setActionStatus(s, "failed");
   return id;
 }
 
@@ -166,6 +174,8 @@ describe("owner acts: write-off", () => {
       expect(budget?.reservedMicros).toBe(0);
       expect(budget?.breached).toBe(false);
     }
+    // The lease still names this action; a fresh claim would be the real route to the next enqueue, and the fixture keeps this one.
+    await setActionStatus(s, "running");
     const next = await beginNext(s, "shot-2");
     expect(next.operation.state).toBe("reserved");
     expect((await s.budget.getStationBudget("film", "shot-1"))?.reservedMicros).toBe(60);
@@ -225,6 +235,7 @@ describe("owner acts: write-off", () => {
   test("an operation acknowledged after the challenge was prepared writes nothing: it refuses as moved", async () => {
     const s = await fixture(true);
     const { id, permit } = await dispatching(s, "shot");
+    await setActionStatus(s, "failed");
     const prepared = await prepareOwnerAct(s.db, ACCOUNT, { actor: OWNER, act: { kind: "write_off", operationId: id } }, ownerOptions(s));
     await s.operations.recordAcknowledgement(permit, "job-1", "ack");
     const before = await snapshot(s, id);
@@ -340,5 +351,225 @@ describe("owner acts: record identity", () => {
     expect(record).toMatchObject({ format: "owner-act-v1", kind: "write_off", actor: OWNER, credentialId: "owner-passkey-1", challengeId: prepared.challengeId });
     expect(await s.db.get(ownerActPath(ACCOUNT, ownerActId(prepared.challengeId)))).toEqual(JSON.parse(JSON.stringify(record)));
     expect(await s.db.get(ownerActConsumedPath(ACCOUNT, prepared.challengeId))).toEqual({ consumedAt: 1_000_000, credentialId: "owner-passkey-1", actId: ownerActId(prepared.challengeId) });
+  });
+});
+
+/** Sets the status of the generation action the owner-act fixture admitted its operations under. */
+async function setActionStatus(s: Fixture, status: ActionStatus): Promise<void> {
+  await s.db.transaction(async (tx) => {
+    const action = await tx.get<Action>(hostedActionPath(ACCOUNT, "action"));
+    if (action === null) throw new Error("missing action");
+    tx.set(hostedActionPath(ACCOUNT, "action"), { ...action, status });
+  });
+}
+
+describe("owner acts: write-off while the generation action is outstanding", () => {
+  test("an acknowledged operation whose generation action is pending or running is refused at prepare and writes nothing", async () => {
+    const s = await fixture(true);
+    const { id, permit } = await dispatching(s, "shot");
+    await s.operations.recordAcknowledgement(permit, "job-1", "ack");
+    const before = await snapshot(s, id);
+    expect(await refusal(prepareOwnerAct(s.db, ACCOUNT, { actor: OWNER, act: { kind: "write_off", operationId: id } }, ownerOptions(s)))).toBe("invalid_payload");
+    expect(await snapshot(s, id)).toEqual(before);
+
+    await setActionStatus(s, "pending");
+    expect(await refusal(prepareOwnerAct(s.db, ACCOUNT, { actor: OWNER, act: { kind: "write_off", operationId: id } }, ownerOptions(s)))).toBe("invalid_payload");
+    expect(await snapshot(s, id)).toEqual(before);
+    expect((await s.operations.getOperation(id))?.state).toBe("acknowledged");
+  });
+
+  test("an acknowledged operation whose vendor-failure action has finished can be written off", async () => {
+    const s = await fixture(true);
+    const { id, permit } = await dispatching(s, "shot");
+    await s.operations.recordAcknowledgement(permit, "job-1", "ack");
+    await setActionStatus(s, "failed");
+    const prepared = await prepareOwnerAct(s.db, ACCOUNT, { actor: OWNER, act: { kind: "write_off", operationId: id } }, ownerOptions(s));
+    await recordFor(s, prepared.challengeId);
+    expect((await s.operations.getOperation(id))?.state).toBe("settled");
+    for (const budget of await budgetsOf(s)) expect(budget?.reservedMicros).toBe(0);
+  });
+
+  test("an action that moves back to pending after the challenge was prepared writes nothing: the record refuses as moved", async () => {
+    const s = await fixture(true);
+    const { id, permit } = await dispatching(s, "shot");
+    await s.operations.recordAcknowledgement(permit, "job-1", "ack");
+    await setActionStatus(s, "failed");
+    const prepared = await prepareOwnerAct(s.db, ACCOUNT, { actor: OWNER, act: { kind: "write_off", operationId: id } }, ownerOptions(s));
+    await setActionStatus(s, "pending");
+    const before = await snapshot(s, id);
+    expect(await refusal(recordFor(s, prepared.challengeId))).toBe("moved");
+    expect(await snapshot(s, id)).toEqual(before);
+    expect(await s.db.get(ownerActConsumedPath(ACCOUNT, prepared.challengeId))).toBeNull();
+  });
+});
+
+const METERED_ACCOUNT = "metered-account";
+const METERED_PRODUCTION = "metered-production";
+const METERED_STATION = "takes";
+const METERED_OWNER: Principal = { kind: "person", accountId: METERED_ACCOUNT };
+const METERED_CLOCK = Date.UTC(2026, 10, 12, 9, 0, 0);
+const METERED_NONCE = "dispatch-nonce-1";
+const METERED_ADDRESS = { accountId: METERED_ACCOUNT, productionId: METERED_PRODUCTION };
+const ATLAS_MODEL = "kwaivgi/kling-v3.0-pro/image-to-video";
+const TAKE_BYTES = new TextEncoder().encode("studio-take-bytes-for-overrun");
+
+class MeteredArtifacts implements ArtifactStore {
+  private readonly blobs = new Map<string, Uint8Array>();
+
+  async put(source: Uint8Array | string, mediaType: string): Promise<StoredArtifact> {
+    const bytes = typeof source === "string" ? new TextEncoder().encode(source) : source;
+    const digest = `sha256:${createHash("sha256").update(bytes).digest("hex")}` as ArtifactDigest;
+    this.blobs.set(digest, bytes);
+    return { digest, mediaType, bytes: bytes.byteLength, path: `memory:${digest}` };
+  }
+
+  async get(digest: ArtifactDigest): Promise<StoredArtifact | null> {
+    const bytes = this.blobs.get(digest);
+    return bytes === undefined ? null : { digest, mediaType: "application/octet-stream", bytes: bytes.byteLength, path: `memory:${digest}` };
+  }
+
+  async verify(digest: ArtifactDigest): Promise<boolean> {
+    const bytes = this.blobs.get(digest);
+    return bytes !== undefined && `sha256:${createHash("sha256").update(bytes).digest("hex")}` === digest;
+  }
+
+  async read(digest: string): Promise<Uint8Array> {
+    const bytes = this.blobs.get(digest);
+    if (bytes === undefined) throw new Error(`no bytes for ${digest}`);
+    return bytes;
+  }
+}
+
+/** An Atlas take admitted under a studio production with its account, production and takes budgets of 2 000 000. */
+async function meteredWorld(db: StateDatabase): Promise<BudgetRepository> {
+  await db.transaction(async (tx) => {
+    tx.create(hostedProductionPath(METERED_ACCOUNT, METERED_PRODUCTION), { id: METERED_PRODUCTION, revision: 1, status: "active", state: { hostedAdmission: STUDIO_ADMISSION }, updatedAtMs: METERED_CLOCK } as unknown as Json);
+  });
+  const budget = new BudgetRepository(db, METERED_ACCOUNT);
+  await budget.createAccountBudget(2_000_000);
+  await budget.createProductionBudget(METERED_PRODUCTION, 2_000_000);
+  await budget.createStationBudget(METERED_PRODUCTION, METERED_STATION, 2_000_000);
+  return budget;
+}
+
+function atlasOperation(name: string, maximumMicros: number, state: IndexedOperationState, jobId: string | null): ProviderOperation {
+  const id = `operation-${createHash("sha256").update(name).digest("hex")}`;
+  return {
+    id,
+    productionId: METERED_PRODUCTION,
+    parentActionId: `action-${id}`,
+    logicalStepId: `take/${name}`,
+    inputBindingDigest: `sha256:${"b".repeat(64)}`,
+    state,
+    dispatchNonce: METERED_NONCE,
+    providerJobId: jobId,
+    acknowledgementDigest: jobId === null ? null : `sha256:${"a".repeat(64)}`,
+    resultDigest: null,
+    costEvidenceDigest: null,
+    actualMicros: null,
+    provider: "atlasCloud",
+    model: ATLAS_MODEL,
+    endpointId: "atlas.video",
+    credentialRevision: 1,
+    requestDigest: `sha256:${"c".repeat(64)}`,
+    quoteDigest: `sha256:${"d".repeat(64)}`,
+    quoteKind: "bounded",
+    quoteSource: "attested",
+    transportDigest: `sha256:${"e".repeat(64)}`,
+    maximumMicros,
+    dispatchConsumed: true,
+    createdAtMs: METERED_CLOCK,
+    accounting: { schema: 1, basis: "pending" },
+  } as unknown as ProviderOperation;
+}
+
+/** Admits an operation as admission does: its reservation under the takes station and its membership in its parent action's index. */
+async function admitMetered(db: StateDatabase, budget: BudgetRepository, operation: ProviderOperation): Promise<void> {
+  await db.transaction(async (tx) => {
+    const current = await tx.get<ActionOperationIndex>(hostedActionOperationIndexPath(METERED_ACCOUNT, operation.parentActionId));
+    if (current === null) tx.create(hostedActionOperationIndexPath(METERED_ACCOUNT, operation.parentActionId), emptyActionOperationIndex(METERED_PRODUCTION, operation.parentActionId));
+  });
+  await db.transaction(async (tx) => {
+    const head = await readActionOperationIndexInTransaction(tx, METERED_ACCOUNT, METERED_PRODUCTION, operation.parentActionId);
+    const append = await prepareOperationIndexAppend(tx, METERED_ACCOUNT, head, operation.id);
+    await budget.reserveInTransaction(tx, METERED_PRODUCTION, operation.id, operation.maximumMicros, { stationId: METERED_STATION });
+    tx.create(hostedOperationPath(METERED_ACCOUNT, operation.id), { ...operation, indexOrdinal: append.ordinal });
+    append.commit();
+  });
+  await db.transaction(async (tx) => {
+    const head = await readActionOperationIndexInTransaction(tx, METERED_ACCOUNT, METERED_PRODUCTION, operation.parentActionId);
+    const stateCounts = { reserved: 0, dispatching: 0, acknowledged: 0, result_ready: 0, settled: 0, unknown: 0, not_submitted: 0 };
+    stateCounts[operation.state] = head.count;
+    tx.set(hostedActionOperationIndexPath(METERED_ACCOUNT, operation.parentActionId), { ...head, stateCounts });
+  });
+}
+
+/** Captures the completed Atlas poll through the real capture, then records the result pending its cost. */
+async function completeMeteredPoll(db: StateDatabase, store: MeteredArtifacts, operation: ProviderOperation, price: number): Promise<void> {
+  const response = { code: 200, msg: "success", data: { id: "atlas-pred-1", status: "completed", outputs: ["https://atlas-media.example/out.mp4"], price } };
+  const responseBytes = new TextEncoder().encode(JSON.stringify(response));
+  const pollDigest = await captureProviderPollEvidence({ db, store, accountId: METERED_ACCOUNT, operation, providerJobId: operation.providerJobId!, httpStatus: 200, responseBytes });
+  await db.transaction((tx) => recordStudioPollEvidence(tx, METERED_ACCOUNT, operation.id, pollDigest));
+  const resultDigest = (await store.put(TAKE_BYTES, "video/mp4")).digest;
+  const operations = new OperationRepository(db, METERED_ACCOUNT, {
+    maxClockSkewMs: 0,
+    clock: () => METERED_CLOCK,
+    authority: {
+      quote: async () => { throw new Error("metered test does not quote"); },
+      dispatch: async () => { throw new Error("metered test does not dispatch"); },
+      cost: async () => { throw new Error("metered test settles through the studio verifier"); },
+    },
+  });
+  await operations.recordResultPendingCost({ operationId: operation.id, nonce: METERED_NONCE }, resultDigest);
+}
+
+function meteredSettlementOptions(store: MeteredArtifacts): StudioSettlementOptions {
+  return { store, readBytes: (digest) => store.read(digest), resolveCredential: async () => null, clock: () => METERED_CLOCK };
+}
+
+describe("owner acts: clear breach after a metered overrun", () => {
+  test("a metered settlement 600 000 over its 530 000 reservation breaches all three budgets; clear_breach naming that operation with covering limits clears them, and the next reservation is admitted", async () => {
+    const db = new MemoryStateDatabase();
+    const store = new MeteredArtifacts();
+    const budget = await meteredWorld(db);
+    const op = atlasOperation("overrun-take", 530_000, "acknowledged", "atlas-pred-1");
+    await admitMetered(db, budget, op);
+    await completeMeteredPoll(db, store, op, 0.6);
+    expect(await settleStudioOperation(db, METERED_ADDRESS, op.id, meteredSettlementOptions(store))).toMatchObject({ status: "settled", basis: "metered_list_price", micros: 600_000 });
+    expect(await budget.getAccountBudget()).toMatchObject({ breached: true, spentMicros: 600_000, reservedMicros: 0 });
+
+    const scopes: BudgetTarget[] = [
+      { kind: "account" },
+      { kind: "production", productionId: METERED_PRODUCTION },
+      { kind: "station", productionId: METERED_PRODUCTION, stationId: METERED_STATION },
+    ];
+    for (const target of scopes) {
+      const prepared = await prepareOwnerAct(db, METERED_ACCOUNT, { actor: METERED_OWNER, act: { kind: "clear_breach", target, limitMicros: 2_000_000, evidence: { kind: "settled_overrun", operationIds: [op.id] } } }, { authority: personAccountAuthority, clock: () => METERED_CLOCK });
+      await recordOwnerAct(db, METERED_ACCOUNT, { challengeId: prepared.challengeId, actor: METERED_OWNER, response: "passkey-ok" }, { authority: personAccountAuthority, clock: () => METERED_CLOCK, verifier });
+    }
+    expect(await budget.getAccountBudget()).toMatchObject({ breached: false, limitMicros: 2_000_000 });
+    expect(await budget.getProductionBudget(METERED_PRODUCTION)).toMatchObject({ breached: false, limitMicros: 2_000_000 });
+    expect(await budget.getStationBudget(METERED_PRODUCTION, METERED_STATION)).toMatchObject({ breached: false, limitMicros: 2_000_000 });
+
+    const next = atlasOperation("next-take", 530_000, "reserved", null);
+    await admitMetered(db, budget, next);
+    expect(await db.get<Reservation>(reservationPath(METERED_ACCOUNT, next.id))).toMatchObject({ status: "reserved", maximumMicros: 530_000 });
+  });
+
+  test("a clear_breach naming an operation that did not settle above its maximum is refused", async () => {
+    const db = new MemoryStateDatabase();
+    const store = new MeteredArtifacts();
+    const budget = await meteredWorld(db);
+    const op = atlasOperation("under-take", 530_000, "acknowledged", "atlas-pred-1");
+    await admitMetered(db, budget, op);
+    await completeMeteredPoll(db, store, op, 0.476);
+    expect(await settleStudioOperation(db, METERED_ADDRESS, op.id, meteredSettlementOptions(store))).toMatchObject({ status: "settled", micros: 476_000 });
+    await db.transaction(async (tx) => {
+      const current = await tx.get<Budget>(accountBudgetPath(METERED_ACCOUNT));
+      if (current === null) throw new Error("missing account budget");
+      tx.set(accountBudgetPath(METERED_ACCOUNT), { ...current, breached: true });
+    });
+    const refused = prepareOwnerAct(db, METERED_ACCOUNT, { actor: METERED_OWNER, act: { kind: "clear_breach", target: { kind: "account" }, limitMicros: 2_000_000, evidence: { kind: "settled_overrun", operationIds: [op.id] } } }, { authority: personAccountAuthority, clock: () => METERED_CLOCK });
+    expect(await refusal(refused)).toBe("invalid_payload");
   });
 });
