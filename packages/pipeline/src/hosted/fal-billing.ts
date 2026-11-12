@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { FetchImpl } from "../../../core/src/spend-authority.ts";
-import { OperationRepository, hostedOperationPath, operationInputDigest, type ProviderOperation, type VerifiedAccountingObservation } from "./operation-state.ts";
+import { OperationRepository, expectedHostedOperationId, hostedOperationPath, type ProviderOperation, type VerifiedAccountingObservation } from "./operation-state.ts";
 import { prepareActionOperationMembership, hostedActionOperationIndexPath, type ActionOperationIndex } from "./operation-index.ts";
 import { reservationPath, type Reservation } from "./budget-state.ts";
 import { hostedAccountKey, hostedActionPath, hostedProductionPath, StateConflict, type Action, type Production, type StateDatabase, type StateTransaction } from "./production-state.ts";
@@ -154,7 +154,7 @@ export async function validatePostActionFalOperation(
  if (!operation || operation.id !== operationId || operation.productionId !== expectedProductionId) {
   throw new StateConflict("hosted operation not found or production mismatch");
  }
- const expectedDeterministicId = `operation-${operationInputDigest([expectedProductionId, operation.logicalStepId])}`;
+ const expectedDeterministicId = expectedHostedOperationId(operation);
  if (operation.id !== expectedDeterministicId) {
   throw new StateConflict("operation deterministic id mismatch");
  }

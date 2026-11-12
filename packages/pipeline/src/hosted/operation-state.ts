@@ -57,6 +57,20 @@ async function studioAdmissionOrdinal(reader: Pick<StateTransaction, "get">, acc
  const advance = current.state === "not_submitted" || (current.state === "settled" && current.inputBindingDigest !== request.inputBindingDigest);
  return advance ? admission.ordinal + 1 : admission.ordinal;
 }
+/** The operation id a stored operation was admitted under. An operation with no admission ordinal is ordinal 0. */
+export function expectedHostedOperationId(operation: Pick<ProviderOperation, "productionId" | "logicalStepId" | "admissionOrdinal">): string {
+ return hostedOperationId(operation.productionId, operation.logicalStepId, operation.admissionOrdinal ?? 0);
+}
+/** The operation a step names now: its admission record's operation, else the ordinal-0 id. */
+export async function currentHostedOperationId(reader: Pick<StateTransaction, "get">, accountId: string, productionId: string, logicalStepId: string): Promise<string> {
+ const admission = admissionRecord(await reader.get<OperationAdmission>(hostedOperationAdmissionPath(accountId, productionId, logicalStepId)), { productionId, logicalStepId });
+ return admission ? admission.operationId : hostedOperationId(productionId, logicalStepId, 0);
+}
+/** The ordinal that `beginOperation` admits this step under, from the same record and rules it reads. */
+export async function nextStudioAdmissionOrdinal(reader: Pick<StateTransaction, "get">, accountId: string, request: Pick<BeginOperationRequest, "productionId" | "logicalStepId" | "inputBindingDigest">): Promise<number> {
+ const admission = admissionRecord(await reader.get<OperationAdmission>(hostedOperationAdmissionPath(accountId, request.productionId, request.logicalStepId)), request);
+ return studioAdmissionOrdinal(reader, accountId, request, admission);
+}
 export function hostedOperationPath(accountId: string, id: string): string {
  required(id, "operation id");
  return `hostedAccounts/${hostedAccountKey(accountId)}/operations/${Buffer.from(id).toString("base64url")}`;
