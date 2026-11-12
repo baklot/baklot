@@ -3,6 +3,7 @@ import type { ArtifactStore } from "../../../core/src/ports.ts";
 import { createOwnedArtifactStore } from "./artifact-registry-v2.ts";
 import { hostedAccountKey, StateConflict, type StateDatabase } from "./production-state.ts";
 import { hostedOperationPath, type ProviderOperation } from "./operation-state.ts";
+import { recordStudioPollEvidence } from "./studio/settlement.ts";
 
 export interface ProviderPollEvidence {
  accountId: string; operationId: string; productionId: string; logicalStepId: string;
@@ -33,6 +34,8 @@ export async function captureProviderPollEvidence(input: { db: StateDatabase; st
   if (!current || current.productionId !== operation.productionId || current.logicalStepId !== operation.logicalStepId || current.provider !== operation.provider || current.providerJobId !== operation.providerJobId || current.dispatchNonce !== operation.dispatchNonce || current.credentialRevision !== operation.credentialRevision || current.state !== "acknowledged") throw new StateConflict("provider poll evidence operation changed");
   if (existing && JSON.stringify(existing) !== JSON.stringify(evidence)) throw new StateConflict("provider poll evidence conflict");
   input.assertLeaseActive?.();
+  // A studio operation's settlement finds its poll evidence through this pointer (E11b); an outbox operation has no endpointId and writes none.
+  if (operation.endpointId !== undefined) await recordStudioPollEvidence(tx, accountId, operation.id, `sha256:${id}`);
   if (!existing) tx.create(path, evidence);
  });
  return `sha256:${id}`;
