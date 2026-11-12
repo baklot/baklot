@@ -393,7 +393,7 @@ async function priceAttempt(resolved: Resolved, frame: Frame, steering: readonly
 
  const requestDigest = operationInputDigest({ wire: wire as unknown as Json, provider: model.provider, model: model.model, transport: operationTransportDigest(count.call.transport) });
  const transportDigest = operationTransportDigest(count.call.transport);
- const quote: TrustedQuote = {
+ const quote: TrustedQuote & { readonly quoteRef: string; readonly quotedCandidates: number } = {
   provider: model.provider,
   model: model.model,
   credentialRevision: credential.revision,
@@ -405,6 +405,8 @@ async function priceAttempt(resolved: Resolved, frame: Frame, steering: readonly
   transportDigest,
   endpointId: route.endpointId,
   stationId: input.stationId,
+  quoteRef: chosen.quote.ref,
+  quotedCandidates: quotes.length,
  };
  return {
   status: "ready",

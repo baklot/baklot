@@ -82,6 +82,16 @@ describe("the proposal view (screen 8) reads its interpreter line from the propo
   expect(view.interpreterLine).toBeNull();
  });
 
+ test("with a recorded quote count, the line reads cheapest of n quoted", async () => {
+  const db = await startedProduction();
+  const answered = scriptedInterpreter(() => withOperations(literalReplace(TEXT, STARTER_SCRIPT), ["change-op-2"]));
+  await seedSettledOperation(db, "change-op-2", 3_700, 4_000, 2);
+  const result = await requestStudioChange(runtimeOver(db, answered), ADDRESS, REQUEST);
+  if (result.kind !== "proposal") throw new Error("expected a proposal");
+  const view = await studioProposalView(runtimeOver(db, answered), ADDRESS, { person: OWNER, proposalId: result.proposalId, release: releaseForTests() });
+  expect(view.interpreterLine).toBe("Hosted · openai gpt-5.4-mini · cheapest of 2 quoted · reserved up to $0.0040 · cost $0.0037 (provisional, from the provider's reported usage)");
+ });
+
  test("a refused proposal shows its status refused, with the refusal's code and a message", async () => {
   const db = await startedProduction();
   const answered = scriptedInterpreter(() => prose());
@@ -95,7 +105,7 @@ describe("the proposal view (screen 8) reads its interpreter line from the propo
 });
 
 /** A settled operation of the proposal's account: the record the interpreter line reads. Its usage is the metered amount. */
-async function seedSettledOperation(db: StateDatabase, id: string, actualMicros: number, maximumMicros: number): Promise<void> {
+async function seedSettledOperation(db: StateDatabase, id: string, actualMicros: number, maximumMicros: number, quotedCandidates?: number): Promise<void> {
  const operation: Json = {
   id,
   productionId: PRODUCTION,
@@ -113,6 +123,7 @@ async function seedSettledOperation(db: StateDatabase, id: string, actualMicros:
   model: "gpt-5.4-mini",
   credentialRevision: 1,
   requestDigest: `sha256:${id}-request`,
+  ...(quotedCandidates === undefined ? {} : { quotedCandidates }),
   transportDigest: `sha256:${id}-transport`,
   quoteDigest: `sha256:${id}-quote`,
   quoteKind: "bounded",

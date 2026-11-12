@@ -59,6 +59,7 @@ describe("change interpretation (IN3)", () => {
     expect(result.operationIds).toHaveLength(1);
     const op = await operationOf(db, result.operationIds[0]!);
     expect(op.state).toBe("settled");
+    expect((op as ProviderOperation & { quotedCandidates?: number }).quotedCandidates).toBe(ALL_MODELS.length);
     const cheapest = log.counts.map((count) => ({ model: count.model, quote: quoteOf(count.model, count.inputTokens) })).reduce((best, item) => (item.quote < best.quote ? item : best));
     expect(op.model).toBe(cheapest.model);
     expect(op.maximumMicros).toBe(cheapest.quote);

@@ -113,6 +113,8 @@ export type StudioProposalPreview = {
   /** The settled amount, or null while any operation is unsettled. */
   readonly settledMicros: number | null;
   readonly provisional: boolean;
+  /** How many candidate models were quoted for the request, when the operations record it. Absent for an unpriced request. */
+  readonly quotedCandidates?: number;
   readonly operationCount: number;
  };
  readonly decision: StudioProposalDecision | null;
@@ -397,6 +399,26 @@ async function readDecision(db: StateDatabase, address: StudioAddress, proposalI
 
 /* The context (L59, 06 section 2.2) */
 
+/** The string leaves of a document whose JSON pointer the station may edit, in document order (L59: the editable context). */
+function editableLeavesOf(scope: StudioChangeScope, content: unknown): { readonly pointer: string; readonly value: string }[] {
+ const found: { readonly pointer: string; readonly value: string }[] = [];
+ const walk = (node: unknown, pointer: string): void => {
+  if (typeof node === "string") {
+   if (isEditablePath(scope, pointer)) found.push({ pointer, value: node });
+   return;
+  }
+  if (Array.isArray(node)) {
+   node.forEach((child: unknown, index: number) => walk(child, `${pointer}/${index}`));
+   return;
+  }
+  if (isRecord(node)) {
+   for (const [key, child] of Object.entries(node)) walk(child, `${pointer}/${key.replace(/~/g, "~0").replace(/\//g, "~1")}`);
+  }
+ };
+ walk(content, "");
+ return found;
+}
+
 async function assembleContext(db: StateDatabase, address: StudioAddress, target: Target, limit: number): Promise<StudioChangeContext> {
  const artifacts = await loadStudioArtifacts(db, address);
  const items: StudioChangeContextItem[] = [];
@@ -406,6 +428,9 @@ async function assembleContext(db: StateDatabase, address: StudioAddress, target
   digest: target.baseDigest,
   value: { type: target.type, revision: target.baseRevision, content: target.content },
  });
+ for (const leaf of editableLeavesOf(target.scope, target.content)) {
+  items.push({ kind: "editable", id: leaf.pointer, digest: studioDigest(leaf.value), value: leaf.value });
+ }
  const scopeValue: Json = {
   station: target.scope.stationId,
   artifactType: target.scope.artifactType,
@@ -675,6 +700,7 @@ async function costOf(db: StateDatabase, address: StudioAddress, operationIds: r
  const operations = await Promise.all(operationIds.map((id) => db.get<ProviderOperation>(hostedOperationPath(address.accountId, id))));
  const found = operations.filter((operation): operation is ProviderOperation => operation !== null);
  const settled = found.every((operation) => operation.actualMicros !== null);
+ const quoted = quotedCandidatesOf(found[0]);
  return {
   provider: found[0]?.provider ?? null,
   model: found[0]?.model ?? null,
@@ -682,7 +708,15 @@ async function costOf(db: StateDatabase, address: StudioAddress, operationIds: r
   settledMicros: settled ? found.reduce((sum, operation) => sum + (operation.actualMicros ?? 0), 0) : null,
   provisional: !settled,
   operationCount: found.length,
+  ...(quoted === undefined ? {} : { quotedCandidates: quoted }),
  };
+}
+
+/** The candidate count an interpretation operation records, read from its studio extras. Absent when it records none. */
+function quotedCandidatesOf(operation: ProviderOperation | undefined): number | undefined {
+ if (operation === undefined) return undefined;
+ const count = (operation as ProviderOperation & { readonly quotedCandidates?: unknown }).quotedCandidates;
+ return typeof count === "number" && Number.isSafeInteger(count) && count >= 0 ? count : undefined;
 }
 
 /**

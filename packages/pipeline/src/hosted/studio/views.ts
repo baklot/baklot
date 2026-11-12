@@ -617,7 +617,8 @@ const usd = (micros: number): string => `$${(micros / 1_000_000).toFixed(4)}`;
 function interpreterLineOf(interpreter: StudioProposalPreview["interpreter"]): string | null {
  if (interpreter.operationCount === 0 || interpreter.provider === null || interpreter.model === null) return null;
  const cost = interpreter.settledMicros === null ? "cost pending" : `cost ${usd(interpreter.settledMicros)}`;
- return `Hosted · ${interpreter.provider} ${interpreter.model} · reserved up to ${usd(interpreter.reservedMaximumMicros)} · ${cost} (provisional, from the provider's reported usage)`;
+ const quoted = interpreter.quotedCandidates === undefined ? "" : ` · cheapest of ${interpreter.quotedCandidates} quoted`;
+ return `Hosted · ${interpreter.provider} ${interpreter.model}${quoted} · reserved up to ${usd(interpreter.reservedMaximumMicros)} · ${cost} (provisional, from the provider's reported usage)`;
 }
 
 /** The proposal view of a change preview and its record (screen 8). Pure: reads nothing and writes nothing. */

@@ -57,6 +57,8 @@ export interface StudioOperationExtras {
  readonly endpointId: string;
  readonly quoteSource: StudioQuoteSourceKind;
  readonly quoteRef: string;
+ /** Interpretation only (IN3): how many candidate models were quoted for the request this operation priced. Absent on generation. */
+ readonly quotedCandidates?: number;
  readonly catalogRevision: string;
  readonly transportDigest: string;
  readonly studioFence: StudioStateFence;
