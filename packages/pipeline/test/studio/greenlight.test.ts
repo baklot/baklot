@@ -3,15 +3,13 @@ import { createHash } from "node:crypto";
 import type { Principal } from "../../../core/src/studio/common.ts";
 import type { StudioGateRelease } from "../../../core/src/studio/gate-release.ts";
 import type { StudioReviewChallenge } from "../../../core/src/studio/review.ts";
-import { getDefaultPipelineSpec } from "../../src/gates.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { hostedAccountKey, hostedProductionPath, ProductionRepository, type Json, type StateDatabase } from "../../src/hosted/production-state.ts";
 import { canonicalStateJson } from "../../src/hosted/state-values.ts";
 import { writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { type StudioAssertionVerifier, INTENT_UNIT, studioDigest, type StudioPerson } from "../../src/hosted/studio/contract.ts";
-import { enqueueStudioGateAction, finishStudioGateAction, gateStatusOf, loadStudioBindingState, recompileStudioPlan, startStudioIntent } from "../../src/hosted/studio/controller.ts";
-import { loadStudioRun, readStudioHead, studioProduction } from "../../src/hosted/studio/controller-core.ts";
-import { evaluateStudio } from "../../src/hosted/studio/evaluation.ts";
+import { enqueueStudioGateAction, finishStudioGateAction, gateStatusOf, loadStudioBindingState, readStudioProductionView, recompileStudioPlan, startStudioIntent } from "../../src/hosted/studio/controller.ts";
+import { readStudioHead } from "../../src/hosted/studio/controller-core.ts";
 import {
  prepareStudioGreenlight,
  readStudioGreenlightView,
@@ -21,8 +19,7 @@ import {
  type PreparedStudioGreenlight,
 } from "../../src/hosted/studio/greenlight.ts";
 import { studioGateBinding } from "../../src/hosted/studio/graph.ts";
-import { readStudioPolicy } from "../../src/hosted/studio/production.ts";
-import { loadStudioReviewState, STUDIO_CHALLENGE_LIFETIME_MS, studioHumanAuthority } from "../../src/hosted/studio/review.ts";
+import { loadStudioReviewState, STUDIO_CHALLENGE_LIFETIME_MS } from "../../src/hosted/studio/review.ts";
 import { seedStudioStarter, STUDIO_STARTER } from "../../src/hosted/studio/starter.ts";
 import { gateReleaseFor } from "./fixtures/synthetic-production.ts";
 
@@ -88,9 +85,10 @@ async function gateEvidence(db: StateDatabase, gate: "plan" | "board", authority
  return evidenceId;
 }
 
-/** Both gates' evidence on their live bindings: the plan and the board, each with an instrument result of pass. */
+/** Both gates' evidence on their live bindings: the plan with its instrument and agent results, and the board with its instrument. */
 async function seedBothGates(db: StateDatabase): Promise<void> {
  await gateEvidence(db, "plan", "instrument");
+ await gateEvidence(db, "plan", "agent");
  await gateEvidence(db, "board", "instrument");
 }
 
@@ -107,31 +105,13 @@ async function prepare(db: StateDatabase, actor: Principal = OWNER, at: number =
 }
 
 /**
- * The greenlight gate's status as the controller evaluates it, with the run marked as having run the gate. No step of the loop
- * sets a run status for a human-only gate (B6 runs plan and board only, L51, and no gate action carries the human authority),
- * so the run is marked in memory here. The state, the review records and the policy are the persisted ones. Nothing is written.
+ * The greenlight gate's status as the production view reads it (L98): the evaluation over the persisted run, with the human
+ * decisions recorded on the live binding. No run entry is written for a human-only gate, and nothing is written here.
  */
 async function greenlightStatus(db: StateDatabase): Promise<string | undefined> {
- const head = await readStudioHead(db, ADDRESS);
- if (head === null) throw new Error("intent is not started");
- const run = await loadStudioRun(db, ADDRESS, head);
- const ran = {
-  ...run,
-  run: {
-   ...run.run,
-   stations: run.run.stations.map((station) =>
-    station.slug !== "intent"
-     ? station
-     : { ...station, units: station.units.map((unit) => ({ ...unit, gates: { ...unit.gates, greenlight: { status: "pass" as const, detail: "the greenlight gate ran" } } })) },
-   ),
-  },
- };
- const state = await loadStudioBindingState(db, ADDRESS, release);
- const production = await studioProduction(db, ADDRESS);
- const policy = await readStudioPolicy(db, ADDRESS);
- const human = studioHumanAuthority(await loadStudioReviewState(db, ADDRESS), policy, production, ACCOUNT);
- const evaluation = evaluateStudio({ state, run: ran, human, policy, pipeline: getDefaultPipelineSpec(), productionId: PRODUCTION });
- return gateStatusOf(evaluation.graph, INTENT_UNIT.id, "greenlight");
+ const view = await readStudioProductionView(db, ADDRESS, release);
+ if (view.evaluation === null) throw new Error("intent is not started");
+ return gateStatusOf(view.evaluation.graph, INTENT_UNIT.id, "greenlight");
 }
 
 /** The production document, the controller head and the outstanding actions: what a greenlight must never move (L18). */
@@ -162,6 +142,23 @@ describe("greenlight prepare (L55)", () => {
   expect(partial).toBeInstanceOf(StudioGreenlightRefused);
   expect((partial as StudioGreenlightRefused).reasons.join(" ")).toContain("board");
   expect(await fullSnapshot(db)).toBe(withPlan);
+ });
+
+ test("prepare is refused while the plan gate has no agent evidence, and accepted once it exists (B9b)", async () => {
+  const db = await started();
+  await gateEvidence(db, "plan", "instrument");
+  await gateEvidence(db, "board", "instrument");
+  const view = await readStudioProductionView(db, ADDRESS, release);
+  if (view.evaluation === null) throw new Error("intent is not started");
+  expect(gateStatusOf(view.evaluation.graph, INTENT_UNIT.id, "plan")).toBe("waiting_agent");
+  const before = await fullSnapshot(db);
+  const refused = await prepareStudioGreenlight(db, ADDRESS, { actor: OWNER, release, viewingDigest: studioDigest("any view") }, { clock }).catch((error: unknown) => error);
+  expect(refused).toBeInstanceOf(StudioGreenlightRefused);
+  expect((refused as StudioGreenlightRefused).reasons.join(" ")).toContain("agent");
+  expect(await fullSnapshot(db)).toBe(before);
+  await gateEvidence(db, "plan", "agent");
+  const prepared = await prepare(db);
+  expect(prepared.challenge.stage).toBe("board");
  });
 
  test("after both gates have evidence, prepare opens one board version over the live greenlight binding, with L56's form", async () => {
@@ -202,9 +199,8 @@ describe("greenlight prepare (L55)", () => {
  test("a viewing digest that is not the live view refuses view_changed, and writes nothing", async () => {
   const db = await started();
   await seedBothGates(db);
-  const shown = await viewDigestOf(db);
-  // The person's screen is now stale: the plan gate gains an agent's evidence on the same binding.
-  await gateEvidence(db, "plan", "agent");
+  // A stale screen carries the digest of a view other than the live one.
+  const shown = studioDigest("a stale screen's view, not the live one");
   const before = await fullSnapshot(db);
   await expect(prepareStudioGreenlight(db, ADDRESS, { actor: OWNER, release, viewingDigest: shown }, { clock })).rejects.toMatchObject({ code: "view_changed" });
   expect(await fullSnapshot(db)).toBe(before);

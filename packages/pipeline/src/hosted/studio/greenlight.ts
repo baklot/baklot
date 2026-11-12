@@ -2,7 +2,7 @@
  * The greenlight of a studio production (Phase D, slice B9; decisions L55 and L56 of docs/plans/studio-application/phase-d/DISPATCH.md).
  *
  * A person greenlights the board with a passkey. The review version is a `board` version over the production, bound to the
- * live greenlight binding (L55). Prepare refuses until the plan and board gates each have evidence on their live bindings,
+ * live binding (L55). Prepare refuses until every authority of the plan and board gates has evidence on its live binding,
  * whatever the result, so the person sees both results before deciding. Record reads the live bindings beside the artifact
  * fence and passes them to recordStudioDecision, so a script or policy change between prepare and record refuses (L55).
  *
@@ -24,6 +24,7 @@ import { INTENT_UNIT, studioDigest, type StudioAssertionVerifier, type StudioRun
 import { loadStudioBindingState, openStudioIntentReview, readStudioLiveReviewBindings, type StudioBindingState } from "./controller.ts";
 import { loadStudioRun, readStudioHead, readStudioPlanPointer, type StudioAddress, type StudioClockOptions } from "./controller-core.ts";
 import { studioGateBinding } from "./graph.ts";
+import { studioUnitPolicies } from "./evaluation.ts";
 import { readStudioPolicy } from "./production.ts";
 import {
  HUMAN_CURRENCY_KEYS,
@@ -127,21 +128,28 @@ export function studioGreenlightViewDigest(view: StudioGreenlightView): string {
 
 type GateViewResult = { readonly ok: true; readonly view: StudioGreenlightGateView } | { readonly ok: false; readonly reasons: readonly string[] };
 
-/** One gate's live binding and the evidence recorded on it. A gate with no evidence on its live binding is not ready. */
+/**
+ * One gate's live binding and the evidence recorded on it (L55, as B9b amends it). The gate is not ready while any authority of
+ * its policy has no evidence on the live binding: a plan gate that lists an agent waits for the agent's record as well as the
+ * instrument's. A record's result is not read here; the person sees each result, and the verdict is the evaluator's.
+ */
 function gateViewOf(state: StudioBindingState, run: StudioRunValue, gate: StudioGreenlightGate): GateViewResult {
  const bound = studioGateBinding(state, INTENT_UNIT, gate);
  if (!bound.ok) return { ok: false, reasons: bound.reasons.map((reason) => `${gate}: ${reason}`) };
+ const policy = studioUnitPolicies(state.policy).find((item) => item.station === "intent" && item.unitKind === INTENT_UNIT.kind && item.gate === gate);
+ if (policy === undefined) return { ok: false, reasons: [`${gate} has no gate policy`] };
  const evidence = run.evidence
   .filter((item) => item.station === "intent" && item.unitId === INTENT_UNIT.id && item.gate === gate && BINDING_KEYS.every((key) => item.binding[key] === bound.binding[key]))
   .map((item): StudioGreenlightEvidence => ({ evidenceId: item.evidenceId, authority: item.authority, result: item.result }))
   .sort((a, b) => (a.evidenceId < b.evidenceId ? -1 : a.evidenceId > b.evidenceId ? 1 : 0));
- if (evidence.length === 0) return { ok: false, reasons: [`${gate} has no evidence on its live binding`] };
+ const missing = policy.authorities.filter((authority) => !evidence.some((item) => item.authority === authority));
+ if (missing.length > 0) return { ok: false, reasons: missing.map((authority) => `${gate} has no ${authority} evidence on its live binding`) };
  return { ok: true, view: { binding: bound.binding, evidence } };
 }
 
 /**
  * The greenlight view of a production under a state and its run (L55). Pure. The view is not ready, with the reasons, while
- * the greenlight is unbound or the plan or board gate has no evidence on its live binding.
+ * the greenlight is unbound or an authority of the plan or board gate has no evidence on its live binding.
  */
 export function studioGreenlightView(input: { readonly productionId: string; readonly state: StudioBindingState; readonly run: StudioRunValue; readonly plan: { readonly revision: number; readonly digest: string } }): StudioGreenlightViewResult {
  const reasons: string[] = [];
@@ -216,7 +224,7 @@ async function greenlightVersion(
 
 /**
  * Prepares one person's greenlight (L55, L56). It refuses, writing nothing: an actor who may not greenlight; a prepare before
- * the plan and board gates each have evidence on their live bindings; a viewing digest unequal to the live view; a reject
+ * the plan or board gate lacks evidence for one of its authorities on the live binding; a viewing digest unequal to the live view; a reject
  * with no reason. Otherwise it opens or reuses the board version and prepares the challenge through the review engine.
  */
 export async function prepareStudioGreenlight(db: StateDatabase, address: StudioAddress, input: PrepareStudioGreenlightInput, options: StudioClockOptions = {}): Promise<PreparedStudioGreenlight> {
