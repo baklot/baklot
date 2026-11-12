@@ -110,7 +110,7 @@ export interface Choice extends ModelRef {
   readonly quote: SelectionQuote;
 }
 
-export type SelectionNote = "thin_sample" | "evidence_does_not_separate" | "weights_undefined";
+export type SelectionNote = "thin_sample" | "evidence_does_not_separate" | "evidence_favours_dearer_model" | "weights_undefined";
 
 export type ProviderSelection =
   | {
@@ -477,8 +477,9 @@ export function selectProvider(input: SelectionInput): ProviderSelection {
   if (thin) return selected(rule, rule.mode, "cheapest_eligible", cheapest, offers, considered, "thin_sample");
   if (rule.mode === "balanced") return selected(rule, rule.mode, "cheapest_eligible", cheapest, offers, considered, "weights_undefined");
 
-  // best_quality_eligible: B is the sufficient model with the highest acceptance, and wins only when its Wilson
-  // interval lies wholly above the cheapest eligible model's interval.
+  // best_quality_eligible: B is the sufficient model with the highest acceptance. The system never chooses a dearer
+  // model on its own (decision 0017 D4): when B's Wilson interval lies wholly above the cheapest eligible model's, the
+  // cheapest is still chosen and the note says the evidence favours a dearer one, so a person can pin it.
   const ranked = sufficient.flatMap((choice) => {
     const row = attemptedOf(choice);
     return row === undefined ? [] : [{ choice, attempted: row.attempted, accepted: row.accepted }];
@@ -494,7 +495,7 @@ export function selectProvider(input: SelectionInput): ProviderSelection {
   if (best !== undefined && cheapestCounts !== undefined && !sameModel(best.choice, cheapest)) {
     const bestInterval = wilsonInterval(best.attempted, best.accepted);
     const cheapestInterval = wilsonInterval(cheapestCounts.attempted, cheapestCounts.accepted);
-    if (bestInterval.lower > cheapestInterval.upper) return selected(rule, rule.mode, rule.mode, best.choice, offers, considered);
+    if (bestInterval.lower > cheapestInterval.upper) return selected(rule, rule.mode, "cheapest_eligible", cheapest, offers, considered, "evidence_favours_dearer_model");
   }
   return selected(rule, rule.mode, "cheapest_eligible", cheapest, offers, considered, "evidence_does_not_separate");
 }

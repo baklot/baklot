@@ -334,7 +334,7 @@ describe("provider selection", () => {
     expect(result.chosen.provider).toBe("beta");
   });
 
-  it("best_quality_eligible picks the model whose Wilson interval lies wholly above the cheapest's", () => {
+  it("best_quality_eligible never chooses a dearer model: evidence that favours one is a note, and the cheapest is chosen", () => {
     const result = selectionOf(
       selectProvider(
         input({
@@ -346,9 +346,8 @@ describe("provider selection", () => {
         }),
       ),
     );
-    expect(result.chosen.provider).toBe("alpha");
-    expect(result).toMatchObject({ effectiveMode: "best_quality_eligible" });
-    expect(result.note).toBeUndefined();
+    expect(result.chosen.provider).toBe("beta");
+    expect(result).toMatchObject({ mode: "best_quality_eligible", effectiveMode: "cheapest_eligible", note: "evidence_favours_dearer_model" });
   });
 
   it("balanced behaves as cheapest with weights_undefined when evidence is sufficient", () => {
