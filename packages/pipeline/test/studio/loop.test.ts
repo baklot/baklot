@@ -1,0 +1,331 @@
+import { describe, expect, test } from "bun:test";
+import { createIsProvenFromRegistry, loadControlsRegistry } from "../../../core/src/measurability.ts";
+import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
+import { ProductionRepository, hostedActionPath, type Action, type Json, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
+import { INTENT_UNIT, studioDigest } from "../../src/hosted/studio/contract.ts";
+import { loadStudioArtifacts, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
+import { gateStatusOf, enqueueStudioGateAction, readStudioWorkflow, recompileStudioPlan, startStudioIntent, StudioControllerRefused } from "../../src/hosted/studio/controller.ts";
+import { loadStudioRun, outstandingStudioActions, readStudioHead } from "../../src/hosted/studio/controller-core.ts";
+import { advanceStudio, type StudioAdvance, type StudioAdvancedAction, type StudioAdvanceRuntime } from "../../src/hosted/studio/loop.ts";
+import { readStudioSeriesArtifact, SERIES_BIBLE_ID, writeStudioSeriesArtifact } from "../../src/hosted/studio/series-store.ts";
+import { STUDIO_STARTER, seedStudioStarter } from "../../src/hosted/studio/starter.ts";
+import { STUDIO_GATE_RELEASE } from "../../src/hosted/studio/release-data.ts";
+
+/**
+ * Phase D slice B6: the studio loop and its executor, on the starter (the production the create screen makes) in
+ * MemoryStateDatabase. The instruments run for real: the plan's measures and the generated release are the ones the
+ * process ships. No network, no spend, and no agent: the plan assessment is left pending unless a test completes it.
+ */
+
+const ACCOUNT = "acct_loop_owner";
+const PRODUCTION = "studio-loop-starter";
+const ADDRESS = { accountId: ACCOUNT, productionId: PRODUCTION };
+const SERIES_ID = STUDIO_STARTER.series.seriesId;
+const PERSON = { kind: "person" as const, accountId: ACCOUNT };
+const SKEW_MS = 1_000;
+const LEASE_MS = 60_000;
+const START_MS = Date.UTC(2026, 10, 12, 9, 0, 0);
+const isProven = createIsProvenFromRegistry(loadControlsRegistry());
+
+/** The clock every test reads. A test moves it forward to expire a lease. */
+let now = START_MS;
+const clock = () => now;
+const RUNTIME: StudioAdvanceRuntime = { isProven, clock, leaseMs: LEASE_MS, maxClockSkewMs: SKEW_MS };
+const OPTIONS = { release: STUDIO_GATE_RELEASE, clock, maxClockSkewMs: SKEW_MS };
+
+/** A store that records every create and set by path, so a test can show what a call wrote and in what order. */
+function recording(db: StateDatabase, writes: string[]): StateDatabase {
+  return {
+    get: db.get.bind(db),
+    listActions: db.listActions.bind(db),
+    transaction: <T>(body: (tx: StateTransaction) => Promise<T>) =>
+      db.transaction<T>((tx) =>
+        body({
+          get: tx.get.bind(tx),
+          create: <V>(path: string, value: V) => {
+            writes.push(`create ${path}`);
+            tx.create(path, value);
+          },
+          set: <V>(path: string, value: V) => {
+            writes.push(`set ${path}`);
+            tx.set(path, value);
+          },
+        }),
+      ),
+  };
+}
+
+/** The starter, commissioned and seeded, and nothing else: no plan revision, no intent. */
+async function seededStarter(): Promise<MemoryStateDatabase> {
+  const db = new MemoryStateDatabase();
+  await seedStudioStarter(db, ADDRESS, PERSON, { clock });
+  return db;
+}
+
+/** One pending or finished action of the production, by gate and authority, from the store. */
+async function actionOf(db: StateDatabase, actionId: string): Promise<Action> {
+  const action = await db.get<Action>(hostedActionPath(ACCOUNT, actionId));
+  if (action === null) throw new Error(`action ${actionId} is absent`);
+  return action;
+}
+
+/** The action stored at one path. */
+async function actionAt(db: StateDatabase, path: string): Promise<Action> {
+  const action = await db.get<Action>(path);
+  if (action === null) throw new Error(`no action at `);
+  return action;
+}
+
+/** Every outstanding action of the production, read from the store. */
+async function outstanding(db: StateDatabase): Promise<Action[]> {
+  return outstandingStudioActions(db, ADDRESS);
+}
+
+/** The result a finished gate action stored, typed as the test reads it. */
+function resultOf(action: Action): OutcomeView {
+  return action.result as unknown as OutcomeView;
+}
+
+/** A finished instrument action's stored outcome, as the executor records it. */
+interface OutcomeView {
+  result: string;
+  detail: string;
+  instrumentAvailable: boolean;
+  checks: { instrument: string; check: string; result: string; reasons: string[] }[];
+  notRequired: { instrument: string; form: string }[];
+}
+
+/** The step of the call's action list that matches, or undefined. */
+function stepOf(result: StudioAdvance, gate: string, authority: string, step: string): StudioAdvancedAction | undefined {
+  return result.actions.find((item) => item.gate === gate && item.authority === authority && item.step === step);
+}
+
+/** Replaces the script's first line text, the way a person's edit does (the starter script is authored by the starter). */
+async function reviseScript(db: StateDatabase, note: string): Promise<void> {
+  const script = (await loadStudioArtifacts(db, ADDRESS)).find((artifact) => artifact.artifactId === "script")!;
+  const content = script.content as Record<string, Json>;
+  const lines = content.lines as { id: string; beatId: string; text: string }[];
+  const edited = { ...content, lines: [{ ...lines[0]!, text: `${lines[0]!.text} ${note}` }, ...lines.slice(1)] };
+  await writeStudioArtifact(db, { accountId: ACCOUNT, productionId: PRODUCTION, artifactId: "script", type: "script", baseRevision: script.revision, content: edited, author: PERSON, origin: "human_edit", summary: note }, { clock });
+}
+
+/** The series bible with one description changed: the same bible, a different revision. */
+function revisedBible(): Json {
+  return JSON.parse(JSON.stringify(STUDIO_STARTER.series.bible).replace("Track laid from the foot", "Track laid, revised, from the foot")) as Json;
+}
+
+describe("advanceStudio on a new production", () => {
+  test("on a new production after commission, plan and board instrument actions run first; the plan gate reads waiting_agent with one pending agent action bound to its live binding", async () => {
+    const db = await seededStarter();
+    const writes: string[] = [];
+    const result = await advanceStudio(recording(db, writes), ADDRESS, RUNTIME);
+
+    expect(result.intentStarted).toBe(true);
+    expect(result.planRevision).toBe(1);
+    expect(result.waiting).toEqual([]);
+    expect(result.actions.map((item) => `${item.gate}:${item.authority}:${item.step}`)).toEqual([
+      "plan:instrument:enqueued",
+      "plan:instrument:finished",
+      "board:instrument:enqueued",
+      "board:instrument:finished",
+      "plan:agent:enqueued",
+    ]);
+    expect(stepOf(result, "plan", "instrument", "finished")?.result).toBe("pass");
+    expect(stepOf(result, "board", "instrument", "finished")?.result).toBe("pass");
+
+    // The agent action is created after the plan instrument's finish: the instruments were not blocked by it.
+    const planFinish = writes.indexOf(`set ${hostedActionPath(ACCOUNT, stepOf(result, "plan", "instrument", "enqueued")!.actionId)}`);
+    const agentCreate = writes.indexOf(`create ${hostedActionPath(ACCOUNT, stepOf(result, "plan", "agent", "enqueued")!.actionId)}`);
+    expect(planFinish).toBeGreaterThan(-1);
+    expect(agentCreate).toBeGreaterThan(planFinish);
+
+    const view = await readStudioWorkflow(db, ADDRESS, { release: STUDIO_GATE_RELEASE });
+    expect(gateStatusOf(view.graph!, "intent", "plan")).toBe("waiting_agent");
+    expect(gateStatusOf(view.graph!, "intent", "board")).toBe("passed");
+
+    // One agent action, pending and unclaimed, bound to the plan gate's live binding (L87: the loop never claims it).
+    const pending = await outstanding(db);
+    expect(pending.length).toBe(1);
+    const agent = pending[0]!;
+    expect(agent.status).toBe("pending");
+    expect(agent.owner).toBeNull();
+    const payload = agent.payload as unknown as { gate: string; authority: string; binding: unknown };
+    expect(payload.gate).toBe("plan");
+    expect(payload.authority).toBe("agent");
+    expect(studioDigest(payload.binding)).toBe(studioDigest(view.bindings.plan));
+  });
+
+  test("on the starter, the plan instrument action runs plan-preflight, plan-preflight-new-checks, canon-guard and series-inheritance-digest, stores their checks, lists claim-integrity not required for episodic, and never runs it", async () => {
+    const db = await seededStarter();
+    const result = await advanceStudio(db, ADDRESS, RUNTIME);
+    const planAction = await actionOf(db, stepOf(result, "plan", "instrument", "finished")!.actionId);
+    const outcome = resultOf(planAction);
+
+    expect(outcome.result).toBe("pass");
+    expect(outcome.instrumentAvailable).toBe(true);
+    expect([...new Set(outcome.checks.map((check) => check.instrument))].sort()).toEqual(["canon-guard", "plan-preflight", "plan-preflight-new-checks", "series-inheritance-digest"]);
+    expect(outcome.checks.every((check) => check.result === "pass")).toBe(true);
+    expect(outcome.notRequired).toEqual([{ instrument: "claim-integrity", form: "episodic" }]);
+    expect(outcome.checks.some((check) => check.instrument === "claim-integrity")).toBe(false);
+  });
+
+  test("a second call writes nothing", async () => {
+    const db = await seededStarter();
+    await advanceStudio(db, ADDRESS, RUNTIME);
+    const writes: string[] = [];
+    const second = await advanceStudio(recording(db, writes), ADDRESS, RUNTIME);
+
+    expect(writes).toEqual([]);
+    expect(second.passes).toBe(1);
+    expect(second.actions).toEqual([]);
+    expect(second.waiting).toEqual([]);
+  });
+
+  test("the plan assessment is never claimed by the loop, and the agent action of a live binding stays pending across calls", async () => {
+    const db = await seededStarter();
+    const first = await advanceStudio(db, ADDRESS, RUNTIME);
+    const agentId = stepOf(first, "plan", "agent", "enqueued")!.actionId;
+    await advanceStudio(db, ADDRESS, RUNTIME);
+    const agent = await actionOf(db, agentId);
+    expect(agent.status).toBe("pending");
+    expect(agent.owner).toBeNull();
+    expect(agent.epoch).toBe(0);
+  });
+});
+
+describe("advanceStudio after a change", () => {
+  test("after a script revision, the pending agent action finishes binding_moved, instruments rerun, and one new agent action is enqueued", async () => {
+    const db = await seededStarter();
+    const first = await advanceStudio(db, ADDRESS, RUNTIME);
+    const oldAgent = stepOf(first, "plan", "agent", "enqueued")!.actionId;
+    const boardBefore = (await readStudioWorkflow(db, ADDRESS, { release: STUDIO_GATE_RELEASE })).bindings.board;
+
+    await reviseScript(db, "The room is very bright.");
+    const second = await advanceStudio(db, ADDRESS, RUNTIME);
+
+    expect(second.planRevision).toBe(2);
+    expect(second.waiting).toEqual([]);
+    expect(stepOf(second, "plan", "agent", "finished")).toEqual({ actionId: oldAgent, gate: "plan", authority: "agent", step: "finished", result: "env_blocked" });
+    const finished = await actionOf(db, oldAgent);
+    expect(finished.status).toBe("succeeded");
+    expect(resultOf(finished).detail.startsWith("binding_moved")).toBe(true);
+
+    expect(stepOf(second, "plan", "instrument", "finished")?.result).toBe("pass");
+    const newAgents = second.actions.filter((item) => item.gate === "plan" && item.authority === "agent" && item.step === "enqueued");
+    expect(newAgents.length).toBe(1);
+    expect(newAgents[0]!.actionId).not.toBe(oldAgent);
+
+    const view = await readStudioWorkflow(db, ADDRESS, { release: STUDIO_GATE_RELEASE });
+    expect(gateStatusOf(view.graph!, "intent", "plan")).toBe("waiting_agent");
+    // The board binding did not move, so its evidence is current and no board action runs again.
+    expect(studioDigest(view.bindings.board)).toBe(studioDigest(boardBefore));
+    expect(second.actions.some((item) => item.gate === "board")).toBe(false);
+  });
+
+  test("a write to the production's series after a plan instrument action was bound leaves that evidence stale, and the next pass reruns the instruments", async () => {
+    const db = await seededStarter();
+    const first = await advanceStudio(db, ADDRESS, RUNTIME);
+    const planRun = stepOf(first, "plan", "instrument", "enqueued")!.actionId;
+    const bible = (await readStudioSeriesArtifact(db, { accountId: ACCOUNT, seriesId: SERIES_ID, artifactId: SERIES_BIBLE_ID }))!;
+    await writeStudioSeriesArtifact(db, { accountId: ACCOUNT, seriesId: SERIES_ID, artifactId: SERIES_BIBLE_ID, baseRevision: bible.pointer.revision, content: revisedBible(), author: PERSON, summary: "Revise the bible" }, { clock });
+
+    const stale = await readStudioWorkflow(db, ADDRESS, { release: STUDIO_GATE_RELEASE });
+    expect(gateStatusOf(stale.graph!, "intent", "plan")).toBe("stale");
+
+    const second = await advanceStudio(db, ADDRESS, RUNTIME);
+    expect(second.waiting).toEqual([]);
+    const rerun = stepOf(second, "plan", "instrument", "enqueued");
+    expect(rerun).toBeDefined();
+    expect(rerun!.actionId).not.toBe(planRun);
+    expect(stepOf(second, "plan", "instrument", "finished")?.result).toBe("pass");
+    const view = await readStudioWorkflow(db, ADDRESS, { release: STUDIO_GATE_RELEASE });
+    expect(gateStatusOf(view.graph!, "intent", "plan")).toBe("waiting_agent");
+  });
+
+  test("an action whose binding moved finishes binding_moved, and the live binding runs next", async () => {
+    const db = new MemoryStateDatabase();
+    await seedStudioStarter(db, ADDRESS, PERSON, { clock });
+    await recompileStudioPlan(db, ADDRESS, { clock });
+    await startStudioIntent(db, ADDRESS, { clock });
+    const queued = await enqueueStudioGateAction(db, ADDRESS, { unit: INTENT_UNIT, gate: "plan", authority: "instrument" }, OPTIONS);
+
+    await reviseScript(db, "Revised before the instrument ran.");
+    const result = await advanceStudio(db, ADDRESS, RUNTIME);
+
+    const moved = await actionOf(db, queued.action.id);
+    expect(moved.status).toBe("succeeded");
+    expect(resultOf(moved).detail.startsWith("binding_moved")).toBe(true);
+    expect(stepOf(result, "plan", "instrument", "finished")).toEqual({ actionId: queued.action.id, gate: "plan", authority: "instrument", step: "finished", result: "env_blocked" });
+    const live = result.actions.filter((item) => item.gate === "plan" && item.authority === "instrument" && item.step === "enqueued");
+    expect(live.length).toBe(1);
+    expect(live[0]!.actionId).not.toBe(queued.action.id);
+    expect((await actionOf(db, live[0]!.actionId)).status).toBe("succeeded");
+  });
+
+  test("an action left running with an expired lease is claimed and finished by the next call", async () => {
+    const db = new MemoryStateDatabase();
+    await seedStudioStarter(db, ADDRESS, PERSON, { clock });
+    await recompileStudioPlan(db, ADDRESS, { clock });
+    await startStudioIntent(db, ADDRESS, { clock });
+    const queued = await enqueueStudioGateAction(db, ADDRESS, { unit: INTENT_UNIT, gate: "plan", authority: "instrument" }, OPTIONS);
+    const lease = await new ProductionRepository(db, ACCOUNT, { maxClockSkewMs: SKEW_MS, clock }).claim(PRODUCTION, queued.action.id, queued.production.revision, "crashed-runner", "crashed-1", 10_000);
+    expect(lease).not.toBeNull();
+    now += 60_000;
+
+    const result = await advanceStudio(db, ADDRESS, RUNTIME);
+    expect(stepOf(result, "plan", "instrument", "finished")).toEqual({ actionId: queued.action.id, gate: "plan", authority: "instrument", step: "finished", result: "pass" });
+    expect((await actionOf(db, queued.action.id)).status).toBe("succeeded");
+  });
+});
+
+describe("advanceStudio's scope", () => {
+  test("advanceStudio writes no run status for a gate whose policy lists only the human authority", async () => {
+    const db = await seededStarter();
+    await advanceStudio(db, ADDRESS, RUNTIME);
+
+    const head = (await readStudioHead(db, ADDRESS))!;
+    const run = await loadStudioRun(db, ADDRESS, head);
+    const gates = run.run.stations.flatMap((station) => station.units.flatMap((unit) => Object.keys(unit.gates)));
+    expect(gates).not.toContain("greenlight");
+    expect(gates.sort()).toEqual(["board", "plan"]);
+
+    const view = await readStudioWorkflow(db, ADDRESS, { release: STUDIO_GATE_RELEASE });
+    expect(gateStatusOf(view.graph!, "intent", "greenlight")).toBe("pending");
+  });
+
+  test("animatic and screening stay pending with no action", async () => {
+    const db = await seededStarter();
+    const writes: string[] = [];
+    await advanceStudio(recording(db, writes), ADDRESS, RUNTIME);
+    const created = await Promise.all(writes.filter((write) => write.startsWith("create ") && write.includes("/actions/")).map((write) => actionAt(db, write.slice("create ".length))));
+    expect([...new Set(created.map((action) => (action.payload as unknown as { gate: string }).gate))].sort()).toEqual(["board", "plan"]);
+    expect(created.some((action) => action.kind === "studio.generate")).toBe(false);
+  });
+
+  test("an outbox-v2 production is refused and nothing is written", async () => {
+    const db = new MemoryStateDatabase();
+    const outbox = new ProductionRepository(db, "acct_outbox", { maxClockSkewMs: SKEW_MS, clock });
+    await outbox.create("outbox-production", { stateFormat: "immutable-pages-v1", controllerConfig: {} });
+    const writes: string[] = [];
+    let refused: unknown = null;
+    try {
+      await advanceStudio(recording(db, writes), { accountId: "acct_outbox", productionId: "outbox-production" }, RUNTIME);
+    } catch (error) {
+      refused = error;
+    }
+    expect(refused).toBeInstanceOf(StudioControllerRefused);
+    expect(writes).toEqual([]);
+  });
+
+  test("no write goes under operations/, operationAdmissions/ or reservations/, and no studio.generate action is created", async () => {
+    const db = await seededStarter();
+    const writes: string[] = [];
+    await advanceStudio(recording(db, writes), ADDRESS, RUNTIME);
+    expect(writes.length).toBeGreaterThan(0);
+    for (const write of writes) {
+      expect(write).not.toMatch(/\/(operations|operationAdmissions|reservations)\//);
+    }
+    const created = writes.filter((write) => write.startsWith("create ") && write.includes("/actions/"));
+    expect(created.length).toBe(3);
+  });
+});
