@@ -17,6 +17,18 @@ export const STUDIO_RUN_FORMAT = "studio-run-v1";
 export const STUDIO_GATE_ACTION_KIND = "studio.gate";
 /** `payload.format` of a studio gate action. */
 export const STUDIO_GATE_ACTION_FORMAT = "studio-gate-action-v1";
+/** `kind` of a studio generation action (a still or a take), as stored in `hostedAccounts/<acct>/actions/`. */
+export const STUDIO_GENERATE_ACTION_KIND = "studio.generate";
+/** `payload.format` of a studio generation action. */
+export const STUDIO_GENERATE_ACTION_FORMAT = "studio-generate-action-v1";
+/** `format` of the review head at `<production>/review/head`. */
+export const STUDIO_REVIEW_HEAD_FORMAT = "studio-review-v1";
+/** `format` of a review version's state at `<production>/reviewVersionStates/<version>`. */
+export const STUDIO_REVIEW_VERSION_STATE_FORMAT = "studio-review-version-state-v1";
+/** `format` of a review challenge at `<production>/reviewChallenges/<challengeId>`. */
+export const STUDIO_REVIEW_CHALLENGE_FORMAT = "studio-review-challenge-v1";
+/** `format` of a challenge's consumption record at `<production>/reviewChallenges/<challengeId>/consumed/current`. */
+export const STUDIO_REVIEW_CONSUMED_FORMAT = "studio-review-consumed-v1";
 
 /** True when a production state is studio-v1. Every outbox-v2 reader checks the same fields and refuses a studio production. */
 export function isStudioState(state: unknown): boolean {

@@ -1,0 +1,198 @@
+/**
+ * The fence of the studio controller (Phase C1 S8, moved here by Phase C3 P0b): the address and clock options, the
+ * refusal, the reads of the production, the controller head, the plan pointer and the outstanding actions, the lease
+ * check, the run value, and commitStudioTransition, the one fenced commit that every new transition uses.
+ *
+ * The production document, the controller head and the outbox actions are the only state a transition moves. The run
+ * value is published outside the transaction and verified inside it, as the C1 transitions do. Every refusal is decided
+ * before the run value is published, so a refused commit writes nothing.
+ *
+ * Nothing here writes outbox-v2 state (`controllerConfig`, `mcp_readouts`, `stateFormat: "immutable-pages-v1"`).
+ */
+import type { StudioPointer } from "../../../../core/src/studio/revision.ts";
+import { hostedAccountKey, hostedActionPath, hostedProductionPath, StateConflict, type Action, type Json, type Lease, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
+import { prepareHistoryAppend, type HistoryHead } from "../state-history.ts";
+import { canonicalStateJson, loadJsonValueByDigest, publishJsonValue, verifyPublishedJsonValueByDigest, type StateScope } from "../state-values.ts";
+import { studioArtifactPointerPath, studioHeadPath, studioProductionScope, type StudioControllerHead, type StudioRunValue } from "./contract.ts";
+import { isStudioState } from "./kind.ts";
+import { readStudioProduction } from "./production.ts";
+
+export interface StudioAddress {
+ readonly accountId: string;
+ readonly productionId: string;
+}
+
+export interface StudioClockOptions {
+ readonly clock?: () => number;
+}
+
+export interface StudioLeaseOptions extends StudioClockOptions {
+ /** The same bound the claim used. Lease checks allow for this much clock skew, as production-state.ts does. */
+ readonly maxClockSkewMs: number;
+}
+
+/** The controller refuses a move the state does not allow, with the reasons. Nothing was written. */
+export class StudioControllerRefused extends Error {
+ constructor(
+  message: string,
+  readonly reasons: readonly string[],
+ ) {
+  super(message);
+  this.name = "StudioControllerRefused";
+ }
+}
+
+/** The artifact whose current revision is the production's plan pointer. */
+export const PLAN_ARTIFACT = "production-plan";
+
+/** Reads the state a controller decision depends on. Both the database and a transaction satisfy this. */
+export type StudioReader = Pick<StateTransaction, "get">;
+
+export const asJson = (value: unknown): Json => JSON.parse(canonicalStateJson(value)) as Json;
+export const iso = (ms: number): string => new Date(ms).toISOString();
+export const nowOf = (options: StudioClockOptions): number => (options.clock ?? Date.now)();
+export const scopeOf = (address: StudioAddress): StateScope => studioProductionScope(address.accountId, address.productionId);
+export const productionPathOf = (address: StudioAddress): string => hostedProductionPath(address.accountId, address.productionId);
+export const headPathOf = (address: StudioAddress): string => studioHeadPath(address.accountId, address.productionId);
+
+export function assertActive(production: Production): void {
+ if (production.status === "cancelled" || production.status === "completed") throw new StateConflict("production is terminal");
+}
+
+/** A studio production, read outside any transaction. */
+export async function studioProduction(db: StateDatabase, address: StudioAddress): Promise<Production> {
+ const production = await readStudioProduction(db, address);
+ if (production === null || !isStudioState(production.state)) throw new StateConflict("studio production not found");
+ return production;
+}
+
+/** The controller head, read through a database or a transaction. */
+export async function readStudioHead(reader: StudioReader, address: StudioAddress): Promise<StudioControllerHead | null> {
+ return reader.get<StudioControllerHead>(headPathOf(address));
+}
+
+/** The plan pointer: the current revision and digest of the production-plan artifact. */
+export async function readStudioPlanPointer(reader: StudioReader, address: StudioAddress): Promise<StudioPointer | null> {
+ return reader.get<StudioPointer>(studioArtifactPointerPath(address.accountId, address.productionId, PLAN_ARTIFACT));
+}
+
+/** Outstanding actions of a production: pending or running. The store lists only those. */
+export async function outstandingStudioActions(db: StateDatabase, address: StudioAddress): Promise<Action[]> {
+ return db.listActions(hostedAccountKey(address.accountId), address.productionId);
+}
+
+/** The lease rules of production-state.ts currentLease: the action is running under exactly this claim and not expiring. */
+export function assertStudioLease(action: Action | null, lease: Lease, productionId: string, now: number, skew: number): asserts action is Action & { expiresAtMs: number } {
+ if (
+  !action ||
+  lease.productionId !== productionId ||
+  action.id !== lease.actionId ||
+  action.productionId !== productionId ||
+  action.status !== "running" ||
+  action.epoch !== lease.epoch ||
+  action.owner !== lease.owner ||
+  action.claimId !== lease.claimId ||
+  action.expiresAtMs === null ||
+  action.expiresAtMs !== lease.expiresAtMs ||
+  action.expiresAtMs <= now + skew
+ ) {
+  throw new StateConflict("stale or expired lease");
+ }
+}
+
+/** The run value the controller head names, read outside any transaction. */
+export async function loadStudioRun(db: StateDatabase, address: StudioAddress, head: StudioControllerHead): Promise<StudioRunValue> {
+ return (await loadJsonValueByDigest(db, scopeOf(address), "studio-run", head.runRef.digest)) as unknown as StudioRunValue;
+}
+
+/**
+ * One transition's fenced commit. The caller names what it read: the production revision, and the controller head when it
+ * holds one. The commit appends one history entry, bumps the production revision once and moves the head.
+ */
+export interface StudioCommit {
+ /** The production revision the caller read. The commit is refused if the production moved since. */
+ readonly expectedRevision: number;
+ /** The controller head the caller read. When given, the commit is refused if the head moved since. */
+ readonly expectedHead?: HistoryHead;
+ readonly eventId: string;
+ readonly kind: string;
+ readonly payload: Json;
+ /** The run value the transition leaves. It is published and verified, and the head names it afterwards. */
+ readonly run?: StudioRunValue;
+ /** Finishes the lease's action as succeeded with this result. Requires `lease`. */
+ readonly action?: { readonly result: Json };
+ /** The claim the caller holds. Its action must be running under this claim and not expiring, and no other action may be outstanding. */
+ readonly lease?: Lease;
+}
+
+export interface StudioCommitted {
+ readonly production: Production;
+ readonly head: StudioControllerHead;
+}
+
+/** The production revision and the controller head fences of a commit. Throws StateConflict; reads nothing. */
+function fenceCommit(production: Production, head: StudioControllerHead, commit: StudioCommit): void {
+ if (production.revision !== commit.expectedRevision) throw new StateConflict("production revision moved since the transition was read");
+ if (commit.expectedHead !== undefined && (head.sequence !== commit.expectedHead.sequence || head.tailDigest !== commit.expectedHead.tailDigest)) {
+  throw new StateConflict("controller head moved since the transition was read");
+ }
+}
+
+/**
+ * Commits one transition. Every fence is checked before the run value is published: the production revision, the controller
+ * head, the lease's action, and that no other action is outstanding. The transaction re-checks the same fences against the
+ * state it reads, verifies the published run, and writes the production, the action and the head with one history entry.
+ */
+export async function commitStudioTransition(db: StateDatabase, address: StudioAddress, commit: StudioCommit, options: StudioLeaseOptions): Promise<StudioCommitted> {
+ const { eventId, kind, payload, run, action, lease } = commit;
+ if (action !== undefined && lease === undefined) throw new StudioControllerRefused("an action can only be finished under its lease", ["action has no lease"]);
+ const scope = scopeOf(address);
+ const productionPath = productionPathOf(address);
+ const headPath = headPathOf(address);
+
+ const before = await studioProduction(db, address);
+ assertActive(before);
+ const beforeHead = await readStudioHead(db, address);
+ if (beforeHead === null) throw new StateConflict("controller head is missing");
+ fenceCommit(before, beforeHead, commit);
+ const leaseAction = lease === undefined ? null : await db.get<Action>(hostedActionPath(address.accountId, lease.actionId));
+ if (lease !== undefined) assertStudioLease(leaseAction, lease, address.productionId, nowOf(options), options.maxClockSkewMs);
+ const others = (await outstandingStudioActions(db, address)).filter((item) => item.id !== lease?.actionId);
+ if (others.length > 0) throw new StateConflict("an action other than the lease's own is outstanding");
+ const published = run === undefined ? null : await publishJsonValue(db, scope, "studio-run", asJson(run));
+
+ return db.transaction(async (tx) => {
+  const production = await tx.get<Production>(productionPath);
+  if (!production || !isStudioState(production.state)) throw new StateConflict("studio production not found");
+  assertActive(production);
+  const head = await readStudioHead(tx, address);
+  if (head === null) throw new StateConflict("controller head is missing");
+  fenceCommit(production, head, commit);
+  const current = lease === undefined ? null : await tx.get<Action>(hostedActionPath(address.accountId, lease.actionId));
+  if (lease !== undefined) assertStudioLease(current, lease, address.productionId, nowOf(options), options.maxClockSkewMs);
+  const at = nowOf(options);
+  const runRef = published === null ? head.runRef : await verifyPublishedJsonValueByDigest(tx, scope, "studio-run", published.digest);
+
+  const revision = production.revision + 1;
+  const prepared = await prepareHistoryAppend(tx, {
+   scope,
+   headPath,
+   expectedHead: { sequence: head.sequence, tailDigest: head.tailDigest },
+   eventId,
+   kind,
+   payload,
+   productionRevisionBefore: production.revision,
+   productionRevisionAfter: revision,
+  });
+  if (prepared.replayed) throw new StateConflict("transition already committed");
+
+  const nextProduction: Production = { ...production, revision, updatedAtMs: at };
+  tx.set(productionPath, nextProduction);
+  if (action !== undefined && current !== null) {
+   const done: Action = { ...current, status: "succeeded", result: action.result, owner: null, claimId: null, expiresAtMs: null, updatedAtMs: at };
+   tx.set(hostedActionPath(address.accountId, current.id), done);
+  }
+  prepared.commit({ productionRevision: revision, runRef: asJson(runRef) });
+  return { production: nextProduction, head: { ...head, ...prepared.nextHead, productionRevision: revision, runRef } };
+ });
+}

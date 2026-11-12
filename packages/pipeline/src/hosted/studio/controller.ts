@@ -14,26 +14,13 @@
 import type { EngineGate, EngineStation, UnitKind } from "../../../../core/src/studio/common.ts";
 import type { StudioPolicySnapshot } from "../../../../core/src/studio/policy.ts";
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
-import type { StudioPointer } from "../../../../core/src/studio/revision.ts";
 import { getDefaultPipelineSpec } from "../../gates.ts";
 import type { BacklotRunState, StationRunState } from "../../run.ts";
 import type { PipelineSpec, StationSlug } from "../../schema.ts";
 import { hostedActionId } from "../controller.ts";
-import {
- ProductionRepository,
- StateConflict,
- hostedAccountKey,
- hostedActionPath,
- hostedProductionPath,
- type Action,
- type Json,
- type Lease,
- type Production,
- type StateDatabase,
- type StateTransaction,
-} from "../production-state.ts";
+import { ProductionRepository, StateConflict, hostedActionPath, type Action, type Json, type Lease, type Production, type StateDatabase } from "../production-state.ts";
 import { prepareHistoryAppend, type HistoryHead } from "../state-history.ts";
-import { canonicalStateJson, loadJsonValueByDigest, publishJsonValue, verifyPublishedJsonValueByDigest } from "../state-values.ts";
+import { loadJsonValueByDigest, publishJsonValue, verifyPublishedJsonValueByDigest } from "../state-values.ts";
 import { evaluateWorkflowGraph, type GatePolicy, type WorkflowBinding, type WorkflowEvidence, type WorkflowGraphView, type WorkflowUnitInput } from "../workflow-graph.ts";
 import { loadStudioArtifacts, writeStudioArtifact } from "./artifact-store.ts";
 import { buildStudioBindingState } from "./binding-state.ts";
@@ -41,10 +28,7 @@ import {
  INTENT_UNIT,
  STUDIO_COMPILED_CONTRACT_TYPES,
  UNIT_KIND_STATION,
- studioArtifactPointerPath,
  studioDigest,
- studioHeadPath,
- studioProductionScope,
  type StudioArtifactSnapshot,
  type StudioBindingState,
  type StudioCompileFailure,
@@ -60,35 +44,31 @@ import { STUDIO_DEPENDENCY_GRAPH } from "./dependency-graph.ts";
 import { studioArtifactCurrency, studioArtifactInputDigest, studioGateBinding } from "./graph.ts";
 import { STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND, STUDIO_HEAD_FORMAT, STUDIO_RUN_FORMAT, isStudioState } from "./kind.ts";
 import { compileStudioPlan, type StudioCompileDocument } from "./plan-compile.ts";
-import { readStudioPolicy, readStudioProduction } from "./production.ts";
+import { readStudioPolicy } from "./production.ts";
+import {
+ PLAN_ARTIFACT,
+ StudioControllerRefused,
+ asJson,
+ assertActive,
+ headPathOf,
+ iso,
+ nowOf,
+ productionPathOf,
+ scopeOf,
+ studioProduction,
+ type StudioAddress,
+ type StudioClockOptions,
+ type StudioLeaseOptions,
+ readStudioHead as readHead,
+ readStudioPlanPointer as readPlanPointer,
+ outstandingStudioActions as outstandingActions,
+ assertStudioLease as assertLease,
+} from "./controller-core.ts";
 
-export interface StudioAddress {
- readonly accountId: string;
- readonly productionId: string;
-}
-
-export interface StudioClockOptions {
- readonly clock?: () => number;
-}
-
-export interface StudioLeaseOptions extends StudioClockOptions {
- /** The same bound the claim used. Lease checks allow for this much clock skew, as production-state.ts does. */
- readonly maxClockSkewMs: number;
-}
+export { StudioControllerRefused, type StudioAddress, type StudioClockOptions, type StudioLeaseOptions } from "./controller-core.ts";
 
 /** The options of a gate action: the lease bounds, and the gate release whose slots the binding reads (L19, L20). */
 export type StudioGateLeaseOptions = StudioLeaseOptions & { readonly release: StudioGateRelease };
-
-/** The controller refuses a move the state does not allow, with the reasons. Nothing was written. */
-export class StudioControllerRefused extends Error {
- constructor(
-  message: string,
-  readonly reasons: readonly string[],
- ) {
-  super(message);
-  this.name = "StudioControllerRefused";
- }
-}
 
 export interface StudioPlanPointer {
  readonly revision: number;
@@ -164,19 +144,9 @@ export interface StudioWorkflowView {
  readonly head: { readonly planRevision: number; readonly planDigest: string; readonly current: boolean } | null;
 }
 
-const PLAN_ARTIFACT = "production-plan";
 const INTENT_STATION: StationSlug = "intent";
 
-/** Reads the state a controller decision depends on. Both the database and a transaction satisfy this. */
-type Reader = Pick<StateTransaction, "get">;
 type Engine = NonNullable<StudioProductionState["engine"]>;
-
-const asJson = (value: unknown): Json => JSON.parse(canonicalStateJson(value)) as Json;
-const iso = (ms: number): string => new Date(ms).toISOString();
-const nowOf = (options: StudioClockOptions): number => (options.clock ?? Date.now)();
-const scopeOf = (address: StudioAddress) => studioProductionScope(address.accountId, address.productionId);
-const productionPathOf = (address: StudioAddress): string => hostedProductionPath(address.accountId, address.productionId);
-const headPathOf = (address: StudioAddress): string => studioHeadPath(address.accountId, address.productionId);
 
 function engineOf(production: Production): Engine | null {
  // isStudioState checked the discriminators; the engine is written only by this controller.
@@ -187,30 +157,6 @@ function engineOf(production: Production): Engine | null {
 function stateWithEngine(production: Production, engine: Engine): Json {
  const state = production.state as unknown as StudioProductionState;
  return asJson({ ...state, engine });
-}
-
-function assertActive(production: Production): void {
- if (production.status === "cancelled" || production.status === "completed") throw new StateConflict("production is terminal");
-}
-
-/** A studio production, read outside any transaction. */
-async function studioProduction(db: StateDatabase, address: StudioAddress): Promise<Production> {
- const production = await readStudioProduction(db, address);
- if (production === null || !isStudioState(production.state)) throw new StateConflict("studio production not found");
- return production;
-}
-
-async function readHead(reader: Reader, address: StudioAddress): Promise<StudioControllerHead | null> {
- return reader.get<StudioControllerHead>(headPathOf(address));
-}
-
-async function readPlanPointer(reader: Reader, address: StudioAddress): Promise<StudioPointer | null> {
- return reader.get<StudioPointer>(studioArtifactPointerPath(address.accountId, address.productionId, PLAN_ARTIFACT));
-}
-
-/** Outstanding actions of a production: pending or running. The store lists only those. */
-async function outstandingActions(db: StateDatabase, address: StudioAddress): Promise<Action[]> {
- return db.listActions(hostedAccountKey(address.accountId), address.productionId);
 }
 
 function hasGraphInputs(type: string): boolean {
@@ -434,25 +380,6 @@ export async function enqueueStudioGateAction(db: StateDatabase, address: Studio
   action: { id: actionId, kind: STUDIO_GATE_ACTION_KIND, paid: false, payload: asJson(payload) },
  });
  return { production: enqueued.production, action: enqueued.action, binding: bound.binding };
-}
-
-/** The lease rules of production-state.ts currentLease: the action is running under exactly this claim and not expiring. */
-function assertLease(action: Action | null, lease: Lease, productionId: string, now: number, skew: number): asserts action is Action & { expiresAtMs: number } {
- if (
-  !action ||
-  lease.productionId !== productionId ||
-  action.id !== lease.actionId ||
-  action.productionId !== productionId ||
-  action.status !== "running" ||
-  action.epoch !== lease.epoch ||
-  action.owner !== lease.owner ||
-  action.claimId !== lease.claimId ||
-  action.expiresAtMs === null ||
-  action.expiresAtMs !== lease.expiresAtMs ||
-  action.expiresAtMs <= now + skew
- ) {
-  throw new StateConflict("stale or expired lease");
- }
 }
 
 function gatePayloadOf(action: Action, productionId: string): StudioGateActionPayload {
