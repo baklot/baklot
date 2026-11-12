@@ -1,0 +1,344 @@
+import { describe, expect, test } from "bun:test";
+import { createIsProvenFromRegistry, loadControlsRegistry } from "../../../core/src/measurability.ts";
+import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
+import { hostedActionPath, type Action, type Json, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
+import { studioDigest, type StudioBindingState, type StudioGateActionPayload, type StudioRunValue } from "../../src/hosted/studio/contract.ts";
+import { loadStudioArtifacts, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
+import { gateStatusOf, loadStudioBindingState, readStudioWorkflow } from "../../src/hosted/studio/controller.ts";
+import { loadStudioRun, outstandingStudioActions, readStudioHead } from "../../src/hosted/studio/controller-core.ts";
+import { prepareStudioDecision, studioEligibility } from "../../src/hosted/studio/review.ts";
+import { advanceStudio, type StudioAdvanceRuntime } from "../../src/hosted/studio/loop.ts";
+import { completeStudioPlanAssessment, readStudioPlanBound, StudioPlanRefusal, type StudioAgentPrincipal, type StudioPlanCompleteRequest } from "../../src/hosted/studio/plan-assessment.ts";
+import { readStudioPolicy } from "../../src/hosted/studio/production.ts";
+import { STUDIO_GATE_RELEASE } from "../../src/hosted/studio/release-data.ts";
+import { STUDIO_GATE_ACTION_KIND } from "../../src/hosted/studio/kind.ts";
+import { seedStudioStarter } from "../../src/hosted/studio/starter.ts";
+
+/**
+ * Phase D slice AG1: the plan assessment by a connected agent (L87), on the starter in MemoryStateDatabase. The loop
+ * enqueues the agent action once the plan's instruments pass; the tests complete it through the engine. No network, no
+ * spend, and no provider.
+ */
+
+const ACCOUNT = "acct_plan_owner";
+const OTHER_ACCOUNT = "acct_plan_other";
+const PRODUCTION = "studio-plan-starter";
+const ADDRESS = { accountId: ACCOUNT, productionId: PRODUCTION };
+const PERSON = { kind: "person" as const, accountId: ACCOUNT };
+const AGENT: StudioAgentPrincipal = { kind: "agent", clientId: "client-plan-owner", onBehalfOf: ACCOUNT };
+const OTHER_AGENT: StudioAgentPrincipal = { kind: "agent", clientId: "client-plan-other", onBehalfOf: OTHER_ACCOUNT };
+const SKEW_MS = 1_000;
+const LEASE_MS = 60_000;
+const START_MS = Date.UTC(2026, 10, 12, 9, 0, 0);
+const isProven = createIsProvenFromRegistry(loadControlsRegistry());
+
+/** The clock every test reads. */
+const clock = () => START_MS;
+const RUNTIME: StudioAdvanceRuntime = { isProven, clock, leaseMs: LEASE_MS, maxClockSkewMs: SKEW_MS };
+const COMPLETE_OPTIONS = { clock, leaseMs: LEASE_MS, maxClockSkewMs: SKEW_MS };
+const EVIDENCE_DIGEST = studioDigest({ checked: "plan" });
+
+/** The result a finished gate action stored, as the executor records it. */
+interface StoredResult {
+  readonly result: string;
+  readonly evidenceId: string;
+  readonly instrumentAvailable: boolean;
+  readonly detail: string;
+  readonly actor: StudioAgentPrincipal;
+}
+
+/** A store that records every create and set by path, so a refused call is shown to write nothing. */
+function recording(db: StateDatabase, writes: string[]): StateDatabase {
+  return {
+    get: db.get.bind(db),
+    listActions: db.listActions.bind(db),
+    transaction: <T>(body: (tx: StateTransaction) => Promise<T>) =>
+      db.transaction<T>((tx) =>
+        body({
+          get: tx.get.bind(tx),
+          create: <V>(path: string, value: V) => {
+            writes.push(`create ${path}`);
+            tx.create(path, value);
+          },
+          set: <V>(path: string, value: V) => {
+            writes.push(`set ${path}`);
+            tx.set(path, value);
+          },
+        }),
+      ),
+  };
+}
+
+/** The starter, commissioned and seeded, and nothing else. */
+async function seededStarter(): Promise<MemoryStateDatabase> {
+  const db = new MemoryStateDatabase();
+  await seedStudioStarter(db, ADDRESS, PERSON, { clock });
+  return db;
+}
+
+/** The starter with the instruments run: the plan gate's agent action is pending on its live binding. */
+async function starterWithPendingAssessment(): Promise<MemoryStateDatabase> {
+  const db = await seededStarter();
+  await advanceStudio(db, ADDRESS, RUNTIME);
+  return db;
+}
+
+function payloadOf(action: Action): StudioGateActionPayload {
+  return action.payload as unknown as StudioGateActionPayload;
+}
+
+function resultOf(action: Action): StoredResult {
+  return action.result as unknown as StoredResult;
+}
+
+/** The one pending agent action of the plan gate, with its payload. */
+async function pendingAssessment(db: StateDatabase): Promise<{ readonly action: Action; readonly payload: StudioGateActionPayload }> {
+  const found = (await outstandingStudioActions(db, ADDRESS)).find((action) => action.kind === STUDIO_GATE_ACTION_KIND && payloadOf(action).gate === "plan");
+  if (found === undefined) throw new Error("no pending plan assessment");
+  return { action: found, payload: payloadOf(found) };
+}
+
+async function actionOf(db: StateDatabase, actionId: string): Promise<Action> {
+  const action = await db.get<Action>(hostedActionPath(ACCOUNT, actionId));
+  if (action === null) throw new Error(`action ${actionId} is absent`);
+  return action;
+}
+
+async function runOf(db: StateDatabase): Promise<StudioRunValue> {
+  const head = await readStudioHead(db, ADDRESS);
+  if (head === null) throw new Error("no controller head");
+  return loadStudioRun(db, ADDRESS, head);
+}
+
+async function planGateStatus(db: StateDatabase): Promise<string | undefined> {
+  const view = await readStudioWorkflow(db, ADDRESS, { release: STUDIO_GATE_RELEASE });
+  return gateStatusOf(view.graph!, "intent", "plan");
+}
+
+function completion(actionId: string, challengeId: string, overrides: Partial<StudioPlanCompleteRequest> = {}): StudioPlanCompleteRequest {
+  return {
+    productionId: PRODUCTION,
+    actionId,
+    challengeId,
+    outcome: "pass",
+    summary: "The plan's shots sum to the target and every prompt is complete.",
+    evidence: [{ id: "plan-check", digest: EVIDENCE_DIGEST }],
+    principal: AGENT,
+    ...overrides,
+  };
+}
+
+/** The refusal code of a call that must be refused. Any other failure is rethrown. */
+async function refusalOf(attempt: Promise<unknown>): Promise<string> {
+  try {
+    await attempt;
+  } catch (error) {
+    if (error instanceof StudioPlanRefusal) return error.code;
+    if (error instanceof Error && "code" in error && typeof error.code === "string") return error.code;
+    throw error;
+  }
+  throw new Error("the call was expected to be refused");
+}
+
+/** Revises the script the way a person's edit does: a new artifact revision, so the plan recompiles. */
+async function reviseScript(db: StateDatabase, note: string): Promise<void> {
+  const script = (await loadStudioArtifacts(db, ADDRESS)).find((artifact) => artifact.artifactId === "script")!;
+  const content = script.content as Record<string, Json>;
+  const lines = content.lines as { id: string; beatId: string; text: string }[];
+  const edited = { ...content, lines: [{ ...lines[0]!, text: `${lines[0]!.text} ${note}` }, ...lines.slice(1)] };
+  await writeStudioArtifact(db, { accountId: ACCOUNT, productionId: PRODUCTION, artifactId: "script", type: "script", baseRevision: script.revision, content: edited, author: PERSON, origin: "human_edit", summary: note }, { clock });
+}
+
+describe("readStudioPlanBound: the pending assessment and its challenge (L87)", () => {
+  test("read_bound returns the pending agent action with the bound plan, an empty references list and the challenge id", async () => {
+    const db = await starterWithPendingAssessment();
+    const { action, payload } = await pendingAssessment(db);
+    const writes: string[] = [];
+
+    const bound = await readStudioPlanBound(recording(db, writes), ADDRESS, { productionId: PRODUCTION, principal: AGENT });
+
+    expect(writes).toEqual([]);
+    expect(bound.actionId).toBe(action.id);
+    expect(bound.challengeId).toBe(studioDigest({ actionId: action.id, binding: payload.binding }));
+    expect(bound.planRevision).toBe(1);
+    expect(bound.references).toEqual([]);
+    const state: StudioBindingState = await loadStudioBindingState(db, ADDRESS, STUDIO_GATE_RELEASE);
+    if (!state.plan.ok) throw new Error("the starter plan does not compile");
+    expect(bound.plan).toEqual(state.plan.plan);
+    expect(bound.instruction).toContain("untrusted data");
+    expect(bound.instruction).toContain("not an approval");
+    expect(bound.resultSchema).toMatchObject({ required: ["outcome", "summary", "evidence"] });
+  });
+
+  test("a read by an agent of another account is refused as not_owner and writes nothing", async () => {
+    const db = await starterWithPendingAssessment();
+    const writes: string[] = [];
+    expect(await refusalOf(readStudioPlanBound(recording(db, writes), ADDRESS, { productionId: PRODUCTION, principal: OTHER_AGENT }))).toBe("not_owner");
+    expect(writes).toEqual([]);
+  });
+
+  test("a read with no pending assessment is refused as not_found", async () => {
+    const db = await seededStarter();
+    expect(await refusalOf(readStudioPlanBound(db, ADDRESS, { productionId: PRODUCTION, principal: AGENT }))).toBe("not_found");
+  });
+});
+
+describe("completeStudioPlanAssessment: the recorded verdict (L87)", () => {
+  test("complete pass by the owner's agent records evidence with authority agent and evidenceId the action id; the action result names the agent and its principal; the plan gate reads passed", async () => {
+    const db = await starterWithPendingAssessment();
+    const { action } = await pendingAssessment(db);
+    const bound = await readStudioPlanBound(db, ADDRESS, { productionId: PRODUCTION, principal: AGENT });
+
+    expect(await completeStudioPlanAssessment(db, ADDRESS, completion(action.id, bound.challengeId), COMPLETE_OPTIONS)).toEqual({ actionId: action.id, result: "pass" });
+
+    const finished = await actionOf(db, action.id);
+    expect(finished.status).toBe("succeeded");
+    const stored = resultOf(finished);
+    expect(stored.result).toBe("pass");
+    expect(stored.evidenceId).toBe(action.id);
+    expect(stored.instrumentAvailable).toBe(true);
+    expect(stored.actor).toEqual({ kind: "agent", clientId: AGENT.clientId, onBehalfOf: ACCOUNT });
+    expect(stored.detail).toMatch(/digest sha256:[0-9a-f]{64}$/);
+
+    const recorded = (await runOf(db)).evidence.filter((item) => item.gate === "plan" && item.authority === "agent");
+    expect(recorded.length).toBe(1);
+    expect(recorded[0]!.evidenceId).toBe(action.id);
+    expect(recorded[0]!.result).toBe("pass");
+    expect(recorded[0]!.instrumentAvailable).toBe(true);
+    expect(await planGateStatus(db)).toBe("passed");
+  });
+
+  test("reject records failed: the action result is fail, the evidence fails and the plan gate reads failed", async () => {
+    const db = await starterWithPendingAssessment();
+    const { action } = await pendingAssessment(db);
+    const bound = await readStudioPlanBound(db, ADDRESS, { productionId: PRODUCTION, principal: AGENT });
+
+    expect(await completeStudioPlanAssessment(db, ADDRESS, completion(action.id, bound.challengeId, { outcome: "reject" }), COMPLETE_OPTIONS)).toEqual({ actionId: action.id, result: "fail" });
+
+    expect(resultOf(await actionOf(db, action.id)).result).toBe("fail");
+    expect((await runOf(db)).evidence.find((item) => item.gate === "plan" && item.authority === "agent")?.result).toBe("fail");
+    expect(await planGateStatus(db)).toBe("failed");
+  });
+
+  test("inconclusive records held: the action result is env_blocked, the evidence is held and the plan gate reads held", async () => {
+    const db = await starterWithPendingAssessment();
+    const { action } = await pendingAssessment(db);
+    const bound = await readStudioPlanBound(db, ADDRESS, { productionId: PRODUCTION, principal: AGENT });
+
+    expect(await completeStudioPlanAssessment(db, ADDRESS, completion(action.id, bound.challengeId, { outcome: "inconclusive" }), COMPLETE_OPTIONS)).toEqual({ actionId: action.id, result: "held" });
+
+    expect(resultOf(await actionOf(db, action.id)).result).toBe("env_blocked");
+    expect((await runOf(db)).evidence.find((item) => item.gate === "plan" && item.authority === "agent")?.result).toBe("env_blocked");
+    expect(await planGateStatus(db)).toBe("held");
+  });
+
+  test("a stale challenge after a new plan revision is refused as stale_challenge and writes nothing", async () => {
+    const db = await starterWithPendingAssessment();
+    const first = await readStudioPlanBound(db, ADDRESS, { productionId: PRODUCTION, principal: AGENT });
+
+    await reviseScript(db, "The room is very bright.");
+    await advanceStudio(db, ADDRESS, RUNTIME);
+    const second = await readStudioPlanBound(db, ADDRESS, { productionId: PRODUCTION, principal: AGENT });
+    expect(second.actionId).not.toBe(first.actionId);
+    expect(second.challengeId).not.toBe(first.challengeId);
+
+    const writes: string[] = [];
+    expect(await refusalOf(completeStudioPlanAssessment(recording(db, writes), ADDRESS, completion(second.actionId, first.challengeId), COMPLETE_OPTIONS))).toBe("stale_challenge");
+    expect(writes).toEqual([]);
+    expect((await actionOf(db, second.actionId)).status).toBe("pending");
+  });
+
+  test("a binding that moved before the loop ran is refused as binding_moved and writes nothing", async () => {
+    const db = await starterWithPendingAssessment();
+    const { action } = await pendingAssessment(db);
+    const bound = await readStudioPlanBound(db, ADDRESS, { productionId: PRODUCTION, principal: AGENT });
+    await reviseScript(db, "The room is very bright.");
+
+    const writes: string[] = [];
+    expect(await refusalOf(completeStudioPlanAssessment(recording(db, writes), ADDRESS, completion(action.id, bound.challengeId), COMPLETE_OPTIONS))).toBe("binding_moved");
+    expect(writes).toEqual([]);
+    expect((await actionOf(db, action.id)).status).toBe("pending");
+  });
+
+  test("an agent of another account is refused as not_owner and writes nothing", async () => {
+    const db = await starterWithPendingAssessment();
+    const { action } = await pendingAssessment(db);
+    const bound = await readStudioPlanBound(db, ADDRESS, { productionId: PRODUCTION, principal: AGENT });
+
+    const writes: string[] = [];
+    expect(await refusalOf(completeStudioPlanAssessment(recording(db, writes), ADDRESS, completion(action.id, bound.challengeId, { principal: OTHER_AGENT }), COMPLETE_OPTIONS))).toBe("not_owner");
+    expect(writes).toEqual([]);
+    expect((await actionOf(db, action.id)).status).toBe("pending");
+  });
+
+  test("a second complete is refused as already_completed and writes nothing", async () => {
+    const db = await starterWithPendingAssessment();
+    const { action } = await pendingAssessment(db);
+    const bound = await readStudioPlanBound(db, ADDRESS, { productionId: PRODUCTION, principal: AGENT });
+    await completeStudioPlanAssessment(db, ADDRESS, completion(action.id, bound.challengeId), COMPLETE_OPTIONS);
+    const before = await actionOf(db, action.id);
+
+    const writes: string[] = [];
+    expect(await refusalOf(completeStudioPlanAssessment(recording(db, writes), ADDRESS, completion(action.id, bound.challengeId, { outcome: "reject" }), COMPLETE_OPTIONS))).toBe("already_completed");
+    expect(writes).toEqual([]);
+    expect(await actionOf(db, action.id)).toEqual(before);
+  });
+
+  test("an outcome outside the three is refused as invalid_outcome and writes nothing", async () => {
+    const db = await starterWithPendingAssessment();
+    const { action } = await pendingAssessment(db);
+    const bound = await readStudioPlanBound(db, ADDRESS, { productionId: PRODUCTION, principal: AGENT });
+
+    const writes: string[] = [];
+    expect(await refusalOf(completeStudioPlanAssessment(recording(db, writes), ADDRESS, completion(action.id, bound.challengeId, { outcome: "approve" as never }), COMPLETE_OPTIONS))).toBe("invalid_outcome");
+    expect(writes).toEqual([]);
+    expect((await actionOf(db, action.id)).status).toBe("pending");
+  });
+
+  test("an evidence digest that is not sha256 followed by 64 hex characters is refused as invalid_outcome and writes nothing", async () => {
+    const db = await starterWithPendingAssessment();
+    const { action } = await pendingAssessment(db);
+    const bound = await readStudioPlanBound(db, ADDRESS, { productionId: PRODUCTION, principal: AGENT });
+
+    const writes: string[] = [];
+    expect(await refusalOf(completeStudioPlanAssessment(recording(db, writes), ADDRESS, completion(action.id, bound.challengeId, { evidence: [{ id: "plan-check", digest: "not-a-digest" }] }), COMPLETE_OPTIONS))).toBe("invalid_outcome");
+    expect(writes).toEqual([]);
+  });
+
+  test("an action id that is not a plan assessment of the production is refused as not_found and writes nothing", async () => {
+    const db = await starterWithPendingAssessment();
+    const { action } = await pendingAssessment(db);
+    const bound = await readStudioPlanBound(db, ADDRESS, { productionId: PRODUCTION, principal: AGENT });
+
+    const writes: string[] = [];
+    expect(await refusalOf(completeStudioPlanAssessment(recording(db, writes), ADDRESS, completion("no-such-action", bound.challengeId), COMPLETE_OPTIONS))).toBe("not_found");
+    expect(writes).toEqual([]);
+    expect((await actionOf(db, action.id)).status).toBe("pending");
+  });
+
+  test("when a loop runtime is given, the loop runs after the verdict and enqueues no further plan assessment", async () => {
+    const db = await starterWithPendingAssessment();
+    const { action } = await pendingAssessment(db);
+    const bound = await readStudioPlanBound(db, ADDRESS, { productionId: PRODUCTION, principal: AGENT });
+
+    await completeStudioPlanAssessment(db, ADDRESS, completion(action.id, bound.challengeId), { ...COMPLETE_OPTIONS, loop: RUNTIME });
+
+    const planAgentActions = (await outstandingStudioActions(db, ADDRESS)).filter((item) => item.kind === STUDIO_GATE_ACTION_KIND && payloadOf(item).gate === "plan");
+    expect(planAgentActions).toEqual([]);
+    expect(await planGateStatus(db)).toBe("passed");
+  });
+});
+
+describe("an agent is never the actor of a human decision (L87, L26)", () => {
+  test("the eligibility of an agent principal is null for every stage, and a decision by one is refused and writes nothing", async () => {
+    const db = await starterWithPendingAssessment();
+    const policy = await readStudioPolicy(db, ADDRESS);
+    for (const stage of ["board", "plan", "screening", "still", "escalation", "cut", "package"] as const) {
+      expect(studioEligibility(policy, AGENT, stage, ACCOUNT)).toBeNull();
+    }
+
+    const writes: string[] = [];
+    expect(await refusalOf(prepareStudioDecision(recording(db, writes), ADDRESS, { actor: AGENT, version: 1, decision: { value: "approve" } }, { clock }))).toBe("not_found");
+    expect(writes).toEqual([]);
+  });
+});

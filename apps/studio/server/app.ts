@@ -13,6 +13,8 @@ import { mcpRoutes } from "./mcp.ts";
 import { operatorProofRoutes } from "./operator-proof.ts";
 import { browserSessionOf } from "./session.ts";
 import { studioChangeInterpreterOf } from "./interpreter.ts";
+import { createStudioPlanAssessmentAdapter } from "./plan-assessment-adapter.ts";
+import { STUDIO_GATE_RELEASE } from "../../../packages/pipeline/src/hosted/studio/release-data.ts";
 
 const healthRoutes: StudioRouteModule = [
   { method: "GET", path: "/healthz", handle: (ctx) => ctx.json(200, { status: "ok" }) },
@@ -58,6 +60,18 @@ export type StudioRequestListener = (req: IncomingMessage, res: ServerResponse) 
  */
 export function createStudioRequestListener(deps: StudioServerDeps, extraModules: readonly StudioRouteModule[] = [], shellModules: readonly StudioRouteModule[] = []): StudioRequestListener {
   const runtime = studioRuntimeOf(deps);
+  const clock = () => deps.clock.now();
+  // The connected agent's assessment completes through the engine, then the loop runs once more (L87).
+  const planAssessment =
+    deps.planAssessment ??
+    createStudioPlanAssessmentAdapter({
+      db: deps.db,
+      leaseMs: LEASE_MS,
+      maxClockSkewMs: MAX_CLOCK_SKEW_MS,
+      clock,
+      release: STUDIO_GATE_RELEASE,
+      loop: { isProven: runtime.isProven, release: STUDIO_GATE_RELEASE, clock, leaseMs: LEASE_MS, maxClockSkewMs: MAX_CLOCK_SKEW_MS },
+    });
   const production: readonly StudioRouteModule[] = [
     healthRoutes,
     authRoutes,
@@ -66,7 +80,7 @@ export function createStudioRequestListener(deps: StudioServerDeps, extraModules
     limitsRoutes(browserSessionOf),
     studioRoutes(runtime),
     oauthRoutes,
-    ...(deps.planAssessment === undefined ? [] : [mcpRoutes(deps.planAssessment)]),
+    mcpRoutes(planAssessment),
     operatorProofRoutes(deps.proof),
   ];
   const compiled = compileRoutes([...withoutReplaced(production, extraModules), ...extraModules]);
