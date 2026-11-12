@@ -149,6 +149,8 @@ export interface StudioPagesView {
  readonly productionId: string;
  /** The production's title. */
  readonly title: string;
+ /** The current plan revision: the plan gate's revision, or null when no plan exists. Screen 7 shows "plan revision n". */
+ readonly planRevision: number | null;
  /** The artifact line: "Script · revision n · <origin> by <you or a person> · <time>". */
  readonly artifact: {
   /** The artifact's id. Always "script" in M1. */
@@ -280,6 +282,7 @@ export async function readStudioPagesView(
  return {
   productionId: address.productionId,
   title: core.title,
+  planRevision: core.planRevision,
   artifact: {
    artifactId: SCRIPT_ARTIFACT,
    revision: core.script.pointer.revision,

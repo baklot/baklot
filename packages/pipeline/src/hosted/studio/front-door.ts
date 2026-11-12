@@ -13,6 +13,7 @@ import type { IsProvenPredicate } from "../../../../core/src/measurability.ts";
 import { hostedProductionPath, type Json, type Production, type StateDatabase } from "../production-state.ts";
 import type { StudioChangeInterpreter, StudioPerson } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
+import { recompileStudioPlan } from "./controller.ts";
 import { isStudioState } from "./kind.ts";
 import { seedStudioStarter } from "./starter.ts";
 import {
@@ -86,6 +87,8 @@ export async function createStudioProduction(rt: StudioRuntime, input: CreateStu
  if (existing !== null && !isStudioState(existing.state)) throw new StudioViewRefused("not_studio", "the production id belongs to another kind of production");
  const clock = rt.clock ?? Date.now;
  await seedStudioStarter(rt.db, address, input.person, { clock });
+ const compiled = await recompileStudioPlan(rt.db, address, { clock });
+ if (compiled.failures.length > 0) throw new StudioViewRefused("conflict", "the starter does not compile");
  await ensureTitle(rt.db, address, title);
  await ensureIndexEntry(rt.db, input.accountId, productionId, new Date(clock()).toISOString());
  return { productionId };
