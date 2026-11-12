@@ -33,7 +33,7 @@ export type CodeRequestOutcome =
 
 export type VerifyOutcome =
   | { readonly kind: "signed_in"; readonly accountId: string; readonly token: string }
-  | { readonly kind: "refused" }
+  | { readonly kind: "refused"; readonly attemptsLeft?: number; readonly expired?: boolean }
   | { readonly kind: "rate_limited"; readonly retryAfterSeconds: number };
 
 interface Window {
@@ -192,11 +192,12 @@ export async function verifySignInCode(deps: StudioServerDeps, rawEmail: string,
     const usable = record !== null && record.consumedAt === undefined && record.attempts < MAX_ATTEMPTS && now < record.expiresAt;
     if (record === null || !usable) {
       dummyCompare(email, code);
-      return { kind: "refused" };
+      if (record === null || record.consumedAt !== undefined) return { kind: "refused" };
+      return { kind: "refused", attemptsLeft: Math.max(0, MAX_ATTEMPTS - record.attempts), expired: now >= record.expiresAt };
     }
     if (!sameHash(record.hash, codeHash(record.salt, email, code))) {
       tx.set<StudioEmailCodeRecord>(codePath(email), { ...record, attempts: record.attempts + 1 });
-      return { kind: "refused" };
+      return { kind: "refused", attemptsLeft: Math.max(0, MAX_ATTEMPTS - (record.attempts + 1)), expired: false };
     }
     tx.set<StudioEmailCodeRecord>(codePath(email), { ...record, consumedAt: now });
     const accountId = existing ?? mintAccountId();

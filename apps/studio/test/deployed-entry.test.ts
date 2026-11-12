@@ -9,9 +9,11 @@ import { studioCookieName, type StudioRouteModule } from "../server/http.ts";
 import { startDeployedStudio, type DeployedInjection, type DeployedStudio } from "../server/main.ts";
 import { MASTER, REVISION, RESEND, deployedEnv, type Env } from "./deployed-env.ts";
 import { closeServer, listenLoopback, loopbackRequest, testDeps } from "./support.ts";
+import { testBundleDirectory } from "./bundle.ts";
 
 const MASTER_BYTES = Buffer.alloc(32, 7);
 const RESEND_KEY = "re_test_fake_key";
+const BUNDLE = testBundleDirectory();
 const MAIL_FROM = "Baklot Studio <sign-in@studio.baklot.ai>";
 
 interface FakeSecrets extends StudioSecretReader {
@@ -58,7 +60,7 @@ async function freePort(): Promise<number> {
 }
 
 async function deployedWith(env: Env, secrets: FakeSecrets, firestore: FakeFirestore): Promise<DeployedStudio> {
-  return startDeployedStudio(env, { openDatabase: firestore.openDatabase, secrets });
+  return startDeployedStudio({ ...env, STUDIO_BUNDLE_DIR: await BUNDLE }, { openDatabase: firestore.openDatabase, secrets });
 }
 
 describe("studio deployed entry", () => {

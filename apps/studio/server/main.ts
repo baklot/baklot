@@ -7,6 +7,8 @@ import type { StateDatabase } from "../../../packages/pipeline/src/hosted/produc
 import { createStudioServer } from "./app.ts";
 import { readDeployedConfig } from "./config.ts";
 import type { StudioClock, StudioMail, StudioSecretReader, StudioServerDeps, VendorFetch } from "./deps.ts";
+import { STUDIO_DIST_DIR } from "../build.ts";
+import { loadStudioBundle, studioStaticRoutes } from "./static.ts";
 
 /** The vault master is 32 bytes (L68). */
 const VAULT_MASTER_BYTES = 32;
@@ -37,6 +39,8 @@ export interface DeployedStudio {
  */
 export async function startDeployedStudio(env: Readonly<Record<string, string | undefined>>, injected: DeployedInjection): Promise<DeployedStudio> {
   const environment = readDeployedConfig(env);
+  // The client bundle is checked before any secret is read or store is opened. STUDIO_BUNDLE_DIR names it in the image.
+  const bundle = await loadStudioBundle(env.STUDIO_BUNDLE_DIR ?? STUDIO_DIST_DIR);
   const vaultMaster = await injected.secrets.access(environment.vaultMasterSecret);
   if (vaultMaster.byteLength !== VAULT_MASTER_BYTES) throw new Error("the STUDIO_VAULT_MASTER_SECRET payload must be 32 bytes");
   let mail: StudioMail | undefined;
@@ -54,7 +58,7 @@ export async function startDeployedStudio(env: Readonly<Record<string, string | 
     ...(mail === undefined ? {} : { mail }),
     ...(environment.proof === undefined ? {} : { proof: environment.proof }),
   };
-  const server = createStudioServer(deps);
+  const server = createStudioServer(deps, [studioStaticRoutes(bundle)]);
   const bound = await listen(server, environment.config.port, environment.bindHost);
   return {
     server,

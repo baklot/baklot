@@ -36,8 +36,10 @@ export interface VirtualAuthenticator {
 }
 
 export interface BrowserSessionOptions {
-  /** Default true. False is for the enrollment miss (L74), which SV2 drives. */
+  /** Default true. False is for an authenticator with no user verification at all. */
   readonly userVerification?: boolean;
+  /** Default: userVerification. False with userVerification true is the enrollment miss (L74): verification is offered and fails. */
+  readonly userVerified?: boolean;
 }
 
 export interface BrowserSession {
@@ -64,7 +66,7 @@ export async function openBrowserSession(options: BrowserSessionOptions = {}): P
       if (url !== undefined && NETWORK_PROTOCOLS.has(url.protocol) && !isLoopbackHost(url.hostname)) nonLoopback.push(url.origin);
     });
     const page = await context.newPage();
-    const { cdp, authenticator } = await addVirtualAuthenticator(context, page, options.userVerification ?? true);
+    const { cdp, authenticator } = await addVirtualAuthenticator(context, page, options.userVerification ?? true, options.userVerified ?? options.userVerification ?? true);
     return {
       version,
       context,
@@ -96,7 +98,7 @@ async function headlessProduct(browser: Browser): Promise<string> {
   }
 }
 
-async function addVirtualAuthenticator(context: BrowserContext, page: Page, userVerification: boolean): Promise<{ cdp: CDPSession; authenticator: VirtualAuthenticator }> {
+async function addVirtualAuthenticator(context: BrowserContext, page: Page, userVerification: boolean, userVerified: boolean): Promise<{ cdp: CDPSession; authenticator: VirtualAuthenticator }> {
   const cdp = await context.newCDPSession(page);
   await cdp.send("WebAuthn.enable", { enableUI: false });
   const options: VirtualAuthenticatorOptions = {
@@ -105,7 +107,7 @@ async function addVirtualAuthenticator(context: BrowserContext, page: Page, user
     transport: "internal",
     hasResidentKey: true,
     hasUserVerification: userVerification,
-    isUserVerified: userVerification,
+    isUserVerified: userVerified,
     automaticPresenceSimulation: true,
   };
   const added = (await cdp.send("WebAuthn.addVirtualAuthenticator", { options })) as { authenticatorId: string };

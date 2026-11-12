@@ -53,7 +53,7 @@ async function verify(ctx: StudioContext): Promise<void> {
   if (outcome.kind === "rate_limited") {
     return ctx.json(429, { error: "rate_limited", retryAfterSeconds: outcome.retryAfterSeconds }, { "retry-after": String(outcome.retryAfterSeconds) });
   }
-  if (outcome.kind === "refused") return ctx.json(400, { error: "invalid_or_expired_code" });
+  if (outcome.kind === "refused") return ctx.json(400, { error: "invalid_or_expired_code", attemptsLeft: outcome.attemptsLeft, expired: outcome.expired });
   const config = ctx.deps.config;
   ctx.setCookie(sessionCookieName(config), outcome.token, sessionCookieOptions(config, SESSION_TTL_SECONDS));
   ctx.json(200, { status: "signed_in", accountId: outcome.accountId });

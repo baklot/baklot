@@ -77,6 +77,16 @@ describe("sign-in codes", () => {
     expect(jsonOf(second)).toEqual({ error: "invalid_or_expired_code" });
   });
 
+  test("a wrong code says how many attempts are left, and a code past its time says it expired", async () => {
+    const h = await harness({ accounts: [LISTED] });
+    await requestCode(h, LISTED);
+    const code = latestCode(h);
+    const wrong = code === "00000000" ? "11111111" : "00000000";
+    expect(jsonOf(await verifyCode(h, LISTED, wrong))).toEqual({ error: "invalid_or_expired_code", attemptsLeft: 2, expired: false });
+    h.clock.advance(11 * MINUTE);
+    expect(jsonOf(await verifyCode(h, LISTED, code))).toEqual({ error: "invalid_or_expired_code", attemptsLeft: 2, expired: true });
+  });
+
   test("three wrong codes burn the code, so the right one is refused after them", async () => {
     const h = await harness({ accounts: [LISTED] });
     await requestCode(h, LISTED);

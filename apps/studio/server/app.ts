@@ -8,6 +8,9 @@ import { passkeyRoutes } from "./routes/passkeys.ts";
 import { keysRoutes } from "./routes/keys.ts";
 import { limitsRoutes } from "./routes/limits.ts";
 import { studioRoutes } from "./routes/studio.ts";
+import { oauthRoutes } from "./routes/oauth.ts";
+import { mcpRoutes } from "./mcp.ts";
+import { operatorProofRoutes } from "./operator-proof.ts";
 import { browserSessionOf } from "./session.ts";
 
 const healthRoutes: StudioRouteModule = [
@@ -54,7 +57,17 @@ export type StudioRequestListener = (req: IncomingMessage, res: ServerResponse) 
  */
 export function createStudioRequestListener(deps: StudioServerDeps, extraModules: readonly StudioRouteModule[] = []): StudioRequestListener {
   const runtime = studioRuntimeOf(deps);
-  const production: readonly StudioRouteModule[] = [healthRoutes, authRoutes, passkeyRoutes(browserSessionOf), keysRoutes(browserSessionOf), limitsRoutes(browserSessionOf), studioRoutes(runtime)];
+  const production: readonly StudioRouteModule[] = [
+    healthRoutes,
+    authRoutes,
+    passkeyRoutes(browserSessionOf),
+    keysRoutes(browserSessionOf),
+    limitsRoutes(browserSessionOf),
+    studioRoutes(runtime),
+    oauthRoutes,
+    ...(deps.planAssessment === undefined ? [] : [mcpRoutes(deps.planAssessment)]),
+    operatorProofRoutes(deps.proof),
+  ];
   const compiled = compileRoutes([...withoutReplaced(production, extraModules), ...extraModules]);
   return (req, res) => {
     res.setHeader("content-security-policy", CONTENT_SECURITY_POLICY);

@@ -1,8 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { openBrowserSession, type BrowserSession } from "../proof/browser.ts";
 import { startStudioLocalStack } from "../server/local-stack.ts";
+import { testBundleDirectory } from "./bundle.ts";
 
 const BROWSER_TIMEOUT_MS = 60_000;
+const BUNDLE = testBundleDirectory();
 
 async function withSession<T>(options: Parameters<typeof openBrowserSession>[0], body: (session: BrowserSession) => Promise<T>): Promise<T> {
   const session = await openBrowserSession(options);
@@ -39,7 +41,7 @@ describe("studio browser runner", () => {
   }, BROWSER_TIMEOUT_MS);
 
   test("loads a loopback test page served by the local stack, and counts zero non-loopback requests", async () => {
-    const stack = await startStudioLocalStack();
+    const stack = await startStudioLocalStack({ bundleDir: await BUNDLE });
     try {
       await withSession({}, async (session) => {
         const response = await session.page.goto(`${stack.origin}/probe`, { waitUntil: "load" });
