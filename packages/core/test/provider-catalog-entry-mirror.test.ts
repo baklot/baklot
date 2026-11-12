@@ -1,0 +1,77 @@
+import { createHash } from "node:crypto";
+import { readFileSync, readdirSync } from "node:fs";
+import { describe, expect, test } from "bun:test";
+import { BACKLOT_PROVIDER_CATALOG_ENTRY_SCHEMA_SHA256, validateCatalogEntry } from "../src/provider-catalog-entry.ts";
+import { readJson, repoPath, schemaIdOf, validatorFor } from "./contracts/harness.ts";
+
+/** Phase E contract A: the catalog entry mirror, pinned to contracts/provider-catalog/entry.schema.json. */
+
+const SCHEMA = "contracts/provider-catalog/entry.schema.json";
+const FIXTURES = "contracts/provider-catalog/entry";
+const KIE = "valid-kie-kling-3-0-video.json";
+
+type Obj = Record<string, unknown>;
+
+function asObject(value: unknown): Obj {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) throw new Error(`expected an object, got ${JSON.stringify(value)}`);
+  return value as Obj;
+}
+
+function fixture(name: string): Obj {
+  return asObject(readJson(`${FIXTURES}/${name}`));
+}
+
+function clone(value: Obj): Obj {
+  return JSON.parse(JSON.stringify(value)) as Obj;
+}
+
+const validNames = readdirSync(repoPath(FIXTURES)).filter((name) => name.startsWith("valid-")).sort();
+const invalidNames = readdirSync(repoPath(FIXTURES)).filter((name) => name.startsWith("invalid-")).sort();
+
+describe("provider catalog entry mirror", () => {
+  test("the entry schema sha256 equals BACKLOT_PROVIDER_CATALOG_ENTRY_SCHEMA_SHA256", () => {
+    const digest = createHash("sha256").update(readFileSync(repoPath(SCHEMA))).digest("hex");
+    expect(digest).toBe(BACKLOT_PROVIDER_CATALOG_ENTRY_SCHEMA_SHA256);
+  });
+
+  test("the fixture directory has valid and invalid entries to check", () => {
+    expect(validNames.length).toBeGreaterThan(0);
+    expect(invalidNames.length).toBeGreaterThan(0);
+  });
+
+  test("the mirror accepts every valid fixture in contracts/provider-catalog/entry/", () => {
+    for (const name of validNames) {
+      const result = validateCatalogEntry(fixture(name));
+      expect({ name, valid: result.valid }).toEqual({ name, valid: true });
+    }
+  });
+
+  test("the mirror rejects every invalid fixture in contracts/provider-catalog/entry/ that the schema rejects", () => {
+    const validate = validatorFor(schemaIdOf(SCHEMA));
+    const schemaRejected = invalidNames.filter((name) => !validate(fixture(name)));
+    expect(schemaRejected).toEqual(invalidNames);
+    for (const name of schemaRejected) {
+      const result = validateCatalogEntry(fixture(name));
+      expect({ name, valid: result.valid }).toEqual({ name, valid: false });
+    }
+  });
+
+  test("a start-frame fact with a value and no source is rejected at capabilities.startFrame", () => {
+    const result = validateCatalogEntry(fixture("invalid-fact-value-without-source.json"));
+    expect(result.valid).toBe(false);
+    if (result.valid) throw new Error("unreachable");
+    expect(result.failures.map((failure) => failure.field)).toContain("capabilities.startFrame");
+  });
+
+  test("the mirror rejects durationSeconds with min above max", () => {
+    const entry = clone(fixture(KIE));
+    asObject(entry.limits).durationSeconds = {
+      value: { min: 16, max: 8 },
+      source: { kind: "provider_document", url: "https://kie.ai/kling-3-0", observedAt: "2026-11-11" },
+    };
+    const result = validateCatalogEntry(entry);
+    expect(result.valid).toBe(false);
+    if (result.valid) throw new Error("unreachable");
+    expect(result.failures).toEqual([{ field: "limits.durationSeconds.value", reason: "min must not be above max" }]);
+  });
+});
