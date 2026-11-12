@@ -55,12 +55,12 @@ import {
  type StudioUnitRef,
 } from "./contract.ts";
 import { STUDIO_DEPENDENCY_GRAPH } from "./dependency-graph.ts";
-import { evaluateStudio, studioCandidate, studioUnitPolicies, type StudioEvaluation, type StudioUnitEvaluation } from "./evaluation.ts";
+import { evaluateStudio, graphStateOf, studioCandidate, studioUnitPolicies, type StudioEvaluation, type StudioUnitEvaluation } from "./evaluation.ts";
 import { resolveStudioSelector, studioArtifactCurrency, studioArtifactInputDigest, studioDecisionBinding, studioGateBinding } from "./graph.ts";
 import { STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND, STUDIO_HEAD_FORMAT, STUDIO_RUN_FORMAT, isStudioState } from "./kind.ts";
 import { compileStudioPlan, type StudioCompileDocument } from "./plan-compile.ts";
 import { readStudioPolicy } from "./production.ts";
-import { loadStudioReviewState, openStudioReviewVersion, readStudioReviewChallenge, readStudioReviewVersion, reviewTargetsOf, studioHumanAuthority, studioLiveFenceOf, type StudioHumanAuthority, type StudioLiveReview, type StudioReviewBinding, type StudioReviewState, type StudioRoundItem } from "./review.ts";
+import { loadStudioReviewState, openStudioReviewVersion, readStudioReviewChallenge, readStudioReviewVersion, reviewTargetsOf, studioHumanAuthority, studioLiveFenceOf, studioReviewSequence, type StudioHumanAuthority, type StudioLiveReview, type StudioReviewBinding, type StudioReviewState, type StudioRoundItem } from "./review.ts";
 import {
  PLAN_ARTIFACT,
  StudioControllerRefused,
@@ -734,23 +734,33 @@ function openingOf(input: StudioOpeningInput, production: Production) {
  };
 }
 
+/** The artifact id of a shot's current still: the candidate a round judges, which a reject is recorded against (S8 decision 3). */
+function currentStillArtifactId(state: StudioBindingState, shotId: string): string {
+ const candidate = studioCandidate(state, "shot-still", shotId);
+ if (!candidate.ok || !candidate.current) throw new StudioControllerRefused(`shot ${shotId} has no current still to review`, candidate.reasons);
+ return candidate.artifactId;
+}
+
 /**
  * Opens a round of stills (L24, L25): one version over the current still of each shot named, current for each of them.
  * Review writes never move the production revision, the head or an action (L18).
  */
 export async function openStudioStillRound(db: StateDatabase, address: StudioAddress, input: StudioStillRoundInput, options: StudioClockOptions = {}): Promise<StudioReviewVersion> {
  const artifactFence = await studioArtifactFence(db, address);
+ const reviewSequence = await studioReviewSequence(db, address);
  const production = await studioProduction(db, address);
  const state = await loadStudioBindingState(db, address, input.release);
  const shotIds = [...new Set(input.shotIds)].sort();
  if (shotIds.length === 0) throw new StudioControllerRefused("a still round names at least one shot", ["no shot is named"]);
  const items = shotIds.map((shotId) => stillRoundItem(state, shotId));
- return openStudioReviewVersion(db, address, { stage: "still", round: items, binding: roundBinding(items), ...openingOf(input, production), artifactFence }, options);
+ const candidates = Object.fromEntries(shotIds.map((shotId) => [shotId, currentStillArtifactId(state, shotId)]));
+ return openStudioReviewVersion(db, address, { stage: "still", round: items, binding: roundBinding(items), ...openingOf(input, production), artifactFence, reviewSequence, candidates }, options);
 }
 
 /** Opens the cut review: one version over the production, bound to the cut lock gate (L20, L33). */
 export async function openStudioCutReview(db: StateDatabase, address: StudioAddress, input: StudioOpeningInput, options: StudioClockOptions = {}): Promise<StudioReviewVersion> {
  const artifactFence = await studioArtifactFence(db, address);
+ const reviewSequence = await studioReviewSequence(db, address);
  const production = await studioProduction(db, address);
  const state = await loadStudioBindingState(db, address, input.release);
  const view = await readStudioProductionView(db, address, input.release);
@@ -758,18 +768,19 @@ export async function openStudioCutReview(db: StateDatabase, address: StudioAddr
  if (cutWaiting !== undefined) throw new StudioControllerRefused("the cut review waits for the cut's prerequisites", [`cut_lock ${cutWaiting}`]);
  const gate = studioGateBinding(state, CUT_UNIT, "cut_lock");
  if (!gate.ok) throw new StudioControllerRefused("the cut review is not bound", gate.reasons);
- return openStudioReviewVersion(db, address, { stage: "cut", subject: { kind: "production" }, binding: gate.binding, ...openingOf(input, production), artifactFence }, options);
+ return openStudioReviewVersion(db, address, { stage: "cut", subject: { kind: "production" }, binding: gate.binding, ...openingOf(input, production), artifactFence, reviewSequence }, options);
 }
 
 /** Opens an intent review: the greenlight for board or plan, or the screening (L22). */
 export async function openStudioIntentReview(db: StateDatabase, address: StudioAddress, stage: StudioIntentReviewStage, input: StudioOpeningInput, options: StudioClockOptions = {}): Promise<StudioReviewVersion> {
  const artifactFence = await studioArtifactFence(db, address);
+ const reviewSequence = await studioReviewSequence(db, address);
  const production = await studioProduction(db, address);
  const state = await loadStudioBindingState(db, address, input.release);
  const gate: EngineGate = stage === "screening" ? "screening" : "greenlight";
  const bound = studioGateBinding(state, INTENT_UNIT, gate);
  if (!bound.ok) throw new StudioControllerRefused(`the ${stage} review is not bound`, bound.reasons);
- return openStudioReviewVersion(db, address, { stage, subject: { kind: "production" }, binding: bound.binding, ...openingOf(input, production), artifactFence }, options);
+ return openStudioReviewVersion(db, address, { stage, subject: { kind: "production" }, binding: bound.binding, ...openingOf(input, production), artifactFence, reviewSequence }, options);
 }
 
 /**
@@ -778,13 +789,14 @@ export async function openStudioIntentReview(db: StateDatabase, address: StudioA
  */
 export async function openStudioEscalation(db: StateDatabase, address: StudioAddress, shotId: string, input: StudioOpeningInput, options: StudioClockOptions = {}): Promise<StudioReviewVersion> {
  const artifactFence = await studioArtifactFence(db, address);
+ const reviewSequence = await studioReviewSequence(db, address);
  const view = await readStudioProductionView(db, address, input.release);
  if (view.run === null) throw new StudioControllerRefused("the production has no run to escalate", ["intent is not started"]);
  const attempts = studioShotAttempts({ state: view.state, run: view.run, review: view.review, policy: view.state.policy, shotId });
  if (!attempts.escalation.required) throw new StudioControllerRefused(`shot ${shotId} needs no escalation`, [`its still and take budgets are not used up for ${shotId}`]);
  const bound = studioDecisionBinding(view.state, "escalation", { kind: "shot", shotId });
  if (!bound.ok) throw new StudioControllerRefused(`the escalation of ${shotId} is not bound`, bound.reasons);
- return openStudioReviewVersion(db, address, { stage: "escalation", subject: { kind: "shot", shotId }, binding: bound.binding, ...openingOf(input, view.production), artifactFence }, options);
+ return openStudioReviewVersion(db, address, { stage: "escalation", subject: { kind: "shot", shotId }, binding: bound.binding, ...openingOf(input, view.production), artifactFence, reviewSequence }, options);
 }
 
 /**
@@ -792,7 +804,7 @@ export async function openStudioEscalation(db: StateDatabase, address: StudioAdd
  * unavailable until the cut lock has passed, and a stale input refuses the render with its reasons.
  */
 export function assertStudioArtifactDerivable(state: StudioBindingState, artifactId: string): string {
- const inputs = studioArtifactInputDigest(state, artifactId);
+ const inputs = studioArtifactInputDigest(graphStateOf(state), artifactId);
  if (!inputs.ok) throw new StudioControllerRefused(`${artifactId} is not derivable`, inputs.reasons);
  return inputs.digest;
 }

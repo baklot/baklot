@@ -288,7 +288,10 @@ function resolvedStatus(runUnit: UnitRunState | undefined, ref: StudioUnitRef, s
  * The units the graph is judged over, under the state's qualified table. The cut unit depends on every shot unit and on
  * audio (03 section 1.2), and only on the units the run holds.
  */
-function workflowUnits(run: BacklotRunState, state: StudioBindingState, stale: ReadonlyMap<string, string>, hold?: string): { units: WorkflowUnitInput[]; evaluations: StudioUnitEvaluation[] } {
+/** The reason each gate of the cut unit is held on while a prerequisite has not passed (S8 decisions 3 and 5). */
+type CutHolds = Readonly<Record<string, string>>;
+
+function workflowUnits(run: BacklotRunState, state: StudioBindingState, stale: ReadonlyMap<string, string>, holds: CutHolds = {}): { units: WorkflowUnitInput[]; evaluations: StudioUnitEvaluation[] } {
  const refs = unitRefsOf(run);
  const cutDependencies = refs.filter((ref) => ref.kind === "shot" || ref.id === AUDIO_UNIT.id).map((ref) => ref.id);
  const units: WorkflowUnitInput[] = [];
@@ -297,11 +300,12 @@ function workflowUnits(run: BacklotRunState, state: StudioBindingState, stale: R
   const runUnit = runUnitOf(run, ref.id);
   const gates = runUnit?.requiredGates ?? [];
   const { bindings: bound, unavailable: unavailableBound } = bindingsOf(graphStateOf(state), ref, gates);
-  const held = hold !== undefined && ref.kind === CUT_UNIT.kind;
-  const bindings = held ? Object.fromEntries(Object.entries(bound).filter(([gate]) => gate !== "cut_lock")) : bound;
-  const unavailable = held ? { ...unavailableBound, cut_lock: [hold] } : unavailableBound;
+  const heldGates: CutHolds = ref.kind === CUT_UNIT.kind ? holds : {};
+  const bindings = Object.fromEntries(Object.entries(bound).filter(([gate]) => !Object.hasOwn(heldGates, gate)));
+  const unavailable: Record<string, readonly string[]> = { ...unavailableBound };
+  for (const [gate, reason] of Object.entries(heldGates)) unavailable[gate] = [reason];
   const waiting = waitsOf(ref, unavailable, stale);
-  if (held) waiting.cut_lock = hold;
+  for (const [gate, reason] of Object.entries(heldGates)) waiting[gate] = reason;
   evaluations.push({ unit: ref, bindings, unavailable, waiting });
   units.push({
    station: UNIT_KIND_STATION[ref.kind],
@@ -333,8 +337,8 @@ export function evaluateStudio(input: EvaluateStudioInput): StudioEvaluation {
  const accepted = new Map<string, StudioQualifiedEntry>();
  const locked = new Map<string, StudioQualifiedEntry>();
 
- const judge = (table: StudioQualifiedTable, hold?: string): WorkflowGraphView => {
-  const { units } = workflowUnits(run, { ...state, qualified: table }, stale, hold);
+ const judge = (table: StudioQualifiedTable, holds: CutHolds = {}): WorkflowGraphView => {
+  const { units } = workflowUnits(run, { ...state, qualified: table }, stale, holds);
   const graphInput: WorkflowGraphInput = {
    productionId,
    pipeline,
@@ -357,8 +361,12 @@ export function evaluateStudio(input: EvaluateStudioInput): StudioEvaluation {
  for (const unitId of shots) accepted.set(unitId, resolveShot(stateOver(), unitId, "accepted", viewAccepted, stale));
 
  // Stratum 3, locked: cut_lock reads no qualifier, so it is judged over the first two strata alone.
- const hold = cutHoldOf(run, judge(tableOf(approved, accepted, locked)));
- const viewLocked = judge(tableOf(approved, accepted, locked), hold);
+ const cutHold = cutHoldOf(run, judge(tableOf(approved, accepted, locked)));
+ const lockHolds: CutHolds = cutHold === undefined ? {} : { cut_lock: cutHold };
+ // The assembly cuts the picture, so it waits for cut_lock to pass (02 section 5.2): pending, with the upstream reason.
+ const cutLock = gateStatusIn(judge(tableOf(approved, accepted, locked), lockHolds), CUT_UNIT.id, "cut_lock");
+ const holds: CutHolds = cutLock === "passed" ? lockHolds : { ...lockHolds, assembly: `upstream_not_passed: cut_lock is ${cutLock}` };
+ const viewLocked = judge(tableOf(approved, accepted, locked), holds);
  locked.set(CUT_UNIT.id, resolveLocked(state, run, viewLocked));
 
  const qualified = tableOf(approved, accepted, locked);
@@ -368,8 +376,8 @@ export function evaluateStudio(input: EvaluateStudioInput): StudioEvaluation {
   const shotId = unitId.slice("shot/".length);
   candidates[unitId] = { still: studioCandidate(final, "shot-still", shotId), take: studioCandidate(final, "take", shotId) };
  }
- const { evaluations } = workflowUnits(run, final, stale, hold);
- return { qualified, candidates, units: evaluations, graph: judge(qualified, hold) };
+ const { evaluations } = workflowUnits(run, final, stale, holds);
+ return { qualified, candidates, units: evaluations, graph: judge(qualified, holds) };
 }
 
 /** The status of a unit in a graph view, or pending when the view holds no such unit. */
@@ -396,19 +404,27 @@ function cutHoldOf(run: BacklotRunState, view: WorkflowGraphView): string | unde
 }
 
 /**
- * The state as the graph reads it. The qualified table keeps each unavailable entry's reason with its `@<q> for <unit>: `
- * prefix (resolveShot and resolveLocked), which admission reports. The graph adds that same prefix to every reason it takes
- * from the table (graph.ts), so it reads the bare reason and the prefix appears once in a gate's reason.
+ * The qualified table with each unavailable reason stripped of its `@<q> for <unit>: ` prefix. The graph adds that prefix to
+ * every reason it takes from the table (graph.ts), so a state the graph or an input digest reads holds the bare reason.
  */
-function graphStateOf(state: StudioBindingState): StudioBindingState {
- if (state.qualified === undefined) return state;
+export function bareQualifiedTable(table: StudioQualifiedTable): StudioQualifiedTable {
  const bare = new Map<StudioQualifier, ReadonlyMap<string, StudioQualifiedEntry>>();
- for (const [qualifier, entries] of state.qualified) {
+ for (const [qualifier, entries] of table) {
   const stripped = new Map<string, StudioQualifiedEntry>();
   for (const [unit, entry] of entries) {
    stripped.set(unit, "unavailable" in entry ? { unavailable: entry.unavailable.replace(`@${qualifier} for ${unit}: `, "") } : entry);
   }
   bare.set(qualifier, stripped);
  }
- return { ...state, qualified: bare };
+ return bare;
+}
+
+/**
+ * The state as the graph reads it. The qualified table keeps each unavailable entry's reason with its `@<q> for <unit>: `
+ * prefix (resolveShot and resolveLocked), which admission reports. The graph adds that same prefix to every reason it takes
+ * from the table (graph.ts), so it reads the bare reason and the prefix appears once in a gate's reason.
+ */
+export function graphStateOf(state: StudioBindingState): StudioBindingState {
+ if (state.qualified === undefined) return state;
+ return { ...state, qualified: bareQualifiedTable(state.qualified) };
 }

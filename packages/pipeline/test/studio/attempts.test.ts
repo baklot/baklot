@@ -141,7 +141,7 @@ function runOf(attempts: readonly StudioAttempt[]): StudioRunValue {
 const NO_REVIEW: StudioReviewState = { head: null, versions: [] };
 
 /** A still round of one shot, with one reject on the still whose digest is given. */
-function rejectReview(stillDigest: string, reason = "the hand is wrong"): StudioReviewState {
+function rejectReview(stillDigest: string, reason = "the hand is wrong", candidates?: Readonly<Record<string, string>>): StudioReviewState {
   const decision = { id: "decision-1", stage: "still", subject: { kind: "shot", shotId: "s01" }, version: 1, decision: "reject", reason, committedSequence: 1, digests: BINDING };
   const version = {
     schemaVersion: 1,
@@ -157,7 +157,7 @@ function rejectReview(stillDigest: string, reason = "the hand is wrong"): Studio
     createdAt: CREATED,
     round: { items: [{ shotId: "s01", stillDigest, contractDigest: DIGEST, canonRefsDigest: DIGEST, binding: BINDING }] },
   };
-  const state = { format: STUDIO_REVIEW_VERSION_STATE_FORMAT, version: 1, openedAtProductionRevision: 1, decisionIds: ["decision-1"] };
+  const state = { format: STUDIO_REVIEW_VERSION_STATE_FORMAT, version: 1, openedAtProductionRevision: 1, decisionIds: ["decision-1"], ...(candidates === undefined ? {} : { candidates }) };
   const head = { format: STUDIO_REVIEW_HEAD_FORMAT, productionId: "film", sequence: 2, nextVersion: 2, current: { "still|production": 1 } };
   return { head, versions: [{ version, state, decisions: [decision] }] } as unknown as StudioReviewState;
 }
@@ -207,6 +207,26 @@ describe("studioShotAttempts: the still context", () => {
     const result = studioShotAttempts({ state, run: runOf([older, later]), review: rejectReview(judgedDigest), policy: POLICY, shotId: "s01" });
     expect(result.still.rejects).toEqual([]);
     expect(result.still.used).toBe(1);
+  });
+
+  test("a reject is counted in the context of the still its version recorded, however late that still's attempt finished", () => {
+    // Two stills with identical bytes under two input contexts. The round judged still 2 and opened while still 2's action ran, so
+    // still 2's attempt finished after the version opened. Only the candidate the version recorded names the still it judged.
+    const judgedDigest = "sha256:identicalbytes";
+    const current = digestOf(stateOf({ artifacts: standardArtifacts() }), "shot-still/s01/1");
+    const artifacts = [
+      ...standardArtifacts(),
+      snapshot("shot-still/s01/1", "shot-still", null, { digest: judgedDigest, inputDigest: "sha256:older" }),
+      snapshot("shot-still/s01/2", "shot-still", null, { digest: judgedDigest, inputDigest: current }),
+    ];
+    const state = stateOf({ artifacts });
+    const older = { ...attempt("still", "sha256:older", "result", 1), artifactId: "shot-still/s01/1", at: "2026-11-11T00:00:00.000Z" };
+    const newer = { ...attempt("still", current, "result", 2), artifactId: "shot-still/s01/2", at: "2026-11-13T00:00:00.000Z" };
+    const review = rejectReview(judgedDigest, "the hand is wrong", { s01: "shot-still/s01/2" });
+    const result = studioShotAttempts({ state, run: runOf([older, newer]), review, policy: POLICY, shotId: "s01" });
+    expect(result.still.inputDigest).toBe(current);
+    expect(result.still.rejects).toHaveLength(1);
+    expect(result.still.used).toBe(2);
   });
 
   test("a contract leaf, a referenced canon entry or a present cast member starts a new context", () => {

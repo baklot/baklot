@@ -6,7 +6,7 @@ import type { SelectionQuote } from "../../../core/src/provider-selection.ts";
 import type { ArtifactStore, StoredArtifact } from "../../../core/src/ports.ts";
 import { syntheticPng } from "../../../providers/test/wire-fakes/png.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
-import { hostedAccountKey, hostedActionPath, ProductionRepository, type Action, type Json, type Lease, type StateDatabase } from "../../src/hosted/production-state.ts";
+import { hostedAccountKey, hostedActionPath, ProductionRepository, StateConflict, type Action, type Json, type Lease, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
 import { currentHostedOperationId, hostedOperationId, hostedOperationPath, OperationRepository, operationInputDigest, type ProviderOperation } from "../../src/hosted/operation-state.ts";
 import { operationClassSettingsPath } from "../../src/hosted/operation-class-settings.ts";
 import { BudgetRepository } from "../../src/hosted/budget-state.ts";
@@ -806,5 +806,235 @@ describe("refusals: the enqueue writes nothing (L20, L29, L37)", () => {
     await commitRun(w.db, (run) => ({ ...run, attempts: failed }));
     const refusal = await refusalOf(enqueueStudioGeneration(w.db, ADDRESS, { shotId: "SH02", artifact: "shot-still" }, { release: w.seeded.release, clock }));
     expect(refusal.message).toContain("escalation is required");
+  });
+});
+
+/** A transaction predicate: the write is an operation document in one of the given states. */
+function stateIs(...states: readonly string[]): (path: string, value: unknown) => boolean {
+  return (_path, value) => {
+    if (typeof value !== "object" || value === null || !("state" in value)) return false;
+    return states.includes(String(value.state));
+  };
+}
+
+/**
+ * Makes one transaction crash, once, at the first write that matches: `before` throws inside it, so nothing it wrote commits, and
+ * `after` throws once it has committed. Test-only: it stands for a process that dies at that point.
+ */
+function crashOnce(db: MemoryStateDatabase, when: "before" | "after", matches: (path: string, value: unknown) => boolean): void {
+  const transaction = (db as unknown as { transaction: (fn: (tx: StateTransaction) => Promise<unknown>) => Promise<unknown> }).transaction.bind(db);
+  let armed = true;
+  (db as unknown as { transaction: unknown }).transaction = async (fn: (tx: StateTransaction) => Promise<unknown>) => {
+    let hit = false;
+    const result = await transaction(async (tx) =>
+      fn(
+        new Proxy(tx, {
+          get(target, property) {
+            const member: unknown = Reflect.get(target, property, target);
+            if (typeof member !== "function") return member;
+            if (property !== "set") return member.bind(target);
+            return (path: string, value: unknown) => {
+              if (armed && matches(path, value)) {
+                hit = true;
+                if (when === "before") {
+                  armed = false;
+                  throw new Error("crashed before commit");
+                }
+              }
+              return member.call(target, path, value);
+            };
+          },
+        }),
+      ),
+    );
+    if (hit && when === "after" && armed) {
+      armed = false;
+      throw new Error("crashed after commit");
+    }
+    return result;
+  };
+}
+
+/** A recording transport whose send holds until the test releases it, so a second call can run while the first is in flight. */
+class GatedSendTransport extends RecordingTransport {
+  readonly sendStarted: Promise<void>;
+  private readonly markStarted: () => void;
+  private readonly held: Promise<void>;
+  private readonly open: () => void;
+
+  constructor() {
+    super();
+    const started = Promise.withResolvers<void>();
+    const released = Promise.withResolvers<void>();
+    this.sendStarted = started.promise;
+    this.markStarted = started.resolve;
+    this.held = released.promise;
+    this.open = released.resolve;
+  }
+
+  release(): void {
+    this.open();
+  }
+
+  override async send(prepared: StudioPreparedTransport): Promise<StudioSendResult> {
+    this.markStarted();
+    await this.held;
+    return super.send(prepared);
+  }
+}
+
+describe("S7 review corrections: one execution per claim, a hold that yields to an admitted operation, every resumed state proven (L29, L37)", () => {
+  const STILL = { shotId: "SH02", artifact: "shot-still" } as const;
+  const STILL_ID = "shot-still/SH02/1";
+  const LATER = () => CLOCK_MS + LEASE_MS + 1_000;
+
+  /** The claim a later execution holds: the action was claimed again once its lease had expired. */
+  async function laterClaim(db: StateDatabase, actionId: string, revision: number): Promise<StudioGenerationClaim> {
+    const lease = await new ProductionRepository(db, ACCOUNT, { maxClockSkewMs: 0, clock: LATER }).claim(PRODUCTION, actionId, revision, "worker", "claim-2", LEASE_MS);
+    if (lease === null) throw new Error("the later claim failed");
+    return { lease, expectedRevision: revision };
+  }
+
+  test("a second execution under the same claim is refused while the first is inside transport.send; the first finishes once", async () => {
+    const w = await world();
+    const enqueued = await enqueueStudioGeneration(w.db, ADDRESS, STILL, { release: w.seeded.release, clock });
+    const lease = await claim(w.db, enqueued.actionId, enqueued.production.revision);
+    const transport = new GatedSendTransport();
+    const first = executeStudioGeneration(w.db, ADDRESS, lease, { ...w.runtime, transport });
+    await transport.sendStarted;
+    const refused = await executeStudioGeneration(w.db, ADDRESS, lease, { ...w.runtime, transport }).then(() => null, (error: unknown) => error);
+    expect(refused).toBeInstanceOf(StateConflict);
+    transport.release();
+    expect(await first).toMatchObject({ outcome: { outcome: "result", artifactId: STILL_ID } });
+    expect(transport.sent).toHaveLength(1);
+    expect(await attemptsOf(w.db)).toHaveLength(1);
+    expect((await readStudioArtifact(w.db, { accountId: ACCOUNT, productionId: PRODUCTION, artifactId: STILL_ID }))!.revision.revision).toBe(1);
+  });
+
+  test("a hold decided while the same claim admits an operation finishes nothing: the admitting execution finishes it once", async () => {
+    const w = await world();
+    const enqueued = await enqueueStudioGeneration(w.db, ADDRESS, STILL, { release: w.seeded.release, clock });
+    const lease = await claim(w.db, enqueued.actionId, enqueued.production.revision);
+    // This execution reads that no operation exists, then its selection is held until the other execution has admitted one.
+    const reached = Promise.withResolvers<void>();
+    const released = Promise.withResolvers<void>();
+    const holding = executeStudioGeneration(w.db, ADDRESS, lease, { ...w.runtime, quotes: { quote: async () => { reached.resolve(); await released.promise; return null; } } });
+    await reached.promise;
+    const transport = new GatedSendTransport();
+    const admitting = executeStudioGeneration(w.db, ADDRESS, lease, { ...w.runtime, transport });
+    await transport.sendStarted;
+    released.resolve();
+    await expect(holding).rejects.toBeInstanceOf(StateConflict);
+    transport.release();
+    expect(await admitting).toMatchObject({ outcome: { outcome: "result" } });
+    expect((await attemptsOf(w.db)).map((item) => item.outcome)).toEqual(["result"]);
+    expect((await w.db.get<Action>(hostedActionPath(ACCOUNT, enqueued.actionId)))!.status).toBe("succeeded");
+    expect((await operationOf(w.db, "shot/SH02/still/1"))!.state).toBe("result_ready");
+  });
+
+  test("a reserved operation dispatches under its claim without a fresh selection, even where a selection would now hold", async () => {
+    const w = await world();
+    const enqueued = await enqueueStudioGeneration(w.db, ADDRESS, STILL, { release: w.seeded.release, clock });
+    const lease = await claim(w.db, enqueued.actionId, enqueued.production.revision);
+    await beginStudioGeneration(w.db, ADDRESS, lease, w.runtime);
+    const finished = await executeStudioGeneration(w.db, ADDRESS, lease, { ...w.runtime, quotes: { quote: async () => null } });
+    expect(finished.outcome).toMatchObject({ outcome: "result" });
+    expect(w.transport.sent).toHaveLength(1);
+  });
+
+  test("an acknowledged operation whose revision was published finishes from it on a fresh claim: a crash before its result is recorded resends nothing", async () => {
+    const w = await world();
+    const enqueued = await enqueueStudioGeneration(w.db, ADDRESS, STILL, { release: w.seeded.release, clock });
+    const first = await claim(w.db, enqueued.actionId, enqueued.production.revision);
+    crashOnce(w.db, "before", stateIs("result_ready"));
+    await expect(executeStudioGeneration(w.db, ADDRESS, first, w.runtime)).rejects.toThrow("crashed before commit");
+    const admitted = await operationOf(w.db, "shot/SH02/still/1");
+    expect(admitted!.state).toBe("acknowledged");
+    expect((await readStudioArtifact(w.db, { accountId: ACCOUNT, productionId: PRODUCTION, artifactId: STILL_ID }))!.revision.operationId).toBe(admitted!.id);
+
+    const finished = await executeStudioGeneration(w.db, ADDRESS, await laterClaim(w.db, enqueued.actionId, first.expectedRevision), { ...w.runtime, clock: LATER });
+    expect(finished.outcome).toMatchObject({ outcome: "result", artifactId: STILL_ID });
+    expect(w.transport.sent).toHaveLength(1);
+    expect(await attemptsOf(w.db)).toHaveLength(1);
+    expect((await readStudioArtifact(w.db, { accountId: ACCOUNT, productionId: PRODUCTION, artifactId: STILL_ID }))!.revision.revision).toBe(1);
+  });
+
+  test("a permit consumed with no send begun finishes failed on a fresh claim, without a send, and the consuming claim refuses its own retry", async () => {
+    const w = await world();
+    const enqueued = await enqueueStudioGeneration(w.db, ADDRESS, STILL, { release: w.seeded.release, clock });
+    const first = await claim(w.db, enqueued.actionId, enqueued.production.revision);
+    crashOnce(w.db, "after", (path, value) => stateIs("dispatching")(path, value) && typeof value === "object" && value !== null && "dispatchConsumed" in value && value.dispatchConsumed === true);
+    await expect(executeStudioGeneration(w.db, ADDRESS, first, w.runtime)).rejects.toBeInstanceOf(StateConflict);
+    expect(w.transport.sent).toHaveLength(0);
+    await expect(executeStudioGeneration(w.db, ADDRESS, first, w.runtime)).rejects.toBeInstanceOf(StateConflict);
+
+    const finished = await executeStudioGeneration(w.db, ADDRESS, await laterClaim(w.db, enqueued.actionId, first.expectedRevision), { ...w.runtime, clock: LATER });
+    expect(finished.outcome).toMatchObject({ outcome: "failed", reason: "dispatched; its result was not recorded" });
+    expect(w.transport.sent).toHaveLength(0);
+    expect((await attemptsOf(w.db)).map((item) => item.outcome)).toEqual(["failed"]);
+  });
+
+  test("a send that failed with no job id, recorded unknown, finishes failed on a fresh claim without a second send", async () => {
+    const w = await world();
+    const enqueued = await enqueueStudioGeneration(w.db, ADDRESS, STILL, { release: w.seeded.release, clock });
+    const first = await claim(w.db, enqueued.actionId, enqueued.production.revision);
+    w.transport.failNext = "upstream returned 500";
+    crashOnce(w.db, "after", stateIs("unknown"));
+    await expect(executeStudioGeneration(w.db, ADDRESS, first, w.runtime)).rejects.toThrow("crashed after commit");
+    expect(w.transport.sent).toHaveLength(1);
+
+    const finished = await executeStudioGeneration(w.db, ADDRESS, await laterClaim(w.db, enqueued.actionId, first.expectedRevision), { ...w.runtime, clock: LATER });
+    expect(finished.outcome).toMatchObject({ outcome: "failed", reason: "dispatched; its result was not recorded" });
+    expect(w.transport.sent).toHaveLength(1);
+    expect((await operationOf(w.db, "shot/SH02/still/1"))!.state).toBe("unknown");
+  });
+
+  test("a reservation cancelled as not submitted, whose finish never landed, finishes not_submitted on a fresh claim", async () => {
+    const w = await world();
+    const enqueued = await enqueueStudioGeneration(w.db, ADDRESS, STILL, { release: w.seeded.release, clock });
+    const first = await claim(w.db, enqueued.actionId, enqueued.production.revision);
+    await beginStudioGeneration(w.db, ADDRESS, first, w.runtime);
+    crashOnce(w.db, "after", stateIs("not_submitted"));
+    await expect(cancelStudioGeneration(w.db, ADDRESS, first, w.runtime)).rejects.toThrow("crashed after commit");
+
+    const finished = await executeStudioGeneration(w.db, ADDRESS, await laterClaim(w.db, enqueued.actionId, first.expectedRevision), { ...w.runtime, clock: LATER });
+    expect(finished.outcome).toMatchObject({ outcome: "not_submitted" });
+    expect(w.transport.sent).toHaveLength(0);
+    expect((await attemptsOf(w.db)).map((item) => item.outcome)).toEqual(["not_submitted"]);
+  });
+});
+
+describe("S7 review corrections: a permit issued to a claim that then ended, never consumed", () => {
+  test("is consumed once by a fresh claim, and sent once", async () => {
+    const w = await world();
+    const enqueued = await enqueueStudioGeneration(w.db, ADDRESS, { shotId: "SH02", artifact: "shot-still" }, { release: w.seeded.release, clock });
+    const first = await claim(w.db, enqueued.actionId, enqueued.production.revision);
+    const begun = await beginStudioGeneration(w.db, ADDRESS, first, w.runtime);
+    // The first claim issued the dispatch permit and then ended before consuming it: the operation is dispatching and unconsumed.
+    const operations = new OperationRepository(w.db, ACCOUNT, {
+      maxClockSkewMs: 0,
+      clock,
+      authority: createStudioOperationAuthority({
+        db: w.db,
+        accountId: ACCOUNT,
+        transport: w.transport,
+        quotes,
+        context: async (productionId) => {
+          const loaded = await loadStudioGenerationContext(w.db, { accountId: ACCOUNT, productionId }, w.seeded.release);
+          return { state: loaded.state, run: loaded.run, review: loaded.review };
+        },
+        clock,
+      }),
+    });
+    await operations.authorizeDispatch({ operationId: begun.operation.id, productionId: PRODUCTION, expectedRevision: first.expectedRevision, lease: first.lease });
+    expect((await operationOf(w.db, "shot/SH02/still/1"))!.dispatchConsumed).toBe(false);
+
+    const later = () => CLOCK_MS + LEASE_MS + 1_000;
+    const lease = await new ProductionRepository(w.db, ACCOUNT, { maxClockSkewMs: 0, clock: later }).claim(PRODUCTION, enqueued.actionId, first.expectedRevision, "worker", "claim-2", LEASE_MS);
+    if (lease === null) throw new Error("the later claim failed");
+    const finished = await executeStudioGeneration(w.db, ADDRESS, { lease, expectedRevision: first.expectedRevision }, { ...w.runtime, clock: later });
+    expect(finished.outcome).toMatchObject({ outcome: "result", artifactId: "shot-still/SH02/1" });
+    expect(w.transport.sent).toHaveLength(1);
+    expect((await operationOf(w.db, "shot/SH02/still/1"))!.dispatchConsumed).toBe(true);
   });
 });

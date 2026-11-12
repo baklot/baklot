@@ -126,6 +126,8 @@ export interface StudioCommit {
  readonly lease?: Lease;
  /** What the caller evaluated the transition against. Refused, with nothing written, when the artifacts or the review records moved (S8 decision 1). */
  readonly fence?: StudioCommitFence;
+ /** Runs inside the commit transaction after the fences and before any write. A throw refuses the commit, writing nothing (S7 decision 2). */
+ readonly guard?: (tx: StateTransaction) => Promise<void>;
 }
 
 export interface StudioCommitted {
@@ -194,6 +196,7 @@ export async function commitStudioTransition(db: StateDatabase, address: StudioA
   if (commit.fence !== undefined && !sameStudioCommitFence(await studioCommitFence(tx, address), commit.fence)) {
    throw new StateConflict("the artifacts or the reviews moved since the transition was evaluated");
   }
+  if (commit.guard !== undefined) await commit.guard(tx);
   const current = lease === undefined ? null : await tx.get<Action>(hostedActionPath(address.accountId, lease.actionId));
   if (lease !== undefined) assertStudioLease(current, lease, address.productionId, nowOf(options), options.maxClockSkewMs);
   const at = nowOf(options);

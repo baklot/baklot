@@ -485,7 +485,7 @@ describe("lock: fences, the cut's prerequisites and the produce re-lock (S8 deci
     await lockStudioIntent(db, ADDRESS, { ...OPTIONS, release });
     await passProduce(db, release);
     await resolveStudioUnits(db, ADDRESS, { ...OPTIONS, release });
-    await lockStudioProduce(db, ADDRESS, { ...OPTIONS, release });
+    const firstLock = await lockStudioProduce(db, ADDRESS, { ...OPTIONS, release });
 
     await trimTake(db);
     expect((await rederiveStudioEditDecision(db, ADDRESS, OPTIONS)).changed).toBe(true);
@@ -502,6 +502,11 @@ describe("lock: fences, the cut's prerequisites and the produce re-lock (S8 deci
     const locks = (await loadHistory(db, studioProductionScope(ACCOUNT, PRODUCTION), relocked.head)).filter((entry) => entry.kind === "studio.lock" && (entry.payload as { station?: unknown }).station === "produce");
     expect(locks).toHaveLength(2);
     expect((locks[0]!.payload as { manifest: { editDecisionDigest: string } }).manifest.editDecisionDigest).not.toBe((locks[1]!.payload as { manifest: { editDecisionDigest: string } }).manifest.editDecisionDigest);
+    // The deliver unit takes the manifest of the lock that is current: the second lock replaces the outputs the first gave it (S8 decision 5).
+    const deliverOf = async (head: typeof relocked.head) => (await loadStudioRun(db, ADDRESS, head)).run.stations.find((station) => station.slug === "deliver")?.units[0]?.outputs;
+    const relockedDeliver = await deliverOf(relocked.head);
+    expect(relockedDeliver).toHaveLength(1);
+    expect(relockedDeliver).not.toEqual(await deliverOf(firstLock.head));
 
     await expect(lockStudioProduce(db, ADDRESS, { ...OPTIONS, release })).rejects.toBeInstanceOf(StateConflict);
   });

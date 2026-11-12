@@ -94,6 +94,8 @@ export interface StudioReviewVersionState {
  readonly version: number;
  readonly openedAtProductionRevision: number;
  readonly decisionIds: readonly string[];
+ /** Still rounds only: the candidate still artifact of each judged shot, by shot id (S8 decision 3). */
+ readonly candidates?: Readonly<Record<string, string>>;
 }
 
 /**
@@ -144,6 +146,10 @@ export interface OpenStudioReviewInput {
  readonly openedAtProductionRevision: number;
  /** The artifact fence the items and bindings were computed under. The opening is refused, writing nothing, when the artifacts moved since (S8 decision 6). */
  readonly artifactFence?: string;
+ /** The review head's sequence the items and bindings were computed under. Refused, writing nothing, when it moved (S8 decision 4). */
+ readonly reviewSequence?: number | null;
+ /** Still rounds only: the candidate still artifact of each judged shot, by shot id (S8 decision 3). */
+ readonly candidates?: Readonly<Record<string, string>>;
 }
 
 /** What a person decides. Exactly one of decision, vector or outcome is given. */
@@ -312,13 +318,18 @@ export async function openStudioReviewVersion(db: StateDatabase, address: Studio
  const createdAt = iso(nowOf(options));
  if ((input.round === undefined) === (input.subject === undefined)) refuse("invalid_payload", "a version is a round or names one subject, not both and not neither");
  if (input.round !== undefined) checkRoundBinding(input.round, input.binding);
+ if (input.candidates !== undefined && input.round === undefined) refuse("invalid_payload", "candidates name the still of each shot of a round");
  return db.transaction(async (tx) => {
   const production = await productionOf(tx, address);
   assertActive(production);
   if (!Number.isSafeInteger(input.openedAtProductionRevision) || input.openedAtProductionRevision < 0 || input.openedAtProductionRevision > production.revision) {
    refuse("invalid_payload", "openedAtProductionRevision is not a revision of this production");
   }
-  const head: StudioReviewHead = (await readHead(tx, address)) ?? { format: STUDIO_REVIEW_HEAD_FORMAT, productionId: address.productionId, sequence: 0, nextVersion: 1, current: {} };
+  const existing = await readHead(tx, address);
+  if (input.reviewSequence !== undefined && (existing?.sequence ?? null) !== input.reviewSequence) {
+   throw new StateConflict("the reviews moved since the opening was evaluated");
+  }
+  const head: StudioReviewHead = existing ?? { format: STUDIO_REVIEW_HEAD_FORMAT, productionId: address.productionId, sequence: 0, nextVersion: 1, current: {} };
   if (input.artifactFence !== undefined && (await studioArtifactFence(tx, address)) !== input.artifactFence) {
    throw new StateConflict("the artifacts moved since the review's items and bindings were computed");
   }
@@ -347,12 +358,23 @@ export async function openStudioReviewVersion(db: StateDatabase, address: Studio
     : checked.value.round.items.map((item) => studioSubjectKey(checked.value.stage, { kind: "shot", shotId: item.shotId }));
   const current: Record<string, number> = { ...head.current };
   for (const key of keys) current[key] = number;
-  const state: StudioReviewVersionState = { format: STUDIO_REVIEW_VERSION_STATE_FORMAT, version: number, openedAtProductionRevision: input.openedAtProductionRevision, decisionIds: [] };
+  const state: StudioReviewVersionState = {
+   format: STUDIO_REVIEW_VERSION_STATE_FORMAT,
+   version: number,
+   openedAtProductionRevision: input.openedAtProductionRevision,
+   decisionIds: [],
+   ...(input.candidates === undefined ? {} : { candidates: { ...input.candidates } }),
+  };
   tx.create(studioReviewVersionPath(address.accountId, address.productionId, number), checked.value);
   tx.create(studioReviewVersionStatePath(address.accountId, address.productionId, number), state);
   tx.set(studioReviewHeadPath(address.accountId, address.productionId), { ...head, sequence: head.sequence + 1, nextVersion: number + 1, current });
   return checked.value;
  });
+}
+
+/** The review head's sequence, or null while no review has opened: the fence a review opening reads beside the artifacts (S8 decision 4). */
+export async function studioReviewSequence(reader: StudioReader, address: StudioAddress): Promise<number | null> {
+ return (await readHead(reader, address))?.sequence ?? null;
 }
 
 /**

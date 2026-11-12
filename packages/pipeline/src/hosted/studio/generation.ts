@@ -18,7 +18,7 @@ import type { ArtifactStore } from "../../../../core/src/ports.ts";
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
 import { getDefaultPipelineSpec } from "../../gates.ts";
 import { createOwnedArtifactStore } from "../artifact-registry-v2.ts";
-import { hostedActionPath, ProductionRepository, StateConflict, type Action, type Json, type Lease, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
+import { hostedAccountKey, hostedActionPath, ProductionRepository, StateConflict, type Action, type Json, type Lease, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { loadStudioBindingState } from "./controller.ts";
 import { loadProviderCatalog } from "../provider-catalog.ts";
 import { hostedActionId } from "../controller.ts";
@@ -57,7 +57,7 @@ import {
  type StudioSendResult,
  type StudioStillRenderer,
 } from "./contract.ts";
-import { evaluateStudio, studioCandidate, type StudioEvaluation } from "./evaluation.ts";
+import { evaluateStudio, graphStateOf, studioCandidate, type StudioEvaluation } from "./evaluation.ts";
 import { studioArtifactInputDigest } from "./graph.ts";
 import { STUDIO_GENERATE_ACTION_FORMAT, STUDIO_GENERATE_ACTION_KIND } from "./kind.ts";
 import { loadStudioReviewState, studioHumanAuthority, type StudioReviewState } from "./review.ts";
@@ -288,8 +288,8 @@ export async function enqueueStudioGeneration(db: StateDatabase, address: Studio
  return { actionId, payload, production: enqueued.production };
 }
 
-function studioAuthority(db: StateDatabase, accountId: string, runtime: StudioGenerationRuntime) {
- return createStudioOperationAuthority({
+function studioAuthority(db: StateDatabase, accountId: string, runtime: StudioGenerationRuntime): OperationAuthority {
+ const base = createStudioOperationAuthority({
   db,
   accountId,
   transport: runtime.transport,
@@ -300,6 +300,16 @@ function studioAuthority(db: StateDatabase, accountId: string, runtime: StudioGe
   },
   clock: runtime.clock ?? Date.now,
  });
+ return {
+  ...base,
+  dispatch: async (tx, input) => {
+   await base.dispatch(tx, input);
+   // A consumption names the claim that made it, so a later call under that claim refuses instead of finishing the dispatch (S7 decision 1).
+   if (input.phase === "dispatch" && input.operation.state === "dispatching" && input.operation.dispatchConsumed === false) {
+    tx.set(dispatchClaimPath(accountId, input.operation.id), { actionId: input.lease.actionId, claimId: input.lease.claimId, epoch: input.lease.epoch } satisfies StudioDispatchClaim);
+   }
+  },
+ };
 }
 
 function repositoryOf(db: StateDatabase, address: StudioAddress, runtime: StudioGenerationRuntime): OperationRepository {
@@ -382,6 +392,7 @@ async function finish(
  attempt: StudioAttempt | null,
  outcome: StudioGenerationOutcome,
  actionStatus: "succeeded" | "failed" = "succeeded",
+ guard?: (tx: StateTransaction) => Promise<void>,
 ): Promise<StudioGenerationFinished> {
  const clock = runtime.clock ?? Date.now;
  const run: StudioRunValue | undefined = attempt === null ? undefined : { ...context.run, attempts: [...(context.run.attempts ?? []), attempt] };
@@ -397,6 +408,7 @@ async function finish(
    ...(run === undefined ? {} : { run }),
    action: { result: asJson(outcome), status: actionStatus },
    lease: claim.lease,
+   ...(guard === undefined ? {} : { guard }),
   },
   { maxClockSkewMs: runtime.maxClockSkewMs, clock },
  );
@@ -435,6 +447,32 @@ async function ownOperationOf(db: StateDatabase, address: StudioAddress, claim: 
  return operation !== null && operation.parentActionId === claim.lease.actionId ? operation : null;
 }
 
+/** The claim that consumed an operation's dispatch permit, kept beside the operation as a studio-only record (S7 decision 1). */
+interface StudioDispatchClaim {
+ readonly actionId: string;
+ readonly claimId: string;
+ readonly epoch: number;
+}
+
+function dispatchClaimPath(accountId: string, operationId: string): string {
+ return `hostedAccounts/${hostedAccountKey(accountId)}/studioDispatchClaims/${Buffer.from(operationId).toString("base64url")}`;
+}
+
+/** Whether this claim consumed the operation's permit. Its dispatch is in flight under this claim, so a call under it refuses. */
+async function dispatchedUnderClaim(db: StateDatabase, address: StudioAddress, claim: StudioGenerationClaim, operation: ProviderOperation): Promise<boolean> {
+ const record = await db.get<StudioDispatchClaim>(dispatchClaimPath(address.accountId, operation.id));
+ return record !== null && record.actionId === claim.lease.actionId && record.claimId === claim.lease.claimId && record.epoch === claim.lease.epoch;
+}
+
+/** The guard of a hold's finish: this action admitted no operation for its step, read inside the commit (S7 decision 2). */
+function unadmittedGuard(address: StudioAddress, claim: StudioGenerationClaim, payload: StudioGenerateActionPayload): (tx: StateTransaction) => Promise<void> {
+ return async (tx) => {
+  const id = await currentHostedOperationId(tx, address.accountId, address.productionId, payload.logicalStepId);
+  const operation = await tx.get<ProviderOperation>(hostedOperationPath(address.accountId, id));
+  if (operation !== null && operation.parentActionId === claim.lease.actionId) throw new StateConflict("this action admitted an operation for its step while the hold was decided");
+ };
+}
+
 /** What a dispatch binds: the request, its transport and handle, and the digests the operation stores. */
 interface StudioDispatchable {
  readonly request: StudioGenerationRequest;
@@ -462,8 +500,19 @@ async function dispatchAdmitted(db: StateDatabase, address: StudioAddress, claim
  const clock = runtime.clock ?? Date.now;
  const operations = repositoryOf(db, address, runtime);
  let permit: DispatchPermit;
+ if (authorized) {
+  permit = { operationId: operation.id, nonce: operation.dispatchNonce ?? "" };
+ } else {
+  try {
+   permit = await operations.authorizeDispatch({ operationId: operation.id, productionId, expectedRevision: claim.expectedRevision, lease: claim.lease });
+  } catch {
+   // Nothing was issued. A reservation still reserved is cancelled; one another execution has dispatched is that execution's to finish (S7 decision 1).
+   const current = await operations.getOperation(operation.id);
+   if (current === null || current.state !== "reserved") throw new StateConflict("another execution holds this operation's dispatch");
+   return cancelUnsent(db, address, claim, runtime, context, payload, operation);
+  }
+ }
  try {
-  permit = authorized ? { operationId: operation.id, nonce: operation.dispatchNonce ?? "" } : await operations.authorizeDispatch({ operationId: operation.id, productionId, expectedRevision: claim.expectedRevision, lease: claim.lease });
   await operations.consumeDispatch({ permit, productionId, expectedRevision: claim.expectedRevision, lease: claim.lease, transport: prepared.transport });
  } catch {
   return cancelUnsent(db, address, claim, runtime, context, payload, operation);
@@ -563,6 +612,7 @@ async function resultRecorded(db: StateDatabase, address: StudioAddress, claim: 
 
 /** Resumes an operation this action already admitted, from the state it persisted, with no second selection (L29). */
 async function resumeOperation(db: StateDatabase, address: StudioAddress, claim: StudioGenerationClaim, runtime: StudioGenerationRuntime, context: StudioGenerationContext, payload: StudioGenerateActionPayload, operation: ProviderOperation): Promise<StudioGenerationFinished> {
+ if (await dispatchedUnderClaim(db, address, claim, operation)) throw new StateConflict("this claim's dispatch of the operation is still in flight");
  switch (operation.state) {
   case "reserved":
    return resumeUnsent(db, address, claim, runtime, context, payload, operation, false);
@@ -595,7 +645,7 @@ async function executeTransform(db: StateDatabase, address: StudioAddress, claim
  if (!context.state.plan.ok) refuse("the production plan does not compile", []);
  const plan = context.state.plan.plan;
  const artifactId = `${payload.artifact}/${payload.shotId}/${payload.attempt}`;
- const current = studioArtifactInputDigest(context.state, artifactId);
+ const current = studioArtifactInputDigest(graphStateOf(context.state), artifactId);
  if (!current.ok || current.digest !== payload.inputDigest) refuse("the input of this transform moved after it was queued", [payload.logicalStepId]);
  const planRef = context.state.artifacts.get(PLAN_ARTIFACT);
  if (planRef === undefined) refuse("the production has no plan revision", []);
@@ -652,7 +702,15 @@ export async function executeStudioGeneration(db: StateDatabase, address: Studio
  } catch (error) {
   if (error instanceof StudioAdmissionHeld) {
    const outcome: StudioGenerationOutcome = { outcome: "held", reason: error.reason, detail: error.detail };
-   return finish(db, address, claim, runtime, context, payload, attemptOf(payload, { mode: "generation", operationId: null, artifactId: null, outcome: "held" }, clock()), outcome);
+   const held = attemptOf(payload, { mode: "generation", operationId: null, artifactId: null, outcome: "held" }, clock());
+   try {
+    return await finish(db, address, claim, runtime, context, payload, held, outcome, "succeeded", unadmittedGuard(address, claim, payload));
+   } catch (finishError) {
+    // The guard refused: this action admitted an operation while the hold was decided. That operation is resumed, never held (S7 decision 2).
+    const admittedNow = await ownOperationOf(db, address, claim, payload);
+    if (admittedNow === null) throw finishError;
+    return resumeOperation(db, address, claim, runtime, context, payload, admittedNow);
+   }
   }
   throw error;
  }

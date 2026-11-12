@@ -127,7 +127,15 @@ describe("finishing does not start before the cut lock", () => {
   // Gap: 02 section 5.2 says a finishing step before cut lock is `pending: upstream_not_passed`. The engine reads the assembly
   // gate's view reason as "Gate has not run": evaluation.ts sets a unit's `waiting` only for cut_lock. Smallest engine change:
   // when cut_lock is not passed, evaluateStudio sets waiting.assembly to "upstream_not_passed: cut_lock is <status>".
-  test.todo("assembly's view reason reads upstream_not_passed: cut_lock is pending, not 'Gate has not run' (02 section 5.2)");
+  test("assembly's view reason reads upstream_not_passed: cut_lock is pending, not 'Gate has not run' (02 section 5.2)", async () => {
+    const { db, release } = await seedWorld();
+    await lockIntent(db, release);
+    await passAllShots(db, runtimeOf(release, spend), release);
+    await passAudio(db, release);
+    const assembly = await cutGate(db, release, "assembly");
+    expect(assembly.status).toBe("pending");
+    expect(assembly.reason).toBe("upstream_not_passed: cut_lock is pending");
+  });
 });
 
 describe("the cut depends on all five units", () => {

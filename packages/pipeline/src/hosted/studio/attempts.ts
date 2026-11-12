@@ -7,6 +7,7 @@
  */
 import { shotUnit, STUDIO_VIDEO_ATTEMPT_BUDGET, type StudioAttempt, type StudioBindingState, type StudioRunValue } from "./contract.ts";
 import { studioArtifactInputDigest } from "./graph.ts";
+import { graphStateOf } from "./evaluation.ts";
 import { studioCurrentVersion, studioStillRejects, type StudioReviewState, type StudioStillReject } from "./review.ts";
 import type { StudioPolicySnapshot } from "../../../../core/src/studio/policy.ts";
 
@@ -49,21 +50,25 @@ function stillBudget(policy: StudioPolicySnapshot): number {
 }
 
 function contextDigest(state: StudioBindingState, artifactId: string): { readonly digest: string | null; readonly reasons: readonly string[] } {
- const computed = studioArtifactInputDigest(state, artifactId);
+ const computed = studioArtifactInputDigest(graphStateOf(state), artifactId);
  return computed.ok ? { digest: computed.digest, reasons: [] } : { digest: null, reasons: computed.reasons };
 }
 
 /**
- * The input digest of the still a reject judged. A round item names the judged still by its media digest, and the
- * generation attempt that made that still records its artifact and its finish time. The judged still is the highest-numbered
- * still of the shot with that media digest whose attempt finished before the version opened (the version's `createdAt`).
- * Null when no such still is in the ledger (a transform still, or a digest the ledger does not hold): the caller then
- * counts the reject in the current context.
+ * The input digest of the still a reject judged. A version that recorded its candidate still (S8 decision 3) names it by
+ * artifact, so a reject counts in the context of that still however late its attempt finished. A version with no recorded
+ * candidate falls back to the ledger: the highest-numbered still of the shot with the judged media digest whose attempt
+ * finished before the version opened. Null when neither names a still: the caller counts the reject in the current context.
  */
 function rejectedStillInputDigest(state: StudioBindingState, review: StudioReviewState, run: StudioRunValue, reject: StudioStillReject): string | null {
  const record = review.versions.find((item) => item.version.version === reject.version);
  const item = record?.version.round?.items.find((entry) => entry.shotId === reject.shotId);
  if (record === undefined || item === undefined) return null;
+ const candidates = record.state.candidates;
+ if (candidates !== undefined) {
+  const artifactId = candidates[reject.shotId];
+  return artifactId === undefined ? null : (state.artifacts.get(artifactId)?.inputDigest ?? null);
+ }
  const openedAt = Date.parse(record.version.createdAt);
  const unit = shotUnit(reject.shotId).id;
  let judged: StudioAttempt | null = null;
