@@ -1,6 +1,5 @@
 import { describe, expect, test } from "bun:test";
 import type { ArtifactRef, EngineGate, Principal } from "../../../core/src/studio/common.ts";
-import { validateStudioPolicySnapshot, type StudioPolicySnapshot } from "../../../core/src/studio/policy.ts";
 import { hostedArtifactPath, hostedArtifactProductionGrantPath } from "../../src/hosted/artifact-grants.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import {
@@ -60,29 +59,6 @@ const EDITED_SHOT = "shot-contract/f1-s2";
 let db: StateDatabase;
 /** The plan digest recorded in step 4, which step 7 must reproduce. */
 let planDigestAtStep4 = "";
-
-/** F1 with the intent gates the done-when needs: plan (instrument and agent), board and animatic (instrument). */
-function intentPolicy(): StudioPolicySnapshot {
-  const digest = (char: string) => `sha256:${char.repeat(64)}`;
-  const intentGate = (gate: string, authorities: string[], instrument: string) => ({
-    station: "intent",
-    unitKind: "intent",
-    gate,
-    authorities,
-    instruments: [{ id: instrument, marking: "required" }],
-    rubricDigest: digest("6"),
-    configDigest: digest("7"),
-    implementationDigest: digest("8"),
-    controls: [],
-  });
-  const base = f1Policy();
-  const parsed = validateStudioPolicySnapshot({
-    ...base,
-    gates: [intentGate("plan", ["instrument", "agent"], "plan_checks"), intentGate("board", ["instrument"], "board_checks"), intentGate("animatic", ["instrument"], "animatic_checks"), ...base.gates],
-  });
-  if (!parsed.valid) throw new Error(`intent policy does not validate: ${JSON.stringify(parsed.failures)}`);
-  return parsed.value;
-}
 
 /** Writes every F1 document, as a person does, against an empty store. */
 async function writeF1Documents(store: StateDatabase): Promise<void> {
@@ -185,7 +161,7 @@ function currentOf(view: StudioWorkflowView, artifactId: string): boolean {
 describe("Phase C1 done-when: a production that can change (F1)", () => {
   test("step 1: commission, write the contract documents, recompile (plan revision 1), start intent", async () => {
     db = new MemoryStateDatabase();
-    await commissionStudioProduction(db, { accountId: ACCOUNT, productionId: PRODUCTION, budgetLimitMicros: BUDGET, policy: intentPolicy() }, { clock });
+    await commissionStudioProduction(db, { accountId: ACCOUNT, productionId: PRODUCTION, budgetLimitMicros: BUDGET, policy: f1Policy() }, { clock });
     await writeF1Documents(db);
 
     const compiled = await recompileStudioPlan(db, ADDRESS, { clock });
@@ -410,7 +386,7 @@ function bumpingStore(store: StateDatabase): StateDatabase {
 describe("the fence", () => {
   test("a store write that moves the production revision makes step 4's renew fail", async () => {
     const store = new MemoryStateDatabase();
-    await commissionStudioProduction(store, { accountId: ACCOUNT, productionId: PRODUCTION, budgetLimitMicros: BUDGET, policy: intentPolicy() }, { clock });
+    await commissionStudioProduction(store, { accountId: ACCOUNT, productionId: PRODUCTION, budgetLimitMicros: BUDGET, policy: f1Policy() }, { clock });
     await writeF1Documents(store);
     await recompileStudioPlan(store, ADDRESS, { clock });
     await startStudioIntent(store, ADDRESS, { clock });

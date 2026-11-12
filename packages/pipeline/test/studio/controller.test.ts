@@ -1,5 +1,4 @@
 import { describe, expect, test } from "bun:test";
-import { validateStudioPolicySnapshot, type StudioPolicySnapshot } from "../../../core/src/studio/policy.ts";
 import type { Principal } from "../../../core/src/studio/common.ts";
 import { STUDIO_DEPENDENCY_GRAPH } from "../../src/hosted/studio/dependency-graph.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
@@ -34,42 +33,9 @@ const LEASE_MS = 60_000;
 const OPTIONS = { clock, maxClockSkewMs: SKEW_MS };
 const PERSON: Principal = { kind: "person", accountId: "f1-owner" };
 
-/**
- * F1 with the gates the controller tests need: plan (instrument and agent), board and animatic (instrument) on the intent
- * station, and technical (instrument) and review (agent) on a shot unit. Those two shot gates bind an approved still.
- */
-function intentPolicy(): StudioPolicySnapshot {
-  const digest = (char: string) => `sha256:${char.repeat(64)}`;
-  const gate = (station: string, unitKind: string, name: string, authorities: string[], instrument: string) => ({
-    station,
-    unitKind,
-    gate: name,
-    authorities,
-    instruments: [{ id: instrument, marking: "required" }],
-    rubricDigest: digest("6"),
-    configDigest: digest("7"),
-    implementationDigest: digest("8"),
-    controls: [],
-  });
-  const base = f1Policy();
-  const parsed = validateStudioPolicySnapshot({
-    ...base,
-    gates: [
-      gate("intent", "intent", "plan", ["instrument", "agent"], "plan_checks"),
-      gate("intent", "intent", "board", ["instrument"], "board_checks"),
-      gate("intent", "intent", "animatic", ["instrument"], "animatic_checks"),
-      gate("produce", "shot", "technical", ["instrument"], "technical_checks"),
-      gate("produce", "shot", "review", ["agent"], "review_checks"),
-      ...base.gates,
-    ],
-  });
-  if (!parsed.valid) throw new Error(`intent policy does not validate: ${JSON.stringify(parsed.failures)}`);
-  return parsed.value;
-}
-
 /** Commissions F1 and writes its contract documents. Nothing is compiled yet. */
 async function seedF1(db: StateDatabase): Promise<void> {
-  await commissionStudioProduction(db, { accountId: ACCOUNT, productionId: PRODUCTION, budgetLimitMicros: BUDGET, policy: intentPolicy() }, { clock });
+  await commissionStudioProduction(db, { accountId: ACCOUNT, productionId: PRODUCTION, budgetLimitMicros: BUDGET, policy: f1Policy() }, { clock });
   for (const doc of f1Documents()) {
     await writeStudioArtifact(
       db,
