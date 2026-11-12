@@ -187,7 +187,7 @@ export type StudioSubject = { readonly kind: "production" } | { readonly kind: "
 
 export type StudioGenerationMode = "generation" | "transform";
 
-/** One still or take attempt of a shot, kept in the run. A `not_submitted` attempt does not count against a budget. */
+/** One still or take attempt of a shot, kept in the run. A `not_submitted` or `held` entry does not count against a budget. */
 export type StudioAttempt = {
   readonly unitId: string;
   readonly kind: "still" | "take";
@@ -196,7 +196,7 @@ export type StudioAttempt = {
   readonly inputDigest: string;
   readonly operationId: string | null;
   readonly artifactId: string | null;
-  readonly outcome: "result" | "failed" | "not_submitted";
+  readonly outcome: "result" | "failed" | "not_submitted" | "held";
   readonly at: string;
 };
 
