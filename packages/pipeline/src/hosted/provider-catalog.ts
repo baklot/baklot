@@ -1,0 +1,178 @@
+import { z } from "zod";
+import { MODEL_CAPABILITIES, validateCatalogEntry, type CatalogEntry } from "../../../core/src/provider-catalog-entry.ts";
+import type { OperationClass } from "../../../core/src/operation-classes.ts";
+import { hostedContentDigest } from "./intent.ts";
+import { PROVIDER_CATALOG_FILES, PROVIDER_CATALOG_REVISION } from "./provider-catalog-data.ts";
+
+/**
+ * The provider catalog at runtime (studio-application phase E, step 1; DISPATCH.md section 4.3, contract B).
+ * The worker image copies packages/ but not contracts/, so this reads the generated module, never the JSON. Every
+ * entry is checked against the E0 mirror, every revision is recomputed, and every fact with a value has exactly one
+ * derivation. Nothing here defaults a fact: a fact that is not sourced is unknown.
+ */
+
+/** Every fact a catalog entry carries, as a JSON pointer inside the entry. Equal to FACT_POINTERS in scripts/provider-catalog/generate.ts. */
+export const KNOWN_FACT_POINTERS: readonly string[] = [
+  ...MODEL_CAPABILITIES.map((capability) => `/capabilities/${capability}`),
+  "/limits/durationSeconds",
+  "/limits/aspectRatios",
+  "/limits/resolutions",
+  "/limits/inputBytes",
+  "/limits/promptChars",
+  "/outputHosts",
+  "/rate/requestsPerMinute",
+  "/rate/concurrentJobs",
+  "/region",
+  "/licence/commercialUse",
+  "/deprecation",
+  "/listPrice",
+];
+
+const CATALOG_FILE_PATTERN = /^contracts\/provider-catalog\/catalog\/([a-z][A-Za-z0-9]*)\.json$/;
+const POINTER = /^(\/[A-Za-z][A-Za-z0-9]*)+$/;
+const FROM = /^[A-Za-z0-9_./@-]+(#(\/[A-Za-z0-9_.-]+)+)?$/;
+const PROVIDER = /^[a-z][A-Za-z0-9]*$/;
+
+const nonBlank = (value: string): boolean => /\S/.test(value);
+
+const derivationRow = z
+  .object({
+    fact: z.string().regex(POINTER),
+    from: z.array(z.string().regex(FROM)).min(1),
+  })
+  .strict();
+
+const findingRow = z
+  .object({
+    model: z.string().refine(nonBlank, "must be a non-empty string"),
+    fact: z.string().regex(POINTER),
+    reason: z.string().refine(nonBlank, "must be a non-empty string"),
+  })
+  .strict();
+
+/** The mirror of catalog-file.schema.json. Each entry is checked again by validateCatalogEntry. */
+const catalogFileMirror = z
+  .object({
+    schemaVersion: z.literal(1),
+    provider: z.string().regex(PROVIDER),
+    entries: z.array(z.unknown()).min(1),
+    derivations: z.record(z.string(), z.array(derivationRow).min(1)),
+    findings: z.array(findingRow),
+  })
+  .strict();
+
+export interface ProviderCatalog {
+  readonly revision: string;
+  readonly entries: readonly CatalogEntry[];
+  entry(provider: string, model: string): CatalogEntry | undefined;
+  forClass(operationClass: OperationClass): readonly CatalogEntry[];
+}
+
+function byteOrder(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function fail(message: string): never {
+  throw new Error(`provider catalog: ${message}`);
+}
+
+/** Each fact of an entry, keyed by its pointer. */
+function factsOf(entry: CatalogEntry): Record<string, unknown> {
+  const facts: Record<string, unknown> = {};
+  for (const capability of MODEL_CAPABILITIES) facts[`/capabilities/${capability}`] = entry.capabilities[capability];
+  facts["/limits/durationSeconds"] = entry.limits.durationSeconds;
+  facts["/limits/aspectRatios"] = entry.limits.aspectRatios;
+  facts["/limits/resolutions"] = entry.limits.resolutions;
+  facts["/limits/inputBytes"] = entry.limits.inputBytes;
+  facts["/limits/promptChars"] = entry.limits.promptChars;
+  facts["/outputHosts"] = entry.outputHosts;
+  facts["/rate/requestsPerMinute"] = entry.rate.requestsPerMinute;
+  facts["/rate/concurrentJobs"] = entry.rate.concurrentJobs;
+  facts["/region"] = entry.region;
+  facts["/licence/commercialUse"] = entry.licence.commercialUse;
+  facts["/deprecation"] = entry.deprecation;
+  facts["/listPrice"] = entry.listPrice;
+  return facts;
+}
+
+const hasValue = (fact: unknown): boolean => typeof fact === "object" && fact !== null && "value" in fact;
+
+function verifyDerivations(entry: CatalogEntry, rows: readonly { readonly fact: string }[]): void {
+  const facts = factsOf(entry);
+  const label = `${entry.provider} ${entry.model}`;
+  for (const row of rows) {
+    if (!hasValue(facts[row.fact])) fail(`${label}: derivation ${row.fact} names a fact with no value`);
+  }
+  for (const pointer of KNOWN_FACT_POINTERS) {
+    const count = rows.filter((row) => row.fact === pointer).length;
+    if (hasValue(facts[pointer]) && count !== 1) fail(`${label}: ${pointer} has a value and ${count} derivations, not exactly one`);
+  }
+}
+
+/**
+ * Verifies a set of generated catalog files and returns the catalog. Throws on any mismatch: a file that fails the mirror,
+ * an entry that fails the E0 mirror, an entry revision or the catalog revision that does not recompute, a fact with a value
+ * and no single derivation, or a derivation or finding that names a fact with no value.
+ */
+export function verifyProviderCatalog(files: Readonly<Record<string, unknown>>): ProviderCatalog {
+  const paths = Object.keys(files).sort(byteOrder);
+  if (paths.length === 0) fail("no catalog files");
+  const entries: CatalogEntry[] = [];
+  const seen = new Set<string>();
+  for (const path of paths) {
+    const match = CATALOG_FILE_PATTERN.exec(path);
+    if (match === null) fail(`${path} is not a catalog file path`);
+    const pathProvider = match[1] ?? "";
+    const parsed = catalogFileMirror.safeParse(files[path]);
+    if (!parsed.success) fail(`${path} fails the catalog file mirror: ${parsed.error.message}`);
+    const file = parsed.data;
+    if (file.provider !== pathProvider) fail(`${path} holds provider ${file.provider}`);
+    const models = new Set<string>();
+    let previous: string | undefined;
+    for (const [index, raw] of file.entries.entries()) {
+      const verdict = validateCatalogEntry(raw);
+      if (!verdict.valid) fail(`${path} entry ${index} fails the entry mirror: ${JSON.stringify(verdict.failures)}`);
+      const entry = verdict.entry;
+      if (entry.provider !== file.provider) fail(`${path} entry ${index} holds provider ${entry.provider}`);
+      if (previous !== undefined && byteOrder(previous, entry.model) >= 0) fail(`${path} entries are not sorted and unique by model at ${entry.model}`);
+      previous = entry.model;
+      models.add(entry.model);
+      const key = `${entry.provider}\u0000${entry.model}`;
+      if (seen.has(key)) fail(`${entry.provider} ${entry.model} appears in more than one file`);
+      seen.add(key);
+      const { revision, ...withoutRevision } = entry;
+      if (hostedContentDigest(withoutRevision) !== revision) fail(`${entry.provider} ${entry.model} revision does not recompute`);
+      verifyDerivations(entry, file.derivations[entry.model] ?? []);
+      entries.push(entry);
+    }
+    for (const model of Object.keys(file.derivations)) {
+      if (!models.has(model)) fail(`${path} derivations name ${model}, which has no entry`);
+    }
+    for (const finding of file.findings) {
+      if (!models.has(finding.model)) fail(`${path} finding names ${finding.model}, which has no entry`);
+      const entry = entries.find((candidate) => candidate.provider === file.provider && candidate.model === finding.model);
+      if (entry === undefined || hasValue(factsOf(entry)[finding.fact])) fail(`${path} finding ${finding.fact} on ${finding.model} names a fact with a value`);
+    }
+  }
+  const sorted = [...entries].sort((a, b) => byteOrder(a.provider, b.provider) || byteOrder(a.model, b.model));
+  const revision = hostedContentDigest({
+    schemaVersion: 1,
+    entries: sorted.map((entry) => ({ provider: entry.provider, model: entry.model, revision: entry.revision })),
+  });
+  if (revision !== PROVIDER_CATALOG_REVISION) fail(`catalog revision ${revision} does not equal the declared ${PROVIDER_CATALOG_REVISION}`);
+  const byKey = new Map(sorted.map((entry) => [`${entry.provider}\u0000${entry.model}`, entry] as const));
+  return {
+    revision,
+    entries: sorted,
+    entry: (provider, model) => byKey.get(`${provider}\u0000${model}`),
+    forClass: (operationClass) => sorted.filter((entry) => entry.operationClasses.includes(operationClass)),
+  };
+}
+
+let loaded: ProviderCatalog | undefined;
+
+/** The catalog the engine reads. Verified on first call, then served from memory. */
+export function loadProviderCatalog(): ProviderCatalog {
+  if (loaded === undefined) loaded = verifyProviderCatalog(PROVIDER_CATALOG_FILES);
+  return loaded;
+}
