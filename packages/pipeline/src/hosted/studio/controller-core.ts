@@ -119,8 +119,8 @@ export interface StudioCommit {
  readonly payload: Json;
  /** The run value the transition leaves. It is published and verified, and the head names it afterwards. */
  readonly run?: StudioRunValue;
- /** Finishes the lease's action as succeeded with this result. Requires `lease`. */
- readonly action?: { readonly result: Json };
+ /** Finishes the lease's action with this result. Requires `lease`. `failed` finishes it as a failed action (a provider failure). */
+ readonly action?: { readonly result: Json; readonly status?: "succeeded" | "failed" };
  /** The claim the caller holds. Its action must be running under this claim and not expiring, and no other action may be outstanding. */
  readonly lease?: Lease;
 }
@@ -189,7 +189,7 @@ export async function commitStudioTransition(db: StateDatabase, address: StudioA
   const nextProduction: Production = { ...production, revision, updatedAtMs: at };
   tx.set(productionPath, nextProduction);
   if (action !== undefined && current !== null) {
-   const done: Action = { ...current, status: "succeeded", result: action.result, owner: null, claimId: null, expiresAtMs: null, updatedAtMs: at };
+   const done: Action = { ...current, status: action.status ?? "succeeded", result: action.result, owner: null, claimId: null, expiresAtMs: null, updatedAtMs: at };
    tx.set(hostedActionPath(address.accountId, current.id), done);
   }
   prepared.commit({ productionRevision: revision, runRef: asJson(runRef) });

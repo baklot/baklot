@@ -25,9 +25,11 @@ import {
 } from "../../src/hosted/operation-state.ts";
 import { ProductionRepository, type Json, type Lease, type StateDatabase } from "../../src/hosted/production-state.ts";
 import { loadProviderCatalog, type ProviderCatalog } from "../../src/hosted/provider-catalog.ts";
-import { STUDIO_ADMISSION, STUDIO_GENERATE_ACTION_FORMAT, STUDIO_GENERATE_ACTION_KIND, STUDIO_RUN_FORMAT, STUDIO_STATE_FORMAT } from "../../src/hosted/studio/kind.ts";
+import { STUDIO_ADMISSION, STUDIO_ARTIFACT_INDEX_FORMAT, STUDIO_GENERATE_ACTION_FORMAT, STUDIO_GENERATE_ACTION_KIND, STUDIO_REVIEW_HEAD_FORMAT, STUDIO_RUN_FORMAT, STUDIO_STATE_FORMAT } from "../../src/hosted/studio/kind.ts";
 import {
   shotUnit,
+  studioArtifactIndexPath,
+  studioReviewHeadPath,
   studioDigest,
   type StudioArtifactSnapshot,
   type StudioBindingState,
@@ -124,6 +126,13 @@ function snapshot(artifactId: string, type: ArtifactType, content: Json | null):
 /** The class routing records a production starts with, built from the catalog entries given. */
 function routingArtifacts(entries: readonly CatalogEntry[]): StudioArtifactSnapshot[] {
   return defaultClassRoutingRecords({ productionId: "film", catalog: entries }).records.map((record) => snapshot(routingArtifactId(record.scope), "routing", record as unknown as Json));
+}
+
+/** The class routing records with the estimates flag on: a studio admission still admits no estimate (L28). */
+function estimatingRoutingArtifacts(entries: readonly CatalogEntry[]): StudioArtifactSnapshot[] {
+  return defaultClassRoutingRecords({ productionId: "film", catalog: entries }).records.map((record) =>
+    snapshot(routingArtifactId(record.scope), "routing", { ...record, rules: { ...record.rules, estimates: true } } as unknown as Json),
+  );
 }
 
 function standardArtifacts(entries: readonly CatalogEntry[] = loadProviderCatalog().entries): StudioArtifactSnapshot[] {
@@ -284,6 +293,14 @@ describe("candidate selection on the real catalog (shot-video, start frame requi
     expect(result.chosen).toMatchObject({ provider: "kie", model: "kling-3.0/video" });
     expect(result.considered.some((row) => row.excluded?.code === "not_permitted")).toBe(true);
   });
+
+  test("a routing record that admits estimates does not reach the selection: the rule the draft names admits no estimate", () => {
+    const shotRecord = { schemaVersion: 1, scope: { kind: "shot", shotId: SHOT }, rules: { "shot-video": { permitted: [{ provider: "kie", model: "kling-3.0/video" }], mode: "cheapest_eligible", fallback: false, estimates: true } } };
+    const estimating = stateOf({ artifacts: [...standardArtifacts(), snapshot(`routing/shot/${SHOT}`, "routing", shotRecord as unknown as Json)] });
+    const plan = studioSelectionInput({ state: estimating, shotId: SHOT, operationClass: "shot-video", accountId: ACCOUNT, facts });
+    if (plan.status !== "ready") throw new Error(`expected a ready selection, got ${plan.status}`);
+    expect(plan.draft.input.rule.estimates).toBe(false);
+  });
 });
 
 describe("the commercial mark, the cap, the routes, the prohibition and the still class", () => {
@@ -381,6 +398,7 @@ interface RigOptions {
   readonly onPrepare?: (db: StateDatabase) => Promise<void>;
   readonly stationLimit?: number;
   readonly noCap?: boolean;
+  readonly quoteSource?: SelectionQuote["source"];
 }
 
 async function rig(state: StudioBindingState, options: RigOptions = {}): Promise<Rig> {
@@ -402,7 +420,7 @@ async function rig(state: StudioBindingState, options: RigOptions = {}): Promise
         throw new Error("admission never sends");
       },
     },
-    quotes: { quote: async ({ candidate }) => quoteOf(candidate, 1_000) },
+    quotes: { quote: async ({ candidate }) => ({ ...quoteOf(candidate, 1_000), source: options.quoteSource ?? "provider_facts" }) },
     context: async (): Promise<StudioAdmissionContext> => ({ state, run: runOf([]), review: NO_REVIEW }),
     clock,
   });
@@ -601,5 +619,59 @@ describe("admission through the operation repository", () => {
     const db = new MemoryStateDatabase();
     await new ProductionRepository(db, ACCOUNT, { maxClockSkewMs: 0, clock: () => 1000 }).create("film", null);
     await expect(loadStudioAdmissionFacts(db, { accountId: ACCOUNT, productionId: "film" }, "shot-still", () => 1000)).rejects.toThrow("studio production not found");
+  });
+
+  test("an estimate quote is never admitted, even under a routing rule that admits estimates: it is held quote_unavailable and reserves nothing", async () => {
+    const state = stateOf({ artifacts: [...standardArtifacts().filter((item) => item.type !== "routing"), ...estimatingRoutingArtifacts(loadProviderCatalog().entries)] });
+    const r = await rig(state, { quoteSource: "provider_estimate" });
+    const run = await enqueue(r, "action-1", 0, stillPayload(digestOf(state, `shot-still/${SHOT}/1`)));
+    const held = await refusalOf(r.authority.prepare?.({ productionId: "film", operationId: "probe", expectedRevision: run.expectedRevision, lease: run.lease, phase: "begin" }) ?? Promise.resolve(null));
+    expect(held).toBeInstanceOf(StudioAdmissionHeld);
+    expect((held as StudioAdmissionHeld).reason).toBe("quote_unavailable");
+    expect((await r.budget.getStationBudget("film", "sources"))?.reservedMicros ?? 0).toBe(0);
+  });
+
+  test("one action admits one logical step: another step or another input digest under the same action is refused, and reserves nothing", async () => {
+    const state = stateOf();
+    const r = await rig(state);
+    const run = await enqueue(r, "action-1", 0, stillPayload(digestOf(state, `shot-still/${SHOT}/1`)));
+    const prepared = await prepareOf(r, run);
+    const other = `shot/${SHOT}/still/2`;
+    await expect(r.operations.beginOperation({ productionId: "film", expectedRevision: run.expectedRevision, lease: run.lease, logicalStepId: other, inputBindingDigest: prepared.requestDigest })).rejects.toThrow("the admitted step is not the one this action prepared");
+    await expect(r.operations.beginOperation({ productionId: "film", expectedRevision: run.expectedRevision, lease: run.lease, logicalStepId: `shot/${SHOT}/still/1`, inputBindingDigest: "arbitrary-binding" })).rejects.toThrow("the admitted step is not the one this action prepared");
+    expect((await r.budget.getStationBudget("film", "sources"))?.reservedMicros ?? 0).toBe(0);
+    expect(await r.db.get(hostedOperationPath(ACCOUNT, hostedOperationId("film", other, 0)))).toBeNull();
+  });
+
+  test("an artifact written while the admission is prepared refuses it, and reserves nothing", async () => {
+    const state = stateOf();
+    let armed = false;
+    const r = await rig(state, {
+      onPrepare: async (db) => {
+        if (!armed) return;
+        await db.transaction(async (tx) => {
+          tx.create(studioArtifactIndexPath(ACCOUNT, "film", "shot-still"), { format: STUDIO_ARTIFACT_INDEX_FORMAT, productionId: "film", type: "shot-still", entries: { [`shot-still/${SHOT}/9`]: { revision: 1, digest: DIGEST } } });
+        });
+      },
+    });
+    const run = await enqueue(r, "action-1", 0, stillPayload(digestOf(state, `shot-still/${SHOT}/1`)));
+    const prepared = await prepareOf(r, run);
+    armed = true;
+    await expect(r.operations.beginOperation({ productionId: "film", expectedRevision: run.expectedRevision, lease: run.lease, logicalStepId: `shot/${SHOT}/still/1`, inputBindingDigest: prepared.requestDigest })).rejects.toThrow("moved after the admission it was prepared");
+    expect((await r.budget.getStationBudget("film", "sources"))?.reservedMicros ?? 0).toBe(0);
+  });
+
+  test("a review decision recorded after the reservation refuses dispatch, and the reservation is then cancellable", async () => {
+    const state = stateOf();
+    const r = await rig(state);
+    const run = await enqueue(r, "action-1", 0, stillPayload(digestOf(state, `shot-still/${SHOT}/1`)));
+    const prepared = await prepareOf(r, run);
+    const begun = await r.operations.beginOperation({ productionId: "film", expectedRevision: run.expectedRevision, lease: run.lease, logicalStepId: `shot/${SHOT}/still/1`, inputBindingDigest: prepared.requestDigest });
+    await r.db.transaction(async (tx) => {
+      tx.create(studioReviewHeadPath(ACCOUNT, "film"), { format: STUDIO_REVIEW_HEAD_FORMAT, productionId: "film", sequence: 1, nextVersion: 2, current: {} });
+    });
+    await expect(r.operations.authorizeDispatch({ operationId: begun.operation.id, productionId: "film", expectedRevision: run.expectedRevision, lease: run.lease })).rejects.toThrow("moved after the admission it was reserved");
+    await r.operations.cancelReservedOperation(begun.operation.id);
+    expect((await r.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, begun.operation.id)))?.state).toBe("not_submitted");
   });
 });

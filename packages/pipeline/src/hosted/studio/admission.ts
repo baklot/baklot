@@ -1,8 +1,9 @@
 /**
  * Admission of studio generations (DISPATCH.md L28, L29, L36, L37). A still or a take is chosen by the existing
- * `selectProvider` over the routing rule and the catalog, priced by a bounded quote, and admitted through
- * `OperationRepository.beginOperation` under the studio authority. Preparation reads everything outside the
- * transaction; the quote and the dispatch re-check the credential revision, the cap and the action inside it.
+ * `selectProvider` over the routing rule and the catalog, priced by a bounded quote (an estimate is never admitted, L28), and
+ * admitted through `OperationRepository.beginOperation` under the studio authority. Preparation reads everything outside the
+ * transaction and captures the state fence (artifacts and review head) it read. The quote and the dispatch re-read the fence,
+ * the credential revision, the cap and the admitted step inside their transactions, so a moved state stops the spend (L18).
  */
 import type { ProductionPlanShotV3, ProductionPlanV3 } from "../../../../core/src/production-plan-v3.ts";
 import type { ModelCapability } from "../../../../core/src/provider-catalog-entry.ts";
@@ -11,17 +12,18 @@ import { operationCapFor, validateOperationClassSettings, type OperationCap, typ
 import { operationClassSettingsPath } from "../operation-class-settings.ts";
 import { owningStation, type OperationClass } from "../../../../core/src/operation-classes.ts";
 import { selectProvider, type BudgetView, type CandidateResult, type CredentialState, type SelectionInput, type SelectionQuote, type UnitRequirements } from "../../../../core/src/provider-selection.ts";
-import type { ModelRef, SpendHoldReason } from "../../../../core/src/provider-vocabulary.ts";
+import { BOUNDED_QUOTE_SOURCES, type ModelRef, type SpendHoldReason } from "../../../../core/src/provider-vocabulary.ts";
 import { BudgetRepository, type Budget } from "../budget-state.ts";
 import { hostedCredentialDocumentId } from "../credential-identity.ts";
-import { nextStudioAdmissionOrdinal, operationInputDigest, operationTransportDigest, type OperationAuthority, type OperationTransport, type TrustedQuote } from "../operation-state.ts";
+import { nextStudioAdmissionOrdinal, operationInputDigest, operationTransportDigest, type OperationAuthority, type OperationTransport, type ProviderOperation, type TrustedQuote } from "../operation-state.ts";
 import { loadProviderCatalog, type ProviderCatalog } from "../provider-catalog.ts";
 import { hostedActionPath, StateConflict, type Action, type Json, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { studioShotAttempts } from "./attempts.ts";
 import { StudioControllerRefused, studioProduction, type StudioAddress } from "./controller-core.ts";
-import { shotUnit, type StudioBindingState, type StudioGenerateActionPayload, type StudioGenerationRequest, type StudioMediaTransport, type StudioQuoteSource, type StudioRunValue, type StudioStartFrame } from "./contract.ts";
+import { shotUnit, studioReviewHeadPath, type StudioBindingState, type StudioGenerateActionPayload, type StudioGenerationRequest, type StudioMediaTransport, type StudioQuoteSource, type StudioRunValue, type StudioStartFrame } from "./contract.ts";
 import { STUDIO_GENERATE_ACTION_FORMAT, STUDIO_GENERATE_ACTION_KIND } from "./kind.ts";
-import type { StudioReviewState } from "./review.ts";
+import { studioArtifactFence } from "./artifact-store.ts";
+import type { StudioReviewHead, StudioReviewState } from "./review.ts";
 
 /** The studio state an admission reads: the binding state with its qualified table, the run and the reviews. */
 export interface StudioAdmissionContext {
@@ -40,6 +42,15 @@ export class StudioAdmissionHeld extends Error {
   this.name = "StudioAdmissionHeld";
  }
 }
+
+/** The state a preparation read (L18): the artifact fence and the review head's sequence, null while no review head exists. */
+export interface StudioStateFence {
+ readonly artifacts: string;
+ readonly reviewSequence: number | null;
+}
+
+/** A bounded quote and the state fence it was prepared against. The reservation keeps the fence with the quote. */
+export type StudioTrustedQuote = TrustedQuote & { readonly studioFence: StudioStateFence };
 
 export interface StudioAdmissionFacts {
  readonly accountId: string;
@@ -226,7 +237,8 @@ export function studioSelectionInput(input: { readonly state: StudioBindingState
   mode: rule.mode,
   permitted: rule.permitted,
   fallback: rule.fallback,
-  estimates: rule.estimates,
+  // Studio admission never admits an estimate (L28): the routing rule's flag does not reach the selection.
+  estimates: false,
   ...(rule.pin === undefined ? {} : { pin: rule.pin }),
  };
  const draft: Omit<SelectionInput, "quotes"> = {
@@ -247,6 +259,13 @@ export function studioSelectionInput(input: { readonly state: StudioBindingState
 function heldDetail(considered: readonly CandidateResult[], facts: StudioAdmissionFacts): string {
  const excluded = considered.flatMap((item) => (item.excluded === undefined ? [] : [`${item.provider}/${item.model} ${item.excluded.code}`]));
  return `${facts.operationClass} at station ${facts.stationId}: ${excluded.slice(0, 3).join("; ") || "no candidate is eligible"}`;
+}
+
+/** The state fence read through a database or a transaction: the artifact fence and the review head's sequence (L18). */
+async function fenceOf(reader: Pick<StateTransaction, "get">, accountId: string, productionId: string): Promise<StudioStateFence> {
+ const artifacts = await studioArtifactFence(reader, { accountId, productionId });
+ const head = await reader.get<StudioReviewHead>(studioReviewHeadPath(accountId, productionId));
+ return { artifacts, reviewSequence: head === null ? null : head.sequence };
 }
 
 export interface StudioAdmissionInput {
@@ -272,7 +291,9 @@ export interface PreparedStudioAdmission {
  /** The handle the transport's send needs. Only the process that prepared it holds it. */
  readonly handle: unknown;
  readonly chosen: ModelRef;
- readonly quote: TrustedQuote;
+ readonly quote: StudioTrustedQuote;
+ /** The state the preparation read. The quote and the dispatch re-read it inside their transactions. */
+ readonly fence: StudioStateFence;
 }
 
 /**
@@ -294,6 +315,7 @@ export async function prepareStudioAdmission(input: StudioAdmissionInput): Promi
  if (payload.mode !== "generation" || operationClass === null) throw new StudioControllerRefused("a transform makes no selection and no operation", [actionId]);
  if ((payload.artifact === "take") !== (operationClass === "shot-video")) throw new StudioControllerRefused("the action's artifact and class disagree", [actionId]);
 
+ const fence = await fenceOf(db, accountId, productionId);
  const context = await input.context(productionId);
  const attempts = studioShotAttempts({ state: context.state, run: context.run, review: context.review, policy: context.state.policy, shotId: payload.shotId });
  const counted = payload.artifact === "shot-still" ? attempts.still : attempts.take;
@@ -329,6 +351,7 @@ export async function prepareStudioAdmission(input: StudioAdmissionInput): Promi
  if (selection.status !== "selected") throw new StudioControllerRefused("a studio generation selects one model, not a comparison", []);
 
  const chosen = selection.chosen;
+ if (!BOUNDED_QUOTE_SOURCES.includes(chosen.quote.source)) throw new StudioAdmissionHeld("quote_unavailable", `the quote of ${chosen.provider}/${chosen.model} is ${chosen.quote.source}, which bounds no spend`);
  const credential = facts.credentials.get(chosen.provider);
  if (credential === undefined) throw new StudioControllerRefused(`no valid credential for ${chosen.provider}`, []);
  const request = studioGenerationRequest({ state: context.state, shotId: payload.shotId, operationClass, model: chosen, startFrame, steering });
@@ -339,7 +362,7 @@ export async function prepareStudioAdmission(input: StudioAdmissionInput): Promi
  const prepared = await input.transport.prepare(request);
  const transportDigest = operationTransportDigest(prepared.transport);
  const bounded = chosen.quote;
- const quote: TrustedQuote = {
+ const quote: StudioTrustedQuote = {
   provider: chosen.provider,
   model: chosen.model,
   credentialRevision: credential.revision,
@@ -349,8 +372,9 @@ export async function prepareStudioAdmission(input: StudioAdmissionInput): Promi
   quoteKind: "bounded",
   transportDigest,
   stationId: facts.stationId,
+  studioFence: fence,
  };
- return { actionId, operationClass, payload, request, requestDigest, transport: prepared.transport, transportDigest, handle: prepared.handle, chosen, quote };
+ return { actionId, operationClass, payload, request, requestDigest, transport: prepared.transport, transportDigest, handle: prepared.handle, chosen, quote, fence };
 }
 
 export interface StudioOperationAuthorityOptions {
@@ -379,6 +403,12 @@ export function createStudioOperationAuthority(options: StudioOperationAuthority
   const cap = await capIn(tx, accountId, operationClass);
   if (cap.kind !== "set" || cap.maxOperationMicroUsd < maximumMicros) throw new StateConflict("operation cap unavailable or changed");
  }
+ async function verifyFence(tx: StateTransaction, productionId: string, expected: StudioStateFence, when: string): Promise<void> {
+  const current = await fenceOf(tx, accountId, productionId);
+  if (current.artifacts !== expected.artifacts || current.reviewSequence !== expected.reviewSequence) {
+   throw new StateConflict(`studio artifacts or reviews moved after the admission ${when}`);
+  }
+ }
  return {
   prepare: async (input) => {
    if (input.phase !== "begin") return null;
@@ -387,7 +417,11 @@ export function createStudioOperationAuthority(options: StudioOperationAuthority
   quote: async (tx, context) => {
    const prepared = context.preparedAuthority as PreparedStudioAdmission | undefined;
    if (prepared === undefined || prepared.actionId !== context.action.id) throw new StateConflict("studio admission was not prepared for this action");
+   if (context.logicalStepId !== prepared.payload.logicalStepId || context.inputBindingDigest !== prepared.requestDigest) {
+    throw new StateConflict("the admitted step is not the one this action prepared");
+   }
    await verifyCurrent(tx, prepared.operationClass, prepared.quote.provider, prepared.quote.credentialRevision, prepared.quote.maximumMicros);
+   await verifyFence(tx, context.action.productionId, prepared.fence, "it was prepared");
    return prepared.quote;
   },
   dispatch: async (tx, context) => {
@@ -395,6 +429,10 @@ export function createStudioOperationAuthority(options: StudioOperationAuthority
    const operationClass = payload?.operationClass ?? null;
    if (operationClass === null) throw new StateConflict("studio dispatch has no operation class");
    await verifyCurrent(tx, operationClass, context.operation.provider, context.operation.credentialRevision, context.operation.maximumMicros);
+   if (context.phase === "poll") return;
+   const reserved = (context.operation as ProviderOperation & { readonly studioFence?: StudioStateFence }).studioFence;
+   if (reserved === undefined) throw new StateConflict("studio operation carries no state fence");
+   await verifyFence(tx, context.operation.productionId, reserved, "it was reserved");
   },
   cost: async () => {
    throw new StateConflict("studio cost settlement is not implemented (E11)");

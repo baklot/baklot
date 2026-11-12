@@ -246,6 +246,24 @@ describe("commitStudioTransition", () => {
     expect([action?.status, action?.result, action?.owner, action?.claimId]).toEqual(["succeeded", { result: "pass" }, null, null]);
     expect(await db.listActions(hostedAccountKey(ACCOUNT), PRODUCTION)).toEqual([]);
   });
+
+  test("a failed finish records the action as failed, with its result", async () => {
+    const db = await startedF1();
+    const enqueued = await enqueueStudioGateAction(db, ADDRESS, PLAN_GATE, GATE);
+    const repository = new ProductionRepository(db, ACCOUNT, { maxClockSkewMs: SKEW_MS, clock });
+    const lease = (await repository.claim(PRODUCTION, enqueued.action.id, enqueued.production.revision, "runner", "claim-1", LEASE_MS))!;
+    const production = await studioProduction(db, ADDRESS);
+    const head = (await readStudioHead(db, ADDRESS))!;
+
+    await commitStudioTransition(
+      db,
+      ADDRESS,
+      { expectedRevision: production.revision, expectedHead: head, eventId: `studio.test:failed:${enqueued.action.id}`, kind: "studio.test", payload: {}, lease, action: { result: { outcome: "failed" }, status: "failed" } },
+      OPTIONS,
+    );
+    const action = await db.get<Action>(hostedActionPath(ACCOUNT, enqueued.action.id));
+    expect([action?.status, action?.result, action?.owner, action?.claimId]).toEqual(["failed", { outcome: "failed" }, null, null]);
+  });
 });
 
 describe("unit, subject and review path helpers", () => {

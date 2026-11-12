@@ -4,15 +4,14 @@ import { describe, expect, test } from "bun:test";
 import type { EngineGate, Principal } from "../../../core/src/studio/common.ts";
 import type { SelectionQuote } from "../../../core/src/provider-selection.ts";
 import type { ArtifactStore, StoredArtifact } from "../../../core/src/ports.ts";
-import type { StudioPolicySnapshot } from "../../../core/src/studio/policy.ts";
 import { syntheticPng } from "../../../providers/test/wire-fakes/png.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { hostedAccountKey, hostedActionPath, ProductionRepository, type Action, type Json, type Lease, type StateDatabase } from "../../src/hosted/production-state.ts";
-import { currentHostedOperationId, hostedOperationId, hostedOperationPath, operationInputDigest, type ProviderOperation } from "../../src/hosted/operation-state.ts";
+import { currentHostedOperationId, hostedOperationId, hostedOperationPath, OperationRepository, operationInputDigest, type ProviderOperation } from "../../src/hosted/operation-state.ts";
 import { operationClassSettingsPath } from "../../src/hosted/operation-class-settings.ts";
 import { BudgetRepository } from "../../src/hosted/budget-state.ts";
 import { loadProviderCatalog } from "../../src/hosted/provider-catalog.ts";
-import { loadStudioBindingState } from "../../src/hosted/studio/controller.ts";
+import { loadStudioBindingState, openStudioIntentReview, openStudioStillRound } from "../../src/hosted/studio/controller.ts";
 import { commitStudioTransition, loadStudioRun, readStudioHead, studioProduction, StudioControllerRefused, type StudioAddress } from "../../src/hosted/studio/controller-core.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import {
@@ -33,8 +32,7 @@ import {
   type StudioStillRenderer,
 } from "../../src/hosted/studio/contract.ts";
 import { studioArtifactInputDigest, studioGateBinding } from "../../src/hosted/studio/graph.ts";
-import { amendStudioPolicy } from "../../src/hosted/studio/production.ts";
-import { loadStudioReviewState, openStudioReviewVersion, prepareStudioDecision, recordStudioDecision, type StudioRoundItem } from "../../src/hosted/studio/review.ts";
+import { loadStudioReviewState, openStudioReviewVersion, prepareStudioDecision, recordStudioDecision } from "../../src/hosted/studio/review.ts";
 import {
   beginStudioGeneration,
   cancelStudioGeneration,
@@ -44,8 +42,9 @@ import {
   type StudioGenerationClaim,
   type StudioGenerationRuntime,
 } from "../../src/hosted/studio/generation.ts";
+import { createStudioOperationAuthority } from "../../src/hosted/studio/admission.ts";
 import type { WorkflowBinding, WorkflowEvidence } from "../../src/hosted/workflow-graph.ts";
-import { F3_ACCOUNT_ID, F3_OWNER_ID, F3_PRODUCTION_ID, F3_SHOT_IDS, f3Policy, seedF3, type F3Seeded } from "./fixtures/produce-production.ts";
+import { F3_ACCOUNT_ID, F3_OWNER_ID, F3_PRODUCTION_ID, F3_SHOT_IDS, seedF3, type F3Seeded } from "./fixtures/produce-production.ts";
 
 /**
   * Phase C3 and C4 slice S7: generation and transform actions on fixture F3, with recording test transports. No network, no
@@ -154,42 +153,12 @@ interface World {
   readonly runtime: StudioGenerationRuntime;
 }
 
-/** Amends F3's policy to version 2: a person who may only screen. The owner is F3's account-scoped owner, which the review reads. */
-async function amendPolicy(db: StateDatabase): Promise<void> {
-  const current = f3Policy();
-  const grantedAt = "2026-11-12T00:00:00.000Z";
-  const memberships: StudioPolicySnapshot["memberships"] = [
-    ...current.memberships,
-    { schemaVersion: 1, scope: "production", scopeId: PRODUCTION, principal: SCREENER, role: "screener", grantedBy: SYSTEM, grantedAt },
-  ];
-  await amendStudioPolicy(db, { accountId: ACCOUNT, productionId: PRODUCTION, expectedVersion: current.version, policy: { ...current, version: current.version + 1, memberships } }, { clock });
-}
-
 function beat(kind: "make" | "challenge" | "resolve") {
   return { kind, worker: "generation-fixture", note: "installed by the test", at: NOW };
 }
 
 function instrumentEvidence(station: "intent" | "produce", unitId: string, gate: string, binding: WorkflowBinding, authority: "instrument" | "agent", evidenceId: string): WorkflowEvidence {
   return { station, unitId, gate, binding, evidenceId, instrumentAvailable: true, result: "pass", authority, recordedAt: NOW };
-}
-
-/** A round item for one shot: its still, its contract and canon digests, and the still gate's binding for it (L25). */
-function roundItem(shotId: string, stillDigest: string, binding: WorkflowBinding): StudioRoundItem {
-  return { shotId, stillDigest, contractDigest: studioDigest({ contract: shotId }), canonRefsDigest: studioDigest({ canon: shotId }), binding };
-}
-
-/** The round's binding: the digests of its sorted items, and the four gate digests every item shares (03 4.2, L24). */
-function roundBindingOf(items: readonly StudioRoundItem[]): WorkflowBinding {
-  const sorted = [...items].sort((a, b) => (a.shotId < b.shotId ? -1 : a.shotId > b.shotId ? 1 : 0));
-  const gates = sorted[0]!.binding;
-  return {
-    artifactDigest: studioDigest(sorted.map(({ shotId, stillDigest, contractDigest, canonRefsDigest }) => ({ shotId, stillDigest, contractDigest, canonRefsDigest }))),
-    inputDigest: studioDigest(sorted.map((item) => item.binding)),
-    rubricDigest: gates.rubricDigest,
-    configDigest: gates.configDigest,
-    controlDigest: gates.controlDigest,
-    implementationDigest: gates.implementationDigest,
-  };
 }
 
 /** The digest of an artifact's declared inputs, read from the state. A test that asks for one expects it to resolve. */
@@ -257,7 +226,12 @@ async function installProduce(db: StateDatabase, release: F3Seeded["release"]): 
     instrumentEvidence("intent", INTENT_UNIT.id, "screening", bind("screening"), "instrument", "ev-intent-screening"),
   ];
   const passed = Object.fromEntries(INTENT_GATES.map((gate) => [gate, { status: "pass" as const, detail: "installed by the test" }]));
-  const intentUnit = { id: INTENT_UNIT.id, outputs: ["intent.json", "board.png", "animatic.mp4"], requiredGates: [...INTENT_GATES], beats: [beat("make"), beat("challenge"), beat("resolve")], gates: passed };
+  const outputs = ["production-plan", "board", "animatic"].map((artifactId) => {
+    const digest = state.artifacts.get(artifactId)?.digest;
+    if (digest === undefined) throw new Error(`F3 has no ${artifactId} to resolve intent to`);
+    return digest;
+  });
+  const intentUnit = { id: INTENT_UNIT.id, outputs, requiredGates: [...INTENT_GATES], beats: [beat("make"), beat("challenge"), beat("resolve")], gates: passed };
   const produceUnits = [
     ...F3_SHOT_IDS.map((shotId) => ({ id: shotUnit(shotId).id, outputs: [], requiredGates: [...STUDIO_UNIT_GATES.shot], beats: [], gates: {} })),
     { id: AUDIO_UNIT.id, outputs: [], requiredGates: [...STUDIO_UNIT_GATES.audio], beats: [], gates: {} },
@@ -283,7 +257,6 @@ async function installProduce(db: StateDatabase, release: F3Seeded["release"]): 
 async function world(options: { readonly intent?: boolean } = {}): Promise<World> {
   const db = new MemoryStateDatabase();
   const seeded = await seedF3(db, { clock });
-  await amendPolicy(db);
   if (options.intent !== false) await installProduce(db, seeded.release);
   const transport = new RecordingTransport();
   const runtime: StudioGenerationRuntime = { release: seeded.release, transport, quotes, renderer, artifacts: new MemoryArtifacts(), maxClockSkewMs: 0, clock };
@@ -341,10 +314,8 @@ async function judgeStill(db: StateDatabase, release: F3Seeded["release"], shotI
       ),
     },
   }));
-  // A round item's stillDigest is the digest the still gate judged: the gate's artifactDigest, which the review mirror enforces.
-  const item = roundItem(shotId, binding.artifactDigest, binding);
-  const production = await studioProduction(db, ADDRESS);
-  await openStudioReviewVersion(db, ADDRESS, { stage: "still", round: [item], binding: roundBindingOf([item]), eligibleReviewersByRole: REVIEWERS, viewingDigests: [], workingDocumentsShown: [], openedAtProductionRevision: production.revision }, { clock });
+  // The round judges the still's media digest, what the reviewer saw. The opening binds it to the still gate (L25).
+  await openStudioStillRound(db, ADDRESS, { release, shotIds: [shotId], eligibleReviewersByRole: REVIEWERS, viewingDigests: [], workingDocumentsShown: [] }, { clock });
   await decideVector(db, APPROVER_1, [verdict.decision === "approve" ? { shotId, decision: "approve" } : { shotId, decision: "reject", reason: verdict.reason }]);
 }
 
@@ -468,6 +439,7 @@ describe("cancel, failure, transforms and the outstanding action (L29, L30, L37)
     expect(attempts).toHaveLength(1);
     expect(attempts[0]).toMatchObject({ outcome: "failed", n: 1 });
     expect((await operationOf(w.db, "shot/SH02/still/1"))!.state).toBe("unknown");
+    expect((await w.db.get<Action>(hostedActionPath(ACCOUNT, first.actionId)))!.status).toBe("failed");
 
     const next = await enqueueStudioGeneration(w.db, ADDRESS, { shotId: "SH02", artifact: "shot-still" }, { release: w.seeded.release, clock });
     expect(next.payload.attempt).toBe(2);
@@ -508,6 +480,39 @@ describe("cancel, failure, transforms and the outstanding action (L29, L30, L37)
     expect(w.transport.prepared).toHaveLength(0);
     const action = await w.db.get<Action>(hostedActionPath(ACCOUNT, enqueued.actionId));
     expect(action!.status).toBe("succeeded");
+  });
+
+  test("a review decision recorded after the reservation refuses dispatch, and the reservation is then cancelled as not submitted", async () => {
+    const w = await world();
+    const enqueued = await enqueueStudioGeneration(w.db, ADDRESS, { shotId: "SH02", artifact: "shot-still" }, { release: w.seeded.release, clock });
+    const lease = await claim(w.db, enqueued.actionId, enqueued.production.revision);
+    const begun = await beginStudioGeneration(w.db, ADDRESS, lease, w.runtime);
+    expect(begun.operation.state).toBe("reserved");
+
+    // A screener's decision lands after the reservation: the review head moves, so the reserved admission no longer stands.
+    await openStudioIntentReview(w.db, ADDRESS, "screening", { release: w.seeded.release, eligibleReviewersByRole: { screener: [SCREENER] }, viewingDigests: [], workingDocumentsShown: [] }, { clock });
+    await decideSingle(w.db, SCREENER, "approve");
+
+    const authority = createStudioOperationAuthority({
+      db: w.db,
+      accountId: ACCOUNT,
+      transport: w.runtime.transport,
+      quotes,
+      context: async (productionId) => {
+        const loaded = await loadStudioGenerationContext(w.db, { accountId: ACCOUNT, productionId }, w.seeded.release);
+        return { state: loaded.state, run: loaded.run, review: loaded.review };
+      },
+      clock,
+    });
+    const operations = new OperationRepository(w.db, ACCOUNT, { maxClockSkewMs: 0, clock, authority });
+    const request = { operationId: begun.operation.id, productionId: PRODUCTION, expectedRevision: lease.expectedRevision, lease: lease.lease };
+    await expect(operations.authorizeDispatch(request)).rejects.toThrow("moved after the admission it was reserved");
+    expect(w.transport.sent).toHaveLength(0);
+    expect((await w.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, begun.operation.id)))!.state).toBe("reserved");
+
+    const cancelled = await cancelStudioGeneration(w.db, ADDRESS, lease, w.runtime);
+    expect(cancelled.outcome).toEqual({ outcome: "not_submitted", operationId: begun.operation.id });
+    expect((await w.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, begun.operation.id)))!.state).toBe("not_submitted");
   });
 });
 
@@ -557,6 +562,9 @@ describe("refusals: the enqueue writes nothing (L20, L29, L37)", () => {
     const next = await enqueueStudioGeneration(w.db, ADDRESS, { shotId: "SH02", artifact: "shot-still" }, { release: w.seeded.release, clock });
     expect(next.payload.attempt).toBe(2);
     expect(next.payload.logicalStepId).toBe("shot/SH02/still/2");
+    const round = (await loadStudioReviewState(w.db, ADDRESS)).versions.at(-1)!.version.round!;
+    const still = await readStudioArtifact(w.db, { accountId: ACCOUNT, productionId: PRODUCTION, artifactId: "shot-still/SH02/1" });
+    expect(round.items[0]!.stillDigest).toBe(still!.pointer.digest);
   });
 
   test("an exhausted still budget raises a required escalation that refuses the next still", async () => {

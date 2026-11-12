@@ -56,7 +56,7 @@ import {
  type StudioStillRenderer,
 } from "./contract.ts";
 import { evaluateStudio, studioCandidate, type StudioEvaluation } from "./evaluation.ts";
-import { studioArtifactInputDigest, studioGateBinding } from "./graph.ts";
+import { studioArtifactInputDigest } from "./graph.ts";
 import { STUDIO_GENERATE_ACTION_FORMAT, STUDIO_GENERATE_ACTION_KIND } from "./kind.ts";
 import { loadStudioReviewState, studioHumanAuthority, type StudioReviewState } from "./review.ts";
 
@@ -139,7 +139,7 @@ export async function loadStudioGenerationContext(db: StateDatabase, address: St
  const loaded = await loadStudioBindingState(db, address, release);
  const run = await loadStudioRun(db, address, head);
  const review = await loadStudioReviewState(db, address);
- const human = studioHumanAuthority(review, loaded.policy, production);
+ const human = studioHumanAuthority(review, loaded.policy, production, address.accountId);
  const evaluation = evaluateStudio({ state: loaded, run, human, policy: loaded.policy, pipeline: getDefaultPipelineSpec(), productionId: address.productionId });
  return { production, head, state: { ...loaded, qualified: evaluation.qualified }, run, review, evaluation };
 }
@@ -151,14 +151,14 @@ function planShotOf(state: StudioBindingState, shotId: string): ProductionPlanSh
  return shot;
 }
 
-/** Intent has passed: its gates pass on the graph, and its lock wrote the pass loop and outputs (L34). */
-function intentPassed(run: StudioRunValue, evaluation: StudioEvaluation): boolean {
- const station = run.run.stations.find((item) => item.slug === "intent");
+/**
+ * Intent has passed: the intent station and its one unit pass on the evaluated graph. The graph reads a unit as passed only
+ * when its pass loop and outputs hold (evaluation.ts), and a station only once it is locked (L34).
+ */
+function intentPassed(evaluation: StudioEvaluation): boolean {
+ const station = evaluation.graph.stations.find((item) => item.id === "intent");
  const unit = station?.units.find((item) => item.id === INTENT_UNIT.id);
- const view = evaluation.graph.stations.find((item) => item.id === "intent")?.units.find((item) => item.id === INTENT_UNIT.id);
- if (station === undefined || unit === undefined || view === undefined) return false;
- const beats = unit.beats.map((beat) => beat.kind).join(",");
- return station.status === "locked" && station.lockedAt !== null && unit.outputs.length > 0 && beats === "make,challenge,resolve" && view.gates.length > 0 && view.gates.every((gate) => gate.status === "passed");
+ return station?.status === "passed" && unit?.status === "passed";
 }
 
 function gatePassed(evaluation: StudioEvaluation, unitId: string, gate: string): boolean {
@@ -191,9 +191,8 @@ function nextAttemptNumber(state: StudioBindingState, run: StudioRunValue, kind:
 }
 
 /**
- * A still is rejected when a round judged its current still gate and holds a reject on the shot. A round item's `stillDigest`
- * is the digest the still gate judged (the gate's artifactDigest, enforced by the review mirror), so a new still moves the
- * gate's judged digest and makes a new attempt due.
+ * A still is rejected when a round judged its current still and holds a reject on the shot. A round item's `stillDigest` is
+ * the media digest of the still the reviewer saw (the review mirror enforces it), so a new still makes a new attempt due.
  */
 function stillRejected(review: StudioReviewState, shotId: string, judgedDigest: string | null): boolean {
  if (judgedDigest === null) return false;
@@ -203,10 +202,10 @@ function stillRejected(review: StudioReviewState, shotId: string, judgedDigest: 
  });
 }
 
-/** The digest the still gate of a shot judges now, or null while the gate's binding is unavailable. */
+/** The media digest of the shot's current still (the still candidate), or null while the shot has none. */
 function stillJudgedDigest(state: StudioBindingState, shotId: string): string | null {
- const gate = studioGateBinding(state, shotUnit(shotId), "still");
- return gate.ok ? gate.binding.artifactDigest : null;
+ const still = studioCandidate(state, "shot-still", shotId);
+ return still.ok ? still.digest : null;
 }
 
 /** The payload of a studio generation action this production owns. */
@@ -234,7 +233,7 @@ export async function enqueueStudioGeneration(db: StateDatabase, address: Studio
  if (pointer === null || pointer.revision !== head.planRevision || pointer.digest !== head.planDigest) refuse("the controller head is behind the plan pointer", []);
  const outstanding = await outstandingStudioActions(db, address);
  if (outstanding.length > 0) refuse("an action is outstanding", outstanding.map((action) => action.id));
- if (!intentPassed(run, evaluation)) refuse("intent has not passed", ["intent"]);
+ if (!intentPassed(evaluation)) refuse("intent has not passed", ["intent"]);
 
  const unit = shotUnit(target.shotId);
  if (!runHasUnit(run, unit.id)) refuse(`${unit.id} is not a unit of the run`, [unit.id]);
@@ -359,7 +358,7 @@ async function writeRevision(
  );
 }
 
-/** One fenced finish: the attempt (when there is one), the action succeeded with its result, and one history entry. */
+/** One fenced finish: the attempt (when there is one), the action finished with its result (failed for a provider failure), and one history entry. */
 async function finish(
  db: StateDatabase,
  address: StudioAddress,
@@ -369,6 +368,7 @@ async function finish(
  payload: StudioGenerateActionPayload,
  attempt: StudioAttempt | null,
  outcome: StudioGenerationOutcome,
+ actionStatus: "succeeded" | "failed" = "succeeded",
 ): Promise<StudioGenerationFinished> {
  const clock = runtime.clock ?? Date.now;
  const run: StudioRunValue | undefined = attempt === null ? undefined : { ...context.run, attempts: [...(context.run.attempts ?? []), attempt] };
@@ -382,7 +382,7 @@ async function finish(
    kind: "studio.generate.finish",
    payload: asJson({ actionId: claim.lease.actionId, unitId: payload.unitId, outcome }),
    ...(run === undefined ? {} : { run }),
-   action: { result: asJson(outcome) },
+   action: { result: asJson(outcome), status: actionStatus },
    lease: claim.lease,
   },
   { maxClockSkewMs: runtime.maxClockSkewMs, clock },
@@ -433,7 +433,7 @@ async function executeTransform(db: StateDatabase, address: StudioAddress, claim
 
 /**
  * Executes a claimed generation or transform. A held selection finishes the action as held, with no attempt. A provider
- * failure finishes it with a failed attempt and no revision. A success stores the bytes, records the revision and finishes
+ * failure finishes the action failed, with a failed attempt and no revision. A success stores the bytes, records the revision and finishes
  * with the attempt. A request refused before it is admitted throws StudioControllerRefused and writes nothing.
  */
 export async function executeStudioGeneration(db: StateDatabase, address: StudioAddress, claim: StudioGenerationClaim, runtime: StudioGenerationRuntime): Promise<StudioGenerationFinished> {
@@ -469,7 +469,7 @@ export async function executeStudioGeneration(db: StateDatabase, address: Studio
   // A failed request may have been submitted: its cost is unknown, so the reservation stays held (E11 settles it).
   if (sent.providerJobId === null) await operations.markUnknown(permit);
   const outcome: StudioGenerationOutcome = { outcome: "failed", reason: sent.failed, operationId: operation.id };
-  return finish(db, address, claim, runtime, context, payload, attemptOf(payload, { mode: "generation", operationId: operation.id, artifactId: null, outcome: "failed" }, clock()), outcome);
+  return finish(db, address, claim, runtime, context, payload, attemptOf(payload, { mode: "generation", operationId: operation.id, artifactId: null, outcome: "failed" }, clock()), outcome, "failed");
  }
 
  const stored = await ownedStoreOf(db, address, runtime, payload.logicalStepId, payload.operationClass ?? "shot-still").put(sent.result.bytes, sent.result.mediaType);
