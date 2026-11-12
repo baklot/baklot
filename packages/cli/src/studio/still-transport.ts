@@ -1,21 +1,40 @@
 /**
- * The studio still transport (studio-application phases C3 and C4, DISPATCH.md S4). It prepares and sends one `shot-still`
+ * The studio still transport (studio-application phases C3, C4 and E11c, DISPATCH.md S4). It prepares and sends one `shot-still`
  * request through a provider's image adapter. The digest the engine binds at admission is the digest of the body the adapter
  * sends: `prepare` takes the body from the adapter's own prepare, and `send` posts that same prepared request.
  *
- * Two providers are routed, fal (FalFluxImageGenerator) and atlasCloud (AtlasImageGenerator). A provider with no
- * configuration is refused by name. A provider's stills run only through its adapter's prepare and generatePrepared pair.
+ * Two modes. Without a send context (local) the transport holds the configured keys and makes the adapter's own calls: fal
+ * generates and downloads inside the send, and Atlas runs generatePrepared, which quotes, submits, polls and downloads inside
+ * the send. With a send context (hosted, E11c) the runtime supplies the account key and the media broker, and runs the send
+ * inside its hosted authorization. A hosted send makes one paid request: fal's generation, or Atlas's submit. An Atlas submit
+ * returns its job id as pending, and `poll` makes one read of that job by id. A finished Atlas image is fetched through the
+ * broker. A hosted call never calls Atlas's calculate: the quote was taken at admission.
  *
- * send is one provider request. Its spend grant is the caller's: paidFetch refuses a call without one, so the engine
- * sends inside its hosted dispatch scope.
+ * A provider with no configuration is refused by name. A send or poll that throws is an outcome the transport could not
+ * determine. The runtime reconciles it and never resends.
  */
 import { createHash } from "node:crypto";
 import type { OperationTransport } from "../../../pipeline/src/hosted/operation-state.ts";
-import type { StudioGenerationRequest, StudioMediaTransport, StudioPreparedTransport, StudioSendResult } from "../../../pipeline/src/hosted/studio/contract.ts";
-import { ATLAS_IMAGE_DESCRIPTOR, AtlasImageGenerator, type PreparedAtlasImageRequest } from "../../../providers/src/atlas-image.ts";
+import type {
+  StudioGenerationRequest,
+  StudioMediaTransport,
+  StudioPollResult,
+  StudioPreparedTransport,
+  StudioSendContext,
+  StudioSendResult,
+} from "../../../pipeline/src/hosted/studio/contract.ts";
+import {
+  ATLAS_IMAGE_DESCRIPTOR,
+  AtlasImageGenerator,
+  type AtlasPollOutcome,
+  type PreparedAtlasImageRequest,
+} from "../../../providers/src/atlas-image.ts";
 import { AtlasError } from "../../../providers/src/atlas-client.ts";
 import { FAL_FLUX_DESCRIPTOR, FalError, FalFluxImageGenerator, type PreparedFalImageRequest } from "../../../providers/src/fal.ts";
 import type { HostedProviderOperation } from "../../../providers/src/kie.ts";
+
+const ATLAS_ENDPOINT = "atlas.image";
+const FAL_ENDPOINT = "fal.flux";
 
 export interface StudioStillProviderOptions {
   readonly apiKey: string;
@@ -25,7 +44,7 @@ export interface StudioStillProviderOptions {
 export interface StudioStillTransportOptions {
   /** fal is routed only when it is configured. */
   readonly fal?: StudioStillProviderOptions | undefined;
-  /** atlasCloud is routed only when it is configured. pollIntervalMs is the adapter's wait between polls; omitted, the adapter's default applies. */
+  /** atlasCloud is routed only when it is configured. pollIntervalMs is the adapter's wait between polls in local mode; omitted, the adapter's default applies. */
   readonly atlas?: (StudioStillProviderOptions & { readonly pollIntervalMs?: number | undefined }) | undefined;
 }
 
@@ -37,18 +56,28 @@ export class StudioStillRefused extends Error {
   }
 }
 
-/** What prepare hands to send. The generator and prepared request are the adapter's own; the acknowledgement is filled by the adapter's operation hook. */
+/**
+ * The hosted fal send needs the operation's account for the adapter's operation identity. The contract's StudioSendContext does
+ * not carry it yet (contract.ts belongs to the integration owner). Until it does, the runtime passes `accountId` on the context,
+ * and a hosted fal send without it is refused.
+ */
+type StillSendContext = StudioSendContext & { readonly accountId: string };
+
+/** What prepare hands to send. The body and URL are the adapter's own; the key and fetch are the local configuration. */
 interface FalStillHandle {
   readonly provider: "fal";
-  readonly generator: FalFluxImageGenerator;
+  readonly shotId: string;
   readonly prepared: PreparedFalImageRequest;
-  readonly acknowledged: { providerJobId: string | null };
+  readonly apiKey: string;
+  readonly fetch: StudioStillProviderOptions["fetch"];
 }
 
 interface AtlasStillHandle {
   readonly provider: "atlasCloud";
-  readonly generator: AtlasImageGenerator;
   readonly prepared: PreparedAtlasImageRequest;
+  readonly apiKey: string;
+  readonly fetch: StudioStillProviderOptions["fetch"];
+  readonly pollIntervalMs: number | undefined;
 }
 
 type StillHandle = FalStillHandle | AtlasStillHandle;
@@ -64,94 +93,112 @@ export function createStudioStillTransport(options: StudioStillTransportOptions)
       return prepareAtlas(request, configured(options.atlas, "atlasCloud"));
     },
 
-    async send(prepared: StudioPreparedTransport): Promise<StudioSendResult> {
+    async send(prepared: StudioPreparedTransport, context?: StudioSendContext): Promise<StudioSendResult> {
       const handle = prepared.handle as StillHandle | null;
-      if (handle?.provider === "fal") return sendFal(handle);
-      if (handle?.provider === "atlasCloud") return sendAtlas(handle);
+      if (handle?.provider === "fal") return sendFal(handle, context === undefined ? undefined : hostedFalContext(context));
+      if (handle?.provider === "atlasCloud") return context === undefined ? sendAtlas(handle) : submitAtlas(handle, context);
       throw new StudioStillRefused("the prepared transport is not a still this transport prepared");
+    },
+
+    async poll(context: StudioSendContext & { readonly providerJobId: string }): Promise<StudioPollResult> {
+      if (context.operation.provider !== "atlasCloud") {
+        throw new StudioStillRefused(`provider ${context.operation.provider} has no still poll`);
+      }
+      const atlas = configured(options.atlas, "atlasCloud");
+      const generator = new AtlasImageGenerator({ fetchFn: atlas.fetch });
+      const outcome = await generator.pollPrediction(context.providerJobId, {
+        apiKey: context.apiKey,
+        downloadMedia: (url) => context.downloadMedia(ATLAS_ENDPOINT, url),
+      });
+      return toPollResult(outcome);
     },
   };
 }
 
 function prepareFal(request: StudioGenerationRequest, config: StudioStillProviderOptions): StudioPreparedTransport {
+  const generator = new FalFluxImageGenerator({ apiKey: config.apiKey, defaultModel: request.model, fetchFn: config.fetch });
+  const prepared = generator.prepare({
+    prompt: promptFor(request),
+    width: request.width,
+    height: request.height,
+    model: request.model,
+  });
+  const handle: FalStillHandle = { provider: "fal", shotId: request.shotId, prepared, apiKey: config.apiKey, fetch: config.fetch };
+  return { transport: transportOf(prepared), handle };
+}
+
+function prepareAtlas(request: StudioGenerationRequest, config: StudioStillProviderOptions & { readonly pollIntervalMs?: number | undefined }): StudioPreparedTransport {
+  const generator = new AtlasImageGenerator({ fetchFn: config.fetch });
+  const prepared = generator.prepare({
+    prompt: promptFor(request),
+    width: request.width,
+    height: request.height,
+    model: request.model,
+  });
+  const handle: AtlasStillHandle = {
+    provider: "atlasCloud",
+    prepared,
+    apiKey: config.apiKey,
+    fetch: config.fetch,
+    pollIntervalMs: config.pollIntervalMs,
+  };
+  return { transport: transportOf(prepared), handle };
+}
+
+function transportOf(prepared: { readonly endpointId: string; readonly url: string; readonly method: "POST"; readonly body: string }): OperationTransport {
+  return {
+    endpointId: prepared.endpointId,
+    url: prepared.url,
+    method: prepared.method,
+    bodyDigest: createHash("sha256").update(prepared.body).digest("hex"),
+  };
+}
+
+/** fal sends synchronously: one generation request, then one download of the output, which a hosted send takes through the broker. */
+async function sendFal(handle: FalStillHandle, context: StillSendContext | undefined): Promise<StudioSendResult> {
   const acknowledged: { providerJobId: string | null } = { providerJobId: null };
-  // The adapter reports the job id only through its operation hook. Local mode carries no operation, so the hook
-  // here does nothing but pass the dispatch through and keep the acknowledgement.
+  // The adapter reports the job id only through its operation hook, which keeps the acknowledgement and passes the value on.
   const operation: HostedProviderOperation = {
-    accountId: "studio-still",
-    operationId: `still/${request.shotId}`,
-    credentialRevision: 1,
-    async execute(_context, dispatch) {
+    accountId: context?.accountId ?? "studio-still",
+    operationId: context?.operation.id ?? `still/${handle.shotId}`,
+    credentialRevision: context?.operation.credentialRevision ?? 1,
+    async execute(_request, dispatch) {
       const outcome = await dispatch();
       if (outcome.acknowledgement) acknowledged.providerJobId = outcome.acknowledgement.providerJobId;
       return outcome.value;
     },
   };
-  const generator = new FalFluxImageGenerator({
-    apiKey: config.apiKey,
-    defaultModel: request.model,
-    fetchFn: config.fetch,
-    operation,
-  });
-  const prepared = generator.prepare({
-    prompt: promptFor(request),
-    width: request.width,
-    height: request.height,
-    model: request.model,
-  });
-  const transport: OperationTransport = {
-    endpointId: prepared.endpointId,
-    url: prepared.url,
-    method: prepared.method,
-    bodyDigest: createHash("sha256").update(prepared.body).digest("hex"),
-  };
-  const handle: FalStillHandle = { provider: "fal", generator, prepared, acknowledged };
-  return { transport, handle };
-}
-
-function prepareAtlas(request: StudioGenerationRequest, config: StudioStillProviderOptions & { readonly pollIntervalMs?: number | undefined }): StudioPreparedTransport {
-  const generator = new AtlasImageGenerator({
-    apiKey: config.apiKey,
-    fetchFn: config.fetch,
-    pollIntervalMs: config.pollIntervalMs,
-  });
-  const prepared = generator.prepare({
-    prompt: promptFor(request),
-    width: request.width,
-    height: request.height,
-    model: request.model,
-  });
-  const transport: OperationTransport = {
-    endpointId: prepared.endpointId,
-    url: prepared.url,
-    method: prepared.method,
-    bodyDigest: createHash("sha256").update(prepared.body).digest("hex"),
-  };
-  const handle: AtlasStillHandle = { provider: "atlasCloud", generator, prepared };
-  return { transport, handle };
-}
-
-async function sendFal(handle: FalStillHandle): Promise<StudioSendResult> {
-  handle.acknowledged.providerJobId = null;
+  const generator = context === undefined
+    ? new FalFluxImageGenerator({ apiKey: handle.apiKey, defaultModel: handle.prepared.model, fetchFn: handle.fetch, operation })
+    : new FalFluxImageGenerator({
+      credentialMode: "hosted",
+      apiKey: context.apiKey,
+      defaultModel: handle.prepared.model,
+      fetchFn: handle.fetch,
+      downloadMedia: (url) => context.downloadMedia(FAL_ENDPOINT, url),
+      operation,
+    });
   try {
-    const image = await handle.generator.generatePrepared(handle.prepared);
+    const image = await generator.generatePrepared(handle.prepared);
     return {
-      providerJobId: handle.acknowledged.providerJobId,
+      providerJobId: acknowledged.providerJobId,
       result: { bytes: image.bytes, mediaType: image.mediaType },
     };
   } catch (error) {
     // The provider answered and refused, or answered with no image: the request was processed and produced nothing.
     // Network, download and parse failures leave the outcome unknown, so they propagate for reconciliation.
     if (error instanceof FalError && (error.code === "API_ERROR" || error.code === "EMPTY_OUTPUT")) {
-      return { providerJobId: handle.acknowledged.providerJobId, failed: error.message };
+      return { providerJobId: acknowledged.providerJobId, failed: error.message };
     }
     throw error;
   }
 }
 
+/** Local Atlas: generatePrepared quotes, submits, polls and downloads inside the send, and answers with the finished image. */
 async function sendAtlas(handle: AtlasStillHandle): Promise<StudioSendResult> {
+  const generator = new AtlasImageGenerator({ apiKey: handle.apiKey, fetchFn: handle.fetch, pollIntervalMs: handle.pollIntervalMs });
   try {
-    const { image, predictionId } = await handle.generator.generatePrepared(handle.prepared);
+    const { image, predictionId } = await generator.generatePrepared(handle.prepared);
     return {
       providerJobId: predictionId,
       result: { bytes: image.bytes, mediaType: image.mediaType },
@@ -164,6 +211,31 @@ async function sendAtlas(handle: AtlasStillHandle): Promise<StudioSendResult> {
     }
     throw error;
   }
+}
+
+/**
+ * Hosted Atlas: one submit, answered as pending with the prediction id Atlas issued. A 4xx answer refuses the request, so it is
+ * a failed send with no job id. Any other failure propagates, because the prediction may have been created.
+ */
+async function submitAtlas(handle: AtlasStillHandle, context: StudioSendContext): Promise<StudioSendResult> {
+  const generator = new AtlasImageGenerator({ fetchFn: handle.fetch });
+  const outcome = await generator.submitPrepared(handle.prepared, { apiKey: context.apiKey });
+  if (outcome.kind === "refused") return { providerJobId: null, failed: outcome.message };
+  return { providerJobId: outcome.predictionId, pending: true };
+}
+
+function toPollResult(outcome: AtlasPollOutcome): StudioPollResult {
+  if (outcome.state === "pending") return { state: "pending" };
+  if (outcome.state === "failed") return { state: "failed", reason: outcome.reason, evidence: outcome.evidence };
+  return { state: "result", bytes: outcome.bytes, mediaType: outcome.mediaType, evidence: outcome.evidence };
+}
+
+function hostedFalContext(context: StudioSendContext): StillSendContext {
+  const accountId = (context as Partial<StillSendContext>).accountId;
+  if (typeof accountId !== "string" || accountId === "") {
+    throw new StudioStillRefused("a hosted fal still needs the operation's account on its send context");
+  }
+  return context as StillSendContext;
 }
 
 function refuseUnroutable(request: StudioGenerationRequest): void {
