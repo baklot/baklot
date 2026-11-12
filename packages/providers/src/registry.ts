@@ -42,6 +42,7 @@ import {
   REPLICATE_SPEECH_DESCRIPTOR,
   REPLICATE_MUSIC_DESCRIPTOR,
 } from "./replicate.ts";
+import { OXEN_VIDEO_DESCRIPTOR } from "./oxen-video.ts";
 import {
   KieMusicGenerator,
   KieVideoGenerator,
@@ -220,12 +221,12 @@ export function checkShotCapabilities(
 
   const isImageToVideo = Boolean(
     contract["imageToVideo"] ||
-      contract["image_to_video"] ||
-      contract["kind"] === "image_to_video" ||
-      shot["kind"] === "image_to_video" ||
-      (Array.isArray(contract["referenceImages"]) &&
-        contract["referenceImages"].length > 0 &&
-        contract["kind"] !== "text_to_video")
+    contract["image_to_video"] ||
+    contract["kind"] === "image_to_video" ||
+    shot["kind"] === "image_to_video" ||
+    (Array.isArray(contract["referenceImages"]) &&
+      contract["referenceImages"].length > 0 &&
+      contract["kind"] !== "text_to_video")
   );
   if (isImageToVideo && !requiredCaps.includes("image-to-video")) {
     requiredCaps.push("image-to-video");
@@ -233,9 +234,9 @@ export function checkShotCapabilities(
 
   const isTextToVideo = Boolean(
     contract["textToVideo"] ||
-      contract["text_to_video"] ||
-      contract["kind"] === "text_to_video" ||
-      shot["kind"] === "text_to_video"
+    contract["text_to_video"] ||
+    contract["kind"] === "text_to_video" ||
+    shot["kind"] === "text_to_video"
   );
   if (isTextToVideo && !requiredCaps.includes("text-to-video")) {
     requiredCaps.push("text-to-video");
@@ -243,8 +244,8 @@ export function checkShotCapabilities(
 
   const hasElements = Boolean(
     (Array.isArray(contract["elements"]) && contract["elements"].length > 0) ||
-      (Array.isArray(shot["elements"]) && shot["elements"].length > 0) ||
-      settings["elements"]
+    (Array.isArray(shot["elements"]) && shot["elements"].length > 0) ||
+    settings["elements"]
   );
   if (hasElements && !requiredCaps.includes("element-binding")) {
     requiredCaps.push("element-binding");
@@ -252,9 +253,9 @@ export function checkShotCapabilities(
 
   const hasLipSync = Boolean(
     contract["lipSync"] ??
-      contract["lip_sync"] ??
-      shot["lipSync"] ??
-      shot["lip_sync"]
+    contract["lip_sync"] ??
+    shot["lipSync"] ??
+    shot["lip_sync"]
   );
   if (hasLipSync && !requiredCaps.includes("lip-sync")) {
     requiredCaps.push("lip-sync");
@@ -262,8 +263,8 @@ export function checkShotCapabilities(
 
   const hasStock = Boolean(
     contract["stock"] ||
-      contract["kind"] === "stock" ||
-      shot["kind"] === "stock"
+    contract["kind"] === "stock" ||
+    shot["kind"] === "stock"
   );
   if (hasStock && !requiredCaps.includes("stock-retrieval")) {
     requiredCaps.push("stock-retrieval");
@@ -608,6 +609,8 @@ export function createDefaultRegistry(defaults: RegistryDefaults = {}): Provider
   // Hosted Atlas uses an account-scoped executor and reports unknown cost;
   // the legacy VideoGenerator route cannot represent that result safely.
   registry.registerDescriptor(ATLAS_VIDEO_DESCRIPTOR);
+  // Oxen uses the same account-scoped executor shape; its descriptor lists only models with a documented first frame.
+  registry.registerDescriptor(OXEN_VIDEO_DESCRIPTOR);
   registry.registerProvider(KIE_VIDEO_DESCRIPTOR, new KieVideoGenerator());
   registry.registerProvider(KLING_VIDEO_DESCRIPTOR, new LazyKlingElementsVideoGenerator());
   registry.registerProvider(PEXELS_VIDEO_DESCRIPTOR, new PexelsVideoGenerator());
