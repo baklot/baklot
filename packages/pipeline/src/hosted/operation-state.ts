@@ -94,6 +94,8 @@ export interface TrustedQuote {
  /** Digest of the exact credential-free HTTP transport, prepared before quoting. */
  transportDigest?: string;
  estimateConsent?: EstimateConsent;
+ /** Studio admission only: the station whose budget the reservation also draws on. Absent on every other authority. */
+ stationId?: string;
 }
 export interface ProviderOperation extends TrustedQuote {
  id: string; productionId: string; parentActionId: string; logicalStepId: string; inputBindingDigest: string;
@@ -141,6 +143,7 @@ function disposition(operation: ProviderOperation): OperationDisposition {
 function quoteValid(quote: TrustedQuote): void {
  required(quote.provider, "provider"); required(quote.model, "model"); required(quote.requestDigest, "request digest"); required(quote.quoteDigest, "quote digest");
  if (!Number.isSafeInteger(quote.credentialRevision) || quote.credentialRevision < 1 || !Number.isSafeInteger(quote.maximumMicros) || quote.maximumMicros < 1 || (quote.quoteKind !== undefined && quote.quoteKind !== "bounded" && quote.quoteKind !== "estimate")) throw new StateConflict("invalid trusted quote");
+ if (quote.stationId !== undefined && (typeof quote.stationId !== "string" || !/^[a-z][a-z0-9-]{0,63}$/.test(quote.stationId))) throw new StateConflict("invalid trusted quote");
 }
 
 export function isReviewEstimateConsent(consent: EstimateConsent | undefined): consent is ReviewEstimateConsent {
@@ -291,7 +294,7 @@ export class OperationRepository {
      : validMediaEstimateConsent(this.accountId, operation, operation.estimateConsent.operation);
     if (!valid) throw new StateConflict("estimate consent invalid");
    }
-   await this.budget.reserveInTransaction(tx, request.productionId, id, quote.maximumMicros);
+   await this.budget.reserveInTransaction(tx, request.productionId, id, quote.maximumMicros, quote.stationId === undefined ? undefined : { stationId: quote.stationId });
    tx.create(path, operation);
    if (admissionPath) {
     const record: OperationAdmission = { format: "operation-admission-v1", productionId: request.productionId, logicalStepId: request.logicalStepId, ordinal, operationId: id };
