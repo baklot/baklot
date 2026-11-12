@@ -260,6 +260,11 @@ function matchSegments(segments: readonly Segment[], parts: readonly string[]): 
   return params;
 }
 
+/** The paths that take an agent's bearer token: the MCP endpoint and the OAuth and discovery routes. Every other route is a browser route and refuses any Authorization header (L88). */
+export function agentBearerAllowed(pathname: string): boolean {
+  return pathname === "/mcp" || pathname.startsWith("/oauth/") || pathname.startsWith("/.well-known/");
+}
+
 /**
  * Routes one request. The body is bounded before the handler runs, so a refused body never reaches a route. An
  * unknown path is answered before any body is read, and nothing it does can write.
@@ -274,6 +279,10 @@ export async function dispatchRequest(req: IncomingMessage, res: ServerResponse,
   }
   if (match.kind === "method_not_allowed") {
     sendJson(res, 405, { error: "method_not_allowed" });
+    return;
+  }
+  if (req.headers.authorization !== undefined && !agentBearerAllowed(url.pathname)) {
+    sendJson(res, 403, { error: "bearer_refused" });
     return;
   }
   let body: Buffer = EMPTY_BODY;

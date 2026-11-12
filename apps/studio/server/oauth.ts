@@ -1,0 +1,573 @@
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import type { StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
+import type { StudioServerDeps } from "./deps.ts";
+import { digestOf } from "./identity.ts";
+
+/** The only scope an agent can hold (L88). */
+export const AGENT_SCOPE = "studio:assess";
+export const ACCESS_TOKEN_TTL_MS = 60 * 60 * 1000;
+export const ACCESS_TOKEN_TTL_SECONDS = ACCESS_TOKEN_TTL_MS / 1000;
+export const REFRESH_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+export const CODE_TTL_MS = 10 * 60 * 1000;
+export const REQUEST_TTL_MS = 10 * 60 * 1000;
+/** The consent screen a signed-in person decides on, and the sign-in screen a browser without a session is sent to. */
+export const CONSENT_PATH = "/connect-agent";
+export const SIGN_IN_PATH = "/signin";
+
+const MAX_CLIENT_NAME = 100;
+const MAX_REDIRECT_URI = 2048;
+const MAX_REDIRECT_URIS = 5;
+const MAX_STATE = 512;
+const CONTROL = /[\u0000-\u001f\u007f]/;
+const VERIFIER = /^[A-Za-z0-9._~-]{43,128}$/;
+/** An S256 challenge is the base64url of a SHA-256 digest: 43 characters. */
+const CHALLENGE = /^[A-Za-z0-9_-]{43}$/;
+const CLIENT_ID = /^studio-agent-[0-9a-f]{32}$/;
+const GRANT_ID = /^studio-grant-[0-9a-f]{32}$/;
+const LOOPBACK_HOSTS: Readonly<Record<string, true>> = { "127.0.0.1": true, localhost: true, "[::1]": true };
+const GRANT_TYPES = ["authorization_code", "refresh_token"] as const;
+
+export type OAuthErrorCode =
+  | "invalid_request"
+  | "invalid_client"
+  | "invalid_grant"
+  | "unsupported_grant_type"
+  | "unsupported_response_type"
+  | "invalid_scope"
+  | "invalid_redirect_uri"
+  | "invalid_client_metadata"
+  | "access_denied"
+  | "not_found"
+  | "expired"
+  | "invalid_payload";
+
+/** The HTTP status of each refusal. Token and registration errors are 400, as RFC 6749 and 7591 allow for a public client. */
+export const OAUTH_STATUS: Readonly<Record<OAuthErrorCode, number>> = {
+  invalid_request: 400,
+  invalid_client: 400,
+  invalid_grant: 400,
+  unsupported_grant_type: 400,
+  unsupported_response_type: 400,
+  invalid_scope: 400,
+  invalid_redirect_uri: 400,
+  invalid_client_metadata: 400,
+  access_denied: 403,
+  not_found: 404,
+  expired: 410,
+  invalid_payload: 400,
+};
+
+export class OAuthRefused extends Error {
+  readonly code: OAuthErrorCode;
+
+  constructor(code: OAuthErrorCode) {
+    super(code);
+    this.name = "OAuthRefused";
+    this.code = code;
+  }
+}
+
+export interface AgentClientRecord {
+  readonly format: "studio-agent-client-v1";
+  readonly clientName: string;
+  readonly redirectUris: readonly string[];
+  readonly issuedAt: number;
+}
+
+interface AuthorizationRequestRecord {
+  readonly format: "studio-agent-request-v1";
+  readonly clientId: string;
+  readonly accountId: string;
+  readonly redirectUri: string;
+  readonly codeChallenge: string;
+  readonly state: string | null;
+  readonly scope: string;
+  readonly expiresAt: number;
+  readonly consumedAt: number | null;
+}
+
+interface CodeRecord {
+  readonly format: "studio-agent-code-v1";
+  readonly clientId: string;
+  readonly accountId: string;
+  readonly redirectUri: string;
+  readonly codeChallenge: string;
+  readonly scope: string;
+  readonly expiresAt: number;
+  readonly consumedAt: number | null;
+}
+
+export interface AgentGrantRecord {
+  readonly format: "studio-agent-grant-v1";
+  readonly grantId: string;
+  readonly clientId: string;
+  readonly clientName: string;
+  readonly accountId: string;
+  readonly scope: string;
+  readonly createdAt: number;
+  readonly revokedAt: number | null;
+}
+
+interface TokenRecord {
+  readonly format: "studio-agent-token-v1";
+  readonly kind: "access" | "refresh";
+  readonly grantId: string;
+  readonly clientId: string;
+  readonly accountId: string;
+  readonly expiresAt: number;
+  readonly rotatedAt: number | null;
+}
+
+interface GrantIndexRecord {
+  readonly format: "studio-agent-grant-index-v1";
+  readonly grantIds: readonly string[];
+}
+
+function clientPath(clientId: string): string {
+  return `studioAgentClients/${clientId}`;
+}
+
+function requestPath(requestId: string): string {
+  return `studioAgentRequests/${digestOf(requestId)}`;
+}
+
+function codePath(code: string): string {
+  return `studioAgentCodes/${digestOf(code)}`;
+}
+
+function grantPath(grantId: string): string {
+  return `studioAgentGrants/${grantId}`;
+}
+
+/** The record of one issued token, keyed by the SHA-256 of the token. The token itself is never stored. */
+export function tokenPath(token: string): string {
+  return `studioAgentTokens/${digestOf(token)}`;
+}
+
+function grantIndexPath(accountId: string): string {
+  return `studioAccountAgentGrants/${accountId}`;
+}
+
+function secret(): string {
+  return randomBytes(32).toString("base64url");
+}
+
+function identifier(prefix: string): string {
+  return `${prefix}-${randomBytes(16).toString("hex")}`;
+}
+
+function sameText(a: string, b: string): boolean {
+  const left = Buffer.from(a);
+  const right = Buffer.from(b);
+  return left.length === right.length && timingSafeEqual(left, right);
+}
+
+/** The S256 challenge a verifier must match: base64url of its SHA-256, no padding (RFC 7636). */
+export function pkceChallengeOf(verifier: string): string {
+  return createHash("sha256").update(verifier, "ascii").digest("base64url");
+}
+
+/** An https URI, or an http URI on a loopback host, without a fragment (L88). Every other URI is refused. */
+export function redirectUriAllowed(raw: string): boolean {
+  if (raw === "" || raw.length > MAX_REDIRECT_URI) return false;
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return false;
+  }
+  if (url.hash !== "") return false;
+  if (url.protocol === "https:") return true;
+  if (url.protocol === "http:") return LOOPBACK_HOSTS[url.hostname] === true;
+  return false;
+}
+
+/** The redirect URI with its parameters set. The URI is the registered one, never a value from the request. */
+export function redirectWith(uri: string, params: Readonly<Record<string, string>>, state: string | null): string {
+  const url = new URL(uri);
+  for (const [name, value] of Object.entries(params)) url.searchParams.set(name, value);
+  if (state !== null) url.searchParams.set("state", state);
+  return url.href;
+}
+
+function clientIdOf(value: string): string {
+  if (!CLIENT_ID.test(value)) throw new OAuthRefused("invalid_client");
+  return value;
+}
+
+function grantIdOf(value: string): string {
+  if (!GRANT_ID.test(value)) throw new OAuthRefused("not_found");
+  return value;
+}
+
+function requiredField(form: URLSearchParams, name: string): string {
+  const value = form.get(name);
+  if (value === null || value === "") throw new OAuthRefused("invalid_request");
+  return value;
+}
+
+function stringList(value: unknown, allowed: readonly string[], refusal: OAuthErrorCode): void {
+  if (value === undefined) return;
+  if (!Array.isArray(value) || value.some((item) => typeof item !== "string" || !allowed.includes(item))) throw new OAuthRefused(refusal);
+}
+
+interface RegistrationMetadata {
+  readonly clientName: string;
+  readonly redirectUris: readonly string[];
+}
+
+function parseRegistration(body: unknown): RegistrationMetadata {
+  if (typeof body !== "object" || body === null || Array.isArray(body)) throw new OAuthRefused("invalid_client_metadata");
+  const name: unknown = Reflect.get(body, "client_name");
+  if (typeof name !== "string" || name.trim() === "" || name.length > MAX_CLIENT_NAME || CONTROL.test(name)) throw new OAuthRefused("invalid_client_metadata");
+  const uris: unknown = Reflect.get(body, "redirect_uris");
+  if (!Array.isArray(uris) || uris.length === 0 || uris.length > MAX_REDIRECT_URIS) throw new OAuthRefused("invalid_redirect_uri");
+  const allowed: string[] = [];
+  for (const uri of uris) {
+    if (typeof uri !== "string" || !redirectUriAllowed(uri)) throw new OAuthRefused("invalid_redirect_uri");
+    allowed.push(uri);
+  }
+  const method: unknown = Reflect.get(body, "token_endpoint_auth_method");
+  if (method !== undefined && method !== "none") throw new OAuthRefused("invalid_client_metadata");
+  stringList(Reflect.get(body, "grant_types"), GRANT_TYPES, "invalid_client_metadata");
+  stringList(Reflect.get(body, "response_types"), ["code"], "invalid_client_metadata");
+  return { clientName: name, redirectUris: allowed };
+}
+
+export interface RegisteredClient {
+  readonly client_id: string;
+  readonly client_id_issued_at: number;
+  readonly client_name: string;
+  readonly redirect_uris: readonly string[];
+  readonly token_endpoint_auth_method: "none";
+  readonly grant_types: readonly string[];
+  readonly response_types: readonly string[];
+}
+
+/** Dynamic client registration (RFC 7591) for a public client: the redirect URIs are checked here, before anything is stored. */
+export async function registerClient(deps: StudioServerDeps, body: unknown): Promise<RegisteredClient> {
+  const metadata = parseRegistration(body);
+  const clientId = identifier("studio-agent");
+  const now = deps.clock.now();
+  await deps.db.transaction(async (tx) => {
+    tx.create<AgentClientRecord>(clientPath(clientId), {
+      format: "studio-agent-client-v1",
+      clientName: metadata.clientName,
+      redirectUris: metadata.redirectUris,
+      issuedAt: now,
+    });
+  });
+  return {
+    client_id: clientId,
+    client_id_issued_at: Math.floor(now / 1000),
+    client_name: metadata.clientName,
+    redirect_uris: metadata.redirectUris,
+    token_endpoint_auth_method: "none",
+    grant_types: GRANT_TYPES,
+    response_types: ["code"],
+  };
+}
+
+export interface AuthorizeTarget {
+  readonly clientId: string;
+  readonly clientName: string;
+  readonly redirectUri: string;
+}
+
+/**
+ * The client and redirect URI a request names, validated before any redirect is built. A refusal here is answered with a
+ * plain error, never a redirect, because the redirect URI is not yet trusted.
+ */
+export async function resolveAuthorizeTarget(deps: StudioServerDeps, query: URLSearchParams): Promise<AuthorizeTarget> {
+  const clientId = clientIdOf(query.get("client_id") ?? "");
+  const client = await deps.db.get<AgentClientRecord>(clientPath(clientId));
+  if (client === null) throw new OAuthRefused("invalid_client");
+  const redirectUri = query.get("redirect_uri") ?? "";
+  if (!client.redirectUris.includes(redirectUri)) throw new OAuthRefused("invalid_redirect_uri");
+  return { clientId, clientName: client.clientName, redirectUri };
+}
+
+export interface AuthorizeParams {
+  readonly codeChallenge: string;
+  readonly state: string | null;
+  readonly scope: string;
+}
+
+/**
+ * The authorization parameters after the redirect URI is trusted. S256 is the only challenge method (L88): `plain` is refused.
+ * A refusal here is returned to the registered redirect URI with its error code and state.
+ */
+export function checkAuthorizeParams(query: URLSearchParams): AuthorizeParams | { readonly error: OAuthErrorCode; readonly state: string | null } {
+  const state = query.get("state");
+  if (state !== null && (state.length > MAX_STATE || CONTROL.test(state))) return { error: "invalid_request", state: null };
+  if (query.get("response_type") !== "code") return { error: "unsupported_response_type", state };
+  if (query.get("code_challenge_method") !== "S256") return { error: "invalid_request", state };
+  const challenge = query.get("code_challenge") ?? "";
+  if (!CHALLENGE.test(challenge)) return { error: "invalid_request", state };
+  const scope = query.get("scope") ?? AGENT_SCOPE;
+  if (scope !== AGENT_SCOPE) return { error: "invalid_scope", state };
+  return { codeChallenge: challenge, state, scope };
+}
+
+/** Records a pending consent for a signed-in person. The request is single use and expires in REQUEST_TTL_MS. */
+export async function openAuthorizationRequest(deps: StudioServerDeps, target: AuthorizeTarget, params: AuthorizeParams, accountId: string): Promise<string> {
+  const requestId = secret();
+  const now = deps.clock.now();
+  const record: AuthorizationRequestRecord = {
+    format: "studio-agent-request-v1",
+    clientId: target.clientId,
+    accountId,
+    redirectUri: target.redirectUri,
+    codeChallenge: params.codeChallenge,
+    state: params.state,
+    scope: params.scope,
+    expiresAt: now + REQUEST_TTL_MS,
+    consumedAt: null,
+  };
+  await deps.db.transaction(async (tx) => {
+    tx.create<AuthorizationRequestRecord>(requestPath(requestId), record);
+  });
+  return requestId;
+}
+
+/** The request the signed-in account owns and that is still open. Another account's request is not found, not forbidden. */
+function openRequest(record: AuthorizationRequestRecord | null, accountId: string, now: number): AuthorizationRequestRecord {
+  if (record === null || record.accountId !== accountId || record.consumedAt !== null) throw new OAuthRefused("not_found");
+  if (now >= record.expiresAt) throw new OAuthRefused("expired");
+  return record;
+}
+
+export interface ConsentView {
+  readonly clientName: string;
+  readonly redirectOrigin: string;
+  readonly scope: string;
+  readonly expiresAt: number;
+}
+
+export async function consentView(deps: StudioServerDeps, requestId: string, accountId: string): Promise<ConsentView> {
+  const record = openRequest(await deps.db.get<AuthorizationRequestRecord>(requestPath(requestId)), accountId, deps.clock.now());
+  const client = await deps.db.get<AgentClientRecord>(clientPath(record.clientId));
+  if (client === null) throw new OAuthRefused("not_found");
+  return { clientName: client.clientName, redirectOrigin: new URL(record.redirectUri).origin, scope: record.scope, expiresAt: record.expiresAt };
+}
+
+/**
+ * The person's decision on the consent screen. The request is consumed whatever the decision. An allow issues a single-use
+ * code bound to the challenge; a deny returns access_denied to the registered redirect URI.
+ */
+export async function decideConsent(deps: StudioServerDeps, requestId: string, accountId: string, decision: "allow" | "deny"): Promise<string> {
+  const now = deps.clock.now();
+  return deps.db.transaction(async (tx) => {
+    const record = openRequest(await tx.get<AuthorizationRequestRecord>(requestPath(requestId)), accountId, now);
+    tx.set<AuthorizationRequestRecord>(requestPath(requestId), { ...record, consumedAt: now });
+    if (decision === "deny") return redirectWith(record.redirectUri, { error: "access_denied" }, record.state);
+    const code = secret();
+    tx.create<CodeRecord>(codePath(code), {
+      format: "studio-agent-code-v1",
+      clientId: record.clientId,
+      accountId,
+      redirectUri: record.redirectUri,
+      codeChallenge: record.codeChallenge,
+      scope: record.scope,
+      expiresAt: now + CODE_TTL_MS,
+      consumedAt: null,
+    });
+    return redirectWith(record.redirectUri, { code }, record.state);
+  });
+}
+
+export interface TokenResponseBody {
+  readonly access_token: string;
+  readonly token_type: "Bearer";
+  readonly expires_in: number;
+  readonly refresh_token: string;
+  readonly scope: string;
+}
+
+interface IssuedTokens {
+  readonly access: string;
+  readonly refresh: string;
+}
+
+type TokenOutcome = { readonly ok: true; readonly tokens: IssuedTokens } | { readonly ok: false; readonly error: OAuthErrorCode };
+
+function refused(error: OAuthErrorCode): TokenOutcome {
+  return { ok: false, error };
+}
+
+function tokenBody(tokens: IssuedTokens): TokenResponseBody {
+  return { access_token: tokens.access, token_type: "Bearer", expires_in: ACCESS_TOKEN_TTL_SECONDS, refresh_token: tokens.refresh, scope: AGENT_SCOPE };
+}
+
+/** Writes one access and one refresh token. Their records hold digests only. Call it after every read in the transaction. */
+function issueTokens(tx: StateTransaction, input: { readonly grantId: string; readonly clientId: string; readonly accountId: string; readonly now: number }): IssuedTokens {
+  const access = secret();
+  const refresh = secret();
+  const base = { format: "studio-agent-token-v1" as const, grantId: input.grantId, clientId: input.clientId, accountId: input.accountId, rotatedAt: null };
+  tx.create<TokenRecord>(tokenPath(access), { ...base, kind: "access", expiresAt: input.now + ACCESS_TOKEN_TTL_MS });
+  tx.create<TokenRecord>(tokenPath(refresh), { ...base, kind: "refresh", expiresAt: input.now + REFRESH_TOKEN_TTL_MS });
+  return { access, refresh };
+}
+
+async function exchangeCode(deps: StudioServerDeps, form: URLSearchParams): Promise<TokenResponseBody> {
+  const clientId = clientIdOf(requiredField(form, "client_id"));
+  const code = requiredField(form, "code");
+  const redirectUri = requiredField(form, "redirect_uri");
+  const verifier = requiredField(form, "code_verifier");
+  if (!VERIFIER.test(verifier)) throw new OAuthRefused("invalid_request");
+  const now = deps.clock.now();
+  const outcome = await deps.db.transaction(async (tx): Promise<TokenOutcome> => {
+    const client = await tx.get<AgentClientRecord>(clientPath(clientId));
+    const record = await tx.get<CodeRecord>(codePath(code));
+    if (client === null) return refused("invalid_client");
+    if (record === null || record.clientId !== clientId || record.redirectUri !== redirectUri || record.consumedAt !== null || now >= record.expiresAt) {
+      return refused("invalid_grant");
+    }
+    const index = await tx.get<GrantIndexRecord>(grantIndexPath(record.accountId));
+    // The presentation spends the code whatever its verifier says, so a guessed verifier gets one try per code.
+    tx.set<CodeRecord>(codePath(code), { ...record, consumedAt: now });
+    if (!sameText(pkceChallengeOf(verifier), record.codeChallenge)) return refused("invalid_grant");
+    const grantId = identifier("studio-grant");
+    tx.create<AgentGrantRecord>(grantPath(grantId), {
+      format: "studio-agent-grant-v1",
+      grantId,
+      clientId,
+      clientName: client.clientName,
+      accountId: record.accountId,
+      scope: record.scope,
+      createdAt: now,
+      revokedAt: null,
+    });
+    tx.set<GrantIndexRecord>(grantIndexPath(record.accountId), {
+      format: "studio-agent-grant-index-v1",
+      grantIds: [...(index?.grantIds ?? []), grantId],
+    });
+    return { ok: true, tokens: issueTokens(tx, { grantId, clientId, accountId: record.accountId, now }) };
+  });
+  if (!outcome.ok) throw new OAuthRefused(outcome.error);
+  return tokenBody(outcome.tokens);
+}
+
+async function refreshTokens(deps: StudioServerDeps, form: URLSearchParams): Promise<TokenResponseBody> {
+  const clientId = clientIdOf(requiredField(form, "client_id"));
+  const token = requiredField(form, "refresh_token");
+  const scope = form.get("scope");
+  if (scope !== null && scope !== "" && scope !== AGENT_SCOPE) throw new OAuthRefused("invalid_scope");
+  const now = deps.clock.now();
+  const outcome = await deps.db.transaction(async (tx): Promise<TokenOutcome> => {
+    const record = await tx.get<TokenRecord>(tokenPath(token));
+    if (record === null || record.kind !== "refresh" || record.clientId !== clientId || record.rotatedAt !== null || now >= record.expiresAt) {
+      return refused("invalid_grant");
+    }
+    const grant = await tx.get<AgentGrantRecord>(grantPath(record.grantId));
+    if (grant === null || grant.revokedAt !== null) return refused("invalid_grant");
+    // Rotation: the presented refresh token is spent, and the new pair replaces it.
+    tx.set<TokenRecord>(tokenPath(token), { ...record, rotatedAt: now });
+    return { ok: true, tokens: issueTokens(tx, { grantId: record.grantId, clientId, accountId: record.accountId, now }) };
+  });
+  if (!outcome.ok) throw new OAuthRefused(outcome.error);
+  return tokenBody(outcome.tokens);
+}
+
+/** The token endpoint (RFC 6749 section 4.1.3 and 6). Only the authorization_code and refresh_token grants exist. */
+export async function tokenRequest(deps: StudioServerDeps, form: URLSearchParams): Promise<TokenResponseBody> {
+  const grantType = form.get("grant_type");
+  if (grantType === "authorization_code") return exchangeCode(deps, form);
+  if (grantType === "refresh_token") return refreshTokens(deps, form);
+  throw new OAuthRefused("unsupported_grant_type");
+}
+
+/**
+ * Revocation (RFC 7009). It revokes the grant the token belongs to, so every token of that grant is refused at /mcp. A
+ * token this client does not hold is a no-op, and the endpoint answers 200 either way.
+ */
+export async function revokeToken(deps: StudioServerDeps, form: URLSearchParams): Promise<void> {
+  const token = requiredField(form, "token");
+  const clientId = clientIdOf(requiredField(form, "client_id"));
+  const now = deps.clock.now();
+  await deps.db.transaction(async (tx) => {
+    const record = await tx.get<TokenRecord>(tokenPath(token));
+    if (record === null || record.clientId !== clientId) return;
+    const grant = await tx.get<AgentGrantRecord>(grantPath(record.grantId));
+    if (grant === null || grant.revokedAt !== null) return;
+    tx.set<AgentGrantRecord>(grantPath(record.grantId), { ...grant, revokedAt: now });
+  });
+}
+
+export interface AgentAccess {
+  /** The bearer token the request presented. It is never stored, and never returned to a browser. */
+  readonly token: string;
+  readonly accountId: string;
+  readonly clientId: string;
+  readonly grantId: string;
+  readonly expiresAt: number;
+}
+
+/** The access token's grant when the token is live: unexpired, an access token, and its grant not revoked. Otherwise null. */
+export async function verifyAccessToken(deps: StudioServerDeps, token: string): Promise<AgentAccess | null> {
+  const record = await deps.db.get<TokenRecord>(tokenPath(token));
+  if (record === null || record.kind !== "access" || deps.clock.now() >= record.expiresAt) return null;
+  const grant = await deps.db.get<AgentGrantRecord>(grantPath(record.grantId));
+  if (grant === null || grant.revokedAt !== null) return null;
+  return { token, accountId: record.accountId, clientId: record.clientId, grantId: record.grantId, expiresAt: record.expiresAt };
+}
+
+export interface AgentGrantView {
+  readonly grantId: string;
+  readonly clientName: string;
+  readonly scope: string;
+  readonly createdAt: number;
+  readonly revokedAt: number | null;
+}
+
+/** The agents an account has connected, newest first, for the Connected agents list. */
+export async function listAgentGrants(deps: StudioServerDeps, accountId: string): Promise<AgentGrantView[]> {
+  const index = await deps.db.get<GrantIndexRecord>(grantIndexPath(accountId));
+  const grants: AgentGrantRecord[] = [];
+  for (const grantId of index?.grantIds ?? []) {
+    const grant = await deps.db.get<AgentGrantRecord>(grantPath(grantId));
+    if (grant !== null && grant.accountId === accountId) grants.push(grant);
+  }
+  return grants
+    .sort((a, b) => b.createdAt - a.createdAt)
+    .map((grant) => ({ grantId: grant.grantId, clientName: grant.clientName, scope: grant.scope, createdAt: grant.createdAt, revokedAt: grant.revokedAt }));
+}
+
+/** Revokes one of the account's grants from the Connected agents list. A grant of another account is not found. */
+export async function revokeAgentGrant(deps: StudioServerDeps, accountId: string, grantId: string): Promise<"revoked" | "already_revoked"> {
+  const id = grantIdOf(grantId);
+  const now = deps.clock.now();
+  return deps.db.transaction(async (tx): Promise<"revoked" | "already_revoked"> => {
+    const grant = await tx.get<AgentGrantRecord>(grantPath(id));
+    if (grant === null || grant.accountId !== accountId) throw new OAuthRefused("not_found");
+    if (grant.revokedAt !== null) return "already_revoked";
+    tx.set<AgentGrantRecord>(grantPath(id), { ...grant, revokedAt: now });
+    return "revoked";
+  });
+}
+
+/** RFC 9728 protected-resource metadata: the MCP resource and the one authorization server that guards it. */
+export function protectedResourceMetadata(origin: string) {
+  return {
+    resource: `${origin}/mcp`,
+    authorization_servers: [origin],
+    scopes_supported: [AGENT_SCOPE],
+    bearer_methods_supported: ["header"],
+  };
+}
+
+/** RFC 8414 authorization-server metadata. S256 is the only challenge method and public clients are the only clients. */
+export function authorizationServerMetadata(origin: string) {
+  return {
+    issuer: origin,
+    authorization_endpoint: `${origin}/oauth/authorize`,
+    token_endpoint: `${origin}/oauth/token`,
+    registration_endpoint: `${origin}/oauth/register`,
+    revocation_endpoint: `${origin}/oauth/revoke`,
+    response_types_supported: ["code"],
+    grant_types_supported: GRANT_TYPES,
+    code_challenge_methods_supported: ["S256"],
+    token_endpoint_auth_methods_supported: ["none"],
+    scopes_supported: [AGENT_SCOPE],
+  };
+}
