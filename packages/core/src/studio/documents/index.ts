@@ -1,6 +1,6 @@
 /**
  * The document registry (Phase C1 slice S7). The artifact store accepts a document revision only when its type has a
- * validator here; a type not listed is refused. Fifteen types use their studio mirror, `production-plan` uses the plan v3
+ * validator here; a type not listed is refused. Eighteen types use their studio mirror, `production-plan` uses the plan v3
  * mirror, and `routing` uses the routing record validator, which adds the pin refinement the schema cannot state.
  */
 import { validateProductionPlanV3 } from "../../production-plan-v3.ts";
@@ -14,11 +14,14 @@ import { validateClaims } from "./claims.ts";
 import { validateConstraints } from "./constraints.ts";
 import { validateDeliverables } from "./deliverables.ts";
 import { validateDirectionBook } from "./direction-book.ts";
+import { validateEditDecision } from "./edit-decision.ts";
 import { validatePassage } from "./passage.ts";
 import { validateReferences } from "./references.ts";
 import { validateScript } from "./script.ts";
 import { validateSeriesState } from "./series-state.ts";
 import { validateShotContract } from "./shot-contract.ts";
+import { validateSoundEdit } from "./sound-edit.ts";
+import { validateTimeline } from "./timeline.ts";
 import { validateTransition } from "./transition.ts";
 import { validateVoiceDirection } from "./voice-direction.ts";
 import type { StudioValidationResult } from "../validation.ts";
@@ -57,6 +60,9 @@ const VALIDATORS: Readonly<Partial<Record<ArtifactType, StudioDocumentValidator>
   passage: registered(validatePassage),
   "shot-contract": registered(validateShotContract),
   "voice-direction": registered(validateVoiceDirection),
+  timeline: registered(validateTimeline),
+  "sound-edit": registered(validateSoundEdit),
+  "edit-decision": registered(validateEditDecision),
   "production-plan": registered(validateProductionPlanV3),
   routing: registered(validateRoutingRecord),
 };
