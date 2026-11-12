@@ -1,0 +1,564 @@
+import { describe, expect, test } from "bun:test";
+import type { Principal } from "../../../core/src/studio/common.ts";
+import { validateStudioPolicySnapshot, type StudioPolicySnapshot } from "../../../core/src/studio/policy.ts";
+import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
+import { hostedAccountKey, hostedActionPath, hostedProductionPath, type Json, type Production, type StateDatabase } from "../../src/hosted/production-state.ts";
+import { canonicalStateJson } from "../../src/hosted/state-values.ts";
+import { studioDigest, studioHeadPath, studioReviewConsumedPath, type StudioAssertionVerifier } from "../../src/hosted/studio/contract.ts";
+import { amendStudioPolicy, commissionStudioProduction, readStudioPolicy } from "../../src/hosted/studio/production.ts";
+import { loadStudioBindingState } from "../../src/hosted/studio/controller.ts";
+import {
+ loadStudioReviewState,
+ openStudioReviewVersion,
+ prepareStudioDecision,
+ recordStudioDecision,
+ studioHumanAuthority,
+ studioStillRejects,
+ StudioDecisionRefused,
+ type StudioDecisionInput,
+ type StudioHumanAuthority,
+ type StudioReviewBinding,
+ type StudioRoundItem,
+} from "../../src/hosted/studio/review.ts";
+import { F1_PRODUCTION_ID, f1Policy, f1Release, gateReleaseFor } from "./fixtures/synthetic-production.ts";
+
+/**
+ * Review decisions (S1; L25 to L27, L22 for escalation, L26 eligibility). Built on commission with a policy variant that
+ * holds the people these tests decide as (see review-records.test.ts for why). Test-only.
+ */
+
+const ACCOUNT = "review-decisions-account";
+const PRODUCTION = F1_PRODUCTION_ID;
+const ADDRESS = { accountId: ACCOUNT, productionId: PRODUCTION };
+const CLOCK_MS = Date.UTC(2026, 10, 12, 9, 0, 0);
+const NOW = new Date(CLOCK_MS).toISOString();
+const clock = () => CLOCK_MS;
+const AT = "2026-11-11T00:00:00.000Z";
+const SYSTEM = { kind: "system", component: "review-fixture" } as const;
+const CREDENTIAL = "credential-rev-known";
+type PersonPrincipal = Extract<Principal, { kind: "person" }>;
+const person = (accountId: string): PersonPrincipal => ({ kind: "person", accountId });
+const member = (role: "owner" | "approver" | "screener", accountId: string) => ({
+ schemaVersion: 1,
+ scope: "production",
+ scopeId: PRODUCTION,
+ principal: person(accountId),
+ role,
+ grantedBy: SYSTEM,
+ grantedAt: AT,
+});
+
+const OWNER = person("rev-owner");
+const APPROVER_1 = person("rev-approver-1");
+const APPROVER_2 = person("rev-approver-2");
+const SCREENER = person("rev-screener");
+const STRANGER = person("rev-stranger");
+
+function reviewPolicy(): StudioPolicySnapshot {
+ const memberships = [member("owner", "rev-owner"), member("approver", "rev-approver-1"), member("approver", "rev-approver-2"), member("screener", "rev-screener"), member("screener", "rev-approver-2")];
+ const checked = validateStudioPolicySnapshot({ ...structuredClone(f1Policy()), memberships });
+ if (!checked.valid) throw new Error(`review policy does not validate: ${JSON.stringify(checked.failures)}`);
+ return checked.value;
+}
+
+const REVIEWERS = { owner: [OWNER], approver: [APPROVER_1, APPROVER_2] };
+
+const GATE_DIGESTS = {
+ rubricDigest: studioDigest("rubric"),
+ configDigest: studioDigest("config"),
+ controlDigest: studioDigest("control"),
+ implementationDigest: studioDigest("implementation"),
+};
+
+function roundItem(shotId: string, revision = "1"): StudioRoundItem {
+ const binding = { artifactDigest: studioDigest({ still: shotId, revision }), inputDigest: studioDigest({ input: shotId, revision }), ...GATE_DIGESTS };
+ return { shotId, stillDigest: binding.artifactDigest, contractDigest: studioDigest({ contract: shotId }), canonRefsDigest: studioDigest({ canon: shotId }), binding };
+}
+
+function roundBinding(items: readonly StudioRoundItem[]) {
+ const sorted = [...items].sort((a, b) => (a.shotId < b.shotId ? -1 : a.shotId > b.shotId ? 1 : 0));
+ return {
+  artifactDigest: studioDigest(sorted.map(({ shotId, stillDigest, contractDigest, canonRefsDigest }) => ({ shotId, stillDigest, contractDigest, canonRefsDigest }))),
+  inputDigest: studioDigest(sorted.map((item) => item.binding)),
+  ...GATE_DIGESTS,
+ };
+}
+
+function singleBinding(label: string): StudioReviewBinding {
+ return { artifactDigest: studioDigest({ subject: label }), inputDigest: studioDigest({ input: label }), ...GATE_DIGESTS };
+}
+
+async function commissioned(): Promise<StateDatabase> {
+ const db = new MemoryStateDatabase();
+ await commissionStudioProduction(db, { accountId: ACCOUNT, productionId: PRODUCTION, budgetLimitMicros: 5_000_000, policy: reviewPolicy() }, { clock });
+ return db;
+}
+
+/** A controller head and a pending action planted for the byte-identity checks. Review writes never read either. */
+async function plantControllerState(db: StateDatabase): Promise<void> {
+ await db.transaction(async (tx) => {
+  tx.create(studioHeadPath(ACCOUNT, PRODUCTION), { format: "studio-controller-v1", productionId: PRODUCTION, planRevision: 1, planDigest: studioDigest("plan") });
+  tx.create(hostedActionPath(ACCOUNT, "review-fixture-action"), {
+   id: "review-fixture-action",
+   productionId: PRODUCTION,
+   kind: "studio.gate",
+   paid: false,
+   payload: {},
+   fingerprint: studioDigest("review fixture action"),
+   status: "pending",
+   epoch: 0,
+   owner: null,
+   claimId: null,
+   expiresAtMs: null,
+   createdAtMs: CLOCK_MS,
+   updatedAtMs: CLOCK_MS,
+   result: null,
+  });
+ });
+}
+
+/** The production document, the controller head and the outstanding actions, as canonical JSON. */
+async function snapshot(db: StateDatabase): Promise<string> {
+ return canonicalStateJson({
+  production: await db.get(hostedProductionPath(ACCOUNT, PRODUCTION)),
+  head: await db.get(studioHeadPath(ACCOUNT, PRODUCTION)),
+  actions: await db.listActions(hostedAccountKey(ACCOUNT), PRODUCTION),
+ });
+}
+
+async function productionOf(db: StateDatabase): Promise<Production> {
+ const production = await db.get<Production>(hostedProductionPath(ACCOUNT, PRODUCTION));
+ if (production === null) throw new Error("the production is not commissioned");
+ return production;
+}
+
+async function openRound(db: StateDatabase, items: readonly StudioRoundItem[]): Promise<void> {
+ await openStudioReviewVersion(
+  db,
+  ADDRESS,
+  { stage: "still", round: items, binding: roundBinding(items), eligibleReviewersByRole: REVIEWERS, viewingDigests: [], workingDocumentsShown: [], openedAtProductionRevision: (await productionOf(db)).revision },
+  { clock },
+ );
+}
+
+async function openProductionStage(db: StateDatabase, stage: "board" | "screening", label: string): Promise<void> {
+ await openStudioReviewVersion(
+  db,
+  ADDRESS,
+  { stage, subject: { kind: "production" }, binding: singleBinding(label), eligibleReviewersByRole: REVIEWERS, viewingDigests: [], workingDocumentsShown: [], openedAtProductionRevision: (await productionOf(db)).revision },
+  { clock },
+ );
+}
+
+const THREE = () => [roundItem("SH01"), roundItem("SH02"), roundItem("SH03")];
+
+/** The live binding each shot's subject has now: the items as opened. */
+const liveOf = (items: readonly StudioRoundItem[]): Map<string, StudioReviewBinding> => new Map(items.map((item) => [`still|shot:${item.shotId}`, item.binding] as const));
+
+const verifier: StudioAssertionVerifier = {
+ async verify({ challenge, response }) {
+  const named: Record<string, Json> = typeof response === "object" && response !== null && !Array.isArray(response) ? response : {};
+  const challengeId = typeof challenge === "object" && challenge !== null && !Array.isArray(challenge) ? challenge["id"] : undefined;
+  if (named["challengeId"] !== challengeId || named["credentialId"] !== CREDENTIAL) {
+   throw new Error("the assertion names another challenge or an unknown credential");
+  }
+  return { credentialId: CREDENTIAL };
+ },
+};
+
+const assertion = (challengeId: string) => ({ challengeId, credentialId: CREDENTIAL });
+
+type Parts = Pick<StudioDecisionInput, "decision" | "vector" | "outcome">;
+
+function prepareAs(db: StateDatabase, actor: Principal, version: number, parts: Parts) {
+ return prepareStudioDecision(db, ADDRESS, { actor, version, ...parts }, { clock });
+}
+
+function recordAs(db: StateDatabase, challengeId: string, actor: Principal, options: { clock?: () => number; liveBinding?: ReadonlyMap<string, StudioReviewBinding> } = {}) {
+ return recordStudioDecision(db, ADDRESS, { challengeId, actor, response: assertion(challengeId) }, { verifier, clock, ...options });
+}
+
+async function refusalOf(attempt: Promise<unknown>): Promise<string> {
+ try {
+  await attempt;
+ } catch (error) {
+  if (error instanceof StudioDecisionRefused) return error.code;
+  throw error;
+ }
+ throw new Error("expected a refusal");
+}
+
+/** The human review and evidence of the production now, read from the records and the policy only. */
+async function authorityOf(db: StateDatabase) {
+ const state = await loadStudioReviewState(db, ADDRESS);
+ return studioHumanAuthority(state, await readStudioPolicy(db, ADDRESS), await productionOf(db));
+}
+
+const shotUnit = (shotId: string) => `shot/${shotId}`;
+
+describe("review decisions: one assertion, currency and refusals (S1, L25 to L27)", () => {
+ test("one assertion approves two shots and rejects one with a reason: three records, one challengeId, one consumed marker; human evidence passes on two units and fails on the third", async () => {
+  const db = await commissioned();
+  await plantControllerState(db);
+  const items = THREE();
+  await openRound(db, items);
+  const beforePrepare = await snapshot(db);
+
+  const prepared = await prepareAs(db, APPROVER_1, 1, {
+   vector: [
+    { shotId: "SH03", decision: "reject", reason: "the hand is wrong" },
+    { shotId: "SH01", decision: "approve" },
+    { shotId: "SH02", decision: "approve" },
+   ],
+  });
+  expect(await snapshot(db)).toBe(beforePrepare);
+  expect(prepared.challenge.vector!.map((item) => item.shotId)).toEqual(["SH01", "SH02", "SH03"]);
+
+  const decisions = await recordAs(db, prepared.challengeId, APPROVER_1, { liveBinding: liveOf(items) });
+  expect(await snapshot(db)).toBe(beforePrepare);
+
+  expect(decisions.map((decision) => decision.subject)).toEqual([{ kind: "shot", shotId: "SH01" }, { kind: "shot", shotId: "SH02" }, { kind: "shot", shotId: "SH03" }]);
+  expect(new Set(decisions.map((decision) => decision.challengeId))).toEqual(new Set([prepared.challengeId]));
+  expect(decisions.map((decision) => decision.decision)).toEqual(["approve", "approve", "reject"]);
+  expect(decisions[2]!.reason).toBe("the hand is wrong");
+  expect(decisions[0]!.digests).toEqual(items[0]!.binding);
+  expect(decisions[0]).toMatchObject({
+   version: 1,
+   committedSequence: 2,
+   policySnapshotVersion: 1,
+   credentialId: CREDENTIAL,
+   eligibilityAtDecision: { role: "approver", scope: "production", grantedAt: AT },
+  });
+  expect(await db.get(studioReviewConsumedPath(ACCOUNT, PRODUCTION, prepared.challengeId))).toEqual({
+   format: "studio-review-consumed-v1",
+   consumedAt: NOW,
+   credentialId: CREDENTIAL,
+   decisionIds: decisions.map((decision) => decision.id),
+  });
+  const state = await loadStudioReviewState(db, ADDRESS);
+  expect(state.versions[0]!.decisions).toHaveLength(3);
+
+  const authority = await authorityOf(db);
+  const evidenceOf = (shotId: string) => authority.evidence.filter((item) => item.unitId === shotUnit(shotId));
+  for (const shotId of ["SH01", "SH02"]) {
+   expect(evidenceOf(shotId).map((item) => [item.result, item.authority, item.reviewerId, item.station, item.gate])).toEqual([["pass", "human", "rev-approver-1", "produce", "still"]]);
+  }
+  expect(evidenceOf("SH03").map((item) => [item.result, item.authority, item.reviewerId])).toEqual([["fail", "human", "rev-approver-1"]]);
+  expect(authority.humanAuthority.reviews.map((review) => [review.unitId, review.gate, review.reviewVersion, review.currentReviewVersion])).toEqual([
+   ["shot/SH01", "still", "1", "1"],
+   ["shot/SH02", "still", "1", "1"],
+   ["shot/SH03", "still", "1", "1"],
+  ]);
+ });
+
+ test("a board decision by an approver passes greenlight evidence on the intent unit, with the owner named", async () => {
+  const db = await commissioned();
+  await openProductionStage(db, "board", "board");
+
+  const prepared = await prepareAs(db, APPROVER_1, 1, { decision: { value: "approve" } });
+  await recordAs(db, prepared.challengeId, APPROVER_1);
+
+  const authority = await authorityOf(db);
+  expect(authority.humanAuthority.production).toEqual({ id: PRODUCTION, revision: (await productionOf(db)).revision, ownerId: "rev-owner" });
+  expect(authority.humanAuthority.reviews).toHaveLength(1);
+  expect(authority.humanAuthority.reviews[0]).toMatchObject({ station: "intent", unitId: "intent", gate: "greenlight", reviewVersion: "1", currentReviewVersion: "1" });
+  expect(authority.humanAuthority.reviews[0]!.binding).toMatchObject({ stageId: "board", ownerId: "rev-owner", policyVersion: "1" });
+  expect(authority.humanAuthority.reviews[0]!.binding.eligibleReviewers).toEqual(["rev-approver-1", "rev-approver-2", "rev-owner"]);
+  expect(authority.evidence).toHaveLength(1);
+  expect(authority.evidence[0]).toMatchObject({ station: "intent", unitId: "intent", gate: "greenlight", result: "pass", authority: "human", reviewerId: "rev-approver-1", reviewVersion: "1" });
+ });
+
+ test("a second round for the rejected shot only: the first two shots' current version is still the first, and their reviews and evidence are deep-equal before and after", async () => {
+  const db = await commissioned();
+  const items = THREE();
+  await openRound(db, items);
+  const first = await prepareAs(db, APPROVER_1, 1, {
+   vector: [
+    { shotId: "SH01", decision: "approve" },
+    { shotId: "SH02", decision: "approve" },
+    { shotId: "SH03", decision: "reject", reason: "the hand is wrong" },
+   ],
+  });
+  await recordAs(db, first.challengeId, APPROVER_1, { liveBinding: liveOf(items) });
+  const twoShots = (authority: StudioHumanAuthority) => ({
+   reviews: authority.humanAuthority.reviews.filter((review) => review.unitId === "shot/SH01" || review.unitId === "shot/SH02"),
+   evidence: authority.evidence.filter((item) => item.unitId === "shot/SH01" || item.unitId === "shot/SH02"),
+  });
+  const before = twoShots(await authorityOf(db));
+
+  await openRound(db, [roundItem("SH03", "2")]);
+
+  const after = await authorityOf(db);
+  expect(twoShots(after)).toEqual(before);
+  const state = await loadStudioReviewState(db, ADDRESS);
+  expect(state.head!.current).toEqual({ "still|shot:SH01": 1, "still|shot:SH02": 1, "still|shot:SH03": 2 });
+  expect(studioStillRejects(state)).toEqual([expect.objectContaining({ shotId: "SH03", version: 1, current: false, reason: "the hand is wrong" })]);
+  expect(after.humanAuthority.reviews.filter((review) => review.unitId === "shot/SH03").map((review) => [review.reviewVersion, review.currentReviewVersion])).toEqual([["2", "2"]]);
+  expect(after.evidence.filter((item) => item.unitId === "shot/SH03")).toEqual([]);
+ });
+
+ test("after the second round is decided, the shot's evidence is the second round's alone", async () => {
+  const db = await commissioned();
+  const items = THREE();
+  await openRound(db, items);
+  const first = await prepareAs(db, APPROVER_1, 1, {
+   vector: [
+    { shotId: "SH01", decision: "approve" },
+    { shotId: "SH02", decision: "approve" },
+    { shotId: "SH03", decision: "reject", reason: "the hand is wrong" },
+   ],
+  });
+  await recordAs(db, first.challengeId, APPROVER_1, { liveBinding: liveOf(items) });
+  await openRound(db, [roundItem("SH03", "2")]);
+
+  const second = await prepareAs(db, APPROVER_1, 2, { vector: [{ shotId: "SH03", decision: "approve" }] });
+  await recordAs(db, second.challengeId, APPROVER_1, { liveBinding: liveOf([roundItem("SH03", "2")]) });
+
+  const authority = await authorityOf(db);
+  expect(authority.evidence.filter((item) => item.unitId === "shot/SH03").map((item) => [item.reviewVersion, item.result])).toEqual([["2", "pass"]]);
+ });
+
+ test("an ineligible actor is refused as not_found and writes nothing", async () => {
+  const db = await commissioned();
+  await openRound(db, THREE());
+  const before = await snapshot(db);
+
+  expect(await refusalOf(prepareAs(db, STRANGER, 1, { vector: THREE().map((item) => ({ shotId: item.shotId, decision: "approve" as const })) }))).toBe("not_found");
+  expect(await snapshot(db)).toBe(before);
+  expect((await loadStudioReviewState(db, ADDRESS)).versions[0]!.state.decisionIds).toEqual([]);
+ });
+
+ test("a screener on a still is refused as not_found", async () => {
+  const db = await commissioned();
+  await openRound(db, THREE());
+
+  expect(await refusalOf(prepareAs(db, SCREENER, 1, { vector: THREE().map((item) => ({ shotId: item.shotId, decision: "approve" as const })) }))).toBe("not_found");
+ });
+
+ test("an approver or the owner on screening is refused as not_found", async () => {
+  const db = await commissioned();
+  await openProductionStage(db, "screening", "screening");
+
+  expect(await refusalOf(prepareAs(db, APPROVER_1, 1, { decision: { value: "approve" } }))).toBe("not_found");
+  expect(await refusalOf(prepareAs(db, OWNER, 1, { decision: { value: "approve" } }))).toBe("not_found");
+ });
+
+ test("a screener who is also an approver on screening is refused as not_found", async () => {
+  const db = await commissioned();
+  await openProductionStage(db, "screening", "screening");
+
+  expect(await refusalOf(prepareAs(db, APPROVER_2, 1, { decision: { value: "approve" } }))).toBe("not_found");
+ });
+
+ test("a plain screener decides screening, and the screening evidence passes on intent", async () => {
+  const db = await commissioned();
+  await openProductionStage(db, "screening", "screening");
+
+  const prepared = await prepareAs(db, SCREENER, 1, { decision: { value: "approve" } });
+  await recordAs(db, prepared.challengeId, SCREENER);
+
+  const authority = await authorityOf(db);
+  expect(authority.humanAuthority.reviews.map((review) => [review.unitId, review.gate])).toEqual([["intent", "screening"]]);
+  expect(authority.evidence.map((item) => [item.gate, item.result, item.reviewerId])).toEqual([["screening", "pass", "rev-screener"]]);
+ });
+
+ test("a consumed challenge is refused and writes no second decision", async () => {
+  const db = await commissioned();
+  const items = THREE();
+  await openRound(db, items);
+  const prepared = await prepareAs(db, APPROVER_1, 1, { vector: items.map((item) => ({ shotId: item.shotId, decision: "approve" as const })) });
+  await recordAs(db, prepared.challengeId, APPROVER_1, { liveBinding: liveOf(items) });
+  const before = await snapshot(db);
+
+  expect(await refusalOf(recordAs(db, prepared.challengeId, APPROVER_1, { liveBinding: liveOf(items) }))).toBe("challenge_consumed");
+  expect(await snapshot(db)).toBe(before);
+  expect((await loadStudioReviewState(db, ADDRESS)).versions[0]!.decisions).toHaveLength(3);
+ });
+
+ test("an expired challenge is refused and writes nothing", async () => {
+  const db = await commissioned();
+  await openProductionStage(db, "board", "board");
+  const prepared = await prepareAs(db, APPROVER_1, 1, { decision: { value: "approve" } });
+  const before = await snapshot(db);
+
+  expect(await refusalOf(recordAs(db, prepared.challengeId, APPROVER_1, { clock: () => CLOCK_MS + 300_001 }))).toBe("challenge_expired");
+  expect(await snapshot(db)).toBe(before);
+  expect(await db.get(studioReviewConsumedPath(ACCOUNT, PRODUCTION, prepared.challengeId))).toBeNull();
+ });
+
+ test("a challenge of another actor is refused as not_found and writes nothing", async () => {
+  const db = await commissioned();
+  await openProductionStage(db, "board", "board");
+  const prepared = await prepareAs(db, APPROVER_1, 1, { decision: { value: "approve" } });
+
+  expect(await refusalOf(recordAs(db, prepared.challengeId, APPROVER_2))).toBe("not_found");
+  expect(await db.get(studioReviewConsumedPath(ACCOUNT, PRODUCTION, prepared.challengeId))).toBeNull();
+ });
+
+ test("a verifier that rejects the assertion is refused as invalid_assertion and writes nothing", async () => {
+  const db = await commissioned();
+  await openProductionStage(db, "board", "board");
+  const prepared = await prepareAs(db, APPROVER_1, 1, { decision: { value: "approve" } });
+  const before = await snapshot(db);
+
+  const refused = recordStudioDecision(db, ADDRESS, { challengeId: prepared.challengeId, actor: APPROVER_1, response: { challengeId: prepared.challengeId, credentialId: "credential-not-enrolled" } }, { verifier, clock });
+  expect(await refusalOf(refused)).toBe("invalid_assertion");
+  expect(await snapshot(db)).toBe(before);
+  expect(await db.get(studioReviewConsumedPath(ACCOUNT, PRODUCTION, prepared.challengeId))).toBeNull();
+  expect((await loadStudioReviewState(db, ADDRESS)).versions[0]!.decisions).toEqual([]);
+ });
+
+ test("an item made non-current between prepare and record refuses the whole assertion and writes nothing", async () => {
+  const db = await commissioned();
+  const items = THREE();
+  await openRound(db, items);
+  const prepared = await prepareAs(db, APPROVER_1, 1, { vector: items.map((item) => ({ shotId: item.shotId, decision: "approve" as const })) });
+  await openRound(db, [roundItem("SH03", "2")]);
+  const before = await snapshot(db);
+
+  expect(await refusalOf(recordAs(db, prepared.challengeId, APPROVER_1, { liveBinding: liveOf(items) }))).toBe("version_superseded");
+  expect(await snapshot(db)).toBe(before);
+  const state = await loadStudioReviewState(db, ADDRESS);
+  expect(state.versions[0]!.decisions).toEqual([]);
+  expect(await db.get(studioReviewConsumedPath(ACCOUNT, PRODUCTION, prepared.challengeId))).toBeNull();
+ });
+
+ test("a live binding unequal to an item's refuses the assertion and writes nothing", async () => {
+  const db = await commissioned();
+  const items = THREE();
+  await openRound(db, items);
+  const prepared = await prepareAs(db, APPROVER_1, 1, { vector: items.map((item) => ({ shotId: item.shotId, decision: "approve" as const })) });
+  const moved = new Map(liveOf(items));
+  moved.set("still|shot:SH02", { ...items[1]!.binding, inputDigest: studioDigest("the still's inputs moved") });
+  const before = await snapshot(db);
+
+  expect(await refusalOf(recordAs(db, prepared.challengeId, APPROVER_1, { liveBinding: moved }))).toBe("binding_moved");
+  expect(await snapshot(db)).toBe(before);
+  expect((await loadStudioReviewState(db, ADDRESS)).versions[0]!.decisions).toEqual([]);
+ });
+
+ test("a reject without a reason is refused at prepare, both as a single decision and inside a vector", async () => {
+  const db = await commissioned();
+  await openProductionStage(db, "board", "board");
+  expect(await refusalOf(prepareAs(db, APPROVER_1, 1, { decision: { value: "reject" } }))).toBe("invalid_payload");
+
+  const items = THREE();
+  await openRound(db, items);
+  expect(await refusalOf(prepareAs(db, APPROVER_1, 2, { vector: [{ shotId: "SH01", decision: "reject" }, { shotId: "SH02", decision: "approve" }, { shotId: "SH03", decision: "approve" }] }))).toBe(
+   "invalid_payload",
+  );
+ });
+
+ test("a vector that does not name exactly the round's items is refused at prepare", async () => {
+  const db = await commissioned();
+  await openRound(db, THREE());
+
+  expect(await refusalOf(prepareAs(db, APPROVER_1, 1, { vector: [{ shotId: "SH01", decision: "approve" }, { shotId: "SH02", decision: "approve" }] }))).toBe("invalid_payload");
+  expect(
+   await refusalOf(
+    prepareAs(db, APPROVER_1, 1, {
+     vector: [
+      { shotId: "SH01", decision: "approve" },
+      { shotId: "SH02", decision: "approve" },
+      { shotId: "SH03", decision: "approve" },
+      { shotId: "SH04", decision: "approve" },
+     ],
+    }),
+   ),
+  ).toBe("invalid_payload");
+ });
+
+ test("an outcome on a non-escalation version, and a decision on an escalation, are refused at prepare", async () => {
+  const db = await commissioned();
+  await openProductionStage(db, "board", "board");
+  expect(await refusalOf(prepareAs(db, APPROVER_1, 1, { outcome: { kind: "stop_shot" } }))).toBe("invalid_payload");
+
+  await openStudioReviewVersion(
+   db,
+   ADDRESS,
+   { stage: "escalation", subject: { kind: "shot", shotId: "SH01" }, binding: singleBinding("escalation SH01"), eligibleReviewersByRole: REVIEWERS, viewingDigests: [], workingDocumentsShown: [], openedAtProductionRevision: (await productionOf(db)).revision },
+   { clock },
+  );
+  expect(await refusalOf(prepareAs(db, APPROVER_1, 2, { decision: { value: "approve" } }))).toBe("invalid_payload");
+ });
+
+ test("a decision on a version superseded for its shot is refused at prepare", async () => {
+  const db = await commissioned();
+  await openRound(db, THREE());
+  await openRound(db, [roundItem("SH03", "2")]);
+
+  expect(
+   await refusalOf(
+    prepareAs(db, APPROVER_1, 1, {
+     vector: [
+      { shotId: "SH01", decision: "approve" },
+      { shotId: "SH02", decision: "approve" },
+      { shotId: "SH03", decision: "approve" },
+     ],
+    }),
+   ),
+  ).toBe("version_superseded");
+ });
+
+ test("Escalation: the record carries the outcome and no decision value; the challenge payload is the outcome; no human evidence results", async () => {
+  const db = await commissioned();
+  await openStudioReviewVersion(
+   db,
+   ADDRESS,
+   { stage: "escalation", subject: { kind: "shot", shotId: "SH01" }, binding: singleBinding("escalation SH01"), eligibleReviewersByRole: REVIEWERS, viewingDigests: [], workingDocumentsShown: [], openedAtProductionRevision: (await productionOf(db)).revision },
+   { clock },
+  );
+
+  const prepared = await prepareAs(db, APPROVER_1, 1, { outcome: { kind: "amend_contract" } });
+  expect(prepared.challenge.outcome).toEqual({ kind: "amend_contract" });
+  expect(prepared.challenge.decision).toBeUndefined();
+  const [decision] = await recordAs(db, prepared.challengeId, APPROVER_1);
+
+  expect(decision!.stage).toBe("escalation");
+  expect(decision!.outcome).toEqual({ kind: "amend_contract" });
+  expect(decision!.decision).toBeUndefined();
+  expect(decision!.reason).toBeUndefined();
+  const authority = await authorityOf(db);
+  expect(authority.humanAuthority.reviews).toEqual([]);
+  expect(authority.evidence).toEqual([]);
+ });
+
+ test("a membership revoked after a decision leaves that decision's evidence; later decisions record the later snapshot version", async () => {
+  const db = await commissioned();
+  await openProductionStage(db, "board", "board");
+  const first = await prepareAs(db, APPROVER_1, 1, { decision: { value: "approve" } });
+  await recordAs(db, first.challengeId, APPROVER_1);
+
+  const v1 = await readStudioPolicy(db, ADDRESS);
+  const v2 = {
+   ...structuredClone(v1),
+   version: 2,
+   memberships: v1.memberships.map((membership) =>
+    membership.role === "approver" && membership.principal.kind === "person" && membership.principal.accountId === "rev-approver-1" ? { ...membership, revokedAt: AT } : membership,
+   ),
+  };
+  await amendStudioPolicy(db, { accountId: ACCOUNT, productionId: PRODUCTION, expectedVersion: 1, policy: v2 }, { clock });
+
+  expect(await refusalOf(prepareAs(db, APPROVER_1, 1, { decision: { value: "approve" } }))).toBe("not_found");
+  const second = await prepareAs(db, APPROVER_2, 1, { decision: { value: "approve" } });
+  await recordAs(db, second.challengeId, APPROVER_2);
+
+  const authority = await authorityOf(db);
+  const evidence = Object.fromEntries(authority.evidence.map((item) => [item.reviewerId, item.policyVersion]));
+  expect(evidence).toEqual({ "rev-approver-1": "1", "rev-approver-2": "2" });
+ });
+
+ test("human authority reads review records and the policy only: after a decision it is the same under a different release value, or none", async () => {
+  const db = await commissioned();
+  await openProductionStage(db, "board", "board");
+  const prepared = await prepareAs(db, APPROVER_1, 1, { decision: { value: "approve" } });
+  await recordAs(db, prepared.challengeId, APPROVER_1);
+  const before = await authorityOf(db);
+  expect(before.evidence).toHaveLength(1);
+
+  for (const release of [f1Release(), gateReleaseFor("a different engine release"), null]) {
+   await loadStudioBindingState(db, ADDRESS, release);
+   expect(await authorityOf(db)).toEqual(before);
+  }
+ });
+});
