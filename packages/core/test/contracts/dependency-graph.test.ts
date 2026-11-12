@@ -31,6 +31,7 @@ interface EvidenceNode {
   gate: string;
   instrument: string;
   authority: string;
+  media: string[];
   inputs: InputRef[];
 }
 interface DecisionNode {
@@ -215,7 +216,7 @@ const graphMirror: Mirror = (value, target): MirrorResult => {
     }
     const node = types.get(parsed.type);
     if (!parsed.hash) {
-      if (node === undefined && projections.get(parsed.type)?.source !== "policy") {
+      if (node === undefined && (projections.get(parsed.type)?.source ?? "artifact") === "artifact") {
         failures.push({ field, reason: `type ${parsed.type} is not declared` });
       }
     } else {
@@ -224,7 +225,7 @@ const graphMirror: Mirror = (value, target): MirrorResult => {
       if (projection === undefined) {
         failures.push({ field, reason: `projection ${key} is not declared` });
       } else {
-        if (node === undefined && projection.source !== "policy") failures.push({ field, reason: `type ${parsed.type} is not declared` });
+        if (node === undefined && projection.source === "artifact") failures.push({ field, reason: `type ${parsed.type} is not declared` });
         if (projection.args === "none" && parsed.args !== undefined) failures.push({ field, reason: `${key} takes no arguments` });
         if (projection.args !== "none" && parsed.args === undefined) failures.push({ field, reason: `${key} needs arguments` });
         if (projection.args === "names" && parsed.args !== undefined && !/^[a-z]+(,[a-z]+)*$/.test(parsed.args)) {
@@ -293,6 +294,16 @@ const graphMirror: Mirror = (value, target): MirrorResult => {
   for (const gate of engineGates()) {
     if (!evidenceGates.has(gate)) failures.push({ field: "/evidence", reason: `engine gate ${gate} has no evidence node` });
   }
+  // L17: a human node judges no media, every other node judges at least one, and one instrument id has one media set.
+  const mediaByInstrument = new Map<string, string>();
+  graph.evidence.forEach((evidence, i) => {
+    const media = [...evidence.media].sort().join(",");
+    if (evidence.authority === "human" && evidence.media.length > 0) failures.push({ field: `/evidence/${i}/media`, reason: "a human node judges no media" });
+    if (evidence.authority !== "human" && evidence.media.length === 0) failures.push({ field: `/evidence/${i}/media`, reason: `${evidence.instrument} judges no media` });
+    const earlier = mediaByInstrument.get(evidence.instrument);
+    if (earlier === undefined) mediaByInstrument.set(evidence.instrument, media);
+    else if (earlier !== media) failures.push({ field: `/evidence/${i}/media`, reason: `${evidence.instrument} lists ${media}, an earlier node lists ${earlier}` });
+  });
 
   if (graph.decisions.length !== EXPECTED_DECISIONS.length) {
     failures.push({ field: "/decisions", reason: `${graph.decisions.length} decision nodes, expected ${EXPECTED_DECISIONS.length}` });
@@ -607,6 +618,40 @@ describe("mirror rejections over mutated copies of the committed graph", () => {
       g.evidence = g.evidence.filter((node) => node.gate !== "package");
     });
     expectFailureAt(graph, "/evidence");
+  });
+
+  test("a human node that judges media is rejected at its media", () => {
+    const index = evidenceIndex("greenlight-decision");
+    const graph = mutated((g) => {
+      const node = g.evidence[index];
+      check(node !== undefined, "no greenlight-decision node");
+      node.media = ["document"];
+    });
+    expectFailureAt(graph, `/evidence/${index}/media`);
+  });
+
+  test("a non-human node that judges no media is rejected at its media", () => {
+    const index = evidenceIndex("plan-preflight");
+    const graph = mutated((g) => {
+      const node = g.evidence[index];
+      check(node !== undefined, "no plan-preflight node");
+      node.media = [];
+    });
+    expectFailureAt(graph, `/evidence/${index}/media`);
+  });
+
+  test("an instrument whose nodes list two media sets is rejected at the later node", () => {
+    const later = loadGraph()
+      .evidence.map((node, i) => (node.instrument === "join-review-agent" ? i : -1))
+      .filter((i) => i >= 0)
+      .at(-1);
+    check(later !== undefined, "no join-review-agent node");
+    const graph = mutated((g) => {
+      const node = g.evidence[later];
+      check(node !== undefined, "no later join-review-agent node");
+      node.media = ["audio"];
+    });
+    expectFailureAt(graph, `/evidence/${later}/media`);
   });
 
   test("a decision whose binds differ from the Binds column is rejected", () => {
