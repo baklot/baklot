@@ -696,16 +696,24 @@ async function staleOf(db: StateDatabase, address: StudioAddress, before: Studio
  return stale;
 }
 
+/** The micro-USD a settled operation charges: its actual amount, or for metered list price its provisional amount (actualMicros stays null). */
+function chargedMicrosOf(operation: ProviderOperation): number | null {
+ if (operation.state !== "settled") return null;
+ if (operation.actualMicros !== null) return operation.actualMicros;
+ return operation.accounting?.basis === "metered_list_price" ? operation.accounting.provisionalMicros : null;
+}
+
 async function costOf(db: StateDatabase, address: StudioAddress, operationIds: readonly string[]): Promise<StudioProposalPreview["interpreter"]> {
  const operations = await Promise.all(operationIds.map((id) => db.get<ProviderOperation>(hostedOperationPath(address.accountId, id))));
  const found = operations.filter((operation): operation is ProviderOperation => operation !== null);
- const settled = found.every((operation) => operation.actualMicros !== null);
+ const charged = found.map(chargedMicrosOf);
+ const settled = charged.every((amount) => amount !== null);
  const quoted = quotedCandidatesOf(found[0]);
  return {
   provider: found[0]?.provider ?? null,
   model: found[0]?.model ?? null,
   reservedMaximumMicros: found.reduce((sum, operation) => sum + operation.maximumMicros, 0),
-  settledMicros: settled ? found.reduce((sum, operation) => sum + (operation.actualMicros ?? 0), 0) : null,
+  settledMicros: settled ? charged.reduce<number>((sum, amount) => sum + (amount ?? 0), 0) : null,
   provisional: !settled,
   operationCount: found.length,
   ...(quoted === undefined ? {} : { quotedCandidates: quoted }),

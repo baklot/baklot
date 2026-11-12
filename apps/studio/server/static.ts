@@ -29,7 +29,17 @@ export class StudioBundleError extends Error {
 }
 
 /** The screen paths of the client. Each answers with the shell; the client routes within it. */
-export const STUDIO_CLIENT_PATHS: readonly string[] = ["/", "/signin", "/account/passkey", "/studio", "/studio/new", "/studio/:productionId/pages"];
+export const STUDIO_CLIENT_PATHS: readonly string[] = [
+  "/",
+  "/signin",
+  "/account/passkey",
+  "/account/keys",
+  "/account/limits",
+  "/studio",
+  "/studio/new",
+  "/studio/:productionId/pages",
+  "/studio/:productionId/pages/proposals/:proposalId",
+];
 
 const CONTENT_TYPES: Readonly<Record<string, string>> = {
   ".js": "text/javascript; charset=utf-8",
@@ -59,21 +69,32 @@ export async function loadStudioBundle(directory: string): Promise<StudioBundle>
   return { provenance, files, shell };
 }
 
-/** The routes of the client: each bundled file at its path, and the shell at every screen path. */
-export function studioStaticRoutes(bundle: StudioBundle): StudioRouteModule {
-  const assets: StudioRoute[] = [...bundle.files.values()]
+/** The bundled files at their paths. Any request may read them. */
+export function studioAssetRoutes(bundle: StudioBundle): StudioRouteModule {
+  return [...bundle.files.values()]
     .filter((file) => file.path !== "index.html")
     .map((file) => ({
       method: "GET",
       path: `/${file.path}`,
       handle: (ctx: StudioContext) => ctx.send(200, cacheHeaders(file.contentType), file.bytes),
     }));
-  const shells: StudioRoute[] = STUDIO_CLIENT_PATHS.map((screen) => ({
+}
+
+/**
+ * The shell at every screen path. A screen path is also an API path for some routes (keys, limits), so the shell is served
+ * only to a page load (text/html); an API read of the same path gets the JSON route.
+ */
+export function studioShellRoutes(bundle: StudioBundle): StudioRouteModule {
+  return STUDIO_CLIENT_PATHS.map((screen) => ({
     method: "GET",
     path: screen,
     handle: (ctx: StudioContext) => ctx.send(200, cacheHeaders(bundle.shell.contentType), bundle.shell.bytes),
   }));
-  return [...assets, ...shells];
+}
+
+/** The routes of the client: each bundled file at its path, and the shell at every screen path. */
+export function studioStaticRoutes(bundle: StudioBundle): StudioRouteModule {
+  return [...studioAssetRoutes(bundle), ...studioShellRoutes(bundle)];
 }
 
 function cacheHeaders(contentType: string): Record<string, string> {

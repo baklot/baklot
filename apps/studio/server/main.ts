@@ -8,7 +8,7 @@ import { createStudioServer } from "./app.ts";
 import { readDeployedConfig } from "./config.ts";
 import type { StudioClock, StudioMail, StudioSecretReader, StudioServerDeps, VendorFetch } from "./deps.ts";
 import { STUDIO_DIST_DIR } from "../build.ts";
-import { loadStudioBundle, studioStaticRoutes } from "./static.ts";
+import { loadStudioBundle, studioAssetRoutes, studioShellRoutes } from "./static.ts";
 
 /** The vault master is 32 bytes (L68). */
 const VAULT_MASTER_BYTES = 32;
@@ -58,7 +58,7 @@ export async function startDeployedStudio(env: Readonly<Record<string, string | 
     ...(mail === undefined ? {} : { mail }),
     ...(environment.proof === undefined ? {} : { proof: environment.proof }),
   };
-  const server = createStudioServer(deps, [studioStaticRoutes(bundle)]);
+  const server = createStudioServer(deps, [studioAssetRoutes(bundle)], [studioShellRoutes(bundle)]);
   const bound = await listen(server, environment.config.port, environment.bindHost);
   return {
     server,

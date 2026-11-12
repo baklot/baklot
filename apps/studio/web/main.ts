@@ -2,9 +2,12 @@ import { api, ApiError, type SessionView } from "./api.ts";
 import { h, replaceChildren } from "./dom.ts";
 import { Router, type RouteContext } from "./router.ts";
 import { renderChrome } from "./screens/chrome.ts";
+import { keysScreen } from "./screens/keys.ts";
+import { limitsScreen } from "./screens/limits.ts";
 import { newProductionScreen } from "./screens/new-production.ts";
 import { pagesScreen } from "./screens/pages.ts";
 import { passkeyScreen } from "./screens/passkey.ts";
+import { proposalScreen } from "./screens/proposal.ts";
 import { signInScreen } from "./screens/sign-in.ts";
 import { studioScreen } from "./screens/studio.ts";
 
@@ -23,9 +26,12 @@ const router: Router = new Router(
     { pattern: "/", handle: () => router.navigate("/studio", { replace: true }) },
     { pattern: "/signin", handle: renderSignIn },
     { pattern: "/account/passkey", handle: (context) => guarded(context, renderPasskey) },
+    { pattern: "/account/keys", handle: (context) => guarded(context, (_context, signedIn) => renderKeys(signedIn)) },
+    { pattern: "/account/limits", handle: (context) => guarded(context, (_context, signedIn) => renderLimits(signedIn)) },
     { pattern: "/studio", handle: (context) => guarded(context, renderStudio) },
     { pattern: "/studio/new", handle: (context) => guarded(context, renderNew) },
-    { pattern: "/studio/:productionId/pages", handle: (context) => guarded(context, renderPages) },
+    { pattern: "/studio/:productionId/pages", handle: (context) => guarded(context, (_context, signedIn) => renderPages(context, signedIn)) },
+    { pattern: "/studio/:productionId/pages/proposals/:proposalId", handle: (context) => guarded(context, (_context, signedIn) => renderProposal(context, signedIn)) },
   ],
   renderNotFound,
 );
@@ -112,6 +118,10 @@ function nextPath(context: RouteContext): string {
   return next !== null && next.startsWith("/") && !next.startsWith("//") ? next : "/studio";
 }
 
+function pagesPath(productionId: string): string {
+  return `/studio/${encodeURIComponent(productionId)}/pages`;
+}
+
 async function renderSignIn(context: RouteContext): Promise<void> {
   const current = await currentSession();
   if (current !== null && current !== "unreachable") return router.navigate(nextPath(context), { replace: true });
@@ -131,6 +141,18 @@ async function renderPasskey(_context: RouteContext, signedIn: SessionView): Pro
   show("passkey", "Passkey", [passkeyScreen(signedIn)]);
 }
 
+async function renderKeys(signedIn: SessionView, notice = ""): Promise<void> {
+  const view = await api.keys();
+  drawChrome({ section: "account" });
+  show("keys", "Keys", [keysScreen(view, signedIn, (message) => void renderKeys(signedIn, message).catch(failed), notice)]);
+}
+
+async function renderLimits(signedIn: SessionView, notice = ""): Promise<void> {
+  const view = await api.limits();
+  drawChrome({ section: "account" });
+  show("limits", "Spending limits", [limitsScreen(view, signedIn, (message) => void renderLimits(signedIn, message).catch(failed), notice)]);
+}
+
 async function renderStudio(): Promise<void> {
   const list = await api.home();
   drawChrome({ section: "studio" });
@@ -147,14 +169,27 @@ async function createProduction(title: string, createToken: string): Promise<voi
   const current = await currentSession();
   if (current === null || current === "unreachable") throw new ApiError(401, "unauthenticated", {});
   const created = await api.createProduction(current.csrfToken, title, createToken);
-  router.navigate(`/studio/${encodeURIComponent(created.productionId)}/pages`);
+  router.navigate(pagesPath(created.productionId));
 }
 
-async function renderPages(context: RouteContext): Promise<void> {
+async function renderPages(context: RouteContext, signedIn: SessionView): Promise<void> {
   const productionId = context.params.productionId ?? "";
   const view = await api.pages(productionId);
   drawChrome({ section: "studio", production: { id: productionId, title: view.title, tab: "pages" } });
-  show("pages", `Pages · ${view.title}`, [pagesScreen(view)]);
+  show("pages", `Pages · ${view.title}`, [pagesScreen(view, signedIn, (proposalId) => router.navigate(`${pagesPath(productionId)}/proposals/${encodeURIComponent(proposalId)}`))]);
+}
+
+async function renderProposal(context: RouteContext, signedIn: SessionView): Promise<void> {
+  const productionId = context.params.productionId ?? "";
+  const proposalId = context.params.proposalId ?? "";
+  const [pages, view] = await Promise.all([api.pages(productionId), api.proposal(productionId, proposalId)]);
+  drawChrome({ section: "studio", production: { id: productionId, title: pages.title, tab: "pages" } });
+  show("proposal", `Proposal · ${pages.title}`, [
+    proposalScreen(view, productionId, signedIn, (outcome) => {
+      if (outcome === "accepted") router.navigate(pagesPath(productionId));
+      else void renderProposal(context, signedIn).catch(failed);
+    }),
+  ]);
 }
 
 function renderNotFound(): void {

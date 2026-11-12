@@ -2,7 +2,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { createIsProvenFromRegistry, loadControlsRegistry, type IsProvenPredicate } from "../../../packages/core/src/measurability.ts";
 import type { StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/front-door.ts";
 import type { StudioServerDeps } from "./deps.ts";
-import { CONTENT_SECURITY_POLICY, compileRoutes, dispatchRequest, sendJson, type StudioRouteModule } from "./http.ts";
+import { CONTENT_SECURITY_POLICY, compileRoutes, dispatchRequest, matchRoute, sendJson, type CompiledRoute, type StudioRouteModule } from "./http.ts";
 import { authRoutes } from "./routes/auth.ts";
 import { passkeyRoutes } from "./routes/passkeys.ts";
 import { keysRoutes } from "./routes/keys.ts";
@@ -12,6 +12,7 @@ import { oauthRoutes } from "./routes/oauth.ts";
 import { mcpRoutes } from "./mcp.ts";
 import { operatorProofRoutes } from "./operator-proof.ts";
 import { browserSessionOf } from "./session.ts";
+import { studioChangeInterpreterOf } from "./interpreter.ts";
 
 const healthRoutes: StudioRouteModule = [
   { method: "GET", path: "/healthz", handle: (ctx) => ctx.json(200, { status: "ok" }) },
@@ -36,7 +37,7 @@ export function studioRuntimeOf(deps: StudioServerDeps): StudioRuntime {
       predicate ??= createIsProvenFromRegistry(loadControlsRegistry());
       return predicate(gate, kind, medium);
     },
-    interpreter: null,
+    interpreter: studioChangeInterpreterOf(deps, { maxClockSkewMs: MAX_CLOCK_SKEW_MS }),
   };
 }
 
@@ -55,7 +56,7 @@ export type StudioRequestListener = (req: IncomingMessage, res: ServerResponse) 
  * Builds the request listener. The production table is health, sign-in, passkeys and the studio routes; each reads the
  * session through browserSessionOf, so an account comes from the session and never from the request.
  */
-export function createStudioRequestListener(deps: StudioServerDeps, extraModules: readonly StudioRouteModule[] = []): StudioRequestListener {
+export function createStudioRequestListener(deps: StudioServerDeps, extraModules: readonly StudioRouteModule[] = [], shellModules: readonly StudioRouteModule[] = []): StudioRequestListener {
   const runtime = studioRuntimeOf(deps);
   const production: readonly StudioRouteModule[] = [
     healthRoutes,
@@ -69,12 +70,13 @@ export function createStudioRequestListener(deps: StudioServerDeps, extraModules
     operatorProofRoutes(deps.proof),
   ];
   const compiled = compileRoutes([...withoutReplaced(production, extraModules), ...extraModules]);
+  const shells = compileRoutes(shellModules);
   return (req, res) => {
     res.setHeader("content-security-policy", CONTENT_SECURITY_POLICY);
     res.setHeader("x-content-type-options", "nosniff");
     res.setHeader("referrer-policy", "no-referrer");
     res.setHeader("x-studio-revision", deps.config.sourceRevision);
-    dispatchRequest(req, res, deps, compiled).catch(() => {
+    dispatchRequest(req, res, deps, isShellNavigation(req, shells) ? shells : compiled).catch(() => {
       if (res.headersSent) {
         res.end();
         return;
@@ -84,9 +86,15 @@ export function createStudioRequestListener(deps: StudioServerDeps, extraModules
   };
 }
 
+/** A page load (text/html) of a screen path a shell answers. Every other request, API reads included, keeps the production table. */
+function isShellNavigation(req: IncomingMessage, shells: readonly CompiledRoute[]): boolean {
+  if (req.method !== "GET" || !String(req.headers.accept ?? "").includes("text/html")) return false;
+  return matchRoute(shells, "GET", new URL(req.url ?? "/", "http://localhost").pathname).kind === "route";
+}
+
 /** The studio HTTP server. The caller listens; this never binds an address. */
-export function createStudioServer(deps: StudioServerDeps, extraModules: readonly StudioRouteModule[] = []): Server {
+export function createStudioServer(deps: StudioServerDeps, extraModules: readonly StudioRouteModule[] = [], shellModules: readonly StudioRouteModule[] = []): Server {
   const server = createServer();
-  server.on("request", createStudioRequestListener(deps, extraModules));
+  server.on("request", createStudioRequestListener(deps, extraModules, shellModules));
   return server;
 }

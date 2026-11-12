@@ -1,16 +1,19 @@
 import type { StudioPagesView } from "../../../../packages/pipeline/src/hosted/studio/views.ts";
-import { h, timeElement } from "../dom.ts";
+import { api, type ChangeReply, type SessionView } from "../api.ts";
+import { h, replaceChildren, timeElement } from "../dom.ts";
+import { changeRefusal } from "../refusals.ts";
 import { flag, gateSection, stamp } from "./parts.ts";
 
 /**
- * Screen 7, pages, read-only in M1. The artifact comes first with its revision and the Change control beside it, so
- * both are in the first viewport at 1440x900. A line from the script is text: any markup in it is shown as written.
+ * Screen 7, pages. The artifact comes first with its revision and the Change control beside it, so both are in the first
+ * viewport at 1440x900. A line from the script is text: any markup in it is shown as written. A change is requested here
+ * and opens its proposal (screen 8); a held request shows its hold beside the control, and writes nothing.
  */
-export function pagesScreen(view: StudioPagesView): HTMLElement {
+export function pagesScreen(view: StudioPagesView, session: SessionView, openProposal: (proposalId: string) => void): HTMLElement {
   return h(
     "div",
     { class: "pages" },
-    h("div", { class: "work" }, artifact(view), changeControl(view)),
+    h("div", { class: "work" }, artifact(view), changeControl(view, session, openProposal)),
     intent(view),
   );
 }
@@ -47,26 +50,53 @@ function artifact(view: StudioPagesView): HTMLElement {
   );
 }
 
-/** The Change control. In M1 no interpreter is wired, so it is drawn disabled, with the hold and its link. */
-function changeControl(view: StudioPagesView): HTMLElement {
-  const hold = view.change.hold ?? "No interpreter is available for this account yet.";
-  return h(
+/** The Change control (L80): a request field and its button when a change can be requested; otherwise the hold and its link. */
+function changeControl(view: StudioPagesView, session: SessionView, openProposal: (proposalId: string) => void): HTMLElement {
+  const { change } = view;
+  const offText = h("p", { id: "change-off", role: "status" }, change.hold ?? "");
+  const text = h("textarea", { id: "change-text", name: "text", rows: 2, disabled: !change.available, "aria-describedby": "change-off" });
+  const submit = h("button", { type: "submit", class: "primary", disabled: !change.available, "data-primary": true }, "Change");
+  const link = change.link === null ? null : h("a", { class: "button", href: change.link }, change.link === "/account/keys" ? "Save a key" : "Set limits");
+  const form = h(
     "form",
-    { class: "change unavailable", "data-change-control": true, "aria-labelledby": "change-label" },
+    { class: change.available ? "change" : "change unavailable", "data-change-control": true, "aria-labelledby": "change-label", novalidate: true },
     h("label", { id: "change-label", for: "change-text" }, "Describe the change"),
-    h(
-      "div",
-      { class: "change-entry" },
-      h("textarea", { id: "change-text", name: "text", rows: 2, disabled: true, "aria-describedby": "change-off" }),
-      h("button", { type: "submit", class: "primary", disabled: true, "data-primary": true }, "Change"),
-    ),
-    h(
-      "div",
-      { class: "off" },
-      h("p", { id: "change-off" }, hold),
-      h("a", { class: "button", href: "/account/keys" }, "Save a key"),
-    ),
+    h("div", { class: "change-entry" }, text, submit),
+    h("div", { class: "off" }, offText, link),
   );
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    if (change.available) void requestChange(view, session, text, submit, offText, openProposal);
+  });
+  return form;
+}
+
+async function requestChange(
+  view: StudioPagesView,
+  session: SessionView,
+  text: HTMLTextAreaElement,
+  submit: HTMLButtonElement,
+  offText: HTMLElement,
+  openProposal: (proposalId: string) => void,
+): Promise<void> {
+  const request = text.value.trim();
+  if (request === "") {
+    offText.textContent = "Describe the change first.";
+    return;
+  }
+  submit.disabled = true;
+  try {
+    const reply: ChangeReply = await api.requestChange(session.csrfToken, view.productionId, { artifactId: view.artifact.artifactId, baseRevision: view.artifact.revision, text: request });
+    if (reply.kind === "proposal") {
+      openProposal(reply.proposalId);
+      return;
+    }
+    replaceChildren(offText, h("span", { class: "code" }, reply.reason), " ", reply.detail);
+  } catch (error) {
+    offText.textContent = changeRefusal(error);
+  } finally {
+    submit.disabled = false;
+  }
 }
 
 function intent(view: StudioPagesView): HTMLElement {

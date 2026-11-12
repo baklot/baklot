@@ -45,6 +45,35 @@ export async function createPasskey(options: CreationOptionsJSON): Promise<Recor
   };
 }
 
+/**
+ * Runs the browser's assertion ceremony over the server's challenge (L71): a key save or removal, or a limits change, is
+ * confirmed by the owner's passkey with user verification. Returns the JSON the server verifies.
+ */
+export async function signWithPasskey(challenge: string): Promise<Record<string, unknown>> {
+  if (!("credentials" in navigator) || navigator.credentials === undefined) throw new PasskeyCancelled();
+  let credential: Credential | null;
+  try {
+    credential = await navigator.credentials.get({ publicKey: { challenge: fromBase64Url(challenge), userVerification: "required", timeout: 300_000 } });
+  } catch {
+    throw new PasskeyCancelled();
+  }
+  if (!(credential instanceof PublicKeyCredential)) throw new PasskeyCancelled();
+  const response = credential.response as AuthenticatorAssertionResponse;
+  return {
+    id: credential.id,
+    rawId: toBase64Url(credential.rawId),
+    type: credential.type,
+    authenticatorAttachment: credential.authenticatorAttachment ?? undefined,
+    clientExtensionResults: credential.getClientExtensionResults(),
+    response: {
+      clientDataJSON: toBase64Url(response.clientDataJSON),
+      authenticatorData: toBase64Url(response.authenticatorData),
+      signature: toBase64Url(response.signature),
+      userHandle: response.userHandle === null ? undefined : toBase64Url(response.userHandle),
+    },
+  };
+}
+
 export function fromBase64Url(value: string): ArrayBuffer {
   const padded = value.replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(value.length / 4) * 4, "=");
   const binary = atob(padded);

@@ -1,4 +1,4 @@
-import type { StudioHomeList, StudioNewView, StudioPagesView } from "../../../packages/pipeline/src/hosted/studio/views.ts";
+import type { StudioHomeList, StudioKeysView, StudioLimitsView, StudioNewView, StudioPagesView, StudioProposalView } from "../../../packages/pipeline/src/hosted/studio/views.ts";
 
 /** The session the server reports to the page. `csrfToken` is the value of the x-csrf-token header on every write (L69). */
 export interface SessionView {
@@ -22,6 +22,31 @@ export class ApiError extends Error {
   }
 }
 
+/** A prepared passkey step for a key save or removal: the id to post back and the WebAuthn challenge the browser signs. */
+export interface PasskeyStepView {
+  readonly stepId: string;
+  readonly webAuthnChallenge: string;
+}
+
+/** The four values of the limits form, in micro-USD (E9's one act with four targets). */
+export interface LimitsForm {
+  readonly productionId: string;
+  readonly accountBudgetMicros: number;
+  readonly productionBudgetMicros: number;
+  readonly pagesBudgetMicros: number;
+  readonly changeInterpretationCapMicroUsd: number;
+}
+
+/** The answer to a change request: a proposal to read, or a hold with its reason and detail (writes no proposal). */
+export type ChangeReply = { readonly kind: "proposal"; readonly proposalId: string } | { readonly kind: "held"; readonly reason: string; readonly detail: string };
+
+/**
+ * The keys and limits views the server computes. They sit under /api/studio: the same paths as the screens (section 7)
+ * would be a second GET route on a shell path, and the server refuses a duplicate route at start.
+ */
+const KEYS_PATH = "/api/studio/account/keys";
+const LIMITS_PATH = "/api/studio/account/limits";
+
 /** The calls the page makes to the server. Every write passes the CSRF token the session reported (L69). */
 export const api = {
   session: () => getJson<SessionView>("/auth/session"),
@@ -34,7 +59,26 @@ export const api = {
   newView: () => getJson<StudioNewView>("/api/studio/new"),
   createProduction: (csrfToken: string, title: string, createToken: string) => postJson<{ productionId: string }>("/api/studio/productions", { title, createToken }, csrfToken),
   pages: (productionId: string) => getJson<StudioPagesView>(`/api/studio/productions/${encodeURIComponent(productionId)}/pages`),
+  keys: () => getJson<StudioKeysView>(KEYS_PATH),
+  keySaveOptions: (csrfToken: string, provider: string, keyDigest: string) => postJson<PasskeyStepView>("/account/keys/save/options", { provider, keyDigest }, csrfToken),
+  keySave: (csrfToken: string, provider: string, key: string, stepId: string, response: unknown) => postJson<{ provider: string; revision: number }>("/account/keys/save", { provider, key, stepId, response }, csrfToken),
+  keyRemoveOptions: (csrfToken: string, provider: string) => postJson<PasskeyStepView>("/account/keys/remove/options", { provider }, csrfToken),
+  keyRemove: (csrfToken: string, provider: string, stepId: string, response: unknown) => postJson<{ provider: string; revision: number }>("/account/keys/remove", { provider, stepId, response }, csrfToken),
+  limits: () => getJson<StudioLimitsView>(LIMITS_PATH),
+  limitsOptions: (csrfToken: string, form: LimitsForm) => postJson<{ challengeId: string; webAuthnChallenge: string }>("/account/limits/options", form, csrfToken),
+  limitsSave: (csrfToken: string, challengeId: string, response: unknown) => postJson<unknown>("/account/limits", { challengeId, response }, csrfToken),
+  requestChange: (csrfToken: string, productionId: string, change: { readonly artifactId: string; readonly baseRevision: number; readonly text: string }) =>
+    postJson<ChangeReply>(`/api/studio/productions/${encodeURIComponent(productionId)}/changes`, change, csrfToken),
+  proposal: (productionId: string, proposalId: string) => getJson<StudioProposalView>(proposalPath(productionId, proposalId)),
+  acceptProposal: (csrfToken: string, productionId: string, proposalId: string, readingId: string | undefined) =>
+    postJson<unknown>(`${proposalPath(productionId, proposalId)}/accept`, readingId === undefined ? {} : { readingId }, csrfToken),
+  rejectProposal: (csrfToken: string, productionId: string, proposalId: string, reason: string | undefined) =>
+    postJson<unknown>(`${proposalPath(productionId, proposalId)}/reject`, reason === undefined ? {} : { reason }, csrfToken),
 };
+
+function proposalPath(productionId: string, proposalId: string): string {
+  return `/api/studio/productions/${encodeURIComponent(productionId)}/proposals/${encodeURIComponent(proposalId)}`;
+}
 
 async function getJson<T>(path: string): Promise<T> {
   const response = await fetch(path, { headers: { accept: "application/json" }, credentials: "same-origin" });
@@ -50,10 +94,13 @@ async function postJson<T>(path: string, body: unknown, csrfToken?: string): Pro
 
 async function answer<T>(response: Response): Promise<T> {
   const parsed = await response.json().catch(() => null);
-  const body: Readonly<Record<string, unknown>> = typeof parsed === "object" && parsed !== null && !Array.isArray(parsed) ? parsed : {};
+  const isObject = typeof parsed === "object" && parsed !== null && !Array.isArray(parsed);
   if (!response.ok) {
+    const body: Readonly<Record<string, unknown>> = isObject ? parsed : {};
     const code = typeof body.error === "string" ? body.error : "request_failed";
     throw new ApiError(response.status, code, body);
   }
-  return body as T;
+  // A success that is not JSON is a page, not an answer: the path is shadowed by a screen route.
+  if (!isObject) throw new ApiError(response.status, "not_json", {});
+  return parsed as T;
 }
