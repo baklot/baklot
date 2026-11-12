@@ -12,7 +12,7 @@
       "dropped": [],
       "rejects": {
         "layer": "schema",
-        "instancePath": "/fields/172",
+        "instancePath": "/fields/170",
         "keyword": "required"
       }
     },
@@ -42,7 +42,7 @@
       "dropped": [],
       "rejects": {
         "layer": "mirror",
-        "field": "fields[163].from[0].document"
+        "field": "fields[161].from[0].document"
       }
     },
     "invalid-path-not-in-schema.json": {
@@ -56,7 +56,7 @@
       "dropped": [],
       "rejects": {
         "layer": "mirror",
-        "field": "fields[163].from[0].path"
+        "field": "fields[161].from[0].path"
       }
     },
     "invalid-open-row-without-finding.json": {
@@ -65,12 +65,12 @@
         "contracts/studio/plan-compile-map.json"
       ],
       "assumptions": [
-        "Single minimal change to the committed compile map: Removes the open finding for /rubricVersion, so an open row carries no finding."
+        "Single minimal change to the committed compile map: Empties the source of /brief, so a row has no source, no constant derivation and no finding."
       ],
       "dropped": [],
       "rejects": {
         "layer": "mirror",
-        "field": "fields[50]"
+        "field": "fields[1]"
       }
     }
   }

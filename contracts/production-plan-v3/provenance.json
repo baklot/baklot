@@ -19,7 +19,8 @@
         "generator.provider, generator.model, generator.negativePrompt, generator.seed and generator.settings: the generator is dropped (SD1).",
         "shots[0].prohibited: empty in v2, so no plan prohibition is created.",
         "readout: absent in v2 and retired in v3.",
-        "shots[0].generator.elements: absent in v2."
+        "shots[0].generator.elements: absent in v2.",
+        "rubricVersion and rubricPack: plan v3 has no rubric fields (Q1 A). A studio gate binds its rubric per gate from the policy snapshot (02 section 8.1), so the v2 pair has no v3 home."
       ]
     },
     "valid-feature-coverage.json": {

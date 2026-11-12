@@ -13,12 +13,7 @@
     },
     {
       "plan": "/brief",
-      "from": [
-        {
-          "document": "brief",
-          "path": "/purpose"
-        }
-      ],
+      "from": [],
       "rule": "copy"
     },
     {
@@ -387,7 +382,8 @@
           "path": "/lines/*/id"
         }
       ],
-      "rule": "copy"
+      "rule": "copy",
+      "derivation": "the id of the script line whose id equals the lineId of a narration voice-direction line, joined by lineId in script line order (L7); a voice-direction line naming no script line is a compile failure"
     },
     {
       "plan": "/narration/*/kind",
@@ -397,15 +393,45 @@
     },
     {
       "plan": "/narration/*/placement/offsetFrames",
-      "from": [],
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/narration"
+        },
+        {
+          "document": "script",
+          "path": "/lines/*/beatId"
+        },
+        {
+          "document": "beats",
+          "path": "/beats"
+        },
+        {
+          "document": "constraints",
+          "path": "/timebase/fps"
+        }
+      ],
       "rule": "derive",
-      "derivation": "open: no source is decided yet; see findings"
+      "derivation": "Math.round(offsetMs * fps / 1000) for the offsetMs of the narration.start boundary that places the line, where fps is the timebase fps; 0 when that boundary is programStart (Q2 A)"
     },
     {
       "plan": "/narration/*/placement/shotId",
-      "from": [],
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/narration"
+        },
+        {
+          "document": "script",
+          "path": "/lines/*/beatId"
+        },
+        {
+          "document": "beats",
+          "path": "/beats"
+        }
+      ],
       "rule": "derive",
-      "derivation": "open: no source is decided yet; see findings"
+      "derivation": "the shot whose narration.start is the beat of the line's script line with anchor start, or the shot whose narration.start is programStart when that beat is the first beat by beats order (Q2 A); a narration line placed on no shot, or on two, is a failure"
     },
     {
       "plan": "/narration/*/speakerId",
@@ -415,7 +441,8 @@
           "path": "/lines/*/speakerId"
         }
       ],
-      "rule": "copy"
+      "rule": "copy",
+      "derivation": "the speakerId of a narration voice-direction line, which names a cast member with role narrator; lines voiced by a character are dialogue, not narration; each line is joined to its script line by lineId (L7)"
     },
     {
       "plan": "/narration/*/text",
@@ -425,7 +452,8 @@
           "path": "/lines/*/text"
         }
       ],
-      "rule": "copy"
+      "rule": "copy",
+      "derivation": "the text of the script line whose id equals the lineId of a narration voice-direction line, joined by lineId (L7)"
     },
     {
       "plan": "/passages/*/construction",
@@ -602,18 +630,6 @@
       "rule": "copy"
     },
     {
-      "plan": "/rubricPack",
-      "from": [],
-      "rule": "derive",
-      "derivation": "open: no source is decided yet; see findings"
-    },
-    {
-      "plan": "/rubricVersion",
-      "from": [],
-      "rule": "derive",
-      "derivation": "open: no source is decided yet; see findings"
-    },
-    {
       "plan": "/schemaVersion",
       "from": [],
       "rule": "derive",
@@ -644,11 +660,11 @@
       "from": [
         {
           "document": "canon",
-          "path": ""
+          "path": "/entries/*"
         }
       ],
       "rule": "derive",
-      "derivation": "the digest of the canon document the key resolves in (SD3)"
+      "derivation": "the digest of the canon entry the key names, not of the canon document: a shot binds the digests of the entries in its canonRefs (03 section 9 Phase 3, L6); a key naming no canon entry is a failure"
     },
     {
       "plan": "/shots/*/canonRefs/*/key",
@@ -1182,9 +1198,26 @@
     },
     {
       "plan": "/shots/*/narrationCueId",
-      "from": [],
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/narration"
+        },
+        {
+          "document": "script",
+          "path": "/lines/*/beatId"
+        },
+        {
+          "document": "beats",
+          "path": "/beats"
+        },
+        {
+          "document": "constraints",
+          "path": "/timebase/fps"
+        }
+      ],
       "rule": "derive",
-      "derivation": "open: no source is decided yet; see findings"
+      "derivation": "the id of the narration cue placed on this shot (its placement shotId equals this shot id) with the lowest offsetFrames, ties broken by script line order; null when no cue is placed on the shot (Q2 A)"
     },
     {
       "plan": "/shots/*/narrativePurpose",
