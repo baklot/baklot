@@ -7,8 +7,8 @@
  * M1 reads productions whose intent has not started. From M3 the intent gates are read from the run and the evaluation, on the
  * live binding only: each gate's status, its checks, the instruments the form does not require, and the plan gate's agent row.
  * M2 adds the Change availability on the pages view, the keys and limits views and the proposal view. M3 adds the connected
- * agents view. M4 adds the greenlight. Each addition is a new field or a new view, never a change to a field an earlier
- * milestone names; the one widening is the gate status, which before intent started was always `not_started`.
+ * agents view. M4 adds the greenlight screen and the greenlight row, read from the evaluation on the live binding. Each addition is a new field or a new view, never a change to a field an earlier
+ * milestone names; the widenings are the gate status and the greenlight row's status, which before intent started were always `not_started`.
  */
 import { hostedAccountKey, hostedActionPath, hostedProductionPath, type Action, type Json, type Production, type StateDatabase } from "../production-state.ts";
 import { readStudioArtifact, type StudioArtifactRead } from "./artifact-store.ts";
@@ -16,7 +16,8 @@ import { INTENT_UNIT, studioDigest, type StudioGateActionPayload, type StudioGat
 import { outstandingStudioActions, readStudioPlanPointer, type StudioAddress } from "./controller-core.ts";
 import { isStudioState } from "./kind.ts";
 import { STUDIO_STARTER } from "./starter.ts";
-import type { Principal } from "../../../../core/src/studio/common.ts";
+import type { Principal, Role } from "../../../../core/src/studio/common.ts";
+import type { StudioReviewDecision } from "../../../../core/src/studio/review.ts";
 import type { ChangeProposal } from "../../../../core/src/studio/change-proposal.ts";
 import { operationCapFor, validateOperationClassSettings, type OperationClassSettings } from "../../../../core/src/operation-class-settings.ts";
 import { BudgetRepository, type Budget } from "../budget-state.ts";
@@ -28,6 +29,9 @@ import { readStudioProductionView, unitViewOf, type StudioProductionView } from 
 import { studioGateBinding } from "./graph.ts";
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
 import type { WorkflowBinding, WorkflowGraphView, WorkflowStatus } from "../workflow-graph.ts";
+import { readStudioGreenlightView } from "./greenlight.ts";
+import { readStudioPolicy } from "./production.ts";
+import { loadStudioReviewState, studioCurrentVersion, studioEligibility } from "./review.ts";
 
 /** `format` of a production's title record at `<production>/title/current`. */
 export const STUDIO_TITLE_FORMAT = "studio-title-v1";
@@ -144,12 +148,92 @@ export interface StudioAgentsView {
  readonly agents: readonly StudioAgentView[];
 }
 
-/** The greenlight row of a production. M1 cannot open a review, so it is always not decided. */
+/** The greenlight row (screens 5 and 7). Its status is the evaluation's, read on the live binding (L98), never the run's gates map. */
 export interface StudioGreenlightRow {
- /** The greenlight's status. */
- readonly status: "not_decided";
- /** Who decided. Null while not decided. */
- readonly decidedBy: null;
+ /** The greenlight gate's status in the evaluation, or `not_started` before intent starts. */
+ readonly status: StudioGateStatus;
+ /** The reason code for the status. */
+ readonly reason: string;
+ /** Who decided, once the greenlight is passed or rejected: `you` for the reader, otherwise `a person`. Null otherwise; `a person` when the list has no reader. */
+ readonly decidedBy: "you" | "a person" | null;
+}
+
+/** The state the greenlight screen shows: waiting for a decision, decided, or voided by a later change to the plan or script. */
+export type StudioGreenlightState = "waiting" | "decided" | "voided";
+
+/** The board card (screen 11): the shot set as text, its clauses, its frame count and its line. */
+export interface StudioGreenlightCard {
+ /** The shot's id. */
+ readonly shotId: string;
+ /** The shot's label: its type, its source and its visual status, as one phrase. */
+ readonly shotLabel: string;
+ /** The shot's exact frame count. */
+ readonly frames: number;
+ /** The clauses the frame must show, verbatim, in the contract's order. */
+ readonly requiredVisible: readonly string[];
+ /** True when the shot prohibits generated imagery: the card reads "Text-only: generated imagery is prohibited". */
+ readonly textOnly: boolean;
+ /** The line the shot carries: its id, its beat id and its text. */
+ readonly line: { readonly id: string; readonly beatId: string; readonly text: string };
+}
+
+/** A working document the greenlight screen shows, by artifact id and revision. */
+export interface StudioShownDocument {
+ readonly artifactId: string;
+ readonly revision: number;
+}
+
+/** The decision on the current board version, as the greenlight screen shows it. */
+export interface StudioGreenlightDecisionView {
+ /** Approve, or reject with its reason. */
+ readonly decision: "approve" | "reject";
+ /** The reject reason, or null for an approve. */
+ readonly reason: string | null;
+ /** `you` when the reader made the decision, otherwise `a person`. */
+ readonly decidedBy: "you" | "a person";
+ /** When the decision was recorded, as an ISO timestamp. */
+ readonly decidedAt: string;
+ /** The passkey credential that signed the decision. */
+ readonly credentialId: string;
+ /** The review challenge the decision answers. */
+ readonly challengeId: string;
+}
+
+/** Whether the reader may decide the greenlight, and in which board role. */
+export interface StudioDeciderView {
+ readonly mayDecide: boolean;
+ /** The reader's board role, or null when the reader may not decide. */
+ readonly role: Role | null;
+}
+
+/** The greenlight screen (screen 11), for a signed-in person. Read from the gates, the board card and the review records; writes nothing. */
+export interface StudioGreenlightScreen {
+ readonly productionId: string;
+ readonly title: string;
+ /** `waiting`: no decision on the live binding yet. `decided`: passed or rejected on it. `voided`: a later change moved the binding after a decision. */
+ readonly state: StudioGreenlightState;
+ /** The reason code the greenlight gate reads with, as the evaluation gives it. */
+ readonly reason: string;
+ /** The current plan revision, or null when no plan exists yet. */
+ readonly planRevision: number | null;
+ /** The plan gate, with its checks and agent row. */
+ readonly plan: StudioGateView;
+ /** The board gate, with its checks. */
+ readonly board: StudioGateView;
+ /** The board card. */
+ readonly card: StudioGreenlightCard;
+ /** The working documents the card reads from. */
+ readonly documents: readonly StudioShownDocument[];
+ /** Whether the reader may decide. */
+ readonly decider: StudioDeciderView;
+ /** Whether a passkey decision may be prepared: the plan and board gates each have evidence on their live bindings. */
+ readonly ready: boolean;
+ /** Why a decision may not be prepared yet; empty when ready. */
+ readonly notReady: readonly string[];
+ /** The viewing digest the person posts back with the prepare request, or null while not ready. */
+ readonly viewDigest: string | null;
+ /** The decision on the current board version, or null while waiting or voided. */
+ readonly decision: StudioGreenlightDecisionView | null;
 }
 
 /** One row of the studio home list (screen 5). */
@@ -328,7 +412,7 @@ export async function readStudioHomeItem(db: StateDatabase, address: StudioAddre
   planRevision: core.planRevision,
   planGate: intent.planGate,
   boardGate: intent.boardGate,
-  greenlight: notDecided(),
+  greenlight: intent.greenlight,
  };
 }
 
@@ -350,7 +434,7 @@ export async function readStudioPagesView(
 ): Promise<StudioPagesView> {
  if (person.accountId !== address.accountId) throw new StudioViewRefused("not_found", "studio production not found");
  const core = await readCore(db, address);
- const intent = await readIntent(db, address, options.reads);
+ const intent = await readIntent(db, address, options.reads, person);
  const script = objectOf(core.script.content, "script content");
  const scene = sceneOf(script, STUDIO_STARTER.sceneId);
  const line = lineOf(script, STUDIO_STARTER.beatId);
@@ -376,7 +460,7 @@ export async function readStudioPagesView(
    planGate: intent.planGate,
    boardGate: intent.boardGate,
    boardText: { shotId: STUDIO_STARTER.shotId, textOnly: generatedImageryProhibited(objectOf(shot.content, "shot contract")) },
-   greenlight: notDecided(),
+   greenlight: intent.greenlight,
   },
   outstanding: { count: outstanding.length },
  };
@@ -438,14 +522,15 @@ interface GateRead {
  readonly agentGrants: readonly StudioAgentGrant[];
 }
 
-/** Both intent gates of a production. */
+/** The intent gates of a production: the plan and board gates, and the greenlight row. */
 interface StudioIntentGates {
  readonly planGate: StudioGateView;
  readonly boardGate: StudioGateView;
+ readonly greenlight: StudioGreenlightRow;
 }
 
-/** The two intent gates. Before intent starts both read `not_started`; after, each reads from the run and the evaluation. */
-async function readIntent(db: StateDatabase, address: StudioAddress, reads: StudioReads): Promise<StudioIntentGates> {
+/** The intent gates. Before intent starts all read `not_started`; after, each reads from the run and the evaluation on the live binding. */
+async function readIntent(db: StateDatabase, address: StudioAddress, reads: StudioReads, viewer: StudioPerson | null = null): Promise<StudioIntentGates> {
  const plan = await readStudioPlanPointer(db, address);
  const planRevision = plan === null ? null : plan.revision;
  const view = await readStudioProductionView(db, address, reads.release);
@@ -453,10 +538,15 @@ async function readIntent(db: StateDatabase, address: StudioAddress, reads: Stud
   return {
    planGate: { gate: "plan", status: "not_started", reason: "intent_not_started", planRevision, checks: [], notRequired: [], agent: null },
    boardGate: { gate: "board", status: "not_started", reason: "intent_not_started", planRevision, checks: [], notRequired: [], agent: null },
+   greenlight: { status: "not_started", reason: "intent_not_started", decidedBy: null },
   };
  }
  const read: GateRead = { view, run: view.run, graph: view.evaluation.graph, planRevision, agentGrants: reads.agentGrants };
- return { planGate: await gateViewOf(db, address, read, "plan"), boardGate: await gateViewOf(db, address, read, "board") };
+ return {
+  planGate: await gateViewOf(db, address, read, "plan"),
+  boardGate: await gateViewOf(db, address, read, "board"),
+  greenlight: await greenlightRowOf(db, address, read.graph, viewer),
+ };
 }
 
 /** One intent gate: its status from the evaluation, its checks and not-required rows from the newest instrument evidence on the live binding, and the plan gate's agent row. */
@@ -490,7 +580,7 @@ async function agentRowOf(db: StateDatabase, address: StudioAddress, read: GateR
 }
 
 /** A gate's status and reason in the evaluation's graph. */
-function gateNodeOf(graph: WorkflowGraphView, gate: "plan" | "board"): { readonly status: WorkflowStatus; readonly reason: string } {
+function gateNodeOf(graph: WorkflowGraphView, gate: "plan" | "board" | "greenlight"): { readonly status: WorkflowStatus; readonly reason: string } {
  const node = unitViewOf(graph, INTENT_UNIT.id)?.gates.find((item) => item.id === gate);
  if (node === undefined) throw new Error(`the evaluation holds no ${gate} gate on the intent unit`);
  return { status: node.status, reason: node.reason };
@@ -513,8 +603,86 @@ async function finishedOn(db: StateDatabase, accountId: string, run: StudioRunVa
  return { payload: action.payload as unknown as StudioGateActionPayload, outcome: action.result as unknown as StudioGateOutcome };
 }
 
-function notDecided(): StudioGreenlightRow {
- return { status: "not_decided", decidedBy: null };
+/** The newest decision on the board version current for the production, or null when none is. Read from the review records only. */
+async function currentGreenlightDecision(db: StateDatabase, address: StudioAddress): Promise<StudioReviewDecision | null> {
+ const current = studioCurrentVersion(await loadStudioReviewState(db, address), "board", { kind: "production" });
+ if (current === null) return null;
+ let newest: StudioReviewDecision | null = null;
+ for (const decision of current.decisions) {
+  if (decision.decision === undefined) continue;
+  if (newest === null || decision.committedSequence > newest.committedSequence) newest = decision;
+ }
+ return newest;
+}
+
+/** The greenlight row: the greenlight gate's status in the evaluation, and who decided when it is passed or rejected. */
+async function greenlightRowOf(db: StateDatabase, address: StudioAddress, graph: WorkflowGraphView, viewer: StudioPerson | null): Promise<StudioGreenlightRow> {
+ const node = gateNodeOf(graph, "greenlight");
+ const decided = node.status === "passed" || node.status === "failed" ? await currentGreenlightDecision(db, address) : null;
+ return { status: node.status, reason: node.reason, decidedBy: decided === null ? null : viewer === null ? "a person" : byOf(decided.actor, viewer) };
+}
+
+/** The decision view of one recorded decision, as the reader sees it. */
+function greenlightDecisionViewOf(decision: StudioReviewDecision, viewer: StudioPerson): StudioGreenlightDecisionView {
+ const rejected = decision.decision === "reject";
+ return {
+  decision: rejected ? "reject" : "approve",
+  reason: rejected ? (decision.reason ?? null) : null,
+  decidedBy: byOf(decision.actor, viewer),
+  decidedAt: decision.createdAt,
+  credentialId: decision.credentialId,
+  challengeId: decision.challengeId,
+ };
+}
+
+/** The board card and the documents it reads from: the shot contract's text, its clauses, its frame count and the line. */
+async function greenlightCardOf(db: StateDatabase, address: StudioAddress, core: StudioCore): Promise<{ readonly card: StudioGreenlightCard; readonly documents: readonly StudioShownDocument[] }> {
+ const shot = await readStudioArtifact(db, { accountId: address.accountId, productionId: address.productionId, artifactId: shotArtifactId() });
+ if (shot === null || shot.content === null) throw new Error("the starter's shot contract is missing");
+ const contract = objectOf(shot.content, "shot contract");
+ const script = objectOf(core.script.content, "script content");
+ return {
+  card: {
+   shotId: STUDIO_STARTER.shotId,
+   shotLabel: shotLabelOf(contract),
+   frames: countOf(contract.targetFrames, "targetFrames"),
+   requiredVisible: listOf(contract.requiredVisible, "requiredVisible").map((clause) => textOf(clause, "requiredVisible clause")),
+   textOnly: generatedImageryProhibited(contract),
+   line: lineOf(script, STUDIO_STARTER.beatId),
+  },
+  documents: [
+   { artifactId: SCRIPT_ARTIFACT, revision: core.script.pointer.revision },
+   { artifactId: shotArtifactId(), revision: shot.pointer.revision },
+  ],
+ };
+}
+
+/** The greenlight screen (screen 11) for a signed-in person of the production's account. Reads only: nothing is written. */
+export async function readStudioGreenlightScreen(db: StateDatabase, address: StudioAddress, person: StudioPerson, reads: StudioReads): Promise<StudioGreenlightScreen> {
+ if (person.accountId !== address.accountId) throw new StudioViewRefused("not_found", "studio production not found");
+ const core = await readCore(db, address);
+ const intent = await readIntent(db, address, reads, person);
+ const ready = await readStudioGreenlightView(db, address, reads.release);
+ const eligibility = studioEligibility(await readStudioPolicy(db, address), person, "board", address.accountId);
+ const { card, documents } = await greenlightCardOf(db, address, core);
+ const decided = intent.greenlight.status === "passed" || intent.greenlight.status === "failed" ? await currentGreenlightDecision(db, address) : null;
+ const state: StudioGreenlightState = decided !== null ? "decided" : intent.greenlight.status === "stale" ? "voided" : "waiting";
+ return {
+  productionId: address.productionId,
+  title: core.title,
+  state,
+  reason: intent.greenlight.reason,
+  planRevision: core.planRevision,
+  plan: intent.planGate,
+  board: intent.boardGate,
+  card,
+  documents,
+  decider: { mayDecide: eligibility !== null, role: eligibility?.role ?? null },
+  ready: ready.ok,
+  notReady: ready.ok ? [] : ready.reasons,
+  viewDigest: ready.ok ? ready.digest : null,
+  decision: decided !== null ? greenlightDecisionViewOf(decided, person) : null,
+ };
 }
 
 function shotArtifactId(): string {
