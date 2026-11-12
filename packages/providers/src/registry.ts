@@ -221,12 +221,12 @@ export function checkShotCapabilities(
 
   const isImageToVideo = Boolean(
     contract["imageToVideo"] ||
-    contract["image_to_video"] ||
-    contract["kind"] === "image_to_video" ||
-    shot["kind"] === "image_to_video" ||
-    (Array.isArray(contract["referenceImages"]) &&
-      contract["referenceImages"].length > 0 &&
-      contract["kind"] !== "text_to_video")
+      contract["image_to_video"] ||
+      contract["kind"] === "image_to_video" ||
+      shot["kind"] === "image_to_video" ||
+      (Array.isArray(contract["referenceImages"]) &&
+        contract["referenceImages"].length > 0 &&
+        contract["kind"] !== "text_to_video")
   );
   if (isImageToVideo && !requiredCaps.includes("image-to-video")) {
     requiredCaps.push("image-to-video");
@@ -234,9 +234,9 @@ export function checkShotCapabilities(
 
   const isTextToVideo = Boolean(
     contract["textToVideo"] ||
-    contract["text_to_video"] ||
-    contract["kind"] === "text_to_video" ||
-    shot["kind"] === "text_to_video"
+      contract["text_to_video"] ||
+      contract["kind"] === "text_to_video" ||
+      shot["kind"] === "text_to_video"
   );
   if (isTextToVideo && !requiredCaps.includes("text-to-video")) {
     requiredCaps.push("text-to-video");
@@ -244,8 +244,8 @@ export function checkShotCapabilities(
 
   const hasElements = Boolean(
     (Array.isArray(contract["elements"]) && contract["elements"].length > 0) ||
-    (Array.isArray(shot["elements"]) && shot["elements"].length > 0) ||
-    settings["elements"]
+      (Array.isArray(shot["elements"]) && shot["elements"].length > 0) ||
+      settings["elements"]
   );
   if (hasElements && !requiredCaps.includes("element-binding")) {
     requiredCaps.push("element-binding");
@@ -253,9 +253,9 @@ export function checkShotCapabilities(
 
   const hasLipSync = Boolean(
     contract["lipSync"] ??
-    contract["lip_sync"] ??
-    shot["lipSync"] ??
-    shot["lip_sync"]
+      contract["lip_sync"] ??
+      shot["lipSync"] ??
+      shot["lip_sync"]
   );
   if (hasLipSync && !requiredCaps.includes("lip-sync")) {
     requiredCaps.push("lip-sync");
@@ -263,8 +263,8 @@ export function checkShotCapabilities(
 
   const hasStock = Boolean(
     contract["stock"] ||
-    contract["kind"] === "stock" ||
-    shot["kind"] === "stock"
+      contract["kind"] === "stock" ||
+      shot["kind"] === "stock"
   );
   if (hasStock && !requiredCaps.includes("stock-retrieval")) {
     requiredCaps.push("stock-retrieval");
