@@ -1,0 +1,303 @@
+/**
+ * The studio evaluation (Phase C3 and C4 slice S3). It joins the binding state, the persisted run and the human authority
+ * and evidence into one workflow graph view, through the shared evaluator in `workflow-graph.ts`.
+ *
+ * Pure: it reads its inputs and calls no storage, clock or network. The qualifiers (`@approved`, `@accepted`, `@locked`)
+ * resolve in strata (L20). Each stratum is judged over the qualifiers the strata before it filled, so no gate reads a
+ * qualifier that is not yet resolved:
+ *   1. approved: the candidate still of each shot, where its `still` gate is passed on the live binding and the still is
+ *      current. The `still` gate reads no qualifier.
+ *   2. accepted: the candidate take of each shot, where `still`, `technical` and `review` are passed and the take is
+ *      current. `technical` and `review` read `@approved`, which stratum 1 filled, and a take's currency reads it too.
+ *   3. locked: the current edit decision, where `cut_lock` is passed. `cut_lock` reads no qualifier.
+ * A gate whose binding is unavailable only because a qualified input is, or whose candidate is stale, is in its unit's
+ * `waiting` map and is pending. It is never enqueued (L20).
+ */
+import type { EngineGate } from "../../../../core/src/studio/common.ts";
+import type { StudioPolicySnapshot } from "../../../../core/src/studio/policy.ts";
+import type { BacklotRunState } from "../../run.ts";
+import type { PipelineSpec } from "../../schema.ts";
+import {
+ AUDIO_UNIT,
+ CUT_UNIT,
+ UNIT_KIND_STATION,
+ studioUnitOf,
+ type StudioBindingState,
+ type StudioQualifiedEntry,
+ type StudioQualifiedTable,
+ type StudioQualifier,
+ type StudioRunValue,
+ type StudioUnitRef,
+} from "./contract.ts";
+import { studioArtifactCurrency, studioGateBinding } from "./graph.ts";
+import type { StudioHumanAuthority } from "./review.ts";
+import {
+ evaluateWorkflowGraph,
+ type GatePolicy,
+ type WorkflowBinding,
+ type WorkflowGraphInput,
+ type WorkflowGraphView,
+ type WorkflowStatus,
+ type WorkflowUnitInput,
+} from "../workflow-graph.ts";
+
+/** The candidate of one shot: the revision with the highest canonical numeric `n`, or why there is none (L19). */
+export type StudioCandidate =
+ | { readonly ok: true; readonly artifactId: string; readonly digest: string; readonly current: boolean; readonly reasons: readonly string[] }
+ | { readonly ok: false; readonly reasons: readonly string[] };
+
+/** One unit of the run as the evaluation sees it: its bindings, the reasons its unavailable gates are unavailable, and its waits. */
+export interface StudioUnitEvaluation {
+ readonly unit: StudioUnitRef;
+ readonly bindings: Readonly<Record<string, WorkflowBinding>>;
+ readonly unavailable: Readonly<Record<string, readonly string[]>>;
+ readonly waiting: Readonly<Record<string, string>>;
+}
+
+export interface StudioEvaluation {
+ readonly qualified: StudioQualifiedTable;
+ /** The candidate still and take of each shot unit, keyed by unit id, judged under the final qualified table. */
+ readonly candidates: Readonly<Record<string, { readonly still: StudioCandidate; readonly take: StudioCandidate }>>;
+ readonly units: readonly StudioUnitEvaluation[];
+ readonly graph: WorkflowGraphView;
+}
+
+export interface EvaluateStudioInput {
+ readonly state: StudioBindingState;
+ /** The persisted run value: its run, and the instrument and agent evidence it holds (StudioRunValue.evidence). */
+ readonly run: StudioRunValue;
+ /** The human reviews and human evidence of studioHumanAuthority. Workflow evidence is the run's plus this human evidence. */
+ readonly human: StudioHumanAuthority;
+ readonly policy: StudioPolicySnapshot;
+ readonly pipeline: PipelineSpec;
+ readonly productionId: string;
+}
+
+/** A canonical number: decimal from 1, with no leading zero. Any other `n` makes a candidate unavailable (L19). */
+const CANONICAL_N = /^[1-9][0-9]*$/;
+/** A qualified selector's reason, as the binding reads it: `<selector>@<qualifier>: <reason>`. */
+const UPSTREAM_REASON = /^([^\s:]+@(approved|accepted|locked)): /;
+
+const unresolved = (reason: string): StudioQualifiedEntry => ({ unavailable: reason });
+
+/** Every studio unit of the run, in run order. A unit with no studio id is not evaluated. */
+function unitRefsOf(run: BacklotRunState): StudioUnitRef[] {
+ const refs: StudioUnitRef[] = [];
+ for (const station of run.stations) {
+  for (const unit of station.units) {
+   const ref = studioUnitOf(unit.id);
+   if (ref !== null) refs.push(ref);
+  }
+ }
+ return refs;
+}
+
+/** The unit of the run with this id, if the run holds one. */
+function runUnitOf(run: BacklotRunState, unitId: string) {
+ for (const station of run.stations) {
+  const unit = station.units.find((item) => item.id === unitId);
+  if (unit !== undefined) return unit;
+ }
+ return undefined;
+}
+
+/** The status a gate has in a graph view. A gate the view does not list is pending. */
+function gateStatusIn(view: WorkflowGraphView, unitId: string, gate: string): WorkflowStatus {
+ for (const station of view.stations) {
+  const unit = station.units.find((item) => item.id === unitId);
+  if (unit !== undefined) return unit.gates.find((item) => item.id === gate)?.status ?? "pending";
+ }
+ return "pending";
+}
+
+/**
+ * The candidate of a shot for one type (L19): the current revision with the highest numeric `n`. A non-canonical `n` on
+ * any revision of the type makes the candidate unavailable, because an order over such ids cannot be trusted. Currency is
+ * read from the state as given, so a take's currency reads the `@approved` entries the state's table holds.
+ */
+export function studioCandidate(state: StudioBindingState, type: "shot-still" | "take", shotId: string): StudioCandidate {
+ const prefix = `${type}/${shotId}/`;
+ const found = [...state.artifacts.values()]
+  .filter((artifact) => artifact.type === type && artifact.artifactId.startsWith(prefix))
+  .map((artifact) => ({ artifactId: artifact.artifactId, digest: artifact.digest, n: artifact.artifactId.slice(prefix.length) }));
+ if (found.length === 0) return { ok: false, reasons: [`no ${type} of ${shotId} exists`] };
+ const nonCanonical = found.filter((entry) => !CANONICAL_N.test(entry.n));
+ if (nonCanonical.length > 0) return { ok: false, reasons: nonCanonical.map((entry) => `${entry.artifactId} has a non-canonical n`) };
+ const best = found.reduce((top, entry) => (Number(entry.n) > Number(top.n) ? entry : top));
+ const currency = studioArtifactCurrency(state, best.artifactId);
+ return { ok: true, artifactId: best.artifactId, digest: best.digest, current: currency.current, reasons: currency.reasons };
+}
+
+/**
+ * The gate policies of every gate record, each with its unit kind (L41). `studioGatePolicies` in controller.ts reads one
+ * station and unit kind; this keeps every record, so two unit kinds that share a gate name stay apart.
+ */
+export function studioUnitPolicies(policy: StudioPolicySnapshot): GatePolicy[] {
+ return policy.gates.map((record) => ({
+  gate: record.gate,
+  station: record.station,
+  unitKind: record.unitKind,
+  authorities: [...record.authorities],
+  ...(record.minimumHumanApprovals !== undefined ? { minimumHumanApprovals: record.minimumHumanApprovals } : {}),
+  ...(record.humanStage !== undefined ? { humanStageId: record.humanStage } : {}),
+ }));
+}
+
+/** The qualified table of the three strata: one map per qualifier, keyed by unit id. */
+function tableOf(
+ approved: ReadonlyMap<string, StudioQualifiedEntry>,
+ accepted: ReadonlyMap<string, StudioQualifiedEntry>,
+ locked: ReadonlyMap<string, StudioQualifiedEntry>,
+): StudioQualifiedTable {
+ return new Map<StudioQualifier, ReadonlyMap<string, StudioQualifiedEntry>>([
+  ["approved", approved],
+  ["accepted", accepted],
+  ["locked", locked],
+ ]);
+}
+
+/**
+ * The qualifier of one shot (L20): its candidate, when every gate the qualifier names is passed on the view and the
+ * candidate is current. A candidate that is not current is recorded in `stale`, which the waits read.
+ */
+function resolveShot(
+ state: StudioBindingState,
+ unitId: string,
+ qualifier: "approved" | "accepted",
+ view: WorkflowGraphView,
+ stale: Map<string, string>,
+): StudioQualifiedEntry {
+ const candidate = studioCandidate(state, qualifier === "approved" ? "shot-still" : "take", unitId.slice("shot/".length));
+ if (!candidate.ok) return unresolved(`@${qualifier} for ${unitId}: ${candidate.reasons.join("; ")}`);
+ if (!candidate.current) {
+  stale.set(`${qualifier}|${unitId}`, candidate.artifactId);
+  return unresolved(`@${qualifier} for ${unitId}: candidate_stale: ${candidate.artifactId}`);
+ }
+ const gates = qualifier === "approved" ? ["still"] : ["still", "technical", "review"];
+ for (const gate of gates) {
+  const status = gateStatusIn(view, unitId, gate);
+  if (status !== "passed") return unresolved(`@${qualifier} for ${unitId}: ${gate} is ${status}, not passed`);
+ }
+ return { artifactId: candidate.artifactId, digest: candidate.digest };
+}
+
+/** The edit decision under `@locked` (L20): current, and only once `cut_lock` is passed on the view. */
+function resolveLocked(state: StudioBindingState, run: BacklotRunState, view: WorkflowGraphView): StudioQualifiedEntry {
+ const unit = CUT_UNIT.id;
+ if (runUnitOf(run, unit) === undefined) return unresolved(`@locked for ${unit}: the run holds no ${unit} unit`);
+ const decision = state.artifacts.get("edit-decision");
+ if (decision === undefined) return unresolved(`@locked for ${unit}: no current edit-decision`);
+ const status = gateStatusIn(view, unit, "cut_lock");
+ if (status !== "passed") return unresolved(`@locked for ${unit}: cut_lock is ${status}, not passed`);
+ return { artifactId: decision.artifactId, digest: decision.digest };
+}
+
+/** The binding of each gate of a unit under the state, and the reasons each gate's binding is unavailable. */
+function bindingsOf(state: StudioBindingState, ref: StudioUnitRef, gates: readonly string[]) {
+ const bindings: Record<string, WorkflowBinding> = {};
+ const unavailable: Record<string, readonly string[]> = {};
+ for (const gate of gates) {
+  const result = studioGateBinding(state, ref, gate as EngineGate);
+  if (result.ok) bindings[gate] = result.binding;
+  else unavailable[gate] = [...result.reasons];
+ }
+ return { bindings, unavailable };
+}
+
+/**
+ * The wait of each gate whose binding is unavailable only through a qualifier (L20). A gate reads `candidate_stale` when
+ * the qualifier's candidate is stale, and `upstream_not_passed` otherwise. A gate with any other unavailable reason waits
+ * on nothing: it is held, and the reason stays in `unavailable`.
+ */
+function waitsOf(ref: StudioUnitRef, unavailable: Readonly<Record<string, readonly string[]>>, stale: ReadonlyMap<string, string>): Record<string, string> {
+ const waiting: Record<string, string> = {};
+ for (const [gate, reasons] of Object.entries(unavailable)) {
+  const matches = reasons.map((reason) => UPSTREAM_REASON.exec(reason));
+  const first = matches[0];
+  if (first === null || first === undefined || matches.some((match) => match === null)) continue;
+  const artifactId = stale.get(`${first[2]}|${ref.id}`);
+  waiting[gate] = artifactId === undefined ? `upstream_not_passed: ${first[1]}` : `candidate_stale: ${artifactId}`;
+ }
+ return waiting;
+}
+
+/**
+ * The units the graph is judged over, under the state's qualified table. The cut unit depends on every shot unit and on
+ * audio (03 section 1.2), and only on the units the run holds.
+ */
+function workflowUnits(run: BacklotRunState, state: StudioBindingState, stale: ReadonlyMap<string, string>): { units: WorkflowUnitInput[]; evaluations: StudioUnitEvaluation[] } {
+ const refs = unitRefsOf(run);
+ const cutDependencies = refs.filter((ref) => ref.kind === "shot" || ref.id === AUDIO_UNIT.id).map((ref) => ref.id);
+ const units: WorkflowUnitInput[] = [];
+ const evaluations: StudioUnitEvaluation[] = [];
+ for (const ref of refs) {
+  const gates = runUnitOf(run, ref.id)?.requiredGates ?? [];
+  const { bindings, unavailable } = bindingsOf(state, ref, gates);
+  const waiting = waitsOf(ref, unavailable, stale);
+  evaluations.push({ unit: ref, bindings, unavailable, waiting });
+  units.push({
+   station: UNIT_KIND_STATION[ref.kind],
+   unitId: ref.id,
+   dependsOn: ref.kind === CUT_UNIT.kind ? cutDependencies : [],
+   bindings,
+   status: "pending",
+   unitKind: ref.kind,
+   ...(Object.keys(waiting).length > 0 ? { waiting } : {}),
+  });
+ }
+ return { units, evaluations };
+}
+
+/**
+ * Evaluates a studio production (L19, L20). Pure. The result holds the qualified table, every unit's bindings, unavailable
+ * reasons and waits, and the graph view the shared evaluator gives over the run and the given human authority and evidence.
+ *
+ * A unit's input status is `pending` here: the controller's pass loop and lock (S8) decide when a unit has passed. A gate's
+ * status is the shared evaluator's and is complete in this view.
+ */
+export function evaluateStudio(input: EvaluateStudioInput): StudioEvaluation {
+ const { state, policy, pipeline, productionId, human } = input;
+ const run = input.run.run;
+ const shots = unitRefsOf(run).filter((ref) => ref.kind === "shot").map((ref) => ref.id);
+ const stale = new Map<string, string>();
+ const approved = new Map<string, StudioQualifiedEntry>();
+ const accepted = new Map<string, StudioQualifiedEntry>();
+ const locked = new Map<string, StudioQualifiedEntry>();
+
+ const judge = (table: StudioQualifiedTable): WorkflowGraphView => {
+  const { units } = workflowUnits(run, { ...state, qualified: table }, stale);
+  const graphInput: WorkflowGraphInput = {
+   productionId,
+   pipeline,
+   run,
+   units,
+   evidence: [...input.run.evidence, ...human.evidence],
+   policies: studioUnitPolicies(policy),
+   humanAuthority: human.humanAuthority,
+  };
+  return evaluateWorkflowGraph(graphInput);
+ };
+ const stateOver = (): StudioBindingState => ({ ...state, qualified: tableOf(approved, accepted, locked) });
+
+ // Stratum 1, approved: the still gates are judged with no qualifier filled.
+ const viewApproved = judge(tableOf(approved, accepted, locked));
+ for (const unitId of shots) approved.set(unitId, resolveShot(stateOver(), unitId, "approved", viewApproved, stale));
+
+ // Stratum 2, accepted: the gates are judged with approved filled, and a take's currency reads that approval.
+ const viewAccepted = judge(tableOf(approved, accepted, locked));
+ for (const unitId of shots) accepted.set(unitId, resolveShot(stateOver(), unitId, "accepted", viewAccepted, stale));
+
+ // Stratum 3, locked: cut_lock reads no qualifier, so it is judged over the first two strata alone.
+ const viewLocked = judge(tableOf(approved, accepted, locked));
+ locked.set(CUT_UNIT.id, resolveLocked(state, run, viewLocked));
+
+ const qualified = tableOf(approved, accepted, locked);
+ const final: StudioBindingState = { ...state, qualified };
+ const candidates: Record<string, { still: StudioCandidate; take: StudioCandidate }> = {};
+ for (const unitId of shots) {
+  const shotId = unitId.slice("shot/".length);
+  candidates[unitId] = { still: studioCandidate(final, "shot-still", shotId), take: studioCandidate(final, "take", shotId) };
+ }
+ const { evaluations } = workflowUnits(run, final, stale);
+ return { qualified, candidates, units: evaluations, graph: judge(qualified) };
+}
