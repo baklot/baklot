@@ -108,6 +108,17 @@
       "dropped": [],
       "target": "#/$defs/artifactRef"
     },
+    "valid-artifact-type-bridge-take.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/common.schema.json#/$defs/artifactType"
+      ],
+      "assumptions": [
+        "bridge-take is the artifact type of the accepted bridge take (12-transitions-passages section 3, Output)."
+      ],
+      "dropped": [],
+      "target": "#/$defs/artifactType"
+    },
     "valid-artifact-type-script.json": {
       "class": "synthetic",
       "sources": [

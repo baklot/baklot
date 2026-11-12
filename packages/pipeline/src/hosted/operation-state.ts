@@ -141,6 +141,13 @@ export interface OperationAuthority {
 export interface OperationOptions { maxClockSkewMs: number; clock?: () => number; authority: OperationAuthority }
 export interface BeginOperationRequest { productionId: string; expectedRevision: number; lease: Lease; logicalStepId: string; inputBindingDigest: string }
 export interface DispatchPermit { operationId: string; nonce: string }
+/** Optional fences of a cancellation (studio). With neither set the cancellation is unchanged. */
+export interface CancelReservedOptions {
+ /** Runs first, inside the cancellation transaction. Throwing refuses the cancellation with no write. */
+ readonly guard?: (tx: StateTransaction, operation: ProviderOperation) => Promise<void>;
+ /** Also cancels a dispatching operation whose permit was issued but not consumed, so no request was sent. */
+ readonly unconsumedDispatch?: boolean;
+}
 export interface OperationTransport { endpointId: string; url: string; method: string; bodyDigest: string }
 export function operationTransportDigest(transport: OperationTransport): string {
  return operationInputDigest([transport.endpointId, transport.url, transport.method, transport.bodyDigest]);
@@ -449,16 +456,18 @@ export class OperationRepository {
    transitionCommit?.();
   });
  }
- /** A never-authorized operation is known not to have been submitted. Racing
-  * dispatch and cancellation conflict on the same operation document. */
- async cancelReservedOperation(id: string): Promise<void> {
+ /** A never-authorized operation is known not to have been submitted. Racing dispatch and cancellation conflict on the
+  * same operation document. The guard and the unconsumed-permit option are described on CancelReservedOptions. */
+ async cancelReservedOperation(id: string, options: CancelReservedOptions = {}): Promise<void> {
   const path = hostedOperationPath(this.accountId, id);
   const evidence = "hosted:cancelled-before-dispatch";
   await this.db.transaction(async (tx) => {
    const operation = await tx.get<ProviderOperation>(path);
    if (!operation) throw new StateConflict("operation not found");
+   if (options.guard) await options.guard(tx, operation);
    if (operation.state === "not_submitted" && operation.costEvidenceDigest === evidence) return;
-   if (operation.state !== "reserved" || operation.dispatchNonce !== null) throw new StateConflict("operation already dispatched");
+   const unconsumed = options.unconsumedDispatch === true && operation.state === "dispatching" && operation.dispatchNonce !== null && operation.dispatchConsumed === false;
+   if (!unconsumed && (operation.state !== "reserved" || operation.dispatchNonce !== null)) throw new StateConflict("operation already dispatched");
    const transition = await prepareOperationIndexTransition(tx, this.accountId, operation, "not_submitted");
    const observation: VerifiedAccountingObservation = {
     basis: "proven_not_submitted",

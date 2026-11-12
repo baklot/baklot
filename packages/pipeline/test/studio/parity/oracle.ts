@@ -1,16 +1,29 @@
 /**
- * The declared-input oracle for the studio dependency graph (Phase C1, slice S9).
+ * The declared-input oracle for the studio dependency graph (Phase C1 slice S9, extended in Phase C3 and C4).
  *
  * Independence: this file has no imports. It does not import graph.ts, dependency-graph.ts, contract.ts or
  * plan-compile.ts, and it reads no engine output. Its inputs are the parsed contents of
  * contracts/studio-dependency-graph.json and contracts/studio/plan-compile-map.json (the parity harness reads both from
  * disk) and the fixture state a parity run supplies. This module only interprets those inputs.
  *
- * One rule is in neither JSON file: the pointers a compiled shot contract inherits (DISPATCH section 4, L5). The oracle
- * keeps that table itself. The parity run checks it against the engine, so a wrong entry surfaces as a disagreement row.
+ * Two rules are in neither JSON file, and the oracle keeps them itself:
+ *   - the pointer each projection reads from its source document (PROJECTION_POINTERS). The graph names a projection
+ *     and its source, not the pointer. A parity test checks that the inheritance derived from these pointers equals the
+ *     engine's SHOT_CONTRACT_INHERITS, so a wrong pointer surfaces as a failed test rather than a silent row.
+ *   - the narration projection voice-direction#cues, declared from the documents that drive it (see declareCues).
  *
  * Declared sets are pointer prefixes. An entry {artifact, pointer} declares every leaf of that artifact at or under the
  * pointer; an empty pointer declares the whole artifact. A media artifact declares its digest at "/digest".
+ *
+ * A qualified selector (`shot-still/{shotId}@approved`, `take@accepted`, `edit-decision@locked`) declares, recursively:
+ * the candidate's digest, the candidate artifact's own input declaration, each resolving gate's declaration, and each
+ * resolving gate record's `authorities` (always), and its `minimumHumanApprovals` and `humanStage` only when its
+ * authorities include human. When a resolving gate has human authority, the selector also declares the owner membership
+ * the review reads (role, scope, scopeId and revocation: the account or production the owner is granted over). A gate's
+ * own binding reads none of this, so a plain gate declares no owner membership. A human decision's currency is its four
+ * digests (artifactDigest, inputDigest, rubricDigest, configDigest); evaluateStudio gives a current human review the live
+ * release digests, so the release's controls and implementation digests are not declared for a human decision. The
+ * release slots a qualifier reads come only from its resolving gate's instrument evidence (DISPATCH section 7, S9).
  */
 
 export type GraphInput = { readonly selector: string; readonly edge: string };
@@ -24,10 +37,13 @@ export type OracleEvidence = {
   readonly inputs: readonly GraphInput[];
 };
 
+export type OracleResolvedBy = { readonly artifactType: string; readonly unitKind: string; readonly gates: readonly string[] };
+
 export type OracleGraph = {
   readonly artifactTypes: Readonly<Record<string, { readonly idPatterns: readonly string[]; readonly form: string; readonly inputs: readonly GraphInput[] }>>;
   readonly evidence: readonly OracleEvidence[];
   readonly projections: Readonly<Record<string, { readonly source: string }>>;
+  readonly qualifiers: Readonly<Record<string, { readonly resolvedBy: readonly OracleResolvedBy[] }>>;
 };
 
 export type OracleCompileMap = {
@@ -49,24 +65,61 @@ export type Entry = { readonly artifact: string; readonly pointer: string };
 export type DeclaredSelector = { readonly name: string; readonly entries: readonly Entry[] };
 export type Declaration = { readonly selectors: readonly DeclaredSelector[] };
 
-/** DISPATCH section 4, L5: the pointers a compiled shot contract inherits. Not present in the graph or the compile map. */
-export const SHOT_CONTRACT_INHERITS_L5: Readonly<Record<string, readonly string[]>> = {
-  "direction-book": ["/shotDefaults"],
-  constraints: ["/timebase/aspect", "/timebase/resolution", "/timebase/fps", "/prohibitions"],
+/** The pointer(s) each artifact projection reads from its source document. The graph names projections, not pointers. */
+export const PROJECTION_POINTERS: Readonly<Record<string, readonly string[]>> = {
+  "direction-book#shot-defaults": ["/shotDefaults"],
+  "constraints#picture": ["/timebase/aspect", "/timebase/resolution", "/timebase/fps"],
+  "constraints#prohibitions": ["/prohibitions"],
 };
 
-/** The picture format of constraints#picture: aspect, resolution and fps (graph projection description). */
-export const PICTURE_FORMAT_POINTERS: readonly string[] = ["/timebase/aspect", "/timebase/resolution", "/timebase/fps"];
+/** The picture format of constraints#picture: aspect, resolution and fps. */
+export const PICTURE_FORMAT_POINTERS: readonly string[] = PROJECTION_POINTERS["constraints#picture"] ?? [];
 
-/** Every gate record's own slots (DISPATCH section 4, correction 4 and L3). Identity is declared because the lookup reads it. The implementation and control slots are release slots (L19), declared by declareRelease. */
+/**
+ * The pointers a compiled shot contract inherits, read from the shot-contract type's derives inputs and their projections
+ * (DISPATCH section 7, S9). Keyed by the source document type. The parity test asserts this equals the engine's constant.
+ */
+export function derivedShotContractInherits(graph: OracleGraph): Record<string, string[]> {
+  const node = graph.artifactTypes["shot-contract"];
+  if (node === undefined) throw new Error("oracle: the graph has no shot-contract type");
+  const inherits: Record<string, string[]> = {};
+  for (const edge of node.inputs) {
+    if (edge.edge !== "derives") continue;
+    const key = edge.selector.replace(/\(.*$/, "");
+    const projection = graph.projections[key];
+    if (projection === undefined || projection.source !== "artifact") throw new Error(`oracle: shot-contract derives ${edge.selector}, which is not an artifact projection`);
+    const pointers = PROJECTION_POINTERS[key];
+    if (pointers === undefined) throw new Error(`oracle: projection ${key} has no pointer declaration`);
+    const type = key.split("#")[0] ?? key;
+    inherits[type] = [...(inherits[type] ?? []), ...pointers];
+  }
+  return inherits;
+}
+
+/** Every gate record's own slots (DISPATCH section 4, correction 4 and L3). Identity is declared because the lookup reads it. */
 const POLICY_SLOTS: readonly { readonly name: string; readonly pointers: readonly string[] }[] = [
   { name: "policy:identity", pointers: ["/station", "/unitKind", "/gate"] },
   { name: "policy:rubric", pointers: ["/rubricDigest"] },
   { name: "policy:config", pointers: ["/configDigest"] },
 ];
 
+/** A resolving gate record's approval fields (DISPATCH section 7, S9): authorities always; the approval count and stage only when a human can approve. Read by a qualifier's stratum, never by a binding. */
+const APPROVAL_POINTERS: readonly string[] = ["/authorities"];
+/** A gate record's human approval fields, declared only when its authorities include human (DISPATCH section 7, S9). */
+const HUMAN_APPROVAL_POINTERS: readonly string[] = ["/minimumHumanApprovals", "/humanStage"];
+/**
+ * The owner membership leaves that move a qualified table (review.ts studioHumanAuthority, S1): role, scope, scopeId and
+ * revocation decide whether an owner exists and which account or production it is for. The principal
+ * is not declared: a recorded decision keeps the principal it was made by, so no binding moves with it (measured: the
+ * principal leaves of the owner are read by the review but move no target). grantedBy and grantedAt are never read.
+ */
+const OWNER_POINTERS: readonly string[] = ["/role", "/scope", "/scopeId", "/revokedAt"];
+
 const PLACEHOLDER = /\{([A-Za-z]+)\}/g;
-const SELECTOR_FORM = /^([^@#]+)(?:@[a-z]+)?(?:#([a-z-]*)(?:\((.*)\))?)?$/;
+const SELECTOR_FORM = /^([^@#]+)(?:@([a-z]+))?(?:#([a-z-]*)(?:\((.*)\))?)?$/;
+const CANONICAL_N = /^(0|[1-9][0-9]*)$/;
+/** The release artifact the release slots' entries use. The release is not a document of the state. */
+const RELEASE_ARTIFACT = "release";
 
 /** The document types the compile reads: every `from.document` in the compile map. */
 export function compiledDocumentTypes(map: OracleCompileMap): Set<string> {
@@ -75,35 +128,163 @@ export function compiledDocumentTypes(map: OracleCompileMap): Set<string> {
   return types;
 }
 
-/** The artifact name the release slots' entries use. The release is not a document of the state. */
-const RELEASE_ARTIFACT = "release";
+type Acc = Map<string, Entry[]>;
+type Ctx = { readonly input: OracleInput; readonly compiled: ReadonlySet<string>; readonly acc: Acc; readonly stack: string[] };
 
-/** The declaration of one (unit kind, gate) binding: its evidence nodes' binds inputs, its release slots and the gate record's own slots. */
-export function declareGate(input: OracleInput, unitKind: string, gate: string): Declaration {
-  const compiled = compiledDocumentTypes(input.compileMap);
-  const found = new Map<string, Entry[]>();
-  const add = (selector: DeclaredSelector | null): void => {
-    if (selector === null) return;
-    found.set(selector.name, [...(found.get(selector.name) ?? []), ...selector.entries]);
+function put(acc: Acc, name: string, entries: readonly Entry[]): void {
+  acc.set(name, [...(acc.get(name) ?? []), ...entries]);
+}
+
+
+/** The declaration of one (unit kind, gate) binding for the given placeholder values (for example `{ shotId: "SH02" }`). */
+export function declareGate(input: OracleInput, unitKind: string, gate: string, params: Readonly<Record<string, string>> = {}): Declaration {
+  const ctx: Ctx = { input, compiled: compiledDocumentTypes(input.compileMap), acc: new Map(), stack: [] };
+  declareGateInto(ctx, unitKind, gate, params);
+  return { selectors: [...ctx.acc].map(([name, entries]) => ({ name, entries })) };
+}
+
+/** The declaration of one artifact's input digest: the inputs its graph type names, with the id's placeholders bound. */
+export function declareArtifact(input: OracleInput, artifactId: string): Declaration {
+  const ctx: Ctx = { input, compiled: compiledDocumentTypes(input.compileMap), acc: new Map(), stack: [] };
+  declareArtifactInto(ctx, artifactId);
+  return { selectors: [...ctx.acc].map(([name, entries]) => ({ name, entries })) };
+}
+
+/** The selector names whose declared entries cover one leaf. Empty when no selector declares it. */
+export function selectorsDeclaring(declaration: Declaration, artifact: string, pointer: string): string[] {
+  return declaration.selectors
+    .filter((selector) => selector.entries.some((entry) => entry.artifact === artifact && covers(entry.pointer, pointer)))
+    .map((selector) => selector.name);
+}
+
+/**
+ * The same answer as selectorsDeclaring, from an index built once per declaration: the entries of each artifact, with the
+ * index of their selector. A parity run asks this for every mutation and every target, so the scan is not repeated.
+ */
+export type DeclarationIndex = { readonly namesFor: (artifact: string, pointer: string) => string[] };
+export function indexDeclaration(declaration: Declaration): DeclarationIndex {
+  const byArtifact = new Map<string, { readonly selector: number; readonly pointer: string }[]>();
+  declaration.selectors.forEach((selector, selectorIndex) => {
+    for (const entry of selector.entries) {
+      const items = byArtifact.get(entry.artifact) ?? [];
+      items.push({ selector: selectorIndex, pointer: entry.pointer });
+      byArtifact.set(entry.artifact, items);
+    }
+  });
+  return {
+    namesFor: (artifact, pointer) => {
+      const hits = new Set<number>();
+      for (const item of byArtifact.get(artifact) ?? []) if (covers(item.pointer, pointer)) hits.add(item.selector);
+      return [...hits].sort((a, b) => a - b).map((selectorIndex) => declaration.selectors[selectorIndex]?.name ?? "");
+    },
   };
+}
+
+function covers(declaredPointer: string, leafPointer: string): boolean {
+  if (declaredPointer === "") return true;
+  return leafPointer === declaredPointer || leafPointer.startsWith(`${declaredPointer}/`);
+}
+
+function declareGateInto(ctx: Ctx, unitKind: string, gate: string, params: Readonly<Record<string, string>>): void {
+  const key = `gate|${unitKind}|${gate}|${JSON.stringify(params)}`;
+  if (ctx.stack.includes(key)) return;
+  ctx.stack.push(key);
   const judging: OracleEvidence[] = [];
-  for (const node of input.graph.evidence) {
+  for (const node of ctx.input.graph.evidence) {
     if (node.unitKind !== unitKind || node.gate !== gate) continue;
     for (const edge of node.inputs) {
-      if (edge.edge === "binds") add(declareSelector(input, edge.selector, {}, false, compiled));
+      if (edge.edge === "binds") declareSelectorInto(ctx, edge.selector, params, false);
     }
     if (node.authority !== "human") judging.push(node);
   }
-  for (const selector of declareRelease(input, judging)) add(selector);
-  const indexes = arrayOf(field(input.policy, "gates")).flatMap((record, index) =>
-    field(record, "unitKind") === unitKind && field(record, "gate") === gate ? [index] : [],
-  );
-  for (const index of indexes) {
-    for (const slot of POLICY_SLOTS) {
-      add({ name: slot.name, entries: slot.pointers.map((pointer) => ({ artifact: "policy", pointer: `/gates/${index}${pointer}` })) });
-    }
+  declareReleaseInto(ctx, judging);
+  for (const { index } of gateRecordsOf(ctx.input, unitKind, gate)) {
+    for (const slot of POLICY_SLOTS) put(ctx.acc, slot.name, slot.pointers.map((pointer) => ({ artifact: "policy", pointer: `/gates/${index}${pointer}` })));
   }
-  return { selectors: [...found].map(([name, entries]) => ({ name, entries })) };
+  // The assembly gate waits on cut_lock having passed (02 section 5.2, 03 section 1.2): it declares the cut_lock gate, its
+  // record's approval fields and, where a human approves, the owner membership the review reads.
+  if (unitKind === "cut" && gate === "assembly") {
+    declareGateInto(ctx, "cut", "cut_lock", {});
+    declareApprovalsInto(ctx, "cut", "cut_lock", "cut-lock:owner");
+  }
+  ctx.stack.pop();
+}
+
+function gateRecordsOf(input: OracleInput, unitKind: string, gate: string): { index: number; human: boolean }[] {
+  return arrayOf(field(input.policy, "gates")).flatMap((record, index) => {
+    if (field(record, "unitKind") !== unitKind || field(record, "gate") !== gate) return [];
+    return [{ index, human: arrayOf(field(record, "authorities")).includes("human") }];
+  });
+}
+
+/**
+ * The owner membership the human review reads (review.ts studioHumanAuthority, S1): the first unrevoked production-scoped
+ * owner membership for this production, else the first unrevoked account-scoped owner membership. Read from the policy
+ * document alone.
+ */
+function ownerEntries(policy: unknown): Entry[] {
+  const productionId = field(policy, "productionId");
+  const owners = arrayOf(field(policy, "memberships")).flatMap((membership, index) => {
+    if (field(membership, "role") !== "owner" || field(membership, "revokedAt") !== undefined) return [];
+    const scope = field(membership, "scope");
+    if (scope === "production" && field(membership, "scopeId") === productionId) return [{ index, production: true }];
+    return scope === "account" ? [{ index, production: false }] : [];
+  });
+  const owner = owners.find((item) => item.production) ?? owners[0];
+  if (owner === undefined) return [];
+  return OWNER_POINTERS.map((pointer) => ({ artifact: "policy", pointer: `/memberships/${owner.index}${pointer}` }));
+}
+
+/** The audio media the audio unit's live outputs read (03 section 1.2): voice takes, score takes and sound beds. */
+const AUDIO_MEDIA_TYPES: readonly string[] = ["voice-take", "score-take", "sound"];
+
+/**
+ * A gate's approval fields (DISPATCH section 7, S9): each resolving record's authorities always, and its approval count and
+ * stage when a human can approve, with the owner membership the review reads. The owner entries go under `ownerName`.
+ */
+function declareApprovalsInto(ctx: Ctx, unitKind: string, gate: string, ownerName: string): void {
+  for (const { index, human } of gateRecordsOf(ctx.input, unitKind, gate)) {
+    const pointers = human ? [...APPROVAL_POINTERS, ...HUMAN_APPROVAL_POINTERS] : APPROVAL_POINTERS;
+    put(ctx.acc, `policy:approval:${unitKind}/${gate}`, pointers.map((pointer) => ({ artifact: "policy", pointer: `/gates/${index}${pointer}` })));
+    if (human) put(ctx.acc, ownerName, ownerEntries(ctx.input.policy));
+  }
+}
+
+/** The gates a unit kind carries, as the graph's evidence nodes name them (no duplicates, in graph order). */
+function unitGatesOf(input: OracleInput, unitKind: string): string[] {
+  return [...new Set(input.graph.evidence.filter((node) => node.unitKind === unitKind).map((node) => node.gate))];
+}
+
+/**
+ * The cut prerequisite (03 section 1.2 and section 10a; DISPATCH section 8, S8 decision 3). The cut waits for every shot unit
+ * and for audio: a unit reads passed only with its gates passed and its outputs at the live resolve. A produce unit exists
+ * only once intent has locked (the stations are ordered), so the intent unit is read the same way. This is a wait on the
+ * lock, not an input of the cut_lock binding: the graph binds cut_lock to edit-decision, timeline and sound-edit alone, and
+ * voids its decision on edit-decision alone. So the prerequisite is declared under the qualifier the wait gates, `locked`,
+ * which every master and the assembly gate read. For each shot: its gates with their approval fields, and its accepted
+ * digest (its output). For audio: its gates with their approval fields, and the audio media digests (its output). For
+ * intent: its gates with their approval fields, and the production plan, board and animatic digests (its outputs).
+ */
+function declareCutPrerequisiteInto(ctx: Ctx): void {
+  const owner = "cut-prerequisite:owner";
+  for (const shotId of shotIdsOf(ctx.input, "shot-contract")) {
+    for (const gate of unitGatesOf(ctx.input, "shot")) {
+      declareGateInto(ctx, "shot", gate, { shotId });
+      declareApprovalsInto(ctx, "shot", gate, owner);
+    }
+    declareSelectorInto(ctx, `take/${shotId}@accepted`, {}, false);
+  }
+  for (const gate of unitGatesOf(ctx.input, "audio")) {
+    declareGateInto(ctx, "audio", gate, {});
+    declareApprovalsInto(ctx, "audio", gate, owner);
+  }
+  put(ctx.acc, "cut-prerequisite:audio-outputs", ctx.input.artifacts.filter((artifact) => AUDIO_MEDIA_TYPES.includes(artifact.type)).map((artifact) => ({ artifact: artifact.artifactId, pointer: "/digest" })));
+  for (const gate of unitGatesOf(ctx.input, "intent")) {
+    declareGateInto(ctx, "intent", gate, {});
+    declareApprovalsInto(ctx, "intent", gate, owner);
+  }
+  const intentOutputs = ["production-plan", "board", "animatic"].filter((artifactId) => ctx.input.artifacts.some((artifact) => artifact.artifactId === artifactId));
+  put(ctx.acc, "cut-prerequisite:intent-outputs", intentOutputs.map((artifactId) => ({ artifact: artifactId, pointer: "/digest" })));
 }
 
 /**
@@ -111,8 +292,8 @@ export function declareGate(input: OracleInput, unitKind: string, gate: string):
  * the release value. Implementation: each instrument those nodes name. Controls: each medium a node judges that the
  * release holds a digest for. A release leaf the gate does not judge is declared by neither selector.
  */
-function declareRelease(input: OracleInput, judging: readonly OracleEvidence[]): DeclaredSelector[] {
-  const instruments = field(input.release, "instruments");
+function declareReleaseInto(ctx: Ctx, judging: readonly OracleEvidence[]): void {
+  const instruments = field(ctx.input.release, "instruments");
   const implementation: Entry[] = [];
   const controls: Entry[] = [];
   const seenInstrument = new Set<string>();
@@ -131,98 +312,153 @@ function declareRelease(input: OracleInput, judging: readonly OracleEvidence[]):
       controls.push({ artifact: RELEASE_ARTIFACT, pointer: `/instruments/${node.instrument}/controls/${medium}` });
     }
   }
-  const selectors: DeclaredSelector[] = [];
-  if (implementation.length > 0) selectors.push({ name: "release:implementation", entries: implementation });
-  if (controls.length > 0) selectors.push({ name: "release:controls", entries: controls });
-  return selectors;
+  if (implementation.length > 0) put(ctx.acc, "release:implementation", implementation);
+  if (controls.length > 0) put(ctx.acc, "release:controls", controls);
 }
 
-/** The declaration of one artifact's input digest: the inputs its graph type names, with the id's placeholders bound. */
-export function declareArtifact(input: OracleInput, artifactId: string): Declaration {
-  const compiled = compiledDocumentTypes(input.compileMap);
+function declareArtifactInto(ctx: Ctx, artifactId: string): void {
+  const key = `artifact|${artifactId}`;
+  if (ctx.stack.includes(key)) return;
+  ctx.stack.push(key);
   if (artifactId === "production-plan") {
-    const planNode = input.graph.artifactTypes["production-plan"];
+    const planNode = ctx.input.graph.artifactTypes["production-plan"];
     if (planNode === undefined) throw new Error("oracle: the graph has no production-plan type");
-    const selectors = planNode.inputs.flatMap((edge) => {
-      const selector = declareSelector(input, edge.selector, {}, true, compiled);
-      return selector === null ? [] : [selector];
-    });
-    return { selectors };
+    for (const edge of planNode.inputs) declareSelectorInto(ctx, edge.selector, {}, true);
+  } else {
+    const artifact = ctx.input.artifacts.find((candidate) => candidate.artifactId === artifactId);
+    if (artifact !== undefined) {
+      const node = ctx.input.graph.artifactTypes[artifact.type];
+      if (node === undefined) throw new Error(`oracle: the graph has no type ${artifact.type}`);
+      const params = bindParams(node.idPatterns, artifactId);
+      for (const edge of node.inputs) declareSelectorInto(ctx, edge.selector, params, false);
+    }
   }
-  const artifact = input.artifacts.find((candidate) => candidate.artifactId === artifactId);
-  if (artifact === undefined) return { selectors: [] };
-  const node = input.graph.artifactTypes[artifact.type];
-  if (node === undefined) throw new Error(`oracle: the graph has no type ${artifact.type}`);
-  const params = bindParams(node.idPatterns, artifactId);
-  const selectors = node.inputs.flatMap((edge) => {
-    const selector = declareSelector(input, edge.selector, params, false, compiled);
-    return selector === null ? [] : [selector];
-  });
-  return { selectors };
+  ctx.stack.pop();
 }
 
-/** The selector names whose declared entries cover one leaf. Empty when no selector declares it. */
-export function selectorsDeclaring(declaration: Declaration, artifact: string, pointer: string): string[] {
-  return declaration.selectors
-    .filter((selector) => selector.entries.some((entry) => entry.artifact === artifact && covers(entry.pointer, pointer)))
-    .map((selector) => selector.name);
-}
-
-function covers(declaredPointer: string, leafPointer: string): boolean {
-  if (declaredPointer === "") return true;
-  return leafPointer === declaredPointer || leafPointer.startsWith(`${declaredPointer}/`);
-}
-
-/**
- * One selector's declared entries. `wholeCompiled` is set for the production plan, which copies every compiled
- * document's digest (contractDocuments), so a shot contract is declared whole rather than by its inherited pointers.
- */
-function declareSelector(
-  input: OracleInput,
-  text: string,
-  params: Readonly<Record<string, string>>,
-  wholeCompiled: boolean,
-  compiled: ReadonlySet<string>,
-): DeclaredSelector | null {
-  const name = text.replace(PLACEHOLDER, (whole: string, bound: string) => params[bound] ?? whole);
-  if (text.startsWith("series:")) return { name, entries: [] };
+/** One selector, declared under its bound name. A qualified selector recurses into its candidate and resolving gates. */
+function declareSelectorInto(ctx: Ctx, text: string, params: Readonly<Record<string, string>>, wholeCompiled: boolean): void {
+  const name = bindText(text, params);
+  if (text.startsWith("series:")) {
+    put(ctx.acc, name, []);
+    return;
+  }
   const match = SELECTOR_FORM.exec(text);
   if (match === null) throw new Error(`oracle cannot read selector "${text}"`);
-  const base = match[1] ?? "";
-  const hash = match[2];
+  const base = bindText(match[1] ?? "", params);
+  const qualifier = match[2];
+  if (qualifier !== undefined) {
+    declareQualifiedInto(ctx, name, base, qualifier, params);
+    return;
+  }
+  const hash = match[3];
   const projectionKey = hash === undefined ? base : `${base}#${hash}`;
-  const projection = input.graph.projections[projectionKey];
+  const projection = ctx.input.graph.projections[projectionKey];
   if (projection !== undefined) {
-    // A policy or release slot: declared by declareGate's policy and release rules, never by its projection (L21).
-    if (projection.source !== "artifact") return null;
-    return { name, entries: projectionEntries(input, projectionKey, match[3], params) };
+    // A policy or release slot is declared by declareGateInto's rules, never by its projection (L21).
+    if (projection.source !== "artifact") return;
+    put(ctx.acc, name, projectionEntries(ctx, projectionKey, match[4], params));
+    return;
   }
   if (base === "production-plan") {
-    const entries = input.artifacts.filter((artifact) => compiled.has(artifact.type)).map((artifact) => ({ artifact: artifact.artifactId, pointer: "" }));
-    return { name, entries };
+    put(ctx.acc, name, ctx.input.artifacts.filter((artifact) => ctx.compiled.has(artifact.type)).map((artifact) => ({ artifact: artifact.artifactId, pointer: "" })));
+    return;
   }
   const type = base.split("/")[0] ?? base;
-  const node = input.graph.artifactTypes[type];
+  const node = ctx.input.graph.artifactTypes[type];
   if (node === undefined) throw new Error(`oracle: selector "${text}" names no artifact type`);
-  const docs = input.artifacts.filter((artifact) => artifact.type === type && matchesSelector(base, type, artifact.artifactId, params));
-  if (node.form === "media") return { name, entries: docs.map((artifact) => ({ artifact: artifact.artifactId, pointer: "/digest" })) };
+  const docs = ctx.input.artifacts.filter((artifact) => artifact.type === type && matchesSelector(base, type, artifact.artifactId, params));
+  if (node.form === "media") {
+    put(ctx.acc, name, docs.map((artifact) => ({ artifact: artifact.artifactId, pointer: "/digest" })));
+    return;
+  }
   const entries: Entry[] = docs.map((artifact) => ({ artifact: artifact.artifactId, pointer: "" }));
   if (type === "shot-contract" && !wholeCompiled && docs.length > 0) {
-    for (const [inheritedType, pointers] of Object.entries(SHOT_CONTRACT_INHERITS_L5)) {
-      for (const source of input.artifacts.filter((artifact) => artifact.type === inheritedType)) {
+    // A compiled shot contract copies the pointers it inherits (L5), so it declares them too.
+    for (const [inheritedType, pointers] of Object.entries(derivedShotContractInherits(ctx.input.graph))) {
+      for (const source of ctx.input.artifacts.filter((artifact) => artifact.type === inheritedType)) {
         for (const pointer of pointers) entries.push({ artifact: source.artifactId, pointer });
       }
     }
   }
-  return { name, entries };
+  put(ctx.acc, name, entries);
 }
 
-function projectionEntries(input: OracleInput, key: string, args: string | undefined, params: Readonly<Record<string, string>>): Entry[] {
-  if (key === "constraints#picture") {
-    return input.artifacts.filter((artifact) => artifact.type === "constraints").flatMap((artifact) => PICTURE_FORMAT_POINTERS.map((pointer) => ({ artifact: artifact.artifactId, pointer })));
+/**
+ * A qualified selector (DISPATCH section 4, L19, L20). Per resolving unit: the candidate's digest (the highest canonical
+ * n, or for a document the document itself), the candidate's own input declaration, each resolving gate's declaration,
+ * and each resolving record's approval fields. A bare selector (`take@accepted`) resolves for every shot in the state.
+ */
+function declareQualifiedInto(ctx: Ctx, name: string, base: string, qualifier: string, params: Readonly<Record<string, string>>): void {
+  if (base.includes("{")) throw new Error(`oracle: ${name} names no single unit until its placeholders are bound`);
+  const entryType = base.split("/")[0] ?? base;
+  const rule = ctx.input.graph.qualifiers[qualifier]?.resolvedBy.find((item) => item.artifactType === entryType);
+  if (rule === undefined) throw new Error(`oracle: ${name} has no resolving gate in the graph`);
+  const node = ctx.input.graph.artifactTypes[entryType];
+  if (node === undefined) throw new Error(`oracle: qualified ${name} names no artifact type`);
+  const bareShot = base === entryType && rule.unitKind === "shot";
+  const shotIds: (string | null)[] = base === entryType ? (bareShot ? shotIdsOf(ctx.input, entryType) : [null]) : [shotOf(base, entryType)];
+  if (shotIds.length === 0) put(ctx.acc, name, []);
+  if (qualifier === "locked") declareCutPrerequisiteInto(ctx);
+  for (const shotId of shotIds) {
+    const unitParams: Readonly<Record<string, string>> = shotId === null ? {} : { shotId };
+    const candidate = candidateOf(ctx.input, entryType, shotId);
+    if (candidate === undefined) {
+      // A non-canonical n makes the candidate unavailable: no digest is read, and no gate is judged.
+      put(ctx.acc, name, []);
+      continue;
+    }
+    put(ctx.acc, name, [{ artifact: candidate, pointer: node.form === "media" ? "/digest" : "" }]);
+    declareArtifactInto(ctx, candidate);
+    for (const gate of rule.gates) declareGateInto(ctx, rule.unitKind, gate, unitParams);
+    for (const gate of rule.gates) declareApprovalsInto(ctx, rule.unitKind, gate, name);
+  }
+}
+
+/** The shot of a per-shot qualified selector `<type>/<shotId>/...` once bound, or null for a document. */
+function shotOf(base: string, entryType: string): string | null {
+  const rest = base.slice(entryType.length + 1);
+  return rest === "" ? null : rest;
+}
+
+/** Every shot id that any revision of the type names, in sorted order. */
+function shotIdsOf(input: OracleInput, entryType: string): string[] {
+  const ids = new Set<string>();
+  for (const artifact of input.artifacts) {
+    if (artifact.type !== entryType) continue;
+    const shotId = artifact.artifactId.split("/")[1];
+    if (shotId !== undefined) ids.add(shotId);
+  }
+  return [...ids].sort();
+}
+
+/**
+ * The candidate artifact of a type for one shot (L19): the revision with the highest canonical numeric n. A document has
+ * no n and is its own candidate (shotId null). Undefined when there is none, or when a non-canonical n makes it unavailable.
+ */
+function candidateOf(input: OracleInput, entryType: string, shotId: string | null): string | undefined {
+  if (shotId === null) return input.artifacts.find((artifact) => artifact.type === entryType)?.artifactId;
+  const prefix = `${entryType}/${shotId}/`;
+  const found = input.artifacts.filter((artifact) => artifact.type === entryType && artifact.artifactId.startsWith(prefix));
+  if (found.length === 0) return undefined;
+  const ns = found.map((artifact) => artifact.artifactId.slice(prefix.length));
+  if (ns.some((n) => !CANONICAL_N.test(n))) return undefined;
+  let best = found[0];
+  for (const artifact of found) {
+    if (Number(artifact.artifactId.slice(prefix.length)) > Number(best?.artifactId.slice(prefix.length))) best = artifact;
+  }
+  return best?.artifactId;
+}
+
+function projectionEntries(ctx: Ctx, key: string, args: string | undefined, params: Readonly<Record<string, string>>): Entry[] {
+  const input = ctx.input;
+  const pointers = PROJECTION_POINTERS[key];
+  if (pointers !== undefined) {
+    const type = key.split("#")[0] ?? key;
+    return input.artifacts.filter((artifact) => artifact.type === type).flatMap((artifact) => pointers.map((pointer) => ({ artifact: artifact.artifactId, pointer })));
   }
   if (key === "cast#present" || key === "canon#refs") {
-    const shotId = (args ?? "").replace(PLACEHOLDER, (whole: string, bound: string) => params[bound] ?? whole);
+    const shotId = bindText(args ?? "", params);
     if (shotId.includes("{")) throw new Error(`oracle: ${key}(${args}) names no single shot until its placeholders are bound`);
     const shot = input.artifacts.find((artifact) => artifact.artifactId === shotId && artifact.type === "shot-contract");
     if (shot === undefined) return [];
@@ -246,10 +482,29 @@ function projectionEntries(input: OracleInput, key: string, args: string | undef
       return index < 0 ? [] : [{ artifact: canon.artifactId, pointer: `/entries/${index}` }];
     });
   }
-  if (key === "voice-direction#cues") {
-    throw new Error("oracle: voice-direction#cues is not declared by the C1 oracle; no C1 intent gate reads it");
-  }
+  if (key === "voice-direction#cues") return declareCues(input, args, params);
   throw new Error(`oracle: projection ${key} has no declaration rule`);
+}
+
+/**
+ * voice-direction#cues(shot): the narration cues placed on a shot. The cue's placement is derived from the script line,
+ * its beat, the speaker, the picture fps and every shot's narration boundary. The graph names none of those as pointers,
+ * so the oracle declares the whole driving documents. This is a coarse rule: a leaf of another shot's cue is declared
+ * but does not move this shot's cues, and the parity run reports those rows rather than hiding them.
+ */
+function declareCues(input: OracleInput, args: string | undefined, params: Readonly<Record<string, string>>): Entry[] {
+  const shotId = bindText(args ?? "", params);
+  if (shotId.includes("{")) throw new Error(`oracle: voice-direction#cues(${args}) names no single shot until its placeholders are bound`);
+  const entries: Entry[] = [];
+  for (const artifact of input.artifacts) {
+    if (["voice-direction", "script", "beats", "cast", "constraints"].includes(artifact.type)) entries.push({ artifact: artifact.artifactId, pointer: "" });
+    if (artifact.type === "shot-contract") entries.push({ artifact: artifact.artifactId, pointer: "/narration" });
+  }
+  return entries;
+}
+
+function bindText(text: string, params: Readonly<Record<string, string>>): string {
+  return text.replace(PLACEHOLDER, (whole: string, bound: string) => params[bound] ?? whole);
 }
 
 function matchesSelector(base: string, type: string, artifactId: string, params: Readonly<Record<string, string>>): boolean {

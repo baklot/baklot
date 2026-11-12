@@ -9,6 +9,7 @@ import {
 } from "./atlas-client.ts";
 import type { ImageGenerator, ImageRequest, ImageResult } from "./image.ts";
 import type { ProviderDescriptor } from "./registry.ts";
+import type { PreparedProviderRequest } from "./kie.ts";
 
 /**
  * Registry ids carry the provider, so an Atlas-hosted model never shares a route with the
@@ -84,6 +85,24 @@ export interface AtlasImageConfig extends AtlasClientConfig {
   readonly defaultModel?: string | undefined;
 }
 
+const ATLAS_IMAGE_ENDPOINT = "atlas.image";
+const ATLAS_IMAGE_PATH = "/api/v1/model/generateImage";
+
+/** One Atlas image request as its submit body, before any network call. The quote is read in generatePrepared. */
+export interface PreparedAtlasImageRequest extends PreparedProviderRequest {
+  /** The Atlas model the quote prices, without the registry prefix. */
+  readonly atlasModel: string;
+  readonly shape: Readonly<Record<string, unknown>>;
+  readonly width: number | undefined;
+  readonly height: number | undefined;
+}
+
+export interface AtlasImageResult {
+  readonly image: ImageResult;
+  /** The prediction id Atlas issued for the submitted body. */
+  readonly predictionId: string;
+}
+
 /**
  * Text-to-image on Atlas Cloud. Every call is priced first through Atlas's calculate
  * endpoint, and the settled price the finished prediction reports is what it costs.
@@ -128,11 +147,40 @@ export class AtlasImageGenerator implements ImageGenerator {
     return (await this.quote(model, shape)).upperBoundCents;
   }
 
-  async generate(request: ImageRequest): Promise<ImageResult> {
+  /**
+   * The Atlas submit request for one image, built without a network call. The body is the string submit sends, so a
+   * caller that digests it at admission digests the bytes that go out.
+   */
+  prepare(request: ImageRequest): PreparedAtlasImageRequest {
     const { model, entry, shape } = this.resolve(request);
-    const quote = await this.quote(model, shape);
     const seed = entry.seeded && request.seed !== undefined ? { seed: request.seed } : {};
-    const submission = await this.client.submit("/api/v1/model/generateImage", { model, prompt: request.prompt, ...shape, ...seed });
+    return Object.freeze({
+      endpointId: ATLAS_IMAGE_ENDPOINT,
+      url: `${this.client.baseUrl}${ATLAS_IMAGE_PATH}`,
+      method: "POST",
+      body: JSON.stringify({ model, prompt: request.prompt, ...shape, ...seed }),
+      model: `${ATLAS_IMAGE_PREFIX}${model}`,
+      maxCostCents: null,
+      atlasModel: model,
+      shape: Object.freeze({ ...shape }),
+      width: request.width,
+      height: request.height,
+    });
+  }
+
+  /**
+   * Quotes, submits the prepared body unchanged, polls, and downloads. The prediction id is the one Atlas issued at submit.
+   */
+  async generatePrepared(prepared: PreparedAtlasImageRequest): Promise<AtlasImageResult> {
+    if (
+      prepared.endpointId !== ATLAS_IMAGE_ENDPOINT ||
+      prepared.method !== "POST" ||
+      prepared.url !== `${this.client.baseUrl}${ATLAS_IMAGE_PATH}`
+    ) {
+      throw new AtlasError(400, "INVALID_TRANSPORT", "Invalid Atlas image transport");
+    }
+    const quote = await this.quote(prepared.atlasModel, prepared.shape);
+    const submission = await this.client.submit(prepared.url, prepared.body, { endpointId: prepared.endpointId });
     const done = await this.client.pollUntilDone(atlasPollTarget(submission.rawResponse, submission.predictionId));
 
     const download = await this.fetchFn(done.resultUrl);
@@ -144,11 +192,18 @@ export class AtlasImageGenerator implements ImageGenerator {
     const settledDollars = atlasSettledPriceDollars(done.rawResponse);
 
     return {
-      bytes,
-      mediaType: download.headers.get("content-type") ?? "image/jpeg",
-      width: request.width ?? 0,
-      height: request.height ?? 0,
-      costCents: settledDollars === undefined ? quote.estimatedCents : Math.round(settledDollars * 100 * 1000) / 1000,
+      image: {
+        bytes,
+        mediaType: download.headers.get("content-type") ?? "image/jpeg",
+        width: prepared.width ?? 0,
+        height: prepared.height ?? 0,
+        costCents: settledDollars === undefined ? quote.estimatedCents : Math.round(settledDollars * 100 * 1000) / 1000,
+      },
+      predictionId: submission.predictionId,
     };
+  }
+
+  async generate(request: ImageRequest): Promise<ImageResult> {
+    return (await this.generatePrepared(this.prepare(request))).image;
   }
 }

@@ -1,6 +1,6 @@
 /**
  * The document registry (Phase C1 slice S7). The artifact store accepts a document revision only when its type has a
- * validator here; a type not listed is refused. Fifteen types use their studio mirror, `production-plan` uses the plan v3
+ * validator here; a type not listed is refused. Twenty-three types use their studio mirror, `production-plan` uses the plan v3
  * mirror, and `routing` uses the routing record validator, which adds the pin refinement the schema cannot state.
  */
 import { validateProductionPlanV3 } from "../../production-plan-v3.ts";
@@ -9,16 +9,24 @@ import type { ArtifactType } from "../common.ts";
 import { validateBeats } from "./beats.ts";
 import { validateBrief } from "./brief.ts";
 import { validateCanon } from "./canon.ts";
+import { validateCaptions } from "./captions.ts";
 import { validateCast } from "./cast.ts";
 import { validateClaims } from "./claims.ts";
 import { validateConstraints } from "./constraints.ts";
 import { validateDeliverables } from "./deliverables.ts";
 import { validateDirectionBook } from "./direction-book.ts";
+import { validateEditDecision } from "./edit-decision.ts";
+import { validateMasterSpec } from "./master-spec.ts";
+import { validateMix } from "./mix.ts";
 import { validatePassage } from "./passage.ts";
+import { validatePictureTreatment } from "./picture-treatment.ts";
 import { validateReferences } from "./references.ts";
 import { validateScript } from "./script.ts";
 import { validateSeriesState } from "./series-state.ts";
 import { validateShotContract } from "./shot-contract.ts";
+import { validateSoundEdit } from "./sound-edit.ts";
+import { validateTimeline } from "./timeline.ts";
+import { validateTitles } from "./titles.ts";
 import { validateTransition } from "./transition.ts";
 import { validateVoiceDirection } from "./voice-direction.ts";
 import type { StudioValidationResult } from "../validation.ts";
@@ -46,6 +54,7 @@ const VALIDATORS: Readonly<Partial<Record<ArtifactType, StudioDocumentValidator>
   constraints: registered(validateConstraints),
   deliverables: registered(validateDeliverables),
   canon: registered(validateCanon),
+  captions: registered(validateCaptions),
   cast: registered(validateCast),
   references: registered(validateReferences),
   "series-state": registered(validateSeriesState),
@@ -55,8 +64,15 @@ const VALIDATORS: Readonly<Partial<Record<ArtifactType, StudioDocumentValidator>
   "direction-book": registered(validateDirectionBook),
   transition: registered(validateTransition),
   passage: registered(validatePassage),
+  "picture-treatment": registered(validatePictureTreatment),
   "shot-contract": registered(validateShotContract),
   "voice-direction": registered(validateVoiceDirection),
+  timeline: registered(validateTimeline),
+  titles: registered(validateTitles),
+  "sound-edit": registered(validateSoundEdit),
+  "edit-decision": registered(validateEditDecision),
+  "master-spec": registered(validateMasterSpec),
+  mix: registered(validateMix),
   "production-plan": registered(validateProductionPlanV3),
   routing: registered(validateRoutingRecord),
 };

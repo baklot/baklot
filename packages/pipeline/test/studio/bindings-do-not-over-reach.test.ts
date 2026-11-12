@@ -367,7 +367,8 @@ describe("Phase C2 done-when: bindings do not over-reach (F1, release R1)", () =
     expectOthersUnchanged(view, ["plan"]);
   });
 
-  test.todo(
-    "step 8 (not in the S4 list, from the assignment): a release never voids a person's recorded decision. Cannot be expressed yet: no studio decision record exists to write or read, and readStudioWorkflow evaluates human gates without humanAuthority, so every human gate is waiting_human (DISPATCH section 1, item 1; section 2).",
-  );
+  // A release never voids a person's recorded decision. This fixture has no owner and no gate that holds both an
+  // instrument and a person who can decide, so the rule is proven on fixture F3's still gate, through the workflow view:
+  // controller-produce.test.ts, "a still approved under one release stays approved under a release that changes the
+  // still instruments, once the instrument passes for it; shot-still@approved still resolves".
 });

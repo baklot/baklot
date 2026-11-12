@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import type { ProductionPlanV3 } from "../../../../core/src/production-plan-v3.ts";
-import type { ArtifactType, EngineGate, EngineStation, UnitKind } from "../../../../core/src/studio/common.ts";
+import type { ProductionPlanShotV3, ProductionPlanV3 } from "../../../../core/src/production-plan-v3.ts";
+import type { ArtifactType, AspectRatio, AudioMode, EngineGate, EngineStation, HumanStage, OperationClass, UnitKind } from "../../../../core/src/studio/common.ts";
 import type { StudioPolicySnapshot } from "../../../../core/src/studio/policy.ts";
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
 import type { BacklotRunState } from "../../run.ts";
@@ -8,10 +8,14 @@ import { hostedProductionPath, type AccountId, type Json } from "../production-s
 import type { HistoryHead } from "../state-history.ts";
 import { canonicalStateJson, type JsonValueRef, type StateScope } from "../state-values.ts";
 import type { WorkflowBinding, WorkflowEvidence } from "../workflow-graph.ts";
+import type { SelectionQuote } from "../../../../core/src/provider-selection.ts";
+import type { ModelRef } from "../../../../core/src/provider-vocabulary.ts";
+import type { OperationTransport } from "../operation-state.ts";
 import {
   STUDIO_ADMISSION,
   STUDIO_ARTIFACT_INDEX_FORMAT,
   STUDIO_GATE_ACTION_FORMAT,
+  STUDIO_GENERATE_ACTION_FORMAT,
   STUDIO_HEAD_FORMAT,
   STUDIO_RUN_FORMAT,
   STUDIO_STATE_FORMAT,
@@ -42,6 +46,8 @@ export type StudioRunValue = {
   readonly format: typeof STUDIO_RUN_FORMAT;
   readonly run: BacklotRunState;
   readonly evidence: WorkflowEvidence[];
+  /** Still and take attempts of the production's shots. Absent in a C1 run, so an absent field reads as none. */
+  readonly attempts?: readonly StudioAttempt[];
 };
 
 /** The artifact index at `<production>/artifactIndex/<type>`: the current revision and digest of every artifact of a type. */
@@ -112,6 +118,8 @@ export interface StudioBindingState {
   readonly release: StudioGateRelease | null;
   readonly plan: StudioPlanResolution;
   readonly shotContracts: ReadonlyMap<string, StudioCompiledShotContract | { readonly unavailable: string }>;
+  /** The qualified selectors (`@approved`, `@accepted`, `@locked`) resolved per unit. Absent: every qualifier is unavailable. */
+  readonly qualified?: StudioQualifiedTable;
 }
 
 /** A unit the studio runs: its kind, id and the parameters its selectors substitute. */
@@ -123,15 +131,149 @@ export type StudioUnitRef = {
 
 export const INTENT_UNIT: StudioUnitRef = { kind: "intent", id: "intent", params: {} };
 
-/** One resolved selector: its entries sorted by id. An empty list means the artifact is absent. */
+export const AUDIO_UNIT: StudioUnitRef = { kind: "audio", id: "audio", params: {} };
+export const CUT_UNIT: StudioUnitRef = { kind: "cut", id: "cut", params: {} };
+export const DELIVER_UNIT: StudioUnitRef = { kind: "deliver", id: "deliver", params: {} };
+
+const SHOT_UNIT_PREFIX = "shot/";
+
+/** The unit of one plan shot: `shot/<shotId>`, whose only parameter is the shot id (03 §1.2). */
+export function shotUnit(shotId: string): StudioUnitRef {
+  return { kind: "shot", id: `${SHOT_UNIT_PREFIX}${shotId}`, params: { shotId } };
+}
+
+/** The unit a unit id names, or null for an id no studio unit carries. Passage and bridge units are not created in C3 or C4. */
+export function studioUnitOf(unitId: string): StudioUnitRef | null {
+  if (unitId === INTENT_UNIT.id) return INTENT_UNIT;
+  if (unitId === AUDIO_UNIT.id) return AUDIO_UNIT;
+  if (unitId === CUT_UNIT.id) return CUT_UNIT;
+  if (unitId === DELIVER_UNIT.id) return DELIVER_UNIT;
+  if (unitId.startsWith(SHOT_UNIT_PREFIX) && unitId.length > SHOT_UNIT_PREFIX.length) return shotUnit(unitId.slice(SHOT_UNIT_PREFIX.length));
+  return null;
+}
+
+/** The gates each produce and deliver unit kind carries. Checked against the graph's evidence nodes and the policy records. */
+export const STUDIO_UNIT_GATES: Readonly<Record<"shot" | "audio" | "cut" | "deliver", readonly EngineGate[]>> = {
+  shot: ["still", "technical", "review"],
+  audio: ["technical", "review"],
+  cut: ["cut_lock", "assembly"],
+  deliver: ["package"],
+};
+
+/** Takes one shot may generate under one take context: a first take and one repair. */
+export const STUDIO_VIDEO_ATTEMPT_BUDGET = 2;
+
+/** One resolved selector: its entries sorted by id. An empty list means the artifact is absent. A projection of a field the document does not carry has a null digest. */
 export type StudioResolution = {
   readonly selector: string;
-  readonly entries: readonly { readonly id: string; readonly digest: string }[];
+  readonly entries: readonly { readonly id: string; readonly digest: string | null }[];
 };
 
 export type StudioGateBindingResult =
   | { readonly ok: true; readonly binding: WorkflowBinding; readonly resolutions: readonly StudioResolution[] }
   | { readonly ok: false; readonly reasons: readonly string[] };
+
+/** The qualifiers a selector may name: the approval, acceptance and lock of the artifact it resolves to. */
+export type StudioQualifier = "approved" | "accepted" | "locked";
+
+/** One unit's entry for a qualifier: the artifact that resolved it and its digest, or the reason it did not resolve. */
+export type StudioQualifiedEntry = { readonly artifactId: string; readonly digest: string } | { readonly unavailable: string };
+
+/** The resolved qualifiers of a production, by qualifier and then by unit id. */
+export type StudioQualifiedTable = ReadonlyMap<StudioQualifier, ReadonlyMap<string, StudioQualifiedEntry>>;
+
+/** The subject of a review decision: the production as a whole, or one shot. */
+export type StudioSubject = { readonly kind: "production" } | { readonly kind: "shot"; readonly shotId: string };
+
+export type StudioGenerationMode = "generation" | "transform";
+
+/** One still or take attempt of a shot, kept in the run. A `not_submitted` or `held` entry does not count against a budget. */
+export type StudioAttempt = {
+  readonly unitId: string;
+  readonly kind: "still" | "take";
+  readonly n: number;
+  readonly mode: StudioGenerationMode;
+  readonly inputDigest: string;
+  readonly operationId: string | null;
+  readonly artifactId: string | null;
+  readonly outcome: "result" | "failed" | "not_submitted" | "held";
+  readonly at: string;
+};
+
+/** The payload of a studio generation action, as stored in `hostedAccounts/<acct>/actions/`. */
+export type StudioGenerateActionPayload = {
+  readonly format: typeof STUDIO_GENERATE_ACTION_FORMAT;
+  readonly unitId: string;
+  readonly shotId: string;
+  readonly artifact: "shot-still" | "take";
+  readonly mode: StudioGenerationMode;
+  readonly operationClass: "shot-still" | "shot-video" | null;
+  readonly attempt: number;
+  readonly logicalStepId: string;
+  readonly expectedOrdinal: number;
+  readonly inputDigest: string;
+  readonly planRevision: number;
+  readonly planDigest: string;
+};
+
+/** The approved still a take starts from. */
+export type StudioStartFrame = { readonly artifactId: string; readonly digest: string };
+
+/** The typed studio generation request. The transport prepares the exact wire request from it. */
+export type StudioGenerationRequest = {
+  readonly schemaVersion: 1;
+  readonly operationClass: OperationClass;
+  readonly shotId: string;
+  readonly provider: string;
+  readonly model: string;
+  readonly prompt: string;
+  readonly steering: readonly string[];
+  readonly width: number;
+  readonly height: number;
+  readonly aspect: AspectRatio;
+  readonly fps: number | null;
+  readonly frames: number | null;
+  readonly durationSeconds: number | null;
+  readonly audioMode: AudioMode | null;
+  readonly startFrame: StudioStartFrame | null;
+  readonly seed: null;
+};
+
+/** A transport prepared for one request: the wire request the adapter will send, and the handle its send needs. */
+export type StudioPreparedTransport = { readonly transport: OperationTransport; readonly handle: unknown };
+
+/** The outcome of sending one prepared transport. The job id is null until the provider accepts the request. */
+export type StudioSendResult =
+  | { readonly providerJobId: string | null; readonly result: { readonly bytes: Uint8Array; readonly mediaType: string } }
+  | { readonly providerJobId: string | null; readonly failed: string };
+
+/** Prepares and sends one generation through a provider. The process injects it; the engine never imports a provider. */
+export interface StudioMediaTransport {
+  prepare(request: StudioGenerationRequest): Promise<StudioPreparedTransport>;
+  send(prepared: StudioPreparedTransport): Promise<StudioSendResult>;
+}
+
+/** Prices one candidate model for one request. The process injects it. */
+export interface StudioQuoteSource {
+  quote(input: { readonly accountId: string; readonly candidate: ModelRef; readonly operationClass: OperationClass; readonly request: StudioGenerationRequest }): Promise<SelectionQuote | null>;
+}
+
+/** Renders a composite still or a transform from the plan's shot. The process injects it. */
+export interface StudioStillRenderer {
+  render(input: {
+    readonly shotId: string;
+    readonly artifact: "shot-still" | "take";
+    readonly shot: ProductionPlanShotV3;
+    readonly width: number;
+    readonly height: number;
+    readonly frames: number | null;
+  }): Promise<{ readonly bytes: Uint8Array; readonly mediaType: string }>;
+}
+
+/** Verifies a person's passkey response to a review challenge and names the credential it used. The process injects it. */
+export interface StudioAssertionVerifier {
+  verify(input: { readonly challenge: Json; readonly response: Json }): Promise<{ readonly credentialId: string }>;
+}
 
 /** The engine station each unit kind executes at. */
 export const UNIT_KIND_STATION: Record<UnitKind, EngineStation> = {
@@ -205,4 +347,33 @@ export function studioArtifactRevisionPath(accountId: AccountId, productionId: s
 
 export function studioArtifactIndexPath(accountId: AccountId, productionId: string, type: ArtifactType): string {
   return `${hostedProductionPath(accountId, productionId)}/artifactIndex/${type}`;
+}
+
+/** The key a review version is current under: one stage and one subject, `<stage>|production` or `<stage>|shot:<shotId>`. */
+export function studioSubjectKey(stage: HumanStage, subject: StudioSubject): string {
+  return subject.kind === "production" ? `${stage}|production` : `${stage}|shot:${subject.shotId}`;
+}
+
+export function studioReviewHeadPath(accountId: AccountId, productionId: string): string {
+  return `${hostedProductionPath(accountId, productionId)}/review/head`;
+}
+
+export function studioReviewVersionPath(accountId: AccountId, productionId: string, version: number): string {
+  return `${hostedProductionPath(accountId, productionId)}/reviewVersions/${pad20(version)}`;
+}
+
+export function studioReviewVersionStatePath(accountId: AccountId, productionId: string, version: number): string {
+  return `${hostedProductionPath(accountId, productionId)}/reviewVersionStates/${pad20(version)}`;
+}
+
+export function studioReviewDecisionPath(accountId: AccountId, productionId: string, decisionId: string): string {
+  return `${hostedProductionPath(accountId, productionId)}/reviewDecisions/${base64url(decisionId)}`;
+}
+
+export function studioReviewChallengePath(accountId: AccountId, productionId: string, challengeId: string): string {
+  return `${hostedProductionPath(accountId, productionId)}/reviewChallenges/${base64url(challengeId)}`;
+}
+
+export function studioReviewConsumedPath(accountId: AccountId, productionId: string, challengeId: string): string {
+  return `${studioReviewChallengePath(accountId, productionId, challengeId)}/consumed/current`;
 }

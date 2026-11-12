@@ -97,3 +97,97 @@ describe("AtlasImageGenerator", () => {
     expect(failed).rejects.toThrow("HTTP 403");
   });
 });
+
+/** Atlas's calculate, generateImage, prediction and output-download endpoints, recording each submit body exactly as sent. */
+function rawAtlasWire() {
+  const calls: { readonly url: string; readonly method: string }[] = [];
+  const submitBodies: string[] = [];
+  const fetchFn = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const url = input.toString();
+    calls.push({ url, method: init?.method ?? "GET" });
+    if (url.endsWith("/api/v1/model/calculate")) {
+      return Response.json({ code: 200, msg: "succeed", data: { price: "0.012", origin_price: "0.012", discount: "100" } });
+    }
+    if (url.endsWith("/api/v1/model/generateImage")) {
+      submitBodies.push(String(init?.body));
+      return Response.json({ code: 200, data: { id: "pred-1", urls: { get: "https://api.atlascloud.ai/api/v1/model/prediction/pred-1" } } });
+    }
+    if (url.endsWith("/api/v1/model/prediction/pred-1")) {
+      return Response.json({ code: 200, data: { id: "pred-1", status: "completed", outputs: ["https://cdn.atlascloud.ai/out/pred-1.jpg"] } });
+    }
+    if (url === "https://cdn.atlascloud.ai/out/pred-1.jpg") {
+      return new Response(new Uint8Array([0xff, 0xd8, 0xff, 0xd9]), { status: 200, headers: { "content-type": "image/jpeg" } });
+    }
+    return new Response("not found", { status: 404 });
+  };
+  return { calls, submitBodies, fetchFn };
+}
+
+describe("AtlasImageGenerator prepare and generatePrepared", () => {
+  it("generate sends the same submit bytes as before prepare existed, for each routed model and seed rule", async () => {
+    const wire = rawAtlasWire();
+    const generator = new AtlasImageGenerator({ apiKey: "test-atlas-key", fetchFn: wire.fetchFn, pollIntervalMs: 0 });
+    await generator.generate({ prompt: "A pencil sketch of a printer", width: 1024, height: 576, seed: 42, model: "atlas:black-forest-labs/flux-dev" });
+    await generator.generate({ prompt: "A pencil sketch of a printer", width: 1024, height: 576, model: "atlas:black-forest-labs/flux-dev" });
+    await generator.generate({ prompt: "A pencil sketch", width: 1024, height: 576, seed: 42, model: "atlas:black-forest-labs/flux-3/text-to-image" });
+    await generator.generate({ prompt: "A pencil sketch", width: 576, height: 1024, seed: 7, model: "atlas:black-forest-labs/flux-3/text-to-image" });
+    expect(wire.submitBodies).toEqual([
+      '{"model":"black-forest-labs/flux-dev","prompt":"A pencil sketch of a printer","size":"1024*576","num_images":1,"seed":42}',
+      '{"model":"black-forest-labs/flux-dev","prompt":"A pencil sketch of a printer","size":"1024*576","num_images":1}',
+      '{"model":"black-forest-labs/flux-3/text-to-image","prompt":"A pencil sketch","aspect_ratio":"16:9","resolution":"1k","output_format":"jpeg"}',
+      '{"model":"black-forest-labs/flux-3/text-to-image","prompt":"A pencil sketch","aspect_ratio":"9:16","resolution":"1k","output_format":"jpeg"}',
+    ]);
+    expect(wire.calls.map((call) => call.url)).toEqual([
+      "https://api.atlascloud.ai/api/v1/model/calculate",
+      "https://api.atlascloud.ai/api/v1/model/generateImage",
+      "https://api.atlascloud.ai/api/v1/model/prediction/pred-1",
+      "https://cdn.atlascloud.ai/out/pred-1.jpg",
+      "https://api.atlascloud.ai/api/v1/model/generateImage",
+      "https://api.atlascloud.ai/api/v1/model/prediction/pred-1",
+      "https://cdn.atlascloud.ai/out/pred-1.jpg",
+      "https://api.atlascloud.ai/api/v1/model/calculate",
+      "https://api.atlascloud.ai/api/v1/model/generateImage",
+      "https://api.atlascloud.ai/api/v1/model/prediction/pred-1",
+      "https://cdn.atlascloud.ai/out/pred-1.jpg",
+      "https://api.atlascloud.ai/api/v1/model/calculate",
+      "https://api.atlascloud.ai/api/v1/model/generateImage",
+      "https://api.atlascloud.ai/api/v1/model/prediction/pred-1",
+      "https://cdn.atlascloud.ai/out/pred-1.jpg",
+    ]);
+  });
+
+  it("prepare gives the body and URL that generatePrepared submits, and returns the prediction id Atlas issued", async () => {
+    const wire = rawAtlasWire();
+    const generator = new AtlasImageGenerator({ apiKey: "test-atlas-key", fetchFn: wire.fetchFn, pollIntervalMs: 0 });
+    const prepared = generator.prepare({ prompt: "A pencil sketch of a printer", width: 1024, height: 576, seed: 42, model: "atlas:black-forest-labs/flux-dev" });
+
+    expect(prepared).toMatchObject({
+      endpointId: "atlas.image",
+      url: "https://api.atlascloud.ai/api/v1/model/generateImage",
+      method: "POST",
+      model: "atlas:black-forest-labs/flux-dev",
+      atlasModel: "black-forest-labs/flux-dev",
+      width: 1024,
+      height: 576,
+    });
+    expect(prepared.body).toBe('{"model":"black-forest-labs/flux-dev","prompt":"A pencil sketch of a printer","size":"1024*576","num_images":1,"seed":42}');
+    expect(wire.calls).toEqual([]);
+
+    const { image, predictionId } = await generator.generatePrepared(prepared);
+    expect(wire.submitBodies).toEqual([prepared.body]);
+    expect(predictionId).toBe("pred-1");
+    expect(image.bytes).toEqual(new Uint8Array([0xff, 0xd8, 0xff, 0xd9]));
+    expect(image.width).toBe(1024);
+    expect(image.height).toBe(576);
+  });
+
+  it("prepare refuses a request with no size before any network call, and generatePrepared refuses a transport it did not prepare", async () => {
+    const wire = rawAtlasWire();
+    const generator = new AtlasImageGenerator({ apiKey: "test-atlas-key", fetchFn: wire.fetchFn, pollIntervalMs: 0 });
+    expect(() => generator.prepare({ prompt: "x", model: "atlas:black-forest-labs/flux-dev" })).toThrow("needs an explicit width and height");
+
+    const prepared = generator.prepare({ prompt: "x", width: 1024, height: 576, model: "atlas:black-forest-labs/flux-dev" });
+    await expect(generator.generatePrepared({ ...prepared, url: "https://example.invalid/api/v1/model/generateImage" })).rejects.toThrow("Invalid Atlas image transport");
+    expect(wire.calls).toEqual([]);
+  });
+});

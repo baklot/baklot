@@ -9,17 +9,23 @@
  * `{unavailable}`, and an unavailable input makes every binding and input digest that reads it unavailable.
  */
 
-import type { ControlMedium, EngineGate } from "../../../../core/src/studio/common.ts";
+import type { ControlMedium, EngineGate, UnitKind } from "../../../../core/src/studio/common.ts";
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
 import type { Json } from "../production-state.ts";
 import {
+ AUDIO_UNIT,
+ CUT_UNIT,
+ DELIVER_UNIT,
+ INTENT_UNIT,
  studioDigest,
+ studioUnitOf,
  UNIT_KIND_STATION,
  type StudioArtifactSnapshot,
  type StudioBindingState,
  type StudioCompileFailure,
  type StudioGateBindingResult,
  type StudioResolution,
+ type StudioSubject,
  type StudioUnitRef,
 } from "./contract.ts";
 import {
@@ -41,6 +47,7 @@ type Qualifier = "approved" | "accepted" | "locked";
 /** The selector grammar of the graph schema's `inputs[].selector`. Placeholders are part of the grammar. */
 const SELECTOR_SHAPE = /^(series:)?([a-z][a-z0-9-]*(?:\/(?:\{[A-Za-z]+\}|[a-z0-9-]+)|~\{[A-Za-z]+\})*)(?:@(approved|accepted|locked))?(?:#([a-z-]*)(?:\(([A-Za-z0-9_{},./-]*)\))?)?$/;
 const PLACEHOLDER = /\{([A-Za-z]+)\}/g;
+const FIRST_PLACEHOLDER = /\{([A-Za-z]+)\}/;
 
 export interface StudioSelector {
  /** The selector as written, placeholders included. */
@@ -248,11 +255,20 @@ function pictureFormat(state: StudioBindingState, _parsed: StudioSelector, _para
  return { selector: text, entries: [{ id: "constraints", digest: studioDigest({ aspect, resolution, fps }) }] };
 }
 
+/** One field of a document as a single entry: the document's id and the digest of the field, null when either is absent. */
+function documentField(state: StudioBindingState, document: string, key: string, text: string): Outcome {
+ const snapshot = state.artifacts.get(document);
+ const value = snapshot === undefined ? undefined : field(snapshot.content, key);
+ return { selector: text, entries: [{ id: document, digest: value === undefined ? null : studioDigest(value) }] };
+}
+
 const PROJECTION_HANDLERS: Readonly<Record<string, (state: StudioBindingState, parsed: StudioSelector, params: Params, text: string) => Outcome>> = {
  "cast#present": castPresent,
  "canon#refs": canonRefs,
  "voice-direction#cues": narrationCues,
  "constraints#picture": pictureFormat,
+ "constraints#prohibitions": (state, _parsed, _params, text) => documentField(state, "constraints", "prohibitions", text),
+ "direction-book#shot-defaults": (state, _parsed, _params, text) => documentField(state, "direction-book", "shotDefaults", text),
 };
 
 /** Every artifact id of the type the selector may match: the current revisions, plus the compiled shot contracts. */
@@ -307,11 +323,59 @@ function resolveArtifactSelector(state: StudioBindingState, parsed: StudioSelect
  return { selector: text, entries: sortEntries(entries) };
 }
 
+/** The unit kinds with one unit, which a qualified selector without a placeholder names by its fixed id. */
+const FIXED_UNIT_ID: Partial<Record<UnitKind, string>> = {
+ intent: INTENT_UNIT.id,
+ audio: AUDIO_UNIT.id,
+ cut: CUT_UNIT.id,
+ deliver: DELIVER_UNIT.id,
+};
+
+/**
+ * A qualified selector (L20) resolves from the qualified table. The unit is named by the type's first placeholder, is the
+ * kind's fixed id when the type has no placeholder, and is every unit of the kind for a bare selector of a per-shot kind.
+ * Any unavailable unit makes the resolution unavailable, and each reason names the qualifier and the unit.
+ */
+function resolveQualified(state: StudioBindingState, parsed: StudioSelector, qualifier: Qualifier, params: Params, text: string): Outcome {
+ const resolving = Object.hasOwn(GRAPH.qualifiers, qualifier) ? GRAPH.qualifiers[qualifier]?.resolvedBy.find((entry) => entry.artifactType === parsed.type) : undefined;
+ if (resolving === undefined) return unavailable(`@${qualifier} of ${parsed.type}: no resolving gate`);
+ const kind = resolving.unitKind as UnitKind;
+ const named = FIRST_PLACEHOLDER.exec(parsed.pattern)?.[1];
+ const fixed = FIXED_UNIT_ID[kind];
+ let label: string;
+ let units: string[];
+ if (named !== undefined) {
+  const value = boundValue(params, named);
+  if (value === undefined) return unavailable(`@${qualifier} of ${parsed.type} names no unit: {${named}} is unbound`);
+  label = `${kind}/${value}`;
+  units = [label];
+ } else if (fixed !== undefined) {
+  label = fixed;
+  units = [fixed];
+ } else {
+  label = `every ${kind} unit`;
+  units = [...(state.qualified?.get(qualifier)?.keys() ?? [])].filter((id) => studioUnitOf(id)?.kind === kind).sort();
+ }
+ const byUnit = state.qualified?.get(qualifier);
+ if (byUnit === undefined) return unavailable(`@${qualifier} for ${label}: the binding state holds no @${qualifier} entries`);
+ const entries: { id: string; digest: string }[] = [];
+ const reasons: string[] = [];
+ for (const unit of units) {
+  const entry = byUnit.get(unit);
+  if (entry === undefined) reasons.push(`@${qualifier} for ${unit}: no entry`);
+  else if ("unavailable" in entry) reasons.push(`@${qualifier} for ${unit}: ${entry.unavailable}`);
+  else entries.push({ id: entry.artifactId, digest: entry.digest });
+ }
+ if (reasons.length > 0) return unavailable(reasons.join("; "));
+ return { selector: text, entries: sortEntries(entries) };
+}
+
 /**
  * Resolves one selector against the binding state. Params substitute the selector's placeholders. The result's
  * `selector` is the substituted text. A series selector resolves to the empty list (C1 is standalone, L10).
- * A qualifier (`@approved`, `@accepted`, `@locked`) and a policy slot are unavailable: the binding state holds no
- * approval record (C3 and C4 add one), and a policy or release slot is read by studioGateBinding (L3, L19).
+ * A qualifier (`@approved`, `@accepted`, `@locked`) is resolved from the qualified table, and is unavailable where the table
+ * holds no entry for its unit. A policy or release slot is unavailable as a resolution: studioGateBinding reads it from the
+ * gate record or the release (L3, L19).
  */
 export function resolveStudioSelector(
  state: StudioBindingState,
@@ -329,9 +393,7 @@ export function resolveStudioSelector(
   const home = projection.source === "policy" ? "the gate record (L3)" : "the release the process runs (L19)";
   return unavailable(`${parsed.projectionKey} is a ${projection.source} slot, which studioGateBinding reads from ${home}`);
  }
- if (parsed.qualifier !== undefined) {
-  return unavailable(`@${parsed.qualifier} is resolved from C3 or C4: the binding state holds no ${parsed.qualifier} record`);
- }
+ if (parsed.qualifier !== undefined) return resolveQualified(state, parsed, parsed.qualifier, params, text);
  if (parsed.projection !== undefined) {
   const handler = Object.hasOwn(PROJECTION_HANDLERS, parsed.projectionKey) ? PROJECTION_HANDLERS[parsed.projectionKey] : undefined;
   if (handler === undefined) return unavailable(`no resolver for projection ${parsed.projectionKey}`);
@@ -431,6 +493,46 @@ export function studioGateBinding(state: StudioBindingState, unit: StudioUnitRef
   configDigest: record.configDigest,
   controlDigest: slots.controlDigest,
   implementationDigest: slots.implementationDigest,
+ };
+ return { ok: true, binding, resolutions };
+}
+
+/**
+ * The binding of one decision (L22, 02 section 8): the graph's decision node for the stage and subject, read over its
+ * binding inputs with the subject's params. The rubric and config come from the policy record of the node's gate at the
+ * subject's unit kind. A human decision reads no release slot, so both slot digests are the digest of the empty list.
+ */
+export function studioDecisionBinding(state: StudioBindingState, stage: string, subject: StudioSubject): StudioGateBindingResult {
+ const node = GRAPH.decisions.find((item) => item.stage === stage && item.subject === subject.kind);
+ if (node === undefined) return { ok: false, reasons: [`no decision node for stage ${stage} on ${subject.kind}`] };
+ const params: Params = subject.kind === "shot" ? { shotId: subject.shotId } : {};
+ const kind = subject.kind === "shot" ? "shot" : GRAPH.evidence.find((item) => item.gate === node.gate)?.unitKind;
+ if (kind === undefined) return { ok: false, reasons: [`no unit kind for decision gate ${node.gate}`] };
+ const unitKind = kind as UnitKind;
+ const station = UNIT_KIND_STATION[unitKind];
+ const record = state.policy.gates.find((item) => item.station === station && item.unitKind === unitKind && item.gate === node.gate);
+ if (record === undefined) return { ok: false, reasons: [`no policy record for ${station} ${unitKind} ${node.gate}`] };
+
+ const reasons = new Set<string>();
+ const inputs = new Map<string, StudioResolution>();
+ const binds = node.inputs.filter((input) => input.edge === "binds").map((input) => input.selector);
+ for (const raw of binds) {
+  const outcome = resolveStudioSelector(state, raw, params);
+  if ("unavailable" in outcome) reasons.add(`${substitute(raw, params)}: ${outcome.unavailable}`);
+  else inputs.set(substitute(raw, params), outcome);
+ }
+ if (reasons.size > 0) return { ok: false, reasons: [...reasons] };
+
+ const resolutions = sortResolutions([...inputs.values()]);
+ const first = binds[0];
+ const judged = first === undefined ? undefined : inputs.get(substitute(first, params));
+ const binding: WorkflowBinding = {
+  artifactDigest: studioDigest(judged === undefined ? [] : [resolutionJson(judged)]),
+  inputDigest: studioDigest(resolutions.map(resolutionJson)),
+  rubricDigest: record.rubricDigest,
+  configDigest: record.configDigest,
+  controlDigest: studioDigest([]),
+  implementationDigest: studioDigest([]),
  };
  return { ok: true, binding, resolutions };
 }

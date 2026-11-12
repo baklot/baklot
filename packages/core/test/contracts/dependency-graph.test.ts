@@ -52,7 +52,7 @@ interface Graph {
   evidence: EvidenceNode[];
   decisions: DecisionNode[];
   projections: Record<string, ProjectionNode>;
-  qualifiers: Record<string, { description: string }>;
+  qualifiers: Record<string, { description: string; resolvedBy: { artifactType: string; unitKind: string; gates: string[] }[] }>;
   findings: unknown[];
 }
 interface CommonShape {
@@ -133,7 +133,7 @@ const EXPECTED_DECISIONS: { stage: string; gate: string; subject: string; binds:
     subject: "shot",
     binds: ["shot-still/{shotId}/{n}", "shot-contract/{shotId}", "canon#refs(shot-contract/{shotId})"],
   },
-  { stage: "escalation", gate: "review", subject: "shot", binds: ["shot-contract/{shotId}", "take/{shotId}/{n}"] },
+  { stage: "escalation", gate: "review", subject: "shot", binds: ["shot-contract/{shotId}", "shot-still/{shotId}/{n}", "take/{shotId}/{n}"] },
   { stage: "cut", gate: "cut_lock", subject: "production", binds: ["edit-decision"] },
   { stage: "package", gate: "package", subject: "production", binds: ["delivery-manifest", "master/{deliverable}"] },
 ];
@@ -184,6 +184,135 @@ function stillFirstFailures(graph: Graph): Failure[] {
     }
   });
   return failures;
+}
+
+/** The pointers each inherited projection reads (C1 L5). constraints#picture is the timebase's aspect, resolution and fps. */
+const PROJECTION_POINTERS: Readonly<Record<string, readonly string[]>> = {
+  "direction-book#shot-defaults": ["/shotDefaults"],
+  "constraints#picture": ["/timebase/aspect", "/timebase/resolution", "/timebase/fps"],
+  "constraints#prohibitions": ["/prohibitions"],
+};
+
+/** The pointers a compiled shot contract inherits, by document (C1 L5, decision basis 02 section 7.3). */
+const SHOT_CONTRACT_INHERITS: Readonly<Record<string, readonly string[]>> = {
+  "direction-book": ["/shotDefaults"],
+  constraints: ["/timebase/aspect", "/timebase/resolution", "/timebase/fps", "/prohibitions"],
+};
+
+/** Finishing renders: each derives the edit decision under cut lock, so a master is built from a locked cut. */
+const FINISHING_RENDER_TYPES = ["master"];
+
+/**
+ * The produce gates of each unit kind (the studio unit table, STUDIO_UNIT_GATES). Every unit kind of 03 section 1.2 except
+ * passage and bridge has an evidence node for each gate listed here.
+ */
+const STUDIO_UNIT_GATES: Readonly<Record<string, readonly string[]>> = {
+  shot: ["still", "technical", "review"],
+  audio: ["technical", "review"],
+  cut: ["cut_lock", "assembly"],
+  deliver: ["package"],
+};
+
+/** The shot contract inherits exactly the C1 L5 pointers, through projections, and no whole document it does not name. */
+function shotContractInheritanceFailures(graph: Graph): Failure[] {
+  const field = "/artifactTypes/shot-contract/inputs";
+  const failures: Failure[] = [];
+  const pointers = new Map<string, string[]>();
+  for (const input of graph.artifactTypes["shot-contract"]?.inputs ?? []) {
+    const type = parseSelector(input.selector)?.type ?? "";
+    if (!Object.hasOwn(PROJECTION_POINTERS, input.selector)) {
+      if (Object.hasOwn(SHOT_CONTRACT_INHERITS, type)) failures.push({ field, reason: `${input.selector} is not an inherited projection (C1 L5)` });
+      continue;
+    }
+    pointers.set(type, [...(pointers.get(type) ?? []), ...(PROJECTION_POINTERS[input.selector] ?? [])]);
+  }
+  for (const [type, expected] of Object.entries(SHOT_CONTRACT_INHERITS)) {
+    const actual = [...(pointers.get(type) ?? [])].sort();
+    const wanted = [...expected].sort();
+    if (JSON.stringify(actual) !== JSON.stringify(wanted)) failures.push({ field, reason: `${type} pointers ${JSON.stringify(actual)}, C1 L5 says ${JSON.stringify(wanted)}` });
+  }
+  return failures;
+}
+
+/** Lock first: a finishing render derives edit-decision@locked, never the unlocked decision. */
+function finishingLockFailures(graph: Graph): Failure[] {
+  return FINISHING_RENDER_TYPES.flatMap((name) => {
+    const node = graph.artifactTypes[name];
+    if (node === undefined) return [{ field: `/artifactTypes/${name}`, reason: `finishing render ${name} is not an artifact type` }];
+    return node.inputs.some((input) => input.selector === "edit-decision@locked") ? [] : [{ field: `/artifactTypes/${name}/inputs`, reason: `${name} does not derive edit-decision@locked` }];
+  });
+}
+
+/**
+ * Every qualified selector names a type its qualifier resolves. Each resolving record names a unit kind whose evidence
+ * nodes carry its gates, and no resolving gate binds the qualified selector it resolves.
+ */
+function qualifierFailures(graph: Graph): Failure[] {
+  const failures: Failure[] = [];
+  const sites: { selector: string; field: string }[] = [];
+  for (const [name, node] of Object.entries(graph.artifactTypes)) {
+    node.inputs.forEach((input, j) => sites.push({ selector: input.selector, field: `/artifactTypes/${name}/inputs/${j}` }));
+  }
+  graph.evidence.forEach((evidence, i) => evidence.inputs.forEach((input, j) => sites.push({ selector: input.selector, field: `/evidence/${i}/inputs/${j}` })));
+  graph.decisions.forEach((decision, i) => {
+    decision.inputs.forEach((input, j) => sites.push({ selector: input.selector, field: `/decisions/${i}/inputs/${j}` }));
+    decision.voidedBy.forEach((selector, k) => sites.push({ selector, field: `/decisions/${i}/voidedBy/${k}` }));
+  });
+  for (const { selector, field } of sites) {
+    const parsed = parseSelector(selector);
+    if (parsed?.qualifier === undefined) continue;
+    const resolvers = graph.qualifiers[parsed.qualifier]?.resolvedBy ?? [];
+    if (!resolvers.some((entry) => entry.artifactType === parsed.type)) {
+      failures.push({ field, reason: `${selector} has no resolvedBy entry for ${parsed.type} under @${parsed.qualifier}` });
+    }
+  }
+  for (const [qualifier, node] of Object.entries(graph.qualifiers)) {
+    node.resolvedBy.forEach((entry, k) => {
+      const field = `/qualifiers/${qualifier}/resolvedBy/${k}`;
+      if (graph.artifactTypes[entry.artifactType] === undefined) failures.push({ field: `${field}/artifactType`, reason: `${entry.artifactType} is not an artifact type` });
+      for (const gate of entry.gates) {
+        if (!graph.evidence.some((evidence) => evidence.unitKind === entry.unitKind && evidence.gate === gate)) {
+          failures.push({ field, reason: `no ${entry.unitKind} evidence node for gate ${gate}` });
+        }
+      }
+      graph.evidence.forEach((evidence, i) => {
+        if (evidence.unitKind !== entry.unitKind || !entry.gates.includes(evidence.gate)) return;
+        evidence.inputs.forEach((input, j) => {
+          const parsed = parseSelector(input.selector);
+          if (parsed?.type === entry.artifactType && parsed.qualifier === qualifier) {
+            failures.push({ field: `/evidence/${i}/inputs/${j}`, reason: `${evidence.gate} resolves @${qualifier} and binds it` });
+          }
+        });
+      });
+    });
+  }
+  return failures;
+}
+
+/** The accepted bridge take: its type takes the accepted take at each end, and every bridge node binds it first. */
+function bridgeFailures(graph: Graph): Failure[] {
+  const bridgeTake = graph.artifactTypes["bridge-take"];
+  if (bridgeTake === undefined) return [{ field: "/artifactTypes/bridge-take", reason: "the accepted bridge take has no artifact type" }];
+  const failures: Failure[] = [];
+  for (const end of ["from", "to"]) {
+    const selector = `take/{${end}}@accepted`;
+    if (!bridgeTake.inputs.some((input) => input.selector === selector)) failures.push({ field: "/artifactTypes/bridge-take/inputs", reason: `bridge-take does not take ${selector}` });
+  }
+  graph.evidence.forEach((evidence, i) => {
+    if (evidence.unitKind !== "bridge") return;
+    const first = evidence.inputs.find((input) => input.edge === "binds");
+    if (first?.selector !== "bridge-take/{from}~{to}/{n}") failures.push({ field: `/evidence/${i}/inputs`, reason: `${evidence.instrument} does not bind bridge-take first` });
+  });
+  return failures;
+}
+
+/** Every produce gate of STUDIO_UNIT_GATES has an evidence node on its unit kind. */
+function unitGateFailures(graph: Graph): Failure[] {
+  return Object.entries(STUDIO_UNIT_GATES).flatMap(([unitKind, gates]) =>
+    gates
+      .filter((gate) => !graph.evidence.some((evidence) => evidence.unitKind === unitKind && evidence.gate === gate))
+      .map((gate) => ({ field: "/evidence", reason: `${unitKind} unit has no evidence node for gate ${gate}` })),
+  );
 }
 
 /** The mirror for this schema: the cross-item rules. Field names are JSON pointers into the graph. */
@@ -324,6 +453,7 @@ const graphMirror: Mirror = (value, target): MirrorResult => {
   }
 
   failures.push(...stillFirstFailures(graph));
+  failures.push(...shotContractInheritanceFailures(graph), ...finishingLockFailures(graph), ...qualifierFailures(graph), ...bridgeFailures(graph), ...unitGateFailures(graph));
 
   return failures.length === 0 ? { valid: true } : { valid: false, failures };
 };
@@ -394,6 +524,7 @@ describe("the committed graph and its contract checks", () => {
       ["source", "source/{id}", "P", "production", null],
       ["shot-still", "shot-still/{shotId}/{n}", "P", "production", null],
       ["take", "take/{shotId}/{n}", "P", "production", null],
+      ["bridge-take", "bridge-take/{from}~{to}/{n}", "P", "production", null],
       ["voice-take", "voice-take/{cueId}/{n}", "P", "production", null],
       ["score-take", "score-take/{n}", "P", "production", null],
       ["sound", "sound/{id}/{n}", "P", "production", null],
@@ -494,7 +625,7 @@ describe("schema rejections (inline mutations of the committed graph)", () => {
 
   test("a qualifier other than approved, accepted or locked is rejected", () => {
     const graph = mutated((g) => {
-      g.qualifiers["final"] = { description: "not a qualifier" };
+      g.qualifiers["final"] = { description: "not a qualifier", resolvedBy: [] };
     });
     expectRejected(schemaId, graph, { instancePath: "/qualifiers", keyword: "enum" });
   });
@@ -688,5 +819,148 @@ describe("mirror rejections over mutated copies of the committed graph", () => {
       brief.form = "media";
     });
     expectFailureAt(graph, "/artifactTypes/brief/form");
+  });
+});
+
+describe("the C3 and C4 graph rules, each rejected on a mutated copy of the committed graph", () => {
+  const schemaId = schemaIdOf(SCHEMA);
+
+  test("a shot contract that takes a whole constraints document is rejected, since it inherits pointers only", () => {
+    const graph = mutated((g) => {
+      const inputs = g.artifactTypes["shot-contract"]?.inputs;
+      check(inputs !== undefined, "no shot-contract inputs");
+      inputs.splice(inputs.findIndex((input) => input.selector === "constraints#prohibitions"), 1, { selector: "constraints", edge: "derives" });
+    });
+    expectFailureAt(graph, "/artifactTypes/shot-contract/inputs");
+  });
+
+  test("a shot contract that omits an inherited pointer is rejected", () => {
+    const graph = mutated((g) => {
+      const shotContract = g.artifactTypes["shot-contract"];
+      check(shotContract !== undefined, "no shot contract");
+      shotContract.inputs = shotContract.inputs.filter((input) => input.selector !== "constraints#prohibitions");
+    });
+    expectFailureAt(graph, "/artifactTypes/shot-contract/inputs");
+  });
+
+  test("a finishing render that derives the unlocked edit decision is rejected (lock first)", () => {
+    const graph = mutated((g) => {
+      const master = g.artifactTypes["master"];
+      check(master !== undefined, "no master");
+      master.inputs = master.inputs.map((input) => (input.selector === "edit-decision@locked" ? { selector: "edit-decision", edge: input.edge } : input));
+    });
+    expectFailureAt(graph, "/artifactTypes/master/inputs");
+  });
+
+  test("a qualified selector whose type has no resolving record under its qualifier is rejected at the selector", () => {
+    const graph = mutated((g) => {
+      const accepted = g.qualifiers["accepted"];
+      check(accepted !== undefined, "no accepted qualifier");
+      accepted.resolvedBy = [];
+    });
+    expectFailureAt(graph, "/artifactTypes/timeline/inputs/0");
+  });
+
+  test("a resolving record on a unit kind with no such gate is rejected at the record", () => {
+    const graph = mutated((g) => {
+      const entry = g.qualifiers["approved"]?.resolvedBy[0];
+      check(entry !== undefined, "no approved record");
+      entry.unitKind = "audio";
+    });
+    expectFailureAt(graph, "/qualifiers/approved/resolvedBy/0");
+  });
+
+  test("a resolving gate that binds its own qualified selector is rejected at the binding", () => {
+    const index = evidenceIndex("still-decision");
+    const graph = mutated((g) => {
+      g.evidence[index]?.inputs.push({ selector: "shot-still/{shotId}@approved", edge: "binds" });
+    });
+    expectFailureAt(graph, `/evidence/${index}/inputs/${loadGraph().evidence[index]?.inputs.length ?? 0}`);
+  });
+
+  test("the accepted bridge take needs the accepted take at both ends", () => {
+    const graph = mutated((g) => {
+      const bridgeTake = g.artifactTypes["bridge-take"];
+      check(bridgeTake !== undefined, "no bridge-take");
+      bridgeTake.inputs = bridgeTake.inputs.filter((input) => input.selector !== "take/{to}@accepted");
+    });
+    expectFailureAt(graph, "/artifactTypes/bridge-take/inputs");
+  });
+
+  test("a bridge node that does not bind the bridge take first is rejected", () => {
+    const index = evidenceIndex("bridge-continuity-composite");
+    const graph = mutated((g) => {
+      g.evidence[index]?.inputs.shift();
+    });
+    expectFailureAt(graph, `/evidence/${index}/inputs`);
+  });
+
+  test("a produce unit gate with no evidence node is rejected", () => {
+    const graph = mutated((g) => {
+      g.evidence = g.evidence.filter((evidence) => evidence.instrument !== "audio-review");
+    });
+    expectFailureAt(graph, "/evidence");
+  });
+
+  test("the escalation decision that drops the still it was made on is rejected at its inputs", () => {
+    const index = decisionIndex("escalation");
+    const graph = mutated((g) => {
+      const decision = g.decisions[index];
+      check(decision !== undefined, "no escalation decision");
+      decision.inputs = decision.inputs.filter((input) => input.selector !== "shot-still/{shotId}/{n}");
+    });
+    expectFailureAt(graph, `/decisions/${index}/inputs`);
+  });
+
+  test("a bridge unit keyed by a single id is rejected by the schema: the unit is the transition", () => {
+    const index = evidenceIndex("bridge-continuity-composite");
+    const graph = mutated((g) => {
+      const node = g.evidence[index];
+      check(node !== undefined, "no bridge node");
+      node.unit = "bridge/{id}";
+    });
+    expectRejected(schemaId, graph, { instancePath: `/evidence/${index}/unit`, keyword: "pattern" });
+  });
+
+  test("a qualifier without resolvedBy is rejected by the schema", () => {
+    const graph = mutated((g) => {
+      const locked = g.qualifiers["locked"];
+      check(locked !== undefined, "no locked qualifier");
+      Reflect.deleteProperty(locked, "resolvedBy");
+    });
+    expectRejected(schemaId, graph, { instancePath: "/qualifiers/locked", keyword: "required" });
+  });
+});
+
+describe("the committed C3 and C4 graph", () => {
+  test("the shot contract derives the two projections and the prohibitions, and no whole document", () => {
+    const inputs = loadGraph().artifactTypes["shot-contract"]?.inputs.map((input) => input.selector) ?? [];
+    expect(inputs).toStrictEqual(["direction-book#shot-defaults", "constraints#picture", "constraints#prohibitions"]);
+  });
+
+  test("the audio review gate judges the audio medium with agent authority, on the audio unit", () => {
+    const node = loadGraph().evidence[evidenceIndex("audio-review")];
+    check(node !== undefined, "audio-review is missing");
+    expect({ unitKind: node.unitKind, unit: node.unit, gate: node.gate, authority: node.authority, media: node.media }).toStrictEqual({
+      unitKind: "audio",
+      unit: "audio",
+      gate: "review",
+      authority: "agent",
+      media: ["audio"],
+    });
+  });
+
+  test("the escalation decision is voided by the two attempt selectors, its still and its take", () => {
+    const voidedBy = loadGraph().decisions[decisionIndex("escalation")]?.voidedBy ?? [];
+    expect([...voidedBy].sort()).toStrictEqual(["shot-still/{shotId}/{n}", "take/{shotId}/{n}"]);
+  });
+
+  test("the bridge unit is keyed by its transition, and both bridge nodes bind the bridge take first", () => {
+    const bridges = loadGraph().evidence.filter((evidence) => evidence.unitKind === "bridge");
+    expect(bridges.map((node) => node.unit)).toStrictEqual(["bridge/{from}~{to}", "bridge/{from}~{to}"]);
+    expect(bridges.map((node) => node.inputs.find((input) => input.edge === "binds")?.selector)).toStrictEqual([
+      "bridge-take/{from}~{to}/{n}",
+      "bridge-take/{from}~{to}/{n}",
+    ]);
   });
 });

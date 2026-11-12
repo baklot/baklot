@@ -152,7 +152,7 @@
           },
           "unit": {
             "type": "string",
-            "pattern": "^(?:intent|audio|cut|deliver|shot/\\{shotId\\}|passage/\\{id\\}|bridge/\\{id\\})$"
+            "pattern": "^(?:intent|audio|cut|deliver|shot/\\{shotId\\}|passage/\\{id\\}|bridge/\\{from\\}~\\{to\\})$"
           },
           "gate": {
             "type": "string",
@@ -358,11 +358,65 @@
         "type": "object",
         "additionalProperties": false,
         "required": [
-          "description"
+          "description",
+          "resolvedBy"
         ],
         "properties": {
           "description": {
             "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+          },
+          "resolvedBy": {
+            "type": "array",
+            "minItems": 1,
+            "description": "The records that resolve this qualifier once C3 and C4 record decisions: the artifact type, the unit kind whose gates record the decision, and those gates. The mirror checks every selector that carries this qualifier against these entries.",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "artifactType",
+                "unitKind",
+                "gates"
+              ],
+              "properties": {
+                "artifactType": {
+                  "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/artifactType"
+                },
+                "unitKind": {
+                  "type": "string",
+                  "enum": [
+                    "intent",
+                    "shot",
+                    "audio",
+                    "passage",
+                    "bridge",
+                    "cut",
+                    "deliver"
+                  ]
+                },
+                "gates": {
+                  "type": "array",
+                  "minItems": 1,
+                  "uniqueItems": true,
+                  "items": {
+                    "type": "string",
+                    "enum": [
+                      "plan",
+                      "board",
+                      "greenlight",
+                      "animatic",
+                      "screening",
+                      "still",
+                      "technical",
+                      "review",
+                      "cut_lock",
+                      "assembly",
+                      "package",
+                      "bridge_continuity"
+                    ]
+                  }
+                }
+              }
+            }
           }
         }
       }
