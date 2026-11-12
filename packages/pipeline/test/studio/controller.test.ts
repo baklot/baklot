@@ -249,14 +249,14 @@ describe("controller", () => {
       const bound = studioGateBinding(state, shot, gate);
       expect(bound.ok).toBe(false);
       if (bound.ok) throw new Error(`${gate} resolved with no approved still`);
-      expect(bound.reasons.some((reason) => reason.includes("C3 or C4"))).toBe(true);
+      expect(bound.reasons.some((reason) => reason.includes("@approved"))).toBe(true);
     }
 
     const still = await refusalOf(enqueueStudioGateAction(db, ADDRESS, { unit: shot, gate: "still", authority: "instrument" }, GATE));
     expect(still.reasons).toEqual(["a shot unit is not admitted before C3"]);
     const technical = await refusalOf(enqueueStudioGateAction(db, ADDRESS, { unit: shot, gate: "technical", authority: "instrument" }, GATE));
     expect(technical.reasons).toContain("a shot unit is not admitted before C3");
-    expect(technical.reasons.some((reason) => reason.includes("C3 or C4"))).toBe(true);
+    expect(technical.reasons.some((reason) => reason.includes("@approved"))).toBe(true);
     expect(await db.listActions(hostedAccountKey(ACCOUNT), PRODUCTION)).toEqual([]);
   });
 
