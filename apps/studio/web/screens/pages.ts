@@ -2,7 +2,7 @@ import type { StudioPagesView } from "../../../../packages/pipeline/src/hosted/s
 import { api, type ChangeReply, type SessionView } from "../api.ts";
 import { h, replaceChildren, timeElement } from "../dom.ts";
 import { changeRefusal } from "../refusals.ts";
-import { flag, gateSection, stamp } from "./parts.ts";
+import { agentLine, flag, gateSection, notRequiredList, stamp } from "./parts.ts";
 
 /**
  * Screen 7, pages. The artifact comes first with its revision and the Change control beside it, so both are in the first
@@ -102,12 +102,13 @@ async function requestChange(
 function intent(view: StudioPagesView): HTMLElement {
   const { intent: strip, outstanding, artifact: script } = view;
   const boardLine = strip.boardText.textOnly ? `${strip.boardText.shotId} is text-only: generated imagery is prohibited` : null;
+  const plan = strip.planGate;
   return h(
     "section",
     { class: "intent", "aria-labelledby": "intent-title" },
     h("h2", { id: "intent-title" }, "Intent"),
     outstanding.count > 0 ? h("div", { class: "unfinished" }, h("p", null, `Work not finished: ${outstanding.count} ${outstanding.count === 1 ? "action" : "actions"}`)) : null,
-    gateSection("plan", strip.planGate),
+    gateSection("plan", plan, [notRequiredList(plan.notRequired), plan.agent === null ? null : agentLine(plan.agent)]),
     gateSection("board", strip.boardGate, boardLine === null ? [] : [flag(boardLine)]),
     greenlight(view, script.revision),
   );

@@ -216,6 +216,37 @@ select { font: 400 16px/1.5 var(--sans); color: var(--ink); background: var(--pa
 .checks-detail { margin-top: 12px; }
 .checks-detail > .checks { margin-top: 10px; }
 
+/* Plan gate (screen 7): each check expands, the instruments the form does not require, and the agent row */
+.checks-detail > summary svg, .check-detail > summary svg { flex: none; transition: transform .15s ease; }
+details[open] > summary > svg { transform: rotate(90deg); }
+.check-item { min-width: 0; }
+.check-detail { border-top: 1px solid var(--rule); padding-top: 2px; }
+.check-detail > summary { flex-wrap: wrap; }
+.check-detail > summary .check-name { flex: 1 1 160px; min-width: 0; }
+.check-why { display: grid; gap: 6px; padding: 2px 0 10px 24px; color: var(--ink-soft); }
+.check-why p { overflow-wrap: anywhere; }
+.not-required { margin-top: 14px; padding-top: 12px; border-top: 1px dashed var(--paper-edge); }
+.not-required h4 { margin: 0 0 6px; font-size: 16px; font-weight: 650; }
+.not-required-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; color: var(--ink-soft); }
+.agent-row { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--rule); display: grid; gap: 8px; justify-items: start; }
+.agent-line { font-weight: 650; overflow-wrap: anywhere; }
+.plan-gate-cell { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
+.agent-note { font-size: 15px; color: var(--ink-soft); overflow-wrap: anywhere; }
+
+/* Connect an agent (screen 9) */
+.consent-facts { display: grid; gap: 12px; }
+.consent-facts > div { display: grid; grid-template-columns: 8rem minmax(0, 1fr); gap: 8px 16px; }
+.consent-facts dt { font-weight: 650; color: var(--ink-soft); }
+.consent-facts dd { overflow-wrap: anywhere; }
+.consent-actions { display: flex; flex-wrap: wrap; gap: 12px; }
+
+/* Connected agents (screen 10) */
+.agents { max-width: 880px; }
+.agent-list { list-style: none; margin: 24px 0 0; padding: 0; display: grid; gap: 16px; }
+.agent-item { display: grid; gap: 8px; background: var(--paper); border: 1px solid var(--paper-edge); border-left: 8px solid var(--edge-status, var(--edge)); padding: 16px 20px 18px; }
+.agent-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; }
+.agent-actions { display: flex; flex-wrap: wrap; gap: 12px; }
+
 /* Narrow and medium widths */
 @media (max-width: 1180px) {
   main { padding: 28px 32px 64px; }
@@ -257,6 +288,30 @@ select { font: 400 16px/1.5 var(--sans); color: var(--ink); background: var(--pa
   .limits-table tr { padding: 10px 14px; border-bottom: 1px solid var(--rule); }
   .limits-table th, .limits-table td { border: 0; padding: 4px 0; }
   .limits-table td::before { content: attr(data-label); display: block; font-size: 14px; font-weight: 650; color: var(--ink-soft); }
+}
+
+/* Greenlight (screen 11): the board card beside the sign-off column; one column on narrow widths. */
+.greenlight { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr); gap: 24px; align-items: start; }
+.greenlight > h1 { grid-column: 1 / -1; margin: 0; }
+.greenlight .viewer { display: grid; gap: 14px; }
+.greenlight .viewer h2 { font-size: 18px; margin: 0; }
+.greenlight .text-card { padding: 22px 24px; background: var(--paper); border: 1px solid var(--rule); display: grid; gap: 12px; }
+.greenlight .card-head { display: flex; flex-wrap: wrap; gap: 12px; margin: 0; font-weight: 650; color: var(--ink-soft); }
+.greenlight .clauses { margin: 0; padding-left: 22px; }
+.greenlight .card-line { margin: 0; font-size: 18px; }
+.greenlight .documents { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; color: var(--ink-soft); }
+.greenlight .signoff { display: grid; gap: 14px; }
+.greenlight .plan-ref { margin: 0; color: var(--ink-soft); }
+.greenlight .decision { display: grid; gap: 12px; padding-top: 14px; border-top: 2px solid var(--ink); }
+.greenlight .decision h2 { font-size: 18px; margin: 0; }
+.greenlight .signature { font-weight: 650; overflow-wrap: anywhere; margin: 0; }
+.greenlight .void-note { font-weight: 650; color: var(--ink-soft); margin: 0; }
+.greenlight .not-ready { margin: 0; padding-left: 20px; color: var(--ink-soft); }
+.greenlight .decision-actions { display: flex; flex-wrap: wrap; gap: 12px; }
+.greenlight .reject { display: grid; gap: 8px; }
+.greenlight .reject textarea { width: 100%; font: 400 16px/1.5 var(--sans); color: var(--ink); background: var(--paper); border: 2px solid var(--edge); border-radius: 2px; padding: 8px 12px; }
+@media (max-width: 1180px) {
+  .greenlight { grid-template-columns: minmax(0, 1fr); }
 }
 
 @media (prefers-reduced-motion: reduce) {

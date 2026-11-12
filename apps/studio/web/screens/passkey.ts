@@ -4,28 +4,29 @@ import { createPasskey, PasskeyCancelled, type CreationOptionsJSON } from "../we
 
 /**
  * Screen 2, passkey enrollment. Enrollment needs a fresh sign-in (L71); a session that is not fresh is told so and
- * offered a new sign-in instead of a button that would be refused.
+ * offered a new sign-in instead of a button that would be refused. `next` is the local page the person came from; the
+ * passkey step is optional, so continuing is always one link.
  */
-export function passkeyScreen(session: SessionView): HTMLElement {
+export function passkeyScreen(session: SessionView, next = "/studio"): HTMLElement {
   const status = h("p", { class: "status", role: "status", id: "passkey-status" });
   const add = h("button", { type: "button", class: "primary", "data-primary": true }, "Add a passkey");
   add.addEventListener("click", () => void enroll(session, add, status));
   const body = session.fresh
     ? [
-        h("p", { class: "lead" }, "A passkey signs you in on this device with your fingerprint, face or screen lock, without an emailed code."),
-        add,
-      ]
+      h("p", { class: "lead" }, "A passkey signs you in on this device with your fingerprint, face or screen lock, without an emailed code."),
+      add,
+    ]
     : [
-        h("p", { class: "lead" }, "Sign in again to add a passkey."),
-        h("p", null, h("a", { class: "button", href: "/signin" }, "Sign in again")),
-      ];
+      h("p", { class: "lead" }, "Sign in again to add a passkey."),
+      h("p", null, h("a", { class: "button", href: `/signin?next=${encodeURIComponent(next)}` }, "Sign in again")),
+    ];
   return h(
     "section",
     { class: "panel", "aria-labelledby": "passkey-title" },
     h("h1", { id: "passkey-title" }, "Passkey"),
     ...body,
     status,
-    h("p", null, h("a", { class: "button", href: "/studio" }, "Continue to the studio")),
+    h("p", null, h("a", { class: "button", href: next }, next === "/studio" ? "Continue to the studio" : "Continue")),
   );
 }
 

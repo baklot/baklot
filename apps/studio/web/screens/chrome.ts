@@ -4,7 +4,7 @@ export interface ChromeOptions {
   /** Whether the person is signed in. The sign-out control shows only then. */
   readonly signedIn: boolean;
   /** The production the page is in: its title, its id and its tab. */
-  readonly production?: { readonly id: string; readonly title: string; readonly tab: "pages" };
+  readonly production?: { readonly id: string; readonly title: string; readonly tab: "pages" | "greenlight" };
   /** Current studio section, for aria-current. */
   readonly section: "studio" | "account" | null;
   /** Called when the person chooses Sign out. */
@@ -23,7 +23,12 @@ export function renderChrome(topbar: Element, options: ChromeOptions): void {
   );
   const tabs = options.production === undefined
     ? null
-    : h("nav", { class: "tabs", "aria-label": "Production" }, h("a", { href: `/studio/${encodeURIComponent(options.production.id)}/pages`, "aria-current": current(options.production.tab === "pages") }, "Pages"));
+    : h(
+      "nav",
+      { class: "tabs", "aria-label": "Production" },
+      h("a", { href: `/studio/${encodeURIComponent(options.production.id)}/pages`, "aria-current": current(options.production.tab === "pages") }, "Pages"),
+      h("a", { href: `/studio/${encodeURIComponent(options.production.id)}/greenlight`, "aria-current": current(options.production.tab === "greenlight") }, "Greenlight"),
+    );
   const account = options.signedIn
     ? h(
       "div",

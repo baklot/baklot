@@ -82,18 +82,9 @@ function requestRefusal(error: unknown): string {
 function verifyRefusal(error: unknown): string {
   if (error instanceof ApiError) {
     if (error.code === "rate_limited") return `Too many attempts. Try again in ${waitText(retryAfter(error))}.`;
-    if (error.code === "invalid_or_expired_code") return codeRefusal(error.body);
+    if (error.code === "invalid_or_expired_code") return "That code is wrong or has expired. Send a new code.";
   }
   return "The studio could not be reached. Try again.";
-}
-
-/** A wrong code says how many attempts are left; an expired code says to send another. */
-function codeRefusal(body: Readonly<Record<string, unknown>>): string {
-  if (body.expired === true) return "That code has expired. Send a new code.";
-  const left = body.attemptsLeft;
-  if (typeof left === "number" && left <= 0) return "That code is wrong, and no attempts are left. Send a new code.";
-  if (typeof left === "number") return `That code is wrong. ${left} ${left === 1 ? "attempt" : "attempts"} left.`;
-  return "That code is wrong or has expired.";
 }
 
 function retryAfter(error: ApiError): number {

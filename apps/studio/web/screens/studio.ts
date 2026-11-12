@@ -1,4 +1,4 @@
-import type { StudioHomeItem, StudioHomeList } from "../../../../packages/pipeline/src/hosted/studio/views.ts";
+import type { StudioGateView, StudioHomeItem, StudioHomeList } from "../../../../packages/pipeline/src/hosted/studio/views.ts";
 import { drawnStatus, stamp } from "./parts.ts";
 import { h } from "../dom.ts";
 
@@ -46,11 +46,16 @@ function strip(item: StudioHomeItem): HTMLElement {
       { class: "fields" },
       field("Script", `revision ${item.scriptRevision}`),
       field("Plan", item.planRevision === null ? "none yet" : `revision ${item.planRevision}`),
-      field("Plan gate", stamp(item.planGate.status)),
+      field("Plan gate", planGateCell(item.planGate)),
       field("Board gate", stamp(item.boardGate.status)),
       field("Greenlight", stamp(item.greenlight.status)),
     ),
   );
+}
+
+/** The plan gate's stamp, and beside it the agent row's line (screen 5 with the agent row). */
+function planGateCell(gate: StudioGateView): HTMLElement {
+  return h("span", { class: "plan-gate-cell" }, stamp(gate.status), gate.agent === null ? null : h("span", { class: "agent-note", "data-agent-state": gate.agent.state }, gate.agent.text));
 }
 
 function field(term: string, value: Node | string): HTMLElement {

@@ -2,9 +2,12 @@ import { api, ApiError, type SessionView } from "./api.ts";
 import { h, replaceChildren } from "./dom.ts";
 import { Router, type RouteContext } from "./router.ts";
 import { renderChrome } from "./screens/chrome.ts";
+import { agentsScreen } from "./screens/agents.ts";
+import { consentScreen, consentUnavailable } from "./screens/consent.ts";
 import { keysScreen } from "./screens/keys.ts";
 import { limitsScreen } from "./screens/limits.ts";
 import { newProductionScreen } from "./screens/new-production.ts";
+import { greenlightScreen } from "./screens/greenlight.ts";
 import { pagesScreen } from "./screens/pages.ts";
 import { passkeyScreen } from "./screens/passkey.ts";
 import { proposalScreen } from "./screens/proposal.ts";
@@ -25,13 +28,16 @@ const router: Router = new Router(
   [
     { pattern: "/", handle: () => router.navigate("/studio", { replace: true }) },
     { pattern: "/signin", handle: renderSignIn },
-    { pattern: "/account/passkey", handle: (context) => guarded(context, renderPasskey) },
+    { pattern: "/account/passkey", handle: (context) => guarded(context, (_context, signedIn) => renderPasskey(context, signedIn)) },
     { pattern: "/account/keys", handle: (context) => guarded(context, (_context, signedIn) => renderKeys(signedIn)) },
     { pattern: "/account/limits", handle: (context) => guarded(context, (_context, signedIn) => renderLimits(signedIn)) },
+    { pattern: "/account/agents", handle: (context) => guarded(context, (_context, signedIn) => renderAgents(signedIn)) },
+    { pattern: "/connect-agent", handle: (context) => guarded(context, (_context, signedIn) => renderConsent(context, signedIn)) },
     { pattern: "/studio", handle: (context) => guarded(context, renderStudio) },
     { pattern: "/studio/new", handle: (context) => guarded(context, renderNew) },
     { pattern: "/studio/:productionId/pages", handle: (context) => guarded(context, (_context, signedIn) => renderPages(context, signedIn)) },
     { pattern: "/studio/:productionId/pages/proposals/:proposalId", handle: (context) => guarded(context, (_context, signedIn) => renderProposal(context, signedIn)) },
+    { pattern: "/studio/:productionId/greenlight", handle: (context) => guarded(context, (_context, signedIn) => renderGreenlight(context, signedIn)) },
   ],
   renderNotFound,
 );
@@ -57,16 +63,24 @@ async function currentSession(): Promise<Check> {
   return session;
 }
 
-/** Runs a screen for a signed-in person only. A signed-out visit goes to sign-in and comes back to the page it asked for. */
+/**
+ * Runs a screen for a signed-in person only. A signed-out visit goes to sign-in and comes back to the page it asked for,
+ * query included: a connection request is named by its query.
+ */
 async function guarded(context: RouteContext, render: (context: RouteContext, signedIn: SessionView) => Promise<void>): Promise<void> {
   const current = await currentSession();
   if (current === "unreachable") return showMessage("The studio could not be reached. Reload to try again.");
-  if (current === null) return router.navigate(`/signin?next=${encodeURIComponent(context.path)}`, { replace: true });
+  if (current === null) return router.navigate(`/signin?next=${encodeURIComponent(pathWithQuery(context))}`, { replace: true });
   try {
     await render(context, current);
   } catch (error) {
     await failed(error);
   }
+}
+
+function pathWithQuery(context: RouteContext): string {
+  const query = context.query.toString();
+  return query === "" ? context.path : `${context.path}?${query}`;
 }
 
 async function failed(error: unknown): Promise<void> {
@@ -94,7 +108,7 @@ function showMessage(text: string): void {
   show("message", "Baklot", [h("p", { class: "empty", role: "alert" }, text)]);
 }
 
-function drawChrome(options: { section: "studio" | "account" | null; production?: { id: string; title: string; tab: "pages" } }): void {
+function drawChrome(options: { section: "studio" | "account" | null; production?: { id: string; title: string; tab: "pages" | "greenlight" } }): void {
   renderChrome(topbar, {
     signedIn: session !== null,
     section: options.section,
@@ -112,10 +126,19 @@ async function signOut(): Promise<void> {
   router.navigate("/signin", { replace: true });
 }
 
-/** Where a sign-in continues: the path the page asked for when it is local, otherwise the studio. */
+/**
+ * Where a sign-in continues: the local path the page asked for. A path that is not local, or that names a backslash or
+ * a protocol-relative address, is refused and the studio is shown instead.
+ */
 function nextPath(context: RouteContext): string {
   const next = context.query.get("next");
-  return next !== null && next.startsWith("/") && !next.startsWith("//") ? next : "/studio";
+  return next !== null && next.startsWith("/") && !next.startsWith("//") && !next.includes("\\") ? next : "/studio";
+}
+
+/** Passes a sign-in on to the page it was for. A server path (an OAuth request) is loaded whole: the server answers it. */
+function continueTo(path: string): void {
+  if (path.startsWith("/oauth/")) window.location.assign(path);
+  else router.navigate(path, { replace: true });
 }
 
 function pagesPath(productionId: string): string {
@@ -124,21 +147,23 @@ function pagesPath(productionId: string): string {
 
 async function renderSignIn(context: RouteContext): Promise<void> {
   const current = await currentSession();
-  if (current !== null && current !== "unreachable") return router.navigate(nextPath(context), { replace: true });
+  const next = nextPath(context);
+  if (current !== null && current !== "unreachable") return continueTo(next);
   drawChrome({ section: null });
   show("signin", "Sign in", [
     signInScreen(async () => {
       checked = false;
       await currentSession();
-      // A new sign-in offers the passkey step first, then the page it was for.
-      router.navigate("/account/passkey", { replace: true });
+      // An agent's connection request resumes at the server, with no passkey step. Other sign-ins offer the passkey step first.
+      if (next.startsWith("/oauth/")) window.location.assign(next);
+      else router.navigate(`/account/passkey?next=${encodeURIComponent(next)}`, { replace: true });
     }),
   ]);
 }
 
-async function renderPasskey(_context: RouteContext, signedIn: SessionView): Promise<void> {
+async function renderPasskey(context: RouteContext, signedIn: SessionView): Promise<void> {
   drawChrome({ section: "account" });
-  show("passkey", "Passkey", [passkeyScreen(signedIn)]);
+  show("passkey", "Passkey", [passkeyScreen(signedIn, nextPath(context))]);
 }
 
 async function renderKeys(signedIn: SessionView, notice = ""): Promise<void> {
@@ -151,6 +176,28 @@ async function renderLimits(signedIn: SessionView, notice = ""): Promise<void> {
   const view = await api.limits();
   drawChrome({ section: "account" });
   show("limits", "Spending limits", [limitsScreen(view, signedIn, (message) => void renderLimits(signedIn, message).catch(failed), notice)]);
+}
+
+async function renderAgents(signedIn: SessionView, notice = ""): Promise<void> {
+  const view = await api.agents();
+  drawChrome({ section: "account" });
+  show("agents", "Connected agents", [agentsScreen(view, signedIn, (message) => void renderAgents(signedIn, message).catch(failed), notice)]);
+}
+
+/** The consent screen of a connection request, named by its `request` query. A missing or unknown request says so. */
+async function renderConsent(context: RouteContext, signedIn: SessionView): Promise<void> {
+  const requestId = context.query.get("request") ?? "";
+  drawChrome({ section: null });
+  if (requestId === "") {
+    show("consent", "Connect an agent", [consentUnavailable(null)]);
+    return;
+  }
+  try {
+    const view = await api.consent(requestId);
+    show("consent", "Connect an agent", [consentScreen(requestId, view, signedIn)]);
+  } catch (error) {
+    show("consent", "Connect an agent", [consentUnavailable(error)]);
+  }
 }
 
 async function renderStudio(): Promise<void> {
@@ -190,6 +237,14 @@ async function renderProposal(context: RouteContext, signedIn: SessionView): Pro
       else void renderProposal(context, signedIn).catch(failed);
     }),
   ]);
+}
+
+/** Screen 11, the greenlight of a production. The screen is read again after a decision is recorded. */
+async function renderGreenlight(context: RouteContext, signedIn: SessionView): Promise<void> {
+  const productionId = context.params.productionId ?? "";
+  const view = await api.greenlight(productionId);
+  drawChrome({ section: "studio", production: { id: productionId, title: view.title, tab: "greenlight" } });
+  show("greenlight", `Greenlight · ${view.title}`, [greenlightScreen(view, signedIn, () => void renderGreenlight(context, signedIn).catch(failed))]);
 }
 
 function renderNotFound(): void {

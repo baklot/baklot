@@ -67,3 +67,56 @@ export function proposalRefusal(error: unknown): string {
   }
   return UNREACHABLE;
 }
+
+/**
+ * What a connection request that cannot be shown or decided says. A null error means the page had no request id at all.
+ * The codes are the server's OAuth refusals (routes/oauth.ts oauthGuard) and the browser-write refusals.
+ */
+export function consentRefusal(error: unknown): string {
+  const restart = "Start the connection again from the agent.";
+  if (error === null || error === undefined) return `This connection request is not open. ${restart}`;
+  if (error instanceof ApiError) {
+    if (error.code === "expired") return `This connection request has expired. ${restart}`;
+    if (error.code === "not_found") return `This connection request is not open for your account. ${restart}`;
+    if (error.code === "csrf_refused" || error.code === "origin_refused") return "The studio refused this decision. Reload the page and try again.";
+  }
+  return UNREACHABLE;
+}
+
+/** What a refused revoke says. */
+export function revokeRefusal(error: unknown): string {
+  if (error instanceof ApiError) {
+    if (error.code === "not_found") return "This agent is no longer connected to your account.";
+    if (error.code === "csrf_refused" || error.code === "origin_refused") return "The studio refused this change. Reload the page and try again.";
+  }
+  return UNREACHABLE;
+}
+
+/**
+ * What a refused greenlight decision says. The codes are the server's: the prepare refusals (greenlight.ts) and the record
+ * refusals (review.ts). Anything else is the passkey ceremony's own refusal.
+ */
+export function greenlightRefusal(error: unknown): string {
+  if (error instanceof ApiError) {
+    switch (error.code) {
+      case "not_eligible":
+      case "forbidden":
+        return "Only a board member can decide the greenlight.";
+      case "not_ready":
+        return "The greenlight is not ready. The plan and board gates must have evidence first.";
+      case "view_changed":
+      case "binding_moved":
+      case "version_superseded":
+        return "The plan or script changed after you read the greenlight. Reload and decide again.";
+      case "challenge_expired":
+        return "That took too long. Greenlight again.";
+      case "challenge_consumed":
+        return "That decision was already recorded.";
+      case "invalid_payload":
+        return "The decision could not be read. Check what you entered and try again.";
+      case "not_found":
+        return "This production is not in your studio.";
+    }
+  }
+  return passkeyRefusal(error);
+}

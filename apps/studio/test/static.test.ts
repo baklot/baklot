@@ -61,7 +61,7 @@ describe("studio static bundle", () => {
 
   test("the client's screen paths answer with the shell, and the bundled files answer at their paths", () => {
     const compiled = compileRoutes([studioStaticRoutes(bundle)]);
-    for (const screen of ["/", "/signin", "/account/passkey", "/studio", "/studio/new", "/studio/prod_1/pages"]) {
+    for (const screen of ["/", "/signin", "/account/passkey", "/account/agents", "/connect-agent", "/studio", "/studio/new", "/studio/prod_1/pages", "/studio/prod_1/greenlight"]) {
       expect({ screen, kind: matchRoute(compiled, "GET", screen).kind }).toEqual({ screen, kind: "route" });
     }
     for (const asset of ["/app.js", "/app.css", "/fonts/literata-normal.woff2"]) {
