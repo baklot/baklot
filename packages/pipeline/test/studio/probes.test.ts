@@ -149,6 +149,35 @@ describe("the KIE probe and the take admission", () => {
     expect(chosenOf(await chooseTake(db, seeded.address, seeded.release))).toBe(KIE);
   });
 
+  test("a delayed revision-1 answer never overwrites a revision-2 record: the revision-2 rejection stands and kie stays credential_failing", async () => {
+    const db = new MemoryStateDatabase();
+    const seeded = await seedF4(db, { clock: CLOCK });
+    const gate = Promise.withResolvers<void>();
+    const reached = Promise.withResolvers<void>();
+    // The revision-1 answer is held in flight until the test releases it, and it would be a 200 ok if it were stored.
+    const delayedOk = async (): Promise<Response> => {
+      reached.resolve();
+      await gate.promise;
+      return new Response(JSON.stringify({ code: 200 }), { status: 200 });
+    };
+    const first = runProviderProbe(db, ACCOUNT, KIE, { credentials: readerFor(db, { [KIE]: "kie-issued-key" }), fetch: delayedOk, clock: CLOCK });
+    await reached.promise;
+
+    await setCredential(db, KIE, 2);
+    const kie = createKieWireFake({ apiKey: "kie-issued-key" });
+    const second = await runProviderProbe(db, ACCOUNT, KIE, { credentials: readerFor(db, { [KIE]: "kie-revoked-key" }), fetch: kie.fetch, clock: CLOCK });
+    expect(second).toMatchObject({ status: "recorded", record: { credentialRevision: 2, result: "unauthorized", httpStatus: 401 } });
+
+    gate.resolve();
+    expect(await first).toEqual({ status: "obsolete" });
+    const stored = await readProviderProbe(db, ACCOUNT, KIE);
+    expect(stored).toMatchObject({ credentialRevision: 2, result: "unauthorized" });
+    expect(probeCredentialState(stored, 2)).toBe("failing");
+    const selection = await chooseTake(db, seeded.address, seeded.release);
+    expect(chosenOf(selection)).toBe(ATLAS);
+    expect(exclusionsOf(selection, KIE)).toContain("credential_failing");
+  });
+
   test("a network fault records unreachable and excludes nothing", async () => {
     const db = new MemoryStateDatabase();
     const seeded = await seedF4(db, { clock: CLOCK });

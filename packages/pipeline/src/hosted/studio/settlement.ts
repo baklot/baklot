@@ -68,6 +68,11 @@ export interface StudioMeteredSettlement {
 
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 
+const isSha256Digest = (digest: string): boolean => /^sha256:[a-f0-9]{64}$/.test(digest);
+
+/** Where an installed operator invoice lives. This mirrors `attestationPath` in cost-attestation.ts, which is not exported. */
+const attestationDocPath = (accountId: string, digest: string): string => `hostedAccounts/${hostedAccountKey(accountId)}/costAttestations/${digest.slice(7)}`;
+
 export const studioCostEvidencePath = (accountId: string, digest: string): string => `hostedAccounts/${hostedAccountKey(accountId)}/studioCostEvidence/${Buffer.from(digest, "utf8").toString("base64url")}`;
 
 export const studioPollEvidencePointerPath = (accountId: string, operationId: string): string => `hostedAccounts/${hostedAccountKey(accountId)}/studioPollEvidence/${Buffer.from(operationId, "utf8").toString("base64url")}`;
@@ -134,6 +139,12 @@ export function createStudioCostVerifier(options: StudioCostVerifierOptions): St
   const endpointId = operation.endpointId;
   if (endpointId === undefined) throw new StateConflict("studio cost verifier needs a studio operation");
   if (endpointId === "fal.flux") {
+   // An operator invoice for a fal still settles as any endpoint's does (L51). A digest that names no invoice is a
+   // billing event, checked against its fal evidence. An unknown digest matches neither and is refused by that check.
+   if (options.costAttestations !== undefined && isSha256Digest(evidenceDigest) && (await tx.get(attestationDocPath(accountId, evidenceDigest))) !== null) {
+    const invoiced = await options.costAttestations.verifyCostInTransaction(tx, operation, evidenceDigest, kind);
+    return { basis: "operator_invoice", micros: invoiced, evidenceDigest };
+   }
    const micros = await verifyFalBillingCostInTransaction(tx, accountId, operation, evidenceDigest, kind);
    return { basis: "provider_billed", micros, evidenceDigest };
   }

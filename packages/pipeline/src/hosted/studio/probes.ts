@@ -3,7 +3,7 @@ import { classifyProbe, isProbeRequest, probeDestinationOf, probeHeaders, type P
 import { paidFetch, withHostedExecution, withHostedSpendAuthority, type FetchImpl, type HostedTransport } from "../../../../core/src/spend-authority.ts";
 import { hostedCredentialDocumentId } from "../credential-identity.ts";
 import type { StateDatabase } from "../production-state.ts";
-import { PROVIDER_PROBE_FORMAT, providerProbePath, type ProbeReader, type ProviderProbeRecord } from "./probe-record.ts";
+import { PROVIDER_PROBE_FORMAT, providerProbePath, readProviderProbe, type ProbeReader, type ProviderProbeRecord } from "./probe-record.ts";
 
 /**
  * The credential probe runner (studio-application phase E, L53). A probe is a system act: it reads one status route
@@ -31,7 +31,7 @@ export interface ProbeRunOptions {
  readonly timeoutMs?: number;
 }
 
-export type ProbeRun = { readonly status: "recorded"; readonly record: ProviderProbeRecord } | { readonly status: "no_credential" };
+export type ProbeRun = { readonly status: "recorded"; readonly record: ProviderProbeRecord } | { readonly status: "no_credential" } | { readonly status: "obsolete" };
 
 const EMPTY_BODY_DIGEST = createHash("sha256").update("").digest("hex");
 const PROBE_TIMEOUT_MS = 10_000;
@@ -113,8 +113,14 @@ export async function runProviderProbe(db: StateDatabase, accountId: string, pro
   httpStatus: classified.httpStatus,
   checkedAt: (options.clock ?? Date.now)(),
  };
- await db.transaction(async (tx) => {
+ const stored = await db.transaction(async (tx) => {
+  // A result is stored only while its revision is still the active one and no newer record exists (a delayed answer never overwrites a newer probe).
+  if ((await activeRevision(tx, accountId, provider)) !== revision) return false;
+  const existing = await readProviderProbe(tx, accountId, provider);
+  if (existing !== null && existing.credentialRevision > revision) return false;
   tx.set(providerProbePath(accountId, provider), record);
+  return true;
  });
+ if (!stored) return { status: "obsolete" };
  return { status: "recorded", record };
 }
