@@ -168,8 +168,12 @@ export const SHOT_CONTRACT_INHERITS: Readonly<Partial<Record<ArtifactType, reado
   constraints: ["/timebase/aspect", "/timebase/resolution", "/timebase/fps", "/prohibitions"],
 };
 
-/** The digest of every document revision, compiled view, resolution, binding input and plan. */
-export function studioDigest(value: Json): string {
+/**
+ * The digest of every document revision, compiled view, resolution, binding input and plan.
+ * It takes unknown because a validated plan or document is typed by its mirror, not as Json;
+ * canonicalStateJson refuses any value that is not canonical JSON.
+ */
+export function studioDigest(value: unknown): string {
   return `sha256:${createHash("sha256").update(canonicalStateJson(value), "utf8").digest("hex")}`;
 }
 
