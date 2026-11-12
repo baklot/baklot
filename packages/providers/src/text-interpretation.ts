@@ -1,0 +1,290 @@
+import { createHash } from "node:crypto";
+import { openAIResponsesInputCount, paidFetch, type FetchImpl } from "../../core/src/spend-authority.ts";
+import type { TextModelFacts } from "./text-model-facts.ts";
+
+/**
+ * Text transports for the hosted change interpreter (studio-application phase D, slice IN2, decision L77). Prepare makes
+ * no network call. The counts are the vendors' free input counts, made outside any hosted permit. Send makes exactly one
+ * paid request through paidFetch, under the hosted operation permit. Money is decided in the pricing module, not here.
+ */
+
+/** The output cap every interpretation request sends (L77). The pricing module carries the same value; a test pins them equal. */
+export const TEXT_OUTPUT_CAP = 4096;
+
+const RESPONSE_LIMIT_BYTES = 128 * 1024;
+const COUNT_LIMIT_BYTES = 64 * 1024;
+const COUNT_TIMEOUT_MS = 30_000;
+const SEND_TIMEOUT_MS = 90_000;
+const GEMINI_MODELS = "https://generativelanguage.googleapis.com/v1beta/models/";
+
+export type TextEndpointId = "openai.responses" | "gemini.generate-content";
+
+export interface TextInterpretationRequest {
+  readonly instructions: string;
+  /** The user message as the caller serialized it. The transport sends it as data, never as an instruction. */
+  readonly userMessage: string;
+  readonly schemaName: string;
+  readonly schema: Record<string, unknown>;
+}
+
+export interface TextRequestParameters {
+  readonly outputCap: number;
+  readonly thinkingDisabled: boolean;
+  readonly schemaName: string;
+}
+
+export interface PreparedTextRequest {
+  readonly provider: "openai" | "gemini";
+  readonly model: string;
+  readonly factsRevision: string;
+  readonly endpointId: TextEndpointId;
+  readonly url: string;
+  readonly countUrl: string;
+  readonly method: "POST";
+  readonly body: string;
+  readonly countBody: string;
+  /** Hex SHA-256 of `body`, the form an operation transport carries. */
+  readonly bodyDigest: string;
+  readonly instructionsDigest: string;
+  readonly schemaDigest: string;
+  readonly parameters: TextRequestParameters;
+  /** Binds the endpoint, URL, method, body digest, model, instructions, schema, parameters and facts revision. */
+  readonly transportDigest: string;
+}
+
+export interface TextCountEvidence {
+  readonly kind: "openai-responses-input-count-v1" | "gemini-count-tokens-v1";
+  readonly provider: "openai" | "gemini";
+  readonly model: string;
+  readonly countBodyDigest: string;
+  readonly receiptDigest: string;
+  readonly factsRevision: string;
+  readonly inputTokens: number;
+  readonly rawReceipt: string;
+  readonly evidenceDigest: string;
+}
+
+export type TextCountResult =
+  | { readonly ok: true; readonly evidence: TextCountEvidence }
+  | { readonly ok: false; readonly status: number | null; readonly reason: string };
+
+export interface TextCountOptions {
+  /** The account's saved key, resolved by the caller. The transport never stores it. */
+  resolveCredential(): Promise<string | null>;
+  /** The account, action and settings recheck. It runs before and after the count, never as a hosted permit. */
+  authorize(): Promise<void>;
+  fetchImpl?: FetchImpl;
+}
+
+export interface TextResponse {
+  readonly provider: "openai" | "gemini";
+  readonly model: string;
+  readonly providerResponseId: string | null;
+  /** The single answer text, or null when the answer is incomplete, refused or not a single text output. */
+  readonly answer: string | null;
+  /** The raw response bytes, kept for settlement. */
+  readonly receipt: Uint8Array;
+}
+
+export type TextSendResult = { readonly ok: true; readonly response: TextResponse } | { readonly ok: false; readonly status: number };
+
+export interface TextSendOptions {
+  /** The account's saved key for this one request. It travels in a header and is never echoed in an error. */
+  readonly apiKey: string;
+  readonly fetchImpl?: FetchImpl;
+}
+
+const sha256Hex = (bytes: string | Uint8Array): string => createHash("sha256").update(bytes).digest("hex");
+const prefixed = (hex: string): string => `sha256:${hex}`;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** Key-sorted JSON, so an equal value always yields the same digest input. */
+function canonical(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
+  if (isRecord(value)) return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${canonical(value[key])}`).join(",")}}`;
+  return JSON.stringify(value) ?? "null";
+}
+
+/**
+ * Builds the exact wire bytes for one candidate's facts. No network call happens here. The request binds its model,
+ * instructions digest, schema digest and parameters into the transport digest.
+ */
+export function prepareTextRequest(facts: TextModelFacts, request: TextInterpretationRequest): PreparedTextRequest {
+  if (!facts.structuredOutput) throw new Error("text model has no structured output");
+  if (typeof request.instructions !== "string" || request.instructions.length === 0) throw new Error("instructions are required");
+  if (typeof request.userMessage !== "string" || request.userMessage.length === 0) throw new Error("user message is required");
+  if (typeof request.schemaName !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(request.schemaName)) throw new Error("schema name is invalid");
+  if (!isRecord(request.schema)) throw new Error("schema must be an object");
+
+  const thinkingDisabled = !facts.thinking.boundedByOutputCap && facts.thinking.canDisable === true;
+  const parameters: TextRequestParameters = { outputCap: TEXT_OUTPUT_CAP, thinkingDisabled, schemaName: request.schemaName };
+  const instructionsDigest = prefixed(sha256Hex(request.instructions));
+  const schemaDigest = prefixed(sha256Hex(canonical(request.schema)));
+
+  let endpointId: TextEndpointId, url: string, countUrl: string, body: string, countBody: string;
+  if (facts.provider === "openai") {
+    // The count projection is exactly the fields the vendor counts: model, instructions, input and text (L77).
+    const input = [{ role: "user", content: [{ type: "input_text", text: request.userMessage }] }];
+    const text = { format: { type: "json_schema", name: request.schemaName, strict: true, schema: request.schema } };
+    countBody = JSON.stringify({ model: facts.model, instructions: request.instructions, input, text });
+    body = JSON.stringify({
+      model: facts.model, instructions: request.instructions, input, text,
+      max_output_tokens: TEXT_OUTPUT_CAP, service_tier: "default", truncation: "disabled", store: false,
+      ...(thinkingDisabled ? { reasoning: { effort: "none" } } : {}),
+    });
+    endpointId = "openai.responses";
+    url = "https://api.openai.com/v1/responses";
+    countUrl = "https://api.openai.com/v1/responses/input_tokens";
+  } else {
+    const systemInstruction = { parts: [{ text: request.instructions }] };
+    const contents = [{ role: "user", parts: [{ text: request.userMessage }] }];
+    body = JSON.stringify({
+      systemInstruction, contents,
+      generationConfig: {
+        maxOutputTokens: TEXT_OUTPUT_CAP, responseMimeType: "application/json", responseSchema: request.schema,
+        ...(thinkingDisabled ? { thinkingConfig: { thinkingBudget: 0 } } : {}),
+      },
+    });
+    countBody = JSON.stringify({ generateContentRequest: { model: `models/${facts.model}`, systemInstruction, contents } });
+    endpointId = "gemini.generate-content";
+    url = `${GEMINI_MODELS}${encodeURIComponent(facts.model)}:generateContent`;
+    countUrl = `${GEMINI_MODELS}${encodeURIComponent(facts.model)}:countTokens`;
+  }
+
+  const bodyDigest = sha256Hex(body);
+  const transportDigest = prefixed(sha256Hex(canonical({
+    endpointId, url, method: "POST", bodyDigest, model: facts.model, instructionsDigest, schemaDigest, parameters, factsRevision: facts.revision,
+  })));
+  return {
+    provider: facts.provider, model: facts.model, factsRevision: facts.revision, endpointId, url, countUrl, method: "POST",
+    body, countBody, bodyDigest, instructionsDigest, schemaDigest, parameters, transportDigest,
+  };
+}
+
+async function readBounded(response: Response, limit: number): Promise<Uint8Array> {
+  if (!response.body) return new Uint8Array();
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (; ;) {
+    const part = await reader.read();
+    if (part.done) break;
+    size += part.value.byteLength;
+    if (size > limit) {
+      await reader.cancel();
+      throw new Error("provider response too large");
+    }
+    chunks.push(part.value);
+  }
+  return Buffer.concat(chunks);
+}
+
+async function geminiCount(prepared: PreparedTextRequest, key: string, authorize: () => Promise<void>, fetchImpl: FetchImpl | undefined): Promise<Response> {
+  await authorize();
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), COUNT_TIMEOUT_MS);
+  try {
+    const response = await (fetchImpl ?? fetch)(prepared.countUrl, {
+      method: "POST", headers: { "content-type": "application/json", "x-goog-api-key": key }, body: prepared.countBody, signal: controller.signal, redirect: "error",
+    });
+    await authorize();
+    return response;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * The vendor's free exact input count of the prepared request. Only the count endpoint is called: OpenAI
+ * input_tokens, Gemini countTokens. It consumes no hosted permit and is not a paid call. It refuses a count that is not
+ * a whole number, and reports the status of a refused count so admission can exclude that provider.
+ */
+export async function countTextInput(prepared: PreparedTextRequest, options: TextCountOptions): Promise<TextCountResult> {
+  await options.authorize();
+  const key = await options.resolveCredential();
+  if (!key) return { ok: false, status: null, reason: "no credential" };
+  const response = prepared.provider === "openai"
+    ? await openAIResponsesInputCount(prepared.countBody, key, options.authorize, options.fetchImpl)
+    : await geminiCount(prepared, key, options.authorize, options.fetchImpl);
+  if (!response.ok) return { ok: false, status: response.status, reason: "count refused" };
+  const raw = await readBounded(response, COUNT_LIMIT_BYTES);
+  const text = new TextDecoder("utf-8", { fatal: true }).decode(raw);
+  let parsed: unknown;
+  try { parsed = JSON.parse(text); } catch { return { ok: false, status: response.status, reason: "count receipt is not JSON" }; }
+  if (!isRecord(parsed)) return { ok: false, status: response.status, reason: "count receipt is not an object" };
+  const inputTokens = prepared.provider === "openai"
+    ? (parsed["object"] === "response.input_tokens" ? parsed["input_tokens"] : undefined)
+    : parsed["totalTokens"];
+  if (typeof inputTokens !== "number" || !Number.isSafeInteger(inputTokens) || inputTokens < 0) return { ok: false, status: response.status, reason: "count has no whole input total" };
+  await options.authorize();
+  const record = {
+    kind: prepared.provider === "openai" ? "openai-responses-input-count-v1" as const : "gemini-count-tokens-v1" as const,
+    provider: prepared.provider, model: prepared.model,
+    countBodyDigest: prefixed(sha256Hex(prepared.countBody)), receiptDigest: prefixed(sha256Hex(raw)),
+    factsRevision: prepared.factsRevision, inputTokens, rawReceipt: text,
+  };
+  return { ok: true, evidence: { ...record, evidenceDigest: prefixed(sha256Hex(JSON.stringify(record))) } };
+}
+
+function openAIAnswer(root: Record<string, unknown>): string | null {
+  if (root["status"] !== "completed" || !Array.isArray(root["output"])) return null;
+  const texts: string[] = [];
+  let refused = false;
+  for (const item of root["output"]) {
+    if (!isRecord(item)) { refused = true; continue; }
+    if (item["type"] === "reasoning") continue;
+    if (item["type"] !== "message" || !Array.isArray(item["content"])) { refused = true; continue; }
+    for (const part of item["content"]) {
+      if (isRecord(part) && part["type"] === "output_text" && typeof part["text"] === "string") texts.push(part["text"]);
+      else refused = true;
+    }
+  }
+  return !refused && texts.length === 1 ? texts[0]! : null;
+}
+
+function geminiAnswer(root: Record<string, unknown>): string | null {
+  const candidates = root["candidates"];
+  if (!Array.isArray(candidates) || candidates.length !== 1 || !isRecord(candidates[0])) return null;
+  const candidate = candidates[0];
+  if (candidate["finishReason"] !== "STOP") return null;
+  const content = candidate["content"];
+  if (!isRecord(content) || !Array.isArray(content["parts"]) || content["parts"].length !== 1) return null;
+  const part = content["parts"][0];
+  return isRecord(part) && typeof part["text"] === "string" ? part["text"] : null;
+}
+
+/**
+ * Sends the prepared request exactly once through paidFetch. It runs only inside a hosted operation scope, so the
+ * permit allows this one request and refuses any second fetch. A network error propagates, and the caller treats the
+ * operation as unknown. A refused status returns without an answer.
+ */
+export async function sendTextRequest(prepared: PreparedTextRequest, options: TextSendOptions): Promise<TextSendResult> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), SEND_TIMEOUT_MS);
+  try {
+    const headers = prepared.provider === "openai"
+      ? { "content-type": "application/json", authorization: `Bearer ${options.apiKey}` }
+      : { "content-type": "application/json", "x-goog-api-key": options.apiKey };
+    const response = await paidFetch(prepared.endpointId, prepared.url, { method: "POST", headers, body: prepared.body, signal: controller.signal }, options.fetchImpl);
+    if (!response.ok) {
+      await response.body?.cancel();
+      return { ok: false, status: response.status };
+    }
+    const receipt = await readBounded(response, RESPONSE_LIMIT_BYTES);
+    let root: unknown;
+    try { root = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(receipt)); } catch { throw new Error("invalid provider response"); }
+    if (!isRecord(root)) throw new Error("invalid provider response");
+    if (prepared.provider === "openai") {
+      if (root["model"] !== prepared.model) throw new Error("provider model mismatch");
+      const id = typeof root["id"] === "string" && root["id"].length <= 500 ? root["id"] : null;
+      return { ok: true, response: { provider: "openai", model: prepared.model, providerResponseId: id, answer: openAIAnswer(root), receipt } };
+    }
+    const id = typeof root["responseId"] === "string" && root["responseId"].length <= 500 ? root["responseId"] : null;
+    return { ok: true, response: { provider: "gemini", model: prepared.model, providerResponseId: id, answer: geminiAnswer(root), receipt } };
+  } finally {
+    clearTimeout(timer);
+  }
+}
