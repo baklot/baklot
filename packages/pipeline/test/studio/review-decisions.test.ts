@@ -19,8 +19,12 @@ import {
  type StudioHumanAuthority,
  type StudioReviewBinding,
  type StudioRoundItem,
+ reviewTargetsOf,
+ studioLiveFence,
+ type StudioLiveReview,
 } from "../../src/hosted/studio/review.ts";
 import { F1_PRODUCTION_ID, f1Policy, f1Release, gateReleaseFor } from "./fixtures/synthetic-production.ts";
+import { writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 
 /**
  * Review decisions (S1; L25 to L27, L22 for escalation, L26 eligibility). Built on commission with a policy variant that
@@ -174,8 +178,14 @@ function prepareAs(db: StateDatabase, actor: Principal, version: number, parts: 
  return prepareStudioDecision(db, ADDRESS, { actor, version, ...parts }, { clock });
 }
 
-function recordAs(db: StateDatabase, challengeId: string, actor: Principal, options: { clock?: () => number; liveBinding?: ReadonlyMap<string, StudioReviewBinding> } = {}) {
- return recordStudioDecision(db, ADDRESS, { challengeId, actor, response: assertion(challengeId) }, { verifier, clock, ...options });
+async function liveFrom(db: StateDatabase, bindings: ReadonlyMap<string, StudioReviewBinding>): Promise<StudioLiveReview> {
+ const policy = await readStudioPolicy(db, ADDRESS);
+ return { bindings: Object.fromEntries(bindings), artifactFence: await studioLiveFence(db, ADDRESS, policy.version) };
+}
+
+async function recordAs(db: StateDatabase, challengeId: string, actor: Principal, options: { clock?: () => number; liveBinding?: ReadonlyMap<string, StudioReviewBinding> } = {}) {
+ const live = options.liveBinding === undefined ? undefined : await liveFrom(db, options.liveBinding);
+ return recordStudioDecision(db, ADDRESS, { challengeId, actor, response: assertion(challengeId) }, { verifier, clock: options.clock ?? clock, ...(live === undefined ? {} : { live }) });
 }
 
 async function refusalOf(attempt: Promise<unknown>): Promise<string> {
@@ -191,7 +201,7 @@ async function refusalOf(attempt: Promise<unknown>): Promise<string> {
 /** The human review and evidence of the production now, read from the records and the policy only. */
 async function authorityOf(db: StateDatabase) {
  const state = await loadStudioReviewState(db, ADDRESS);
- return studioHumanAuthority(state, await readStudioPolicy(db, ADDRESS), await productionOf(db));
+ return studioHumanAuthority(state, await readStudioPolicy(db, ADDRESS), await productionOf(db), ACCOUNT);
 }
 
 const shotUnit = (shotId: string) => `shot/${shotId}`;
@@ -544,8 +554,11 @@ describe("review decisions: one assertion, currency and refusals (S1, L25 to L27
   await recordAs(db, second.challengeId, APPROVER_2);
 
   const authority = await authorityOf(db);
+  // Evidence carries the review version's policy token (decision 2). Each decision keeps the snapshot it was recorded under.
   const evidence = Object.fromEntries(authority.evidence.map((item) => [item.reviewerId, item.policyVersion]));
-  expect(evidence).toEqual({ "rev-approver-1": "1", "rev-approver-2": "2" });
+  expect(evidence).toEqual({ "rev-approver-1": "1", "rev-approver-2": "1" });
+  const decisions = (await loadStudioReviewState(db, ADDRESS)).versions[0]!.decisions;
+  expect(decisions.map((decision) => decision.policySnapshotVersion)).toEqual([1, 2]);
  });
 
  test("human authority reads review records and the policy only: after a decision it is the same under a different release value, or none", async () => {
@@ -560,5 +573,106 @@ describe("review decisions: one assertion, currency and refusals (S1, L25 to L27
    await loadStudioBindingState(db, ADDRESS, release);
    expect(await authorityOf(db)).toEqual(before);
   }
+ });
+});
+
+/** A second production of the same account, with its own policy, for the namespace tests (decision 5). */
+const OTHER = "review-decisions-other";
+function otherPolicy(): StudioPolicySnapshot {
+ const scoped = (role: "owner" | "approver" | "screener", accountId: string) => ({ schemaVersion: 1, scope: "production", scopeId: OTHER, principal: person(accountId), role, grantedBy: SYSTEM, grantedAt: AT });
+ const checked = validateStudioPolicySnapshot({
+  ...structuredClone(f1Policy()),
+  productionId: OTHER,
+  memberships: [scoped("owner", "rev-owner"), scoped("approver", "rev-approver-1"), scoped("approver", "rev-approver-2"), scoped("screener", "rev-screener")],
+ });
+ if (!checked.valid) throw new Error(`other policy does not validate: ${JSON.stringify(checked.failures)}`);
+ return checked.value;
+}
+
+describe("review decisions: namespaces, expiry, older rounds and the live fence (decisions 5 to 8)", () => {
+ test("a challenge id names its production: the same review in another production has another id, and a response for one is refused by the other", async () => {
+  const db = await commissioned();
+  await commissionStudioProduction(db, { accountId: ACCOUNT, productionId: OTHER, budgetLimitMicros: 5_000_000, policy: otherPolicy() }, { clock });
+  const otherAddress = { accountId: ACCOUNT, productionId: OTHER };
+  const opening = { stage: "board" as const, subject: { kind: "production" as const }, binding: singleBinding("board"), eligibleReviewersByRole: REVIEWERS, viewingDigests: [], workingDocumentsShown: [], openedAtProductionRevision: 0 };
+  await openStudioReviewVersion(db, ADDRESS, opening, { clock });
+  await openStudioReviewVersion(db, otherAddress, opening, { clock });
+  const here = await prepareAs(db, APPROVER_1, 1, { decision: { value: "approve" } });
+  const there = await prepareStudioDecision(db, otherAddress, { actor: APPROVER_1, version: 1, decision: { value: "approve" } }, { clock });
+  expect(there.challengeId).not.toBe(here.challengeId);
+  expect(await refusalOf(recordStudioDecision(db, otherAddress, { challengeId: here.challengeId, actor: APPROVER_1, response: assertion(here.challengeId) }, { verifier, clock }))).toBe("not_found");
+  expect(await refusalOf(recordStudioDecision(db, ADDRESS, { challengeId: there.challengeId, actor: APPROVER_1, response: assertion(there.challengeId) }, { verifier, clock }))).toBe("not_found");
+ });
+
+ test("a challenge that expires while the verifier runs is refused by the transaction's own clock, and writes nothing", async () => {
+  const db = await commissioned();
+  await openProductionStage(db, "board", "board");
+  const prepared = await prepareAs(db, APPROVER_1, 1, { decision: { value: "approve" } });
+  let now = CLOCK_MS;
+  const slow: StudioAssertionVerifier = {
+   verify: async (input) => {
+    now = CLOCK_MS + 300_001;
+    return verifier.verify(input);
+   },
+  };
+  const before = await snapshot(db);
+  expect(await refusalOf(recordStudioDecision(db, ADDRESS, { challengeId: prepared.challengeId, actor: APPROVER_1, response: assertion(prepared.challengeId) }, { verifier: slow, clock: () => now }))).toBe("challenge_expired");
+  expect(await snapshot(db)).toBe(before);
+  expect(await db.get(studioReviewConsumedPath(ACCOUNT, PRODUCTION, prepared.challengeId))).toBeNull();
+  expect(await refusalOf(recordStudioDecision(db, ADDRESS, { challengeId: prepared.challengeId, actor: APPROVER_1, response: assertion(prepared.challengeId) }, { verifier, clock: () => CLOCK_MS + 300_000 }))).toBe("challenge_expired");
+ });
+
+ test("a challenge consumed inside its lifetime carries the transaction's own time, not the time the verifier began", async () => {
+  const db = await commissioned();
+  await openProductionStage(db, "board", "board");
+  const prepared = await prepareAs(db, APPROVER_1, 1, { decision: { value: "approve" } });
+  let now = CLOCK_MS;
+  const later: StudioAssertionVerifier = {
+   verify: async (input) => {
+    now = CLOCK_MS + 299_999;
+    return verifier.verify(input);
+   },
+  };
+  const [decision] = await recordStudioDecision(db, ADDRESS, { challengeId: prepared.challengeId, actor: APPROVER_1, response: assertion(prepared.challengeId) }, { verifier: later, clock: () => now });
+  expect(decision!.createdAt).toBe(new Date(CLOCK_MS + 299_999).toISOString());
+  const consumed = await db.get<{ consumedAt: string }>(studioReviewConsumedPath(ACCOUNT, PRODUCTION, prepared.challengeId));
+  expect(consumed?.consumedAt).toBe(new Date(CLOCK_MS + 299_999).toISOString());
+ });
+
+ test("a vector naming only the items still current for an older round decides them; a superseded item is still refused", async () => {
+  const db = await commissioned();
+  await openRound(db, [roundItem("SH01"), roundItem("SH02")]);
+  await openRound(db, [roundItem("SH02", "2")]);
+  const prepared = await prepareAs(db, APPROVER_1, 1, { vector: [{ shotId: "SH01", decision: "approve" }] });
+  const decisions = await recordAs(db, prepared.challengeId, APPROVER_1, { liveBinding: liveOf([roundItem("SH01")]) });
+  expect(decisions.map((decision) => decision.subject)).toEqual([{ kind: "shot", shotId: "SH01" }]);
+  expect(await refusalOf(prepareAs(db, APPROVER_1, 1, { vector: [{ shotId: "SH01", decision: "approve" }, { shotId: "SH02", decision: "approve" }] }))).toBe("version_superseded");
+ });
+
+ test("an artifact written while the verifier is awaited refuses the decision, and nothing is written", async () => {
+  const db = await commissioned();
+  await openRound(db, THREE());
+  const prepared = await prepareAs(db, APPROVER_1, 1, { vector: THREE().map((item) => ({ shotId: item.shotId, decision: "approve" as const })) });
+  const live: StudioLiveReview = { bindings: Object.fromEntries(liveOf(THREE())), artifactFence: await studioLiveFence(db, ADDRESS, 1) };
+  const writing: StudioAssertionVerifier = {
+   verify: async (input) => {
+    await writeStudioArtifact(db, {
+     accountId: ACCOUNT,
+     productionId: PRODUCTION,
+     artifactId: "brief",
+     type: "brief",
+     baseRevision: null,
+     content: { schemaVersion: 1, title: "Moved", purpose: "A write while verification runs.", subject: "A room.", reason: "Decision 8.", decision: "Refuse the stale decision.", scope: "One shot.", form: "film", story: "scripted fiction", container: "standalone" },
+     author: OWNER,
+     origin: "human_edit",
+     summary: "Moves the artifact fence",
+    }, { clock });
+    return verifier.verify(input);
+   },
+  };
+  const before = await snapshot(db);
+  expect(await refusalOf(recordStudioDecision(db, ADDRESS, { challengeId: prepared.challengeId, actor: APPROVER_1, response: assertion(prepared.challengeId) }, { verifier: writing, clock, live }))).toBe("binding_moved");
+  expect(await snapshot(db)).toBe(before);
+  expect(await db.get(studioReviewConsumedPath(ACCOUNT, PRODUCTION, prepared.challengeId))).toBeNull();
  });
 });

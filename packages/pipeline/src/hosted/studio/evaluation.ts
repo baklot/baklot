@@ -31,7 +31,7 @@ import {
  type StudioUnitRef,
 } from "./contract.ts";
 import { studioArtifactCurrency, studioGateBinding } from "./graph.ts";
-import type { StudioHumanAuthority } from "./review.ts";
+import { HUMAN_CURRENCY_KEYS, type StudioHumanAuthority } from "./review.ts";
 import {
  evaluateWorkflowGraph,
  type GatePolicy,
@@ -40,6 +40,7 @@ import {
  type WorkflowGraphView,
  type WorkflowStatus,
  type WorkflowUnitInput,
+ type WorkflowEvidence,
 } from "../workflow-graph.ts";
 
 /** The candidate of one shot: the revision with the highest canonical numeric `n`, or why there is none (L19). */
@@ -193,6 +194,28 @@ function resolveLocked(state: StudioBindingState, run: BacklotRunState, view: Wo
  return { artifactId: decision.artifactId, digest: decision.digest };
 }
 
+/**
+ * The human evidence under the live gate bindings (phase C2 L23, decision 1). A human decision is current on the four
+ * digests that judge the bytes and their inputs. Where a person's evidence carries those four and they equal the gate's
+ * live binding, the evidence takes the live release digests, so an engine release that changes only instruments does not
+ * make a person decide again. Evidence whose four digests differ is left as recorded, and reads stale.
+ */
+function humanEvidenceAgainstLive(state: StudioBindingState, evidence: readonly WorkflowEvidence[]): WorkflowEvidence[] {
+ const live = new Map<string, WorkflowBinding | null>();
+ return evidence.map((item) => {
+  if (item.authority !== "human") return item;
+  const key = `${item.unitId}|${item.gate}`;
+  if (!live.has(key)) {
+   const ref = studioUnitOf(item.unitId);
+   const result = ref === null ? null : studioGateBinding(state, ref, item.gate as EngineGate);
+   live.set(key, result !== null && result.ok ? result.binding : null);
+  }
+  const bound = live.get(key);
+  if (!bound || !HUMAN_CURRENCY_KEYS.every((digest) => bound[digest] === item.binding[digest])) return item;
+  return { ...item, binding: { ...item.binding, controlDigest: bound.controlDigest, implementationDigest: bound.implementationDigest } };
+ });
+}
+
 /** The binding of each gate of a unit under the state, and the reasons each gate's binding is unavailable. */
 function bindingsOf(state: StudioBindingState, ref: StudioUnitRef, gates: readonly string[]) {
  const bindings: Record<string, WorkflowBinding> = {};
@@ -273,7 +296,7 @@ function workflowUnits(run: BacklotRunState, state: StudioBindingState, stale: R
  for (const ref of refs) {
   const runUnit = runUnitOf(run, ref.id);
   const gates = runUnit?.requiredGates ?? [];
-  const { bindings, unavailable } = bindingsOf(state, ref, gates);
+  const { bindings, unavailable } = bindingsOf(graphStateOf(state), ref, gates);
   const waiting = waitsOf(ref, unavailable, stale);
   evaluations.push({ unit: ref, bindings, unavailable, waiting });
   units.push({
@@ -313,7 +336,7 @@ export function evaluateStudio(input: EvaluateStudioInput): StudioEvaluation {
    pipeline,
    run,
    units,
-   evidence: [...input.run.evidence, ...human.evidence],
+   evidence: [...input.run.evidence, ...humanEvidenceAgainstLive({ ...state, qualified: table }, human.evidence)],
    policies: studioUnitPolicies(policy),
    humanAuthority: human.humanAuthority,
   };
@@ -342,4 +365,22 @@ export function evaluateStudio(input: EvaluateStudioInput): StudioEvaluation {
  }
  const { evaluations } = workflowUnits(run, final, stale);
  return { qualified, candidates, units: evaluations, graph: judge(qualified) };
+}
+
+/**
+ * The state as the graph reads it. The qualified table keeps each unavailable entry's reason with its `@<q> for <unit>: `
+ * prefix (resolveShot and resolveLocked), which admission reports. The graph adds that same prefix to every reason it takes
+ * from the table (graph.ts), so it reads the bare reason and the prefix appears once in a gate's reason.
+ */
+function graphStateOf(state: StudioBindingState): StudioBindingState {
+ if (state.qualified === undefined) return state;
+ const bare = new Map<StudioQualifier, ReadonlyMap<string, StudioQualifiedEntry>>();
+ for (const [qualifier, entries] of state.qualified) {
+  const stripped = new Map<string, StudioQualifiedEntry>();
+  for (const [unit, entry] of entries) {
+   stripped.set(unit, "unavailable" in entry ? { unavailable: entry.unavailable.replace(`@${qualifier} for ${unit}: `, "") } : entry);
+  }
+  bare.set(qualifier, stripped);
+ }
+ return { ...state, qualified: bare };
 }

@@ -16,14 +16,16 @@ import { hostedArtifactPath, hostedArtifactProductionGrantPath } from "../../src
 import { BudgetRepository } from "../../src/hosted/budget-state.ts";
 import { hostedCredentialDocumentId } from "../../src/hosted/credential-identity.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
-import type { StateTransaction } from "../../src/hosted/production-state.ts";
+import type { Production, StateTransaction } from "../../src/hosted/production-state.ts";
 import { loadProviderCatalog } from "../../src/hosted/provider-catalog.ts";
 import { operationClassSettingsPath } from "../../src/hosted/operation-class-settings.ts";
 import { canonicalStateJson } from "../../src/hosted/state-values.ts";
 import { loadStudioArtifacts, readStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
+import { studioEligibility, studioHumanAuthority } from "../../src/hosted/studio/review.ts";
 import { studioPolicyPath } from "../../src/hosted/studio/contract.ts";
 import {
   F3_ACCOUNT_ID,
+  F3_OWNER_ID,
   F3_GENERATED_SHOT_IDS,
   F3_PRODUCTION_ID,
   F3_SEED_CONSTANTS,
@@ -272,5 +274,23 @@ describe("fixture F3: policy records, licences and the unit table", () => {
       expect(knownValue(entry.capabilities.imageToVideo)).toBe(true);
       expect(catalog.entry(entry.provider, entry.model)).toBe(entry);
     }
+  });
+
+  test("fixture F3's account owner holds the owner grant by account scope, eligible for owner stages and excluded from screening", () => {
+    const policy = f3Policy();
+    const owner = { kind: "person" as const, accountId: F3_OWNER_ID };
+    expect(studioEligibility(policy, owner, "still", F3_ACCOUNT_ID)?.role).toBe("owner");
+    expect(studioEligibility(policy, owner, "still", "another-account")).toBeNull();
+    const checked = validateStudioPolicySnapshot({
+      ...policy,
+      memberships: [
+        ...policy.memberships,
+        { schemaVersion: 1, scope: "production", scopeId: F3_PRODUCTION_ID, principal: owner, role: "screener", grantedBy: { kind: "system", component: "f3-fixture" }, grantedAt: "2026-11-12T00:00:00.000Z" },
+      ],
+    });
+    if (!checked.valid) throw new Error(`the amended policy does not validate: ${JSON.stringify(checked.failures)}`);
+    expect(studioEligibility(checked.value, owner, "screening", F3_ACCOUNT_ID)).toBeNull();
+    const production = { id: F3_PRODUCTION_ID, revision: 1 } as unknown as Production;
+    expect(studioHumanAuthority({ head: null, versions: [] }, policy, production, F3_ACCOUNT_ID).humanAuthority.production.ownerId).toBe(F3_OWNER_ID);
   });
 });

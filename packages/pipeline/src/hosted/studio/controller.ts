@@ -22,6 +22,7 @@ import { getDefaultPipelineSpec } from "../../gates.ts";
 import type { BacklotRunState, StationRunState } from "../../run.ts";
 import type { PipelineSpec, StationSlug } from "../../schema.ts";
 import { hostedActionId } from "../controller.ts";
+import { studioArtifactFence } from "./artifact-store.ts";
 import { ProductionRepository, StateConflict, hostedActionPath, type Action, type Json, type Lease, type Production, type StateDatabase } from "../production-state.ts";
 import { prepareHistoryAppend, type HistoryHead } from "../state-history.ts";
 import { loadJsonValueByDigest, publishJsonValue, verifyPublishedJsonValueByDigest } from "../state-values.ts";
@@ -35,6 +36,8 @@ import {
  STUDIO_COMPILED_CONTRACT_TYPES,
  UNIT_KIND_STATION,
  shotUnit,
+ studioSubjectKey,
+ studioUnitOf,
  studioDigest,
  type StudioArtifactSnapshot,
  type StudioBindingState,
@@ -56,7 +59,7 @@ import { resolveStudioSelector, studioArtifactCurrency, studioArtifactInputDiges
 import { STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND, STUDIO_HEAD_FORMAT, STUDIO_RUN_FORMAT, isStudioState } from "./kind.ts";
 import { compileStudioPlan, type StudioCompileDocument } from "./plan-compile.ts";
 import { readStudioPolicy } from "./production.ts";
-import { loadStudioReviewState, openStudioReviewVersion, studioHumanAuthority, type StudioHumanAuthority, type StudioReviewBinding, type StudioReviewState, type StudioRoundItem } from "./review.ts";
+import { loadStudioReviewState, openStudioReviewVersion, readStudioReviewChallenge, readStudioReviewVersion, reviewTargetsOf, studioHumanAuthority, studioLiveFence, type StudioHumanAuthority, type StudioLiveReview, type StudioReviewBinding, type StudioReviewState, type StudioRoundItem } from "./review.ts";
 import {
  PLAN_ARTIFACT,
  StudioControllerRefused,
@@ -419,7 +422,7 @@ async function viewOf(db: StateDatabase, address: StudioAddress, state: StudioBi
  const head = await readHead(db, address);
  const run = head === null ? null : await loadStudioRun(db, address, head);
  const review = await loadStudioReviewState(db, address);
- const human = studioHumanAuthority(review, state.policy, production);
+ const human = studioHumanAuthority(review, state.policy, production, address.accountId);
  const evaluation = run === null ? null : evaluateStudio({ state, run, human, policy: state.policy, pipeline: getDefaultPipelineSpec(), productionId: address.productionId });
  return { production, state: evaluation === null ? state : { ...state, qualified: evaluation.qualified }, head, run, review, human, evaluation };
 }
@@ -698,7 +701,7 @@ function stillRoundItem(state: StudioBindingState, shotId: string): StudioRoundI
  if (contract === undefined || !("digest" in contract)) throw new StudioControllerRefused(`shot ${shotId} has no compiled contract`, [shotId]);
  const canon = resolveStudioSelector(state, "canon#refs(shot-contract/{shotId})", { shotId });
  if ("unavailable" in canon) throw new StudioControllerRefused(`the canon references of ${shotId} do not resolve`, [canon.unavailable]);
- return { shotId, stillDigest: gate.binding.artifactDigest, contractDigest: contract.digest, canonRefsDigest: studioDigest(canon.entries), binding: gate.binding };
+ return { shotId, stillDigest: candidate.digest, contractDigest: contract.digest, canonRefsDigest: studioDigest(canon.entries), binding: gate.binding };
 }
 
 /** The binding of a round (L25, 03 section 4.2): the sorted four-tuples, the sorted item bindings, and the gate's digests. */
@@ -779,4 +782,38 @@ export function assertStudioArtifactDerivable(state: StudioBindingState, artifac
  const inputs = studioArtifactInputDigest(state, artifactId);
  if (!inputs.ok) throw new StudioControllerRefused(`${artifactId} is not derivable`, inputs.reasons);
  return inputs.digest;
+}
+
+/** How many times the live reader repeats when the artifact fence moves while it reads the state. */
+const LIVE_READ_ATTEMPTS = 5;
+
+/**
+ * The live bindings of a challenge's subjects, read beside the artifact fence and the policy version (decision 8). Pass the
+ * result to recordStudioDecision as `live`: a moved artifact, policy or binding refuses the decision, and a subject whose
+ * gate is unbound has no binding and so refuses it. The fence is read before and after the state: any write that lands
+ * while the state is read moves the fence, so the read repeats until the fence holds still.
+ */
+export async function readStudioLiveReviewBindings(db: StateDatabase, address: StudioAddress, release: StudioGateRelease, challengeId: string): Promise<StudioLiveReview> {
+ const challenge = await readStudioReviewChallenge(db, address, challengeId);
+ if (challenge === null) throw new StudioControllerRefused("no challenge has that id", [challengeId]);
+ const record = await readStudioReviewVersion(db, address, challenge.challenge.version);
+ if (record === null) throw new StudioControllerRefused("the challenge's review version does not exist", [challengeId]);
+ for (let attempt = 0; attempt < LIVE_READ_ATTEMPTS; attempt++) {
+  const before = await studioArtifactFence(db, address);
+  const view = await viewOf(db, address, await loadStudioBindingState(db, address, release), await studioProduction(db, address));
+  if ((await studioArtifactFence(db, address)) !== before) continue;
+  const bindings: Record<string, WorkflowBinding> = {};
+  for (const target of reviewTargetsOf(record.version)) {
+   const unit = studioUnitOf(target.unitId);
+   if (unit === null || !challenge.subjectKeys.includes(target.subjectKey)) continue;
+   const gate = studioGateBinding(view.state, unit, target.gate as EngineGate);
+   if (gate.ok) bindings[target.subjectKey] = gate.binding;
+  }
+  if (record.version.stage === "escalation") {
+   const escalation = studioDecisionBinding(view.state, "escalation", record.version.subject);
+   if (escalation.ok) bindings[studioSubjectKey("escalation", record.version.subject)] = escalation.binding;
+  }
+  return { bindings, artifactFence: await studioLiveFence(db, address, view.state.policy.version) };
+ }
+ throw new StateConflict("the artifacts moved while the live review was read");
 }

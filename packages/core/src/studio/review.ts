@@ -83,8 +83,9 @@ const outcomeSchema = z.discriminatedUnion("kind", [
 ]);
 
 /**
- * One shot of a still round. A still gate judges the still, so the binding's artifactDigest (the bytes judged) is the
- * item's stillDigest. The schema does not state the equality; the descriptions of binding and round do (phase C3 L25).
+ * One shot of a still round. `stillDigest` is the candidate still's media digest, the bytes the still was made from. `binding`
+ * is the still gate's aggregate binding for that shot (phase C3 L25). The two are independent: a gate binding digests selector
+ * resolutions, not media bytes.
  */
 const roundItemSchema = z
   .object({
@@ -94,16 +95,7 @@ const roundItemSchema = z
     canonRefsDigest: digestSchema,
     binding: bindingSchema,
   })
-  .strict()
-  .superRefine((item, ctx) => {
-    if (item.stillDigest !== item.binding.artifactDigest) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: ["stillDigest"],
-        message: "must equal binding.artifactDigest: the still gate judges the still",
-      });
-    }
-  });
+  .strict();
 
 const roundSchema = z
   .object({ items: z.array(roundItemSchema).min(1) })
