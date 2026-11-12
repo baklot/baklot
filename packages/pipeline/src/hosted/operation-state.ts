@@ -520,8 +520,8 @@ export class OperationRepository {
  }
  /** Owner write-off of an operation whose cost is unknowable: it settles at its reserved maximum, so the
   * account, production and station never underpay. `states` is the caller's list of states it may write off
-  * from. The guard runs first, inside the same transaction. The budget breach flag is never changed. */
- async writeOffOperation(request: { operationId: string; evidenceDigest: string; states: readonly ProviderOperation["state"][]; guard?: (tx: StateTransaction, operation: ProviderOperation) => Promise<void> }): Promise<void> {
+  * from. The guard runs first, inside the same transaction. The finish hook, when given, runs last, after every read and write of the write-off, so whatever it writes commits or rolls back with the settlement. The budget breach flag is never changed. */
+ async writeOffOperation(request: { operationId: string; evidenceDigest: string; states: readonly ProviderOperation["state"][]; guard?: (tx: StateTransaction, operation: ProviderOperation) => Promise<void>; finish?: (tx: StateTransaction, operation: ProviderOperation) => Promise<void> }): Promise<void> {
   required(request.evidenceDigest, "owner write-off evidence digest");
   const path = hostedOperationPath(this.accountId, request.operationId);
   await this.db.transaction(async (tx) => {
@@ -540,6 +540,7 @@ export class OperationRepository {
     ...(reservation.accounting ? { accounting: reservation.accounting } : {}),
    } satisfies ProviderOperation);
    transition();
+   if (request.finish) await request.finish(tx, operation);
   });
  }
 }

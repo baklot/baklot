@@ -162,6 +162,68 @@ describe("hosted studio seams: owner write-off", () => {
     expect((await s.operations.getOperation(operation.id))?.state).toBe("reserved");
   });
 
+  test("a finish hook that throws rolls the whole write-off back: the operation, the budgets and the reservation are unchanged", async () => {
+    const s = await fixture({ stationId: "shot-1" }, 60);
+    await s.budget.createStationBudget("film", "shot-1", 500);
+    const { operation } = await s.operations.beginOperation({ ...s.binding, ...beginRequest });
+    const permit = await s.operations.authorizeDispatch({ ...s.binding, operationId: operation.id });
+    await s.operations.markUnknown(permit);
+    const snapshot = async () => ({
+      budgets: [await s.budget.getAccountBudget(), await s.budget.getProductionBudget("film"), await s.budget.getStationBudget("film", "shot-1")],
+      operation: await s.operations.getOperation(operation.id),
+    });
+    const before = await snapshot();
+    expect(before.budgets[2]?.reservedMicros).toBe(60);
+    const refuse = async () => { throw new Error("finish refused"); };
+    await expect(s.operations.writeOffOperation({ operationId: operation.id, evidenceDigest: "owner:writeoff:4", states: ["unknown"], finish: refuse })).rejects.toThrow("finish refused");
+    expect(await snapshot()).toEqual(before);
+    expect((await s.operations.getOperation(operation.id))?.state).toBe("unknown");
+  });
+
+  test("a finish hook's own write rolls back with the settlement when the hook throws after it", async () => {
+    const s = await fixture({ stationId: "shot-1" }, 60);
+    await s.budget.createStationBudget("film", "shot-1", 500);
+    const { operation } = await s.operations.beginOperation({ ...s.binding, ...beginRequest });
+    const permit = await s.operations.authorizeDispatch({ ...s.binding, operationId: operation.id });
+    await s.operations.markUnknown(permit);
+    const before = await s.budget.getAccountBudget();
+    await expect(s.operations.writeOffOperation({
+      operationId: operation.id,
+      evidenceDigest: "owner:writeoff:5",
+      states: ["unknown"],
+      finish: (tx) => {
+        tx.create("studio/finish-marker", { written: true });
+        throw new Error("finish refused after write");
+      },
+    })).rejects.toThrow("finish refused after write");
+    expect(await s.db.get("studio/finish-marker")).toBeNull();
+    expect(await s.budget.getAccountBudget()).toEqual(before);
+    expect((await s.operations.getOperation(operation.id))?.state).toBe("unknown");
+  });
+
+  test("a finish hook runs last: after the guard and after every read and write of the write-off, and its write commits with the settlement", async () => {
+    const s = await fixture({ stationId: "shot-1" }, 60);
+    await s.budget.createStationBudget("film", "shot-1", 500);
+    const { operation } = await s.operations.beginOperation({ ...s.binding, ...beginRequest });
+    const permit = await s.operations.authorizeDispatch({ ...s.binding, operationId: operation.id });
+    await s.operations.markUnknown(permit);
+    const seen: string[] = [];
+    await s.operations.writeOffOperation({
+      operationId: operation.id,
+      evidenceDigest: "owner:writeoff:6",
+      states: ["unknown"],
+      guard: async () => { seen.push("guard"); },
+      finish: async (tx, seenOperation) => {
+        seen.push(`finish:${seenOperation.state}`);
+        tx.create("studio/finish-marker", { settled: true });
+      },
+    });
+    expect(seen).toEqual(["guard", "finish:unknown"]);
+    expect(await s.db.get("studio/finish-marker")).toEqual({ settled: true });
+    expect((await s.operations.getOperation(operation.id))?.state).toBe("settled");
+    expect((await s.budget.getAccountBudget())?.spentMicros).toBe(60);
+  });
+
   test("an owner_write_off observation below the maximum is refused (negative control)", () => {
     const pending: OperationAccounting = { schema: 1, basis: "pending" };
     expect(() => computeAccountingTransition(pending, "reserved", null, null, { basis: "owner_write_off", micros: 59, evidenceDigest: "owner:x" }, 60)).toThrow("owner write-off must settle at the reserved maximum");
