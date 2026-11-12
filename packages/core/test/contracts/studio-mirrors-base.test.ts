@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { z } from "zod";
 import { STUDIO_COMMON_DEFS, STUDIO_COMMON_SCHEMA_SHA256, studioCommonDefValidators } from "../../src/studio/common.ts";
 import { STUDIO_POLICY_SCHEMA_SHA256, studioPolicyDefValidators, validateStudioPolicySnapshot } from "../../src/studio/policy.ts";
+import { STUDIO_GATE_RELEASE_SCHEMA_SHA256, validateStudioGateRelease } from "../../src/studio/gate-release.ts";
 import { readJson } from "./harness";
 import { runMirrorAgreement, zodMirror } from "./mirror-agreement";
 
@@ -9,6 +10,7 @@ import { runMirrorAgreement, zodMirror } from "./mirror-agreement";
 
 runMirrorAgreement("contracts/studio/common.schema.json", zodMirror(null, studioCommonDefValidators), STUDIO_COMMON_SCHEMA_SHA256);
 runMirrorAgreement("contracts/studio/policy.schema.json", zodMirror(validateStudioPolicySnapshot, studioPolicyDefValidators), STUDIO_POLICY_SCHEMA_SHA256);
+runMirrorAgreement("contracts/studio/gate-release.schema.json", zodMirror(validateStudioGateRelease), STUDIO_GATE_RELEASE_SCHEMA_SHA256);
 
 interface CommonDefs {
   $defs: Record<string, { enum?: string[] }>;

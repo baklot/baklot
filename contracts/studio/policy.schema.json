@@ -219,9 +219,7 @@
         "authorities",
         "instruments",
         "rubricDigest",
-        "configDigest",
-        "implementationDigest",
-        "controls"
+        "configDigest"
       ],
       "properties": {
         "station": {
@@ -260,16 +258,6 @@
         },
         "configDigest": {
           "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
-        },
-        "implementationDigest": {
-          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
-        },
-        "controls": {
-          "type": "array",
-          "description": "The armed control sets for this gate, one per medium (02-contracts section 8.4).",
-          "items": {
-            "$ref": "https://backlot.local/contracts/studio/policy.schema.json#/$defs/gateControl"
-          }
         }
       },
       "if": {
@@ -323,22 +311,6 @@
             "required",
             "conditional"
           ]
-        }
-      }
-    },
-    "gateControl": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "medium",
-        "controlDigest"
-      ],
-      "properties": {
-        "medium": {
-          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/controlMedium"
-        },
-        "controlDigest": {
-          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
         }
       }
     }

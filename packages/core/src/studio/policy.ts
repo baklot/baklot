@@ -1,6 +1,5 @@
 import { z } from "zod";
 import {
-  controlMediumSchema,
   digestSchema,
   engineGateSchema,
   engineStationSchema,
@@ -20,7 +19,7 @@ import {
 import { validateWithZod, type StudioValidationResult } from "./validation.ts";
 
 /** The sha256 of contracts/studio/policy.schema.json. The mirror agreement test checks this pin. */
-export const STUDIO_POLICY_SCHEMA_SHA256 = "7716cccf098207902ae078df1c1b0275bb422067b5d7b3b9edfb4d30107feee0";
+export const STUDIO_POLICY_SCHEMA_SHA256 = "6352861bbf963a44b1c354b6108e7dee48d3996efc2b86912da27ec4f8e4fe5e";
 
 const MAX_SAFE = Number.MAX_SAFE_INTEGER;
 
@@ -35,8 +34,6 @@ const instrumentSchema = z
     marking: z.enum(["required", "conditional"]),
   })
   .strict();
-
-const gateControlSchema = z.object({ medium: controlMediumSchema, controlDigest: digestSchema }).strict();
 
 const membershipSchema = z
   .object({
@@ -62,8 +59,6 @@ const gateSchema = z
     instruments: z.array(instrumentSchema),
     rubricDigest: digestSchema,
     configDigest: digestSchema,
-    implementationDigest: digestSchema,
-    controls: z.array(gateControlSchema),
   })
   .strict()
   .superRefine((gate, ctx) => {
@@ -148,7 +143,6 @@ export const studioPolicyDefSchemas = {
   membershipPrincipal: membershipPrincipalSchema,
   gate: gateSchema,
   instrument: instrumentSchema,
-  gateControl: gateControlSchema,
 } as const;
 
 export type StudioPolicySnapshot = z.infer<typeof studioPolicySnapshotSchema>;
