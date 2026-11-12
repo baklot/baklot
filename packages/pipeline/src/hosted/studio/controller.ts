@@ -57,9 +57,9 @@ import {
 } from "./contract.ts";
 import { STUDIO_DEPENDENCY_GRAPH } from "./dependency-graph.ts";
 import { studioArtifactCurrency, studioArtifactInputDigest, studioGateBinding } from "./graph.ts";
-import { STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND, STUDIO_HEAD_FORMAT, STUDIO_RUN_FORMAT } from "./kind.ts";
+import { STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND, STUDIO_HEAD_FORMAT, STUDIO_RUN_FORMAT, isStudioState } from "./kind.ts";
 import { compileStudioPlan, type StudioCompileDocument } from "./plan-compile.ts";
-import { isStudioState, readStudioPolicy, readStudioProduction } from "./production.ts";
+import { readStudioPolicy, readStudioProduction } from "./production.ts";
 
 export interface StudioAddress {
  readonly accountId: string;

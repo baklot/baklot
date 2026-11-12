@@ -31,8 +31,7 @@ import {
   type StudioArtifactIndex,
   type StudioArtifactSnapshot,
 } from "./contract.ts";
-import { STUDIO_ARTIFACT_INDEX_FORMAT } from "./kind.ts";
-import { isStudioState } from "./production.ts";
+import { STUDIO_ARTIFACT_INDEX_FORMAT, isStudioState } from "./kind.ts";
 
 export type StudioGenerator = NonNullable<StudioRevision["generator"]>;
 

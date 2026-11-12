@@ -14,7 +14,7 @@ import { hostedAccountKey, hostedProductionPath, StateConflict, type Json, type 
 import { canonicalStateJson, StateValueIntegrityError } from "../state-values.ts";
 import { loadStudioArtifacts, readStudioArtifact, StudioArtifactConflict, writeStudioArtifact } from "./artifact-store.ts";
 import { studioDigest, studioPolicyPath } from "./contract.ts";
-import { STUDIO_ADMISSION, STUDIO_STATE_FORMAT } from "./kind.ts";
+import { STUDIO_ADMISSION, STUDIO_STATE_FORMAT, isStudioState } from "./kind.ts";
 
 export type StudioFailure = { readonly field: string; readonly reason: string };
 
@@ -51,11 +51,6 @@ export interface StudioProductionOptions {
 export interface StudioProductionAddress {
   readonly accountId: string;
   readonly productionId: string;
-}
-
-/** True when a production state is studio-v1. Every outbox-v2 reader checks the same fields and refuses a studio production. */
-export function isStudioState(state: Json): boolean {
-  return typeof state === "object" && state !== null && !Array.isArray(state) && state.hostedAdmission === STUDIO_ADMISSION && state.stateFormat === STUDIO_STATE_FORMAT;
 }
 
 function policyVersionOf(state: Json): number {
