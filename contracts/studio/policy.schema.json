@@ -111,6 +111,10 @@
         "status": "open",
         "note": "The animatic sound plan is today's account sound block carried as open JSON; the music, effect and bed shapes are not typed here."
       }
+    },
+    "nonCommercial": {
+      "const": true,
+      "description": "The owner's non-commercial mark (phase C3 decision L38). Absent means commercial, so the only value admitted is true. The mark moves no binding and changes no gate."
     }
   },
   "x-finding": {
@@ -219,9 +223,7 @@
         "authorities",
         "instruments",
         "rubricDigest",
-        "configDigest",
-        "implementationDigest",
-        "controls"
+        "configDigest"
       ],
       "properties": {
         "station": {
@@ -260,16 +262,6 @@
         },
         "configDigest": {
           "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
-        },
-        "implementationDigest": {
-          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
-        },
-        "controls": {
-          "type": "array",
-          "description": "The armed control sets for this gate, one per medium (02-contracts section 8.4).",
-          "items": {
-            "$ref": "https://backlot.local/contracts/studio/policy.schema.json#/$defs/gateControl"
-          }
         }
       },
       "if": {
@@ -323,22 +315,6 @@
             "required",
             "conditional"
           ]
-        }
-      }
-    },
-    "gateControl": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "medium",
-        "controlDigest"
-      ],
-      "properties": {
-        "medium": {
-          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/controlMedium"
-        },
-        "controlDigest": {
-          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
         }
       }
     }

@@ -131,6 +131,7 @@
           "gate",
           "instrument",
           "authority",
+          "media",
           "inputs"
         ],
         "properties": {
@@ -185,6 +186,14 @@
               "agent",
               "human"
             ]
+          },
+          "media": {
+            "type": "array",
+            "description": "The control media this instrument judges (L17). Empty on a human node; at least one on every other node. The mirror also checks that every node of one instrument id lists the same media.",
+            "uniqueItems": true,
+            "items": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/controlMedium"
+            }
           },
           "inputs": {
             "type": "array",
@@ -317,7 +326,8 @@
             "type": "string",
             "enum": [
               "artifact",
-              "policy"
+              "policy",
+              "release"
             ]
           },
           "args": {

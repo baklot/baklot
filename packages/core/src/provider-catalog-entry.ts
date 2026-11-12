@@ -10,7 +10,7 @@ import { OPERATION_CLASS_IDS, type OperationClass } from "./operation-classes.ts
  * start-frame fact is not eligible for a generated shot, whose video must start from its approved still.
  */
 
-export const BACKLOT_PROVIDER_CATALOG_ENTRY_SCHEMA_SHA256 = "00659969336a850180ad50370d5982bab20d66fc3351dbd03748c72bfbc55a23";
+export const BACKLOT_PROVIDER_CATALOG_ENTRY_SCHEMA_SHA256 = "3b3e53e18664599a5f7bf4a9ddb36ac57dcc00e2e4f054e0b8b1c89049399fdd";
 
 /** The ten capability names, in schema order (the modelCapability enum of common.schema.json). */
 export const MODEL_CAPABILITIES = [
@@ -31,10 +31,13 @@ export const ASPECT_RATIOS = ["16:9", "9:16", "1:1", "4:3"] as const;
 export type AspectRatio = (typeof ASPECT_RATIOS)[number];
 
 export interface FactSource {
-  readonly kind: "provider_document" | "provider_api" | "measurement";
+  readonly kind: "provider_document" | "provider_api" | "measurement" | "owner_decision";
   readonly url?: string | undefined;
   readonly sha256?: string | undefined;
   readonly observedAt: string;
+  /** owner_decision only: the basis the owner recorded, and the decision record that states it. */
+  readonly basis?: "published_terms" | "owner_accepted_terms_silent" | undefined;
+  readonly decision?: string | undefined;
 }
 
 /** A sourced value `{value, source}`, optionally with the parser that read it, or `{unknown: true}`. */
@@ -137,6 +140,18 @@ const factSource = z
   })
   .strict();
 
+const ownerDecisionSource = z
+  .object({
+    kind: z.literal("owner_decision"),
+    observedAt: z.union([date, timestamp]),
+    basis: z.enum(["published_terms", "owner_accepted_terms_silent"]),
+    decision: z.string().regex(/^docs\/decisions\/[^#\s]+\.md#[A-Za-z0-9-]+$/, "must name a decision record"),
+  })
+  .strict();
+
+/** Only commercialUse may carry an owner decision; every other fact keeps the common factSource, which refuses it. */
+const commercialUseSource = z.union([factSource, ownerDecisionSource]);
+
 const unknownFact = z.object({ unknown: z.literal(true) }).strict();
 
 function fact<T extends z.ZodTypeAny>(value: T) {
@@ -186,11 +201,20 @@ const catalogEntry = z
     region: fact(z.array(nonEmptyString).min(1).refine(distinct<string>((item) => item))),
     licence: z
       .object({
-        commercialUse: fact(z.enum(["allowed", "prohibited"])),
+        commercialUse: z.union([
+          z.object({ value: z.enum(["allowed", "prohibited"]), source: commercialUseSource, parserVersion: nonEmptyString.optional() }).strict(),
+          unknownFact,
+        ]),
         termsUrl: httpsUrl.optional(),
         termsDigest: digest.optional(),
       })
-      .strict(),
+      .strict()
+      .superRefine((licence, context) => {
+        const source = "source" in licence.commercialUse ? licence.commercialUse.source : undefined;
+        if (source === undefined || !("basis" in source) || source.basis !== "published_terms") return;
+        if (licence.termsUrl === undefined) context.addIssue({ code: z.ZodIssueCode.custom, path: ["termsUrl"], message: "is required when the decision rests on published terms" });
+        if (licence.termsDigest === undefined) context.addIssue({ code: z.ZodIssueCode.custom, path: ["termsDigest"], message: "is required when the decision rests on published terms" });
+      }),
     deprecation: fact(
       z
         .object({

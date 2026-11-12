@@ -223,3 +223,85 @@ export async function readStudioPolicy(db: StateDatabase, address: StudioProduct
   }
   return checked.value;
 }
+
+/** An amendment whose input is not the next policy version of this production. Nothing was written. */
+export class StudioPolicyRefused extends Error {
+  constructor(message: string, readonly failures: readonly StudioFailure[]) {
+    super(message);
+    this.name = "StudioPolicyRefused";
+  }
+}
+
+export interface AmendPolicyInput {
+  readonly accountId: string;
+  readonly productionId: string;
+  /** The policy version the owner read. The amendment writes expectedVersion + 1. */
+  readonly expectedVersion: number;
+  /** Validated by the policy mirror before any read or write. */
+  readonly policy: unknown;
+}
+
+export interface AmendPolicyResult {
+  readonly production: Production;
+  readonly policy: StudioPolicySnapshot;
+  /** True when this exact amendment had already committed. Nothing was written. */
+  readonly replayed: boolean;
+}
+
+/**
+ * Writes policy version expectedVersion + 1 and moves state.policyVersion to it, in one transaction with revision + 1 (L22).
+ * The snapshot changes only at a step boundary: it is refused while any action is pending or running, because claim and
+ * finish check the revision they were issued against, and on a cancelled or completed production. An identical replay
+ * returns the stored version and writes nothing; a different version under the same number throws StateConflict. Who may
+ * amend is the front door's check.
+ */
+export async function amendStudioPolicy(db: StateDatabase, input: AmendPolicyInput, options: StudioProductionOptions = {}): Promise<AmendPolicyResult> {
+  hostedAccountKey(input.accountId);
+  const { accountId, productionId, expectedVersion } = input;
+  if (typeof productionId !== "string" || productionId.length === 0) throw new Error("invalid production id");
+  if (!Number.isSafeInteger(expectedVersion) || expectedVersion < 0) throw new Error("invalid expected policy version");
+  const nextVersion = expectedVersion + 1;
+
+  const policy = validateStudioPolicySnapshot(input.policy);
+  if (!policy.valid) throw new StudioPolicyRefused("policy is not valid", policy.failures);
+  if (policy.value.productionId !== productionId) throw new StudioPolicyRefused("policy names a different production", [{ field: "productionId", reason: "must equal the production id" }]);
+  if (policy.value.version !== nextVersion) throw new StudioPolicyRefused("an amendment takes the next policy version", [{ field: "version", reason: `must be ${nextVersion}` }]);
+  const policyCanonical = canonicalStateJson(input.policy);
+
+  const nowMs = (options.clock ?? Date.now)();
+  if (!Number.isSafeInteger(nowMs) || nowMs < 0) throw new Error("invalid server clock");
+
+  const current = await readStudioProduction(db, { accountId, productionId });
+  if (current === null || !isStudioState(current.state)) throw new StateConflict("studio production not found");
+  const currentVersion = policyVersionOf(current.state);
+  const nextPath = studioPolicyPath(accountId, productionId, nextVersion);
+  // An identical replay: this amendment already committed. It writes nothing, so it opens no transaction.
+  if (expectedVersion >= 1 && currentVersion === nextVersion) {
+    const stored = await db.get<Json>(nextPath);
+    if (stored !== null) {
+      if (canonicalStateJson(stored) !== policyCanonical) throw new StateConflict("policy version already exists with different content");
+      return { production: current, policy: policy.value, replayed: true };
+    }
+  }
+  if (currentVersion !== expectedVersion) throw new StateConflict("policy version is not the expected version");
+  if (current.status === "cancelled" || current.status === "completed") throw new StateConflict("production is terminal");
+  // listActions cannot run inside a transaction. Any action enqueued after this read changes the revision, which the transaction checks.
+  const outstanding = await db.listActions(hostedAccountKey(accountId), productionId);
+  if (outstanding.length > 0) throw new StateConflict("an action is pending or running; the policy changes at a step boundary");
+
+  const productionPath = hostedProductionPath(accountId, productionId);
+  const committed = await db.transaction(async (tx) => {
+    const production = await tx.get<Production>(productionPath);
+    const existing = await tx.get<Json>(nextPath);
+    if (production === null || production.revision !== current.revision) throw new StateConflict("production revision changed before the amendment");
+    if (policyVersionOf(production.state) !== expectedVersion) throw new StateConflict("policy version is not the expected version");
+    if (production.status === "cancelled" || production.status === "completed") throw new StateConflict("production is terminal");
+    if (existing !== null) throw new StateConflict("policy version already exists");
+    const state = production.state as { [key: string]: Json };
+    const next: Production = { ...production, revision: production.revision + 1, state: { ...state, policyVersion: nextVersion }, updatedAtMs: nowMs };
+    tx.create(nextPath, input.policy as Json);
+    tx.set(productionPath, next);
+    return next;
+  });
+  return { production: committed, policy: policy.value, replayed: false };
+}

@@ -13,6 +13,7 @@
  */
 import type { EngineGate, EngineStation, UnitKind } from "../../../../core/src/studio/common.ts";
 import type { StudioPolicySnapshot } from "../../../../core/src/studio/policy.ts";
+import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
 import type { StudioPointer } from "../../../../core/src/studio/revision.ts";
 import { getDefaultPipelineSpec } from "../../gates.ts";
 import type { BacklotRunState, StationRunState } from "../../run.ts";
@@ -74,6 +75,9 @@ export interface StudioLeaseOptions extends StudioClockOptions {
  /** The same bound the claim used. Lease checks allow for this much clock skew, as production-state.ts does. */
  readonly maxClockSkewMs: number;
 }
+
+/** The options of a gate action: the lease bounds, and the gate release whose slots the binding reads (L19, L20). */
+export type StudioGateLeaseOptions = StudioLeaseOptions & { readonly release: StudioGateRelease };
 
 /** The controller refuses a move the state does not allow, with the reasons. Nothing was written. */
 export class StudioControllerRefused extends Error {
@@ -216,12 +220,12 @@ function hasGraphInputs(type: string): boolean {
 
 /**
  * The binding state of a studio production, read against the current revisions of every artifact and the production's
- * policy snapshot. The reads are not one snapshot; the fence re-checks whatever a transition writes.
+ * policy snapshot and the gate release the caller runs (L20; null when none is supplied). The reads are not one snapshot; the fence re-checks whatever a transition writes.
  */
-export async function loadStudioBindingState(db: StateDatabase, address: StudioAddress): Promise<StudioBindingState> {
+export async function loadStudioBindingState(db: StateDatabase, address: StudioAddress, release: StudioGateRelease | null = null): Promise<StudioBindingState> {
  const policy = await readStudioPolicy(db, address);
  const artifacts = await loadStudioArtifacts(db, address);
- return buildStudioBindingState({ productionId: address.productionId, artifacts, policy });
+ return buildStudioBindingState({ productionId: address.productionId, artifacts, policy, release });
 }
 
 function pointerOf(state: StudioBindingState): StudioPlanPointer | null {
@@ -386,11 +390,11 @@ export async function replanStudioProduction(db: StateDatabase, address: StudioA
  * digest (L16), so a gate is enqueued at most once per binding and authority. Refuses while the head is behind the plan
  * pointer, while any action is outstanding, and while the binding is unavailable.
  */
-export async function enqueueStudioGateAction(db: StateDatabase, address: StudioAddress, request: StudioGateRequest, options: StudioLeaseOptions): Promise<StudioGateEnqueued> {
+export async function enqueueStudioGateAction(db: StateDatabase, address: StudioAddress, request: StudioGateRequest, options: StudioGateLeaseOptions): Promise<StudioGateEnqueued> {
  const production = await studioProduction(db, address);
  if (engineOf(production) === null) throw new StateConflict("intent is not started");
  assertActive(production);
- const state = await loadStudioBindingState(db, address);
+ const state = await loadStudioBindingState(db, address, options.release);
  const plan = pointerOf(state);
  const head = await readHead(db, address);
  if (plan === null || head === null) throw new StateConflict("re-plan required: no plan pointer or controller head");
@@ -569,9 +573,9 @@ export function studioGatePolicies(policy: StudioPolicySnapshot, station: Engine
  * The workflow view of a studio production: the graph over the persisted run with live intent bindings, the persisted
  * evidence, the gate policies, the currency of artifacts with graph inputs, the plan resolution and the head binding.
  */
-export async function readStudioWorkflow(db: StateDatabase, address: StudioAddress): Promise<StudioWorkflowView> {
+export async function readStudioWorkflow(db: StateDatabase, address: StudioAddress, options: { readonly release: StudioGateRelease }): Promise<StudioWorkflowView> {
  const production = await studioProduction(db, address);
- const state = await loadStudioBindingState(db, address);
+ const state = await loadStudioBindingState(db, address, options.release);
  const pipeline = getDefaultPipelineSpec();
  const intent = pipeline.stations.find((station) => station.slug === INTENT_STATION);
  if (intent === undefined) throw new StudioControllerRefused("the pipeline has no intent station", [INTENT_STATION]);

@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import type { ProductionPlanV3 } from "../../../../core/src/production-plan-v3.ts";
 import type { ArtifactType, EngineGate, EngineStation, UnitKind } from "../../../../core/src/studio/common.ts";
 import type { StudioPolicySnapshot } from "../../../../core/src/studio/policy.ts";
+import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
 import type { BacklotRunState } from "../../run.ts";
 import { hostedProductionPath, type AccountId, type Json } from "../production-state.ts";
 import type { HistoryHead } from "../state-history.ts";
@@ -107,6 +108,8 @@ export interface StudioBindingState {
   readonly productionId: string;
   readonly artifacts: ReadonlyMap<string, StudioArtifactSnapshot>;
   readonly policy: StudioPolicySnapshot;
+  /** The gate release the process runs (L20). Null when the process supplies none; then no gate binds. */
+  readonly release: StudioGateRelease | null;
   readonly plan: StudioPlanResolution;
   readonly shotContracts: ReadonlyMap<string, StudioCompiledShotContract | { readonly unavailable: string }>;
 }

@@ -15,9 +15,18 @@
 
 export type GraphInput = { readonly selector: string; readonly edge: string };
 
+export type OracleEvidence = {
+  readonly unitKind: string;
+  readonly gate: string;
+  readonly instrument: string;
+  readonly authority: string;
+  readonly media: readonly string[];
+  readonly inputs: readonly GraphInput[];
+};
+
 export type OracleGraph = {
   readonly artifactTypes: Readonly<Record<string, { readonly idPatterns: readonly string[]; readonly form: string; readonly inputs: readonly GraphInput[] }>>;
-  readonly evidence: readonly { readonly unitKind: string; readonly gate: string; readonly inputs: readonly GraphInput[] }[];
+  readonly evidence: readonly OracleEvidence[];
   readonly projections: Readonly<Record<string, { readonly source: string }>>;
 };
 
@@ -33,6 +42,7 @@ export type OracleInput = {
   readonly compileMap: OracleCompileMap;
   readonly artifacts: readonly OracleArtifact[];
   readonly policy: unknown;
+  readonly release: unknown;
 };
 
 export type Entry = { readonly artifact: string; readonly pointer: string };
@@ -48,13 +58,11 @@ export const SHOT_CONTRACT_INHERITS_L5: Readonly<Record<string, readonly string[
 /** The picture format of constraints#picture: aspect, resolution and fps (graph projection description). */
 export const PICTURE_FORMAT_POINTERS: readonly string[] = ["/timebase/aspect", "/timebase/resolution", "/timebase/fps"];
 
-/** Every gate record's own slots (DISPATCH section 4, correction 4 and L3, L4). Identity is declared because the lookup reads it. */
+/** Every gate record's own slots (DISPATCH section 4, correction 4 and L3). Identity is declared because the lookup reads it. The implementation and control slots are release slots (L19), declared by declareRelease. */
 const POLICY_SLOTS: readonly { readonly name: string; readonly pointers: readonly string[] }[] = [
   { name: "policy:identity", pointers: ["/station", "/unitKind", "/gate"] },
   { name: "policy:rubric", pointers: ["/rubricDigest"] },
   { name: "policy:config", pointers: ["/configDigest"] },
-  { name: "policy:implementation", pointers: ["/implementationDigest"] },
-  { name: "policy:controls", pointers: ["/controls"] },
 ];
 
 const PLACEHOLDER = /\{([A-Za-z]+)\}/g;
@@ -67,7 +75,10 @@ export function compiledDocumentTypes(map: OracleCompileMap): Set<string> {
   return types;
 }
 
-/** The declaration of one (unit kind, gate) binding: its evidence nodes' binds inputs, plus the gate record's slots. */
+/** The artifact name the release slots' entries use. The release is not a document of the state. */
+const RELEASE_ARTIFACT = "release";
+
+/** The declaration of one (unit kind, gate) binding: its evidence nodes' binds inputs, its release slots and the gate record's own slots. */
 export function declareGate(input: OracleInput, unitKind: string, gate: string): Declaration {
   const compiled = compiledDocumentTypes(input.compileMap);
   const found = new Map<string, Entry[]>();
@@ -75,12 +86,15 @@ export function declareGate(input: OracleInput, unitKind: string, gate: string):
     if (selector === null) return;
     found.set(selector.name, [...(found.get(selector.name) ?? []), ...selector.entries]);
   };
+  const judging: OracleEvidence[] = [];
   for (const node of input.graph.evidence) {
     if (node.unitKind !== unitKind || node.gate !== gate) continue;
     for (const edge of node.inputs) {
       if (edge.edge === "binds") add(declareSelector(input, edge.selector, {}, false, compiled));
     }
+    if (node.authority !== "human") judging.push(node);
   }
+  for (const selector of declareRelease(input, judging)) add(selector);
   const indexes = arrayOf(field(input.policy, "gates")).flatMap((record, index) =>
     field(record, "unitKind") === unitKind && field(record, "gate") === gate ? [index] : [],
   );
@@ -90,6 +104,37 @@ export function declareGate(input: OracleInput, unitKind: string, gate: string):
     }
   }
   return { selectors: [...found].map(([name, entries]) => ({ name, entries })) };
+}
+
+/**
+ * The release slots of one gate (DISPATCH section 4, L19, L21), declared from the graph's non-human evidence nodes and
+ * the release value. Implementation: each instrument those nodes name. Controls: each medium a node judges that the
+ * release holds a digest for. A release leaf the gate does not judge is declared by neither selector.
+ */
+function declareRelease(input: OracleInput, judging: readonly OracleEvidence[]): DeclaredSelector[] {
+  const instruments = field(input.release, "instruments");
+  const implementation: Entry[] = [];
+  const controls: Entry[] = [];
+  const seenInstrument = new Set<string>();
+  const seenControl = new Set<string>();
+  for (const node of judging) {
+    const entry = field(instruments, node.instrument);
+    if (entry === undefined) continue;
+    if (!seenInstrument.has(node.instrument)) {
+      seenInstrument.add(node.instrument);
+      implementation.push({ artifact: RELEASE_ARTIFACT, pointer: `/instruments/${node.instrument}/implementationDigest` });
+    }
+    for (const medium of node.media) {
+      const key = `${node.instrument}/${medium}`;
+      if (seenControl.has(key) || typeof field(field(entry, "controls"), medium) !== "string") continue;
+      seenControl.add(key);
+      controls.push({ artifact: RELEASE_ARTIFACT, pointer: `/instruments/${node.instrument}/controls/${medium}` });
+    }
+  }
+  const selectors: DeclaredSelector[] = [];
+  if (implementation.length > 0) selectors.push({ name: "release:implementation", entries: implementation });
+  if (controls.length > 0) selectors.push({ name: "release:controls", entries: controls });
+  return selectors;
 }
 
 /** The declaration of one artifact's input digest: the inputs its graph type names, with the id's placeholders bound. */
@@ -148,7 +193,8 @@ function declareSelector(
   const projectionKey = hash === undefined ? base : `${base}#${hash}`;
   const projection = input.graph.projections[projectionKey];
   if (projection !== undefined) {
-    if (projection.source === "policy") return null;
+    // A policy or release slot: declared by declareGate's policy and release rules, never by its projection (L21).
+    if (projection.source !== "artifact") return null;
     return { name, entries: projectionEntries(input, projectionKey, match[3], params) };
   }
   if (base === "production-plan") {

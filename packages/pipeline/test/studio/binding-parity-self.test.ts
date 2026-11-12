@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { describe, expect, test } from "bun:test";
 import { studioDigest } from "../../src/hosted/studio/contract.ts";
 import { studioGateBinding } from "../../src/hosted/studio/graph.ts";
-import { FILM_GATES, runParity, type BindingFn, type DisagreementRow } from "./parity/harness.ts";
+import { FILM_GATES, ORACLE_GRAPH, runParity, type BindingFn, type DisagreementRow } from "./parity/harness.ts";
 import { f1ParityFixture, planMutations } from "./parity/perturb.ts";
 
 /**
@@ -33,12 +33,36 @@ export const underReachAnimaticVoiceDirection: BindingFn = (state, unit, gate) =
   return { ok: true, resolutions, binding: { ...result.binding, inputDigest } };
 };
 
-/** Over-reach on controls: controlDigest covers every gate's controls, not the gate's own. */
-export const controlDigestOnEveryGate: BindingFn = (state, unit, gate) => {
+/** The non-human instruments a gate's evidence nodes name, read from the graph JSON: the test's own reading, not the engine's. */
+function instrumentsOf(unitKind: string, gate: string): string[] {
+  const names = ORACLE_GRAPH.evidence.filter((node) => node.unitKind === unitKind && node.gate === gate && node.authority !== "human").map((node) => node.instrument);
+  return [...new Set(names)].sort();
+}
+
+/** The media a gate judges for one instrument, read from the graph JSON. */
+function judgedMedia(unitKind: string, gate: string, instrument: string): Set<string> {
+  const nodes = ORACLE_GRAPH.evidence.filter((node) => node.unitKind === unitKind && node.gate === gate && node.instrument === instrument && node.authority !== "human");
+  return new Set(nodes.flatMap((node) => node.media));
+}
+
+/** Over-reach on controls: controlDigest covers every control medium of each gate's instruments, judged or not (C1 L4's shape). */
+export const controlsOnEveryMedium: BindingFn = (state, unit, gate) => {
   const result = studioGateBinding(state, unit, gate);
-  if (!result.ok) return result;
-  const controlDigest = studioDigest(state.policy.gates.map((record) => record.controls));
-  return { ok: true, resolutions: result.resolutions, binding: { ...result.binding, controlDigest } };
+  const release = state.release;
+  if (!result.ok || release === null) return result;
+  const controls = instrumentsOf(unit.kind, gate).map((instrument) => ({ instrument, controls: release.instruments[instrument]?.controls ?? {} }));
+  return { ok: true, resolutions: result.resolutions, binding: { ...result.binding, controlDigest: studioDigest(controls) } };
+};
+
+/** Over-reach on implementations: implementationDigest covers the whole release, not only the gate's own instruments. */
+export const implementationOnWholeRelease: BindingFn = (state, unit, gate) => {
+  const result = studioGateBinding(state, unit, gate);
+  const release = state.release;
+  if (!result.ok || release === null) return result;
+  const implementation = Object.keys(release.instruments)
+    .sort()
+    .map((instrument) => ({ instrument, implementationDigest: release.instruments[instrument]?.implementationDigest ?? null }));
+  return { ok: true, resolutions: result.resolutions, binding: { ...result.binding, implementationDigest: studioDigest(implementation) } };
 };
 
 const keyed = (rows: readonly DisagreementRow[]): string[] => rows.map((row) => JSON.stringify(row)).sort();
@@ -72,24 +96,43 @@ describe("binding parity self-tests: the harness fails when the engine breaks", 
     expect(keyed(run.rows)).toEqual(keyed(expected));
   }, TIMEOUT_MS);
 
-  test("controlDigest keyed on every gate's controls: each other gate's control leaves are rows", () => {
+  test("controlsOnEveryMedium: each non-judged control leaf of a gate's instruments is a row; judged leaves are not", () => {
     const fixture = f1ParityFixture();
-    const run = runParity(fixture, controlDigestOnEveryGate, undefined, { groups: ["policy"] });
-    const recordIndex = (gate: string): number => fixture.policy.gates.findIndex((record) => record.unitKind === "intent" && record.gate === gate);
+    const run = runParity(fixture, controlsOnEveryMedium, undefined, { groups: ["release"] });
     const expected: DisagreementRow[] = [];
-    for (const mutation of planMutations(fixture, ["policy"]).mutations) {
-      const owner = /^\/gates\/(\d+)\/controls\//.exec(mutation.pointer);
-      if (owner === null) continue;
+    for (const mutation of planMutations(fixture, ["release"]).mutations) {
+      const leaf = /^\/instruments\/([^/]+)\/controls\/([^/]+)$/.exec(mutation.pointer);
+      if (leaf === null) continue;
+      const instrument = leaf[1] ?? "";
+      const medium = leaf[2] ?? "";
       for (const gate of FILM_GATES) {
-        if (recordIndex(gate) === Number(owner[1])) continue;
-        expected.push({
-          fixture: "F1",
-          target: `intent/${gate}`,
-          input: `policy:${mutation.pointer}`,
-          declared: "no",
-          moved: "yes",
-          changed: "controlDigest",
-        });
+        if (!instrumentsOf("intent", gate).includes(instrument) || judgedMedia("intent", gate, instrument).has(medium)) continue;
+        expected.push({ fixture: "F1", target: `intent/${gate}`, input: `release:${mutation.pointer}`, declared: "no", moved: "yes", changed: "controlDigest" });
+      }
+    }
+    // The three non-judged media the dispatch names are among the rows.
+    for (const [target, input] of [
+      ["intent/plan", "release:/instruments/plan-preflight/controls/image"],
+      ["intent/board", "release:/instruments/board-index/controls/cel_animation"],
+      ["intent/animatic", "release:/instruments/narration-overlap/controls/document"],
+    ]) {
+      expect(expected.some((row) => row.target === target && row.input === input)).toBe(true);
+    }
+    expect(expected.length).toBeGreaterThan(0);
+    expect(keyed(run.rows)).toEqual(keyed(expected));
+  }, TIMEOUT_MS);
+
+  test("implementationOnWholeRelease: each implementation leaf of an instrument a gate does not run is a row", () => {
+    const fixture = f1ParityFixture();
+    const run = runParity(fixture, implementationOnWholeRelease, undefined, { groups: ["release"] });
+    const expected: DisagreementRow[] = [];
+    for (const mutation of planMutations(fixture, ["release"]).mutations) {
+      const leaf = /^\/instruments\/([^/]+)\/implementationDigest$/.exec(mutation.pointer);
+      if (leaf === null) continue;
+      const instrument = leaf[1] ?? "";
+      for (const gate of FILM_GATES) {
+        if (instrumentsOf("intent", gate).includes(instrument)) continue;
+        expected.push({ fixture: "F1", target: `intent/${gate}`, input: `release:${mutation.pointer}`, declared: "no", moved: "yes", changed: "implementationDigest" });
       }
     }
     expect(expected.length).toBeGreaterThan(0);

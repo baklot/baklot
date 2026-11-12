@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { compiledDocumentTypes } from "./parity/oracle.ts";
-import { ORACLE_COMPILE_MAP, ORACLE_GRAPH, coverageGaps, expectNoDisagreements, mergeRuns, runParity, type ParityRun } from "./parity/harness.ts";
+import { FILM_GATES, ORACLE_COMPILE_MAP, ORACLE_GRAPH, coverageGaps, expectNoDisagreements, mergeRuns, runParity, type ParityRun } from "./parity/harness.ts";
 import { f1ParityFixture, f2Groups, f2ParityFixture, type Unperturbable } from "./parity/perturb.ts";
 import { studioGateBinding } from "../../src/hosted/studio/graph.ts";
 
@@ -50,7 +50,7 @@ const F2_GROUPS: readonly (readonly string[])[] = f2Groups(f2ParityFixture());
 let f1Cache: ParityRun | undefined;
 const f2Cache = new Map<number, ParityRun>();
 
-/** F1 runs once; every test reads the same run. Exhaustive: every leaf of every document, the policy and the media. */
+/** F1 runs once; every test reads the same run. Exhaustive: every leaf of every document, the policy, the release and the media. */
 function f1Run(): ParityRun {
   if (f1Cache === undefined) f1Cache = runParity(f1ParityFixture(), studioGateBinding);
   return f1Cache;
@@ -88,7 +88,7 @@ function unexpectedUnperturbable(leaves: readonly Unperturbable[]): string[] {
 }
 
 describe("binding parity: F1 (exhaustive)", () => {
-  test("zero disagreements on every leaf of every document, the policy and the media", () => {
+  test("zero disagreements on every leaf of every document, the policy, the release and the media", () => {
     expectNoDisagreements(f1Run());
   }, TEST_TIMEOUT_MS);
 
@@ -98,6 +98,20 @@ describe("binding parity: F1 (exhaustive)", () => {
 
   test("every unperturbable F1 leaf is a constant or on the audited coupled list", () => {
     expect(unexpectedUnperturbable(f1Run().unperturbable)).toEqual([]);
+  }, TEST_TIMEOUT_MS);
+
+  test("every intent gate with a non-human node has its release:* selectors moved; greenlight declares none", () => {
+    const run = f1Run();
+    for (const gate of FILM_GATES) {
+      const release = run.coverage.filter((row) => row.target === `intent/${gate}` && row.selector.startsWith("release:"));
+      const judges = ORACLE_GRAPH.evidence.some((node) => node.unitKind === "intent" && node.gate === gate && node.authority !== "human");
+      if (!judges) {
+        expect(release).toEqual([]);
+        continue;
+      }
+      expect(release.map((row) => row.selector).sort()).toEqual(["release:controls", "release:implementation"]);
+      for (const row of release) expect(row.movedBy).toBeGreaterThan(0);
+    }
   }, TEST_TIMEOUT_MS);
 });
 
