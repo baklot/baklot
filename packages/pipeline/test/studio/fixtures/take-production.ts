@@ -4,7 +4,7 @@ import { StateConflict, type StateDatabase } from "../../../src/hosted/productio
 import { studioDigest } from "../../../src/hosted/studio/contract.ts";
 import type { StudioCompileDocument } from "../../../src/hosted/studio/plan-compile.ts";
 import { TariffRepository, tariffDigest, tariffSigningBytes, type SignedTariff, type VerifiedTariffStatement } from "../../../src/hosted/tariff-state.ts";
-import { F3_ACCOUNT_ID, f3Documents, seedF3, type F3Seeded } from "./produce-production.ts";
+import { F3_ACCOUNT_ID, f3Documents, seedF3, type F3Resolution, type F3Seeded } from "./produce-production.ts";
 
 /**
  * Fixture F4 (DISPATCH slice F4, decision L58): F3 with its take shot SH02 at 120 frames (5 s at 24 fps), plus the signed
@@ -127,8 +127,8 @@ export interface F4Seeded extends F3Seeded {
 }
 
 /** Seeds fixture F4: F3 with SH02 at TAKE_FRAMES, then the three signed tariffs. Replay-safe, as F3 is. */
-export async function seedF4(db: StateDatabase, options: { readonly clock: () => number }): Promise<F4Seeded> {
-  const seeded = await seedF3(db, { clock: options.clock, takeFrames: TAKE_FRAMES });
+export async function seedF4(db: StateDatabase, options: { readonly clock: () => number; readonly resolution?: F3Resolution }): Promise<F4Seeded> {
+  const seeded = await seedF3(db, { clock: options.clock, takeFrames: TAKE_FRAMES, ...(options.resolution === undefined ? {} : { resolution: options.resolution }) });
   await installTakeTariffs(db, options.clock);
   return { ...seeded, takeShotId: TAKE_SHOT_ID, targetFrames: TAKE_FRAMES, tariffs: TAKE_TARIFF_SPECS };
 }

@@ -178,7 +178,8 @@ function wrap(handle: VideoHandle): StudioPreparedTransport {
     method: handle.prepared.method,
     bodyDigest: digestOf(handle.prepared.body),
   };
-  return { transport, handle };
+  // The quote source prices an Atlas video from the body on the handle's top level (E6); the send reads `prepared` (E7).
+  return { transport, handle: { ...handle, body: handle.prepared.body } };
 }
 
 /** The adapter's request, built from the typed take. The adapters read no shot field; the typed request carries only the id. */
