@@ -190,8 +190,21 @@ describe("studioShotAttempts: the still context", () => {
     const artifacts = [...standardArtifacts(), snapshot("shot-still/s01/2", "shot-still", null, { digest: "sha256:stilltwo", inputDigest: "sha256:older" })];
     const state = stateOf({ artifacts });
     const digest = digestOf(state, "shot-still/s01/1");
-    const attempts = [attempt("still", digest, "result")];
-    const result = studioShotAttempts({ state, run: runOf(attempts), review: rejectReview("sha256:stilltwo"), policy: POLICY, shotId: "s01" });
+    const older = { ...attempt("still", "sha256:older", "result", 2), artifactId: "shot-still/s01/2" };
+    const result = studioShotAttempts({ state, run: runOf([attempt("still", digest, "result"), older]), review: rejectReview("sha256:stilltwo"), policy: POLICY, shotId: "s01" });
+    expect(result.still.rejects).toEqual([]);
+    expect(result.still.used).toBe(1);
+  });
+
+  test("a reject is attributed to the highest still of its digest that existed when its version opened", () => {
+    const judgedDigest = "sha256:judgedstill";
+    const artifacts = [...standardArtifacts(), snapshot("shot-still/s01/1", "shot-still", null, { digest: judgedDigest }), snapshot("shot-still/s01/2", "shot-still", null, { digest: judgedDigest })];
+    const state = stateOf({ artifacts });
+    const current = digestOf(state, "shot-still/s01/1");
+    // Still 1 existed when the version opened (CREATED); still 2 was made after it, so the reject judged still 1, under the older context.
+    const older = { ...attempt("still", "sha256:older", "result", 1), artifactId: "shot-still/s01/1", at: "2026-11-11T00:00:00.000Z" };
+    const later = { ...attempt("still", current, "result", 2), artifactId: "shot-still/s01/2", at: "2026-11-13T00:00:00.000Z" };
+    const result = studioShotAttempts({ state, run: runOf([older, later]), review: rejectReview(judgedDigest), policy: POLICY, shotId: "s01" });
     expect(result.still.rejects).toEqual([]);
     expect(result.still.used).toBe(1);
   });

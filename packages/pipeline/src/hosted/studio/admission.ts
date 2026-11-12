@@ -268,6 +268,23 @@ async function fenceOf(reader: Pick<StateTransaction, "get">, accountId: string,
  return { artifacts, reviewSequence: head === null ? null : head.sequence };
 }
 
+/**
+ * The start frame and the reject steering of one step, read from the state the step is admitted against (L28, L21). A
+ * resumed operation rebuilds its request from the same reads, so the request is the one the preparation made.
+ */
+export function studioStepInputs(context: StudioAdmissionContext, payload: StudioGenerateActionPayload): { readonly startFrame: StudioStartFrame | null; readonly steering: readonly string[] } {
+ const attempts = studioShotAttempts({ state: context.state, run: context.run, review: context.review, policy: context.state.policy, shotId: payload.shotId });
+ const counted = payload.artifact === "shot-still" ? attempts.still : attempts.take;
+ const shot = shotOf(planOf(context.state), payload.shotId);
+ let startFrame: StudioStartFrame | null = null;
+ if (payload.operationClass === "shot-video" && shot.requirements.startFrame === "required") {
+  const approved = approvedStartFrame(context.state, payload.shotId);
+  if ("unavailable" in approved) throw new StudioControllerRefused(`a take of ${payload.shotId} needs its approved still`, [approved.unavailable]);
+  startFrame = approved;
+ }
+ return { startFrame, steering: payload.artifact === "shot-still" ? counted.rejects.map((reject) => reject.reason) : [] };
+}
+
 export interface StudioAdmissionInput {
  readonly db: StateDatabase;
  readonly accountId: string;
@@ -323,14 +340,7 @@ export async function prepareStudioAdmission(input: StudioAdmissionInput): Promi
  if (counted.inputDigest !== payload.inputDigest) throw new StudioControllerRefused("the input of this action moved after it was queued", [payload.logicalStepId]);
  if (counted.exhausted) throw new StudioControllerRefused(`the ${payload.artifact} attempt budget is used`, [`${counted.used} of ${counted.budget} used`]);
 
- const shot = shotOf(planOf(context.state), payload.shotId);
- let startFrame: StudioStartFrame | null = null;
- if (operationClass === "shot-video" && shot.requirements.startFrame === "required") {
-  const approved = approvedStartFrame(context.state, payload.shotId);
-  if ("unavailable" in approved) throw new StudioControllerRefused(`a take of ${payload.shotId} needs its approved still`, [approved.unavailable]);
-  startFrame = approved;
- }
- const steering = payload.artifact === "shot-still" ? counted.rejects.map((reject) => reject.reason) : [];
+ const { startFrame, steering } = studioStepInputs(context, payload);
 
  const facts = await loadStudioAdmissionFacts(db, { accountId, productionId }, operationClass, clock);
  const plan = studioSelectionInput({ state: context.state, shotId: payload.shotId, operationClass, accountId, facts });
@@ -429,7 +439,7 @@ export function createStudioOperationAuthority(options: StudioOperationAuthority
    const operationClass = payload?.operationClass ?? null;
    if (operationClass === null) throw new StateConflict("studio dispatch has no operation class");
    await verifyCurrent(tx, operationClass, context.operation.provider, context.operation.credentialRevision, context.operation.maximumMicros);
-   if (context.phase === "poll") return;
+   if (context.phase === "poll" || context.operation.state !== "reserved") return; // consume: the issued permit already passed the fence (L18)
    const reserved = (context.operation as ProviderOperation & { readonly studioFence?: StudioStateFence }).studioFence;
    if (reserved === undefined) throw new StateConflict("studio operation carries no state fence");
    await verifyFence(tx, context.operation.productionId, reserved, "it was reserved");

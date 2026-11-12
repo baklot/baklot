@@ -54,19 +54,26 @@ function contextDigest(state: StudioBindingState, artifactId: string): { readonl
 }
 
 /**
- * The input digest of the still a reject judged. A still round names each judged still by its digest, and the still
- * artifact keeps the input digest it was made under. Null when the still is not in the state.
+ * The input digest of the still a reject judged. A round item names the judged still by its media digest, and the
+ * generation attempt that made that still records its artifact and its finish time. The judged still is the highest-numbered
+ * still of the shot with that media digest whose attempt finished before the version opened (the version's `createdAt`).
+ * Null when no such still is in the ledger (a transform still, or a digest the ledger does not hold): the caller then
+ * counts the reject in the current context.
  */
-function rejectedStillInputDigest(state: StudioBindingState, review: StudioReviewState, reject: StudioStillReject): string | null {
+function rejectedStillInputDigest(state: StudioBindingState, review: StudioReviewState, run: StudioRunValue, reject: StudioStillReject): string | null {
  const record = review.versions.find((item) => item.version.version === reject.version);
  const item = record?.version.round?.items.find((entry) => entry.shotId === reject.shotId);
- if (item === undefined) return null;
- for (const snapshot of state.artifacts.values()) {
-  if (snapshot.type === "shot-still" && snapshot.artifactId.startsWith(`shot-still/${reject.shotId}/`) && snapshot.digest === item.stillDigest) {
-   return snapshot.inputDigest;
-  }
+ if (record === undefined || item === undefined) return null;
+ const openedAt = Date.parse(record.version.createdAt);
+ const unit = shotUnit(reject.shotId).id;
+ let judged: StudioAttempt | null = null;
+ for (const attempt of run.attempts ?? []) {
+  if (attempt.unitId !== unit || attempt.kind !== "still" || attempt.outcome !== "result" || attempt.artifactId === null) continue;
+  if (state.artifacts.get(attempt.artifactId)?.digest !== item.stillDigest) continue;
+  if (!(Date.parse(attempt.at) <= openedAt)) continue;
+  if (judged === null || attempt.n > judged.n) judged = attempt;
  }
- return null;
+ return judged?.inputDigest ?? null;
 }
 
 function approvedOf(state: StudioBindingState, shotId: string): boolean {
@@ -95,7 +102,7 @@ export function studioShotAttempts(input: StudioAttemptsInput): StudioShotAttemp
  // context: over-counting escalates early, which is safer than letting a rejected still go uncounted.
  const stillRejects = still.digest === null ? [] : studioStillRejects(review).filter((reject) => {
   if (reject.shotId !== shotId) return false;
-  const digest = rejectedStillInputDigest(state, review, reject);
+  const digest = rejectedStillInputDigest(state, review, run, reject);
   return digest === null || digest === still.digest;
  });
  const stillUsed = stillAttempts.length + stillRejects.length;

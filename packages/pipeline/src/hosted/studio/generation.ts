@@ -18,22 +18,24 @@ import type { ArtifactStore } from "../../../../core/src/ports.ts";
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
 import { getDefaultPipelineSpec } from "../../gates.ts";
 import { createOwnedArtifactStore } from "../artifact-registry-v2.ts";
-import { hostedActionPath, ProductionRepository, StateConflict, type Action, type Lease, type Production, type StateDatabase } from "../production-state.ts";
+import { hostedActionPath, ProductionRepository, StateConflict, type Action, type Json, type Lease, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { loadStudioBindingState } from "./controller.ts";
 import { loadProviderCatalog } from "../provider-catalog.ts";
 import { hostedActionId } from "../controller.ts";
-import { currentHostedOperationId, emptyActionOperationIndex, hostedActionOperationIndexPath, nextStudioAdmissionOrdinal, operationInputDigest, OperationRepository, type ProviderOperation } from "../operation-state.ts";
+import { currentHostedOperationId, emptyActionOperationIndex, hostedActionOperationIndexPath, hostedOperationPath, nextStudioAdmissionOrdinal, operationInputDigest, operationTransportDigest, OperationRepository, type DispatchPermit, type OperationAuthority, type OperationTransport, type ProviderOperation } from "../operation-state.ts";
 import { readStudioArtifact, writeStudioArtifact, type StudioGenerator } from "./artifact-store.ts";
-import { createStudioOperationAuthority, StudioAdmissionHeld, type PreparedStudioAdmission, type StudioAdmissionContext } from "./admission.ts";
+import { createStudioOperationAuthority, StudioAdmissionHeld, studioGenerationRequest, studioStepInputs, type PreparedStudioAdmission, type StudioAdmissionContext } from "./admission.ts";
 import { studioShotAttempts } from "./attempts.ts";
 import {
  assertActive,
  asJson,
+ assertStudioLease,
  commitStudioTransition,
  iso,
  loadStudioRun,
  outstandingStudioActions,
  PLAN_ARTIFACT,
+ productionPathOf,
  readStudioHead,
  readStudioPlanPointer,
  studioProduction,
@@ -185,7 +187,7 @@ function nextAttemptNumber(state: StudioBindingState, run: StudioRunValue, kind:
  }
  // A not_submitted attempt never counted, so its number is reused: the re-admission advances the ordinal instead (R3).
  for (const attempt of run.attempts ?? []) {
-  if (attempt.unitId === unitId && attempt.kind === kind && attempt.outcome !== "not_submitted") highest = Math.max(highest, attempt.n);
+  if (attempt.unitId === unitId && attempt.kind === kind && attempt.outcome !== "not_submitted" && attempt.outcome !== "held") highest = Math.max(highest, attempt.n);
  }
  return highest + 1;
 }
@@ -272,7 +274,10 @@ export async function enqueueStudioGeneration(db: StateDatabase, address: Studio
   planRevision: head.planRevision,
   planDigest: head.planDigest,
  };
- const actionId = hostedActionId(productionId, `generate/${logicalStepId}/${expectedOrdinal}`, inputDigest);
+ // A hold or a cancel before admission admits no operation, so the step keeps its ordinal: its retry is a new action by suffix.
+ const lapsed = (run.attempts ?? []).filter((item) => item.unitId === unit.id && item.kind === kind && item.n === attempt && item.operationId === null && (item.outcome === "held" || item.outcome === "not_submitted")).length;
+ const actionKey = lapsed === 0 ? `generate/${logicalStepId}/${expectedOrdinal}` : `generate/${logicalStepId}/${expectedOrdinal}/${lapsed}`;
+ const actionId = hostedActionId(productionId, actionKey, inputDigest);
  const enqueued = await new ProductionRepository(db, accountId, { maxClockSkewMs: 0, clock }).enqueue({
   productionId,
   expectedRevision: production.revision,
@@ -302,22 +307,23 @@ function repositoryOf(db: StateDatabase, address: StudioAddress, runtime: Studio
 }
 
 /**
- * Prepares one generation and admits it under the claim's lease: `prepare` runs selection and the wire request, then
- * `beginOperation` reserves the operation under the studio authority. A held selection throws StudioAdmissionHeld. Returns
- * the reserved operation and the prepared admission the dispatch needs.
+ * Prepares one generation and admits it under the claim's lease. `prepare` runs once: the preparation returned here is the one
+ * the reservation binds and the dispatch sends, so the request, transport and handle never differ between them (L29). A held
+ * selection throws StudioAdmissionHeld. Returns the reserved operation and the preparation the dispatch needs.
  */
 export async function beginStudioGeneration(db: StateDatabase, address: StudioAddress, claim: StudioGenerationClaim, runtime: StudioGenerationRuntime): Promise<StudioBegun> {
- const { productionId } = address;
- const payload = payloadOf(await db.get<Action>(hostedActionPath(address.accountId, claim.lease.actionId)), productionId);
+ const { accountId, productionId } = address;
+ const payload = payloadOf(await db.get<Action>(hostedActionPath(accountId, claim.lease.actionId)), productionId);
  if (payload.mode !== "generation" || payload.operationClass === null) refuse("a transform makes no operation", [payload.logicalStepId]);
  await db.transaction(async (tx) => {
-  const index = hostedActionOperationIndexPath(address.accountId, claim.lease.actionId);
+  const index = hostedActionOperationIndexPath(accountId, claim.lease.actionId);
   if ((await tx.get(index)) === null) tx.create(index, emptyActionOperationIndex(productionId, claim.lease.actionId));
  });
- const authority = studioAuthority(db, address.accountId, runtime);
- const prepared = (await authority.prepare?.({ productionId, operationId: payload.logicalStepId, expectedRevision: claim.expectedRevision, lease: claim.lease, phase: "begin" })) as PreparedStudioAdmission | undefined | null;
+ const base = studioAuthority(db, accountId, runtime);
+ const prepared = (await base.prepare?.({ productionId, operationId: payload.logicalStepId, expectedRevision: claim.expectedRevision, lease: claim.lease, phase: "begin" })) as PreparedStudioAdmission | undefined | null;
  if (prepared === undefined || prepared === null) refuse("studio admission was not prepared", []);
- const begun = await repositoryOf(db, address, runtime).beginOperation({ productionId, expectedRevision: claim.expectedRevision, lease: claim.lease, logicalStepId: payload.logicalStepId, inputBindingDigest: prepared.requestDigest });
+ const once: OperationAuthority = { ...base, prepare: async (input) => (input.phase === "begin" ? prepared : ((await base.prepare?.(input)) ?? null)) };
+ const begun = await new OperationRepository(db, accountId, { maxClockSkewMs: runtime.maxClockSkewMs, clock: runtime.clock ?? Date.now, authority: once }).beginOperation({ productionId, expectedRevision: claim.expectedRevision, lease: claim.lease, logicalStepId: payload.logicalStepId, inputBindingDigest: prepared.requestDigest });
  if (begun.disposition !== "send") refuse("the operation is already in flight", [begun.operation.state]);
  return { operation: begun.operation, prepared };
 }
@@ -326,7 +332,10 @@ function ownedStoreOf(db: StateDatabase, address: StudioAddress, runtime: Studio
  return createOwnedArtifactStore({ accountId: address.accountId, source: { productionId: address.productionId, unitId, operation }, state: db, store: runtime.artifacts });
 }
 
-/** Writes a revision unless the artifact is already current with the same digest. Artifact writes never move the fence. */
+/**
+ * Publishes a revision once (L18, L36). An attempt's revision is created here and never overwritten: the same input and the
+ * same operation reuse it, and any other revision of the artifact is refused. Artifact writes never move the fence.
+ */
 async function writeRevision(
  db: StateDatabase,
  address: StudioAddress,
@@ -335,7 +344,11 @@ async function writeRevision(
 ) {
  const clock = runtime.clock ?? Date.now;
  const existing = await readStudioArtifact(db, { accountId: address.accountId, productionId: address.productionId, artifactId: input.artifactId });
- if (existing !== null && existing.pointer.digest === input.digest) return existing.revision;
+ if (existing !== null) {
+  const sameOperation = input.operationId === undefined || existing.revision.operationId === input.operationId;
+  if (existing.pointer.digest === input.digest && existing.revision.inputDigest === input.inputDigest && sameOperation) return existing.revision;
+  refuse(`${input.artifactId} is already published under another input or operation`, [input.artifactId]);
+ }
  return writeStudioArtifact(
   db,
   {
@@ -343,7 +356,7 @@ async function writeRevision(
    productionId: address.productionId,
    artifactId: input.artifactId,
    type: input.type,
-   baseRevision: existing === null ? null : existing.pointer.revision,
+   baseRevision: null,
    content: null,
    digest: input.digest,
    author: SYSTEM,
@@ -358,7 +371,7 @@ async function writeRevision(
  );
 }
 
-/** One fenced finish: the attempt (when there is one), the action finished with its result (failed for a provider failure), and one history entry. */
+/** One fenced finish: the attempt (when there is one), the action finished with its result, and one history entry. */
 async function finish(
  db: StateDatabase,
  address: StudioAddress,
@@ -398,63 +411,63 @@ function messageOf(error: unknown): string {
  return error instanceof Error ? error.message : String(error);
 }
 
-/** A transform: the renderer makes the bytes, the owned store keeps them, and the finish records the attempt. No operation. */
-async function executeTransform(db: StateDatabase, address: StudioAddress, claim: StudioGenerationClaim, runtime: StudioGenerationRuntime, context: StudioGenerationContext, payload: StudioGenerateActionPayload): Promise<StudioGenerationFinished> {
+/** A claim still holds its action at the production revision it read. A stale claim publishes and releases nothing (L29). */
+async function assertClaimHeld(db: StateDatabase, address: StudioAddress, claim: StudioGenerationClaim, runtime: StudioGenerationRuntime): Promise<void> {
+ const production = await studioProduction(db, address);
+ if (production.revision !== claim.expectedRevision) throw new StateConflict("production revision moved since the claim");
+ assertStudioLease(await db.get<Action>(hostedActionPath(address.accountId, claim.lease.actionId)), claim.lease, address.productionId, (runtime.clock ?? Date.now)(), runtime.maxClockSkewMs);
+}
+
+/** The guard of a cancellation: inside the cancelling transaction, the claim holds the operation's action at its revision. */
+function leaseGuard(address: StudioAddress, claim: StudioGenerationClaim, runtime: StudioGenerationRuntime) {
+ return async (tx: StateTransaction, operation: ProviderOperation): Promise<void> => {
+  if (operation.parentActionId !== claim.lease.actionId) throw new StateConflict("operation belongs to another action");
+  const production = await tx.get<Production>(productionPathOf(address));
+  if (production === null || production.revision !== claim.expectedRevision) throw new StateConflict("production revision moved since the claim");
+  assertStudioLease(await tx.get<Action>(hostedActionPath(address.accountId, claim.lease.actionId)), claim.lease, address.productionId, (runtime.clock ?? Date.now)(), runtime.maxClockSkewMs);
+ };
+}
+
+/** The operation this action admitted for its step, or null. The step's current admission names it (R3). */
+async function ownOperationOf(db: StateDatabase, address: StudioAddress, claim: StudioGenerationClaim, payload: StudioGenerateActionPayload): Promise<ProviderOperation | null> {
+ const id = await currentHostedOperationId(db, address.accountId, address.productionId, payload.logicalStepId);
+ const operation = await db.get<ProviderOperation>(hostedOperationPath(address.accountId, id));
+ return operation !== null && operation.parentActionId === claim.lease.actionId ? operation : null;
+}
+
+/** What a dispatch binds: the request, its transport and handle, and the digests the operation stores. */
+interface StudioDispatchable {
+ readonly request: StudioGenerationRequest;
+ readonly requestDigest: string;
+ readonly transport: OperationTransport;
+ readonly transportDigest: string;
+ readonly handle: unknown;
+}
+
+/** Cancels an operation whose request was never sent, under the lease, and finishes the action not submitted (no budget). */
+async function cancelUnsent(db: StateDatabase, address: StudioAddress, claim: StudioGenerationClaim, runtime: StudioGenerationRuntime, context: StudioGenerationContext, payload: StudioGenerateActionPayload, operation: ProviderOperation): Promise<StudioGenerationFinished> {
  const clock = runtime.clock ?? Date.now;
- const shot = planShotOf(context.state, payload.shotId);
- if (!context.state.plan.ok) refuse("the production plan does not compile", []);
- const plan = context.state.plan.plan;
- const artifactId = `${payload.artifact}/${payload.shotId}/${payload.attempt}`;
- const current = studioArtifactInputDigest(context.state, artifactId);
- if (!current.ok || current.digest !== payload.inputDigest) refuse("the input of this transform moved after it was queued", [payload.logicalStepId]);
- const planRef = context.state.artifacts.get(PLAN_ARTIFACT);
- if (planRef === undefined) refuse("the production has no plan revision", []);
- const rendered = await runtime.renderer.render({
-  shotId: payload.shotId,
-  artifact: payload.artifact,
-  shot,
-  width: plan.resolution.width,
-  height: plan.resolution.height,
-  frames: payload.artifact === "take" ? shot.targetFrames + 2 * shot.handleFrames : null,
- });
- const stored = await ownedStoreOf(db, address, runtime, payload.logicalStepId, "studio.transform").put(rendered.bytes, rendered.mediaType);
- const revision = await writeRevision(db, address, runtime, {
-  artifactId,
-  type: payload.artifact,
-  origin: "transform",
-  digest: stored.digest,
-  summary: `${artifactId} composed from the plan`,
-  inputDigest: payload.inputDigest,
-  inputs: [{ artifactId: PLAN_ARTIFACT, revision: planRef.revision, digest: planRef.digest }],
- });
- const outcome: StudioGenerationOutcome = { outcome: "result", artifactId, revision: revision.revision, digest: stored.digest, operationId: null };
- return finish(db, address, claim, runtime, context, payload, attemptOf(payload, { mode: "transform", operationId: null, artifactId, outcome: "result" }, clock()), outcome);
+ await repositoryOf(db, address, runtime).cancelReservedOperation(operation.id, { guard: leaseGuard(address, claim, runtime), unconsumedDispatch: true });
+ const outcome: StudioGenerationOutcome = { outcome: "not_submitted", operationId: operation.id };
+ return finish(db, address, claim, runtime, context, payload, attemptOf(payload, { mode: "generation", operationId: operation.id, artifactId: null, outcome: "not_submitted" }, clock()), outcome);
 }
 
 /**
- * Executes a claimed generation or transform. A held selection finishes the action as held, with no attempt. A provider
- * failure finishes the action failed, with a failed attempt and no revision. A success stores the bytes, records the revision and finishes
- * with the attempt. A request refused before it is admitted throws StudioControllerRefused and writes nothing.
+ * Issues and consumes the dispatch permit of a reserved operation, sends it, and records what the provider answers. When the
+ * permit is refused or not consumed nothing was sent, so the unsent reservation is cancelled under the lease (L29). `authorized`
+ * says the permit was issued before (a resumed dispatch), so only its consumption runs. The fence was checked at issue.
  */
-export async function executeStudioGeneration(db: StateDatabase, address: StudioAddress, claim: StudioGenerationClaim, runtime: StudioGenerationRuntime): Promise<StudioGenerationFinished> {
- const { accountId, productionId } = address;
+async function dispatchAdmitted(db: StateDatabase, address: StudioAddress, claim: StudioGenerationClaim, runtime: StudioGenerationRuntime, context: StudioGenerationContext, payload: StudioGenerateActionPayload, operation: ProviderOperation, prepared: StudioDispatchable, authorized: boolean): Promise<StudioGenerationFinished> {
+ const { productionId } = address;
  const clock = runtime.clock ?? Date.now;
- const payload = payloadOf(await db.get<Action>(hostedActionPath(accountId, claim.lease.actionId)), productionId);
- const context = await loadStudioGenerationContext(db, address, runtime.release);
- if (context.production.revision !== claim.expectedRevision) throw new StateConflict("production revision moved since the claim");
- if (payload.mode === "transform") return executeTransform(db, address, claim, runtime, context, payload);
-
- let begun: StudioBegun;
- try {
-  begun = await beginStudioGeneration(db, address, claim, runtime);
- } catch (error) {
-  if (error instanceof StudioAdmissionHeld) return finish(db, address, claim, runtime, context, payload, null, { outcome: "held", reason: error.reason, detail: error.detail });
-  throw error;
- }
- const { operation, prepared } = begun;
  const operations = repositoryOf(db, address, runtime);
- const permit = await operations.authorizeDispatch({ operationId: operation.id, productionId, expectedRevision: claim.expectedRevision, lease: claim.lease });
- await operations.consumeDispatch({ permit, productionId, expectedRevision: claim.expectedRevision, lease: claim.lease, transport: prepared.transport });
+ let permit: DispatchPermit;
+ try {
+  permit = authorized ? { operationId: operation.id, nonce: operation.dispatchNonce ?? "" } : await operations.authorizeDispatch({ operationId: operation.id, productionId, expectedRevision: claim.expectedRevision, lease: claim.lease });
+  await operations.consumeDispatch({ permit, productionId, expectedRevision: claim.expectedRevision, lease: claim.lease, transport: prepared.transport });
+ } catch {
+  return cancelUnsent(db, address, claim, runtime, context, payload, operation);
+ }
 
  let sent: StudioSendResult;
  try {
@@ -493,6 +506,159 @@ export async function executeStudioGeneration(db: StateDatabase, address: Studio
  return finish(db, address, claim, runtime, context, payload, attemptOf(payload, { mode: "generation", operationId: operation.id, artifactId, outcome: "result" }, clock()), outcome);
 }
 
+/** The request and transport an operation was admitted for, rebuilt from the state with no selection. Null when they differ. */
+async function rebuildRequest(runtime: StudioGenerationRuntime, context: StudioGenerationContext, payload: StudioGenerateActionPayload, operation: ProviderOperation): Promise<StudioDispatchable | null> {
+ if (payload.operationClass === null) return null;
+ let request: StudioGenerationRequest;
+ try {
+  const inputs = studioStepInputs(context, payload);
+  request = studioGenerationRequest({ state: context.state, shotId: payload.shotId, operationClass: payload.operationClass, model: { provider: operation.provider, model: operation.model }, startFrame: inputs.startFrame, steering: inputs.steering });
+ } catch (error) {
+  if (error instanceof StudioControllerRefused) return null;
+  throw error;
+ }
+ const requestDigest = operationInputDigest(request as unknown as Json);
+ if (requestDigest !== operation.requestDigest) return null;
+ const prepared = await runtime.transport.prepare(request);
+ const transportDigest = operationTransportDigest(prepared.transport);
+ if (transportDigest !== operation.transportDigest) return null;
+ return { request, requestDigest, transport: prepared.transport, transportDigest, handle: prepared.handle };
+}
+
+/** A dispatch whose permit was consumed has no recorded result. It may have been sent, so it is never sent again (L29). */
+function dispatchedUnresolved(db: StateDatabase, address: StudioAddress, claim: StudioGenerationClaim, runtime: StudioGenerationRuntime, context: StudioGenerationContext, payload: StudioGenerateActionPayload, operation: ProviderOperation): Promise<StudioGenerationFinished> {
+ const outcome: StudioGenerationOutcome = { outcome: "failed", reason: "dispatched; its result was not recorded", operationId: operation.id };
+ return finish(db, address, claim, runtime, context, payload, attemptOf(payload, { mode: "generation", operationId: operation.id, artifactId: null, outcome: "failed" }, (runtime.clock ?? Date.now)()), outcome, "failed");
+}
+
+/** Finishes a generation from its published revision: one attempt with the result, and the action succeeded. */
+function resultFinish(db: StateDatabase, address: StudioAddress, claim: StudioGenerationClaim, runtime: StudioGenerationRuntime, context: StudioGenerationContext, payload: StudioGenerateActionPayload, operation: ProviderOperation, artifactId: string, revision: number, digest: string): Promise<StudioGenerationFinished> {
+ const outcome: StudioGenerationOutcome = { outcome: "result", artifactId, revision, digest, operationId: operation.id };
+ return finish(db, address, claim, runtime, context, payload, attemptOf(payload, { mode: "generation", operationId: operation.id, artifactId, outcome: "result" }, (runtime.clock ?? Date.now)()), outcome);
+}
+
+/** A reserved operation, or a dispatch whose permit was never consumed, was not sent: dispatch it, or cancel it when its request differs. */
+async function resumeUnsent(db: StateDatabase, address: StudioAddress, claim: StudioGenerationClaim, runtime: StudioGenerationRuntime, context: StudioGenerationContext, payload: StudioGenerateActionPayload, operation: ProviderOperation, authorized: boolean): Promise<StudioGenerationFinished> {
+ const rebuilt = await rebuildRequest(runtime, context, payload, operation);
+ if (rebuilt === null) return cancelUnsent(db, address, claim, runtime, context, payload, operation);
+ return dispatchAdmitted(db, address, claim, runtime, context, payload, operation, rebuilt, authorized);
+}
+
+/** An acknowledged request was sent. Its result is recorded only when its revision was published under this operation. */
+async function resumeAcknowledged(db: StateDatabase, address: StudioAddress, claim: StudioGenerationClaim, runtime: StudioGenerationRuntime, context: StudioGenerationContext, payload: StudioGenerateActionPayload, operation: ProviderOperation): Promise<StudioGenerationFinished> {
+ const artifactId = `${payload.artifact}/${payload.shotId}/${payload.attempt}`;
+ const stored = await readStudioArtifact(db, { accountId: address.accountId, productionId: address.productionId, artifactId });
+ if (stored === null || stored.revision.operationId !== operation.id) return dispatchedUnresolved(db, address, claim, runtime, context, payload, operation);
+ await repositoryOf(db, address, runtime).recordResultPendingCost({ operationId: operation.id, nonce: operation.dispatchNonce ?? "" }, stored.pointer.digest);
+ return resultFinish(db, address, claim, runtime, context, payload, operation, artifactId, stored.pointer.revision, stored.pointer.digest);
+}
+
+/** A result the provider returned is already recorded: finish from it, with no second revision and no second provider call. */
+async function resultRecorded(db: StateDatabase, address: StudioAddress, claim: StudioGenerationClaim, runtime: StudioGenerationRuntime, context: StudioGenerationContext, payload: StudioGenerateActionPayload, operation: ProviderOperation): Promise<StudioGenerationFinished> {
+ const artifactId = `${payload.artifact}/${payload.shotId}/${payload.attempt}`;
+ const stored = await readStudioArtifact(db, { accountId: address.accountId, productionId: address.productionId, artifactId });
+ if (stored === null || stored.revision.operationId !== operation.id) refuse("the recorded result of this operation has no revision", [operation.id]);
+ return resultFinish(db, address, claim, runtime, context, payload, operation, artifactId, stored.pointer.revision, stored.pointer.digest);
+}
+
+/** Resumes an operation this action already admitted, from the state it persisted, with no second selection (L29). */
+async function resumeOperation(db: StateDatabase, address: StudioAddress, claim: StudioGenerationClaim, runtime: StudioGenerationRuntime, context: StudioGenerationContext, payload: StudioGenerateActionPayload, operation: ProviderOperation): Promise<StudioGenerationFinished> {
+ switch (operation.state) {
+  case "reserved":
+   return resumeUnsent(db, address, claim, runtime, context, payload, operation, false);
+  case "dispatching":
+   return operation.dispatchConsumed === true
+    ? dispatchedUnresolved(db, address, claim, runtime, context, payload, operation)
+    : resumeUnsent(db, address, claim, runtime, context, payload, operation, true);
+  case "acknowledged":
+   return resumeAcknowledged(db, address, claim, runtime, context, payload, operation);
+  case "unknown":
+   return dispatchedUnresolved(db, address, claim, runtime, context, payload, operation);
+  case "result_ready":
+  case "settled":
+   return resultRecorded(db, address, claim, runtime, context, payload, operation);
+  case "not_submitted":
+   return finish(db, address, claim, runtime, context, payload, attemptOf(payload, { mode: "generation", operationId: operation.id, artifactId: null, outcome: "not_submitted" }, (runtime.clock ?? Date.now)()), { outcome: "not_submitted", operationId: operation.id });
+  default:
+   return refuse("the operation is in an unknown state", [operation.state]);
+ }
+}
+
+/**
+ * A transform: the renderer makes the bytes, the owned store keeps them, and the finish records the attempt. No operation. An
+ * attempt's revision already published under the same input is reused, never rewritten; a publication is made only while the
+ * claim still holds its action (L18, L36).
+ */
+async function executeTransform(db: StateDatabase, address: StudioAddress, claim: StudioGenerationClaim, runtime: StudioGenerationRuntime, context: StudioGenerationContext, payload: StudioGenerateActionPayload): Promise<StudioGenerationFinished> {
+ const clock = runtime.clock ?? Date.now;
+ const shot = planShotOf(context.state, payload.shotId);
+ if (!context.state.plan.ok) refuse("the production plan does not compile", []);
+ const plan = context.state.plan.plan;
+ const artifactId = `${payload.artifact}/${payload.shotId}/${payload.attempt}`;
+ const current = studioArtifactInputDigest(context.state, artifactId);
+ if (!current.ok || current.digest !== payload.inputDigest) refuse("the input of this transform moved after it was queued", [payload.logicalStepId]);
+ const planRef = context.state.artifacts.get(PLAN_ARTIFACT);
+ if (planRef === undefined) refuse("the production has no plan revision", []);
+ const existing = await readStudioArtifact(db, { accountId: address.accountId, productionId: address.productionId, artifactId });
+ let published: { readonly revision: number; readonly digest: string };
+ if (existing !== null) {
+  if (existing.revision.inputDigest !== payload.inputDigest) refuse(`${artifactId} is published under another input`, [payload.logicalStepId]);
+  published = { revision: existing.pointer.revision, digest: existing.pointer.digest };
+ } else {
+  const rendered = await runtime.renderer.render({
+   shotId: payload.shotId,
+   artifact: payload.artifact,
+   shot,
+   width: plan.resolution.width,
+   height: plan.resolution.height,
+   frames: payload.artifact === "take" ? shot.targetFrames + 2 * shot.handleFrames : null,
+  });
+  const stored = await ownedStoreOf(db, address, runtime, payload.logicalStepId, "studio.transform").put(rendered.bytes, rendered.mediaType);
+  await assertClaimHeld(db, address, claim, runtime);
+  const written = await writeRevision(db, address, runtime, {
+   artifactId,
+   type: payload.artifact,
+   origin: "transform",
+   digest: stored.digest,
+   summary: `${artifactId} composed from the plan`,
+   inputDigest: payload.inputDigest,
+   inputs: [{ artifactId: PLAN_ARTIFACT, revision: planRef.revision, digest: planRef.digest }],
+  });
+  published = { revision: written.revision, digest: stored.digest };
+ }
+ const outcome: StudioGenerationOutcome = { outcome: "result", artifactId, revision: published.revision, digest: published.digest, operationId: null };
+ return finish(db, address, claim, runtime, context, payload, attemptOf(payload, { mode: "transform", operationId: null, artifactId, outcome: "result" }, clock()), outcome);
+}
+
+/**
+ * Executes a claimed generation or transform. An operation this action already admitted resumes from the state it persisted:
+ * an unsent one is dispatched or cancelled, a dispatched one with no result finishes failed, and a recorded result finishes from
+ * its revision. Otherwise the request is prepared and admitted once. A held selection finishes the action held, with a held
+ * attempt that counts against no budget. A request refused before it is admitted throws StudioControllerRefused and writes nothing.
+ */
+export async function executeStudioGeneration(db: StateDatabase, address: StudioAddress, claim: StudioGenerationClaim, runtime: StudioGenerationRuntime): Promise<StudioGenerationFinished> {
+ const clock = runtime.clock ?? Date.now;
+ const payload = payloadOf(await db.get<Action>(hostedActionPath(address.accountId, claim.lease.actionId)), address.productionId);
+ const context = await loadStudioGenerationContext(db, address, runtime.release);
+ if (context.production.revision !== claim.expectedRevision) throw new StateConflict("production revision moved since the claim");
+ if (payload.mode === "transform") return executeTransform(db, address, claim, runtime, context, payload);
+
+ const admitted = await ownOperationOf(db, address, claim, payload);
+ if (admitted !== null) return resumeOperation(db, address, claim, runtime, context, payload, admitted);
+
+ let begun: StudioBegun;
+ try {
+  begun = await beginStudioGeneration(db, address, claim, runtime);
+ } catch (error) {
+  if (error instanceof StudioAdmissionHeld) {
+   const outcome: StudioGenerationOutcome = { outcome: "held", reason: error.reason, detail: error.detail };
+   return finish(db, address, claim, runtime, context, payload, attemptOf(payload, { mode: "generation", operationId: null, artifactId: null, outcome: "held" }, clock()), outcome);
+  }
+  throw error;
+ }
+ return dispatchAdmitted(db, address, claim, runtime, context, payload, begun.operation, begun.prepared, false);
+}
+
 /** The generator's digests (L36): the parameters without the prompt and steering, the prompt with its steering, and the catalog revision. */
 function generatorDigests(request: StudioGenerationRequest): Omit<StudioGenerator, "provider" | "model"> {
  const { prompt, steering, ...parameters } = request;
@@ -500,8 +666,9 @@ function generatorDigests(request: StudioGenerationRequest): Omit<StudioGenerato
 }
 
 /**
- * Cancels a claimed generation before dispatch. A reserved operation of this action is cancelled as not submitted, and the
- * attempt is recorded not_submitted (it counts against no budget). A dispatched operation cannot be cancelled here.
+ * Cancels a claimed generation before dispatch. A reserved operation of this action (or a dispatch whose permit was never
+ * consumed) is cancelled as not submitted in the same transaction that checks the claim, so a stale claim releases nothing. The
+ * attempt is recorded not_submitted and counts against no budget. A dispatched operation cannot be cancelled here.
  */
 export async function cancelStudioGeneration(db: StateDatabase, address: StudioAddress, claim: StudioGenerationClaim, runtime: StudioGenerationRuntime): Promise<StudioGenerationFinished> {
  const { productionId } = address;
@@ -514,8 +681,9 @@ export async function cancelStudioGeneration(db: StateDatabase, address: StudioA
  const operation = await operations.getOperation(operationId);
  let cancelled: string | null = null;
  if (operation !== null && operation.parentActionId === claim.lease.actionId) {
-  if (operation.state !== "reserved") refuse("the operation was dispatched and cannot be cancelled", [operation.state]);
-  await operations.cancelReservedOperation(operation.id);
+  const unsent = operation.state === "reserved" || (operation.state === "dispatching" && operation.dispatchConsumed === false);
+  if (!unsent) refuse("the operation was dispatched and cannot be cancelled", [operation.state]);
+  await operations.cancelReservedOperation(operation.id, { guard: leaseGuard(address, claim, runtime), unconsumedDispatch: true });
   cancelled = operation.id;
  }
  const outcome: StudioGenerationOutcome = { outcome: "not_submitted", operationId: cancelled };
