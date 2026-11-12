@@ -19,8 +19,11 @@
  * the candidate's digest, the candidate artifact's own input declaration, each resolving gate's declaration, and each
  * resolving gate record's `authorities` (always), and its `minimumHumanApprovals` and `humanStage` only when its
  * authorities include human. When a resolving gate has human authority, the selector also declares the owner membership
- * the review reads (role, scope and revocation, and scopeId for a production owner). A gate's own binding reads none of
- * this, so a plain gate declares no owner membership (DISPATCH section 7, S9).
+ * the review reads (role, scope, scopeId and revocation: the account or production the owner is granted over). A gate's
+ * own binding reads none of this, so a plain gate declares no owner membership. A human decision's currency is its four
+ * digests (artifactDigest, inputDigest, rubricDigest, configDigest); evaluateStudio gives a current human review the live
+ * release digests, so the release's controls and implementation digests are not declared for a human decision. The
+ * release slots a qualifier reads come only from its resolving gate's instrument evidence (DISPATCH section 7, S9).
  */
 
 export type GraphInput = { readonly selector: string; readonly edge: string };
@@ -105,13 +108,12 @@ const APPROVAL_POINTERS: readonly string[] = ["/authorities"];
 /** A gate record's human approval fields, declared only when its authorities include human (DISPATCH section 7, S9). */
 const HUMAN_APPROVAL_POINTERS: readonly string[] = ["/minimumHumanApprovals", "/humanStage"];
 /**
- * The owner membership leaves that move a qualified table (review.ts studioHumanAuthority, S1): role, scope and revocation
- * decide whether an owner exists. A production owner's scopeId decides whether it matches this production. The principal
+ * The owner membership leaves that move a qualified table (review.ts studioHumanAuthority, S1): role, scope, scopeId and
+ * revocation decide whether an owner exists and which account or production it is for. The principal
  * is not declared: a recorded decision keeps the principal it was made by, so no binding moves with it (measured: the
  * principal leaves of the owner are read by the review but move no target). grantedBy and grantedAt are never read.
  */
-const OWNER_POINTERS: readonly string[] = ["/role", "/scope", "/revokedAt"];
-const PRODUCTION_OWNER_POINTERS: readonly string[] = ["/scopeId"];
+const OWNER_POINTERS: readonly string[] = ["/role", "/scope", "/scopeId", "/revokedAt"];
 
 const PLACEHOLDER = /\{([A-Za-z]+)\}/g;
 const SELECTOR_FORM = /^([^@#]+)(?:@([a-z]+))?(?:#([a-z-]*)(?:\((.*)\))?)?$/;
@@ -201,8 +203,7 @@ function ownerEntries(policy: unknown): Entry[] {
   });
   const owner = owners.find((item) => item.production) ?? owners[0];
   if (owner === undefined) return [];
-  const pointers = owner.production ? [...OWNER_POINTERS, ...PRODUCTION_OWNER_POINTERS] : OWNER_POINTERS;
-  return pointers.map((pointer) => ({ artifact: "policy", pointer: `/memberships/${owner.index}${pointer}` }));
+  return OWNER_POINTERS.map((pointer) => ({ artifact: "policy", pointer: `/memberships/${owner.index}${pointer}` }));
 }
 
 /**

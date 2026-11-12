@@ -29,7 +29,6 @@ const COUPLED_PATTERNS: readonly string[] = [
   "passage/*:/construction",
   "policy:/createdBy/kind",
   "policy:/memberships/*/grantedBy/kind",
-  "policy:/memberships/*/principal/kind",
   "series-state:/episodeNumber",
   "series-state:/inheritance/kind",
   "series-state:/scope",
