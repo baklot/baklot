@@ -1,0 +1,132 @@
+import type { VendorFetch, VendorFetchMount } from "./deps.ts";
+
+/** One message as the sign-in path builds it. The text is the only place a sign-in code appears. */
+export interface MailMessage {
+  readonly from: string;
+  readonly to: string;
+  readonly subject: string;
+  readonly text: string;
+}
+
+export interface EmailSender {
+  send(message: MailMessage): Promise<{ readonly id: string }>;
+}
+
+export const RESEND_ENDPOINT = "https://api.resend.com/emails";
+/** Resend refuses a request without a User-Agent (recorded in the wire-mail-provider skill). */
+export const STUDIO_USER_AGENT = "backlot-studio/1.0";
+
+const RESEND_NAME = /^[a-z_]{1,64}$/;
+
+/** Resend refused the send. It carries Resend's error name and the HTTP status, never the address or the body. */
+export class ResendRefusal extends Error {
+  readonly resendName: string;
+  readonly status: number;
+
+  constructor(status: number, resendName: string) {
+    super(`Resend refused the send: ${resendName} (HTTP ${status})`);
+    this.name = "ResendRefusal";
+    this.status = status;
+    this.resendName = resendName;
+  }
+}
+
+export interface ResendSenderOptions {
+  readonly apiKey: string;
+  /** The fetch the request goes through: the platform fetch deployed, the guarded fetch locally (L74). */
+  readonly fetch: VendorFetch;
+}
+
+/** The Resend-shaped sender (L72). Tests and the local leg reach it through a fetch fake; the suite never calls Resend live. */
+export function createResendSender(options: ResendSenderOptions): EmailSender {
+  return {
+    async send(message) {
+      const res = await options.fetch(RESEND_ENDPOINT, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${options.apiKey}`,
+          "content-type": "application/json",
+          "user-agent": STUDIO_USER_AGENT,
+        },
+        body: JSON.stringify({ from: message.from, to: [message.to], subject: message.subject, text: message.text }),
+      });
+      if (!res.ok) throw new ResendRefusal(res.status, await resendErrorName(res));
+      const body: unknown = await res.json();
+      const id = typeof body === "object" && body !== null && "id" in body ? body.id : undefined;
+      if (typeof id !== "string") throw new ResendRefusal(res.status, "unexpected_response");
+      return { id };
+    },
+  };
+}
+
+async function resendErrorName(res: Response): Promise<string> {
+  let body: unknown;
+  try {
+    body = await res.json();
+  } catch {
+    return "unknown";
+  }
+  const name = typeof body === "object" && body !== null && "name" in body ? body.name : undefined;
+  return typeof name === "string" && RESEND_NAME.test(name) ? name : "unknown";
+}
+
+export interface CapturedResendRequest {
+  readonly method: string;
+  readonly url: string;
+  /** Header names in lowercase. */
+  readonly headers: Readonly<Record<string, string>>;
+  readonly body: unknown;
+}
+
+export interface CapturedResend {
+  /** Mount on the guard as api.resend.com. The local leg sends through it, so nothing leaves the process (L74). */
+  readonly mount: VendorFetchMount;
+  requests(): readonly CapturedResendRequest[];
+  /** The messages Resend accepted, oldest first. */
+  messages(): readonly MailMessage[];
+}
+
+/**
+ * An in-process Resend that keeps each accepted message for the local path command. It refuses what Resend refuses:
+ * a request without a Bearer key or without a User-Agent.
+ */
+export function createCapturedResend(): CapturedResend {
+  const requests: CapturedResendRequest[] = [];
+  const accepted: MailMessage[] = [];
+  const fetch: VendorFetch = async (input, init) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    const headers: Record<string, string> = {};
+    new Headers(init?.headers).forEach((value, name) => {
+      headers[name] = value;
+    });
+    const text = typeof init?.body === "string" ? init.body : "";
+    const body: unknown = text === "" ? null : JSON.parse(text);
+    requests.push({ method: init?.method ?? "GET", url, headers, body });
+    if (!headers["authorization"]?.startsWith("Bearer ")) return resendRefusal(401, "missing_api_key");
+    if (headers["user-agent"] === undefined) return resendRefusal(403, "missing_user_agent");
+    const message = mailOf(body);
+    if (message === null) return resendRefusal(422, "validation_error");
+    accepted.push(message);
+    return Response.json({ id: `captured-${accepted.length}` });
+  };
+  return {
+    mount: { host: "api.resend.com", fetch },
+    requests: () => requests.map((request) => ({ ...request, headers: { ...request.headers } })),
+    messages: () => accepted.map((message) => ({ ...message })),
+  };
+}
+
+function resendRefusal(status: number, name: string): Response {
+  return Response.json({ name, message: name }, { status });
+}
+
+function mailOf(body: unknown): MailMessage | null {
+  if (typeof body !== "object" || body === null) return null;
+  const from: unknown = Reflect.get(body, "from");
+  const to: unknown = Reflect.get(body, "to");
+  const subject: unknown = Reflect.get(body, "subject");
+  const text: unknown = Reflect.get(body, "text");
+  const recipient: unknown = Array.isArray(to) ? to[0] : undefined;
+  if (typeof from !== "string" || typeof recipient !== "string" || typeof subject !== "string" || typeof text !== "string") return null;
+  return { from, to: recipient, subject, text };
+}

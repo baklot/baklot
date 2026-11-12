@@ -1,0 +1,208 @@
+/**
+ * Studio configuration, read once at startup. Secrets never pass through here: the environment carries the names of
+ * Secret Manager versions, never their values (L72).
+ */
+import { createPublicKey } from "node:crypto";
+
+export interface StudioConfig {
+  /** The origin the browser sees, for example https://studio.example or http://localhost:8080. */
+  readonly publicOrigin: string;
+  /** The WebAuthn relying-party id: the host of the public origin (L71). */
+  readonly relyingPartyId: string;
+  /** True for an https origin. The session cookie is __Host- and Secure exactly when this is true (L101). */
+  readonly https: boolean;
+  /** Normalized addresses allowed to sign in (STUDIO_ACCOUNTS, L69). */
+  readonly accounts: readonly string[];
+  /** The port the entry listens on. */
+  readonly port: number;
+  /** The commit this process serves (STUDIO_SOURCE_REVISION). Every response carries it (L101). */
+  readonly sourceRevision: string;
+}
+
+/** The revision a local stack reports when no commit is given. It is not a deployed revision. */
+export const LOCAL_SOURCE_REVISION = "0".repeat(40);
+
+/** The deployed entry listens on every interface (L101). The local stack listens on 127.0.0.1 only (L74). */
+export const DEPLOYED_BIND_HOST = "0.0.0.0";
+
+export interface StudioMailEnvironment {
+  /** The sender, for example `Baklot Studio <sign-in@studio.baklot.ai>`. */
+  readonly from: string;
+  /** The Secret Manager version that holds the Resend key. */
+  readonly resendKeySecret: string;
+}
+
+export interface StudioProofEnvironment {
+  /** The one configured proof account (L75). */
+  readonly accountEmail: string;
+  /** The SPKI PEM public key that verifies the operator's signed requests (L75). */
+  readonly operatorPublicKeyPem: string;
+}
+
+/** The deployed environment, validated. Built only by readDeployedConfig. */
+export interface DeployedEnvironment {
+  readonly config: StudioConfig;
+  readonly bindHost: typeof DEPLOYED_BIND_HOST;
+  readonly gcpProject: string;
+  readonly firestoreDatabase: string;
+  /** The Secret Manager version of the 32-byte vault master (L68). */
+  readonly vaultMasterSecret: string;
+  readonly mail?: StudioMailEnvironment;
+  readonly proof?: StudioProofEnvironment;
+}
+
+type Env = Readonly<Record<string, string | undefined>>;
+
+const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const GCP_PROJECT = /^[a-z][a-z0-9-]{4,28}[a-z0-9]$/;
+const FIRESTORE_DATABASE = /^(?:\(default\)|[a-z][a-z0-9-]{2,61}[a-z0-9])$/;
+const SECRET_VERSION = /^projects\/[a-z][a-z0-9-]{4,28}[a-z0-9]\/secrets\/[A-Za-z0-9_-]+\/versions\/[A-Za-z0-9_-]+$/;
+const REVISION = /^[0-9a-f]{40}$/;
+const MAIL_FROM = /^(?:[^<>\r\n]+ <[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+>|[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+)$/;
+
+export function isLoopbackHost(hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  return host === "localhost" || host === "127.0.0.1" || host === "[::1]";
+}
+
+/** The local reader: the local stack and the tests. Lenient about the deployed-only variables. */
+export function readStudioConfig(env: Env): StudioConfig {
+  const origin = parseOrigin(required(env, "STUDIO_PUBLIC_ORIGIN"));
+  return {
+    publicOrigin: origin.origin,
+    relyingPartyId: origin.hostname,
+    https: origin.protocol === "https:",
+    accounts: parseAccounts(env["STUDIO_ACCOUNTS"] ?? ""),
+    port: parsePort(env["PORT"] ?? "8080"),
+    sourceRevision: parseRevision(optional(env, "STUDIO_SOURCE_REVISION") ?? LOCAL_SOURCE_REVISION, "STUDIO_SOURCE_REVISION"),
+  };
+}
+
+/**
+ * The deployed reader (L101). Every error names the variable at fault and carries no value. It runs before any I/O,
+ * so a refused start reads no secret and opens no store.
+ */
+export function readDeployedConfig(env: Env): DeployedEnvironment {
+  const port = parsePort(required(env, "PORT"));
+  const origin = parseOrigin(required(env, "STUDIO_PUBLIC_ORIGIN"));
+  if (origin.protocol !== "https:") throw new Error("STUDIO_PUBLIC_ORIGIN must be https when deployed");
+  const gcpProject = required(env, "STUDIO_GCP_PROJECT");
+  if (!GCP_PROJECT.test(gcpProject)) throw new Error("STUDIO_GCP_PROJECT must be a Google Cloud project id");
+  const firestoreDatabase = required(env, "STUDIO_FIRESTORE_DATABASE");
+  if (!FIRESTORE_DATABASE.test(firestoreDatabase)) throw new Error("STUDIO_FIRESTORE_DATABASE must be a Firestore database id");
+  const vaultMasterSecret = parseSecretVersion(required(env, "STUDIO_VAULT_MASTER_SECRET"), "STUDIO_VAULT_MASTER_SECRET");
+  const sourceRevision = parseRevision(required(env, "STUDIO_SOURCE_REVISION"), "STUDIO_SOURCE_REVISION");
+  if (env["RESEND_API_KEY"] !== undefined) {
+    throw new Error("RESEND_API_KEY must not be set: the sign-in key is read from STUDIO_RESEND_KEY_SECRET");
+  }
+
+  const mailPair = pair(env, "STUDIO_MAIL_FROM", "STUDIO_RESEND_KEY_SECRET");
+  const proofPair = pair(env, "STUDIO_PROOF_ACCOUNT_EMAIL", "STUDIO_PROOF_OPERATOR_PUBLIC_KEY");
+  const mail: StudioMailEnvironment | undefined =
+    mailPair === undefined ? undefined : { from: parseMailFrom(mailPair[0]), resendKeySecret: parseSecretVersion(mailPair[1], "STUDIO_RESEND_KEY_SECRET") };
+  const proof: StudioProofEnvironment | undefined =
+    proofPair === undefined
+      ? undefined
+      : { accountEmail: parseEmail(proofPair[0], "STUDIO_PROOF_ACCOUNT_EMAIL"), operatorPublicKeyPem: parsePublicKey(proofPair[1]) };
+
+  return {
+    config: {
+      publicOrigin: origin.origin,
+      relyingPartyId: origin.hostname,
+      https: true,
+      accounts: parseAccounts(env["STUDIO_ACCOUNTS"] ?? ""),
+      port,
+      sourceRevision,
+    },
+    bindHost: DEPLOYED_BIND_HOST,
+    gcpProject,
+    firestoreDatabase,
+    vaultMasterSecret,
+    ...(mail === undefined ? {} : { mail }),
+    ...(proof === undefined ? {} : { proof }),
+  };
+}
+
+function optional(env: Env, name: string): string | undefined {
+  const value = env[name]?.trim();
+  return value === undefined || value === "" ? undefined : value;
+}
+
+function required(env: Env, name: string): string {
+  const value = optional(env, name);
+  if (value === undefined) throw new Error(`${name} is required`);
+  return value;
+}
+
+/** Both or neither (L75, L101). One set without the other names the missing half. */
+function pair(env: Env, first: string, second: string): readonly [string, string] | undefined {
+  const a = optional(env, first);
+  const b = optional(env, second);
+  if (a === undefined && b === undefined) return undefined;
+  if (a === undefined) throw new Error(`${first} is required when ${second} is set`);
+  if (b === undefined) throw new Error(`${second} is required when ${first} is set`);
+  return [a, b];
+}
+
+function parseOrigin(value: string): URL {
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    throw new Error("STUDIO_PUBLIC_ORIGIN must be an absolute URL");
+  }
+  if (url.protocol !== "https:" && url.protocol !== "http:") throw new Error("STUDIO_PUBLIC_ORIGIN must use https, or http on loopback");
+  if (url.protocol === "http:" && !isLoopbackHost(url.hostname)) throw new Error("STUDIO_PUBLIC_ORIGIN uses http outside loopback");
+  if (url.pathname !== "/" || url.search !== "" || url.hash !== "" || url.username !== "" || url.password !== "") {
+    throw new Error("STUDIO_PUBLIC_ORIGIN must be an origin, without path, query or credentials");
+  }
+  return url;
+}
+
+function parseAccounts(value: string): readonly string[] {
+  const accounts = new Set<string>();
+  for (const raw of value.split(/[\s,;]+/)) {
+    if (raw === "") continue;
+    const email = raw.toLowerCase();
+    if (!EMAIL.test(email)) throw new Error("STUDIO_ACCOUNTS contains an invalid address");
+    accounts.add(email);
+  }
+  return [...accounts];
+}
+
+function parsePort(value: string): number {
+  const port = Number(value);
+  if (!Number.isSafeInteger(port) || port < 1 || port > 65535) throw new Error("PORT must be a port number");
+  return port;
+}
+
+function parseRevision(value: string, name: string): string {
+  if (!REVISION.test(value)) throw new Error(`${name} must be a 40-character lowercase commit hash`);
+  return value;
+}
+
+function parseSecretVersion(value: string, name: string): string {
+  if (!SECRET_VERSION.test(value)) throw new Error(`${name} must be projects/<project>/secrets/<name>/versions/<version>`);
+  return value;
+}
+
+function parseEmail(value: string, name: string): string {
+  if (!EMAIL.test(value)) throw new Error(`${name} must be an email address`);
+  return value;
+}
+
+function parseMailFrom(value: string): string {
+  if (!MAIL_FROM.test(value)) throw new Error("STUDIO_MAIL_FROM must be an address, or a name and an address in angle brackets");
+  return value;
+}
+
+function parsePublicKey(value: string): string {
+  const pem = value.trim();
+  if (!pem.startsWith("-----BEGIN PUBLIC KEY-----")) throw new Error("STUDIO_PROOF_OPERATOR_PUBLIC_KEY must be a PEM public key (SPKI)");
+  try {
+    createPublicKey(pem);
+  } catch {
+    throw new Error("STUDIO_PROOF_OPERATOR_PUBLIC_KEY must be a PEM public key (SPKI)");
+  }
+  return pem;
+}

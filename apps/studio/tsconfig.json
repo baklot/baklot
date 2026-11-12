@@ -1,0 +1,10 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "emitDeclarationOnly": false,
+    "composite": false,
+    "declaration": false
+  },
+  "include": ["server/**/*.ts", "proof/**/*.ts", "test/**/*.ts", "web/**/*.ts", "*.ts"]
+}

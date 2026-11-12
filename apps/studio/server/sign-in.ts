@@ -1,0 +1,207 @@
+import { randomBytes, randomInt, timingSafeEqual } from "node:crypto";
+import type { StudioMail, StudioServerDeps } from "./deps.ts";
+import { createResendSender, ResendRefusal } from "./mail.ts";
+import { digestOf, mintAccountId, normalizeEmail, readIdentity, writeIdentity } from "./identity.ts";
+import { openSession } from "./session.ts";
+
+/** cld's rules, email-auth.ts:1-40 (L69). */
+export const CODE_TTL_MS = 10 * 60 * 1000;
+export const MAX_ATTEMPTS = 3;
+export const MIN_SEND_INTERVAL_MS = 60 * 1000;
+export const MAX_SENDS_PER_ADDRESS_PER_HOUR = 5;
+export const MAX_SENDS_PER_CLIENT = 10;
+export const MAX_VERIFY_PER_CLIENT = 15;
+export const CLIENT_WINDOW_MS = 15 * 60 * 1000;
+const HOUR_MS = 60 * 60 * 1000;
+const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const CODE = /^[0-9]{8}$/;
+const DUMMY_SALT = "0".repeat(32);
+const DUMMY_CODE = "00000000";
+
+export interface StudioEmailCodeRecord {
+  readonly salt: string;
+  readonly hash: string;
+  readonly expiresAt: number;
+  readonly attempts: number;
+  readonly consumedAt?: number;
+}
+
+export type CodeRequestOutcome =
+  | { readonly kind: "sent" }
+  | { readonly kind: "invalid_email" }
+  | { readonly kind: "rate_limited"; readonly retryAfterSeconds: number };
+
+export type VerifyOutcome =
+  | { readonly kind: "signed_in"; readonly accountId: string; readonly token: string }
+  | { readonly kind: "refused" }
+  | { readonly kind: "rate_limited"; readonly retryAfterSeconds: number };
+
+interface Window {
+  count: number;
+  resetsAt: number;
+}
+
+interface Limits {
+  readonly sendsByClient: Map<string, Window>;
+  readonly sendsByAddress: Map<string, Window>;
+  readonly verifyByClient: Map<string, Window>;
+  readonly lastSendAt: Map<string, number>;
+}
+
+/** Per-process limits, one set for each server instance (R20: scale to zero resets them). */
+const limitsByDeps = new WeakMap<StudioServerDeps, Limits>();
+
+function limitsFor(deps: StudioServerDeps): Limits {
+  const existing = limitsByDeps.get(deps);
+  if (existing !== undefined) return existing;
+  const created: Limits = { sendsByClient: new Map(), sendsByAddress: new Map(), verifyByClient: new Map(), lastSendAt: new Map() };
+  limitsByDeps.set(deps, created);
+  return created;
+}
+
+/** Null when the key may act now; otherwise the seconds until its window resets. */
+function takeWindow(windows: Map<string, Window>, key: string, max: number, windowMs: number, now: number): number | null {
+  let window = windows.get(key);
+  if (window === undefined || now >= window.resetsAt) {
+    window = { count: 0, resetsAt: now + windowMs };
+    windows.set(key, window);
+  }
+  if (window.count >= max) return Math.max(1, Math.ceil((window.resetsAt - now) / 1000));
+  window.count++;
+  return null;
+}
+
+export function codePath(email: string): string {
+  return `studioEmailCodes/${digestOf(normalizeEmail(email))}`;
+}
+
+/** SHA-256 of salt, address and code, as cld stores it. The code itself is never persisted. */
+export function codeHash(salt: string, email: string, code: string): string {
+  return digestOf(`${salt}:${email}:${code}`);
+}
+
+/** Eight decimal digits, 10000000 to 99999999 (cld generateCode). */
+function generateCode(): string {
+  return randomInt(10_000_000, 100_000_000).toString();
+}
+
+/** Work identical to a real comparison, so a miss takes the same time as a hit (L69). */
+function dummyCompare(email: string, code: string): void {
+  const stored = Buffer.from(codeHash(DUMMY_SALT, "dummy@example.com", DUMMY_CODE), "hex");
+  const candidate = Buffer.from(codeHash(DUMMY_SALT, email, code), "hex");
+  timingSafeEqual(stored, candidate);
+}
+
+function sameHash(stored: string, candidate: string): boolean {
+  const left = Buffer.from(stored, "hex");
+  const right = Buffer.from(candidate, "hex");
+  return left.length === right.length && timingSafeEqual(left, right);
+}
+
+/**
+ * The mail that carries a code to this address, or null. Mail is off without STUDIO_MAIL_FROM and its key. An unlisted
+ * address and the proof account never receive a code (L69, L75).
+ */
+function deliveryFor(deps: StudioServerDeps, email: string): StudioMail | null {
+  const mail = deps.mail;
+  if (mail === undefined) return null;
+  if (!deps.config.accounts.includes(email)) return null;
+  const proof = deps.proof;
+  if (proof !== undefined && normalizeEmail(proof.accountEmail) === email) return null;
+  return mail;
+}
+
+function refusalReason(error: unknown): string {
+  if (error instanceof ResendRefusal) return error.resendName;
+  return error instanceof Error ? error.name : "unknown";
+}
+
+/**
+ * One structured line per event. A line never carries a code, a cookie or an address: an address appears only as the
+ * first 16 hex characters of its SHA-256.
+ */
+function logLine(event: string, fields: Readonly<Record<string, string>>): void {
+  console.log(JSON.stringify({ event, ...fields }));
+}
+
+/**
+ * Issues a sign-in code. The answer is the same for every address that does not get a code, so the response reveals
+ * nothing about the account list. Limits apply to every address alike, listed or not.
+ */
+export async function requestSignInCode(deps: StudioServerDeps, rawEmail: string, client: string): Promise<CodeRequestOutcome> {
+  const email = normalizeEmail(rawEmail);
+  if (!EMAIL.test(email)) return { kind: "invalid_email" };
+  const now = deps.clock.now();
+  const limits = limitsFor(deps);
+  const clientWait = takeWindow(limits.sendsByClient, client, MAX_SENDS_PER_CLIENT, CLIENT_WINDOW_MS, now);
+  if (clientWait !== null) return { kind: "rate_limited", retryAfterSeconds: clientWait };
+  const last = limits.lastSendAt.get(email);
+  if (last !== undefined && now - last < MIN_SEND_INTERVAL_MS) {
+    return { kind: "rate_limited", retryAfterSeconds: Math.ceil((MIN_SEND_INTERVAL_MS - (now - last)) / 1000) };
+  }
+  const hourWait = takeWindow(limits.sendsByAddress, email, MAX_SENDS_PER_ADDRESS_PER_HOUR, HOUR_MS, now);
+  if (hourWait !== null) return { kind: "rate_limited", retryAfterSeconds: hourWait };
+  limits.lastSendAt.set(email, now);
+
+  const mail = deliveryFor(deps, email);
+  if (mail === null) {
+    dummyCompare(email, DUMMY_CODE);
+    return { kind: "sent" };
+  }
+
+  const code = generateCode();
+  const salt = randomBytes(16).toString("hex");
+  const record: StudioEmailCodeRecord = { salt, hash: codeHash(salt, email, code), expiresAt: now + CODE_TTL_MS, attempts: 0 };
+  await deps.db.transaction(async (tx) => {
+    tx.set<StudioEmailCodeRecord>(codePath(email), record);
+  });
+
+  const address = digestOf(email).slice(0, 16);
+  try {
+    const sender = createResendSender({ apiKey: mail.apiKey, fetch: deps.vendorFetch });
+    const sent = await sender.send({
+      from: mail.from,
+      to: email,
+      subject: "Your Baklot Studio sign-in code",
+      text: `Your Baklot Studio sign-in code is: ${code}\n\nThis code expires in 10 minutes. If you did not ask for it, you can ignore this email.\n`,
+    });
+    logLine("sign_in_mail_sent", { id: sent.id, address });
+  } catch (error) {
+    logLine("sign_in_mail_refused", { reason: refusalReason(error), address });
+  }
+  return { kind: "sent" };
+}
+
+/**
+ * Checks a code and, when it is right, signs the address in: the code is consumed, the account is minted on first
+ * use and the session is created in one transaction. Every read happens before the first write.
+ */
+export async function verifySignInCode(deps: StudioServerDeps, rawEmail: string, rawCode: string, client: string): Promise<VerifyOutcome> {
+  const now = deps.clock.now();
+  const wait = takeWindow(limitsFor(deps).verifyByClient, client, MAX_VERIFY_PER_CLIENT, CLIENT_WINDOW_MS, now);
+  if (wait !== null) return { kind: "rate_limited", retryAfterSeconds: wait };
+  const email = normalizeEmail(rawEmail);
+  const code = rawCode.replace(/[\s-]/g, "");
+  if (!EMAIL.test(email) || !CODE.test(code)) {
+    dummyCompare(email, code);
+    return { kind: "refused" };
+  }
+  return deps.db.transaction(async (tx): Promise<VerifyOutcome> => {
+    const record = await tx.get<StudioEmailCodeRecord>(codePath(email));
+    const existing = await readIdentity(tx, email);
+    const usable = record !== null && record.consumedAt === undefined && record.attempts < MAX_ATTEMPTS && now < record.expiresAt;
+    if (record === null || !usable) {
+      dummyCompare(email, code);
+      return { kind: "refused" };
+    }
+    if (!sameHash(record.hash, codeHash(record.salt, email, code))) {
+      tx.set<StudioEmailCodeRecord>(codePath(email), { ...record, attempts: record.attempts + 1 });
+      return { kind: "refused" };
+    }
+    tx.set<StudioEmailCodeRecord>(codePath(email), { ...record, consumedAt: now });
+    const accountId = existing ?? mintAccountId();
+    if (existing === null) writeIdentity(tx, email, accountId, now);
+    const token = openSession(tx, { accountId, email, origin: "email_code", now, fresh: true });
+    return { kind: "signed_in", accountId, token };
+  });
+}

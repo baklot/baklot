@@ -1,0 +1,115 @@
+import type { Server } from "node:http";
+import type { AddressInfo } from "node:net";
+import { Firestore } from "@google-cloud/firestore";
+import { SecretManagerServiceClient } from "@google-cloud/secret-manager";
+import { FirestoreStateDatabase } from "../../../packages/pipeline/src/hosted/firestore-state.ts";
+import type { StateDatabase } from "../../../packages/pipeline/src/hosted/production-state.ts";
+import { createStudioServer } from "./app.ts";
+import { readDeployedConfig } from "./config.ts";
+import type { StudioClock, StudioMail, StudioSecretReader, StudioServerDeps, VendorFetch } from "./deps.ts";
+
+/** The vault master is 32 bytes (L68). */
+const VAULT_MASTER_BYTES = 32;
+
+/** What the deployed entry needs from its platform. Production passes the GCP clients; tests pass fakes. */
+export interface DeployedInjection {
+  /** Opens the one store every studio record lives in (L68). */
+  readonly openDatabase: (projectId: string, databaseId: string) => StateDatabase;
+  readonly secrets: StudioSecretReader;
+  readonly clock?: StudioClock;
+  /** The fetch vendor clients and the Resend sender use. Deployed it is the platform fetch. */
+  readonly vendorFetch?: VendorFetch;
+}
+
+export interface DeployedStudio {
+  readonly server: Server;
+  /** The bound address: 0.0.0.0 when deployed. */
+  readonly address: string;
+  readonly port: number;
+  readonly deps: StudioServerDeps;
+  close(): Promise<void>;
+}
+
+/**
+ * Starts the deployed entry. The environment is validated before any platform call, so a refused start reads no
+ * secret and opens no store. The vault master is read once and must be 32 bytes. The Resend key is read only when
+ * STUDIO_MAIL_FROM is set, and it stays in this process (L72, L101).
+ */
+export async function startDeployedStudio(env: Readonly<Record<string, string | undefined>>, injected: DeployedInjection): Promise<DeployedStudio> {
+  const environment = readDeployedConfig(env);
+  const vaultMaster = await injected.secrets.access(environment.vaultMasterSecret);
+  if (vaultMaster.byteLength !== VAULT_MASTER_BYTES) throw new Error("the STUDIO_VAULT_MASTER_SECRET payload must be 32 bytes");
+  let mail: StudioMail | undefined;
+  if (environment.mail !== undefined) {
+    const apiKey = Buffer.from(await injected.secrets.access(environment.mail.resendKeySecret)).toString("utf8").trim();
+    if (apiKey === "") throw new Error("the STUDIO_RESEND_KEY_SECRET payload is empty");
+    mail = { from: environment.mail.from, apiKey };
+  }
+  const deps: StudioServerDeps = {
+    config: environment.config,
+    db: injected.openDatabase(environment.gcpProject, environment.firestoreDatabase),
+    clock: injected.clock ?? { now: () => Date.now() },
+    vendorFetch: injected.vendorFetch ?? ((input, init) => fetch(input, init)),
+    vaultMaster,
+    ...(mail === undefined ? {} : { mail }),
+    ...(environment.proof === undefined ? {} : { proof: environment.proof }),
+  };
+  const server = createStudioServer(deps);
+  const bound = await listen(server, environment.config.port, environment.bindHost);
+  return {
+    server,
+    address: bound.address,
+    port: bound.port,
+    deps,
+    close: () => closeServer(server),
+  };
+}
+
+function openFirestoreDatabase(projectId: string, databaseId: string): StateDatabase {
+  return new FirestoreStateDatabase(new Firestore({ projectId, databaseId }));
+}
+
+/** Reads a Secret Manager version's payload as bytes. The name is a resource name, never a value. */
+function secretManagerReader(): StudioSecretReader {
+  const client = new SecretManagerServiceClient();
+  return {
+    async access(name) {
+      const [version] = await client.accessSecretVersion({ name });
+      const data = version.payload?.data;
+      if (!data) throw new Error(`secret version ${name} has no payload`);
+      return typeof data === "string" ? Buffer.from(data, "utf8") : data;
+    },
+  };
+}
+
+/** The deployed entry: the GCP clients, then the listener on 0.0.0.0 (L101). */
+export async function main(env: Readonly<Record<string, string | undefined>> = process.env): Promise<void> {
+  const studio = await startDeployedStudio(env, { openDatabase: openFirestoreDatabase, secrets: secretManagerReader() });
+  if (studio.deps.mail === undefined) console.log("studio mail off: STUDIO_MAIL_FROM is not set");
+  console.log(`studio listening on ${studio.address}:${studio.port} at revision ${studio.deps.config.sourceRevision}`);
+}
+
+function listen(server: Server, port: number, host: string): Promise<AddressInfo> {
+  const { promise, resolve, reject } = Promise.withResolvers<AddressInfo>();
+  server.once("error", reject);
+  server.listen(port, host, () => {
+    server.off("error", reject);
+    resolve(server.address() as AddressInfo);
+  });
+  return promise;
+}
+
+function closeServer(server: Server): Promise<void> {
+  const { promise, resolve, reject } = Promise.withResolvers<void>();
+  server.close((error) => (error === undefined ? resolve() : reject(error)));
+  server.closeAllConnections();
+  return promise;
+}
+
+if (import.meta.main) {
+  main().catch((error: unknown) => {
+    const message = error instanceof Error ? error.message : "unknown error";
+    console.error(`studio failed to start: ${message}`);
+    process.exit(1);
+  });
+}
