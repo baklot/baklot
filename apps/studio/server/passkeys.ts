@@ -49,6 +49,7 @@ export interface PasskeySession {
 
 export type PasskeyRefusalCode =
   | "fresh_sign_in_required"
+  | "operator_session_may_not_enroll"
   | "not_found"
   | "already_consumed"
   | "expired"
@@ -86,7 +87,7 @@ interface StoredRegistration {
   readonly format: typeof REGISTRATION_FORMAT;
   readonly accountId: string;
   readonly challenge: string;
-  readonly origin: "enrolled" | "operator";
+  readonly origin: "enrolled";
   readonly expiresAt: number;
   readonly consumedAt: number | null;
 }
@@ -138,9 +139,13 @@ function stepPath(stepId: string): string {
   return `studioPasskeySteps/${safeId(stepId)}`;
 }
 
-/** Enrollment needs a fresh sign-in, or an operator-issued session (L71). Writes nothing when it refuses. */
+/**
+ * Enrollment needs a fresh email sign-in (L71). An operator-issued session may not enroll at all: the operator route
+ * registers the account's one operator passkey, so a second credential could never reach the operator index (SR1-SERVER-003).
+ * Writes nothing when it refuses.
+ */
 function assertEnrollmentAllowed(session: PasskeySession, now: number): void {
-  if (session.operatorIssued) return;
+  if (session.operatorIssued) throw new PasskeyRefused("operator_session_may_not_enroll", "an operator session cannot add a passkey");
   if (now >= session.freshUntil) throw new PasskeyRefused("fresh_sign_in_required", "sign in again to add a passkey");
 }
 
@@ -162,7 +167,7 @@ export async function beginPasskeyEnrollment(db: StateDatabase, rp: PasskeyRelyi
     format: REGISTRATION_FORMAT,
     accountId,
     challenge: options.challenge,
-    origin: session.operatorIssued ? "operator" : "enrolled",
+    origin: "enrolled",
     expiresAt: now + PASSKEY_CHALLENGE_LIFETIME_MS,
     consumedAt: null,
   };
@@ -270,11 +275,15 @@ export async function prepareStudioPasskeyStep(db: StateDatabase, person: Studio
  * Records a passkey step. It refuses another person's step, a consumed step, an expired step, a binding other than the
  * one prepared, and an assertion that does not verify. Every refusal writes nothing; a success consumes the step and
  * advances the counter in one transaction.
+ *
+ * `within` runs in that same transaction after the assertion verifies and before any write. A caller uses it to check
+ * and change a record the step authorizes (SR1-SERVER-004): a refusal there rolls the whole step back, consumes nothing,
+ * and writes nothing.
  */
 export async function recordStudioPasskeyStep(
   db: StateDatabase,
   input: { readonly stepId: string; readonly person: StudioPerson; readonly purpose: string; readonly binding: unknown; readonly response: unknown },
-  options: { readonly rp: PasskeyRelyingParty; readonly clock: StudioClock },
+  options: { readonly rp: PasskeyRelyingParty; readonly clock: StudioClock; readonly within?: (tx: StateTransaction) => Promise<void> },
 ): Promise<{ readonly credentialId: string }> {
   const path = stepPath(input.stepId);
   return db.transaction(async (tx) => {
@@ -288,6 +297,7 @@ export async function recordStudioPasskeyStep(
     }
     const expectedChallenge = studioWebAuthnChallenge(stored.challenge as unknown as StudioReviewChallenge);
     const asserted = await checkAssertion(tx, options.rp, input.person.accountId, input.response, expectedChallenge);
+    if (options.within !== undefined) await options.within(tx);
     tx.set(asserted.path, { ...asserted.stored, counter: asserted.newCounter });
     tx.set(path, { ...stored, consumedAt: now });
     return { credentialId: asserted.credentialId };

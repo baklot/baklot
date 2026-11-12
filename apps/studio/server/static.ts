@@ -35,10 +35,13 @@ export const STUDIO_CLIENT_PATHS: readonly string[] = [
   "/account/passkey",
   "/account/keys",
   "/account/limits",
+  "/connect-agent",
+  "/account/agents",
   "/studio",
   "/studio/new",
   "/studio/:productionId/pages",
   "/studio/:productionId/pages/proposals/:proposalId",
+  "/studio/:productionId/greenlight",
 ];
 
 const CONTENT_TYPES: Readonly<Record<string, string>> = {

@@ -8,6 +8,8 @@ import { pkceChallengeOf } from "../server/oauth.ts";
 import { openSession, csrfTokenFor, sessionCookieName } from "../server/session.ts";
 import type { StudioPlanAssessmentPort, StudioPlanCompleteInput, StudioPlanBoundRead, StudioAgentPrincipal } from "../server/plan-assessment-port.ts";
 import { closeServer, listenLoopback, loopbackRequest, testDeps, type LoopbackResponse } from "./support.ts";
+import type { FetchLike } from "../proof/agent.ts";
+import type { StudioChannel } from "../proof/consent.ts";
 
 export const ACCOUNT = "acct_owner_0001";
 export const OTHER_ACCOUNT = "acct_other_0002";
@@ -186,4 +188,43 @@ export function recordingPort(): RecordingPort {
     },
   };
   return port;
+}
+
+/** A fetch that reaches the local stack on loopback. The deterministic suite replaces globalThis.fetch, so the proof agent is given this one. */
+export function loopbackFetch(port: number): FetchLike {
+  return async (input, init) => {
+    const url = new URL(typeof input === "string" || input instanceof URL ? input.toString() : input.url);
+    if (init?.body !== undefined && init.body !== null && typeof init.body !== "string") throw new Error("the loopback adapter sends string bodies only");
+    const headers: Record<string, string> = {};
+    new Headers(init?.headers).forEach((value, name) => {
+      headers[name] = value;
+    });
+    const reply = await loopbackRequest(port, {
+      method: init?.method ?? "GET",
+      path: `${url.pathname}${url.search}`,
+      headers,
+      body: typeof init?.body === "string" ? Buffer.from(init.body, "utf8") : undefined,
+    });
+    const replyHeaders = new Headers();
+    for (const [name, value] of Object.entries(reply.headers)) {
+      for (const item of Array.isArray(value) ? value : [value]) {
+        if (item !== undefined) replyHeaders.append(name, item);
+      }
+    }
+    return new Response(reply.status === 204 || reply.status === 304 ? null : reply.body, { status: reply.status, headers: replyHeaders });
+  };
+}
+
+/** The studio, as one signed-in person's browser reaches it: every request carries the person's session cookie. */
+export function sessionChannel(port: number, cookie: string): StudioChannel {
+  return async (request) => {
+    const reply = await loopbackRequest(port, {
+      method: request.method,
+      path: request.path,
+      headers: { ...request.headers, cookie },
+      body: request.body === undefined ? undefined : Buffer.from(request.body, "utf8"),
+    });
+    const location = reply.headers["location"];
+    return { status: reply.status, location: typeof location === "string" ? location : null, body: reply.body };
+  };
 }

@@ -66,8 +66,17 @@ describe("the proposal view (screen 8) reads its interpreter line from the propo
   const result = await requestStudioChange(runtimeOver(db, answered), ADDRESS, REQUEST);
   if (result.kind !== "proposal") throw new Error("expected a proposal");
   const view = await studioProposalView(runtimeOver(db, answered), ADDRESS, { person: OWNER, proposalId: result.proposalId, release: releaseForTests() });
-  expect(Object.keys(view).sort()).toEqual(["clarification", "diff", "interpreterLine", "preflight", "proposalId", "refusal", "request", "status"]);
+  expect(Object.keys(view).sort()).toEqual(["clarification", "diff", "interpreter", "interpreterLine", "preflight", "proposalId", "refusal", "request", "status"]);
   expect(view.interpreterLine).toBe("Hosted · openai gpt-5.4-mini · reserved up to $0.0040 · cost $0.0037 (provisional, from the provider's reported usage)");
+  expect(view.interpreter).toEqual({
+   operationId: "change-op-1",
+   provider: "openai",
+   model: "gpt-5.4-mini",
+   reservedMaximumMicros: 4_000,
+   settledMicros: 3_700,
+   provisional: false,
+   operationCount: 1,
+  });
   expect(view.request).toEqual({ text: TEXT, baseRevision: 1 });
   expect(view.refusal).toBeNull();
   expect(view.clarification).toBeNull();
@@ -80,6 +89,7 @@ describe("the proposal view (screen 8) reads its interpreter line from the propo
   if (result.kind !== "proposal") throw new Error("expected a proposal");
   const view = await studioProposalView(runtimeOver(db, answered), ADDRESS, { person: OWNER, proposalId: result.proposalId, release: releaseForTests() });
   expect(view.interpreterLine).toBeNull();
+  expect(view.interpreter).toBeNull();
  });
 
  test("with a recorded quote count, the line reads cheapest of n quoted", async () => {
@@ -90,6 +100,7 @@ describe("the proposal view (screen 8) reads its interpreter line from the propo
   if (result.kind !== "proposal") throw new Error("expected a proposal");
   const view = await studioProposalView(runtimeOver(db, answered), ADDRESS, { person: OWNER, proposalId: result.proposalId, release: releaseForTests() });
   expect(view.interpreterLine).toBe("Hosted · openai gpt-5.4-mini · cheapest of 2 quoted · reserved up to $0.0040 · cost $0.0037 (provisional, from the provider's reported usage)");
+  expect(view.interpreter).toMatchObject({ operationId: "change-op-2", settledMicros: 3_700, quotedCandidates: 2 });
  });
 
  test("a refused proposal shows its status refused, with the refusal's code and a message", async () => {

@@ -6,6 +6,9 @@ import { isLoopbackHost } from "../server/config.ts";
  * headless default is chrome-headless-shell. chromium.launch gives the browser its own temporary profile, which
  * Playwright removes when the browser closes.
  */
+/** The user verification a WebAuthn request asks for. */
+export type UserVerificationRequirement = "required" | "preferred" | "discouraged";
+
 const LAUNCH_ARGS = [
   "--no-first-run",
   "--no-default-browser-check",
@@ -52,6 +55,8 @@ export interface BrowserSession {
   readonly authenticator: VirtualAuthenticator;
   /** Origins of every network request in the context whose host is not loopback. */
   nonLoopbackRequests(): readonly string[];
+  /** Updates the virtual authenticator's user-verified flag for subsequent ceremonies. */
+  setUserVerified(verified: boolean): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -74,6 +79,9 @@ export async function openBrowserSession(options: BrowserSessionOptions = {}): P
       cdp,
       authenticator,
       nonLoopbackRequests: () => [...nonLoopback],
+      setUserVerified: async (verified: boolean) => {
+        await cdp.send("WebAuthn.setUserVerified", { authenticatorId: authenticator.authenticatorId, isUserVerified: verified });
+      },
       close: async () => {
         await cdp.detach().catch(() => undefined);
         await context.close().catch(() => undefined);
@@ -120,4 +128,55 @@ function safeUrl(raw: string): URL | undefined {
   } catch {
     return undefined;
   }
+}
+
+/**
+ * Runs a WebAuthn assertion ceremony (`navigator.credentials.get`) inside the given page against its virtual
+ * authenticator and returns the JSON payload the studio's verifier accepts.
+ */
+export async function assertPasskey(
+  page: Page,
+  challenge: string,
+  userVerification: UserVerificationRequirement = "required",
+): Promise<Record<string, unknown>> {
+  return page.evaluate(
+    async ({ challengeBase64Url, uv }) => {
+      const fromBase64Url = (value: string): ArrayBuffer => {
+        const padded = value.replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(value.length / 4) * 4, "=");
+        const binary = atob(padded);
+        const bytes = new Uint8Array(binary.length);
+        for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
+        return bytes.buffer;
+      };
+      const toBase64Url = (buffer: ArrayBuffer): string => {
+        const bytes = new Uint8Array(buffer);
+        let binary = "";
+        for (const byte of bytes) binary += String.fromCharCode(byte);
+        return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+      };
+      const credential = await navigator.credentials.get({
+        publicKey: {
+          challenge: fromBase64Url(challengeBase64Url),
+          userVerification: uv,
+          timeout: 300_000,
+        },
+      });
+      if (!(credential instanceof PublicKeyCredential)) throw new Error("the browser returned no passkey assertion");
+      const response = credential.response as AuthenticatorAssertionResponse;
+      return {
+        id: credential.id,
+        rawId: toBase64Url(credential.rawId),
+        type: credential.type,
+        authenticatorAttachment: credential.authenticatorAttachment ?? undefined,
+        clientExtensionResults: credential.getClientExtensionResults(),
+        response: {
+          clientDataJSON: toBase64Url(response.clientDataJSON),
+          authenticatorData: toBase64Url(response.authenticatorData),
+          signature: toBase64Url(response.signature),
+          userHandle: response.userHandle === null ? undefined : toBase64Url(response.userHandle),
+        },
+      };
+    },
+    { challengeBase64Url: challenge, uv: userVerification },
+  );
 }

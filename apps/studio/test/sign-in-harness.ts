@@ -1,3 +1,4 @@
+import { generateKeyPairSync } from "node:crypto";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
 import type { StateDatabase, StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { createStudioServer } from "../server/app.ts";
@@ -13,6 +14,8 @@ export const LISTED = "reader@example.com";
 export const OTHER_LISTED = "editor@example.com";
 export const STRANGER = "stranger@example.com";
 export const PROOF = "proof@studio.baklot.ai";
+/** A real Ed25519 public key: the proof environment is built at startup and an unusable key refuses to start. */
+const PROOF_PUBLIC_KEY_PEM = generateKeyPairSync("ed25519").publicKey.export({ type: "spki", format: "pem" }) as string;
 export const MAIL_FROM = "Baklot Studio <sign-in@studio.baklot.ai>";
 export const MAIL_KEY = "re_test_key_not_real";
 const CLIENT = "203.0.113.10";
@@ -135,7 +138,7 @@ export async function startHarness(options: HarnessOptions = {}): Promise<SignIn
     ...(options.mail === false ? {} : { mail: { from: MAIL_FROM, apiKey: MAIL_KEY } }),
     ...(options.proofAccount === undefined
       ? {}
-      : { proof: { accountEmail: options.proofAccount, operatorPublicKeyPem: "-----BEGIN PUBLIC KEY-----" } }),
+      : { proof: { accountEmail: options.proofAccount, operatorPublicKeyPem: PROOF_PUBLIC_KEY_PEM } }),
   });
   const server = createStudioServer(deps, [authRoutes]);
   const port = await listenLoopback(server);

@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import type { StudioServerDeps } from "../server/deps.ts";
 import { oauthRoutes } from "../server/routes/oauth.ts";
-import { tokenPath } from "../server/oauth.ts";
+import { tokenPath, verifyAccessToken } from "../server/oauth.ts";
 import {
   ACCOUNT,
   CLIENT_REDIRECT,
@@ -235,7 +235,35 @@ describe("agent OAuth surface (L88)", () => {
       expect(reused.status).toBe(400);
       expect(parse(reused)).toEqual({ error: "invalid_grant" });
 
-      expect((await refresh(port, clientId, next)).status).toBe(200);
+      // The reuse revoked the grant, so the replacement pair dies with it (SR1-SERVER-002).
+      const replacement = await refresh(port, clientId, next);
+      expect(replacement.status).toBe(400);
+      expect(parse(replacement)).toEqual({ error: "invalid_grant" });
+      expect(await verifyAccessToken(deps, fieldOf(parse(rotated), "access_token"))).toBeNull();
+      expect(await verifyAccessToken(deps, tokens.access)).toBeNull();
+    });
+  });
+
+  test("a reused rotated refresh token revokes the grant before invalid_grant (SR1-SERVER-002)", async () => {
+    const { deps } = countingDeps();
+    await withServer(deps, [oauthRoutes], async (port) => {
+      const session = await signIn(deps, ACCOUNT);
+      const clientId = await registeredClient(port);
+      const legitimate = await connectAgent(port, deps, session, clientId, verifierOf());
+
+      // The attacker copies R0 and rotates it first, so it holds A1/R1.
+      const stolen = await refresh(port, clientId, legitimate.refresh);
+      expect(stolen.status).toBe(200);
+      const attackerAccess = fieldOf(parse(stolen), "access_token");
+      const attackerRefresh = fieldOf(parse(stolen), "refresh_token");
+
+      // The legitimate client then presents R0: refused, and the family it spawned dies with it.
+      const replay = await refresh(port, clientId, legitimate.refresh);
+      expect(replay.status).toBe(400);
+      expect(parse(replay)).toEqual({ error: "invalid_grant" });
+      expect((await refresh(port, clientId, attackerRefresh)).status).toBe(400);
+      expect(await verifyAccessToken(deps, attackerAccess)).toBeNull();
+      expect(await verifyAccessToken(deps, legitimate.access)).toBeNull();
     });
   });
 
@@ -245,12 +273,12 @@ describe("agent OAuth surface (L88)", () => {
       const session = await signIn(deps, ACCOUNT);
       const clientId = await registeredClient(port);
       await connectAgent(port, deps, session, clientId, verifierOf());
-      const list = await loopbackRequest(port, { method: "GET", path: "/account/agents", headers: { cookie: session.cookie } });
+      const list = await loopbackRequest(port, { method: "GET", path: "/api/studio/account/agents", headers: { cookie: session.cookie } });
       expect(list.status).toBe(200);
       const agents = member(parse(list), "agents");
       expect(Array.isArray(agents) ? agents.length : -1).toBe(1);
       const other = await signIn(deps, OTHER_ACCOUNT);
-      const otherList = await loopbackRequest(port, { method: "GET", path: "/account/agents", headers: { cookie: other.cookie } });
+      const otherList = await loopbackRequest(port, { method: "GET", path: "/api/studio/account/agents", headers: { cookie: other.cookie } });
       expect(member(parse(otherList), "agents")).toEqual([]);
     });
   });

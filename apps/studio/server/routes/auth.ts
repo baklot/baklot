@@ -13,9 +13,9 @@ export const authRoutes: StudioRouteModule = [
 /**
  * The client a rate limit counts. A direct connection is keyed by its socket address, which a client cannot forge. Behind
  * the https origin the socket address is the platform's, so the last X-Forwarded-For entry (the address the platform
- * appended) names the client (L69).
+ * appended) names the client (L69). Dynamic registration counts the same client (routes/oauth.ts).
  */
-function clientOf(ctx: StudioContext): string {
+export function clientOf(ctx: StudioContext): string {
   if (ctx.deps.config.https) {
     const forwarded = ctx.headers["x-forwarded-for"];
     const last = typeof forwarded === "string" ? forwarded.split(",").at(-1)?.trim() : undefined;
@@ -53,7 +53,7 @@ async function verify(ctx: StudioContext): Promise<void> {
   if (outcome.kind === "rate_limited") {
     return ctx.json(429, { error: "rate_limited", retryAfterSeconds: outcome.retryAfterSeconds }, { "retry-after": String(outcome.retryAfterSeconds) });
   }
-  if (outcome.kind === "refused") return ctx.json(400, { error: "invalid_or_expired_code", attemptsLeft: outcome.attemptsLeft, expired: outcome.expired });
+  if (outcome.kind === "refused") return ctx.json(400, { error: "invalid_or_expired_code" });
   const config = ctx.deps.config;
   ctx.setCookie(sessionCookieName(config), outcome.token, sessionCookieOptions(config, SESSION_TTL_SECONDS));
   ctx.json(200, { status: "signed_in", accountId: outcome.accountId });

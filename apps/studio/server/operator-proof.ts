@@ -40,8 +40,10 @@ const BASE64URL = /^[A-Za-z0-9_-]+$/;
 const NONCE_FORMAT = "studio-operator-nonce-v1";
 const EVENT_FORMAT = "studio-operator-event-v1";
 const INDEX_FORMAT = "studio-operator-passkeys-v1";
+const SESSIONS_FORMAT = "studio-operator-sessions-v1";
 const RATE_FORMAT = "studio-operator-rate-v1";
-const RATE_PATH = "studioOperatorRate";
+/** A singleton. Firestore document paths need an even number of components, so the singleton carries a second segment (SR1-SERVER-005). */
+const RATE_PATH = "studioOperatorRate/current";
 
 /** The passkey the runner supplies. The public key is the COSE_Key of an ES256 P-256 key, base64url. */
 export interface OperatorPasskey {
@@ -69,6 +71,18 @@ interface OperatorEventRecord {
 interface OperatorPasskeyIndex {
   readonly format: typeof INDEX_FORMAT;
   readonly credentialIds: readonly string[];
+}
+
+/** The digests of the operator sessions this account holds. Issuing a new proof session revokes every one of them. */
+interface OperatorSessionsIndex {
+  readonly format: typeof SESSIONS_FORMAT;
+  readonly sessionDigests: readonly string[];
+}
+
+/** The shape session.ts writes when it revokes a session: the account and address are dropped, the record is overwritten. */
+interface RevokedSessionRecord {
+  readonly format: "studio-session-v1";
+  readonly revokedAt: number;
 }
 
 interface OperatorRateRecord {
@@ -173,6 +187,7 @@ async function issue(ctx: StudioContext, armed: ArmedProof, now: number): Promis
     const existing = await readIdentity(tx, armed.email);
     const accountId = existing ?? mintAccountId();
     const index = existing === null ? null : await tx.get<OperatorPasskeyIndex>(operatorIndexPath(accountId));
+    const priorSessions = existing === null ? null : await tx.get<OperatorSessionsIndex>(operatorSessionsPath(accountId));
     const previous: { readonly path: string; readonly record: StoredPasskeyCredential }[] = [];
     for (const credentialId of index?.credentialIds ?? []) {
       const path = passkeyCredentialPath(accountId, credentialId);
@@ -185,6 +200,11 @@ async function issue(ctx: StudioContext, armed: ArmedProof, now: number): Promis
     if (existing === null) writeIdentity(tx, armed.email, accountId, now);
     const revokedAt = new Date(now).toISOString();
     for (const { path, record } of previous) tx.set<StoredPasskeyCredential>(path, { ...record, revokedAt });
+    // A new proof session replaces every operator session the account holds (SR1-SERVER-003). The digest is session.ts's
+    // sessionPath key, so the record written here is the one loadSession reads.
+    for (const digest of priorSessions?.sessionDigests ?? []) {
+      tx.set<RevokedSessionRecord>(`studioSessions/${digest}`, { format: "studio-session-v1", revokedAt: now });
+    }
     const stored: StoredPasskeyCredential = {
       format: "studio-passkey-v1",
       credentialId: passkey.credentialId,
@@ -198,6 +218,7 @@ async function issue(ctx: StudioContext, armed: ArmedProof, now: number): Promis
     tx.set<OperatorPasskeyIndex>(operatorIndexPath(accountId), { format: INDEX_FORMAT, credentialIds: [passkey.credentialId] });
     const session: StudioSessionRecord = { format: "studio-session-v1", accountId, email: armed.email, origin: "operator", createdAt: now, expiresAt };
     tx.create<StudioSessionRecord>(sessionPath(sessionToken), session);
+    tx.set<OperatorSessionsIndex>(operatorSessionsPath(accountId), { format: SESSIONS_FORMAT, sessionDigests: [digestOf(sessionToken)] });
     const event: OperatorEventRecord = {
       format: EVENT_FORMAT,
       accountId,
@@ -280,6 +301,10 @@ function eventPath(eventId: string): string {
 
 function operatorIndexPath(accountId: string): string {
   return `studioOperatorPasskeys/${accountId}`;
+}
+
+function operatorSessionsPath(accountId: string): string {
+  return `studioOperatorSessions/${accountId}`;
 }
 
 /**

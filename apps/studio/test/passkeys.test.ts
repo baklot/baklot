@@ -207,7 +207,7 @@ describe("passkey enrollment and assertion (L71)", () => {
     expect(await w.db.get(w.path)).toEqual(afterAccepted);
   });
 
-  test("enrollment on a session past freshUntil that is not operator-issued is refused with reason fresh_sign_in_required", async () => {
+  test("an operator session cannot enroll a passkey (SR1-SERVER-003): refused with operator_session_may_not_enroll, and nothing is written; a stale sign-in is refused with fresh_sign_in_required", async () => {
     const deps = testDeps();
     const rp = relyingPartyOf(deps.config);
     const counted = countingWrites(deps.db);
@@ -229,17 +229,19 @@ describe("passkey enrollment and assertion (L71)", () => {
       expect(counted.writes()).toBe(0);
       expect(await deps.db.get(passkeyCredentialPath(ACCOUNT, auth.credentialId))).toBeNull();
 
+      // An operator session may not enroll (SR1-SERVER-003): the operator route registers the one operator passkey.
       current = browserSession({ freshUntil: deps.clock.now() - 1, operatorIssued: true });
       const operatorAuth = new SoftwareAuthenticator();
       const operatorHttp = httpFor(current);
-      const operatorBegun = await post<EnrollOptionsReply>(operatorHttp, "/account/passkeys/options", {});
-      expect(operatorBegun.status).toBe(200);
-      const operatorDone = await post<{ credentialId: string }>(operatorHttp, "/account/passkeys/verify", {
-        challengeId: operatorBegun.body.challengeId,
-        response: operatorAuth.register({ challenge: operatorBegun.body.options.challenge, rpId: rp.id, origin: rp.origin }),
+      const operatorBegun = await post<ErrorReply>(operatorHttp, "/account/passkeys/options", {});
+      expect(operatorBegun).toMatchObject({ status: 403, body: { error: "operator_session_may_not_enroll" } });
+      const operatorDone = await post<ErrorReply>(operatorHttp, "/account/passkeys/verify", {
+        challengeId: "chl_never_issued",
+        response: operatorAuth.register({ challenge: "x", rpId: rp.id, origin: rp.origin }),
       });
-      expect(operatorDone.status).toBe(200);
-      expect(await deps.db.get<StoredPasskeyCredential>(passkeyCredentialPath(ACCOUNT, operatorAuth.credentialId))).toMatchObject({ origin: "operator" });
+      expect(operatorDone).toMatchObject({ status: 403, body: { error: "operator_session_may_not_enroll" } });
+      expect(counted.writes()).toBe(0);
+      expect(await deps.db.get(passkeyCredentialPath(ACCOUNT, operatorAuth.credentialId))).toBeNull();
     } finally {
       await closeServer(server);
     }

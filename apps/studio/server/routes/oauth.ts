@@ -5,7 +5,6 @@ import {
   CONSENT_PATH,
   consentView,
   decideConsent,
-  listAgentGrants,
   OAuthRefused,
   OAUTH_STATUS,
   openAuthorizationRequest,
@@ -20,6 +19,7 @@ import {
 } from "../oauth.ts";
 import { browserSessionOf, requireSignedInWrite, type BrowserSession } from "../session.ts";
 import { refuseBearer } from "./browser-act.ts";
+import { clientOf } from "./auth.ts";
 
 /** A browser read: no bearer token, and a live session. */
 async function browserRead(ctx: StudioContext): Promise<BrowserSession> {
@@ -81,7 +81,7 @@ export const oauthRoutes: StudioRouteModule = [
   {
     method: "POST",
     path: "/oauth/register",
-    handle: (ctx) => oauthGuard(ctx, async () => ctx.json(201, await registerClient(ctx.deps, ctx.readJson()))),
+    handle: (ctx) => oauthGuard(ctx, async () => ctx.json(201, await registerClient(ctx.deps, ctx.readJson(), clientOf(ctx)))),
   },
   {
     method: "GET",
@@ -140,14 +140,6 @@ export const oauthRoutes: StudioRouteModule = [
         await revokeToken(ctx.deps, formOf(ctx));
         ctx.json(200, {});
       }),
-  },
-  {
-    method: "GET",
-    path: "/account/agents",
-    handle: async (ctx) => {
-      const session = await browserRead(ctx);
-      ctx.json(200, { agents: await listAgentGrants(ctx.deps, session.accountId) });
-    },
   },
   {
     method: "POST",

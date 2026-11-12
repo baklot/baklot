@@ -77,14 +77,20 @@ describe("sign-in codes", () => {
     expect(jsonOf(second)).toEqual({ error: "invalid_or_expired_code" });
   });
 
-  test("a wrong code says how many attempts are left, and a code past its time says it expired", async () => {
+  test("every refused verify has one generic body: a wrong code, an expired one and an address with no code answer alike (SR1-SERVER-006)", async () => {
     const h = await harness({ accounts: [LISTED] });
     await requestCode(h, LISTED);
     const code = latestCode(h);
     const wrong = code === "00000000" ? "11111111" : "00000000";
-    expect(jsonOf(await verifyCode(h, LISTED, wrong))).toEqual({ error: "invalid_or_expired_code", attemptsLeft: 2, expired: false });
+    const listedWrong = await verifyCode(h, LISTED, wrong);
+    expect(jsonOf(listedWrong)).toEqual({ error: "invalid_or_expired_code" });
+    const unlistedWrong = await verifyCode(h, "stranger@example.test", wrong);
+    expect(unlistedWrong.status).toBe(listedWrong.status);
+    expect(unlistedWrong.body).toBe(listedWrong.body);
     h.clock.advance(11 * MINUTE);
-    expect(jsonOf(await verifyCode(h, LISTED, code))).toEqual({ error: "invalid_or_expired_code", attemptsLeft: 2, expired: true });
+    const expired = await verifyCode(h, LISTED, code);
+    expect(expired.status).toBe(listedWrong.status);
+    expect(expired.body).toBe(listedWrong.body);
   });
 
   test("three wrong codes burn the code, so the right one is refused after them", async () => {

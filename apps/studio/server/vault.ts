@@ -5,7 +5,8 @@
  */
 import { createHash } from "node:crypto";
 import { CredentialVault, type CredentialMasterProvider, type CredentialRepository } from "../../../packages/cli/src/hosted-vault/credential-vault.ts";
-import type { StateDatabase } from "../../../packages/pipeline/src/hosted/production-state.ts";
+import { hostedCredentialDocumentId } from "../../../packages/pipeline/src/hosted/credential-identity.ts";
+import type { StateDatabase, StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import type { StudioServerDeps } from "./deps.ts";
 
 /** The context the vault authorizes: the account of the verified session, never a value from the request (L68). */
@@ -22,6 +23,19 @@ function revisionOf(stored: unknown): number {
  if (typeof stored !== "object" || stored === null || !("revision" in stored)) return 0;
  const revision = stored.revision;
  return typeof revision === "number" && Number.isSafeInteger(revision) ? revision : 0;
+}
+
+/**
+ * The studio's conditional revoke (SR1-SERVER-004). Inside the caller's transaction it tombstones the account's provider
+ * credential only while that credential is active at `expectedRevision`. It returns false and writes nothing when the
+ * record has moved. The vault's own revoke is unchanged: outbox-v2 keeps it.
+ */
+export async function revokeStudioCredentialAt(tx: StateTransaction, accountId: string, provider: string, expectedRevision: number): Promise<boolean> {
+ const path = providerCredentialPath(hostedCredentialDocumentId(accountId, provider));
+ const current = await tx.get<unknown>(path);
+ if (typeof current !== "object" || current === null || revisionOf(current) !== expectedRevision || Reflect.get(current, "state") !== "active") return false;
+ tx.set(path, { schema: 1, revision: expectedRevision + 1, state: "revoked" });
+ return true;
 }
 
 /**

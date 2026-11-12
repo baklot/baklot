@@ -9,8 +9,8 @@ import type { StudioPerson } from "../../../packages/pipeline/src/hosted/studio/
 import { KEY_PROVIDERS, type KeyProvider } from "../../../packages/pipeline/src/hosted/studio/interpretation-availability.ts";
 import type { StudioServerDeps } from "./deps.ts";
 import { FormRefused, objectOf, stringOf } from "./forms.ts";
-import { prepareStudioPasskeyStep, recordStudioPasskeyStep, type PasskeyRelyingParty, type PreparedPasskeyStep } from "./passkeys.ts";
-import { studioVault } from "./vault.ts";
+import { prepareStudioPasskeyStep, PasskeyRefused, recordStudioPasskeyStep, type PasskeyRelyingParty, type PreparedPasskeyStep } from "./passkeys.ts";
+import { revokeStudioCredentialAt, studioVault } from "./vault.ts";
 
 /** The longest key the form accepts. Provider keys are far shorter; the bound stops an oversized body reaching the vault. */
 export const MAX_KEY_LENGTH = 4096;
@@ -88,32 +88,51 @@ export async function recordKeySave(deps: StudioServerDeps, rp: PasskeyRelyingPa
  return { provider, revision: saved.revision };
 }
 
-/** The digest of the key the vault holds for a provider. The engine unseals it in memory only to name it in the step. */
-async function storedKeyDigest(deps: StudioServerDeps, accountId: string, provider: KeyProvider): Promise<string> {
- const key = await studioVault(deps).retrieveForWorker({ accountId }, provider);
- if (key === null) throw new FormRefused("key_missing", "no key is saved for this provider");
- return keyDigestOf(key);
-}
-
 /** Prepares the remove step, bound to the digest of the saved key. */
 export async function prepareKeyRemove(deps: StudioServerDeps, person: StudioPerson, input: unknown): Promise<PreparedPasskeyStep> {
  const provider = keyProviderOf(objectOf(input, "the key request").provider);
- const keyDigest = await storedKeyDigest(deps, person.accountId, provider);
- return prepareStudioPasskeyStep(deps.db, person, removeKeyPurpose(provider), { provider, keyDigest }, deps.clock);
+ const vault = studioVault(deps);
+ const context = { accountId: person.accountId };
+ const meta = await vault.metadata(context, provider);
+ if (meta.state !== "active") throw new FormRefused("key_missing", "no key is saved for this provider");
+ const key = await vault.retrieveForWorker(context, provider, meta.revision);
+ if (key === null) throw new FormRefused("key_missing", "no key is saved for this provider");
+ return prepareStudioPasskeyStep(deps.db, person, removeKeyPurpose(provider), { provider, keyDigest: keyDigestOf(key) }, deps.clock);
 }
 
-/** Records the remove. The saved key's digest is read again: a key replaced since the step was prepared is a binding mismatch. */
+/**
+ * Records the remove (SR1-SERVER-004). The saved key is read at one revision and its digest must be the one the step names.
+ * The step is then consumed and that exact revision is tombstoned in one transaction, guarded by the revision check: a
+ * replacement that lands after the digest was checked makes the revision move, so the removal refuses as a binding
+ * mismatch and changes nothing. Nothing is revoked before the passkey assertion verifies.
+ */
 export async function recordKeyRemove(deps: StudioServerDeps, rp: PasskeyRelyingParty, person: StudioPerson, input: unknown): Promise<{ readonly provider: KeyProvider; readonly revision: number }> {
  const body = objectOf(input, "the key request");
  const provider = keyProviderOf(body.provider);
- const keyDigest = await storedKeyDigest(deps, person.accountId, provider);
+ const vault = studioVault(deps);
+ const context = { accountId: person.accountId };
+ const meta = await vault.metadata(context, provider);
+ if (meta.state !== "active") throw new FormRefused("key_missing", "no key is saved for this provider");
+ const key = await vault.retrieveForWorker(context, provider, meta.revision);
+ if (key === null) throw new PasskeyRefused("binding_mismatch", "the saved key changed before removal");
  await recordStudioPasskeyStep(
   deps.db,
-  { stepId: stringOf(body.stepId, "stepId"), person, purpose: removeKeyPurpose(provider), binding: { provider, keyDigest }, response: body.response },
-  { rp, clock: deps.clock },
+  {
+   stepId: stringOf(body.stepId, "stepId"),
+   person,
+   purpose: removeKeyPurpose(provider),
+   binding: { provider, keyDigest: keyDigestOf(key) },
+   response: body.response,
+  },
+  {
+   rp,
+   clock: deps.clock,
+   within: async (tx) => {
+    if (!(await revokeStudioCredentialAt(tx, person.accountId, provider, meta.revision))) {
+     throw new PasskeyRefused("binding_mismatch", "the saved key changed before removal");
+    }
+   },
+  },
  );
- const vault = studioVault(deps);
- await vault.revoke({ accountId: person.accountId }, provider);
- const meta = await vault.metadata({ accountId: person.accountId }, provider);
- return { provider, revision: meta.revision };
+ return { provider, revision: meta.revision + 1 };
 }

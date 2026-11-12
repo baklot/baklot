@@ -826,6 +826,18 @@ export interface StudioDiffRow {
  readonly after: Json | null;
 }
 
+/** The interpreter operation summary of a proposal, read from its operation records. */
+export interface StudioProposalInterpreterView {
+ readonly operationId: string | null;
+ readonly provider: string | null;
+ readonly model: string | null;
+ readonly reservedMaximumMicros: number;
+ readonly settledMicros: number | null;
+ readonly provisional: boolean;
+ readonly quotedCandidates?: number;
+ readonly operationCount: number;
+}
+
 /** The proposal screen (screen 8). Built from the change preview and the record on read; nothing is stored. */
 export interface StudioProposalView {
  /** The proposal's id. */
@@ -836,6 +848,8 @@ export interface StudioProposalView {
  readonly request: { readonly text: string; readonly baseRevision: number };
  /** "Hosted · <provider> <model> · reserved up to $<max> · cost $<settled> (provisional, from the provider's reported usage)", or null when the proposal records no operation. */
  readonly interpreterLine: string | null;
+ /** The interpreter operation summary (operation id and exact micro-USD settlement), or null when the proposal records no operation. */
+ readonly interpreter?: StudioProposalInterpreterView | null;
  /** The refusal's code and message, or null. */
  readonly refusal: { readonly code: string; readonly message: string } | null;
  /** The clarification question and its readings, or null when none is needed. */
@@ -935,6 +949,21 @@ function interpreterLineOf(interpreter: StudioProposalPreview["interpreter"]): s
  return `Hosted · ${interpreter.provider} ${interpreter.model}${quoted} · reserved up to ${usd(interpreter.reservedMaximumMicros)} · ${cost} (provisional, from the provider's reported usage)`;
 }
 
+/** The interpreter operation summary of a proposal, or null when no operation was recorded. */
+function interpreterViewOf(preview: StudioProposalPreview, record: StudioProposalRecord): StudioProposalInterpreterView | null {
+ if (preview.interpreter.operationCount === 0) return null;
+ return {
+  operationId: record.operationIds[0] ?? null,
+  provider: preview.interpreter.provider,
+  model: preview.interpreter.model,
+  reservedMaximumMicros: preview.interpreter.reservedMaximumMicros,
+  settledMicros: preview.interpreter.settledMicros,
+  provisional: preview.interpreter.provisional,
+  ...(preview.interpreter.quotedCandidates === undefined ? {} : { quotedCandidates: preview.interpreter.quotedCandidates }),
+  operationCount: preview.interpreter.operationCount,
+ };
+}
+
 /** The proposal view of a change preview and its record (screen 8). Pure: reads nothing and writes nothing. */
 export function studioProposalViewOf(preview: StudioProposalPreview, record: StudioProposalRecord): StudioProposalView {
  const refusal = preview.refusal ?? (preview.validation.ok ? null : preview.validation.refusal);
@@ -945,6 +974,7 @@ export function studioProposalViewOf(preview: StudioProposalPreview, record: Stu
   status,
   request: { text: record.request.text, baseRevision: record.request.target.baseRevision },
   interpreterLine: interpreterLineOf(preview.interpreter),
+  interpreter: interpreterViewOf(preview, record),
   refusal: refusal === null ? null : { code: refusal.code, message: refusal.detail },
   clarification: preview.clarification,
   diff: preview.diff.map((row) => ({ op: row.op, path: row.path, before: row.before, after: row.after })),

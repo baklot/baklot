@@ -7,6 +7,7 @@ import type { PasskeyBrowserSession, PasskeySessionOf } from "./passkeys.ts";
 
 const PASSKEY_STATUS: Record<PasskeyRefusalCode, number> = {
  fresh_sign_in_required: 403,
+ operator_session_may_not_enroll: 403,
  not_found: 404,
  already_consumed: 409,
  expired: 410,

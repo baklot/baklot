@@ -31,9 +31,13 @@ export type CodeRequestOutcome =
   | { readonly kind: "invalid_email" }
   | { readonly kind: "rate_limited"; readonly retryAfterSeconds: number };
 
+/**
+ * A verify refusal carries no detail. A wrong code, an expired one, a spent one and an address with no code all answer
+ * with this one shape, so a reply never reveals whether an address is admitted (SR1-SERVER-006).
+ */
 export type VerifyOutcome =
   | { readonly kind: "signed_in"; readonly accountId: string; readonly token: string }
-  | { readonly kind: "refused"; readonly attemptsLeft?: number; readonly expired?: boolean }
+  | { readonly kind: "refused" }
   | { readonly kind: "rate_limited"; readonly retryAfterSeconds: number };
 
 interface Window {
@@ -174,7 +178,8 @@ export async function requestSignInCode(deps: StudioServerDeps, rawEmail: string
 
 /**
  * Checks a code and, when it is right, signs the address in: the code is consumed, the account is minted on first
- * use and the session is created in one transaction. Every read happens before the first write.
+ * use and the session is created in one transaction. Every read happens before the first write. A wrong code against a
+ * real record counts an attempt; every refusal, real record or not, returns the same { kind: "refused" }.
  */
 export async function verifySignInCode(deps: StudioServerDeps, rawEmail: string, rawCode: string, client: string): Promise<VerifyOutcome> {
   const now = deps.clock.now();
@@ -192,12 +197,11 @@ export async function verifySignInCode(deps: StudioServerDeps, rawEmail: string,
     const usable = record !== null && record.consumedAt === undefined && record.attempts < MAX_ATTEMPTS && now < record.expiresAt;
     if (record === null || !usable) {
       dummyCompare(email, code);
-      if (record === null || record.consumedAt !== undefined) return { kind: "refused" };
-      return { kind: "refused", attemptsLeft: Math.max(0, MAX_ATTEMPTS - record.attempts), expired: now >= record.expiresAt };
+      return { kind: "refused" };
     }
     if (!sameHash(record.hash, codeHash(record.salt, email, code))) {
       tx.set<StudioEmailCodeRecord>(codePath(email), { ...record, attempts: record.attempts + 1 });
-      return { kind: "refused", attemptsLeft: Math.max(0, MAX_ATTEMPTS - (record.attempts + 1)), expired: false };
+      return { kind: "refused" };
     }
     tx.set<StudioEmailCodeRecord>(codePath(email), { ...record, consumedAt: now });
     const accountId = existing ?? mintAccountId();

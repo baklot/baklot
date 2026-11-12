@@ -1,6 +1,7 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import type { StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import type { StudioServerDeps } from "./deps.ts";
+import { HttpError } from "./http.ts";
 import { digestOf } from "./identity.ts";
 
 /** The only scope an agent can hold (L88). */
@@ -72,6 +73,8 @@ export interface AgentClientRecord {
   readonly clientName: string;
   readonly redirectUris: readonly string[];
   readonly issuedAt: number;
+  /** Epoch milliseconds the registration expires. Absent on records written before expiry existed. */
+  readonly expiresAt?: number;
 }
 
 interface AuthorizationRequestRecord {
@@ -244,18 +247,82 @@ export interface RegisteredClient {
   readonly response_types: readonly string[];
 }
 
-/** Dynamic client registration (RFC 7591) for a public client: the redirect URIs are checked here, before anything is stored. */
-export async function registerClient(deps: StudioServerDeps, body: unknown): Promise<RegisteredClient> {
+/**
+ * Dynamic registration limits (SR1-SERVER-001). One client address registers at most `perClientAddressPerHour` clients in a
+ * window. The deployment holds at most `liveUnusedRegistrations` unexpired registrations: a registration expires
+ * `unusedRegistrationLifetimeMs` after it is issued, and an expired registration is treated as unknown. The store has no
+ * delete, so expiry is stored rather than removed. Expiry is not extended by use in this change.
+ */
+export const REGISTRATION_LIMITS = {
+  perClientAddressPerHour: 20,
+  perClientAddressWindowMs: 60 * 60 * 1000,
+  liveUnusedRegistrations: 1_000,
+  unusedRegistrationLifetimeMs: 30 * 24 * 60 * 60 * 1000,
+} as const;
+
+const REGISTRATION_QUOTA_PATH = "studioAgentRegistrationQuota/current";
+
+interface RegistrationQuotaRecord {
+  readonly format: "studio-agent-registration-quota-v1";
+  readonly windowStart: number;
+  readonly current: number;
+  readonly previous: number;
+}
+
+interface RegistrationAddressRecord {
+  readonly format: "studio-agent-registration-address-v1";
+  readonly windowStart: number;
+  readonly count: number;
+}
+
+function registrationAddressPath(client: string): string {
+  return `studioAgentRegistrationAddresses/${digestOf(client)}`;
+}
+
+/**
+ * The deployment quota window that now counts. A registration issued in the previous window may still be unexpired, so both
+ * windows count against the live limit.
+ */
+function rolledRegistrationQuota(record: RegistrationQuotaRecord | null, now: number): { readonly windowStart: number; readonly current: number; readonly previous: number } {
+  const span = REGISTRATION_LIMITS.unusedRegistrationLifetimeMs;
+  if (record === null) return { windowStart: now, current: 0, previous: 0 };
+  if (now < record.windowStart + span) return { windowStart: record.windowStart, current: record.current, previous: record.previous };
+  if (now < record.windowStart + 2 * span) return { windowStart: record.windowStart + span, current: 0, previous: record.current };
+  return { windowStart: now, current: 0, previous: 0 };
+}
+
+/** A registration past its expiry is unknown (SR1-SERVER-001). Records written before expiry existed do not expire. */
+function liveClient(record: AgentClientRecord | null, now: number): AgentClientRecord | null {
+  return record === null || (record.expiresAt !== undefined && now >= record.expiresAt) ? null : record;
+}
+
+/**
+ * Dynamic client registration (RFC 7591) for a public client: the redirect URIs are checked here, before anything is stored.
+ * The client address and the quota are checked and counted in the same transaction as the write, and a refusal writes nothing.
+ */
+export async function registerClient(deps: StudioServerDeps, body: unknown, client: string): Promise<RegisteredClient> {
   const metadata = parseRegistration(body);
   const clientId = identifier("studio-agent");
   const now = deps.clock.now();
   await deps.db.transaction(async (tx) => {
+    const quota = rolledRegistrationQuota(await tx.get<RegistrationQuotaRecord>(REGISTRATION_QUOTA_PATH), now);
+    const address = await tx.get<RegistrationAddressRecord>(registrationAddressPath(client));
+    const hourly = address !== null && now - address.windowStart < REGISTRATION_LIMITS.perClientAddressWindowMs ? address : null;
+    if (quota.current + quota.previous >= REGISTRATION_LIMITS.liveUnusedRegistrations) throw new HttpError(429, "rate_limited");
+    if ((hourly?.count ?? 0) >= REGISTRATION_LIMITS.perClientAddressPerHour) throw new HttpError(429, "rate_limited");
     tx.create<AgentClientRecord>(clientPath(clientId), {
       format: "studio-agent-client-v1",
       clientName: metadata.clientName,
       redirectUris: metadata.redirectUris,
       issuedAt: now,
+      expiresAt: now + REGISTRATION_LIMITS.unusedRegistrationLifetimeMs,
     });
+    tx.set<RegistrationAddressRecord>(registrationAddressPath(client), {
+      format: "studio-agent-registration-address-v1",
+      windowStart: hourly?.windowStart ?? now,
+      count: (hourly?.count ?? 0) + 1,
+    });
+    tx.set<RegistrationQuotaRecord>(REGISTRATION_QUOTA_PATH, { format: "studio-agent-registration-quota-v1", ...quota, current: quota.current + 1 });
   });
   return {
     client_id: clientId,
@@ -280,7 +347,7 @@ export interface AuthorizeTarget {
  */
 export async function resolveAuthorizeTarget(deps: StudioServerDeps, query: URLSearchParams): Promise<AuthorizeTarget> {
   const clientId = clientIdOf(query.get("client_id") ?? "");
-  const client = await deps.db.get<AgentClientRecord>(clientPath(clientId));
+  const client = liveClient(await deps.db.get<AgentClientRecord>(clientPath(clientId)), deps.clock.now());
   if (client === null) throw new OAuthRefused("invalid_client");
   const redirectUri = query.get("redirect_uri") ?? "";
   if (!client.redirectUris.includes(redirectUri)) throw new OAuthRefused("invalid_redirect_uri");
@@ -346,7 +413,7 @@ export interface ConsentView {
 
 export async function consentView(deps: StudioServerDeps, requestId: string, accountId: string): Promise<ConsentView> {
   const record = openRequest(await deps.db.get<AuthorizationRequestRecord>(requestPath(requestId)), accountId, deps.clock.now());
-  const client = await deps.db.get<AgentClientRecord>(clientPath(record.clientId));
+  const client = liveClient(await deps.db.get<AgentClientRecord>(clientPath(record.clientId)), deps.clock.now());
   if (client === null) throw new OAuthRefused("not_found");
   return { clientName: client.clientName, redirectOrigin: new URL(record.redirectUri).origin, scope: record.scope, expiresAt: record.expiresAt };
 }
@@ -417,7 +484,7 @@ async function exchangeCode(deps: StudioServerDeps, form: URLSearchParams): Prom
   if (!VERIFIER.test(verifier)) throw new OAuthRefused("invalid_request");
   const now = deps.clock.now();
   const outcome = await deps.db.transaction(async (tx): Promise<TokenOutcome> => {
-    const client = await tx.get<AgentClientRecord>(clientPath(clientId));
+    const client = liveClient(await tx.get<AgentClientRecord>(clientPath(clientId)), now);
     const record = await tx.get<CodeRecord>(codePath(code));
     if (client === null) return refused("invalid_client");
     if (record === null || record.clientId !== clientId || record.redirectUri !== redirectUri || record.consumedAt !== null || now >= record.expiresAt) {
@@ -456,7 +523,13 @@ async function refreshTokens(deps: StudioServerDeps, form: URLSearchParams): Pro
   const now = deps.clock.now();
   const outcome = await deps.db.transaction(async (tx): Promise<TokenOutcome> => {
     const record = await tx.get<TokenRecord>(tokenPath(token));
-    if (record === null || record.kind !== "refresh" || record.clientId !== clientId || record.rotatedAt !== null || now >= record.expiresAt) {
+    if (record !== null && record.kind === "refresh" && record.clientId === clientId && record.rotatedAt !== null) {
+      // Reuse of a spent refresh token means the family leaked: the grant is revoked with its access and refresh tokens (SR1-SERVER-002).
+      const reused = await tx.get<AgentGrantRecord>(grantPath(record.grantId));
+      if (reused !== null && reused.revokedAt === null) tx.set<AgentGrantRecord>(grantPath(record.grantId), { ...reused, revokedAt: now });
+      return refused("invalid_grant");
+    }
+    if (record === null || record.kind !== "refresh" || record.clientId !== clientId || now >= record.expiresAt) {
       return refused("invalid_grant");
     }
     const grant = await tx.get<AgentGrantRecord>(grantPath(record.grantId));
@@ -514,6 +587,7 @@ export async function verifyAccessToken(deps: StudioServerDeps, token: string): 
 
 export interface AgentGrantView {
   readonly grantId: string;
+  readonly clientId: string;
   readonly clientName: string;
   readonly scope: string;
   readonly createdAt: number;
@@ -521,7 +595,7 @@ export interface AgentGrantView {
 }
 
 /** The agents an account has connected, newest first, for the Connected agents list. */
-export async function listAgentGrants(deps: StudioServerDeps, accountId: string): Promise<AgentGrantView[]> {
+export async function listAgentGrants(deps: Pick<StudioServerDeps, "db">, accountId: string): Promise<AgentGrantView[]> {
   const index = await deps.db.get<GrantIndexRecord>(grantIndexPath(accountId));
   const grants: AgentGrantRecord[] = [];
   for (const grantId of index?.grantIds ?? []) {
@@ -530,7 +604,7 @@ export async function listAgentGrants(deps: StudioServerDeps, accountId: string)
   }
   return grants
     .sort((a, b) => b.createdAt - a.createdAt)
-    .map((grant) => ({ grantId: grant.grantId, clientName: grant.clientName, scope: grant.scope, createdAt: grant.createdAt, revokedAt: grant.revokedAt }));
+    .map((grant) => ({ grantId: grant.grantId, clientId: grant.clientId, clientName: grant.clientName, scope: grant.scope, createdAt: grant.createdAt, revokedAt: grant.revokedAt }));
 }
 
 /** Revokes one of the account's grants from the Connected agents list. A grant of another account is not found. */
