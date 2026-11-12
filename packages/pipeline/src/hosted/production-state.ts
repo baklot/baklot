@@ -44,6 +44,8 @@ export interface EnqueueRequest {
  nextStatus: "active" | "awaiting_review";
  nextState: Json;
  action: ActionSpec;
+ /** Optional. Runs inside the enqueue transaction before the action is created; a throw refuses the enqueue and writes nothing. */
+ guard?: (tx: StateTransaction) => Promise<void>;
 }
 export interface FinishRequest {
  productionId: string;
@@ -176,6 +178,7 @@ export class ProductionRepository {
    }
    revision(production, request.expectedRevision);
    active(production);
+   if (request.guard !== undefined) await request.guard(tx);
    const now = this.now();
    const next: Production = { ...production, revision: production.revision + 1, status: request.nextStatus, state: request.nextState, updatedAtMs: now };
    const action: Action = { id: request.action.id, productionId: request.productionId, kind: request.action.kind, paid: request.action.paid, payload: request.action.payload, fingerprint, status: "pending", epoch: 0, owner: null, claimId: null, expiresAtMs: null, createdAtMs: now, updatedAtMs: now, result: null };

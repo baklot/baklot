@@ -288,7 +288,7 @@ function resolvedStatus(runUnit: UnitRunState | undefined, ref: StudioUnitRef, s
  * The units the graph is judged over, under the state's qualified table. The cut unit depends on every shot unit and on
  * audio (03 section 1.2), and only on the units the run holds.
  */
-function workflowUnits(run: BacklotRunState, state: StudioBindingState, stale: ReadonlyMap<string, string>): { units: WorkflowUnitInput[]; evaluations: StudioUnitEvaluation[] } {
+function workflowUnits(run: BacklotRunState, state: StudioBindingState, stale: ReadonlyMap<string, string>, hold?: string): { units: WorkflowUnitInput[]; evaluations: StudioUnitEvaluation[] } {
  const refs = unitRefsOf(run);
  const cutDependencies = refs.filter((ref) => ref.kind === "shot" || ref.id === AUDIO_UNIT.id).map((ref) => ref.id);
  const units: WorkflowUnitInput[] = [];
@@ -296,8 +296,12 @@ function workflowUnits(run: BacklotRunState, state: StudioBindingState, stale: R
  for (const ref of refs) {
   const runUnit = runUnitOf(run, ref.id);
   const gates = runUnit?.requiredGates ?? [];
-  const { bindings, unavailable } = bindingsOf(graphStateOf(state), ref, gates);
+  const { bindings: bound, unavailable: unavailableBound } = bindingsOf(graphStateOf(state), ref, gates);
+  const held = hold !== undefined && ref.kind === CUT_UNIT.kind;
+  const bindings = held ? Object.fromEntries(Object.entries(bound).filter(([gate]) => gate !== "cut_lock")) : bound;
+  const unavailable = held ? { ...unavailableBound, cut_lock: [hold] } : unavailableBound;
   const waiting = waitsOf(ref, unavailable, stale);
+  if (held) waiting.cut_lock = hold;
   evaluations.push({ unit: ref, bindings, unavailable, waiting });
   units.push({
    station: UNIT_KIND_STATION[ref.kind],
@@ -329,8 +333,8 @@ export function evaluateStudio(input: EvaluateStudioInput): StudioEvaluation {
  const accepted = new Map<string, StudioQualifiedEntry>();
  const locked = new Map<string, StudioQualifiedEntry>();
 
- const judge = (table: StudioQualifiedTable): WorkflowGraphView => {
-  const { units } = workflowUnits(run, { ...state, qualified: table }, stale);
+ const judge = (table: StudioQualifiedTable, hold?: string): WorkflowGraphView => {
+  const { units } = workflowUnits(run, { ...state, qualified: table }, stale, hold);
   const graphInput: WorkflowGraphInput = {
    productionId,
    pipeline,
@@ -353,7 +357,8 @@ export function evaluateStudio(input: EvaluateStudioInput): StudioEvaluation {
  for (const unitId of shots) accepted.set(unitId, resolveShot(stateOver(), unitId, "accepted", viewAccepted, stale));
 
  // Stratum 3, locked: cut_lock reads no qualifier, so it is judged over the first two strata alone.
- const viewLocked = judge(tableOf(approved, accepted, locked));
+ const hold = cutHoldOf(run, judge(tableOf(approved, accepted, locked)));
+ const viewLocked = judge(tableOf(approved, accepted, locked), hold);
  locked.set(CUT_UNIT.id, resolveLocked(state, run, viewLocked));
 
  const qualified = tableOf(approved, accepted, locked);
@@ -363,8 +368,31 @@ export function evaluateStudio(input: EvaluateStudioInput): StudioEvaluation {
   const shotId = unitId.slice("shot/".length);
   candidates[unitId] = { still: studioCandidate(final, "shot-still", shotId), take: studioCandidate(final, "take", shotId) };
  }
- const { evaluations } = workflowUnits(run, final, stale);
- return { qualified, candidates, units: evaluations, graph: judge(qualified) };
+ const { evaluations } = workflowUnits(run, final, stale, hold);
+ return { qualified, candidates, units: evaluations, graph: judge(qualified, hold) };
+}
+
+/** The status of a unit in a graph view, or pending when the view holds no such unit. */
+function unitStatusIn(view: WorkflowGraphView, unitId: string): WorkflowStatus {
+ for (const station of view.stations) {
+  const unit = station.units.find((item) => item.id === unitId);
+  if (unit !== undefined) return unit.status;
+ }
+ return "pending";
+}
+
+/**
+ * The hold on `cut_lock` (S8 decision 3). The cut cuts the shots and the audio, so cut_lock is admitted only once every shot
+ * unit and audio have passed on the view. Undefined when they all have; otherwise the reason names each that has not.
+ */
+function cutHoldOf(run: BacklotRunState, view: WorkflowGraphView): string | undefined {
+ const pending = unitRefsOf(run)
+  .filter((ref) => ref.kind === "shot" || ref.id === AUDIO_UNIT.id)
+  .flatMap((ref) => {
+   const status = unitStatusIn(view, ref.id);
+   return status === "passed" ? [] : [`${ref.id} is ${status}`];
+  });
+ return pending.length === 0 ? undefined : `upstream_not_passed: ${pending.join("; ")}`;
 }
 
 /**

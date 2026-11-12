@@ -13,7 +13,8 @@ import type { StudioPointer } from "../../../../core/src/studio/revision.ts";
 import { hostedAccountKey, hostedActionPath, hostedProductionPath, StateConflict, type Action, type Json, type Lease, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { prepareHistoryAppend, type HistoryHead } from "../state-history.ts";
 import { canonicalStateJson, loadJsonValueByDigest, publishJsonValue, verifyPublishedJsonValueByDigest, type StateScope } from "../state-values.ts";
-import { studioArtifactPointerPath, studioHeadPath, studioProductionScope, type StudioControllerHead, type StudioRunValue } from "./contract.ts";
+import { studioArtifactPointerPath, studioHeadPath, studioProductionScope, studioReviewHeadPath, type StudioControllerHead, type StudioRunValue } from "./contract.ts";
+import { studioArtifactFence } from "./artifact-store.ts";
 import { isStudioState } from "./kind.ts";
 import { readStudioProduction } from "./production.ts";
 
@@ -123,6 +124,8 @@ export interface StudioCommit {
  readonly action?: { readonly result: Json; readonly status?: "succeeded" | "failed" };
  /** The claim the caller holds. Its action must be running under this claim and not expiring, and no other action may be outstanding. */
  readonly lease?: Lease;
+ /** What the caller evaluated the transition against. Refused, with nothing written, when the artifacts or the review records moved (S8 decision 1). */
+ readonly fence?: StudioCommitFence;
 }
 
 export interface StudioCommitted {
@@ -130,6 +133,26 @@ export interface StudioCommitted {
  readonly head: StudioControllerHead;
 }
 
+/**
+ * The fence of the studio state a transition is evaluated against: one digest over every artifact index, and the review
+ * head's sequence (null before any review version). Review writes never move the production revision, so a lock or a gate
+ * that depends on a review reads this fence as well.
+ */
+export interface StudioCommitFence {
+ readonly artifacts: string;
+ readonly reviewSequence: number | null;
+}
+
+/** Reads the commit fence through any reader: a database, or the transaction a commit runs in. */
+export async function studioCommitFence(reader: Pick<StateTransaction, "get">, address: StudioAddress): Promise<StudioCommitFence> {
+ const head = await reader.get<{ readonly sequence: number }>(studioReviewHeadPath(address.accountId, address.productionId));
+ return { artifacts: await studioArtifactFence(reader, address), reviewSequence: head?.sequence ?? null };
+}
+
+/** Whether two commit fences name the same state. */
+export function sameStudioCommitFence(a: StudioCommitFence, b: StudioCommitFence): boolean {
+ return a.artifacts === b.artifacts && a.reviewSequence === b.reviewSequence;
+}
 /** The production revision and the controller head fences of a commit. Throws StateConflict; reads nothing. */
 function fenceCommit(production: Production, head: StudioControllerHead, commit: StudioCommit): void {
  if (production.revision !== commit.expectedRevision) throw new StateConflict("production revision moved since the transition was read");
@@ -168,6 +191,9 @@ export async function commitStudioTransition(db: StateDatabase, address: StudioA
   const head = await readStudioHead(tx, address);
   if (head === null) throw new StateConflict("controller head is missing");
   fenceCommit(production, head, commit);
+  if (commit.fence !== undefined && !sameStudioCommitFence(await studioCommitFence(tx, address), commit.fence)) {
+   throw new StateConflict("the artifacts or the reviews moved since the transition was evaluated");
+  }
   const current = lease === undefined ? null : await tx.get<Action>(hostedActionPath(address.accountId, lease.actionId));
   if (lease !== undefined) assertStudioLease(current, lease, address.productionId, nowOf(options), options.maxClockSkewMs);
   const at = nowOf(options);

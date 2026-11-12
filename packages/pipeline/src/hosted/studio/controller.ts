@@ -23,6 +23,7 @@ import type { BacklotRunState, StationRunState } from "../../run.ts";
 import type { PipelineSpec, StationSlug } from "../../schema.ts";
 import { hostedActionId } from "../controller.ts";
 import { studioArtifactFence } from "./artifact-store.ts";
+import { sameStudioCommitFence, studioCommitFence } from "./controller-core.ts";
 import { ProductionRepository, StateConflict, hostedActionPath, type Action, type Json, type Lease, type Production, type StateDatabase } from "../production-state.ts";
 import { prepareHistoryAppend, type HistoryHead } from "../state-history.ts";
 import { loadJsonValueByDigest, publishJsonValue, verifyPublishedJsonValueByDigest } from "../state-values.ts";
@@ -59,7 +60,7 @@ import { resolveStudioSelector, studioArtifactCurrency, studioArtifactInputDiges
 import { STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND, STUDIO_HEAD_FORMAT, STUDIO_RUN_FORMAT, isStudioState } from "./kind.ts";
 import { compileStudioPlan, type StudioCompileDocument } from "./plan-compile.ts";
 import { readStudioPolicy } from "./production.ts";
-import { loadStudioReviewState, openStudioReviewVersion, readStudioReviewChallenge, readStudioReviewVersion, reviewTargetsOf, studioHumanAuthority, studioLiveFence, type StudioHumanAuthority, type StudioLiveReview, type StudioReviewBinding, type StudioReviewState, type StudioRoundItem } from "./review.ts";
+import { loadStudioReviewState, openStudioReviewVersion, readStudioReviewChallenge, readStudioReviewVersion, reviewTargetsOf, studioHumanAuthority, studioLiveFenceOf, type StudioHumanAuthority, type StudioLiveReview, type StudioReviewBinding, type StudioReviewState, type StudioRoundItem } from "./review.ts";
 import {
  PLAN_ARTIFACT,
  StudioControllerRefused,
@@ -82,6 +83,7 @@ import {
 } from "./controller-core.ts";
 
 export { StudioControllerRefused, type StudioAddress, type StudioClockOptions, type StudioLeaseOptions } from "./controller-core.ts";
+export type { StudioBindingState } from "./contract.ts";
 
 /** The options of a gate action: the lease bounds, and the gate release whose slots the binding reads (L19, L20). */
 export type StudioGateLeaseOptions = StudioLeaseOptions & { readonly release: StudioGateRelease };
@@ -465,6 +467,7 @@ function gateRunReasons(view: StudioProductionView, evaluation: StudioEvaluation
  * pointer, while any action is outstanding, and while the gate may not run (gateRunReasons, and the binding).
  */
 export async function enqueueStudioGateAction(db: StateDatabase, address: StudioAddress, request: StudioGateRequest, options: StudioGateLeaseOptions): Promise<StudioGateEnqueued> {
+ const fence = await studioCommitFence(db, address);
  const production = await studioProduction(db, address);
  if (engineOf(production) === null) throw new StateConflict("intent is not started");
  assertActive(production);
@@ -509,6 +512,9 @@ export async function enqueueStudioGateAction(db: StateDatabase, address: Studio
   nextStatus: production.status === "awaiting_review" ? "awaiting_review" : "active",
   nextState: production.state,
   action: { id: actionId, kind: STUDIO_GATE_ACTION_KIND, paid: false, payload: asJson(payload) },
+  guard: async (tx) => {
+   if (!sameStudioCommitFence(await studioCommitFence(tx, address), fence)) throw new StateConflict("the artifacts or the reviews moved since the gate was admitted");
+  },
  });
  return { production: enqueued.production, action: enqueued.action, binding: bound.binding };
 }
@@ -649,13 +655,13 @@ export async function readStudioWorkflow(db: StateDatabase, address: StudioAddre
   else unavailableBindings[gate] = [...result.reasons];
  }
  const policies = studioGatePolicies(state.policy, "intent", "intent");
- const currency = [...state.artifacts.values()]
-  .filter((artifact) => hasGraphInputs(artifact.type))
-  .sort((a, b) => (a.artifactId < b.artifactId ? -1 : a.artifactId > b.artifactId ? 1 : 0))
-  .map((artifact) => studioArtifactCurrency(state, artifact.artifactId));
 
  const pointer = pointerOf(state);
  const view = await viewOf(db, address, state, production);
+ const currency = [...view.state.artifacts.values()]
+  .filter((artifact) => hasGraphInputs(artifact.type))
+  .sort((a, b) => (a.artifactId < b.artifactId ? -1 : a.artifactId > b.artifactId ? 1 : 0))
+  .map((artifact) => studioArtifactCurrency(view.state, artifact.artifactId));
  const attempts: Record<string, StudioShotAttempts> = {};
  const escalations: Record<string, StudioShotAttempts["escalation"]> = {};
  if (view.run !== null && view.evaluation !== null) {
@@ -733,31 +739,37 @@ function openingOf(input: StudioOpeningInput, production: Production) {
  * Review writes never move the production revision, the head or an action (L18).
  */
 export async function openStudioStillRound(db: StateDatabase, address: StudioAddress, input: StudioStillRoundInput, options: StudioClockOptions = {}): Promise<StudioReviewVersion> {
+ const artifactFence = await studioArtifactFence(db, address);
  const production = await studioProduction(db, address);
  const state = await loadStudioBindingState(db, address, input.release);
  const shotIds = [...new Set(input.shotIds)].sort();
  if (shotIds.length === 0) throw new StudioControllerRefused("a still round names at least one shot", ["no shot is named"]);
  const items = shotIds.map((shotId) => stillRoundItem(state, shotId));
- return openStudioReviewVersion(db, address, { stage: "still", round: items, binding: roundBinding(items), ...openingOf(input, production) }, options);
+ return openStudioReviewVersion(db, address, { stage: "still", round: items, binding: roundBinding(items), ...openingOf(input, production), artifactFence }, options);
 }
 
 /** Opens the cut review: one version over the production, bound to the cut lock gate (L20, L33). */
 export async function openStudioCutReview(db: StateDatabase, address: StudioAddress, input: StudioOpeningInput, options: StudioClockOptions = {}): Promise<StudioReviewVersion> {
+ const artifactFence = await studioArtifactFence(db, address);
  const production = await studioProduction(db, address);
  const state = await loadStudioBindingState(db, address, input.release);
+ const view = await readStudioProductionView(db, address, input.release);
+ const cutWaiting = view.evaluation?.units.find((unit) => unit.unit.id === CUT_UNIT.id)?.waiting.cut_lock;
+ if (cutWaiting !== undefined) throw new StudioControllerRefused("the cut review waits for the cut's prerequisites", [`cut_lock ${cutWaiting}`]);
  const gate = studioGateBinding(state, CUT_UNIT, "cut_lock");
  if (!gate.ok) throw new StudioControllerRefused("the cut review is not bound", gate.reasons);
- return openStudioReviewVersion(db, address, { stage: "cut", subject: { kind: "production" }, binding: gate.binding, ...openingOf(input, production) }, options);
+ return openStudioReviewVersion(db, address, { stage: "cut", subject: { kind: "production" }, binding: gate.binding, ...openingOf(input, production), artifactFence }, options);
 }
 
 /** Opens an intent review: the greenlight for board or plan, or the screening (L22). */
 export async function openStudioIntentReview(db: StateDatabase, address: StudioAddress, stage: StudioIntentReviewStage, input: StudioOpeningInput, options: StudioClockOptions = {}): Promise<StudioReviewVersion> {
+ const artifactFence = await studioArtifactFence(db, address);
  const production = await studioProduction(db, address);
  const state = await loadStudioBindingState(db, address, input.release);
  const gate: EngineGate = stage === "screening" ? "screening" : "greenlight";
  const bound = studioGateBinding(state, INTENT_UNIT, gate);
  if (!bound.ok) throw new StudioControllerRefused(`the ${stage} review is not bound`, bound.reasons);
- return openStudioReviewVersion(db, address, { stage, subject: { kind: "production" }, binding: bound.binding, ...openingOf(input, production) }, options);
+ return openStudioReviewVersion(db, address, { stage, subject: { kind: "production" }, binding: bound.binding, ...openingOf(input, production), artifactFence }, options);
 }
 
 /**
@@ -765,13 +777,14 @@ export async function openStudioIntentReview(db: StateDatabase, address: StudioA
  * the shot needs none. The binding is the escalation decision's over the shot's contract, stills and takes.
  */
 export async function openStudioEscalation(db: StateDatabase, address: StudioAddress, shotId: string, input: StudioOpeningInput, options: StudioClockOptions = {}): Promise<StudioReviewVersion> {
+ const artifactFence = await studioArtifactFence(db, address);
  const view = await readStudioProductionView(db, address, input.release);
  if (view.run === null) throw new StudioControllerRefused("the production has no run to escalate", ["intent is not started"]);
  const attempts = studioShotAttempts({ state: view.state, run: view.run, review: view.review, policy: view.state.policy, shotId });
  if (!attempts.escalation.required) throw new StudioControllerRefused(`shot ${shotId} needs no escalation`, [`its still and take budgets are not used up for ${shotId}`]);
  const bound = studioDecisionBinding(view.state, "escalation", { kind: "shot", shotId });
  if (!bound.ok) throw new StudioControllerRefused(`the escalation of ${shotId} is not bound`, bound.reasons);
- return openStudioReviewVersion(db, address, { stage: "escalation", subject: { kind: "shot", shotId }, binding: bound.binding, ...openingOf(input, view.production) }, options);
+ return openStudioReviewVersion(db, address, { stage: "escalation", subject: { kind: "shot", shotId }, binding: bound.binding, ...openingOf(input, view.production), artifactFence }, options);
 }
 
 /**
@@ -813,7 +826,7 @@ export async function readStudioLiveReviewBindings(db: StateDatabase, address: S
    const escalation = studioDecisionBinding(view.state, "escalation", record.version.subject);
    if (escalation.ok) bindings[studioSubjectKey("escalation", record.version.subject)] = escalation.binding;
   }
-  return { bindings, artifactFence: await studioLiveFence(db, address, view.state.policy.version) };
+  return { bindings, artifactFence: studioLiveFenceOf(before, view.state.policy.version) };
  }
  throw new StateConflict("the artifacts moved while the live review was read");
 }

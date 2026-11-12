@@ -142,6 +142,8 @@ export interface OpenStudioReviewInput {
  readonly viewingDigests: readonly string[];
  readonly workingDocumentsShown: readonly ArtifactRef[];
  readonly openedAtProductionRevision: number;
+ /** The artifact fence the items and bindings were computed under. The opening is refused, writing nothing, when the artifacts moved since (S8 decision 6). */
+ readonly artifactFence?: string;
 }
 
 /** What a person decides. Exactly one of decision, vector or outcome is given. */
@@ -317,6 +319,9 @@ export async function openStudioReviewVersion(db: StateDatabase, address: Studio
    refuse("invalid_payload", "openedAtProductionRevision is not a revision of this production");
   }
   const head: StudioReviewHead = (await readHead(tx, address)) ?? { format: STUDIO_REVIEW_HEAD_FORMAT, productionId: address.productionId, sequence: 0, nextVersion: 1, current: {} };
+  if (input.artifactFence !== undefined && (await studioArtifactFence(tx, address)) !== input.artifactFence) {
+   throw new StateConflict("the artifacts moved since the review's items and bindings were computed");
+  }
   const policy = await policyAt(tx, address, production);
   const number = head.nextVersion;
   const candidate = {
@@ -581,7 +586,12 @@ export async function recordStudioDecision(db: StateDatabase, address: StudioAdd
  * computes it beside the bindings, and recordStudioDecision recomputes it inside its transaction (decision 8).
  */
 export async function studioLiveFence(reader: StudioReader, address: StudioAddress, policyVersion: number): Promise<string> {
- return studioDigest({ artifacts: await studioArtifactFence(reader, address), policyVersion });
+ return studioLiveFenceOf(await studioArtifactFence(reader, address), policyVersion);
+}
+
+/** The live fence from an artifact fence already read, and the policy version it was read under (decision 2). Pure. */
+export function studioLiveFenceOf(artifacts: string, policyVersion: number): string {
+ return studioDigest({ artifacts, policyVersion });
 }
 
 /** The review records of a production, read through any reader. Versions are read by number up to the head's next. */

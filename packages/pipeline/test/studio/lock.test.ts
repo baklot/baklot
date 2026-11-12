@@ -1,3 +1,4 @@
+import { interposed } from "./fixtures/produce-production.ts";
 import { describe, expect, test } from "bun:test";
 import type { ArtifactRef, EngineGate } from "../../../core/src/studio/common.ts";
 import type { StudioGateRelease } from "../../../core/src/studio/gate-release.ts";
@@ -169,7 +170,7 @@ async function writeTake(db: StateDatabase, shotId: string, release: StudioGateR
 }
 
 /** Drives every shot to an approved still, a current take that passed technical and review, and an accepted take. */
-async function passShots(db: StateDatabase, release: StudioGateRelease): Promise<void> {
+async function passShots(db: StateDatabase, release: StudioGateRelease, skipReviewOf?: string): Promise<void> {
   for (const shotId of F3_SHOT_IDS) await writeStill(db, shotId, release);
   for (const shotId of F3_SHOT_IDS) await pass(db, shotUnit(shotId), "still", "instrument", release);
   const round = await openStudioStillRound(db, ADDRESS, { ...opening(release), shotIds: F3_SHOT_IDS }, OPTIONS);
@@ -177,7 +178,7 @@ async function passShots(db: StateDatabase, release: StudioGateRelease): Promise
   for (const shotId of F3_SHOT_IDS) await writeTake(db, shotId, release);
   for (const shotId of F3_SHOT_IDS) {
     await pass(db, shotUnit(shotId), "technical", "instrument", release);
-    await pass(db, shotUnit(shotId), "review", "agent", release);
+    if (shotId !== skipReviewOf) await pass(db, shotUnit(shotId), "review", "agent", release);
   }
 }
 
@@ -202,6 +203,7 @@ async function passProduce(db: StateDatabase, release: StudioGateRelease): Promi
   await passShots(db, release);
   await pass(db, AUDIO_UNIT, "technical", "instrument", release);
   await pass(db, AUDIO_UNIT, "review", "agent", release);
+  await resolveStudioUnits(db, ADDRESS, { ...OPTIONS, release });
   await writeEditorial(db, release);
   const cut = await openStudioCutReview(db, ADDRESS, opening(release), OPTIONS);
   await decide(db, cut.version, APPROVER, { decision: { value: "approve" } });
@@ -346,7 +348,7 @@ describe("lock", () => {
     await passIntent(db, release);
     await lockStudioIntent(db, ADDRESS, { ...OPTIONS, release });
     await passProduce(db, release);
-    expect([...(await resolveStudioUnits(db, ADDRESS, { ...OPTIONS, release })).units].sort()).toEqual(["audio", "cut", "shot/SH01", "shot/SH02", "shot/SH03", "shot/SH04"]);
+    expect([...(await resolveStudioUnits(db, ADDRESS, { ...OPTIONS, release })).units].sort()).toEqual(["cut"]);
     const before = await productionOf(db);
 
     const locked = await lockStudioProduce(db, ADDRESS, { ...OPTIONS, release });
@@ -400,5 +402,149 @@ describe("lock", () => {
     const produce = view.graph!.stations.find((station) => station.id === "produce")!.units;
     expect(produce.find((unit) => unit.id === "audio")!.status).toBe("passed");
     expect(produce.find((unit) => unit.id === "shot/SH05")!.status).toBe("pending");
+  });
+});
+
+/** Trims the first take of the timeline: a new timeline revision whose edit decision is no longer current until rederived. */
+async function trimTake(db: StateDatabase): Promise<void> {
+  const timeline = (await loadStudioBindingState(db, ADDRESS, null)).artifacts.get("timeline")!;
+  const content = structuredClone(timeline.content as Record<string, Json>);
+  const items = content["items"] as Array<Record<string, Json>>;
+  items[1]!["outFrame"] = 40;
+  await writeStudioArtifact(db, { ...ADDRESS, artifactId: "timeline", type: "timeline", baseRevision: timeline.revision, content, author: OWNER, origin: "human_edit", summary: "Trims the first take" }, { clock });
+}
+
+describe("lock: fences, the cut's prerequisites and the produce re-lock (S8 decisions 1, 3, 5, 7, 8)", () => {
+  test("a still round opened between a produce lock's evaluation and its commit refuses the lock, and the production stays where it was", async () => {
+    const inner = new MemoryStateDatabase();
+    const release = await seedReviewable(inner);
+    await passIntent(inner, release);
+    await lockStudioIntent(inner, ADDRESS, { ...OPTIONS, release });
+    await passProduce(inner, release);
+    await resolveStudioUnits(inner, ADDRESS, { ...OPTIONS, release });
+    const before = await productionOf(inner);
+    const hooked = interposed(inner);
+    hooked.arm(async () => {
+      await openStudioStillRound(inner, ADDRESS, { ...opening(release), shotIds: ["SH02"] }, OPTIONS);
+    });
+    await expect(lockStudioProduce(hooked.db, ADDRESS, { ...OPTIONS, release })).rejects.toBeInstanceOf(StateConflict);
+    expect((await productionOf(inner)).revision).toBe(before.revision);
+  });
+
+  test("an artifact written between a produce lock's evaluation and its commit refuses the lock", async () => {
+    const inner = new MemoryStateDatabase();
+    const release = await seedReviewable(inner);
+    await passIntent(inner, release);
+    await lockStudioIntent(inner, ADDRESS, { ...OPTIONS, release });
+    await passProduce(inner, release);
+    await resolveStudioUnits(inner, ADDRESS, { ...OPTIONS, release });
+    const before = await productionOf(inner);
+    const brief = (await loadStudioBindingState(inner, ADDRESS, release)).artifacts.get("brief")!;
+    const hooked = interposed(inner);
+    hooked.arm(async () => {
+      await writeStudioArtifact(inner, { ...ADDRESS, artifactId: "brief", type: "brief", baseRevision: brief.revision, content: { ...(brief.content as Record<string, Json>), purpose: "Edited while the lock was evaluated." }, author: OWNER, origin: "human_edit", summary: "Edits the brief mid-lock" }, { clock });
+    });
+    await expect(lockStudioProduce(hooked.db, ADDRESS, { ...OPTIONS, release })).rejects.toBeInstanceOf(StateConflict);
+    expect((await productionOf(inner)).revision).toBe(before.revision);
+  });
+
+  test("cut_lock waits on the audio that has not passed, and the cut review is refused", async () => {
+    const db = new MemoryStateDatabase();
+    const release = await seedReviewable(db);
+    await passIntent(db, release);
+    await lockStudioIntent(db, ADDRESS, { ...OPTIONS, release });
+    await passShots(db, release);
+    await resolveStudioUnits(db, ADDRESS, { ...OPTIONS, release });
+    await writeEditorial(db, release);
+
+    const review = await openStudioCutReview(db, ADDRESS, opening(release), OPTIONS).then(() => null, (error: unknown) => error);
+    expect(review).toBeInstanceOf(StudioControllerRefused);
+    expect((review as StudioControllerRefused).reasons.join(" ")).toContain("upstream_not_passed: audio is pending");
+    const enqueue = await enqueueStudioGateAction(db, ADDRESS, { unit: CUT_UNIT, gate: "cut_lock", authority: "instrument" }, { ...OPTIONS, release }).then(() => null, (error: unknown) => error);
+    expect(enqueue).toBeInstanceOf(StudioControllerRefused);
+    expect((enqueue as StudioControllerRefused).reasons).toContain("cut_lock on cut waits: upstream_not_passed: audio is pending");
+    expect(await db.listActions(hostedAccountKey(ACCOUNT), PRODUCTION)).toEqual([]);
+  });
+
+  test("cut_lock waits on a shot that has not passed, and the cut review is refused naming that shot", async () => {
+    const db = new MemoryStateDatabase();
+    const release = await seedReviewable(db);
+    await passIntent(db, release);
+    await lockStudioIntent(db, ADDRESS, { ...OPTIONS, release });
+    await passShots(db, release, "SH03");
+    await resolveStudioUnits(db, ADDRESS, { ...OPTIONS, release });
+    const review = await openStudioCutReview(db, ADDRESS, opening(release), OPTIONS).then(() => null, (error: unknown) => error);
+    expect(review).toBeInstanceOf(StudioControllerRefused);
+    expect((review as StudioControllerRefused).reasons.join(" ")).toContain("upstream_not_passed: shot/SH03 is ");
+  });
+
+  test("a changed cut manifest locks produce again, writing a second manifest and bumping the revision once; the same manifest is a duplicate", async () => {
+    const db = new MemoryStateDatabase();
+    const release = await seedReviewable(db);
+    await passIntent(db, release);
+    await lockStudioIntent(db, ADDRESS, { ...OPTIONS, release });
+    await passProduce(db, release);
+    await resolveStudioUnits(db, ADDRESS, { ...OPTIONS, release });
+    await lockStudioProduce(db, ADDRESS, { ...OPTIONS, release });
+
+    await trimTake(db);
+    expect((await rederiveStudioEditDecision(db, ADDRESS, OPTIONS)).changed).toBe(true);
+    const cut = await openStudioCutReview(db, ADDRESS, opening(release), OPTIONS);
+    await decide(db, cut.version, APPROVER, { decision: { value: "approve" } });
+    await pass(db, CUT_UNIT, "cut_lock", "instrument", release);
+    await pass(db, CUT_UNIT, "assembly", "instrument", release);
+    await pass(db, CUT_UNIT, "assembly", "agent", release);
+    await resolveStudioUnits(db, ADDRESS, { ...OPTIONS, release });
+    const before = await productionOf(db);
+
+    const relocked = await lockStudioProduce(db, ADDRESS, { ...OPTIONS, release });
+    expect(relocked.production.revision).toBe(before.revision + 1);
+    const locks = (await loadHistory(db, studioProductionScope(ACCOUNT, PRODUCTION), relocked.head)).filter((entry) => entry.kind === "studio.lock" && (entry.payload as { station?: unknown }).station === "produce");
+    expect(locks).toHaveLength(2);
+    expect((locks[0]!.payload as { manifest: { editDecisionDigest: string } }).manifest.editDecisionDigest).not.toBe((locks[1]!.payload as { manifest: { editDecisionDigest: string } }).manifest.editDecisionDigest);
+
+    await expect(lockStudioProduce(db, ADDRESS, { ...OPTIONS, release })).rejects.toBeInstanceOf(StateConflict);
+  });
+
+  test("cut_lock is refused on a stale existing edit decision, naming that it is not current", async () => {
+    const db = new MemoryStateDatabase();
+    const release = await seedReviewable(db);
+    await passIntent(db, release);
+    await lockStudioIntent(db, ADDRESS, { ...OPTIONS, release });
+    await passProduce(db, release);
+    await resolveStudioUnits(db, ADDRESS, { ...OPTIONS, release });
+    await trimTake(db);
+    const refused = await enqueueStudioGateAction(db, ADDRESS, { unit: CUT_UNIT, gate: "cut_lock", authority: "instrument" }, { ...OPTIONS, release }).then(() => null, (error: unknown) => error);
+    expect(refused).toBeInstanceOf(StudioControllerRefused);
+    expect((refused as StudioControllerRefused).reasons.some((reason) => reason.startsWith("the edit decision is not current"))).toBe(true);
+  });
+
+  test("a shot's still and take evidence stays current across a plan change that does not touch it", async () => {
+    const db = new MemoryStateDatabase();
+    const release = await seedReviewable(db);
+    await passIntent(db, release);
+    await lockStudioIntent(db, ADDRESS, { ...OPTIONS, release });
+    await passShots(db, release);
+
+    const source = (await loadStudioBindingState(db, ADDRESS, release)).artifacts.get("shot-contract/SH04")!;
+    await writeStudioArtifact(db, { ...ADDRESS, artifactId: "shot-contract/SH05", type: "shot-contract", baseRevision: null, content: { ...(source.content as Record<string, Json>), id: "SH05" }, author: OWNER, origin: "human_edit", summary: "Adds SH05" }, { clock });
+    expect(await recompileStudioPlan(db, ADDRESS, { clock })).toMatchObject({ changed: true, failures: [] });
+    await replanStudioProduction(db, ADDRESS, { clock });
+
+    const view = await readStudioWorkflow(db, ADDRESS, { release });
+    const sh02 = view.graph!.stations.find((station) => station.id === "produce")!.units.find((unit) => unit.id === "shot/SH02")!;
+    expect(sh02.gates.find((gate) => gate.id === "still")!.status).toBe("passed");
+    expect(sh02.gates.find((gate) => gate.id === "technical")!.status).toBe("passed");
+  });
+
+  test("a take accepted under its approval reads current in the workflow view, as the qualifiers do", async () => {
+    const db = new MemoryStateDatabase();
+    const release = await seedReviewable(db);
+    await passIntent(db, release);
+    await lockStudioIntent(db, ADDRESS, { ...OPTIONS, release });
+    await passShots(db, release);
+    const view = await readStudioWorkflow(db, ADDRESS, { release });
+    expect(view.qualified.get("accepted")?.get("shot/SH02")).toMatchObject({ artifactId: "take/SH02/1" });
+    expect(view.currency.find((entry) => entry.artifactId === "take/SH02/1")).toMatchObject({ current: true });
   });
 });

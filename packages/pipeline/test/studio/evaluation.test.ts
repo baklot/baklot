@@ -427,7 +427,7 @@ describe("@locked and the cut lock (L20, L32)", () => {
 
     const decided = stateOf(DOCUMENTS, [mediaSnapshot("edit-decision", "edit-decision")], {});
     const human = humanOf([approval(decided, "cut", "cut_lock", "cut")], [passed(decided, "cut", "cut_lock", "instrument")]);
-    const locked = evaluate(decided, runOf({ cut: { cut_lock: "pass" } }), human);
+    const locked = evaluate(decided, cutOnlyRun({ cut: { cut_lock: "pass" } }), human);
     expect(gateOf(locked.graph, "cut", "cut_lock").status).toBe("passed");
     expect(entryOf(locked, "locked", "cut")).toEqual(approvedOf(decided, "edit-decision"));
     expect(studioArtifactInputDigest({ ...decided, qualified: locked.qualified }, "master/film-picture").ok).toBe(true);
@@ -457,3 +457,72 @@ describe("instrument evidence persisted in the run counts for the gates it judge
     expect(entryOf(withRunEvidence, "approved", "shot/f1-s2")).toEqual(approvedOf(state, STILL));
   });
 });
+
+/**
+ * A run whose only produce unit is the cut. A cut waits on its shots and audio (S8 decision 3), so a test of the cut alone
+ * takes them out of the run.
+ */
+function cutOnlyRun(statuses: Readonly<Record<string, Readonly<Record<string, RunGateStatus>>>>): BacklotRunState {
+  const run = runOf(statuses);
+  return { ...run, stations: run.stations.map((station) => (station.slug === "produce" ? { ...station, units: station.units.filter((unit) => unit.id === "cut") } : station)) };
+}
+
+describe("the cut's prerequisites and the gates of an accepted take (S3 #2, #6; S8 decision 3)", () => {
+  test("cut_lock waits on the first shot that has not passed, and passes once the cut is the only unit", () => {
+    const decided = stateOf(DOCUMENTS, [mediaSnapshot("edit-decision", "edit-decision")], {});
+    const human = humanOf([approval(decided, "cut", "cut_lock", "cut")], [passed(decided, "cut", "cut_lock", "instrument")]);
+
+    const held = evaluate(decided, runOf({ cut: { cut_lock: "pass" } }), human);
+    expect(gateOf(held.graph, "cut", "cut_lock").status).toBe("pending");
+    expect(gateOf(held.graph, "cut", "cut_lock").reason).toContain("upstream_not_passed: shot/f1-s1 is ");
+    expect(entryOf(held, "locked", "cut")).toEqual({ unavailable: "@locked for cut: cut_lock is pending, not passed" });
+
+    const alone = evaluate(decided, cutOnlyRun({ cut: { cut_lock: "pass" } }), human);
+    expect(gateOf(alone.graph, "cut", "cut_lock").status).toBe("passed");
+  });
+
+  test("@locked is unavailable with a current edit decision and passing instrument evidence, when no human cut decision exists", () => {
+    const decided = stateOf(DOCUMENTS, [mediaSnapshot("edit-decision", "edit-decision")], {});
+    const result = evaluate(decided, cutOnlyRun({ cut: { cut_lock: "pass" } }), NO_HUMAN, [passed(decided, "cut", "cut_lock", "instrument")]);
+    expect(gateOf(result.graph, "cut", "cut_lock").status).toBe("waiting_human");
+    expect(entryOf(result, "locked", "cut")).toEqual({ unavailable: "@locked for cut: cut_lock is waiting_human, not passed" });
+  });
+
+  test("@accepted is unavailable when the still has no instrument evidence: the take is not current under an approval that is not in force", () => {
+    const { state, approved } = takeStateFor();
+    const stillApproval = approval(state, "shot/f1-s2", "still", "still");
+    const run = runOf({ "shot/f1-s2": { still: "pass", technical: "pass", review: "pass" } });
+    const result = evaluate(state, run, humanOf([stillApproval], [passed(state, "shot/f1-s2", "technical", "instrument", approved)]));
+    expect(entryOf(result, "accepted", "shot/f1-s2")).toEqual({ unavailable: "@accepted for shot/f1-s2: candidate_stale: take/f1-s2/1" });
+  });
+
+  test("@accepted is unavailable when technical has no instrument evidence, even with the still and review passed", () => {
+    const { state, approved } = takeStateFor();
+    const stillApproval = approval(state, "shot/f1-s2", "still", "still");
+    const run = runOf({ "shot/f1-s2": { still: "pass", technical: "pass", review: "pass" } });
+    const result = evaluate(state, run, humanOf([stillApproval], [passed(state, "shot/f1-s2", "still", "instrument"), passed(state, "shot/f1-s2", "review", "agent", approved)]));
+    expect(entryOf(result, "accepted", "shot/f1-s2")).toEqual({ unavailable: "@accepted for shot/f1-s2: technical is held, not passed" });
+  });
+
+  test("@accepted is unavailable when the candidate take is stale, though every gate passed on it", () => {
+    const stills = stateOf(DOCUMENTS, [still("f1-s2", 1)], {});
+    const approved: Approved = { "shot/f1-s2": approvedOf(stills, STILL) };
+    const base = stateOf(DOCUMENTS, [still("f1-s2", 1), take("f1-s2", 1)], approved);
+    const stale = passState([...DOCUMENTS, base.artifacts.get(STILL)!, { ...base.artifacts.get("take/f1-s2/1")!, inputDigest: studioDigest({ older: true }) }]);
+    const stillApproval = approval(stale, "shot/f1-s2", "still", "still");
+    const run = runOf({ "shot/f1-s2": { still: "pass", technical: "pass", review: "pass" } });
+    const result = evaluate(stale, run, humanOf([stillApproval], [
+      passed(stale, "shot/f1-s2", "still", "instrument"),
+      passed(stale, "shot/f1-s2", "technical", "instrument", approved),
+      passed(stale, "shot/f1-s2", "review", "agent", approved),
+    ]));
+    expect(entryOf(result, "accepted", "shot/f1-s2")).toEqual({ unavailable: "@accepted for shot/f1-s2: candidate_stale: take/f1-s2/1" });
+  });
+});
+
+/** A state whose still of f1-s2 is approved, with no takes: the base the accepted tests above build on. */
+function takeStateFor(): { state: StudioBindingState; approved: Approved } {
+  const stills = stateOf(DOCUMENTS, [still("f1-s2", 1)], {});
+  const approved: Approved = { "shot/f1-s2": approvedOf(stills, STILL) };
+  return { state: stateOf(DOCUMENTS, [still("f1-s2", 1), take("f1-s2", 1)], approved), approved };
+}
