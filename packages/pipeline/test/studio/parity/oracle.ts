@@ -178,6 +178,12 @@ function declareGateInto(ctx: Ctx, unitKind: string, gate: string, params: Reado
   for (const { index } of gateRecordsOf(ctx.input, unitKind, gate)) {
     for (const slot of POLICY_SLOTS) put(ctx.acc, slot.name, slot.pointers.map((pointer) => ({ artifact: "policy", pointer: `/gates/${index}${pointer}` })));
   }
+  // The assembly gate waits on cut_lock having passed (02 section 5.2, 03 section 1.2): it declares the cut_lock gate, its
+  // record's approval fields and, where a human approves, the owner membership the review reads.
+  if (unitKind === "cut" && gate === "assembly") {
+    declareGateInto(ctx, "cut", "cut_lock", {});
+    declareApprovalsInto(ctx, "cut", "cut_lock", "cut-lock:owner");
+  }
   ctx.stack.pop();
 }
 
@@ -204,6 +210,58 @@ function ownerEntries(policy: unknown): Entry[] {
   const owner = owners.find((item) => item.production) ?? owners[0];
   if (owner === undefined) return [];
   return OWNER_POINTERS.map((pointer) => ({ artifact: "policy", pointer: `/memberships/${owner.index}${pointer}` }));
+}
+
+/** The audio media the audio unit's live outputs read (03 section 1.2): voice takes, score takes and sound beds. */
+const AUDIO_MEDIA_TYPES: readonly string[] = ["voice-take", "score-take", "sound"];
+
+/**
+ * A gate's approval fields (DISPATCH section 7, S9): each resolving record's authorities always, and its approval count and
+ * stage when a human can approve, with the owner membership the review reads. The owner entries go under `ownerName`.
+ */
+function declareApprovalsInto(ctx: Ctx, unitKind: string, gate: string, ownerName: string): void {
+  for (const { index, human } of gateRecordsOf(ctx.input, unitKind, gate)) {
+    const pointers = human ? [...APPROVAL_POINTERS, ...HUMAN_APPROVAL_POINTERS] : APPROVAL_POINTERS;
+    put(ctx.acc, `policy:approval:${unitKind}/${gate}`, pointers.map((pointer) => ({ artifact: "policy", pointer: `/gates/${index}${pointer}` })));
+    if (human) put(ctx.acc, ownerName, ownerEntries(ctx.input.policy));
+  }
+}
+
+/** The gates a unit kind carries, as the graph's evidence nodes name them (no duplicates, in graph order). */
+function unitGatesOf(input: OracleInput, unitKind: string): string[] {
+  return [...new Set(input.graph.evidence.filter((node) => node.unitKind === unitKind).map((node) => node.gate))];
+}
+
+/**
+ * The cut prerequisite (03 section 1.2 and section 10a; DISPATCH section 8, S8 decision 3). The cut waits for every shot unit
+ * and for audio: a unit reads passed only with its gates passed and its outputs at the live resolve. A produce unit exists
+ * only once intent has locked (the stations are ordered), so the intent unit is read the same way. This is a wait on the
+ * lock, not an input of the cut_lock binding: the graph binds cut_lock to edit-decision, timeline and sound-edit alone, and
+ * voids its decision on edit-decision alone. So the prerequisite is declared under the qualifier the wait gates, `locked`,
+ * which every master and the assembly gate read. For each shot: its gates with their approval fields, and its accepted
+ * digest (its output). For audio: its gates with their approval fields, and the audio media digests (its output). For
+ * intent: its gates with their approval fields, and the production plan, board and animatic digests (its outputs).
+ */
+function declareCutPrerequisiteInto(ctx: Ctx): void {
+  const owner = "cut-prerequisite:owner";
+  for (const shotId of shotIdsOf(ctx.input, "shot-contract")) {
+    for (const gate of unitGatesOf(ctx.input, "shot")) {
+      declareGateInto(ctx, "shot", gate, { shotId });
+      declareApprovalsInto(ctx, "shot", gate, owner);
+    }
+    declareSelectorInto(ctx, `take/${shotId}@accepted`, {}, false);
+  }
+  for (const gate of unitGatesOf(ctx.input, "audio")) {
+    declareGateInto(ctx, "audio", gate, {});
+    declareApprovalsInto(ctx, "audio", gate, owner);
+  }
+  put(ctx.acc, "cut-prerequisite:audio-outputs", ctx.input.artifacts.filter((artifact) => AUDIO_MEDIA_TYPES.includes(artifact.type)).map((artifact) => ({ artifact: artifact.artifactId, pointer: "/digest" })));
+  for (const gate of unitGatesOf(ctx.input, "intent")) {
+    declareGateInto(ctx, "intent", gate, {});
+    declareApprovalsInto(ctx, "intent", gate, owner);
+  }
+  const intentOutputs = ["production-plan", "board", "animatic"].filter((artifactId) => ctx.input.artifacts.some((artifact) => artifact.artifactId === artifactId));
+  put(ctx.acc, "cut-prerequisite:intent-outputs", intentOutputs.map((artifactId) => ({ artifact: artifactId, pointer: "/digest" })));
 }
 
 /**
@@ -318,6 +376,7 @@ function declareQualifiedInto(ctx: Ctx, name: string, base: string, qualifier: s
   const bareShot = base === entryType && rule.unitKind === "shot";
   const shotIds: (string | null)[] = base === entryType ? (bareShot ? shotIdsOf(ctx.input, entryType) : [null]) : [shotOf(base, entryType)];
   if (shotIds.length === 0) put(ctx.acc, name, []);
+  if (qualifier === "locked") declareCutPrerequisiteInto(ctx);
   for (const shotId of shotIds) {
     const unitParams: Readonly<Record<string, string>> = shotId === null ? {} : { shotId };
     const candidate = candidateOf(ctx.input, entryType, shotId);
@@ -329,13 +388,7 @@ function declareQualifiedInto(ctx: Ctx, name: string, base: string, qualifier: s
     put(ctx.acc, name, [{ artifact: candidate, pointer: node.form === "media" ? "/digest" : "" }]);
     declareArtifactInto(ctx, candidate);
     for (const gate of rule.gates) declareGateInto(ctx, rule.unitKind, gate, unitParams);
-    for (const gate of rule.gates) {
-      for (const { index, human } of gateRecordsOf(ctx.input, rule.unitKind, gate)) {
-        const pointers = human ? [...APPROVAL_POINTERS, ...HUMAN_APPROVAL_POINTERS] : APPROVAL_POINTERS;
-        put(ctx.acc, `policy:approval:${rule.unitKind}/${gate}`, pointers.map((pointer) => ({ artifact: "policy", pointer: `/gates/${index}${pointer}` })));
-        if (human) put(ctx.acc, name, ownerEntries(ctx.input.policy));
-      }
-    }
+    for (const gate of rule.gates) declareApprovalsInto(ctx, rule.unitKind, gate, name);
   }
 }
 
