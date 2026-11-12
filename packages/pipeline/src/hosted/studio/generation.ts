@@ -1,0 +1,523 @@
+/**
+ * Generation and transform actions (Phase C3 and C4 slice S7; DISPATCH.md L29, L30, L36, L37).
+ *
+ * A still or a take is a `studio.generate` action. Enqueue decides everything from the evaluated state (the intent has
+ * passed, the shot's still gate has not, a take has an approved still, the attempt budget and any escalation allow it, and a
+ * new attempt is due) and then writes the action and its payload. Nothing else moves. Execution holds the action's lease and
+ * admits a generation through `OperationRepository.beginOperation` under the studio authority, dispatches it through the
+ * injected transport, stores the bytes as an owned artifact, writes the revision and finishes the action with one fenced
+ * commit that appends the attempt to the run.
+ *
+ * A transform (a composite, excerpt or capture still or take) has no selection, no operation and no reservation: an injected
+ * renderer makes its bytes and the finish is the same commit. Artifact revisions and operations never touch the production
+ * revision or the controller head (L18); the finish moves both once, through `commitStudioTransition`.
+ */
+import type { ArtifactRef, ChangeOrigin, Principal } from "../../../../core/src/studio/common.ts";
+import type { ProductionPlanShotV3 } from "../../../../core/src/production-plan-v3.ts";
+import type { ArtifactStore } from "../../../../core/src/ports.ts";
+import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
+import { getDefaultPipelineSpec } from "../../gates.ts";
+import { createOwnedArtifactStore } from "../artifact-registry-v2.ts";
+import { hostedActionPath, ProductionRepository, StateConflict, type Action, type Lease, type Production, type StateDatabase } from "../production-state.ts";
+import { loadStudioBindingState } from "./controller.ts";
+import { loadProviderCatalog } from "../provider-catalog.ts";
+import { hostedActionId } from "../controller.ts";
+import { currentHostedOperationId, emptyActionOperationIndex, hostedActionOperationIndexPath, nextStudioAdmissionOrdinal, operationInputDigest, OperationRepository, type ProviderOperation } from "../operation-state.ts";
+import { readStudioArtifact, writeStudioArtifact, type StudioGenerator } from "./artifact-store.ts";
+import { createStudioOperationAuthority, StudioAdmissionHeld, type PreparedStudioAdmission, type StudioAdmissionContext } from "./admission.ts";
+import { studioShotAttempts } from "./attempts.ts";
+import {
+ assertActive,
+ asJson,
+ commitStudioTransition,
+ iso,
+ loadStudioRun,
+ outstandingStudioActions,
+ PLAN_ARTIFACT,
+ readStudioHead,
+ readStudioPlanPointer,
+ studioProduction,
+ StudioControllerRefused,
+ type StudioAddress,
+} from "./controller-core.ts";
+import {
+ INTENT_UNIT,
+ shotUnit,
+ studioDigest,
+ type StudioAttempt,
+ type StudioBindingState,
+ type StudioControllerHead,
+ type StudioGenerateActionPayload,
+ type StudioGenerationRequest,
+ type StudioMediaTransport,
+ type StudioQuoteSource,
+ type StudioRunValue,
+ type StudioSendResult,
+ type StudioStillRenderer,
+} from "./contract.ts";
+import { evaluateStudio, studioCandidate, type StudioEvaluation } from "./evaluation.ts";
+import { studioArtifactInputDigest, studioGateBinding } from "./graph.ts";
+import { STUDIO_GENERATE_ACTION_FORMAT, STUDIO_GENERATE_ACTION_KIND } from "./kind.ts";
+import { loadStudioReviewState, studioHumanAuthority, type StudioReviewState } from "./review.ts";
+
+export interface StudioGenerationTarget {
+ readonly shotId: string;
+ readonly artifact: "shot-still" | "take";
+}
+
+export interface StudioGenerationEnqueueOptions {
+ /** The gate release the process runs (L20). Gate bindings and the approved qualifier read it. */
+ readonly release: StudioGateRelease;
+ readonly clock?: () => number;
+}
+
+export interface StudioGenerationEnqueued {
+ readonly actionId: string;
+ readonly payload: StudioGenerateActionPayload;
+ readonly production: Production;
+}
+
+/** What execution needs from the process. The release is the one enqueue read. */
+export interface StudioGenerationRuntime {
+ readonly release: StudioGateRelease;
+ readonly transport: StudioMediaTransport;
+ readonly quotes: StudioQuoteSource;
+ readonly renderer: StudioStillRenderer;
+ readonly artifacts: ArtifactStore;
+ readonly maxClockSkewMs: number;
+ readonly clock?: () => number;
+}
+
+/** The claim the caller holds: the lease its claim issued, and the production revision the claim read. */
+export interface StudioGenerationClaim {
+ readonly lease: Lease;
+ readonly expectedRevision: number;
+}
+
+export type StudioGenerationOutcome =
+ | { readonly outcome: "result"; readonly artifactId: string; readonly revision: number; readonly digest: string; readonly operationId: string | null }
+ | { readonly outcome: "failed"; readonly reason: string; readonly operationId: string | null }
+ | { readonly outcome: "not_submitted"; readonly operationId: string | null }
+ | { readonly outcome: "held"; readonly reason: string; readonly detail: string };
+
+export interface StudioGenerationFinished {
+ readonly production: Production;
+ readonly outcome: StudioGenerationOutcome;
+}
+
+/** The evaluated state of a studio production, read outside any transaction. */
+export interface StudioGenerationContext {
+ readonly production: Production;
+ readonly head: StudioControllerHead;
+ /** The binding state with its qualified table from the evaluation. */
+ readonly state: StudioBindingState;
+ readonly run: StudioRunValue;
+ readonly review: StudioReviewState;
+ readonly evaluation: StudioEvaluation;
+}
+
+/** A begun generation: its reserved operation and the admission the transport prepared. */
+export interface StudioBegun {
+ readonly operation: ProviderOperation;
+ readonly prepared: PreparedStudioAdmission;
+}
+
+const SYSTEM: Principal = { kind: "system", component: "studio.generate" };
+
+function refuse(message: string, reasons: readonly string[] = []): never {
+ throw new StudioControllerRefused(message, reasons);
+}
+
+/**
+ * The evaluated state of a studio production: the binding state with the qualified table the evaluation resolves, the run,
+ * the review records and the evaluation itself. Pure over the reads it makes.
+ */
+export async function loadStudioGenerationContext(db: StateDatabase, address: StudioAddress, release: StudioGateRelease): Promise<StudioGenerationContext> {
+ const production = await studioProduction(db, address);
+ const head = await readStudioHead(db, address);
+ if (head === null) refuse("the production has no controller head");
+ const loaded = await loadStudioBindingState(db, address, release);
+ const run = await loadStudioRun(db, address, head);
+ const review = await loadStudioReviewState(db, address);
+ const human = studioHumanAuthority(review, loaded.policy, production);
+ const evaluation = evaluateStudio({ state: loaded, run, human, policy: loaded.policy, pipeline: getDefaultPipelineSpec(), productionId: address.productionId });
+ return { production, head, state: { ...loaded, qualified: evaluation.qualified }, run, review, evaluation };
+}
+
+function planShotOf(state: StudioBindingState, shotId: string): ProductionPlanShotV3 {
+ if (!state.plan.ok) refuse("the production plan does not compile", state.plan.failures.map((failure) => `${failure.field}: ${failure.reason}`));
+ const shot = state.plan.plan.shots.find((item) => item.id === shotId);
+ if (shot === undefined) refuse(`the plan has no shot ${shotId}`, [shotId]);
+ return shot;
+}
+
+/** Intent has passed: its gates pass on the graph, and its lock wrote the pass loop and outputs (L34). */
+function intentPassed(run: StudioRunValue, evaluation: StudioEvaluation): boolean {
+ const station = run.run.stations.find((item) => item.slug === "intent");
+ const unit = station?.units.find((item) => item.id === INTENT_UNIT.id);
+ const view = evaluation.graph.stations.find((item) => item.id === "intent")?.units.find((item) => item.id === INTENT_UNIT.id);
+ if (station === undefined || unit === undefined || view === undefined) return false;
+ const beats = unit.beats.map((beat) => beat.kind).join(",");
+ return station.status === "locked" && station.lockedAt !== null && unit.outputs.length > 0 && beats === "make,challenge,resolve" && view.gates.length > 0 && view.gates.every((gate) => gate.status === "passed");
+}
+
+function gatePassed(evaluation: StudioEvaluation, unitId: string, gate: string): boolean {
+ for (const station of evaluation.graph.stations) {
+  const unit = station.units.find((item) => item.id === unitId);
+  if (unit !== undefined) return unit.gates.find((item) => item.id === gate)?.status === "passed";
+ }
+ return false;
+}
+
+function runHasUnit(run: StudioRunValue, unitId: string): boolean {
+ return run.run.stations.some((station) => station.units.some((unit) => unit.id === unitId));
+}
+
+/** The attempt number of a new attempt: one past every counted attempt and every stored revision of the kind (L19). */
+function nextAttemptNumber(state: StudioBindingState, run: StudioRunValue, kind: "still" | "take", shotId: string): number {
+ const unitId = shotUnit(shotId).id;
+ const prefix = kind === "still" ? `shot-still/${shotId}/` : `take/${shotId}/`;
+ let highest = 0;
+ for (const artifact of state.artifacts.values()) {
+  if (!artifact.artifactId.startsWith(prefix)) continue;
+  const n = artifact.artifactId.slice(prefix.length);
+  if (/^[1-9][0-9]*$/.test(n)) highest = Math.max(highest, Number(n));
+ }
+ // A not_submitted attempt never counted, so its number is reused: the re-admission advances the ordinal instead (R3).
+ for (const attempt of run.attempts ?? []) {
+  if (attempt.unitId === unitId && attempt.kind === kind && attempt.outcome !== "not_submitted") highest = Math.max(highest, attempt.n);
+ }
+ return highest + 1;
+}
+
+/**
+ * A still is rejected when a round judged its current still gate and holds a reject on the shot. A round item's `stillDigest`
+ * is the digest the still gate judged (the gate's artifactDigest, enforced by the review mirror), so a new still moves the
+ * gate's judged digest and makes a new attempt due.
+ */
+function stillRejected(review: StudioReviewState, shotId: string, judgedDigest: string | null): boolean {
+ if (judgedDigest === null) return false;
+ return review.versions.some((record) => {
+  const judged = record.version.round?.items.some((item) => item.shotId === shotId && item.stillDigest === judgedDigest) ?? false;
+  return judged && record.decisions.some((decision) => decision.decision === "reject" && decision.subject.kind === "shot" && decision.subject.shotId === shotId);
+ });
+}
+
+/** The digest the still gate of a shot judges now, or null while the gate's binding is unavailable. */
+function stillJudgedDigest(state: StudioBindingState, shotId: string): string | null {
+ const gate = studioGateBinding(state, shotUnit(shotId), "still");
+ return gate.ok ? gate.binding.artifactDigest : null;
+}
+
+/** The payload of a studio generation action this production owns. */
+function payloadOf(action: Action | null, productionId: string): StudioGenerateActionPayload {
+ if (action === null || action.kind !== STUDIO_GENERATE_ACTION_KIND || action.productionId !== productionId) refuse("the action is not a studio generation of this production", []);
+ const payload = action.payload as unknown as StudioGenerateActionPayload;
+ if (payload === null || typeof payload !== "object" || payload.format !== STUDIO_GENERATE_ACTION_FORMAT) refuse("the action payload is not a studio generation", []);
+ return payload;
+}
+
+/**
+ * Enqueues one still or take of a shot. Refuses, writing nothing, when the controller head is behind the plan pointer, an
+ * action is outstanding, intent has not passed, the unit is not in the run, the shot's still gate has passed (a still), a
+ * take has no approved still (its input digest is unavailable), an escalation is required, the attempt budget is used, or no
+ * new attempt is due. A generated shot gets a generation action; a composite, excerpt or capture shot gets a transform.
+ */
+export async function enqueueStudioGeneration(db: StateDatabase, address: StudioAddress, target: StudioGenerationTarget, options: StudioGenerationEnqueueOptions): Promise<StudioGenerationEnqueued> {
+ const clock = options.clock ?? Date.now;
+ const { accountId, productionId } = address;
+ const context = await loadStudioGenerationContext(db, address, options.release);
+ const { production, head, state, run, review, evaluation } = context;
+ assertActive(production);
+ if (production.status !== "active") refuse("the production is not active", [production.status]);
+ const pointer = await readStudioPlanPointer(db, address);
+ if (pointer === null || pointer.revision !== head.planRevision || pointer.digest !== head.planDigest) refuse("the controller head is behind the plan pointer", []);
+ const outstanding = await outstandingStudioActions(db, address);
+ if (outstanding.length > 0) refuse("an action is outstanding", outstanding.map((action) => action.id));
+ if (!intentPassed(run, evaluation)) refuse("intent has not passed", ["intent"]);
+
+ const unit = shotUnit(target.shotId);
+ if (!runHasUnit(run, unit.id)) refuse(`${unit.id} is not a unit of the run`, [unit.id]);
+ const shot = planShotOf(state, target.shotId);
+ const kind: "still" | "take" = target.artifact === "take" ? "take" : "still";
+ const generated = shot.stillSource === "generated";
+ if (kind === "still" && gatePassed(evaluation, unit.id, "still")) refuse(`the still gate of ${unit.id} has passed`, [unit.id]);
+
+ const attempts = studioShotAttempts({ state, run, review, policy: state.policy, shotId: target.shotId });
+ const counted = kind === "still" ? attempts.still : attempts.take;
+ if (counted.inputDigest === null) refuse(`the ${target.artifact} input digest is unavailable`, counted.reasons);
+ const inputDigest = counted.inputDigest;
+ if (generated) {
+  if (attempts.escalation.required && attempts.escalation.stage === kind) refuse(`an escalation is required before the ${target.artifact} of ${target.shotId}`, []);
+  if (counted.exhausted) refuse(`the ${target.artifact} attempt budget is used`, [`${counted.used} of ${counted.budget} used`]);
+  const candidate = studioCandidate(state, kind === "still" ? "shot-still" : "take", target.shotId);
+  const due = !candidate.ok || !candidate.current || (kind === "still" && stillRejected(review, target.shotId, stillJudgedDigest(state, target.shotId)));
+  if (!due) refuse(`no new ${target.artifact} attempt is due for ${target.shotId}`, [unit.id]);
+ }
+
+ const attempt = nextAttemptNumber(state, run, kind, target.shotId);
+ const logicalStepId = `shot/${target.shotId}/${kind}/${attempt}`;
+ const operationClass = generated ? (kind === "still" ? "shot-still" : "shot-video") : null;
+ const expectedOrdinal = generated ? await nextStudioAdmissionOrdinal(db, accountId, { productionId, logicalStepId, inputBindingDigest: inputDigest }) : 0;
+ const payload: StudioGenerateActionPayload = {
+  format: STUDIO_GENERATE_ACTION_FORMAT,
+  unitId: unit.id,
+  shotId: target.shotId,
+  artifact: target.artifact,
+  mode: generated ? "generation" : "transform",
+  operationClass,
+  attempt,
+  logicalStepId,
+  expectedOrdinal,
+  inputDigest,
+  planRevision: head.planRevision,
+  planDigest: head.planDigest,
+ };
+ const actionId = hostedActionId(productionId, `generate/${logicalStepId}/${expectedOrdinal}`, inputDigest);
+ const enqueued = await new ProductionRepository(db, accountId, { maxClockSkewMs: 0, clock }).enqueue({
+  productionId,
+  expectedRevision: production.revision,
+  nextStatus: "active",
+  nextState: production.state,
+  action: { id: actionId, kind: STUDIO_GENERATE_ACTION_KIND, paid: false, payload: asJson(payload) },
+ });
+ return { actionId, payload, production: enqueued.production };
+}
+
+function studioAuthority(db: StateDatabase, accountId: string, runtime: StudioGenerationRuntime) {
+ return createStudioOperationAuthority({
+  db,
+  accountId,
+  transport: runtime.transport,
+  quotes: runtime.quotes,
+  context: async (productionId: string): Promise<StudioAdmissionContext> => {
+   const loaded = await loadStudioGenerationContext(db, { accountId, productionId }, runtime.release);
+   return { state: loaded.state, run: loaded.run, review: loaded.review };
+  },
+  clock: runtime.clock ?? Date.now,
+ });
+}
+
+function repositoryOf(db: StateDatabase, address: StudioAddress, runtime: StudioGenerationRuntime): OperationRepository {
+ return new OperationRepository(db, address.accountId, { maxClockSkewMs: runtime.maxClockSkewMs, clock: runtime.clock ?? Date.now, authority: studioAuthority(db, address.accountId, runtime) });
+}
+
+/**
+ * Prepares one generation and admits it under the claim's lease: `prepare` runs selection and the wire request, then
+ * `beginOperation` reserves the operation under the studio authority. A held selection throws StudioAdmissionHeld. Returns
+ * the reserved operation and the prepared admission the dispatch needs.
+ */
+export async function beginStudioGeneration(db: StateDatabase, address: StudioAddress, claim: StudioGenerationClaim, runtime: StudioGenerationRuntime): Promise<StudioBegun> {
+ const { productionId } = address;
+ const payload = payloadOf(await db.get<Action>(hostedActionPath(address.accountId, claim.lease.actionId)), productionId);
+ if (payload.mode !== "generation" || payload.operationClass === null) refuse("a transform makes no operation", [payload.logicalStepId]);
+ await db.transaction(async (tx) => {
+  const index = hostedActionOperationIndexPath(address.accountId, claim.lease.actionId);
+  if ((await tx.get(index)) === null) tx.create(index, emptyActionOperationIndex(productionId, claim.lease.actionId));
+ });
+ const authority = studioAuthority(db, address.accountId, runtime);
+ const prepared = (await authority.prepare?.({ productionId, operationId: payload.logicalStepId, expectedRevision: claim.expectedRevision, lease: claim.lease, phase: "begin" })) as PreparedStudioAdmission | undefined | null;
+ if (prepared === undefined || prepared === null) refuse("studio admission was not prepared", []);
+ const begun = await repositoryOf(db, address, runtime).beginOperation({ productionId, expectedRevision: claim.expectedRevision, lease: claim.lease, logicalStepId: payload.logicalStepId, inputBindingDigest: prepared.requestDigest });
+ if (begun.disposition !== "send") refuse("the operation is already in flight", [begun.operation.state]);
+ return { operation: begun.operation, prepared };
+}
+
+function ownedStoreOf(db: StateDatabase, address: StudioAddress, runtime: StudioGenerationRuntime, unitId: string, operation: string) {
+ return createOwnedArtifactStore({ accountId: address.accountId, source: { productionId: address.productionId, unitId, operation }, state: db, store: runtime.artifacts });
+}
+
+/** Writes a revision unless the artifact is already current with the same digest. Artifact writes never move the fence. */
+async function writeRevision(
+ db: StateDatabase,
+ address: StudioAddress,
+ runtime: StudioGenerationRuntime,
+ input: { readonly artifactId: string; readonly type: "shot-still" | "take"; readonly origin: ChangeOrigin; readonly digest: string; readonly summary: string; readonly inputDigest: string; readonly operationId?: string; readonly generator?: StudioGenerator; readonly inputs?: readonly ArtifactRef[] },
+) {
+ const clock = runtime.clock ?? Date.now;
+ const existing = await readStudioArtifact(db, { accountId: address.accountId, productionId: address.productionId, artifactId: input.artifactId });
+ if (existing !== null && existing.pointer.digest === input.digest) return existing.revision;
+ return writeStudioArtifact(
+  db,
+  {
+   accountId: address.accountId,
+   productionId: address.productionId,
+   artifactId: input.artifactId,
+   type: input.type,
+   baseRevision: existing === null ? null : existing.pointer.revision,
+   content: null,
+   digest: input.digest,
+   author: SYSTEM,
+   origin: input.origin,
+   summary: input.summary,
+   inputDigest: input.inputDigest,
+   ...(input.operationId === undefined ? {} : { operationId: input.operationId }),
+   ...(input.generator === undefined ? {} : { generator: input.generator }),
+   ...(input.inputs === undefined ? {} : { inputs: input.inputs }),
+  },
+  { clock },
+ );
+}
+
+/** One fenced finish: the attempt (when there is one), the action succeeded with its result, and one history entry. */
+async function finish(
+ db: StateDatabase,
+ address: StudioAddress,
+ claim: StudioGenerationClaim,
+ runtime: StudioGenerationRuntime,
+ context: StudioGenerationContext,
+ payload: StudioGenerateActionPayload,
+ attempt: StudioAttempt | null,
+ outcome: StudioGenerationOutcome,
+): Promise<StudioGenerationFinished> {
+ const clock = runtime.clock ?? Date.now;
+ const run: StudioRunValue | undefined = attempt === null ? undefined : { ...context.run, attempts: [...(context.run.attempts ?? []), attempt] };
+ const committed = await commitStudioTransition(
+  db,
+  address,
+  {
+   expectedRevision: claim.expectedRevision,
+   expectedHead: { sequence: context.head.sequence, tailDigest: context.head.tailDigest },
+   eventId: `studio.generate.finish:${claim.lease.actionId}`,
+   kind: "studio.generate.finish",
+   payload: asJson({ actionId: claim.lease.actionId, unitId: payload.unitId, outcome }),
+   ...(run === undefined ? {} : { run }),
+   action: { result: asJson(outcome) },
+   lease: claim.lease,
+  },
+  { maxClockSkewMs: runtime.maxClockSkewMs, clock },
+ );
+ return { production: committed.production, outcome };
+}
+
+function attemptOf(payload: StudioGenerateActionPayload, fields: Pick<StudioAttempt, "mode" | "operationId" | "artifactId" | "outcome">, at: number): StudioAttempt {
+ return { unitId: payload.unitId, kind: payload.artifact === "take" ? "take" : "still", n: payload.attempt, inputDigest: payload.inputDigest, at: iso(at), ...fields };
+}
+
+function messageOf(error: unknown): string {
+ return error instanceof Error ? error.message : String(error);
+}
+
+/** A transform: the renderer makes the bytes, the owned store keeps them, and the finish records the attempt. No operation. */
+async function executeTransform(db: StateDatabase, address: StudioAddress, claim: StudioGenerationClaim, runtime: StudioGenerationRuntime, context: StudioGenerationContext, payload: StudioGenerateActionPayload): Promise<StudioGenerationFinished> {
+ const clock = runtime.clock ?? Date.now;
+ const shot = planShotOf(context.state, payload.shotId);
+ if (!context.state.plan.ok) refuse("the production plan does not compile", []);
+ const plan = context.state.plan.plan;
+ const artifactId = `${payload.artifact}/${payload.shotId}/${payload.attempt}`;
+ const current = studioArtifactInputDigest(context.state, artifactId);
+ if (!current.ok || current.digest !== payload.inputDigest) refuse("the input of this transform moved after it was queued", [payload.logicalStepId]);
+ const planRef = context.state.artifacts.get(PLAN_ARTIFACT);
+ if (planRef === undefined) refuse("the production has no plan revision", []);
+ const rendered = await runtime.renderer.render({
+  shotId: payload.shotId,
+  artifact: payload.artifact,
+  shot,
+  width: plan.resolution.width,
+  height: plan.resolution.height,
+  frames: payload.artifact === "take" ? shot.targetFrames + 2 * shot.handleFrames : null,
+ });
+ const stored = await ownedStoreOf(db, address, runtime, payload.logicalStepId, "studio.transform").put(rendered.bytes, rendered.mediaType);
+ const revision = await writeRevision(db, address, runtime, {
+  artifactId,
+  type: payload.artifact,
+  origin: "transform",
+  digest: stored.digest,
+  summary: `${artifactId} composed from the plan`,
+  inputDigest: payload.inputDigest,
+  inputs: [{ artifactId: PLAN_ARTIFACT, revision: planRef.revision, digest: planRef.digest }],
+ });
+ const outcome: StudioGenerationOutcome = { outcome: "result", artifactId, revision: revision.revision, digest: stored.digest, operationId: null };
+ return finish(db, address, claim, runtime, context, payload, attemptOf(payload, { mode: "transform", operationId: null, artifactId, outcome: "result" }, clock()), outcome);
+}
+
+/**
+ * Executes a claimed generation or transform. A held selection finishes the action as held, with no attempt. A provider
+ * failure finishes it with a failed attempt and no revision. A success stores the bytes, records the revision and finishes
+ * with the attempt. A request refused before it is admitted throws StudioControllerRefused and writes nothing.
+ */
+export async function executeStudioGeneration(db: StateDatabase, address: StudioAddress, claim: StudioGenerationClaim, runtime: StudioGenerationRuntime): Promise<StudioGenerationFinished> {
+ const { accountId, productionId } = address;
+ const clock = runtime.clock ?? Date.now;
+ const payload = payloadOf(await db.get<Action>(hostedActionPath(accountId, claim.lease.actionId)), productionId);
+ const context = await loadStudioGenerationContext(db, address, runtime.release);
+ if (context.production.revision !== claim.expectedRevision) throw new StateConflict("production revision moved since the claim");
+ if (payload.mode === "transform") return executeTransform(db, address, claim, runtime, context, payload);
+
+ let begun: StudioBegun;
+ try {
+  begun = await beginStudioGeneration(db, address, claim, runtime);
+ } catch (error) {
+  if (error instanceof StudioAdmissionHeld) return finish(db, address, claim, runtime, context, payload, null, { outcome: "held", reason: error.reason, detail: error.detail });
+  throw error;
+ }
+ const { operation, prepared } = begun;
+ const operations = repositoryOf(db, address, runtime);
+ const permit = await operations.authorizeDispatch({ operationId: operation.id, productionId, expectedRevision: claim.expectedRevision, lease: claim.lease });
+ await operations.consumeDispatch({ permit, productionId, expectedRevision: claim.expectedRevision, lease: claim.lease, transport: prepared.transport });
+
+ let sent: StudioSendResult;
+ try {
+  sent = await runtime.transport.send({ transport: prepared.transport, handle: prepared.handle });
+ } catch (error) {
+  sent = { providerJobId: null, failed: messageOf(error) };
+ }
+ if (sent.providerJobId !== null) {
+  await operations.recordAcknowledgement(permit, sent.providerJobId, operationInputDigest({ providerJobId: sent.providerJobId, transportDigest: prepared.transportDigest }));
+ }
+ if ("failed" in sent) {
+  // A failed request may have been submitted: its cost is unknown, so the reservation stays held (E11 settles it).
+  if (sent.providerJobId === null) await operations.markUnknown(permit);
+  const outcome: StudioGenerationOutcome = { outcome: "failed", reason: sent.failed, operationId: operation.id };
+  return finish(db, address, claim, runtime, context, payload, attemptOf(payload, { mode: "generation", operationId: operation.id, artifactId: null, outcome: "failed" }, clock()), outcome);
+ }
+
+ const stored = await ownedStoreOf(db, address, runtime, payload.logicalStepId, payload.operationClass ?? "shot-still").put(sent.result.bytes, sent.result.mediaType);
+ const artifactId = `${payload.artifact}/${payload.shotId}/${payload.attempt}`;
+ const revision = await writeRevision(db, address, runtime, {
+  artifactId,
+  type: payload.artifact,
+  origin: "generation",
+  digest: stored.digest,
+  summary: `${artifactId} generated by ${operation.provider}/${operation.model}`,
+  inputDigest: payload.inputDigest,
+  operationId: operation.id,
+  generator: {
+   provider: operation.provider,
+   model: operation.model,
+   ...generatorDigests(prepared.request),
+  },
+ });
+ await operations.recordResultPendingCost(permit, stored.digest);
+ const outcome: StudioGenerationOutcome = { outcome: "result", artifactId, revision: revision.revision, digest: stored.digest, operationId: operation.id };
+ return finish(db, address, claim, runtime, context, payload, attemptOf(payload, { mode: "generation", operationId: operation.id, artifactId, outcome: "result" }, clock()), outcome);
+}
+
+/** The generator's digests (L36): the parameters without the prompt and steering, the prompt with its steering, and the catalog revision. */
+function generatorDigests(request: StudioGenerationRequest): Omit<StudioGenerator, "provider" | "model"> {
+ const { prompt, steering, ...parameters } = request;
+ return { parametersDigest: studioDigest(parameters), promptDigest: studioDigest({ prompt, steering }), catalogRevision: loadProviderCatalog().revision };
+}
+
+/**
+ * Cancels a claimed generation before dispatch. A reserved operation of this action is cancelled as not submitted, and the
+ * attempt is recorded not_submitted (it counts against no budget). A dispatched operation cannot be cancelled here.
+ */
+export async function cancelStudioGeneration(db: StateDatabase, address: StudioAddress, claim: StudioGenerationClaim, runtime: StudioGenerationRuntime): Promise<StudioGenerationFinished> {
+ const { productionId } = address;
+ const clock = runtime.clock ?? Date.now;
+ const payload = payloadOf(await db.get<Action>(hostedActionPath(address.accountId, claim.lease.actionId)), productionId);
+ if (payload.mode !== "generation") refuse("a transform completes in one step and is not cancelled", [payload.logicalStepId]);
+ const context = await loadStudioGenerationContext(db, address, runtime.release);
+ const operationId = await currentHostedOperationId(db, address.accountId, productionId, payload.logicalStepId);
+ const operations = repositoryOf(db, address, runtime);
+ const operation = await operations.getOperation(operationId);
+ let cancelled: string | null = null;
+ if (operation !== null && operation.parentActionId === claim.lease.actionId) {
+  if (operation.state !== "reserved") refuse("the operation was dispatched and cannot be cancelled", [operation.state]);
+  await operations.cancelReservedOperation(operation.id);
+  cancelled = operation.id;
+ }
+ const outcome: StudioGenerationOutcome = { outcome: "not_submitted", operationId: cancelled };
+ return finish(db, address, claim, runtime, context, payload, attemptOf(payload, { mode: "generation", operationId: cancelled, artifactId: null, outcome: "not_submitted" }, clock()), outcome);
+}
