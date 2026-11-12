@@ -35,6 +35,12 @@ describe("operation classes mirror", () => {
     expect(OPERATION_CLASSES["shot-video"].launchProviders).toEqual(["kie", "atlasCloud", "oxen"]);
   });
 
+  test("change-interpretation is routed by price on gemini and openai, and its open finding is closed (L76)", () => {
+    expect(OPERATION_CLASSES["change-interpretation"].routedByPrice).toBe(true);
+    expect(OPERATION_CLASSES["change-interpretation"].launchProviders).toEqual(["gemini", "openai"]);
+    expect(asObject(readJson(DATA)).findings).toEqual([]);
+  });
+
   test("owningStation returns the fixed station of each fixed class and requires a station for model-review, gate-instrument and change-interpretation", () => {
     for (const operationClass of OPERATION_CLASS_IDS) {
       const { owningStation: owner } = OPERATION_CLASSES[operationClass];

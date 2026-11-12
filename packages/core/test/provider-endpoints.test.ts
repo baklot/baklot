@@ -7,6 +7,9 @@ import { STUDIO_QUOTE_READS, STUDIO_ROUTES, studioRouteFor, type StudioRoute } f
 
 const PAID_IDS = new Set(PAID_ENDPOINTS.map((endpoint) => endpoint.id));
 
+/** The one wire each change-interpretation provider uses (decision L76): OpenAI Responses and Gemini generateContent. */
+const INTERPRETATION_WIRE: Readonly<Record<string, string>> = { openai: "openai.responses", gemini: "gemini.generate-content" };
+
 function endpointProblems(routes: readonly StudioRoute[]): string[] {
   const problems: string[] = [];
   for (const row of routes) {
@@ -14,6 +17,18 @@ function endpointProblems(routes: readonly StudioRoute[]): string[] {
     for (const id of ids) if (!PAID_IDS.has(id)) problems.push(`${row.provider} ${row.operationClass}: ${id} is not a PAID_ENDPOINTS id`);
     const launch = OPERATION_CLASSES[row.operationClass].launchProviders;
     if (!launch.includes(row.provider)) problems.push(`${row.provider} is not a launch provider of ${row.operationClass}`);
+  }
+  return problems;
+}
+
+/** A change-interpretation route must name its provider's Responses or generateContent endpoint, with no poll endpoint. */
+function wireProblems(routes: readonly StudioRoute[]): string[] {
+  const problems: string[] = [];
+  for (const row of routes.filter((item) => item.operationClass === "change-interpretation")) {
+    const expected = INTERPRETATION_WIRE[row.provider];
+    if (expected === undefined) problems.push(`${row.provider} has no interpretation wire`);
+    else if (row.endpointId !== expected) problems.push(`${row.provider} change-interpretation: ${row.endpointId} is not ${expected}`);
+    if (row.pollEndpointId !== null) problems.push(`${row.provider} change-interpretation: a poll endpoint is named`);
   }
   return problems;
 }
@@ -67,5 +82,37 @@ describe("studio route table", () => {
       "kie shot-video: kie.videos is not a PAID_ENDPOINTS id",
       "kie shot-video: kie.videos is not a PAID_ENDPOINTS id",
     ]);
+  });
+});
+
+describe("change-interpretation routes (decision L76)", () => {
+  test("openai routes to openai.responses and gemini to gemini.generate-content, both synchronous, both PAID_ENDPOINTS ids", () => {
+    expect(studioRouteFor("openai", "change-interpretation")).toEqual({
+      provider: "openai",
+      operationClass: "change-interpretation",
+      endpointId: "openai.responses",
+      pollEndpointId: null,
+      mode: "synchronous",
+    });
+    expect(studioRouteFor("gemini", "change-interpretation")).toEqual({
+      provider: "gemini",
+      operationClass: "change-interpretation",
+      endpointId: "gemini.generate-content",
+      pollEndpointId: null,
+      mode: "synchronous",
+    });
+    expect(PAID_IDS.has("openai.responses")).toBe(true);
+    expect(PAID_IDS.has("gemini.generate-content")).toBe(true);
+    expect(endpointProblems(STUDIO_ROUTES)).toEqual([]);
+  });
+
+  test("every change-interpretation route names its provider's wire", () => {
+    expect(wireProblems(STUDIO_ROUTES)).toEqual([]);
+  });
+
+  test("negative control: a change-interpretation route naming openai.chat, a paid endpoint that is not the Responses wire, fails the wire check", () => {
+    const mutated: StudioRoute[] = [{ provider: "openai", operationClass: "change-interpretation", endpointId: "openai.chat", pollEndpointId: null, mode: "synchronous" }];
+    expect(PAID_IDS.has("openai.chat")).toBe(true);
+    expect(wireProblems(mutated)).toEqual(["openai change-interpretation: openai.chat is not openai.responses"]);
   });
 });

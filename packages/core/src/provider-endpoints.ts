@@ -37,6 +37,8 @@ export const STUDIO_ROUTES: readonly StudioRoute[] = [
   route("atlasCloud", "score", "atlas.audio", "atlas.audio"),
   route("elevenLabs", "sound-effect", "elevenlabs.sfx", null),
   route("kie", "lip-sync", "kie.video", "kie.video"),
+  route("openai", "change-interpretation", "openai.responses", null),
+  route("gemini", "change-interpretation", "gemini.generate-content", null),
 ];
 
 /** The host a paid endpoint is served from. The quote read below takes its host from the endpoint table, not from a literal. */
