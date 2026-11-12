@@ -1,4 +1,5 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { isIPv6 } from "node:net";
 import type { StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import type { StudioServerDeps } from "./deps.ts";
 import { HttpError } from "./http.ts";
@@ -260,13 +261,12 @@ export const REGISTRATION_LIMITS = {
   unusedRegistrationLifetimeMs: 30 * 24 * 60 * 60 * 1000,
 } as const;
 
-const REGISTRATION_QUOTA_PATH = "studioAgentRegistrationQuota/current";
+const REGISTRATION_LEDGER_PATH = "studioAgentRegistrationLedger/current";
 
-interface RegistrationQuotaRecord {
-  readonly format: "studio-agent-registration-quota-v1";
-  readonly windowStart: number;
-  readonly current: number;
-  readonly previous: number;
+/** The issue times of the registrations not yet expired, in ascending order (SR1-SERVER-001, N1). */
+interface RegistrationLedgerRecord {
+  readonly format: "studio-agent-registration-ledger-v1";
+  readonly issuedAt: readonly number[];
 }
 
 interface RegistrationAddressRecord {
@@ -275,20 +275,34 @@ interface RegistrationAddressRecord {
   readonly count: number;
 }
 
+/**
+ * The key a client address is limited under. An IPv6 client is limited per /64, the subnet one host controls, so a host cannot
+ * spread registrations across addresses it owns (SR1-SERVER-001, N1). An IPv4 client, or an IPv4-mapped one, is its own address.
+ */
+export function registrationKeyOf(client: string): string {
+  const bare = client.split("%")[0] ?? client;
+  const mapped = /(\d+\.\d+\.\d+\.\d+)$/.exec(bare);
+  if (mapped !== null) return mapped[1]!;
+  if (!isIPv6(bare)) return bare;
+  const halves = bare.split("::");
+  const head = halves[0] ? halves[0].split(":") : [];
+  const tail = halves.length === 2 && halves[1] ? halves[1].split(":") : [];
+  const groups = [...head, ...Array<string>(8 - head.length - tail.length).fill("0"), ...tail];
+  return `${groups.slice(0, 4).map((group) => group.padStart(4, "0")).join(":")}::/64`;
+}
+
 function registrationAddressPath(client: string): string {
-  return `studioAgentRegistrationAddresses/${digestOf(client)}`;
+  return `studioAgentRegistrationAddresses/${digestOf(registrationKeyOf(client))}`;
 }
 
 /**
- * The deployment quota window that now counts. A registration issued in the previous window may still be unexpired, so both
- * windows count against the live limit.
+ * The registrations still unexpired at now. A registration expires `unusedRegistrationLifetimeMs` after it was issued, so the
+ * lockout lasts exactly as long as the registrations it counts (SR1-SERVER-001, N1). Windowed counts cannot tell which earlier
+ * registrations have expired, so the issue times are kept and the expired ones are dropped on every write.
  */
-function rolledRegistrationQuota(record: RegistrationQuotaRecord | null, now: number): { readonly windowStart: number; readonly current: number; readonly previous: number } {
+function liveIssues(record: RegistrationLedgerRecord | null, now: number): number[] {
   const span = REGISTRATION_LIMITS.unusedRegistrationLifetimeMs;
-  if (record === null) return { windowStart: now, current: 0, previous: 0 };
-  if (now < record.windowStart + span) return { windowStart: record.windowStart, current: record.current, previous: record.previous };
-  if (now < record.windowStart + 2 * span) return { windowStart: record.windowStart + span, current: 0, previous: record.current };
-  return { windowStart: now, current: 0, previous: 0 };
+  return (record?.issuedAt ?? []).filter((issuedAt) => now < issuedAt + span);
 }
 
 /** A registration past its expiry is unknown (SR1-SERVER-001). Records written before expiry existed do not expire. */
@@ -305,10 +319,10 @@ export async function registerClient(deps: StudioServerDeps, body: unknown, clie
   const clientId = identifier("studio-agent");
   const now = deps.clock.now();
   await deps.db.transaction(async (tx) => {
-    const quota = rolledRegistrationQuota(await tx.get<RegistrationQuotaRecord>(REGISTRATION_QUOTA_PATH), now);
+    const issued = liveIssues(await tx.get<RegistrationLedgerRecord>(REGISTRATION_LEDGER_PATH), now);
     const address = await tx.get<RegistrationAddressRecord>(registrationAddressPath(client));
     const hourly = address !== null && now - address.windowStart < REGISTRATION_LIMITS.perClientAddressWindowMs ? address : null;
-    if (quota.current + quota.previous >= REGISTRATION_LIMITS.liveUnusedRegistrations) throw new HttpError(429, "rate_limited");
+    if (issued.length >= REGISTRATION_LIMITS.liveUnusedRegistrations) throw new HttpError(429, "rate_limited");
     if ((hourly?.count ?? 0) >= REGISTRATION_LIMITS.perClientAddressPerHour) throw new HttpError(429, "rate_limited");
     tx.create<AgentClientRecord>(clientPath(clientId), {
       format: "studio-agent-client-v1",
@@ -322,7 +336,7 @@ export async function registerClient(deps: StudioServerDeps, body: unknown, clie
       windowStart: hourly?.windowStart ?? now,
       count: (hourly?.count ?? 0) + 1,
     });
-    tx.set<RegistrationQuotaRecord>(REGISTRATION_QUOTA_PATH, { format: "studio-agent-registration-quota-v1", ...quota, current: quota.current + 1 });
+    tx.set<RegistrationLedgerRecord>(REGISTRATION_LEDGER_PATH, { format: "studio-agent-registration-ledger-v1", issuedAt: [...issued, now] });
   });
   return {
     client_id: clientId,
@@ -529,6 +543,8 @@ async function refreshTokens(deps: StudioServerDeps, form: URLSearchParams): Pro
       if (reused !== null && reused.revokedAt === null) tx.set<AgentGrantRecord>(grantPath(record.grantId), { ...reused, revokedAt: now });
       return refused("invalid_grant");
     }
+    // A client past its registration expiry cannot refresh, as it cannot authorize or exchange a code (N3).
+    if (liveClient(await tx.get<AgentClientRecord>(clientPath(clientId)), now) === null) return refused("invalid_client");
     if (record === null || record.kind !== "refresh" || record.clientId !== clientId || now >= record.expiresAt) {
       return refused("invalid_grant");
     }

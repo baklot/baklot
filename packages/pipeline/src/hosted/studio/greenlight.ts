@@ -20,7 +20,7 @@ import type { StudioReviewChallenge, StudioReviewDecision, StudioReviewVersion }
 import type { Json, StateDatabase } from "../production-state.ts";
 import { canonicalStateJson } from "../state-values.ts";
 import type { WorkflowBinding, WorkflowEvidence } from "../workflow-graph.ts";
-import { INTENT_UNIT, studioDigest, type StudioAssertionVerifier, type StudioRunValue } from "./contract.ts";
+import { INTENT_UNIT, studioDigest, studioReviewConsumedPath, type StudioAssertionVerifier, type StudioRunValue } from "./contract.ts";
 import { loadStudioBindingState, openStudioIntentReview, readStudioLiveReviewBindings, type StudioBindingState } from "./controller.ts";
 import { loadStudioRun, readStudioHead, readStudioPlanPointer, type StudioAddress, type StudioClockOptions } from "./controller-core.ts";
 import { studioGateBinding } from "./graph.ts";
@@ -239,7 +239,7 @@ export async function prepareStudioGreenlight(db: StateDatabase, address: Studio
 
  const version = await greenlightVersion(db, address, { release: input.release, digest: read.digest, eligibleReviewersByRole, binding: read.view.greenlight }, options);
  const decisionInput = decision.reason === undefined ? { value: decision.value } : { value: decision.value, reason: decision.reason };
- const prepared = await prepareStudioDecision(db, address, { actor: input.actor, version: version.version, decision: decisionInput }, options);
+ const prepared = await prepareStudioDecision(db, address, { actor: input.actor, version: version.version, decision: decisionInput, viewDigest: read.digest }, options);
  return {
   challengeId: prepared.challengeId,
   challenge: prepared.challenge,
@@ -250,15 +250,28 @@ export async function prepareStudioGreenlight(db: StateDatabase, address: Studio
 }
 
 /**
- * Records one passkey response to a greenlight challenge (L55, L56). The live bindings are read beside the artifact fence and
- * passed to recordStudioDecision as `live`, so a binding that moved since prepare refuses with nothing written. The verifier
- * decides whether the response is a valid assertion over the challenge; a verifier that throws refuses invalid_assertion.
+ * Records one passkey response to a greenlight challenge (L55, L56). Before the verifier runs, the greenlight view is recomputed
+ * and must equal the viewing digest the challenge was prepared on (N2). A view the person did not see refuses view_changed, and
+ * the challenge is not consumed. The live bindings are read beside the artifact fence and passed to recordStudioDecision as
+ * `live`, so a binding that moved since prepare refuses with nothing written there. The verifier decides whether the response
+ * is a valid assertion over the challenge; a verifier that throws refuses invalid_assertion. A refusal writes no decision and
+ * consumes nothing, but a passkey verifier may already have advanced its signature counter (N5).
  */
 export async function recordStudioGreenlight(db: StateDatabase, address: StudioAddress, input: RecordStudioGreenlightInput, options: RecordStudioGreenlightOptions): Promise<StudioReviewDecision[]> {
  const challenge = await readStudioReviewChallenge(db, address, input.challengeId);
  if (challenge === null) throw new StudioDecisionRefused("not_found", "no challenge has that id");
+ if (canonicalStateJson(challenge.actor) !== canonicalStateJson(input.actor)) throw new StudioDecisionRefused("not_found", "no challenge of this actor has that id");
+ if ((await db.get(studioReviewConsumedPath(address.accountId, address.productionId, input.challengeId))) !== null) throw new StudioDecisionRefused("challenge_consumed", "the challenge was already consumed");
  const record = await readStudioReviewVersion(db, address, challenge.challenge.version);
  if (record === null || record.version.stage !== "board") throw new StudioDecisionRefused("not_found", "the challenge is not a greenlight");
+ // N2: a ready view on the binding this decision judges must be the view the person was shown; otherwise the approval is for
+ // something unseen. A view that moved with its binding is left to the live check below, which refuses binding_moved. Evidence
+ // is append-only on a live binding, so a view that is not ready means the binding moved too.
+ const shown = await readStudioGreenlightView(db, address, options.release);
+ const unmoved = shown.ok && BINDING_KEYS.every((key) => shown.view.greenlight[key] === record.version.binding[key]);
+ if (shown.ok && unmoved && (challenge.viewDigest === undefined || shown.digest !== challenge.viewDigest)) {
+  throw new StudioGreenlightRefused("view_changed", "the greenlight changed since the view was shown");
+ }
  const live = await readStudioLiveReviewBindings(db, address, options.release, input.challengeId);
  return recordStudioDecision(
   db,

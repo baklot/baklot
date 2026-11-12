@@ -7,7 +7,7 @@ import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { hostedAccountKey, hostedProductionPath, ProductionRepository, type Json, type StateDatabase } from "../../src/hosted/production-state.ts";
 import { canonicalStateJson } from "../../src/hosted/state-values.ts";
 import { writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
-import { type StudioAssertionVerifier, INTENT_UNIT, studioDigest, type StudioPerson } from "../../src/hosted/studio/contract.ts";
+import { type StudioAssertionVerifier, INTENT_UNIT, studioDigest, studioReviewChallengePath, studioReviewConsumedPath, type StudioPerson } from "../../src/hosted/studio/contract.ts";
 import { enqueueStudioGateAction, finishStudioGateAction, gateStatusOf, loadStudioBindingState, readStudioProductionView, recompileStudioPlan, startStudioIntent } from "../../src/hosted/studio/controller.ts";
 import { readStudioHead } from "../../src/hosted/studio/controller-core.ts";
 import {
@@ -306,5 +306,24 @@ describe("greenlight record (L55, L56)", () => {
   const before = await fullSnapshot(db);
   await expect(recordStudioGreenlight(db, ADDRESS, { challengeId: prepared.challengeId, actor: OWNER, response: assertionOf(prepared) }, { verifier, release, clock })).rejects.toMatchObject({ code: "binding_moved" });
   expect(await fullSnapshot(db)).toBe(before);
+ });
+
+ test("a challenge whose viewing digest is not the live view refuses view_changed before the verifier, and consumes nothing (N2)", async () => {
+  const db = await started();
+  await seedBothGates(db);
+  const prepared = await prepare(db);
+  // No supported operation moves the view under a prepared challenge on an unmoved binding: evidence is one record per authority
+  // per binding, prepare requires every authority, and a recompile over unchanged artifacts leaves the view digest as it was. So the
+  // mismatch is forced on the stored challenge, which is the state the record-side check must refuse.
+  const path = studioReviewChallengePath(ACCOUNT, PRODUCTION, prepared.challengeId);
+  const stored = await db.get<Json>(path);
+  if (stored === null) throw new Error("the challenge is not stored");
+  await db.transaction(async (tx) => {
+   tx.set(path, { ...(stored as Record<string, Json>), viewDigest: studioDigest("a view the person was not shown") });
+  });
+  const before = await fullSnapshot(db);
+  await expect(recordStudioGreenlight(db, ADDRESS, { challengeId: prepared.challengeId, actor: OWNER, response: assertionOf(prepared) }, { verifier, release, clock })).rejects.toMatchObject({ code: "view_changed" });
+  expect(await fullSnapshot(db)).toBe(before);
+  expect(await db.get(studioReviewConsumedPath(ACCOUNT, PRODUCTION, prepared.challengeId))).toBeNull();
  });
 });

@@ -23,7 +23,7 @@ import {
 import { StudioGreenlightRefused, type StudioGreenlightRefusalCode } from "../../../../packages/pipeline/src/hosted/studio/greenlight.ts";
 import { StudioDecisionRefused, type StudioDecisionRefusalCode } from "../../../../packages/pipeline/src/hosted/studio/review.ts";
 import { StudioViewRefused, type StudioViewRefusalCode } from "../../../../packages/pipeline/src/hosted/studio/views.ts";
-import { HttpError, type StudioContext, type StudioRouteModule } from "../http.ts";
+import { HttpError, type StudioContext, type StudioRoute, type StudioRouteModule } from "../http.ts";
 import { createStudioAssertionVerifier, relyingPartyOf } from "../passkeys.ts";
 import { requireBrowserSession, requireSignedInWrite } from "../session.ts";
 import { listAgentGrants, type AgentGrantView } from "../oauth.ts";
@@ -68,7 +68,7 @@ const DECISION_STATUS: Record<StudioDecisionRefusalCode, number> = {
  * CSRF token before it reads its body or writes (L69).
  */
 export function studioRoutes(rt: StudioRuntime): StudioRouteModule {
- return [
+ const routes: readonly StudioRoute[] = [
   {
    method: "GET",
    path: "/api/studio/account/keys",
@@ -225,6 +225,8 @@ export function studioRoutes(rt: StudioRuntime): StudioRouteModule {
    },
   },
  ];
+ // Every studio route refuses an Authorization header with 401 before its handler, body or session check runs (SR-1 N7).
+ return routes.map((route) => ({ ...route, bearerRefusalStatus: 401 as const }));
 }
 
 /** The production the path names, read for the session's account. A miss, or a production that is not a studio one, answers 404. */

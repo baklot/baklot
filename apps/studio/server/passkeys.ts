@@ -233,7 +233,8 @@ async function registeredCredential(response: unknown, expectedChallenge: string
 /**
  * The verifier the engine calls for a review decision or an owner act (L71). It recomputes the expected challenge as
  * studioWebAuthnChallenge(challenge), verifies the assertion with user verification required against one of this
- * person's credentials, and advances that credential's counter in the same transaction.
+ * person's credentials, and advances that credential's counter in its own transaction. That transaction commits when the assertion
+ * verifies, before the decision's own checks run, so a refusal after this verifier does not roll the counter back (N5).
  */
 export function createStudioAssertionVerifier(options: { readonly db: StateDatabase; readonly rp: PasskeyRelyingParty; readonly person: StudioPerson }): StudioAssertionVerifier {
   return {

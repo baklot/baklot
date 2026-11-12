@@ -97,6 +97,8 @@ export interface HarnessOptions {
   readonly proofAccount?: string;
   /** The status and Resend error name the in-process Resend answers with, in place of accepting the message. */
   readonly resendRefusal?: string;
+  /** The Resend mount never answers, so a request that waited on the mail would never return (SR1-SERVER-006). */
+  readonly resendStall?: boolean;
   readonly start?: number;
   readonly db?: StateDatabase;
 }
@@ -127,7 +129,8 @@ export async function startHarness(options: HarnessOptions = {}): Promise<SignIn
     options.resendRefusal === undefined
       ? null
       : { host: "api.resend.com", fetch: async () => Response.json({ name: options.resendRefusal, message: "refused" }, { status: 422 }) };
-  const guard = createVendorFetchGuard([refusing ?? resend.mount]);
+  const stalled: VendorFetchMount | null = options.resendStall === true ? { host: "api.resend.com", fetch: () => Promise.withResolvers<Response>().promise } : null;
+  const guard = createVendorFetchGuard([stalled ?? refusing ?? resend.mount]);
   const store = recordingDb(options.db ?? new MemoryStateDatabase());
   const config = readStudioConfig({ STUDIO_PUBLIC_ORIGIN: origin, STUDIO_ACCOUNTS: (options.accounts ?? [LISTED]).join(",") });
   const deps = testDeps({

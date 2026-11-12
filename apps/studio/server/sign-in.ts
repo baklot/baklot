@@ -120,6 +120,28 @@ function refusalReason(error: unknown): string {
   return error instanceof Error ? error.name : "unknown";
 }
 
+/** A record that can never be used: it is expired and spent. A refusal for a missing record writes one, so the store sees the same write (SR1-SERVER-006). */
+function decoyRecord(now: number): StudioEmailCodeRecord {
+  const salt = randomBytes(16).toString("hex");
+  return { salt, hash: codeHash(salt, "", DUMMY_CODE), expiresAt: now, attempts: MAX_ATTEMPTS };
+}
+
+/** Sends the code mail. Runs after the response is determined; a failure is logged as an event and never thrown into the response. */
+async function sendCodeMail(deps: StudioServerDeps, mail: StudioMail, email: string, code: string, address: string): Promise<void> {
+  try {
+    const sender = createResendSender({ apiKey: mail.apiKey, fetch: deps.vendorFetch });
+    const sent = await sender.send({
+      from: mail.from,
+      to: email,
+      subject: "Your Baklot Studio sign-in code",
+      text: `Your Baklot Studio sign-in code is: ${code}\n\nThis code expires in 10 minutes. If you did not ask for it, you can ignore this email.\n`,
+    });
+    logLine("sign_in_mail_sent", { id: sent.id, address });
+  } catch (error) {
+    logLine("sign_in_mail_refused", { reason: refusalReason(error), address });
+  }
+}
+
 /**
  * One structured line per event. A line never carries a code, a cookie or an address: an address appears only as the
  * first 16 hex characters of its SHA-256.
@@ -161,18 +183,8 @@ export async function requestSignInCode(deps: StudioServerDeps, rawEmail: string
   });
 
   const address = digestOf(email).slice(0, 16);
-  try {
-    const sender = createResendSender({ apiKey: mail.apiKey, fetch: deps.vendorFetch });
-    const sent = await sender.send({
-      from: mail.from,
-      to: email,
-      subject: "Your Baklot Studio sign-in code",
-      text: `Your Baklot Studio sign-in code is: ${code}\n\nThis code expires in 10 minutes. If you did not ask for it, you can ignore this email.\n`,
-    });
-    logLine("sign_in_mail_sent", { id: sent.id, address });
-  } catch (error) {
-    logLine("sign_in_mail_refused", { reason: refusalReason(error), address });
-  }
+  // The mail goes after the response is determined and is not awaited: a slow or stuck vendor holds neither response, and a failure is an event, never thrown (SR1-SERVER-006).
+  void sendCodeMail(deps, mail, email, code, address);
   return { kind: "sent" };
 }
 
@@ -196,6 +208,9 @@ export async function verifySignInCode(deps: StudioServerDeps, rawEmail: string,
     const existing = await readIdentity(tx, email);
     const usable = record !== null && record.consumedAt === undefined && record.attempts < MAX_ATTEMPTS && now < record.expiresAt;
     if (record === null || !usable) {
+      // One record write, as a wrong code makes, so a missing record and a listed one take the same store path (SR1-SERVER-006).
+      const next = record ?? decoyRecord(now);
+      tx.set<StudioEmailCodeRecord>(codePath(email), { ...next, attempts: next.attempts + 1 });
       dummyCompare(email, code);
       return { kind: "refused" };
     }

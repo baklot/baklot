@@ -242,4 +242,29 @@ describe("sign-in codes", () => {
     expect(jsonOf(res)).toEqual({ error: "invalid_email" });
     expect(h.store.transactions()).toBe(0);
   });
+
+  // A response that waited on the stalled mail never returns, and the test fails at Bun's test timeout.
+  test("the response does not wait for the mail send: a stalled vendor holds neither a listed nor an unlisted request (SR1-SERVER-006)", async () => {
+    const h = await harness({ accounts: [LISTED], resendStall: true });
+    const listed = await requestCode(h, LISTED, "198.51.100.1");
+    const unlisted = await requestCode(h, STRANGER, "198.51.100.2");
+    expect(listed.status).toBe(202);
+    expect(unlisted.status).toBe(202);
+    expect(unlisted.body).toBe(listed.body);
+  });
+
+  test("a refused verify writes one code record whether or not the address has one, so the store cannot tell them apart (SR1-SERVER-006)", async () => {
+    const h = await harness({ accounts: [LISTED] });
+    await requestCode(h, LISTED);
+    const code = latestCode(h);
+    const wrong = code === "00000000" ? "11111111" : "00000000";
+    const before = h.store.writes().length;
+    expect((await verifyCode(h, STRANGER, wrong)).status).toBe(400);
+    const missing = h.store.writes().length - before;
+    const mid = h.store.writes().length;
+    expect((await verifyCode(h, LISTED, wrong)).status).toBe(400);
+    const listedWrong = h.store.writes().length - mid;
+    expect(missing).toBe(1);
+    expect(listedWrong).toBe(missing);
+  });
 });

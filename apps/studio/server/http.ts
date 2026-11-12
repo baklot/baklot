@@ -15,6 +15,8 @@ export interface StudioRoute {
   readonly path: string;
   /** The largest body the route accepts. Defaults to JSON_BODY_LIMIT. */
   readonly bodyLimit?: number;
+  /** The status a bearer token gets here before anything else runs. Browser routes answer 403; the studio routes answer 401 (SR-1 N7). */
+  readonly bearerRefusalStatus?: 401 | 403;
   readonly handle: (ctx: StudioContext) => void | Promise<void>;
 }
 
@@ -282,7 +284,7 @@ export async function dispatchRequest(req: IncomingMessage, res: ServerResponse,
     return;
   }
   if (req.headers.authorization !== undefined && !agentBearerAllowed(url.pathname)) {
-    sendJson(res, 403, { error: "bearer_refused" });
+    sendJson(res, match.route.bearerRefusalStatus ?? 403, { error: "bearer_refused" });
     return;
   }
   let body: Buffer = EMPTY_BODY;
