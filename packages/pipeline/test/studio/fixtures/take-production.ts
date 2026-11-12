@@ -34,9 +34,9 @@ export interface TakeTariffSpec {
  * The fal still maximum is a fixture value that admits one still. Atlas has no tariff: its quote is a recorded calculate call.
  */
 export const TAKE_TARIFF_SPECS: readonly TakeTariffSpec[] = [
-  { endpointId: "kie.video", provider: "kie", model: "kling-3.0/video", maximumMicros: 800_000 },
-  { endpointId: "oxen.video", provider: "oxen", model: "kling-video-v4-0-image-to-video", maximumMicros: 900_000 },
-  { endpointId: "fal.flux", provider: "fal", model: "fal-ai/flux/dev", maximumMicros: 50_000 },
+  { endpointId: "kie.video", provider: "kie.video", model: "kling-3.0/video", maximumMicros: 800_000 },
+  { endpointId: "oxen.video", provider: "oxen.video", model: "kling-video-v4-0-image-to-video", maximumMicros: 900_000 },
+  { endpointId: "fal.flux", provider: "fal.flux", model: "fal-ai/flux/dev", maximumMicros: 50_000 },
 ];
 
 export const TEST_TARIFF_SIGNER_ID = "f4-test-tariff-signer";

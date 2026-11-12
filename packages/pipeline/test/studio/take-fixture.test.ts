@@ -122,7 +122,7 @@ describe("fixture F4: the take production validates", () => {
 describe("fixture F4: the signed tariffs", () => {
   test("the KIE, Oxen and fal tariffs verify under TEST_TARIFF_KEY and fail under another key", async () => {
     const other = generateKeyPairSync("ed25519").publicKey;
-    expect(signedTakeTariffs().map((item) => item.spec.provider)).toEqual(["kie", "oxen", "fal"]);
+    expect(signedTakeTariffs().map((item) => item.spec.provider)).toEqual(["kie.video", "oxen.video", "fal.flux"]);
     for (const { spec, tariff } of signedTakeTariffs()) {
       expect(tariff.statement.signerId).toBe(TEST_TARIFF_KEY.signerId);
       await verifyTakeTariff(tariff, spec.endpointId, TEST_TARIFF_TRUSTED_KEYS, NOW);

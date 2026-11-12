@@ -269,6 +269,7 @@ function checkLimits(entry: CatalogEntry, requested: UnitRequirements["limits"])
   if (duration !== undefined) {
     if (!durationFact.known) unknown.push("durationSeconds");
     else if (duration > durationFact.value.max) exceeded.push(`duration ${duration}s is above the model maximum of ${durationFact.value.max}s`);
+    else if (duration < durationFact.value.min) exceeded.push(`duration ${duration}s is below the model minimum of ${durationFact.value.min}s`);
   }
   const aspect = requested.aspectRatio;
   const aspectFact = sourcedValue(entry.limits.aspectRatios);
