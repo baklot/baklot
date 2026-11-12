@@ -1,0 +1,57 @@
+{
+  "schemaVersion": 1,
+  "fixtures": {
+    "invalid-medium-image.json": {
+      "class": "synthetic",
+      "sources": [
+        "docs/plans/studio-application/phase-d/DISPATCH.md section 4 L53 (document controls only; media controls are not document controls)"
+      ],
+      "assumptions": [
+        "One change from valid-board-index.json: medium is image. A media control never lives under manifests/studio-controls/."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "schema",
+        "instancePath": "/medium",
+        "keyword": "const"
+      }
+    },
+    "invalid-not-pass-without-reason.json": {
+      "class": "synthetic",
+      "sources": [
+        "docs/plans/studio-application/phase-d/DISPATCH.md section 4 L53 (a not_pass names the reason it must produce)"
+      ],
+      "assumptions": [
+        "One control from valid-plan-preflight.json with expect not_pass and reason removed."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "schema",
+        "instancePath": "/controls/0",
+        "keyword": "required"
+      }
+    },
+    "valid-board-index.json": {
+      "class": "synthetic",
+      "sources": [
+        "docs/plans/studio-application/phase-d/DISPATCH.md section 4 L49 (board-index rules)",
+        "docs/plans/studio-application/phase-d/DISPATCH.md section 9 B4 (board-index controls: one pass, three not_pass)"
+      ],
+      "assumptions": [
+        "Every id, digest and input is invented to show the shape. B4 derives the committed control inputs from the B1 starter by single mutations, with their own provenance."
+      ],
+      "dropped": []
+    },
+    "valid-plan-preflight.json": {
+      "class": "synthetic",
+      "sources": [
+        "docs/plans/studio-application/phase-d/DISPATCH.md section 3 corrections 1 and 2 (the plan preflight and its unmeasured clause)",
+        "docs/plans/studio-application/phase-d/DISPATCH.md section 4 L53 (control shape)"
+      ],
+      "assumptions": [
+        "The plan inputs are reduced to the fields the controls name. B4 derives the committed inputs from the B1 starter by single mutations, with their own provenance."
+      ],
+      "dropped": []
+    }
+  }
+}

@@ -1,0 +1,133 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backlot.local/contracts/studio/document-controls.schema.json",
+  "title": "Studio document control manifest",
+  "description": "The controls one document instrument is judged by (phase D, L53). One file per instrument, at manifests/studio-controls/<instrument>.json. Its digest is the instrument's controls.document digest in the gate release (L54). It never lives under manifests/gate-controls/, whose digest outbox-v2 computes.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "instrument",
+    "medium",
+    "controls"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "instrument": {
+      "$ref": "https://backlot.local/contracts/studio/document-controls.schema.json#/$defs/instrumentId"
+    },
+    "medium": {
+      "const": "document",
+      "description": "Every control in this manifest judges a document. Media controls live in manifests/gate-controls/."
+    },
+    "controls": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "https://backlot.local/contracts/studio/document-controls.schema.json#/$defs/control"
+      }
+    }
+  },
+  "$defs": {
+    "instrumentId": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]*$",
+      "description": "The graph instrument id. Hyphenated ids are allowed, as the dependency graph names them (plan-preflight, board-index)."
+    },
+    "control": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "label",
+        "expect",
+        "input",
+        "provenance"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/localId"
+        },
+        "label": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+        },
+        "expect": {
+          "type": "string",
+          "enum": [
+            "pass",
+            "not_pass"
+          ],
+          "description": "pass: the instrument must pass on this input. not_pass: it must not pass, and must produce the reason below."
+        },
+        "reason": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString",
+          "description": "The reason a not_pass control must produce. A pass control may omit it."
+        },
+        "input": {
+          "type": "object",
+          "additionalProperties": true,
+          "description": "The input the instrument reads: a plan document for plan-preflight, a binding-state fixture for board-index. Its keys are the instrument's, so the schema does not restate them."
+        },
+        "provenance": {
+          "$ref": "https://backlot.local/contracts/studio/document-controls.schema.json#/$defs/controlProvenance"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "type": "object",
+            "required": [
+              "expect"
+            ],
+            "properties": {
+              "expect": {
+                "const": "not_pass"
+              }
+            }
+          },
+          "then": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "Conditional rule on this same control: a not_pass control names the reason it must produce.",
+            "required": [
+              "reason"
+            ],
+            "properties": {
+              "reason": {
+                "description": "Required when expect is not_pass."
+              }
+            }
+          }
+        }
+      ]
+    },
+    "controlProvenance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "class",
+        "sources"
+      ],
+      "properties": {
+        "class": {
+          "type": "string",
+          "enum": [
+            "converted",
+            "authored-from-facts",
+            "upgraded",
+            "synthetic"
+          ]
+        },
+        "sources": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+          }
+        }
+      }
+    }
+  }
+}

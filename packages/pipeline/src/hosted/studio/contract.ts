@@ -1,22 +1,26 @@
 import { createHash } from "node:crypto";
 import type { ProductionPlanShotV3, ProductionPlanV3 } from "../../../../core/src/production-plan-v3.ts";
-import type { ArtifactType, AspectRatio, AudioMode, EngineGate, EngineStation, HumanStage, OperationClass, UnitKind } from "../../../../core/src/studio/common.ts";
+import type { ArtifactRef, ArtifactType, AspectRatio, AudioMode, EngineGate, EngineStation, HumanStage, OperationClass, Principal, UnitKind } from "../../../../core/src/studio/common.ts";
 import type { StudioPolicySnapshot } from "../../../../core/src/studio/policy.ts";
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
 import type { BacklotRunState } from "../../run.ts";
-import { hostedProductionPath, type AccountId, type Json } from "../production-state.ts";
+import { hostedProductionPath, type AccountId, type Json, type StateDatabase } from "../production-state.ts";
 import type { HistoryHead } from "../state-history.ts";
 import { canonicalStateJson, type JsonValueRef, type StateScope } from "../state-values.ts";
 import type { WorkflowBinding, WorkflowEvidence } from "../workflow-graph.ts";
 import type { SelectionQuote } from "../../../../core/src/provider-selection.ts";
 import type { ModelRef } from "../../../../core/src/provider-vocabulary.ts";
 import type { OperationTransport } from "../operation-state.ts";
+import type { IsProvenPredicate } from "../../../../core/src/measurability.ts";
+import type { ChangeProposal, ChangeRefusal, ChangeRequest } from "../../../../core/src/studio/change-proposal.ts";
 import {
   STUDIO_ADMISSION,
   STUDIO_ARTIFACT_INDEX_FORMAT,
   STUDIO_GATE_ACTION_FORMAT,
   STUDIO_GENERATE_ACTION_FORMAT,
   STUDIO_HEAD_FORMAT,
+  STUDIO_PROPOSAL_DECISION_FORMAT,
+  STUDIO_PROPOSAL_FORMAT,
   STUDIO_RUN_FORMAT,
   STUDIO_STATE_FORMAT,
 } from "./kind.ts";
@@ -75,6 +79,26 @@ export type StudioGateOutcome = {
   readonly evidenceId: string;
   readonly instrumentAvailable: boolean;
   readonly detail: string;
+  /** The instrument checks behind the result, shown on screen and stored in the action result (L50). Absent when no instrument ran. */
+  readonly checks?: readonly StudioInstrumentCheck[];
+};
+
+/** The outcome of one instrument check. `held` means the check could not decide: its reasons say why. */
+export type StudioInstrumentOutcome = "pass" | "fail" | "held";
+
+/** One check an instrument ran for a gate node: what it checked, what it found and the reason codes it produced. */
+export type StudioInstrumentCheck = {
+  readonly instrument: string;
+  readonly check: string;
+  readonly result: StudioInstrumentOutcome;
+  readonly reasons: readonly string[];
+};
+
+/** What one instrument reports: its overall result and every check it ran. */
+export type StudioInstrumentResult = {
+  readonly instrument: string;
+  readonly result: StudioInstrumentOutcome;
+  readonly checks: readonly StudioInstrumentCheck[];
 };
 
 /** The current revision of one artifact, as the binding reads it. `content` is null for media. */
@@ -376,4 +400,65 @@ export function studioReviewChallengePath(accountId: AccountId, productionId: st
 
 export function studioReviewConsumedPath(accountId: AccountId, productionId: string, challengeId: string): string {
   return `${studioReviewChallengePath(accountId, productionId, challengeId)}/consumed/current`;
+}
+
+/** The change proposal record at `<production>/proposals/<base64url(proposalId)>`. Created once, with the request. */
+export type StudioProposalRecord = {
+  readonly format: typeof STUDIO_PROPOSAL_FORMAT;
+  readonly request: ChangeRequest;
+  readonly proposal: ChangeProposal;
+  readonly context: {
+    readonly items: readonly { readonly kind: string; readonly id: string; readonly digest: string }[];
+    readonly digest: string;
+  };
+  readonly validation: { readonly ok: true } | { readonly ok: false; readonly refusal: ChangeRefusal };
+  readonly createdAt: string;
+};
+
+/** The person who makes a request or a decision. Agents and systems never decide. */
+export type StudioPerson = Extract<Principal, { readonly kind: "person" }>;
+
+type StudioProposalDecisionBase = {
+  readonly format: typeof STUDIO_PROPOSAL_DECISION_FORMAT;
+  readonly actor: StudioPerson;
+  readonly at: string;
+  readonly reason?: string;
+};
+
+/** The decision on a proposal at `<production>/proposals/<base64url(proposalId)>/decision/current`. Created once. */
+export type StudioProposalDecision =
+  | (StudioProposalDecisionBase & { readonly outcome: "accepted"; readonly revision: ArtifactRef })
+  | (StudioProposalDecisionBase & { readonly outcome: "rejected" });
+
+/** One item the interpreter's context holds: its kind, id, digest and the bound content, which is never persisted. */
+export type StudioChangeContextItem = { readonly kind: string; readonly id: string; readonly digest: string; readonly value: Json };
+
+/** The context an interpreter saw. Its manifest and digest are kept; its content is not (L59). */
+export type StudioChangeContext = { readonly items: readonly StudioChangeContextItem[]; readonly digest: string };
+
+/** Interprets one change request into a typed proposal. The process injects it. */
+export interface StudioChangeInterpreter {
+  id: string;
+  contextLimitBytes: number;
+  interpret(input: { request: ChangeRequest; context: StudioChangeContext }): Promise<unknown>;
+}
+
+/** What the front door is built over. `interpreter` null means Change is unavailable for the account. */
+export interface StudioRuntime {
+  db: StateDatabase;
+  clock?: () => number;
+  leaseMs: number;
+  maxClockSkewMs: number;
+  /** Built once from the controls registry. */
+  isProven: IsProvenPredicate;
+  /** Null means Change is unavailable for this account. */
+  interpreter: StudioChangeInterpreter | null;
+}
+
+export function studioProposalPath(accountId: AccountId, productionId: string, proposalId: string): string {
+  return `${hostedProductionPath(accountId, productionId)}/proposals/${base64url(proposalId)}`;
+}
+
+export function studioProposalDecisionPath(accountId: AccountId, productionId: string, proposalId: string): string {
+  return `${studioProposalPath(accountId, productionId, proposalId)}/decision/current`;
 }

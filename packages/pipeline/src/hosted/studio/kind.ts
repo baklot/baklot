@@ -29,6 +29,10 @@ export const STUDIO_REVIEW_VERSION_STATE_FORMAT = "studio-review-version-state-v
 export const STUDIO_REVIEW_CHALLENGE_FORMAT = "studio-review-challenge-v1";
 /** `format` of a challenge's consumption record at `<production>/reviewChallenges/<challengeId>/consumed/current`. */
 export const STUDIO_REVIEW_CONSUMED_FORMAT = "studio-review-consumed-v1";
+/** `format` of a change proposal record at `<production>/proposals/<base64url(proposalId)>`. */
+export const STUDIO_PROPOSAL_FORMAT = "studio-proposal-v1";
+/** `format` of a proposal's decision at `<production>/proposals/<base64url(proposalId)>/decision/current`. */
+export const STUDIO_PROPOSAL_DECISION_FORMAT = "studio-proposal-decision-v1";
 
 /** True when a production state is studio-v1. Every outbox-v2 reader checks the same fields and refuses a studio production. */
 export function isStudioState(state: unknown): boolean {
