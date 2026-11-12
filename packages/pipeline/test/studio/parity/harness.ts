@@ -9,7 +9,7 @@
  */
 import { readFileSync } from "node:fs";
 import { buildStudioBindingState } from "../../../src/hosted/studio/binding-state.ts";
-import { INTENT_UNIT, type StudioBindingState, type StudioUnitRef, type StudioGateBindingResult } from "../../../src/hosted/studio/contract.ts";
+import { AUDIO_UNIT, CUT_UNIT, INTENT_UNIT, STUDIO_UNIT_GATES, shotUnit, type StudioBindingState, type StudioUnitRef, type StudioGateBindingResult } from "../../../src/hosted/studio/contract.ts";
 import { studioArtifactInputDigest, studioGateBinding } from "../../../src/hosted/studio/graph.ts";
 import type { EngineGate } from "../../../../core/src/studio/common.ts";
 import {
@@ -22,6 +22,8 @@ import {
   type OracleInput,
 } from "./oracle.ts";
 import { applyMutation, planMutations, type ParityFixture, type Unperturbable } from "./perturb.ts";
+import { PRODUCE_ARTIFACT_IDS, withQualified, type ProduceContext } from "./produce-state.ts";
+import { F3_SHOT_IDS } from "../fixtures/produce-production.ts";
 
 const GRAPH_FILE = new URL("../../../../../contracts/studio-dependency-graph.json", import.meta.url);
 const COMPILE_MAP_FILE = new URL("../../../../../contracts/studio/plan-compile-map.json", import.meta.url);
@@ -193,7 +195,43 @@ function targetsFor(fixture: ParityFixture, oracleInput: OracleInput, bindingFn:
       return result.ok ? { ok: true, slots: { inputDigest: result.digest } } : { ok: false, reasons: result.reasons };
     },
   }));
-  return [...gates, ...artifacts];
+  return [...gates, ...artifacts, ...produceTargetsFor(fixture, oracleInput, bindingFn, artifactFn)];
+}
+
+/**
+ * The produce targets of a fixture with a produce context (S9): each produce gate, and each produce artifact, read under
+ * the qualified table of the state. `cut/assembly` is not a target: it binds a master, which the baseline does not hold.
+ */
+function produceTargetsFor(fixture: ParityFixture, oracleInput: OracleInput, bindingFn: BindingFn, artifactFn: ArtifactFn): Target[] {
+  const produce: ProduceContext | undefined = fixture.produce;
+  if (produce === undefined) return [];
+  const units: { label: string; unit: StudioUnitRef; gates: readonly string[]; params: Readonly<Record<string, string>> }[] = [
+    ...F3_SHOT_IDS.map((shotId) => ({ label: `shot/${shotId}`, unit: shotUnit(shotId), gates: STUDIO_UNIT_GATES.shot, params: { shotId } })),
+    { label: "audio", unit: AUDIO_UNIT, gates: STUDIO_UNIT_GATES.audio, params: {} },
+    { label: "cut", unit: CUT_UNIT, gates: ["cut_lock"], params: {} },
+  ];
+  const gateTargets = units.flatMap((item) =>
+    item.gates.map((gate): Target => ({
+      label: `${item.label}/${gate}`,
+      declaration: declareGate(oracleInput, item.unit.kind, gate, item.params),
+      evaluate: (state) => {
+        const result = bindingFn(withQualified(state, produce), item.unit, gate as EngineGate);
+        if (!result.ok) return { ok: false, reasons: result.reasons };
+        const slots: Record<string, string> = {};
+        for (const slot of GATE_SLOTS) slots[slot] = result.binding[slot];
+        return { ok: true, slots };
+      },
+    })),
+  );
+  const artifactTargets = PRODUCE_ARTIFACT_IDS.map((artifactId): Target => ({
+    label: `artifact ${artifactId}`,
+    declaration: declareArtifact(oracleInput, artifactId),
+    evaluate: (state) => {
+      const result = artifactFn(withQualified(state, produce), artifactId);
+      return result.ok ? { ok: true, slots: { inputDigest: result.digest } } : { ok: false, reasons: result.reasons };
+    },
+  }));
+  return [...gateTargets, ...artifactTargets];
 }
 
 function compareOutcomes(before: Outcome, after: Outcome): { moved: boolean; changed: string } {

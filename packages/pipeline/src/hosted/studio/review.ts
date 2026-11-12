@@ -634,9 +634,15 @@ function currentRecords(state: StudioReviewState): StudioReviewVersionRecord[] {
  * The human review and evidence that the policy and the review records give for each gate (L22; S1). Reads review records
  * and the policy only: no release value, no production.humanReview. A subject is reviewed only by the version current for
  * it, so a superseded version's decision feeds nothing. An escalation yields nothing.
+ *
+ * The owner is the production's own owner membership when it has one, and otherwise the account-scoped owner membership
+ * the snapshot carries: the account owner who commissioned the production.
  */
 export function studioHumanAuthority(state: StudioReviewState, policy: StudioPolicySnapshot, production: Production): StudioHumanAuthority {
- const owner = policy.memberships.find((membership) => membership.role === "owner" && membership.revokedAt === undefined && membership.scope === "production" && membership.scopeId === policy.productionId);
+ const owners = policy.memberships.filter(
+  (membership) => membership.role === "owner" && membership.revokedAt === undefined && (membership.scope === "account" || membership.scopeId === policy.productionId),
+ );
+ const owner = owners.find((membership) => membership.scope === "production") ?? owners[0];
  const ownerId = owner === undefined ? "" : principalIdOf(owner.principal);
  const reviews: WorkflowHumanReview[] = [];
  const evidence: WorkflowEvidence[] = [];
