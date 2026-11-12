@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "timebase": {
+    "kind": "picture",
+    "aspect": "16:9",
+    "resolution": {
+      "width": 1920,
+      "height": 1080
+    },
+    "fps": 30,
+    "envelope": {
+      "minFrames": 11007,
+      "maxFrames": 11007
+    }
+  },
+  "prohibitions": [
+    {
+      "kind": "vibe",
+      "detail": "Example prohibition with an unknown kind."
+    }
+  ],
+  "rightsRequirements": []
+}

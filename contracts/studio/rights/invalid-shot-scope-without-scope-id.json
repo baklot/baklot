@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "useId": "use_0022",
+  "kind": "likeness",
+  "subject": "Anonymous presenter, drawn as a figure on the board",
+  "scope": "shot",
+  "evidenceDigest": "sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+  "terms": {
+    "commercialUse": "prohibited"
+  },
+  "recordedBy": {
+    "kind": "person",
+    "accountId": "acct_jw"
+  },
+  "recordedAt": "2026-11-08T11:30:00Z"
+}

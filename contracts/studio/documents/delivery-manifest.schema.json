@@ -1,0 +1,70 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backlot.local/contracts/studio/documents/delivery-manifest.schema.json",
+  "title": "Delivery manifest",
+  "description": "The package manifest (phase 10, station 41; 05 section 3). It lists every master with its digest, byte count, raster, frame count, measured loudness and the master specification it was made under. The release decision binds this document and every master digest in it. Keyed by deliverable id, which each output repeats.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "outputs"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "outputs": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": false,
+      "description": "Keyed by deliverableId. The key and the output's deliverableId must be equal (checked by the package gate).",
+      "patternProperties": {
+        "^[A-Za-z0-9][A-Za-z0-9._-]*$": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["deliverableId", "master", "raster", "frameCount", "measuredLoudness", "specification"],
+          "properties": {
+            "deliverableId": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/localId" },
+            "master": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["artifactId", "digest", "byteCount"],
+              "properties": {
+                "artifactId": {
+                  "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/artifactId",
+                  "type": "string",
+                  "pattern": "^master/"
+                },
+                "digest": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest" },
+                "byteCount": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger" }
+              }
+            },
+            "raster": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/resolution" },
+            "frameCount": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger" },
+            "measuredLoudness": { "$ref": "https://backlot.local/contracts/studio/documents/delivery-manifest.schema.json#/$defs/loudnessMeasurement" },
+            "specification": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/artifactRef",
+              "description": "The master-spec/<deliverableId> artifact this master was made under, at its revision and digest."
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "loudnessMeasurement": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["integratedLufs", "truePeakDbfs"],
+      "description": "A measured EBU R128 result (packages/core/src/ports.ts:249-253).",
+      "properties": {
+        "integratedLufs": { "type": "number" },
+        "loudnessRangeLu": {
+          "type": "number",
+          "minimum": 0,
+          "x-finding": {
+            "ref": "packages/core/src/ports.ts:249-253 and docs/plans/studio-application/05-delivery-archive.md section 3",
+            "status": "open",
+            "note": "The port type requires loudness range, but the animatic measurement records only integrated loudness and true peak, so this field is optional until the package gate records it."
+          }
+        },
+        "truePeakDbfs": { "type": "number" }
+      }
+    }
+  }
+}

@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backlot.local/contracts/studio/documents/premise.schema.json",
+  "title": "Premise",
+  "description": "The one statement of what the production is about, which the Owner stands behind (station 02 section 5). A working document: it binds no gate and voids nothing. Each revision names its base revision (02 section 3.3).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "statement"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "statement": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString",
+      "description": "The premise, one statement."
+    }
+  },
+  "x-finding": {
+    "ref": "stations/02-concept-and-premise.md, section 5 field 2",
+    "status": "open",
+    "note": "No station, graph edge or contract names a reader of premise (O1), so the schema does not say which documents may read it."
+  }
+}

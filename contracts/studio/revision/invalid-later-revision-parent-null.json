@@ -1,0 +1,16 @@
+{
+  "artifactId": "brief",
+  "type": "brief",
+  "revision": 2,
+  "digest": "sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+  "parentRevision": null,
+  "baseDigest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "schemaVersion": 1,
+  "createdAt": "2026-11-09T15:40:00Z",
+  "author": {
+    "kind": "person",
+    "accountId": "acct_jw"
+  },
+  "origin": "human_edit",
+  "summary": "Tightened the audience sentence."
+}

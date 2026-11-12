@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 1,
+  "proposalId": "prop_0011",
+  "requestId": "req_0011",
+  "target": {
+    "artifactId": "brief",
+    "baseRevision": 3,
+    "baseDigest": "sha256:1a2b3c4d5e6f7a8b1a2b3c4d5e6f7a8b1a2b3c4d5e6f7a8b1a2b3c4d5e6f7a8b"
+  },
+  "status": "proposed",
+  "operations": [
+    {
+      "op": "set",
+      "path": "/premise/text",
+      "before": "The premise runs to two sentences.",
+      "value": "The premise is one sentence."
+    }
+  ],
+  "expectedEffects": [
+    "The premise shortens to one sentence."
+  ],
+  "confidence": "high",
+  "interpreter": {
+    "kind": "hosted",
+    "model": "gemini-3.8-flash",
+    "parametersDigest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "promptDigest": "sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+    "contextDigest": "sha256:9f8e7d6c5b4a39209f8e7d6c5b4a39209f8e7d6c5b4a39209f8e7d6c5b4a3920"
+  }
+}

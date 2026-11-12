@@ -1,0 +1,67 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backlot.local/contracts/studio/documents/deliverables.schema.json",
+  "title": "Intended outputs",
+  "description": "The picture and sound outputs the production must deliver, keyed by output artifact id (station 01 section 4; 02 section 3.4). Only outputs that change picture or sound are listed here. Packaging facts belong to master-spec.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "outputs"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "outputs": {
+      "type": "object",
+      "description": "Keyed by output artifact id, such as master/16x9. The keys are unique by construction. Each output is either a picture output or a sound output.",
+      "propertyNames": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/artifactId" },
+      "minProperties": 1,
+      "additionalProperties": {
+        "oneOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "aspect", "resolution", "fps"],
+            "properties": {
+              "kind": { "const": "picture" },
+              "aspect": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/aspectRatio" },
+              "resolution": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/resolution" },
+              "fps": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger" },
+              "framing": {
+                "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString",
+                "x-finding": {
+                  "ref": "stations/01-commission-and-brief.md, section 4 field 4",
+                  "status": "open",
+                  "note": "The framing intent shape is not defined; the 9:16 example needs a shot-level framing requirement that no shot contract declares yet."
+                }
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "mixTarget"],
+            "properties": {
+              "kind": { "const": "sound" },
+              "mixTarget": {
+                "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString",
+                "x-finding": {
+                  "ref": "stations/01-commission-and-brief.md, section 4 field 4",
+                  "status": "open",
+                  "note": "The mix target is named for sound outputs, but its fields are decided by the mix document (SD10), which Phase B writes in a later slice."
+                }
+              }
+            }
+          }
+        ],
+        "x-finding": {
+          "ref": "stations/01-commission-and-brief.md, section 4 field 4",
+          "status": "closed_by_schema",
+          "note": "The spec names picture and sound outputs but no discriminator; kind selects the arm."
+        }
+      }
+    }
+  },
+  "x-finding": {
+    "ref": "stations/01-commission-and-brief.md, section 4 field 10",
+    "status": "open",
+    "note": "The foundation does not say whether series-level outputs exist, so this document lists one production's outputs only."
+  }
+}

@@ -1,0 +1,2078 @@
+{
+  "schemaVersion": 1,
+  "fields": [
+    {
+      "plan": "/aspectRatio",
+      "from": [
+        {
+          "document": "constraints",
+          "path": "/timebase/aspect"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/brief",
+      "from": [
+        {
+          "document": "brief",
+          "path": "/purpose"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/canon/*/body",
+      "from": [
+        {
+          "document": "canon",
+          "path": "/entries/*/body"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/canon/*/domain",
+      "from": [
+        {
+          "document": "canon",
+          "path": "/entries/*/domain"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/canon/*/key",
+      "from": [
+        {
+          "document": "canon",
+          "path": "/entries/*/key"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/canon/*/referenceAssets/*/digest",
+      "from": [
+        {
+          "document": "canon",
+          "path": "/entries/*/referenceAssets/*/digest"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/canon/*/referenceAssets/*/name",
+      "from": [
+        {
+          "document": "canon",
+          "path": "/entries/*/referenceAssets/*/name"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/canonVersion",
+      "from": [
+        {
+          "document": "canon",
+          "path": ""
+        }
+      ],
+      "rule": "derive",
+      "derivation": "the digest of the canon document's content (SD3)"
+    },
+    {
+      "plan": "/cast/*/id",
+      "from": [
+        {
+          "document": "cast",
+          "path": "/members/*/id"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/cast/*/name",
+      "from": [
+        {
+          "document": "cast",
+          "path": "/members/*/name"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/cast/*/role",
+      "from": [
+        {
+          "document": "cast",
+          "path": "/members/*/role"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/cast/*/visualIdentity",
+      "from": [
+        {
+          "document": "cast",
+          "path": "/members/*/visualIdentity"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/cast/*/voiceDescription",
+      "from": [
+        {
+          "document": "cast",
+          "path": "/members/*/voiceDescription"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/cast/*/voiceId",
+      "from": [
+        {
+          "document": "cast",
+          "path": "/members/*/voiceId"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/contractDocuments/*/artifactId",
+      "from": [
+        {
+          "document": "brief",
+          "path": ""
+        },
+        {
+          "document": "cast",
+          "path": ""
+        },
+        {
+          "document": "constraints",
+          "path": ""
+        },
+        {
+          "document": "deliverables",
+          "path": ""
+        },
+        {
+          "document": "canon",
+          "path": ""
+        },
+        {
+          "document": "references",
+          "path": ""
+        },
+        {
+          "document": "beats",
+          "path": ""
+        },
+        {
+          "document": "script",
+          "path": ""
+        },
+        {
+          "document": "voice-direction",
+          "path": ""
+        },
+        {
+          "document": "claims",
+          "path": ""
+        },
+        {
+          "document": "direction-book",
+          "path": ""
+        },
+        {
+          "document": "shot-contract",
+          "path": ""
+        },
+        {
+          "document": "transition",
+          "path": ""
+        },
+        {
+          "document": "passage",
+          "path": ""
+        }
+      ],
+      "rule": "derive",
+      "derivation": "the artifact id of each contract document the plan is compiled from"
+    },
+    {
+      "plan": "/contractDocuments/*/digest",
+      "from": [
+        {
+          "document": "brief",
+          "path": ""
+        },
+        {
+          "document": "cast",
+          "path": ""
+        },
+        {
+          "document": "constraints",
+          "path": ""
+        },
+        {
+          "document": "deliverables",
+          "path": ""
+        },
+        {
+          "document": "canon",
+          "path": ""
+        },
+        {
+          "document": "references",
+          "path": ""
+        },
+        {
+          "document": "beats",
+          "path": ""
+        },
+        {
+          "document": "script",
+          "path": ""
+        },
+        {
+          "document": "voice-direction",
+          "path": ""
+        },
+        {
+          "document": "claims",
+          "path": ""
+        },
+        {
+          "document": "direction-book",
+          "path": ""
+        },
+        {
+          "document": "shot-contract",
+          "path": ""
+        },
+        {
+          "document": "transition",
+          "path": ""
+        },
+        {
+          "document": "passage",
+          "path": ""
+        }
+      ],
+      "rule": "derive",
+      "derivation": "canonicalDigest of the contract document named by artifactId"
+    },
+    {
+      "plan": "/deliverables/*/id",
+      "from": [
+        {
+          "document": "deliverables",
+          "path": "/outputs"
+        }
+      ],
+      "rule": "derive",
+      "derivation": "the key of the output in deliverables outputs"
+    },
+    {
+      "plan": "/deliverables/*/output/aspect",
+      "from": [
+        {
+          "document": "deliverables",
+          "path": "/outputs/*/aspect"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/deliverables/*/output/fps",
+      "from": [
+        {
+          "document": "deliverables",
+          "path": "/outputs/*/fps"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/deliverables/*/output/framing",
+      "from": [
+        {
+          "document": "deliverables",
+          "path": "/outputs/*/framing"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/deliverables/*/output/kind",
+      "from": [
+        {
+          "document": "deliverables",
+          "path": "/outputs/*/kind"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/deliverables/*/output/mixTarget",
+      "from": [
+        {
+          "document": "deliverables",
+          "path": "/outputs/*/mixTarget"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/deliverables/*/output/resolution/height",
+      "from": [
+        {
+          "document": "deliverables",
+          "path": "/outputs/*/resolution/height"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/deliverables/*/output/resolution/width",
+      "from": [
+        {
+          "document": "deliverables",
+          "path": "/outputs/*/resolution/width"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/durationEnvelope/maxFrames",
+      "from": [
+        {
+          "document": "constraints",
+          "path": "/timebase/envelope/maxFrames"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/durationEnvelope/minFrames",
+      "from": [
+        {
+          "document": "constraints",
+          "path": "/timebase/envelope/minFrames"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/fps",
+      "from": [
+        {
+          "document": "constraints",
+          "path": "/timebase/fps"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/narration/*/id",
+      "from": [
+        {
+          "document": "script",
+          "path": "/lines/*/id"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/narration/*/kind",
+      "from": [],
+      "rule": "derive",
+      "derivation": "the constant narration"
+    },
+    {
+      "plan": "/narration/*/placement/offsetFrames",
+      "from": [],
+      "rule": "derive",
+      "derivation": "open: no source is decided yet; see findings"
+    },
+    {
+      "plan": "/narration/*/placement/shotId",
+      "from": [],
+      "rule": "derive",
+      "derivation": "open: no source is decided yet; see findings"
+    },
+    {
+      "plan": "/narration/*/speakerId",
+      "from": [
+        {
+          "document": "voice-direction",
+          "path": "/lines/*/speakerId"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/narration/*/text",
+      "from": [
+        {
+          "document": "script",
+          "path": "/lines/*/text"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/passages/*/construction",
+      "from": [
+        {
+          "document": "passage",
+          "path": "/construction"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/passages/*/continuity/audioBed",
+      "from": [
+        {
+          "document": "passage",
+          "path": "/continuity/audioBed"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/passages/*/continuity/cameraPath",
+      "from": [
+        {
+          "document": "passage",
+          "path": "/continuity/cameraPath"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/passages/*/continuity/geography",
+      "from": [
+        {
+          "document": "passage",
+          "path": "/continuity/geography"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/passages/*/continuity/lighting",
+      "from": [
+        {
+          "document": "passage",
+          "path": "/continuity/lighting"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/passages/*/continuity/subjects",
+      "from": [
+        {
+          "document": "passage",
+          "path": "/continuity/subjects"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/passages/*/id",
+      "from": [
+        {
+          "document": "passage",
+          "path": "/id"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/passages/*/intent",
+      "from": [
+        {
+          "document": "passage",
+          "path": "/intent"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/passages/*/schemaVersion",
+      "from": [
+        {
+          "document": "passage",
+          "path": "/schemaVersion"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/passages/*/segments",
+      "from": [
+        {
+          "document": "passage",
+          "path": "/segments"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/prohibitions/*/detail",
+      "from": [
+        {
+          "document": "constraints",
+          "path": "/prohibitions/*/detail"
+        },
+        {
+          "document": "shot-contract",
+          "path": "/prohibitions/*/detail"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/prohibitions/*/kind",
+      "from": [
+        {
+          "document": "constraints",
+          "path": "/prohibitions/*/kind"
+        },
+        {
+          "document": "shot-contract",
+          "path": "/prohibitions/*/kind"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/prohibitions/*/scope",
+      "from": [
+        {
+          "document": "constraints",
+          "path": "/prohibitions/*"
+        },
+        {
+          "document": "shot-contract",
+          "path": "/prohibitions/*"
+        }
+      ],
+      "rule": "derive",
+      "derivation": "production for a constraints item, shot for a shot-contract item (SD2)"
+    },
+    {
+      "plan": "/prohibitions/*/shotId",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/id"
+        }
+      ],
+      "rule": "derive",
+      "derivation": "the owning shot's id, for a shot-contract item only (SD2)"
+    },
+    {
+      "plan": "/resolution/height",
+      "from": [
+        {
+          "document": "constraints",
+          "path": "/timebase/resolution/height"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/resolution/width",
+      "from": [
+        {
+          "document": "constraints",
+          "path": "/timebase/resolution/width"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/rubricPack",
+      "from": [],
+      "rule": "derive",
+      "derivation": "open: no source is decided yet; see findings"
+    },
+    {
+      "plan": "/rubricVersion",
+      "from": [],
+      "rule": "derive",
+      "derivation": "open: no source is decided yet; see findings"
+    },
+    {
+      "plan": "/schemaVersion",
+      "from": [],
+      "rule": "derive",
+      "derivation": "the constant 3, the plan v3 schema version (SD1)"
+    },
+    {
+      "plan": "/shots/*/audienceInference",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/audienceInference"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/cameraMotion",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/cameraMotion"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/canonRefs/*/digest",
+      "from": [
+        {
+          "document": "canon",
+          "path": ""
+        }
+      ],
+      "rule": "derive",
+      "derivation": "the digest of the canon document the key resolves in (SD3)"
+    },
+    {
+      "plan": "/shots/*/canonRefs/*/key",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/canonKeys/*"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/continuity/fromPrevious",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/continuity/fromPrevious"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/continuity/toNext",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/continuity/toNext"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/continuity/withinShot",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/continuity/withinShot"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/elements/*/description",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/elements/*/description"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/elements/*/images",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/elements/*/images"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/elements/*/name",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/elements/*/name"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/elements/*/video",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/elements/*/video"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/grammarRequest/beat",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/grammarRequest/beat"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/grammarRequest/scene",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/grammarRequest/scene"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/grammarRequest/shotType",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/grammarRequest/shotType"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/handleFrames",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/handleFrames"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/id",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/id"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/measures/clauses/*/clause",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/measures/clauses/*/clause"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/measures/clauses/*/kind",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/measures/clauses/*/kind"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/measures/clauses/*/measuredBy/*/department",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/measures/clauses/*/measuredBy/*/department"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/measures/clauses/*/measuredBy/*/gate",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/measures/clauses/*/measuredBy/*/gate"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/measures/clauses/*/measuredBy/*/subject",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/measures/clauses/*/measuredBy/*/subject"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/measures/eyes/samplesPerWindow",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/measures/eyes/samplesPerWindow"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/measures/eyes/subject",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/measures/eyes/subject"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/measures/eyes/windows/*/fromFrame",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/measures/eyes/windows/*/fromFrame"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/measures/eyes/windows/*/openEyes",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/measures/eyes/windows/*/openEyes"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/measures/eyes/windows/*/toFrame",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/measures/eyes/windows/*/toFrame"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/measures/forbidText",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/measures/forbidText"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/measures/medium",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/measures/medium"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/measures/orbit/maxStationaryFraction",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/measures/orbit/maxStationaryFraction"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/measures/orbit/minBlobArea",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/measures/orbit/minBlobArea"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/measures/orbit/minDegrees",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/measures/orbit/minDegrees"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/measures/orbit/minTrackFraction",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/measures/orbit/minTrackFraction"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/measures/orbit/minTracks",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/measures/orbit/minTracks"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/measures/orbit/polarity",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/measures/orbit/polarity"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/measures/orbit/region/height",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/measures/orbit/region/height"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/measures/orbit/region/width",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/measures/orbit/region/width"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/measures/orbit/region/x",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/measures/orbit/region/x"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/measures/orbit/region/y",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/measures/orbit/region/y"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/measures/orbit/subjects",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/measures/orbit/subjects"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/measures/renderStyle",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/measures/renderStyle"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/measures/tracks/*/canonKey",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/measures/tracks/*/canonKey"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/measures/tracks/*/element",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/measures/tracks/*/element"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/measures/tracks/*/enters",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/measures/tracks/*/enters"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/measures/tracks/*/exits",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/measures/tracks/*/exits"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/measures/tracks/*/hidden/*/artifactDigest",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/measures/tracks/*/hidden/*/artifactDigest"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/measures/tracks/*/hidden/*/evidence",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/measures/tracks/*/hidden/*/evidence"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/measures/tracks/*/hidden/*/fromFrame",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/measures/tracks/*/hidden/*/fromFrame"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/measures/tracks/*/hidden/*/reason",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/measures/tracks/*/hidden/*/reason"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/measures/tracks/*/hidden/*/toFrame",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/measures/tracks/*/hidden/*/toFrame"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/measures/tracks/*/hidden/*/verifiedBy",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/measures/tracks/*/hidden/*/verifiedBy"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/measures/tracks/*/minReversals",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/measures/tracks/*/minReversals"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/measures/tracks/*/motion",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/measures/tracks/*/motion"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/measures/tracks/*/observed",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/measures/tracks/*/observed"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/measures/tracks/*/observed/forAtLeastFrames",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/measures/tracks/*/observed/forAtLeastFrames"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/measures/tracks/*/states",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/measures/tracks/*/states"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/measures/tracks/*/subject",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/measures/tracks/*/subject"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/narrationCueId",
+      "from": [],
+      "rule": "derive",
+      "derivation": "open: no source is decided yet; see findings"
+    },
+    {
+      "plan": "/shots/*/narrativePurpose",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/narrativePurpose"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/ordinal",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/ordinal"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/performance/audio/dialogue/*/id",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/performance/audio/dialogue/*/id"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/performance/audio/dialogue/*/language",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/performance/audio/dialogue/*/language"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/performance/audio/dialogue/*/speakerId",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/performance/audio/dialogue/*/speakerId"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/performance/audio/dialogue/*/text",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/performance/audio/dialogue/*/text"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/performance/audio/inputAudioDigest",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/performance/audio/inputAudioDigest"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/performance/audio/mode",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/performance/audio/mode"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/performance/audio/qualificationDigest",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/performance/audio/qualificationDigest"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/performance/audio/replacementAudioDigest",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/performance/audio/replacementAudioDigest"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/performance/audio/sceneIntent",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/performance/audio/sceneIntent"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/performance/audio/subject/characterId",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/performance/audio/subject/characterId"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/performance/audio/subject/kind",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/performance/audio/subject/kind"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/performance/audio/subject/personId",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/performance/audio/subject/personId"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/performance/characters/ids",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/performance/characters/ids"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/performance/characters/kind",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/performance/characters/kind"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/performance/source/artifactDigest",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/performance/source/artifactDigest"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/performance/source/captureReceiptDigest",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/performance/source/captureReceiptDigest"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/performance/source/evidenceDigest",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/performance/source/evidenceDigest"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/performance/source/kind",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/performance/source/kind"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/permittedSubstitutions/*/kind",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/permittedSubstitutions/*/kind"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/permittedSubstitutions/*/licensedSource",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/permittedSubstitutions/*/licensedSource"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/permittedSubstitutions/*/note",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/permittedSubstitutions/*/note"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/previz/camera/lens/focalLengthMm",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/previz/camera/lens/focalLengthMm"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/previz/camera/lens/sensorHeightMm",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/previz/camera/lens/sensorHeightMm"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/previz/camera/lens/sensorWidthMm",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/previz/camera/lens/sensorWidthMm"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/previz/camera/lookAt",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/previz/camera/lookAt"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/previz/camera/move/dollyMeters",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/previz/camera/move/dollyMeters"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/previz/camera/move/endPosition",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/previz/camera/move/endPosition"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/previz/camera/move/endRotation",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/previz/camera/move/endRotation"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/previz/camera/move/kind",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/previz/camera/move/kind"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/previz/camera/move/panDegrees",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/previz/camera/move/panDegrees"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/previz/camera/move/pedestalMeters",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/previz/camera/move/pedestalMeters"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/previz/camera/move/tiltDegrees",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/previz/camera/move/tiltDegrees"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/previz/camera/move/truckMeters",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/previz/camera/move/truckMeters"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/previz/camera/startPosition",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/previz/camera/startPosition"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/previz/camera/startRotation",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/previz/camera/startRotation"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/previz/duration/fps",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/previz/duration/fps"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/previz/duration/frames",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/previz/duration/frames"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/previz/ground/shadowCatcher",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/previz/ground/shadowCatcher"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/previz/ground/sizeMeters",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/previz/ground/sizeMeters"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/previz/resolution/height",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/previz/resolution/height"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/previz/resolution/width",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/previz/resolution/width"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/previz/shotId",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/previz/shotId"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/previz/subject/name",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/previz/subject/name"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/previz/subject/placement/bounds/depth",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/previz/subject/placement/bounds/depth"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/previz/subject/placement/bounds/height",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/previz/subject/placement/bounds/height"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/previz/subject/placement/bounds/width",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/previz/subject/placement/bounds/width"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/previz/subject/placement/deployed",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/previz/subject/placement/deployed"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/previz/subject/placement/faceElevationDeg",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/previz/subject/placement/faceElevationDeg"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/previz/subject/placement/modelAsset",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/previz/subject/placement/modelAsset"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/previz/subject/placement/position",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/previz/subject/placement/position"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/previz/subject/placement/rotation",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/previz/subject/placement/rotation"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/previz/subject/placement/yawDeg",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/previz/subject/placement/yawDeg"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/prompt",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/promptText"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/referenceImages",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/referenceImages"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/referenceRequirements",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/referenceRequirements"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/renderRationale",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/renderRationale"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/repairPrompt",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/repairPrompt"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/requiredDepartments",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/requiredDepartments"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/requiredVisible",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/requiredVisible"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/requirements/audioMode",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/performance/audio/mode"
+        }
+      ],
+      "rule": "derive",
+      "derivation": "equals performance.audio.mode (SD4)"
+    },
+    {
+      "plan": "/shots/*/requirements/capabilities",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/requirements/capabilities"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/requirements/durationSeconds",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/targetFrames"
+        },
+        {
+          "document": "shot-contract",
+          "path": "/handleFrames"
+        },
+        {
+          "document": "constraints",
+          "path": "/timebase/fps"
+        }
+      ],
+      "rule": "derive",
+      "derivation": "(targetFrames + 2 x handleFrames) / fps (SD4): handles are generated on each side"
+    },
+    {
+      "plan": "/shots/*/requirements/startFrame",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/requirements/startFrame"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/sceneId",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/sceneId"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/sound",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/sound"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/stillSource",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/performance/source/kind"
+        }
+      ],
+      "rule": "derive",
+      "derivation": "equals performance.source.kind (SD4)"
+    },
+    {
+      "plan": "/shots/*/subjectAction",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/subjectAction"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/targetFrames",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/targetFrames"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/visualStatus",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/visualStatus"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/visualStudy",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/visualStudy"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/waivedDepartments/*/department",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/waivedDepartments/*/department"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/shots/*/waivedDepartments/*/reason",
+      "from": [
+        {
+          "document": "shot-contract",
+          "path": "/waivedDepartments/*/reason"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/title",
+      "from": [
+        {
+          "document": "brief",
+          "path": "/title"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/transitions/*/audioRelation",
+      "from": [
+        {
+          "document": "transition",
+          "path": "/audioRelation"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/transitions/*/correspondence",
+      "from": [
+        {
+          "document": "transition",
+          "path": "/correspondence"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/transitions/*/frames",
+      "from": [
+        {
+          "document": "transition",
+          "path": "/frames"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/transitions/*/from",
+      "from": [
+        {
+          "document": "transition",
+          "path": "/from"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/transitions/*/id",
+      "from": [
+        {
+          "document": "transition",
+          "path": "/id"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/transitions/*/intent",
+      "from": [
+        {
+          "document": "transition",
+          "path": "/intent"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/transitions/*/method",
+      "from": [
+        {
+          "document": "transition",
+          "path": "/method"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/transitions/*/prompt",
+      "from": [
+        {
+          "document": "transition",
+          "path": "/prompt"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/transitions/*/schemaVersion",
+      "from": [
+        {
+          "document": "transition",
+          "path": "/schemaVersion"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
+      "plan": "/transitions/*/to",
+      "from": [
+        {
+          "document": "transition",
+          "path": "/to"
+        }
+      ],
+      "rule": "copy"
+    }
+  ],
+  "findings": [
+    {
+      "ref": "/narration/*/placement/offsetFrames",
+      "status": "open",
+      "note": "Narration placement is not decided: the shot-to-beat boundaries against the cue-to-shot offsets (DISPATCH.md section 4 D)."
+    },
+    {
+      "ref": "/narration/*/placement/shotId",
+      "status": "open",
+      "note": "Narration placement is not decided: the shot-to-beat boundaries against the cue-to-shot offsets (DISPATCH.md section 4 D)."
+    },
+    {
+      "ref": "/rubricPack",
+      "status": "open",
+      "note": "The source of rubricPack is not decided (DISPATCH.md section 4 D names it as an open row)."
+    },
+    {
+      "ref": "/rubricVersion",
+      "status": "open",
+      "note": "The source of rubricVersion is not decided (DISPATCH.md section 4 D names it as an open row)."
+    },
+    {
+      "ref": "/shots/*/narrationCueId",
+      "status": "open",
+      "note": "The narration cue a shot carries follows from narration placement, which is not decided (DISPATCH.md section 4 D)."
+    }
+  ]
+}

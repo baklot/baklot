@@ -1,0 +1,174 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backlot.local/contracts/operation-classes.schema.json",
+  "title": "Operation classes",
+  "description": "The thirteen operation classes: capability, spend class, owning station, routing and launch providers (02-contracts section 9.4). The data file contracts/operation-classes.json is the real instance. Its keys are the operationClass enum exactly.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "classes",
+    "findings"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "classes": {
+      "type": "object",
+      "description": "Keyed by operation class. Each class is a named property, required, and no other key is allowed, so the key set equals the operationClass enum exactly.",
+      "propertyNames": {
+        "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/operationClass"
+      },
+      "additionalProperties": false,
+      "required": [
+        "poc-study",
+        "board-study",
+        "shot-still",
+        "shot-video",
+        "scratch-narration",
+        "final-voice",
+        "temp-score",
+        "score",
+        "sound-effect",
+        "lip-sync",
+        "model-review",
+        "gate-instrument",
+        "change-interpretation"
+      ],
+      "properties": {
+        "poc-study": {
+          "$ref": "https://backlot.local/contracts/operation-classes.schema.json#/$defs/classRecord"
+        },
+        "board-study": {
+          "$ref": "https://backlot.local/contracts/operation-classes.schema.json#/$defs/classRecord"
+        },
+        "shot-still": {
+          "$ref": "https://backlot.local/contracts/operation-classes.schema.json#/$defs/classRecord"
+        },
+        "shot-video": {
+          "$ref": "https://backlot.local/contracts/operation-classes.schema.json#/$defs/classRecord"
+        },
+        "scratch-narration": {
+          "$ref": "https://backlot.local/contracts/operation-classes.schema.json#/$defs/classRecord"
+        },
+        "final-voice": {
+          "$ref": "https://backlot.local/contracts/operation-classes.schema.json#/$defs/classRecord"
+        },
+        "temp-score": {
+          "$ref": "https://backlot.local/contracts/operation-classes.schema.json#/$defs/classRecord"
+        },
+        "score": {
+          "$ref": "https://backlot.local/contracts/operation-classes.schema.json#/$defs/classRecord"
+        },
+        "sound-effect": {
+          "$ref": "https://backlot.local/contracts/operation-classes.schema.json#/$defs/classRecord"
+        },
+        "lip-sync": {
+          "$ref": "https://backlot.local/contracts/operation-classes.schema.json#/$defs/classRecord"
+        },
+        "model-review": {
+          "$ref": "https://backlot.local/contracts/operation-classes.schema.json#/$defs/classRecord"
+        },
+        "gate-instrument": {
+          "$ref": "https://backlot.local/contracts/operation-classes.schema.json#/$defs/classRecord"
+        },
+        "change-interpretation": {
+          "$ref": "https://backlot.local/contracts/operation-classes.schema.json#/$defs/classRecord"
+        }
+      }
+    },
+    "findings": {
+      "type": "array",
+      "description": "Open items the spec leaves undefined for operation classes.",
+      "items": {
+        "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/finding"
+      }
+    }
+  },
+  "$defs": {
+    "classRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "serviceCapabilities",
+        "spendClass",
+        "owningStation",
+        "routedByPrice",
+        "launchProviders"
+      ],
+      "properties": {
+        "serviceCapabilities": {
+          "type": "array",
+          "description": "The provider capabilities the class needs. Unique.",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "enum": [
+              "image",
+              "video",
+              "speech",
+              "music",
+              "sound_effect",
+              "lip_sync",
+              "review",
+              "vision",
+              "video_understanding",
+              "speech_recognition",
+              "text"
+            ]
+          }
+        },
+        "spendClass": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/spendClass"
+        },
+        "owningStation": {
+          "description": "A fixed creative station, or requesting for a class that is owned by whichever station asked for it (02 section 9.4: model-review, gate-instrument and change-interpretation).",
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "kind",
+                "station"
+              ],
+              "properties": {
+                "kind": {
+                  "const": "fixed"
+                },
+                "station": {
+                  "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/creativeStation"
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "kind"
+              ],
+              "properties": {
+                "kind": {
+                  "const": "requesting"
+                }
+              }
+            }
+          ]
+        },
+        "routedByPrice": {
+          "type": "boolean",
+          "description": "Whether the class is routed to the cheapest eligible candidate. False for gate-instrument (an instrument is not routed by price, 02 section 9.4) and for change-interpretation, where the account chooses one of two interpreters (06 section 1.1)."
+        },
+        "launchProviders": {
+          "type": "array",
+          "description": "The providers that are eligible at launch. Unique. Empty when the spec names no launch provider.",
+          "uniqueItems": true,
+          "items": {
+            "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/providerId"
+          }
+        }
+      }
+    }
+  }
+}

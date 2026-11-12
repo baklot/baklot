@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "fixtures": {
+    "invalid-unknown-status.json": {
+      "class": "upgraded",
+      "sources": [
+        "contracts/status-reasons.json#/reasons/evidence_missing/statuses"
+      ],
+      "assumptions": [
+        "blocked is not a workflowStatus value; it is the single known-bad change, made to a copy of contracts/status-reasons.json"
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "schema",
+        "instancePath": "/reasons/evidence_missing/statuses/0",
+        "keyword": "enum"
+      }
+    }
+  }
+}

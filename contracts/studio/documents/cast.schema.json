@@ -1,0 +1,88 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backlot.local/contracts/studio/documents/cast.schema.json",
+  "title": "Cast",
+  "description": "Who appears, narrates or speaks, and what must be on record before any of them is generated, cloned or depicted (station 03 section 9; 02 section 3.4). Members follow plan v2's castMember arms, extended with known persons carrying a rights requirement flag only. Rights evidence lives in the rights ledger, never here (SD14, SD5).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "members"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "members": {
+      "type": "array",
+      "description": "Cast members, one per role arm. Member ids are unique across members; the zod mirror checks uniqueness, which JSON Schema cannot express.",
+      "items": {
+        "oneOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["role", "id", "name", "visualIdentity"],
+            "properties": {
+              "role": { "const": "character" },
+              "id": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/localId" },
+              "name": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" },
+              "visualIdentity": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" },
+              "voiceDescription": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["role", "id", "name", "voiceId"],
+            "properties": {
+              "role": { "const": "narrator" },
+              "id": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/localId" },
+              "name": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" },
+              "voiceId": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["role", "id", "name", "personId", "rightsRequired"],
+            "properties": {
+              "role": { "const": "known_person" },
+              "id": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/localId" },
+              "name": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" },
+              "personId": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" },
+              "rightsRequired": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["likeness", "voice"],
+                "description": "Requirement flags only. A known person with no rights record is accepted as a requirement, and each use holds rights_missing at admission (station 03 field 4).",
+                "properties": {
+                  "likeness": { "type": "boolean" },
+                  "voice": { "type": "boolean" }
+                },
+                "x-finding": {
+                  "ref": "stations/03-world-people-constitution.md, section 9 field 4",
+                  "status": "closed_by_schema",
+                  "note": "The spec names a requirement flag but no field names; the likeness and voice flags are the answer, matching the two rights kinds a known person carries."
+                }
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["role", "id", "name", "identityDigest", "geometryReference"],
+            "properties": {
+              "role": { "const": "product" },
+              "id": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/localId" },
+              "name": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" },
+              "identityDigest": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest" },
+              "geometryReference": {
+                "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString",
+                "x-finding": {
+                  "ref": "stations/03-world-people-constitution.md, section 9 field 5(c)",
+                  "status": "open",
+                  "note": "The product geometry reference is a required input, but its form is not defined; the geometry gate has no runtime caller yet (01-grounding G5)."
+                }
+              }
+            }
+          }
+        ]
+      }
+    }
+  }
+}

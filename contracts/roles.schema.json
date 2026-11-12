@@ -1,0 +1,280 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backlot.local/contracts/roles.schema.json",
+  "title": "Roles, actions and exclusions",
+  "description": "Roles are data (07-collaboration-roles sections 3 and 4; 13-architecture section 6). Each role states its scope and whether it is grantable at launch. Each action states, for every role, the grant the role has on it, and whether it is browser-only and needs a passkey. The data file contracts/roles.json is the real instance.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "roles",
+    "actions",
+    "exclusions",
+    "findings"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "roles": {
+      "type": "object",
+      "description": "Keyed by role. Each role is a named property, required, and no other key is allowed, so the key set equals the role enum exactly.",
+      "propertyNames": {
+        "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/role"
+      },
+      "additionalProperties": false,
+      "required": [
+        "owner",
+        "approver",
+        "screener",
+        "delegate",
+        "director",
+        "editor",
+        "agent"
+      ],
+      "properties": {
+        "owner": {
+          "$ref": "https://backlot.local/contracts/roles.schema.json#/$defs/roleRecord"
+        },
+        "approver": {
+          "$ref": "https://backlot.local/contracts/roles.schema.json#/$defs/roleRecord"
+        },
+        "screener": {
+          "$ref": "https://backlot.local/contracts/roles.schema.json#/$defs/roleRecord"
+        },
+        "delegate": {
+          "$ref": "https://backlot.local/contracts/roles.schema.json#/$defs/roleRecord"
+        },
+        "director": {
+          "$ref": "https://backlot.local/contracts/roles.schema.json#/$defs/roleRecord"
+        },
+        "editor": {
+          "$ref": "https://backlot.local/contracts/roles.schema.json#/$defs/roleRecord"
+        },
+        "agent": {
+          "$ref": "https://backlot.local/contracts/roles.schema.json#/$defs/roleRecord"
+        }
+      }
+    },
+    "actions": {
+      "type": "object",
+      "description": "Keyed by action id. The keys are the seventeen actions of 07 section 4 and nothing else, and each action grants every role.",
+      "additionalProperties": false,
+      "required": [
+        "read_production",
+        "comment",
+        "resolve_feedback",
+        "edit_authoring_document",
+        "edit_editorial_document",
+        "open_change_request",
+        "accept_proposal",
+        "operate_paid_operation",
+        "decide_approval",
+        "decide_screening",
+        "edit_routing",
+        "change_budget_or_cap",
+        "write_provider_key",
+        "revoke_provider_key",
+        "manage_membership",
+        "clear_breach_or_write_off",
+        "import_production"
+      ],
+      "properties": {
+        "read_production": {
+          "$ref": "https://backlot.local/contracts/roles.schema.json#/$defs/action"
+        },
+        "comment": {
+          "$ref": "https://backlot.local/contracts/roles.schema.json#/$defs/action"
+        },
+        "resolve_feedback": {
+          "$ref": "https://backlot.local/contracts/roles.schema.json#/$defs/action"
+        },
+        "edit_authoring_document": {
+          "$ref": "https://backlot.local/contracts/roles.schema.json#/$defs/action"
+        },
+        "edit_editorial_document": {
+          "$ref": "https://backlot.local/contracts/roles.schema.json#/$defs/action"
+        },
+        "open_change_request": {
+          "$ref": "https://backlot.local/contracts/roles.schema.json#/$defs/action"
+        },
+        "accept_proposal": {
+          "$ref": "https://backlot.local/contracts/roles.schema.json#/$defs/action"
+        },
+        "operate_paid_operation": {
+          "$ref": "https://backlot.local/contracts/roles.schema.json#/$defs/action"
+        },
+        "decide_approval": {
+          "$ref": "https://backlot.local/contracts/roles.schema.json#/$defs/action"
+        },
+        "decide_screening": {
+          "$ref": "https://backlot.local/contracts/roles.schema.json#/$defs/action"
+        },
+        "edit_routing": {
+          "$ref": "https://backlot.local/contracts/roles.schema.json#/$defs/action"
+        },
+        "change_budget_or_cap": {
+          "$ref": "https://backlot.local/contracts/roles.schema.json#/$defs/action"
+        },
+        "write_provider_key": {
+          "$ref": "https://backlot.local/contracts/roles.schema.json#/$defs/action"
+        },
+        "revoke_provider_key": {
+          "$ref": "https://backlot.local/contracts/roles.schema.json#/$defs/action"
+        },
+        "manage_membership": {
+          "$ref": "https://backlot.local/contracts/roles.schema.json#/$defs/action"
+        },
+        "clear_breach_or_write_off": {
+          "$ref": "https://backlot.local/contracts/roles.schema.json#/$defs/action"
+        },
+        "import_production": {
+          "$ref": "https://backlot.local/contracts/roles.schema.json#/$defs/action"
+        }
+      }
+    },
+    "exclusions": {
+      "type": "array",
+      "description": "Pairs of roles that may not hold the same production. The screener exclusion is independence (07 section 3).",
+      "items": {
+        "$ref": "https://backlot.local/contracts/roles.schema.json#/$defs/exclusion"
+      }
+    },
+    "findings": {
+      "type": "array",
+      "description": "Open items the spec leaves undefined for roles.",
+      "items": {
+        "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/finding"
+      }
+    }
+  },
+  "$defs": {
+    "roleRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "scope",
+        "grantableAtLaunch",
+        "purpose"
+      ],
+      "properties": {
+        "scope": {
+          "type": "string",
+          "enum": [
+            "account",
+            "production"
+          ]
+        },
+        "grantableAtLaunch": {
+          "type": "boolean"
+        },
+        "purpose": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+        }
+      }
+    },
+    "action": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "grants",
+        "browserOnly",
+        "passkey"
+      ],
+      "properties": {
+        "grants": {
+          "type": "object",
+          "description": "Keyed by role. Each role is a named property, required, and no other key is allowed, so each action grants every role.",
+          "propertyNames": {
+            "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/role"
+          },
+          "additionalProperties": false,
+          "required": [
+            "owner",
+            "approver",
+            "screener",
+            "delegate",
+            "director",
+            "editor",
+            "agent"
+          ],
+          "properties": {
+            "owner": {
+              "$ref": "https://backlot.local/contracts/roles.schema.json#/$defs/grant"
+            },
+            "approver": {
+              "$ref": "https://backlot.local/contracts/roles.schema.json#/$defs/grant"
+            },
+            "screener": {
+              "$ref": "https://backlot.local/contracts/roles.schema.json#/$defs/grant"
+            },
+            "delegate": {
+              "$ref": "https://backlot.local/contracts/roles.schema.json#/$defs/grant"
+            },
+            "director": {
+              "$ref": "https://backlot.local/contracts/roles.schema.json#/$defs/grant"
+            },
+            "editor": {
+              "$ref": "https://backlot.local/contracts/roles.schema.json#/$defs/grant"
+            },
+            "agent": {
+              "$ref": "https://backlot.local/contracts/roles.schema.json#/$defs/grant"
+            }
+          }
+        },
+        "browserOnly": {
+          "type": "boolean",
+          "description": "True where the action may only be taken from a browser session, never over MCP (13 section 6: writing a provider key, changing a budget or cap, recording a decision; 02 section 9.2: clearing a breach or writing off an operation)."
+        },
+        "passkey": {
+          "type": "boolean",
+          "description": "True where the action needs a passkey step (13 section 6; 02 section 7.4)."
+        }
+      }
+    },
+    "grant": {
+      "type": "string",
+      "description": "What a role may do on an action. yes and no are plain. own and eligible_versions limit the scope of a yes. owner_view_read_only is the owner's read-only view for a delegate. bound_material is the material the server derived for an agent's action. editable_scope limits a change to what the role may edit. within_station_budgets limits paid operations to station budgets. proposes means the agent may propose, and the owner decides.",
+      "enum": [
+        "yes",
+        "no",
+        "own",
+        "eligible_versions",
+        "owner_view_read_only",
+        "bound_material",
+        "editable_scope",
+        "within_station_budgets",
+        "proposes"
+      ]
+    },
+    "exclusion": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "role",
+        "excludes",
+        "scope"
+      ],
+      "properties": {
+        "role": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/role"
+        },
+        "excludes": {
+          "type": "array",
+          "description": "The roles the holder of role may not also be on the same production. Unique.",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/role"
+          }
+        },
+        "scope": {
+          "type": "string",
+          "enum": [
+            "production"
+          ]
+        }
+      }
+    }
+  }
+}

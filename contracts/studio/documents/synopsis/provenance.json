@@ -1,0 +1,43 @@
+{
+  "schemaVersion": 1,
+  "fixtures": {
+    "invalid-synthetic-empty-text.json": {
+      "class": "upgraded",
+      "sources": [
+        "contracts/studio/documents/synopsis/valid-synthetic-synopsis.json#/text"
+      ],
+      "assumptions": [
+        "empties text, which must be a non-empty string."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "schema",
+        "instancePath": "/text",
+        "keyword": "minLength"
+      }
+    },
+    "invalid-synthetic-stored-status.json": {
+      "class": "upgraded",
+      "sources": [
+        "contracts/studio/documents/synopsis/valid-synthetic-synopsis.json"
+      ],
+      "assumptions": [
+        "adds a stored status key, which is derived and never persisted (station 04, row 9)."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "schema",
+        "instancePath": "",
+        "keyword": "additionalProperties"
+      }
+    },
+    "valid-synthetic-synopsis.json": {
+      "class": "synthetic",
+      "sources": [],
+      "assumptions": [
+        "no synopsis exists in the manifests, so the text is a labelled placeholder that says so."
+      ],
+      "dropped": []
+    }
+  }
+}

@@ -1,0 +1,382 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backlot.local/contracts/studio/revision.schema.json",
+  "title": "Studio artifact revision",
+  "description": "An immutable revision of one artifact (02 section 3.1), with the origin rules of 02 section 6. The $defs/pointer record is the artifact's pointer document (13 section 3.2).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "artifactId",
+    "type",
+    "revision",
+    "digest",
+    "parentRevision",
+    "baseDigest",
+    "schemaVersion",
+    "createdAt",
+    "author",
+    "origin",
+    "summary"
+  ],
+  "properties": {
+    "artifactId": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/artifactId"
+    },
+    "type": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/artifactType"
+    },
+    "revision": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger"
+    },
+    "digest": {
+      "description": "Digest of the stored bytes: canonical JSON for a document, the file bytes for media.",
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+    },
+    "parentRevision": {
+      "description": "The revision this one replaced. Null exactly when revision is 1 (see the allOf rules).",
+      "anyOf": [
+        {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "baseDigest": {
+      "description": "The digest of parentRevision. Null exactly when revision is 1 (see the allOf rules).",
+      "anyOf": [
+        {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "schemaVersion": {
+      "description": "The content's schema version (02 section 3.1). Null for media.",
+      "anyOf": [
+        {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "createdAt": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/timestamp"
+    },
+    "author": {
+      "description": "The authenticated principal who made the revision (02 section 3.1). Never free text.",
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/principal"
+    },
+    "origin": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/changeOrigin"
+    },
+    "operationId": {
+      "type": "string",
+      "pattern": "^operation-[a-f0-9]{64}$",
+      "x-finding": {
+        "ref": "packages/pipeline/src/hosted/operation-state.ts:24-26",
+        "status": "closed_by_schema",
+        "note": "The engine mints operation ids as operation-<sha256 hex>, and the pattern is that form."
+      }
+    },
+    "proposalId": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/recordId"
+    },
+    "generator": {
+      "description": "Present when a model made or proposed the content (02 section 3.1).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "provider",
+        "model",
+        "parametersDigest",
+        "promptDigest",
+        "catalogRevision"
+      ],
+      "properties": {
+        "provider": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/providerId"
+        },
+        "model": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+        },
+        "parametersDigest": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+        },
+        "promptDigest": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+        },
+        "catalogRevision": {
+          "description": "The catalog revision the generation was made under (09 section 2.1).",
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+        }
+      }
+    },
+    "inputDigest": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest",
+      "x-finding": {
+        "ref": "docs/plans/studio-application/phase-b/DISPATCH.md section A2",
+        "status": "closed_by_schema",
+        "note": "02 sections 4.3 and 6 name the input digest but not its shape; it is the digest of the inputs, as a digest."
+      }
+    },
+    "inputs": {
+      "type": "array",
+      "items": {
+        "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/artifactRef"
+      },
+      "x-finding": {
+        "ref": "docs/plans/studio-application/phase-b/DISPATCH.md section A2",
+        "status": "closed_by_schema",
+        "note": "A transform records the artifact revisions it was computed from; the list shape is the answer to 02 section 6."
+      }
+    },
+    "summary": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "revision": {
+            "const": 1
+          }
+        },
+        "required": [
+          "revision"
+        ]
+      },
+      "then": {
+        "additionalProperties": true,
+        "description": "Conditional rule on this same object. The object's own additionalProperties is false.",
+        "properties": {
+          "parentRevision": {
+            "const": null
+          },
+          "baseDigest": {
+            "const": null
+          }
+        }
+      },
+      "else": {
+        "additionalProperties": true,
+        "description": "Conditional rule on this same object. The object's own additionalProperties is false.",
+        "properties": {
+          "parentRevision": {
+            "not": {
+              "const": null
+            }
+          },
+          "baseDigest": {
+            "not": {
+              "const": null
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "origin": {
+            "const": "transform"
+          }
+        },
+        "required": [
+          "origin"
+        ]
+      },
+      "then": {
+        "additionalProperties": true,
+        "description": "Conditional rule on this same object. A transform is made by the system and records its inputs (02 section 6).",
+        "required": [
+          "inputs",
+          "inputDigest"
+        ],
+        "properties": {
+          "inputs": {
+            "description": "Required on a transform."
+          },
+          "inputDigest": {
+            "description": "Required on a transform."
+          },
+          "author": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "A transform's author is the system.",
+            "properties": {
+              "kind": {
+                "const": "system"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "origin": {
+            "const": "generation"
+          }
+        },
+        "required": [
+          "origin"
+        ]
+      },
+      "then": {
+        "additionalProperties": true,
+        "description": "Conditional rule on this same object. A generation names its operation, generator and input digest (02 section 6, 09 section 9.2).",
+        "required": [
+          "operationId",
+          "generator",
+          "inputDigest"
+        ],
+        "properties": {
+          "operationId": {
+            "description": "Required on a generation."
+          },
+          "generator": {
+            "description": "Required on a generation."
+          },
+          "inputDigest": {
+            "description": "Required on a generation."
+          },
+          "author": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "A generation is requested by a person or run by the controller, so the author is a person or the system. An agent is refused here.",
+            "properties": {
+              "kind": {
+                "not": {
+                  "const": "agent"
+                }
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "origin": {
+            "enum": [
+              "change_request",
+              "agent_proposal"
+            ]
+          }
+        },
+        "required": [
+          "origin"
+        ]
+      },
+      "then": {
+        "additionalProperties": true,
+        "description": "Conditional rule on this same object. A change request or agent proposal is accepted by a person and names its proposal (06 section 2.6).",
+        "required": [
+          "proposalId"
+        ],
+        "properties": {
+          "proposalId": {
+            "description": "Required on a change request or an agent proposal."
+          },
+          "author": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "The person who accepted the proposal.",
+            "properties": {
+              "kind": {
+                "const": "person"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "origin": {
+            "const": "human_edit"
+          }
+        },
+        "required": [
+          "origin"
+        ]
+      },
+      "then": {
+        "additionalProperties": true,
+        "description": "Conditional rule on this same object. A human edit is made by a person; proposalId is optional (06 section 2.6).",
+        "properties": {
+          "author": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "A human edit's author is a person.",
+            "properties": {
+              "kind": {
+                "const": "person"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          }
+        }
+      }
+    }
+  ],
+  "x-finding": [
+    {
+      "ref": "docs/plans/studio-application/phase-b/DISPATCH.md section A2, undefined fields",
+      "status": "open",
+      "note": "Media metadata (content type and byte length) is not defined, so the revision admits no field for it."
+    }
+  ],
+  "$defs": {
+    "pointer": {
+      "description": "The artifact's pointer document: its current revision and digest (13 section 3.2). It has its own revision counter and is persisted on its own.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "artifactId",
+        "type",
+        "revision",
+        "digest"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 1
+        },
+        "artifactId": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/artifactId"
+        },
+        "type": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/artifactType"
+        },
+        "revision": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger"
+        },
+        "digest": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+        }
+      }
+    }
+  }
+}
