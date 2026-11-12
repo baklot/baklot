@@ -58,7 +58,8 @@
       "routedByPrice": true,
       "launchProviders": [
         "kie",
-        "atlasCloud"
+        "atlasCloud",
+        "oxen"
       ]
     },
     "scratch-narration": {

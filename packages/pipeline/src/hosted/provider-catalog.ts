@@ -50,6 +50,22 @@ const findingRow = z
   })
   .strict();
 
+/** The sourced unit prices of a provider file (L52). Only credit is defined; a unit with no source is refused. */
+const unitFactMirror = z
+  .object({
+    value: z.object({ amountMicroUsd: z.number().int().nonnegative(), unit: z.string().refine(nonBlank, "must be a non-empty string") }).strict(),
+    source: z
+      .object({
+        kind: z.enum(["provider_document", "provider_api", "measurement"]),
+        url: z.string().regex(/^https:\/\//).optional(),
+        sha256: z.string().optional(),
+        observedAt: z.string().refine(nonBlank, "must be a non-empty string"),
+      })
+      .strict(),
+  })
+  .strict();
+const unitsMirror = z.object({ credit: unitFactMirror.optional() }).strict();
+
 /** The mirror of catalog-file.schema.json. Each entry is checked again by validateCatalogEntry. */
 const catalogFileMirror = z
   .object({
@@ -58,6 +74,7 @@ const catalogFileMirror = z
     entries: z.array(z.unknown()).min(1),
     derivations: z.record(z.string(), z.array(derivationRow).min(1)),
     findings: z.array(findingRow),
+    units: unitsMirror.optional(),
   })
   .strict();
 
@@ -175,4 +192,21 @@ let loaded: ProviderCatalog | undefined;
 export function loadProviderCatalog(): ProviderCatalog {
   if (loaded === undefined) loaded = verifyProviderCatalog(PROVIDER_CATALOG_FILES);
   return loaded;
+}
+
+/** A sourced unit price of one provider (L52). Settlement reads it; admission never does (09 section 2.1). */
+export interface UnitPrice {
+  readonly amountMicroUsd: number;
+  readonly unit: string;
+  readonly source: { readonly kind: string; readonly url?: string | undefined; readonly observedAt: string };
+}
+
+/** The sourced price of one unit of a provider, or undefined when the catalog states none. Verifies the catalog first. */
+export function unitPrice(provider: string, unit: "credit"): UnitPrice | undefined {
+  loadProviderCatalog();
+  const file = PROVIDER_CATALOG_FILES[`contracts/provider-catalog/catalog/${provider}.json`];
+  if (file === undefined) return undefined;
+  const fact = catalogFileMirror.parse(file).units?.[unit];
+  if (fact === undefined) return undefined;
+  return { amountMicroUsd: fact.value.amountMicroUsd, unit: fact.value.unit, source: fact.source };
 }

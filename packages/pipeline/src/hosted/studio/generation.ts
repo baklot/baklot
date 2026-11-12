@@ -533,6 +533,8 @@ async function dispatchAdmitted(db: StateDatabase, address: StudioAddress, claim
   const outcome: StudioGenerationOutcome = { outcome: "failed", reason: sent.failed, operationId: operation.id };
   return finish(db, address, claim, runtime, context, payload, attemptOf(payload, { mode: "generation", operationId: operation.id, artifactId: null, outcome: "failed" }, clock()), outcome, "failed");
  }
+ // An asynchronous submit is polled by the generation runtime (Phase E E11a). Until it lands, no transport on this path returns one.
+ if ("pending" in sent) throw new StateConflict("an asynchronous submit reached the synchronous generation path");
 
  const stored = await ownedStoreOf(db, address, runtime, payload.logicalStepId, payload.operationClass ?? "shot-still").put(sent.result.bytes, sent.result.mediaType);
  const artifactId = `${payload.artifact}/${payload.shotId}/${payload.attempt}`;

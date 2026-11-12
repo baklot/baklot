@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, type KeyLike } from "node:crypto";
 import type { ProductionPlanShotV3, ProductionPlanV3 } from "../../../../core/src/production-plan-v3.ts";
 import type { ArtifactRef, ArtifactType, AspectRatio, AudioMode, EngineGate, EngineStation, HumanStage, OperationClass, Principal, UnitKind } from "../../../../core/src/studio/common.ts";
 import type { StudioPolicySnapshot } from "../../../../core/src/studio/policy.ts";
@@ -10,7 +10,7 @@ import { canonicalStateJson, type JsonValueRef, type StateScope } from "../state
 import type { WorkflowBinding, WorkflowEvidence } from "../workflow-graph.ts";
 import type { SelectionQuote } from "../../../../core/src/provider-selection.ts";
 import type { ModelRef } from "../../../../core/src/provider-vocabulary.ts";
-import type { OperationTransport } from "../operation-state.ts";
+import type { OperationTransport, ProviderOperation } from "../operation-state.ts";
 import type { IsProvenPredicate } from "../../../../core/src/measurability.ts";
 import type { ChangeProposal, ChangeRefusal, ChangeRequest } from "../../../../core/src/studio/change-proposal.ts";
 import {
@@ -266,20 +266,72 @@ export type StudioGenerationRequest = {
 /** A transport prepared for one request: the wire request the adapter will send, and the handle its send needs. */
 export type StudioPreparedTransport = { readonly transport: OperationTransport; readonly handle: unknown };
 
-/** The outcome of sending one prepared transport. The job id is null until the provider accepts the request. */
+/** The outcome of sending one prepared transport. A synchronous route returns bytes or a failure, and its job id is null until the provider accepts the request. An asynchronous submit returns its job id as `pending` and is polled by it (L46). */
 export type StudioSendResult =
   | { readonly providerJobId: string | null; readonly result: { readonly bytes: Uint8Array; readonly mediaType: string } }
-  | { readonly providerJobId: string | null; readonly failed: string };
+  | { readonly providerJobId: string | null; readonly failed: string }
+  | { readonly providerJobId: string; readonly pending: true };
 
-/** Prepares and sends one generation through a provider. The process injects it; the engine never imports a provider. */
-export interface StudioMediaTransport {
-  prepare(request: StudioGenerationRequest): Promise<StudioPreparedTransport>;
-  send(prepared: StudioPreparedTransport): Promise<StudioSendResult>;
+/** A provider's HTTP response, kept as poll or completion evidence for settlement (L46, L51). */
+export interface StudioProviderResponse {
+  readonly httpStatus: number;
+  readonly responseBytes: Uint8Array;
 }
 
-/** Prices one candidate model for one request. The process injects it. */
+/** One read of an acknowledged job: still running, finished with its media, or failed by the vendor with the response that said so. */
+export type StudioPollResult =
+  | { readonly state: "pending" }
+  | { readonly state: "result"; readonly bytes: Uint8Array; readonly mediaType: string; readonly evidence: StudioProviderResponse | null }
+  | { readonly state: "failed"; readonly reason: string; readonly evidence: StudioProviderResponse | null };
+
+/** What a send or poll needs beyond its prepared request: the operation, its credential and the download broker (L48). */
+export interface StudioSendContext {
+  readonly operation: {
+    readonly id: string;
+    readonly provider: string;
+    readonly model: string;
+    readonly credentialRevision: number;
+    readonly endpointId: string;
+    readonly providerJobId: string | null;
+  };
+  readonly apiKey: string;
+  downloadMedia(endpointId: string, url: string): Promise<{ readonly bytes: Uint8Array; readonly mediaType: string }>;
+}
+
+/** Prepares and sends one generation through a provider. The process injects it; the engine never imports a provider. `send` makes one paid request (the submit); `poll` makes one read of an acknowledged job. */
+export interface StudioMediaTransport {
+  prepare(request: StudioGenerationRequest): Promise<StudioPreparedTransport>;
+  send(prepared: StudioPreparedTransport, context?: StudioSendContext): Promise<StudioSendResult>;
+  poll?(context: StudioSendContext & { readonly providerJobId: string }): Promise<StudioPollResult>;
+}
+
+/** Prices one candidate model for one request. The process injects it. A studio admission prepares the request first (L45) and passes `prepared` and `authorize`. They are optional so existing callers keep compiling until E6 supplies them. The returned `ref` is the source's record: a tariff digest or a quote-evidence id. */
 export interface StudioQuoteSource {
-  quote(input: { readonly accountId: string; readonly candidate: ModelRef; readonly operationClass: OperationClass; readonly request: StudioGenerationRequest }): Promise<SelectionQuote | null>;
+  quote(input: {
+    readonly accountId: string;
+    readonly candidate: ModelRef;
+    readonly operationClass: OperationClass;
+    readonly request: StudioGenerationRequest;
+    readonly prepared?: StudioPreparedTransport;
+    authorize?(transport: OperationTransport): Promise<void>;
+  }): Promise<SelectionQuote | null>;
+}
+
+/** The process's credential readers (L48, L53): the credential a dispatched operation uses, and the credential a read uses at one revision. */
+export interface StudioCredentials {
+  forOperation(operation: ProviderOperation): Promise<string | null>;
+  forRead(provider: string, credentialRevision: number): Promise<string | null>;
+}
+
+/** The pricing trust a studio admission verifies tariffs and quote evidence with (L43, L44). `quoteMaxAgeMs` is server configuration with no default in code: null means no provider quote is current at dispatch. */
+export interface StudioPricing {
+  readonly trustedTariffKeys: Readonly<Record<string, KeyLike>>;
+  readonly quoteMaxAgeMs: number | null;
+}
+
+/** Whether a person owns an account. Only an owner writes off, clears a breach or raises a limit (L54). */
+export interface StudioAccountAuthority {
+  isAccountOwner(accountId: string, actor: Principal): Promise<boolean>;
 }
 
 /** Renders a composite still or a transform from the plan's shot. The process injects it. */

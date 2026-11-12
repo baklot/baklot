@@ -31,6 +31,10 @@ describe("operation classes mirror", () => {
     expect(digest).toBe(OPERATION_CLASSES_DATA_SHA256);
   });
 
+  test("shot-video launches on kie, atlasCloud and oxen (correction 10)", () => {
+    expect(OPERATION_CLASSES["shot-video"].launchProviders).toEqual(["kie", "atlasCloud", "oxen"]);
+  });
+
   test("owningStation returns the fixed station of each fixed class and requires a station for model-review, gate-instrument and change-interpretation", () => {
     for (const operationClass of OPERATION_CLASS_IDS) {
       const { owningStation: owner } = OPERATION_CLASSES[operationClass];

@@ -21,7 +21,7 @@ export const OPERATION_CLASS_IDS = [
 ] as const;
 export type OperationClass = (typeof OPERATION_CLASS_IDS)[number];
 
-export const OPERATION_CLASSES_DATA_SHA256 = "6d6955367270c5a0611cee405ad94f7a130e34df1c5dc9a3add3056252969d9a";
+export const OPERATION_CLASSES_DATA_SHA256 = "8b0632ccd4b9f7e26b1bbd6776f1d39d4d6f7e78033af25f3f2aa47527fa0f2a";
 
 export type ServiceCapability =
   | "image"
@@ -75,7 +75,7 @@ export const OPERATION_CLASSES: Readonly<Record<OperationClass, OperationClassDe
     spendClass: "production",
     owningStation: { kind: "fixed", station: "takes" },
     routedByPrice: true,
-    launchProviders: ["kie", "atlasCloud"],
+    launchProviders: ["kie", "atlasCloud", "oxen"],
   },
   "scratch-narration": {
     serviceCapabilities: ["speech"],
