@@ -265,3 +265,18 @@ export async function loadStudioArtifacts(db: StateDatabase, address: { readonly
   }
   return snapshots;
 }
+
+/**
+ * The fence of a production's artifacts: one digest over every type index. Any artifact write changes its type index in
+ * the transaction that creates the revision, so the fence moves with every write. A caller computes it beside the state
+ * it reads, and reads it again through its own transaction before it commits anything that depends on that state; a
+ * different fence means the state is no longer the live one. Reads only `get`, so a transaction can run it.
+ */
+export async function studioArtifactFence(reader: Pick<StateTransaction, "get">, address: { readonly accountId: string; readonly productionId: string }): Promise<string> {
+  const entries: Record<string, StudioArtifactIndex["entries"]> = {};
+  for (const type of artifactTypeSchema.options) {
+    const index = await reader.get<StudioArtifactIndex>(studioArtifactIndexPath(address.accountId, address.productionId, type));
+    if (index !== null) entries[type] = index.entries;
+  }
+  return studioDigest(entries);
+}

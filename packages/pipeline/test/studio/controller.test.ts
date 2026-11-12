@@ -253,9 +253,9 @@ describe("controller", () => {
     }
 
     const still = await refusalOf(enqueueStudioGateAction(db, ADDRESS, { unit: shot, gate: "still", authority: "instrument" }, GATE));
-    expect(still.reasons).toEqual(["a shot unit is not admitted before C3"]);
+    expect(still.reasons).toEqual(["unit f1-s1 is not in the run"]);
     const technical = await refusalOf(enqueueStudioGateAction(db, ADDRESS, { unit: shot, gate: "technical", authority: "instrument" }, GATE));
-    expect(technical.reasons).toContain("a shot unit is not admitted before C3");
+    expect(technical.reasons).toContain("unit f1-s1 is not in the run");
     expect(technical.reasons.some((reason) => reason.includes("@approved"))).toBe(true);
     expect(await db.listActions(hostedAccountKey(ACCOUNT), PRODUCTION)).toEqual([]);
   });

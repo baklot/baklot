@@ -15,12 +15,13 @@
  */
 import type { EngineGate } from "../../../../core/src/studio/common.ts";
 import type { StudioPolicySnapshot } from "../../../../core/src/studio/policy.ts";
-import type { BacklotRunState } from "../../run.ts";
+import type { BacklotRunState, UnitRunState } from "../../run.ts";
 import type { PipelineSpec } from "../../schema.ts";
 import {
  AUDIO_UNIT,
  CUT_UNIT,
  UNIT_KIND_STATION,
+ studioDigest,
  studioUnitOf,
  type StudioBindingState,
  type StudioQualifiedEntry,
@@ -221,6 +222,45 @@ function waitsOf(ref: StudioUnitRef, unavailable: Readonly<Record<string, readon
  return waiting;
 }
 
+/** The audio media a unit resolves to (03 section 1.2): the voice, score and sound artifacts of the production. */
+const AUDIO_MEDIA_TYPES: readonly string[] = ["voice-take", "score-take", "sound"];
+
+/**
+ * The outputs a unit resolves to under the live state (L35): the plan, board and animatic digests for intent, the accepted
+ * take for a shot, the current edit decision for cut, and the sorted audio media for audio. Null when an input does not
+ * resolve, so the unit cannot resolve.
+ */
+export function liveResolveOutputs(unit: StudioUnitRef, state: StudioBindingState): readonly string[] | null {
+ switch (unit.kind) {
+  case "intent": {
+   const digests = ["production-plan", "board", "animatic"].map((artifactId) => state.artifacts.get(artifactId)?.digest);
+   return digests.every((digest): digest is string => digest !== undefined) ? digests : null;
+  }
+  case "shot":
+  case "cut": {
+   const entry = state.qualified?.get(unit.kind === "shot" ? "accepted" : "locked")?.get(unit.id);
+   return entry !== undefined && "digest" in entry ? [entry.digest] : null;
+  }
+  case "audio": {
+   const media = [...state.artifacts.values()]
+    .filter((artifact) => AUDIO_MEDIA_TYPES.includes(artifact.type))
+    .sort((a, b) => (a.artifactId < b.artifactId ? -1 : a.artifactId > b.artifactId ? 1 : 0))
+    .map((artifact) => ({ artifactId: artifact.artifactId, digest: artifact.digest }));
+   return [studioDigest(media)];
+  }
+  default:
+   return null;
+ }
+}
+
+/** A unit's input status (L34, L35): passed only while its pass loop is complete and its outputs are the live resolve. */
+function resolvedStatus(runUnit: UnitRunState | undefined, ref: StudioUnitRef, state: StudioBindingState): "passed" | "pending" {
+ if (runUnit === undefined || runUnit.beats.map((beat) => beat.kind).join(",") !== "make,challenge,resolve") return "pending";
+ const live = liveResolveOutputs(ref, state);
+ const resolved = live !== null && live.length === runUnit.outputs.length && live.every((digest, index) => digest === runUnit.outputs[index]);
+ return resolved ? "passed" : "pending";
+}
+
 /**
  * The units the graph is judged over, under the state's qualified table. The cut unit depends on every shot unit and on
  * audio (03 section 1.2), and only on the units the run holds.
@@ -231,7 +271,8 @@ function workflowUnits(run: BacklotRunState, state: StudioBindingState, stale: R
  const units: WorkflowUnitInput[] = [];
  const evaluations: StudioUnitEvaluation[] = [];
  for (const ref of refs) {
-  const gates = runUnitOf(run, ref.id)?.requiredGates ?? [];
+  const runUnit = runUnitOf(run, ref.id);
+  const gates = runUnit?.requiredGates ?? [];
   const { bindings, unavailable } = bindingsOf(state, ref, gates);
   const waiting = waitsOf(ref, unavailable, stale);
   evaluations.push({ unit: ref, bindings, unavailable, waiting });
@@ -240,7 +281,7 @@ function workflowUnits(run: BacklotRunState, state: StudioBindingState, stale: R
    unitId: ref.id,
    dependsOn: ref.kind === CUT_UNIT.kind ? cutDependencies : [],
    bindings,
-   status: "pending",
+   status: resolvedStatus(runUnit, ref, state),
    unitKind: ref.kind,
    ...(Object.keys(waiting).length > 0 ? { waiting } : {}),
   });
@@ -252,8 +293,9 @@ function workflowUnits(run: BacklotRunState, state: StudioBindingState, stale: R
  * Evaluates a studio production (L19, L20). Pure. The result holds the qualified table, every unit's bindings, unavailable
  * reasons and waits, and the graph view the shared evaluator gives over the run and the given human authority and evidence.
  *
- * A unit's input status is `pending` here: the controller's pass loop and lock (S8) decide when a unit has passed. A gate's
- * status is the shared evaluator's and is complete in this view.
+ * A unit's input status is `passed` only while its pass loop is complete and its outputs are the live resolve (L34, L35).
+ * Otherwise it is `pending`: the controller's lock and resolve transitions write the pass loop. A gate's status is the
+ * shared evaluator's and is complete in this view.
  */
 export function evaluateStudio(input: EvaluateStudioInput): StudioEvaluation {
  const { state, policy, pipeline, productionId, human } = input;
