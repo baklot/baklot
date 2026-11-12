@@ -131,10 +131,11 @@ describe("A1 facts the spec states", () => {
     expect(need(data.reasons["upstream_not_passed"], "upstream_not_passed").statuses).toEqual(["pending", "stale"]);
   });
 
-  test("gate-instrument is not routed by price, and change-interpretation has no launch provider", () => {
+  test("gate-instrument is not routed by price, and change-interpretation is routed by price on gemini and openai (L76)", () => {
     const data = readJson(CLASSES_DATA) as ClassData;
     expect(need(data.classes["gate-instrument"], "gate-instrument").routedByPrice).toBe(false);
-    expect(need(data.classes["change-interpretation"], "change-interpretation").launchProviders).toEqual([]);
+    expect(need(data.classes["change-interpretation"], "change-interpretation").routedByPrice).toBe(true);
+    expect(need(data.classes["change-interpretation"], "change-interpretation").launchProviders).toEqual(["gemini", "openai"]);
   });
 
   test("the requesting classes are model-review, gate-instrument and change-interpretation", () => {
