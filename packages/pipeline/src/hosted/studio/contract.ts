@@ -163,10 +163,10 @@ export const STUDIO_UNIT_GATES: Readonly<Record<"shot" | "audio" | "cut" | "deli
 /** Takes one shot may generate under one take context: a first take and one repair. */
 export const STUDIO_VIDEO_ATTEMPT_BUDGET = 2;
 
-/** One resolved selector: its entries sorted by id. An empty list means the artifact is absent. */
+/** One resolved selector: its entries sorted by id. An empty list means the artifact is absent. A projection of a field the document does not carry has a null digest. */
 export type StudioResolution = {
   readonly selector: string;
-  readonly entries: readonly { readonly id: string; readonly digest: string }[];
+  readonly entries: readonly { readonly id: string; readonly digest: string | null }[];
 };
 
 export type StudioGateBindingResult =

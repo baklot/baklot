@@ -96,6 +96,7 @@
         "source",
         "shot-still",
         "take",
+        "bridge-take",
         "voice-take",
         "score-take",
         "sound",

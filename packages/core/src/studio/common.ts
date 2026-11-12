@@ -2,7 +2,7 @@ import { z } from "zod";
 import { validateWithZod, type StudioValidationResult } from "./validation.ts";
 
 /** The sha256 of contracts/studio/common.schema.json. The mirror agreement test checks this pin. */
-export const STUDIO_COMMON_SCHEMA_SHA256 = "81e5f2d65f0f3d8708fb5442b3af041058f00ecae15800bd6ceea2ae1d91f674";
+export const STUDIO_COMMON_SCHEMA_SHA256 = "6dd345c1f3ca4c6bfa2a476a40154a65208bf64decdcea06b8aad077fcb651f4";
 
 /** Every JSON Schema maximum in this file is Number.MAX_SAFE_INTEGER. */
 const MAX_SAFE = Number.MAX_SAFE_INTEGER;
@@ -53,6 +53,7 @@ export const artifactTypeSchema = z.enum([
   "source",
   "shot-still",
   "take",
+  "bridge-take",
   "voice-take",
   "score-take",
   "sound",

@@ -248,11 +248,20 @@ function pictureFormat(state: StudioBindingState, _parsed: StudioSelector, _para
  return { selector: text, entries: [{ id: "constraints", digest: studioDigest({ aspect, resolution, fps }) }] };
 }
 
+/** One field of a document as a single entry: the document's id and the digest of the field, null when either is absent. */
+function documentField(state: StudioBindingState, document: string, key: string, text: string): Outcome {
+ const snapshot = state.artifacts.get(document);
+ const value = snapshot === undefined ? undefined : field(snapshot.content, key);
+ return { selector: text, entries: [{ id: document, digest: value === undefined ? null : studioDigest(value) }] };
+}
+
 const PROJECTION_HANDLERS: Readonly<Record<string, (state: StudioBindingState, parsed: StudioSelector, params: Params, text: string) => Outcome>> = {
  "cast#present": castPresent,
  "canon#refs": canonRefs,
  "voice-direction#cues": narrationCues,
  "constraints#picture": pictureFormat,
+ "constraints#prohibitions": (state, _parsed, _params, text) => documentField(state, "constraints", "prohibitions", text),
+ "direction-book#shot-defaults": (state, _parsed, _params, text) => documentField(state, "direction-book", "shotDefaults", text),
 };
 
 /** Every artifact id of the type the selector may match: the current revisions, plus the compiled shot contracts. */
