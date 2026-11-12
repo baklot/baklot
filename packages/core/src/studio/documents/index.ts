@@ -1,0 +1,67 @@
+/**
+ * The document registry (Phase C1 slice S7). The artifact store accepts a document revision only when its type has a
+ * validator here; a type not listed is refused. Fifteen types use their studio mirror, `production-plan` uses the plan v3
+ * mirror, and `routing` uses the routing record validator, which adds the pin refinement the schema cannot state.
+ */
+import { validateProductionPlanV3 } from "../../production-plan-v3.ts";
+import { validateRoutingRecord } from "../../routing-record.ts";
+import type { ArtifactType } from "../common.ts";
+import { validateBeats } from "./beats.ts";
+import { validateBrief } from "./brief.ts";
+import { validateCanon } from "./canon.ts";
+import { validateCast } from "./cast.ts";
+import { validateClaims } from "./claims.ts";
+import { validateConstraints } from "./constraints.ts";
+import { validateDeliverables } from "./deliverables.ts";
+import { validateDirectionBook } from "./direction-book.ts";
+import { validatePassage } from "./passage.ts";
+import { validateReferences } from "./references.ts";
+import { validateScript } from "./script.ts";
+import { validateSeriesState } from "./series-state.ts";
+import { validateShotContract } from "./shot-contract.ts";
+import { validateTransition } from "./transition.ts";
+import { validateVoiceDirection } from "./voice-direction.ts";
+import type { StudioValidationResult } from "../validation.ts";
+
+/** A JSON value as the store holds it. A validated document is stored as the authored value, never as a parsed copy. */
+export type StudioDocumentValue = null | boolean | number | string | StudioDocumentValue[] | { [key: string]: StudioDocumentValue };
+
+export type StudioDocumentValidator = (value: unknown) => StudioValidationResult<StudioDocumentValue>;
+
+type Failure = { readonly field: string; readonly reason: string };
+
+/** A mirror result: a success, or the failures of a refusal. The routing validator returns its record on success, not a value. */
+type MirrorResult = { readonly valid: true } | { readonly valid: false; readonly failures: readonly Failure[] };
+
+function registered(validate: (value: unknown) => MirrorResult): StudioDocumentValidator {
+  return (value) => {
+    const result = validate(value);
+    if (result.valid) return { valid: true, value: value as StudioDocumentValue, failures: [] };
+    return { valid: false, failures: result.failures.map(({ field, reason }) => ({ field, reason })) };
+  };
+}
+
+const VALIDATORS: Readonly<Partial<Record<ArtifactType, StudioDocumentValidator>>> = {
+  brief: registered(validateBrief),
+  constraints: registered(validateConstraints),
+  deliverables: registered(validateDeliverables),
+  canon: registered(validateCanon),
+  cast: registered(validateCast),
+  references: registered(validateReferences),
+  "series-state": registered(validateSeriesState),
+  beats: registered(validateBeats),
+  script: registered(validateScript),
+  claims: registered(validateClaims),
+  "direction-book": registered(validateDirectionBook),
+  transition: registered(validateTransition),
+  passage: registered(validatePassage),
+  "shot-contract": registered(validateShotContract),
+  "voice-direction": registered(validateVoiceDirection),
+  "production-plan": registered(validateProductionPlanV3),
+  routing: registered(validateRoutingRecord),
+};
+
+/** The validator for a document type, or undefined when the store must refuse the type as a document. */
+export function studioDocumentValidator(type: ArtifactType): StudioDocumentValidator | undefined {
+  return Object.hasOwn(VALIDATORS, type) ? VALIDATORS[type] : undefined;
+}

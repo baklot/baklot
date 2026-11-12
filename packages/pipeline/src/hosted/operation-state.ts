@@ -6,6 +6,7 @@ import { hostedAccountKey, hostedActionPath, hostedProductionPath, StateConflict
 import type { Action, Json, Lease, Production, StateDatabase, StateTransaction } from "./production-state.ts";
 import { prepareOperationIndexAppend, prepareOperationIndexTransition, readActionOperationIndexInTransaction } from "./operation-index.ts";
 import { parseOpenAIReviewReceipt } from "./review-receipt.ts";
+import { STUDIO_ADMISSION } from "./studio/kind.ts";
 export { emptyActionOperationIndex, hostedActionOperationIndexPath, prepareActionOperationMembership, readActionOperationIndexInTransaction, verifyPreparedActionOperationMembershipInTransaction } from "./operation-index.ts";
 export type { ActionOperationIndex, PreparedActionOperationMembership } from "./operation-index.ts";
 
@@ -21,9 +22,40 @@ export function operationInputDigest(value: Json): string { return createHash("s
 function required(value: string, name: string): void {
  if (typeof value !== "string" || !value.trim() || Buffer.byteLength(value, "utf8") > 500) throw new Error(`invalid ${name}`);
 }
-function operationId(productionId: string, logicalStepId: string): string {
+/** Ordinal 0 is the id every production has always had. Ordinal n of at least 1 is a studio-v1 re-admission
+ * of the same logical step, with its own id. */
+export function hostedOperationId(productionId: string, logicalStepId: string, admissionOrdinal: number): string {
  required(productionId, "production id"); required(logicalStepId, "logical step id");
- return `operation-${operationInputDigest([productionId, logicalStepId])}`;
+ if (!Number.isSafeInteger(admissionOrdinal) || admissionOrdinal < 0) throw new Error("invalid admission ordinal");
+ return admissionOrdinal === 0 ? `operation-${operationInputDigest([productionId, logicalStepId])}` : `operation-${operationInputDigest([productionId, logicalStepId, admissionOrdinal])}`;
+}
+/** Studio-v1 only. Written at `hostedOperationAdmissionPath`, created with the first operation and set on each advance. */
+export interface OperationAdmission { format: "operation-admission-v1"; productionId: string; logicalStepId: string; ordinal: number; operationId: string }
+export function hostedOperationAdmissionPath(accountId: string, productionId: string, logicalStepId: string): string {
+ required(productionId, "production id"); required(logicalStepId, "logical step id");
+ return `hostedAccounts/${hostedAccountKey(accountId)}/operationAdmissions/${Buffer.from(operationInputDigest([productionId, logicalStepId])).toString("base64url")}`;
+}
+function studioProduction(production: Production | null): boolean {
+ const state = production?.state;
+ return typeof state === "object" && state !== null && !Array.isArray(state) && state.hostedAdmission === STUDIO_ADMISSION;
+}
+function admissionRecord(value: OperationAdmission | null, request: Pick<BeginOperationRequest, "productionId" | "logicalStepId">): OperationAdmission | null {
+ if (value === null) return null;
+ if (value.format !== "operation-admission-v1" || value.productionId !== request.productionId || value.logicalStepId !== request.logicalStepId || !Number.isSafeInteger(value.ordinal) || value.ordinal < 0 || value.operationId !== hostedOperationId(request.productionId, request.logicalStepId, value.ordinal)) throw new StateConflict("invalid operation admission");
+ return value;
+}
+function sameAdmission(a: OperationAdmission | null, b: OperationAdmission | null): boolean {
+ if (a === null || b === null) return a === b;
+ return canonical(a as unknown as Json) === canonical(b as unknown as Json);
+}
+/** The ordinal a studio-v1 step is admitted under. A live admission holds its ordinal. A not_submitted operation,
+ * or a settled one under another binding, advances to the next ordinal, whatever its parent action. */
+async function studioAdmissionOrdinal(reader: Pick<StateTransaction, "get">, accountId: string, request: Pick<BeginOperationRequest, "inputBindingDigest">, admission: OperationAdmission | null): Promise<number> {
+ if (!admission) return 0;
+ const current = await reader.get<ProviderOperation>(hostedOperationPath(accountId, admission.operationId));
+ if (!current) throw new StateConflict("operation admission has no operation");
+ const advance = current.state === "not_submitted" || (current.state === "settled" && current.inputBindingDigest !== request.inputBindingDigest);
+ return advance ? admission.ordinal + 1 : admission.ordinal;
 }
 export function hostedOperationPath(accountId: string, id: string): string {
  required(id, "operation id");
@@ -62,6 +94,8 @@ export interface TrustedQuote {
  /** Digest of the exact credential-free HTTP transport, prepared before quoting. */
  transportDigest?: string;
  estimateConsent?: EstimateConsent;
+ /** Studio admission only: the station whose budget the reservation also draws on. Absent on every other authority. */
+ stationId?: string;
 }
 export interface ProviderOperation extends TrustedQuote {
  id: string; productionId: string; parentActionId: string; logicalStepId: string; inputBindingDigest: string;
@@ -69,6 +103,7 @@ export interface ProviderOperation extends TrustedQuote {
  dispatchNonce: string | null; providerJobId: string | null; acknowledgementDigest: string | null;
  resultDigest: string | null; costEvidenceDigest: string | null; actualMicros: number | null;
  indexOrdinal?: number;
+ admissionOrdinal?: number;
  dispatchConsumed?: boolean;
  createdAtMs?: number;
  accounting?: OperationAccounting;
@@ -108,6 +143,7 @@ function disposition(operation: ProviderOperation): OperationDisposition {
 function quoteValid(quote: TrustedQuote): void {
  required(quote.provider, "provider"); required(quote.model, "model"); required(quote.requestDigest, "request digest"); required(quote.quoteDigest, "quote digest");
  if (!Number.isSafeInteger(quote.credentialRevision) || quote.credentialRevision < 1 || !Number.isSafeInteger(quote.maximumMicros) || quote.maximumMicros < 1 || (quote.quoteKind !== undefined && quote.quoteKind !== "bounded" && quote.quoteKind !== "estimate")) throw new StateConflict("invalid trusted quote");
+ if (quote.stationId !== undefined && (typeof quote.stationId !== "string" || !/^[a-z][a-z0-9-]{0,63}$/.test(quote.stationId))) throw new StateConflict("invalid trusted quote");
 }
 
 export function isReviewEstimateConsent(consent: EstimateConsent | undefined): consent is ReviewEstimateConsent {
@@ -226,12 +262,19 @@ export class OperationRepository {
  }
  getOperation(id: string): Promise<ProviderOperation | null> { return this.db.get(hostedOperationPath(this.accountId, id)); }
  async beginOperation(request: BeginOperationRequest): Promise<{ disposition: OperationDisposition; operation: ProviderOperation }> {
-  required(request.inputBindingDigest, "input binding digest");
-  const id = operationId(request.productionId, request.logicalStepId), path = hostedOperationPath(this.accountId, id);
+  required(request.inputBindingDigest, "input binding digest"); required(request.productionId, "production id"); required(request.logicalStepId, "logical step id");
+  const studio = studioProduction(await this.db.get<Production>(hostedProductionPath(this.accountId, request.productionId)));
+  const admissionPath = studio ? hostedOperationAdmissionPath(this.accountId, request.productionId, request.logicalStepId) : null;
+  const admission = admissionPath ? admissionRecord(await this.db.get<OperationAdmission>(admissionPath), request) : null;
+  const ordinal = studio ? await studioAdmissionOrdinal(this.db, this.accountId, request, admission) : 0;
+  const id = hostedOperationId(request.productionId, request.logicalStepId, ordinal), path = hostedOperationPath(this.accountId, id);
   const observed = this.options.authority.prepare ? await this.db.get<ProviderOperation>(path) : null;
   const prepared = await this.options.authority.prepare?.({ productionId: request.productionId, operationId: id, expectedRevision: request.expectedRevision, lease: request.lease, phase: observed ? "observe" : "begin" });
   return this.db.transaction(async (tx) => {
    const context = await this.context(tx, request.productionId, request.expectedRevision, request.lease, prepared);
+   if (studioProduction(context.production) !== studio) throw new StateConflict("operation admission moved");
+   const current = admissionPath ? admissionRecord(await tx.get<OperationAdmission>(admissionPath), request) : null;
+   if (admissionPath && (!sameAdmission(current, admission) || await studioAdmissionOrdinal(tx, this.accountId, request, current) !== ordinal)) throw new StateConflict("operation admission moved");
    const existing = await tx.get<ProviderOperation>(path);
    const index = await readActionOperationIndexInTransaction(tx, this.accountId, request.productionId, context.action.id);
    if (existing) {
@@ -243,7 +286,7 @@ export class OperationRepository {
    const append = await prepareOperationIndexAppend(tx, this.accountId, index, id);
    const quote = await this.options.authority.quote(tx, { ...context, logicalStepId: request.logicalStepId, inputBindingDigest: request.inputBindingDigest });
    quoteValid(quote);
-   const operation: ProviderOperation = { ...quote, id, productionId: request.productionId, parentActionId: context.action.id, logicalStepId: request.logicalStepId, inputBindingDigest: request.inputBindingDigest, indexOrdinal: append.ordinal, state: "reserved", dispatchNonce: null, providerJobId: null, acknowledgementDigest: null, resultDigest: null, costEvidenceDigest: null, actualMicros: null, createdAtMs: this.now(), accounting: { schema: 1, basis: "pending" } };
+   const operation: ProviderOperation = { ...quote, id, productionId: request.productionId, parentActionId: context.action.id, logicalStepId: request.logicalStepId, inputBindingDigest: request.inputBindingDigest, indexOrdinal: append.ordinal, state: "reserved", dispatchNonce: null, providerJobId: null, acknowledgementDigest: null, resultDigest: null, costEvidenceDigest: null, actualMicros: null, createdAtMs: this.now(), accounting: { schema: 1, basis: "pending" }, ...(studio ? { admissionOrdinal: ordinal } : {}) };
    if (operation.estimateConsent) {
     if (operation.quoteKind !== "estimate") throw new StateConflict("estimate consent requires estimate quoteKind");
     const valid = isReviewEstimateConsent(operation.estimateConsent)
@@ -251,8 +294,12 @@ export class OperationRepository {
      : validMediaEstimateConsent(this.accountId, operation, operation.estimateConsent.operation);
     if (!valid) throw new StateConflict("estimate consent invalid");
    }
-   await this.budget.reserveInTransaction(tx, request.productionId, id, quote.maximumMicros);
+   await this.budget.reserveInTransaction(tx, request.productionId, id, quote.maximumMicros, quote.stationId === undefined ? undefined : { stationId: quote.stationId });
    tx.create(path, operation);
+   if (admissionPath) {
+    const record: OperationAdmission = { format: "operation-admission-v1", productionId: request.productionId, logicalStepId: request.logicalStepId, ordinal, operationId: id };
+    if (current) tx.set(admissionPath, record); else tx.create(admissionPath, record);
+   }
    append.commit();
    return { disposition: "send", operation };
   });

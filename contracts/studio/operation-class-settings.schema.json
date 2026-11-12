@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backlot.local/contracts/studio/operation-class-settings.schema.json",
+  "title": "Operation class settings",
+  "description": "The per-class operation caps of one account (09-providers-cost section 3; DISPATCH.md phase E section 6, E3). The front door writes this document from a passkey-confirmed browser action (0017 D9, G15). It is stored at hostedAccounts/<accountKey>/settings/operation-classes, separate from settings/providers, which cld parses strictly. A class without an entry has no cap, and an operation of an unset class is not admissible: there is no fallback to the single legacy cap.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "revision",
+    "classes"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "revision": {
+      "description": "The revision of this settings document. Each write increments it.",
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger"
+    },
+    "classes": {
+      "description": "One entry per operation class that has a cap. Keys are operation classes from the operationClass enum; a key outside it is refused by propertyNames.",
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "maxOperationMicroUsd"
+        ],
+        "properties": {
+          "maxOperationMicroUsd": {
+            "description": "The largest maximum an operation of this class may reserve, in integer micro-USD.",
+            "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger"
+          }
+        }
+      },
+      "propertyNames": {
+        "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/operationClass"
+      }
+    }
+  }
+}

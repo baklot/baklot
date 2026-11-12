@@ -3,8 +3,6 @@
   "title": "Synthetic feature coverage for plan v3",
   "brief": "A synthetic plan that uses each plan v3 construct once: a composite shot, a match transition, a stitched passage, prohibitions at both scopes and a 9:16 deliverable. It proves structure and admission only.",
   "canonVersion": "sha256:626b223f4547120086fd2a12882fc8f42c74e126ed2e4a50bf9ccfa1280bc59a",
-  "rubricVersion": "1.0.0",
-  "rubricPack": "film",
   "aspectRatio": "16:9",
   "resolution": {
     "width": 1920,

@@ -42,6 +42,7 @@ import {
   REPLICATE_SPEECH_DESCRIPTOR,
   REPLICATE_MUSIC_DESCRIPTOR,
 } from "./replicate.ts";
+import { OXEN_VIDEO_DESCRIPTOR } from "./oxen-video.ts";
 import {
   KieMusicGenerator,
   KieVideoGenerator,
@@ -608,6 +609,8 @@ export function createDefaultRegistry(defaults: RegistryDefaults = {}): Provider
   // Hosted Atlas uses an account-scoped executor and reports unknown cost;
   // the legacy VideoGenerator route cannot represent that result safely.
   registry.registerDescriptor(ATLAS_VIDEO_DESCRIPTOR);
+  // Oxen uses the same account-scoped executor shape; its descriptor lists only models with a documented first frame.
+  registry.registerDescriptor(OXEN_VIDEO_DESCRIPTOR);
   registry.registerProvider(KIE_VIDEO_DESCRIPTOR, new KieVideoGenerator());
   registry.registerProvider(KLING_VIDEO_DESCRIPTOR, new LazyKlingElementsVideoGenerator());
   registry.registerProvider(PEXELS_VIDEO_DESCRIPTOR, new PexelsVideoGenerator());

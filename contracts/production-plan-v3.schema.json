@@ -10,8 +10,6 @@
     "title",
     "brief",
     "canonVersion",
-    "rubricVersion",
-    "rubricPack",
     "aspectRatio",
     "resolution",
     "fps",
@@ -41,22 +39,6 @@
         "ref": "docs/plans/studio-application/phase-b/DISPATCH.md, 3.8 SD3",
         "status": "closed_by_schema",
         "note": "canonVersion is the digest of the canon document's content, so it is a digest and not a label."
-      }
-    },
-    "rubricVersion": {
-      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString",
-      "x-finding": {
-        "ref": "docs/plans/studio-application/phase-b/DISPATCH.md, 4 D (compile map open rows)",
-        "status": "open",
-        "note": "The source of rubricVersion is not decided, so the compile map carries it as an open row."
-      }
-    },
-    "rubricPack": {
-      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString",
-      "x-finding": {
-        "ref": "docs/plans/studio-application/phase-b/DISPATCH.md, 4 D (compile map open rows)",
-        "status": "open",
-        "note": "The source of rubricPack is not decided, so the compile map carries it as an open row."
       }
     },
     "aspectRatio": {

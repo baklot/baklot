@@ -1,0 +1,436 @@
+/**
+ * The studio dependency graph evaluator. Phase C1 slice S5.
+ *
+ * Pure: it reads a StudioBindingState and the embedded graph (dependency-graph.ts). It never touches storage, the clock
+ * or the network. Selectors use the grammar of contracts/studio-dependency-graph.schema.json:
+ * `[series:]pattern[@qualifier][#[projection][(args)]]`. Placeholders (`{shotId}`) take the unit's or the artifact's
+ * params. An unbound placeholder matches every current artifact of its type. An absent artifact resolves to an empty
+ * list (pending), while an unavailable input (a qualifier with no record, a plan that does not compile) resolves to
+ * `{unavailable}`, and an unavailable input makes every binding and input digest that reads it unavailable.
+ */
+
+import type { EngineGate } from "../../../../core/src/studio/common.ts";
+import type { Json } from "../production-state.ts";
+import {
+ studioDigest,
+ UNIT_KIND_STATION,
+ type StudioArtifactSnapshot,
+ type StudioBindingState,
+ type StudioCompileFailure,
+ type StudioGateBindingResult,
+ type StudioResolution,
+ type StudioUnitRef,
+} from "./contract.ts";
+import {
+ STUDIO_DEPENDENCY_GRAPH,
+ type StudioArtifactTypeNode,
+ type StudioDependencyGraph,
+ type StudioProjectionNode,
+} from "./dependency-graph.ts";
+import type { WorkflowBinding } from "../workflow-graph.ts";
+
+const GRAPH: StudioDependencyGraph = STUDIO_DEPENDENCY_GRAPH;
+
+type Params = Readonly<Record<string, string>>;
+type Unavailable = { unavailable: string };
+type Outcome = StudioResolution | Unavailable;
+type Qualifier = "approved" | "accepted" | "locked";
+
+/** The selector grammar of the graph schema's `inputs[].selector`. Placeholders are part of the grammar. */
+const SELECTOR_SHAPE = /^(series:)?([a-z][a-z0-9-]*(?:\/(?:\{[A-Za-z]+\}|[a-z0-9-]+)|~\{[A-Za-z]+\})*)(?:@(approved|accepted|locked))?(?:#([a-z-]*)(?:\(([A-Za-z0-9_{},./-]*)\))?)?$/;
+const PLACEHOLDER = /\{([A-Za-z]+)\}/g;
+
+export interface StudioSelector {
+ /** The selector as written, placeholders included. */
+ readonly text: string;
+ readonly series: boolean;
+ /** The id pattern, placeholders included, for example `shot-still/{shotId}/{n}`. */
+ readonly pattern: string;
+ /** The artifact type, or the policy name, that the pattern starts with. */
+ readonly type: string;
+ readonly qualifier: Qualifier | undefined;
+ /** The projection after `#`, empty for a bare argument list; undefined when the selector has no `#`. */
+ readonly projection: string | undefined;
+ /** The text inside the parentheses, placeholders included. */
+ readonly args: string | undefined;
+ /** The graph's projection key: `<type>#<projection>`, or the bare name when the selector has no `#`. */
+ readonly projectionKey: string;
+}
+
+/** Parses one selector. Throws on a malformed selector: the graph is authored, so a malformed selector is a bug. */
+export function parseStudioSelector(text: string): StudioSelector {
+ const match = SELECTOR_SHAPE.exec(text);
+ if (match === null) throw new Error(`malformed studio selector: ${text}`);
+ const pattern = match[2] ?? "";
+ const projection = match[4];
+ const args = match[5];
+ if (projection === "" && args === undefined) throw new Error(`studio selector names no projection after #: ${text}`);
+ if (args === "") throw new Error(`studio selector has empty arguments: ${text}`);
+ const type = pattern.split(/[/~]/)[0] ?? "";
+ return {
+  text,
+  series: match[1] !== undefined,
+  pattern,
+  type,
+  qualifier: match[3] as Qualifier | undefined,
+  projection,
+  args,
+  projectionKey: projection === undefined ? type : `${type}#${projection}`,
+ };
+}
+
+function boundValue(params: Params, name: string): string | undefined {
+ return Object.hasOwn(params, name) ? params[name] : undefined;
+}
+
+function substitute(text: string, params: Params): string {
+ return text.replace(PLACEHOLDER, (whole: string, name: string) => boundValue(params, name) ?? whole);
+}
+
+const escapeRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/** Compiles an id pattern. Bound placeholders become literals; unbound ones capture one local id. */
+function patternRegExp(pattern: string, params: Params): { regex: RegExp; names: string[] } {
+ const names: string[] = [];
+ let source = "^";
+ let last = 0;
+ for (const match of pattern.matchAll(PLACEHOLDER)) {
+  const at = match.index ?? 0;
+  const name = match[1] ?? "";
+  source += escapeRegExp(pattern.slice(last, at));
+  const value = boundValue(params, name);
+  if (value === undefined) {
+   names.push(name);
+   source += "([^/~]+)";
+  } else {
+   source += escapeRegExp(value);
+  }
+  last = at + match[0].length;
+ }
+ source += `${escapeRegExp(pattern.slice(last))}$`;
+ return { regex: new RegExp(source), names };
+}
+
+function artifactTypeNode(type: string): StudioArtifactTypeNode | undefined {
+ return Object.hasOwn(GRAPH.artifactTypes, type) ? GRAPH.artifactTypes[type] : undefined;
+}
+
+function projectionNode(key: string): StudioProjectionNode | undefined {
+ return Object.hasOwn(GRAPH.projections, key) ? GRAPH.projections[key] : undefined;
+}
+
+/** The params a local artifact id binds for the given type, or null when the id matches none of the type's patterns. */
+export function matchStudioArtifactId(type: string, artifactId: string): Record<string, string> | null {
+ const node = artifactTypeNode(type);
+ if (node === undefined) return null;
+ for (const idPattern of node.idPatterns) {
+  const { regex, names } = patternRegExp(idPattern, {});
+  const found = regex.exec(artifactId);
+  if (found === null) continue;
+  const params: Record<string, string> = {};
+  names.forEach((name, index) => {
+   params[name] = found[index + 1] ?? "";
+  });
+  return params;
+ }
+ return null;
+}
+
+/** The artifact type an id belongs to, with the params it binds. */
+function artifactTypeOf(artifactId: string): { type: string; node: StudioArtifactTypeNode; params: Record<string, string> } | undefined {
+ for (const type of Object.keys(GRAPH.artifactTypes)) {
+  const node = artifactTypeNode(type);
+  const params = matchStudioArtifactId(type, artifactId);
+  if (node !== undefined && params !== null) return { type, node, params };
+ }
+ return undefined;
+}
+
+const unavailable = (reason: string): Unavailable => ({ unavailable: reason });
+
+function sortEntries<T extends { id: string }>(entries: T[]): T[] {
+ return entries.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+}
+
+function sortResolutions(resolutions: readonly StudioResolution[]): StudioResolution[] {
+ return [...resolutions].sort((a, b) => (a.selector < b.selector ? -1 : a.selector > b.selector ? 1 : 0));
+}
+
+function resolutionJson(resolution: StudioResolution): Json {
+ return { selector: resolution.selector, entries: resolution.entries.map((entry) => ({ id: entry.id, digest: entry.digest })) };
+}
+
+function field(value: Json | null | undefined, key: string): Json | undefined {
+ if (value === null || value === undefined || typeof value !== "object" || Array.isArray(value)) return undefined;
+ return Object.hasOwn(value, key) ? value[key] : undefined;
+}
+
+function items(value: Json | undefined): Json[] {
+ return Array.isArray(value) ? value : [];
+}
+
+function strings(value: Json | undefined): string[] {
+ return items(value).filter((item): item is string => typeof item === "string");
+}
+
+function planUnavailable(failures: readonly StudioCompileFailure[]): string {
+ return `production-plan does not compile: ${failures.map((failure) => `${failure.artifactId ?? "plan"} ${failure.field}: ${failure.reason}`).join("; ")}`;
+}
+
+/** The single artifact a projection argument names. Unbound placeholders make the argument name no single artifact. */
+function projectionArgument(parsed: StudioSelector, params: Params): { artifactId: string } | Unavailable {
+ if (parsed.args === undefined) return unavailable(`${parsed.projectionKey} needs an argument`);
+ const argument = parseStudioSelector(parsed.args);
+ if (argument.series || argument.qualifier !== undefined || argument.projection !== undefined) {
+  return unavailable(`${parsed.projectionKey}(${parsed.args}) takes a plain artifact id`);
+ }
+ const artifactId = substitute(argument.pattern, params);
+ if (artifactId.includes("{")) return unavailable(`${parsed.projectionKey}(${parsed.args}) names no single artifact until its placeholders are bound`);
+ return { artifactId };
+}
+
+/** cast#present(X): the cast members whose id X's performance lists as present. */
+function castPresent(state: StudioBindingState, parsed: StudioSelector, params: Params, text: string): Outcome {
+ const argument = projectionArgument(parsed, params);
+ if ("unavailable" in argument) return argument;
+ const characters = field(field(state.artifacts.get(argument.artifactId)?.content, "performance"), "characters");
+ const present = new Set(field(characters, "kind") === "present" ? strings(field(characters, "ids")) : []);
+ const members = items(field(state.artifacts.get("cast")?.content, "members"));
+ const entries: { id: string; digest: string }[] = [];
+ for (const member of members) {
+  const id = field(member, "id");
+  if (typeof id === "string" && present.has(id)) entries.push({ id, digest: studioDigest(member) });
+ }
+ return { selector: text, entries: sortEntries(entries) };
+}
+
+/** canon#refs(X): the canon entries whose key X references. An unknown key makes the resolution unavailable. */
+function canonRefs(state: StudioBindingState, parsed: StudioSelector, params: Params, text: string): Outcome {
+ const argument = projectionArgument(parsed, params);
+ if ("unavailable" in argument) return argument;
+ const keys = [...new Set(strings(field(state.artifacts.get(argument.artifactId)?.content, "canonKeys")))];
+ const canonEntries = items(field(state.artifacts.get("canon")?.content, "entries"));
+ const entries: { id: string; digest: string }[] = [];
+ for (const key of keys) {
+  const entry = canonEntries.find((candidate) => field(candidate, "key") === key);
+  if (entry === undefined) return unavailable(`canon key ${key} is not in the canon document`);
+  entries.push({ id: key, digest: studioDigest(entry) });
+ }
+ return { selector: text, entries: sortEntries(entries) };
+}
+
+/** voice-direction#cues(X): the plan's narration cues placed on X's shot. Unavailable while the plan does not compile. */
+function narrationCues(state: StudioBindingState, parsed: StudioSelector, params: Params, text: string): Outcome {
+ if (!state.plan.ok) return unavailable(planUnavailable(state.plan.failures));
+ const argument = projectionArgument(parsed, params);
+ if ("unavailable" in argument) return argument;
+ const shotId = matchStudioArtifactId("shot-contract", argument.artifactId)?.shotId;
+ if (shotId === undefined) return unavailable(`voice-direction#cues names ${argument.artifactId}, which is not a shot contract`);
+ const entries = state.plan.plan.narration
+  .filter((cue) => cue.placement.shotId === shotId)
+  .map((cue) => ({ id: cue.id, digest: studioDigest(cue) }));
+ return { selector: text, entries: sortEntries(entries) };
+}
+
+/** constraints#picture: the digest of the picture format, aspect, resolution and fps. */
+function pictureFormat(state: StudioBindingState, _parsed: StudioSelector, _params: Params, text: string): Outcome {
+ const constraints = state.artifacts.get("constraints");
+ if (constraints === undefined) return { selector: text, entries: [] };
+ const timebase = field(constraints.content, "timebase");
+ const aspect = field(timebase, "aspect");
+ const resolution = field(timebase, "resolution");
+ const fps = field(timebase, "fps");
+ if (aspect === undefined || resolution === undefined || fps === undefined) {
+  return unavailable("constraints has no picture timebase (aspect, resolution and fps)");
+ }
+ return { selector: text, entries: [{ id: "constraints", digest: studioDigest({ aspect, resolution, fps }) }] };
+}
+
+const PROJECTION_HANDLERS: Readonly<Record<string, (state: StudioBindingState, parsed: StudioSelector, params: Params, text: string) => Outcome>> = {
+ "cast#present": castPresent,
+ "canon#refs": canonRefs,
+ "voice-direction#cues": narrationCues,
+ "constraints#picture": pictureFormat,
+};
+
+/** Every artifact id of the type the selector may match: the current revisions, plus the compiled shot contracts. */
+function candidateArtifactIds(state: StudioBindingState, type: string): string[] {
+ const ids = new Set<string>();
+ for (const [id, snapshot] of state.artifacts) {
+  if (snapshot.type === type) ids.add(id);
+ }
+ if (type === "shot-contract") {
+  for (const shotId of state.shotContracts.keys()) ids.add(`shot-contract/${shotId}`);
+ }
+ return [...ids].sort();
+}
+
+function selectorMatchesArtifact(type: string, pattern: string, artifactId: string): boolean {
+ if (matchStudioArtifactId(type, artifactId) === null) return false;
+ if (pattern === type) return true;
+ return patternRegExp(pattern, {}).regex.test(artifactId);
+}
+
+/** The digest an artifact contributes to a resolution. A shot contract contributes its compiled digest (L5). */
+function currentDigest(state: StudioBindingState, type: string, artifactId: string): { digest: string } | Unavailable {
+ if (type === "shot-contract") {
+  const shotId = matchStudioArtifactId(type, artifactId)?.shotId ?? "";
+  const compiled = state.shotContracts.get(shotId);
+  if (compiled === undefined) return unavailable(`${artifactId} has no compiled contract`);
+  if ("unavailable" in compiled) return unavailable(`${artifactId} does not compile: ${compiled.unavailable}`);
+  return { digest: compiled.digest };
+ }
+ const snapshot: StudioArtifactSnapshot | undefined = state.artifacts.get(artifactId);
+ if (snapshot === undefined) return unavailable(`${artifactId} has no current revision`);
+ return { digest: snapshot.digest };
+}
+
+/** An artifact-sourced selector: the current revisions of the type's artifacts that its pattern matches. */
+function resolveArtifactSelector(state: StudioBindingState, parsed: StudioSelector, params: Params, text: string): Outcome {
+ if (artifactTypeNode(parsed.type) === undefined) return unavailable(`${parsed.type} is not an artifact type`);
+ if (parsed.type === "production-plan") {
+  if (!state.plan.ok) return unavailable(planUnavailable(state.plan.failures));
+  return { selector: text, entries: [{ id: "production-plan", digest: state.plan.digest }] };
+ }
+ const pattern = substitute(parsed.pattern, params);
+ const reasons: string[] = [];
+ const entries: { id: string; digest: string }[] = [];
+ for (const artifactId of candidateArtifactIds(state, parsed.type)) {
+  if (!selectorMatchesArtifact(parsed.type, pattern, artifactId)) continue;
+  const outcome = currentDigest(state, parsed.type, artifactId);
+  if ("unavailable" in outcome) reasons.push(`${artifactId}: ${outcome.unavailable}`);
+  else entries.push({ id: artifactId, digest: outcome.digest });
+ }
+ if (reasons.length > 0) return unavailable(reasons.join("; "));
+ return { selector: text, entries: sortEntries(entries) };
+}
+
+/**
+ * Resolves one selector against the binding state. Params substitute the selector's placeholders. The result's
+ * `selector` is the substituted text. A series selector resolves to the empty list (C1 is standalone, L10).
+ * A qualifier (`@approved`, `@accepted`, `@locked`) and a policy slot are unavailable: the binding state holds no
+ * approval record (C3 and C4 add one), and a policy slot is read from the gate record by studioGateBinding (L3).
+ */
+export function resolveStudioSelector(
+ state: StudioBindingState,
+ selector: string,
+ params: Readonly<Record<string, string>>,
+): StudioResolution | { unavailable: string } {
+ const parsed = parseStudioSelector(selector);
+ const text = substitute(selector, params);
+ if (parsed.series) return { selector: text, entries: [] };
+ const projection = projectionNode(parsed.projectionKey);
+ if (parsed.projection !== undefined && projection === undefined) {
+  return unavailable(`${parsed.projectionKey} is not a declared projection`);
+ }
+ if (projection?.source === "policy") {
+  return unavailable(`${parsed.projectionKey} is a policy slot, which studioGateBinding reads from the gate record (L3)`);
+ }
+ if (parsed.qualifier !== undefined) {
+  return unavailable(`@${parsed.qualifier} is resolved from C3 or C4: the binding state holds no ${parsed.qualifier} record`);
+ }
+ if (parsed.projection !== undefined) {
+  const handler = Object.hasOwn(PROJECTION_HANDLERS, parsed.projectionKey) ? PROJECTION_HANDLERS[parsed.projectionKey] : undefined;
+  if (handler === undefined) return unavailable(`no resolver for projection ${parsed.projectionKey}`);
+  return handler(state, parsed, params, text);
+ }
+ return resolveArtifactSelector(state, parsed, params, text);
+}
+
+function sortedControls(controls: readonly { medium: string; controlDigest: string }[]): Json {
+ return [...controls]
+  .map((control) => ({ medium: control.medium, controlDigest: control.controlDigest }))
+  .sort((a, b) => (a.medium < b.medium ? -1 : a.medium > b.medium ? 1 : 0));
+}
+
+/**
+ * The binding of one gate for one unit (02 section 8.1, L3, L4, L11). The nodes are the evidence nodes of the unit kind
+ * and gate, in graph order. The gate record is the policy record for (UNIT_KIND_STATION[unit.kind], unit.kind, gate).
+ * Policy slots are not inputs: they come from the record, so changing a membership moves no binding.
+ */
+export function studioGateBinding(state: StudioBindingState, unit: StudioUnitRef, gate: EngineGate): StudioGateBindingResult {
+ const nodes = GRAPH.evidence.filter((node) => node.unitKind === unit.kind && node.gate === gate);
+ if (nodes.length === 0) return { ok: false, reasons: [`no evidence node for ${unit.kind} gate ${gate}`] };
+ const station = UNIT_KIND_STATION[unit.kind];
+ const record = state.policy.gates.find((item) => item.station === station && item.unitKind === unit.kind && item.gate === gate);
+ if (record === undefined) return { ok: false, reasons: [`no policy record for ${station} ${unit.kind} ${gate}`] };
+
+ const reasons = new Set<string>();
+ const inputs = new Map<string, StudioResolution>();
+ const firstResolutions: StudioResolution[] = [];
+ for (const node of nodes) {
+  const binds = node.inputs.filter((input) => input.edge === "binds").map((input) => input.selector);
+  const first = binds[0];
+  if (first === undefined) {
+   reasons.add(`${node.instrument} declares no binds input`);
+   continue;
+  }
+  for (const raw of binds) {
+   if (projectionNode(parseStudioSelector(raw).projectionKey)?.source === "policy") continue;
+   const outcome = resolveStudioSelector(state, raw, unit.params);
+   if ("unavailable" in outcome) reasons.add(`${substitute(raw, unit.params)}: ${outcome.unavailable}`);
+   else inputs.set(substitute(raw, unit.params), outcome);
+  }
+  const judged = resolveStudioSelector(state, first, unit.params);
+  if ("unavailable" in judged) reasons.add(`${substitute(first, unit.params)}: ${judged.unavailable}`);
+  else firstResolutions.push(judged);
+ }
+ if (reasons.size > 0) return { ok: false, reasons: [...reasons] };
+
+ const resolutions = sortResolutions([...inputs.values()]);
+ const binding: WorkflowBinding = {
+  artifactDigest: studioDigest(firstResolutions.map(resolutionJson)),
+  inputDigest: studioDigest(resolutions.map(resolutionJson)),
+  rubricDigest: record.rubricDigest,
+  configDigest: record.configDigest,
+  controlDigest: studioDigest(sortedControls(record.controls)),
+  implementationDigest: record.implementationDigest,
+ };
+ return { ok: true, binding, resolutions };
+}
+
+/** The digest of an artifact's declared inputs, resolved with the params its id binds (02 section 4.3). */
+export function studioArtifactInputDigest(
+ state: StudioBindingState,
+ artifactId: string,
+): { ok: true; digest: string } | { ok: false; reasons: string[] } {
+ const found = artifactTypeOf(artifactId);
+ if (found === undefined) return { ok: false, reasons: [`no artifact type matches ${artifactId}`] };
+ const reasons: string[] = [];
+ const resolutions: StudioResolution[] = [];
+ for (const input of found.node.inputs) {
+  const outcome = resolveStudioSelector(state, input.selector, found.params);
+  if ("unavailable" in outcome) reasons.push(`${substitute(input.selector, found.params)}: ${outcome.unavailable}`);
+  else resolutions.push(outcome);
+ }
+ if (reasons.length > 0) return { ok: false, reasons };
+ return { ok: true, digest: studioDigest(sortResolutions(resolutions).map(resolutionJson)) };
+}
+
+/**
+ * Whether an artifact's recorded input digest still matches its current inputs. Only artifacts with graph inputs have
+ * a currency: for any other type `current` is false and the reason says currency is not reported.
+ */
+export function studioArtifactCurrency(
+ state: StudioBindingState,
+ artifactId: string,
+): { artifactId: string; current: boolean; recorded: string | null; recomputed: string | null; reasons: string[] } {
+ const snapshot = state.artifacts.get(artifactId);
+ const recorded = snapshot?.inputDigest ?? null;
+ const found = artifactTypeOf(artifactId);
+ if (found === undefined) {
+  return { artifactId, current: false, recorded, recomputed: null, reasons: [`no artifact type matches ${artifactId}`] };
+ }
+ if (found.node.inputs.length === 0) {
+  return { artifactId, current: false, recorded, recomputed: null, reasons: ["the type has no graph inputs, so currency is not reported"] };
+ }
+ const computed = studioArtifactInputDigest(state, artifactId);
+ const recomputed = computed.ok ? computed.digest : null;
+ const reasons: string[] = [];
+ if (snapshot === undefined) reasons.push("no current revision");
+ if (!computed.ok) reasons.push(...computed.reasons);
+ else if (snapshot !== undefined && recorded === null) reasons.push("no recorded input digest");
+ else if (recorded !== null && recorded !== computed.digest) reasons.push("recorded input digest differs from the current inputs");
+ const current = snapshot !== undefined && computed.ok && recorded !== null && recorded === computed.digest;
+ return { artifactId, current, recorded, recomputed, reasons };
+}

@@ -3,8 +3,6 @@
   "title": "Animated native protocol admission control",
   "brief": "An explicitly animated red-block character remains visible while a native audio route is declared. This fixture proves plan admission, not human performance or generated output quality.",
   "canonVersion": "sha256:84d7168c7ba5b2b33bb359f74855b1bf9de60c15a298473e35186c43864ec6be",
-  "rubricVersion": "1.0.0",
-  "rubricPack": "film",
   "aspectRatio": "16:9",
   "resolution": {
     "width": 1920,

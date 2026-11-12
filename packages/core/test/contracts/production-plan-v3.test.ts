@@ -320,12 +320,10 @@ describe("compile map: completeness against plan v3", () => {
     expect(unsourced.map((row) => row.plan)).toStrictEqual([]);
   });
 
-  test("the open rows are exactly rubricVersion, rubricPack and the narration placement", () => {
-    const open = map.fields
-      .filter((row) => row.from.length === 0 && !row.derivation?.startsWith("the constant"))
-      .map((row) => row.plan)
-      .sort();
-    expect(open).toStrictEqual(["/narration/*/placement/offsetFrames", "/narration/*/placement/shotId", "/rubricPack", "/rubricVersion", "/shots/*/narrationCueId"]);
+  test("no open row remains: every row has a source or is a constant, and no finding is open", () => {
+    const open = map.fields.filter((row) => row.from.length === 0 && !row.derivation?.startsWith("the constant")).map((row) => row.plan);
+    expect(open).toStrictEqual([]);
+    expect(map.findings.filter((finding) => finding.status === "open")).toStrictEqual([]);
   });
 
   test("the data file is the compile map schema's real instance and its fixture directory has a provenance file", () => {
