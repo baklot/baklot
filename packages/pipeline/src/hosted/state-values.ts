@@ -8,12 +8,12 @@ export const JSON_VALUE_PUBLICATION_BATCH = 32;
 export const STATE_MUTATION_MAX_BYTES = 4 * 1024 * 1024;
 export const STATE_MUTATION_MAX_DOCUMENTS = 64;
 export type StateScope = { kind: "production" | "bootstrap"; accountId: string; productionId: string } | { kind: "review"; accountId: string; reviewId: string } | { kind: "series"; accountId: string; seriesId: string };
-export type StateValueKind = "plan" | "plan-evidence" | "rubric" | "episode-scope" | "series-snapshot" | "graph" | "sound" | "provider-assets" | "action-payload" | "action-result" | "agent-review" | "gate-receipt" | "diagnostic" | "review-version" | "review-comment" | "review-decisions" | "operation-membership";
+export type StateValueKind = "plan" | "plan-evidence" | "rubric" | "episode-scope" | "series-snapshot" | "graph" | "sound" | "provider-assets" | "action-payload" | "action-result" | "agent-review" | "gate-receipt" | "diagnostic" | "review-version" | "review-comment" | "review-decisions" | "operation-membership" | "studio-document" | "studio-run";
 export interface JsonValueRef { format: "json-pages-v1"; kind: StateValueKind; digest: string; bytes: number; pageCount: number }
 interface Manifest { format: "json-pages-manifest-v1"; scope: string; ref: JsonValueRef }
 interface Page { format: "json-page-v1"; scope: string; kind: StateValueKind; digest: string; ordinal: number; bytes: number; chunkDigest: string; data: string }
 export class StateValueIntegrityError extends Error { constructor(message: string) { super(message); this.name = "StateValueIntegrityError"; } }
-const kinds: Record<StateValueKind, true> = { "plan": true, "plan-evidence": true, "rubric": true, "episode-scope": true, "series-snapshot": true, "graph": true, "sound": true, "provider-assets": true, "action-payload": true, "action-result": true, "agent-review": true, "gate-receipt": true, "diagnostic": true, "review-version": true, "review-comment": true, "review-decisions": true, "operation-membership": true };
+const kinds: Record<StateValueKind, true> = { "plan": true, "plan-evidence": true, "rubric": true, "episode-scope": true, "series-snapshot": true, "graph": true, "sound": true, "provider-assets": true, "action-payload": true, "action-result": true, "agent-review": true, "gate-receipt": true, "diagnostic": true, "review-version": true, "review-comment": true, "review-decisions": true, "operation-membership": true, "studio-document": true, "studio-run": true };
 const sha = (bytes: Uint8Array) => `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
 const validId = (id: unknown): id is string => typeof id === "string" && id.length > 0 && Buffer.byteLength(id, "utf8") <= 500;
 function encodedNodeOverhead(value: unknown): number {
@@ -147,4 +147,30 @@ export async function loadJsonValue(db: StateDatabase, scope: StateScope, ref: J
   if (canonicalStateJson(value) !== text) throw new Error("noncanonical");
   return value;
  } catch (error) { throw new StateValueIntegrityError(`invalid canonical state value: ${error instanceof Error ? error.message : "decode failed"}`); }
+}
+
+/** The content-addressed manifest path of (kind, digest). It is the path manifestPath gives the same ref. */
+function digestManifestPath(scopePath: string, kind: StateValueKind, digest: string): string { return `${scopePath}/stateValues/${kind}-${digest.slice(7)}`; }
+function checkDigestReference(kind: StateValueKind, digest: string): void {
+ if (!Object.hasOwn(kinds, kind) || !/^sha256:[0-9a-f]{64}$/.test(digest)) throw new StateValueIntegrityError("invalid state value reference");
+}
+/** The manifest at a (kind, digest) path must name that scope, kind and digest and carry a well-formed ref. */
+function manifestRefByDigest(manifest: Manifest | null, scopePath: string, kind: StateValueKind, digest: string): JsonValueRef {
+ if (!manifest || typeof manifest !== "object" || Array.isArray(manifest) || Object.keys(manifest).sort().join(",") !== "format,ref,scope" || manifest.format !== "json-pages-manifest-v1" || manifest.scope !== scopePath || !validRef(manifest.ref) || manifest.ref.kind !== kind || manifest.ref.digest !== digest) throw new StateValueIntegrityError("missing or conflicting state value manifest");
+ return manifest.ref;
+}
+
+/** Hydrates the value published under (kind, digest). loadJsonValue runs the page and digest checks on the manifest's ref. */
+export async function loadJsonValueByDigest(db: StateDatabase, scope: StateScope, kind: StateValueKind, digest: string): Promise<Json> {
+ assertOutsideStateTransaction();
+ checkDigestReference(kind, digest);
+ const scopePath = stateScopePath(scope);
+ return loadJsonValue(db, scope, manifestRefByDigest(await db.get<Manifest>(digestManifestPath(scopePath, kind, digest)), scopePath, kind, digest));
+}
+
+/** Transaction-time check of the value published under (kind, digest). Returns the published ref. */
+export async function verifyPublishedJsonValueByDigest(tx: StateTransaction, scope: StateScope, kind: StateValueKind, digest: string): Promise<JsonValueRef> {
+ checkDigestReference(kind, digest);
+ const scopePath = stateScopePath(scope);
+ return manifestRefByDigest(await tx.get<Manifest>(digestManifestPath(scopePath, kind, digest)), scopePath, kind, digest);
 }
