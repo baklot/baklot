@@ -17,7 +17,10 @@
  *
  * A qualified selector (`shot-still/{shotId}@approved`, `take@accepted`, `edit-decision@locked`) declares, recursively:
  * the candidate's digest, the candidate artifact's own input declaration, each resolving gate's declaration, and each
- * resolving gate record's authorities, minimumHumanApprovals and humanStage (DISPATCH section 7, S9).
+ * resolving gate record's `authorities` (always), and its `minimumHumanApprovals` and `humanStage` only when its
+ * authorities include human. When a resolving gate has human authority, the selector also declares the owner membership
+ * the review reads (role, scope and revocation, and scopeId for a production owner). A gate's own binding reads none of
+ * this, so a plain gate declares no owner membership (DISPATCH section 7, S9).
  */
 
 export type GraphInput = { readonly selector: string; readonly edge: string };
@@ -97,8 +100,18 @@ const POLICY_SLOTS: readonly { readonly name: string; readonly pointers: readonl
   { name: "policy:config", pointers: ["/configDigest"] },
 ];
 
-/** A resolving gate record's approval fields: read by a qualifier's stratum, never by a binding (DISPATCH section 7, S9). */
-const APPROVAL_POINTERS: readonly string[] = ["/authorities", "/minimumHumanApprovals", "/humanStage"];
+/** A resolving gate record's approval fields (DISPATCH section 7, S9): authorities always; the approval count and stage only when a human can approve. Read by a qualifier's stratum, never by a binding. */
+const APPROVAL_POINTERS: readonly string[] = ["/authorities"];
+/** A gate record's human approval fields, declared only when its authorities include human (DISPATCH section 7, S9). */
+const HUMAN_APPROVAL_POINTERS: readonly string[] = ["/minimumHumanApprovals", "/humanStage"];
+/**
+ * The owner membership leaves that move a qualified table (review.ts studioHumanAuthority, S1): role, scope and revocation
+ * decide whether an owner exists. A production owner's scopeId decides whether it matches this production. The principal
+ * is not declared: a recorded decision keeps the principal it was made by, so no binding moves with it (measured: the
+ * principal leaves of the owner are read by the review but move no target). grantedBy and grantedAt are never read.
+ */
+const OWNER_POINTERS: readonly string[] = ["/role", "/scope", "/revokedAt"];
+const PRODUCTION_OWNER_POINTERS: readonly string[] = ["/scopeId"];
 
 const PLACEHOLDER = /\{([A-Za-z]+)\}/g;
 const SELECTOR_FORM = /^([^@#]+)(?:@([a-z]+))?(?:#([a-z-]*)(?:\((.*)\))?)?$/;
@@ -160,14 +173,36 @@ function declareGateInto(ctx: Ctx, unitKind: string, gate: string, params: Reado
     if (node.authority !== "human") judging.push(node);
   }
   declareReleaseInto(ctx, judging);
-  for (const index of gateRecordIndexes(ctx.input, unitKind, gate)) {
+  for (const { index } of gateRecordsOf(ctx.input, unitKind, gate)) {
     for (const slot of POLICY_SLOTS) put(ctx.acc, slot.name, slot.pointers.map((pointer) => ({ artifact: "policy", pointer: `/gates/${index}${pointer}` })));
   }
   ctx.stack.pop();
 }
 
-function gateRecordIndexes(input: OracleInput, unitKind: string, gate: string): number[] {
-  return arrayOf(field(input.policy, "gates")).flatMap((record, index) => (field(record, "unitKind") === unitKind && field(record, "gate") === gate ? [index] : []));
+function gateRecordsOf(input: OracleInput, unitKind: string, gate: string): { index: number; human: boolean }[] {
+  return arrayOf(field(input.policy, "gates")).flatMap((record, index) => {
+    if (field(record, "unitKind") !== unitKind || field(record, "gate") !== gate) return [];
+    return [{ index, human: arrayOf(field(record, "authorities")).includes("human") }];
+  });
+}
+
+/**
+ * The owner membership the human review reads (review.ts studioHumanAuthority, S1): the first unrevoked production-scoped
+ * owner membership for this production, else the first unrevoked account-scoped owner membership. Read from the policy
+ * document alone.
+ */
+function ownerEntries(policy: unknown): Entry[] {
+  const productionId = field(policy, "productionId");
+  const owners = arrayOf(field(policy, "memberships")).flatMap((membership, index) => {
+    if (field(membership, "role") !== "owner" || field(membership, "revokedAt") !== undefined) return [];
+    const scope = field(membership, "scope");
+    if (scope === "production" && field(membership, "scopeId") === productionId) return [{ index, production: true }];
+    return scope === "account" ? [{ index, production: false }] : [];
+  });
+  const owner = owners.find((item) => item.production) ?? owners[0];
+  if (owner === undefined) return [];
+  const pointers = owner.production ? [...OWNER_POINTERS, ...PRODUCTION_OWNER_POINTERS] : OWNER_POINTERS;
+  return pointers.map((pointer) => ({ artifact: "policy", pointer: `/memberships/${owner.index}${pointer}` }));
 }
 
 /**
@@ -294,8 +329,10 @@ function declareQualifiedInto(ctx: Ctx, name: string, base: string, qualifier: s
     declareArtifactInto(ctx, candidate);
     for (const gate of rule.gates) declareGateInto(ctx, rule.unitKind, gate, unitParams);
     for (const gate of rule.gates) {
-      for (const index of gateRecordIndexes(ctx.input, rule.unitKind, gate)) {
-        put(ctx.acc, `policy:approval:${rule.unitKind}/${gate}`, APPROVAL_POINTERS.map((pointer) => ({ artifact: "policy", pointer: `/gates/${index}${pointer}` })));
+      for (const { index, human } of gateRecordsOf(ctx.input, rule.unitKind, gate)) {
+        const pointers = human ? [...APPROVAL_POINTERS, ...HUMAN_APPROVAL_POINTERS] : APPROVAL_POINTERS;
+        put(ctx.acc, `policy:approval:${rule.unitKind}/${gate}`, pointers.map((pointer) => ({ artifact: "policy", pointer: `/gates/${index}${pointer}` })));
+        if (human) put(ctx.acc, name, ownerEntries(ctx.input.policy));
       }
     }
   }
