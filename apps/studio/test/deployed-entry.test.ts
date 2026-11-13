@@ -92,7 +92,7 @@ describe("studio deployed entry", () => {
     try {
       expect(studio.address).toBe("0.0.0.0");
       expect(studio.port).toBe(port);
-      const health = await loopbackRequest(port, { method: "GET", path: "/healthz" });
+      const health = await loopbackRequest(port, { method: "GET", path: "/health" });
       expect(health.status).toBe(200);
     } finally {
       await studio.close();
@@ -145,9 +145,9 @@ describe("studio deployed entry", () => {
       const body = Buffer.alloc(64 * 1024 + 1, 0x61);
       const bodyHeaders = { "content-type": "application/json", "content-length": String(body.length) };
       const responses = [
-        await loopbackRequest(port, { method: "GET", path: "/healthz" }),
+        await loopbackRequest(port, { method: "GET", path: "/health" }),
         await loopbackRequest(port, { method: "GET", path: "/no/such/path" }),
-        await loopbackRequest(port, { method: "POST", path: "/healthz" }),
+        await loopbackRequest(port, { method: "POST", path: "/health" }),
         await loopbackRequest(port, { method: "POST", path: "/test/echo", headers: bodyHeaders, body }),
         await loopbackRequest(port, { method: "GET", path: "/test/throw" }),
       ];

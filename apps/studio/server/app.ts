@@ -16,8 +16,9 @@ import { studioChangeInterpreterOf } from "./interpreter.ts";
 import { createStudioPlanAssessmentAdapter } from "./plan-assessment-adapter.ts";
 import { STUDIO_GATE_RELEASE } from "../../../packages/pipeline/src/hosted/studio/release-data.ts";
 
+// Not /healthz: Cloud Run answers some paths ending in z itself, and that one never reached the container.
 const healthRoutes: StudioRouteModule = [
-  { method: "GET", path: "/healthz", handle: (ctx) => ctx.json(200, { status: "ok" }) },
+  { method: "GET", path: "/health", handle: (ctx) => ctx.json(200, { status: "ok" }) },
 ];
 
 /** The lease and skew the studio controller reads (front-door.ts). M1 carries them and does not use them. */
