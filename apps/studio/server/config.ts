@@ -26,7 +26,7 @@ export const LOCAL_SOURCE_REVISION = "0".repeat(40);
 export const DEPLOYED_BIND_HOST = "0.0.0.0";
 
 export interface StudioMailEnvironment {
-  /** The sender, for example `Baklot Studio <sign-in@studio.baklot.ai>`. */
+  /** The sender, for example `Baklot Studio <sign-in@baklot.ai>`. */
   readonly from: string;
   /** The Secret Manager version that holds the Resend key. */
   readonly resendKeySecret: string;

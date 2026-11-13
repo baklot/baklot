@@ -14,7 +14,7 @@ import { testBundleDirectory } from "./bundle.ts";
 const MASTER_BYTES = Buffer.alloc(32, 7);
 const RESEND_KEY = "re_test_fake_key";
 const BUNDLE = testBundleDirectory();
-const MAIL_FROM = "Baklot Studio <sign-in@studio.baklot.ai>";
+const MAIL_FROM = "Baklot Studio <sign-in@baklot.ai>";
 
 interface FakeSecrets extends StudioSecretReader {
   readonly accessed: string[];
