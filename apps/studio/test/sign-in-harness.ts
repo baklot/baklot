@@ -13,10 +13,10 @@ export const HTTPS_ORIGIN = "https://baklot-studio-1234.us-central1.run.app";
 export const LISTED = "reader@example.com";
 export const OTHER_LISTED = "editor@example.com";
 export const STRANGER = "stranger@example.com";
-export const PROOF = "proof@studio.baklot.ai";
+export const PROOF = "proof@baklot.ai";
 /** A real Ed25519 public key: the proof environment is built at startup and an unusable key refuses to start. */
 const PROOF_PUBLIC_KEY_PEM = generateKeyPairSync("ed25519").publicKey.export({ type: "spki", format: "pem" }) as string;
-export const MAIL_FROM = "Baklot Studio <sign-in@studio.baklot.ai>";
+export const MAIL_FROM = "Baklot Studio <sign-in@baklot.ai>";
 export const MAIL_KEY = "re_test_key_not_real";
 const CLIENT = "203.0.113.10";
 
