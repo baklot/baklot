@@ -18,7 +18,7 @@ describe("studio local stack", () => {
       expect(stack.address).toBe("127.0.0.1");
       expect(stack.origin).toBe(`http://localhost:${stack.port}`);
       expect(stack.deps.config.relyingPartyId).toBe("localhost");
-      const health = await loopbackRequest(stack.port, { method: "GET", path: "/healthz" });
+      const health = await loopbackRequest(stack.port, { method: "GET", path: "/health" });
       expect(health.status).toBe(200);
     } finally {
       await stack.close();

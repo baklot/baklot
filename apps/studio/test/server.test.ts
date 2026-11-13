@@ -111,9 +111,9 @@ describe("studio HTTP server", () => {
     const port = await listenLoopback(server);
     try {
       const responses = [
-        await loopbackRequest(port, { method: "GET", path: "/healthz" }),
+        await loopbackRequest(port, { method: "GET", path: "/health" }),
         await loopbackRequest(port, { method: "GET", path: "/no/such/route" }),
-        await loopbackRequest(port, { method: "POST", path: "/healthz", body: Buffer.alloc(1) }),
+        await loopbackRequest(port, { method: "POST", path: "/health", body: Buffer.alloc(1) }),
         await loopbackRequest(port, { method: "POST", path: "/test/body", body: Buffer.alloc(JSON_BODY_LIMIT + 1, 97) }),
         await loopbackRequest(port, { method: "GET", path: "/test/throw" }),
         await loopbackRequest(port, { method: "GET", path: "/test/cookie" }),
