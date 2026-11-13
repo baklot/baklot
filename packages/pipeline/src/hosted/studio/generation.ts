@@ -17,6 +17,8 @@ import type { ProductionPlanShotV3 } from "../../../../core/src/production-plan-
 import type { ArtifactStore } from "../../../../core/src/ports.ts";
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
 import { getDefaultPipelineSpec } from "../../gates.ts";
+import { withHostedExecution, withHostedSpendAuthority } from "../../../../core/src/spend-authority.ts";
+import { captureProviderPollEvidence } from "../provider-poll-evidence.ts";
 import { createOwnedArtifactStore } from "../artifact-registry-v2.ts";
 import { hostedAccountKey, hostedActionPath, ProductionRepository, StateConflict, type Action, type Json, type Lease, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { loadStudioBindingState } from "./controller.ts";
@@ -56,6 +58,7 @@ import {
  type StudioRunValue,
  type StudioSendResult,
  type StudioStillRenderer,
+ type StudioCredentials, type StudioPollResult, type StudioPricing, type StudioProviderResponse, type StudioSendContext,
 } from "./contract.ts";
 import { evaluateStudio, graphStateOf, studioCandidate, type StudioEvaluation } from "./evaluation.ts";
 import { studioArtifactInputDigest } from "./graph.ts";
@@ -86,6 +89,12 @@ export interface StudioGenerationRuntime {
  readonly quotes: StudioQuoteSource;
  readonly renderer: StudioStillRenderer;
  readonly artifacts: ArtifactStore;
+ /** Reads the credential a submit or a poll uses, at the operation's revision (L48, L50). */
+ readonly credentials: StudioCredentials;
+ /** Downloads finished media through the broker, never through paidFetch (L48). */
+ downloadMedia(endpointId: string, url: string): Promise<{ readonly bytes: Uint8Array; readonly mediaType: string }>;
+ /** Verifies tariffs and quote evidence at admission and dispatch (L43, L44). */
+ readonly pricing: StudioPricing;
  readonly maxClockSkewMs: number;
  readonly clock?: () => number;
 }
@@ -100,7 +109,8 @@ export type StudioGenerationOutcome =
  | { readonly outcome: "result"; readonly artifactId: string; readonly revision: number; readonly digest: string; readonly operationId: string | null }
  | { readonly outcome: "failed"; readonly reason: string; readonly operationId: string | null }
  | { readonly outcome: "not_submitted"; readonly operationId: string | null }
- | { readonly outcome: "held"; readonly reason: string; readonly detail: string };
+ | { readonly outcome: "held"; readonly reason: string; readonly detail: string }
+ | { readonly outcome: "waiting_provider"; readonly operationId: string };
 
 export interface StudioGenerationFinished {
  readonly production: Production;
@@ -239,6 +249,8 @@ export async function enqueueStudioGeneration(db: StateDatabase, address: Studio
 
  const unit = shotUnit(target.shotId);
  if (!runHasUnit(run, unit.id)) refuse(`${unit.id} is not a unit of the run`, [unit.id]);
+ const unknown = await unknownOperationOf(db, accountId, run, unit.id);
+ if (unknown !== null) refuse(`submission_unknown: ${unit.id} holds operation ${unknown}, whose submission is unknown`, ["submission_unknown", unknown]);
  const shot = planShotOf(state, target.shotId);
  const kind: "still" | "take" = target.artifact === "take" ? "take" : "still";
  const generated = shot.stillSource === "generated";
@@ -298,6 +310,7 @@ function studioAuthority(db: StateDatabase, accountId: string, runtime: StudioGe
    const loaded = await loadStudioGenerationContext(db, { accountId, productionId }, runtime.release);
    return { state: loaded.state, run: loaded.run, review: loaded.review };
   },
+  pricing: runtime.pricing,
   clock: runtime.clock ?? Date.now,
  });
  return {
@@ -493,12 +506,16 @@ async function cancelUnsent(db: StateDatabase, address: StudioAddress, claim: St
 /**
  * Issues and consumes the dispatch permit of a reserved operation, sends it, and records what the provider answers. When the
  * permit is refused or not consumed nothing was sent, so the unsent reservation is cancelled under the lease (L29). `authorized`
- * says the permit was issued before (a resumed dispatch), so only its consumption runs. The fence was checked at issue.
+ * says the permit was issued before (a resumed dispatch), so only its consumption runs. The fence was checked at issue. The key is
+ * read while the operation is reserved (L48). The submit is the one paid request of its own hosted authorization, which checks the
+ * request it observes against the transport the permit consumed. An asynchronous submit is polled once before the call returns (L46).
  */
 async function dispatchAdmitted(db: StateDatabase, address: StudioAddress, claim: StudioGenerationClaim, runtime: StudioGenerationRuntime, context: StudioGenerationContext, payload: StudioGenerateActionPayload, operation: ProviderOperation, prepared: StudioDispatchable, authorized: boolean): Promise<StudioGenerationFinished> {
  const { productionId } = address;
  const clock = runtime.clock ?? Date.now;
  const operations = repositoryOf(db, address, runtime);
+ const apiKey = await runtime.credentials.forOperation(operation);
+ if (apiKey === null) return cancelUnsent(db, address, claim, runtime, context, payload, operation);
  let permit: DispatchPermit;
  if (authorized) {
   permit = { operationId: operation.id, nonce: operation.dispatchNonce ?? "" };
@@ -520,7 +537,13 @@ async function dispatchAdmitted(db: StateDatabase, address: StudioAddress, claim
 
  let sent: StudioSendResult;
  try {
-  sent = await runtime.transport.send({ transport: prepared.transport, handle: prepared.handle });
+  sent = await oneRequest(
+   async (observed) => {
+    if (operationTransportDigest(observed) !== prepared.transportDigest) throw new StateConflict("the submitted request differs from the transport its permit consumed");
+    await assertClaimHeld(db, address, claim, runtime);
+   },
+   () => runtime.transport.send({ transport: prepared.transport, handle: prepared.handle }, sendContextOf(address.accountId, operation, apiKey, runtime, null)),
+  );
  } catch (error) {
   sent = { providerJobId: null, failed: messageOf(error) };
  }
@@ -532,6 +555,11 @@ async function dispatchAdmitted(db: StateDatabase, address: StudioAddress, claim
   if (sent.providerJobId === null) await operations.markUnknown(permit);
   const outcome: StudioGenerationOutcome = { outcome: "failed", reason: sent.failed, operationId: operation.id };
   return finish(db, address, claim, runtime, context, payload, attemptOf(payload, { mode: "generation", operationId: operation.id, artifactId: null, outcome: "failed" }, clock()), outcome, "failed");
+ }
+ if ("pending" in sent) {
+  const acknowledged = await operations.getOperation(operation.id);
+  if (acknowledged === null) throw new StateConflict("the acknowledged operation is missing");
+  return pollAcknowledged(db, address, claim, runtime, context, payload, acknowledged);
  }
 
  const stored = await ownedStoreOf(db, address, runtime, payload.logicalStepId, payload.operationClass ?? "shot-still").put(sent.result.bytes, sent.result.mediaType);
@@ -574,8 +602,12 @@ async function rebuildRequest(runtime: StudioGenerationRuntime, context: StudioG
  return { request, requestDigest, transport: prepared.transport, transportDigest, handle: prepared.handle };
 }
 
-/** A dispatch whose permit was consumed has no recorded result. It may have been sent, so it is never sent again (L29). */
-function dispatchedUnresolved(db: StateDatabase, address: StudioAddress, claim: StudioGenerationClaim, runtime: StudioGenerationRuntime, context: StudioGenerationContext, payload: StudioGenerateActionPayload, operation: ProviderOperation): Promise<StudioGenerationFinished> {
+/**
+ * A dispatch whose permit was consumed has no recorded result. It may have reached the provider, so its operation is unknown
+ * and is never sent again (L29, L47). An acknowledged operation keeps its job and its reservation.
+ */
+async function dispatchedUnresolved(db: StateDatabase, address: StudioAddress, claim: StudioGenerationClaim, runtime: StudioGenerationRuntime, context: StudioGenerationContext, payload: StudioGenerateActionPayload, operation: ProviderOperation): Promise<StudioGenerationFinished> {
+ if (operation.state === "dispatching") await repositoryOf(db, address, runtime).markUnknown({ operationId: operation.id, nonce: operation.dispatchNonce ?? "" });
  const outcome: StudioGenerationOutcome = { outcome: "failed", reason: "dispatched; its result was not recorded", operationId: operation.id };
  return finish(db, address, claim, runtime, context, payload, attemptOf(payload, { mode: "generation", operationId: operation.id, artifactId: null, outcome: "failed" }, (runtime.clock ?? Date.now)()), outcome, "failed");
 }
@@ -593,13 +625,118 @@ async function resumeUnsent(db: StateDatabase, address: StudioAddress, claim: St
  return dispatchAdmitted(db, address, claim, runtime, context, payload, operation, rebuilt, authorized);
 }
 
-/** An acknowledged request was sent. Its result is recorded only when its revision was published under this operation. */
+/**
+ * An acknowledged request was sent. A revision this operation published finishes from it, with no send and no poll. Otherwise an
+ * asynchronous job is polled and never resent (L46). A synchronous one that left no result is unresolved.
+ */
 async function resumeAcknowledged(db: StateDatabase, address: StudioAddress, claim: StudioGenerationClaim, runtime: StudioGenerationRuntime, context: StudioGenerationContext, payload: StudioGenerateActionPayload, operation: ProviderOperation): Promise<StudioGenerationFinished> {
  const artifactId = `${payload.artifact}/${payload.shotId}/${payload.attempt}`;
  const stored = await readStudioArtifact(db, { accountId: address.accountId, productionId: address.productionId, artifactId });
- if (stored === null || stored.revision.operationId !== operation.id) return dispatchedUnresolved(db, address, claim, runtime, context, payload, operation);
- await repositoryOf(db, address, runtime).recordResultPendingCost({ operationId: operation.id, nonce: operation.dispatchNonce ?? "" }, stored.pointer.digest);
- return resultFinish(db, address, claim, runtime, context, payload, operation, artifactId, stored.pointer.revision, stored.pointer.digest);
+ if (stored !== null && stored.revision.operationId === operation.id) {
+  await repositoryOf(db, address, runtime).recordResultPendingCost({ operationId: operation.id, nonce: operation.dispatchNonce ?? "" }, stored.pointer.digest);
+  return resultFinish(db, address, claim, runtime, context, payload, operation, artifactId, stored.pointer.revision, stored.pointer.digest);
+ }
+ if (runtime.transport.poll !== undefined) return pollAcknowledged(db, address, claim, runtime, context, payload, operation);
+ return dispatchedUnresolved(db, address, claim, runtime, context, payload, operation);
+}
+
+/** Runs one provider request in its own hosted scope: the observed transport is authorized before the network sees it (L48). */
+function oneRequest<T>(authorize: (transport: OperationTransport) => Promise<void>, request: () => Promise<T>): Promise<T> {
+ return withHostedExecution(() => withHostedSpendAuthority(authorize, request));
+}
+
+/** The send context of one operation: its credential, the broker and the job it names, if any (L48). */
+function sendContextOf(accountId: string, operation: ProviderOperation, apiKey: string, runtime: StudioGenerationRuntime, providerJobId: string | null): StudioSendContext {
+ return {
+  accountId,
+  operation: { id: operation.id, provider: operation.provider, model: operation.model, credentialRevision: operation.credentialRevision, endpointId: operation.endpointId ?? operation.provider, providerJobId },
+  apiKey,
+  downloadMedia: (endpointId, url) => runtime.downloadMedia(endpointId, url),
+ };
+}
+
+/**
+ * One poll of an acknowledged job (L46). The read is authorized by its own `authorizePoll` before the network sees it. A refusal
+ * of that authorization propagates. Any other failure of the read is null, and the job is polled again on a later claim.
+ */
+async function pollOnce(db: StateDatabase, address: StudioAddress, claim: StudioGenerationClaim, runtime: StudioGenerationRuntime, operation: ProviderOperation, apiKey: string): Promise<StudioPollResult | null> {
+ const transport = runtime.transport;
+ if (transport.poll === undefined) refuse("an asynchronous submit has no poll route", [operation.id]);
+ if (operation.providerJobId === null) refuse("the operation has no provider job to poll", [operation.id]);
+ const jobId = operation.providerJobId;
+ const operations = repositoryOf(db, address, runtime);
+ const refusal: { refused: boolean; error: unknown } = { refused: false, error: null };
+ try {
+  return await oneRequest(
+   async (observed) => {
+    try {
+     await operations.authorizePoll({ operationId: operation.id, productionId: address.productionId, expectedRevision: claim.expectedRevision, lease: claim.lease, transport: observed });
+    } catch (error) {
+     refusal.refused = true;
+     refusal.error = error;
+     throw error;
+    }
+   },
+   () => transport.poll!({ ...sendContextOf(address.accountId, operation, apiKey, runtime, jobId), providerJobId: jobId }),
+  );
+ } catch (error) {
+  if (refusal.refused) throw refusal.error;
+  return null;
+ }
+}
+
+/** Records a provider response as poll evidence: its receipt, never a cost (L51). */
+async function captureEvidence(db: StateDatabase, address: StudioAddress, runtime: StudioGenerationRuntime, operation: ProviderOperation, response: StudioProviderResponse | null): Promise<void> {
+ if (response === null || operation.providerJobId === null) return;
+ await captureProviderPollEvidence({ db, store: runtime.artifacts, accountId: address.accountId, operation, providerJobId: operation.providerJobId, httpStatus: response.httpStatus, responseBytes: response.responseBytes });
+}
+
+/** The claim is released and the action returns to pending. Studio actions are unpaid (L46), and the revision does not move. */
+async function waitingProvider(db: StateDatabase, address: StudioAddress, claim: StudioGenerationClaim, runtime: StudioGenerationRuntime, context: StudioGenerationContext, operationId: string): Promise<StudioGenerationFinished> {
+ await new ProductionRepository(db, address.accountId, { maxClockSkewMs: runtime.maxClockSkewMs, clock: runtime.clock ?? Date.now }).release(address.productionId, claim.expectedRevision, claim.lease);
+ return { production: context.production, outcome: { outcome: "waiting_provider", operationId } };
+}
+
+/** Polls an acknowledged job once and finishes from what it answers (L46). A pending read, or a read that failed, waits. */
+async function pollAcknowledged(db: StateDatabase, address: StudioAddress, claim: StudioGenerationClaim, runtime: StudioGenerationRuntime, context: StudioGenerationContext, payload: StudioGenerateActionPayload, operation: ProviderOperation): Promise<StudioGenerationFinished> {
+ const apiKey = await runtime.credentials.forOperation(operation);
+ const poll = apiKey === null ? null : await pollOnce(db, address, claim, runtime, operation, apiKey);
+ if (poll === null || poll.state === "pending") return waitingProvider(db, address, claim, runtime, context, operation.id);
+ await captureEvidence(db, address, runtime, operation, poll.evidence);
+ if (poll.state === "failed") {
+  const outcome: StudioGenerationOutcome = { outcome: "failed", reason: poll.reason, operationId: operation.id };
+  return finish(db, address, claim, runtime, context, payload, attemptOf(payload, { mode: "generation", operationId: operation.id, artifactId: null, outcome: "failed" }, (runtime.clock ?? Date.now)()), outcome, "failed");
+ }
+ return pollResult(db, address, claim, runtime, context, payload, operation, poll.bytes, poll.mediaType);
+}
+
+/** A completed poll: its bytes become this operation's revision. The reservation stays held for settlement (10a, L51). */
+async function pollResult(db: StateDatabase, address: StudioAddress, claim: StudioGenerationClaim, runtime: StudioGenerationRuntime, context: StudioGenerationContext, payload: StudioGenerateActionPayload, operation: ProviderOperation, bytes: Uint8Array, mediaType: string): Promise<StudioGenerationFinished> {
+ const rebuilt = await rebuildRequest(runtime, context, payload, operation);
+ if (rebuilt === null) throw new StateConflict("the acknowledged request no longer matches its admission");
+ const stored = await ownedStoreOf(db, address, runtime, payload.logicalStepId, payload.operationClass ?? "shot-still").put(bytes, mediaType);
+ const artifactId = `${payload.artifact}/${payload.shotId}/${payload.attempt}`;
+ const revision = await writeRevision(db, address, runtime, {
+  artifactId,
+  type: payload.artifact,
+  origin: "generation",
+  digest: stored.digest,
+  summary: `${artifactId} generated by ${operation.provider}/${operation.model}`,
+  inputDigest: payload.inputDigest,
+  operationId: operation.id,
+  generator: { provider: operation.provider, model: operation.model, ...generatorDigests(rebuilt.request) },
+ });
+ await repositoryOf(db, address, runtime).recordResultPendingCost({ operationId: operation.id, nonce: operation.dispatchNonce ?? "" }, stored.digest);
+ return resultFinish(db, address, claim, runtime, context, payload, operation, artifactId, revision.revision, stored.digest);
+}
+
+/** The shot's operation whose submission is unknown, or null. While one is, the shot admits nothing new (L47). */
+async function unknownOperationOf(db: StateDatabase, accountId: string, run: StudioRunValue, unitId: string): Promise<string | null> {
+ for (const attempt of run.attempts ?? []) {
+  if (attempt.unitId !== unitId || attempt.operationId === null) continue;
+  if ((await db.get<ProviderOperation>(hostedOperationPath(accountId, attempt.operationId)))?.state === "unknown") return attempt.operationId;
+ }
+ return null;
 }
 
 /** A result the provider returned is already recorded: finish from it, with no second revision and no second provider call. */

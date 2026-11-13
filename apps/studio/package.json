@@ -1,0 +1,12 @@
+{
+  "name": "@backlot/studio",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@google-cloud/firestore": "7.11.6",
+    "@google-cloud/secret-manager": "^5.6.0",
+    "@modelcontextprotocol/sdk": "1.32.1",
+    "@simplewebauthn/server": "13.2.2"
+  }
+}

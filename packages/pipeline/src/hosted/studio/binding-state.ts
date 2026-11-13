@@ -24,6 +24,8 @@ export function buildStudioBindingState(input: {
   readonly artifacts: readonly StudioArtifactSnapshot[];
   readonly policy: StudioPolicySnapshot;
   readonly release?: StudioGateRelease | null;
+  /** The series the production's series-state names (L95), with its artifacts. Null when the production holds no episode state. */
+  readonly series?: { readonly seriesId: string; readonly artifacts: readonly StudioArtifactSnapshot[] } | null;
 }): StudioBindingState {
   const release = input.release ?? null;
   if (release !== null && release.graphSha256 !== STUDIO_DEPENDENCY_GRAPH_SHA256) {
@@ -77,9 +79,25 @@ export function buildStudioBindingState(input: {
     }
   }
 
-  return { productionId: input.productionId, artifacts, policy: input.policy, release, plan, shotContracts };
+  const series = seriesOf(input.series);
+  return { productionId: input.productionId, artifacts, policy: input.policy, release, plan, shotContracts, ...(series === undefined ? {} : { series }) };
 }
 
 function findContent(artifacts: readonly StudioArtifactSnapshot[], type: StudioArtifactSnapshot["type"]): Json | null {
   return artifacts.find((artifact) => artifact.type === type)?.content ?? null;
+}
+
+/** The series a binding names, with its artifacts keyed by id. A duplicate id is an integrity fault, as for production artifacts. */
+function seriesOf(
+  input: { readonly seriesId: string; readonly artifacts: readonly StudioArtifactSnapshot[] } | null | undefined,
+): StudioBindingState["series"] | undefined {
+  if (input === undefined) return undefined;
+  if (input === null) return null;
+  const artifacts = new Map<string, StudioArtifactSnapshot>();
+  for (const artifact of input.artifacts) {
+    if (artifact.type !== "series-state") throw new StateValueIntegrityError(`series artifact ${artifact.artifactId} is a ${artifact.type}, not a series-state`);
+    if (artifacts.has(artifact.artifactId)) throw new StateValueIntegrityError(`series artifact ${artifact.artifactId} appears twice in the binding input`);
+    artifacts.set(artifact.artifactId, artifact);
+  }
+  return { seriesId: input.seriesId, artifacts };
 }

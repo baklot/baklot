@@ -12,7 +12,7 @@ import { FalPricingRepository, type FalPriceEvidence } from "../../pipeline/src/
 /** Exact source snapshot: CLD services/backlot-mcp/src/credential-vault.ts.
  * The pinned file is tested byte-for-byte; update the hash with any upstream change. */
 export const CLD_CREDENTIAL_VAULT_SHA256 = "75a3a4ee74b1527d928e6742ae257bf96ccfa9ea2ad82b5c7799edc814159eb7";
-const providers: Readonly<Record<string, CredentialProvider>> = { "kie.video": "kie", "kie.music": "kie", "elevenlabs.tts": "elevenLabs", "fal.flux": "fal", "fal.video": "fal", "fal.vision": "fal", "twelvelabs": "twelveLabs", "gemini": "gemini", "gemini.generate-content": "gemini", "openai.vision": "openai", "openai.chat": "openai", "openai.responses": "openai", "atlas.video": "atlasCloud", "atlascloud": "atlasCloud", "pexels": "pexels" };
+const providers: Readonly<Record<string, CredentialProvider>> = { "kie.video": "kie", "kie.music": "kie", "elevenlabs.tts": "elevenLabs", "fal.flux": "fal", "fal.video": "fal", "fal.vision": "fal", "twelvelabs": "twelveLabs", "gemini": "gemini", "gemini.generate-content": "gemini", "openai.vision": "openai", "openai.chat": "openai", "openai.responses": "openai", "atlas.video": "atlasCloud", "atlascloud": "atlasCloud", "pexels": "pexels", kie: "kie", fal: "fal", atlasCloud: "atlasCloud", elevenLabs: "elevenLabs", openai: "openai" };
 
 export interface HostedMasterSecretOptions {
  projectId: string;

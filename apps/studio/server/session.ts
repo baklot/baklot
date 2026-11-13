@@ -1,0 +1,160 @@
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import type { IncomingHttpHeaders } from "node:http";
+import type { StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
+import type { StudioConfig } from "./config.ts";
+import type { StudioServerDeps } from "./deps.ts";
+import { HttpError, type SetCookieOptions, type StudioContext } from "./http.ts";
+import { digestOf } from "./identity.ts";
+
+export const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+export const SESSION_TTL_SECONDS = SESSION_TTL_MS / 1000;
+export const FRESH_WINDOW_MS = 10 * 60 * 1000;
+const CSRF_LABEL = "backlot-studio-csrf-v1";
+const SECURE_COOKIE = "__Host-baklot-studio";
+const PLAIN_COOKIE = "baklot-studio";
+/** A session token is 32 random bytes in lowercase hex. Anything else in the cookie is not a session. */
+const SESSION_TOKEN = /^[0-9a-f]{64}$/;
+
+export type SessionOrigin = "email_code" | "operator";
+
+export interface StudioSessionRecord {
+  readonly format: "studio-session-v1";
+  readonly accountId: string;
+  readonly email: string;
+  readonly origin: SessionOrigin;
+  readonly createdAt: number;
+  readonly expiresAt: number;
+  readonly freshUntil?: number;
+}
+
+/** A signed-out session keeps neither account nor address. The store has no delete, so sign-out overwrites the record. */
+interface RevokedSessionRecord {
+  readonly format: "studio-session-v1";
+  readonly revokedAt: number;
+}
+
+export interface LiveSession {
+  readonly token: string;
+  readonly accountId: string;
+  readonly email: string;
+  readonly fresh: boolean;
+  /** Epoch milliseconds the fresh window closes; 0 when the sign-in was never fresh. */
+  readonly freshUntil: number;
+  /** True when an operator issued the session (L75). */
+  readonly operatorIssued: boolean;
+}
+
+export function sessionPath(token: string): string {
+  return `studioSessions/${digestOf(token)}`;
+}
+
+/** The `__Host-` prefix follows the configured public origin, never the request's scheme (L101). */
+export function sessionCookieName(config: StudioConfig): string {
+  return config.https ? SECURE_COOKIE : PLAIN_COOKIE;
+}
+
+export function sessionCookieOptions(config: StudioConfig, maxAgeSeconds: number): SetCookieOptions {
+  return { httpOnly: true, secure: config.https, sameSite: "Lax", maxAgeSeconds };
+}
+
+/** D-L61's value, carried in `x-csrf-token` on every state-changing request of a signed-in browser. */
+export function csrfTokenFor(token: string): string {
+  return createHmac("sha256", token).update(CSRF_LABEL).digest("hex");
+}
+
+export function sessionTokenOf(headers: IncomingHttpHeaders, cookieName: string): string | undefined {
+  const raw = headers.cookie;
+  if (typeof raw !== "string") return undefined;
+  for (const part of raw.split(";")) {
+    const separator = part.indexOf("=");
+    if (separator < 0 || part.slice(0, separator).trim() !== cookieName) continue;
+    const value = part.slice(separator + 1).trim();
+    return SESSION_TOKEN.test(value) ? value : undefined;
+  }
+  return undefined;
+}
+
+/** Creates a session inside the caller's transaction and returns its token, which the caller sets as the cookie. */
+export function openSession(
+  tx: StateTransaction,
+  input: { readonly accountId: string; readonly email: string; readonly origin: SessionOrigin; readonly now: number; readonly fresh: boolean },
+): string {
+  const token = randomBytes(32).toString("hex");
+  const record: StudioSessionRecord = {
+    format: "studio-session-v1",
+    accountId: input.accountId,
+    email: input.email,
+    origin: input.origin,
+    createdAt: input.now,
+    expiresAt: input.now + SESSION_TTL_MS,
+    ...(input.fresh ? { freshUntil: input.now + FRESH_WINDOW_MS } : {}),
+  };
+  tx.create<StudioSessionRecord>(sessionPath(token), record);
+  return token;
+}
+
+/** The session for a token, or null when it is unknown, signed out or expired. */
+export async function loadSession(deps: StudioServerDeps, token: string, now: number): Promise<LiveSession | null> {
+  const record = await deps.db.get<StudioSessionRecord | RevokedSessionRecord>(sessionPath(token));
+  if (record === null || !("accountId" in record) || now >= record.expiresAt) return null;
+  return {
+    token,
+    accountId: record.accountId,
+    email: record.email,
+    fresh: record.freshUntil !== undefined && now < record.freshUntil,
+    freshUntil: record.freshUntil ?? 0,
+    operatorIssued: record.origin === "operator",
+  };
+}
+
+/** The browser session a route acts for: its account, its fresh window, whether an operator issued it, and its CSRF token (D-L61). */
+export interface BrowserSession {
+  readonly accountId: string;
+  /** Epoch milliseconds the fresh window closes; 0 when the sign-in was never fresh. */
+  readonly freshUntil: number;
+  readonly operatorIssued: boolean;
+  readonly csrfToken: string;
+}
+
+/** The browser session of the request, or null. The one reader the passkey and studio routes share (SV1's session). */
+export async function browserSessionOf(ctx: StudioContext): Promise<BrowserSession | null> {
+  const token = sessionTokenOf(ctx.headers, sessionCookieName(ctx.deps.config));
+  const session = token === undefined ? null : await loadSession(ctx.deps, token, ctx.deps.clock.now());
+  if (session === null) return null;
+  return { accountId: session.accountId, freshUntil: session.freshUntil, operatorIssued: session.operatorIssued, csrfToken: csrfTokenFor(session.token) };
+}
+
+/** The browser session a read acts for: 401 when there is none. */
+export async function requireBrowserSession(ctx: StudioContext): Promise<BrowserSession> {
+  const session = await browserSessionOf(ctx);
+  if (session === null) throw new HttpError(401, "unauthenticated");
+  return session;
+}
+
+export async function revokeSession(deps: StudioServerDeps, token: string, now: number): Promise<void> {
+  await deps.db.transaction(async (tx) => {
+    tx.set<RevokedSessionRecord>(sessionPath(token), { format: "studio-session-v1", revokedAt: now });
+  });
+}
+
+/** Every state-changing browser request passes this before it reads or writes: the exact public Origin (L69). */
+export function requireOrigin(ctx: StudioContext): void {
+  if (ctx.headers.origin !== ctx.deps.config.publicOrigin) throw new HttpError(403, "origin_refused");
+}
+
+/** A signed-in state-changing request: the exact Origin, a live session, and the CSRF token of that session. */
+export async function requireSignedInWrite(ctx: StudioContext): Promise<LiveSession> {
+  requireOrigin(ctx);
+  const token = sessionTokenOf(ctx.headers, sessionCookieName(ctx.deps.config));
+  const session = token === undefined ? null : await loadSession(ctx.deps, token, ctx.deps.clock.now());
+  if (session === null) throw new HttpError(401, "unauthenticated");
+  const sent = ctx.headers["x-csrf-token"];
+  if (typeof sent !== "string" || !sameText(sent, csrfTokenFor(session.token))) throw new HttpError(403, "csrf_refused");
+  return session;
+}
+
+function sameText(a: string, b: string): boolean {
+  const left = Buffer.from(a);
+  const right = Buffer.from(b);
+  return left.length === right.length && timingSafeEqual(left, right);
+}

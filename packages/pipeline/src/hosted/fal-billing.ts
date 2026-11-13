@@ -4,6 +4,7 @@ import { OperationRepository, expectedHostedOperationId, hostedOperationPath, ty
 import { prepareActionOperationMembership, hostedActionOperationIndexPath, type ActionOperationIndex } from "./operation-index.ts";
 import { reservationPath, type Reservation } from "./budget-state.ts";
 import { hostedAccountKey, hostedActionPath, hostedProductionPath, StateConflict, type Action, type Production, type StateDatabase, type StateTransaction } from "./production-state.ts";
+import { STUDIO_ADMISSION } from "./studio/kind.ts";
 
 const NINETY_DAYS_MS = 90 * 24 * 60 * 60 * 1000;
 
@@ -84,7 +85,8 @@ export async function verifyFalBillingCostInTransaction(
  kind: "result" | "not_submitted"
 ): Promise<number> {
  if (kind !== "result") throw new StateConflict("fal billing non-submission not established");
- if (operation.provider !== "fal.flux" && operation.provider !== "fal.video") {
+ const endpoint = operation.endpointId ?? operation.provider;
+ if (endpoint !== "fal.flux" && endpoint !== "fal.video") {
   throw new StateConflict("operation provider is not fal");
  }
  const path = falBillingEvidencePath(accountId, evidenceDigest);
@@ -129,6 +131,8 @@ export async function validatePostActionFalOperation(
    validatePostActionFalOperation(tx, accountId, expectedProductionId, operationId, snapshot),
   );
  }
+ const studioOperation = await getter.get<ProviderOperation>(hostedOperationPath(accountId, operationId));
+ if (studioOperation?.endpointId !== undefined) return validateStudioFalOperation(getter, accountId, expectedProductionId, operationId, snapshot);
  const markerDocId = createHash("sha256").update(JSON.stringify([accountId, expectedProductionId])).digest("hex");
  const marker = await getter.get<{
   accountId?: string;
@@ -289,6 +293,63 @@ export async function validatePostActionFalOperation(
  return { operation };
 }
 
+/** A studio fal still (L42, L48, L51). Routed here by the operation's endpoint, which only studio operations carry. The
+ * production is studio-v1, and the parent action is a finished studio action, so no outbox operation index applies. */
+async function validateStudioFalOperation(getter: { get<T>(path: string): Promise<T | null>; transaction?: StateDatabase["transaction"] }, accountId: string, expectedProductionId: string, operationId: string, snapshot?: PostActionV2ValidationSnapshot): Promise<{ operation: ProviderOperation }> {
+ if (typeof getter.transaction === "function") {
+  return getter.transaction((tx) => validateStudioFalOperation(tx, accountId, expectedProductionId, operationId, snapshot));
+ }
+ const production = await getter.get<Production>(hostedProductionPath(accountId, expectedProductionId));
+ if (!production || production.id !== expectedProductionId || !isJsonObject(production.state) || production.state.hostedAdmission !== STUDIO_ADMISSION) {
+  throw new StateConflict("hosted production invalid or not studio-v1");
+ }
+ const operation = await getter.get<ProviderOperation>(hostedOperationPath(accountId, operationId));
+ if (!operation || operation.id !== operationId || operation.productionId !== expectedProductionId) {
+  throw new StateConflict("hosted operation not found or production mismatch");
+ }
+ if (operation.id !== expectedHostedOperationId(operation)) throw new StateConflict("operation deterministic id mismatch");
+ if (operation.endpointId !== "fal.flux") throw new StateConflict("operation endpoint is not a studio fal still");
+ if (!operation.dispatchConsumed || !operation.dispatchNonce || !operation.providerJobId || !operation.resultDigest) {
+  throw new StateConflict("operation dispatch incomplete or missing digests");
+ }
+ const isResultReady = operation.state === "result_ready" && operation.actualMicros === null && operation.costEvidenceDigest === null;
+ const isMetered = operation.state === "settled" && operation.accounting?.schema === 1 && operation.accounting.basis === "metered_list_price" && operation.actualMicros === null && typeof operation.costEvidenceDigest === "string";
+ const isBilledReplay = operation.state === "settled" && operation.accounting?.schema === 1 && (operation.accounting.basis === "provider_billed" || operation.accounting.basis === "operator_invoice") && typeof operation.actualMicros === "number" && typeof operation.costEvidenceDigest === "string";
+ if (!isResultReady && !isMetered && !isBilledReplay) {
+  throw new StateConflict(`operation state or accounting invalid for post-action validation: ${operation.state}`);
+ }
+ if (snapshot) {
+  if (
+   operation.provider !== snapshot.provider ||
+   operation.model !== snapshot.model ||
+   operation.credentialRevision !== snapshot.credentialRevision ||
+   operation.dispatchNonce !== snapshot.dispatchNonce ||
+   operation.providerJobId !== snapshot.providerJobId ||
+   operation.resultDigest !== snapshot.resultDigest ||
+   operation.parentActionId !== snapshot.parentActionId ||
+   operation.productionId !== snapshot.productionId
+  ) {
+   throw new StateConflict("operation identity or binding changed during settlement");
+  }
+ }
+ if (!operation.parentActionId) throw new StateConflict("operation missing parent action id");
+ const parentAction = await getter.get<{ id?: string; productionId?: string; status?: string }>(hostedActionPath(accountId, operation.parentActionId));
+ if (!parentAction || parentAction.id !== operation.parentActionId || parentAction.productionId !== expectedProductionId) {
+  throw new StateConflict("operation parent action missing or production mismatch");
+ }
+ if (parentAction.status !== "succeeded" && parentAction.status !== "failed") throw new StateConflict(`operation parent action not finished: ${parentAction.status}`);
+ const reservation = await getter.get<Reservation>(reservationPath(accountId, operation.id));
+ if (!reservation || reservation.actionId !== operation.id || reservation.productionId !== expectedProductionId || reservation.maximumMicros !== operation.maximumMicros) {
+  throw new StateConflict("reservation missing, mismatch or invalid");
+ }
+ if (isResultReady) {
+  if (reservation.status !== "reserved" || reservation.actualMicros !== null || reservation.settlementEvidence !== null) throw new StateConflict("reservation not in reserved state");
+ } else if (reservation.status !== "settled" || reservation.settlementEvidence !== operation.costEvidenceDigest) {
+  throw new StateConflict("reservation does not mirror settled operation");
+ }
+ return { operation };
+}
+
 
 export interface ReconcileHostedFalBillingOptions {
  db: StateDatabase;
@@ -359,7 +420,8 @@ export async function reconcileHostedFalBilling(options: ReconcileHostedFalBilli
  if (!isReconcilable) {
   return { status: "held", operationId: operation.id, reason: `operation_state_${operation.state}` };
  }
- if (operation.provider !== "fal.flux" && operation.provider !== "fal.video") {
+ const endpoint = operation.endpointId ?? operation.provider;
+ if (endpoint !== "fal.flux" && endpoint !== "fal.video") {
   return { status: "held", operationId: operation.id, reason: "unsupported_provider" };
  }
  if (!operation.providerJobId || !operation.dispatchNonce || !operation.resultDigest) {

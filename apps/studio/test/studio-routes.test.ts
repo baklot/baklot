@@ -1,0 +1,241 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import {
+  jsonOf,
+  HTTPS_ORIGIN,
+  LISTED,
+  latestCode,
+  OTHER_LISTED,
+  requestCode,
+  sessionSetCookie,
+  startHarness,
+  tokenOf,
+  verifyCode,
+  type HarnessRequest,
+  type SignInHarness,
+} from "./sign-in-harness.ts";
+import type { LoopbackResponse } from "./support.ts";
+
+/**
+ * The studio routes of M1 (Phase D): the four table routes, the session they need, the account they read from the
+ * session, the CSRF and Origin checks, and the refusals. Each test runs the production table over a recording store.
+ */
+
+const TITLE = "Summer card";
+let open: SignInHarness[] = [];
+
+afterEach(async () => {
+  for (const h of open) await h.close();
+  open = [];
+});
+
+async function harness(): Promise<SignInHarness> {
+  const h = await startHarness({ accounts: [LISTED, OTHER_LISTED] });
+  open.push(h);
+  return h;
+}
+
+/** A string field of a JSON reply. A reply without it fails the test here, so no field is trusted unchecked. */
+function textOf(res: LoopbackResponse, field: string): string {
+  const body = jsonOf(res);
+  const value: unknown = typeof body === "object" && body !== null ? Reflect.get(body, field) : undefined;
+  if (typeof value !== "string") throw new Error(`the reply has no ${field}: ${res.status}`);
+  return value;
+}
+
+interface Session {
+  readonly cookie: string;
+  /** The CSRF token the browser holds, read from GET /auth/session as the client does. */
+  readonly csrf: string;
+  readonly accountId: string;
+}
+
+/** Signs an address in with the captured code, then reads the session the way the browser does. */
+async function signIn(h: SignInHarness, email: string): Promise<Session> {
+  await requestCode(h, email);
+  const verified = await verifyCode(h, email, latestCode(h));
+  const setCookie = sessionSetCookie(verified);
+  if (setCookie === undefined) throw new Error(`sign-in failed: ${verified.status}`);
+  const cookie = `baklot-studio=${tokenOf(setCookie)}`;
+  const current = await h.request({ method: "GET", path: "/auth/session", headers: { cookie } });
+  return { cookie, csrf: textOf(current, "csrfToken"), accountId: textOf(current, "accountId") };
+}
+
+interface Call {
+  readonly method: HarnessRequest["method"];
+  readonly path: string;
+  readonly session?: Session;
+  /** Sends the session's CSRF token in x-csrf-token. */
+  readonly csrf?: boolean;
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly json?: unknown;
+}
+
+function call(h: SignInHarness, input: Call): Promise<LoopbackResponse> {
+  const headers: Record<string, string> = { origin: h.origin, ...input.headers };
+  if (input.session !== undefined) headers["cookie"] = input.session.cookie;
+  if (input.csrf === true && input.session !== undefined) headers["x-csrf-token"] = input.session.csrf;
+  return h.request({ method: input.method, path: input.path, headers, ...(input.json === undefined ? {} : { json: input.json }) });
+}
+
+function create(h: SignInHarness, session: Session, title: string, createToken: string): Promise<LoopbackResponse> {
+  return call(h, { method: "POST", path: "/api/studio/productions", session, csrf: true, json: { title, createToken } });
+}
+
+function home(h: SignInHarness, session: Session): Promise<LoopbackResponse> {
+  return call(h, { method: "GET", path: "/api/studio/home", session });
+}
+
+describe("the studio routes need a session", () => {
+  test("home, new, pages and create answer 401 without a session, and an unsigned create writes nothing", async () => {
+    const h = await harness();
+    const before = h.store.transactions();
+
+    for (const path of ["/api/studio/home", "/api/studio/new", "/api/studio/productions/studio-unknown/pages"]) {
+      const res = await call(h, { method: "GET", path });
+      expect(res.status).toBe(401);
+      expect(jsonOf(res)).toEqual({ error: "unauthenticated" });
+    }
+
+    const unsigned = await call(h, {
+      method: "POST",
+      path: "/api/studio/productions",
+      headers: { "x-csrf-token": "0".repeat(64) },
+      json: { title: TITLE, createToken: "unsigned" },
+    });
+    expect(unsigned.status).toBe(401);
+    expect(jsonOf(unsigned)).toEqual({ error: "unauthenticated" });
+    expect(h.store.transactions()).toBe(before);
+  });
+});
+
+describe("a production is created from the starter and read back", () => {
+  test("a create writes the starter; home lists it and pages reads it back", async () => {
+    const h = await harness();
+    const owner = await signIn(h, LISTED);
+
+    const created = await create(h, owner, TITLE, "summer-1");
+    expect(created.status).toBe(200);
+    const productionId = textOf(created, "productionId");
+    expect(productionId).toMatch(/^studio-[a-z2-7]{26}$/);
+
+    expect(jsonOf(await home(h, owner))).toEqual({ items: [expect.objectContaining({ productionId })] });
+
+    const pages = await call(h, { method: "GET", path: `/api/studio/productions/${productionId}/pages`, session: owner });
+    expect(pages.status).toBe(200);
+    expect(jsonOf(pages)).toMatchObject({ productionId, title: TITLE });
+
+    const starter = await call(h, { method: "GET", path: "/api/studio/new", session: owner });
+    expect(starter.status).toBe(200);
+  });
+
+  test("a replayed create with the same token names the same production and lists it once", async () => {
+    const h = await harness();
+    const owner = await signIn(h, LISTED);
+    const first = textOf(await create(h, owner, TITLE, "replay-1"), "productionId");
+    const second = textOf(await create(h, owner, TITLE, "replay-1"), "productionId");
+    expect(second).toBe(first);
+    expect(jsonOf(await home(h, owner))).toEqual({ items: [expect.objectContaining({ productionId: first })] });
+  });
+
+  test("a production id outside the id shape answers 404 before any read", async () => {
+    const h = await harness();
+    const owner = await signIn(h, LISTED);
+    const res = await call(h, { method: "GET", path: "/api/studio/productions/a%2Fb/pages", session: owner });
+    expect(res.status).toBe(404);
+    expect(jsonOf(res)).toEqual({ error: "not_found" });
+  });
+});
+
+describe("the account comes from the session only", () => {
+  test("a production of another account answers 404 and is not listed for that account, even when the request names the owner", async () => {
+    const h = await harness();
+    const owner = await signIn(h, LISTED);
+    const stranger = await signIn(h, OTHER_LISTED);
+    expect(stranger.accountId).not.toBe(owner.accountId);
+    const productionId = textOf(await create(h, owner, TITLE, "owned-1"), "productionId");
+
+    const miss = await call(h, { method: "GET", path: `/api/studio/productions/${productionId}/pages`, session: stranger });
+    expect(miss.status).toBe(404);
+    expect(jsonOf(miss)).toEqual({ error: "not_found" });
+
+    // Negative control: the account in the request must not open the owner's production (L69, the account is the session's).
+    const named = await call(h, {
+      method: "GET",
+      path: `/api/studio/productions/${productionId}/pages?accountId=${encodeURIComponent(owner.accountId)}`,
+      session: stranger,
+    });
+    expect(named.status).toBe(404);
+
+    expect(jsonOf(await home(h, stranger))).toEqual({ items: [] });
+    const own = await call(h, { method: "GET", path: `/api/studio/productions/${productionId}/pages`, session: owner });
+    expect(own.status).toBe(200);
+  });
+});
+
+describe("state-changing requests are checked before anything is written", () => {
+  test("a create without the CSRF token, with a wrong one, or from a foreign Origin is refused 403 and writes nothing", async () => {
+    const h = await harness();
+    const owner = await signIn(h, LISTED);
+    const transactions = h.store.transactions();
+    const writes = h.store.writes().length;
+
+    const withoutToken = await call(h, { method: "POST", path: "/api/studio/productions", session: owner, json: { title: TITLE, createToken: "no-csrf" } });
+    expect(withoutToken.status).toBe(403);
+    expect(jsonOf(withoutToken)).toEqual({ error: "csrf_refused" });
+
+    const wrongToken = await call(h, {
+      method: "POST",
+      path: "/api/studio/productions",
+      session: owner,
+      headers: { "x-csrf-token": "0".repeat(64) },
+      json: { title: TITLE, createToken: "wrong-csrf" },
+    });
+    expect(wrongToken.status).toBe(403);
+    expect(jsonOf(wrongToken)).toEqual({ error: "csrf_refused" });
+
+    const foreign = await call(h, {
+      method: "POST",
+      path: "/api/studio/productions",
+      session: owner,
+      headers: { origin: "https://evil.example", "x-csrf-token": owner.csrf },
+      json: { title: TITLE, createToken: "foreign-origin" },
+    });
+    expect(foreign.status).toBe(403);
+    expect(jsonOf(foreign)).toEqual({ error: "origin_refused" });
+
+    expect(h.store.transactions()).toBe(transactions);
+    expect(h.store.writes()).toHaveLength(writes);
+    expect(jsonOf(await home(h, owner))).toEqual({ items: [] });
+  });
+
+  test("a create whose body is not an object of two strings, or whose title is blank, is refused before any write", async () => {
+    const h = await harness();
+    const owner = await signIn(h, LISTED);
+    const transactions = h.store.transactions();
+
+    const bodies: Array<{ readonly json: unknown; readonly status: number; readonly error: string }> = [
+      { json: [], status: 400, error: "invalid_body" },
+      { json: { title: 5, createToken: "number-title" }, status: 400, error: "invalid_body" },
+      { json: { title: TITLE }, status: 400, error: "invalid_body" },
+      { json: { title: "   ", createToken: "blank-title" }, status: 400, error: "invalid_input" },
+    ];
+    for (const body of bodies) {
+      const res = await call(h, { method: "POST", path: "/api/studio/productions", session: owner, csrf: true, json: body.json });
+      expect(res.status).toBe(body.status);
+      expect(jsonOf(res)).toEqual({ error: body.error });
+    }
+    expect(h.store.transactions()).toBe(transactions);
+  });
+});
+
+describe("the client a rate limit counts", () => {
+  test("behind the https origin the last X-Forwarded-For entry is the client, and an earlier entry opens no new one", async () => {
+    const h = await startHarness({ origin: HTTPS_ORIGIN, accounts: [] });
+    open.push(h);
+    for (let send = 0; send < 10; send++) {
+      expect((await requestCode(h, `visitor${send}@example.com`, `forged-${send}, 198.51.100.9`)).status).toBe(202);
+    }
+    expect((await requestCode(h, "visitor10@example.com", "forged-10, 198.51.100.9")).status).toBe(429);
+    expect((await requestCode(h, "visitor11@example.com", "198.51.100.10")).status).toBe(202);
+  });
+});

@@ -82,7 +82,7 @@ export interface RecordingCheck {
 }
 
 const REDACTED = "<redacted>";
-const CREDENTIAL_HEADERS: Record<string, true> = { authorization: true, "x-api-key": true, "xi-api-key": true };
+const CREDENTIAL_HEADERS: Record<string, true> = { authorization: true, "x-api-key": true, "xi-api-key": true, "x-goog-api-key": true };
 const REPOSITORY_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../../../..");
 const MISSING = Symbol("missing");
 const encoder = new TextEncoder();

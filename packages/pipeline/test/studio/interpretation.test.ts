@@ -1,0 +1,233 @@
+import { describe, expect, test } from "bun:test";
+import { lookupTextModelFacts, type TextProvider } from "../../../providers/src/text-model-facts.ts";
+import { literalReplaceAnswer, type ScenarioAnswer } from "../../../providers/test/wire-fakes/text-scenarios.ts";
+import { hostedOperationPath, type ProviderOperation } from "../../src/hosted/operation-state.ts";
+import { ProductionRepository } from "../../src/hosted/production-state.ts";
+import { studioProduction } from "../../src/hosted/studio/controller-core.ts";
+import { StudioInterpretationRefused } from "../../src/hosted/studio/interpretation.ts";
+import { interpretationQuote, type InterpretationFacts } from "../../src/hosted/studio/interpretation-pricing.ts";
+import { PAGES_STATION } from "../../src/hosted/studio/interpretation-availability.ts";
+import { ADDRESS, ALL_MODELS, MODELS, PERSON, ROUTING_TARGET, TODAY, budgetsOf, changeContext, changeRequest, fakesWith, interpreterFor, meteredMicrosOf, moveTarget, newLog, requestCounts, seed, storedActions, storedOperations, storedText, type CountLog, type Fakes, type RoutingRule } from "./fixtures/interpretation-harness.ts";
+
+/** The quote the pricing module gives a model at a counted input, from the facts the registry holds. */
+function quoteOf(model: string, countedInput: number): number {
+  const entry = ALL_MODELS.find((item) => item.model === model);
+  if (entry === undefined) throw new Error(`no model ${model}`);
+  const facts = lookupTextModelFacts(entry.provider as TextProvider, entry.model);
+  if (!facts.ok) throw new Error(facts.reason);
+  const quote = interpretationQuote(facts.facts as InterpretationFacts, { countedInput, today: TODAY });
+  if (quote === null) throw new Error(`no quote for ${model}`);
+  return quote;
+}
+
+function interpret(interpreter: ReturnType<typeof interpreterFor>, requestId = "req-0001") {
+  return interpreter.interpret({ address: ADDRESS, stationId: PAGES_STATION, person: PERSON as never, request: changeRequest(requestId), context: changeContext() });
+}
+
+async function operationOf(db: Awaited<ReturnType<typeof seed>>, id: string): Promise<ProviderOperation> {
+  const operation = await db.get<ProviderOperation>(hostedOperationPath(ADDRESS.accountId, id));
+  if (operation === null) throw new Error(`no operation ${id}`);
+  return operation;
+}
+
+/** A held request writes nothing: no paid request, no operation, no action and no reservation. */
+async function expectHeld(db: Awaited<ReturnType<typeof seed>>, fakes: Fakes, reason: string, detail?: string) {
+  const interpreter = interpreterFor(db, fakes);
+  const result = await interpret(interpreter);
+  expect(result).toMatchObject({ kind: "held", reason });
+  if (detail !== undefined && result.kind === "held") expect(result.detail).toContain(detail);
+  expect(requestCounts(fakes).paid).toBe(0);
+  expect(storedOperations(db)).toEqual([]);
+  expect(await storedActions(db)).toEqual([]);
+  const budgets = await budgetsOf(db);
+  for (const budget of [budgets.account, budgets.production, budgets.station]) expect(budget?.reservedMicros ?? 0).toBe(0);
+}
+
+describe("change interpretation (IN3)", () => {
+  test("with both keys, a cap, budgets and the class routing record, one request counts each eligible model once, reserves the cheapest quote on account, production and pages, sends exactly one request, records result_ready, settles from the fake's usage, releases the remainder and returns the proposal", async () => {
+    const db = await seed({ keys: ["openai", "gemini"] });
+    const fakes = fakesWith();
+    const log = newLog();
+    const result = await interpret(interpreterFor(db, fakes, { log }));
+    if (result.kind !== "proposal") throw new Error(`expected a proposal, got ${result.reason}: ${result.detail}`);
+
+    const counted = log.counts.map((count) => count.model);
+    expect([...counted].sort()).toEqual(ALL_MODELS.map((model) => model.model).sort());
+    expect(requestCounts(fakes).counts).toBe(ALL_MODELS.length);
+    expect(requestCounts(fakes).paid).toBe(1);
+
+    expect(result.operationIds).toHaveLength(1);
+    const op = await operationOf(db, result.operationIds[0]!);
+    expect(op.state).toBe("settled");
+    expect((op as ProviderOperation & { quotedCandidates?: number }).quotedCandidates).toBe(ALL_MODELS.length);
+    const cheapest = log.counts.map((count) => ({ model: count.model, quote: quoteOf(count.model, count.inputTokens) })).reduce((best, item) => (item.quote < best.quote ? item : best));
+    expect(op.model).toBe(cheapest.model);
+    expect(op.maximumMicros).toBe(cheapest.quote);
+    const metered = meteredMicrosOf(op);
+    expect(op.actualMicros).toBeNull();
+    expect(op.costEvidenceDigest).not.toBeNull();
+    expect(metered).toBeGreaterThan(0);
+    expect(metered).toBeLessThan(op.maximumMicros);
+
+    const budgets = await budgetsOf(db);
+    for (const budget of [budgets.account, budgets.production, budgets.station]) {
+      expect(budget?.reservedMicros).toBe(0);
+      expect(budget?.spentMicros).toBe(metered);
+    }
+    expect(result.proposal).toMatchObject({
+      status: "proposed",
+      operations: [expect.objectContaining({ op: "set", path: "/lines/0/text" })],
+      interpreter: { kind: "hosted", provider: op.provider, model: op.model },
+    });
+  });
+
+  test("a pinned routing record chooses the pinned model even when it is dearer", async () => {
+    const db = await seed({ keys: ["openai", "gemini"], routing: { mode: "pinned", pin: MODELS.openaiDear, permitted: ALL_MODELS } satisfies RoutingRule });
+    const log = newLog();
+    const result = await interpret(interpreterFor(db, fakesWith(), { log }));
+    if (result.kind !== "proposal") throw new Error(`expected a proposal, got ${result.reason}`);
+    const op = await operationOf(db, result.operationIds[0]!);
+    expect(op.model).toBe(MODELS.openaiDear.model);
+    expect(log.counts.map((count) => count.model)).toEqual([MODELS.openaiDear.model]);
+  });
+
+  test("each holds with nothing reserved and no paid request: no key, no cap, no routing record, no quote, a budget too small, a breached budget", async () => {
+    await expectHeld(await seed({ keys: [] }), fakesWith(), "credential_unavailable");
+    await expectHeld(await seed({ keys: ["openai", "gemini"], cap: null }), fakesWith(), "spend_refused");
+    await expectHeld(await seed({ keys: ["openai", "gemini"], routing: null }), fakesWith(), "route_unavailable");
+
+    const refusing = fakesWith();
+    for (let i = 0; i < 4; i += 1) {
+      refusing.openai.inject("openai.input-tokens", { kind: "status", status: 500 });
+      refusing.gemini.inject("gemini.count-tokens", { kind: "status", status: 500 });
+    }
+    await expectHeld(await seed({ keys: ["openai", "gemini"] }), refusing, "quote_unavailable");
+
+    await expectHeld(await seed({ keys: ["openai", "gemini"], budgets: { station: 1 } }), fakesWith(), "spend_refused", "budget");
+    await expectHeld(await seed({ keys: ["openai", "gemini"], budgets: { stationBreached: true } }), fakesWith(), "budget_breached");
+  });
+
+  test("a quote over the class cap is held spend_refused with nothing reserved", async () => {
+    // The negative control of this test removes the cap from the selection: the request is then admitted and the test fails.
+    await expectHeld(await seed({ keys: ["openai", "gemini"], cap: 10 }), fakesWith(), "spend_refused", "over_operation_cap");
+  });
+
+  test("a schema-invalid first answer admits a second operation at the next ordinal with a fresh quote; a second invalid answer returns unsupported; never more than two paid requests", async () => {
+    let answers = 0;
+    const invalidThenValid = (message: string | null): ScenarioAnswer => {
+      answers += 1;
+      return answers === 1 ? ({ status: "unknown" } as unknown as ScenarioAnswer) : literalReplaceAnswer(message);
+    };
+    const repairDb = await seed({ keys: ["openai", "gemini"] });
+    const repairFakes = fakesWith(invalidThenValid);
+    const repaired = await interpret(interpreterFor(repairDb, repairFakes));
+    if (repaired.kind !== "proposal") throw new Error(`expected a proposal, got ${repaired.reason}`);
+    expect(repaired.proposal).toMatchObject({ status: "proposed" });
+    expect(repaired.operationIds).toHaveLength(2);
+    const ops = await Promise.all(repaired.operationIds.map((id) => operationOf(repairDb, id)));
+    expect(ops.map((op) => op.admissionOrdinal)).toEqual([0, 1]);
+    expect(ops[0]!.quoteDigest).not.toBe(ops[1]!.quoteDigest);
+    expect(requestCounts(repairFakes).paid).toBe(2);
+
+    const invalidDb = await seed({ keys: ["openai", "gemini"] });
+    const invalidFakes = fakesWith(() => ({ status: "unknown" }) as unknown as ScenarioAnswer);
+    const unsupported = await interpret(interpreterFor(invalidDb, invalidFakes));
+    if (unsupported.kind !== "proposal") throw new Error(`expected a proposal, got ${unsupported.reason}`);
+    expect(unsupported.proposal).toMatchObject({ status: "refused", refusal: { code: "unsupported" } });
+    expect(unsupported.operationIds).toHaveLength(2);
+    expect(requestCounts(invalidFakes).paid).toBe(2);
+  });
+
+  test("network_after_accept leaves the operation unknown and the action failed, resends nothing, and refuses the request submission_unknown naming the operation", async () => {
+    const db = await seed({ keys: ["openai", "gemini"] });
+    const fakes = fakesWith();
+    fakes.openai.inject("openai.responses", { kind: "network_after_accept" });
+    fakes.gemini.inject("gemini.generate-content", { kind: "network_after_accept" });
+    const interpreter = interpreterFor(db, fakes);
+
+    const first = await interpret(interpreter).then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+    expect(first).toBeInstanceOf(StudioInterpretationRefused);
+    const refused = first as StudioInterpretationRefused;
+    expect(refused.code).toBe("submission_unknown");
+    expect(refused.message).toContain(refused.operationId);
+    expect((await operationOf(db, refused.operationId)).state).toBe("unknown");
+    expect((await storedActions(db)).map((action) => action.status)).toEqual(["failed"]);
+    expect(requestCounts(fakes).paid).toBe(1);
+
+    const again = await interpret(interpreter).then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+    expect(again).toBeInstanceOf(StudioInterpretationRefused);
+    expect((again as StudioInterpretationRefused).operationId).toBe(refused.operationId);
+    expect(requestCounts(fakes).paid).toBe(1);
+  });
+
+  test("a 401 at the count excludes that provider before admission and nothing is reserved", async () => {
+    const db = await seed({ keys: ["openai", "gemini"] });
+    const fakes = fakesWith();
+    for (let i = 0; i < 4; i += 1) fakes.openai.inject("openai.input-tokens", { kind: "status", status: 401 });
+    const result = await interpret(interpreterFor(db, fakes));
+    if (result.kind !== "proposal") throw new Error(`expected a proposal, got ${result.reason}`);
+    expect(result.operationIds).toHaveLength(1);
+    expect((await operationOf(db, result.operationIds[0]!)).provider).toBe("gemini");
+    expect(storedOperations(db).every((op) => op.provider === "gemini")).toBe(true);
+
+    const bothDb = await seed({ keys: ["openai", "gemini"] });
+    const bothFakes = fakesWith();
+    for (let i = 0; i < 4; i += 1) {
+      bothFakes.openai.inject("openai.input-tokens", { kind: "status", status: 401 });
+      bothFakes.gemini.inject("gemini.count-tokens", { kind: "status", status: 401 });
+    }
+    await expectHeld(bothDb, bothFakes, "credential_unavailable");
+  });
+
+  test("the target moving between reservation and dispatch cancels it not_submitted and sends nothing", async () => {
+    const db = await seed({ keys: ["openai", "gemini"] });
+    const fakes = fakesWith();
+    const moving = interpreterFor(db, fakes, {
+      wrap: (port) => ({
+        ...port,
+        count: async (call, options) => {
+          const outcome = await port.count(call, options);
+          await moveTarget(db);
+          return outcome;
+        },
+      }),
+    });
+    const result = await moving.interpret({ address: ADDRESS, stationId: PAGES_STATION, person: PERSON as never, request: changeRequest("req-moved", undefined, ROUTING_TARGET), context: changeContext() });
+    expect(result).toMatchObject({ kind: "held", reason: "spend_refused" });
+    expect(requestCounts(fakes).paid).toBe(0);
+    expect(storedOperations(db).map((op) => op.state)).toEqual(["not_submitted"]);
+    const budgets = await budgetsOf(db);
+    for (const budget of [budgets.account, budgets.production, budgets.station]) expect(budget?.reservedMicros).toBe(0);
+  });
+
+  test("an interpretation runs while a plan agent action is outstanding", async () => {
+    const db = await seed({ keys: ["openai", "gemini"] });
+    const production = await studioProduction(db, ADDRESS);
+    await new ProductionRepository(db, ADDRESS.accountId, { maxClockSkewMs: 0, clock: () => Date.parse("2026-11-12T12:00:00Z") }).enqueue({
+      productionId: ADDRESS.productionId,
+      expectedRevision: production.revision,
+      nextStatus: "active",
+      nextState: production.state,
+      action: { id: "plan-agent-action-1", kind: "agent.plan", paid: false, payload: { note: "waiting for an agent" } },
+    });
+    const result = await interpret(interpreterFor(db, fakesWith()));
+    expect(result.kind).toBe("proposal");
+    expect((await storedActions(db)).find((action) => action.id === "plan-agent-action-1")?.status).toBe("pending");
+  });
+
+  test("no key, prompt or response text is in any stored record or log line except the response digest and the usage evidence", async () => {
+    const db = await seed({ keys: ["openai", "gemini"] });
+    const result = await interpret(interpreterFor(db, fakesWith()));
+    expect(result.kind).toBe("proposal");
+    const text = storedText(db);
+    for (const secret of ["openai-fake-key", "gemini-fake-key", "zorbling", "zebra", "The zorbling fox runs."]) expect(text).not.toContain(secret);
+    expect(text).toContain("interpretationUsage");
+    expect(text).toContain("resultDigest");
+  });
+});

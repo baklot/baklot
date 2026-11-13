@@ -219,6 +219,16 @@
                 }
               }
             }
+          },
+          "requiredFor": {
+            "type": "array",
+            "description": "L84: the forms this evidence node is required for. Absent means every form. The composition runs only the nodes required for the production's form (03 section 8).",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "enum": ["film", "commercial", "episodic", "podcast"]
+            }
           }
         }
       }

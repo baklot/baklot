@@ -1,0 +1,282 @@
+/**
+ * The greenlight of a studio production (Phase D, slice B9; decisions L55 and L56 of docs/plans/studio-application/phase-d/DISPATCH.md).
+ *
+ * A person greenlights the board with a passkey. The review version is a `board` version over the production, bound to the
+ * live binding (L55). Prepare refuses until every authority of the plan and board gates has evidence on its live binding,
+ * whatever the result, so the person sees both results before deciding. Record reads the live bindings beside the artifact
+ * fence and passes them to recordStudioDecision, so a script or policy change between prepare and record refuses (L55).
+ *
+ * The passkey challenge is the review challenge hashed as L56 says (studioWebAuthnChallenge). The verifier is the injected
+ * StudioAssertionVerifier; this module names no WebAuthn library.
+ *
+ * Review writes never move the production revision, the controller head or an action (L18). Prepare writes a version and a
+ * challenge; record writes the decision records, the consumption and the review head only through the review engine.
+ */
+import { createHash } from "node:crypto";
+import type { Principal, Role, DecisionValue } from "../../../../core/src/studio/common.ts";
+import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
+import type { StudioPolicySnapshot } from "../../../../core/src/studio/policy.ts";
+import type { StudioReviewChallenge, StudioReviewDecision, StudioReviewVersion } from "../../../../core/src/studio/review.ts";
+import type { Json, StateDatabase } from "../production-state.ts";
+import { canonicalStateJson } from "../state-values.ts";
+import type { WorkflowBinding, WorkflowEvidence } from "../workflow-graph.ts";
+import { INTENT_UNIT, studioDigest, studioReviewConsumedPath, type StudioAssertionVerifier, type StudioRunValue } from "./contract.ts";
+import { loadStudioBindingState, openStudioIntentReview, readStudioLiveReviewBindings, type StudioBindingState } from "./controller.ts";
+import { loadStudioRun, readStudioHead, readStudioPlanPointer, type StudioAddress, type StudioClockOptions } from "./controller-core.ts";
+import { studioGateBinding } from "./graph.ts";
+import { studioUnitPolicies } from "./evaluation.ts";
+import { readStudioPolicy } from "./production.ts";
+import {
+ HUMAN_CURRENCY_KEYS,
+ loadStudioReviewState,
+ prepareStudioDecision,
+ readStudioReviewChallenge,
+ readStudioReviewVersion,
+ recordStudioDecision,
+ StudioDecisionRefused,
+ studioCurrentVersion,
+ studioEligibility,
+} from "./review.ts";
+
+/** The gates the greenlight reads: each must have evidence on its live binding before prepare (L55). */
+export type StudioGreenlightGate = "plan" | "board";
+
+/** The refusals prepare makes before it writes anything (L55). Record refuses with the review engine's codes. */
+export type StudioGreenlightRefusalCode = "not_eligible" | "not_ready" | "view_changed" | "invalid_payload";
+
+export class StudioGreenlightRefused extends Error {
+ readonly code: StudioGreenlightRefusalCode;
+ readonly reasons: readonly string[];
+
+ constructor(code: StudioGreenlightRefusalCode, message: string, reasons: readonly string[] = []) {
+  super(message);
+  this.name = "StudioGreenlightRefused";
+  this.code = code;
+  this.reasons = reasons;
+ }
+}
+
+export interface StudioGreenlightEvidence {
+ readonly evidenceId: string;
+ readonly authority: WorkflowEvidence["authority"];
+ readonly result: WorkflowEvidence["result"];
+}
+
+export interface StudioGreenlightGateView {
+ /** The gate's live binding, which the evidence below is recorded against. */
+ readonly binding: WorkflowBinding;
+ /** Every evidence record on that live binding, whatever its result, in evidence id order. */
+ readonly evidence: readonly StudioGreenlightEvidence[];
+}
+
+/** What the person is shown before deciding (L55). Its digest is the viewing digest the prepare request carries. */
+export interface StudioGreenlightView {
+ readonly productionId: string;
+ readonly planRevision: number;
+ readonly planDigest: string;
+ readonly greenlight: WorkflowBinding;
+ readonly plan: StudioGreenlightGateView;
+ readonly board: StudioGreenlightGateView;
+}
+
+export type StudioGreenlightViewResult =
+ | { readonly ok: true; readonly view: StudioGreenlightView; readonly digest: string }
+ | { readonly ok: false; readonly reasons: readonly string[] };
+
+export interface PrepareStudioGreenlightInput {
+ readonly actor: Principal;
+ readonly release: StudioGateRelease;
+ /** The digest of the greenlight view the person was shown. The server recomputes it; a mismatch refuses view_changed. */
+ readonly viewingDigest: string;
+ /** Approve by default. A reject carries its reason. */
+ readonly decision?: { readonly value: DecisionValue; readonly reason?: string };
+}
+
+export interface PreparedStudioGreenlight {
+ readonly challengeId: string;
+ readonly challenge: StudioReviewChallenge;
+ /** The WebAuthn challenge the browser signs: studioWebAuthnChallenge(challenge) (L56). */
+ readonly webAuthnChallenge: string;
+ readonly version: number;
+ readonly viewDigest: string;
+}
+
+export interface RecordStudioGreenlightInput {
+ readonly challengeId: string;
+ readonly actor: Principal;
+ /** The passkey response. The verifier decides what it must name. */
+ readonly response: Json;
+}
+
+export interface RecordStudioGreenlightOptions extends StudioClockOptions {
+ readonly verifier: StudioAssertionVerifier;
+ readonly release: StudioGateRelease;
+}
+
+const BINDING_KEYS = ["artifactDigest", "inputDigest", "rubricDigest", "configDigest", "controlDigest", "implementationDigest"] as const;
+
+
+/** The WebAuthn challenge of a review challenge (L56): base64url of the sha256 of its canonical JSON. */
+export function studioWebAuthnChallenge(challenge: StudioReviewChallenge): string {
+ return createHash("sha256").update(canonicalStateJson(challenge)).digest("base64url");
+}
+
+/** The digest of a greenlight view. The viewing digest a person is shown is this value (L55). */
+export function studioGreenlightViewDigest(view: StudioGreenlightView): string {
+ return studioDigest(view);
+}
+
+type GateViewResult = { readonly ok: true; readonly view: StudioGreenlightGateView } | { readonly ok: false; readonly reasons: readonly string[] };
+
+/**
+ * One gate's live binding and the evidence recorded on it (L55, as B9b amends it). The gate is not ready while any authority of
+ * its policy has no evidence on the live binding: a plan gate that lists an agent waits for the agent's record as well as the
+ * instrument's. A record's result is not read here; the person sees each result, and the verdict is the evaluator's.
+ */
+function gateViewOf(state: StudioBindingState, run: StudioRunValue, gate: StudioGreenlightGate): GateViewResult {
+ const bound = studioGateBinding(state, INTENT_UNIT, gate);
+ if (!bound.ok) return { ok: false, reasons: bound.reasons.map((reason) => `${gate}: ${reason}`) };
+ const policy = studioUnitPolicies(state.policy).find((item) => item.station === "intent" && item.unitKind === INTENT_UNIT.kind && item.gate === gate);
+ if (policy === undefined) return { ok: false, reasons: [`${gate} has no gate policy`] };
+ const evidence = run.evidence
+  .filter((item) => item.station === "intent" && item.unitId === INTENT_UNIT.id && item.gate === gate && BINDING_KEYS.every((key) => item.binding[key] === bound.binding[key]))
+  .map((item): StudioGreenlightEvidence => ({ evidenceId: item.evidenceId, authority: item.authority, result: item.result }))
+  .sort((a, b) => (a.evidenceId < b.evidenceId ? -1 : a.evidenceId > b.evidenceId ? 1 : 0));
+ const missing = policy.authorities.filter((authority) => !evidence.some((item) => item.authority === authority));
+ if (missing.length > 0) return { ok: false, reasons: missing.map((authority) => `${gate} has no ${authority} evidence on its live binding`) };
+ return { ok: true, view: { binding: bound.binding, evidence } };
+}
+
+/**
+ * The greenlight view of a production under a state and its run (L55). Pure. The view is not ready, with the reasons, while
+ * the greenlight is unbound or an authority of the plan or board gate has no evidence on its live binding.
+ */
+export function studioGreenlightView(input: { readonly productionId: string; readonly state: StudioBindingState; readonly run: StudioRunValue; readonly plan: { readonly revision: number; readonly digest: string } }): StudioGreenlightViewResult {
+ const reasons: string[] = [];
+ const greenlight = studioGateBinding(input.state, INTENT_UNIT, "greenlight");
+ if (!greenlight.ok) reasons.push(...greenlight.reasons.map((reason) => `greenlight: ${reason}`));
+ const plan = gateViewOf(input.state, input.run, "plan");
+ const board = gateViewOf(input.state, input.run, "board");
+ if (!plan.ok) reasons.push(...plan.reasons);
+ if (!board.ok) reasons.push(...board.reasons);
+ if (!greenlight.ok || !plan.ok || !board.ok) return { ok: false, reasons };
+ const view: StudioGreenlightView = {
+  productionId: input.productionId,
+  planRevision: input.plan.revision,
+  planDigest: input.plan.digest,
+  greenlight: greenlight.binding,
+  plan: plan.view,
+  board: board.view,
+ };
+ return { ok: true, view, digest: studioGreenlightViewDigest(view) };
+}
+
+/** The greenlight view of a production, read outside any transaction. Not ready while intent has not started (L55). */
+export async function readStudioGreenlightView(db: StateDatabase, address: StudioAddress, release: StudioGateRelease): Promise<StudioGreenlightViewResult> {
+ const head = await readStudioHead(db, address);
+ if (head === null) return { ok: false, reasons: ["intent is not started"] };
+ const pointer = await readStudioPlanPointer(db, address);
+ if (pointer === null) return { ok: false, reasons: ["production-plan has no revision"] };
+ const state = await loadStudioBindingState(db, address, release);
+ const run = await loadStudioRun(db, address, head);
+ return studioGreenlightView({ productionId: address.productionId, state, run, plan: { revision: pointer.revision, digest: pointer.digest } });
+}
+
+/**
+ * The eligible reviewers of each role, from the policy (L55). A membership applies when it is granted to the production's
+ * account or to the production itself, and is not revoked. Only persons are reviewers (L26).
+ */
+function eligibleReviewersOf(policy: StudioPolicySnapshot, accountId: string): StudioReviewVersion["eligibleReviewersByRole"] {
+ const byRole: Partial<Record<Role, Extract<Principal, { kind: "person" }>[]>> = {};
+ for (const membership of policy.memberships) {
+  const principal = membership.principal;
+  if (membership.revokedAt !== undefined || principal.kind !== "person") continue;
+  const applies = (membership.scope === "account" && membership.scopeId === accountId) || (membership.scope === "production" && membership.scopeId === policy.productionId);
+  if (!applies) continue;
+  const reviewers = byRole[membership.role] ?? [];
+  if (!reviewers.some((reviewer) => canonicalStateJson(reviewer) === canonicalStateJson(principal))) reviewers.push(principal);
+  byRole[membership.role] = reviewers;
+ }
+ return byRole;
+}
+
+/**
+ * The board version the greenlight is decided on: the current one when its currency keys equal the live binding's, otherwise
+ * a new one opened over the live binding (L55). The release digests are informational for a human decision (phase C2 L23),
+ * so a release change that moves only them does not open a new version.
+ */
+async function greenlightVersion(
+ db: StateDatabase,
+ address: StudioAddress,
+ input: { readonly release: StudioGateRelease; readonly digest: string; readonly eligibleReviewersByRole: StudioReviewVersion["eligibleReviewersByRole"]; readonly binding: WorkflowBinding },
+ options: StudioClockOptions,
+): Promise<StudioReviewVersion> {
+ const current = studioCurrentVersion(await loadStudioReviewState(db, address), "board", { kind: "production" });
+ if (current !== null && HUMAN_CURRENCY_KEYS.every((key) => current.version.binding[key] === input.binding[key])) return current.version;
+ return openStudioIntentReview(
+  db,
+  address,
+  "board",
+  { release: input.release, eligibleReviewersByRole: input.eligibleReviewersByRole, viewingDigests: [input.digest], workingDocumentsShown: [] },
+  options,
+ );
+}
+
+/**
+ * Prepares one person's greenlight (L55, L56). It refuses, writing nothing: an actor who may not greenlight; a prepare before
+ * the plan or board gate lacks evidence for one of its authorities on the live binding; a viewing digest unequal to the live view; a reject
+ * with no reason. Otherwise it opens or reuses the board version and prepares the challenge through the review engine.
+ */
+export async function prepareStudioGreenlight(db: StateDatabase, address: StudioAddress, input: PrepareStudioGreenlightInput, options: StudioClockOptions = {}): Promise<PreparedStudioGreenlight> {
+ const decision = input.decision ?? { value: "approve" as const };
+ if (decision.value === "reject" && (decision.reason ?? "").trim() === "") throw new StudioGreenlightRefused("invalid_payload", "a reject carries its reason");
+ const policy = await readStudioPolicy(db, address);
+ const eligibleReviewersByRole = eligibleReviewersOf(policy, address.accountId);
+ if (studioEligibility(policy, input.actor, "board", address.accountId) === null) throw new StudioGreenlightRefused("not_eligible", "the actor may not greenlight this production");
+ const read = await readStudioGreenlightView(db, address, input.release);
+ if (!read.ok) throw new StudioGreenlightRefused("not_ready", "the greenlight waits for the plan and board gates to have evidence", read.reasons);
+ if (read.digest !== input.viewingDigest) throw new StudioGreenlightRefused("view_changed", "the greenlight changed since the view was shown");
+
+ const version = await greenlightVersion(db, address, { release: input.release, digest: read.digest, eligibleReviewersByRole, binding: read.view.greenlight }, options);
+ const decisionInput = decision.reason === undefined ? { value: decision.value } : { value: decision.value, reason: decision.reason };
+ const prepared = await prepareStudioDecision(db, address, { actor: input.actor, version: version.version, decision: decisionInput, viewDigest: read.digest }, options);
+ return {
+  challengeId: prepared.challengeId,
+  challenge: prepared.challenge,
+  webAuthnChallenge: studioWebAuthnChallenge(prepared.challenge),
+  version: version.version,
+  viewDigest: read.digest,
+ };
+}
+
+/**
+ * Records one passkey response to a greenlight challenge (L55, L56). Before the verifier runs, the greenlight view is recomputed
+ * and must equal the viewing digest the challenge was prepared on (N2). A view the person did not see refuses view_changed, and
+ * the challenge is not consumed. The live bindings are read beside the artifact fence and passed to recordStudioDecision as
+ * `live`, so a binding that moved since prepare refuses with nothing written there. The verifier decides whether the response
+ * is a valid assertion over the challenge; a verifier that throws refuses invalid_assertion. A refusal writes no decision and
+ * consumes nothing, but a passkey verifier may already have advanced its signature counter (N5).
+ */
+export async function recordStudioGreenlight(db: StateDatabase, address: StudioAddress, input: RecordStudioGreenlightInput, options: RecordStudioGreenlightOptions): Promise<StudioReviewDecision[]> {
+ const challenge = await readStudioReviewChallenge(db, address, input.challengeId);
+ if (challenge === null) throw new StudioDecisionRefused("not_found", "no challenge has that id");
+ if (canonicalStateJson(challenge.actor) !== canonicalStateJson(input.actor)) throw new StudioDecisionRefused("not_found", "no challenge of this actor has that id");
+ if ((await db.get(studioReviewConsumedPath(address.accountId, address.productionId, input.challengeId))) !== null) throw new StudioDecisionRefused("challenge_consumed", "the challenge was already consumed");
+ const record = await readStudioReviewVersion(db, address, challenge.challenge.version);
+ if (record === null || record.version.stage !== "board") throw new StudioDecisionRefused("not_found", "the challenge is not a greenlight");
+ // N2: a ready view on the binding this decision judges must be the view the person was shown; otherwise the approval is for
+ // something unseen. A view that moved with its binding is left to the live check below, which refuses binding_moved. Evidence
+ // is append-only on a live binding, so a view that is not ready means the binding moved too.
+ const shown = await readStudioGreenlightView(db, address, options.release);
+ const unmoved = shown.ok && BINDING_KEYS.every((key) => shown.view.greenlight[key] === record.version.binding[key]);
+ if (shown.ok && unmoved && (challenge.viewDigest === undefined || shown.digest !== challenge.viewDigest)) {
+  throw new StudioGreenlightRefused("view_changed", "the greenlight changed since the view was shown");
+ }
+ const live = await readStudioLiveReviewBindings(db, address, options.release, input.challengeId);
+ return recordStudioDecision(
+  db,
+  address,
+  { challengeId: input.challengeId, actor: input.actor, response: input.response },
+  { verifier: options.verifier, live, ...(options.clock === undefined ? {} : { clock: options.clock }) },
+ );
+}

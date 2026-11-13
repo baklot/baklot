@@ -141,6 +141,11 @@
         {
           "layer": "server",
           "rule": "the request needs more context than the interpreter can hold, checked before any call"
+        },
+        {
+          "layer": "server",
+          "rule": "the operation count and the changed byte count are within the station's bounds",
+          "serverValidation": 5
         }
       ],
       "message": "The request needs more context than the interpreter can hold. Narrow the selection",
@@ -162,6 +167,21 @@
         {
           "layer": "interpreter",
           "rule": "the request cannot be turned into a change to this artifact"
+        },
+        {
+          "layer": "server",
+          "rule": "the proposal validates against change-proposal.schema.json",
+          "serverValidation": 1
+        },
+        {
+          "layer": "server",
+          "rule": "every before matches the current bytes",
+          "serverValidation": 4
+        },
+        {
+          "layer": "server",
+          "rule": "applying the operations yields an artifact that validates against its schema",
+          "serverValidation": 6
         }
       ],
       "message": "The request could not be turned into a change to this artifact",

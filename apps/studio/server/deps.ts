@@ -1,0 +1,102 @@
+import type { StateDatabase } from "../../../packages/pipeline/src/hosted/production-state.ts";
+import { isLoopbackHost, type StudioConfig, type StudioProofEnvironment } from "./config.ts";
+import type { StudioPlanAssessmentPort } from "./plan-assessment-port.ts";
+
+/** The fetch vendor clients use. Locally it is the guard below; deployed it is the platform fetch. */
+export type VendorFetch = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
+
+export interface StudioClock {
+  now(): number;
+}
+
+/** Reads one Secret Manager version. Deployed it is the platform client; tests inject a fake (L68, L72). */
+export interface StudioSecretReader {
+  access(name: string): Promise<Uint8Array>;
+}
+
+/** Outbound sign-in mail. Present only when STUDIO_MAIL_FROM is set (L101). The key stays in this process. */
+export interface StudioMail {
+  readonly from: string;
+  readonly apiKey: string;
+}
+
+export interface StudioServerDeps {
+  readonly config: StudioConfig;
+  /** The one store every studio record lives in (L68). */
+  readonly db: StateDatabase;
+  readonly clock: StudioClock;
+  /** The only fetch a vendor client may use. */
+  readonly vendorFetch: VendorFetch;
+  /** The vault master key, 32 bytes (L68). */
+  readonly vaultMaster: Uint8Array;
+  /** Outbound sign-in mail, present only when STUDIO_MAIL_FROM is set (L101). */
+  readonly mail?: StudioMail;
+  /** The one configured proof account (L75). It never receives a sign-in code. */
+  readonly proof?: StudioProofEnvironment;
+  /** The engine port a connected agent's plan assessment completes through (L87). Absent until the loop is wired: then /mcp is not mounted. */
+  readonly planAssessment?: StudioPlanAssessmentPort;
+}
+
+export interface VendorFetchMount {
+  /** The exact hostname this in-process fake answers for. */
+  readonly host: string;
+  readonly fetch: VendorFetch;
+}
+
+export class EgressRefused extends Error {
+  constructor(host: string) {
+    super(`egress refused for host ${host}`);
+    this.name = "EgressRefused";
+  }
+}
+
+export interface VendorFetchGuard {
+  readonly fetch: VendorFetch;
+  /** Requests answered by an in-process wire fake. */
+  served(): number;
+  /** Requests refused because the host was neither loopback nor a fake. */
+  refused(): number;
+}
+
+const defaultNetwork: VendorFetch = (input, init) => fetch(input, init);
+
+/**
+ * The local fetch guard (L74). A URL on a loopback host goes to the network. A URL whose host an in-process fake
+ * serves goes to that fake. Every other URL is refused and never reaches the network.
+ */
+export function createVendorFetchGuard(mounts: readonly VendorFetchMount[], network: VendorFetch = defaultNetwork): VendorFetchGuard {
+  const byHost = new Map<string, VendorFetch>();
+  for (const mount of mounts) {
+    const host = mount.host.toLowerCase();
+    if (isLoopbackHost(host)) throw new Error("a wire fake may not serve a loopback host");
+    if (byHost.has(host)) throw new Error(`duplicate wire fake for host ${host}`);
+    byHost.set(host, mount.fetch);
+  }
+  let served = 0;
+  let refused = 0;
+  const guarded: VendorFetch = async (input, init) => {
+    const hostname = hostnameOf(input);
+    if (hostname === undefined) {
+      refused++;
+      throw new EgressRefused("unparsable");
+    }
+    const fake = byHost.get(hostname);
+    if (fake !== undefined) {
+      served++;
+      return fake(input, init);
+    }
+    if (isLoopbackHost(hostname)) return network(input, init);
+    refused++;
+    throw new EgressRefused(hostname);
+  };
+  return { fetch: guarded, served: () => served, refused: () => refused };
+}
+
+function hostnameOf(input: string | URL | Request): string | undefined {
+  const raw = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+  try {
+    return new URL(raw).hostname.toLowerCase();
+  } catch {
+    return undefined;
+  }
+}

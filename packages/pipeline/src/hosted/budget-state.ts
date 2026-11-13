@@ -19,6 +19,8 @@ export interface Budget {
  /** Missing on legacy budgets; interpreted as revision zero. */
  revision?: number;
 }
+/** The budget an owner act addresses: the account cap, one production's cap, or one station's cap. */
+export type BudgetTarget = { kind: "account" } | { kind: "production"; productionId: string } | { kind: "station"; productionId: string; stationId: string };
 export interface Reservation {
  actionId: string;
  productionId: string;
@@ -254,5 +256,26 @@ export class BudgetRepository {
  }
  async account(actionId: string, observation: VerifiedAccountingObservation): Promise<Reservation> {
   return this.db.transaction((tx) => this.accountInTransaction(tx, actionId, observation));
+ }
+ /** Owner act: lift a breach on one budget. Refuses unless the budget is breached, `revision` still matches, and
+  * the limit covers spent plus reserved. Sets the limit and advances the revision. */
+ async clearBreachInTransaction(tx: StateTransaction, target: BudgetTarget, change: { revision: number; limitMicros: number }): Promise<void> {
+  const path = this.budgetPath(target), budget = checkedBudget(await tx.get<Budget>(path));
+  if (!budget.breached) throw new StateConflict("budget is not breached");
+  if ((budget.revision ?? 0) !== change.revision) throw new StateConflict("budget revision moved");
+  if (!money(change.limitMicros) || change.limitMicros < add(budget.spentMicros, budget.reservedMicros)) throw new StateConflict("limit below spent plus reserved");
+  tx.set(path, { ...budget, limitMicros: change.limitMicros, breached: false, revision: add(budget.revision ?? 0, 1) } satisfies Budget);
+ }
+ /** Owner act: change one budget's limit. Refuses a limit below spent plus reserved. Leaves `breached` unchanged. */
+ async setLimitInTransaction(tx: StateTransaction, target: BudgetTarget, change: { revision: number; limitMicros: number }): Promise<void> {
+  const path = this.budgetPath(target), budget = checkedBudget(await tx.get<Budget>(path));
+  if ((budget.revision ?? 0) !== change.revision) throw new StateConflict("budget revision moved");
+  if (!money(change.limitMicros) || change.limitMicros < add(budget.spentMicros, budget.reservedMicros)) throw new StateConflict("limit below spent plus reserved");
+  tx.set(path, { ...budget, limitMicros: change.limitMicros, revision: add(budget.revision ?? 0, 1) } satisfies Budget);
+ }
+ private budgetPath(target: BudgetTarget): string {
+  if (target.kind === "account") return accountBudgetPath(this.accountId);
+  if (target.kind === "production") return productionBudgetPath(this.accountId, target.productionId);
+  return stationBudgetPath(this.accountId, target.productionId, target.stationId);
  }
 }

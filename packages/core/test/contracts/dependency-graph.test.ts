@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { expectRejected, readJson, runFixtureDirectory, schemaIdOf, type Mirror, type MirrorResult } from "./harness";
+import { expectRejected, readJson, runFixtureDirectory, schemaIdOf, validatorFor, type Mirror, type MirrorResult } from "./harness";
 
 /**
  * Phase B slice F: the studio dependency graph (02-contracts section 4; dispatch section 4, slice F).
@@ -33,6 +33,7 @@ interface EvidenceNode {
   authority: string;
   media: string[];
   inputs: InputRef[];
+  requiredFor?: string[];
 }
 interface DecisionNode {
   stage: string;
@@ -503,7 +504,7 @@ describe("the committed graph and its contract checks", () => {
       ["canon", "canon", "C", "production,series", "studio/documents/canon"],
       ["cast", "cast", "C", "production", "studio/documents/cast"],
       ["references", "references", "C", "production", "studio/documents/references"],
-      ["series-state", "series-state", "C", "production,series", "studio/documents/series-state"],
+      ["series-state", "series-state | series-state/{episodeNumber}", "C", "production,series", "studio/documents/series-state"],
       ["synopsis", "synopsis", "W", "production", "studio/documents/synopsis"],
       ["beats", "beats", "C", "production", "studio/documents/beats"],
       ["treatment", "treatment", "W", "production", "studio/documents/treatment"],
@@ -612,6 +613,30 @@ describe("schema rejections (inline mutations of the committed graph)", () => {
       board.form = "video";
     });
     expectRejected(schemaId, graph, { instancePath: "/artifactTypes/board/form", keyword: "enum" });
+  });
+
+  test("a requiredFor form outside the four production forms is rejected", () => {
+    const index = evidenceIndex("claim-integrity");
+    const graph = mutated((g) => {
+      const node = g.evidence[index];
+      check(node !== undefined, "no claim-integrity node");
+      node.requiredFor = ["podcast-series"];
+    });
+    expectRejected(schemaId, graph, { instancePath: `/evidence/${index}/requiredFor/0`, keyword: "enum" });
+  });
+
+  test("an empty requiredFor list is rejected", () => {
+    const index = evidenceIndex("claim-integrity");
+    const graph = mutated((g) => {
+      const node = g.evidence[index];
+      check(node !== undefined, "no claim-integrity node");
+      node.requiredFor = [];
+    });
+    expectRejected(schemaId, graph, { instancePath: `/evidence/${index}/requiredFor`, keyword: "minItems" });
+  });
+
+  test("the committed graph validates against the schema, requiredFor included", () => {
+    expect(validatorFor(schemaId)(loadGraph())).toBe(true);
   });
 
   test("an artifact type key outside the enum is rejected", () => {
@@ -962,5 +987,32 @@ describe("the committed C3 and C4 graph", () => {
       "bridge-take/{from}~{to}/{n}",
       "bridge-take/{from}~{to}/{n}",
     ]);
+  });
+});
+
+describe("PG0: applicability (L84) and series inputs (L95) in the committed graph", () => {
+  test("claim-integrity is requiredFor commercial and series-inheritance-digest requiredFor episodic; no other node has requiredFor", () => {
+    const required = loadGraph()
+      .evidence.filter((node) => node.requiredFor !== undefined)
+      .map((node) => ({ instrument: node.instrument, requiredFor: node.requiredFor }));
+    expect(required).toStrictEqual([
+      { instrument: "claim-integrity", requiredFor: ["commercial"] },
+      { instrument: "series-inheritance-digest", requiredFor: ["episodic"] },
+    ]);
+  });
+
+  test("series-inheritance-digest binds production-plan, series-state, series:series-state and series:series-state/{episodeNumber}, in that order", () => {
+    const node = loadGraph().evidence.find((candidate) => candidate.instrument === "series-inheritance-digest");
+    check(node !== undefined, "series-inheritance-digest is missing");
+    expect(node.inputs).toStrictEqual([
+      { selector: "production-plan", edge: "binds" },
+      { selector: "series-state", edge: "binds" },
+      { selector: "series:series-state", edge: "binds" },
+      { selector: "series:series-state/{episodeNumber}", edge: "binds" },
+    ]);
+  });
+
+  test("series-state's idPatterns are series-state and series-state/{episodeNumber}", () => {
+    expect(loadGraph().artifactTypes["series-state"]?.idPatterns).toStrictEqual(["series-state", "series-state/{episodeNumber}"]);
   });
 });

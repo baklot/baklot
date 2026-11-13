@@ -1,0 +1,301 @@
+import type { Page } from "playwright";
+
+/**
+ * 13-architecture section 7, measured on the rendered page in an isolated headless browser. A miss is a failure, and a
+ * screen passes only with no failure. The checks are the mock's own proof (docs/plans/studio-application/phase-d/
+ * mockup-prove.mjs), carried into the application and extended with accessible names, keyboard focus and reduced motion.
+ */
+
+export interface StudioViewport {
+  readonly width: number;
+  readonly height: number;
+}
+
+/** The five viewports of the path (L74): desktop, a tablet landscape, two phones, and a short landscape window. */
+export const STUDIO_VIEWPORTS: readonly StudioViewport[] = [
+  { width: 1440, height: 900 },
+  { width: 1024, height: 768 },
+  { width: 390, height: 844 },
+  { width: 360, height: 844 },
+  { width: 720, height: 450 },
+];
+
+export const DESKTOP_VIEWPORT: StudioViewport = { width: 1440, height: 900 };
+
+export interface MeasureOptions {
+  /** The screen's primary control (marked data-primary) must be visible. */
+  readonly primary?: boolean;
+  /** The artifact and its Change control must be visible without scrolling in the first viewport. */
+  readonly artifact?: boolean;
+  /** Tab through every control: each must be reached, and show a visible focus outline. */
+  readonly keyboard?: boolean;
+}
+
+export interface MeasureResult {
+  readonly screen: string;
+  readonly viewport: string;
+  /** Every miss, in words. Empty when the screen passes. */
+  readonly failures: readonly string[];
+  /** The smallest value each measure saw. */
+  readonly minima: Readonly<Record<string, number | null>>;
+  readonly counts: Readonly<Record<string, number>>;
+  readonly geometry: Readonly<Record<string, { top: number; bottom: number; viewportHeight: number }>>;
+}
+
+interface PageMeasurement {
+  readonly screen: string;
+  readonly viewport: string;
+  readonly failures: string[];
+  readonly minima: Record<string, number | null>;
+  readonly counts: Record<string, number>;
+  readonly geometry: Record<string, { top: number; bottom: number; viewportHeight: number }>;
+}
+
+/** Measures the page as it is now. The caller has navigated and waited for the screen to be ready. */
+export async function measureStudioPage(page: Page, options: MeasureOptions = {}): Promise<MeasureResult> {
+  await page.evaluate(async () => {
+    await document.fonts.ready;
+    const timeout = Promise.withResolvers<void>();
+    setTimeout(timeout.resolve, 3000);
+    await Promise.race([
+      Promise.all(document.getAnimations().map((animation) => animation.finished.catch(() => undefined))),
+      timeout.promise,
+    ]);
+    window.scrollTo(0, 0);
+  });
+  const measured = (await page.evaluate(measureInPage, options)) as PageMeasurement;
+  const failures = [...measured.failures];
+  if (options.keyboard === true) failures.push(...(await checkKeyboard(page)));
+  return { screen: measured.screen, viewport: measured.viewport, failures, minima: measured.minima, counts: measured.counts, geometry: measured.geometry };
+}
+
+/**
+ * Runs in the page. It takes no outer variables, so Playwright can serialise it whole. Each block cites the threshold it
+ * measures (13 section 7). Lengths are CSS pixels.
+ */
+function measureInPage(options: MeasureOptions): PageMeasurement {
+  const rgb = (text: string): number[] => (text.match(/[\d.]+/g) ?? []).map(Number);
+  const over = (top: number[], bottom: number[]): number[] => {
+    const alpha = top.length > 3 ? top[3] ?? 1 : 1;
+    return [0, 1, 2].map((i) => (top[i] ?? 0) * alpha + (bottom[i] ?? 255) * (1 - alpha));
+  };
+  const backgroundBehind = (element: Element | null): number[] => {
+    const layers: number[][] = [];
+    for (let node: Element | null = element; node; node = node.parentElement) layers.unshift(rgb(getComputedStyle(node).backgroundColor));
+    return layers.reduce((below: number[], layer) => (layer.length > 0 ? over(layer, below) : below), [255, 255, 255]);
+  };
+  const luminance = (colour: number[]): number => {
+    const channel = (value: number) => {
+      const v = value / 255;
+      return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+    };
+    return channel(colour[0] ?? 0) * 0.2126 + channel(colour[1] ?? 0) * 0.7152 + channel(colour[2] ?? 0) * 0.0722;
+  };
+  const contrast = (a: number[], b: number[]): number => {
+    const x = luminance(a);
+    const y = luminance(b);
+    return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05);
+  };
+  const shown = (element: Element): boolean => {
+    if (element.closest("[hidden]") !== null || element.closest("dialog:not([open])") !== null) return false;
+    for (let child: Element = element, parent = element.parentElement; parent; child = parent, parent = parent.parentElement) {
+      if (parent.tagName === "DETAILS" && !(parent as HTMLDetailsElement).open && !(child.tagName === "SUMMARY" && child.parentElement === parent)) return false;
+    }
+    if (element.getClientRects().length === 0) return false;
+    const style = getComputedStyle(element);
+    if (style.visibility === "hidden" || style.display === "none") return false;
+    const box = element.getBoundingClientRect();
+    return box.width > 1 || box.height > 1;
+  };
+  const normalise = (text: string): string => text.replace(/\s+/g, " ").trim();
+  const CONTROL_SELECTOR = "a[href], button, input:not([type=hidden]), textarea, select, summary";
+
+  const failures: string[] = [];
+  const minima: Record<string, number> = {};
+  const note = (key: string, value: number) => {
+    minima[key] = Math.min(minima[key] ?? Infinity, value);
+  };
+  const counts: Record<string, number> = { texts: 0, controls: 0, boundaries: 0, reading: 0 };
+
+  // 16 px body text.
+  const bodySize = parseFloat(getComputedStyle(document.body).fontSize);
+  if (Math.abs(bodySize - 16) > 0.01) failures.push(`Body text ${bodySize}px, not 16px`);
+
+  for (const element of Array.from(document.querySelectorAll("body *"))) {
+    if (["SCRIPT", "STYLE", "TEMPLATE"].includes(element.tagName) || !shown(element)) continue;
+    const style = getComputedStyle(element);
+    const own = Array.from(element.childNodes).filter((node) => node.nodeType === Node.TEXT_NODE).map((node) => node.textContent ?? "").join("").trim();
+    if (own !== "") {
+      // 14 px for control text, 12 px for any other text, and 4.5 to 1 contrast against what is behind it.
+      const size = parseFloat(style.fontSize);
+      const control = element.closest("button, a, summary, label, select") !== null;
+      const minimum = control ? 14 : 12;
+      const ratio = contrast(over(rgb(style.color), backgroundBehind(element)), backgroundBehind(element));
+      counts.texts = (counts.texts ?? 0) + 1;
+      note(control ? "controlText" : "text", size);
+      note("contrast", ratio);
+      if (size < minimum - 0.01) failures.push(`Text "${own.slice(0, 40)}": ${size}px < ${minimum}px`);
+      if (ratio < 4.5 - 0.005) failures.push(`Contrast "${own.slice(0, 40)}": ${ratio.toFixed(2)} < 4.5`);
+    }
+    if (element.matches("input:not([type=hidden]), textarea, select")) {
+      const size = parseFloat(style.fontSize);
+      note("controlText", size);
+      if (size < 13.99) failures.push(`Field text ${element.id}: ${size}px < 14px`);
+    }
+    if (element.matches(CONTROL_SELECTOR) && !(element as HTMLButtonElement).disabled) {
+      counts.controls = (counts.controls ?? 0) + 1;
+      const box = element.getBoundingClientRect();
+      const label = normalise((element as HTMLElement).innerText || element.getAttribute("aria-label") || element.id).slice(0, 40);
+      note("targetWidth", box.width);
+      note("targetHeight", box.height);
+      // 44 by 44 CSS px for every interactive target.
+      if (box.width < 43.99 || box.height < 43.99) failures.push(`Target "${label}": ${box.width.toFixed(1)}x${box.height.toFixed(1)} < 44x44`);
+      if (box.left < -0.5 || box.right > innerWidth + 0.5) failures.push(`Target outside the viewport: "${label}"`);
+      // A boxed control (field, button or a bordered or filled control) has 3 to 1 contrast with what is behind it.
+      const back = backgroundBehind(element.parentElement);
+      const borderWidth = parseFloat(style.borderTopWidth);
+      const border = borderWidth >= 1 && style.borderTopStyle !== "none" ? contrast(over(rgb(style.borderTopColor), back), back) : 0;
+      const fillColour = rgb(style.backgroundColor);
+      const fill = fillColour.length > 0 ? contrast(over(fillColour, back), back) : 1;
+      const boxed = element.matches("input, textarea, select") || border > 0 || fill > 1.01;
+      if (boxed && element.matches("input, textarea, select, button, .button")) {
+        const ratio = element.matches("input, textarea, select") ? border : Math.max(border, fill);
+        counts.boundaries = (counts.boundaries ?? 0) + 1;
+        note("boundary", ratio);
+        if (ratio < 2.995) failures.push(`Component boundary "${label}": ${ratio.toFixed(2)} < 3`);
+      }
+      // Every control has an accessible name derived from its visible label.
+      const name = accessibleName(element);
+      if (name === "") failures.push(`Control without an accessible name: ${element.tagName.toLowerCase()} ${element.id || label}`);
+    }
+  }
+
+  // Reading text: Literata, 18 to 20 px, line height of at least 1.5.
+  for (const element of Array.from(document.querySelectorAll(".read"))) {
+    if (!shown(element)) continue;
+    const style = getComputedStyle(element);
+    const size = parseFloat(style.fontSize);
+    const leading = parseFloat(style.lineHeight) / size;
+    const text = normalise((element as HTMLElement).innerText).slice(0, 30);
+    counts.reading = (counts.reading ?? 0) + 1;
+    note("readingPx", size);
+    note("readingLeading", leading);
+    if (size < 17.99 || size > 20.01) failures.push(`Reading text "${text}": ${size}px outside 18 to 20`);
+    if (leading < 1.495) failures.push(`Reading leading "${text}": ${leading.toFixed(2)} < 1.5`);
+    if (!/^Literata/.test(style.fontFamily)) failures.push(`Reading text not in Literata: ${style.fontFamily}`);
+  }
+
+  // No horizontal overflow at any of the five viewports.
+  const scrollWidth = Math.max(document.documentElement.scrollWidth, document.body.scrollWidth);
+  if (scrollWidth > innerWidth + 0.5) failures.push(`Horizontal overflow: ${scrollWidth} > ${innerWidth}`);
+
+  if (options.primary === true) {
+    const primary = document.querySelector("[data-primary]");
+    if (primary === null || !shown(primary)) failures.push("Primary control hidden");
+  }
+
+  const geometry: Record<string, { top: number; bottom: number; viewportHeight: number }> = {};
+  if (options.artifact === true) {
+    for (const [name, selector] of [["Artifact", "[data-artifact]"], ["Change control", "[data-change-control]"]] as const) {
+      const element = document.querySelector(selector);
+      if (element === null || !shown(element)) {
+        failures.push(`${name} hidden`);
+        continue;
+      }
+      const box = element.getBoundingClientRect();
+      geometry[name] = { top: Math.round(box.top), bottom: Math.round(box.bottom), viewportHeight: innerHeight };
+      if (box.top < -0.5 || box.bottom > innerHeight + 0.5 || box.left < -0.5 || box.right > innerWidth + 0.5) {
+        failures.push(`${name} not visible without scrolling: bottom ${Math.round(box.bottom)} > ${innerHeight}`);
+      }
+    }
+  }
+
+  // Motion honours reduced motion: the stylesheet carries the rule.
+  let reducedMotion = false;
+  for (const sheet of Array.from(document.styleSheets)) {
+    let rules: CSSRuleList;
+    try {
+      rules = sheet.cssRules;
+    } catch {
+      continue;
+    }
+    for (const rule of Array.from(rules)) {
+      if (rule instanceof CSSMediaRule && rule.conditionText.includes("prefers-reduced-motion")) reducedMotion = true;
+    }
+  }
+  if (!reducedMotion) failures.push("Motion does not honour prefers-reduced-motion");
+
+  // No dash characters in what the person reads (the house style, copy rule).
+  if (/[\u2013\u2014]/.test(document.body.innerText)) failures.push("Dash character in rendered text");
+
+  const rounded: Record<string, number | null> = {};
+  for (const key of ["text", "controlText", "readingPx", "readingLeading", "contrast", "boundary", "targetWidth", "targetHeight"]) {
+    rounded[key] = Number.isFinite(minima[key]) ? +(minima[key] ?? 0).toFixed(2) : null;
+  }
+  return {
+    screen: document.querySelector("main")?.getAttribute("data-screen") ?? "unnamed",
+    viewport: `${innerWidth}x${innerHeight}`,
+    failures,
+    minima: rounded,
+    counts,
+    geometry,
+  };
+
+  function accessibleName(element: Element): string {
+    const labelledBy = element.getAttribute("aria-labelledby");
+    if (labelledBy !== null) {
+      const text = labelledBy
+        .split(/\s+/)
+        .map((id) => document.getElementById(id)?.textContent ?? "")
+        .join(" ");
+      if (normalise(text) !== "") return normalise(text);
+    }
+    const ariaLabel = element.getAttribute("aria-label");
+    if (ariaLabel !== null && normalise(ariaLabel) !== "") return normalise(ariaLabel);
+    if (element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement) {
+      const labelText = Array.from(element.labels ?? []).map((label) => label.textContent ?? "").join(" ");
+      if (normalise(labelText) !== "") return normalise(labelText);
+      return normalise(element.placeholder ?? "");
+    }
+    return normalise((element as HTMLElement).innerText || element.textContent || "");
+  }
+}
+
+/**
+ * Tab through every visible control in order. Each must be reached, and the focused control must show an outline of
+ * at least 2 px with 3 to 1 contrast against what is behind it (13 section 7, every control shows focus).
+ */
+async function checkKeyboard(page: Page): Promise<string[]> {
+  const controls = await page.evaluate(() => {
+    const selector = "a[href], button, input:not([type=hidden]), textarea, select, summary";
+    const visible = (element: Element): boolean => element.getClientRects().length > 0 && !element.closest("[hidden]") && !(element as HTMLButtonElement).disabled;
+    const found = Array.from(document.querySelectorAll(selector)).filter(visible);
+    found.forEach((element, index) => element.setAttribute("data-measure-id", String(index)));
+    (document.activeElement as HTMLElement | null)?.blur();
+    window.scrollTo(0, 0);
+    return found.map((element) => element.getAttribute("data-measure-id") ?? "");
+  });
+  const reached = new Set<string>();
+  const failures: string[] = [];
+  for (let step = 0; step < controls.length + 4; step += 1) {
+    await page.keyboard.press("Tab");
+    const focus = await page.evaluate(() => {
+      const active = document.activeElement;
+      if (active === null || active === document.body) return null;
+      const style = getComputedStyle(active);
+      const width = parseFloat(style.outlineWidth);
+      return {
+        id: active.getAttribute("data-measure-id"),
+        label: (active as HTMLElement).innerText?.slice(0, 30) || active.id || active.tagName,
+        outlined: style.outlineStyle !== "none" && width >= 2 && active.matches(":focus-visible"),
+      };
+    });
+    if (focus === null || focus.id === null) continue;
+    reached.add(focus.id);
+    if (!focus.outlined) failures.push(`Focus not visible on "${focus.label}"`);
+  }
+  for (const id of controls) {
+    if (!reached.has(id)) failures.push(`Control ${id} not reached by Tab`);
+  }
+  return failures;
+}

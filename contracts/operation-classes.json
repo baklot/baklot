@@ -58,7 +58,8 @@
       "routedByPrice": true,
       "launchProviders": [
         "kie",
-        "atlasCloud"
+        "atlasCloud",
+        "oxen"
       ]
     },
     "scratch-narration": {
@@ -186,15 +187,12 @@
       "owningStation": {
         "kind": "requesting"
       },
-      "routedByPrice": false,
-      "launchProviders": []
+      "routedByPrice": true,
+      "launchProviders": [
+        "gemini",
+        "openai"
+      ]
     }
   },
-  "findings": [
-    {
-      "ref": "15-open-findings.md 4a",
-      "status": "open",
-      "note": "No launch provider is available for change-interpretation: the hosted catalog has no text-capable model, so launchProviders is empty."
-    }
-  ]
+  "findings": []
 }

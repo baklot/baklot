@@ -1,0 +1,82 @@
+import { createHash, randomBytes } from "node:crypto";
+import type { StateDatabase, StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
+
+const BASE32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+const ACCOUNT_SUFFIX_LENGTH = 26;
+
+export interface StudioIdentityRecord {
+  readonly format: "studio-identity-v1";
+  readonly accountId: string;
+  readonly email: string;
+  readonly createdAt: number;
+}
+
+export interface StudioAccountRecord {
+  readonly format: "studio-account-v1";
+  readonly email: string;
+  readonly createdAt: number;
+}
+
+export function normalizeEmail(raw: string): string {
+  return raw.trim().toLowerCase();
+}
+
+/** Lowercase hex SHA-256 of the text. Records are keyed by it, so an address never appears as a key. */
+export function digestOf(text: string): string {
+  return createHash("sha256").update(text).digest("hex");
+}
+
+export function identityPath(email: string): string {
+  return `studioIdentities/${digestOf(normalizeEmail(email))}`;
+}
+
+export function accountPath(accountId: string): string {
+  return `studioAccounts/${accountId}`;
+}
+
+/** `acct_` plus 26 RFC 4648 base32 characters from crypto.randomBytes (L70). */
+export function mintAccountId(): string {
+  return `acct_${base32(randomBytes(17), ACCOUNT_SUFFIX_LENGTH)}`;
+}
+
+function base32(bytes: Uint8Array, length: number): string {
+  let bits = 0;
+  let value = 0;
+  let out = "";
+  for (const byte of bytes) {
+    value = (value << 8) | byte;
+    bits += 8;
+    while (bits >= 5 && out.length < length) {
+      bits -= 5;
+      out += BASE32[(value >>> bits) & 31];
+    }
+  }
+  return out;
+}
+
+/** The account already named for this address, or null. Reads only; call it before any write in the transaction. */
+export async function readIdentity(tx: StateTransaction, email: string): Promise<string | null> {
+  const record = await tx.get<StudioIdentityRecord>(identityPath(email));
+  return record === null ? null : record.accountId;
+}
+
+/** Writes both identity records. Call it after every read in the transaction (the store refuses a read after a write). */
+export function writeIdentity(tx: StateTransaction, email: string, accountId: string, now: number): void {
+  const normalized = normalizeEmail(email);
+  tx.create<StudioIdentityRecord>(identityPath(normalized), { format: "studio-identity-v1", accountId, email: normalized, createdAt: now });
+  tx.create<StudioAccountRecord>(accountPath(accountId), { format: "studio-account-v1", email: normalized, createdAt: now });
+}
+
+/**
+ * The account for an address, minted on its first use. Both records are written in one transaction, so concurrent
+ * first uses converge on the record the first transaction wrote.
+ */
+export async function resolveAccount(db: StateDatabase, email: string, now: number): Promise<string> {
+  return db.transaction(async (tx) => {
+    const existing = await readIdentity(tx, email);
+    if (existing !== null) return existing;
+    const accountId = mintAccountId();
+    writeIdentity(tx, email, accountId, now);
+    return accountId;
+  });
+}

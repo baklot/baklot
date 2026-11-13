@@ -1,0 +1,311 @@
+import type { IncomingHttpHeaders, IncomingMessage, ServerResponse } from "node:http";
+import type { StudioServerDeps } from "./deps.ts";
+
+/** L73: every response carries this policy. */
+export const CONTENT_SECURITY_POLICY = "default-src 'self'; frame-ancestors 'none'; base-uri 'none'";
+/** Revision section 4.3: JSON bodies are capped at 64 KiB; the MCP endpoint at 256 KiB. */
+export const JSON_BODY_LIMIT = 64 * 1024;
+export const MCP_BODY_LIMIT = 256 * 1024;
+
+export type StudioMethod = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
+
+export interface StudioRoute {
+  readonly method: StudioMethod;
+  /** An absolute path. A `:name` segment captures one segment. */
+  readonly path: string;
+  /** The largest body the route accepts. Defaults to JSON_BODY_LIMIT. */
+  readonly bodyLimit?: number;
+  /** The status a bearer token gets here before anything else runs. Browser routes answer 403; the studio routes answer 401 (SR-1 N7). */
+  readonly bearerRefusalStatus?: 401 | 403;
+  readonly handle: (ctx: StudioContext) => void | Promise<void>;
+}
+
+/** One slice's routes. The owner of app.ts mounts a module with one line there. */
+export type StudioRouteModule = readonly StudioRoute[];
+
+export class HttpError extends Error {
+  readonly status: number;
+  readonly code: string;
+
+  constructor(status: number, code: string) {
+    super(code);
+    this.name = "HttpError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export interface SetCookieOptions {
+  /** Only true is accepted. A cookie without HttpOnly is never set. */
+  readonly httpOnly: true;
+  readonly secure: boolean;
+  readonly sameSite?: "Lax" | "Strict";
+  readonly maxAgeSeconds?: number;
+}
+
+export interface StudioContext {
+  readonly method: string;
+  readonly url: URL;
+  readonly params: Readonly<Record<string, string>>;
+  readonly headers: IncomingHttpHeaders;
+  /** The socket address of the connection, which a client cannot forge. Behind the https origin it is the platform's address. */
+  readonly remoteAddress: string | undefined;
+  /** The bounded request body. Empty for GET. */
+  readonly body: Buffer;
+  readonly deps: StudioServerDeps;
+  readJson(): unknown;
+  json(status: number, value: unknown, headers?: Readonly<Record<string, string>>): void;
+  send(status: number, headers: Readonly<Record<string, string>>, payload: string | Uint8Array): void;
+  setCookie(name: string, value: string, options: SetCookieOptions): void;
+  /** The session cookie: HttpOnly, Path=/, and __Host- and Secure exactly when the public origin is https (L101). */
+  setSessionCookie(base: string, value: string, options?: { readonly maxAgeSeconds?: number; readonly sameSite?: "Lax" | "Strict" }): void;
+}
+
+const JSON_HEADERS: Readonly<Record<string, string>> = {
+  "content-type": "application/json; charset=utf-8",
+  "cache-control": "no-store",
+};
+const BODY_METHODS: Readonly<Record<string, true>> = { POST: true, PUT: true, PATCH: true, DELETE: true };
+const EMPTY_BODY = Buffer.alloc(0);
+const COOKIE_NAME = /^[A-Za-z0-9_-]+$/;
+const COOKIE_VALUE = /^[A-Za-z0-9._~-]+$/;
+const PARAM = /^:([A-Za-z_][A-Za-z0-9_]*)$/;
+
+export function serializeCookie(name: string, value: string, options: SetCookieOptions): string {
+  if (!COOKIE_NAME.test(name) || !COOKIE_VALUE.test(value)) throw new TypeError("cookie name or value is not a token");
+  if (options.httpOnly !== true) throw new TypeError("cookies must be HttpOnly");
+  const parts = [`${name}=${value}`, "Path=/", "HttpOnly", `SameSite=${options.sameSite ?? "Lax"}`];
+  if (options.secure) parts.push("Secure");
+  if (options.maxAgeSeconds !== undefined) parts.push(`Max-Age=${Math.trunc(options.maxAgeSeconds)}`);
+  return parts.join("; ");
+}
+
+/** The session cookie's name. Behind an https public origin it carries the __Host- prefix (L101). */
+export function studioCookieName(base: string, https: boolean): string {
+  return https ? `__Host-${base}` : base;
+}
+
+/** The check every response passes: a Set-Cookie without HttpOnly is refused before anything is written. */
+export function assertHttpOnly(cookies: readonly string[]): void {
+  for (const cookie of cookies) {
+    const attributes = cookie.split(";").slice(1).map((part) => part.trim().toLowerCase());
+    if (!attributes.includes("httponly")) throw new Error("Set-Cookie without HttpOnly refused");
+  }
+}
+
+/** Writes one response. The only place a status, headers and body reach the socket. */
+export function writeResponse(
+  res: ServerResponse,
+  status: number,
+  headers: Readonly<Record<string, string>>,
+  payload: string | Uint8Array,
+  cookies: readonly string[] = [],
+): void {
+  if (res.headersSent) throw new Error("response already sent");
+  const setCookies = [...cookies];
+  const explicit = headers["set-cookie"];
+  if (explicit !== undefined) setCookies.push(explicit);
+  assertHttpOnly(setCookies);
+  const merged: Record<string, string | string[]> = { ...headers };
+  if (setCookies.length > 0) merged["set-cookie"] = setCookies;
+  res.writeHead(status, merged);
+  res.end(payload);
+}
+
+export function sendJson(res: ServerResponse, status: number, value: unknown, headers: Readonly<Record<string, string>> = {}): void {
+  writeResponse(res, status, { ...JSON_HEADERS, ...headers }, JSON.stringify(value));
+}
+
+/** Reads at most `limit` bytes. Resolves null when the body is larger; the rest is drained so the client gets its answer. */
+export function readBounded(req: IncomingMessage, limit: number): Promise<Buffer | null> {
+  const { promise, resolve, reject } = Promise.withResolvers<Buffer | null>();
+  const chunks: Buffer[] = [];
+  let size = 0;
+  let settled = false;
+  req.on("data", (chunk: Buffer) => {
+    if (settled) return;
+    size += chunk.length;
+    if (size > limit) {
+      settled = true;
+      resolve(null);
+      return;
+    }
+    chunks.push(chunk);
+  });
+  req.on("end", () => {
+    if (settled) return;
+    settled = true;
+    resolve(Buffer.concat(chunks));
+  });
+  req.on("error", (error) => {
+    if (settled) return;
+    settled = true;
+    reject(error);
+  });
+  return promise;
+}
+
+export interface ContextInput {
+  readonly req: IncomingMessage;
+  readonly res: ServerResponse;
+  readonly url: URL;
+  readonly params: Readonly<Record<string, string>>;
+  readonly body: Buffer;
+  readonly deps: StudioServerDeps;
+}
+
+export function createContext(input: ContextInput): StudioContext {
+  const cookies: string[] = [];
+  return {
+    method: input.req.method ?? "GET",
+    url: input.url,
+    params: input.params,
+    headers: input.req.headers,
+    remoteAddress: input.req.socket.remoteAddress,
+    body: input.body,
+    deps: input.deps,
+    readJson() {
+      try {
+        return JSON.parse(input.body.toString("utf8")) as unknown;
+      } catch {
+        throw new HttpError(400, "invalid_json");
+      }
+    },
+    json(status, value, headers = {}) {
+      writeResponse(input.res, status, { ...JSON_HEADERS, ...headers }, JSON.stringify(value), cookies);
+    },
+    send(status, headers, payload) {
+      writeResponse(input.res, status, headers, payload, cookies);
+    },
+    setCookie(name, value, options) {
+      cookies.push(serializeCookie(name, value, options));
+    },
+    setSessionCookie(base, value, options = {}) {
+      const https = input.deps.config.https;
+      const cookieOptions: SetCookieOptions = {
+        httpOnly: true,
+        secure: https,
+        ...(options.sameSite === undefined ? {} : { sameSite: options.sameSite }),
+        ...(options.maxAgeSeconds === undefined ? {} : { maxAgeSeconds: options.maxAgeSeconds }),
+      };
+      cookies.push(serializeCookie(studioCookieName(base, https), value, cookieOptions));
+    },
+  };
+}
+
+type Segment = { readonly literal: string } | { readonly param: string };
+
+export interface CompiledRoute {
+  readonly route: StudioRoute;
+  readonly segments: readonly Segment[];
+}
+
+export type RouteMatch =
+  | { readonly kind: "route"; readonly route: StudioRoute; readonly params: Readonly<Record<string, string>> }
+  | { readonly kind: "method_not_allowed" }
+  | { readonly kind: "not_found" };
+
+export function compileRoutes(modules: readonly StudioRouteModule[]): readonly CompiledRoute[] {
+  const compiled: CompiledRoute[] = [];
+  const seen = new Set<string>();
+  for (const module of modules) {
+    for (const route of module) {
+      if (!route.path.startsWith("/")) throw new Error(`route path must start with /: ${route.path}`);
+      const key = `${route.method} ${route.path}`;
+      if (seen.has(key)) throw new Error(`duplicate route: ${key}`);
+      seen.add(key);
+      compiled.push({ route, segments: route.path === "/" ? [] : route.path.slice(1).split("/").map(segmentOf) });
+    }
+  }
+  return compiled;
+}
+
+function segmentOf(text: string): Segment {
+  const param = PARAM.exec(text);
+  if (param !== null) return { param: param[1] ?? "" };
+  if (text === "" || text.startsWith(":")) throw new Error(`invalid route segment: ${text}`);
+  return { literal: text };
+}
+
+export function matchRoute(compiled: readonly CompiledRoute[], method: string, pathname: string): RouteMatch {
+  const parts = pathname === "/" ? [] : pathname.slice(1).split("/");
+  let pathFound = false;
+  for (const candidate of compiled) {
+    const params = matchSegments(candidate.segments, parts);
+    if (params === undefined) continue;
+    pathFound = true;
+    if (candidate.route.method === method) return { kind: "route", route: candidate.route, params };
+  }
+  return pathFound ? { kind: "method_not_allowed" } : { kind: "not_found" };
+}
+
+function matchSegments(segments: readonly Segment[], parts: readonly string[]): Record<string, string> | undefined {
+  if (segments.length !== parts.length) return undefined;
+  const params: Record<string, string> = {};
+  for (let index = 0; index < segments.length; index++) {
+    const segment = segments[index];
+    const part = parts[index];
+    if (segment === undefined || part === undefined) return undefined;
+    if ("literal" in segment) {
+      if (segment.literal !== part) return undefined;
+      continue;
+    }
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(part);
+    } catch {
+      return undefined;
+    }
+    if (decoded === "") return undefined;
+    params[segment.param] = decoded;
+  }
+  return params;
+}
+
+/** The paths that take an agent's bearer token: the MCP endpoint and the OAuth and discovery routes. Every other route is a browser route and refuses any Authorization header (L88). */
+export function agentBearerAllowed(pathname: string): boolean {
+  return pathname === "/mcp" || pathname.startsWith("/oauth/") || pathname.startsWith("/.well-known/");
+}
+
+/**
+ * Routes one request. The body is bounded before the handler runs, so a refused body never reaches a route. An
+ * unknown path is answered before any body is read, and nothing it does can write.
+ */
+export async function dispatchRequest(req: IncomingMessage, res: ServerResponse, deps: StudioServerDeps, compiled: readonly CompiledRoute[]): Promise<void> {
+  const method = req.method ?? "GET";
+  const url = new URL(req.url ?? "/", "http://studio.invalid");
+  const match = matchRoute(compiled, method, url.pathname);
+  if (match.kind === "not_found") {
+    sendJson(res, 404, { error: "not_found" });
+    return;
+  }
+  if (match.kind === "method_not_allowed") {
+    sendJson(res, 405, { error: "method_not_allowed" });
+    return;
+  }
+  if (req.headers.authorization !== undefined && !agentBearerAllowed(url.pathname)) {
+    sendJson(res, match.route.bearerRefusalStatus ?? 403, { error: "bearer_refused" });
+    return;
+  }
+  let body: Buffer = EMPTY_BODY;
+  if (BODY_METHODS[method] === true) {
+    const bounded = await readBounded(req, match.route.bodyLimit ?? JSON_BODY_LIMIT);
+    if (bounded === null) {
+      res.setHeader("connection", "close");
+      sendJson(res, 413, { error: "payload_too_large" });
+      return;
+    }
+    body = bounded;
+  }
+  const ctx = createContext({ req, res, url, params: match.params, body, deps });
+  try {
+    await match.route.handle(ctx);
+  } catch (error) {
+    if (!res.headersSent) {
+      if (error instanceof HttpError) sendJson(res, error.status, { error: error.code });
+      else sendJson(res, 500, { error: "internal_error" });
+    }
+    return;
+  }
+  if (!res.headersSent) sendJson(res, 500, { error: "no_response" });
+}

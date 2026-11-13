@@ -1,0 +1,114 @@
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { createIsProvenFromRegistry, loadControlsRegistry, type IsProvenPredicate } from "../../../packages/core/src/measurability.ts";
+import type { StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/front-door.ts";
+import type { StudioServerDeps } from "./deps.ts";
+import { CONTENT_SECURITY_POLICY, compileRoutes, dispatchRequest, matchRoute, sendJson, type CompiledRoute, type StudioRouteModule } from "./http.ts";
+import { authRoutes } from "./routes/auth.ts";
+import { passkeyRoutes } from "./routes/passkeys.ts";
+import { keysRoutes } from "./routes/keys.ts";
+import { limitsRoutes } from "./routes/limits.ts";
+import { studioRoutes } from "./routes/studio.ts";
+import { oauthRoutes } from "./routes/oauth.ts";
+import { mcpRoutes } from "./mcp.ts";
+import { operatorProofRoutes } from "./operator-proof.ts";
+import { browserSessionOf } from "./session.ts";
+import { studioChangeInterpreterOf } from "./interpreter.ts";
+import { createStudioPlanAssessmentAdapter } from "./plan-assessment-adapter.ts";
+import { STUDIO_GATE_RELEASE } from "../../../packages/pipeline/src/hosted/studio/release-data.ts";
+
+const healthRoutes: StudioRouteModule = [
+  { method: "GET", path: "/healthz", handle: (ctx) => ctx.json(200, { status: "ok" }) },
+];
+
+/** The lease and skew the studio controller reads (front-door.ts). M1 carries them and does not use them. */
+const LEASE_MS = 30_000;
+const MAX_CLOCK_SKEW_MS = 1_000;
+
+/**
+ * The studio runtime one server is built over (front-door.ts). The measurability registry loads on first use, so a start
+ * that never asks a gate reads no file (L101).
+ */
+export function studioRuntimeOf(deps: StudioServerDeps): StudioRuntime {
+  let predicate: IsProvenPredicate | undefined;
+  return {
+    db: deps.db,
+    clock: () => deps.clock.now(),
+    leaseMs: LEASE_MS,
+    maxClockSkewMs: MAX_CLOCK_SKEW_MS,
+    isProven: (gate, kind, medium) => {
+      predicate ??= createIsProvenFromRegistry(loadControlsRegistry());
+      return predicate(gate, kind, medium);
+    },
+    interpreter: studioChangeInterpreterOf(deps, { maxClockSkewMs: MAX_CLOCK_SKEW_MS }),
+  };
+}
+
+/**
+ * A route an extra module names replaces the production route with the same method and path. Production passes no extra
+ * module, so only a test or a probe can replace one (the passkey tests supply their own session).
+ */
+function withoutReplaced(modules: readonly StudioRouteModule[], replacements: readonly StudioRouteModule[]): readonly StudioRouteModule[] {
+  const replaced = new Set(replacements.flatMap((module) => module.map((route) => `${route.method} ${route.path}`)));
+  return modules.map((module) => module.filter((route) => !replaced.has(`${route.method} ${route.path}`)));
+}
+
+export type StudioRequestListener = (req: IncomingMessage, res: ServerResponse) => void;
+
+/**
+ * Builds the request listener. The production table is health, sign-in, passkeys and the studio routes; each reads the
+ * session through browserSessionOf, so an account comes from the session and never from the request.
+ */
+export function createStudioRequestListener(deps: StudioServerDeps, extraModules: readonly StudioRouteModule[] = [], shellModules: readonly StudioRouteModule[] = []): StudioRequestListener {
+  const runtime = studioRuntimeOf(deps);
+  const clock = () => deps.clock.now();
+  // The connected agent's assessment completes through the engine, then the loop runs once more (L87).
+  const planAssessment =
+    deps.planAssessment ??
+    createStudioPlanAssessmentAdapter({
+      db: deps.db,
+      leaseMs: LEASE_MS,
+      maxClockSkewMs: MAX_CLOCK_SKEW_MS,
+      clock,
+      release: STUDIO_GATE_RELEASE,
+      loop: { isProven: runtime.isProven, release: STUDIO_GATE_RELEASE, clock, leaseMs: LEASE_MS, maxClockSkewMs: MAX_CLOCK_SKEW_MS },
+    });
+  const production: readonly StudioRouteModule[] = [
+    healthRoutes,
+    authRoutes,
+    passkeyRoutes(browserSessionOf),
+    keysRoutes(browserSessionOf),
+    limitsRoutes(browserSessionOf),
+    studioRoutes(runtime),
+    oauthRoutes,
+    mcpRoutes(planAssessment),
+    operatorProofRoutes(deps.proof),
+  ];
+  const compiled = compileRoutes([...withoutReplaced(production, extraModules), ...extraModules]);
+  const shells = compileRoutes(shellModules);
+  return (req, res) => {
+    res.setHeader("content-security-policy", CONTENT_SECURITY_POLICY);
+    res.setHeader("x-content-type-options", "nosniff");
+    res.setHeader("referrer-policy", "no-referrer");
+    res.setHeader("x-studio-revision", deps.config.sourceRevision);
+    dispatchRequest(req, res, deps, isShellNavigation(req, shells) ? shells : compiled).catch(() => {
+      if (res.headersSent) {
+        res.end();
+        return;
+      }
+      sendJson(res, 500, { error: "internal_error" });
+    });
+  };
+}
+
+/** A page load (text/html) of a screen path a shell answers. Every other request, API reads included, keeps the production table. */
+function isShellNavigation(req: IncomingMessage, shells: readonly CompiledRoute[]): boolean {
+  if (req.method !== "GET" || !String(req.headers.accept ?? "").includes("text/html")) return false;
+  return matchRoute(shells, "GET", new URL(req.url ?? "/", "http://localhost").pathname).kind === "route";
+}
+
+/** The studio HTTP server. The caller listens; this never binds an address. */
+export function createStudioServer(deps: StudioServerDeps, extraModules: readonly StudioRouteModule[] = [], shellModules: readonly StudioRouteModule[] = []): Server {
+  const server = createServer();
+  server.on("request", createStudioRequestListener(deps, extraModules, shellModules));
+  return server;
+}

@@ -225,10 +225,10 @@ function capable(entry: CatalogEntry): boolean {
   return start !== undefined && "value" in start && start.value === true && video !== undefined && "value" in video && video.value === true;
 }
 
-/** True when the entry's sourced duration maximum admits the seconds given, or when no duration is sourced (unknown is not excluded). */
-function durationUnknownOrAbove(entry: CatalogEntry, seconds: number): boolean {
+/** True when the entry's sourced duration admits the seconds given, minimum and maximum, or when no duration is sourced (unknown is not excluded). */
+function durationUnknownOrFits(entry: CatalogEntry, seconds: number): boolean {
   const duration = entry.limits.durationSeconds;
-  return !("value" in duration) || duration.value.max >= seconds;
+  return !("value" in duration) || (duration.value.min <= seconds && duration.value.max >= seconds);
 }
 
 describe("candidate selection on the real catalog (shot-video, start frame required)", () => {
@@ -304,7 +304,7 @@ describe("candidate selection on the real catalog (shot-video, start frame requi
 });
 
 describe("the commercial mark, the cap, the routes, the prohibition and the still class", () => {
-  const entries = loadProviderCatalog().forClass("shot-video").filter((item) => capable(item) && durationUnknownOrAbove(item, 3.5));
+  const entries = loadProviderCatalog().forClass("shot-video").filter((item) => capable(item) && durationUnknownOrFits(item, GENERATED.requirements.durationSeconds));
   const unknownLicence = entries.map((item) => ({ ...item, licence: { ...item.licence, commercialUse: { unknown: true as const } } }));
 
   test("a commercial production over candidates of unknown licence is held route_unavailable, every candidate licence_unknown", () => {
@@ -556,8 +556,8 @@ describe("admission through the operation repository", () => {
     const r = await rig(state);
     const run = await enqueue(r, "action-1", 0, takePayload(digestOf(state, `take/${SHOT}/1`)));
     const prepared = await prepareOf(r, run);
-    const sent = r.requests[r.requests.length - 1] as { startFrame: StudioStartFrame };
-    expect(sent.startFrame).toEqual({ artifactId: `shot-still/${SHOT}/1`, digest: "sha256:approved" });
+    const sent = (r.requests as Array<{ provider: string; model: string; startFrame: StudioStartFrame }>).find((item) => item.provider === prepared.chosen.provider && item.model === prepared.chosen.model);
+    expect(sent?.startFrame).toEqual({ artifactId: `shot-still/${SHOT}/1`, digest: "sha256:approved" });
     expect(operationInputDigest(sent as unknown as Json)).toBe(prepared.requestDigest);
     const begun = await r.operations.beginOperation({ productionId: "film", expectedRevision: run.expectedRevision, lease: run.lease, logicalStepId: `shot/${SHOT}/take/1`, inputBindingDigest: prepared.requestDigest });
     expect(begun.operation).toMatchObject({ admissionOrdinal: 0, stationId: "takes", requestDigest: prepared.requestDigest, parentActionId: "action-1" });

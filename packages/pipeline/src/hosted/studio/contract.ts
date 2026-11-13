@@ -1,22 +1,27 @@
-import { createHash } from "node:crypto";
+import { createHash, type KeyLike } from "node:crypto";
 import type { ProductionPlanShotV3, ProductionPlanV3 } from "../../../../core/src/production-plan-v3.ts";
-import type { ArtifactType, AspectRatio, AudioMode, EngineGate, EngineStation, HumanStage, OperationClass, UnitKind } from "../../../../core/src/studio/common.ts";
+import type { ArtifactRef, ArtifactType, AspectRatio, AudioMode, EngineGate, EngineStation, HumanStage, OperationClass, Principal, UnitKind } from "../../../../core/src/studio/common.ts";
 import type { StudioPolicySnapshot } from "../../../../core/src/studio/policy.ts";
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
 import type { BacklotRunState } from "../../run.ts";
-import { hostedProductionPath, type AccountId, type Json } from "../production-state.ts";
+import { hostedProductionPath, type AccountId, type Json, type StateDatabase } from "../production-state.ts";
 import type { HistoryHead } from "../state-history.ts";
 import { canonicalStateJson, type JsonValueRef, type StateScope } from "../state-values.ts";
 import type { WorkflowBinding, WorkflowEvidence } from "../workflow-graph.ts";
 import type { SelectionQuote } from "../../../../core/src/provider-selection.ts";
+import type { SpendHoldReason } from "../../../../core/src/provider-vocabulary.ts";
 import type { ModelRef } from "../../../../core/src/provider-vocabulary.ts";
-import type { OperationTransport } from "../operation-state.ts";
+import type { OperationTransport, ProviderOperation } from "../operation-state.ts";
+import type { IsProvenPredicate } from "../../../../core/src/measurability.ts";
+import type { ChangeProposal, ChangeRefusal, ChangeRequest } from "../../../../core/src/studio/change-proposal.ts";
 import {
   STUDIO_ADMISSION,
   STUDIO_ARTIFACT_INDEX_FORMAT,
   STUDIO_GATE_ACTION_FORMAT,
   STUDIO_GENERATE_ACTION_FORMAT,
   STUDIO_HEAD_FORMAT,
+  STUDIO_PROPOSAL_DECISION_FORMAT,
+  STUDIO_PROPOSAL_FORMAT,
   STUDIO_RUN_FORMAT,
   STUDIO_STATE_FORMAT,
 } from "./kind.ts";
@@ -75,6 +80,30 @@ export type StudioGateOutcome = {
   readonly evidenceId: string;
   readonly instrumentAvailable: boolean;
   readonly detail: string;
+  /** The instrument checks behind the result, shown on screen and stored in the action result (L50). Absent when no instrument ran. */
+  readonly checks?: readonly StudioInstrumentCheck[];
+  /** The instruments the graph does not require for this production's form, each listed and never counted as passed (L84). */
+  readonly notRequired?: readonly { readonly instrument: string; readonly form: string }[];
+  /** Who made the assessment when it is not an instrument: a connected agent on behalf of an account (L87). */
+  readonly actor?: Principal;
+};
+
+/** The outcome of one instrument check. `held` means the check could not decide: its reasons say why. */
+export type StudioInstrumentOutcome = "pass" | "fail" | "held";
+
+/** One check an instrument ran for a gate node: what it checked, what it found and the reason codes it produced. */
+export type StudioInstrumentCheck = {
+  readonly instrument: string;
+  readonly check: string;
+  readonly result: StudioInstrumentOutcome;
+  readonly reasons: readonly string[];
+};
+
+/** What one instrument reports: its overall result and every check it ran. */
+export type StudioInstrumentResult = {
+  readonly instrument: string;
+  readonly result: StudioInstrumentOutcome;
+  readonly checks: readonly StudioInstrumentCheck[];
 };
 
 /** The current revision of one artifact, as the binding reads it. `content` is null for media. */
@@ -120,6 +149,8 @@ export interface StudioBindingState {
   readonly shotContracts: ReadonlyMap<string, StudioCompiledShotContract | { readonly unavailable: string }>;
   /** The qualified selectors (`@approved`, `@accepted`, `@locked`) resolved per unit. Absent: every qualifier is unavailable. */
   readonly qualified?: StudioQualifiedTable;
+  /** The series the production's own `series-state` names, with its artifacts, or null when the production has no episode state (L95). Absent: no series resolves. */
+  readonly series?: { readonly seriesId: string; readonly artifacts: ReadonlyMap<string, StudioArtifactSnapshot> } | null;
 }
 
 /** A unit the studio runs: its kind, id and the parameters its selectors substitute. */
@@ -242,20 +273,80 @@ export type StudioGenerationRequest = {
 /** A transport prepared for one request: the wire request the adapter will send, and the handle its send needs. */
 export type StudioPreparedTransport = { readonly transport: OperationTransport; readonly handle: unknown };
 
-/** The outcome of sending one prepared transport. The job id is null until the provider accepts the request. */
+/** The outcome of sending one prepared transport. A synchronous route returns bytes or a failure, and its job id is null until the provider accepts the request. An asynchronous submit returns its job id as `pending` and is polled by it (L46). */
 export type StudioSendResult =
   | { readonly providerJobId: string | null; readonly result: { readonly bytes: Uint8Array; readonly mediaType: string } }
-  | { readonly providerJobId: string | null; readonly failed: string };
+  | { readonly providerJobId: string | null; readonly failed: string }
+  | { readonly providerJobId: string; readonly pending: true };
 
-/** Prepares and sends one generation through a provider. The process injects it; the engine never imports a provider. */
-export interface StudioMediaTransport {
-  prepare(request: StudioGenerationRequest): Promise<StudioPreparedTransport>;
-  send(prepared: StudioPreparedTransport): Promise<StudioSendResult>;
+/** A provider's HTTP response, kept as poll or completion evidence for settlement (L46, L51). */
+export interface StudioProviderResponse {
+  readonly httpStatus: number;
+  readonly responseBytes: Uint8Array;
 }
 
-/** Prices one candidate model for one request. The process injects it. */
+/** One read of an acknowledged job: still running, finished with its media, or failed by the vendor with the response that said so. */
+export type StudioPollResult =
+  | { readonly state: "pending" }
+  | { readonly state: "result"; readonly bytes: Uint8Array; readonly mediaType: string; readonly evidence: StudioProviderResponse | null }
+  | { readonly state: "failed"; readonly reason: string; readonly evidence: StudioProviderResponse | null };
+
+/** What a send or poll needs beyond its prepared request: the operation, its credential and the download broker (L48). */
+export interface StudioSendContext {
+  readonly operation: {
+    readonly id: string;
+    readonly provider: string;
+    readonly model: string;
+    readonly credentialRevision: number;
+    readonly endpointId: string;
+    readonly providerJobId: string | null;
+  };
+  readonly accountId?: string;
+  readonly apiKey: string;
+  downloadMedia(endpointId: string, url: string): Promise<{ readonly bytes: Uint8Array; readonly mediaType: string }>;
+}
+
+/** Prepares and sends one generation through a provider. The process injects it; the engine never imports a provider. `send` makes one paid request (the submit); `poll` makes one read of an acknowledged job. */
+export interface StudioMediaTransport {
+  prepare(request: StudioGenerationRequest): Promise<StudioPreparedTransport>;
+  send(prepared: StudioPreparedTransport, context?: StudioSendContext): Promise<StudioSendResult>;
+  poll?(context: StudioSendContext & { readonly providerJobId: string }): Promise<StudioPollResult>;
+}
+
+/** Prices one candidate model for one request. The process injects it. A studio admission prepares the request first (L45) and passes `prepared` and `authorize`; `productionId` and `actionId` bind a provider quote's evidence (L44). The returned `ref` is the source's record: a tariff digest or a quote-evidence id. */
 export interface StudioQuoteSource {
-  quote(input: { readonly accountId: string; readonly candidate: ModelRef; readonly operationClass: OperationClass; readonly request: StudioGenerationRequest }): Promise<SelectionQuote | null>;
+  quote(input: {
+    readonly accountId: string;
+    readonly productionId: string;
+    readonly actionId: string;
+    readonly candidate: ModelRef;
+    readonly operationClass: OperationClass;
+    readonly request: StudioGenerationRequest;
+    readonly prepared: StudioPreparedTransport;
+    authorize(transport: OperationTransport): Promise<void>;
+  }): Promise<SelectionQuote | null>;
+}
+
+/** Why a credential is read outside an operation: a probe of the key itself, or a quote read under a held claim (E-L52). */
+export type StudioCredentialPurpose =
+  | { readonly kind: "probe" }
+  | { readonly kind: "quote"; readonly claim: { readonly state: "held"; readonly provider: string; readonly credentialRevision: number } };
+
+/** The process's credential readers (L48, L53): the credential a dispatched operation uses, and the credential a read uses at one revision for a stated purpose. */
+export interface StudioCredentials {
+  forOperation(operation: ProviderOperation): Promise<string | null>;
+  forRead(provider: string, credentialRevision: number, purpose: StudioCredentialPurpose): Promise<string | null>;
+}
+
+/** The pricing trust a studio admission verifies tariffs and quote evidence with (L43, L44). `quoteMaxAgeMs` is server configuration with no default in code: null means no provider quote is current at dispatch. */
+export interface StudioPricing {
+  readonly trustedTariffKeys: Readonly<Record<string, KeyLike>>;
+  readonly quoteMaxAgeMs: number | null;
+}
+
+/** Whether a person owns an account. Only an owner writes off, clears a breach or raises a limit (L54). */
+export interface StudioAccountAuthority {
+  isAccountOwner(accountId: string, actor: Principal): Promise<boolean>;
 }
 
 /** Renders a composite still or a transform from the plan's shot. The process injects it. */
@@ -376,4 +467,78 @@ export function studioReviewChallengePath(accountId: AccountId, productionId: st
 
 export function studioReviewConsumedPath(accountId: AccountId, productionId: string, challengeId: string): string {
   return `${studioReviewChallengePath(accountId, productionId, challengeId)}/consumed/current`;
+}
+
+/** The change proposal record at `<production>/proposals/<base64url(proposalId)>`. Created once, with the request. */
+export type StudioProposalRecord = {
+  readonly format: typeof STUDIO_PROPOSAL_FORMAT;
+  readonly request: ChangeRequest;
+  readonly proposal: ChangeProposal;
+  readonly context: {
+    readonly items: readonly { readonly kind: string; readonly id: string; readonly digest: string }[];
+    readonly digest: string;
+  };
+  readonly validation: { readonly ok: true } | { readonly ok: false; readonly refusal: ChangeRefusal };
+  readonly createdAt: string;
+  /** The operations that interpreted the request: the cost shown is read from them, never stored here (L82). Empty for a fixture or a connected agent. */
+  readonly operationIds: readonly string[];
+};
+
+/** The person who makes a request or a decision. Agents and systems never decide. */
+export type StudioPerson = Extract<Principal, { readonly kind: "person" }>;
+
+type StudioProposalDecisionBase = {
+  readonly format: typeof STUDIO_PROPOSAL_DECISION_FORMAT;
+  readonly actor: StudioPerson;
+  readonly at: string;
+  readonly reason?: string;
+};
+
+/** The decision on a proposal at `<production>/proposals/<base64url(proposalId)>/decision/current`. Created once. */
+export type StudioProposalDecision =
+  | (StudioProposalDecisionBase & { readonly outcome: "accepted"; readonly revision: ArtifactRef })
+  | (StudioProposalDecisionBase & { readonly outcome: "rejected" });
+
+/** One item the interpreter's context holds: its kind, id, digest and the bound content, which is never persisted. */
+export type StudioChangeContextItem = { readonly kind: string; readonly id: string; readonly digest: string; readonly value: Json };
+
+/** The context an interpreter saw. Its manifest and digest are kept; its content is not (L59). */
+export type StudioChangeContext = { readonly items: readonly StudioChangeContextItem[]; readonly digest: string };
+
+/** What an interpretation returns: a typed proposal that has cost the operations it names, or a hold with nothing reserved and nothing sent (L80, L82). `proposal` is validated by the front door, never trusted. */
+export type StudioInterpretation =
+  | { readonly kind: "proposal"; readonly proposal: unknown; readonly operationIds: readonly string[] }
+  | { readonly kind: "held"; readonly reason: SpendHoldReason; readonly detail: string };
+
+/** Interprets one change request into a typed proposal. The process injects it. A hosted interpreter admits an operation under a `studio.interpret` action (L78); a connected agent proposes through MCP and never reaches this port. */
+export interface StudioChangeInterpreter {
+  id: string;
+  contextLimitBytes: number;
+  interpret(input: {
+    readonly address: { readonly accountId: string; readonly productionId: string };
+    readonly stationId: string;
+    readonly person: StudioPerson;
+    readonly request: ChangeRequest;
+    readonly context: StudioChangeContext;
+  }): Promise<StudioInterpretation>;
+}
+
+/** What the front door is built over. `interpreter` null means Change is unavailable for the account. */
+export interface StudioRuntime {
+  db: StateDatabase;
+  clock?: () => number;
+  leaseMs: number;
+  maxClockSkewMs: number;
+  /** Built once from the controls registry. */
+  isProven: IsProvenPredicate;
+  /** Null means Change is unavailable for this account. */
+  interpreter: StudioChangeInterpreter | null;
+}
+
+export function studioProposalPath(accountId: AccountId, productionId: string, proposalId: string): string {
+  return `${hostedProductionPath(accountId, productionId)}/proposals/${base64url(proposalId)}`;
+}
+
+export function studioProposalDecisionPath(accountId: AccountId, productionId: string, proposalId: string): string {
+  return `${studioProposalPath(accountId, productionId, proposalId)}/decision/current`;
 }

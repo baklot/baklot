@@ -321,6 +321,37 @@ function workflowUnits(run: BacklotRunState, state: StudioBindingState, stale: R
 }
 
 /**
+ * The run a gate view reads, with a read-time status for each human-only gate that a person has decided (L98). A gate whose
+ * policy lists exactly the human authority, and that the run holds no entry for, reads `pass` with "Human decisions
+ * recorded" once a human evidence record names its station, unit and gate. The run value is not changed and nothing is
+ * written. The entry is not the verdict: the human path of the shared evaluator decides it, so an approval passes on the live
+ * binding, a reject reads failed, and a decision on an older binding reads stale. Outbox-v2 writes the same entry at wake
+ * (controller-wake-v2.ts:41). A gate that also lists an instrument gets no entry here: its instrument runs it.
+ */
+export function withHumanGateRunStatus(run: BacklotRunState, policies: readonly GatePolicy[], humanEvidence: readonly WorkflowEvidence[]): BacklotRunState {
+ const humanOnly = policies.filter((policy) => policy.authorities.length === 1 && policy.authorities[0] === "human");
+ const decided = new Set(humanEvidence.map((item) => `${item.station}\0${item.unitId}\0${item.gate}`));
+ if (humanOnly.length === 0 || decided.size === 0) return run;
+ let changed = false;
+ const stations = run.stations.map((station) => ({
+  ...station,
+  units: station.units.map((unit) => {
+   const ref = studioUnitOf(unit.id);
+   if (ref === null) return unit;
+   const gates = humanOnly
+    .filter((policy) => policy.station === station.slug && policy.unitKind === ref.kind && unit.requiredGates.includes(policy.gate)
+     && !Object.hasOwn(unit.gates, policy.gate) && decided.has(`${station.slug}\0${unit.id}\0${policy.gate}`))
+    .map((policy) => policy.gate);
+   if (gates.length === 0) return unit;
+   changed = true;
+   const entries = Object.fromEntries(gates.map((gate) => [gate, { status: "pass" as const, detail: "Human decisions recorded" }]));
+   return { ...unit, gates: { ...unit.gates, ...entries } };
+  }),
+ }));
+ return changed ? { ...run, stations } : run;
+}
+
+/**
  * Evaluates a studio production (L19, L20). Pure. The result holds the qualified table, every unit's bindings, unavailable
  * reasons and waits, and the graph view the shared evaluator gives over the run and the given human authority and evidence.
  *
@@ -331,6 +362,8 @@ function workflowUnits(run: BacklotRunState, state: StudioBindingState, stale: R
 export function evaluateStudio(input: EvaluateStudioInput): StudioEvaluation {
  const { state, policy, pipeline, productionId, human } = input;
  const run = input.run.run;
+ const gatePolicies = studioUnitPolicies(policy);
+ const graphRun = withHumanGateRunStatus(run, gatePolicies, human.evidence);
  const shots = unitRefsOf(run).filter((ref) => ref.kind === "shot").map((ref) => ref.id);
  const stale = new Map<string, string>();
  const approved = new Map<string, StudioQualifiedEntry>();
@@ -342,10 +375,10 @@ export function evaluateStudio(input: EvaluateStudioInput): StudioEvaluation {
   const graphInput: WorkflowGraphInput = {
    productionId,
    pipeline,
-   run,
+   run: graphRun,
    units,
    evidence: [...input.run.evidence, ...humanEvidenceAgainstLive({ ...state, qualified: table }, human.evidence)],
-   policies: studioUnitPolicies(policy),
+   policies: gatePolicies,
    humanAuthority: human.humanAuthority,
   };
   return evaluateWorkflowGraph(graphInput);

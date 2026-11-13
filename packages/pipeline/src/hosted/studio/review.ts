@@ -108,6 +108,8 @@ export interface StudioReviewChallengeRecord {
  readonly actor: Principal;
  readonly subjectKeys: readonly string[];
  readonly reason?: string;
+ /** The viewing digest a greenlight challenge was prepared on (N2). Record recomputes the view and refuses view_changed on a mismatch. */
+ readonly viewDigest?: string;
  readonly createdAt: string;
  readonly expiresAt: string;
 }
@@ -163,6 +165,8 @@ export interface StudioDecisionInput {
  readonly vector?: readonly StudioVectorItem[];
  /** The outcome of an escalation. */
  readonly outcome?: StudioReviewOutcome;
+ /** A greenlight's viewing digest, bound into the challenge id and stored with it (N2). Omitted for every other decision. */
+ readonly viewDigest?: string;
 }
 
 export interface PreparedStudioDecision {
@@ -483,8 +487,10 @@ export async function prepareStudioDecision(db: StateDatabase, address: StudioAd
      : { decision: targets[0]!.decision! };
   const single = input.vector === undefined && input.outcome === undefined ? input.decision?.reason : undefined;
   const createdAt = iso(now);
+  // A greenlight's viewing digest is part of the challenge it signs for: a different view is a different challenge (N2).
+  const viewBound = input.viewDigest === undefined ? {} : { viewDigest: input.viewDigest };
   // The id names the account and the production: the same review in another production has another challenge (L27).
-  const challengeId = `challenge-${hex({ accountId: address.accountId, productionId: address.productionId, version: number, actor: input.actor, payload: { ...signed, ...(single === undefined ? {} : { reason: single }) }, createdAt })}`;
+  const challengeId = `challenge-${hex({ accountId: address.accountId, productionId: address.productionId, version: number, actor: input.actor, payload: { ...signed, ...(single === undefined ? {} : { reason: single }), ...viewBound }, createdAt })}`;
   const challengeValue = {
    schemaVersion: 1,
    id: challengeId,
@@ -501,6 +507,7 @@ export async function prepareStudioDecision(db: StateDatabase, address: StudioAd
    actor: input.actor,
    subjectKeys: [...new Set(targets.map((target) => target.subjectKey))].sort(),
    ...(single === undefined ? {} : { reason: single }),
+   ...viewBound,
    createdAt,
    expiresAt: iso(now + STUDIO_CHALLENGE_LIFETIME_MS),
   };

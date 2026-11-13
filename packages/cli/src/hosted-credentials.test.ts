@@ -58,6 +58,10 @@ describe("hosted worker credential reader", () => {
   ["atlas.video", "atlasCloud"],
   ["openai.chat", "openai"],
   ["openai.vision", "openai"],
+  ["kie", "kie"],
+  ["atlasCloud", "atlasCloud"],
+  ["fal", "fal"],
+  ["elevenLabs", "elevenLabs"],
  ] as const)("retrieves only the reserved %s account credential", async (provider, vaultProvider) => {
   const records = new Map<string, CredentialRecord>();
   const repository: CredentialRepository = { read: async id => records.get(id), compareAndSet: async (id, revision, record) => { if ((records.get(id)?.revision ?? 0) !== revision) return false; records.set(id, record); return true; } };

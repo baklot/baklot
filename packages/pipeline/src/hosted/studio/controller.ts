@@ -29,6 +29,7 @@ import { prepareHistoryAppend, type HistoryHead } from "../state-history.ts";
 import { loadJsonValueByDigest, publishJsonValue, verifyPublishedJsonValueByDigest } from "../state-values.ts";
 import type { GatePolicy, UnitView, WorkflowBinding, WorkflowEvidence, WorkflowGraphView, WorkflowStatus } from "../workflow-graph.ts";
 import { loadStudioArtifacts, writeStudioArtifact } from "./artifact-store.ts";
+import { loadStudioSeriesLink } from "./series-store.ts";
 import { studioShotAttempts, type StudioShotAttempts } from "./attempts.ts";
 import { buildStudioBindingState } from "./binding-state.ts";
 import {
@@ -232,7 +233,8 @@ function hasGraphInputs(type: string): boolean {
 export async function loadStudioBindingState(db: StateDatabase, address: StudioAddress, release: StudioGateRelease | null = null): Promise<StudioBindingState> {
  const policy = await readStudioPolicy(db, address);
  const artifacts = await loadStudioArtifacts(db, address);
- return buildStudioBindingState({ productionId: address.productionId, artifacts, policy, release });
+ const series = await loadStudioSeriesLink(db, address.accountId, artifacts);
+ return buildStudioBindingState({ productionId: address.productionId, artifacts, policy, release, series });
 }
 
 function pointerOf(state: StudioBindingState): StudioPlanPointer | null {

@@ -10,6 +10,7 @@ import {
 import type { ImageGenerator, ImageRequest, ImageResult } from "./image.ts";
 import type { ProviderDescriptor } from "./registry.ts";
 import type { PreparedProviderRequest } from "./kie.ts";
+import { paidFetch } from "../../core/src/spend-authority.ts";
 
 /**
  * Registry ids carry the provider, so an Atlas-hosted model never shares a route with the
@@ -102,6 +103,31 @@ export interface AtlasImageResult {
   /** The prediction id Atlas issued for the submitted body. */
   readonly predictionId: string;
 }
+
+/** The account key for one hosted Atlas image call. It is supplied per call and never read from configuration or the keychain. */
+export interface AtlasHostedKey {
+  readonly apiKey: string;
+}
+
+/** A hosted poll also takes the trusted media broker, which fetches a finished image. A hosted output is never fetched directly. */
+export interface AtlasHostedPoll extends AtlasHostedKey {
+  readonly downloadMedia: (url: string) => Promise<{ readonly bytes: Uint8Array; readonly mediaType: string }>;
+}
+
+/** The provider's HTTP answer to one hosted call, kept as evidence for settlement. */
+export interface AtlasHttpEvidence {
+  readonly httpStatus: number;
+  readonly responseBytes: Uint8Array;
+}
+
+export type AtlasSubmitOutcome =
+  | { readonly kind: "accepted"; readonly predictionId: string; readonly evidence: AtlasHttpEvidence }
+  | { readonly kind: "refused"; readonly message: string; readonly evidence: AtlasHttpEvidence };
+
+export type AtlasPollOutcome =
+  | { readonly state: "pending"; readonly evidence: AtlasHttpEvidence }
+  | { readonly state: "result"; readonly bytes: Uint8Array; readonly mediaType: string; readonly evidence: AtlasHttpEvidence }
+  | { readonly state: "failed"; readonly reason: string; readonly evidence: AtlasHttpEvidence };
 
 /**
  * Text-to-image on Atlas Cloud. Every call is priced first through Atlas's calculate
@@ -206,4 +232,138 @@ export class AtlasImageGenerator implements ImageGenerator {
   async generate(request: ImageRequest): Promise<ImageResult> {
     return (await this.generatePrepared(this.prepare(request))).image;
   }
+
+  /**
+   * Hosted submit: one POST of the prepared body, byte for byte, under the caller's hosted authorization. It takes no quote,
+   * because the quote was taken at admission. The hosted authorization pins the admitted URL and body digest. A 4xx answer
+   * refuses the request and creates no prediction. Any other failure may have created one, so it throws and stays unknown.
+   */
+  async submitPrepared(prepared: PreparedAtlasImageRequest, call: AtlasHostedKey): Promise<AtlasSubmitOutcome> {
+    assertHostedKey(call.apiKey);
+    assertPreparedTransport(prepared);
+    const res = await paidFetch(
+      ATLAS_IMAGE_ENDPOINT,
+      prepared.url,
+      { method: prepared.method, headers: atlasHeaders(call.apiKey, true), body: prepared.body },
+      this.fetchFn,
+    );
+    const responseBytes = new Uint8Array(await res.arrayBuffer());
+    const text = new TextDecoder().decode(responseBytes);
+    const evidence: AtlasHttpEvidence = { httpStatus: res.status, responseBytes };
+    if (!res.ok) {
+      if (res.status >= 400 && res.status < 500) return { kind: "refused", message: envelopeError(res.status, text).message, evidence };
+      throw envelopeError(res.status, text);
+    }
+    const parsed = parseEnvelope(res.status, text);
+    const predictionId = parsed.data?.id ?? parsed.id;
+    if ((parsed.code !== undefined && parsed.code !== 200 && parsed.code !== "200") || !predictionId) {
+      throw new AtlasError(res.status, parsed.code ?? "SUBMIT_FAILED", parsed.msg ?? parsed.message ?? "Atlas submission failed", text);
+    }
+    assertPredictionId(predictionId);
+    return { kind: "accepted", predictionId, evidence };
+  }
+
+  /**
+   * Hosted poll: one GET of the prediction by its id, under the caller's hosted authorization. A finished image is fetched
+   * through the media broker. A transport error or a non-2xx answer throws, so nothing is inferred from it.
+   */
+  async pollPrediction(predictionId: string, call: AtlasHostedPoll): Promise<AtlasPollOutcome> {
+    assertHostedKey(call.apiKey);
+    assertPredictionId(predictionId);
+    const res = await paidFetch(
+      ATLAS_IMAGE_ENDPOINT,
+      `${this.client.baseUrl}/api/v1/model/prediction/${encodeURIComponent(predictionId)}`,
+      { headers: atlasHeaders(call.apiKey, false) },
+      this.fetchFn,
+    );
+    const responseBytes = new Uint8Array(await res.arrayBuffer());
+    const text = new TextDecoder().decode(responseBytes);
+    const evidence: AtlasHttpEvidence = { httpStatus: res.status, responseBytes };
+    if (!res.ok) throw envelopeError(res.status, text);
+    const parsed = parseEnvelope(res.status, text);
+    if (parsed.code !== undefined && parsed.code !== 200 && parsed.code !== "200") {
+      throw new AtlasError(res.status, parsed.code, parsed.msg ?? parsed.message ?? text, text);
+    }
+    const status = (parsed.data?.status ?? "").toLowerCase();
+    if (status === "completed" || status === "succeeded" || status === "success") {
+      const output = parsed.data?.outputs?.[0];
+      if (!output) {
+        return { state: "failed", reason: new AtlasError(200, "EMPTY_OUTPUTS", `Task ${predictionId} completed but returned no outputs`).message, evidence };
+      }
+      const media = await call.downloadMedia(output);
+      if (media.bytes.length === 0) {
+        return { state: "failed", reason: new AtlasError(200, "EMPTY_IMAGE", `Prediction ${predictionId} returned an empty image`).message, evidence };
+      }
+      return { state: "result", bytes: media.bytes, mediaType: media.mediaType, evidence };
+    }
+    if (status === "failed") {
+      const reason = parsed.data?.error ?? parsed.msg ?? parsed.message ?? "Atlas task failed";
+      return { state: "failed", reason: new AtlasError(200, "GENERATION_FAILED", reason).message, evidence };
+    }
+    return { state: "pending", evidence };
+  }
+}
+
+interface AtlasEnvelope {
+  readonly code?: number | string | undefined;
+  readonly msg?: string | undefined;
+  readonly message?: string | undefined;
+  readonly id?: string | undefined;
+  readonly data?: {
+    readonly id?: string | undefined;
+    readonly status?: string | undefined;
+    readonly outputs?: readonly string[] | null | undefined;
+    readonly error?: string | undefined;
+  } | undefined;
+}
+
+function assertHostedKey(apiKey: string): void {
+  if (typeof apiKey !== "string" || apiKey.trim() === "") {
+    throw new AtlasError(401, "ATLAS_CREDENTIAL_MISSING", "Atlas Cloud API key is required for a hosted call");
+  }
+}
+
+/** Endpoint and method only. The admitted URL and body digest are pinned by the hosted authorization, which refuses any other request before it is sent. */
+function assertPreparedTransport(prepared: PreparedAtlasImageRequest): void {
+  if (prepared.endpointId !== ATLAS_IMAGE_ENDPOINT || prepared.method !== "POST") {
+    throw new AtlasError(400, "INVALID_TRANSPORT", "Invalid Atlas image transport");
+  }
+}
+
+function assertPredictionId(predictionId: string): void {
+  if (!/^[A-Za-z0-9_-]+$/.test(predictionId)) {
+    throw new AtlasError(502, "INVALID_PREDICTION_ID", "Atlas returned an invalid prediction ID");
+  }
+}
+
+function atlasHeaders(apiKey: string, json: boolean): Record<string, string> {
+  const headers: Record<string, string> = { Authorization: `Bearer ${apiKey}`, "User-Agent": "backlot" };
+  if (json) headers["Content-Type"] = "application/json";
+  return headers;
+}
+
+function parseEnvelope(status: number, text: string): AtlasEnvelope {
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    throw new AtlasError(status, "INVALID_JSON", `Atlas returned invalid JSON: ${text}`, text);
+  }
+  if (typeof value !== "object" || value === null) {
+    throw new AtlasError(status, "INVALID_JSON", `Atlas returned a non-object body: ${text}`, text);
+  }
+  return value as AtlasEnvelope;
+}
+
+/** The error an Atlas answer with a non-2xx status names, in the same words the client uses. */
+function envelopeError(status: number, text: string): AtlasError {
+  let parsed: Record<string, unknown> | undefined;
+  try {
+    parsed = JSON.parse(text) as Record<string, unknown>;
+  } catch {
+    parsed = undefined;
+  }
+  const code = (parsed?.code as number | string | undefined) ?? status;
+  const msg = (parsed?.msg as string | undefined) ?? (parsed?.message as string | undefined) ?? text;
+  return new AtlasError(status, code, msg, text);
 }

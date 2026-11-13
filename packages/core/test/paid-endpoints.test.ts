@@ -47,8 +47,9 @@ export function walkFiles(dir: string, out: string[] = []): string[] {
   return out;
 }
 
-/** The one generated module that Rule (a) exempts, by exact repository path. It is data: vendor URLs as source facts. */
+/** Generated data modules exempted when they hold no call, construction or tagged template: vendor facts and captures only. */
 export const CATALOG_DATA_MODULE = "packages/pipeline/src/hosted/provider-catalog-data.ts";
+export const TEXT_MODEL_SOURCE_MODULE = "packages/providers/src/text-model-source.ts";
 const WIRE_FAKE_DIR = "packages/providers/test/wire-fakes/";
 const WIRE_FAKE_CALLEES: Record<string, true> = { fetch: true, fetchFn: true, fetchImpl: true, paidFetch: true, openAIResponsesInputCount: true };
 const WIRE_FAKE_GLOBALS: Record<string, true> = { XMLHttpRequest: true, WebSocket: true, paidFetch: true };
@@ -89,8 +90,7 @@ export function isWireFakeWithoutNetwork(rel: string, source: ts.SourceFile): bo
  * The generated data module is exempt by exact path, and only while it holds no call, construction or tagged template.
  * The generator emits JSON.stringify output and nothing else, so no call form is allowed; Object.freeze would be refused.
  */
-export function isCatalogDataWithoutCalls(rel: string, source: ts.SourceFile): boolean {
-  if (rel !== CATALOG_DATA_MODULE) return false;
+function hasNoCalls(source: ts.SourceFile): boolean {
   let callLike = false;
   const visit = (node: ts.Node): void => {
     if (ts.isCallExpression(node) || ts.isNewExpression(node) || ts.isTaggedTemplateExpression(node)) callLike = true;
@@ -100,11 +100,19 @@ export function isCatalogDataWithoutCalls(rel: string, source: ts.SourceFile): b
   return !callLike;
 }
 
+export function isCatalogDataWithoutCalls(rel: string, source: ts.SourceFile): boolean {
+  return rel === CATALOG_DATA_MODULE && hasNoCalls(source);
+}
+
+export function isTextModelSourceWithoutCalls(rel: string, source: ts.SourceFile): boolean {
+  return rel === TEXT_MODEL_SOURCE_MODULE && hasNoCalls(source);
+}
+
 /** Rule (a) for one file's text, named by its repository-relative path. */
 export function ruleAViolationsIn(rel: string, content: string, paidHosts: readonly string[]): Array<{ file: string; host: string }> {
   if (content.includes("paidFetch") || content.includes("openAIResponsesInputCount")) return [];
   const source = ts.createSourceFile(rel, content, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-  if (isWireFakeWithoutNetwork(rel, source) || isCatalogDataWithoutCalls(rel, source)) return [];
+  if (isWireFakeWithoutNetwork(rel, source) || isCatalogDataWithoutCalls(rel, source) || isTextModelSourceWithoutCalls(rel, source)) return [];
   const violations: Array<{ file: string; host: string }> = [];
   for (const host of paidHosts) {
     let unsafe = false;
@@ -177,17 +185,24 @@ export function scanRuleB(files: readonly string[], paidHosts: readonly string[]
   return violations;
 }
 
+export function ruleCViolationsIn(rel: string, content: string, allowedHosts: ReadonlySet<string>): Array<{ file: string; host: string }> {
+  const source = ts.createSourceFile(rel, content, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  if (isTextModelSourceWithoutCalls(rel, source)) return [];
+  const violations: Array<{ file: string; host: string }> = [];
+  const matches = content.matchAll(/https:\/\/([a-zA-Z0-9.-]+)/g);
+  for (const m of matches) {
+    const host = m[1];
+    if (host && !allowedHosts.has(host)) {
+      violations.push({ file: rel, host });
+    }
+  }
+  return violations;
+}
+
 export function scanRuleC(files: readonly string[], allowedHosts: ReadonlySet<string>): Array<{ file: string; host: string }> {
   const violations: Array<{ file: string; host: string }> = [];
   for (const f of files) {
-    const content = fs.readFileSync(f, "utf8");
-    const matches = content.matchAll(/https:\/\/([a-zA-Z0-9.-]+)/g);
-    for (const m of matches) {
-      const host = m[1];
-      if (host && !allowedHosts.has(host)) {
-        violations.push({ file: path.relative(repoRoot, f), host });
-      }
-    }
+    violations.push(...ruleCViolationsIn(path.relative(repoRoot, f), fs.readFileSync(f, "utf8"), allowedHosts));
   }
   return violations;
 }
@@ -639,6 +654,20 @@ describe("Paid Endpoints and Static Spend Authority Scan", () => {
       expect(ruleAViolationsIn(CATALOG_DATA_MODULE, `${data}export const when = new Date();\n`, hosts)).toHaveLength(1);
       expect(ruleAViolationsIn("packages/pipeline/src/hosted/provider-catalog-data-copy.ts", data, hosts)).toHaveLength(1);
       expect(ruleAViolationsIn("packages/pipeline/src/hosted/nested/provider-catalog-data.ts", data, hosts)).toHaveLength(1);
+    });
+
+    it("Rule (a) and Rule (c) exempt the generated text-model-source data module by exact path, and only while it makes no call", () => {
+      const hosts = ["api.openai.com", "generativelanguage.googleapis.com"];
+      const allowed = new Set<string>([...hosts, "ai.google.dev"]);
+      const data = `// Generated by scripts/provider-catalog/capture-text.ts. Do not edit.\nexport const TEXT_MODEL_SOURCES = {\n  "https://ai.google.dev/gemini-api/docs/models/gemini-3.8-flash": { text: "https://api.openai.com/v1/responses https://aistudio.google.com" },\n};\n`;
+      expect(ruleAViolationsIn(TEXT_MODEL_SOURCE_MODULE, data, hosts)).toEqual([]);
+      expect(ruleCViolationsIn(TEXT_MODEL_SOURCE_MODULE, data, allowed)).toEqual([]);
+      expect(ruleAViolationsIn(TEXT_MODEL_SOURCE_MODULE, `${data}await fetch("https://api.openai.com/v1/responses");\n`, hosts)).toHaveLength(1);
+      expect(ruleCViolationsIn(TEXT_MODEL_SOURCE_MODULE, `${data}await fetch("https://aistudio.google.com");\n`, allowed)).toHaveLength(2);
+      expect(ruleAViolationsIn(TEXT_MODEL_SOURCE_MODULE, `${data}export const frozen = Object.freeze({});\n`, hosts)).toHaveLength(1);
+      expect(ruleCViolationsIn(TEXT_MODEL_SOURCE_MODULE, `${data}export const when = new Date();\n`, allowed)).toHaveLength(1);
+      expect(ruleAViolationsIn("packages/providers/src/text-model-source-copy.ts", data, hosts)).toHaveLength(1);
+      expect(ruleCViolationsIn("packages/providers/src/text-model-source-copy.ts", data, allowed)).toHaveLength(1);
     });
 
     it("Rule (b) discriminates when bare fetch to a paid host is present", () => {
