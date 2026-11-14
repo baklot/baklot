@@ -1,6 +1,8 @@
-const VERSION = "__backlot_codec_v1__";
-const ARRAY = "__backlot_array_v1__";
-const OBJECT = "__backlot_object_v1__";
+// Firestore refuses any field name matching __.*__, at the top level and inside maps ("field name __x__ is reserved").
+// Nothing in the test suite talks to a real database, so only a deployed write shows it. Keep these names plain.
+const VERSION = "backlot_codec_v1";
+const ARRAY = "backlot_array_v1";
+const OBJECT = "backlot_object_v1";
 // Firestore's 1 MiB limit includes protobuf and field-name overhead. Keep a
 // conservative half-limit budget and charge each encoded node separately.
 export const FIRESTORE_SAFE_DOCUMENT_BUDGET = 524_288;

@@ -3,7 +3,7 @@ import type { AuthInfo } from "@modelcontextprotocol/sdk/server/auth/types.js";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { CallToolRequestSchema, ListToolsRequestSchema, type CallToolResult, type Tool } from "@modelcontextprotocol/sdk/types.js";
-import { MCP_BODY_LIMIT, type StudioContext, type StudioRouteModule } from "./http.ts";
+import { logRequestFailure, MCP_BODY_LIMIT, type StudioContext, type StudioRouteModule } from "./http.ts";
 import { isPlanRefusalCode, PLAN_OUTCOMES, type StudioAgentPrincipal, type StudioPlanAssessmentPort, type StudioPlanEvidence } from "./plan-assessment-port.ts";
 import { AGENT_SCOPE, verifyAccessToken, type AgentAccess } from "./oauth.ts";
 
@@ -163,12 +163,14 @@ function toolFailure(code: string): CallToolResult {
   return { isError: true, content: [{ type: "text", text: JSON.stringify({ error: code }) }] };
 }
 
-/** Runs one engine call. A refusal is returned as a tool error with its code; anything else is reported without its message. */
-async function engineResult(run: () => Promise<unknown>): Promise<CallToolResult> {
+/** Runs one engine call. A refusal is returned as a tool error with its code; anything else is logged and reported without its message. */
+async function engineResult(tool: string, run: () => Promise<unknown>): Promise<CallToolResult> {
   try {
     return { content: [{ type: "text", text: JSON.stringify(await run()) }] };
   } catch (error) {
-    return toolFailure(refusalCodeOf(error) ?? "internal_error");
+    const refusal = refusalCodeOf(error);
+    if (refusal === undefined) logRequestFailure("POST", `/mcp ${tool}`, error);
+    return toolFailure(refusal ?? "internal_error");
   }
 }
 
@@ -176,12 +178,12 @@ async function callTool(port: StudioPlanAssessmentPort, principal: StudioAgentPr
   if (name === "studio_plan_read_bound") {
     const parsed = parseReadBound(args);
     if (!parsed.ok) return toolFailure("invalid_arguments");
-    return engineResult(() => port.readBound({ productionId: parsed.value.productionId, principal }));
+    return engineResult(name, () => port.readBound({ productionId: parsed.value.productionId, principal }));
   }
   if (name === "studio_plan_complete") {
     const parsed = parseComplete(args);
     if (!parsed.ok) return toolFailure("invalid_arguments");
-    return engineResult(() => port.complete({ ...parsed.value, principal }));
+    return engineResult(name, () => port.complete({ ...parsed.value, principal }));
   }
   return toolFailure("unknown_tool");
 }

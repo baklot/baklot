@@ -2,7 +2,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { createIsProvenFromRegistry, loadControlsRegistry, type IsProvenPredicate } from "../../../packages/core/src/measurability.ts";
 import type { StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/front-door.ts";
 import type { StudioServerDeps } from "./deps.ts";
-import { CONTENT_SECURITY_POLICY, compileRoutes, dispatchRequest, matchRoute, sendJson, type CompiledRoute, type StudioRouteModule } from "./http.ts";
+import { CONTENT_SECURITY_POLICY, compileRoutes, dispatchRequest, logRequestFailure, matchRoute, sendJson, type CompiledRoute, type StudioRouteModule } from "./http.ts";
 import { authRoutes } from "./routes/auth.ts";
 import { passkeyRoutes } from "./routes/passkeys.ts";
 import { keysRoutes } from "./routes/keys.ts";
@@ -91,7 +91,8 @@ export function createStudioRequestListener(deps: StudioServerDeps, extraModules
     res.setHeader("x-content-type-options", "nosniff");
     res.setHeader("referrer-policy", "no-referrer");
     res.setHeader("x-studio-revision", deps.config.sourceRevision);
-    dispatchRequest(req, res, deps, isShellNavigation(req, shells) ? shells : compiled).catch(() => {
+    dispatchRequest(req, res, deps, isShellNavigation(req, shells) ? shells : compiled).catch((error: unknown) => {
+      logRequestFailure(req.method ?? "GET", "(outside a route)", error);
       if (res.headersSent) {
         res.end();
         return;

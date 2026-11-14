@@ -1,12 +1,13 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import type { StateDatabase, StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
 import { createStudioServer } from "../server/app.ts";
 import { EgressRefused, createVendorFetchGuard } from "../server/deps.ts";
-import { JSON_BODY_LIMIT, MCP_BODY_LIMIT, type SetCookieOptions, type StudioRouteModule } from "../server/http.ts";
+import { HttpError, JSON_BODY_LIMIT, MCP_BODY_LIMIT, type SetCookieOptions, type StudioRouteModule } from "../server/http.ts";
 import { closeServer, listenLoopback, loopbackRequest, testDeps } from "./support.ts";
 
 const CSP = "default-src 'self'; frame-ancestors 'none'; base-uri 'none'";
+const DIGEST = "ab12".repeat(16);
 
 function countingDb(inner: StateDatabase): { db: StateDatabase; transactions(): number } {
   let count = 0;
@@ -61,6 +62,12 @@ function probes(counter: { invoked: number }): StudioRouteModule {
       },
     },
     { method: "GET", path: "/test/silent", handle: () => undefined },
+    { method: "GET", path: "/test/refuse", handle: () => { throw new HttpError(403, "origin_refused"); } },
+    {
+      method: "GET",
+      path: "/test/throw-private",
+      handle: () => { throw Object.assign(new Error(`refused studioEmailCodes/${DIGEST} for person@example.com`), { code: 3 }); },
+    },
   ];
 }
 
@@ -164,6 +171,31 @@ describe("studio HTTP server", () => {
     } finally {
       await closeServer(server);
     }
+  });
+
+  test("a failing route leaves one log line naming the route and the error, with no address and no whole digest", async () => {
+    const counter = { invoked: 0 };
+    const lines: string[] = [];
+    const log = spyOn(console, "log").mockImplementation((...args: unknown[]) => {
+      lines.push(args.map(String).join(" "));
+    });
+    const server = createStudioServer(testDeps(), [probes(counter)]);
+    const port = await listenLoopback(server);
+    try {
+      for (const path of ["/test/throw", "/test/silent", "/test/refuse", "/test/throw-private"]) await loopbackRequest(port, { method: "GET", path });
+    } finally {
+      await closeServer(server);
+      log.mockRestore();
+    }
+    const failures = lines
+      .filter((line) => line.startsWith("{"))
+      .map((line): unknown => JSON.parse(line))
+      .filter((entry) => typeof entry === "object" && entry !== null && Reflect.get(entry, "event") === "request_failed");
+    expect(failures).toEqual([
+      { severity: "ERROR", event: "request_failed", method: "GET", route: "/test/throw", name: "Error", message: "boom: internal detail" },
+      { severity: "ERROR", event: "request_failed", method: "GET", route: "/test/silent", name: "Error", message: "the route returned without a response" },
+      { severity: "ERROR", event: "request_failed", method: "GET", route: "/test/throw-private", name: "Error", code: "3", message: `refused studioEmailCodes/${DIGEST.slice(0, 16)}… for [address]` },
+    ]);
   });
 
   test("the server's fetch guard refuses a non-loopback URL and lets an in-process wire fake answer", async () => {

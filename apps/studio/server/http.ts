@@ -116,6 +116,34 @@ export function sendJson(res: ServerResponse, status: number, value: unknown, he
   writeResponse(res, status, { ...JSON_HEADERS, ...headers }, JSON.stringify(value));
 }
 
+const ADDRESS = /[^\s@<>"'`]+@[^\s@<>"'`]+\.[^\s@<>"'`]+/g;
+const LONG_HEX = /[0-9a-f]{24,}/gi;
+const FAILURE_MESSAGE_LIMIT = 500;
+
+/** An error's text for the log: an address is masked and a long hex run (a digest or a token) keeps its first 16 characters, as the sign-in events log an address. */
+function failureText(text: string): string {
+  return text.replace(ADDRESS, "[address]").replace(LONG_HEX, (run) => `${run.slice(0, 16)}…`).slice(0, FAILURE_MESSAGE_LIMIT);
+}
+
+/**
+ * The one record of a request the server could not answer: the client gets `internal_error` and no detail. The line
+ * names the route as written, never the request path (a path carries ids), and the error's name, code and message.
+ */
+export function logRequestFailure(method: string, route: string, error: unknown): void {
+  const code: unknown = typeof error === "object" && error !== null ? Reflect.get(error, "code") : undefined;
+  console.log(
+    JSON.stringify({
+      severity: "ERROR",
+      event: "request_failed",
+      method,
+      route,
+      name: error instanceof Error ? error.name : typeof error,
+      ...(typeof code === "string" || typeof code === "number" ? { code: String(code) } : {}),
+      message: failureText(error instanceof Error ? error.message : String(error)),
+    }),
+  );
+}
+
 /** Reads at most `limit` bytes. Resolves null when the body is larger; the rest is drained so the client gets its answer. */
 export function readBounded(req: IncomingMessage, limit: number): Promise<Buffer | null> {
   const { promise, resolve, reject } = Promise.withResolvers<Buffer | null>();
@@ -301,11 +329,15 @@ export async function dispatchRequest(req: IncomingMessage, res: ServerResponse,
   try {
     await match.route.handle(ctx);
   } catch (error) {
+    if (!(error instanceof HttpError)) logRequestFailure(method, match.route.path, error);
     if (!res.headersSent) {
       if (error instanceof HttpError) sendJson(res, error.status, { error: error.code });
       else sendJson(res, 500, { error: "internal_error" });
     }
     return;
   }
-  if (!res.headersSent) sendJson(res, 500, { error: "no_response" });
+  if (!res.headersSent) {
+    logRequestFailure(method, match.route.path, new Error("the route returned without a response"));
+    sendJson(res, 500, { error: "no_response" });
+  }
 }
