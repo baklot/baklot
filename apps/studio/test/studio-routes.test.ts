@@ -1,4 +1,6 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { createStudioServer } from "../server/app.ts";
+import { oauthRoutes } from "../server/routes/oauth.ts";
 import {
   jsonOf,
   HTTPS_ORIGIN,
@@ -13,7 +15,7 @@ import {
   type HarnessRequest,
   type SignInHarness,
 } from "./sign-in-harness.ts";
-import type { LoopbackResponse } from "./support.ts";
+import { closeServer, listenLoopback, loopbackRequest, type LoopbackResponse } from "./support.ts";
 
 /**
  * The studio routes of M1 (Phase D): the four table routes, the session they need, the account they read from the
@@ -237,5 +239,148 @@ describe("the client a rate limit counts", () => {
     }
     expect((await requestCode(h, "visitor10@example.com", "forged-10, 198.51.100.9")).status).toBe(429);
     expect((await requestCode(h, "visitor11@example.com", "198.51.100.10")).status).toBe(202);
+  });
+});
+
+describe("trusted proxy client addresses", () => {
+  const ranges = ["35.191.0.0/16", "34.36.0.10/32"];
+
+  test("trusted proxy hops preserve each client's sign-in limit despite forged earlier entries", async () => {
+    const h = await startHarness({ origin: HTTPS_ORIGIN, accounts: [], trustedProxies: ranges });
+    open.push(h);
+    for (let send = 0; send < 10; send++) {
+      expect((await requestCode(h, `visitor${send}@example.com`, `forged-${send}, 198.51.100.9, 35.191.4.4, 34.36.0.10`)).status).toBe(202);
+    }
+    expect((await requestCode(h, "visitor10@example.com", "forged-10, 198.51.100.9, 35.191.4.4, 34.36.0.10")).status).toBe(429);
+    expect((await requestCode(h, "visitor11@example.com", "198.51.100.10, 35.191.4.4, 34.36.0.10")).status).toBe(202);
+  });
+
+  test("without trusted ranges clients behind the same last hop share a sign-in limit", async () => {
+    const h = await startHarness({ origin: HTTPS_ORIGIN, accounts: [] });
+    open.push(h);
+    for (let send = 0; send < 10; send++) {
+      expect((await requestCode(h, `visitor${send}@example.com`, `forged-${send}, 198.51.100.9, 35.191.4.4, 34.36.0.10`)).status).toBe(202);
+    }
+    expect((await requestCode(h, "visitor10@example.com", "forged-10, 198.51.100.9, 35.191.4.4, 34.36.0.10")).status).toBe(429);
+    expect((await requestCode(h, "visitor11@example.com", "198.51.100.10, 35.191.4.4, 34.36.0.10")).status).toBe(429);
+  });
+
+  test("an entirely trusted chain still uses its leftmost address as the client", async () => {
+    const h = await startHarness({ origin: HTTPS_ORIGIN, accounts: [], trustedProxies: ranges });
+    open.push(h);
+    for (let send = 0; send < 10; send++) {
+      expect((await requestCode(h, `visitor${send}@example.com`, "35.191.4.1, 35.191.4.2")).status).toBe(202);
+    }
+    expect((await requestCode(h, "visitor10@example.com", "35.191.4.1, 35.191.4.2")).status).toBe(429);
+    expect((await requestCode(h, "visitor11@example.com", "35.191.4.3, 35.191.4.2")).status).toBe(202);
+  });
+
+  test("an empty final entry falls back to the socket with and without trusted proxies", async () => {
+    const lines: string[] = [];
+    const log = spyOn(console, "log").mockImplementation((line: unknown) => lines.push(String(line)));
+    try {
+      for (const trustedProxies of [[], ranges]) {
+        const h = await startHarness({ origin: HTTPS_ORIGIN, accounts: [], trustedProxies });
+        open.push(h);
+        expect((await requestCode(h, "invalid", "198.51.100.9, ")).status).toBe(400);
+      }
+      expect(lines).toHaveLength(2);
+      for (const line of lines) {
+        expect(JSON.parse(line)).toEqual({
+          severity: "INFO",
+          event: "client_address",
+          route: "/auth/code",
+          forwarded: 2,
+          tail: ["198.51.100.9", ""],
+          fahClientIp: null,
+          socket: "127.0.0.1",
+          client: "127.0.0.1",
+          skipped: 0,
+        });
+      }
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  test("the walk stops at empty and untrusted hops and handles IPv6 and mapped IPv4 proxies", async () => {
+    const h = await startHarness({ origin: HTTPS_ORIGIN, accounts: [], trustedProxies: [...ranges, "2001:db8::/32"] });
+    open.push(h);
+    const cases = [
+      { chain: "198.51.100.9, , 35.191.4.4", client: "127.0.0.1", skipped: 1 },
+      { chain: "forged, 198.51.100.9, 203.0.113.17, 35.191.4.4", client: "203.0.113.17", skipped: 1 },
+      { chain: "forged, not-an-ip, 35.191.4.4", client: "not-an-ip", skipped: 1 },
+      { chain: "198.51.100.13, 2001:db8::9", client: "198.51.100.13", skipped: 1 },
+      { chain: "198.51.100.14, ::ffff:35.191.4.4", client: "198.51.100.14", skipped: 1 },
+    ];
+    const lines: string[] = [];
+    const log = spyOn(console, "log").mockImplementation((line: unknown) => lines.push(String(line)));
+    try {
+      for (const entry of cases) expect((await requestCode(h, "invalid", entry.chain)).status).toBe(400);
+      expect((await h.request({ method: "POST", path: "/auth/code", headers: { origin: h.origin }, json: { email: "invalid" } })).status).toBe(400);
+      expect(lines).toHaveLength(cases.length + 1);
+      for (let index = 0; index < cases.length; index++) {
+        expect(JSON.parse(lines[index]!)).toEqual(expect.objectContaining({ client: cases[index]!.client, skipped: cases[index]!.skipped }));
+      }
+      expect(JSON.parse(lines.at(-1)!)).toEqual({
+        severity: "INFO",
+        event: "client_address",
+        route: "/auth/code",
+        forwarded: 0,
+        tail: [],
+        fahClientIp: null,
+        socket: "127.0.0.1",
+        client: "127.0.0.1",
+        skipped: 0,
+      });
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  test("each counted https request logs only the bounded client address fields, while http logs none", async () => {
+    const https = await startHarness({ origin: HTTPS_ORIGIN, accounts: [], trustedProxies: ranges });
+    const http = await startHarness({ accounts: [] });
+    open.push(https, http);
+    const oauth = createStudioServer(https.deps, [oauthRoutes]);
+    const port = await listenLoopback(oauth);
+    const lines: string[] = [];
+    const log = spyOn(console, "log").mockImplementation((line: unknown) => lines.push(String(line)));
+    try {
+      const longEntry = "p".repeat(80);
+      const longFah = "f".repeat(80);
+      const forwarded = `ignored, ${longEntry}, 198.51.100.9, 35.191.4.4, 34.36.0.10`;
+      const headers = { origin: https.origin, "x-forwarded-for": forwarded, "x-fah-client-ip": longFah, cookie: "session-secret" };
+      expect((await https.request({ method: "POST", path: "/auth/code?query-secret=1", headers, json: { email: "private@example.com" } })).status).toBe(202);
+      expect((await https.request({ method: "POST", path: "/auth/verify", headers, json: { email: "private@example.com", code: "code-secret" } })).status).toBe(400);
+      const body = Buffer.from(JSON.stringify({ privateField: "oauth-private-payload" }));
+      expect((await loopbackRequest(port, {
+        method: "POST",
+        path: "/oauth/register",
+        headers: { ...headers, "content-type": "application/json", "content-length": String(body.length) },
+        body,
+      })).status).toBe(400);
+      expect((await http.request({ method: "POST", path: "/auth/code", headers: { origin: http.origin, "x-forwarded-for": forwarded }, json: { email: "invalid" } })).status).toBe(400);
+      expect(lines).toHaveLength(3);
+      for (const [index, route] of ["/auth/code", "/auth/verify", "/oauth/register"].entries()) {
+        expect(JSON.parse(lines[index]!)).toEqual({
+          severity: "INFO",
+          event: "client_address",
+          route,
+          forwarded: 5,
+          tail: [longEntry.slice(0, 64), "198.51.100.9", "35.191.4.4", "34.36.0.10"],
+          fahClientIp: longFah.slice(0, 64),
+          socket: "127.0.0.1",
+          client: "198.51.100.9",
+          skipped: 2,
+        });
+        for (const secret of ["private@example.com", "code-secret", "session-secret", "oauth-private-payload", "query-secret"]) {
+          expect(lines[index]).not.toContain(secret);
+        }
+      }
+    } finally {
+      log.mockRestore();
+      await closeServer(oauth);
+    }
   });
 });
