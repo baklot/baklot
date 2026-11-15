@@ -4,6 +4,7 @@ import type { StudioContext } from "../server/http.ts";
 import { clientOf } from "../server/routes/auth.ts";
 import { oauthRoutes } from "../server/routes/oauth.ts";
 import {
+  browser,
   jsonOf,
   HTTPS_ORIGIN,
   LISTED,
@@ -244,87 +245,143 @@ describe("the client a rate limit counts", () => {
   });
 });
 
-describe("trusted proxy client addresses", () => {
-  const ranges = ["35.191.0.0/16", "34.36.0.10/32"];
+describe("anchored load balancer client addresses", () => {
+  const LB = "35.219.200.11";
+  const OTHER_LB = "35.219.200.17";
+  const ANCHOR = [`${LB}/32`];
+  const HOPS = [
+    "74.125.212.69", "74.125.212.37", "74.125.212.238", "74.125.212.169", "74.125.212.134",
+    "66.102.6.74", "66.102.6.71", "66.102.6.6", "66.102.6.226", "66.102.6.192", "66.102.6.134",
+    "64.233.172.68", "64.233.172.205", "192.178.15.200", "192.178.15.1", "192.178.15.229",
+  ];
+  const CLIENT = "203.0.113.9";
 
-  test("trusted proxy hops preserve each client's sign-in limit despite forged earlier entries", async () => {
-    const h = await startHarness({ origin: HTTPS_ORIGIN, accounts: [], trustedProxies: ranges });
+  async function send(h: SignInHarness, email: string, chain: string, witness?: string): Promise<LoopbackResponse> {
+    return h.request({
+      method: "POST",
+      path: "/auth/code",
+      headers: browser(h, witness === undefined ? {} : { "x-fah-client-ip": witness }, chain),
+      json: { email },
+    });
+  }
+
+  test("T1: one client keeps its limit as forged entries and hops change", async () => {
+    const h = await startHarness({ origin: HTTPS_ORIGIN, accounts: [], trustedProxies: ANCHOR });
     open.push(h);
-    for (let send = 0; send < 10; send++) {
-      expect((await requestCode(h, `visitor${send}@example.com`, `forged-${send}, 198.51.100.9, 35.191.4.4, 34.36.0.10`)).status).toBe(202);
+    for (let i = 0; i < 10; i++) {
+      expect((await send(h, `visitor${i}@example.com`, `forged-${i}, 198.51.100.${i}, ${CLIENT}, ${LB}, ${HOPS[i]}`, CLIENT)).status).toBe(202);
     }
-    expect((await requestCode(h, "visitor10@example.com", "forged-10, 198.51.100.9, 35.191.4.4, 34.36.0.10")).status).toBe(429);
-    expect((await requestCode(h, "visitor11@example.com", "198.51.100.10, 35.191.4.4, 34.36.0.10")).status).toBe(202);
+    expect((await send(h, "visitor10@example.com", `forged-10, ${CLIENT}, ${LB}, ${HOPS[10]}`, CLIENT)).status).toBe(429);
+    expect((await send(h, "visitor11@example.com", `203.0.113.10, ${LB}, ${HOPS[11]}`)).status).toBe(202);
   });
 
-  test("without trusted ranges clients behind the same last hop share a sign-in limit", async () => {
+  test("T2: unmatched requests share a limit and cannot reach a forged anchor", async () => {
+    const h = await startHarness({ origin: HTTPS_ORIGIN, accounts: [], trustedProxies: ANCHOR });
+    open.push(h);
+    for (let i = 0; i < 10; i++) {
+      expect((await send(h, `visitor${i}@example.com`, `forged-${i}, ${LB}, 203.0.113.${40 + i}, ${OTHER_LB}, ${HOPS[i]}`)).status).toBe(202);
+    }
+    expect((await send(h, "visitor10@example.com", `forged-10, ${LB}, 203.0.113.50, ${OTHER_LB}, ${HOPS[10]}`)).status).toBe(429);
+    expect((await send(h, "visitor11@example.com", `203.0.113.60, ${LB}, ${HOPS[12]}`)).status).toBe(202);
+  });
+
+  test("T3: a disagreeing witness can only move requests into the shared limit", async () => {
+    const h = await startHarness({ origin: HTTPS_ORIGIN, accounts: [], trustedProxies: ANCHOR });
+    open.push(h);
+    for (let i = 0; i < 10; i++) {
+      expect((await send(h, `visitor${i}@example.com`, `203.0.113.${100 + i}, ${LB}, ${HOPS[i]}`, `192.0.2.${i + 1}`)).status).toBe(202);
+    }
+    expect((await send(h, "visitor10@example.com", `203.0.113.110, ${LB}, ${HOPS[10]}`, "192.0.2.11")).status).toBe(429);
+    expect((await send(h, "visitor11@example.com", `203.0.113.111, ${LB}, ${HOPS[11]}`, "203.0.113.111")).status).toBe(202);
+  });
+
+  test("without configured addresses clients behind the same last hop share a limit", async () => {
     const h = await startHarness({ origin: HTTPS_ORIGIN, accounts: [] });
     open.push(h);
-    for (let send = 0; send < 10; send++) {
-      expect((await requestCode(h, `visitor${send}@example.com`, `forged-${send}, 198.51.100.9, 35.191.4.4, 34.36.0.10`)).status).toBe(202);
-    }
-    expect((await requestCode(h, "visitor10@example.com", "forged-10, 198.51.100.9, 35.191.4.4, 34.36.0.10")).status).toBe(429);
-    expect((await requestCode(h, "visitor11@example.com", "198.51.100.10, 35.191.4.4, 34.36.0.10")).status).toBe(429);
-  });
-
-  test("an entirely trusted chain still uses its leftmost address as the client", async () => {
-    const h = await startHarness({ origin: HTTPS_ORIGIN, accounts: [], trustedProxies: ranges });
-    open.push(h);
-    for (let send = 0; send < 10; send++) {
-      expect((await requestCode(h, `visitor${send}@example.com`, "35.191.4.1, 35.191.4.2")).status).toBe(202);
-    }
-    expect((await requestCode(h, "visitor10@example.com", "35.191.4.1, 35.191.4.2")).status).toBe(429);
-    expect((await requestCode(h, "visitor11@example.com", "35.191.4.3, 35.191.4.2")).status).toBe(202);
-  });
-
-  test("an empty final entry falls back to the socket with and without trusted proxies", async () => {
     const lines: string[] = [];
     const log = spyOn(console, "log").mockImplementation((line: unknown) => lines.push(String(line)));
     try {
-      for (const trustedProxies of [[], ranges]) {
-        const h = await startHarness({ origin: HTTPS_ORIGIN, accounts: [], trustedProxies });
-        open.push(h);
-        expect((await requestCode(h, "invalid", "198.51.100.9, ")).status).toBe(400);
+      for (let i = 0; i < 10; i++) {
+        expect((await send(h, `visitor${i}@example.com`, `forged-${i}, ${CLIENT}, ${LB}, 74.125.212.69`)).status).toBe(202);
       }
-      expect(lines).toHaveLength(2);
-      for (const line of lines) {
-        expect(JSON.parse(line)).toEqual({
-          severity: "INFO",
-          event: "client_address",
-          route: "/auth/code",
-          forwarded: 2,
-          tail: ["198.51.100.9", "invalid"],
-          fahClientIp: null,
-          socket: "127.0.0.1",
-          client: "127.0.0.1",
-          skipped: 0,
-        });
-      }
+      expect((await send(h, "visitor10@example.com", `forged-10, ${CLIENT}, ${LB}, 74.125.212.69`)).status).toBe(429);
+      expect((await send(h, "visitor11@example.com", `203.0.113.10, ${LB}, 74.125.212.69`)).status).toBe(429);
+      expect(JSON.parse(lines[0]!)).toEqual(expect.objectContaining({ client: "74.125.212.69", anchored: null }));
     } finally {
       log.mockRestore();
     }
   });
 
-  test("the walk stops at empty and untrusted hops and handles IPv6 and mapped IPv4 proxies", async () => {
-    const h = await startHarness({ origin: HTTPS_ORIGIN, accounts: [], trustedProxies: [...ranges, "2001:db8::/32"] });
+  test("an empty final entry falls back to the socket when no addresses are configured", async () => {
+    const h = await startHarness({ origin: HTTPS_ORIGIN, accounts: [], trustedProxies: [] });
     open.push(h);
-    const cases = [
-      { chain: "198.51.100.9, , 35.191.4.4", client: "127.0.0.1", skipped: 1 },
-      { chain: "forged, 198.51.100.9, 203.0.113.17, 35.191.4.4", client: "203.0.113.17", skipped: 1 },
-      { chain: "forged, not-an-ip, 35.191.4.4", client: "invalid", skipped: 1 },
-      { chain: "198.51.100.13, 2001:db8::9", client: "198.51.100.13", skipped: 1 },
-      { chain: "198.51.100.14, ::ffff:35.191.4.4", client: "198.51.100.14", skipped: 1 },
-    ];
     const lines: string[] = [];
     const log = spyOn(console, "log").mockImplementation((line: unknown) => lines.push(String(line)));
     try {
-      for (const entry of cases) expect((await requestCode(h, "invalid", entry.chain)).status).toBe(400);
-      expect((await h.request({ method: "POST", path: "/auth/code", headers: { origin: h.origin }, json: { email: "invalid" } })).status).toBe(400);
-      expect(lines).toHaveLength(cases.length + 1);
-      for (let index = 0; index < cases.length; index++) {
-        expect(JSON.parse(lines[index]!)).toEqual(expect.objectContaining({ client: cases[index]!.client, skipped: cases[index]!.skipped }));
+      expect((await requestCode(h, "invalid", "198.51.100.9, ")).status).toBe(400);
+      expect(lines).toHaveLength(1);
+      expect(JSON.parse(lines[0]!)).toEqual({
+        severity: "INFO",
+        event: "client_address",
+        route: "/auth/code",
+        forwarded: 2,
+        tail: ["198.51.100.9", "invalid"],
+        fahClientIp: null,
+        socket: "127.0.0.1",
+        client: "127.0.0.1",
+        anchored: null,
+      });
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  const longEntry = "x".repeat(12_000);
+  const unanchoredCases: Array<{ name: string; chain: string; witness?: string }> = [
+    { name: "disagreeing witness", chain: `${CLIENT}, ${LB}, ${HOPS[0]}`, witness: "192.0.2.1" },
+    { name: "empty witness", chain: `${CLIENT}, ${LB}, ${HOPS[0]}`, witness: "" },
+    { name: "joined witness", chain: `${CLIENT}, ${LB}, ${HOPS[0]}`, witness: `${CLIENT}, 192.0.2.1` },
+    { name: "leftmost anchor without client", chain: `${LB}, ${HOPS[0]}` },
+    { name: "anchor only", chain: LB },
+    { name: "empty client", chain: `, ${LB}, ${HOPS[0]}` },
+    { name: "invalid client", chain: `not-an-ip, ${LB}, ${HOPS[0]}` },
+    { name: "client with port", chain: `${CLIENT}:443, ${LB}, ${HOPS[0]}` },
+    { name: "no hop", chain: `${CLIENT}, ${LB}` },
+    { name: "two hops", chain: `${CLIENT}, ${LB}, ${HOPS[0]}, ${HOPS[1]}` },
+    { name: "empty hop", chain: `${CLIENT}, ${LB}, ` },
+    { name: "invalid hop", chain: `${CLIENT}, ${LB}, not-an-ip` },
+    { name: "other load balancer", chain: `${CLIENT}, ${OTHER_LB}, ${HOPS[0]}` },
+    { name: "invalid load balancer", chain: `${CLIENT}, 035.219.200.11, ${HOPS[0]}` },
+    { name: "forged earlier anchor", chain: `forged, ${LB}, ${CLIENT}, ${OTHER_LB}, ${HOPS[0]}` },
+    { name: "long invalid client", chain: `${longEntry}, ${LB}, ${HOPS[0]}` },
+  ];
+  for (const entry of unanchoredCases) {
+    test(`T4: ${entry.name} uses the shared key`, async () => {
+      const h = await startHarness({ origin: HTTPS_ORIGIN, accounts: [], trustedProxies: ANCHOR });
+      open.push(h);
+      const lines: string[] = [];
+      const log = spyOn(console, "log").mockImplementation((line: unknown) => lines.push(String(line)));
+      try {
+        expect((await send(h, "invalid", entry.chain, entry.witness)).status).toBe(400);
+        expect(lines).toHaveLength(1);
+        expect(JSON.parse(lines[0]!)).toEqual(expect.objectContaining({ client: "unanchored", anchored: false }));
+        expect(Buffer.byteLength(lines[0]!, "utf8")).toBeLessThan(512);
+        expect(lines[0]).not.toContain(longEntry);
+      } finally {
+        log.mockRestore();
       }
-      expect(JSON.parse(lines.at(-1)!)).toEqual({
+    });
+  }
+
+  test("T4: an absent forwarded header and a non-string witness use the shared key", async () => {
+    const h = await startHarness({ origin: HTTPS_ORIGIN, accounts: [], trustedProxies: ANCHOR });
+    open.push(h);
+    const lines: string[] = [];
+    const log = spyOn(console, "log").mockImplementation((line: unknown) => lines.push(String(line)));
+    try {
+      expect((await h.request({ method: "POST", path: "/auth/code", headers: { origin: h.origin }, json: { email: "invalid" } })).status).toBe(400);
+      expect(lines).toHaveLength(1);
+      expect(JSON.parse(lines[0]!)).toEqual({
         severity: "INFO",
         event: "client_address",
         route: "/auth/code",
@@ -332,16 +389,50 @@ describe("trusted proxy client addresses", () => {
         tail: [],
         fahClientIp: null,
         socket: "127.0.0.1",
-        client: "127.0.0.1",
-        skipped: 0,
+        client: "unanchored",
+        anchored: false,
       });
+      const context = { deps: h.deps, headers: { "x-forwarded-for": `${CLIENT}, ${LB}, ${HOPS[0]}`, "x-fah-client-ip": [CLIENT] }, remoteAddress: "127.0.0.1", url: new URL("/auth/code", h.origin) } as unknown as StudioContext;
+      expect(clientOf(context)).toBe("unanchored");
+      expect(JSON.parse(lines[1]!)).toEqual(expect.objectContaining({ fahClientIp: "invalid", client: "unanchored", anchored: false }));
     } finally {
       log.mockRestore();
     }
   });
 
-  test("each counted https request logs only the bounded client address fields, while http logs none", async () => {
-    const https = await startHarness({ origin: HTTPS_ORIGIN, accounts: [], trustedProxies: ranges });
+  test("T5: valid anchored chains select only the client before the anchor", async () => {
+    const h = await startHarness({ origin: HTTPS_ORIGIN, accounts: [], trustedProxies: ANCHOR });
+    const ipv6 = await startHarness({ origin: HTTPS_ORIGIN, accounts: [], trustedProxies: ["2001:db8::1/128"] });
+    open.push(h, ipv6);
+    const cases: Array<{ chain: string; client: string; witness?: string }> = [
+      { chain: `${CLIENT}, ${LB}, ${HOPS[0]}`, client: CLIENT },
+      { chain: `${CLIENT}, ${LB}, ${HOPS[0]}`, client: CLIENT, witness: CLIENT },
+      { chain: `forged, ${LB}, ${CLIENT}, ${LB}, ${HOPS[0]}`, client: CLIENT },
+      { chain: `${CLIENT}, ::ffff:${LB}, ${HOPS[0]}`, client: CLIENT },
+      { chain: `2001:db8::9, ${LB}, ${HOPS[0]}`, client: "2001:db8::9" },
+      { chain: `${LB}, ${LB}, ${HOPS[0]}`, client: LB },
+      { chain: `192.0.2.1, 198.51.100.200, ${LB}, 66.102.6.1, ${CLIENT}, ${LB}, ${HOPS[0]}`, client: CLIENT },
+      { chain: `192.0.2.101, 198.51.100.101, ${LB}, 66.102.6.1, ${CLIENT}, ${LB}, 64.233.172.36`, client: CLIENT },
+    ];
+    const lines: string[] = [];
+    const log = spyOn(console, "log").mockImplementation((line: unknown) => lines.push(String(line)));
+    try {
+      for (const entry of cases) expect((await send(h, "invalid", entry.chain, entry.witness)).status).toBe(400);
+      expect((await send(ipv6, "invalid", `${CLIENT}, 2001:DB8:0:0:0:0:0:1, ${HOPS[0]}`)).status).toBe(400);
+      expect((await send(ipv6, "invalid", `${CLIENT}, 2001:db8::2, ${HOPS[0]}`)).status).toBe(400);
+      expect(lines).toHaveLength(cases.length + 2);
+      for (const [i, entry] of cases.entries()) {
+        expect(JSON.parse(lines[i]!)).toEqual(expect.objectContaining({ client: entry.client, anchored: true }));
+      }
+      expect(JSON.parse(lines[cases.length]!)).toEqual(expect.objectContaining({ client: CLIENT, anchored: true }));
+      expect(JSON.parse(lines[cases.length + 1]!)).toEqual(expect.objectContaining({ client: "unanchored", anchored: false }));
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  test("T6: counted https requests log bounded address fields and http logs none", async () => {
+    const https = await startHarness({ origin: HTTPS_ORIGIN, accounts: [], trustedProxies: ANCHOR });
     const http = await startHarness({ accounts: [] });
     open.push(https, http);
     const oauth = createStudioServer(https.deps, [oauthRoutes]);
@@ -349,10 +440,8 @@ describe("trusted proxy client addresses", () => {
     const lines: string[] = [];
     const log = spyOn(console, "log").mockImplementation((line: unknown) => lines.push(String(line)));
     try {
-      const ipv6Entry = "2001:db8::123";
-      const fahAddress = "203.0.113.55";
-      const forwarded = `ignored, ${ipv6Entry}, 198.51.100.9, 35.191.4.4, 34.36.0.10`;
-      const headers = { origin: https.origin, "x-forwarded-for": forwarded, "x-fah-client-ip": fahAddress, cookie: "session-secret" };
+      const forwarded = `ignored, 198.51.100.7, ${CLIENT}, ${LB}, 74.125.212.69`;
+      const headers = browser(https, { "x-fah-client-ip": CLIENT, cookie: "session-secret" }, forwarded);
       expect((await https.request({ method: "POST", path: "/auth/code?query-secret=1", headers, json: { email: "private@example.com" } })).status).toBe(202);
       expect((await https.request({ method: "POST", path: "/auth/verify", headers, json: { email: "private@example.com", code: "code-secret" } })).status).toBe(400);
       const body = Buffer.from(JSON.stringify({ privateField: "oauth-private-payload" }));
@@ -364,20 +453,20 @@ describe("trusted proxy client addresses", () => {
       })).status).toBe(400);
       expect((await http.request({ method: "POST", path: "/auth/code", headers: { origin: http.origin, "x-forwarded-for": forwarded }, json: { email: "invalid" } })).status).toBe(400);
       expect(lines).toHaveLength(3);
-      for (const [index, route] of ["/auth/code", "/auth/verify", "/oauth/register"].entries()) {
-        expect(JSON.parse(lines[index]!)).toEqual({
+      for (const [i, route] of ["/auth/code", "/auth/verify", "/oauth/register"].entries()) {
+        expect(JSON.parse(lines[i]!)).toEqual({
           severity: "INFO",
           event: "client_address",
           route,
           forwarded: 5,
-          tail: [ipv6Entry, "198.51.100.9", "35.191.4.4", "34.36.0.10"],
-          fahClientIp: fahAddress,
+          tail: ["198.51.100.7", CLIENT, LB, "74.125.212.69"],
+          fahClientIp: CLIENT,
           socket: "127.0.0.1",
-          client: "198.51.100.9",
-          skipped: 2,
+          client: CLIENT,
+          anchored: true,
         });
         for (const secret of ["private@example.com", "code-secret", "session-secret", "oauth-private-payload", "query-secret"]) {
-          expect(lines[index]).not.toContain(secret);
+          expect(lines[i]).not.toContain(secret);
         }
       }
     } finally {
@@ -411,37 +500,27 @@ describe("trusted proxy client addresses", () => {
     }
   });
 
-  test("secret-shaped forwarded and App Hosting header values never enter the address log", async () => {
-    const h = await startHarness({ origin: HTTPS_ORIGIN, accounts: [], trustedProxies: ranges });
+  test("T7: secret-shaped forwarded and witness values never enter the address log", async () => {
+    const h = await startHarness({ origin: HTTPS_ORIGIN, accounts: [], trustedProxies: ANCHOR });
     open.push(h);
     const secret = "private@example.com session-secret code-secret";
     const lines: string[] = [];
     const log = spyOn(console, "log").mockImplementation((line: unknown) => lines.push(String(line)));
     try {
-      const headers = {
-        origin: h.origin,
-        "x-forwarded-for": `${secret}, 198.51.100.9, 35.191.4.4, 34.36.0.10`,
-        "x-fah-client-ip": "cookie=session-secret",
-      };
-      expect((await h.request({ method: "POST", path: "/auth/code", headers, json: { email: "invalid" } })).status).toBe(400);
-      expect((await h.request({
-        method: "POST",
-        path: "/auth/code",
-        headers: { ...headers, "x-forwarded-for": `203.0.113.7, ${secret}` },
-        json: { email: "invalid" },
-      })).status).toBe(400);
+      expect((await send(h, "invalid", `${secret}, ${CLIENT}, ${LB}, ${HOPS[0]}`)).status).toBe(400);
+      expect((await send(h, "invalid", `203.0.113.7, ${secret}`, "cookie=session-secret")).status).toBe(400);
       expect(lines).toHaveLength(2);
       expect(JSON.parse(lines[0]!)).toEqual(expect.objectContaining({
-        tail: ["invalid", "198.51.100.9", "35.191.4.4", "34.36.0.10"],
-        fahClientIp: "invalid",
-        client: "198.51.100.9",
-        skipped: 2,
+        tail: ["invalid", CLIENT, LB, HOPS[0]],
+        fahClientIp: null,
+        client: CLIENT,
+        anchored: true,
       }));
       expect(JSON.parse(lines[1]!)).toEqual(expect.objectContaining({
         tail: ["203.0.113.7", "invalid"],
         fahClientIp: "invalid",
-        client: "invalid",
-        skipped: 0,
+        client: "unanchored",
+        anchored: false,
       }));
       for (const line of lines) {
         for (const value of ["private@example.com", "session-secret", "code-secret", "cookie="]) expect(line).not.toContain(value);
@@ -462,9 +541,9 @@ describe("trusted proxy client addresses", () => {
       expect(clientOf({ ...base, headers: {}, remoteAddress: "socket-secret" } as unknown as StudioContext)).toBe("socket-secret");
       expect(clientOf({ ...base, headers: { "x-forwarded-for": "direct" }, remoteAddress: undefined } as unknown as StudioContext)).toBe("direct");
       expect(lines).toHaveLength(3);
-      expect(JSON.parse(lines[0]!)).toEqual(expect.objectContaining({ socket: null, client: "direct" }));
-      expect(JSON.parse(lines[1]!)).toEqual(expect.objectContaining({ socket: "invalid", client: "invalid" }));
-      expect(JSON.parse(lines[2]!)).toEqual(expect.objectContaining({ socket: null, client: "invalid", tail: ["invalid"] }));
+      expect(JSON.parse(lines[0]!)).toEqual(expect.objectContaining({ socket: null, client: "direct", anchored: null }));
+      expect(JSON.parse(lines[1]!)).toEqual(expect.objectContaining({ socket: "invalid", client: "invalid", anchored: null }));
+      expect(JSON.parse(lines[2]!)).toEqual(expect.objectContaining({ socket: null, client: "invalid", tail: ["invalid"], anchored: null }));
       expect(lines.join("\n")).not.toContain("socket-secret");
     } finally {
       log.mockRestore();
