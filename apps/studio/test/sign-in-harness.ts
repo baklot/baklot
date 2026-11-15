@@ -92,6 +92,7 @@ export function fieldsOf(value: unknown): Readonly<Record<string, unknown>> {
 export interface HarnessOptions {
   readonly origin?: string;
   readonly accounts?: readonly string[];
+  readonly trustedProxies?: readonly string[];
   /** False turns mail off (neither STUDIO_MAIL_FROM nor its key). */
   readonly mail?: boolean;
   readonly proofAccount?: string;
@@ -132,7 +133,11 @@ export async function startHarness(options: HarnessOptions = {}): Promise<SignIn
   const stalled: VendorFetchMount | null = options.resendStall === true ? { host: "api.resend.com", fetch: () => Promise.withResolvers<Response>().promise } : null;
   const guard = createVendorFetchGuard([stalled ?? refusing ?? resend.mount]);
   const store = recordingDb(options.db ?? new MemoryStateDatabase());
-  const config = readStudioConfig({ STUDIO_PUBLIC_ORIGIN: origin, STUDIO_ACCOUNTS: (options.accounts ?? [LISTED]).join(",") });
+  const config = readStudioConfig({
+    STUDIO_PUBLIC_ORIGIN: origin,
+    STUDIO_ACCOUNTS: (options.accounts ?? [LISTED]).join(","),
+    STUDIO_TRUSTED_PROXIES: (options.trustedProxies ?? []).join(","),
+  });
   const deps = testDeps({
     config,
     db: store.db,
