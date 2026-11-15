@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { createStudioServer } from "../server/app.ts";
+import type { StudioContext } from "../server/http.ts";
+import { clientOf } from "../server/routes/auth.ts";
 import { oauthRoutes } from "../server/routes/oauth.ts";
 import {
   jsonOf,
@@ -291,7 +293,7 @@ describe("trusted proxy client addresses", () => {
           event: "client_address",
           route: "/auth/code",
           forwarded: 2,
-          tail: ["198.51.100.9", ""],
+          tail: ["198.51.100.9", "invalid"],
           fahClientIp: null,
           socket: "127.0.0.1",
           client: "127.0.0.1",
@@ -309,7 +311,7 @@ describe("trusted proxy client addresses", () => {
     const cases = [
       { chain: "198.51.100.9, , 35.191.4.4", client: "127.0.0.1", skipped: 1 },
       { chain: "forged, 198.51.100.9, 203.0.113.17, 35.191.4.4", client: "203.0.113.17", skipped: 1 },
-      { chain: "forged, not-an-ip, 35.191.4.4", client: "not-an-ip", skipped: 1 },
+      { chain: "forged, not-an-ip, 35.191.4.4", client: "invalid", skipped: 1 },
       { chain: "198.51.100.13, 2001:db8::9", client: "198.51.100.13", skipped: 1 },
       { chain: "198.51.100.14, ::ffff:35.191.4.4", client: "198.51.100.14", skipped: 1 },
     ];
@@ -347,10 +349,10 @@ describe("trusted proxy client addresses", () => {
     const lines: string[] = [];
     const log = spyOn(console, "log").mockImplementation((line: unknown) => lines.push(String(line)));
     try {
-      const longEntry = "p".repeat(80);
-      const longFah = "f".repeat(80);
-      const forwarded = `ignored, ${longEntry}, 198.51.100.9, 35.191.4.4, 34.36.0.10`;
-      const headers = { origin: https.origin, "x-forwarded-for": forwarded, "x-fah-client-ip": longFah, cookie: "session-secret" };
+      const ipv6Entry = "2001:db8::123";
+      const fahAddress = "203.0.113.55";
+      const forwarded = `ignored, ${ipv6Entry}, 198.51.100.9, 35.191.4.4, 34.36.0.10`;
+      const headers = { origin: https.origin, "x-forwarded-for": forwarded, "x-fah-client-ip": fahAddress, cookie: "session-secret" };
       expect((await https.request({ method: "POST", path: "/auth/code?query-secret=1", headers, json: { email: "private@example.com" } })).status).toBe(202);
       expect((await https.request({ method: "POST", path: "/auth/verify", headers, json: { email: "private@example.com", code: "code-secret" } })).status).toBe(400);
       const body = Buffer.from(JSON.stringify({ privateField: "oauth-private-payload" }));
@@ -368,8 +370,8 @@ describe("trusted proxy client addresses", () => {
           event: "client_address",
           route,
           forwarded: 5,
-          tail: [longEntry.slice(0, 64), "198.51.100.9", "35.191.4.4", "34.36.0.10"],
-          fahClientIp: longFah.slice(0, 64),
+          tail: [ipv6Entry, "198.51.100.9", "35.191.4.4", "34.36.0.10"],
+          fahClientIp: fahAddress,
           socket: "127.0.0.1",
           client: "198.51.100.9",
           skipped: 2,
@@ -381,6 +383,91 @@ describe("trusted proxy client addresses", () => {
     } finally {
       log.mockRestore();
       await closeServer(oauth);
+    }
+  });
+
+  test("a 12000-character selected entry keeps its key but logs a bounded marker", async () => {
+    const h = await startHarness({ origin: HTTPS_ORIGIN, accounts: [] });
+    open.push(h);
+    const value = "x".repeat(12_000);
+    const lines: string[] = [];
+    const log = spyOn(console, "log").mockImplementation((line: unknown) => lines.push(String(line)));
+    try {
+      const ctx = { deps: h.deps, headers: { "x-forwarded-for": value }, remoteAddress: "127.0.0.1", url: new URL("/auth/code", h.origin) } as unknown as StudioContext;
+      expect(clientOf(ctx)).toBe(value);
+      for (let send = 0; send < 10; send++) {
+        expect((await requestCode(h, `visitor${send}@example.com`, value)).status).toBe(202);
+      }
+      expect((await requestCode(h, "visitor10@example.com", value)).status).toBe(429);
+      expect((await requestCode(h, "visitor11@example.com", "y".repeat(12_000))).status).toBe(202);
+      expect(lines).toHaveLength(13);
+      for (const line of lines) {
+        expect(Buffer.byteLength(line, "utf8")).toBeLessThan(512);
+        expect(JSON.parse(line)).toEqual(expect.objectContaining({ tail: ["invalid"], client: "invalid" }));
+        expect(line).not.toContain(value);
+      }
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  test("secret-shaped forwarded and App Hosting header values never enter the address log", async () => {
+    const h = await startHarness({ origin: HTTPS_ORIGIN, accounts: [], trustedProxies: ranges });
+    open.push(h);
+    const secret = "private@example.com session-secret code-secret";
+    const lines: string[] = [];
+    const log = spyOn(console, "log").mockImplementation((line: unknown) => lines.push(String(line)));
+    try {
+      const headers = {
+        origin: h.origin,
+        "x-forwarded-for": `${secret}, 198.51.100.9, 35.191.4.4, 34.36.0.10`,
+        "x-fah-client-ip": "cookie=session-secret",
+      };
+      expect((await h.request({ method: "POST", path: "/auth/code", headers, json: { email: "invalid" } })).status).toBe(400);
+      expect((await h.request({
+        method: "POST",
+        path: "/auth/code",
+        headers: { ...headers, "x-forwarded-for": `203.0.113.7, ${secret}` },
+        json: { email: "invalid" },
+      })).status).toBe(400);
+      expect(lines).toHaveLength(2);
+      expect(JSON.parse(lines[0]!)).toEqual(expect.objectContaining({
+        tail: ["invalid", "198.51.100.9", "35.191.4.4", "34.36.0.10"],
+        fahClientIp: "invalid",
+        client: "198.51.100.9",
+        skipped: 2,
+      }));
+      expect(JSON.parse(lines[1]!)).toEqual(expect.objectContaining({
+        tail: ["203.0.113.7", "invalid"],
+        fahClientIp: "invalid",
+        client: "invalid",
+        skipped: 0,
+      }));
+      for (const line of lines) {
+        for (const value of ["private@example.com", "session-secret", "code-secret", "cookie="]) expect(line).not.toContain(value);
+      }
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  test("socket and direct fallback keys are logged without copying non-address values", async () => {
+    const h = await startHarness({ origin: HTTPS_ORIGIN, accounts: [] });
+    open.push(h);
+    const lines: string[] = [];
+    const log = spyOn(console, "log").mockImplementation((line: unknown) => lines.push(String(line)));
+    try {
+      const base = { deps: h.deps, url: new URL("/auth/code", h.origin) };
+      expect(clientOf({ ...base, headers: {}, remoteAddress: undefined } as unknown as StudioContext)).toBe("direct");
+      expect(clientOf({ ...base, headers: {}, remoteAddress: "socket-secret" } as unknown as StudioContext)).toBe("socket-secret");
+      expect(clientOf({ ...base, headers: { "x-forwarded-for": "direct" }, remoteAddress: undefined } as unknown as StudioContext)).toBe("direct");
+      expect(lines).toHaveLength(3);
+      expect(JSON.parse(lines[0]!)).toEqual(expect.objectContaining({ socket: null, client: "direct" }));
+      expect(JSON.parse(lines[1]!)).toEqual(expect.objectContaining({ socket: "invalid", client: "invalid" }));
+      expect(JSON.parse(lines[2]!)).toEqual(expect.objectContaining({ socket: null, client: "invalid", tail: ["invalid"] }));
+      expect(lines.join("\n")).not.toContain("socket-secret");
+    } finally {
+      log.mockRestore();
     }
   });
 });

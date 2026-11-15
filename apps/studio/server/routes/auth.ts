@@ -28,6 +28,10 @@ function trustedProxyList(config: StudioConfig): BlockList {
   return list;
 }
 
+function addressForLog(value: string): string {
+  return isIP(value) === 0 ? "invalid" : value;
+}
+
 /**
  * Count the first untrusted address walking from the right of the forwarded chain. An entirely trusted chain retains
  * its leftmost address. Direct connections use the socket address, and registration counts the same client.
@@ -40,6 +44,7 @@ export function clientOf(ctx: StudioContext): string {
   const forwarded = typeof header === "string" ? header.split(",").map((entry) => entry.trim()) : [];
   const trusted = trustedProxyList(config);
   let client = ctx.remoteAddress ?? "direct";
+  let fromForwarded = false;
   let skipped = 0;
   for (let index = forwarded.length - 1; index >= 0; index--) {
     const entry = forwarded[index]!;
@@ -50,6 +55,7 @@ export function clientOf(ctx: StudioContext): string {
       continue;
     }
     client = entry;
+    fromForwarded = true;
     break;
   }
 
@@ -59,10 +65,10 @@ export function clientOf(ctx: StudioContext): string {
     event: "client_address",
     route: ctx.url.pathname,
     forwarded: forwarded.length,
-    tail: forwarded.slice(-4).map((entry) => entry.slice(0, 64)),
-    fahClientIp: typeof fahClientIp === "string" ? fahClientIp.slice(0, 64) : null,
-    socket: ctx.remoteAddress ?? null,
-    client,
+    tail: forwarded.slice(-4).map(addressForLog),
+    fahClientIp: typeof fahClientIp === "string" ? addressForLog(fahClientIp) : null,
+    socket: ctx.remoteAddress === undefined ? null : addressForLog(ctx.remoteAddress),
+    client: !fromForwarded && ctx.remoteAddress === undefined ? "direct" : addressForLog(client),
     skipped,
   }));
   return client;
