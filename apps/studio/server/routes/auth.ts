@@ -1,3 +1,5 @@
+import { BlockList, isIP } from "node:net";
+import type { StudioConfig } from "../config.ts";
 import { HttpError, type StudioContext, type StudioRouteModule } from "../http.ts";
 import { csrfTokenFor, loadSession, requireOrigin, requireSignedInWrite, revokeSession, sessionCookieName, sessionCookieOptions, sessionTokenOf, SESSION_TTL_SECONDS } from "../session.ts";
 import { requestSignInCode, verifySignInCode } from "../sign-in.ts";
@@ -10,18 +12,66 @@ export const authRoutes: StudioRouteModule = [
   { method: "POST", path: "/auth/sign-out", handle: signOut },
 ];
 
+const proxyLists = new WeakMap<StudioConfig, BlockList>();
+
+function trustedProxyList(config: StudioConfig): BlockList {
+  const cached = proxyLists.get(config);
+  if (cached !== undefined) return cached;
+  const list = new BlockList();
+  for (const range of config.trustedProxies) {
+    const slash = range.lastIndexOf("/");
+    const address = range.slice(0, slash);
+    const family = isIP(address);
+    list.addSubnet(address, Number(range.slice(slash + 1)), family === 4 ? "ipv4" : "ipv6");
+  }
+  proxyLists.set(config, list);
+  return list;
+}
+
+function addressForLog(value: string): string {
+  return isIP(value) === 0 ? "invalid" : value;
+}
+
 /**
- * The client a rate limit counts. A direct connection is keyed by its socket address, which a client cannot forge. Behind
- * the https origin the socket address is the platform's, so the last X-Forwarded-For entry (the address the platform
- * appended) names the client (L69). Dynamic registration counts the same client (routes/oauth.ts).
+ * Count the first untrusted address walking from the right of the forwarded chain. An entirely trusted chain retains
+ * its leftmost address. Direct connections use the socket address, and registration counts the same client.
  */
 export function clientOf(ctx: StudioContext): string {
-  if (ctx.deps.config.https) {
-    const forwarded = ctx.headers["x-forwarded-for"];
-    const last = typeof forwarded === "string" ? forwarded.split(",").at(-1)?.trim() : undefined;
-    if (last !== undefined && last !== "") return last;
+  const config = ctx.deps.config;
+  if (!config.https) return ctx.remoteAddress ?? "direct";
+
+  const header = ctx.headers["x-forwarded-for"];
+  const forwarded = typeof header === "string" ? header.split(",").map((entry) => entry.trim()) : [];
+  const trusted = trustedProxyList(config);
+  let client = ctx.remoteAddress ?? "direct";
+  let fromForwarded = false;
+  let skipped = 0;
+  for (let index = forwarded.length - 1; index >= 0; index--) {
+    const entry = forwarded[index]!;
+    if (entry === "") break;
+    const family = isIP(entry);
+    if (index > 0 && family !== 0 && trusted.check(entry, family === 4 ? "ipv4" : "ipv6")) {
+      skipped++;
+      continue;
+    }
+    client = entry;
+    fromForwarded = true;
+    break;
   }
-  return ctx.remoteAddress ?? "direct";
+
+  const fahClientIp = ctx.headers["x-fah-client-ip"];
+  console.log(JSON.stringify({
+    severity: "INFO",
+    event: "client_address",
+    route: ctx.url.pathname,
+    forwarded: forwarded.length,
+    tail: forwarded.slice(-4).map(addressForLog),
+    fahClientIp: typeof fahClientIp === "string" ? addressForLog(fahClientIp) : null,
+    socket: ctx.remoteAddress === undefined ? null : addressForLog(ctx.remoteAddress),
+    client: !fromForwarded && ctx.remoteAddress === undefined ? "direct" : addressForLog(client),
+    skipped,
+  }));
+  return client;
 }
 
 function jsonBody(ctx: StudioContext): unknown {
