@@ -13,6 +13,7 @@ export const authRoutes: StudioRouteModule = [
 ];
 
 const proxyLists = new WeakMap<StudioConfig, BlockList>();
+const UNANCHORED_CLIENT = "unanchored";
 
 function trustedProxyList(config: StudioConfig): BlockList {
   const cached = proxyLists.get(config);
@@ -33,8 +34,10 @@ function addressForLog(value: string): string {
 }
 
 /**
- * Count the first untrusted address walking from the right of the forwarded chain. An entirely trusted chain retains
- * its leftmost address. Direct connections use the socket address, and registration counts the same client.
+ * With a configured load balancer address, count the client only when the chain ends with
+ * client, load balancer, and one hop. An App Hosting witness can veto but never select that client.
+ * Configure addresses only on a service where every request reaches the load balancer.
+ * Without addresses, use the last forwarded entry or the socket address as on direct Cloud Run.
  */
 export function clientOf(ctx: StudioContext): string {
   const config = ctx.deps.config;
@@ -42,34 +45,38 @@ export function clientOf(ctx: StudioContext): string {
 
   const header = ctx.headers["x-forwarded-for"];
   const forwarded = typeof header === "string" ? header.split(",").map((entry) => entry.trim()) : [];
-  const trusted = trustedProxyList(config);
+  const fahClientIp = ctx.headers["x-fah-client-ip"];
   let client = ctx.remoteAddress ?? "direct";
   let fromForwarded = false;
-  let skipped = 0;
-  for (let index = forwarded.length - 1; index >= 0; index--) {
-    const entry = forwarded[index]!;
-    if (entry === "") break;
-    const family = isIP(entry);
-    if (index > 0 && family !== 0 && trusted.check(entry, family === 4 ? "ipv4" : "ipv6")) {
-      skipped++;
-      continue;
+  let anchored: boolean | null = null;
+  if (config.trustedProxies.length === 0) {
+    const last = forwarded.at(-1);
+    if (last !== undefined && last !== "") {
+      client = last;
+      fromForwarded = true;
     }
-    client = entry;
-    fromForwarded = true;
-    break;
+  } else {
+    const candidate = forwarded.at(-3);
+    const anchor = forwarded.at(-2);
+    const hop = forwarded.at(-1);
+    const family = anchor === undefined ? 0 : isIP(anchor);
+    anchored = candidate !== undefined && anchor !== undefined && hop !== undefined &&
+      isIP(hop) !== 0 && family !== 0 && trustedProxyList(config).check(anchor, family === 4 ? "ipv4" : "ipv6") &&
+      isIP(candidate) !== 0 && (fahClientIp === undefined || (typeof fahClientIp === "string" && fahClientIp.trim() === candidate));
+    client = anchored ? candidate! : UNANCHORED_CLIENT;
   }
 
-  const fahClientIp = ctx.headers["x-fah-client-ip"];
   console.log(JSON.stringify({
     severity: "INFO",
     event: "client_address",
     route: ctx.url.pathname,
     forwarded: forwarded.length,
     tail: forwarded.slice(-4).map(addressForLog),
-    fahClientIp: typeof fahClientIp === "string" ? addressForLog(fahClientIp) : null,
+    fahClientIp: fahClientIp === undefined ? null : typeof fahClientIp === "string" ? addressForLog(fahClientIp) : "invalid",
     socket: ctx.remoteAddress === undefined ? null : addressForLog(ctx.remoteAddress),
-    client: !fromForwarded && ctx.remoteAddress === undefined ? "direct" : addressForLog(client),
-    skipped,
+    client: anchored === false ? UNANCHORED_CLIENT : anchored === true ? client :
+      !fromForwarded && ctx.remoteAddress === undefined ? "direct" : addressForLog(client),
+    anchored,
   }));
   return client;
 }

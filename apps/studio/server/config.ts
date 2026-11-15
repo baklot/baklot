@@ -14,7 +14,9 @@ export interface StudioConfig {
   readonly https: boolean;
   /** Normalized addresses allowed to sign in (STUDIO_ACCOUNTS, L69). */
   readonly accounts: readonly string[];
-  /** Proxy CIDR ranges trusted when resolving forwarded client addresses. */
+  /** The exact addresses of the load balancer in front of this service, App Hosting's address for the public origin.
+   * Set only where every request arrives through it. Empty means the last X-Forwarded-For entry is the client,
+   * as on a direct Cloud Run request. */
   readonly trustedProxies: readonly string[];
   /** The port the entry listens on. */
   readonly port: number;
@@ -177,7 +179,7 @@ function parseAccounts(value: string): readonly string[] {
 
 function parseTrustedProxies(value: string): readonly string[] {
   if (value.trim() === "") return [];
-  const invalid = "STUDIO_TRUSTED_PROXIES must list address ranges in CIDR form: IPv4 /8 to /32, IPv6 /16 to /128";
+  const invalid = "STUDIO_TRUSTED_PROXIES must list load balancer addresses in CIDR form with a host prefix: IPv4 /32, IPv6 /128";
   return value.split(",").map((entry) => {
     const parts = entry.split("/");
     const address = parts[0]?.trim() ?? "";
@@ -190,8 +192,7 @@ function parseTrustedProxies(value: string): readonly string[] {
       address.includes("%") ||
       !/^\d+$/.test(prefixText) ||
       !Number.isSafeInteger(prefix) ||
-      prefix < (family === 4 ? 8 : 16) ||
-      prefix > (family === 4 ? 32 : 128)
+      prefix !== (family === 4 ? 32 : 128)
     ) {
       throw new Error(invalid);
     }
