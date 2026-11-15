@@ -1,3 +1,5 @@
+import { BlockList, isIP } from "node:net";
+import type { StudioConfig } from "../config.ts";
 import { HttpError, type StudioContext, type StudioRouteModule } from "../http.ts";
 import { csrfTokenFor, loadSession, requireOrigin, requireSignedInWrite, revokeSession, sessionCookieName, sessionCookieOptions, sessionTokenOf, SESSION_TTL_SECONDS } from "../session.ts";
 import { requestSignInCode, verifySignInCode } from "../sign-in.ts";
@@ -10,18 +12,73 @@ export const authRoutes: StudioRouteModule = [
   { method: "POST", path: "/auth/sign-out", handle: signOut },
 ];
 
+const proxyLists = new WeakMap<StudioConfig, BlockList>();
+const UNANCHORED_CLIENT = "unanchored";
+
+function trustedProxyList(config: StudioConfig): BlockList {
+  const cached = proxyLists.get(config);
+  if (cached !== undefined) return cached;
+  const list = new BlockList();
+  for (const range of config.trustedProxies) {
+    const slash = range.lastIndexOf("/");
+    const address = range.slice(0, slash);
+    const family = isIP(address);
+    list.addSubnet(address, Number(range.slice(slash + 1)), family === 4 ? "ipv4" : "ipv6");
+  }
+  proxyLists.set(config, list);
+  return list;
+}
+
+function addressForLog(value: string): string {
+  return isIP(value) === 0 ? "invalid" : value;
+}
+
 /**
- * The client a rate limit counts. A direct connection is keyed by its socket address, which a client cannot forge. Behind
- * the https origin the socket address is the platform's, so the last X-Forwarded-For entry (the address the platform
- * appended) names the client (L69). Dynamic registration counts the same client (routes/oauth.ts).
+ * With a configured load balancer address, count the client only when the chain ends with
+ * client, load balancer, and one hop. An App Hosting witness can veto but never select that client.
+ * Configure addresses only on a service where every request reaches the load balancer.
+ * Without addresses, use the last forwarded entry or the socket address as on direct Cloud Run.
  */
 export function clientOf(ctx: StudioContext): string {
-  if (ctx.deps.config.https) {
-    const forwarded = ctx.headers["x-forwarded-for"];
-    const last = typeof forwarded === "string" ? forwarded.split(",").at(-1)?.trim() : undefined;
-    if (last !== undefined && last !== "") return last;
+  const config = ctx.deps.config;
+  if (!config.https) return ctx.remoteAddress ?? "direct";
+
+  const header = ctx.headers["x-forwarded-for"];
+  const forwarded = typeof header === "string" ? header.split(",").map((entry) => entry.trim()) : [];
+  const fahClientIp = ctx.headers["x-fah-client-ip"];
+  let client = ctx.remoteAddress ?? "direct";
+  let fromForwarded = false;
+  let anchored: boolean | null = null;
+  if (config.trustedProxies.length === 0) {
+    const last = forwarded.at(-1);
+    if (last !== undefined && last !== "") {
+      client = last;
+      fromForwarded = true;
+    }
+  } else {
+    const candidate = forwarded.at(-3);
+    const anchor = forwarded.at(-2);
+    const hop = forwarded.at(-1);
+    const family = anchor === undefined ? 0 : isIP(anchor);
+    anchored = candidate !== undefined && anchor !== undefined && hop !== undefined &&
+      isIP(hop) !== 0 && family !== 0 && trustedProxyList(config).check(anchor, family === 4 ? "ipv4" : "ipv6") &&
+      isIP(candidate) !== 0 && (fahClientIp === undefined || (typeof fahClientIp === "string" && fahClientIp.trim() === candidate));
+    client = anchored ? candidate! : UNANCHORED_CLIENT;
   }
-  return ctx.remoteAddress ?? "direct";
+
+  console.log(JSON.stringify({
+    severity: "INFO",
+    event: "client_address",
+    route: ctx.url.pathname,
+    forwarded: forwarded.length,
+    tail: forwarded.slice(-4).map(addressForLog),
+    fahClientIp: fahClientIp === undefined ? null : typeof fahClientIp === "string" ? addressForLog(fahClientIp) : "invalid",
+    socket: ctx.remoteAddress === undefined ? null : addressForLog(ctx.remoteAddress),
+    client: anchored === false ? UNANCHORED_CLIENT : anchored === true ? client :
+      !fromForwarded && ctx.remoteAddress === undefined ? "direct" : addressForLog(client),
+    anchored,
+  }));
+  return client;
 }
 
 function jsonBody(ctx: StudioContext): unknown {

@@ -3,6 +3,7 @@
  * Secret Manager versions, never their values (L72).
  */
 import { createPublicKey } from "node:crypto";
+import { isIP } from "node:net";
 
 export interface StudioConfig {
   /** The origin the browser sees, for example https://studio.example or http://localhost:8080. */
@@ -13,6 +14,10 @@ export interface StudioConfig {
   readonly https: boolean;
   /** Normalized addresses allowed to sign in (STUDIO_ACCOUNTS, L69). */
   readonly accounts: readonly string[];
+  /** The exact addresses of the load balancer in front of this service, App Hosting's address for the public origin.
+   * Set only where every request arrives through it. Empty means the last X-Forwarded-For entry is the client,
+   * as on a direct Cloud Run request. */
+  readonly trustedProxies: readonly string[];
   /** The port the entry listens on. */
   readonly port: number;
   /** The commit this process serves (STUDIO_SOURCE_REVISION). Every response carries it (L101). */
@@ -73,6 +78,7 @@ export function readStudioConfig(env: Env): StudioConfig {
     relyingPartyId: origin.hostname,
     https: origin.protocol === "https:",
     accounts: parseAccounts(env["STUDIO_ACCOUNTS"] ?? ""),
+    trustedProxies: parseTrustedProxies(env["STUDIO_TRUSTED_PROXIES"] ?? ""),
     port: parsePort(env["PORT"] ?? "8080"),
     sourceRevision: parseRevision(optional(env, "STUDIO_SOURCE_REVISION") ?? LOCAL_SOURCE_REVISION, "STUDIO_SOURCE_REVISION"),
   };
@@ -111,6 +117,7 @@ export function readDeployedConfig(env: Env): DeployedEnvironment {
       relyingPartyId: origin.hostname,
       https: true,
       accounts: parseAccounts(env["STUDIO_ACCOUNTS"] ?? ""),
+      trustedProxies: parseTrustedProxies(env["STUDIO_TRUSTED_PROXIES"] ?? ""),
       port,
       sourceRevision,
     },
@@ -168,6 +175,30 @@ function parseAccounts(value: string): readonly string[] {
     accounts.add(email);
   }
   return [...accounts];
+}
+
+function parseTrustedProxies(value: string): readonly string[] {
+  if (value.trim() === "") return [];
+  const invalid = "STUDIO_TRUSTED_PROXIES must list load balancer addresses in CIDR form with a host prefix: IPv4 /32, IPv6 /128";
+  return value.split(",").map((entry) => {
+    const parts = entry.split("/");
+    const address = parts[0]?.trim() ?? "";
+    const prefixText = parts[1]?.trim() ?? "";
+    const family = isIP(address);
+    const prefix = Number(prefixText);
+    if (
+      parts.length !== 2 ||
+      family === 0 ||
+      address.includes("%") ||
+      !/^\d+$/.test(prefixText) ||
+      !Number.isSafeInteger(prefix) ||
+      prefix !== (family === 4 ? 32 : 128)
+    ) {
+      throw new Error(invalid);
+    }
+    const normalizedAddress = family === 6 ? new URL(`http://[${address}]/`).hostname.slice(1, -1) : address;
+    return `${normalizedAddress}/${prefix}`;
+  });
 }
 
 function parsePort(value: string): number {
