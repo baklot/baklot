@@ -1,0 +1,13 @@
+{
+  "kind": "region",
+  "frame": 0,
+  "x": 0.1,
+  "y": 0.2,
+  "width": 0.3,
+  "height": 0.4,
+  "artifact": {
+    "artifactId": "shot-still/SH072",
+    "revision": 1,
+    "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  }
+}

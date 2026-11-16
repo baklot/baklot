@@ -24,6 +24,19 @@ function anchorWords(anchor: StudioNoteAnchor | null): string {
       return `Frame ${anchor.frame}, a region`;
     case "line":
       return anchor.range.from === anchor.range.to ? `Line ${anchor.range.from}` : `Lines ${anchor.range.from} to ${anchor.range.to}`;
+    case "timeline": {
+      const rate = BigInt(anchor.rate);
+      const tc = (frame: bigint): string => {
+        const seconds = frame / rate;
+        const pad = (value: bigint): string => String(value).padStart(2, "0");
+        return `${pad(seconds / 3600n)}:${pad((seconds / 60n) % 60n)}:${pad(seconds % 60n)}:${pad(frame % rate)}`;
+      };
+      const first = tc(BigInt(anchor.start));
+      const span = `${first} to ${tc(BigInt(anchor.start) + BigInt(anchor.duration) - 1n)}`;
+      if (anchor.itemLabel !== null && anchor.trackLabel !== null) return `${anchor.itemLabel}, ${anchor.trackLabel.toLowerCase()}, ${span}`;
+      if (anchor.trackLabel !== null) return `${anchor.trackLabel} track, ${span}`;
+      return anchor.duration === 1 ? first : span;
+    }
     case "object":
       return anchor.objectId;
   }

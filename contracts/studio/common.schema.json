@@ -89,6 +89,9 @@
               "type": "number",
               "exclusiveMinimum": 0,
               "maximum": 1
+            },
+            "artifact": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/artifactRef"
             }
           }
         },
@@ -153,6 +156,61 @@
               "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
             }
           }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "start",
+            "duration",
+            "rate",
+            "track",
+            "trackLabel",
+            "item",
+            "itemLabel"
+          ],
+          "properties": {
+            "kind": {
+              "const": "timeline"
+            },
+            "start": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonNegativeInteger"
+            },
+            "duration": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 216000
+            },
+            "rate": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 120
+            },
+            "track": {
+              "anyOf": [
+                { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/localId" },
+                { "type": "null" }
+              ]
+            },
+            "trackLabel": {
+              "type": ["string", "null"],
+              "minLength": 1,
+              "maxLength": 200
+            },
+            "item": {
+              "anyOf": [
+                { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/localId" },
+                { "type": "null" }
+              ]
+            },
+            "itemLabel": {
+              "type": ["string", "null"],
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "description": "A frame range on the review timeline. An item requires a track, and each label is non-null exactly when its corresponding id is non-null."
         }
       ]
     },
