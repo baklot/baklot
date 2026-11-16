@@ -1,0 +1,388 @@
+import { describe, expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { request as httpRequest, type IncomingHttpHeaders } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { MemoryGcsStorageDriver } from "../../../packages/core/src/gcs-driver.ts";
+import type { StudioPolicySnapshot } from "../../../packages/core/src/studio/policy.ts";
+import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
+import { hostedProductionPath, type Production } from "../../../packages/pipeline/src/hosted/production-state.ts";
+import { studioAccessOf, studioInvitationPath, studioInvitationWithdrawalPath, studioMemberIndexPath, type StudioAccess } from "../../../packages/pipeline/src/hosted/studio/access.ts";
+import { studioPolicyPath, type StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
+import { createStudioProduction } from "../../../packages/pipeline/src/hosted/studio/front-door.ts";
+import { planStudioInvitation } from "../../../packages/pipeline/src/hosted/studio/invitations.ts";
+import { createStudioMediaStore, studioMediaRef, type StudioMediaOwner, type StudioMediaStore } from "../../../packages/pipeline/src/hosted/studio/media-store.ts";
+import { STUDIO_GATE_RELEASE } from "../../../packages/pipeline/src/hosted/studio/release-data.ts";
+import { studioViewMediaDigests } from "../../../packages/pipeline/src/hosted/studio/review-media.ts";
+import { readScopedStudioStageView } from "../../../packages/pipeline/src/hosted/studio/scope.ts";
+import type { StageId, StudioBlock, StudioMediaRef, StudioStageMade } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
+import { STUDIO_STAGE_MODULES } from "../../../packages/pipeline/src/hosted/studio/stages/index.ts";
+import { studioRuntimeOf } from "../server/app.ts";
+import type { StudioServerDeps } from "../server/deps.ts";
+import { MEDIA_RANGE_CAP } from "../server/media-range.ts";
+import { studioMediaRoutes } from "../server/routes/media.ts";
+import { revokeSession } from "../server/session.ts";
+import { signIn, withServer, type SignedIn } from "./agent-support.ts";
+import { testDeps } from "./support.ts";
+
+const OWNER = "acct_media_owner";
+const SCREENER = "acct_media_screener";
+const STRANGER = "acct_media_stranger";
+const PERSON = { kind: "person" as const, accountId: OWNER };
+const NOW = Date.UTC(2026, 10, 16, 12);
+const MADE_BY = { maker: { kind: "system" as const, label: "Studio" }, at: new Date(NOW).toISOString() };
+const OPTIONS = { reads: { release: STUDIO_GATE_RELEASE, agentGrants: [] }, hasPasskey: false, timeZone: "UTC" };
+const BUCKET = "media-route-fixture";
+
+type Response = { readonly status: number; readonly headers: IncomingHttpHeaders; readonly body: Buffer };
+function request(port: number, path: string, session?: SignedIn, headers: Record<string, string> = {}): Promise<Response> {
+  const { promise, resolve, reject } = Promise.withResolvers<Response>();
+  const req = httpRequest({ host: "127.0.0.1", port, method: "GET", path, agent: false,
+    headers: { ...(session === undefined ? {} : { cookie: session.cookie }), ...headers } }, (res) => {
+    const chunks: Buffer[] = [];
+    res.on("data", (chunk: Buffer) => chunks.push(chunk));
+    res.on("error", reject);
+    res.on("end", () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body: Buffer.concat(chunks) }));
+  });
+  req.on("error", reject);
+  req.end();
+  return promise;
+}
+function expectError(response: Response, status: number, code: string): void {
+  expect(response.status).toBe(status);
+  expect(JSON.parse(response.body.toString("utf8"))).toEqual({ error: code });
+}
+
+class ReplacingDriver extends MemoryGcsStorageDriver {
+  calls = 0;
+  replaceOnCall: number | null = null;
+  readonly ranges: { start: number; end: number }[] = [];
+  override async downloadRange(bucket: string, path: string, range: { readonly start: number; readonly end: number }, generation: number) {
+    this.calls++;
+    this.ranges.push(range);
+    if (this.calls === this.replaceOnCall) {
+      const existing = await super.stat(bucket, path);
+      if (existing === null) throw new Error("fixture object missing");
+      await super.upload(bucket, path, Buffer.alloc(existing.size, 0x91));
+    }
+    return super.downloadRange(bucket, path, range, generation);
+  }
+}
+
+interface MediaWorld {
+  readonly db: MemoryStateDatabase;
+  readonly deps: StudioServerDeps;
+  readonly rt: StudioRuntime & { readonly media: { readonly store: StudioMediaStore } };
+  readonly address: { readonly accountId: string; readonly productionId: string };
+  readonly owner: SignedIn;
+  readonly productionId: string;
+  readonly driver: ReplacingDriver;
+  readonly store: StudioMediaStore;
+  readonly ownerOf: (operation: string) => StudioMediaOwner;
+  readonly show: (stage: "brief" | "audience" | "screening", refs: readonly StudioMediaRef[]) => void;
+  readonly showMade: (stage: "brief" | "audience" | "screening", made: StudioStageMade) => void;
+  readonly ref: (stage: StageId, digest: string, kind?: StudioMediaRef["kind"]) => StudioMediaRef;
+  readonly path: (stage: string, digest: string, id?: string) => string;
+  readonly screener: () => Promise<{ session: SignedIn; access: StudioAccess; invitation: { readonly id: string } }>;
+  readonly reads: () => number;
+  readonly setHiddenProbe: (value: boolean) => void;
+  readonly afterRead: (action: () => Promise<void>) => void;
+  readonly close: () => Promise<void>;
+}
+
+async function withWorld(run: (w: MediaWorld) => Promise<void>): Promise<void> {
+  const w = await makeWorld();
+  try { await run(w); } finally { await w.close(); }
+}
+
+async function makeWorld(): Promise<MediaWorld> {
+  const dir = await mkdtemp(join(tmpdir(), "studio-media-route-"));
+  const db = new MemoryStateDatabase();
+  const deps = testDeps({ db, clock: { now: () => NOW } });
+  const owner = await signIn(deps, OWNER);
+  const baseRuntime = studioRuntimeOf(deps);
+  const { productionId } = await createStudioProduction(baseRuntime, {
+    accountId: OWNER, person: PERSON, title: "Media route", createToken: "media-route",
+  });
+  const address = { accountId: OWNER, productionId };
+  const driver = new ReplacingDriver();
+  const underlying = createStudioMediaStore({ db, bucket: BUCKET, driver, cacheDir: dir, probe: async () => ({ durationSeconds: 6 }) });
+  let storeReads = 0;
+  let afterRead: (() => Promise<void>) | null = null;
+  const store: StudioMediaStore = {
+    ...underlying,
+    async stat(...args) { storeReads++; return underlying.stat(...args); },
+    async readRange(...args) {
+      storeReads++;
+      const result = await underlying.readRange(...args);
+      if (afterRead !== null) { const action = afterRead; afterRead = null; await action(); }
+      return result;
+    },
+  };
+  const rt = { ...baseRuntime, media: { store } };
+  const ownerOf = (operation: string) => ({ ...address, unitId: "fixture", operation });
+  const shown = new Map<string, StudioStageMade>();
+  let probeHidden = false;
+  const stages = ["brief", "audience", "screening"] as const;
+  const originals = stages.map((stage) => [stage, Object.getOwnPropertyDescriptor(STUDIO_STAGE_MODULES, stage)!] as const);
+  for (const stage of stages) {
+    const original = STUDIO_STAGE_MODULES[stage];
+    Object.defineProperty(STUDIO_STAGE_MODULES, stage, { configurable: true, enumerable: true, writable: true,
+      value: { ...original, async made(ctx: { address: { productionId: string } }) {
+        if (stage === "brief" && probeHidden) await store.stat(address, `sha256:${"0".repeat(64)}`);
+        return shown.get(`${ctx.address.productionId}:${stage}`) ?? { kind: "nothing", text: "Nothing here yet." };
+      } },
+    });
+  }
+  function show(stage: typeof stages[number], refs: readonly StudioMediaRef[]): void {
+    shown.set(`${productionId}:${stage}`, { kind: "document", madeBy: MADE_BY, blocks: refs.map((media, index) =>
+      ({ type: "sketch" as const, shotId: `shot_${index}`, media, caption: "Still" })) });
+  }
+  function showMade(stage: typeof stages[number], made: StudioStageMade): void {
+    shown.set(`${productionId}:${stage}`, made);
+  }
+  function ref(stage: StageId, digest: string, kind: StudioMediaRef["kind"] = "image"): StudioMediaRef {
+    return studioMediaRef({ productionId, stageId: stage, artifactId: "fixture", revision: 1, digest, kind });
+  }
+  function path(stage: string, digest: string, id = productionId): string {
+    return `/api/studio/productions/${id}/stages/${stage}/media/${digest.slice(7)}`;
+  }
+  async function screener() {
+    const session = await signIn(deps, SCREENER);
+    const production = await db.get<Production>(hostedProductionPath(OWNER, productionId));
+    if (production === null || typeof production.state !== "object" || production.state === null || Array.isArray(production.state)) throw new Error("production missing");
+    const version = production.state["policyVersion"];
+    if (typeof version !== "number") throw new Error("policy missing");
+    const policy = await db.get<StudioPolicySnapshot>(studioPolicyPath(OWNER, productionId, version));
+    if (policy === null) throw new Error("policy missing");
+    const plan = planStudioInvitation({ address, owner: PERSON, ownerEmail: `${OWNER}@example.test`, email: `${SCREENER}@example.test`,
+      role: "screener", accountId: SCREENER, policy, invitationId: `inv_${SCREENER}`, invitations: [], createdAt: new Date(NOW).toISOString() });
+    await db.transaction(async (tx) => {
+      tx.set(studioPolicyPath(OWNER, productionId, version), { ...policy, memberships: plan.memberships });
+      tx.create(studioInvitationPath(address, plan.invitation.id), plan.invitation);
+      tx.create(studioMemberIndexPath(SCREENER), { format: "studio-member-v1", productions: [{ ownerAccountId: OWNER,
+        productionId, invitationId: plan.invitation.id, role: "screener" }] });
+    });
+    const access = await studioAccessOf(db, { accountId: SCREENER, email: `${SCREENER}@example.test` }, productionId);
+    return { session, access, invitation: plan.invitation };
+  }
+  return { db, deps, rt, address, owner, productionId, driver, store, ownerOf, show, showMade, ref, path, screener,
+    reads: () => storeReads, setHiddenProbe: (value: boolean) => { probeHidden = value; },
+    afterRead: (action: () => Promise<void>) => { afterRead = action; },
+    async close() { for (const [stage, descriptor] of originals) Object.defineProperty(STUDIO_STAGE_MODULES, stage, descriptor); await rm(dir, { recursive: true, force: true }); },
+  };
+}
+
+describe("studio media route", () => {
+  test("serves only the current stage projection, with exact binary ranges and uniform refusals", async () => {
+    await withWorld(async (w) => {
+      const stillBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0xff, 0x80, 0x01]);
+      const videoBytes = Buffer.from([0x01, 0x02, 0x80, 0xff, 0x05, 0x06, 0x07, 0x08, 0x09]);
+      const otherBytes = Buffer.from("other stage media");
+      const still = await w.store.put(w.ownerOf("still"), stillBytes, "image/png");
+      const video = await w.store.put(w.ownerOf("video"), videoBytes, "video/mp4");
+      const other = await w.store.put(w.ownerOf("other"), otherBytes, "image/jpeg");
+      const html = await w.store.put(w.ownerOf("html"), Buffer.from("<script>bad</script>"), "text/html");
+      w.show("brief", [w.ref("brief", still.digest), w.ref("brief", video.digest, "video"), w.ref("brief", html.digest)]);
+      w.show("audience", [w.ref("audience", other.digest)]);
+      const stranger = await signIn(w.deps, STRANGER);
+      const second = await createStudioProduction(w.rt, { accountId: OWNER, person: PERSON, title: "Other", createToken: "other-media" });
+      await withServer(w.deps, [studioMediaRoutes(w.rt)], async (port) => {
+        const stillResult = await request(port, w.path("brief", still.digest), w.owner);
+        expect(stillResult.status).toBe(200);
+        expect(stillResult.body.equals(stillBytes)).toBe(true);
+        expect(stillResult.headers["content-type"]).toBe("image/png");
+        expect(stillResult.headers["content-length"]).toBe(String(stillBytes.length));
+        expect(stillResult.headers["accept-ranges"]).toBe("bytes");
+        expect(stillResult.headers["cache-control"]).toBe("private, no-store");
+        expect(stillResult.headers["x-content-type-options"]).toBe("nosniff");
+        expect(stillResult.headers["content-security-policy"]).toContain("default-src 'self'");
+        const part = await request(port, w.path("brief", video.digest), w.owner, { range: "bytes=2-5" });
+        expect(part.status).toBe(206);
+        expect(part.body.equals(videoBytes.subarray(2, 6))).toBe(true);
+        expect(part.headers["content-range"]).toBe(`bytes 2-5/${videoBytes.length}`);
+        expect(part.headers["content-type"]).toBe("video/mp4");
+        expect(part.headers["content-length"]).toBe("4");
+        expect(part.headers["cache-control"]).toBe("private, no-store");
+        for (const range of ["bytes=5-2", "bytes=0-1,4-5", `bytes=${videoBytes.length}-`]) {
+          const invalid = await request(port, w.path("brief", video.digest), w.owner, { range });
+          expect(invalid.status).toBe(416);
+          expect(invalid.headers["content-range"]).toBe(`bytes */${videoBytes.length}`);
+          expect(invalid.body.byteLength).toBe(0);
+        }
+        expectError(await request(port, w.path("brief", still.digest)), 401, "unauthenticated");
+        expectError(await request(port, w.path("brief", still.digest), w.owner, { authorization: "Bearer token" }), 401, "bearer_refused");
+        const misses = [
+          await request(port, w.path("brief", still.digest, second.productionId), w.owner),
+          await request(port, w.path("brief", other.digest), w.owner),
+          await request(port, w.path("brief", `sha256:${"f".repeat(64)}`), w.owner),
+          await request(port, w.path("brief", still.digest), stranger),
+          await request(port, w.path("no-such-stage", still.digest), w.owner),
+          await request(port, w.path("brief", `sha256:${"A".repeat(64)}`), w.owner),
+          await request(port, w.path("brief", html.digest), w.owner),
+        ];
+        for (const miss of misses) expectError(miss, 404, "not_found");
+        expect(new Set(misses.map((miss) => miss.body.toString("utf8"))).size).toBe(1);
+      });
+    });
+  });
+
+  test("caps open-ended ranges and requires a range above sixteen MiB", async () => {
+    await withWorld(async (w) => {
+      const bytes = Buffer.alloc(8 * 1024 * 1024, 0xa6);
+      bytes[0] = 0x01; bytes[MEDIA_RANGE_CAP - 1] = 0x02; bytes[MEDIA_RANGE_CAP] = 0x03;
+      const large = Buffer.alloc(16 * 1024 * 1024 + 1, 0xb7);
+      const video = await w.store.put(w.ownerOf("large-video"), bytes, "video/mp4");
+      const bigger = await w.store.put(w.ownerOf("larger-still"), large, "image/png");
+      w.show("brief", [w.ref("brief", video.digest, "video"), w.ref("brief", bigger.digest)]);
+      await withServer(w.deps, [studioMediaRoutes(w.rt)], async (port) => {
+        const partial = await request(port, w.path("brief", video.digest), w.owner, { range: "bytes=0-" });
+        expect(partial.status).toBe(206);
+        expect(partial.headers["content-range"]).toBe(`bytes 0-${MEDIA_RANGE_CAP - 1}/${bytes.length}`);
+        expect(partial.body.equals(bytes.subarray(0, MEDIA_RANGE_CAP))).toBe(true);
+        expect(w.driver.ranges.at(-1)).toEqual({ start: 0, end: MEDIA_RANGE_CAP - 1 });
+        const missingRange = await request(port, w.path("brief", bigger.digest), w.owner);
+        expectError(missingRange, 416, "range_required");
+        expect(missingRange.headers["content-range"]).toBe(`bytes */${large.length}`);
+        const tail = await request(port, w.path("brief", bigger.digest), w.owner, { range: "bytes=-2" });
+        expect(tail.status).toBe(206);
+        expect(tail.headers["content-range"]).toBe(`bytes ${large.length - 2}-${large.length - 1}/${large.length}`);
+        expect(tail.body.equals(large.subarray(large.length - 2))).toBe(true);
+      });
+    });
+  });
+
+  test("rechecks the fresh projection even when its stage digest did not move", async () => {
+    await withWorld(async (w) => {
+      const old = await w.store.put(w.ownerOf("old"), Buffer.from("old still"), "image/png");
+      const current = await w.store.put(w.ownerOf("current"), Buffer.from("new still"), "image/png");
+      const access = await studioAccessOf(w.db, { accountId: OWNER, email: `${OWNER}@example.test` }, w.productionId);
+      w.show("brief", [w.ref("brief", old.digest)]);
+      const first = await readScopedStudioStageView(w.rt, access, "brief", OPTIONS);
+      await withServer(w.deps, [studioMediaRoutes(w.rt)], async (port) => {
+        expect((await request(port, w.path("brief", old.digest), w.owner)).status).toBe(200);
+        w.show("brief", [w.ref("brief", current.digest)]);
+        const next = await readScopedStudioStageView(w.rt, access, "brief", OPTIONS);
+        expect(next.viewDigest).toBe(first.viewDigest);
+        expectError(await request(port, w.path("brief", old.digest), w.owner), 404, "not_found");
+        expect((await request(port, w.path("brief", current.digest), w.owner)).status).toBe(200);
+        w.afterRead(async () => { w.show("brief", []); });
+        const removedDuringRead = await request(port, w.path("brief", current.digest), w.owner);
+        expectError(removedDuringRead, 404, "not_found");
+        expect(removedDuringRead.body.includes(Buffer.from("new still"))).toBe(false);
+      });
+    });
+  });
+
+  test("serves a member's visible media, rejects hidden stages without a store read, and honors withdrawal", async () => {
+    await withWorld(async (w) => {
+      const member = await w.screener();
+      const image = await w.store.put(w.ownerOf("screen"), Buffer.from("screened image"), "image/png");
+      w.show("screening", [w.ref("screening", image.digest)]);
+      w.show("brief", [w.ref("brief", image.digest)]);
+      const view = await readScopedStudioStageView(w.rt, member.access, "screening", OPTIONS);
+      expect(view.viewer).toEqual({ kind: "member", role: "screener" });
+      expect(studioViewMediaDigests(view).has(image.digest)).toBe(true);
+      await withServer(w.deps, [studioMediaRoutes(w.rt)], async (port) => {
+        const inside = await request(port, w.path("screening", image.digest), member.session);
+        expect(inside.status).toBe(200);
+        expect(inside.body.toString("utf8")).toBe("screened image");
+        w.setHiddenProbe(true);
+        const before = w.reads();
+        expectError(await request(port, w.path("brief", image.digest), member.session), 404, "not_found");
+        expect(w.reads()).toBe(before);
+        await w.db.transaction(async (tx) => {
+          tx.create(studioInvitationWithdrawalPath(w.address, member.invitation.id), { by: PERSON, at: new Date(NOW).toISOString() });
+        });
+        const beforeRevoked = w.reads();
+        expectError(await request(port, w.path("screening", image.digest), member.session), 404, "not_found");
+        expect(w.reads()).toBe(beforeRevoked);
+      });
+    });
+  });
+
+  test("a visible stage cannot leak media removed from the member's rebuilt projection", async () => {
+    await withWorld(async (w) => {
+      const member = await w.screener();
+      const media = await w.store.put(w.ownerOf("unshown-review"), Buffer.from("owner only timeline"), "application/json");
+      const timeline = w.ref("screening", media.digest, "timeline");
+      const player = { stageId: "screening" as const, title: "Review", focus: "review" as const, emphasize: [],
+        shotDetails: false, range: null, current: 1, timelines: [{ version: 1, label: "One", otio: timeline, media: {} }],
+        pins: [], state: "missing" as const, line: "", records: [] };
+      w.showMade("screening", { kind: "player", madeBy: MADE_BY, player });
+      const scoped = await readScopedStudioStageView(w.rt, member.access, "screening", OPTIONS);
+      expect(scoped.made.kind).toBe("nothing");
+      await withServer(w.deps, [studioMediaRoutes(w.rt)], async (port) => {
+        const owner = await request(port, w.path("screening", media.digest), w.owner);
+        expect(owner.status).toBe(200);
+        expect(owner.body.toString("utf8")).toBe("owner only timeline");
+        const before = w.reads();
+        expectError(await request(port, w.path("screening", media.digest), member.session), 404, "not_found");
+        expect(w.reads()).toBe(before);
+      });
+    });
+  });
+
+  test("returns no bytes if membership is withdrawn during the storage read", async () => {
+    await withWorld(async (w) => {
+      const member = await w.screener();
+      const media = await w.store.put(w.ownerOf("withdraw-race"), Buffer.from("private during withdrawal"), "image/png");
+      w.show("screening", [w.ref("screening", media.digest)]);
+      w.afterRead(() => w.db.transaction(async (tx) => {
+        tx.create(studioInvitationWithdrawalPath(w.address, member.invitation.id), { by: PERSON, at: new Date(NOW).toISOString() });
+      }));
+      await withServer(w.deps, [studioMediaRoutes(w.rt)], async (port) => {
+        const result = await request(port, w.path("screening", media.digest), member.session);
+        expectError(result, 404, "not_found");
+        expect(result.body.includes(Buffer.from("private during withdrawal"))).toBe(false);
+      });
+    });
+  });
+
+  test("returns no bytes if the browser session is revoked during the storage read", async () => {
+    await withWorld(async (w) => {
+      const media = await w.store.put(w.ownerOf("session-race"), Buffer.from("private after sign out"), "image/png");
+      w.show("brief", [w.ref("brief", media.digest)]);
+      w.afterRead(() => revokeSession(w.deps, w.owner.token, NOW));
+      await withServer(w.deps, [studioMediaRoutes(w.rt)], async (port) => {
+        const result = await request(port, w.path("brief", media.digest), w.owner);
+        expectError(result, 401, "unauthenticated");
+        expect(result.body.includes(Buffer.from("private after sign out"))).toBe(false);
+      });
+    });
+  });
+
+  test("returns 404 when the object generation changes between verification and the range read", async () => {
+    await withWorld(async (w) => {
+      const media = await w.store.put(w.ownerOf("replaced"), Buffer.from("verified original"), "image/png");
+      w.show("brief", [w.ref("brief", media.digest)]);
+      w.driver.replaceOnCall = w.driver.calls + 2;
+      await withServer(w.deps, [studioMediaRoutes(w.rt)], async (port) => {
+        expectError(await request(port, w.path("brief", media.digest), w.owner, { range: "bytes=0-3" }), 404, "not_found");
+      });
+    });
+  });
+
+  test("collects player, board, sketch and mark references and ignores blocks without media", () => {
+    const ref = (digit: string): StudioMediaRef => ({ artifactId: "fixture", revision: 1, digest: `sha256:${digit.repeat(64)}`, url: `/media/${digit}`, kind: "image" });
+    const sketch = ref("1"), mark = ref("2"), boardRef = ref("3"), timeline = ref("4"), video = ref("5");
+    const board = { cards: [{ shotId: "one", label: "One", frames: 1, textOnly: false, clauses: [], line: "", sketch: boardRef }] };
+    const blocks: StudioBlock[] = [
+      { type: "sketch", shotId: "one", media: sketch, caption: "" },
+      { type: "mark", media: mark, background: "", caption: "" },
+      { type: "mark", media: null, background: "", caption: "" },
+      { type: "board", board }, { type: "rows", rows: [] }, { type: "read", text: "" },
+      { type: "heading", text: "" }, { type: "list", items: [] }, { type: "quote", text: "" },
+      { type: "points", items: [] }, { type: "table", head: [], rows: [] }, { type: "page", note: "", scenes: [] },
+      { type: "shots", rows: [] }, { type: "beats", beats: [] }, { type: "swatches", items: [] },
+      { type: "source", entries: [] }, { type: "archive", rows: [] }, { type: "release", gates: [] },
+    ];
+    expect([...studioViewMediaDigests({ made: { kind: "document", madeBy: MADE_BY, blocks } })].sort())
+      .toEqual([sketch.digest, mark.digest, boardRef.digest].sort());
+    expect([...studioViewMediaDigests({ made: { kind: "board", madeBy: MADE_BY, board } })]).toEqual([boardRef.digest]);
+    const player: StudioStageMade = { kind: "player", madeBy: MADE_BY, player: { current: 1, focus: "review", range: null,
+      timelines: [{ version: 1, label: "One", otio: timeline, media: { video } }] } };
+    expect([...studioViewMediaDigests({ made: player })].sort()).toEqual([timeline.digest, video.digest].sort());
+    expect(studioViewMediaDigests({ made: { kind: "nothing", text: "" } }).size).toBe(0);
+  });
+});

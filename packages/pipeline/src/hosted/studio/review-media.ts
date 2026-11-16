@@ -447,7 +447,7 @@ export async function studioPlayerMade(rt: StudioReviewRuntime, address: StudioA
 }
 
 /** Only media actually present in this viewer's stage projection may be served. */
-export function studioViewMediaDigests(view: StudioStageView): ReadonlySet<string> {
+export function studioViewMediaDigests(view: Pick<StudioStageView, "made">): ReadonlySet<string> {
   const digests = new Set<string>();
   const add = (ref: StudioMediaRef | null) => { if (ref !== null) digests.add(ref.digest); };
   const board = (cards: readonly { readonly sketch: StudioMediaRef | null }[]) => { for (const card of cards) add(card.sketch); };
@@ -457,8 +457,34 @@ export function studioViewMediaDigests(view: StudioStageView): ReadonlySet<strin
   } else if (made.kind === "board") board(made.board.cards);
   else if (made.kind === "document" || made.kind === "table" || made.kind === "checks") {
     for (const block of made.blocks) {
-      if (block.type === "sketch") add(block.media);
-      else if (block.type === "board") board(block.board.cards);
+      switch (block.type) {
+        case "sketch":
+        case "mark":
+          add(block.media);
+          break;
+        case "board":
+          board(block.board.cards);
+          break;
+        case "rows":
+        case "read":
+        case "heading":
+        case "list":
+        case "quote":
+        case "points":
+        case "table":
+        case "page":
+        case "shots":
+        case "beats":
+        case "swatches":
+        case "source":
+        case "archive":
+        case "release":
+          break;
+        default: {
+          const unhandled: never = block;
+          throw new Error(`Unhandled stage block: ${JSON.stringify(unhandled)}`);
+        }
+      }
     }
   }
   return digests;
