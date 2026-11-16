@@ -40,6 +40,37 @@ export function validateStudioCommandSafety(command: StudioToolCommand): void {
     }
   }
   const executable = command.argv[0];
+  if (executable === "blender" && command.id !== "version") {
+    const scripts: Readonly<Record<string, string>> = {
+      "normalize-model": "build_scene.py",
+      "turntable": "render_turntable.py",
+      "render-into-plate": "render_into_plate.py",
+      "staging-guide": "render_into_plate.py",
+      "mark-sign": "mark_sign.py",
+    };
+    const script = scripts[command.id];
+    const expected = script && ["blender", "--background", "--factory-startup", "--disable-autoexec", "-noaudio",
+      "--python-exit-code", "1", "--python", `/opt/render/blender/${script}`, "--", "__backlot_blender_job.json"];
+    if (!expected || command.argv.length !== expected.length || command.argv.some((arg, index) => arg !== expected[index])) {
+      throw new Error("Blender command must use its fixed reviewed script and job file");
+    }
+    const code = command.params.code;
+    if (!code || code.kind !== "text" || !/^\^sha256:[a-f0-9]{64}\$$/.test(code.pattern ?? "")) {
+      throw new Error("Blender command needs an exact reviewed code digest");
+    }
+  }
+  if (command.tool === "ffmpeg" && command.id === "encode-turntable") {
+    const expected = ["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file,pipe", "-f", "image2",
+      "-framerate", "24", "-start_number", "0", "-i", { param: "input" }, "-frames:v", "24", "-an",
+      "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-y", { param: "output" }];
+    const input = command.params.input, output = command.params.output;
+    if (JSON.stringify(command.argv) !== JSON.stringify(expected) ||
+        Object.keys(command.params).sort().join(",") !== "input,output" ||
+        !input || input.kind !== "input" || input.pattern !== "^turntable-frame-%d\\.png$" ||
+        !output || output.kind !== "output" || output.pattern !== "^[A-Za-z0-9][A-Za-z0-9._-]*\\.mp4$") {
+      throw new Error("turntable encoder must use its fixed frame and output grammar");
+    }
+  }
   for (let index = 1; index < command.argv.length; index++) {
     const arg = command.argv[index]!;
     if (typeof arg === "string") continue;
@@ -75,9 +106,12 @@ export function studioToolOutputSuffix(command: StudioToolCommand, parameter: st
   return ".json";
 }
 
-/** Text is accepted only as a known ffmpeg input-format value. */
+/** Text is data only, never a Blender argv position or an interpreter program. */
 export function isSafeStudioCommandText(command: StudioToolCommand, value: string): boolean {
-  return command.argv[0] === "ffmpeg" && /^(?:wav|mp3|mov|flac)$/.test(value);
+  if (command.argv[0] === "ffmpeg") return /^(?:wav|mp3|mov|flac)$/.test(value);
+  return command.argv[0] === "blender" &&
+    ["normalize-model", "turntable", "render-into-plate", "staging-guide", "mark-sign"].includes(command.id) &&
+    (/^[A-Za-z0-9_-]+$/.test(value) || /^(?:none|sha256:[a-f0-9]{64})$/.test(value));
 }
 
 

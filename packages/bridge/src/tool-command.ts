@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { lstat, readdir, realpath } from "node:fs/promises";
+import { lstat, open, readdir, realpath } from "node:fs/promises";
 import { basename, isAbsolute, join, relative, sep } from "node:path";
 import { isSafeStudioToolFileName } from "../../core/src/studio/render-job.ts";
 import { validateStudioToolCommandReferences, type StudioToolCommand } from "../../core/src/studio/tool-command.ts";
@@ -23,6 +23,7 @@ export interface StudioCommandResult {
   readonly exitCode: number;
   readonly outputs: Readonly<Record<string, string>>;
 }
+const internalTurntableWorkspaces = new WeakSet<StudioCommandWorkspace>();
 const DIGEST = /^sha256:[0-9a-f]{64}$/;
 // These are the filter expressions declared today. Additional filter grammars need an explicit safe parser.
 const SAFE_FILTER = /^scale=\d+:\d+:force_original_aspect_ratio=decrease,pad=\d+:\d+:\(ow-iw\)\/2:\(oh-ih\)\/2(?:,tile=\d+x\d+)?$/;
@@ -41,27 +42,40 @@ async function verifiedFile(input: { readonly path: string; readonly digest: str
   return path;
 }
 
-async function verifiedInput(name: string, directory: string, workspace: StudioCommandWorkspace): Promise<string> {
+async function verifiedInput(name: string, directory: string, workspace: StudioCommandWorkspace, exactSequenceLength?: number): Promise<string> {
   if (!isSafeStudioToolFileName(name) || Buffer.byteLength(name) > 255) throw new Error("invalid input name");
   const input = await workspace.resolveInput(name);
   if (input === null) throw new Error("input is not authorized for this job");
   if ("path" in input) {
+    if (exactSequenceLength !== undefined) throw new Error("turntable needs a verified sequence");
     if (name.includes("%")) throw new Error("a file name cannot select a sequence");
     return verifiedFile(input, directory);
   }
   const parts = /^([^%]*)%d([^%]*)$/.exec(name);
-  if (!parts || input.sequence.length < 1 || input.sequence.length > 16) throw new Error("invalid input sequence");
+  if (!parts || (exactSequenceLength === undefined
+    ? input.sequence.length < 1 || input.sequence.length > 16
+    : input.sequence.length !== exactSequenceLength || new Set(input.sequence.map(item => item.path)).size !== exactSequenceLength)) throw new Error("invalid input sequence");
   const expected = input.sequence.map((_, index) => `${parts[1]}${index}${parts[2]}`);
   const matching = (await readdir(directory)).filter((entry) => {
     const prefix = parts[1]!, suffix = parts[2]!;
     if (!entry.startsWith(prefix) || !entry.endsWith(suffix)) return false;
     const middle = entry.slice(prefix.length, suffix ? -suffix.length : undefined);
-    return /^(0|[1-9][0-9]*)$/.test(middle);
+    return exactSequenceLength !== undefined ? middle.length > 0 : /^(0|[1-9][0-9]*)$/.test(middle);
   });
   if (matching.length !== expected.length || matching.some((entry) => !expected.includes(entry))) throw new Error("input sequence is not the bound set");
   for (const [index, item] of input.sequence.entries()) {
     const path = await verifiedFile(item, directory);
     if (basename(path) !== expected[index] || relative(directory, path) !== expected[index]) throw new Error("input sequence is not the bound set");
+    if (exactSequenceLength !== undefined) {
+      const file = await open(path, "r");
+      try {
+        const header = Buffer.alloc(24);
+        const { bytesRead } = await file.read(header, 0, header.length, 0);
+        if (bytesRead !== 24 || !header.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])) ||
+            header.subarray(12, 16).toString("ascii") !== "IHDR" || header.readUInt32BE(16) !== 768 ||
+            header.readUInt32BE(20) !== 768) throw new Error("invalid turntable frame");
+      } finally { await file.close(); }
+    }
   }
   return join(directory, name);
 }
@@ -75,6 +89,8 @@ export async function buildToolCommand(registry: StudioToolRegistry, toolId: str
   if (!references.valid) throw new Error(`invalid tool command: ${JSON.stringify(references.failures)}`);
   const command = references.value.commands[0]!;
   validateStudioCommandSafety(command);
+  const internalTurntable = toolId === "ffmpeg" && commandId === "encode-turntable";
+  if (internalTurntable && !internalTurntableWorkspaces.has(workspace)) throw new Error("turntable encoding is internal only");
   if (!params || typeof params !== "object" || Array.isArray(params)) throw new Error("invalid command parameters");
   for (const key of Object.keys(params)) if (!Object.hasOwn(command.params, key)) throw new Error(`undeclared command parameter: ${key}`);
   const dirInfo = await lstat(workspace.directory);
@@ -91,7 +107,7 @@ export async function buildToolCommand(registry: StudioToolRegistry, toolId: str
     } else if (typeof value !== "string" || value.length === 0 || value.length > 4096 || /[\x00-\x1f\x7f]/.test(value)) throw new Error(`invalid parameter: ${name}`);
     const text = String(value);
     if (rule.pattern !== null && !new RegExp(`^(?:${rule.pattern})$`).test(text)) throw new Error(`parameter does not match its pattern: ${name}`);
-    if (rule.kind === "input") values[name] = await verifiedInput(text, directory, workspace);
+    if (rule.kind === "input") values[name] = await verifiedInput(text, directory, workspace, internalTurntable ? 24 : undefined);
     else if (rule.kind === "output") {
       const suffix = studioToolOutputSuffix(command, name);
       const actualName = text + suffix;
@@ -148,4 +164,25 @@ export async function runToolCommand(registry: StudioToolRegistry, toolId: strin
   child.once("close", (code) => { clearTimeout(timer); if (failure) reject(failure); else resolve(code ?? -1); });
   const exitCode = await promise;
   return { tool: { id: toolId, version: registry.byId[toolId]!.version }, argv: built.argv, stdout: Buffer.concat(stdout), stderr: Buffer.concat(stderr), exitCode, outputs: built.outputs };
+}
+
+/** Only the worker's private, digest-bound frame sequence may use this encoder. */
+export async function runTurntableEncoder(
+  registry: StudioToolRegistry,
+  directory: string,
+  output: string,
+  sequence: readonly { readonly path: string; readonly digest: string }[],
+  deadlineMs: number,
+): Promise<StudioCommandResult> {
+  const workspace: StudioCommandWorkspace = {
+    directory, deadlineMs,
+    resolveInput: async name => name === "turntable-frame-%d.png" ? { sequence } : null,
+  };
+  internalTurntableWorkspaces.add(workspace);
+  try {
+    return await runToolCommand(registry, "ffmpeg", "encode-turntable",
+      { input: "turntable-frame-%d.png", output }, workspace);
+  } finally {
+    internalTurntableWorkspaces.delete(workspace);
+  }
 }
