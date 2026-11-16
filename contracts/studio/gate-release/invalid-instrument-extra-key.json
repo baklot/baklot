@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "graphSha256": "eff5436611f93bfea41b46b9308f9bf32c884c808df014086ecd3840883c02df",
+  "graphSha256": "4f646023812998454cce8eeb77a681c0f77de013fb7cc044b719100108ebd809",
   "instruments": {
     "animatic-currency": {
       "implementationDigest": "sha256:3e721961a56fa69b7b1ebb08dce0c34f3c66a5bb27a5c9bea8ca487c73b9f55b",
@@ -153,6 +153,16 @@
         "document": "sha256:0710580ffd48f76cf88965245aa302410998045593ed5619cf9e49ba19892817"
       }
     },
+    "identity-garment-continuity": {
+      "implementationDigest": "sha256:3f1f79bf5eacc474c58b82b5f2f5e9f8798d0d2fbc5938a02eca5b266ea4f3c8",
+      "controls": {
+        "cel_animation": "sha256:c136eff22b86f91e1837b7fd6a7675ab8a659b82bed206ca0d6df1198a06088f",
+        "photoreal": "sha256:db7e37dec45f65e0170d831f492512fa91884702dbafd1af53ed2579be15bd4d",
+        "image": "sha256:7d87d101f3b30d9e33cf9bfd34ff7156b95bb6bf4f9cdb746ef9e194431abebf",
+        "audio": "sha256:936a5ad7511fff61dd07d95bf49d3893ec0814f93db35949c74a2838888e293d",
+        "document": "sha256:035b3f7c646af3bc693e2365c6a480fc348b3b07015b85f71b10612fcf084dc7"
+      }
+    },
     "inspect-cut-windows": {
       "implementationDigest": "sha256:2bf6dc7623947c23c333bff79c96d637aae60231836b56ef5ae412c010c422f0",
       "controls": {
@@ -241,6 +251,32 @@
         "image": "sha256:11d75aae9efe4a1584815ea61ca75aa254e23e752551bff3287a95423cc6e37f",
         "audio": "sha256:7e96ff2453696ac03ad7c86bac426c26b25375db89340f9a1d8901faf1753940",
         "document": "sha256:4d214bb035ac6adae2a10fb7f253fca606b2316d035860de48443665eb619984"
+      },
+      "armed": {
+        "cel_animation": {
+          "confirmation": {
+            "callId": "check-call-sha256:3ff9530a10ba65f27d7650c0801c7b53f84feae4fc0e919b70b31ccb0b38f58d",
+            "recordDigest": "sha256:6703432177f5ad33c217fc02993e1f940bfe44fe55f8528e12f7d10badb6ed0e"
+          },
+          "checks": [],
+          "judge": {
+            "model": { "provider": "gemini", "model": "gemini-3.8-flash" },
+            "identity": "gemini-3-8-flash",
+            "instructionsDigest": "sha256:bcc07103262ab70f3fd383131dc327edeb95e6a254caa0f1c4cf01a868726449"
+          }
+        },
+        "photoreal": {
+          "confirmation": {
+            "callId": "check-call-sha256:1ede6016ae4bded83f63062dd50435257ca975ea26d456841de175d9f9d25e5b",
+            "recordDigest": "sha256:31ab5857b7d4c9b1c27d5f45a47e0bfb9b8020f3985147130419e60416f07976"
+          },
+          "checks": [],
+          "judge": {
+            "model": { "provider": "gemini", "model": "gemini-3.8-flash" },
+            "identity": "gemini-3-8-flash",
+            "instructionsDigest": "sha256:957639503505bf33361d19f1175eea17d55a39fa3b3995ee7989b694dd917a13"
+          }
+        }
       }
     },
     "series-inheritance-digest": {
@@ -261,6 +297,20 @@
         "image": "sha256:b85fbec84c77b22f7533da472aa5d9ab7a6ec6b8f4cb39f15be12474cf1d4760",
         "audio": "sha256:034b43a041a0c3fd4a974438a861808457b9156ce3ffc8e130e7fd52a3d81db0",
         "document": "sha256:b7df40fe0e96a39767332792b2e55ddc5b5cf8c9974ddef95e2c0806a3b6d07a"
+      },
+      "armed": {
+        "photoreal": {
+          "confirmation": {
+            "callId": "check-call-sha256:06daf14cc7e091a80c59107b529efa375e68c019534f794ddb5b589b2c07e507",
+            "recordDigest": "sha256:cfbce8ce81ac7756867fa9f9beed38f6b5b531b12626b2ae41fd50f1c5a6cc05"
+          },
+          "checks": ["continuity", "motion", "text"],
+          "judge": {
+            "model": { "provider": "gemini", "model": "gemini-3.8-flash" },
+            "identity": null,
+            "instructionsDigest": "sha256:4e3c7372c5037e342bf7d1e95ef62a24e60bdbdf52c8f18c65fc97d737f90cf8"
+          }
+        }
       }
     },
     "shot-semantic-review": {
@@ -291,6 +341,16 @@
         "image": "sha256:6071cf9432c2c7a6b8709d16523dd197032eed721651fca4abf798b005e7df70",
         "audio": "sha256:4236c025a8eef5880be6bbc3326b29caca4d1dc4740420a922a7c9515cdfb860",
         "document": "sha256:d6c29eebe98576b607bd7f4e4480c1f6435363fb4f0cba982832743f366a6c93"
+      },
+      "armed": {
+        "image": {
+          "confirmation": {
+            "callId": "check-call-sha256:494343d4c13e39c222afcec5d08d6b6edb1c4dc5b19890ccfcce090ebb8caabf",
+            "recordDigest": "sha256:0e53d0f7f74435895fd758cb405d1c7688b49bf5aaab59ca72b067c1f4a730b1"
+          },
+          "checks": ["blank", "decodes", "shape", "size"],
+          "judge": null
+        }
       }
     },
     "still-forbidden-text": {

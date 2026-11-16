@@ -80,6 +80,8 @@ export type StudioGateOutcome = {
   readonly evidenceId: string;
   readonly instrumentAvailable: boolean;
   readonly detail: string;
+  /** False when nothing in this outcome decides. Absent means it decides. */
+  readonly decides?: false;
   /** The instrument checks behind the result, shown on screen and stored in the action result (L50). Absent when no instrument ran. */
   readonly checks?: readonly StudioInstrumentCheck[];
   /** The instruments the graph does not require for this production's form, each listed and never counted as passed (L84). */
@@ -91,12 +93,39 @@ export type StudioGateOutcome = {
 /** The outcome of one instrument check. `held` means the check could not decide: its reasons say why. */
 export type StudioInstrumentOutcome = "pass" | "fail" | "held";
 
+/** The model and instructions a hosted read or a judged check's model step used. */
+export type StudioCheckRead = {
+  readonly model: ModelRef;
+  readonly instructionsDigest: string;
+};
+
+/** What one check measured, shown behind Details. */
+export type StudioInstrumentMeasured = {
+  /** Commands in order, each with its arguments joined by spaces. */
+  readonly command: readonly string[];
+  /** The subject's file labels, followed by its documents. */
+  readonly input: readonly string[];
+  /** The file digest, or the digest of ordered role and digest pairs for several files. */
+  readonly sha256: string;
+  readonly values: Readonly<Record<string, string | number>>;
+  /** ISO 8601 UTC timestamp. */
+  readonly ran: string;
+  readonly tool: string;
+  readonly toolVersion: string;
+  /** The model step of a judged check, or null for a tool measurement. */
+  readonly read: StudioCheckRead | null;
+};
+
 /** One check an instrument ran for a gate node: what it checked, what it found and the reason codes it produced. */
 export type StudioInstrumentCheck = {
   readonly instrument: string;
   readonly check: string;
   readonly result: StudioInstrumentOutcome;
   readonly reasons: readonly string[];
+  /** False when this check is recorded as advice rather than a deciding result. */
+  readonly decides?: false;
+  /** Present on media checks and on document checks that record a command. */
+  readonly measured?: StudioInstrumentMeasured;
 };
 
 /** What one instrument reports: its overall result and every check it ran. */
