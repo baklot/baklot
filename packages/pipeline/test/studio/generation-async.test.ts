@@ -145,7 +145,7 @@ class AsyncTransport implements StudioMediaTransport {
 
   async prepare(request: StudioGenerationRequest): Promise<StudioPreparedTransport> {
     const body = JSON.stringify({ model: request.model, prompt: request.prompt, startFrame: request.startFrame?.digest ?? null });
-    return { transport: { endpointId: this.route.endpoint, url: this.route.submit, method: "POST", bodyDigest: sha256Hex(body) }, handle: { body } };
+    return { operationClass: request.operationClass, transport: { endpointId: this.route.endpoint, url: this.route.submit, method: "POST", bodyDigest: sha256Hex(body) }, handle: { body } };
   }
 
   async send(prepared: StudioPreparedTransport, context?: StudioSendContext): Promise<StudioSendResult> {
@@ -169,7 +169,7 @@ class AsyncTransport implements StudioMediaTransport {
 /** The synchronous still route: one paid request returns its bytes, with no job to poll. */
 class StillTransport implements StudioMediaTransport {
   async prepare(request: StudioGenerationRequest): Promise<StudioPreparedTransport> {
-    return { transport: { endpointId: `${request.provider}.${request.model}`, url: `https://${request.provider}.test.invalid/still`, method: "POST", bodyDigest: operationInputDigest(request as unknown as Json) }, handle: request };
+    return { operationClass: request.operationClass, transport: { endpointId: `${request.provider}.${request.model}`, url: `https://${request.provider}.test.invalid/still`, method: "POST", bodyDigest: operationInputDigest(request as unknown as Json) }, handle: request };
   }
 
   async send(prepared: StudioPreparedTransport): Promise<StudioSendResult> {
@@ -437,7 +437,7 @@ describe("the asynchronous take: submit, acknowledgement, poll and finish (E11a,
     expect(vendor.wire[1]!.url).toBe(KIE.poll("job-1"));
 
     const acknowledged = await operationOf(w.db, "shot/SH02/take/1");
-    expect(acknowledged).toMatchObject({ provider: "kie", model: "kling-3.0/video", state: "acknowledged", providerJobId: "job-1" });
+    expect(acknowledged).toMatchObject({ operationClass: "shot-video", provider: "kie", model: "kling-3.0/video", state: "acknowledged", providerJobId: "job-1" });
     expect((await actionOf(w.db, take.actionId))!.status).toBe("pending");
     expect(await takesOf(w.db)).toHaveLength(0);
 
@@ -454,6 +454,47 @@ describe("the asynchronous take: submit, acknowledgement, poll and finish (E11a,
     const takes = await takesOf(w.db);
     expect(takes).toHaveLength(1);
     expect(takes[0]).toMatchObject({ outcome: "result", operationId: acknowledged!.id });
+  });
+
+  test("a legacy acknowledged operation resumes a poll using its stored parent action class", async () => {
+    const w = await approvedWorld();
+    const vendor = new VendorFake();
+    const take = await enqueueTake(w);
+    const first = await executeStudioGeneration(w.db, ADDRESS, await claim(w.db, take.actionId, take.production.revision), runtimeFor(w, new AsyncTransport(KIE, vendor), "kie"));
+    expect(first.outcome).toMatchObject({ outcome: "waiting_provider" });
+    const operation = await operationOf(w.db, "shot/SH02/take/1");
+    if (operation === null) throw new Error("missing acknowledged operation");
+    const legacy = { ...operation };
+    delete legacy.operationClass;
+    await w.db.transaction(async (tx) => tx.set(hostedOperationPath(ACCOUNT, operation.id), legacy));
+    const classes: string[] = [];
+    class RecordingPoll extends AsyncTransport {
+      override poll(context: StudioSendContext & { readonly providerJobId: string }): Promise<StudioPollResult> {
+        classes.push(context.operation.operationClass);
+        return super.poll(context);
+      }
+    }
+    const second = await executeStudioGeneration(w.db, ADDRESS, await claim(w.db, take.actionId, take.production.revision), runtimeFor(w, new RecordingPoll(KIE, vendor), "kie"));
+    expect(second.outcome).toMatchObject({ outcome: "result", artifactId: "take/SH02/1" });
+    expect(classes).toEqual(["shot-video"]);
+    expect(vendor.creates).toBe(1);
+    expect(vendor.polls).toBe(2);
+  });
+
+  test("a stored operation whose class differs from its action is refused before polling", async () => {
+    const w = await approvedWorld();
+    const vendor = new VendorFake();
+    const take = await enqueueTake(w);
+    const first = await executeStudioGeneration(w.db, ADDRESS, await claim(w.db, take.actionId, take.production.revision), runtimeFor(w, new AsyncTransport(KIE, vendor), "kie"));
+    expect(first.outcome).toMatchObject({ outcome: "waiting_provider" });
+    const operation = await operationOf(w.db, "shot/SH02/take/1");
+    if (operation === null) throw new Error("missing acknowledged operation");
+    await w.db.transaction(async (tx) => tx.set(hostedOperationPath(ACCOUNT, operation.id), { ...operation, operationClass: "shot-still" }));
+    const error = await executeStudioGeneration(w.db, ADDRESS, await claim(w.db, take.actionId, take.production.revision), runtimeFor(w, new AsyncTransport(KIE, vendor), "kie")).catch((value: unknown) => value);
+    expect(error).toBeInstanceOf(StateConflict);
+    expect((error as Error).message).toBe("studio operation class does not match its action");
+    expect(vendor.creates).toBe(1);
+    expect(vendor.polls).toBe(1);
   });
 
   test("the send and the poll of an operation both carry the production's account id in their context", async () => {

@@ -299,8 +299,8 @@ export type StudioGenerationRequest = {
   readonly seed: null;
 };
 
-/** A transport prepared for one request: the wire request the adapter will send, and the handle its send needs. */
-export type StudioPreparedTransport = { readonly transport: OperationTransport; readonly handle: unknown };
+/** A transport prepared for one class: the wire request the adapter will send, and the handle its send needs. */
+export type StudioPreparedTransport = { readonly operationClass: OperationClass; readonly transport: OperationTransport; readonly handle: unknown };
 
 /** The outcome of sending one prepared transport. A synchronous route returns bytes or a failure, and its job id is null until the provider accepts the request. An asynchronous submit returns its job id as `pending` and is polled by it (L46). */
 export type StudioSendResult =
@@ -323,6 +323,7 @@ export type StudioPollResult =
 /** What a send or poll needs beyond its prepared request: the operation, its credential and the download broker (L48). */
 export interface StudioSendContext {
   readonly operation: {
+    readonly operationClass: OperationClass;
     readonly id: string;
     readonly provider: string;
     readonly model: string;
