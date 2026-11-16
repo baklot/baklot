@@ -1,0 +1,220 @@
+import { recordIdSchema } from "../../../../core/src/studio/common.ts";
+import { validateRightsRecord, type RightsRecord } from "../../../../core/src/studio/rights.ts";
+import { STUDIO_OWN_CLIENT_ID, validateStudioScopes, type StudioScopes } from "../../../../core/src/studio/scopes.ts";
+import { hostedProductionPath, StateConflict, type StateDatabase, type StateTransaction } from "../production-state.ts";
+import { assertStateMutationBudget, canonicalStateJson, StateValueIntegrityError } from "../state-values.ts";
+import { studioLayerRoot, type StudioWriteLayer } from "./scope-store.ts";
+import { studioScopesPath } from "./scopes.ts";
+
+export type RightsKind = RightsRecord["kind"];
+export type StudioRightsUse = {
+ readonly kind: RightsKind;
+ readonly subject: string;
+ readonly at: string;
+ readonly cites?: string | null;
+ readonly terms?: RightsRecord["terms"];
+ readonly scope?: RightsRecord["scope"];
+ readonly scopeId?: string | undefined;
+};
+export type StudioRightsCoverage =
+ | { readonly covered: true; readonly grant: RightsRecord }
+ | { readonly covered: false; readonly reason: "rights_missing" | "rights_withdrawn" };
+
+type Reader = Pick<StateTransaction, "get">;
+type RightsIndex = { readonly recordIds: readonly string[] };
+const idValid = (id: unknown): id is string => recordIdSchema.safeParse(id).success;
+
+function layerRoot(accountId: string, layer: StudioWriteLayer): string {
+ return layer.kind === "production" ? hostedProductionPath(accountId, layer.productionId) : studioLayerRoot(accountId, layer);
+}
+
+export function studioRightsPath(accountId: string, layer: StudioWriteLayer, recordId: string): string {
+ if (!idValid(recordId)) throw new StateValueIntegrityError("invalid rights record id");
+ return `${layerRoot(accountId, layer)}/rightsRecords/${Buffer.from(recordId, "utf8").toString("base64url")}`;
+}
+
+export function studioRightsIndexPath(accountId: string, layer: StudioWriteLayer): string {
+ return `${layerRoot(accountId, layer)}/rightsIndex/current`;
+}
+
+/** A historical version is the unchanged RightsRecord replaced by a later state. */
+export function studioRightsHistoryPath(accountId: string, layer: StudioWriteLayer, recordId: string, revision: number): string {
+ if (!Number.isSafeInteger(revision) || revision < 1) throw new StateValueIntegrityError("invalid rights revision");
+ return `${studioRightsPath(accountId, layer, recordId)}/revisions/${String(revision).padStart(20, "0")}`;
+}
+
+function checkedRecord(value: unknown): RightsRecord {
+ const parsed = validateRightsRecord(value);
+ if (!parsed.valid) throw new StateValueIntegrityError(`invalid rights record: ${JSON.stringify(parsed.failures)}`);
+ return parsed.value;
+}
+
+function checkedIndex(value: unknown): RightsIndex {
+ if (value === null) return { recordIds: [] };
+ if (typeof value !== "object" || Array.isArray(value) || value === null || Object.keys(value).length !== 1 || !("recordIds" in value) || !Array.isArray(value.recordIds) || !value.recordIds.every(idValid) || new Set(value.recordIds).size !== value.recordIds.length) {
+  throw new StateValueIntegrityError("invalid rights index");
+ }
+ return { recordIds: value.recordIds };
+}
+
+/** Read the current record and its history in the same transaction. */
+export async function readStudioRightsRecord(reader: Reader, accountId: string, layer: StudioWriteLayer, recordId: string): Promise<RightsRecord | null> {
+ const raw = await reader.get<unknown>(studioRightsPath(accountId, layer, recordId));
+ const history = await reader.get<unknown>(studioRightsHistoryPath(accountId, layer, recordId, 1));
+ if (raw === null) {
+  if (history !== null) throw new StateValueIntegrityError("rights history has no current record");
+  return null;
+ }
+ const current = checkedRecord(raw);
+ if (current.useId !== recordId) throw new StateValueIntegrityError("rights record id differs from its path");
+ if (current.status === "active") {
+  if (history !== null) throw new StateValueIntegrityError("active rights record has a withdrawal history");
+  return current;
+ }
+ if (history === null) throw new StateValueIntegrityError("withdrawn grant has no earlier version");
+ const original = checkedRecord(history);
+ if (original.status !== "active" || original.cites !== null || current.cites !== null || current.withdrawnBy?.kind !== "person" || current.withdrawnBy.accountId !== accountId || canonicalStateJson({ ...current, status: "active", withdrawnAt: null, withdrawnBy: null }) !== canonicalStateJson(original)) {
+  throw new StateValueIntegrityError("withdrawal does not match its grant history");
+ }
+ return current;
+}
+
+function validMoment(value: string): number | null {
+ const match = /^(\d{4}-\d{2}-\d{2})(?:T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z)?$/.exec(value);
+ if (!match) return null;
+ const time = Date.parse(value);
+ if (!Number.isFinite(time) || new Date(time).toISOString().slice(0, 10) !== match[1]) return null;
+ return time;
+}
+
+function termsCover(grant: RightsRecord, use: StudioRightsUse): boolean {
+ const at = validMoment(use.at);
+ const recorded = validMoment(grant.recordedAt);
+ if (at === null || recorded === null || recorded > at) return false;
+ if (grant.terms.expires !== undefined) {
+  const end = validMoment(grant.terms.expires);
+  if (end === null || end <= at) return false;
+  if (use.terms?.expires !== undefined) {
+   const useEnd = validMoment(use.terms.expires);
+   if (useEnd === null || useEnd <= at || useEnd > end) return false;
+  }
+ }
+ if (use.terms?.expires !== undefined) {
+  const useEnd = validMoment(use.terms.expires);
+  if (useEnd === null || useEnd <= at) return false;
+ }
+ if (grant.terms.commercialUse === "prohibited" && use.terms?.commercialUse !== "prohibited") return false;
+ const territory = grant.terms.territory?.trim().toLowerCase();
+ const requested = use.terms?.territory?.trim().toLowerCase();
+ if (requested !== undefined && territory !== "worldwide" && territory !== requested) return false;
+ if (requested === undefined && territory !== undefined && territory !== "worldwide") return false;
+ if (grant.scope === "shot" || grant.scope === "cue") {
+  if (use.scope !== grant.scope || use.scopeId !== grant.scopeId) return false;
+ }
+ return true;
+}
+
+function matchingGrant(records: readonly RightsRecord[], use: StudioRightsUse, grantId?: string): StudioRightsCoverage {
+ const named = grantId === undefined ? records : records.filter((record) => record.cites === null && record.useId === grantId);
+ // A citation names exactly one grant, never whichever duplicate happens to appear first.
+ if (grantId !== undefined && named.length !== 1) return { covered: false, reason: "rights_missing" };
+ const grants = named.filter((record) => record.cites === null && record.kind === use.kind && record.subject === use.subject);
+ if (grantId !== undefined && grants.length !== 1) return { covered: false, reason: "rights_missing" };
+ if (grantId !== undefined && grants[0]!.status === "withdrawn") return { covered: false, reason: "rights_withdrawn" };
+ const active = grants.find((grant) => grant.status === "active" && termsCover(grant, use));
+ if (active) return { covered: true, grant: active };
+ return { covered: false, reason: grants.some((grant) => grant.status === "withdrawn" && termsCover(grant, use)) ? "rights_withdrawn" : "rights_missing" };
+}
+
+/** Check only the records supplied by the caller, which must be the layers this production takes. */
+export function studioRightsCover(records: readonly RightsRecord[], use: StudioRightsUse): StudioRightsCoverage {
+ if (validMoment(use.at) === null) return { covered: false, reason: "rights_missing" };
+ if (use.cites !== undefined && use.cites !== null) return matchingGrant(records, use, use.cites);
+ // Without a specific use, do not let another active grant hide any use that still cites a withdrawal.
+ const uses = records.filter((entry) => entry.cites !== null && entry.kind === use.kind && entry.subject === use.subject);
+ if (uses.length > 0) {
+  const checks = uses.map((entry) => matchingGrant(records, { kind: entry.kind, subject: entry.subject, at: use.at, terms: entry.terms, scope: entry.scope, scopeId: entry.scopeId }, entry.cites!));
+  const withdrawn = checks.find((check) => !check.covered && check.reason === "rights_withdrawn");
+  if (withdrawn) return withdrawn;
+  const missing = checks.find((check) => !check.covered);
+  if (missing) return missing;
+  return checks[0]!;
+ }
+ return matchingGrant(records, use);
+}
+
+function scopesOf(value: unknown): StudioScopes {
+ if (value === null) return { schemaVersion: 1, clients: [], series: [], placements: [] };
+ const parsed = validateStudioScopes(value);
+ if (!parsed.valid) throw new StateValueIntegrityError(`invalid studio scopes: ${JSON.stringify(parsed.failures)}`);
+ return parsed.value;
+}
+
+function checkLayer(scopes: StudioScopes, layer: StudioWriteLayer, record: RightsRecord): readonly StudioWriteLayer[] {
+ if (layer.kind === "client") {
+  if ((layer.clientId !== STUDIO_OWN_CLIENT_ID && !scopes.clients.some((client) => client.clientId === layer.clientId)) || record.scope !== "client" || record.scopeId !== layer.clientId) throw new StateConflict("rights record does not match its client layer");
+  return [layer];
+ }
+ if (layer.kind === "series") {
+  const series = scopes.series.find((entry) => entry.seriesId === layer.seriesId);
+  if (!series || record.scope !== series.kind || record.scopeId !== layer.seriesId) throw new StateConflict("rights record does not match its series or campaign layer");
+  return [{ kind: "client", clientId: series.clientId }, layer];
+ }
+ const placement = scopes.placements.find((entry) => entry.productionId === layer.productionId);
+ if (!placement || !(record.scope === "production" || record.scope === "shot" || record.scope === "cue") || (record.scope === "production" && record.scopeId !== undefined && record.scopeId !== layer.productionId)) throw new StateConflict("rights record does not match its production layer");
+ const layers: StudioWriteLayer[] = [{ kind: "client", clientId: placement.clientId }];
+ if (placement.seriesId !== null) layers.push({ kind: "series", seriesId: placement.seriesId });
+ layers.push(layer);
+ return layers;
+}
+
+/** Create one grant or use. A cited grant and its withdrawal are read in the same transaction. */
+export async function recordStudioRights(db: StateDatabase, accountId: string, layer: StudioWriteLayer, record: RightsRecord): Promise<void> {
+ const entry = checkedRecord(record);
+ if (entry.status !== "active" || validMoment(entry.recordedAt) === null || (entry.terms.expires !== undefined && validMoment(entry.terms.expires) === null)) throw new StateConflict("new rights records must be active and dated");
+ if ((entry.recordedBy.kind === "person" && entry.recordedBy.accountId !== accountId) || (entry.recordedBy.kind === "agent" && entry.recordedBy.onBehalfOf !== accountId)) throw new StateConflict("rights record belongs to another account");
+ if (entry.cites !== null && (layer.kind !== "production" || entry.cites === entry.useId)) throw new StateConflict("a rights use must cite a grant for its production");
+ await db.transaction(async (tx) => {
+  const scopes = scopesOf(await tx.get<unknown>(studioScopesPath(accountId)));
+  const layers = checkLayer(scopes, layer, entry);
+  if (layer.kind === "production" && await tx.get(hostedProductionPath(accountId, layer.productionId)) === null) throw new StateConflict("rights production does not exist");
+  const indexPath = studioRightsIndexPath(accountId, layer);
+  const indexValue = await tx.get<unknown>(indexPath);
+  const index = checkedIndex(indexValue);
+  const path = studioRightsPath(accountId, layer, entry.useId);
+  if (index.recordIds.includes(entry.useId) || await tx.get(path) !== null || await tx.get(studioRightsHistoryPath(accountId, layer, entry.useId, 1)) !== null) throw new StateConflict("rights record already exists");
+  if (entry.cites !== null) {
+   const grants: RightsRecord[] = [];
+   for (const candidate of layers) {
+    const grant = await readStudioRightsRecord(tx, accountId, candidate, entry.cites);
+    if (grant !== null) grants.push(grant);
+   }
+   const coverage = matchingGrant(grants, { kind: entry.kind, subject: entry.subject, at: entry.recordedAt, terms: entry.terms, scope: entry.scope, scopeId: entry.scopeId }, entry.cites);
+   if (!coverage.covered) throw new StateConflict(`rights use is not covered: ${coverage.reason}`);
+  }
+  const next = { recordIds: [...index.recordIds, entry.useId] };
+  assertStateMutationBudget([entry, next]);
+  tx.create(path, entry);
+  if (indexValue === null) tx.create(indexPath, next); else tx.set(indexPath, next);
+ });
+}
+
+/** Read every layer from one snapshot, including each grant's current withdrawal. */
+export async function listStudioRights(db: StateDatabase, accountId: string, layers: readonly StudioWriteLayer[]): Promise<RightsRecord[]> {
+ return db.transaction(async (tx) => {
+  const records: RightsRecord[] = [];
+  const seen = new Set<string>();
+  for (const layer of layers) {
+   const indexPath = studioRightsIndexPath(accountId, layer);
+   if (seen.has(indexPath)) throw new StateValueIntegrityError("duplicate rights layer");
+   seen.add(indexPath);
+   const index = checkedIndex(await tx.get<unknown>(indexPath));
+   for (const id of index.recordIds) {
+    const record = await readStudioRightsRecord(tx, accountId, layer, id);
+    if (record === null) throw new StateValueIntegrityError("rights index names a missing record");
+    records.push(record);
+   }
+  }
+  return records;
+ });
+}
