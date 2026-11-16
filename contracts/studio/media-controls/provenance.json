@@ -1,6 +1,19 @@
 {
   "schemaVersion": 1,
   "fixtures": {
+    "valid-nested-input.json": {
+      "class": "synthetic",
+      "sources": ["L-G specification section 9 and the JSON input contract"],
+      "assumptions": ["All records, media digests, decisions and numeric inputs in this fixture are synthetic."],
+      "dropped": []
+    },
+    "invalid-input-overflow.json": {
+      "class": "synthetic",
+      "sources": ["L-G specification section 9 and the JSON input contract"],
+      "assumptions": ["The JSON number 1e309 parses as a non-finite JavaScript number; every other field is a valid synthetic example."],
+      "dropped": [],
+      "rejects": { "layer": "schema", "instancePath": "/controls/0/input", "keyword": "anyOf" }
+    },
     "valid-measurement.json": {
       "class": "synthetic",
       "sources": [

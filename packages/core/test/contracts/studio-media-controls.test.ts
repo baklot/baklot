@@ -95,6 +95,21 @@ describe("media controls contract", () => {
     }
   });
 
+  test("overflowing numbers fail at the input pointer in both validators, including nested values", () => {
+    const overflow = readJson("contracts/studio/media-controls/invalid-input-overflow.json");
+    const schema = validatorFor(schemaIdOf(mediaSchema));
+    expect(schema(overflow)).toBe(false);
+    expect(schema.errors?.some((error) => error.instancePath === "/controls/0/input" && error.keyword === "anyOf")).toBe(true);
+    const mirror = validateStudioMediaControls(overflow);
+    expect(mirror.valid).toBe(false);
+    if (mirror.valid) throw new Error("the overflowing input passed the mirror");
+    expect(mirror.failures.some((failure) => failure.field === "controls[0].input")).toBe(true);
+    for (const input of [Infinity, -Infinity, NaN, [1, Infinity], { nested: [0, { number: -Infinity }] }]) {
+      agrees(mediaSchema, validateStudioMediaControls, set(media, ["controls", 0, "input"], input), false);
+    }
+    agrees(mediaSchema, validateStudioMediaControls, readJson("contracts/studio/media-controls/valid-nested-input.json"), true);
+  });
+
   test("frame and seconds windows are closed and cannot mix coordinate systems", () => {
     for (const where of [null, { fromFrame: 0, toFrame: 3 }, { fromSeconds: 0.25, toSeconds: 2.5 }]) {
       const example = set(media, ["controls", 0, "where"], where);

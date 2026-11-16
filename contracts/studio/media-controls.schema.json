@@ -31,6 +31,17 @@
     }
   }],
   "$defs": {
+    "jsonValue": {
+      "description": "The instrument's JSON input. Objects remain open because their keys belong to each instrument; every value must itself be JSON.",
+      "anyOf": [
+        { "type": "null" },
+        { "type": "boolean" },
+        { "type": "number" },
+        { "type": "string" },
+        { "type": "array", "items": { "$ref": "https://backlot.local/contracts/studio/media-controls.schema.json#/$defs/jsonValue" } },
+        { "type": "object", "description": "Instrument-specific JSON properties.", "additionalProperties": { "$ref": "https://backlot.local/contracts/studio/media-controls.schema.json#/$defs/jsonValue" } }
+      ]
+    },
     "source": {
       "type": "object", "additionalProperties": false, "required": ["path", "sha256", "locator"],
       "properties": {
@@ -108,7 +119,7 @@
         "expect": { "type": "string", "enum": ["pass", "not_pass"] },
         "reason": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" },
         "subject": { "$ref": "https://backlot.local/contracts/studio/media-controls.schema.json#/$defs/subject" },
-        "input": { "description": "The JSON expectation read by this instrument." },
+        "input": { "$ref": "https://backlot.local/contracts/studio/media-controls.schema.json#/$defs/jsonValue" },
         "where": { "$ref": "https://backlot.local/contracts/studio/media-controls.schema.json#/$defs/where" },
         "provenance": { "$ref": "https://backlot.local/contracts/studio/media-controls.schema.json#/$defs/provenance" }
       },
