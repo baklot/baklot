@@ -1,8 +1,9 @@
 import { describe, expect, it } from "bun:test";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync, type SpawnOptions } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { copyFile, mkdir, mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { createServer } from "node:http2";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,10 +11,10 @@ import { FileSystemArtifactStore } from "../../core/src/store.ts";
 import type { ArtifactDigest } from "../../core/src/domain.ts";
 import { IsolatedMediaClient, isolatedStudioMediaProbe } from "../src/isolated-media.ts";
 import { localInspectionRunner, localStudioMediaProbe } from "../src/local-inspection.ts";
-import { ReviewMediaError, type ReviewMediaOutcome } from "../src/inspection/review-media.ts";
+import { ReviewMediaError, runReviewMedia, type ReviewMediaOutcome } from "../src/inspection/review-media.ts";
 import { isServerHttp2Stream } from "../inspection-worker/server.ts";
 import { REVIEW_MEDIA_TIMEOUT_MS } from "../src/sandbox-launch.ts";
-import { MEDIA_PROBE_TIMEOUT_MS } from "../src/review-profile.ts";
+import { MEDIA_PROBE_TIMEOUT_MS, reviewPictureArgs, reviewWindowArgs } from "../src/review-profile.ts";
 
 const digest = (bytes: Uint8Array) => `sha256:${createHash("sha256").update(bytes).digest("hex")}` as ArtifactDigest;
 function command(executable: string, args: string[]): Buffer {
@@ -30,6 +31,45 @@ function createVideo(path: string, rate = "30"): void {
 function firstLuma(path: string): number {
  const frame = command("ffmpeg", ["-nostdin", "-v", "error", "-i", path, "-frames:v", "1", "-pix_fmt", "yuv420p", "-f", "rawvideo", "pipe:1"]);
  return frame[90 * 320 + 160]!;
+}
+function clickOffset(path: string): number {
+ const pictures = command("ffmpeg", ["-nostdin", "-v", "error", "-i", path, "-map", "0:v:0", "-pix_fmt", "gray", "-f", "rawvideo", "pipe:1"]);
+ const video = JSON.parse(command("ffprobe", ["-v", "error", "-select_streams", "v:0", "-show_frames", "-show_entries", "frame=best_effort_timestamp_time", "-of", "json", path]).toString("utf8"));
+ let brightest = -1, frameIndex = -1;
+ for (let index = 0; index < video.frames.length; index++) {
+  const level = pictures[index * 320 * 180 + 90 * 320 + 160]!;
+  if (level > brightest) { brightest = level; frameIndex = index; }
+ }
+ if (brightest < 200 || frameIndex < 0) throw new Error("White sync frame missing");
+ const audioInfo = JSON.parse(command("ffprobe", ["-v", "error", "-select_streams", "a:0", "-show_entries", "stream=start_time", "-of", "json", path]).toString("utf8"));
+ const start = Number(audioInfo.streams[0]?.start_time ?? 0);
+ const audio = command("ffmpeg", ["-nostdin", "-v", "error", "-i", path, "-map", "0:a:0", "-ac", "1", "-ar", "48000", "-f", "f32le", "pipe:1"]);
+ let loudest = 0, sampleIndex = -1;
+ for (let index = 0; index + 4 <= audio.length; index += 4) {
+  const amplitude = Math.abs(audio.readFloatLE(index));
+  if (amplitude > loudest) { loudest = amplitude; sampleIndex = index / 4; }
+ }
+ if (loudest < 0.1 || sampleIndex < 0 || !Number.isFinite(start)) throw new Error("Sync click missing");
+ return (start + sampleIndex / 48000 - Number(video.frames[frameIndex].best_effort_timestamp_time)) * 1000;
+}
+function decodedAudio(path: string): Float32Array {
+ const raw = command("ffmpeg", ["-nostdin", "-v", "error", "-i", path, "-map", "0:a:0", "-ac", "1", "-ar", "48000", "-f", "f32le", "pipe:1"]);
+ const samples = new Float32Array(raw.length / 4);
+ for (let index = 0; index < samples.length; index++) samples[index] = raw.readFloatLE(index * 4);
+ return samples;
+}
+function audioAlignment(source: Float32Array, copy: Float32Array, sourceStart: number, copyStart: number, count: number): { lag: number; correlation: number } {
+ let bestLag = 0, best = -1;
+ for (let lag = -96; lag <= 96; lag++) {
+  let product = 0, leftEnergy = 0, rightEnergy = 0;
+  for (let offset = 0; offset < count; offset += 8) {
+   const left = source[sourceStart + offset] ?? 0, right = copy[copyStart + offset + lag] ?? 0;
+   product += left * right; leftEnergy += left * left; rightEnergy += right * right;
+  }
+  const correlation = product / Math.sqrt(leftEnergy * rightEnergy);
+  if (correlation > best) { best = correlation; bestLag = lag; }
+ }
+ return { lag: bestLag, correlation: best };
 }
 function audioOutcome(sourceDigest: string, bytes: Buffer): ReviewMediaOutcome {
  return {
@@ -93,6 +133,82 @@ describe("review media decoder", () => {
   } finally { await rm(dir, { recursive: true, force: true }); }
  }, 180_000);
 
+ it("keeps a white-frame click aligned in the review copy and a cut window", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "review-sync-test-"));
+  try {
+   const source = join(dir, "sync.mov");
+   command("ffmpeg", ["-nostdin", "-y", "-v", "error", "-f", "lavfi", "-i",
+    "color=c=black:s=320x180:r=30:d=6,format=yuv420p,geq=lum='if(eq(N\\,90)\\,235\\,16)':cb=128:cr=128",
+    "-f", "lavfi", "-i", "aevalsrc='0.15*sin(2*PI*(300*t+40*t*t))+if(eq(n\\,144000)\\,0.8\\,0)':s=48000:d=6",
+    "-c:v", "libx264", "-crf", "0", "-bf", "0", "-c:a", "pcm_s16le", "-shortest", "-f", "mov", source]);
+   const beforeCopy = join(dir, "before-copy.mp4"), beforeWindow = join(dir, "before-window.mp4");
+   const beforeCopyArgs = reviewPictureArgs(source, beforeCopy, 30);
+   beforeCopyArgs[beforeCopyArgs.indexOf("-af") + 1] = "aresample=async=1:first_pts=0";
+   command("ffmpeg", beforeCopyArgs);
+   const beforeWindowArgs = reviewWindowArgs(beforeCopy, beforeWindow, 30, { start: 60, duration: 90 });
+   beforeWindowArgs[beforeWindowArgs.indexOf("-af") + 1] = "aresample=async=1:first_pts=0";
+   command("ffmpeg", beforeWindowArgs);
+   const store = new FileSystemArtifactStore(dir), input = await store.put(source, "video/mp4");
+   const client = new IsolatedMediaClient(store, { localRunner: localInspectionRunner() });
+   const result = await client.reviewMedia({ sourceDigest: input.digest, programMediaType: "video/mp4", rate: 30, windows: [{ start: 60, duration: 90 }] }, store);
+   const copy = await store.get(result.copy.digest as ArtifactDigest), window = await store.get(result.windows[0]!.digest as ArtifactDigest);
+   if (!copy || !window) throw new Error("Review outputs missing");
+   const offsets = { source: clickOffset(source), beforeCopy: clickOffset(beforeCopy), beforeWindow: clickOffset(beforeWindow), copy: clickOffset(copy.path), window: clickOffset(window.path) };
+   console.log(`REVIEW_SYNC_MS source=${offsets.source.toFixed(3)} before_copy=${offsets.beforeCopy.toFixed(3)} before_window=${offsets.beforeWindow.toFixed(3)} copy=${offsets.copy.toFixed(3)} window=${offsets.window.toFixed(3)}`);
+   expect(Math.abs(offsets.beforeCopy)).toBeGreaterThan(1000 / 60);
+   expect(Math.abs(offsets.beforeWindow)).toBeGreaterThan(1000 / 60);
+   expect(Math.abs(offsets.copy)).toBeLessThan(1000 / 60);
+   expect(Math.abs(offsets.window)).toBeLessThan(1000 / 60);
+   const originalAudio = decodedAudio(source), copyAudio = decodedAudio(copy.path), windowAudio = decodedAudio(window.path);
+   expect(copyAudio.length).toBeGreaterThanOrEqual(originalAudio.length);
+   let copyMaxLag = 0, windowMaxLag = 0, lowestCorrelation = 1;
+   for (let start = 1024; start < originalAudio.length; start += 12000) {
+    const count = Math.min(12000, originalAudio.length - start);
+    if (count < 1000) break;
+    const alignment = audioAlignment(originalAudio, copyAudio, start, start, count);
+    copyMaxLag = Math.max(copyMaxLag, Math.abs(alignment.lag));
+    lowestCorrelation = Math.min(lowestCorrelation, alignment.correlation);
+    expect(Math.abs(alignment.lag)).toBeLessThanOrEqual(4);
+    expect(alignment.correlation).toBeGreaterThan(0.8);
+   }
+   for (let start = 1024; start + 1000 < windowAudio.length && start + 96000 < originalAudio.length; start += 12000) {
+    const count = Math.min(12000, windowAudio.length - start, originalAudio.length - start - 96000);
+    const alignment = audioAlignment(originalAudio, windowAudio, start + 96000, start, count);
+    windowMaxLag = Math.max(windowMaxLag, Math.abs(alignment.lag));
+    lowestCorrelation = Math.min(lowestCorrelation, alignment.correlation);
+    expect(Math.abs(alignment.lag)).toBeLessThanOrEqual(4);
+    expect(alignment.correlation).toBeGreaterThan(0.8);
+   }
+   const durationDifferences: number[] = [];
+   for (const path of [copy.path, window.path]) {
+    const durations = JSON.parse(command("ffprobe", ["-v", "error", "-show_entries", "stream=codec_type,duration", "-of", "json", path]).toString("utf8"));
+    const videoDuration = Number(durations.streams.find((stream: { codec_type: string }) => stream.codec_type === "video").duration);
+    const audioDuration = Number(durations.streams.find((stream: { codec_type: string }) => stream.codec_type === "audio").duration);
+    const difference = Math.abs(audioDuration - videoDuration);
+    durationDifferences.push(difference);
+    expect(difference).toBeLessThanOrEqual(1024 / 48000 + 0.000001);
+   }
+   console.log(`REVIEW_ALIGNMENT max_copy_lag_samples=${copyMaxLag} max_window_lag_samples=${windowMaxLag} min_correlation=${lowestCorrelation.toFixed(3)} duration_differences_ms=${durationDifferences.map(value => (value * 1000).toFixed(3)).join(",")}`);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+ }, 180_000);
+
+ it("keeps every silent 30 fps frame at its exact presentation time", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "review-silent-test-"));
+  try {
+   const source = join(dir, "silent.mp4");
+   command("ffmpeg", ["-nostdin", "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30:duration=3", "-an", "-c:v", "libx264", "-bf", "3", source]);
+   const store = new FileSystemArtifactStore(dir), input = await store.put(source, "video/mp4");
+   const client = new IsolatedMediaClient(store, { localRunner: localInspectionRunner() });
+   const result = await client.reviewMedia({ sourceDigest: input.digest, programMediaType: "video/mp4", rate: 30, windows: [] }, store);
+   const copy = await store.get(result.copy.digest as ArtifactDigest);
+   if (!copy) throw new Error("Silent copy missing");
+   const facts = JSON.parse(command("ffprobe", ["-v", "error", "-select_streams", "v:0", "-show_frames", "-show_entries", "frame=best_effort_timestamp_time", "-of", "json", copy.path]).toString("utf8"));
+   expect(facts.frames.length).toBe(90);
+   for (const [index, frame] of facts.frames.entries()) expect(Math.abs(Number(frame.best_effort_timestamp_time) - index / 30)).toBeLessThan(0.000002);
+   expect(result.probe.audio).toBe(false);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+ }, 120_000);
+
  it("bounds the long side of a portrait preview and records its real dimensions", async () => {
   const dir = await mkdtemp(join(tmpdir(), "review-portrait-test-"));
   try {
@@ -126,6 +242,11 @@ describe("review media decoder", () => {
    expect(outcome.windows).toEqual([]);
    expect(outcome.preview).toBeNull();
    expect(outcome.strip).toBeNull();
+   const soundCopy = await store.get(outcome.copy.digest as ArtifactDigest);
+   if (!soundCopy) throw new Error("Sound-only copy missing");
+   const alignment = audioAlignment(decodedAudio(audio), decodedAudio(soundCopy.path), 2048, 2048, 12000);
+   expect(Math.abs(alignment.lag)).toBeLessThanOrEqual(4);
+   expect(alignment.correlation).toBeGreaterThan(0.8);
    const probe = localStudioMediaProbe(store);
    expect((await probe({ path: audio }, "AUDIO/MPEG")).durationSeconds).toBeGreaterThan(1.9);
    expect((await probe({ path: video }, "video/mp4")).durationSeconds).toBeCloseTo(6, 1);
@@ -149,6 +270,34 @@ describe("review media decoder", () => {
    }
   } finally { await rm(dir, { recursive: true, force: true }); }
  }, 120_000);
+
+ it("bounds each encode and stops before the next output when the aggregate budget is spent", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "review-budget-test-"));
+  try {
+   const baselineDir = join(dir, "baseline"), singleDir = join(dir, "single"), windowsDir = join(dir, "windows");
+   await Promise.all([mkdir(baselineDir), mkdir(singleDir), mkdir(windowsDir)]);
+   const source = join(baselineDir, "source.mp4"); createVideo(source);
+   const request = { sourceDigest: digest(await readFile(source)), programMediaType: "video/mp4", rate: 30, windows: [{ start: 0, duration: 90 }, { start: 60, duration: 90 }] };
+   const baseline = await runReviewMedia(source, request);
+   const metadataReserve = 4096 + request.windows.length * 256, frameHeader = 83;
+   const singleSource = join(singleDir, "source.mp4"); await copyFile(source, singleSource);
+   const singleCapacity = 8192;
+   expect(baseline.outcome.copy.bytes).toBeGreaterThan(singleCapacity * 2);
+   await expect(runReviewMedia(singleSource, request, { maxOutputBytes: metadataReserve + frameHeader + singleCapacity })).rejects.toMatchObject({ code: "too_long" });
+   expect(existsSync(join(singleDir, "review-copy.mp4"))).toBe(true);
+   expect((await stat(join(singleDir, "review-copy.mp4"))).size).toBeLessThan(baseline.outcome.copy.bytes);
+   expect(existsSync(join(singleDir, "review-window-0.mp4"))).toBe(false);
+   const windowsSource = join(windowsDir, "source.mp4"); await copyFile(source, windowsSource);
+   const firstWindowBudget = Math.floor(baseline.outcome.windows[0]!.bytes / 2);
+   const aggregateLimit = metadataReserve + frameHeader + baseline.outcome.copy.bytes + frameHeader + firstWindowBudget;
+   await expect(runReviewMedia(windowsSource, request, { maxOutputBytes: aggregateLimit })).rejects.toMatchObject({ code: "too_long" });
+   expect(existsSync(join(windowsDir, "review-copy.mp4"))).toBe(true);
+   expect(existsSync(join(windowsDir, "review-window-0.mp4"))).toBe(true);
+   expect((await stat(join(windowsDir, "review-window-0.mp4"))).size).toBeLessThan(baseline.outcome.windows[0]!.bytes);
+   expect(existsSync(join(windowsDir, "review-window-1.mp4"))).toBe(false);
+   expect(existsSync(join(windowsDir, "review-preview.jpg"))).toBe(false);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+ }, 180_000);
 
  it("refuses more than 200 windows or a window over 150 frames", async () => {
   const dir = await mkdtemp(join(tmpdir(), "review-window-test-"));
@@ -210,6 +359,44 @@ describe("review media decoder", () => {
    await rm(dir, { recursive: true, force: true });
   }
  }, 30_000);
+
+ it("kills the local decoder process group and removes its spool on timeout", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "review-timeout-test-"));
+  let spool = "", group = 0;
+  try {
+   const marker = join(dir, "grandchild-pid");
+   const script = `const {spawn}=require("node:child_process");const {mkdtempSync,writeFileSync}=require("node:fs");const {join}=require("node:path");const spool=mkdtempSync(join(process.env.TMPDIR,"backlot-decoder-"));writeFileSync(join(spool,"source.bin"),"occupied");const child=spawn(process.execPath,["-e","setInterval(()=>{},1000)"],{stdio:"ignore"});writeFileSync(${JSON.stringify(marker)},JSON.stringify({pid:child.pid,spool}));setInterval(()=>{},1000)`;
+   const fakeSpawn = ((binary: string, _args: readonly string[], options?: SpawnOptions) => {
+    spool = String(options?.env?.TMPDIR ?? "");
+    const child = spawn(binary, ["-e", script], { ...options, stdio: ["pipe", "pipe", "pipe"] });
+    group = child.pid ?? 0;
+    return child;
+   }) as typeof spawn;
+   const run = localInspectionRunner({ timeoutMs: 1000, spawnChild: fakeSpawn });
+   await expect(run("review_media", { operation: "review_media" }, Buffer.from("source"))).rejects.toThrow("timed out");
+   const recorded: { pid: number; spool: string } = JSON.parse(await readFile(marker, "utf8"));
+   const grandchild = recorded.pid;
+   expect(recorded.spool.startsWith(`${spool}/`)).toBe(true);
+   expect(group).toBeGreaterThan(0);
+   expect(grandchild).toBeGreaterThan(0);
+   let childAlive = true, groupAlive = true;
+   // The OS must reap real processes; fake timers cannot drive process-group exit.
+   for (let attempt = 0; attempt < 100 && (childAlive || groupAlive); attempt++) {
+    try { process.kill(grandchild, 0); } catch { childAlive = false; }
+    try { process.kill(-group, 0); } catch { groupAlive = false; }
+    if (childAlive || groupAlive) await Bun.sleep(10);
+   }
+   expect(childAlive).toBe(false);
+   expect(groupAlive).toBe(false);
+   expect(spool).not.toBe("");
+   expect(existsSync(spool)).toBe(false);
+   expect(existsSync(recorded.spool)).toBe(false);
+  } finally {
+   if (group > 0) { try { process.kill(-group, "SIGKILL"); } catch { } }
+   if (spool) await rm(spool, { recursive: true, force: true });
+   await rm(dir, { recursive: true, force: true });
+  }
+ }, 15_000);
 
  it("refuses an unsandboxed local runner in production", () => {
   const saved = process.env.NODE_ENV;

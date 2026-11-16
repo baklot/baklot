@@ -1,4 +1,6 @@
 import { spawn } from "node:child_process";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -11,41 +13,66 @@ const DECODER = join(import.meta.dir, "../inspection-worker/decode.ts");
 const MAX_RESPONSE = Math.ceil((16 * 1024 * 1024) / 3) * 4 + 65536;
 const MAX_REVIEW_RESPONSE = 2 * 1024 * 1024 * 1024;
 
+export interface LocalInspectionRunnerOptions {
+ readonly timeoutMs?: number;
+ readonly spawnChild?: typeof spawn;
+}
+
 /** Unsandboxed host runner for local stacks and tests only. */
-export function localInspectionRunner(): (operation: string, metadata: object, bytes: Buffer) => Promise<Buffer> {
+export function localInspectionRunner(options: LocalInspectionRunnerOptions = {}): (operation: string, metadata: object, bytes: Buffer) => Promise<Buffer> {
  if (process.env.NODE_ENV === "production") throw new Error("Local inspection is unavailable in production");
  return async (operation, metadata, bytes) => {
   if (process.env.NODE_ENV === "production") throw new Error("Local inspection is unavailable in production");
   if (!("operation" in metadata) || metadata.operation !== operation) throw new Error("Decoder operation does not match metadata");
   const encoded = Buffer.from(JSON.stringify(metadata), "utf8").toString("base64url");
   if (encoded.length > 16384) throw new Error("Decoder request metadata exceeds its limit");
-  const child = spawn(process.execPath, ["run", DECODER, encoded], { stdio: ["pipe", "pipe", "pipe"] });
-  const chunks: Buffer[] = [], errors: Buffer[] = [];
-  let total = 0, errorSize = 0;
-  let failure: Error | undefined;
   const limit = operation === "review_media" ? MAX_REVIEW_RESPONSE : MAX_RESPONSE;
-  const timeout = operation === "review_media" ? REVIEW_MEDIA_TIMEOUT_MS : operation === "probe_media" ? MEDIA_PROBE_TIMEOUT_MS : DECODER_TIMEOUT_MS;
-  const timer = setTimeout(() => { failure = new Error("Local decoder timed out"); child.kill("SIGKILL"); }, timeout);
-  child.stdout.on("data", (chunk: Buffer) => {
-   total += chunk.length;
-   if (total > limit) { failure = new Error("Local decoder output exceeds its limit"); child.kill("SIGKILL"); }
-   else chunks.push(chunk);
-  });
-  child.stderr.on("data", (chunk: Buffer) => {
-   errorSize += chunk.length;
-   if (errorSize <= 65536) errors.push(chunk);
-  });
-  const result = Promise.withResolvers<number | null>();
-  child.once("error", result.reject);
-  child.once("close", code => result.resolve(code));
+  const operationTimeout = operation === "review_media" ? REVIEW_MEDIA_TIMEOUT_MS : operation === "probe_media" ? MEDIA_PROBE_TIMEOUT_MS : DECODER_TIMEOUT_MS;
+  const timeout = options.timeoutMs ?? operationTimeout;
+  if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > operationTimeout) throw new Error("Invalid local decoder timeout");
+  const spool = await mkdtemp(join(tmpdir(), "backlot-local-inspection-"));
   try {
-   const [, code] = await Promise.all([pipeline(Readable.from([bytes]), child.stdin), result.promise]);
-   if (failure) throw failure;
-   if (code !== 0) throw new Error(`Local decoder failed: ${Buffer.concat(errors).toString("utf8").slice(-1000)}`);
-   return Buffer.concat(chunks);
+   const child = (options.spawnChild ?? spawn)(process.execPath, ["run", DECODER, encoded], {
+    stdio: ["pipe", "pipe", "pipe"], detached: true, env: { ...process.env, TMPDIR: spool },
+   });
+   const chunks: Buffer[] = [], errors: Buffer[] = [];
+   let total = 0, errorSize = 0;
+   let failure: Error | undefined;
+   const terminate = () => {
+    if (!child.pid) return;
+    try { process.kill(-child.pid, "SIGKILL"); }
+    catch (error) {
+     if (!(error instanceof Error && "code" in error && error.code === "ESRCH")) failure ??= error instanceof Error ? error : new Error(String(error));
+    }
+   };
+   const timer = setTimeout(() => { failure = new Error("Local decoder timed out"); terminate(); }, timeout);
+   child.stdout.on("data", (chunk: Buffer) => {
+    total += chunk.length;
+    if (total > limit) { failure = new Error("Local decoder output exceeds its limit"); terminate(); }
+    else chunks.push(chunk);
+   });
+   child.stderr.on("data", (chunk: Buffer) => {
+    errorSize += chunk.length;
+    if (errorSize <= 65536) errors.push(chunk);
+   });
+   const result = Promise.withResolvers<number | null>();
+   result.promise.catch(() => { });
+   child.once("error", result.reject);
+   child.once("close", code => result.resolve(code));
+   try {
+    const [, code] = await Promise.all([pipeline(Readable.from([bytes]), child.stdin), result.promise]);
+    if (failure) throw failure;
+    if (code !== 0) throw new Error(`Local decoder failed: ${Buffer.concat(errors).toString("utf8").slice(-1000)}`);
+    return Buffer.concat(chunks);
+   } catch (error) {
+    throw failure ?? error;
+   } finally {
+    clearTimeout(timer);
+    terminate();
+    await result.promise.catch(() => { });
+   }
   } finally {
-   clearTimeout(timer);
-   if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+   await rm(spool, { recursive: true, force: true });
   }
  };
 }

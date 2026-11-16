@@ -19,13 +19,16 @@ export function reviewKeyframeInterval(rate: number): number {
  return Math.max(1, Math.round(rate / 2));
 }
 
+// The review copy and each window replace their first 1,024 sound samples
+// (21.33 ms at 48 kHz) with AAC priming silence, then preserve alignment with
+// the picture. The tail is padded by the same duration.
 function pictureEncodingOptions(rate: number): string[] {
  const keyframeInterval = String(reviewKeyframeInterval(rate));
  return [
   "-vf", `fps=${rate},scale=w='min(1280,iw)':h=-2:flags=bicubic,format=yuv420p`,
   "-fps_mode", "cfr", "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-profile:v", "high",
   "-g", keyframeInterval, "-keyint_min", keyframeInterval, "-sc_threshold", "0", "-bf", "0", "-x264-params", "open-gop=0",
-  "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2", "-af", "aresample=async=1:first_pts=0",
+  "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2", "-af", "aresample=async=1:first_pts=0,atrim=start_sample=1024,asetpts=PTS-STARTPTS,apad=pad_dur=0.021333333",
   "-avoid_negative_ts", "disabled", "-movflags", "+faststart", "-use_editlist", "0",
  ];
 }

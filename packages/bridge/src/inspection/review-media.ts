@@ -21,6 +21,7 @@ export interface ReviewMediaRequest {
  readonly rate: number | null;
  readonly windows: readonly ReviewWindow[];
 }
+export interface ReviewMediaOptions { readonly maxOutputBytes?: number }
 export interface ReviewImage {
  readonly digest: string;
  readonly bytes: number;
@@ -205,8 +206,10 @@ function imageArgs(source: string, output: string, filter: string): string[] {
 }
 
 /** The source path is digest-verified by the decoder before this function runs. */
-export async function runReviewMedia(path: string, request: ReviewMediaRequest): Promise<ReviewMediaResult> {
+export async function runReviewMedia(path: string, request: ReviewMediaRequest, options: ReviewMediaOptions = {}): Promise<ReviewMediaResult> {
  validateRequest(request);
+ const limit = options.maxOutputBytes ?? MAX_BYTES;
+ if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_BYTES) throw new ReviewMediaError("invalid_source", "Invalid review output limit");
  const mediaType = mediaTypeOf(request.programMediaType);
  const info = await stat(path).catch(() => null);
  if (!info?.isFile() || info.size < 1) throw new ReviewMediaError("source_unreadable", "Source is missing or empty");
@@ -227,24 +230,43 @@ export async function runReviewMedia(path: string, request: ReviewMediaRequest):
   if (sourceFrames > REVIEW_MAX_FRAMES || frames > REVIEW_MAX_FRAMES) throw new ReviewMediaError("too_long", "Source has too many frames");
   if (frames < 1) throw new ReviewMediaError("source_unreadable", "Source has no frames at the review rate");
   const version = (await runTool("ffmpeg", ["-version"])).match(/^ffmpeg version\s+(\S+)/m)?.[1];
-  if (!version) throw new ReviewMediaError("worker_unavailable", "ffmpeg version unavailable");
+  if (!version || version.length > 200) throw new ReviewMediaError("worker_unavailable", "ffmpeg version unavailable");
+  const metadataBudget = 4096 + (picture ? request.windows.length * 256 : 0);
+  let used = metadataBudget;
+  async function encodeBounded(args: string[], output: string, fileLimit = MAX_BYTES): Promise<ConstituentFile> {
+   const available = Math.min(fileLimit, limit - used - 83);
+   if (available < 1) throw new ReviewMediaError("too_long", "Review output exceeds its limit");
+   try {
+    await runTool("ffmpeg", [...args.slice(0, -1), "-flush_packets", "1", "-fs", String(available), output]);
+   } catch (error) {
+    const partial = await stat(output).catch(() => null);
+    if (partial && partial.size >= available) throw new ReviewMediaError("too_long", "Review output exceeds its limit");
+    throw error;
+   }
+   const encoded = await stat(output).catch(() => null);
+   if (encoded && encoded.size >= available) throw new ReviewMediaError("too_long", "Review output exceeds its limit");
+   const file = await outputFile(output);
+   used += file.size + 83;
+   return file;
+  }
   const dir = dirname(path), copyPath = join(dir, picture ? "review-copy.mp4" : "review-copy.m4a");
-  await runTool("ffmpeg", picture ? reviewPictureArgs(path, copyPath, rate) : reviewAudioArgs(path, copyPath, mediaType));
+  const copyFile = await encodeBounded(picture ? reviewPictureArgs(path, copyPath, rate) : reviewAudioArgs(path, copyPath, mediaType), copyPath);
   const checked = picture ? await checkPicture(copyPath, frames, rate) : null;
   if (!picture) {
    const audioCopy = await probe(copyPath, "audio/mp4");
-   if (!audioCopy.streams!.some(item => item.codec_type === "audio") || !await moovFirst(copyPath)) throw new ReviewMediaError("source_unreadable", "Encoded sound does not match the review profile");
+   const audioStream = audioCopy.streams!.find(item => item.codec_type === "audio");
+   if (!audioStream || !await moovFirst(copyPath)) throw new ReviewMediaError("source_unreadable", "Encoded sound does not match the review profile");
+   if (durationOf(audioStream, audioCopy) + 2048 / 48000 < durationSeconds) throw new ReviewMediaError("too_long", "Encoded sound was cut short by the output limit");
   }
-  const copyFile = await outputFile(copyPath);
+  if (used > limit) throw new ReviewMediaError("too_long", "Review output exceeds its limit");
   const files: ConstituentFile[] = [copyFile];
   const windows: Array<{ digest: string; bytes: number; start: number; duration: number }> = [];
   if (picture) for (const [index, window] of request.windows.entries()) {
    if (window.start >= frames) throw new ReviewMediaError("invalid_source", "Window starts outside the program");
    const bounded = { start: window.start, duration: Math.min(window.duration, frames - window.start) };
    const windowPath = join(dir, `review-window-${index}.mp4`);
-   await runTool("ffmpeg", reviewWindowArgs(copyPath, windowPath, rate, bounded));
+   const file = await encodeBounded(reviewWindowArgs(copyPath, windowPath, rate, bounded), windowPath);
    await checkPicture(windowPath, bounded.duration, rate);
-   const file = await outputFile(windowPath);
    files.push(file);
    windows.push({ digest: file.digest, bytes: file.size, ...bounded });
   }
@@ -255,9 +277,7 @@ export async function runReviewMedia(path: string, request: ReviewMediaRequest):
    const previewScale = Math.min(1, 1024 / Math.max(checked.width, checked.height));
    const previewWidth = Math.max(2, Math.floor(checked.width * previewScale / 2) * 2);
    const previewHeight = Math.max(2, Math.floor(checked.height * previewScale / 2) * 2);
-   await runTool("ffmpeg", imageArgs(copyPath, previewPath, `scale=${previewWidth}:${previewHeight}:flags=bicubic`));
-   const previewFile = await outputFile(previewPath);
-   if (previewFile.size > 2 * 1024 * 1024) throw new ReviewMediaError("source_unreadable", "Preview exceeds the agent image limit");
+   const previewFile = await encodeBounded(imageArgs(copyPath, previewPath, `scale=${previewWidth}:${previewHeight}:flags=bicubic`), previewPath, 2 * 1024 * 1024);
    files.push(previewFile);
    preview = { digest: previewFile.digest, bytes: previewFile.size, mediaType: "image/jpeg", width: previewWidth, height: previewHeight };
    const count = Math.min(24, frames);
@@ -267,9 +287,7 @@ export async function runReviewMedia(path: string, request: ReviewMediaRequest):
    const columns = Math.min(6, count), rows = Math.ceil(count / columns);
    const select = points.map(frame => `eq(n\\,${frame})`).join("+");
    const stripPath = join(dir, "review-strip.jpg");
-   await runTool("ffmpeg", imageArgs(copyPath, stripPath, `select='${select}',scale=${width}:${height}:flags=bicubic,tile=${columns}x${rows}`));
-   const stripFile = await outputFile(stripPath);
-   if (stripFile.size > 2 * 1024 * 1024) throw new ReviewMediaError("source_unreadable", "Frame strip exceeds the agent image limit");
+   const stripFile = await encodeBounded(imageArgs(copyPath, stripPath, `select='${select}',scale=${width}:${height}:flags=bicubic,tile=${columns}x${rows}`), stripPath, 2 * 1024 * 1024);
    files.push(stripFile);
    strip = { digest: stripFile.digest, bytes: stripFile.size, mediaType: "image/jpeg", width, height, frames: points };
   }
@@ -280,7 +298,7 @@ export async function runReviewMedia(path: string, request: ReviewMediaRequest):
    windows, preview, strip, tool: { name: "ffmpeg", version },
   };
   const framedBytes = files.reduce((sum, file) => sum + file.size + Buffer.byteLength(file.digest) + 12, 4 + Buffer.byteLength(JSON.stringify(outcome)));
-  if (framedBytes > MAX_BYTES) throw new ReviewMediaError("too_long", "Review output exceeds its limit");
+  if (framedBytes > limit) throw new ReviewMediaError("too_long", "Review output exceeds its limit");
   return { outcome, files };
  } catch (error) {
   if (error instanceof ReviewMediaError) throw error;
