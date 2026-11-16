@@ -38,6 +38,7 @@ export interface StudioStageModule {
   readonly measurements?: (ctx: StudioStageContext) => Promise<readonly StudioStageMeasurement[]>;
   readonly callReadiness?: (ctx: StudioStageContext) => Promise<{ readonly ready: true } | { readonly ready: false; readonly line: string }>;
   readonly requiresRenderedGateInputs?: boolean;
+  readonly waitingLine?: (ctx: StudioStageContext) => string | null;
   readonly reviewSource?: (rt: StudioRuntime, address: StudioAddress, version: number) => Promise<StudioReviewSource | null>;
   readonly starts?: (ctx: StudioStageContext, call: "accept" | "send_back" | "choose", choice: string | null) => Promise<readonly StudioStartsItem[]>;
   readonly agentContext?: (rt: StudioRuntime, address: StudioAddress, work: StudioAgentWorkRecord) => Promise<{ readonly kind: string; readonly value: Json } | null>;
