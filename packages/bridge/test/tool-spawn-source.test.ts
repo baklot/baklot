@@ -72,6 +72,8 @@ function starts(path: string, root = ROOT): Site[] {
   const source = sourceFile(path);
   const aliases = new Set(["spawn", "spawnSync", "exec", "execSync", "execFile", "execFileSync", "spawnChild", "fork"]);
   const shellAliases = new Set<string>();
+  const shellConfigurators = new Set<string>();
+  const importPromises = new Set<string>();
   const namespaces = new Set(["Bun"]);
   for (const statement of source.statements) {
     if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier)) continue;
@@ -115,11 +117,20 @@ function starts(path: string, root = ROOT): Site[] {
     const expression = unwrap(node);
     return runtimeModule(expression) || (ts.isIdentifier(expression) && namespaces.has(expression.text)) ||
       (ts.isPropertyAccessExpression(expression) && expression.name.text === "default" && runtimeModule(expression.expression)) ||
+      (ts.isElementAccessExpression(expression) && expression.expression.getText(source) === "globalThis" && !!expression.argumentExpression && ts.isStringLiteral(expression.argumentExpression) && expression.argumentExpression.text === "Bun") ||
       expression.getText(source) === "globalThis.Bun";
   };
   const shellReference = (node: ts.Expression): boolean => {
     const expression = unwrap(node);
     if (ts.isIdentifier(expression)) return shellAliases.has(expression.text);
+    if (ts.isCallExpression(expression)) {
+      const method = expression.expression;
+      if (ts.isIdentifier(method)) return shellConfigurators.has(method.text);
+      if (ts.isPropertyAccessExpression(method)) return ["cwd", "env", "nothrow", "throws"].includes(method.name.text) && shellReference(method.expression);
+      if (ts.isElementAccessExpression(method) && method.argumentExpression) {
+        return (!ts.isStringLiteral(method.argumentExpression) || ["cwd", "env", "nothrow", "throws"].includes(method.argumentExpression.text)) && shellReference(method.expression);
+      }
+    }
     if (ts.isPropertyAccessExpression(expression)) return expression.name.text === "$" && namespaceReference(expression.expression);
     return ts.isElementAccessExpression(expression) && !!expression.argumentExpression && ts.isStringLiteral(expression.argumentExpression) && expression.argumentExpression.text === "$" && namespaceReference(expression.expression);
   };
@@ -130,6 +141,22 @@ function starts(path: string, root = ROOT): Site[] {
     if (ts.isElementAccessExpression(expression)) return !!expression.argumentExpression && ts.isStringLiteral(expression.argumentExpression) && aliases.has(expression.argumentExpression.text) && namespaceReference(expression.expression);
     return false;
   };
+  const runtimeThen = (node: ts.Node): node is ts.CallExpression => {
+    if (!ts.isCallExpression(node)) return false;
+    const access = node.expression;
+    if (!ts.isPropertyAccessExpression(access) && !ts.isElementAccessExpression(access)) return false;
+    if (ts.isPropertyAccessExpression(access) ? access.name.text !== "then" :
+      !access.argumentExpression || !ts.isStringLiteral(access.argumentExpression) || access.argumentExpression.text !== "then") return false;
+    const receiver = unwrap(access.expression);
+    return runtimeModule(receiver) || (ts.isIdentifier(receiver) && importPromises.has(receiver.text));
+  };
+  const inlineRuntimeCallback = (parameter: ts.ParameterDeclaration): boolean => {
+    const callback = parameter.parent;
+    if (!ts.isArrowFunction(callback) && !ts.isFunctionExpression(callback)) return false;
+    let parent: ts.Node = callback.parent;
+    while (ts.isParenthesizedExpression(parent)) parent = parent.parent;
+    return runtimeThen(parent) && !!parent.arguments[0] && unwrap(parent.arguments[0]) === callback;
+  };
   let changed = true;
   while (changed) {
     changed = false;
@@ -138,6 +165,21 @@ function starts(path: string, root = ROOT): Site[] {
         if (ts.isIdentifier(node.name) && processReference(node.initializer) && !aliases.has(node.name.text)) { aliases.add(node.name.text); changed = true; }
         if (ts.isIdentifier(node.name) && shellReference(node.initializer) && !shellAliases.has(node.name.text)) { shellAliases.add(node.name.text); changed = true; }
         if (ts.isIdentifier(node.name) && namespaceReference(node.initializer) && !namespaces.has(node.name.text)) { namespaces.add(node.name.text); changed = true; }
+        if (ts.isIdentifier(node.name) && (runtimeModule(node.initializer) ||
+            (ts.isIdentifier(unwrap(node.initializer)) && importPromises.has((unwrap(node.initializer) as ts.Identifier).text))) && !importPromises.has(node.name.text)) {
+          importPromises.add(node.name.text); changed = true;
+        }
+        const initial = unwrap(node.initializer);
+        if (ts.isIdentifier(node.name) && ts.isPropertyAccessExpression(initial) &&
+            ["cwd", "env", "nothrow", "throws"].includes(initial.name.text) && shellReference(initial.expression) && !shellConfigurators.has(node.name.text)) {
+          shellConfigurators.add(node.name.text); changed = true;
+        }
+        if (ts.isObjectBindingPattern(node.name) && shellReference(initial)) for (const item of node.name.elements) {
+          const property = item.propertyName?.getText(source) ?? item.name.getText(source);
+          if (ts.isIdentifier(item.name) && ["cwd", "env", "nothrow", "throws"].includes(property) && !shellConfigurators.has(item.name.text)) {
+            shellConfigurators.add(item.name.text); changed = true;
+          }
+        }
         if (ts.isObjectBindingPattern(node.name) && namespaceReference(node.initializer)) for (const item of node.name.elements) {
           const property = item.propertyName?.getText(source) ?? item.name.getText(source);
           if (ts.isIdentifier(item.name) && aliases.has(property) && !aliases.has(item.name.text)) { aliases.add(item.name.text); changed = true; }
@@ -145,9 +187,7 @@ function starts(path: string, root = ROOT): Site[] {
           if (ts.isIdentifier(item.name) && property === "default" && !namespaces.has(item.name.text)) { namespaces.add(item.name.text); changed = true; }
         }
       }
-      if (ts.isParameter(node) && ts.isArrowFunction(node.parent) && ts.isCallExpression(node.parent.parent) &&
-          ts.isPropertyAccessExpression(node.parent.parent.expression) && node.parent.parent.expression.name.text === "then" &&
-          runtimeModule(node.parent.parent.expression.expression)) {
+      if (ts.isParameter(node) && inlineRuntimeCallback(node)) {
         if (ts.isIdentifier(node.name) && !namespaces.has(node.name.text)) { namespaces.add(node.name.text); changed = true; }
         if (ts.isObjectBindingPattern(node.name)) for (const item of node.name.elements) {
           const property = item.propertyName?.getText(source) ?? item.name.getText(source);
@@ -166,7 +206,9 @@ function starts(path: string, root = ROOT): Site[] {
       const fn = node.expression;
       const direct = processReference(fn) || shellReference(fn);
       const member = ts.isPropertyAccessExpression(fn) && fn.expression.kind === ts.SyntaxKind.ThisKeyword && fn.name.text === "spawnChild";
-      if (direct || member) result.push({ file: relative(root, path).split(sep).join("/"), functionName: containingFunction(node), node, source });
+      const callback = runtimeThen(node) && node.arguments[0] ? unwrap(node.arguments[0]) : null;
+      const opaqueCallback = callback !== null && !ts.isArrowFunction(callback) && !ts.isFunctionExpression(callback);
+      if (direct || member || opaqueCallback) result.push({ file: relative(root, path).split(sep).join("/"), functionName: containingFunction(node), node, source });
     } else if (ts.isTaggedTemplateExpression(node) && shellReference(node.tag)) {
       result.push({ file: relative(root, path).split(sep).join("/"), functionName: containingFunction(node), node, source });
     }
@@ -278,7 +320,7 @@ describe("worker process source boundary", () => {
     const classified: Readonly<Record<string, string>> = {
       "@remotion/renderer": "Chromium and Remotion compositor",
       "@remotion/bundler": "esbuild native service through webpack",
-      react: "none known", remotion: "none known", yauzl: "none known", yazl: "none known",
+      react: "none known", remotion: "none known", yauzl: "none known", yazl: "none known", zod: "none known",
     };
     const imported = new Set<string>();
     const builtins = new Set(builtinModules.flatMap((name) => [name, `node:${name}`]));
@@ -342,6 +384,70 @@ describe("worker process source boundary", () => {
       }
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
+  for (const [label, source] of [
+    ["cwd", "export async function planted() { await Bun.$.cwd('/tmp')`echo unexpected`; }"],
+    ["env", "export async function planted() { await Bun.$.env({ MODE: 'test' })`echo unexpected`; }"],
+    ["nothrow", "export async function planted() { await Bun.$.nothrow()`echo unexpected`; }"],
+    ["throws", "export async function planted() { await Bun.$.throws(true)`echo unexpected`; }"],
+    ["chained", "export async function planted() { await Bun.$.cwd('/tmp').env({ MODE: 'test' }).nothrow().throws(true)`echo unexpected`; }"],
+    ["alias", "const sh = Bun.$.cwd('/tmp'); export async function planted() { await sh`echo unexpected`; }"],
+    ["computed", "export async function planted() { await Bun.$['cwd']('/tmp')`echo unexpected`; }"],
+    ["optional", "export async function planted() { await (Bun.$?.cwd?.('/tmp'))`echo unexpected`; }"],
+    ["method alias", "const configure = Bun.$.cwd; export async function planted() { await configure('/tmp')`echo unexpected`; }"],
+    ["destructured method", "const { cwd: configure } = Bun.$; export async function planted() { await configure('/tmp')`echo unexpected`; }"],
+    ["global computed", "export async function planted() { await globalThis['Bun'].$.cwd('/tmp')`echo unexpected`; }"],
+    ["result method", "export async function planted() { await Bun.$.cwd('/tmp')`echo unexpected`.text(); }"],
+    ["computed dynamic method", "export async function planted() { const method = 'cwd'; await Bun.$[method]('/tmp')`echo unexpected`; }"],
+  ] as const) {
+    test(`detects configured Bun shell: ${label}`, () => {
+      const dir = mkdtempSync(join(tmpdir(), "studio-configured-shell-"));
+      try {
+        const path = join(dir, "planted.ts");
+        writeFileSync(path, source);
+        expect(counts(starts(path, dir))).toEqual({ "planted.ts#planted": 1 });
+      } finally { rmSync(dir, { recursive: true, force: true }); }
+    });
+  }
+  test("does not mistake shell configuration and non-executing helpers for a start", () => {
+    const dir = mkdtempSync(join(tmpdir(), "studio-shell-configuration-"));
+    try {
+      const path = join(dir, "planted.ts");
+      writeFileSync(path, "Bun.$.cwd('/tmp').env({ MODE: 'test' }).nothrow().throws(true); Bun.$.braces('a{b,c}'); Bun.$.escape('literal');");
+      expect(counts(starts(path, dir))).toEqual({});
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+  for (const [label, callback] of [
+    ["function", "function (cp) { cp.spawn('ffmpeg', []); }"],
+    ["destructured", "function ({ spawn: launch }) { launch('ffmpeg', []); }"],
+    ["async function", "async function (cp) { cp.spawn('ffmpeg', []); }"],
+    ["async destructured", "async function ({ spawn: launch }) { launch('ffmpeg', []); }"],
+  ] as const) {
+    test(`detects dynamic import callback: ${label}`, () => {
+      const dir = mkdtempSync(join(tmpdir(), "studio-import-callback-"));
+      try {
+        const path = join(dir, "planted.ts");
+        writeFileSync(path, `export async function planted() { await import('node:child_process').then(${callback}); }`);
+        expect(counts(starts(path, dir))).toEqual({ "planted.ts#planted": 1 });
+      } finally { rmSync(dir, { recursive: true, force: true }); }
+    });
+  }
+  test("detects named callbacks, optional calls and assigned import promises", () => {
+    const dir = mkdtempSync(join(tmpdir(), "studio-import-alias-"));
+    try {
+      const path = join(dir, "planted.ts");
+      for (const source of [
+        "export async function planted() { const run = cp => cp.spawn('ffmpeg', []); await import('node:child_process').then(run); }",
+        "export async function planted() { const pending = import('node:child_process'); await pending.then(function (cp) { cp.spawn('ffmpeg', []); }); }",
+        "export async function planted() { await import('node:child_process').then?.(async function (cp) { cp.spawn?.('ffmpeg', []); }); }",
+        "export async function planted() { const cp = await import('node:child_process'); cp?.spawn?.('ffmpeg', []); }",
+        "export async function planted() { await import('node:child_process')['then']((function (cp) { cp.spawn('ffmpeg', []); })); }",
+        "export async function planted() { const benign = cp => cp; await import('node:child_process').then(benign); }",
+      ]) {
+        writeFileSync(path, source);
+        expect(counts(starts(path, dir))).toEqual({ "planted.ts#planted": 1 });
+      }
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
   test("follows relative require into a worker helper and refuses dynamic requires", () => {
     const dir = mkdtempSync(join(tmpdir(), "studio-require-scan-"));
     try {
@@ -384,7 +490,7 @@ describe("worker process source boundary", () => {
       const fn = functionDeclaration(source, name).getText(source).replace(/^export\s+/, "");
       const js = ts.transpileModule(`${fn}\nglobalThis.subject = ${name};`, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
       let spawned = 0;
-      class TranscribeError extends Error {}
+      class TranscribeError extends Error { }
       const sandbox: { subject?: (command: string, args: string[], timeout: number) => Promise<unknown>; spawn: () => never; TranscribeError: typeof TranscribeError } = {
         spawn: () => { spawned++; throw new Error("process started"); }, TranscribeError,
       };
