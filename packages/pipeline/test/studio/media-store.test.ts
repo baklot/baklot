@@ -3,11 +3,13 @@ import { createHash } from "node:crypto";
 import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { ArtifactDigest } from "../../../core/src/domain.ts";
 import { MemoryGcsStorageDriver } from "../../../core/src/gcs-driver.ts";
 import { GcsArtifactStore } from "../../../core/src/gcs-store.ts";
 import { hostedArtifactPath, hostedArtifactProductionGrantPath, hostedArtifactSourceGrantPath } from "../../src/hosted/artifact-grants.ts";
 import { createOwnedArtifactStore } from "../../src/hosted/artifact-registry-v2.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
+import { StateConflict, type StateTransaction } from "../../src/hosted/production-state.ts";
 import { createStudioMediaStore, STUDIO_MEDIA_PREFIX, StudioMediaRefused, studioMediaRef, studioMediaUrl, type StudioMediaOwner, type StudioMediaProbe } from "../../src/hosted/studio/media-store.ts";
 
 const BUCKET = "media-test";
@@ -104,6 +106,76 @@ describe("studio media store", () => {
     expect(studioMediaRef({ productionId: "production", stageId: "pages", artifactId: "still", revision: 2, digest: media.digest, kind: "image" })).toEqual({
       artifactId: "still", revision: 2, digest: media.digest, kind: "image", url,
     });
+  });
+
+  test("a lost lease refuses owned metadata and grants even when bytes were stored", async () => {
+    const { db, driver, store } = await setup();
+    const bytes = Buffer.from("guarded pixels");
+    const digest = digestOf(bytes);
+    const guard = async () => { throw new StateConflict("lease lost"); };
+    await expect(store.put(OWNER, bytes, "image/png", guard)).rejects.toThrow("lease lost");
+    expect(await driver.stat(BUCKET, objectOf(digest))).not.toBeNull();
+    expect(await db.get(hostedArtifactPath(OWNER.accountId, digest))).toBeNull();
+    expect(await db.get(hostedArtifactProductionGrantPath(OWNER.accountId, digest, OWNER.productionId))).toBeNull();
+    expect(await db.get(hostedArtifactSourceGrantPath(OWNER.accountId, digest, OWNER))).toBeNull();
+    expect(await store.stat(OWNER, digest)).toBeNull();
+    expect(await store.readRange(OWNER, digest, { start: 0, end: bytes.length - 1 })).toBeNull();
+  });
+
+  test("the grant transaction also checks the lease when it changes after metadata", async () => {
+    const { db, store } = await setup();
+    const path = "leases/current";
+    await db.transaction(async (tx) => { tx.create(path, { held: true }); });
+    const transact = db.transaction.bind(db);
+    let first = true;
+    db.transaction = async (body) => {
+      const result = await transact(body);
+      if (first) {
+        first = false;
+        await transact(async (tx) => { tx.set(path, { held: false }); });
+      }
+      return result;
+    };
+    const guard = async (tx: StateTransaction) => {
+      if (!(await tx.get<{ held: boolean }>(path))?.held) throw new StateConflict("lease lost");
+    };
+    const bytes = Buffer.from("lost between writes");
+    const digest = digestOf(bytes);
+    await expect(store.put(OWNER, bytes, "image/png", guard)).rejects.toThrow("lease lost");
+    expect(await db.get(hostedArtifactPath(OWNER.accountId, digest))).not.toBeNull();
+    expect(await db.get(hostedArtifactProductionGrantPath(OWNER.accountId, digest, OWNER.productionId))).toBeNull();
+    expect(await db.get(hostedArtifactSourceGrantPath(OWNER.accountId, digest, OWNER))).toBeNull();
+    expect(await store.stat(OWNER, digest)).toBeNull();
+    expect(await store.readRange(OWNER, digest, { start: 0, end: bytes.length - 1 })).toBeNull();
+  });
+
+  test("the owned artifact registry applies its guard to the grant transaction", async () => {
+    const { db, driver, dir } = await setup();
+    const raw = new GcsArtifactStore({ bucket: BUCKET, storageDriver: driver, localCacheDir: dir, prefix: STUDIO_MEDIA_PREFIX, immutableWrites: true });
+    const guarded = createOwnedArtifactStore({ accountId: OWNER.accountId, source: OWNER, state: db, store: raw, guard: async () => { throw new StateConflict("lease lost"); } });
+    const bytes = Buffer.from("registry guarded bytes");
+    const digest = digestOf(bytes);
+    await expect(guarded.put(bytes, "image/png")).rejects.toThrow("lease lost");
+    expect(await driver.stat(BUCKET, objectOf(digest))).not.toBeNull();
+    expect(await db.get(hostedArtifactPath(OWNER.accountId, digest))).toBeNull();
+    expect(await db.get(hostedArtifactProductionGrantPath(OWNER.accountId, digest, OWNER.productionId))).toBeNull();
+    expect(await db.get(hostedArtifactSourceGrantPath(OWNER.accountId, digest, OWNER))).toBeNull();
+    expect(await guarded.get(digest as ArtifactDigest)).toBeNull();
+  });
+
+  test("an active lease permits both metadata and grant writes", async () => {
+    const { db, store } = await setup();
+    const path = "leases/current";
+    await db.transaction(async (tx) => { tx.create(path, { held: true }); });
+    let checks = 0;
+    const guard = async (tx: StateTransaction) => {
+      checks++;
+      if (!(await tx.get<{ held: boolean }>(path))?.held) throw new StateConflict("lease lost");
+    };
+    const media = await store.put(OWNER, Buffer.from("active lease"), "image/png", guard);
+    expect(checks).toBe(2);
+    expect(await store.stat(OWNER, media.digest)).toEqual(media);
+    expect(await db.get(hostedArtifactProductionGrantPath(OWNER.accountId, media.digest, OWNER.productionId))).not.toBeNull();
   });
 
   test("a record naming another production is not exposed even with a grant", async () => {

@@ -7,7 +7,7 @@ import type { GcsStorageDriver } from "../../../../core/src/gcs-driver.ts";
 import { GcsArtifactStore } from "../../../../core/src/gcs-store.ts";
 import type { ArtifactStore, StoredArtifact } from "../../../../core/src/ports.ts";
 import { hasArtifactProductionGrant, hostedArtifactPath } from "../artifact-grants.ts";
-import { createOwnedArtifactStore, type OwnedArtifact } from "../artifact-registry-v2.ts";
+import { createOwnedArtifactStore, type ArtifactWriteGuard, type OwnedArtifact } from "../artifact-registry-v2.ts";
 import { StateConflict, type StateDatabase } from "../production-state.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import type { StageId, StudioMediaRef } from "./stage-view.ts";
@@ -33,11 +33,13 @@ export interface StudioStoredMedia {
 export interface StudioArtifactSigner {
   sign(owner: StudioMediaOwner, digest: string, seconds: number): Promise<string>;
 }
+/** An optional transactional fence for each record or grant written by a media put. */
+export type StudioMediaWriteGuard = ArtifactWriteGuard;
 export interface StudioMediaStore {
-  put(owner: StudioMediaOwner, bytes: Uint8Array, mediaType: string): Promise<StudioStoredMedia>;
+  put(owner: StudioMediaOwner, bytes: Uint8Array, mediaType: string, guard?: StudioMediaWriteGuard): Promise<StudioStoredMedia>;
   stat(address: StudioAddress, digest: string): Promise<StudioStoredMedia | null>;
   readRange(address: StudioAddress, digest: string, range: { readonly start: number; readonly end: number }): Promise<Uint8Array | null>;
-  artifactStore(owner: StudioMediaOwner): ArtifactStore;
+  artifactStore(owner: StudioMediaOwner, guard?: StudioMediaWriteGuard): ArtifactStore;
 }
 
 /** The isolated decoder measures the exact bytes before they are stored. */
@@ -149,7 +151,7 @@ export function createStudioMediaStore(input: {
   const { db, bucket, driver } = input;
   const base = new GcsArtifactStore({ bucket, storageDriver: driver, localCacheDir: input.cacheDir, prefix: STUDIO_MEDIA_PREFIX, immutableWrites: true });
 
-  function artifactStore(owner: StudioMediaOwner): ArtifactStore {
+  function artifactStore(owner: StudioMediaOwner, guard?: StudioMediaWriteGuard): ArtifactStore {
     const checked: ArtifactStore = {
       async put(source, mediaType) {
         const timed = /^(audio|video)\//i.test(mediaType);
@@ -185,6 +187,7 @@ export function createStudioMediaStore(input: {
         const recordPath = hostedArtifactPath(owner.accountId, artifact.digest);
         await db.transaction(async (tx) => {
           const current = await tx.get<OwnedMedia>(recordPath);
+          if (guard) await guard(tx);
           if (current) {
             const withDuration = { ...current, durationSeconds: current.durationSeconds === undefined ? durationSeconds : current.durationSeconds };
             if (!validOwnedMedia(withDuration, artifact.digest) || current.bytes !== artifact.bytes ||
@@ -199,7 +202,7 @@ export function createStudioMediaStore(input: {
       get: (digest: ArtifactDigest) => storageCall(() => base.get(digest)),
       verify: (digest: ArtifactDigest) => storageCall(() => base.verify(digest)),
     };
-    const owned = createOwnedArtifactStore({ accountId: owner.accountId, source: { productionId: owner.productionId, unitId: owner.unitId, operation: owner.operation }, state: db, store: checked });
+    const owned = createOwnedArtifactStore({ accountId: owner.accountId, source: { productionId: owner.productionId, unitId: owner.unitId, operation: owner.operation }, state: db, store: checked, ...(guard ? { guard } : {}) });
     return {
       put: (source, mediaType) => ownedCall(() => owned.put(source, mediaType)),
       get: (digest) => ownedCall(() => owned.get(digest)),
@@ -220,8 +223,8 @@ export function createStudioMediaStore(input: {
 
   return {
     artifactStore,
-    async put(owner, bytes, mediaType) {
-      const stored = await artifactStore(owner).put(bytes, mediaType);
+    async put(owner, bytes, mediaType, guard) {
+      const stored = await artifactStore(owner, guard).put(bytes, mediaType);
       const media = await stat(owner, stored.digest);
       if (!media) throw new StudioMediaRefused("storage_unavailable");
       return media;
