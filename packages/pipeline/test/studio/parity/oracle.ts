@@ -81,6 +81,11 @@ export const SHARED_ASSET_GATE_INPUTS: Readonly<Record<string, readonly string[]
   "intent/plan/intro-conformance": ["production-plan", "series-state", "series:series-state", "script", "shot-contract/{shotId}"],
 };
 
+/** Ruling 115: the cut binds its timeline, placement, declaration and compiled intro shots. */
+export const INTRO_CUT_GATE_INPUTS: Readonly<Record<string, readonly string[]>> = {
+  "cut/cut_lock/intro-cut-conformance": ["timeline", "production-plan#shared-layers", "series-state", "series:series-state", "shot-contract/{shotId}"],
+};
+
 /** The picture format of constraints#picture: aspect, resolution and fps. */
 export const PICTURE_FORMAT_POINTERS: readonly string[] = PROJECTION_POINTERS["constraints#picture"] ?? [];
 
@@ -201,7 +206,7 @@ function declareGateInto(ctx: Ctx, unitKind: string, gate: string, params: Reado
   const judging: OracleEvidence[] = [];
   for (const node of ctx.input.graph.evidence) {
     if (node.unitKind !== unitKind || node.gate !== gate) continue;
-    const independent = SHARED_ASSET_GATE_INPUTS[`${node.unitKind}/${node.gate}/${node.instrument}`];
+    const independent = INTRO_CUT_GATE_INPUTS[`${node.unitKind}/${node.gate}/${node.instrument}`] ?? SHARED_ASSET_GATE_INPUTS[`${node.unitKind}/${node.gate}/${node.instrument}`];
     const inputs = independent === undefined ? node.inputs.filter((edge) => edge.edge === "binds").map((edge) => edge.selector) : independent;
     for (const selector of inputs) declareSelectorInto(ctx, selector, params, false);
     if (node.authority !== "human") judging.push(node);

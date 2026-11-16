@@ -158,14 +158,13 @@ export function studioAddSeries(scopes: StudioScopes, series: StudioScopes["seri
  return result;
 }
 
-/** Places once. A transaction retry checks the current placement again before creating anything. */
-export async function placeStudioProduction(db: StateDatabase, address: StudioAddress, by: Principal, choice: StudioScopeChoice, form: "film" | "episodic" | "commercial" | "podcast" | null, options: StudioClockOptions = {}): Promise<StudioPlacementEntry> {
+type PlacementOptions = StudioClockOptions & { readonly seedSeries?: { readonly seriesId: string; readonly title: string; readonly plannedEpisodes: number } };
+
+/** Calculates a placement without writing; callers fence the stored document before committing it. */
+export function calculateStudioPlacement(stored: unknown, address: StudioAddress, by: Principal, choice: StudioScopeChoice, form: "film" | "episodic" | "commercial" | "podcast" | null, options: PlacementOptions = {}): { readonly scopes: StudioScopes; readonly placement: StudioPlacementEntry; readonly changed: boolean } {
  const parsed = parseStudioScopeChoice(choice);
  if (form !== null && form !== "film" && form !== "episodic" && form !== "commercial" && form !== "podcast") throw new StudioScopeRefused("invalid_choice", "Choose a production form.");
- const path = studioScopesPath(address.accountId);
- return db.transaction(async (tx) => {
-  const stored = await tx.get<unknown>(path);
-  let scopes: StudioScopes = stored === null ? { schemaVersion: 1, clients: [], series: [], placements: [] } : checkedScopes(stored);
+ let scopes: StudioScopes = stored === null ? { schemaVersion: 1, clients: [], series: [], placements: [] } : checkedScopes(stored);
   const existing = studioPlacementOf(scopes, address.productionId);
   if (existing !== null) {
    const sameClient = "clientId" in parsed.client
@@ -174,8 +173,8 @@ export async function placeStudioProduction(db: StateDatabase, address: StudioAd
    const currentSeries = scopes.series.find((item) => item.seriesId === existing.seriesId);
    const samePart = parsed.part === null ? existing.seriesId === null
     : "seriesId" in parsed.part ? existing.seriesId === parsed.part.seriesId
-    : currentSeries !== undefined && currentSeries.kind === parsed.part.newSeries.kind && currentSeries.title.toLowerCase() === parsed.part.newSeries.title.trim().toLowerCase();
-   if (sameClient && samePart) return existing;
+     : currentSeries !== undefined && currentSeries.kind === parsed.part.newSeries.kind && currentSeries.title.toLowerCase() === parsed.part.newSeries.title.trim().toLowerCase();
+   if (sameClient && samePart) return { scopes, placement: existing, changed: false };
    throw new StudioScopeRefused("already_placed", "This production already belongs to a client and cannot be moved.");
   }
   const at = iso(nowOf(options));
@@ -197,7 +196,11 @@ export async function placeStudioProduction(db: StateDatabase, address: StudioAd
   let kind: StudioSeriesKind | null = null;
   if (parsed.part !== null && "seriesId" in parsed.part) {
    const selectedSeriesId = parsed.part.seriesId;
-   const series = scopes.series.find((item) => item.seriesId === selectedSeriesId && item.clientId === clientId);
+   let series = scopes.series.find((item) => item.seriesId === selectedSeriesId && item.clientId === clientId);
+   if (!series && options.seedSeries?.seriesId === selectedSeriesId && clientId === STUDIO_OWN_CLIENT_ID && !scopes.series.some((item) => item.seriesId === selectedSeriesId)) {
+    scopes = studioAddSeries(scopes, { ...options.seedSeries, kind: "series", clientId, createdAt: at, createdBy: by });
+    series = scopes.series.find((item) => item.seriesId === selectedSeriesId);
+   }
    if (!series) throw new StudioScopeRefused("unknown_series", "Choose a series or campaign for this client.");
    seriesId = series.seriesId;
    kind = series.kind;
@@ -219,7 +222,18 @@ export async function placeStudioProduction(db: StateDatabase, address: StudioAd
   // With short principal metadata and no clients or series, the codec fits 754 nine-character ids, 442
   // 500-character ASCII ids, or 142 fully escaped 500-character ids. Other content reduces these limits.
   assertScopesFit(result, "This studio holds as many productions as it can place.");
-  if (stored === null) tx.create(path, result); else tx.set(path, result);
-  return placement;
+  return { scopes: result, placement, changed: true };
+}
+
+/** Places once. A transaction retry checks the current placement again before creating anything. */
+export async function placeStudioProduction(db: StateDatabase, address: StudioAddress, by: Principal, choice: StudioScopeChoice, form: "film" | "episodic" | "commercial" | "podcast" | null, options: PlacementOptions = {}): Promise<StudioPlacementEntry> {
+ const path = studioScopesPath(address.accountId);
+ return db.transaction(async (tx) => {
+  const stored = await tx.get<unknown>(path);
+  const result = calculateStudioPlacement(stored, address, by, choice, form, options);
+  if (result.changed) {
+   if (stored === null) tx.create(path, result.scopes); else tx.set(path, result.scopes);
+  }
+  return result.placement;
  });
 }

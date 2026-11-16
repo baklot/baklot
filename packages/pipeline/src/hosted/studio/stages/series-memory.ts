@@ -87,7 +87,7 @@ export const stage: StudioStageModule = {
   const parsedBible = bible == null ? null : validateSeriesState(bible);
   const parsedEpisode = episode == null ? null : validateSeriesState(episode);
   if (parsedBible !== null && (!parsedBible.valid || parsedBible.value.scope !== "series")) throw new StateValueIntegrityError("invalid bound series bible");
-  if (parsedEpisode !== null && (!parsedEpisode.valid || parsedEpisode.value.scope !== "episode")) throw new StateValueIntegrityError("invalid bound episode state");
+  if (parsedEpisode !== null && !parsedEpisode.valid) throw new StateValueIntegrityError("invalid bound episode state");
   const fixed = parsedBible?.valid && parsedBible.value.scope === "series" && parsedBible.value.elements.some((element) => element.role === "fixed");
   const description = parsedEpisode?.valid && parsedEpisode.value.scope === "episode" ? parsedEpisode.value.description : "Nothing yet.";
   return {

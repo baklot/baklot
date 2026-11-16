@@ -500,6 +500,8 @@ function inheritedRefusal(item: InheritedItem): ChangeRefusal {
 
 async function assembleContext(db: StateDatabase, address: StudioAddress, target: Target, limit: number): Promise<StudioChangeContext> {
  const artifacts = await loadStudioArtifacts(db, address);
+ const series = target.scope.context.some((id) => id.startsWith("series:"))
+  ? (await loadStudioBindingState(db, address)).series : null;
  const items: StudioChangeContextItem[] = [];
  items.push({
   kind: "target",
@@ -538,6 +540,14 @@ async function assembleContext(db: StateDatabase, address: StudioAddress, target
  }
  for (const id of target.scope.context) {
   if (id === "constraints" || id === "beats") continue;
+  if (id.startsWith("series:")) {
+   const artifactId = id.slice("series:".length);
+   const artifact = series?.artifacts.get(artifactId);
+   if (series != null && artifact !== undefined && artifact.content !== null) {
+    items.push({ kind: "document", id: `series:${series.seriesId}:${artifactId}`, digest: artifact.digest, value: artifact.content });
+   }
+   continue;
+  }
   const artifact = artifacts.find((item) => item.artifactId === id && item.content !== null);
   if (artifact !== undefined && artifact.content !== null) {
    items.push({ kind: "document", id, digest: artifact.digest, value: artifact.content });

@@ -11,11 +11,13 @@ import { canonicalStateJson, loadJsonValueByDigest, publishJsonValue, stateScope
 import { prepareStudioArtifactRevision, prepareStudioArtifactWrite, readStudioArtifact, STUDIO_REMOVED_DIGEST, studioPointerRemoved, StudioArtifactConflict, StudioArtifactRefused, writePreparedStudioArtifactRevisions, type StudioArtifactRead, type StudioFailure, type StudioPreparedArtifactRevision, type StudioPreparedArtifactWrite } from "./artifact-store.ts";
 import { studioArtifactIndexPath, studioArtifactPointerPath, studioDigest, type StudioArtifactIndex, type StudioArtifactSnapshot } from "./contract.ts";
 import { matchStudioArtifactId } from "./graph.ts";
-import { STUDIO_ARTIFACT_INDEX_FORMAT } from "./kind.ts";
-import { studioClientName, studioPlacementOf, studioScopeUsers, studioScopesPath, StudioScopeUnplaced, type StudioSeriesKind } from "./scopes.ts";
-import { authorizeStudioSharedWrite } from "./shared-proposal-write.ts";
+import { isStudioState, STUDIO_ARTIFACT_INDEX_FORMAT } from "./kind.ts";
+import { calculateStudioPlacement, studioClientName, studioPlacementOf, studioScopeUsers, studioScopesPath, StudioScopeUnplaced, type StudioPlacementEntry, type StudioSeriesKind } from "./scopes.ts";
+import { prepareStudioSharedWriteAuthorization } from "./shared-proposal-write.ts";
 import { STUDIO_STARTER } from "./starter.ts";
 import { parseStudioTitle, studioTitlePath } from "./title.ts";
+import type { StudioAddress } from "./controller-core.ts";
+import { readCurrentStudioSharedFreeze } from "./shared-freeze.ts";
 
 export type { StudioLayer } from "../../../../core/src/studio/shared-freeze.ts";
 export type StudioWriteLayer = StudioLayer | { readonly kind: "production"; readonly productionId: string };
@@ -131,13 +133,7 @@ export async function loadStudioSeriesLink(db: StateDatabase, accountId: string,
   return { seriesId, artifacts: await loadStudioLayerArtifacts(db, accountId, { kind: "series", seriesId }, ["series-state"]) };
 }
 
-/** S6 removes both allowances after its migration places legacy productions and registers the starter's series. */
-function allowPreS6LegacyWrite(scopes: StudioScopes, write: StudioLayerWrite): boolean {
-  const layer = write.layer;
-  if (layer.kind === "production") return studioPlacementOf(scopes, layer.productionId) === null;
-  return layer.kind === "series" && !scopes.series.some((series) => series.seriesId === layer.seriesId)
-    && layer.seriesId === STUDIO_STARTER.series.seriesId && write.type === "series-state";
-}
+
 
 type LayerFence = { readonly path: string; readonly value: unknown };
 export interface StudioLayerRefusalsPrepared {
@@ -175,13 +171,17 @@ function conflicts(type: ArtifactType, content: Json, other: Json, describe: (na
 
 /** Read conflict inputs outside the transaction; all of these records are re-read before committing. */
 export async function prepareStudioLayerRefusals(db: StateDatabase, accountId: string, writes: readonly StudioLayerWrite[]): Promise<StudioLayerRefusalsPrepared> {
+  return prepareLayerRefusals(db, accountId, writes);
+}
+
+async function prepareLayerRefusals(db: StateDatabase, accountId: string, writes: readonly StudioLayerWrite[], prospective?: StudioScopes, fenceTargets = false): Promise<StudioLayerRefusalsPrepared> {
   const relevant = writes.filter((write): write is Extract<StudioLayerWrite, { readonly content: Json }> => write.remove !== true && (write.type === "series-state" || sharedAssetDefinitionOf(write.type) !== undefined));
-  if (relevant.length === 0) return { fences: [], failures: [] };
+  if (relevant.length === 0 && !fenceTargets) return { fences: [], failures: [] };
   const scopePath = studioScopesPath(accountId);
   const raw = await db.get<unknown>(scopePath);
   const parsed = raw === null ? null : validateStudioScopes(raw);
   if (parsed !== null && !parsed.valid) throw new StateValueIntegrityError("invalid studio scopes");
-  const scopes: StudioScopes = parsed === null ? { schemaVersion: 1, clients: [], series: [], placements: [] } : parsed.value;
+  const scopes: StudioScopes = prospective ?? (parsed === null ? { schemaVersion: 1, clients: [], series: [], placements: [] } : parsed.value);
   const fences = new Map<string, unknown>([[scopePath, raw]]);
   const failures: StudioFailure[] = [];
   const identities = new Set<string>();
@@ -196,6 +196,27 @@ export async function prepareStudioLayerRefusals(db: StateDatabase, accountId: s
     fences.set(path, value);
     return value;
   };
+  const freezeReader: StateDatabase = {
+    get: db.get.bind(db),
+    listActions: db.listActions.bind(db),
+    transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => db.transaction((tx) => body({
+      get: async <V>(path: string) => {
+        const value = await tx.get<V>(path);
+        if (fences.has(path) && canonicalStateJson(fences.get(path)) !== canonicalStateJson(value)) throw new StateConflict("freeze moved while checking layers");
+        fences.set(path, value);
+        return value;
+      },
+      create: () => { throw new StateValueIntegrityError("freeze reader cannot write"); },
+      set: () => { throw new StateValueIntegrityError("freeze reader cannot write"); },
+    })),
+  };
+  const targets = new Set(fenceTargets ? writes.flatMap((write) => write.layer.kind === "production" ? [write.layer.productionId] : []) : []);
+  for (const productionId of targets) {
+    await capture(hostedProductionPath(accountId, productionId));
+    if (await readCurrentStudioSharedFreeze(freezeReader, { accountId, productionId }) !== null) {
+      failures.push({ field: "artifact", reason: "A released production keeps its existing documents." });
+    }
+  }
   const peerContents = async (layer: StudioWriteLayer, write: StudioLayerWrite): Promise<Json[]> => {
     const indexPath = layer.kind === "production" ? studioArtifactIndexPath(accountId, layer.productionId, write.type) : studioLayerArtifactIndexPath(accountId, layer, write.type);
     const index = await capture(indexPath) as StudioArtifactIndex | null;
@@ -228,15 +249,11 @@ export async function prepareStudioLayerRefusals(db: StateDatabase, accountId: s
     return values;
   };
   for (const write of relevant) {
-    const legacy = allowPreS6LegacyWrite(scopes, write);
     let clientId: string | null = null;
     let series: StudioScopes["series"][number] | undefined;
     if (write.layer.kind === "production") {
       const placement = studioPlacementOf(scopes, write.layer.productionId);
-      if (placement === null) {
-        if (legacy) continue;
-        throw new StudioScopeUnplaced();
-      }
+      if (placement === null) throw new StudioScopeUnplaced();
       clientId = placement.clientId;
       series = scopes.series.find((item) => item.seriesId === placement.seriesId);
       if (placement.seriesId !== null && series === undefined) throw new StateValueIntegrityError("placement names an unknown series");
@@ -246,10 +263,7 @@ export async function prepareStudioLayerRefusals(db: StateDatabase, accountId: s
     } else {
       const seriesId = write.layer.seriesId;
       series = scopes.series.find((item) => item.seriesId === seriesId);
-      if (series === undefined) {
-        if (legacy) continue;
-        refuse("This series or campaign does not exist.");
-      }
+      if (series === undefined) refuse("This series or campaign does not exist.");
       clientId = series.clientId;
     }
     if (write.type === "series-state") {
@@ -270,7 +284,7 @@ export async function prepareStudioLayerRefusals(db: StateDatabase, accountId: s
     if (!definition.layers.includes(kind)) {
       const reason = write.type === "brand" && kind === "production" ? "A brand belongs to a client. Make it in the shared library."
         : write.type === "ident" && kind === "production" ? "An ident belongs to a client or a campaign. Make it in the shared library."
-        : `This ${write.type} does not belong to this ${kind}.`;
+          : `This ${write.type} does not belong to this ${kind}.`;
       failures.push({ field: "artifact", reason });
       continue;
     }
@@ -295,7 +309,9 @@ export async function prepareStudioLayerRefusals(db: StateDatabase, accountId: s
       for (const placement of studioScopeUsers(scopes, write.layer)) {
         const productionPath = hostedProductionPath(accountId, placement.productionId);
         const production = await capture(productionPath) as Production | null;
-        if (production === null || production.status === "cancelled") continue;
+        if (production === null || (production.status !== "active" && production.status !== "awaiting_review")) continue;
+        // Use the same captured freeze reader for both explicit targets and other consumers.
+        if (await readCurrentStudioSharedFreeze(freezeReader, { accountId, productionId: placement.productionId }) !== null) continue;
         const layer: StudioWriteLayer = { kind: "production", productionId: placement.productionId };
         const contents = (await peerContents(layer, write)).filter((content) => conflicts(write.type, write.content, content, (name) => name).length > 0);
         if (contents.length === 0) continue;
@@ -376,6 +392,7 @@ async function prepareSharedRevision(tx: StateTransaction, accountId: string, pr
 
 /** Publishes first, then checks every fence and writes the whole batch in one transaction. */
 export async function writeStudioLayerArtifacts(db: StateDatabase, accountId: string, writes: readonly StudioLayerWrite[], options: { readonly clock?: () => number; readonly within?: (tx: StateTransaction) => Promise<void>; readonly sharedAsset?: StudioAssetRef } = {}): Promise<StudioRevision[]> {
+  const authorization = await prepareStudioSharedWriteAuthorization(db, accountId, writes, options.sharedAsset, STUDIO_REMOVED_DIGEST);
   const removals = writes.filter((write): write is Extract<StudioLayerWrite, { readonly remove: true }> => write.remove === true);
   if (removals.length > 0) {
     const raw = await db.get<unknown>(studioScopesPath(accountId));
@@ -401,10 +418,14 @@ export async function writeStudioLayerArtifacts(db: StateDatabase, accountId: st
       const scope = { kind: "production" as const, accountId, productionId: write.layer.productionId };
       const published = await publishJsonValue(db, scope, "studio-document", null);
       if (published.digest !== STUDIO_REMOVED_DIGEST) throw new StateValueIntegrityError("removed document digest differs");
-      prepared.push({ kind: "production", value: { removed: true, digest: published.digest, schemaVersion: null, write: {
-        accountId, productionId: write.layer.productionId, artifactId: write.artifactId, type: write.type, baseRevision: write.baseRevision,
-        content: null, author: write.author, origin: "change_request", proposalId: write.proposalId, summary: "Shared with the series",
-      } } });
+      prepared.push({
+        kind: "production", value: {
+          removed: true, digest: published.digest, schemaVersion: null, write: {
+            accountId, productionId: write.layer.productionId, artifactId: write.artifactId, type: write.type, baseRevision: write.baseRevision,
+            content: null, author: write.author, origin: "change_request", proposalId: write.proposalId, summary: "Shared with the series",
+          }
+        }
+      });
     } else if (write.layer.kind === "production") {
       const { layer, ...rest } = write;
       prepared.push({ kind: "production", value: await prepareStudioArtifactWrite(db, { ...rest, accountId, productionId: layer.productionId }) });
@@ -415,13 +436,13 @@ export async function writeStudioLayerArtifacts(db: StateDatabase, accountId: st
       prepared.push({ kind: "shared", value: { write: shared, digest: published.digest } });
     }
   }
-  const fences = await prepareStudioLayerRefusals(db, accountId, writes);
+  const fences = await prepareLayerRefusals(db, accountId, writes, undefined, true);
   const createdAt = new Date((options.clock ?? Date.now)()).toISOString();
   return db.transaction(async (tx) => {
     const revisions: StudioPreparedArtifactRevision[] = [];
     for (const item of prepared) revisions.push(item.kind === "production" ? await prepareStudioArtifactRevision(tx, item.value, createdAt) : await prepareSharedRevision(tx, accountId, item.value, createdAt));
     await assertStudioLayerRefusalsCurrent(tx, fences);
-    const sharedDecision = await authorizeStudioSharedWrite(tx, accountId, writes, revisions.map((item) => item.record), options.sharedAsset, STUDIO_REMOVED_DIGEST);
+    const sharedDecision = authorization === null ? null : await authorization(tx, revisions.map((item) => item.record));
     const extra: { path: string; value: unknown; create: boolean }[] = [];
     if (options.within !== undefined) {
       await options.within({
@@ -443,4 +464,118 @@ export async function writeStudioLayerArtifacts(db: StateDatabase, accountId: st
     writePreparedStudioArtifactRevisions(tx, revisions, extra);
     return revisions.map((item) => item.record);
   });
+}
+
+export type StudioScopeMigrationResult =
+  | { readonly kind: "skipped_import" | "already_placed" }
+  | { readonly kind: "migrated"; readonly placement: StudioPlacementEntry; readonly createdSeries: boolean; readonly seriesCanonEntries: number | null; readonly productionCanon: { readonly revision: number; readonly entries: number } | null };
+
+/** Moves one legacy production using only persisted inputs and a fixed system identity. */
+export async function migrateStudioProductionScopes(db: StateDatabase, address: StudioAddress, options: { readonly clock?: () => number } = {}): Promise<StudioScopeMigrationResult> {
+  const observed = new Map<string, string>();
+  const reader: StateDatabase = {
+    get: async <T>(path: string): Promise<T | null> => {
+      const value = await db.get<T>(path);
+      const encoded = canonicalStateJson(value);
+      const previous = observed.get(path);
+      if (previous !== undefined && previous !== encoded) throw new StateConflict("migration inputs moved while reading");
+      observed.set(path, encoded);
+      return value;
+    },
+    transaction: db.transaction.bind(db),
+    listActions: db.listActions.bind(db),
+  };
+  const { accountId, productionId } = address;
+  const production = await reader.get<Production>(hostedProductionPath(accountId, productionId));
+  if (production === null) throw new StateConflict("production not found");
+  if (object(production.state) && production.state.hostedAdmission === "imported-v1" && production.state.stateFormat === "imported-state-v1") return { kind: "skipped_import" };
+  if (!isStudioState(production.state) || production.status === "cancelled" || production.status === "completed") throw new StateConflict("production is not an active studio production");
+  const scopePath = studioScopesPath(accountId);
+  const raw = await reader.get<unknown>(scopePath);
+  const checked = raw === null ? null : validateStudioScopes(raw);
+  if (checked !== null && !checked.valid) throw new StateValueIntegrityError("invalid studio scopes");
+  if (checked !== null && studioPlacementOf(checked.value, productionId) !== null) return { kind: "already_placed" };
+  const episode = await readStudioArtifact(reader, { ...address, artifactId: "series-state" });
+  let seriesId: string | null = null;
+  if (episode?.content !== null && episode?.content !== undefined) {
+    const parsed = validateSeriesState(episode.content);
+    if (!parsed.valid) throw new StateValueIntegrityError("invalid production series-state");
+    if (parsed.value.scope === "episode") seriesId = parsed.value.seriesId;
+  }
+  const starter = STUDIO_STARTER.series;
+  if (seriesId !== null && seriesId !== starter.seriesId && !checked?.value.series.some((item) => item.seriesId === seriesId)) {
+    throw new Error(`STUDIO MIGRATION scopes: series ${seriesId} of ${productionId} has no title; nothing more was written`);
+  }
+  if (seriesId !== null && checked?.value.series.some((item) => item.seriesId === seriesId && (item.kind !== "series" || item.clientId !== "own"))) {
+    throw new StateValueIntegrityError("the episode does not name a series under own");
+  }
+  const author = { kind: "system", component: "studio.scope-migration" } as const;
+  const seedSeries = seriesId === starter.seriesId ? { seriesId: starter.seriesId, title: starter.title, plannedEpisodes: starter.plannedEpisodes } : undefined;
+  const now = (options.clock ?? Date.now)();
+  const calculated = calculateStudioPlacement(raw, address, author, { client: { clientId: "own" }, part: seriesId === null ? null : { seriesId } }, null, { clock: () => now, ...(seedSeries === undefined ? {} : { seedSeries }) });
+  const createdSeries = seriesId !== null && !(checked?.value.series.some((item) => item.seriesId === seriesId) ?? false);
+  const ownCanon = await readStudioArtifact(reader, { ...address, artifactId: "canon" });
+  const writes: StudioLayerWrite[] = [];
+  let seriesCanonEntries: number | null = null;
+  let productionCanon: { revision: number; entries: number } | null = null;
+  if (seriesId !== null && ownCanon !== null && object(ownCanon.content) && ownCanon.content.scope === "series") {
+    const validate = studioDocumentValidator("canon");
+    if (validate === undefined || !validate(ownCanon.content).valid || !Array.isArray(ownCanon.content.entries)) throw new StateValueIntegrityError("invalid legacy canon");
+    const layer = { kind: "series" as const, seriesId };
+    const destination = await readStudioLayerArtifact(reader, accountId, layer, "canon");
+    const sourceEntries = ownCanon.content.entries;
+    const destinationEntries = destination === null ? sourceEntries : object(destination.content) && Array.isArray(destination.content.entries) ? destination.content.entries : null;
+    if (destinationEntries === null || destination !== null && (!object(destination.content) || destination.content.scope !== "series" || !validate(destination.content).valid)) throw new StateValueIntegrityError("invalid series canon");
+    const byKey = new Map(destinationEntries.map((entry) => {
+      if (!object(entry) || typeof entry.key !== "string") throw new StateValueIntegrityError("invalid canon entry");
+      return [entry.key, entry] as const;
+    }));
+    const residual: Json[] = [];
+    for (const entry of sourceEntries) {
+      if (!object(entry) || typeof entry.key !== "string") throw new StateValueIntegrityError("invalid canon entry");
+      const inherited = byKey.get(entry.key);
+      if (inherited === undefined) residual.push(entry);
+      else if (canonicalStateJson(inherited) !== canonicalStateJson(entry)) throw new Error(`STUDIO MIGRATION scopes: ${productionId} canon entry ${entry.key} differs from series ${seriesId}; nothing more was written`);
+    }
+    const input = { artifactId: "canon", revision: ownCanon.pointer.revision, digest: ownCanon.pointer.digest };
+    const inputs = destination === null ? [input] : [input, { artifactId: "canon", revision: destination.pointer.revision, digest: destination.pointer.digest }];
+    const inputDigest = studioDigest(inputs as unknown as Json);
+    if (destination === null) {
+      const content: Json = { ...ownCanon.content, scope: "series" };
+      writes.push({ layer, artifactId: "canon", type: "canon", baseRevision: null, content, author, origin: "transform", summary: "Moved legacy canon into its series", inputs, inputDigest });
+      seriesCanonEntries = sourceEntries.length;
+    }
+    const content: Json = { ...ownCanon.content, scope: "production", entries: residual };
+    writes.push({ layer: { kind: "production", productionId }, artifactId: "canon", type: "canon", baseRevision: ownCanon.pointer.revision, content, author, origin: "transform", summary: "Moved inherited canon into its series", inputs, inputDigest });
+    productionCanon = { revision: ownCanon.pointer.revision + 1, entries: residual.length };
+  }
+  for (const write of writes) {
+    if (write.remove === true) throw new StateValueIntegrityError("canon migration cannot remove a document");
+    const validator = studioDocumentValidator(write.type);
+    if (validator === undefined || !validator(write.content).valid) throw new StateValueIntegrityError("invalid migrated canon");
+    if (write.layer.kind !== "production") checkSharedWrite(accountId, write as Extract<StudioLayerWrite, { readonly content: Json }> & { readonly layer: StudioLayer });
+  }
+  const fences = await prepareLayerRefusals(reader, accountId, writes, calculated.scopes);
+  if (fences.failures.length > 0) refuse("the artifact conflicts with its layers", fences.failures);
+  const result = { placement: calculated.placement, createdSeries, seriesCanonEntries, productionCanon };
+  const prepared: ({ kind: "production"; value: StudioPreparedArtifactWrite } | { kind: "shared"; value: PreparedSharedWrite })[] = [];
+  for (const write of writes) {
+    if (write.remove === true) throw new StateValueIntegrityError("canon migration cannot remove a document");
+    if (write.layer.kind === "production") {
+      const { layer: _layer, ...rest } = write;
+      prepared.push({ kind: "production", value: await prepareStudioArtifactWrite(db, { ...rest, accountId, productionId }) });
+    } else {
+      const shared = write as Extract<StudioLayerWrite, { readonly content: Json }> & { readonly layer: StudioLayer };
+      const published = await publishJsonValue(db, studioLayerStateScope(accountId, shared.layer), "studio-document", shared.content);
+      prepared.push({ kind: "shared", value: { write: shared, digest: published.digest } });
+    }
+  }
+  await db.transaction(async (tx) => {
+    for (const [path, expected] of observed) if (canonicalStateJson(await tx.get(path)) !== expected) throw new StateConflict("migration inputs moved");
+    await assertStudioLayerRefusalsCurrent(tx, fences);
+    const revisions: StudioPreparedArtifactRevision[] = [];
+    for (const item of prepared) revisions.push(item.kind === "production" ? await prepareStudioArtifactRevision(tx, item.value, new Date(now).toISOString()) : await prepareSharedRevision(tx, accountId, item.value, new Date(now).toISOString()));
+    writePreparedStudioArtifactRevisions(tx, revisions, [{ path: scopePath, value: calculated.scopes, create: raw === null }]);
+  });
+  return { kind: "migrated", ...result };
 }

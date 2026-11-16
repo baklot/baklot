@@ -1,15 +1,18 @@
 import { describe, expect, test } from "bun:test";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
-import { hostedProductionPath, type Json, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
+import { hostedProductionPath, type Json, type Production, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
+import { publishJsonValue } from "../../src/hosted/state-values.ts";
 import { readStudioArtifact, STUDIO_REMOVED_DIGEST, studioPointerRemoved, StudioArtifactRefused, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
-import { studioArtifactIndexPath, studioArtifactPointerPath, studioArtifactRevisionPath, studioDigest, type StudioPerson, type StudioRuntime } from "../../src/hosted/studio/contract.ts";
+import { studioArtifactIndexPath, studioArtifactPointerPath, studioArtifactRevisionPath, studioDigest, studioReviewDecisionPath, studioReviewHeadPath, studioReviewVersionPath, studioReviewVersionStatePath, studioSubjectKey, type StudioPerson, type StudioRuntime } from "../../src/hosted/studio/contract.ts";
 import { commissionStudioProduction } from "../../src/hosted/studio/production.ts";
 import { readStudioLayerArtifact, studioLayerRoot, writeStudioLayerArtifacts, type StudioLayerWrite } from "../../src/hosted/studio/scope-store.ts";
 import { studioScopesPath } from "../../src/hosted/studio/scopes.ts";
-import { acceptStudioSharedProposal, answerStudioAssetNote, pinStudioAssetNote, proposeStudioShareUp, proposeStudioSharedChange, readStudioAssetState, sendBackStudioSharedProposal, studioSharedPreview, withdrawStudioAssetNote, type StudioAssetRef } from "../../src/hosted/studio/shared-change.ts";
-import { SharedProposalWriteRefused } from "../../src/hosted/studio/shared-proposal-write.ts";
+import { acceptStudioSharedProposal, answerStudioAssetNote, pinStudioAssetNote, proposeStudioShareUp, proposeStudioSharedChange, readStudioAssetState, sendBackStudioSharedProposal, studioSharedPreview, studioSharedStageLinks, withdrawStudioAssetNote, type StudioAssetRef } from "../../src/hosted/studio/shared-change.ts";
+import { bindStudioSharedAssets, SharedProposalWriteRefused, studioSharedAssetDelta, type StudioSharedAssetDelta } from "../../src/hosted/studio/shared-proposal-write.ts";
 import { STUDIO_GATE_RELEASE } from "../../src/hosted/studio/release-data.ts";
 import { readStudioEffectiveDocument } from "../../src/hosted/studio/effective.ts";
+import { STUDIO_REVIEW_HEAD_FORMAT, STUDIO_REVIEW_VERSION_STATE_FORMAT } from "../../src/hosted/studio/kind.ts";
+import { prepareStudioSharedFreeze, writeStudioSharedFreeze } from "../../src/hosted/studio/shared-freeze.ts";
 import { readStudioStageView } from "../../src/hosted/studio/stage-view.ts";
 import { studioStarterPolicy } from "../../src/hosted/studio/starter.ts";
 import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../src/hosted/studio/title.ts";
@@ -50,7 +53,7 @@ function batch(content: Json, proposalId: string): StudioLayerWrite[] {
 class BeforeAccept implements StateDatabase {
  private indexReads = 0;
  readonly arrived = Promise.withResolvers<void>();
- constructor(private readonly inner: MemoryStateDatabase, private readonly release: Promise<void>) {}
+ constructor(private readonly inner: MemoryStateDatabase, private readonly release: Promise<void>) { }
  async get<T>(path: string): Promise<T | null> {
   if (path.includes("/sharedProposalIndex/") && ++this.indexReads === 2) { this.arrived.resolve(); await this.release; }
   return this.inner.get<T>(path);
@@ -58,6 +61,239 @@ class BeforeAccept implements StateDatabase {
  transaction<T>(body: (tx: StateTransaction) => Promise<T>): Promise<T> { return this.inner.transaction(body); }
  listActions(account: string, productionId?: string) { return this.inner.listActions(account, productionId); }
 }
+
+/** Roll back the first artifact mutation and resume its transaction outside the store lock. */
+class BeforeArtifactCommit implements StateDatabase {
+ private readonly pause = new Error("pause before artifact mutation");
+ readonly arrived = Promise.withResolvers<void>();
+ constructor(private readonly inner: MemoryStateDatabase, private readonly release: Promise<void>) {}
+ get<T>(path: string): Promise<T | null> { return this.inner.get<T>(path); }
+ listActions(account: string, productionId?: string) { return this.inner.listActions(account, productionId); }
+ async transaction<T>(body: (tx: StateTransaction) => Promise<T>): Promise<T> {
+  const beforeMutation = (path: string): void => {
+   if (path.includes("/artifacts/") || path.includes("/artifactIndex/") || path.includes("/studioArtifacts/") || path.includes("/studioArtifactIndex/")) throw this.pause;
+  };
+  try {
+   return await this.inner.transaction((tx) => body({
+    get: <V>(path: string) => tx.get<V>(path),
+    create: (path, value) => { beforeMutation(path); tx.create(path, value); },
+    set: (path, value) => { beforeMutation(path); tx.set(path, value); },
+   }));
+  } catch (error) {
+   if (error !== this.pause) throw error;
+   this.arrived.resolve();
+   await this.release;
+   return this.inner.transaction(body);
+  }
+ }
+}
+
+class AfterPreflight implements StateDatabase {
+ private reads = 0;
+ readonly arrived = Promise.withResolvers<void>();
+ constructor(private readonly inner: MemoryStateDatabase, private readonly release: Promise<void>) { }
+ async get<T>(path: string): Promise<T | null> {
+  if (path.includes("/sharedProposals/")) this.reads++;
+  return this.inner.get<T>(path);
+ }
+ async transaction<T>(body: (tx: StateTransaction) => Promise<T>): Promise<T> {
+  if (this.reads >= 2) { this.reads = 0; this.arrived.resolve(); await this.release; }
+  return this.inner.transaction(body);
+ }
+ listActions(account: string, productionId?: string) { return this.inner.listActions(account, productionId); }
+}
+
+const product = (id: string, scope: "client" | "production"): Json => ({ schemaVersion: 1, scope, id, name: id, size: { widthMm: 120, heightMm: 400, depthMm: 160, tolerancePercent: 5, source: "Measured" }, model: null, photos: [], finishes: [], mustShow: [], neverShow: [] });
+
+test("proposal identity cannot authorize another product or a second cast member", async () => {
+ const { db, rt } = await setup();
+ const client = { kind: "client" as const, clientId: "own" };
+ const lampA: StudioAssetRef = { clientId: "own", where: "client", type: "product", key: "lamp-a" };
+ const lampB: StudioAssetRef = { ...lampA, key: "lamp-b" };
+ const state = await readStudioAssetState(db, accountId, lampB);
+ await pinStudioAssetNote(rt, accountId, person, { asset: lampB, viewDigest: state.viewDigest, body: "Do not change this lamp." });
+ await expect(proposeStudioSharedChange(rt, accountId, { asset: lampA, maker: { kind: "person" }, summary: "Change a lamp", writes: [{ layer: client, artifactId: "product/lamp-b", type: "product", baseRevision: null, content: product("lamp-b", "client") }], request: null })).rejects.toMatchObject({ code: "invalid_document" });
+ expect((await readStudioAssetState(db, accountId, lampA)).pending).toBeNull();
+ await expect(proposeStudioSharedChange(rt, accountId, { asset: lampA, maker: { kind: "system", component: "studio.share" }, summary: "Pretend to share", writes: [{ layer: client, artifactId: "product/lamp-a", type: "product", baseRevision: null, content: product("lamp-a", "client") }], request: null })).rejects.toMatchObject({ code: "invalid_document" });
+ expect((await readStudioAssetState(db, accountId, lampA)).pending).toBeNull();
+ const narrator: StudioAssetRef = { clientId: "own", where: seriesId, type: "cast", key: "narrator" };
+ const cast: Json = { schemaVersion: 1, members: [{ role: "narrator", id: "narrator", name: "Narrator", voiceId: "voice" }, { role: "character", id: "other", name: "Other", visualIdentity: "A person." }] };
+ await expect(proposeStudioSharedChange(rt, accountId, { asset: narrator, maker: { kind: "person" }, summary: "Change a voice", writes: [{ layer, artifactId: "cast", type: "cast", baseRevision: null, content: cast }], request: null })).rejects.toMatchObject({ code: "invalid_document" });
+ const other: Json = { role: "character", id: "other", name: "Other", visualIdentity: "A person." };
+ await writeStudioLayerArtifacts(db, accountId, [{ layer, artifactId: "cast", type: "cast", baseRevision: null, content: { schemaVersion: 1, members: [other] }, author: person, origin: "human_edit", summary: "Existing character" }], { clock });
+ const legitimate = await proposeStudioSharedChange(rt, accountId, { asset: narrator, maker: { kind: "person" }, summary: "Add a voice", writes: [{ layer, artifactId: "cast", type: "cast", baseRevision: 1, content: cast }], request: null });
+ expect(legitimate.proposalId).toMatch(/^prop_/);
+});
+
+test("sharing multiple cast entries preserves the batch and every asset's note gate", async () => {
+ const { db, rt } = await setup();
+ const narrator: Json = { role: "narrator", id: "narrator", name: "Narrator", voiceId: "voice" };
+ const actor: Json = { role: "character", id: "actor", name: "Actor", visualIdentity: "A worker." };
+ await writeStudioArtifact(db, { ...production(ids[0]!), artifactId: "cast", type: "cast", baseRevision: null, content: { schemaVersion: 1, members: [narrator, actor] }, author: person, origin: "human_edit", summary: "Cast" }, { clock });
+ const actorAsset: StudioAssetRef = { clientId: "own", where: seriesId, type: "cast", key: "actor" };
+ const actorState = await readStudioAssetState(db, accountId, actorAsset);
+ const note = await pinStudioAssetNote(rt, accountId, person, { asset: actorAsset, viewDigest: actorState.viewDigest, body: "Review the actor." });
+ const stage = await readStudioStageView(rt, production(ids[0]!), person, "people", { reads: { release: STUDIO_GATE_RELEASE, agentGrants: [] }, hasPasskey: true, timeZone: "UTC" });
+ const proposal = await proposeStudioShareUp(rt, production(ids[0]!), person, { stageId: "people", viewDigest: stage.viewDigest });
+ const narratorAsset: StudioAssetRef = { ...actorAsset, key: "narrator" };
+ let state = await readStudioAssetState(db, accountId, narratorAsset);
+ await expect(acceptStudioSharedProposal(rt, accountId, person, { asset: narratorAsset, proposalId: proposal.proposalId, viewDigest: state.viewDigest })).rejects.toMatchObject({ code: "notes_open" });
+ await expect(writeStudioLayerArtifacts(db, accountId, [
+  { layer, artifactId: "cast", type: "cast", baseRevision: null, content: { schemaVersion: 1, members: [narrator, actor] }, author: person, origin: "change_request", proposalId: proposal.proposalId, summary: "Shared from episode-a." },
+  { layer: { kind: "production", productionId: ids[0]! }, artifactId: "cast", type: "cast", baseRevision: 1, content: { schemaVersion: 1, members: [] }, author: person, origin: "change_request", proposalId: proposal.proposalId, summary: "Shared from episode-a." },
+ ], { clock, sharedAsset: narratorAsset })).rejects.toMatchObject({ code: "notes_open" });
+ await answerStudioAssetNote(db, accountId, { asset: actorAsset, noteId: note.noteId, author: person, body: "Reviewed.", proposalId: proposal.proposalId });
+ state = await readStudioAssetState(db, accountId, narratorAsset);
+ await acceptStudioSharedProposal(rt, accountId, person, { asset: narratorAsset, proposalId: proposal.proposalId, viewDigest: state.viewDigest });
+ expect((await readStudioLayerArtifact(db, accountId, layer, "cast"))?.content).toEqual({ schemaVersion: 1, members: [narrator, actor] });
+ expect((await readStudioArtifact(db, { ...production(ids[0]!), artifactId: "cast" }))?.content).toEqual({ schemaVersion: 1, members: [] });
+});
+
+test("a note on an unchanged entry does not hold a share up", async () => {
+ const { db, rt } = await setup();
+ const other: Json = { role: "character", id: "other", name: "Other", visualIdentity: "A person." };
+ const narrator: Json = { role: "narrator", id: "narrator", name: "Narrator", voiceId: "voice" };
+ const actor: Json = { role: "character", id: "actor", name: "Actor", visualIdentity: "A worker." };
+ await writeStudioLayerArtifacts(db, accountId, [{ layer, artifactId: "cast", type: "cast", baseRevision: null, content: { schemaVersion: 1, members: [other] }, author: person, origin: "human_edit", summary: "Existing character" }], { clock });
+ const otherAsset: StudioAssetRef = { clientId: "own", where: seriesId, type: "cast", key: "other" };
+ const otherState = await readStudioAssetState(db, accountId, otherAsset);
+ await pinStudioAssetNote(rt, accountId, person, { asset: otherAsset, viewDigest: otherState.viewDigest, body: "Keep this note open." });
+ await writeStudioArtifact(db, { ...production(ids[0]!), artifactId: "cast", type: "cast", baseRevision: null, content: { schemaVersion: 1, members: [narrator, actor] }, author: person, origin: "human_edit", summary: "Cast" }, { clock });
+ const stage = await readStudioStageView(rt, production(ids[0]!), person, "people", { reads: { release: STUDIO_GATE_RELEASE, agentGrants: [] }, hasPasskey: true, timeZone: "UTC" });
+ const proposal = await proposeStudioShareUp(rt, production(ids[0]!), person, { stageId: "people", viewDigest: stage.viewDigest });
+ const filed: StudioAssetRef = { ...otherAsset, key: "narrator" };
+ const state = await readStudioAssetState(db, accountId, filed);
+ await acceptStudioSharedProposal(rt, accountId, person, { asset: filed, proposalId: proposal.proposalId, viewDigest: state.viewDigest });
+ expect((await readStudioLayerArtifact(db, accountId, layer, "cast"))?.content).toEqual({ schemaVersion: 1, members: [other, narrator, actor] });
+ expect((await readStudioAssetState(db, accountId, otherAsset)).notes[0]?.state).toBe("open");
+});
+
+test("a stored proposal for one product cannot write another at the writer", async () => {
+ const { db, rt } = await setup();
+ const client = { kind: "client" as const, clientId: "own" };
+ const lampA: StudioAssetRef = { clientId: "own", where: "client", type: "product", key: "lamp-a" };
+ const lampB: StudioAssetRef = { ...lampA, key: "lamp-b" };
+ const proposalId = "prop_00000000000000000000000000000001";
+ const root = studioLayerRoot(accountId, client);
+ const published = await publishJsonValue(db, { kind: "client", accountId, clientId: "own" }, "studio-document", product("lamp-b", "client"));
+ const proposal = { schemaVersion: 1, proposalId, asset: lampA, maker: { kind: "person" }, summary: "Change the lamp", writes: [{ layer: client, artifactId: "product/lamp-b", type: "product", baseRevision: null, baseDigest: null, after: published.digest }], request: null, createdAt: at };
+ await db.transaction(async (tx) => { tx.create(`${root}/sharedProposals/${proposalId}`, proposal); tx.create(`${root}/sharedProposalIndex/${Buffer.from("product/lamp-a").toString("base64url")}`, { proposalIds: [proposalId] }); });
+ const noteState = await readStudioAssetState(db, accountId, lampB);
+ const note = await pinStudioAssetNote(rt, accountId, person, { asset: lampB, viewDigest: noteState.viewDigest, body: "Do not alter lamp B." });
+ const state = await readStudioAssetState(db, accountId, lampA);
+ expect(state.pending?.proposalId).toBe(proposalId);
+ const writes: StudioLayerWrite[] = [{ layer: client, artifactId: "product/lamp-b", type: "product", baseRevision: null, content: product("lamp-b", "client"), author: person, origin: "change_request", proposalId, summary: "Change the lamp" }];
+ await expect(writeStudioLayerArtifacts(db, accountId, writes, { clock, sharedAsset: lampA })).rejects.toMatchObject({ code: "invalid_document" });
+ await expect(acceptStudioSharedProposal(rt, accountId, person, { asset: lampA, proposalId, viewDigest: state.viewDigest })).rejects.toMatchObject({ code: "invalid_document" });
+ await withdrawStudioAssetNote(rt, accountId, person, { asset: lampB, noteId: note.noteId });
+ await expect(writeStudioLayerArtifacts(db, accountId, writes, { clock, sharedAsset: lampA })).rejects.toMatchObject({ code: "invalid_document" });
+ expect(await readStudioLayerArtifact(db, accountId, client, "product/lamp-b")).toBeNull();
+ expect(await db.get(`${root}/sharedProposalDecisions/${proposalId}`)).toBeNull();
+});
+
+test("a note pinned on a later key after the preflight holds the batch", async () => {
+ const { db, rt } = await setup();
+ const narrator: Json = { role: "narrator", id: "narrator", name: "Narrator", voiceId: "voice" };
+ const actor: Json = { role: "character", id: "actor", name: "Actor", visualIdentity: "A worker." };
+ await writeStudioArtifact(db, { ...production(ids[0]!), artifactId: "cast", type: "cast", baseRevision: null, content: { schemaVersion: 1, members: [narrator, actor] }, author: person, origin: "human_edit", summary: "Cast" }, { clock });
+ const stage = await readStudioStageView(rt, production(ids[0]!), person, "people", { reads: { release: STUDIO_GATE_RELEASE, agentGrants: [] }, hasPasskey: true, timeZone: "UTC" });
+ const proposal = await proposeStudioShareUp(rt, production(ids[0]!), person, { stageId: "people", viewDigest: stage.viewDigest });
+ const filed: StudioAssetRef = { clientId: "own", where: seriesId, type: "cast", key: "narrator" };
+ const later: StudioAssetRef = { ...filed, key: "actor" };
+ const state = await readStudioAssetState(db, accountId, filed);
+ const release = Promise.withResolvers<void>(), paused = new AfterPreflight(db, release.promise);
+ const accepting = acceptStudioSharedProposal({ ...rt, db: paused }, accountId, person, { asset: filed, proposalId: proposal.proposalId, viewDigest: state.viewDigest });
+ await paused.arrived.promise;
+ const laterState = await readStudioAssetState(db, accountId, later);
+ const note = await pinStudioAssetNote(rt, accountId, person, { asset: later, viewDigest: laterState.viewDigest, body: "Review actor." });
+ release.resolve();
+ await expect(accepting).rejects.toMatchObject({ code: "notes_open" });
+ expect(await readStudioLayerArtifact(db, accountId, layer, "cast")).toBeNull();
+ expect((await readStudioArtifact(db, { ...production(ids[0]!), artifactId: "cast" }))?.content).toEqual({ schemaVersion: 1, members: [narrator, actor] });
+ expect(await db.get(`${studioLayerRoot(accountId, layer)}/sharedProposalDecisions/${proposal.proposalId}`)).toBeNull();
+ await answerStudioAssetNote(db, accountId, { asset: later, noteId: note.noteId, author: person, body: "Reviewed.", proposalId: proposal.proposalId });
+ await acceptStudioSharedProposal(rt, accountId, person, { asset: filed, proposalId: proposal.proposalId, viewDigest: state.viewDigest });
+});
+
+test("changed identities come from compared entries", () => {
+ const entry = { key: "prop:lamp", domain: "prop", body: { description: "Lamp" } };
+ const moved = studioSharedAssetDelta("canon", "canon", { schemaVersion: 1, scope: "series", entries: [entry] }, { schemaVersion: 1, scope: "series", entries: [{ ...entry, domain: "style" }] });
+ expect([...moved.keys.keys()].sort()).toEqual(["prop", "style"]);
+ const other: Json = { role: "character", id: "other", name: "Other", visualIdentity: "A person." };
+ const narrator: Json = { role: "narrator", id: "narrator", name: "Narrator", voiceId: "voice" };
+ expect(studioSharedAssetDelta("cast", "cast", { schemaVersion: 1, members: [other] }, { schemaVersion: 2, members: [other] }).foreign).toBe(true);
+ expect(studioSharedAssetDelta("product", "product/lamp-a", null, product("lamp-b", "client")).foreign).toBe(true);
+ expect([...studioSharedAssetDelta("cast", "cast", { schemaVersion: 1, members: [other] }, { schemaVersion: 1, members: [other, narrator] }).keys]).toEqual([["narrator", "added"]]);
+ expect(studioSharedAssetDelta("series-state", "series-state", { scope: "series", name: "one" }, { scope: "series", name: "two" }).foreign).toBe(true);
+});
+
+test("a whole keyed asset keeps one identity while its entries move", () => {
+ const a: Json = { id: "a", claim: "original" }, b: Json = { id: "b", claim: "second" };
+ const document = (scope: string, entries: Json[], extra = false): Json => ({ scope, entries, ...(extra ? { seriesId: "other" } : {}) });
+ const delta = (before: Json | null, after: Json | null) => studioSharedAssetDelta("references", "references", before, after);
+ const trim = delta(document("production", [a]), document("production", []));
+ const create = delta(null, document("series", [a]));
+ const append = delta(document("series", [b]), document("series", [b, a]));
+ expect([...trim.keys]).toEqual([["references", "removed"]]);
+ expect([...create.keys]).toEqual([["references", "added"]]);
+ expect([...append.keys]).toEqual([["references", "added"]]);
+ expect([...delta(document("production", [a]), document("production", [{ id: "a", claim: "modified" }])).keys]).toEqual([["references", "changed"]]);
+ expect([...delta(document("production", [a]), document("production", [a], true)).keys]).toEqual([["references", "changed"]]);
+ const asset: StudioAssetRef = { clientId: "own", where: seriesId, type: "references", key: "references" };
+ const owner = (value: StudioSharedAssetDelta) => ({ layer, type: "references" as const, delta: value });
+ const productionItem = (value: StudioSharedAssetDelta) => ({ layer: { kind: "production" as const, productionId: ids[0]! }, type: "references" as const, delta: value });
+ expect(bindStudioSharedAssets(asset, true, [owner(create), productionItem(trim)])).toEqual({ refs: [asset] });
+ expect(bindStudioSharedAssets(asset, true, [owner(delta(null, document("series", [b]))), productionItem(trim)])).toEqual({ refused: "includes" });
+ expect(bindStudioSharedAssets(asset, true, [owner(delta(null, document("series", [{ id: "a", claim: "different" }]))), productionItem(trim)])).toEqual({ refused: "includes" });
+ expect(bindStudioSharedAssets(asset, true, [owner(create), productionItem(delta(document("production", [a]), document("production", [a, b])))])).toEqual({ refused: "includes" });
+ expect(bindStudioSharedAssets(asset, true, [owner(create), productionItem(delta(document("production", [a]), document("production", [{ id: "a", claim: "modified" }])))])).toEqual({ refused: "includes" });
+});
+
+test("a different owned product is not a conflict for a client product", async () => {
+ const { db, rt } = await setup();
+ const client = { kind: "client" as const, clientId: "own" };
+ await writeStudioArtifact(db, { ...production(ids[0]!), artifactId: "product/local", type: "product", baseRevision: null, content: product("local", "production"), author: person, origin: "human_edit", summary: "Local product" }, { clock });
+ const item: StudioAssetRef = { clientId: "own", where: "client", type: "product", key: "shared" };
+ const proposal = await proposeStudioSharedChange(rt, accountId, { asset: item, maker: { kind: "person" }, summary: "Shared product", writes: [{ layer: client, artifactId: "product/shared", type: "product", baseRevision: null, content: product("shared", "client") }], request: null });
+ const preview = await studioSharedPreview(rt, accountId, item, proposal.proposalId);
+ expect(preview.blocked).toEqual([]);
+ const state = await readStudioAssetState(db, accountId, item);
+ await acceptStudioSharedProposal(rt, accountId, person, { asset: item, proposalId: proposal.proposalId, viewDigest: state.viewDigest });
+ expect((await readStudioArtifact(db, { ...production(ids[0]!), artifactId: "product/local" }))?.content).toEqual(product("local", "production"));
+});
+
+test("sharing a whole references asset moves its entries without losing its identity", async () => {
+ const { db, rt } = await setup();
+ const source: Json = { id: "source-one", claim: "A source", classification: "external_fact", location: "A location", revisionOrDigest: "Version 1", supportingPassage: "A passage", sourceAccess: "opened", useLimit: "Use with attribution" };
+ await writeStudioArtifact(db, { ...production(ids[0]!), artifactId: "references", type: "references", baseRevision: null, content: { schemaVersion: 1, scope: "production", entries: [source] }, author: person, origin: "human_edit", summary: "Reference" }, { clock });
+ const stage = await readStudioStageView(rt, production(ids[0]!), person, "references", { reads: { release: STUDIO_GATE_RELEASE, agentGrants: [] }, hasPasskey: true, timeZone: "UTC" });
+ const proposal = await proposeStudioShareUp(rt, production(ids[0]!), person, { stageId: "references", viewDigest: stage.viewDigest });
+ const item: StudioAssetRef = { clientId: "own", where: seriesId, type: "references", key: "references" };
+ const state = await readStudioAssetState(db, accountId, item);
+ await acceptStudioSharedProposal(rt, accountId, person, { asset: item, proposalId: proposal.proposalId, viewDigest: state.viewDigest });
+ expect((await readStudioLayerArtifact(db, accountId, layer, "references"))?.content).toEqual({ schemaVersion: 1, scope: "series", entries: [source] });
+ expect((await readStudioArtifact(db, { ...production(ids[0]!), artifactId: "references" }))?.content).toEqual({ schemaVersion: 1, scope: "production", entries: [] });
+});
+
+test("stage links come from stale gates and stale artifact identities", () => {
+ expect(studioSharedStageLinks([{ kind: "gate", name: "unknown gate evidence" }])).toEqual([]);
+ expect(studioSharedStageLinks([{ kind: "artifact", name: "shot-contract/shot-a is no longer current" }]).map((stage) => stage.id)).toContain("shot-plan");
+ expect(studioSharedStageLinks([{ kind: "artifact", name: "not-a-stage-artifact is no longer current" }])).toEqual([]);
+});
+test("stage views bind effective cast while versions identify their real sources", async () => {
+ const { db, rt } = await setup();
+ const narrator: Json = { role: "narrator", id: "narrator", name: "Narrator", voiceId: "voice" };
+ const actor: Json = { role: "character", id: "actor", name: "Actor", visualIdentity: "A worker." };
+ await writeStudioLayerArtifacts(db, accountId, [{ layer, artifactId: "cast", type: "cast", baseRevision: null, content: { schemaVersion: 1, members: [narrator] }, author: person, origin: "human_edit", summary: "Shared narrator" }], { clock });
+ await writeStudioArtifact(db, { ...production(ids[0]!), artifactId: "cast", type: "cast", baseRevision: null, content: { schemaVersion: 1, members: [actor] }, author: person, origin: "human_edit", summary: "Own actor" }, { clock });
+ for (const productionId of ids) {
+  const effective = await readStudioEffectiveDocument(db, production(productionId), "cast");
+  const view = await readStudioStageView(rt, production(productionId), person, "people", { reads: { release: STUDIO_GATE_RELEASE, agentGrants: [] }, hasPasskey: true, timeZone: "UTC" });
+  expect(view.files.find((file) => file.name === "cast")?.sha256).toBe(effective?.digest);
+  expect(view.versions[0]?.summary).toBe(productionId === ids[0] ? "Own actor" : "Shared narrator");
+ }
+ expect(await readStudioArtifact(db, { ...production(ids[1]!), artifactId: "cast" })).toBeNull();
+});
 
 describe("shared proposal calls and notes", () => {
  test("accept writes once and a second tab receives the recorded revisions", async () => {
@@ -187,6 +423,102 @@ describe("sharing a whole document", () => {
   return { ...fixture, before, proposal };
  }
 
+ async function freezeConsumer(db: StateDatabase, productionId: string): Promise<void> {
+  const address = production(productionId);
+  const prepared = await prepareStudioSharedFreeze(db, address);
+  const binding = { artifactDigest: studioDigest("artifact"), inputDigest: studioDigest("input"), rubricDigest: studioDigest("rubric"), configDigest: studioDigest("config"), controlDigest: studioDigest("control"), implementationDigest: studioDigest("implementation") };
+  const subject = { kind: "production" } as const;
+  await db.transaction(async (tx) => {
+   await writeStudioSharedFreeze(tx, prepared, "release_1", at);
+   tx.set(studioReviewHeadPath(accountId, productionId), { format: STUDIO_REVIEW_HEAD_FORMAT, productionId, sequence: 1, nextVersion: 2, current: { [studioSubjectKey("package", subject)]: 1 } });
+   tx.set(studioReviewVersionPath(accountId, productionId, 1), { schemaVersion: 1, productionId, stage: "package", subject, version: 1, binding, eligibleReviewersByRole: { approver: [person] }, viewingDigests: [], workingDocumentsShown: [], policySnapshotVersion: 1, createdAt: at });
+   tx.set(studioReviewVersionStatePath(accountId, productionId, 1), { format: STUDIO_REVIEW_VERSION_STATE_FORMAT, version: 1, openedAtProductionRevision: 0, decisionIds: ["release_1"] });
+   tx.set(studioReviewDecisionPath(accountId, productionId, "release_1"), { schemaVersion: 1, id: "release_1", version: 1, digests: binding, actor: person, createdAt: at, committedSequence: 1, subject, stage: "package", policySnapshotVersion: 1, eligibilityAtDecision: { role: "approver", scope: "production", grantedAt: at }, credentialId: "test-key", challengeId: "challenge_1", decision: "approve" });
+  });
+ }
+
+ test("a frozen consumer keeps its own look through an active production's share", async () => {
+  const { db, rt } = await setup();
+  for (const productionId of ids) await writeStudioArtifact(db, { ...production(productionId), artifactId: "direction-book", type: "direction-book", baseRevision: null, content: look, author: person, origin: "human_edit", summary: "The look" }, { clock });
+  await freezeConsumer(db, ids[1]!);
+  const before = await readStudioEffectiveDocument(db, production(ids[1]!), "direction-book");
+  const stage = await readStudioStageView(rt, production(ids[0]!), person, "direction-book", { reads: { release: STUDIO_GATE_RELEASE, agentGrants: [] }, hasPasskey: true, timeZone: "UTC" });
+  const proposal = await proposeStudioShareUp(rt, production(ids[0]!), person, { stageId: "direction-book", viewDigest: stage.viewDigest });
+  const state = await readStudioAssetState(db, accountId, lookAsset);
+  expect(state.pending?.writes.some((write) => write.layer.kind === "production" && write.layer.productionId === ids[1])).toBe(false);
+  const preview = await studioSharedPreview(rt, accountId, lookAsset, proposal.proposalId);
+  expect(preview.released.map((item) => item.productionId)).toContain(ids[1]!);
+  await acceptStudioSharedProposal(rt, accountId, person, { asset: lookAsset, proposalId: proposal.proposalId, viewDigest: state.viewDigest });
+  expect((await readStudioArtifact(db, { ...production(ids[1]!), artifactId: "direction-book" }))?.pointer.revision).toBe(1);
+  expect((await readStudioEffectiveDocument(db, production(ids[1]!), "direction-book"))?.digest).toBe(before?.digest);
+ });
+
+ test("the direct writer cannot change a production frozen after the proposal", async () => {
+  const { db, proposal } = await preparedLook();
+  await freezeConsumer(db, ids[1]!);
+  const before = await readStudioEffectiveDocument(db, production(ids[1]!), "direction-book");
+  const shared = { ...look as Record<string, Json>, scope: "series" };
+  const writes: StudioLayerWrite[] = [
+   { layer, artifactId: "direction-book", type: "direction-book", baseRevision: null, content: shared, author: person, origin: "change_request", proposalId: proposal.proposalId, summary: "Shared from episode-a." },
+   ...ids.map((productionId) => ({ layer: { kind: "production" as const, productionId }, artifactId: "direction-book", type: "direction-book" as const, baseRevision: 1, remove: true as const, author: person, proposalId: proposal.proposalId })),
+  ];
+  await expect(writeStudioLayerArtifacts(db, accountId, writes, { clock, sharedAsset: lookAsset })).rejects.toMatchObject({ name: "StudioArtifactRefused", message: "the artifact conflicts with its layers", failures: [{ field: "artifact", reason: "A released production keeps its existing documents." }] });
+  expect(await readStudioLayerArtifact(db, accountId, layer, "direction-book")).toBeNull();
+  expect((await readStudioArtifact(db, { ...production(ids[1]!), artifactId: "direction-book" }))?.pointer.revision).toBe(1);
+  expect((await readStudioEffectiveDocument(db, production(ids[1]!), "direction-book"))?.digest).toBe(before?.digest);
+  expect(await db.get(`${studioLayerRoot(accountId, layer)}/sharedProposalDecisions/${proposal.proposalId}`)).toBeNull();
+ });
+
+ test("a freeze after preview fences the entire shared batch", async () => {
+  const { db, rt, proposal } = await preparedLook();
+  const state = await readStudioAssetState(db, accountId, lookAsset);
+  const release = Promise.withResolvers<void>();
+  const paused = new BeforeArtifactCommit(db, release.promise);
+  const accepting = acceptStudioSharedProposal({ ...rt, db: paused }, accountId, person, { asset: lookAsset, proposalId: proposal.proposalId, viewDigest: state.viewDigest });
+  await paused.arrived.promise;
+  await freezeConsumer(db, ids[1]!);
+  release.resolve();
+  await expect(accepting).rejects.toMatchObject({ code: "view_changed" });
+  expect(await readStudioLayerArtifact(db, accountId, layer, "direction-book")).toBeNull();
+  expect((await readStudioArtifact(db, { ...production(ids[1]!), artifactId: "direction-book" }))?.pointer.revision).toBe(1);
+  expect((await readStudioArtifact(db, { ...production(ids[0]!), artifactId: "direction-book" }))?.pointer.revision).toBe(1);
+  expect(await db.get(`${studioLayerRoot(accountId, layer)}/sharedProposalDecisions/${proposal.proposalId}`)).toBeNull();
+ });
+
+ test("terminal consumers retain their own look and do not block an active share", async () => {
+  for (const status of ["cancelled", "completed"] as const) {
+   const { db, rt } = await setup();
+   for (const productionId of ids) await writeStudioArtifact(db, { ...production(productionId), artifactId: "direction-book", type: "direction-book", baseRevision: null, content: look, author: person, origin: "human_edit", summary: "The look" }, { clock });
+   const path = hostedProductionPath(accountId, ids[1]!);
+   const terminal = await db.get<Production>(path);
+   if (terminal === null) throw new Error("missing production");
+   await db.transaction(async (tx) => tx.set(path, { ...terminal, status }));
+   const stage = await readStudioStageView(rt, production(ids[0]!), person, "direction-book", { reads: { release: STUDIO_GATE_RELEASE, agentGrants: [] }, hasPasskey: true, timeZone: "UTC" });
+   const proposal = await proposeStudioShareUp(rt, production(ids[0]!), person, { stageId: "direction-book", viewDigest: stage.viewDigest });
+   const state = await readStudioAssetState(db, accountId, lookAsset);
+   expect(state.pending?.writes.some((write) => write.layer.kind === "production" && write.layer.productionId === ids[1])).toBe(false);
+   await acceptStudioSharedProposal(rt, accountId, person, { asset: lookAsset, proposalId: proposal.proposalId, viewDigest: state.viewDigest });
+   expect((await readStudioArtifact(db, { ...production(ids[1]!), artifactId: "direction-book" }))?.pointer.revision).toBe(1);
+  }
+ });
+
+ test("a lifecycle change after preview fences the entire shared batch", async () => {
+  const { db, rt, proposal } = await preparedLook();
+  const state = await readStudioAssetState(db, accountId, lookAsset);
+  const release = Promise.withResolvers<void>();
+  const paused = new BeforeAccept(db, release.promise);
+  const accepting = acceptStudioSharedProposal({ ...rt, db: paused }, accountId, person, { asset: lookAsset, proposalId: proposal.proposalId, viewDigest: state.viewDigest });
+  await paused.arrived.promise;
+  const path = hostedProductionPath(accountId, ids[1]!);
+  const current = await db.get<Production>(path);
+  if (current === null) throw new Error("missing production");
+  await db.transaction(async (tx) => tx.set(path, { ...current, status: "completed" }));
+  release.resolve();
+  await expect(accepting).rejects.toMatchObject({ code: "view_changed" });
+  expect(await readStudioLayerArtifact(db, accountId, layer, "direction-book")).toBeNull();
+  expect((await readStudioArtifact(db, { ...production(ids[0]!), artifactId: "direction-book" }))?.pointer.revision).toBe(1);
+ });
+
  test("the whole look moves atomically, keeps history, and a later authored revision is not a tombstone", async () => {
   const { db, rt, before, proposal } = await preparedLook();
   const preview = await studioSharedPreview(rt, accountId, lookAsset, proposal.proposalId);
@@ -228,13 +560,26 @@ describe("sharing a whole document", () => {
   const indexPath = studioArtifactIndexPath(accountId, address.productionId, "direction-book");
   const beforePointer = await db.get(pointerPath);
   const beforeIndex = await db.get(indexPath);
-  const proposalId = "prop_00000000000000000000000000000000";
-  const removal = { layer: { kind: "production" as const, productionId: address.productionId }, artifactId: "direction-book", type: "direction-book" as const, baseRevision: 1, author: person, proposalId, remove: true as const };
+  const missingId = "prop_00000000000000000000000000000000";
+  const unpairedId = "prop_00000000000000000000000000000001";
+  const mismatchId = "prop_00000000000000000000000000000002";
+  const removal = (proposalId: string) => ({ layer: { kind: "production" as const, productionId: address.productionId }, artifactId: "direction-book", type: "direction-book" as const, baseRevision: 1, author: person, proposalId, remove: true as const });
   await expect(writeStudioArtifact(db, { ...address, artifactId: "direction-book", type: "direction-book", baseRevision: 1, content: null, digest: STUDIO_REMOVED_DIGEST, author: person, origin: "human_edit", summary: "Bad removal" }, { clock })).rejects.toBeInstanceOf(StudioArtifactRefused);
-  await expect(writeStudioLayerArtifacts(db, accountId, [removal], { clock, sharedAsset: lookAsset })).rejects.toBeInstanceOf(StudioArtifactRefused);
+  await expect(writeStudioLayerArtifacts(db, accountId, [removal(missingId)], { clock, sharedAsset: lookAsset })).rejects.toMatchObject({ code: "not_found" });
   const different = { ...look as Record<string, Json>, scope: "series", look: "Different light." };
-  const destination: StudioLayerWrite = { layer, artifactId: "direction-book", type: "direction-book", baseRevision: null, content: different, author: person, origin: "change_request", proposalId, summary: "Different look" };
-  await expect(writeStudioLayerArtifacts(db, accountId, [destination, removal], { clock, sharedAsset: lookAsset })).rejects.toBeInstanceOf(StudioArtifactRefused);
+  const published = await publishJsonValue(db, { kind: "series", accountId, seriesId }, "studio-document", different);
+  const root = studioLayerRoot(accountId, layer);
+  const removalRecord = { layer: { kind: "production", productionId: address.productionId }, artifactId: "direction-book", type: "direction-book", baseRevision: 1, baseDigest: studioDigest(look), remove: true };
+  const destinationRecord = { layer, artifactId: "direction-book", type: "direction-book", baseRevision: null, baseDigest: null, after: published.digest };
+  const record = (proposalId: string, writes: Json[]) => ({ schemaVersion: 1, proposalId, asset: lookAsset, maker: { kind: "person" }, summary: "Different look", writes, request: null, createdAt: at });
+  await db.transaction(async (tx) => {
+   tx.create(`${root}/sharedProposals/${unpairedId}`, record(unpairedId, [removalRecord]));
+   tx.create(`${root}/sharedProposals/${mismatchId}`, record(mismatchId, [destinationRecord, removalRecord]));
+   tx.create(`${root}/sharedProposalIndex/${Buffer.from("direction-book/direction-book").toString("base64url")}`, { proposalIds: [unpairedId, mismatchId] });
+  });
+  await expect(writeStudioLayerArtifacts(db, accountId, [removal(unpairedId)], { clock, sharedAsset: lookAsset })).rejects.toMatchObject({ name: "StudioArtifactRefused", message: "a shared removal needs an identical document at an inherited layer" });
+  const destination: StudioLayerWrite = { layer, artifactId: "direction-book", type: "direction-book", baseRevision: null, content: different, author: person, origin: "change_request", proposalId: mismatchId, summary: "Different look" };
+  await expect(writeStudioLayerArtifacts(db, accountId, [destination, removal(mismatchId)], { clock, sharedAsset: lookAsset })).rejects.toMatchObject({ name: "StudioArtifactRefused", message: "a shared removal needs an identical document at an inherited layer" });
   expect((await readStudioArtifact(db, { ...address, artifactId: "direction-book" }))?.content).toEqual(look);
   expect(await readStudioLayerArtifact(db, accountId, layer, "direction-book")).toBeNull();
   expect(await db.get(pointerPath)).toEqual(beforePointer);

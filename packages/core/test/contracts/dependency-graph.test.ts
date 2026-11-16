@@ -1140,6 +1140,7 @@ describe("PG0: applicability (L84) and series inputs (L95) in the committed grap
       { instrument: "claim-integrity", requiredFor: ["commercial"] },
       { instrument: "series-inheritance-digest", requiredFor: ["episodic"] },
       { instrument: "intro-conformance", requiredFor: ["episodic"] },
+      { instrument: "intro-cut-conformance", requiredFor: ["episodic"] },
     ]);
   });
 
@@ -1166,7 +1167,7 @@ describe("evidence decision policy", () => {
       "audio-review": true, "inspect-cut-windows": true, "text-integrity-titled-windows": true, "final-evaluation-report": true,
       "passage-join-instruments": true, "join-review-agent": true, "identity-garment-continuity": true,
       "score-duration-continuity": true, "sound-duration-continuity": true, "voice-continuity": true,
-      "shared-inheritance-digest": true, "intro-conformance": true,
+      "shared-inheritance-digest": true, "intro-conformance": true, "intro-cut-conformance": true,
     };
     for (const node of loadGraph().evidence) {
       expect(node.decides).toBe(node.instrument === "shot-semantic-review" ? "never" : whenArmed[node.instrument] ? "when_armed" : "required");

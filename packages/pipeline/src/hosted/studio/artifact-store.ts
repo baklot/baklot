@@ -140,7 +140,7 @@ export interface StudioPreparedArtifactWrite {
   readonly write: StudioArtifactWrite;
   readonly digest: string;
   readonly schemaVersion: number | null;
-  /** Only the atomic shared-proposal writer supplies a removed document. */
+  /** Only the authorized shared-proposal or internal migration writer supplies a removed document. */
   readonly removed?: true;
 }
 

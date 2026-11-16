@@ -5,14 +5,14 @@ import type { StudioPointer, StudioRevision } from "../../../core/src/studio/rev
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { StateConflict, type Json, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
 import { publishJsonValue, StateValueIntegrityError } from "../../src/hosted/state-values.ts";
-import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
+import { prepareStudioArtifactRevision, prepareStudioArtifactWrite, readStudioArtifact, writePreparedStudioArtifactRevisions } from "../../src/hosted/studio/artifact-store.ts";
 import { studioDigest, studioReviewDecisionPath, studioReviewHeadPath, studioReviewVersionPath, studioReviewVersionStatePath, studioSubjectKey, type StudioArtifactIndex, type StudioArtifactSnapshot } from "../../src/hosted/studio/contract.ts";
 import { effectiveStudioArtifacts, loadStudioLayers, readStudioEffectiveDocument, studioLayerConflicts, type StudioLayerOverride, type StudioLayerSnapshot, type StudioLayers } from "../../src/hosted/studio/effective.ts";
 import { studioLayerArtifactIndexPath as sharedLayerIndexPath, studioLayerArtifactPointerPath as sharedLayerPointerPath, studioLayerStateScope as sharedLayerScope } from "../../src/hosted/studio/scope-store.ts";
 import { STUDIO_ARTIFACT_INDEX_FORMAT, STUDIO_REVIEW_HEAD_FORMAT, STUDIO_REVIEW_VERSION_STATE_FORMAT } from "../../src/hosted/studio/kind.ts";
 import { placeStudioProduction } from "../../src/hosted/studio/scopes.ts";
 import { prepareStudioSharedFreeze, readCurrentStudioSharedFreeze, studioSharedFreezePath, writeStudioSharedFreeze } from "../../src/hosted/studio/shared-freeze.ts";
-import { seedStudioStarter } from "../../src/hosted/studio/starter.ts";
+import { seedLegacyStarter } from "./fixtures/legacy-starter.ts";
 
 const accountId = "assets-account";
 const address = { accountId, productionId: "assets-production" };
@@ -129,20 +129,22 @@ describe("shared effective documents", () => {
 
   test("the stored effective reader detects duplicate keys in other production artifacts", async () => {
     const db = new MemoryStateDatabase();
-    await seedStudioStarter(db, address, person, { clock });
+    await seedLegacyStarter(db, address, clock);
     const original = await readStudioArtifact(db, { ...address, artifactId: "canon" });
     if (original?.content === null || original === null) throw new Error("missing starter canon");
-    await writeStudioArtifact(db, { ...address, artifactId: "canon/local", type: "canon", baseRevision: null, content: original.content, author: person, origin: "human_edit", summary: "Legacy canon" }, { clock });
+    const duplicate = await prepareStudioArtifactWrite(db, { ...address, artifactId: "canon/local", type: "canon", baseRevision: null, content: original.content, author: person, origin: "human_edit", summary: "Legacy canon" });
+    await db.transaction(async (tx) => { const revision = await prepareStudioArtifactRevision(tx, duplicate, at); writePreparedStudioArtifactRevisions(tx, [revision]); });
     await placed(db);
     await expect(readStudioEffectiveDocument(db, address, "canon")).rejects.toBeInstanceOf(StateValueIntegrityError);
   });
 
   test("the stored effective reader merges legacy local ids with inherited canon", async () => {
     const db = new MemoryStateDatabase();
-    await seedStudioStarter(db, address, person, { clock });
+    await seedLegacyStarter(db, address, clock);
     const original = await readStudioArtifact(db, { ...address, artifactId: "canon" });
     if (original?.content === null || original === null || typeof original.content !== "object" || Array.isArray(original.content) || !Array.isArray(original.content.entries)) throw new Error("missing starter canon");
-    await writeStudioArtifact(db, { ...address, artifactId: "canon/local", type: "canon", baseRevision: null, content: canon("production", [entry("style:local")]), author: person, origin: "human_edit", summary: "Legacy canon" }, { clock });
+    const local = await prepareStudioArtifactWrite(db, { ...address, artifactId: "canon/local", type: "canon", baseRevision: null, content: canon("production", [entry("style:local")]), author: person, origin: "human_edit", summary: "Legacy canon" });
+    await db.transaction(async (tx) => { const revision = await prepareStudioArtifactRevision(tx, local, at); writePreparedStudioArtifactRevisions(tx, [revision]); });
     const layer = await placed(db);
     await putLayer(db, layer, "canon", "canon", canon("series", [entry("style:shared")]));
     const expected = [...original.content.entries, entry("style:local"), entry("style:shared")].sort((a, b) => {
@@ -202,7 +204,7 @@ describe("shared effective documents", () => {
 
   test("a never-placed legacy production reads its own document without changing its content or digest", async () => {
     const db = new MemoryStateDatabase();
-    await seedStudioStarter(db, address, person, { clock });
+    await seedLegacyStarter(db, address, clock);
     const own = await readStudioArtifact(db, { ...address, artifactId: "canon" });
     const effective = await readStudioEffectiveDocument(db, address, "canon");
     expect(own).not.toBeNull();
@@ -241,10 +243,12 @@ describe("shared effective documents", () => {
 
   test("rejects duplicate layer overrides even when their object property order differs", () => {
     const content = canon("series", [entry("style:new")]);
-    const override: StudioLayerOverride = { writes: [
-      { layer: { kind: "series", seriesId: "test-series" }, artifactId: "canon", type: "canon", content },
-      { layer: { seriesId: "test-series", kind: "series" }, artifactId: "canon", type: "canon", content },
-    ] };
+    const override: StudioLayerOverride = {
+      writes: [
+        { layer: { kind: "series", seriesId: "test-series" }, artifactId: "canon", type: "canon", content },
+        { layer: { seriesId: "test-series", kind: "series" }, artifactId: "canon", type: "canon", content },
+      ]
+    };
     expect(() => effectiveStudioArtifacts([], layers([]), override)).toThrow(StateValueIntegrityError);
   });
 

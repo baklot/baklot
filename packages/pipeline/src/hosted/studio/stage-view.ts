@@ -13,7 +13,7 @@ import { hostedActionPath, type Action, type StateDatabase } from "../production
 import { canonicalStateJson, StateValueIntegrityError } from "../state-values.ts";
 import type { WorkflowBinding, WorkflowEvidence } from "../workflow-graph.ts";
 import { readStudioArtifact, type StudioArtifactRead } from "./artifact-store.ts";
-import { studioArtifactPointerPath, studioArtifactRevisionPath, studioDigest, studioSubjectKey, type StudioArtifactSnapshot, type StudioCheckRead, type StudioPerson, type StudioRuntime, type StudioSubject } from "./contract.ts";
+import { studioArtifactPointerPath, studioArtifactRevisionPath, studioDigest, studioSubjectKey, type StudioArtifactSnapshot, type StudioBindingState, type StudioCheckRead, type StudioEffectiveSource, type StudioPerson, type StudioRuntime, type StudioSubject } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { unitViewOf, type StudioProductionView } from "./controller.ts";
 import { STUDIO_DEPENDENCY_GRAPH, type StudioEvidenceNode } from "./dependency-graph.ts";
@@ -21,6 +21,7 @@ import { studioArtifactCurrency, studioDecisionBinding } from "./graph.ts";
 import { studioInterpretationAvailability } from "./interpretation-availability.ts";
 import { readStudioLedger, type LedgerReadout } from "./provider-views.ts";
 import { HUMAN_CURRENCY_KEYS } from "./review.ts";
+import { readStudioLayerArtifact } from "./scope-store.ts";
 import { readStudioPlacement, type StudioPlacementView } from "./scopes.ts";
 import {
   assertStageBindingSourceCurrent, loadStageBindingSource, stageBindingFrom, noteStates, readStageCalls,
@@ -282,11 +283,12 @@ interface DecisionView {
 interface RecordedStageDecision { readonly call: StudioDecisionCall; readonly subjectKey: string }
 type NotApplicable = StudioStageRegistry["frame"]["notApplicable"][number];
 type EngineStatus = NonNullable<StudioStageStatus["engine"]>;
+type StageArtifactRead = StudioArtifactRead & { readonly effectiveDigest?: string; readonly sourceLayer?: StudioEffectiveSource["layer"] };
 interface StageProjection {
   readonly definition: StudioStageDefinition;
   readonly notApplicable: NotApplicable | null;
   readonly binding: StudioStageBinding | null;
-  readonly artifacts: readonly StudioArtifactRead[] | null;
+  readonly artifacts: readonly StageArtifactRead[] | null;
   readonly source: StudioStageSourceFence | null;
   readonly callsHead: StudioStageCallsHead | null;
   readonly watchCallsHead: boolean;
@@ -504,6 +506,12 @@ async function projectOnce(rt: StudioRuntime, address: StudioAddress, person: St
   ]);
   const production = await source.productionView();
   const placement = await readStudioPlacement(db, address);
+  const boundPlacement = production.state.layers?.placement;
+  if ((placement === null) !== (boundPlacement === undefined)
+    || (placement !== null && boundPlacement !== undefined
+      && (placement.clientId !== boundPlacement.clientId || placement.seriesId !== boundPlacement.seriesId))) {
+    throw new StudioStageCallRefused("view_changed", "the production placement changed while the stage was being read");
+  }
   if (title === null) throw new StateValueIntegrityError("studio production has no title record");
   const brief = briefOf(production);
   const projections = await Promise.all(registry.inPhaseOrder.map(async (base): Promise<StageProjection> => {
@@ -528,7 +536,7 @@ async function projectOnce(rt: StudioRuntime, address: StudioAddress, person: St
       decisionStage && definition.decision?.applies === "always" && (selected === definition.id || notApplicable === null)
         ? recordedDecision(db, person, options.reads, production, definition) : Promise.resolve(null),
       selected === definition.id && notesHead !== null ? readStageNotes(db, address, definition.id, notesHead) : Promise.resolve([]),
-      selected === definition.id && includeSpend ? boundArtifacts(db, address, binding, source.snapshots) : Promise.resolve(null),
+      selected === definition.id && includeSpend ? boundArtifacts(db, address, binding, source.snapshots, production.state) : Promise.resolve(null),
     ]);
     const calls = callsHead === null ? [] : await readStageCalls(db, address, definition.id, callsHead);
     const decisionCurrent = definition.decision?.applies === "when_open" ? decisionView?.current ?? null : decisionRecord?.call ?? null;
@@ -699,10 +707,24 @@ async function principalName(db: StateDatabase, person: StudioPerson, principal:
 }
 
 async function boundArtifacts(db: StateDatabase, address: StudioAddress, binding: StudioStageBinding,
-  snapshots: readonly StudioArtifactSnapshot[]): Promise<StudioArtifactRead[]> {
+  snapshots: readonly StudioArtifactSnapshot[], state: StudioBindingState): Promise<StageArtifactRead[]> {
   return Promise.all(binding.artifacts.map(async (ref) => {
     const snapshot = snapshots.find((item) => item.artifactId === ref.artifactId && item.revision === ref.revision && item.digest === ref.digest);
     if (snapshot === undefined) throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
+    const sources = state.layers?.sources.get(ref.artifactId);
+    if (sources !== undefined && sources.length > 0) {
+      const reads = await Promise.all(sources.map(async (source) => {
+        const found = source.layer.kind === "production"
+          ? await readStudioArtifact(db, { ...address, artifactId: source.artifactId, revision: source.revision })
+          : await readStudioLayerArtifact(db, address.accountId, source.layer, source.artifactId, source.revision);
+        if (found === null || found.revision.digest !== source.digest || (source.layer.kind === "production" && found.pointer.revision !== source.revision)) {
+          throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
+        }
+        return found;
+      }));
+      const actual = reads[reads.length - 1]!;
+      return { ...actual, content: snapshot.content, effectiveDigest: snapshot.digest, sourceLayer: sources[sources.length - 1]!.layer };
+    }
     const [pointerResult, recordResult] = await Promise.allSettled([
       db.get<StudioPointer>(studioArtifactPointerPath(address.accountId, address.productionId, ref.artifactId)),
       db.get<StudioRevision>(studioArtifactRevisionPath(address.accountId, address.productionId, ref.artifactId, ref.revision)),
@@ -1178,8 +1200,8 @@ async function evidenceOf(db: StateDatabase, address: StudioAddress, person: Stu
   return { tools, agents };
 }
 
-async function filesOf(db: StateDatabase, address: StudioAddress, artifacts: readonly StudioArtifactRead[]): Promise<StudioStageFile[]> {
-  return Promise.all(artifacts.map(async ({ revision, content }) => {
+async function filesOf(db: StateDatabase, address: StudioAddress, artifacts: readonly StageArtifactRead[]): Promise<StudioStageFile[]> {
+  return Promise.all(artifacts.map(async ({ revision, content, effectiveDigest }) => {
     let bytes: number;
     if (content !== null) {
       bytes = Buffer.byteLength(canonicalStateJson(content), "utf8");
@@ -1193,16 +1215,18 @@ async function filesOf(db: StateDatabase, address: StudioAddress, artifacts: rea
       }
       bytes = metadata.bytes;
     }
-    return { name: revision.artifactId, bytes, sha256: revision.digest };
+    return { name: revision.artifactId, bytes, sha256: effectiveDigest ?? revision.digest };
   }));
 }
 
 async function versionsOf(db: StateDatabase, address: StudioAddress, person: StudioPerson, reads: StudioReads,
-  primary: StudioArtifactRead | null, formatter: Intl.DateTimeFormat): Promise<StudioStageVersion[]> {
+  primary: StageArtifactRead | null, formatter: Intl.DateTimeFormat): Promise<StudioStageVersion[]> {
   if (primary === null) return [];
   const revisions = await Promise.all(Array.from({ length: primary.revision.revision }, (_, index) =>
     index === 0 ? Promise.resolve(primary)
-      : readStudioArtifact(db, { ...address, artifactId: primary.revision.artifactId, revision: primary.revision.revision - index })));
+      : primary.sourceLayer !== undefined && primary.sourceLayer.kind !== "production"
+        ? readStudioLayerArtifact(db, address.accountId, primary.sourceLayer, primary.revision.artifactId, primary.revision.revision - index)
+        : readStudioArtifact(db, { ...address, artifactId: primary.revision.artifactId, revision: primary.revision.revision - index })));
   return Promise.all(revisions.filter((item): item is StudioArtifactRead => item !== null).map(async (item) => {
     return {
       version: item.revision.revision, date: item.revision.createdAt, when: dayMonth(item.revision.createdAt, formatter), summary: item.revision.summary,
@@ -1253,7 +1277,7 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
       rt, address, person, reads: options.reads,
       definition: selected.definition, artifacts, primary, madeBy: maker, binding: projection.production.state, placement: projection.placement,
       effective: primary === null || primary.content === null ? null
-        : { content: primary.content, digest: primary.revision.digest, revision: primary.revision.revision },
+        : { content: primary.content, digest: primary.effectiveDigest ?? primary.revision.digest, revision: selected.version ?? primary.revision.revision },
     }));
   const [notes, change, evidence, files, versions, ledger, madeResult, initialCall] = await Promise.all([
     noteViews(rt.db, person, options.reads, selected.notes, formatter, selected.version), changeOf(rt, address, selected, projection.placement),
