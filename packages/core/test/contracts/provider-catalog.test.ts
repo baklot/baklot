@@ -35,8 +35,8 @@ const realNames = readdirSync(repoPath(FIXTURES))
   .sort();
 
 describe("provider catalog entry: real entries", () => {
-  test("the two real entries from the price index are present", () => {
-    expect(realNames).toEqual([KIE, DALLE]);
+  test("the two earlier entries and the sourced 3D and reader entries are present", () => {
+    expect(realNames).toEqual(["valid-fal-trellis.json", "valid-gemini-reader.json", KIE, DALLE]);
   });
 
   for (const name of realNames) {
@@ -49,7 +49,7 @@ describe("provider catalog entry: real entries", () => {
   test("revision changes when any fact changes, so a stale revision is caught", () => {
     const entry = fixture(KIE);
     const changed = clone(entry);
-    asObject(changed.listPrice).value = { amountMicroUsd: 75501, unit: "per second" };
+    asObject(changed.listPrice).value = { amountMicroUsd: 75501, unit: "per_second_output" };
     const { revision, ...rest } = changed;
     expect(canonicalDigest(rest)).not.toBe(entry.revision);
   });
@@ -75,7 +75,7 @@ describe("provider catalog entry: real entries", () => {
 
   test("kie list price is the lowest-tier headline, in integer micro-USD", () => {
     const listPrice = asObject(fixture(KIE).listPrice);
-    expect(listPrice.value).toEqual({ amountMicroUsd: 75500, unit: "per second" });
+    expect(listPrice.value).toEqual({ amountMicroUsd: 75500, unit: "per_second_output" });
     expect(Math.round(0.0755 * 1_000_000)).toBe(75500);
     expect(listPrice.source).toEqual({ kind: "provider_document", url: "https://kie.ai/kling-3-0", observedAt: "2026-11-11" });
   });
@@ -121,7 +121,7 @@ describe("provider catalog entry: rejections written inline", () => {
 
   test("a list price in fractional micro-USD is rejected", () => {
     const entry = clone(fixture(KIE));
-    asObject(entry.listPrice).value = { amountMicroUsd: 75.5, unit: "per second" };
+    asObject(entry.listPrice).value = { amountMicroUsd: 75.5, unit: "per_second_output" };
     expectRejected(ID, entry, { instancePath: "/listPrice/value/amountMicroUsd", keyword: "type" });
   });
 

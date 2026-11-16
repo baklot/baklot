@@ -68,6 +68,16 @@ describe("provider catalog entry mirror", () => {
     }
   });
 
+  test("each entry requires its name, identity and quote rate", () => {
+    const validate = validatorFor(schemaIdOf(SCHEMA));
+    for (const field of ["name", "identity", "quoteRate"]) {
+      const entry = clone(fixture(KIE));
+      delete entry[field];
+      expect({ field, valid: validate(entry) }).toEqual({ field, valid: false });
+      expect({ field, valid: validateCatalogEntry(entry).valid }).toEqual({ field, valid: false });
+    }
+  });
+
   test("price-index sources are rejected on non-identity facts", () => {
     const entry = clone(fixture(KIE));
     asObject(entry.capabilities).startFrame = {
@@ -76,6 +86,54 @@ describe("provider catalog entry mirror", () => {
     };
     expect(validatorFor(schemaIdOf(SCHEMA))(entry)).toBe(false);
     expect(validateCatalogEntry(entry).valid).toBe(false);
+  });
+
+  test("only identity may use a price-index source", () => {
+    const validate = validatorFor(schemaIdOf(SCHEMA));
+    const source = { kind: "price_index", observedAt: "2026-11-11" };
+    const entry = clone(fixture(KIE));
+    entry.identity = { value: { id: "example-family", name: "Example family" }, source };
+    expect(validate(entry)).toBe(true);
+    expect(validateCatalogEntry(entry).valid).toBe(true);
+    const facts: readonly [string[], unknown][] = [
+      [["capabilities", "startFrame"], true],
+      [["limits", "durationSeconds"], { min: 1, max: 5 }],
+      [["limits", "aspectRatios"], ["16:9"]],
+      [["limits", "resolutions"], [{ width: 1920, height: 1080 }]],
+      [["limits", "inputBytes"], 1],
+      [["limits", "promptChars"], 1],
+      [["outputHosts"], ["example.com"]],
+      [["rate", "requestsPerMinute"], 1],
+      [["rate", "concurrentJobs"], 1],
+      [["region"], ["us"]],
+      [["licence", "commercialUse"], "allowed"],
+      [["licence", "inputTraining"], "not_used"],
+      [["deprecation"], { status: "active" }],
+      [["listPrice"], { amountMicroUsd: 1, unit: "per_image" }],
+      [["quoteRate"], { amountMicroUsd: 1, unit: "per_image", tier: "standard" }],
+    ];
+    for (const [path, value] of facts) {
+      const changed = clone(entry);
+      let target = changed;
+      for (const segment of path.slice(0, -1)) target = asObject(target[segment]);
+      target[path[path.length - 1]!] = { value, source };
+      expect({ path, valid: validate(changed) }).toEqual({ path, valid: false });
+      expect({ path, valid: validateCatalogEntry(changed).valid }).toEqual({ path, valid: false });
+    }
+  });
+
+  test("quote rates reject unstated units and token list prices require their output rate", () => {
+    const validate = validatorFor(schemaIdOf(SCHEMA));
+    const entry = clone(fixture(KIE));
+    entry.quoteRate = { value: { amountMicroUsd: 3, unit: "per_image", tier: "standard" }, source: { kind: "provider_document", observedAt: "2026-11-16" } };
+    entry.listPrice = { value: { amountMicroUsd: 2, outputAmountMicroUsd: 4, unit: "per_million_input_tokens" }, source: { kind: "provider_document", observedAt: "2026-11-16" } };
+    expect(validate(entry)).toBe(true);
+    expect(validateCatalogEntry(entry).valid).toBe(true);
+    asObject(asObject(entry.listPrice).value).outputAmountMicroUsd = undefined;
+    expect(validate(entry)).toBe(false);
+    expect(validateCatalogEntry(entry).valid).toBe(false);
+    expect(validate(fixture("invalid-quote-rate-unstated.json"))).toBe(false);
+    expect(validateCatalogEntry(fixture("invalid-quote-rate-unstated.json")).valid).toBe(false);
   });
 
   test("a start-frame fact with a value and no source is rejected at capabilities.startFrame", () => {
