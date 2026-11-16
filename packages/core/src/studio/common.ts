@@ -1,8 +1,9 @@
 import { z } from "zod";
+import { isStudioReviewText } from "./review-anchor.ts";
 import { validateWithZod, type StudioValidationResult } from "./validation.ts";
 
 /** The sha256 of contracts/studio/common.schema.json. The mirror agreement test checks this pin. */
-export const STUDIO_COMMON_SCHEMA_SHA256 = "ca5acab779eb48ecac64b864f33434f158371b99a8d4ba9dae7a6e9539e0a74a";
+export const STUDIO_COMMON_SCHEMA_SHA256 = "788306f37b6784e9f354bc7bc6dbe5fd64226e39000513e6c6ddf30c519ab99a";
 
 /** Every JSON Schema maximum in this file is Number.MAX_SAFE_INTEGER. */
 const MAX_SAFE = Number.MAX_SAFE_INTEGER;
@@ -94,6 +95,7 @@ const agentPrincipalSchema = z
 const systemPrincipalSchema = z.object({ kind: z.literal("system"), component: nonEmptyStringSchema }).strict();
 export const principalSchema = z.discriminatedUnion("kind", [personPrincipalSchema, agentPrincipalSchema, systemPrincipalSchema]);
 const timelineLabelSchema = z.string().min(1).refine((label) => [...label].length <= 200, "must be at most 200 characters");
+const timelineIdSchema = z.union([localIdSchema, z.string().refine(isStudioReviewText, "must be 1 to 500 characters")]);
 
 export const anchorSchema = z.discriminatedUnion("kind", [
   z
@@ -145,9 +147,9 @@ export const anchorSchema = z.discriminatedUnion("kind", [
       start: nonNegativeIntegerSchema,
       duration: z.number().int().min(1).max(216000),
       rate: z.number().int().min(1).max(120),
-      track: localIdSchema.nullable(),
+      track: timelineIdSchema.nullable(),
       trackLabel: timelineLabelSchema.nullable(),
-      item: localIdSchema.nullable(),
+      item: timelineIdSchema.nullable(),
       itemLabel: timelineLabelSchema.nullable(),
     })
     .strict(),

@@ -2,9 +2,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Firestore } from "@google-cloud/firestore";
 import { IsolatedMediaClient, isolatedStudioMediaProbe } from "../../../packages/bridge/src/isolated-media.ts";
+import { createIsProvenFromRegistry, loadControlsRegistry, type IsProvenPredicate } from "../../../packages/core/src/measurability.ts";
+import { validateReviewMediaRecord } from "../../../packages/core/src/studio/review-media.ts";
 import { CloudGcsStorageDriver } from "../../../packages/core/src/gcs-driver.ts";
 import { GcsArtifactStore } from "../../../packages/core/src/gcs-store.ts";
 import { FirestoreStateDatabase } from "../../../packages/pipeline/src/hosted/firestore-state.ts";
+import { hostedProductionPath } from "../../../packages/pipeline/src/hosted/production-state.ts";
+import { afterStudioAct } from "../../../packages/pipeline/src/hosted/studio/after-act.ts";
+import type { StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import type { StudioAddress } from "../../../packages/pipeline/src/hosted/studio/controller-core.ts";
 import { createStudioMediaStore, STUDIO_MEDIA_PREFIX } from "../../../packages/pipeline/src/hosted/studio/media-store.ts";
 import { runStudioReviewMedia, type StudioReviewJobDisposition, type StudioReviewJobRuntime } from "../../../packages/pipeline/src/hosted/studio/review-media.ts";
@@ -50,12 +55,30 @@ export function readStudioMediaJobArguments(args: readonly string[]): { readonly
 }
 
 /** A duplicate execution leaves an already settled or another worker's claim alone. */
-export async function executeStudioMediaJob(rt: StudioReviewJobRuntime, address: StudioAddress, id: string, runner: string): Promise<0 | 1> {
+export async function executeStudioMediaJob(rt: StudioReviewJobRuntime & StudioRuntime, address: StudioAddress, id: string, runner: string, afterAct: typeof afterStudioAct = afterStudioAct): Promise<0 | 1> {
   if (!/^rm_[a-f0-9]{40}$/.test(id)) throw new Error("Invalid media job record");
   const claim: { disposition: StudioReviewJobDisposition | null } = { disposition: null };
   const state = await runStudioReviewMedia(rt, address, id, { runner, onDisposition: (value) => { claim.disposition = value; } });
   if (claim.disposition === "settled" || claim.disposition === "busy" || claim.disposition === "lost") return 0;
-  return claim.disposition === "claimed" && state.state === "finished" ? 0 : 1;
+  if (claim.disposition !== "claimed" || state.state !== "finished" || state.outputs === null) return 1;
+  const root = `${hostedProductionPath(address.accountId, address.productionId)}/reviewMedia/${id}`;
+  const event = await rt.db.transaction(async (tx) => {
+    const [record, stored, fence] = await Promise.all([
+      tx.get<unknown>(root),
+      tx.get<typeof state>(`${root}/state/current`),
+      tx.get<unknown>(`${root}/signal/media-ready`),
+    ]);
+    const checked = validateReviewMediaRecord(record);
+    if (!checked.valid || checked.value.id !== id || checked.value.productionId !== address.productionId || stored?.state !== "finished" || stored.runner !== runner ||
+        stored.attempt !== state.attempt || stored.outputs?.timeline.digest !== state.outputs!.timeline.digest || fence !== null) return null;
+    tx.create(`${root}/signal/media-ready`, { schemaVersion: 1, runner, attempt: state.attempt });
+    return { kind: "media_ready" as const, stageId: checked.value.stageId, version: checked.value.version };
+  });
+  if (event !== null) {
+    try { await afterAct(rt, address, event); }
+    catch (error) { console.error("Review media completion dispatch failed", error); }
+  }
+  return 0;
 }
 
 export async function main(env: Readonly<Record<string, string | undefined>> = process.env, args: readonly string[] = process.argv.slice(2)): Promise<0 | 1> {
@@ -71,7 +94,11 @@ export async function main(env: Readonly<Record<string, string | undefined>> = p
     const source = new GcsArtifactStore({ bucket: settings.bucket, storageDriver: driver, localCacheDir: cacheDir, prefix: STUDIO_MEDIA_PREFIX, immutableWrites: true });
     const client = new IsolatedMediaClient(source, { decoderServiceUrl: settings.inspectionUrl });
     const store = createStudioMediaStore({ db, bucket: settings.bucket, driver, cacheDir, probe: isolatedStudioMediaProbe(client) });
-    return await executeStudioMediaJob({ db, media: { store, tool: isolatedReviewMediaTool(client, store) } }, address, id, settings.runner);
+    let predicate: IsProvenPredicate | undefined;
+    return await executeStudioMediaJob({ db, leaseMs: 30_000, maxClockSkewMs: 1_000, isProven: (gate, kind, medium) => {
+      predicate ??= createIsProvenFromRegistry(loadControlsRegistry());
+      return predicate(gate, kind, medium);
+    }, interpreter: null, media: { store, tool: isolatedReviewMediaTool(client, store) } }, address, id, settings.runner);
   } finally {
     await firestore.terminate();
   }

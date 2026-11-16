@@ -1,12 +1,19 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
+import { readTimeline } from "../../../../apps/studio/web/player/otio.ts";
 import type { ArtifactRef } from "../../../core/src/studio/common.ts";
+import { studioAnchorLabel, studioReviewItemDuration } from "../../../core/src/studio/review-anchor.ts";
 import { validateReviewSource, type StudioReviewSource } from "../../../core/src/studio/review-media.ts";
 import type { StageNoteAnchor } from "../../../core/src/studio/stage-note.ts";
+import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import type { Json } from "../../src/hosted/production-state.ts";
 import { studioAnchorPointsAt, studioAnchorShot, studioAnchorWords, validateStudioAnchor, type StudioAnchorTargets } from "../../src/hosted/studio/anchors.ts";
 import { studioArtifactPointerPath, studioDigest } from "../../src/hosted/studio/contract.ts";
-import type { StudioStageBinding } from "../../src/hosted/studio/stage-calls.ts";
+import { createStudioProduction } from "../../src/hosted/studio/front-door.ts";
+import { STUDIO_GATE_RELEASE } from "../../src/hosted/studio/release-data.ts";
+import { buildStudioReviewTimeline } from "../../src/hosted/studio/review-timeline.ts";
+import { pinStageNote, readStageNotes, type StudioStageBinding } from "../../src/hosted/studio/stage-calls.ts";
+import { readStudioStageCallView } from "../../src/hosted/studio/stage-view.ts";
 
 const address = { accountId: "owner", productionId: "studio-example" };
 const script: Json = { lines: [{ text: "The first line of the script." }, { text: "A second line." }] };
@@ -30,6 +37,12 @@ const region = { kind: "region", frame: 0, x: 0.1, y: 0.2, width: 0.3, height: 0
 
 async function validate(anchor: StageNoteAnchor | null, target = targets) {
   return validateStudioAnchor(reader, address, binding, anchor, target);
+}
+
+function playerModel(reviewSource: StudioReviewSource) {
+  return readTimeline(buildStudioReviewTimeline({
+    source: reviewSource, sourceDigest: studioDigest(reviewSource), frames: 180, rate: 30, proxies: [], windows: [],
+  }));
 }
 
 describe("stage note anchors", () => {
@@ -63,11 +76,161 @@ describe("stage note anchors", () => {
     await expect(validate(moment, { ...targets, source: { ...source, productionId: "another" } })).rejects.toMatchObject({ code: "invalid_body" });
   });
 
+  test("a known-length clip uses the player's start and duration even if the displayed range is clipped", async () => {
+    const picture = playerModel(source).tracks[0]!, item = picture.items[1]!;
+    const pin = { kind: "timeline" as const, start: item.start + 5, duration: item.end - item.start - 10, rate: 30,
+      track: picture.id, trackLabel: picture.label.slice(0, 200), item: item.item, itemLabel: item.short.slice(0, 200) };
+    expect([item.start, item.end]).toEqual([60, 180]);
+    await expect(validate(pin)).resolves.toEqual(pin);
+    await expect(validate({ ...pin, start: item.start - 1 })).rejects.toMatchObject({ code: "invalid_body" });
+    await expect(validate({ ...pin, duration: item.end - pin.start + 1 })).rejects.toMatchObject({ code: "invalid_body" });
+  });
+
   test("a source with an unknown duration uses the measured review copy", async () => {
     const unknown = { ...source, frames: null, rate: null, tracks: [], markers: [], joins: null };
     await expect(validate(moment, { ...targets, source: unknown })).rejects.toMatchObject({ code: "invalid_body" });
     expect(await validate(moment, { ...targets, source: unknown, measured: { rate: 30, frames: 180 } })).toEqual(moment);
     await expect(validate({ ...moment, start: 180 }, { ...targets, source: unknown, measured: { rate: 30, frames: 180 } })).rejects.toMatchObject({ code: "invalid_body" });
+  });
+
+  test("the timeline, player label helper and validator agree on an unknown item with 201-character labels", async () => {
+    const long = "x".repeat(201), first = source.tracks[0]!;
+    const unknown: StudioReviewSource = { ...source, frames: null, rate: null, markers: [], joins: null,
+      tracks: [{ ...first, label: long, items: [{ ...first.items[0]!, label: long, start: 0, duration: 1, source: null }] }] };
+    const model = playerModel(unknown), picture = model.tracks[0]!, item = picture.items[0]!;
+    expect(item.end - item.start).toBe(studioReviewItemDuration(null, 180, 1));
+    expect(studioReviewItemDuration(180, 180, 1)).toBe(1);
+    const pin = { kind: "timeline" as const, start: item.start, duration: item.end - item.start, rate: model.rate,
+      track: picture.id, trackLabel: studioAnchorLabel(picture.label), item: item.item, itemLabel: studioAnchorLabel(item.short) };
+    expect(pin.trackLabel).toBe("x".repeat(200));
+    expect(pin.itemLabel).toBe("x".repeat(200));
+    await expect(validate(pin, { ...targets, source: unknown, measured: { rate: 30, frames: 180 } })).resolves.toEqual(pin);
+    await expect(validate({ ...pin, itemLabel: `${"x".repeat(199)}z` }, { ...targets, source: unknown, measured: { rate: 30, frames: 180 } }))
+      .rejects.toMatchObject({ code: "invalid_body" });
+  });
+
+  test("regression: an unknown-length shot uses the measured player span", async () => {
+    const first = source.tracks[0]!;
+    const unknown: StudioReviewSource = { ...source, frames: null, rate: null, markers: [], joins: null,
+      tracks: [{ ...first, items: [{ ...first.items[0]!, start: 0, duration: 1, source: null }] }] };
+    expect(validateReviewSource(unknown).valid).toBe(true);
+    const model = playerModel(unknown);
+    const picture = model.tracks[0]!, item = picture.items[0]!;
+    expect([item.start, item.end, model.rate]).toEqual([0, 180, 30]);
+    const pin = { kind: "timeline" as const, start: item.start, duration: item.end - item.start, rate: model.rate,
+      track: picture.id, trackLabel: picture.label.slice(0, 200), item: item.item, itemLabel: item.short.slice(0, 200) };
+    expect(pin).toEqual({ ...shot, duration: 180 });
+    const target = { ...targets, source: unknown, measured: { rate: 30, frames: 180 } };
+    await expect(validate(pin, target)).resolves.toEqual(pin);
+    await expect(validate({ ...pin, duration: 181 }, target)).rejects.toMatchObject({ code: "invalid_body" });
+    await expect(validate({ ...pin, start: 1, duration: 180 }, target)).rejects.toMatchObject({ code: "invalid_body" });
+    await expect(validate({ ...pin, rate: 24 }, target)).rejects.toMatchObject({ code: "invalid_body" });
+  });
+
+  test("regression: an unknown-length shot accepts a frame near its measured end", async () => {
+    const first = source.tracks[0]!;
+    const unknown: StudioReviewSource = { ...source, frames: null, rate: null, markers: [], joins: null,
+      tracks: [{ ...first, items: [{ ...first.items[0]!, start: 0, duration: 1, source: null }] }] };
+    const target = { ...targets, source: unknown, measured: { rate: 30, frames: 180 } };
+    const pin = { kind: "frame" as const, frame: 179, sourceShotId: "SH001" };
+    await expect(validate(pin, target)).resolves.toEqual(pin);
+    await expect(validate({ ...pin, frame: 180 }, target)).rejects.toMatchObject({ code: "invalid_body" });
+    await expect(validate({ ...pin, sourceShotId: "SH999" }, target)).rejects.toMatchObject({ code: "invalid_body" });
+  });
+
+  test("regression: an unknown-length shot accepts a time near its measured end", async () => {
+    const first = source.tracks[0]!;
+    const unknown: StudioReviewSource = { ...source, frames: null, rate: null, markers: [], joins: null,
+      tracks: [{ ...first, items: [{ ...first.items[0]!, start: 0, duration: 1, source: null }] }] };
+    const target = { ...targets, source: unknown, measured: { rate: 30, frames: 180 } };
+    const pin = { kind: "time" as const, ms: 5900, sourceShotId: "SH001" };
+    await expect(validate(pin, target)).resolves.toEqual(pin);
+    await expect(validate({ ...pin, ms: 6000 }, target)).rejects.toMatchObject({ code: "invalid_body" });
+    await expect(validate({ ...pin, sourceShotId: "SH999" }, target)).rejects.toMatchObject({ code: "invalid_body" });
+  });
+
+  test("regression: the player's bounded track label is accepted and a forged label is refused", async () => {
+    const long = "x".repeat(201);
+    const changed: StudioReviewSource = { ...source, tracks: source.tracks.map((entry) => entry.id === "V1" ? { ...entry, label: long } : entry) };
+    const picture = playerModel(changed).tracks[0]!;
+    const pin = { kind: "timeline" as const, start: 0, duration: 180, rate: 30,
+      track: picture.id, trackLabel: picture.label.slice(0, 200), item: null, itemLabel: null };
+    expect(pin.trackLabel).toBe("x".repeat(200));
+    await expect(validate(pin, { ...targets, source: changed })).resolves.toEqual(pin);
+    await expect(validate({ ...pin, trackLabel: `${"x".repeat(199)}y` }, { ...targets, source: changed })).rejects.toMatchObject({ code: "invalid_body" });
+  });
+
+  test("regression: the player's bounded item label is accepted and a forged label is refused", async () => {
+    const long = "y".repeat(201);
+    const changed: StudioReviewSource = { ...source, tracks: source.tracks.map((entry) => entry.id !== "V1" ? entry :
+      { ...entry, items: entry.items.map((item) => item.id === "SH001" ? { ...item, label: long } : item) }) };
+    const picture = playerModel(changed).tracks[0]!, item = picture.items[0]!;
+    const pin = { kind: "timeline" as const, start: item.start, duration: item.end - item.start, rate: 30,
+      track: picture.id, trackLabel: picture.label.slice(0, 200), item: item.item, itemLabel: item.short.slice(0, 200) };
+    expect(pin.itemLabel).toBe("y".repeat(200));
+    await expect(validate(pin, { ...targets, source: changed })).resolves.toEqual(pin);
+    await expect(validate({ ...pin, itemLabel: `${"y".repeat(199)}z` }, { ...targets, source: changed })).rejects.toMatchObject({ code: "invalid_body" });
+  });
+
+  test("bounded player labels use UTF-16 code units on both the track and item", async () => {
+    const label = `${"x".repeat(199)}\u{1D11E}tail`;
+    const changed: StudioReviewSource = { ...source, tracks: source.tracks.map((entry) => entry.id !== "V1" ? entry :
+      { ...entry, label, items: entry.items.map((item) => item.id === "SH001" ? { ...item, label } : item) }) };
+    const picture = playerModel(changed).tracks[0]!, item = picture.items[0]!;
+    const pin = { kind: "timeline" as const, start: item.start, duration: item.end - item.start, rate: 30,
+      track: picture.id, trackLabel: picture.label.slice(0, 200), item: item.item, itemLabel: item.short.slice(0, 200) };
+    expect(pin.trackLabel.length).toBe(200);
+    expect(pin.itemLabel.length).toBe(200);
+    await expect(validate(pin, { ...targets, source: changed })).resolves.toEqual(pin);
+    await expect(validate({ ...pin, itemLabel: "x".repeat(199) }, { ...targets, source: changed })).rejects.toMatchObject({ code: "invalid_body" });
+  });
+
+  test("regression: duplicate item ids resolve in playback order, not source array order", async () => {
+    const first = source.tracks[0]!, earlier = first.items[0]!, later = first.items[1]!;
+    const changed: StudioReviewSource = { ...source, tracks: [
+      { ...first, items: [{ ...later, id: earlier.id, label: "Later" }, { ...earlier, label: "Earlier" }] },
+      ...source.tracks.slice(1),
+    ] };
+    expect(validateReviewSource(changed).valid).toBe(true);
+    const picture = playerModel(changed).tracks[0]!, item = picture.items[0]!;
+    expect([item.start, item.short]).toEqual([0, "Earlier"]);
+    const pin = { kind: "timeline" as const, start: item.start, duration: item.end - item.start, rate: 30,
+      track: picture.id, trackLabel: picture.label.slice(0, 200), item: item.item, itemLabel: item.short.slice(0, 200) };
+    await expect(validate(pin, { ...targets, source: changed })).resolves.toEqual(pin);
+    const reordered: StudioReviewSource = { ...changed, tracks: [
+      { ...changed.tracks[0]!, items: [...changed.tracks[0]!.items].reverse() }, ...changed.tracks.slice(1),
+    ] };
+    expect(studioAnchorPointsAt(pin, changed, reordered)).toBe("same");
+    await expect(validate({ ...pin, itemLabel: "Later" }, { ...targets, source: changed })).rejects.toMatchObject({ code: "invalid_body" });
+  });
+
+  test("review source ids with spaces and slashes round-trip through the stored note", async () => {
+    const db = new MemoryStateDatabase();
+    const rt = { db, clock: () => Date.UTC(2026, 10, 16), leaseMs: 30_000, maxClockSkewMs: 1000, isProven: () => false, interpreter: null };
+    const person = { kind: "person" as const, accountId: "source_id_owner" };
+    const { productionId } = await createStudioProduction(rt, { accountId: person.accountId, person, title: "Source ids", createToken: "source-id-regression" });
+    const production = { accountId: person.accountId, productionId };
+    const view = await readStudioStageCallView(rt, production, person, "brief", {
+      reads: { release: STUDIO_GATE_RELEASE, agentGrants: [] }, hasPasskey: false, timeZone: "UTC",
+    });
+    const first = source.tracks[0]!;
+    const changed: StudioReviewSource = {
+      ...source, productionId, stageId: "brief", version: view.version!, tracks: [
+        { ...first, id: "Picture 1", items: [{ ...first.items[0]!, id: "shot/1" }] },
+      ],
+    };
+    expect(validateReviewSource(changed).valid).toBe(true);
+    const model = playerModel(changed), picture = model.tracks[0]!, item = picture.items[0]!;
+    const pin = { kind: "timeline" as const, start: item.start, duration: item.end - item.start, rate: model.rate,
+      track: picture.id, trackLabel: picture.label.slice(0, 200), item: item.item, itemLabel: item.short.slice(0, 200) };
+    expect(pin.track).toBe("Picture 1");
+    expect(pin.item).toBe("shot/1");
+    const validation = { stageId: "brief" as const, version: view.version, source: changed, images: [], documents: [] };
+    await expect(validateStudioAnchor(db, production, view.binding, pin, validation)).resolves.toEqual(pin);
+    await expect(validateStudioAnchor(db, production, view.binding, { ...pin, item: "shot/2" }, validation)).rejects.toMatchObject({ code: "invalid_body" });
+    await expect(validateStudioAnchor(db, production, view.binding, { ...pin, track: "Picture 2" }, validation)).rejects.toMatchObject({ code: "invalid_body" });
+    const created = await pinStageNote(rt, production, { person, view, clientViewDigest: view.viewDigest, body: "Change this shot.", anchor: pin });
+    expect((await readStageNotes(db, production, "brief")).find((entry) => entry.note.id === created.noteId)?.note.anchor).toEqual(pin);
   });
 
   test("frame and time name real frames, source shots and cues", async () => {
@@ -83,6 +246,10 @@ describe("stage note anchors", () => {
 
   test("a region names the shown still, fits in it, and requires its reference when several are shown", async () => {
     expect(await validate(region)).toEqual(region);
+    const edge = { ...region, x: 0.125, y: 0.25, width: 0.875, height: 0.75 };
+    await expect(validate(edge)).resolves.toEqual(edge);
+    expect(studioAnchorWords(edge, words)).toBe("Part of the still for SH001");
+    await expect(validate({ ...edge, width: 0.8751 })).rejects.toMatchObject({ code: "invalid_body" });
     const { artifact: _artifact, ...unqualified } = region;
     await expect(validate(unqualified)).rejects.toMatchObject({ code: "invalid_body" });
     expect(await validate(unqualified, { ...targets, images: [targets.images[0]!] })).toEqual(region);
@@ -104,6 +271,23 @@ describe("stage note anchors", () => {
     await expect(validate(line, { ...targets, documents: [{ ref: document, content: { lines: [{ text: "changed" }] } }] })).rejects.toMatchObject({ code: "invalid_body" });
     const stale = { ...document, digest: studioDigest("stale") };
     await expect(validate(line, { ...targets, documents: [{ ref: stale, content: script }] })).rejects.toMatchObject({ code: "invalid_body" });
+  });
+
+  test("a document selection uses UTF-16 offsets and server-owned line words", async () => {
+    const text = "A\u{1D11E}B";
+    const content: Json = { lines: [{ text }] };
+    const ref = { ...document, digest: studioDigest(content) };
+    const docBinding = { ...binding, artifacts: [ref] };
+    const docReader = { async get<T>(path: string): Promise<T | null> {
+      return (path === studioArtifactPointerPath(address.accountId, address.productionId, ref.artifactId)
+        ? { revision: ref.revision, digest: ref.digest } : null) as T | null;
+    } };
+    const pin = { ...line, range: { from: 1, to: 3 } };
+    const validation = { ...targets, images: [], documents: [{ ref, content }] };
+    await expect(validateStudioAnchor(docReader, address, docBinding, pin, validation)).resolves.toEqual(pin);
+    expect(studioAnchorWords(pin, { lineText: () => text })).toBe('Line 1: "\u{1D11E}"');
+    await expect(validateStudioAnchor(docReader, address, docBinding, { ...pin, range: { from: 1, to: 5 } }, validation))
+      .rejects.toMatchObject({ code: "invalid_body" });
   });
 
   test("a comparison never silently points a note to moved content", () => {

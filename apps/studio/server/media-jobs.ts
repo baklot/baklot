@@ -1,6 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { startStudioCloudRunJob } from "../../../packages/bridge/src/cloud-run-job.ts";
-import { runStudioReviewMedia, type StudioMediaJobs, type StudioReviewJobRuntime } from "../../../packages/pipeline/src/hosted/studio/review-media.ts";
+import type { StudioMediaJobs, StudioReviewJobRuntime } from "../../../packages/pipeline/src/hosted/studio/review-media.ts";
+import type { afterStudioAct } from "../../../packages/pipeline/src/hosted/studio/after-act.ts";
+import type { StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
+import { executeStudioMediaJob } from "./media-job.ts";
 import type { VendorFetch } from "./deps.ts";
 
 const MEDIA_JOB_TIMEOUT_SECONDS = 3600;
@@ -11,7 +14,7 @@ export function cloudRunMediaJobs(input: {
   readonly region: string;
   readonly job: string;
   readonly fetch: VendorFetch;
-  readonly token: () => Promise<string>;
+  readonly token?: () => Promise<string>;
   readonly apiOrigin?: string;
 }): StudioMediaJobs {
   const job = `projects/${input.project}/locations/${input.region}/jobs/${input.job}`;
@@ -21,7 +24,7 @@ export function cloudRunMediaJobs(input: {
         await startStudioCloudRunJob({
           taskTimeoutSeconds: MEDIA_JOB_TIMEOUT_SECONDS,
           fetch: input.fetch as typeof fetch,
-          getAccessToken: input.token,
+          ...(input.token === undefined ? {} : { getAccessToken: input.token }),
           ...(input.apiOrigin === undefined ? {} : { apiOrigin: input.apiOrigin }),
         }, job, ["--account", target.accountId, "--production", target.productionId, "--record", target.id]);
         return true;
@@ -33,10 +36,10 @@ export function cloudRunMediaJobs(input: {
 }
 
 /** Local stacks launch the same engine in the background, without a Cloud Run request. */
-export function localMediaJobs(rt: StudioReviewJobRuntime): StudioMediaJobs {
+export function localMediaJobs(rt: StudioReviewJobRuntime & StudioRuntime, afterAct?: typeof afterStudioAct): StudioMediaJobs {
   return {
     async start(target) {
-      void runStudioReviewMedia(rt, target, target.id, { runner: `local-${randomUUID()}` }).catch((error: unknown) => {
+      void executeStudioMediaJob(rt, target, target.id, `local-${randomUUID()}`, afterAct).catch((error: unknown) => {
         console.error("Review media job failed", error);
       });
       return true;

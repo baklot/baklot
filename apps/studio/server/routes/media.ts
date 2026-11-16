@@ -49,6 +49,7 @@ async function optionsOf(rt: StudioRuntime, access: StudioAccess, ctx: StudioCon
 /** Mount with the same runtime and media store as the stage routes. */
 export function studioMediaRoutes(rt: MediaRuntime): StudioRouteModule {
   const cache = new Map<string, CacheEntry>();
+  const ownerAgentGrants = (accountId: string) => listAgentGrants({ db: rt.db }, accountId);
   function digestsOf(access: StudioAccess, stageId: StageId, view: Pick<StudioStageView, "made">): ReadonlySet<string> {
     const key = JSON.stringify([access.person.accountId, access.address.accountId, access.address.productionId, stageId]);
     const fingerprint = createHash("sha256").update(JSON.stringify(view.made)).digest("hex");
@@ -69,61 +70,80 @@ export function studioMediaRoutes(rt: MediaRuntime): StudioRouteModule {
   return [{
     method: "GET", path: "/api/studio/productions/:id/stages/:stageId/media/:hex", bearerRefusalStatus: 401,
     handle: async (ctx) => {
-      const session = await requireBrowserSession(ctx);
-      try {
-        const stage = creativeStationSchema.safeParse(ctx.params["stageId"]);
-        const hex = ctx.params["hex"] ?? "";
-        if (!stage.success || !MEDIA_HEX.test(hex)) return notFound();
-        const stageId = stage.data;
-        const access = await accessOf(rt, ctx, session.accountId);
-        const options = await optionsOf(rt, access, ctx);
-        if (access.viewer.kind === "member") {
-          const frame = await readScopedStudioFrame(rt, access, options);
-          if (!frame.phases.some((phase) => phase.stages.some((item) => item.id === stageId))) return notFound();
-        }
-        const view = await readScopedStudioStageView(rt, access, stageId, options);
-        const digest = `sha256:${hex}`;
-        if (!digestsOf(access, stageId, view).has(digest)) return notFound();
-        const assertCurrent = async () => {
-          const current = await readScopedStudioStageView(rt, access, stageId, options);
-          if (!digestsOf(access, stageId, current).has(digest)) return notFound();
-          const currentSession = await requireBrowserSession(ctx);
-          if (currentSession.accountId !== session.accountId) throw new HttpError(401, "unauthenticated");
-        };
-        const store = rt.media?.store;
-        if (store === undefined) return notFound();
-        const media = await store.stat(access.address, digest);
-        if (media === null || !STUDIO_MEDIA_TYPES.some((type) => type === media.mediaType)) return notFound();
-        const header = ctx.headers.range;
-        const range = Array.isArray(header) ? "invalid" : parseMediaRange(header, media.bytes);
-        if (range === "invalid") {
+      if (ctx.signal.aborted) return;
+      const disconnected = Promise.withResolvers<void>();
+      const onDisconnect = () => disconnected.resolve();
+      ctx.signal.addEventListener("abort", onDisconnect, { once: true });
+      const work = (async () => {
+        const session = await requireBrowserSession(ctx, { members: true });
+        if (ctx.signal.aborted) return;
+        try {
+          const stage = creativeStationSchema.safeParse(ctx.params["stageId"]);
+          const hex = ctx.params["hex"] ?? "";
+          if (!stage.success || !MEDIA_HEX.test(hex)) return notFound();
+          const stageId = stage.data;
+          const access = await accessOf(rt, ctx, session.accountId);
+          if (ctx.signal.aborted) return;
+          const options = await optionsOf(rt, access, ctx);
+          if (ctx.signal.aborted) return;
+          if (access.viewer.kind === "member") {
+            const frame = await readScopedStudioFrame(rt, access, options, ownerAgentGrants);
+            if (ctx.signal.aborted) return;
+            if (!frame.phases.some((phase) => phase.stages.some((item) => item.id === stageId))) return notFound();
+          }
+          const view = await readScopedStudioStageView(rt, access, stageId, options, ownerAgentGrants);
+          if (ctx.signal.aborted) return;
+          const digest = `sha256:${hex}`;
+          if (!digestsOf(access, stageId, view).has(digest)) return notFound();
+          const assertCurrent = async () => {
+            const current = await readScopedStudioStageView(rt, access, stageId, options, ownerAgentGrants);
+            if (!digestsOf(access, stageId, current).has(digest)) return notFound();
+            const currentSession = await requireBrowserSession(ctx, { members: true });
+            if (currentSession.accountId !== session.accountId) throw new HttpError(401, "unauthenticated");
+          };
+          if (ctx.signal.aborted) return;
+          const store = rt.media?.store;
+          if (store === undefined) return notFound();
+          const media = await store.stat(access.address, digest);
+          if (ctx.signal.aborted) return;
+          if (media === null || !STUDIO_MEDIA_TYPES.some((type) => type === media.mediaType)) return notFound();
+          const header = ctx.headers.range;
+          const range = Array.isArray(header) ? "invalid" : parseMediaRange(header, media.bytes);
+          if (range === "invalid") {
+            await assertCurrent();
+            if (ctx.signal.aborted) return;
+            ctx.send(416, { "content-range": `bytes */${media.bytes}`, "cache-control": "private, no-store" }, "");
+            return;
+          }
+          if (range === null && media.bytes > WHOLE_BODY_LIMIT) {
+            await assertCurrent();
+            if (ctx.signal.aborted) return;
+            ctx.json(416, { error: "range_required" }, { "content-range": `bytes */${media.bytes}` });
+            return;
+          }
+          const selected = range ?? { start: 0, end: media.bytes - 1 };
+          const bytes = await store.readRange(access.address, digest, selected, ctx.signal);
+          if (ctx.signal.aborted) return;
+          if (bytes === null || bytes.byteLength !== selected.end - selected.start + 1) return notFound();
           await assertCurrent();
-          ctx.send(416, { "content-range": `bytes */${media.bytes}`, "cache-control": "private, no-store" }, "");
-          return;
+          if (ctx.signal.aborted) return;
+          ctx.send(range === null ? 200 : 206, {
+            "content-type": media.mediaType,
+            "content-length": String(bytes.byteLength),
+            "accept-ranges": "bytes",
+            "cache-control": "private, no-store",
+            ...(range === null ? {} : { "content-range": `bytes ${selected.start}-${selected.end}/${media.bytes}` }),
+          }, bytes);
+        } catch (error) {
+          if (error instanceof StudioAccessRefused
+            || (error instanceof StudioViewRefused && (error.code === "not_found" || error.code === "not_studio"))
+            || (error instanceof StudioStageCallRefused && (error.code === "not_found" || error.code === "not_eligible"))) return notFound();
+          if (error instanceof StudioStageCallRefused && error.code === "view_changed") throw new HttpError(409, "view_changed");
+          throw error;
         }
-        if (range === null && media.bytes > WHOLE_BODY_LIMIT) {
-          await assertCurrent();
-          ctx.json(416, { error: "range_required" }, { "content-range": `bytes */${media.bytes}` });
-          return;
-        }
-        const selected = range ?? { start: 0, end: media.bytes - 1 };
-        const bytes = await store.readRange(access.address, digest, selected);
-        if (bytes === null || bytes.byteLength !== selected.end - selected.start + 1) return notFound();
-        await assertCurrent();
-        ctx.send(range === null ? 200 : 206, {
-          "content-type": media.mediaType,
-          "content-length": String(bytes.byteLength),
-          "accept-ranges": "bytes",
-          "cache-control": "private, no-store",
-          ...(range === null ? {} : { "content-range": `bytes ${selected.start}-${selected.end}/${media.bytes}` }),
-        }, bytes);
-      } catch (error) {
-        if (error instanceof StudioAccessRefused
-          || (error instanceof StudioViewRefused && (error.code === "not_found" || error.code === "not_studio"))
-          || (error instanceof StudioStageCallRefused && (error.code === "not_found" || error.code === "not_eligible"))) return notFound();
-        if (error instanceof StudioStageCallRefused && error.code === "view_changed") throw new HttpError(409, "view_changed");
-        throw error;
-      }
+      })();
+      try { await Promise.race([work, disconnected.promise]); }
+      finally { ctx.signal.removeEventListener("abort", onDisconnect); }
     },
   }];
 }

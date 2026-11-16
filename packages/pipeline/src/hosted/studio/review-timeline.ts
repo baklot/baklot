@@ -1,5 +1,6 @@
 import type { ArtifactDigest } from "../../../../core/src/domain.ts";
 import type { StudioReviewSource } from "../../../../core/src/studio/review-media.ts";
+import { compareStudioReviewItemStart, studioReviewItemDuration } from "../../../../core/src/studio/review-anchor.ts";
 import { mediaRelativePath } from "../../../../assembly/src/otio/convert.ts";
 import { createTimeRange, type OtioExternalReference, type OtioMarker, type OtioTimeline, type OtioTrack, type OtioTrackChild } from "../../../../assembly/src/otio/schema.ts";
 import { REVIEW_PROFILE_ID } from "../../../../bridge/src/review-profile.ts";
@@ -43,9 +44,9 @@ export function buildStudioReviewTimeline(input: StudioReviewTimelineInput): Stu
   const tracks: OtioTrack[] = source.tracks.map((track) => {
     const children: OtioTrackChild[] = [];
     let position = 0;
-    for (const item of [...track.items].sort((a, b) => a.start - b.start)) {
+    for (const item of [...track.items].sort(compareStudioReviewItemStart)) {
       if (item.start > position) children.push({ OTIO_SCHEMA: "Gap.1", source_range: range(0, item.start - position), effects: [], markers: [], enabled: true });
-      const duration = source.frames === null ? frames : item.duration;
+      const duration = studioReviewItemDuration(source.frames, frames, item.duration);
       const original = item.source;
       const originalType = original === null ? undefined : input.originalMediaTypes?.[original.digest];
       let originalTarget = original === null ? null : `media/${original.digest.slice(7)}`;

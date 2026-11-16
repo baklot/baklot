@@ -9,7 +9,7 @@ import { hostedProductionPath, StateConflict, type Production, type StateDatabas
 import { canonicalStateJson } from "../state-values.ts";
 import type { StudioPerson, StudioRuntime } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
-import { studioMediaRef, type StudioArtifactSigner, type StudioMediaOwner, type StudioMediaStore, type StudioStoredMedia } from "./media-store.ts";
+import { studioMediaRef, type StudioMediaOwner, type StudioMediaStore, type StudioStoredMedia } from "./media-store.ts";
 import { buildStudioReviewTimeline, studioReviewTargetUrl } from "./review-timeline.ts";
 import type { StageId, StudioMadeBy, StudioMediaRef, StudioStageNote, StudioStageView } from "./stage-view.ts";
 
@@ -30,7 +30,6 @@ export interface StudioMediaRuntime {
   readonly store: StudioMediaStore;
   readonly tool: StudioReviewMediaTool | null;
   readonly jobs: StudioMediaJobs;
-  readonly signer: StudioArtifactSigner;
   readonly notify: (event: StudioReviewOpened) => Promise<void>;
 }
 /** The wiring slice adds this field to the shared runtime. */

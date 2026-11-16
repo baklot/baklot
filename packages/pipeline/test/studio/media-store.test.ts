@@ -3,8 +3,9 @@ import { createHash } from "node:crypto";
 import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import type { ArtifactDigest } from "../../../core/src/domain.ts";
-import { MemoryGcsStorageDriver } from "../../../core/src/gcs-driver.ts";
+import { CloudGcsStorageDriver, MemoryGcsStorageDriver } from "../../../core/src/gcs-driver.ts";
 import { GcsArtifactStore } from "../../../core/src/gcs-store.ts";
 import { hostedArtifactPath, hostedArtifactProductionGrantPath, hostedArtifactSourceGrantPath } from "../../src/hosted/artifact-grants.ts";
 import { createOwnedArtifactStore } from "../../src/hosted/artifact-registry-v2.ts";
@@ -39,6 +40,14 @@ class ObservedDriver extends MemoryGcsStorageDriver {
   failStat = false;
   failUpload = false;
   failReadAt: number | null = null;
+  holdNextRange = false;
+  ignoreRangeAbort = false;
+  readonly entered = Promise.withResolvers<void>();
+  readonly release = Promise.withResolvers<void>();
+  readonly twoStats = Promise.withResolvers<void>();
+  watchedStats = 0;
+  watchStats = false;
+  abortedRanges = 0;
 
   override async upload(bucket: string, objectPath: string, bytes: Uint8Array | string, options?: Parameters<MemoryGcsStorageDriver["upload"]>[3]) {
     if (this.failUpload) throw new Error(`upload failed for ${bucket}/${objectPath}`);
@@ -47,13 +56,32 @@ class ObservedDriver extends MemoryGcsStorageDriver {
   }
 
   override async stat(bucket: string, objectPath: string) {
+    if (this.watchStats && ++this.watchedStats === 2) this.twoStats.resolve();
     if (this.failStat) throw new Error(`stat failed for ${bucket}/${objectPath}`);
     const object = await super.stat(bucket, objectPath);
     return object && this.sizeOverride !== null ? { ...object, size: this.sizeOverride } : object;
   }
 
-  override async downloadRange(bucket: string, objectPath: string, range: { readonly start: number; readonly end: number }, generation: number) {
+  override async downloadRange(bucket: string, objectPath: string, range: { readonly start: number; readonly end: number }, generation: number, signal?: AbortSignal) {
     this.ranges.push({ ...range, generation });
+    if (this.holdNextRange) {
+      this.holdNextRange = false;
+      this.entered.resolve();
+      if (this.ignoreRangeAbort) {
+        await this.release.promise;
+      } else {
+        const aborted = Promise.withResolvers<void>();
+        const onAbort = () => { this.abortedRanges++; aborted.resolve(); };
+        signal?.addEventListener("abort", onAbort, { once: true });
+        try {
+          if (signal?.aborted) onAbort();
+          await Promise.race([this.release.promise, aborted.promise]);
+          signal?.throwIfAborted();
+        } finally {
+          signal?.removeEventListener("abort", onAbort);
+        }
+      }
+    }
     if (this.ranges.length === this.failReadAt) throw new Error(`read failed for ${bucket}/${objectPath}`);
     if (this.replaceOnNextRead !== null) {
       const replacement = this.replaceOnNextRead;
@@ -288,6 +316,140 @@ describe("studio media store", () => {
       { start: 0, end: 1024 * 1024 - 1, generation },
       { start: 1024 * 1024, end: 1024 * 1024 + 7, generation },
       { start: 3, end: 4, generation },
+    ]);
+  });
+
+  test("a canceled verification stops its waiter and never caches its partial generation", async () => {
+    const { driver, store } = await setup();
+    const media = await store.put(OWNER, Buffer.alloc(2 * 1024 * 1024 + 4, 67), "image/png");
+    driver.holdNextRange = true;
+    const controller = new AbortController();
+    const pending = store.readRange(OWNER, media.digest, { start: 0, end: 3 }, controller.signal);
+    await driver.entered.promise;
+    controller.abort();
+    const nextTurn = Promise.withResolvers<"still-waiting">();
+    setImmediate(() => nextTurn.resolve("still-waiting"));
+    try {
+      expect(await Promise.race([pending, nextTurn.promise])).toBeNull();
+      expect(driver.abortedRanges).toBe(1);
+      expect(driver.ranges).toHaveLength(1);
+    } finally {
+      driver.release.resolve();
+      await pending;
+    }
+    const before = driver.ranges.length;
+    expect(await store.readRange(OWNER, media.digest, { start: 0, end: 3 })).toEqual(new Uint8Array([67, 67, 67, 67]));
+    expect(driver.ranges.length - before).toBe(4);
+    expect(driver.ranges.slice(before, before + 3).map((range) => range.start)).toEqual([0, 1024 * 1024, 2 * 1024 * 1024]);
+  });
+
+  test("concurrent cold ranges share a generation verification and warm reads skip it", async () => {
+    const { driver, store } = await setup();
+    const media = await store.put(OWNER, Buffer.alloc(2 * 1024 * 1024 + 4, 68), "image/png");
+    driver.holdNextRange = true;
+    driver.watchStats = true;
+    const first = store.readRange(OWNER, media.digest, { start: 0, end: 1 });
+    await driver.entered.promise;
+    const second = store.readRange(OWNER, media.digest, { start: 2, end: 3 });
+    await driver.twoStats.promise;
+    const subscribed = Promise.withResolvers<void>();
+    setImmediate(() => subscribed.resolve());
+    await subscribed.promise;
+    driver.release.resolve();
+    expect(await first).toEqual(new Uint8Array([68, 68]));
+    expect(await second).toEqual(new Uint8Array([68, 68]));
+    expect(driver.ranges.filter((range) => range.end - range.start > 2).map((range) => range.start))
+      .toEqual([0, 1024 * 1024, 2 * 1024 * 1024]);
+    const before = driver.ranges.length;
+    expect(await store.readRange(OWNER, media.digest, { start: 4, end: 5 })).toEqual(new Uint8Array([68, 68]));
+    expect(driver.ranges.length - before).toBe(1);
+  });
+
+  test("one canceled waiter leaves the shared verification running for its peer", async () => {
+    const { driver, store } = await setup();
+    const media = await store.put(OWNER, Buffer.alloc(2 * 1024 * 1024 + 4, 69), "image/png");
+    driver.holdNextRange = true;
+    driver.watchStats = true;
+    const controller = new AbortController();
+    const first = store.readRange(OWNER, media.digest, { start: 0, end: 1 }, controller.signal);
+    await driver.entered.promise;
+    const second = store.readRange(OWNER, media.digest, { start: 2, end: 3 });
+    await driver.twoStats.promise;
+    const subscribed = Promise.withResolvers<void>();
+    setImmediate(() => subscribed.resolve());
+    await subscribed.promise;
+    controller.abort();
+    const nextTurn = Promise.withResolvers<"still-waiting">();
+    setImmediate(() => nextTurn.resolve("still-waiting"));
+    try {
+      expect(await Promise.race([first, nextTurn.promise])).toBeNull();
+      expect(driver.abortedRanges).toBe(0);
+    } finally {
+      driver.release.resolve();
+    }
+    expect(await second).toEqual(new Uint8Array([69, 69]));
+    expect(driver.ranges.filter((range) => range.end - range.start > 2).map((range) => range.start))
+      .toEqual([0, 1024 * 1024, 2 * 1024 * 1024]);
+  });
+
+  test("canceling a warm object's final range cancels only that download", async () => {
+    const { driver, store } = await setup();
+    const media = await store.put(OWNER, Buffer.from("warm range"), "image/png");
+    expect(text(await store.readRange(OWNER, media.digest, { start: 0, end: 0 }))).toBe("w");
+    driver.holdNextRange = true;
+    const controller = new AbortController();
+    const pending = store.readRange(OWNER, media.digest, { start: 1, end: 3 }, controller.signal);
+    await driver.entered.promise;
+    controller.abort();
+    expect(await pending).toBeNull();
+    expect(driver.abortedRanges).toBe(1);
+    const before = driver.ranges.length;
+    expect(text(await store.readRange(OWNER, media.digest, { start: 1, end: 3 }))).toBe("arm");
+    expect(driver.ranges.length - before).toBe(1);
+  });
+
+  test("a new waiter does not overlap an uninterruptible canceled chunk", async () => {
+    const { driver, store } = await setup();
+    const media = await store.put(OWNER, Buffer.alloc(1024 * 1024 + 4, 72), "image/png");
+    driver.holdNextRange = true;
+    driver.ignoreRangeAbort = true;
+    driver.watchStats = true;
+    const controller = new AbortController();
+    const first = store.readRange(OWNER, media.digest, { start: 0, end: 1 }, controller.signal);
+    await driver.entered.promise;
+    controller.abort();
+    expect(await first).toBeNull();
+    const second = store.readRange(OWNER, media.digest, { start: 2, end: 3 });
+    await driver.twoStats.promise;
+    const turn = Promise.withResolvers<void>();
+    setImmediate(() => turn.resolve());
+    await turn.promise;
+    expect(driver.ranges).toHaveLength(1);
+    driver.release.resolve();
+    expect(await second).toEqual(new Uint8Array([72, 72]));
+    expect(driver.ranges.map((range) => range.start)).toEqual([0, 0, 1024 * 1024, 2]);
+  });
+
+  test("the cloud driver destroys its in-flight bounded stream on cancellation", async () => {
+    const stream = new PassThrough();
+    const calls: unknown[] = [];
+    const storage = {
+      bucket(name: string) {
+        return { file(path: string, options: unknown) {
+          calls.push({ name, path, options });
+          return { createReadStream(range: unknown) { calls.push(range); return stream; } };
+        } };
+      },
+    };
+    const driver = new CloudGcsStorageDriver(storage as never);
+    const controller = new AbortController();
+    const pending = driver.downloadRange(BUCKET, "/object", { start: 2, end: 7 }, 19, controller.signal);
+    controller.abort();
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    expect(stream.destroyed).toBe(true);
+    expect(calls).toEqual([
+      { name: BUCKET, path: "object", options: { generation: 19 } },
+      { start: 2, end: 7 },
     ]);
   });
 

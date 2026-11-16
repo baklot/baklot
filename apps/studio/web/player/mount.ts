@@ -9,7 +9,7 @@
  * changed reads the stage again first and then opens the form with it.
  */
 
-import { api, ApiError, type StudioMediaRef, type StudioPlayerSource, type StudioReviewPlayerSource, type StudioStageNote, type StudioStageView } from "../api.ts";
+import { api, ApiError, type StudioMediaRef, type StudioPlayerSource, type StudioStageNote, type StudioStageView } from "../api.ts";
 import { h, replaceChildren } from "../dom.ts";
 import { stageRefusal } from "../refusals.ts";
 import type { StageScreenActions } from "../screens/stage.ts";
@@ -71,13 +71,6 @@ export function stagePlayerOf(view: StudioStageView): StagePlayer | null {
   return mounts.get(view) ?? null;
 }
 
-/**
- * The player source as review-media.ts types it. Wiring replaces: once stage-view.ts carries that type, the stage view's
- * player source is it and this check goes. A source without its state, records and pins is not the review lane's.
- */
-function reviewSourceOf(player: StudioPlayerSource): StudioReviewPlayerSource | null {
-  return "state" in player && "records" in player && "pins" in player ? (player as StudioReviewPlayerSource) : null;
-}
 
 /**
  * The whole programme of a version from its media table: the one file that is not a window at a join. A table naming two
@@ -94,7 +87,7 @@ function programmeOf(model: PlayerTimelineModel, media: Readonly<Record<string, 
  * Reads each version's timeline from the media route, newest last, with its media table mapped to the addresses the
  * server sent. A version whose timeline cannot be read is left out; the current one must be read.
  */
-async function readTimelines(view: StudioStageView, source: StudioReviewPlayerSource): Promise<PlayerTimeline[]> {
+async function readTimelines(view: StudioStageView, source: StudioPlayerSource): Promise<PlayerTimeline[]> {
   const onRoute = (url: string): boolean => url.startsWith(`/api/studio/productions/${encodeURIComponent(view.productionId)}/stages/`) && MEDIA_PATH.test(url);
   const read = await Promise.all(source.timelines.map(async (timeline): Promise<PlayerTimeline | null> => {
     try {
@@ -117,7 +110,7 @@ async function readTimelines(view: StudioStageView, source: StudioReviewPlayerSo
 }
 
 /** Asks for the review copy of the source's stage, with that stage's view digest: the page's own, or the source stage's read now. */
-async function askForCopy(view: StudioStageView, source: StudioReviewPlayerSource): Promise<readonly string[]> {
+async function askForCopy(view: StudioStageView, source: StudioPlayerSource): Promise<readonly string[]> {
   const digest = source.stageId === view.stage.id ? view.viewDigest : (await api.stage(view.productionId, source.stageId)).viewDigest;
   return (await api.requestReviewMedia(view.productionId, source.stageId, { viewDigest: digest })).ids;
 }
@@ -126,7 +119,7 @@ async function askForCopy(view: StudioStageView, source: StudioReviewPlayerSourc
  * The made region while the copy is made: the server's line, the request repeated while it waits, and the records polled.
  * A record that finished or failed reads the stage again; the page stops at 20 minutes, or when it is no longer shown.
  */
-function waitForCopy(host: HTMLElement, view: StudioStageView, source: StudioReviewPlayerSource, actions: StageScreenActions): void {
+function waitForCopy(host: HTMLElement, view: StudioStageView, source: StudioPlayerSource, actions: StageScreenActions): void {
   const line = h("p", { role: "status" }, source.line);
   host.append(h("div", { class: "made-wait glass-pane" }, line));
   const records = new Set(source.records);
@@ -175,7 +168,7 @@ function waitForCopy(host: HTMLElement, view: StudioStageView, source: StudioRev
 }
 
 /** The made region when the copy could not be made: the server's line and `Try again`, which asks for it again. */
-function showFailed(host: HTMLElement, view: StudioStageView, source: StudioReviewPlayerSource, actions: StageScreenActions): void {
+function showFailed(host: HTMLElement, view: StudioStageView, source: StudioPlayerSource, actions: StageScreenActions): void {
   const line = h("p", { role: "alert" }, source.line);
   const again = h("button", { type: "button", class: "quiet", "data-action": "review-again" }, TRY_AGAIN);
   again.addEventListener("click", async () => {
@@ -236,7 +229,7 @@ function actionsFor(player: Player, models: ReadonlyMap<number, PlayerTimelineMo
  */
 export function mountStagePlayer(view: StudioStageView, actions: StageScreenActions): HTMLElement {
   const host = h("div", { class: "made-player", "data-artifact": true });
-  const source = view.made.kind === "player" ? reviewSourceOf(view.made.player) : null;
+  const source = view.made.kind === "player" ? view.made.player : null;
   if (source === null) {
     host.append(h("p", { class: "made-error glass-pane", role: "alert" }, PICTURE_DID_NOT_LOAD));
     return host;

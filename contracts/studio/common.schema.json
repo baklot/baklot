@@ -190,6 +190,7 @@
             "track": {
               "anyOf": [
                 { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/localId" },
+                { "$ref": "https://backlot.local/contracts/studio/review-media.schema.json#/$defs/text" },
                 { "type": "null" }
               ]
             },
@@ -201,6 +202,7 @@
             "item": {
               "anyOf": [
                 { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/localId" },
+                { "$ref": "https://backlot.local/contracts/studio/review-media.schema.json#/$defs/text" },
                 { "type": "null" }
               ]
             },

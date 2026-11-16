@@ -22,6 +22,7 @@ import { studioArtifactCurrency, studioDecisionBinding } from "./graph.ts";
 import { studioInterpretationAvailability } from "./interpretation-availability.ts";
 import { readStudioLedger, type LedgerReadout } from "./provider-views.ts";
 import { HUMAN_CURRENCY_KEYS } from "./review.ts";
+import type { StudioPlayerSource } from "./review-media.ts";
 import {
   assertStageBindingSourceCurrent, loadStageBindingSource, stageBindingFrom, noteStates, readStageCalls,
   readStageCallsHead, readStageNotes, readStageNotesHead, readStageNoteSends, stageCallFence, stageCallState, stageViewDigest,
@@ -192,11 +193,7 @@ export interface StudioBoard {
   readonly cards: readonly { readonly shotId: string; readonly label: string; readonly frames: number; readonly textOnly: boolean; readonly clauses: readonly string[]; readonly line: string; readonly sketch: StudioMediaRef | null }[];
 }
 export interface StudioMediaRef { readonly artifactId: string; readonly revision: number; readonly digest: string; readonly url: string; readonly kind: "image" | "video" | "audio" | "timeline" }
-export type StudioPlayerFocus = "picture" | "sound" | "screening" | "review" | "captions" | "takes" | "handoff" | "grade";
-export interface StudioPlayerSource {
-  readonly timelines: readonly { readonly version: number; readonly label: string; readonly otio: StudioMediaRef; readonly media: Readonly<Record<string, StudioMediaRef>> }[];
-  readonly current: number; readonly focus: StudioPlayerFocus; readonly range: readonly [number, number] | null;
-}
+export type { StudioPlayerFocus, StudioPlayerSource } from "./review-media.ts";
 export interface StudioStageChange {
   readonly target: { readonly artifactId: string; readonly baseRevision: number; readonly label: string };
   readonly targets: readonly { readonly artifactId: string; readonly baseRevision: number; readonly label: string }[];

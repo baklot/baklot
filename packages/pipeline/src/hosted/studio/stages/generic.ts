@@ -1,5 +1,10 @@
 import type { StudioStageDefinition } from "../../../../../core/src/studio/stage.ts";
 import type { StudioReviewSource } from "../../../../../core/src/studio/review-media.ts";
+import { creativeStationSchema } from "../../../../../core/src/studio/common.ts";
+import { studioMediaRef } from "../media-store.ts";
+import { studioPlayerMade, type StudioReviewRuntime } from "../review-media.ts";
+import { readStudioArtifact } from "../artifact-store.ts";
+import { loadStudioStageRegistry } from "../stage-registry.ts";
 import type { Json } from "../../production-state.ts";
 import type { StudioAgentWorkRecord } from "../agent-ports.ts";
 import type { StudioArtifactRead } from "../artifact-store.ts";
@@ -30,7 +35,7 @@ export interface StudioStageModule {
   readonly measurements?: (ctx: StudioStageContext) => Promise<readonly StudioStageMeasurement[]>;
   readonly callReadiness?: (ctx: StudioStageContext) => Promise<{ readonly ready: true } | { readonly ready: false; readonly line: string }>;
   readonly requiresRenderedGateInputs?: boolean;
-  readonly reviewSource?: (rt: StudioRuntime, address: StudioAddress, version: number) => Promise<StudioReviewSource | null>;
+  readonly reviewSource?: (rt: StudioRuntime, address: StudioAddress, version: number, stageId: StudioStageDefinition["id"]) => Promise<StudioReviewSource | null>;
   readonly agentContext?: (rt: StudioRuntime, address: StudioAddress, work: StudioAgentWorkRecord) => Promise<{ readonly kind: string; readonly value: Json } | null>;
   readonly checkCandidate?: (rt: StudioRuntime, address: StudioAddress, input: {
     readonly work: StudioAgentWorkRecord;
@@ -43,8 +48,42 @@ export interface StudioStageModule {
 }
 
 export const genericStage: StudioStageModule = {
+  async reviewSource(rt, address, version, stageId) {
+    if (!creativeStationSchema.safeParse(stageId).success || !("media" in rt) || !rt.media) return null;
+    const definition = loadStudioStageRegistry().byId[stageId];
+    const primary = definition.artifacts.primary;
+    if (primary === null) return null;
+    const artifact = await readStudioArtifact(rt.db, { ...address, artifactId: primary, revision: version });
+    if (artifact === null) return null;
+    const media = await (rt as StudioReviewRuntime).media.store.stat(address, artifact.revision.digest);
+    if (media === null || !(media.mediaType.startsWith("video/") || media.mediaType.startsWith("audio/"))) return null;
+    const picture = media.mediaType.startsWith("video/");
+    return {
+      schemaVersion: 1, productionId: address.productionId, stageId, version, label: `Version ${version}`, title: definition.label,
+      rate: null, frames: null, programs: [{ key: "DEFAULT_MEDIA", digest: media.digest, mediaType: media.mediaType }],
+      tracks: [{ id: picture ? "V1" : "A1", kind: picture ? "Video" : "Audio", label: picture ? "Picture" : "Sound",
+        items: [{ id: primary, label: definition.label, description: null, start: 0, duration: 1, source: null }] }],
+      markers: [], joins: null,
+    };
+  },
   async made(ctx) {
     if (ctx.artifacts.length === 0 || ctx.madeBy === null) return studioNothingMade();
+    if ("media" in ctx.rt && ctx.rt.media && ctx.primary !== null && ctx.primary.revision.artifactId === ctx.definition.artifacts.primary) {
+      const revision = ctx.primary.revision;
+      const owned = await (ctx.rt as StudioReviewRuntime).media.store.stat(ctx.address, revision.digest);
+      if (owned?.mediaType.startsWith("video/") || owned?.mediaType.startsWith("audio/")) {
+        return studioPlayerMade(ctx.rt as StudioReviewRuntime, ctx.address, {
+          stageId: ctx.definition.id, madeBy: ctx.madeBy, title: ctx.definition.label,
+          focus: owned.mediaType.startsWith("video/") ? "picture" : "sound",
+          versions: revision.revision > 1 ? [revision.revision - 1, revision.revision] : [revision.revision],
+        });
+      }
+      if (owned?.mediaType.startsWith("image/")) {
+        const media = studioMediaRef({ productionId: ctx.address.productionId, stageId: ctx.definition.id,
+          artifactId: revision.artifactId, revision: revision.revision, digest: revision.digest, kind: "image" });
+        return { kind: "document", madeBy: ctx.madeBy, blocks: [{ type: "sketch", shotId: revision.artifactId, media, caption: ctx.definition.label }] };
+      }
+    }
     return {
       kind: "document",
       madeBy: ctx.madeBy,

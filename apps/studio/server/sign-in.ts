@@ -1,5 +1,5 @@
 import { randomBytes, randomInt, timingSafeEqual } from "node:crypto";
-import { studioInvitationAdmits, studioInvitationAdmitsFrom } from "../../../packages/pipeline/src/hosted/studio/invitations.ts";
+import { studioInvitationAdmitsFrom } from "../../../packages/pipeline/src/hosted/studio/invitations.ts";
 import type { StudioMail, StudioServerDeps } from "./deps.ts";
 import { createResendSender, ResendRefusal } from "./mail.ts";
 import { digestOf, mintAccountId, normalizeEmail, readIdentity, writeIdentity } from "./identity.ts";
@@ -104,16 +104,12 @@ function sameHash(stored: string, candidate: string): boolean {
   return left.length === right.length && timingSafeEqual(left, right);
 }
 
-/**
- * The mail that carries a code to this address, or null. Mail is off without STUDIO_MAIL_FROM and its key. Only
- * listed or currently invited addresses receive a code; the proof account never does.
- */
-async function deliveryFor(deps: StudioServerDeps, email: string): Promise<StudioMail | null> {
+/** Mail is off without its configuration, and the proof account never receives a code. */
+function deliveryFor(deps: StudioServerDeps, email: string): StudioMail | null {
   const mail = deps.mail;
   if (mail === undefined) return null;
   const proof = deps.proof;
   if (proof !== undefined && normalizeEmail(proof.accountEmail) === email) return null;
-  if (!deps.config.accounts.includes(email) && !(await studioInvitationAdmits(deps.db, email))) return null;
   return mail;
 }
 
@@ -147,6 +143,23 @@ function logLine(event: string, fields: Readonly<Record<string, string>>): void 
   console.log(JSON.stringify({ event, ...fields }));
 }
 
+/** Admission and issuance share one transaction; an invitation lookup never reaches the public response path. */
+async function issueCode(deps: StudioServerDeps, mail: StudioMail, email: string, now: number, invited: boolean): Promise<void> {
+  const code = generateCode();
+  const salt = randomBytes(16).toString("hex");
+  const record: StudioEmailCodeRecord = { salt, hash: codeHash(salt, email, code), expiresAt: now + CODE_TTL_MS, attempts: 0 };
+  const issued = await deps.db.transaction(async (tx) => {
+    if (invited && !(await studioInvitationAdmitsFrom(tx, email))) return false;
+    tx.set<StudioEmailCodeRecord>(codePath(email), record);
+    return true;
+  });
+  if (!issued) {
+    dummyCompare(email, DUMMY_CODE);
+    return;
+  }
+  void sendCodeMail(deps, mail, email, code, digestOf(email).slice(0, 16));
+}
+
 /**
  * Issues a sign-in code. The answer is the same for every address that does not get a code, so the response reveals
  * nothing about the account list. Limits apply to every address alike, listed or not.
@@ -166,28 +179,21 @@ export async function requestSignInCode(deps: StudioServerDeps, rawEmail: string
   if (hourWait !== null) return { kind: "rate_limited", retryAfterSeconds: hourWait };
   limits.lastSendAt.set(email, now);
 
-  const mail = await deliveryFor(deps, email);
+  const mail = deliveryFor(deps, email);
   if (mail === null) {
     dummyCompare(email, DUMMY_CODE);
     return { kind: "sent" };
   }
-
-  const code = generateCode();
-  const salt = randomBytes(16).toString("hex");
-  const record: StudioEmailCodeRecord = { salt, hash: codeHash(salt, email, code), expiresAt: now + CODE_TTL_MS, attempts: 0 };
-  const issued = await deps.db.transaction(async (tx) => {
-    if (!deps.config.accounts.includes(email) && !(await studioInvitationAdmitsFrom(tx, email))) return false;
-    tx.set<StudioEmailCodeRecord>(codePath(email), record);
-    return true;
-  });
-  if (!issued) {
-    dummyCompare(email, DUMMY_CODE);
+  if (!deps.config.accounts.includes(email)) {
+    // The handler writes its 202 before this callback can inspect an invitation.
+    setImmediate(() => {
+      void issueCode(deps, mail, email, deps.clock.now(), true).catch((error: unknown) => {
+        logLine("sign_in_issue_refused", { reason: refusalReason(error), address: digestOf(email).slice(0, 16) });
+      });
+    });
     return { kind: "sent" };
   }
-
-  const address = digestOf(email).slice(0, 16);
-  // The mail goes after the response is determined and is not awaited: a slow or stuck vendor holds neither response, and a failure is an event, never thrown (SR1-SERVER-006).
-  void sendCodeMail(deps, mail, email, code, address);
+  await issueCode(deps, mail, email, now, false);
   return { kind: "sent" };
 }
 

@@ -100,7 +100,7 @@ describe("review media job entry", () => {
     const store = createStudioMediaStore({ db, bucket: "media-job-test", driver, cacheDir: dir, probe: async () => ({ durationSeconds: 6 }) });
     const program = await store.put(owner, Buffer.from("original program"), "video/mp4");
     const source = JSON.parse(readFileSync(new URL("../../../contracts/studio/review-media/valid-source-cut.json", import.meta.url), "utf8")) as StudioReviewSource;
-    const rt: StudioReviewRuntime = { db, clock: () => now, leaseMs: 30_000, maxClockSkewMs: 1000, isProven: () => false, interpreter: null, media: { store, tool, jobs: { async start() { return true; } }, signer: { async sign() { throw new Error("No signing in this test"); } }, async notify() {} } };
+    const rt: StudioReviewRuntime = { db, clock: () => now, leaseMs: 30_000, maxClockSkewMs: 1000, isProven: () => false, interpreter: null, media: { store, tool, jobs: { async start() { return true; } }, async notify() {} } };
     const requested = await requestStudioReviewMedia(rt, address, { ...source, programs: [{ key: "DEFAULT_MEDIA", digest: program.digest, mediaType: "video/mp4" }] }, null);
     const root = `${hostedProductionPath(address.accountId, address.productionId)}/reviewMedia/${requested.id}`;
     return { db, driver, rt, requested, statePath: `${root}/state/current`, claimPath: `${root}/claim/current` };

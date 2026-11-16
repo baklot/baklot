@@ -1,4 +1,5 @@
 import { anchorSchema, type ArtifactRef } from "../../../../core/src/studio/common.ts";
+import { compareStudioReviewItemStart, studioAnchorLabel, studioReviewItemDuration } from "../../../../core/src/studio/review-anchor.ts";
 import { validateReviewSource, type StudioReviewSource } from "../../../../core/src/studio/review-media.ts";
 import type { StageNoteAnchor } from "../../../../core/src/studio/stage-note.ts";
 import type { Json } from "../production-state.ts";
@@ -33,6 +34,16 @@ export class StudioAnchorRefused extends Error {
 
 const sameRef = (a: ArtifactRef, b: ArtifactRef): boolean => a.artifactId === b.artifactId && a.revision === b.revision && a.digest === b.digest;
 const includesRef = (items: readonly ArtifactRef[], ref: ArtifactRef): boolean => items.some((item) => sameRef(item, ref));
+
+/** The player resolves duplicate item ids to the first item in timeline order. */
+function firstTimelineItem(track: StudioReviewSource["tracks"][number] | undefined, id: string) {
+  if (track === undefined) return undefined;
+  let first: StudioReviewSource["tracks"][number]["items"][number] | undefined;
+  for (const item of track.items) {
+    if (item.id === id && (first === undefined || compareStudioReviewItemStart(item, first) < 0)) first = item;
+  }
+  return first;
+}
 
 function timecode(count: bigint, rate: number): string {
   const fps = BigInt(rate), seconds = count / fps;
@@ -120,7 +131,8 @@ export function studioAnchorShot(anchor: StageNoteAnchor): string | null {
 export function studioAnchorPointsAt(anchor: StageNoteAnchor, madeOn: StudioReviewSource | null, current: StudioReviewSource | null,
   comparison?: StudioAnchorComparison): "same" | "changed" | null {
   if (anchor.kind === "timeline" && anchor.track !== null && anchor.item !== null) {
-    const find = (source: StudioReviewSource | null) => source?.tracks.find((track) => track.id === anchor.track)?.items.find((item) => item.id === anchor.item);
+    const itemId = anchor.item;
+    const find = (source: StudioReviewSource | null) => firstTimelineItem(source?.tracks.find((track) => track.id === anchor.track), itemId);
     const before = find(madeOn), after = find(current);
     if (before?.source === null || after?.source === null || before === undefined || after === undefined) return "changed";
     return before.source.digest === after.source.digest && before.source.start === after.source.start && before.source.duration === after.source.duration
@@ -180,22 +192,25 @@ export async function validateStudioAnchor(reader: StudioReader, address: Studio
       if (value.rate !== rate || value.start >= frames || value.duration > frames - value.start) throw new StudioAnchorRefused();
       if (value.track !== null) {
         const track = source.tracks.find((item) => item.id === value.track);
-        if (track === undefined || track.label !== value.trackLabel) throw new StudioAnchorRefused();
+        if (track === undefined || studioAnchorLabel(track.label) !== value.trackLabel) throw new StudioAnchorRefused();
         if (value.item !== null) {
-          const item = track.items.find((entry) => entry.id === value.item);
-          if (item === undefined || item.label !== value.itemLabel || value.start < item.start || value.duration > item.start + item.duration - value.start) throw new StudioAnchorRefused();
+          const item = firstTimelineItem(track, value.item);
+          if (item === undefined || studioAnchorLabel(item.label) !== value.itemLabel || value.start < item.start
+            || value.duration > item.start + studioReviewItemDuration(source.frames, frames, item.duration) - value.start) throw new StudioAnchorRefused();
         }
       }
     } else if (value.kind === "frame") {
       if (value.frame >= frames) throw new StudioAnchorRefused();
       if (value.sourceShotId !== undefined) {
-        const item = source.tracks.flatMap((track) => track.items).find((entry) => entry.id === value.sourceShotId && value.frame >= entry.start && value.frame < entry.start + entry.duration);
+        const item = source.tracks.flatMap((track) => track.items).find((entry) => entry.id === value.sourceShotId && value.frame >= entry.start
+          && value.frame < entry.start + studioReviewItemDuration(source.frames, frames, entry.duration));
         if (item === undefined || (value.sourceFrame !== undefined && (item.source === null || value.sourceFrame !== item.source.start + value.frame - item.start))) throw new StudioAnchorRefused();
       } else if (value.sourceFrame !== undefined) throw new StudioAnchorRefused();
     } else {
       const frame = value.ms * rate / 1000;
       if (!Number.isFinite(frame) || frame >= frames) throw new StudioAnchorRefused();
-      if (value.sourceShotId !== undefined && !source.tracks.some((track) => track.items.some((item) => item.id === value.sourceShotId && frame >= item.start && frame < item.start + item.duration))) throw new StudioAnchorRefused();
+      if (value.sourceShotId !== undefined && !source.tracks.some((track) => track.items.some((item) => item.id === value.sourceShotId
+        && frame >= item.start && frame < item.start + studioReviewItemDuration(source.frames, frames, item.duration)))) throw new StudioAnchorRefused();
       if (value.sourceCueId !== undefined && !source.markers.some((marker) => marker.id === value.sourceCueId && frame >= marker.start && frame < marker.start + marker.duration)) throw new StudioAnchorRefused();
     }
   }

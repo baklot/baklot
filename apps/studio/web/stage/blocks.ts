@@ -62,6 +62,10 @@ export function genericBlock(block: StudioBlock): HTMLElement | null {
           h("tbody", null, block.rows.map((row) => h("tr", null, row.map((cell, index) => h("td", { "data-label": block.head[index] ?? "" }, cell))))),
         ),
       );
+    case "sketch":
+      return h("figure", { class: "viewer" },
+        h("img", { src: block.media.url, alt: block.caption, "data-anchor-artifact": block.media.artifactId, "data-anchor-revision": block.media.revision, "data-anchor-digest": block.media.digest }),
+        h("figcaption", { class: "viewer-caption" }, block.caption));
     case "mark":
       // The mark on its own ground in the grading surround, as a still is, its caption beneath. With no picture yet, the
       // caption alone: no empty frame.

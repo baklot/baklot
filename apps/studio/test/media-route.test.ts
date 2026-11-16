@@ -1,6 +1,6 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
-import { request as httpRequest, type IncomingHttpHeaders } from "node:http";
+import { createServer, request as httpRequest, type IncomingHttpHeaders, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MemoryGcsStorageDriver } from "../../../packages/core/src/gcs-driver.ts";
@@ -16,14 +16,15 @@ import { STUDIO_GATE_RELEASE } from "../../../packages/pipeline/src/hosted/studi
 import { studioViewMediaDigests } from "../../../packages/pipeline/src/hosted/studio/review-media.ts";
 import { readScopedStudioStageView } from "../../../packages/pipeline/src/hosted/studio/scope.ts";
 import type { StageId, StudioBlock, StudioMediaRef, StudioStageMade } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
+import type { StudioMediaRuntime } from "../../../packages/pipeline/src/hosted/studio/review-media.ts";
 import { STUDIO_STAGE_MODULES } from "../../../packages/pipeline/src/hosted/studio/stages/index.ts";
-import { studioRuntimeOf } from "../server/app.ts";
+import { createStudioRequestListener, studioRuntimeOf } from "../server/app.ts";
 import type { StudioServerDeps } from "../server/deps.ts";
 import { MEDIA_RANGE_CAP } from "../server/media-range.ts";
 import { studioMediaRoutes } from "../server/routes/media.ts";
 import { revokeSession } from "../server/session.ts";
 import { signIn, withServer, type SignedIn } from "./agent-support.ts";
-import { testDeps } from "./support.ts";
+import { closeServer, listenLoopback, testDeps } from "./support.ts";
 
 const OWNER = "acct_media_owner";
 const SCREENER = "acct_media_screener";
@@ -32,6 +33,7 @@ const PERSON = { kind: "person" as const, accountId: OWNER };
 const NOW = Date.UTC(2026, 10, 16, 12);
 const MADE_BY = { maker: { kind: "system" as const, label: "Studio" }, at: new Date(NOW).toISOString() };
 const OPTIONS = { reads: { release: STUDIO_GATE_RELEASE, agentGrants: [] }, hasPasskey: false, timeZone: "UTC" };
+const ownerAgentGrants = async (_accountId: string) => [];
 const BUCKET = "media-route-fixture";
 
 type Response = { readonly status: number; readonly headers: IncomingHttpHeaders; readonly body: Buffer };
@@ -57,9 +59,34 @@ class ReplacingDriver extends MemoryGcsStorageDriver {
   calls = 0;
   replaceOnCall: number | null = null;
   readonly ranges: { start: number; end: number }[] = [];
-  override async downloadRange(bucket: string, path: string, range: { readonly start: number; readonly end: number }, generation: number) {
+  holdNextRange = false;
+  readonly entered = Promise.withResolvers<void>();
+  readonly release = Promise.withResolvers<void>();
+  readonly twoStats = Promise.withResolvers<void>();
+  watchedStats = 0;
+  watchStats = false;
+  abortedRanges = 0;
+  override async stat(bucket: string, path: string) {
+    if (this.watchStats && ++this.watchedStats === 2) this.twoStats.resolve();
+    return super.stat(bucket, path);
+  }
+  override async downloadRange(bucket: string, path: string, range: { readonly start: number; readonly end: number }, generation: number, signal?: AbortSignal) {
     this.calls++;
     this.ranges.push(range);
+    if (this.holdNextRange) {
+      this.holdNextRange = false;
+      this.entered.resolve();
+      const aborted = Promise.withResolvers<void>();
+      const onAbort = () => { this.abortedRanges++; aborted.resolve(); };
+      signal?.addEventListener("abort", onAbort, { once: true });
+      try {
+        if (signal?.aborted) onAbort();
+        await Promise.race([this.release.promise, aborted.promise]);
+        signal?.throwIfAborted();
+      } finally {
+        signal?.removeEventListener("abort", onAbort);
+      }
+    }
     if (this.calls === this.replaceOnCall) {
       const existing = await super.stat(bucket, path);
       if (existing === null) throw new Error("fixture object missing");
@@ -72,7 +99,7 @@ class ReplacingDriver extends MemoryGcsStorageDriver {
 interface MediaWorld {
   readonly db: MemoryStateDatabase;
   readonly deps: StudioServerDeps;
-  readonly rt: StudioRuntime & { readonly media: { readonly store: StudioMediaStore } };
+  readonly rt: StudioRuntime & { readonly media: StudioMediaRuntime };
   readonly address: { readonly accountId: string; readonly productionId: string };
   readonly owner: SignedIn;
   readonly productionId: string;
@@ -119,7 +146,7 @@ async function makeWorld(): Promise<MediaWorld> {
       return result;
     },
   };
-  const rt = { ...baseRuntime, media: { store } };
+  const rt = { ...baseRuntime, media: { store, tool: null, jobs: { async start() { return true; } }, async notify() {} } };
   const ownerOf = (operation: string) => ({ ...address, unitId: "fixture", operation });
   const shown = new Map<string, StudioStageMade>();
   let probeHidden = false;
@@ -258,11 +285,11 @@ describe("studio media route", () => {
       const current = await w.store.put(w.ownerOf("current"), Buffer.from("new still"), "image/png");
       const access = await studioAccessOf(w.db, { accountId: OWNER, email: `${OWNER}@example.test` }, w.productionId);
       w.show("brief", [w.ref("brief", old.digest)]);
-      const first = await readScopedStudioStageView(w.rt, access, "brief", OPTIONS);
+      const first = await readScopedStudioStageView(w.rt, access, "brief", OPTIONS, ownerAgentGrants);
       await withServer(w.deps, [studioMediaRoutes(w.rt)], async (port) => {
         expect((await request(port, w.path("brief", old.digest), w.owner)).status).toBe(200);
         w.show("brief", [w.ref("brief", current.digest)]);
-        const next = await readScopedStudioStageView(w.rt, access, "brief", OPTIONS);
+        const next = await readScopedStudioStageView(w.rt, access, "brief", OPTIONS, ownerAgentGrants);
         expect(next.viewDigest).toBe(first.viewDigest);
         expectError(await request(port, w.path("brief", old.digest), w.owner), 404, "not_found");
         expect((await request(port, w.path("brief", current.digest), w.owner)).status).toBe(200);
@@ -280,7 +307,7 @@ describe("studio media route", () => {
       const image = await w.store.put(w.ownerOf("screen"), Buffer.from("screened image"), "image/png");
       w.show("screening", [w.ref("screening", image.digest)]);
       w.show("brief", [w.ref("brief", image.digest)]);
-      const view = await readScopedStudioStageView(w.rt, member.access, "screening", OPTIONS);
+      const view = await readScopedStudioStageView(w.rt, member.access, "screening", OPTIONS, ownerAgentGrants);
       expect(view.viewer).toEqual({ kind: "member", role: "screener" });
       expect(studioViewMediaDigests(view).has(image.digest)).toBe(true);
       await withServer(w.deps, [studioMediaRoutes(w.rt)], async (port) => {
@@ -310,7 +337,7 @@ describe("studio media route", () => {
         shotDetails: false, range: null, current: 1, timelines: [{ version: 1, label: "One", otio: timeline, media: {} }],
         pins: [], state: "missing" as const, line: "", records: [] };
       w.showMade("screening", { kind: "player", madeBy: MADE_BY, player, blocks: [] });
-      const scoped = await readScopedStudioStageView(w.rt, member.access, "screening", OPTIONS);
+      const scoped = await readScopedStudioStageView(w.rt, member.access, "screening", OPTIONS, ownerAgentGrants);
       expect(scoped.made.kind).toBe("nothing");
       await withServer(w.deps, [studioMediaRoutes(w.rt)], async (port) => {
         const owner = await request(port, w.path("screening", media.digest), w.owner);
@@ -319,6 +346,159 @@ describe("studio media route", () => {
         const before = w.reads();
         expectError(await request(port, w.path("screening", media.digest), member.session), 404, "not_found");
         expect(w.reads()).toBe(before);
+      });
+    });
+  });
+
+  test("a disconnected browser ends its handler without writing or logging an error, and a later request re-verifies", async () => {
+    await withWorld(async (w) => {
+      const content = Buffer.alloc(2 * 1024 * 1024 + 4, 70);
+      const media = await w.store.put(w.ownerOf("disconnect"), content, "image/png");
+      w.show("brief", [w.ref("brief", media.digest)]);
+      w.driver.holdNextRange = true;
+      const ended = Promise.withResolvers<void>();
+      const events: string[] = [];
+      const route = studioMediaRoutes(w.rt)[0]!;
+      const listener = createStudioRequestListener(w.deps, [[{ ...route, async handle(ctx) {
+        ctx.signal?.addEventListener("abort", () => events.push("signal"));
+        try { await route.handle(ctx); } finally { ended.resolve(); }
+      } }]]);
+      const responses: ServerResponse[] = [];
+      const writes: string[] = [];
+      const server = createServer((req, res) => {
+        responses.push(res);
+        res.writeHead = new Proxy(res.writeHead, { apply(target, receiver, args) {
+          writes.push("writeHead");
+          return Reflect.apply(target, receiver, args);
+        } });
+        res.end = new Proxy(res.end, { apply(target, receiver, args) {
+          writes.push("end");
+          return Reflect.apply(target, receiver, args);
+        } });
+        req.on("aborted", () => events.push("request aborted"));
+        req.on("close", () => events.push("request close"));
+        req.socket.on("close", () => events.push("socket close"));
+        res.on("close", () => events.push("response close"));
+        listener(req, res);
+      });
+      const logged = spyOn(console, "log").mockImplementation(() => {});
+      const port = await listenLoopback(server);
+      try {
+        const outgoing = httpRequest({ host: "127.0.0.1", port, path: w.path("brief", media.digest),
+          method: "GET", headers: { cookie: w.owner.cookie, range: "bytes=0-1" }, agent: false });
+        outgoing.on("error", () => {});
+        outgoing.end();
+        await w.driver.entered.promise;
+        outgoing.destroy();
+        // Real socket close delivery is asynchronous; bound this integration assertion without sleeping on success.
+        const timedOut = Promise.withResolvers<"still-waiting">();
+        const timer = setTimeout(() => timedOut.resolve("still-waiting"), 1000);
+        try {
+          const result = await Promise.race([ended.promise.then(() => "ended"), timedOut.promise]);
+          if (result !== "ended") throw new Error(`handler did not end; events: ${events.join(", ")}`);
+        }
+        finally { clearTimeout(timer); }
+        const turn = Promise.withResolvers<void>();
+        setImmediate(() => turn.resolve());
+        await turn.promise;
+        expect(w.driver.abortedRanges).toBe(1);
+        expect(w.driver.ranges).toHaveLength(1);
+        expect(writes).toEqual([]);
+        expect(responses[0]?.headersSent).toBe(false);
+        expect(responses[0]?.writableEnded).toBe(false);
+        expect(logged.mock.calls.some((args) => String(args[0]).includes("request_failed"))).toBe(false);
+        const before = w.driver.ranges.length;
+        const retried = await request(port, w.path("brief", media.digest), w.owner, { range: "bytes=0-1" });
+        expect(retried.status).toBe(206);
+        expect(retried.body.equals(content.subarray(0, 2))).toBe(true);
+        expect(w.driver.ranges.length - before).toBe(4);
+      } finally {
+        w.driver.release.resolve();
+        logged.mockRestore();
+        await closeServer(server);
+      }
+    });
+  });
+
+  test("a disconnect does not leave the handler waiting on media metadata", async () => {
+    await withWorld(async (w) => {
+      const media = await w.store.put(w.ownerOf("stat-disconnect"), Buffer.from("metadata"), "image/png");
+      w.show("brief", [w.ref("brief", media.digest)]);
+      const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>(), ended = Promise.withResolvers<void>();
+      const store: StudioMediaStore = { ...w.store, async stat(...args) {
+        entered.resolve();
+        await release.promise;
+        return w.store.stat(...args);
+      } };
+      const rt = { ...w.rt, media: { ...w.rt.media, store } };
+      const route = studioMediaRoutes(rt)[0]!;
+      await withServer(w.deps, [[{ ...route, async handle(ctx) {
+        try { await route.handle(ctx); } finally { ended.resolve(); }
+      } }]], async (port) => {
+        const outgoing = httpRequest({ host: "127.0.0.1", port, path: w.path("brief", media.digest),
+          method: "GET", headers: { cookie: w.owner.cookie }, agent: false });
+        outgoing.on("error", () => {});
+        outgoing.end();
+        await entered.promise;
+        outgoing.destroy();
+        // This checks a real loopback disconnect, so the deadline bounds a missing close event.
+        const timedOut = Promise.withResolvers<"still-waiting">();
+        const timer = setTimeout(() => timedOut.resolve("still-waiting"), 1000);
+        try { expect(await Promise.race([ended.promise.then(() => "ended"), timedOut.promise])).toBe("ended"); }
+        finally { clearTimeout(timer); release.resolve(); }
+        expect(w.driver.ranges).toHaveLength(0);
+      });
+    });
+  });
+
+  test("a live route returning without a response retains its 500 and error log", async () => {
+    await withWorld(async (w) => {
+      const logged = spyOn(console, "log").mockImplementation(() => {});
+      try {
+        await withServer(w.deps, [[{ method: "GET", path: "/api/no-response", handle() {} }]], async (port) => {
+          expectError(await request(port, "/api/no-response"), 500, "no_response");
+          expect(logged.mock.calls.some((args) => String(args[0]).includes("the route returned without a response"))).toBe(true);
+        });
+      } finally { logged.mockRestore(); }
+    });
+  });
+
+  test("a shared verification survives one disconnect and rechecks the other member's withdrawal", async () => {
+    await withWorld(async (w) => {
+      const member = await w.screener();
+      const media = await w.store.put(w.ownerOf("shared-withdrawal"), Buffer.alloc(2 * 1024 * 1024 + 4, 71), "image/png");
+      w.show("screening", [w.ref("screening", media.digest)]);
+      w.driver.holdNextRange = true;
+      w.driver.watchStats = true;
+      const ended = Promise.withResolvers<void>();
+      const route = studioMediaRoutes(w.rt)[0]!;
+      await withServer(w.deps, [[{ ...route, async handle(ctx) {
+        try { await route.handle(ctx); } finally { if (ctx.headers.cookie === w.owner.cookie) ended.resolve(); }
+      } }]], async (port) => {
+        const first = httpRequest({ host: "127.0.0.1", port, path: w.path("screening", media.digest),
+          method: "GET", headers: { cookie: w.owner.cookie, range: "bytes=0-1" }, agent: false });
+        first.on("error", () => {});
+        first.end();
+        await w.driver.entered.promise;
+        const second = request(port, w.path("screening", media.digest), member.session, { range: "bytes=2-3" });
+        await w.driver.twoStats.promise;
+        const turn = Promise.withResolvers<void>();
+        setImmediate(() => turn.resolve());
+        await turn.promise;
+        first.destroy();
+        // The first handler must return while the other request still holds the verification open.
+        const timedOut = Promise.withResolvers<"still-waiting">();
+        const timer = setTimeout(() => timedOut.resolve("still-waiting"), 1000);
+        try {
+          expect(await Promise.race([ended.promise.then(() => "ended"), timedOut.promise])).toBe("ended");
+          expect(w.driver.abortedRanges).toBe(0);
+          await w.db.transaction(async (tx) => {
+            tx.create(studioInvitationWithdrawalPath(w.address, member.invitation.id), { by: PERSON, at: new Date(NOW).toISOString() });
+          });
+        } finally { clearTimeout(timer); w.driver.release.resolve(); }
+        expectError(await second, 404, "not_found");
+        expect(w.driver.ranges.filter((range) => range.end - range.start > 2).map((range) => range.start))
+          .toEqual([0, 1024 * 1024, 2 * 1024 * 1024]);
       });
     });
   });
@@ -380,7 +560,7 @@ describe("studio media route", () => {
     expect([...studioViewMediaDigests({ made: { kind: "document", madeBy: MADE_BY, blocks } })].sort())
       .toEqual([sketch.digest, mark.digest, boardRef.digest].sort());
     expect([...studioViewMediaDigests({ made: { kind: "board", madeBy: MADE_BY, board } })]).toEqual([boardRef.digest]);
-    const player: StudioStageMade = { kind: "player", madeBy: MADE_BY, player: { current: 1, focus: "review", range: null,
+    const player: StudioStageMade = { kind: "player", madeBy: MADE_BY, player: { stageId: "brief", title: "Review", emphasize: [], shotDetails: false, pins: [], state: "ready", line: "", records: [], current: 1, focus: "review", range: null,
       timelines: [{ version: 1, label: "One", otio: timeline, media: { video } }] }, blocks: [{ type: "sketch", shotId: "one", media: sketch, caption: "" }] };
     expect([...studioViewMediaDigests({ made: player })].sort()).toEqual([timeline.digest, video.digest, sketch.digest].sort());
     expect(studioViewMediaDigests({ made: { kind: "nothing", text: "" } }).size).toBe(0);

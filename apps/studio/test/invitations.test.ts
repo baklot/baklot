@@ -1,8 +1,8 @@
 import { describe, expect, spyOn, test } from "bun:test";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
-import { hostedProductionPath, ProductionRepository } from "../../../packages/pipeline/src/hosted/production-state.ts";
+import { hostedProductionPath, ProductionRepository, type StateDatabase, type StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { studioPolicyPath, type StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
-import { studioInvitationAdmits, studioInvitationIndexPath } from "../../../packages/pipeline/src/hosted/studio/invitations.ts";
+import { studioInvitationAdmits, studioInvitationIndexPath, studioInviteeIndexPath, withdrawStudioInvitation } from "../../../packages/pipeline/src/hosted/studio/invitations.ts";
 import { studioStarterPolicy } from "../../../packages/pipeline/src/hosted/studio/starter.ts";
 import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../../packages/pipeline/src/hosted/studio/views.ts";
 import { studioRuntimeOf } from "../server/app.ts";
@@ -11,8 +11,10 @@ import { createVendorFetchGuard, type StudioServerDeps, type VendorFetchGuard } 
 import { identityPath, resolveAccount } from "../server/identity.ts";
 import { invitationMail, reviewReadyMail } from "../server/invitation-mail.ts";
 import { createCapturedResend, type CapturedResend } from "../server/mail.ts";
+import { authRoutes } from "../server/routes/auth.ts";
 import { studioInvitationRoutes } from "../server/routes/invitations.ts";
 import { csrfTokenFor, openSession, sessionCookieName } from "../server/session.ts";
+import { requestSignInCode, verifySignInCode } from "../server/sign-in.ts";
 import { studioStandingOf } from "../server/standing.ts";
 import { withServer } from "./agent-support.ts";
 import { MAIL_FROM, MAIL_KEY, sessionSetCookie, tokenOf } from "./sign-in-harness.ts";
@@ -36,6 +38,8 @@ interface World {
   admissionWhenSent: boolean[];
   advance(ms: number): void;
   failMail(): void;
+  stallMail(): void;
+  releaseMail(): void;
 }
 
 function world(): World {
@@ -44,12 +48,15 @@ function world(): World {
   const admissionWhenSent: boolean[] = [];
   let now = START;
   let failInvitation = false;
+  let stallInvitation = false;
+  const stalled = Promise.withResolvers<Response>();
   const guard = createVendorFetchGuard([{
     host: "api.resend.com",
     fetch: async (input, init) => {
       const body = JSON.parse(String(init?.body)) as { subject: string; to: string[] };
       if (body.subject.includes(" invited you to review ")) {
         admissionWhenSent.push(await studioInvitationAdmits(db, body.to[0]!));
+        if (stallInvitation) return stalled.promise;
         if (failInvitation) return Response.json({ name: "domain_not_verified" }, { status: 422 });
       }
       return resend.mount.fetch(input, init);
@@ -59,7 +66,8 @@ function world(): World {
   const deps = testDeps({ db, config, clock: { now: () => now }, vendorFetch: guard.fetch, mail: { from: MAIL_FROM, apiKey: MAIL_KEY } });
   const rt = studioRuntimeOf(deps);
   return { db, deps, rt, resend, guard, admissionWhenSent, advance: (ms: number) => { now += ms; },
-    failMail: () => { failInvitation = true; } };
+    failMail: () => { failInvitation = true; }, stallMail: () => { stallInvitation = true; },
+    releaseMail: () => { stalled.resolve(Response.json({ id: "released-test-mail" })); } };
 }
 
 async function request(port: number, method: "GET" | "POST", path: string, session?: Session, json?: unknown,
@@ -88,11 +96,22 @@ function errorIs(res: LoopbackResponse, status: number, error: string): void {
   expect(parsed(res)).toEqual({ error });
 }
 
+async function eventually(condition: () => boolean): Promise<void> {
+  for (let attempt = 0; attempt < 200; attempt++) {
+    if (condition()) return;
+    const turn = Promise.withResolvers<void>();
+    setImmediate(turn.resolve);
+    await turn.promise;
+  }
+  throw new Error("expected asynchronous work did not finish");
+}
+
 async function codeRequest(port: number, email: string): Promise<LoopbackResponse> {
   return request(port, "POST", "/auth/code", undefined, { email });
 }
 
-function capturedCode(w: World, email: string): string {
+async function capturedCode(w: World, email: string): Promise<string> {
+  await eventually(() => w.resend.messages().some((message) => message.to === email && message.subject === "Your Baklot Studio sign-in code"));
   const mail = w.resend.messages().filter((message) => message.to === email && message.subject === "Your Baklot Studio sign-in code").at(-1);
   const code = mail?.text.match(/\b\d{8}\b/)?.[0];
   if (code === undefined) throw new Error(`no captured code for ${email}`);
@@ -105,7 +124,7 @@ async function verify(port: number, email: string, code: string): Promise<Loopba
 
 async function signedIn(w: World, port: number, email: string): Promise<Session> {
   expect((await codeRequest(port, email)).status).toBe(202);
-  const result = await verify(port, email, capturedCode(w, email));
+  const result = await verify(port, email, await capturedCode(w, email));
   expect(result.status).toBe(200);
   const setCookie = sessionSetCookie(result);
   if (setCookie === undefined) throw new Error("session cookie missing");
@@ -142,6 +161,7 @@ describe("studio invitations", () => {
       const created = await invite(port, owner, id, " Reviewer@Example.COM ");
       expect(created.status).toBe(200);
       const invitationId = field(created, "invitationId");
+      await eventually(() => w.resend.messages().some((item) => item.to === INVITEE));
       expect(w.admissionWhenSent).toEqual([true]);
       const mail = w.resend.messages().find((item) => item.to === INVITEE);
       const url = `${ORIGIN}/signin?next=/studio/${id}`;
@@ -158,7 +178,7 @@ describe("studio invitations", () => {
       expect(issued.body).toBe(unknown.body);
       const identity = await w.db.get<{ accountId: string }>(identityPath(INVITEE));
       if (identity === null) throw new Error("invitation did not mint an identity");
-      const member = await verify(port, INVITEE, capturedCode(w, INVITEE));
+      const member = await verify(port, INVITEE, await capturedCode(w, INVITEE));
       expect(member.status).toBe(200);
       expect(field(member, "accountId")).toBe(identity.accountId);
       expect(sessionSetCookie(member)).toBeDefined();
@@ -173,7 +193,7 @@ describe("studio invitations", () => {
       const id = await production(port, owner);
       const invitationId = field(await invite(port, owner, id), "invitationId");
       expect((await codeRequest(port, INVITEE)).status).toBe(202);
-      const code = capturedCode(w, INVITEE);
+      const code = await capturedCode(w, INVITEE);
       const withdrawn = await request(port, "POST", withdrawPath(id, invitationId), owner, {});
       expect(withdrawn.status).toBe(200);
       expect(parsed(withdrawn)).toEqual({ invitationId });
@@ -193,6 +213,159 @@ describe("studio invitations", () => {
     });
   });
 
+
+  test("unlisted code responses do not wait for invitation-dependent reads", async () => {
+    const w = world();
+    await withServer(w.deps, [studioInvitationRoutes(w.rt)], async (port) => {
+      const owner = await signedIn(w, port, OWNER);
+      const id = await production(port, owner);
+      const removed = "withdrawn@example.com";
+      expect((await invite(port, owner, id)).status).toBe(200);
+      const withdrawnId = field(await invite(port, owner, id, removed), "invitationId");
+      expect((await request(port, "POST", withdrawPath(id, withdrawnId), owner, {})).status).toBe(200);
+      let reads = 0, completed = 0;
+      const counted: StateDatabase = {
+        get: async <T>(path: string) => { reads++; return w.db.get<T>(path); },
+        listActions: w.db.listActions.bind(w.db),
+        transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => w.db.transaction((tx) => body({
+          ...tx,
+          get: async <V>(path: string) => { reads++; return tx.get<V>(path); },
+          delete: () => { throw new Error("unexpected delete"); },
+        } as StateTransaction & { delete(path: string): void })).then((result) => { completed++; return result; }),
+      };
+      const deps = { ...w.deps, db: counted };
+      const outcomes = [];
+      const readsBeforeAnswer = [];
+      for (const email of ["never@example.com", INVITEE, removed]) {
+        const before = reads;
+        outcomes.push(await requestSignInCode(deps, email, `client-${email}`));
+        readsBeforeAnswer.push(reads - before);
+      }
+      expect(outcomes).toEqual([{ kind: "sent" }, { kind: "sent" }, { kind: "sent" }]);
+      expect(readsBeforeAnswer).toEqual([0, 0, 0]);
+      await eventually(() => completed >= 3 && w.resend.messages().some((mail) =>
+        mail.to === INVITEE && mail.subject === "Your Baklot Studio sign-in code"));
+      expect(w.resend.messages().filter((mail) => mail.subject === "Your Baklot Studio sign-in code")
+        .map((mail) => mail.to).sort()).toEqual([INVITEE, OWNER].sort());
+      const route = authRoutes.find((item) => item.method === "POST" && item.path === "/auth/code");
+      if (route === undefined) throw new Error("code route missing");
+      let baseline = 0, responseReads = -1;
+      const observed = [{ ...route, handle: (ctx: Parameters<typeof route.handle>[0]) => route.handle({
+        ...ctx,
+        json: (status, value, headers) => { responseReads = reads - baseline; ctx.json(status, value, headers); },
+      }) }];
+      await withServer({ ...w.deps, db: counted }, [observed], async (httpPort) => {
+        for (const email of ["never@example.com", INVITEE, removed]) {
+          baseline = reads;
+          const transactionsBefore = completed;
+          const response = await codeRequest(httpPort, email);
+          expect(response.status).toBe(202);
+          expect(parsed(response)).toEqual({ status: "sent" });
+          expect(responseReads).toBe(0);
+          await eventually(() => completed > transactionsBefore);
+        }
+      });
+    });
+  });
+
+  test("a stalled invitation mail does not hold the owner's response or roll back its grant", async () => {
+    const w = world();
+    await withServer(w.deps, [studioInvitationRoutes(w.rt)], async (port) => {
+      const owner = await signedIn(w, port, OWNER);
+      const id = await production(port, owner);
+      w.stallMail();
+      const pending = invite(port, owner, id).catch(() => null);
+      // A real socket needs a deadline to distinguish a response from a vendor that has not resolved.
+      const deadline = Promise.withResolvers<null>();
+      const timer = setTimeout(() => deadline.resolve(null), 2000);
+      const result = await Promise.race([pending, deadline.promise]);
+      clearTimeout(timer);
+      w.releaseMail();
+      await pending;
+      expect(result?.status).toBe(200);
+      expect(await studioInvitationAdmits(w.db, INVITEE)).toBe(true);
+      const items = parsed(await request(port, "GET", invitationsPath(id), owner))["items"] as unknown[];
+      expect(items).toHaveLength(1);
+    });
+  });
+
+  test("a verification racing withdrawal cannot create a session after withdrawal commits", async () => {
+    for (const winner of ["withdrawal", "verification"] as const) {
+      const w = world();
+      await withServer(w.deps, [studioInvitationRoutes(w.rt)], async (port) => {
+        const owner = await signedIn(w, port, OWNER);
+        const id = await production(port, owner);
+        const invitationId = field(await invite(port, owner, id), "invitationId");
+        expect((await codeRequest(port, INVITEE)).status).toBe(202);
+        const code = await capturedCode(w, INVITEE);
+        const address = { accountId: owner.accountId, productionId: id };
+        const person = { kind: "person" as const, accountId: owner.accountId };
+        const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+        let withdrew = false, sessionCommittedBeforeWithdrawal = false;
+        const interleaved: StateDatabase = {
+          get: w.db.get.bind(w.db), listActions: w.db.listActions.bind(w.db),
+          transaction: async <T>(body: (tx: StateTransaction) => Promise<T>) => {
+            let admissionRead = false, sessionCreated = false, withdrawalCreated = false;
+            const result = await w.db.transaction(async (tx) => {
+              const value = await body({
+                ...tx,
+                get: async <V>(path: string) => {
+                  if (path === studioInviteeIndexPath(INVITEE)) admissionRead = true;
+                  return tx.get<V>(path);
+                },
+                create: <V>(path: string, value: V) => {
+                  if (path.startsWith("studioSessions/")) sessionCreated = true;
+                  if (path.endsWith(`/invitations/${invitationId}/withdrawal/current`)) withdrawalCreated = true;
+                  tx.create(path, value);
+                },
+                delete: () => { throw new Error("unexpected delete"); },
+              } as StateTransaction & { delete(path: string): void });
+              if (winner === "withdrawal" && withdrawalCreated) {
+                entered.resolve();
+                await release.promise;
+              }
+              return value;
+            });
+            if (sessionCreated) sessionCommittedBeforeWithdrawal = !withdrew;
+            if (winner === "verification" && admissionRead) {
+              entered.resolve();
+              await release.promise;
+            }
+            return result;
+          },
+        };
+        const verification = () => verifySignInCode(
+          { ...w.deps, db: winner === "verification" ? interleaved : w.db }, INVITEE, code, "race-client");
+        const withdrawal = async () => {
+          await withdrawStudioInvitation({ ...w.rt, db: winner === "withdrawal" ? interleaved : w.db },
+            address, { by: person, invitationId });
+          withdrew = true;
+        };
+        if (winner === "withdrawal") {
+          const withdrawing = withdrawal();
+          await entered.promise;
+          const verifying = verification();
+          release.resolve();
+          await withdrawing;
+          expect((await verifying).kind).toBe("refused");
+        } else {
+          const verifying = verification();
+          await entered.promise;
+          await withdrawal();
+          release.resolve();
+          const result = await verifying;
+          if (result.kind === "signed_in") {
+            expect(sessionCommittedBeforeWithdrawal).toBe(true);
+            const session = { accountId: result.accountId, cookie: `${sessionCookieName(w.deps.config)}=${result.token}`,
+              csrf: csrfTokenFor(result.token) };
+            errorIs(await request(port, "GET", `/api/studio/productions/${id}/stages/storyboard`, session), 404, "not_found");
+          } else {
+            expect(result.kind).toBe("refused");
+          }
+        }
+      });
+    }
+  });
   test("an invited code refuses a missing or mismatched minted identity", async () => {
     const w = world();
     await withServer(w.deps, [studioInvitationRoutes(w.rt)], async (port) => {
@@ -201,7 +374,7 @@ describe("studio invitations", () => {
       for (const [email, condition] of [["missing@example.com", "missing"], ["mismatch@example.com", "mismatched"]] as const) {
         expect((await invite(port, owner, id, email)).status).toBe(200);
         expect((await codeRequest(port, email)).status).toBe(202);
-        const code = capturedCode(w, email);
+        const code = await capturedCode(w, email);
         const path = identityPath(email);
         const identity = await w.db.get<{ format: string; accountId: string; email: string; createdAt: number }>(path);
         if (identity === null) throw new Error("invitation did not mint an identity");
@@ -229,6 +402,7 @@ describe("studio invitations", () => {
         const result = await invite(port, owner, id);
         expect(result.status).toBe(200);
         const invitationId = field(result, "invitationId");
+        await eventually(() => lines.some((line) => line.includes("invitation_mail_refused")));
         expect(w.admissionWhenSent).toEqual([true]);
         expect(await studioInvitationAdmits(w.db, INVITEE)).toBe(true);
         const items = parsed(await request(port, "GET", invitationsPath(id), owner))["items"] as { id: string; email: string; role: string; createdAt: string; withdrawn: boolean }[];
@@ -288,6 +462,7 @@ describe("studio invitations", () => {
       errorIs(await request(port, "POST", path, owner, { email: INVITEE, role: "approver", accountId: "other" }), 400, "invalid_body");
       errorIs(await request(port, "POST", path, owner, { role: "delegate" }), 400, "invalid_email");
       const invitationId = field(await invite(port, owner, id), "invitationId");
+      await eventually(() => w.resend.messages().some((mail) => mail.to === INVITEE));
       errorIs(await request(port, "POST", withdrawPath(id, invitationId), owner, { unexpected: true }), 400, "invalid_body");
       const sent = w.resend.messages().length;
       errorIs(await invite(port, owner, id), 409, "already_member");
@@ -299,6 +474,7 @@ describe("studio invitations", () => {
         const result = await invite(port, owner, id, `reviewer${index}@example.com`, "delegate");
         expect(result.status).toBe(200);
       }
+      await eventually(() => w.resend.messages().filter((mail) => mail.subject.includes(" invited you to review ")).length === 20);
       const atLimit = w.resend.messages().length;
       errorIs(await invite(port, owner, id, "one-too-many@example.com"), 409, "too_many_invitations");
       expect(w.resend.messages()).toHaveLength(atLimit);
@@ -334,7 +510,7 @@ describe("studio invitations", () => {
     });
   });
 
-  test("mail uses the approved identity, escapes inserted values and keeps both inline images", () => {
+  test("mail uses the approved identity, escapes inserted values and keeps both inline images", async () => {
     const url = 'https://studio.example/signin?next=/studio/a&x="quoted"';
     for (const [role, action] of [["approver", "make the calls on"], ["screener", "screen"], ["delegate", "answer notes on"]] as const) {
       const mail = invitationMail({ ownerEmail: "owner@example.com", title: TITLE, role, signInUrl: url });
@@ -354,7 +530,10 @@ describe("studio invitations", () => {
     expect(ready.html).toContain("&lt;first&gt; &amp; &quot;last&quot;");
     expect(ready.inline).toHaveLength(2);
     const config = readStudioConfig({ STUDIO_PUBLIC_ORIGIN: ORIGIN, STUDIO_ACCOUNTS: OWNER });
-    expect(studioStandingOf(config, " OWNER@EXAMPLE.COM ")).toBe("owner");
-    expect(studioStandingOf(config, INVITEE)).toBe("member");
+    const db = new MemoryStateDatabase();
+    await db.transaction(async (tx) => { tx.create(studioInviteeIndexPath(INVITEE), { format: "studio-invitee-v1", entries: [] }); });
+    expect(await studioStandingOf(config, db, " OWNER@EXAMPLE.COM ")).toBe("owner");
+    expect(await studioStandingOf(config, db, INVITEE)).toBe("member");
+    expect(await studioStandingOf(config, db, "unlisted@example.com")).toBe("owner");
   });
 });

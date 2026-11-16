@@ -86,7 +86,7 @@ function viewDigestOf(body: Record<string, unknown>): string {
 async function fencedView(rt: StudioRuntime, access: StudioAccess, stageId: StageId, options: StudioStageViewOptions) {
   const owner = { kind: "person" as const, accountId: access.address.accountId };
   const before = await readStudioStageCallView(rt, access.address, owner, stageId, options);
-  const view = await readScopedStudioStageView(rt, access, stageId, options);
+  const view = await readScopedStudioStageView(rt, access, stageId, options, (accountId) => listAgentGrants({ db: rt.db }, accountId));
   const after = await readStudioStageCallView(rt, access.address, owner, stageId, options);
   if (studioDigest(before.fence) !== studioDigest(after.fence) || before.viewDigest !== after.viewDigest) throw new StudioReviewRefused("view_changed");
   return { view, call: after };
@@ -98,29 +98,29 @@ export function studioReviewRoutes(rt: StudioRuntime): StudioRouteModule {
     {
       method: "GET", path: "/api/studio/productions/:id/notes-calls",
       handle: async (ctx) => {
-        const session = await requireBrowserSession(ctx);
+        const session = await requireBrowserSession(ctx, { members: true });
         await guarded(async () => {
           const access = await accessOf(rt, ctx, session.accountId);
           const options = await optionsOf(rt, access, ctx);
-          ctx.json(200, await readStudioNotesCalls(rt, access, options.reads, options.timeZone));
+          ctx.json(200, await readStudioNotesCalls(rt, access, options.reads, (accountId) => listAgentGrants({ db: rt.db }, accountId), options.timeZone));
         });
       },
     },
     {
       method: "GET", path: "/api/studio/productions/:id/history",
       handle: async (ctx) => {
-        const session = await requireBrowserSession(ctx);
+        const session = await requireBrowserSession(ctx, { members: true });
         await guarded(async () => {
           const access = await accessOf(rt, ctx, session.accountId);
           const options = await optionsOf(rt, access, ctx);
-          ctx.json(200, await readStudioHistory(rt, access, options.reads, options.timeZone));
+          ctx.json(200, await readStudioHistory(rt, access, options.reads, (accountId) => listAgentGrants({ db: rt.db }, accountId), options.timeZone));
         });
       },
     },
     {
       method: "POST", path: "/api/studio/productions/:id/stages/:stageId/notes/:noteId/answer",
       handle: async (ctx) => {
-        const session = await requireSignedInWrite(ctx);
+        const session = await requireSignedInWrite(ctx, { members: true });
         await guarded(async () => {
           const stageId = stageOf(ctx), noteId = ctx.params["noteId"] ?? "";
           if (!NOTE_ID.test(noteId)) throw new HttpError(404, "not_found");
@@ -141,7 +141,7 @@ export function studioReviewRoutes(rt: StudioRuntime): StudioRouteModule {
     {
       method: "POST", path: "/api/studio/productions/:id/stages/:stageId/review-media",
       handle: async (ctx) => {
-        const session = await requireSignedInWrite(ctx);
+        const session = await requireSignedInWrite(ctx, { members: true });
         await guarded(async () => {
           const stageId = stageOf(ctx), access = await accessOf(rt, ctx, session.accountId);
           const body = bodyOf(ctx, ["viewDigest"]), digest = viewDigestOf(body);
@@ -153,7 +153,7 @@ export function studioReviewRoutes(rt: StudioRuntime): StudioRouteModule {
           if (hook === undefined || currentVersion === null || !("media" in rt)) throw new HttpError(409, "nothing_to_show");
           if (access.viewer.kind === "member" && view.made.kind !== "player") throw new HttpError(404, "not_found");
           const versions = currentVersion > 1 ? [currentVersion - 1, currentVersion] : [currentVersion];
-          const candidates = await Promise.all(versions.map((version) => hook(rt, access.address, version)));
+          const candidates = await Promise.all(versions.map((version) => hook(rt, access.address, version, stageId)));
           for (const [index, source] of candidates.entries()) {
             if (source !== null && (source.productionId !== access.address.productionId || source.stageId !== stageId || source.version !== versions[index])) throw new HttpError(409, "nothing_to_show");
           }
@@ -173,7 +173,7 @@ export function studioReviewRoutes(rt: StudioRuntime): StudioRouteModule {
     {
       method: "GET", path: "/api/studio/productions/:id/stages/:stageId/review-media/:recordId",
       handle: async (ctx) => {
-        const session = await requireBrowserSession(ctx);
+        const session = await requireBrowserSession(ctx, { members: true });
         await guarded(async () => {
           const stageId = stageOf(ctx), id = ctx.params["recordId"] ?? "";
           if (!MEDIA_ID.test(id)) throw new HttpError(404, "not_found");

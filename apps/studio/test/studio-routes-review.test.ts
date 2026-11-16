@@ -22,6 +22,7 @@ import { readStageNotesHead, studioStageNoteAnswerPath, studioStageNotePath, stu
 import { readStudioStageCallView, readStudioStageView, type StudioStageViewOptions } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
 import { STUDIO_STAGE_MODULES } from "../../../packages/pipeline/src/hosted/studio/stages/index.ts";
 import { studioRuntimeOf } from "../server/app.ts";
+import { listAgentGrants } from "../server/oauth.ts";
 import { studioReviewRoutes } from "../server/routes/review.ts";
 import { signIn, withServer, type SignedIn } from "./agent-support.ts";
 import { loopbackRequest, testDeps, type LoopbackResponse } from "./support.ts";
@@ -181,6 +182,7 @@ describe("review routes", () => {
     await w.addNote("storyboard", "note_approver", APPROVER, "Approver note");
     await w.addNote("screening", "note_screening", SCREENER, "Screening note");
     await withServer(w.deps, [studioReviewRoutes(w.rt)], async (port) => {
+      const ownerAgentGrants = (accountId: string) => listAgentGrants({ db: w.db }, accountId);
       const notesPath = `/api/studio/productions/${w.productionId}/notes-calls`;
       const screen = await request(port, "GET", notesPath, screener.session);
       expect(screen.status).toBe(200);
@@ -188,11 +190,11 @@ describe("review routes", () => {
       expect(rows.map((item) => item.stage.id)).toEqual(["screening"]);
       expect(rows[0]?.note?.body).toBe("Screening note");
       for (const person of [screener, approver]) expectError(await request(port, "GET", `/api/studio/productions/${w.productionId}/history`, person.session), 404, "not_found");
-      const delegateView = await readScopedStudioStageView(w.rt, delegate.access, "brief", options);
+      const delegateView = await readScopedStudioStageView(w.rt, delegate.access, "brief", options, ownerAgentGrants);
       const delegateAnswer = await request(port, "POST", `${baseOf(w.productionId)}/notes/note_delegate/answer`, delegate.session,
         { viewDigest: delegateView.viewDigest, body: "Handled." });
       expect(delegateAnswer.status).toBe(200);
-      const approvalView = await readScopedStudioStageView(w.rt, approver.access, "storyboard", options);
+      const approvalView = await readScopedStudioStageView(w.rt, approver.access, "storyboard", options, ownerAgentGrants);
       expectError(await request(port, "POST", `${baseOf(w.productionId, "storyboard")}/notes/note_other/answer`, approver.session,
         { viewDigest: approvalView.viewDigest, body: "No authority." }), 403, "not_allowed");
       expect((await request(port, "POST", `${baseOf(w.productionId, "storyboard")}/notes/note_approver/answer`, approver.session,
@@ -202,6 +204,68 @@ describe("review routes", () => {
       const stranger = await signIn(w.deps, OUTSIDER);
       expectError(await request(port, "GET", notesPath, stranger), 404, "not_found");
     });
+  });
+
+  test("a member's stage and review routes use the production owner's agent grants", async () => {
+    const w = await world();
+    const approver = await w.member(APPROVER, "approver");
+    const delegate = await w.member(DELEGATE, "delegate");
+    await w.addNote("shot-review", "note_owner_grant", APPROVER, "Please check.");
+    await w.db.transaction(async (tx) => {
+      for (const [accountId, clientId] of [[OWNER, "owner-client"], [APPROVER, "member-client"], [DELEGATE, "delegate-client"]] as const) {
+        const grantId = `grant-${clientId}`;
+        tx.create(`studioAccountAgentGrants/${accountId}`, { format: "studio-agent-grant-index-v1", grantIds: [grantId] });
+        tx.create(`studioAgentGrants/${grantId}`, { format: "studio-agent-grant-v1", grantId, clientId, clientName: clientId,
+          accountId, scope: "studio:work", createdAt: NOW, revokedAt: null });
+      }
+    });
+    const modules = STUDIO_STAGE_MODULES as { "shot-review": (typeof STUDIO_STAGE_MODULES)["shot-review"] };
+    const previous = modules["shot-review"];
+    const decision = STUDIO_STAGE_MODULES.storyboard.decision;
+    if (decision === undefined) throw new Error("missing decision fixture");
+    const seen: string[][] = [];
+    modules["shot-review"] = { ...previous, decision: { ...decision, id: "escalation",
+      async view(_rt, _address, _person, reads) {
+        const clients = reads.agentGrants.map((grant) => grant.clientId);
+        seen.push(clients);
+        const ownerConnected = clients.includes("owner-client");
+        return { ready: true, why: null, viewDigest: studioDigest({ ownerConnected }),
+          current: ownerConnected ? { outcome: "accepted", by: "Owner", at: new Date(NOW).toISOString() } : null };
+      },
+    } };
+    try {
+      const wrongOwner = await readScopedStudioStageView(w.rt, approver.access, "shot-review", options,
+        () => listAgentGrants({ db: w.db }, APPROVER));
+      expect(wrongOwner.status.word).toBe("Not started");
+      expect(seen.some((clients) => clients.includes("member-client"))).toBe(true);
+      seen.length = 0;
+      await withServer(w.deps, [studioReviewRoutes(w.rt)], async (port) => {
+        const base = baseOf(w.productionId, "shot-review");
+        const stage = await request(port, "GET", base, approver.session);
+        expect(stage.status).toBe(200);
+        const view = JSON.parse(stage.body) as { status: { word: string }; viewDigest: string };
+        expect(view.status.word).toBe("Accepted");
+        expect(seen.length).toBeGreaterThan(0);
+        expect(seen.every((clients) => clients.includes("owner-client") && !clients.includes("member-client"))).toBe(true);
+        seen.length = 0;
+        const notes = await request(port, "GET", `/api/studio/productions/${w.productionId}/notes-calls`, approver.session);
+        expect(notes.status).toBe(200);
+        expect(JSON.parse(notes.body).items.some((item: { note?: { id: string } }) => item.note?.id === "note_owner_grant")).toBe(true);
+        expect(seen.some((clients) => clients.includes("owner-client"))).toBe(true);
+        const answer = await request(port, "POST", `${base}/notes/note_owner_grant/answer`, approver.session,
+          { viewDigest: view.viewDigest, body: "Handled." });
+        expect(answer.status).toBe(200);
+        expect(JSON.parse(answer.body)).toEqual({ noteId: "note_owner_grant" });
+        expect(seen.every((clients) => clients.includes("owner-client") && !clients.includes("member-client"))).toBe(true);
+        seen.length = 0;
+        const history = await request(port, "GET", `/api/studio/productions/${w.productionId}/history`, delegate.session);
+        expect(history.status).toBe(200);
+        expect(seen.length).toBeGreaterThan(0);
+        expect(seen.every((clients) => clients.includes("owner-client") && !clients.includes("delegate-client"))).toBe(true);
+      });
+    } finally {
+      modules["shot-review"] = previous;
+    }
   });
 
   test("the answer and withdrawal transactions recheck revocation and only the author can withdraw", async () => {
@@ -272,7 +336,7 @@ describe("review routes", () => {
         store: createStudioMediaStore({ db: w.db, bucket: "route-fixture", driver: new MemoryGcsStorageDriver(), cacheDir: dir,
           probe: async () => ({ durationSeconds: 6 }) }),
         tool: null, jobs: { async start(target: { readonly id: string }) { starts.push(target.id); return true; } },
-        signer: { async sign() { throw new Error("No provider request in this test"); } }, async notify() {},
+        async notify() {},
       };
       const rt = { ...w.rt, media };
       await withServer(w.deps, [studioReviewRoutes(rt)], async (port) => {
@@ -294,7 +358,7 @@ describe("review routes", () => {
         Object.defineProperty(STUDIO_STAGE_MODULES.brief, "made", {
           configurable: true, value: async () => ({
             kind: "player", madeBy: { maker: { kind: "system", label: "Studio" }, at: new Date(NOW).toISOString() },
-            player: { current: 2, focus: "review", range: null, timelines: [] }, blocks: [],
+            player: { stageId: "brief", title: "Brief", emphasize: [], shotDetails: false, pins: [], state: "missing", line: "", records: [], current: 2, focus: "review", range: null, timelines: [] }, blocks: [],
           }),
         });
         const playerView = await readStudioStageView(rt, w.address, PERSON, "brief", options);

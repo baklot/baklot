@@ -4,11 +4,10 @@ import type { StudioRuntime } from "../../../../packages/pipeline/src/hosted/stu
 import { inviteToStudioProduction, listStudioInvitations, StudioInvitationRefused, withdrawStudioInvitation } from "../../../../packages/pipeline/src/hosted/studio/invitations.ts";
 import { readStudioTitle } from "../../../../packages/pipeline/src/hosted/studio/views.ts";
 import { HttpError, type StudioContext, type StudioRouteModule } from "../http.ts";
-import { accountPath, digestOf, resolveAccount, type StudioAccountRecord } from "../identity.ts";
+import { digestOf, resolveAccount } from "../identity.ts";
 import { invitationMail } from "../invitation-mail.ts";
 import { createResendSender, ResendRefusal } from "../mail.ts";
 import { requireBrowserSession, requireSignedInWrite } from "../session.ts";
-import { studioStandingOf } from "../standing.ts";
 
 const PRODUCTION_ID = /^[A-Za-z0-9_-]{1,100}$/;
 const INVITATION_ID = /^inv_[A-Za-z0-9_-]{1,128}$/;
@@ -27,8 +26,8 @@ async function guarded<T>(action: () => Promise<T>): Promise<T> {
   }
 }
 
-async function ownerAccess(rt: StudioRuntime, ctx: StudioContext, accountId: string, email: string): Promise<StudioAccess> {
-  if (studioStandingOf(ctx.deps.config, email) !== "owner") throw new HttpError(403, "not_an_owner");
+async function ownerAccess(rt: StudioRuntime, ctx: StudioContext, accountId: string, email: string, standing: "owner" | "member"): Promise<StudioAccess> {
+  if (standing !== "owner") throw new HttpError(403, "not_an_owner");
   const productionId = ctx.params["id"] ?? "";
   if (!PRODUCTION_ID.test(productionId)) throw new HttpError(404, "not_found");
   const access = await studioAccessOf(rt.db, { accountId, email }, productionId);
@@ -70,7 +69,7 @@ export function studioInvitationRoutes(rt: StudioRuntime): StudioRouteModule {
       handle: async (ctx) => {
         const session = await requireSignedInWrite(ctx);
         await guarded(async () => {
-          const access = await ownerAccess(rt, ctx, session.accountId, session.email);
+          const access = await ownerAccess(rt, ctx, session.accountId, session.email, session.standing);
           const body = objectBody(ctx, ["email", "role"]);
           const email = body["email"];
           if (typeof email !== "string") throw new HttpError(400, "invalid_email");
@@ -80,7 +79,7 @@ export function studioInvitationRoutes(rt: StudioRuntime): StudioRouteModule {
           const invitation = await inviteToStudioProduction(rt, access.address, {
             owner: access.person, email, role, mintAccount: (value) => resolveAccount(rt.db, value, ctx.deps.clock.now()),
           });
-          await sendInvitation(ctx, invitation.email, access.ownerEmail, title, invitation.role, access.address.productionId);
+          void sendInvitation(ctx, invitation.email, access.ownerEmail, title, invitation.role, access.address.productionId);
           ctx.json(200, { invitationId: invitation.id });
         });
       },
@@ -89,10 +88,8 @@ export function studioInvitationRoutes(rt: StudioRuntime): StudioRouteModule {
       method: "GET", path: "/api/studio/productions/:id/invitations",
       handle: async (ctx) => {
         const session = await requireBrowserSession(ctx);
-        const account = await ctx.deps.db.get<StudioAccountRecord>(accountPath(session.accountId));
-        if (account === null) throw new HttpError(401, "unauthenticated");
         await guarded(async () => {
-          const access = await ownerAccess(rt, ctx, session.accountId, account.email);
+          const access = await ownerAccess(rt, ctx, session.accountId, session.email, session.standing);
           const invitations = await listStudioInvitations(rt.db, access.address);
           ctx.json(200, { items: invitations.map(({ id, email, role, createdAt, withdrawn }) => ({ id, email, role, createdAt, withdrawn })) });
         });
@@ -103,7 +100,7 @@ export function studioInvitationRoutes(rt: StudioRuntime): StudioRouteModule {
       handle: async (ctx) => {
         const session = await requireSignedInWrite(ctx);
         await guarded(async () => {
-          const access = await ownerAccess(rt, ctx, session.accountId, session.email);
+          const access = await ownerAccess(rt, ctx, session.accountId, session.email, session.standing);
           const invitationId = ctx.params["invitationId"] ?? "";
           if (!INVITATION_ID.test(invitationId)) throw new HttpError(404, "not_found");
           objectBody(ctx, []);

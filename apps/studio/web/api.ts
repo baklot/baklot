@@ -7,8 +7,6 @@ export type {
   StudioPlayerSource, StudioProductionFrameView, StudioSpendView, StudioStageCall, StudioStageChange, StudioStageCost, StudioStageFile,
   StudioStageMade, StudioStageMeasurement, StudioStageNote, StudioStageRead, StudioStageStatus, StudioStageVersion, StudioStageView,
 } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
-/** L-F's player source (review-media.ts). Wiring replaces: stage-view.ts then re-exports this type as StudioPlayerSource and this alias goes. */
-export type { StudioPlayerSource as StudioReviewPlayerSource } from "../../../packages/pipeline/src/hosted/studio/review-media.ts";
 
 /** The session the server reports to the page. `csrfToken` is the value of the x-csrf-token header on every write (L69). */
 export interface SessionView {

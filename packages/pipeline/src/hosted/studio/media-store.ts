@@ -30,15 +30,12 @@ export interface StudioStoredMedia {
    * The review media engine measures a legacy timed record when it makes the review copy. */
   readonly durationSeconds: number | null;
 }
-export interface StudioArtifactSigner {
-  sign(owner: StudioMediaOwner, digest: string, seconds: number): Promise<string>;
-}
 /** An optional transactional fence for each record or grant written by a media put. */
 export type StudioMediaWriteGuard = ArtifactWriteGuard;
 export interface StudioMediaStore {
   put(owner: StudioMediaOwner, bytes: Uint8Array, mediaType: string, guard?: StudioMediaWriteGuard): Promise<StudioStoredMedia>;
   stat(address: StudioAddress, digest: string): Promise<StudioStoredMedia | null>;
-  readRange(address: StudioAddress, digest: string, range: { readonly start: number; readonly end: number }): Promise<Uint8Array | null>;
+  readRange(address: StudioAddress, digest: string, range: { readonly start: number; readonly end: number }, signal?: AbortSignal): Promise<Uint8Array | null>;
   artifactStore(owner: StudioMediaOwner, guard?: StudioMediaWriteGuard): ArtifactStore;
 }
 
@@ -61,6 +58,13 @@ const VERIFIED_LIMIT = 64;
 const VERIFY_CHUNK_BYTES = 1024 * 1024;
 const driverIds = new WeakMap<GcsStorageDriver, number>();
 const verified = new Map<string, true>();
+interface GenerationVerification {
+  readonly controller: AbortController;
+  users: number;
+  promise: Promise<boolean>;
+}
+const verifying = new Map<string, GenerationVerification>();
+const ABORTED = Symbol("media-request-aborted");
 let nextDriverId = 0;
 
 async function storageCall<T>(run: () => Promise<T>): Promise<T> {
@@ -113,32 +117,73 @@ function validOwnedMedia(record: OwnedMedia | null, digest: string): record is O
     : record.durationSeconds === null;
 }
 
-/** Verifies the entire object in bounded reads pinned to the same generation. */
-async function verifyGeneration(driver: GcsStorageDriver, bucket: string, digest: string, bytes: number, generation: number): Promise<boolean> {
+/** Each subscriber can leave without canceling work still needed by another subscriber. */
+async function untilAborted<T>(work: Promise<T>, signal?: AbortSignal): Promise<T | typeof ABORTED> {
+  if (signal === undefined) return work;
+  const { promise, resolve, reject } = Promise.withResolvers<T | typeof ABORTED>();
+  const onAbort = () => resolve(ABORTED);
+  signal.addEventListener("abort", onAbort, { once: true });
+  if (signal.aborted) onAbort();
+  work.then(resolve, reject);
+  try { return await promise; }
+  finally { signal.removeEventListener("abort", onAbort); }
+}
+
+/** One generation has one verification pass, canceled when its last subscriber leaves. */
+async function verifyGeneration(driver: GcsStorageDriver, bucket: string, digest: string, bytes: number, generation: number, signal?: AbortSignal): Promise<boolean> {
   const key = verificationKey(driver, bucket, digest, generation);
-  if (verified.has(key)) {
-    verified.delete(key);
-    verified.set(key, true);
-    return true;
-  }
-  const hash = createHash("sha256");
-  const path = objectPath(digest);
-  for (let start = 0; start < bytes; start += VERIFY_CHUNK_BYTES) {
-    const end = Math.min(start + VERIFY_CHUNK_BYTES, bytes) - 1;
-    const part = await driver.downloadRange(bucket, path, { start, end }, generation);
-    if (part === null || part.byteLength !== end - start + 1) {
+  while (!signal?.aborted) {
+    if (verified.has(key)) {
       verified.delete(key);
-      return false;
+      verified.set(key, true);
+      return true;
     }
-    hash.update(part);
+    let flight = verifying.get(key);
+    if (flight?.controller.signal.aborted) {
+      if (await untilAborted(flight.promise, signal) === ABORTED) return false;
+      continue;
+    }
+    if (flight === undefined) {
+      const controller = new AbortController();
+      const created: GenerationVerification = { controller, users: 0, promise: Promise.resolve(false) };
+      created.promise = (async () => {
+        const hash = createHash("sha256");
+        const path = objectPath(digest);
+        for (let start = 0; start < bytes; start += VERIFY_CHUNK_BYTES) {
+          if (controller.signal.aborted) return false;
+          const end = Math.min(start + VERIFY_CHUNK_BYTES, bytes) - 1;
+          let part: Uint8Array | null;
+          try { part = await driver.downloadRange(bucket, path, { start, end }, generation, controller.signal); }
+          catch (error) { if (controller.signal.aborted) return false; throw error; }
+          if (controller.signal.aborted) return false;
+          if (part === null || part.byteLength !== end - start + 1) {
+            verified.delete(key);
+            return false;
+          }
+          hash.update(part);
+        }
+        if (controller.signal.aborted) return false;
+        if (`sha256:${hash.digest("hex")}` !== digest) {
+          verified.delete(key);
+          return false;
+        }
+        verified.set(key, true);
+        if (verified.size > VERIFIED_LIMIT) verified.delete(verified.keys().next().value!);
+        return true;
+      })().finally(() => { if (verifying.get(key) === created) verifying.delete(key); });
+      verifying.set(key, created);
+      flight = created;
+    }
+    flight.users++;
+    try {
+      const result = await untilAborted(flight.promise, signal);
+      return result !== ABORTED && result;
+    } finally {
+      flight.users--;
+      if (flight.users === 0 && verifying.get(key) === flight) flight.controller.abort();
+    }
   }
-  if (`sha256:${hash.digest("hex")}` !== digest) {
-    verified.delete(key);
-    return false;
-  }
-  verified.set(key, true);
-  if (verified.size > VERIFIED_LIMIT) verified.delete(verified.keys().next().value!);
-  return true;
+  return false;
 }
 
 export function createStudioMediaStore(input: {
@@ -230,20 +275,22 @@ export function createStudioMediaStore(input: {
       return media;
     },
     stat,
-    async readRange(address, digest, range) {
-      if (!Number.isSafeInteger(range.start) || !Number.isSafeInteger(range.end) || range.start < 0 || range.end < range.start) return null;
-      const record = await stat(address, digest);
-      if (!record || range.start >= record.bytes) return null;
+    async readRange(address, digest, range, signal) {
+      if (signal?.aborted || !Number.isSafeInteger(range.start) || !Number.isSafeInteger(range.end) || range.start < 0 || range.end < range.start) return null;
+      const record = await untilAborted(stat(address, digest), signal);
+      if (record === ABORTED || !record || range.start >= record.bytes) return null;
       const path = objectPath(digest);
-      const object = await storageCall(() => driver.stat(bucket, path));
+      const object = await untilAborted(storageCall(() => driver.stat(bucket, path)), signal);
+      if (object === ABORTED) return null;
       if (!object || object.size !== record.bytes || !Number.isSafeInteger(object.generation) || object.generation < 1) {
         forgetVerifiedObject(driver, bucket, digest);
         return null;
       }
       const key = verificationKey(driver, bucket, digest, object.generation);
-      if (!await storageCall(() => verifyGeneration(driver, bucket, digest, record.bytes, object.generation))) return null;
+      if (!await storageCall(() => verifyGeneration(driver, bucket, digest, record.bytes, object.generation, signal)) || signal?.aborted) return null;
       const end = Math.min(range.end, record.bytes - 1);
-      const bytes = await storageCall(() => driver.downloadRange(bucket, path, { start: range.start, end }, object.generation));
+      const bytes = await untilAborted(storageCall(() => driver.downloadRange(bucket, path, { start: range.start, end }, object.generation, signal)), signal);
+      if (bytes === ABORTED || signal?.aborted) return null;
       if (bytes === null || bytes.byteLength !== end - range.start + 1) {
         verified.delete(key);
         return null;

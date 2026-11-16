@@ -20,6 +20,9 @@ import {
   type StageId, type StageLink, type StudioHomeView, type StudioMediaRef, type StudioProductionFrameView,
   type StudioStageCall, type StudioStageMade, type StudioStageNote, type StudioBlock, type StudioStageView, type StudioStageViewOptions,
 } from "./stage-view.ts";
+import type { StudioReads } from "./views.ts";
+
+export type StudioOwnerAgentGrants = (ownerAccountId: string) => Promise<StudioReads["agentGrants"]>;
 
 const APPROVER_STAGES: readonly StageId[] = ["storyboard", "sources", "shot-review", "cut-review", "release"];
 const SCREENER_STAGES: readonly StageId[] = ["screening"];
@@ -567,8 +570,12 @@ async function scopedFrame(rt: StudioRuntime, access: StudioAccess, options: Stu
 }
 
 export async function readScopedStudioFrame(rt: StudioRuntime, access: StudioAccess,
-  options: StudioStageViewOptions): Promise<StudioProductionFrameView | StudioMemberFrameView> {
-  if (access.viewer.kind === "member") return scopedFrame(rt, access, options);
+  options: StudioStageViewOptions, ownerAgentGrants: StudioOwnerAgentGrants): Promise<StudioProductionFrameView | StudioMemberFrameView> {
+  if (access.viewer.kind === "member") {
+    await checkAccess(rt, access);
+    const agentGrants = await ownerAgentGrants(access.address.accountId);
+    return scopedFrame(rt, access, { ...options, reads: { ...options.reads, agentGrants } });
+  }
   await checkAccess(rt, access);
   const frame = await readStudioProductionFrame(rt, access.address, access.person, options);
   await checkAccess(rt, access);
@@ -582,35 +589,50 @@ export interface StudioScopedHomeView {
 
 export async function readScopedStudioHome(rt: StudioRuntime,
   session: { readonly accountId: string; readonly email: string; readonly standing: "owner" | "member" },
-  options: StudioStageViewOptions): Promise<StudioScopedHomeView> {
+  options: StudioStageViewOptions, ownerAgentGrants: StudioOwnerAgentGrants): Promise<StudioScopedHomeView> {
   const own = session.standing === "owner"
     ? (await readStudioHomeView(rt, session.accountId, { kind: "person", accountId: session.accountId }, options)).items : [];
-  const shared: StudioMemberHomeItem[] = [];
+  const shared: { readonly access: StudioAccess; readonly item: StudioMemberHomeItem }[] = [];
   for (const entry of await studioMemberProductions(rt.db, session.accountId)) {
     try {
       const access = await studioAccessOf(rt.db, session, entry.productionId);
       if (access.viewer.kind !== "member" || access.address.accountId !== entry.ownerAccountId) continue;
+      const agentGrants = await ownerAgentGrants(access.address.accountId);
       const source = await loadStageBindingSource(rt.db, access.address, options.reads.release);
-      const frame = await scopedFrame(rt, access, options);
+      const frame = await scopedFrame(rt, access, { ...options, reads: { ...options.reads, agentGrants } });
       const content = source.snapshots.find((artifact) => artifact.artifactId === "brief")?.content ?? null;
       const brief = content === null ? null : validateBrief(content);
       if (brief !== null && !brief.valid) throw new StateValueIntegrityError("the production brief is invalid");
       const waiting = frame.phases.flatMap((phase) => phase.stages).find((stage) => stage.id === frame.waiting);
       if (waiting === undefined) continue;
       await finishScopedRead(rt, access, source.source, new Map());
-      shared.push({ productionId: frame.productionId, title: frame.title, form: brief?.value.form ?? null,
+      shared.push({ access, item: { productionId: frame.productionId, title: frame.title, form: brief?.value.form ?? null,
         formWord: brief === null ? "" : loadStudioStageRegistry().frame.formWords[brief.value.form],
-        scope: frame.scope, waiting: { id: waiting.id, label: waiting.label, stamp: waiting.stamp, word: waiting.word } });
+        scope: frame.scope, waiting: { id: waiting.id, label: waiting.label, stamp: waiting.stamp, word: waiting.word } } });
     } catch (error) {
       if (!(error instanceof StudioAccessRefused)) throw error;
     }
   }
-  return scopeStudioHome(session.standing === "owner", own, shared);
+  const authorized = await rt.db.transaction(async (tx) => {
+    const items: StudioMemberHomeItem[] = [];
+    for (const { access, item } of shared) {
+      try {
+        await assertStudioAccessCurrent(tx, access);
+        items.push(item);
+      } catch (error) {
+        if (!(error instanceof StudioAccessRefused)) throw error;
+      }
+    }
+    return items;
+  });
+  return scopeStudioHome(session.standing === "owner", own, authorized);
 }
 
 async function memberStage(rt: StudioRuntime, access: StudioAccess & { readonly viewer: Extract<StudioViewer, { kind: "member" }> },
-  stageId: StageId, options: StudioStageViewOptions): Promise<{ readonly view: StudioMemberStageView; readonly handlerDigest: string | null }> {
+  stageId: StageId, personOptions: StudioStageViewOptions, ownerAgentGrants: StudioOwnerAgentGrants): Promise<{ readonly view: StudioMemberStageView; readonly handlerDigest: string | null }> {
   await checkAccess(rt, access);
+  const agentGrants = await ownerAgentGrants(access.address.accountId);
+  const options = { ...personOptions, reads: { ...personOptions.reads, agentGrants } };
   const address = access.address;
   const registry = loadStudioStageRegistry();
   const definition = registry.byId[stageId];
@@ -706,8 +728,8 @@ async function memberStage(rt: StudioRuntime, access: StudioAccess & { readonly 
 }
 
 export async function readScopedStudioStageView(rt: StudioRuntime, access: StudioAccess, stageId: StageId,
-  options: StudioStageViewOptions): Promise<StudioStageView | StudioMemberStageView> {
-  if (access.viewer.kind === "member") return (await memberStage(rt, access as StudioAccess & { viewer: Extract<StudioViewer, { kind: "member" }> }, stageId, options)).view;
+  options: StudioStageViewOptions, ownerAgentGrants: StudioOwnerAgentGrants): Promise<StudioStageView | StudioMemberStageView> {
+  if (access.viewer.kind === "member") return (await memberStage(rt, access as StudioAccess & { viewer: Extract<StudioViewer, { kind: "member" }> }, stageId, options, ownerAgentGrants)).view;
   await checkAccess(rt, access);
   const view = await readStudioStageView(rt, access.address, access.person, stageId, options);
   await checkAccess(rt, access);
@@ -716,9 +738,9 @@ export async function readScopedStudioStageView(rt: StudioRuntime, access: Studi
 
 /** Rebuilds the same member view as GET; only its freshly checked handler digest may be forwarded. */
 export async function assertStudioMemberDecisionCurrent(rt: StudioRuntime, access: StudioAccess, stageId: StageId,
-  presentedDigest: string, options: StudioStageViewOptions): Promise<string> {
+  presentedDigest: string, options: StudioStageViewOptions, ownerAgentGrants: StudioOwnerAgentGrants): Promise<string> {
   if (access.viewer.kind !== "member") throw new StudioAccessRefused();
-  const result = await memberStage(rt, access as StudioAccess & { viewer: Extract<StudioViewer, { kind: "member" }> }, stageId, options);
+  const result = await memberStage(rt, access as StudioAccess & { viewer: Extract<StudioViewer, { kind: "member" }> }, stageId, options, ownerAgentGrants);
   if (result.view.viewDigest !== presentedDigest) throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
   if (result.handlerDigest === null) throw new StudioStageCallRefused("not_eligible", "this stage has no decision handler");
   return result.handlerDigest;

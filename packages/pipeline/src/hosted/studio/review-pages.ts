@@ -6,7 +6,7 @@ import { assertStudioAccessCurrent, StudioAccessRefused, type StudioAccess } fro
 import { studioArtifactPointerPath, studioDigest, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import type { StudioReader } from "./controller-core.ts";
 import { loadStudioReviewState, type StudioReviewState } from "./review.ts";
-import { readScopedStudioStageView, studioVisibleStages } from "./scope.ts";
+import { readScopedStudioStageView, studioVisibleStages, type StudioOwnerAgentGrants } from "./scope.ts";
 import {
   readStageCalls, readStageCallsHead, readStageNotes, readStageNotesHead, readStageSourceFence,
   stageCallFence, studioStageNoteAnswerPath, studioStageNotesHeadPath, studioStageNoteWithdrawalPath,
@@ -121,7 +121,7 @@ async function actorWords(reader: StudioReader, access: StudioAccess, actor: Pri
 }
 
 export async function readStudioNotesCalls(rt: StudioRuntime, access: StudioAccess, reads: StudioReads,
-  timeZone = "UTC"): Promise<StudioNotesCallsView> {
+  ownerAgentGrants: StudioOwnerAgentGrants, timeZone = "UTC"): Promise<StudioNotesCallsView> {
   const registry = loadStudioStageRegistry();
   const snapshot = await rt.db.transaction(async (tx) => {
     await assertStudioAccessCurrent(tx, access);
@@ -142,7 +142,7 @@ export async function readStudioNotesCalls(rt: StudioRuntime, access: StudioAcce
   for (const record of snapshot.records) {
     const stage = { id: record.stage.id, label: record.stage.label };
     if (record.notes.length > 0) {
-      const view = await readScopedStudioStageView(rt, access, stage.id, options);
+      const view = await readScopedStudioStageView(rt, access, stage.id, options, ownerAgentGrants);
       for (const note of view.notes) {
         if (!record.notes.some((stored) => stored.note.id === note.id && stored.note.createdAt === note.createdAt)) throw new StudioReviewRefused("view_changed");
         items.push({ kind: "note", at: note.createdAt, stage, note });
@@ -179,7 +179,7 @@ export async function readStudioNotesCalls(rt: StudioRuntime, access: StudioAcce
 }
 
 export async function readStudioHistory(rt: StudioRuntime, access: StudioAccess, reads: StudioReads,
-  timeZone = "UTC"): Promise<StudioHistoryView> {
+  ownerAgentGrants: StudioOwnerAgentGrants, timeZone = "UTC"): Promise<StudioHistoryView> {
   if (access.viewer.kind === "member" && access.viewer.role !== "delegate") throw new StudioAccessRefused();
   await rt.db.transaction((tx) => assertStudioAccessCurrent(tx, access));
   const options: StudioStageViewOptions = { reads, hasPasskey: true, timeZone };
@@ -188,7 +188,7 @@ export async function readStudioHistory(rt: StudioRuntime, access: StudioAccess,
     if (stage.artifacts.primary === null) continue;
     const pointer = await rt.db.get(studioArtifactPointerPath(access.address.accountId, access.address.productionId, stage.artifacts.primary));
     if (pointer === null) continue;
-    const view = await readScopedStudioStageView(rt, access, stage.id, options);
+    const view = await readScopedStudioStageView(rt, access, stage.id, options, ownerAgentGrants);
     if (view.versions.length === 0) continue;
     groups.push({ stage: { id: stage.id, label: stage.label }, versions: view.versions.map((version) => ({
       version: version.version, date: version.when, summary: version.summary, by: version.by,

@@ -6,6 +6,7 @@
  * events, never its buttons (6.4). It writes geometry only through the CSSOM.
  */
 
+import { studioAnchorLabel } from "../../../../packages/core/src/studio/review-anchor.ts";
 import { h, replaceChildren } from "../dom.ts";
 import { NOTE_REQUIRED } from "../refusals.ts";
 import { programOf, type PlayerClip, type PlayerItem, type PlayerMarker, type PlayerProgram, type PlayerTimelineModel, type PlayerTrack, type PlayerWindow } from "./otio.ts";
@@ -1116,9 +1117,9 @@ export function createPlayer(host: HTMLElement, options: PlayerOptions): Player 
       duration: Math.max(1, r.end - r.start),
       rate: model().rate,
       track: onTrack,
-      trackLabel: onTrack === null ? null : (trackById(onTrack)?.label ?? onTrack).slice(0, 200),
+      trackLabel: onTrack === null ? null : studioAnchorLabel(trackById(onTrack)?.label ?? onTrack),
       item,
-      itemLabel: item === null ? null : (findItem(onTrack, item)?.short ?? item).slice(0, 200),
+      itemLabel: item === null ? null : studioAnchorLabel(findItem(onTrack, item)?.short ?? item),
     };
   }
   function selectionWords(sel: Selection): string {
@@ -1469,8 +1470,8 @@ export function createPlayer(host: HTMLElement, options: PlayerOptions): Player 
   /** A key that finds the same control after the timeline is drawn again, so focus stays where it was. */
   function keyOf(node: Element): string | null {
     const what = node.getAttribute("data-player");
-    if (what === null) return node.classList.contains("player-track") ? `track-group|${node.getAttribute("data-track") ?? ""}` : null;
-    return [what, node.getAttribute("data-track"), node.getAttribute("data-item"), node.getAttribute("data-note"), node.getAttribute("data-join"), node.getAttribute("data-marker"), node.getAttribute("data-start")].join("|");
+    if (what === null) return node.classList.contains("player-track") ? JSON.stringify(["track-group", node.getAttribute("data-track")]) : null;
+    return JSON.stringify(["control", what, node.getAttribute("data-track"), node.getAttribute("data-item"), node.getAttribute("data-note"), node.getAttribute("data-join"), node.getAttribute("data-marker"), node.getAttribute("data-start")]);
   }
   function drawTimeline(): void {
     const active = document.activeElement;

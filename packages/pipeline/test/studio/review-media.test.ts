@@ -76,7 +76,7 @@ describe("studio review media engine", () => {
     };
     const rt: StudioReviewRuntime = {
       db, clock: () => now, leaseMs: 30_000, maxClockSkewMs: 1000, isProven: () => false, interpreter: null,
-      media: { store, tool, jobs: { async start(target) { starts.push(target.id); return true; } }, signer: { async sign() { throw new Error("No provider request in this test"); } }, async notify() {} },
+      media: { store, tool, jobs: { async start(target) { starts.push(target.id); return true; } }, async notify() {} },
     };
     const source = { ...fixture(), programs: [{ key: "DEFAULT_MEDIA" as const, digest: program.digest, mediaType: "video/mp4" }] };
     return { db, store, program, starts, calls, rt, source, setTime(value: number) { now = value; }, setHook(value: typeof hook) { hook = value; } };
