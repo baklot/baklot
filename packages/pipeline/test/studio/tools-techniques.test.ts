@@ -1,0 +1,131 @@
+import { describe, expect, test } from "bun:test";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import type { StudioTechnique } from "../../../core/src/studio/technique.ts";
+import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
+import { loadStudioToolRegistry, readStudioToolRegistry } from "../../src/hosted/studio/tools.ts";
+import { buildStudioTechniqueRegistry, loadStudioTechniqueRegistry, selectTechnique, studioGuaranteeStatus, type StudioTechniqueAvailability, type StudioTechniqueJob } from "../../src/hosted/studio/techniques.ts";
+import { readStudioTechniqueRun, runTechnique } from "../../src/hosted/studio/technique-runner.ts";
+import { ADDRESS, runtimeOver } from "./fixtures/change-harness.ts";
+
+const root = fileURLToPath(new URL("../../../../contracts/studio/", import.meta.url));
+const read = (path: string): unknown => JSON.parse(readFileSync(join(root, path), "utf8")) as unknown;
+const tools = loadStudioToolRegistry();
+const guarantees = read("guarantees.json");
+const roles = new Set(["brand", "editor"]);
+const availability: StudioTechniqueAvailability = { toolAvailable: () => true, modelPrice: async () => ({ kind: "priced", totalMicros: 0 }) };
+function technique(id: string, kind: "tools_only" | "with_model", extra = false): StudioTechnique {
+  return {
+    schemaVersion: 1, id, name: id, sentence: id, kind,
+    steps: kind === "tools_only"
+      ? [{ does: "Read the streams", tool: "ffprobe", command: "streams", operationClass: null, person: false }]
+      : [{ does: "Make a change", tool: null, command: null, operationClass: "still-edit", person: false }],
+    guarantees: [
+      { id: "operation-exact", checkedBy: { kind: "instrument", id: "technique-operation-exact" } },
+      ...(extra ? [{ id: "edit-stays-in-place" as const, checkedBy: { kind: "instrument" as const, id: "technique-edit-stays-in-place" } }] : []),
+    ],
+    inputs: [], stages: ["cut"], neverFor: [], owner: "l-agents", implementation: { module: `techniques/${id}.ts`, export: "run" },
+  };
+}
+const toolTechnique = technique("z-tools", "tools_only");
+const modelTechnique = technique("a-model", "with_model", true);
+const registry = () => buildStudioTechniqueRegistry([modelTechnique, toolTechnique], guarantees, tools, roles);
+const job: StudioTechniqueJob = { stage: "cut", commercial: true, requirements: [{ guarantee: "operation-exact", from: { kind: "stage" } }] };
+
+describe("tool and technique registries", () => {
+  test("loads the shipped records once and keeps unbuilt instruments pending", () => {
+    expect(loadStudioToolRegistry()).toBe(tools);
+    expect(loadStudioTechniqueRegistry()).toBe(loadStudioTechniqueRegistry());
+    for (const id of ["mechanical-fix", "edit-by-note", "turntable", "stage-real-product", "composite-real-product", "place-the-mark"]) {
+      expect(Object.hasOwn(loadStudioTechniqueRegistry().byId, id)).toBe(true);
+    }
+    const unregistered = { isRegistered: () => false, isArmed: () => true };
+    const unarmed = { isRegistered: () => true, isArmed: () => false };
+    const armed = { isRegistered: () => true, isArmed: () => true };
+    expect(studioGuaranteeStatus("starts-on-still", { kind: "instrument", id: "technique-starts-on-still" }, unregistered)).toBe("pending");
+    expect(studioGuaranteeStatus("starts-on-still", { kind: "instrument", id: "technique-starts-on-still" }, unarmed)).toBe("pending");
+    expect(studioGuaranteeStatus("starts-on-still", { kind: "instrument", id: "technique-starts-on-still" }, armed)).toBe("guaranteed");
+    expect(studioGuaranteeStatus("still-approved-first", { kind: "admission" }, unregistered)).toBe("guaranteed");
+  });
+  test("refuses missing sources, unknown tools, another executable and duplicate commands at load", () => {
+    const dir = mkdtempSync(join(tmpdir(), "studio-registry-"));
+    try {
+      mkdirSync(join(dir, "tools")); mkdirSync(join(dir, "tool-commands"));
+      const tool = structuredClone(tools.byId.ffprobe!);
+      const command = structuredClone(tools.commandsById["ffprobe/streams"]!);
+      const set = { schemaVersion: 1, lane: "lane-one", commands: [command] };
+      const toolPath = join(dir, "tools/ffprobe.json"), commandPath = join(dir, "tool-commands/lane-one.json");
+      const save = () => { writeFileSync(toolPath, JSON.stringify(tool)); writeFileSync(commandPath, JSON.stringify(set)); };
+      save(); expect(readStudioToolRegistry(dir).commands).toHaveLength(1);
+      tool.commercialUse.source = "missing.md"; save(); expect(() => readStudioToolRegistry(dir)).toThrow("commercial-use source");
+      tool.commercialUse.source = tools.byId.ffprobe!.commercialUse.source;
+      if (!tool.licence) throw new Error("expected licence");
+      tool.licence.source.record = "missing.md"; save(); expect(() => readStudioToolRegistry(dir)).toThrow("licence or version source");
+      tool.licence.source.record = tools.byId.ffprobe!.licence!.source.record;
+      command.tool = "unknown"; save(); expect(() => readStudioToolRegistry(dir)).toThrow("unknown tool");
+      command.tool = "ffprobe"; command.argv[0] = "ffmpeg"; save(); expect(() => readStudioToolRegistry(dir)).toThrow("executable is not declared");
+      command.argv[0] = "ffprobe"; save();
+      writeFileSync(join(dir, "tool-commands/lane-two.json"), JSON.stringify({ ...set, lane: "lane-two" }));
+      expect(() => readStudioToolRegistry(dir)).toThrow("duplicate command");
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+  test("refuses unknown technique references but not unregistered instruments", () => {
+    expect(registry().techniques).toHaveLength(2);
+    expect(() => buildStudioTechniqueRegistry([{ ...toolTechnique, steps: [{ ...toolTechnique.steps[0]!, tool: "missing" }] }], guarantees, tools, roles)).toThrow("unknown tool");
+    expect(() => buildStudioTechniqueRegistry([{ ...toolTechnique, steps: [{ ...toolTechnique.steps[0]!, command: "missing" }] }], guarantees, tools, roles)).toThrow("unknown command");
+    expect(() => buildStudioTechniqueRegistry([{ ...toolTechnique, guarantees: [{ id: "operation-exact", checkedBy: { kind: "measurement", tool: "ffprobe", command: "missing" } }] }], guarantees, tools, roles)).toThrow("unknown measurement");
+    expect(() => buildStudioTechniqueRegistry([{ ...toolTechnique, guarantees: [{ id: "operation-exact", checkedBy: { kind: "agent", role: "missing" } }] }], guarantees, tools, roles)).toThrow("unknown role");
+    expect(() => buildStudioTechniqueRegistry([{ ...toolTechnique, stages: ["missing"] }], guarantees, tools, roles)).toThrow("technique:");
+    expect(() => buildStudioTechniqueRegistry([{ ...modelTechnique, steps: [{ ...modelTechnique.steps[0]!, operationClass: "missing" }] }], guarantees, tools, roles)).toThrow("technique:");
+    expect(() => buildStudioTechniqueRegistry([{ ...toolTechnique, guarantees: [{ id: "missing", checkedBy: { kind: "admission" } }] }], guarantees, tools, roles)).toThrow("technique:");
+  });
+  test("selects tools before a cheaper model and reruns when an agent adds a guarantee", async () => {
+    const first = await selectTechnique(job, registry(), availability);
+    expect(first.kind === "selected" && first.technique.id).toBe("z-tools");
+    const added = await selectTechnique({ ...job, requirements: [...job.requirements!, { guarantee: "edit-stays-in-place", from: { kind: "agent", role: "brand", reason: "Keep the rest still." } }] }, registry(), availability);
+    expect(added.kind === "selected" && added.technique.id).toBe("a-model");
+    const held = await selectTechnique({ ...job, showsClientMark: true }, registry(), availability);
+    expect(held.kind).toBe("held");
+    if (held.kind === "held") {
+      expect(held.reason).toBe("no_technique");
+      expect(held.missing).toBe("The client's mark is the client's own, exactly.");
+      expect(held.line).toContain(held.missing);
+    }
+  });
+  test("uses the supplied model price and respects commercial eligibility", async () => {
+    const secondModel = { ...technique("b-model", "with_model"), steps: [{ does: "Review", tool: null, command: null, operationClass: "model-review" as const, person: false }] };
+    const models = buildStudioTechniqueRegistry([modelTechnique, secondModel], guarantees, tools, roles);
+    const priced: StudioTechniqueAvailability = { toolAvailable: () => true, modelPrice: async (operation) => ({ kind: "priced", totalMicros: operation === "still-edit" ? 50 : 10 }) };
+    const chosen = await selectTechnique(job, models, priced);
+    expect(chosen.kind === "selected" && chosen.technique.id).toBe("b-model");
+    const restricted = {
+      ...tools,
+      byId: { ...tools.byId, ffprobe: { ...tools.byId.ffprobe!, commercialUse: { value: "conditional" as const, condition: "Licence required.", met: false, source: tools.byId.ffprobe!.commercialUse.source } } },
+    };
+    const one = buildStudioTechniqueRegistry([toolTechnique], guarantees, restricted, roles);
+    expect((await selectTechnique(job, one, availability)).kind).toBe("held");
+    const nonCommercial = await selectTechnique({ ...job, commercial: false }, one, availability);
+    expect(nonCommercial.kind === "selected" && nonCommercial.technique.id).toBe("z-tools");
+    const unavailable = await selectTechnique(job, registry(), { ...availability, toolAvailable: () => false });
+    expect(unavailable.kind === "selected" && unavailable.technique.id).toBe("a-model");
+  });
+  test("records the chosen run and does not promote an unarmed measurement", async () => {
+    const db = new MemoryStateDatabase();
+    const result = await runTechnique(runtimeOver(db, null), ADDRESS, {
+      ...job, registry: registry(), availability, controls: { isRegistered: () => false, isArmed: () => false },
+      implementations: { "z-tools": { module: "techniques/z-tools.ts", export: "run", run: async () => ({
+        tools: [{ id: "ffprobe", version: tools.byId.ffprobe!.version, argv: ["ffprobe", "-version"] }], models: [],
+        measurements: [{ guarantee: "operation-exact", status: "passed" }], outputs: [{ artifactId: "take/shot1", revision: 1, digest: `sha256:${"a".repeat(64)}` }],
+      }) } },
+    });
+    expect(result.kind).toBe("recorded");
+    if (result.kind === "recorded") {
+      expect(result.run.techniqueId).toBe("z-tools");
+      expect(result.run.measurements[0]!.status).toBe("pending");
+      expect(await readStudioTechniqueRun(db, ADDRESS, result.run.runId)).toEqual(result.run);
+      expect(await readStudioTechniqueRun(db, { ...ADDRESS, productionId: "other" }, result.run.runId)).toBeNull();
+    }
+  });
+});

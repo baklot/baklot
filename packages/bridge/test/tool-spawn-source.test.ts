@@ -1,0 +1,477 @@
+import { describe, expect, test } from "bun:test";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { builtinModules } from "node:module";
+import { tmpdir } from "node:os";
+import { dirname, extname, join, relative, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
+import { runInNewContext } from "node:vm";
+import ts from "typescript";
+import { loadStudioToolRegistry } from "../../pipeline/src/hosted/studio/tools.ts";
+
+const ROOT = fileURLToPath(new URL("../../../", import.meta.url));
+const WORKER_ROOTS = ["packages/bridge/inspection-worker", "packages/bridge/assembly-worker", "packages/bridge/render-worker"];
+// bundle-entry.ts is executed by the assembler's Bun child rather than imported directly.
+const WORKER_ENTRIES = ["packages/assembly/src/bundle-entry.ts"];
+const ROOTS = [...WORKER_ROOTS, "packages/bridge/src/inspection", "packages/bridge/src/tool-command.ts", "packages/assembly/src/program", "apps/studio/server", "packages/pipeline/src/hosted/studio"];
+const SOURCE_EXTENSIONS = new Set([".ts", ".tsx", ".js", ".mjs", ".cjs"]);
+type Site = { file: string; functionName: string; node: ts.CallExpression; source: ts.SourceFile };
+
+function files(path: string): string[] {
+  if (!existsSync(path)) return [];
+  const entries = readdirSync(path, { withFileTypes: true });
+  return entries.flatMap((entry) => entry.isDirectory() ? files(join(path, entry.name)) : SOURCE_EXTENSIONS.has(extname(entry.name)) ? [join(path, entry.name)] : []);
+}
+function sourceFile(path: string): ts.SourceFile {
+  return ts.createSourceFile(path, readFileSync(path, "utf8"), ts.ScriptTarget.Latest, true, path.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS);
+}
+function resolveImport(origin: string, specifier: string): string | null {
+  if (!specifier.startsWith(".")) return null;
+  const target = resolve(dirname(origin), specifier);
+  for (const candidate of [target, ...[".ts", ".tsx", ".js", ".mjs"].map((extension) => target + extension), ...["index.ts", "index.tsx", "index.js"].map((name) => join(target, name))]) {
+    if (SOURCE_EXTENSIONS.has(extname(candidate)) && existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+/** Follow local worker imports as well as scanning every file under the worker roots. */
+function workerClosure(initial: readonly string[]): string[] {
+  const queue = [...initial], seen = new Set<string>();
+  for (let i = 0; i < queue.length; i++) {
+    const path = queue[i]!;
+    if (seen.has(path)) continue;
+    seen.add(path);
+    const source = sourceFile(path);
+    const visit = (node: ts.Node) => {
+      if (ts.isImportDeclaration(node) && !node.importClause?.isTypeOnly && ts.isStringLiteral(node.moduleSpecifier)) {
+        const target = resolveImport(path, node.moduleSpecifier.text);
+        if (target) queue.push(target);
+      } else if (ts.isExportDeclaration(node) && !node.isTypeOnly && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
+        const target = resolveImport(path, node.moduleSpecifier.text);
+        if (target) queue.push(target);
+      } else if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword && node.arguments[0] && ts.isStringLiteral(node.arguments[0])) {
+        const target = resolveImport(path, node.arguments[0].text);
+        if (target) queue.push(target);
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(source);
+  }
+  return [...seen];
+}
+function workerSources(): string[] {
+  return workerClosure([...WORKER_ROOTS.flatMap((entry) => files(join(ROOT, entry))), ...WORKER_ENTRIES.map((entry) => join(ROOT, entry))]);
+}
+function containingFunction(node: ts.Node): string {
+  for (let parent = node.parent; parent; parent = parent.parent) {
+    if ((ts.isFunctionDeclaration(parent) || ts.isMethodDeclaration(parent)) && parent.name) return parent.name.getText();
+  }
+  return "<module>";
+}
+function starts(path: string, root = ROOT): Site[] {
+  const source = sourceFile(path);
+  const aliases = new Set(["spawn", "spawnSync", "exec", "execSync", "execFile", "execFileSync", "spawnChild"]);
+  const namespaces = new Set(["Bun"]);
+  for (const statement of source.statements) {
+    if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier) || !/^(?:node:)?child_process$/.test(statement.moduleSpecifier.text)) continue;
+    const bindings = statement.importClause?.namedBindings;
+    if (bindings && ts.isNamespaceImport(bindings)) namespaces.add(bindings.name.text);
+    if (bindings && ts.isNamedImports(bindings)) for (const binding of bindings.elements) {
+      if (aliases.has(binding.propertyName?.text ?? binding.name.text)) aliases.add(binding.name.text);
+    }
+  }
+  const childModule = (node: ts.Node): boolean => ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "require" &&
+    !!node.arguments[0] && ts.isStringLiteral(node.arguments[0]) && /^(?:node:)?child_process$/.test(node.arguments[0].text);
+  const processReference = (node: ts.Expression): boolean => {
+    if (ts.isIdentifier(node)) return aliases.has(node.text);
+    if (ts.isPropertyAccessExpression(node)) return aliases.has(node.name.text) &&
+      ((ts.isIdentifier(node.expression) && namespaces.has(node.expression.text)) || node.expression.getText(source) === "globalThis.Bun" || childModule(node.expression));
+    if (ts.isElementAccessExpression(node)) return !!node.argumentExpression && ts.isStringLiteral(node.argumentExpression) && aliases.has(node.argumentExpression.text) &&
+      ((ts.isIdentifier(node.expression) && namespaces.has(node.expression.text)) || childModule(node.expression));
+    return false;
+  };
+  let changed = true;
+  while (changed) {
+    changed = false;
+    const collectAliases = (node: ts.Node) => {
+      if (ts.isVariableDeclaration(node) && node.initializer) {
+        if (ts.isIdentifier(node.name) && processReference(node.initializer) && !aliases.has(node.name.text)) { aliases.add(node.name.text); changed = true; }
+        if (ts.isIdentifier(node.name) && childModule(node.initializer) && !namespaces.has(node.name.text)) { namespaces.add(node.name.text); changed = true; }
+        if (ts.isObjectBindingPattern(node.name) && childModule(node.initializer)) for (const item of node.name.elements) {
+          if (ts.isIdentifier(item.name) && aliases.has(item.propertyName?.getText(source) ?? item.name.text) && !aliases.has(item.name.text)) { aliases.add(item.name.text); changed = true; }
+        }
+      }
+      ts.forEachChild(node, collectAliases);
+    };
+    collectAliases(source);
+  }
+  const result: Site[] = [];
+  const visit = (node: ts.Node) => {
+    if (ts.isCallExpression(node)) {
+      const fn = node.expression;
+      const direct = processReference(fn);
+      const member = ts.isPropertyAccessExpression(fn) && fn.expression.kind === ts.SyntaxKind.ThisKeyword && fn.name.text === "spawnChild";
+      if (direct || member) result.push({ file: relative(root, path).split(sep).join("/"), functionName: containingFunction(node), node, source });
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  return result;
+}
+function allSites(): Site[] {
+  const rootFiles = ROOTS.flatMap((entry) => {
+    const path = join(ROOT, entry);
+    return SOURCE_EXTENSIONS.has(extname(path)) ? (existsSync(path) ? [path] : []) : files(path);
+  });
+  const workerFiles = workerSources();
+  return [...new Set([...rootFiles, ...workerFiles])].flatMap((path) => starts(path));
+}
+
+// Existing request-serving worker sites: fixed ffmpeg/ffprobe allowlists or fixed literals.
+// These entries shrink when their owners move the commands to tool-command.ts.
+const ALLOWED: Readonly<Record<string, number>> = {
+  "packages/bridge/src/tool-command.ts#runToolCommand": 1,
+  "packages/bridge/src/inspection/index.ts#run": 1,
+  "packages/bridge/src/inspection/review-media.ts#runTool": 1,
+  "packages/bridge/src/inspection/transcribe.ts#runTranscribeTool": 1,
+  "packages/bridge/inspection-worker/decode.ts#runBinary": 1,
+  // Canary entry points generate synthetic media with a fixed /usr/bin/ffmpeg.
+  "packages/bridge/inspection-worker/isolation-canary.ts#run": 1,
+  "packages/bridge/assembly-worker/assembly-canary.ts#run": 1,
+  // These are the sandbox launcher and its fixed-command confinement canary.
+  "packages/bridge/src/sandbox-launch.ts#deployedLauncherRefusal": 1,
+  "packages/bridge/src/sandbox-session.ts#control": 1,
+  "packages/bridge/src/sandbox-session.ts#exec": 1,
+  "packages/bridge/src/sandbox-canary.ts#runHost": 1,
+  "packages/bridge/src/sandbox-canary.ts#proveSandboxConfinement": 3,
+  // Existing gate calls use fixed worker-route defaults, not request-selected paths.
+  "packages/gates/src/technical.ts#runCommand": 1,
+  "packages/gates/src/camera-stability.ts#runBinaryCommand": 1,
+  "packages/gates/src/motion-presence.ts#resolveFfmpeg": 1,
+  "packages/gates/src/motion-presence.ts#measureMotion": 1,
+  "packages/gates/src/shot-continuity.ts#resolveFfmpeg": 1,
+  "packages/gates/src/shot-continuity.ts#motionAnalysis": 1,
+  "packages/gates/src/review/strip.ts#probeVideoDimensions": 1,
+  "packages/gates/src/review/strip.ts#extractRawFrames": 1,
+  // The legacy assembler uses fixed ffprobe/ffmpeg and the fixed Bun bundle entry.
+  "packages/assembly/src/assemble.ts#probeFrameCount": 1,
+  "packages/assembly/src/assemble.ts#probeAudioDurationSeconds": 1,
+  "packages/assembly/src/assemble.ts#probeVideoDurationSeconds": 1,
+  "packages/assembly/src/assemble.ts#ffprobeReport": 1,
+  "packages/assembly/src/assemble.ts#stitchChunkRenders": 1,
+  "packages/assembly/src/assemble.ts#conformDeliveryLoudness": 1,
+  "packages/assembly/src/assemble.ts#conformDeliveryLoudnessLinear": 1,
+  "packages/assembly/src/assemble.ts#hasAudioStream": 1,
+  "packages/assembly/src/assemble.ts#measureIntegratedLoudness": 1,
+  "packages/assembly/src/bundle-subprocess.ts#runBundleChild": 1,
+  "packages/assembly/src/film-look.ts#applyFilmLook": 1,
+};
+function counts(sites: readonly Site[]): Record<string, number> {
+  const counts: Record<string, number> = Object.create(null) as Record<string, number>;
+  for (const site of sites) {
+    const key = `${site.file}#${site.functionName}`;
+    counts[key] = (counts[key] ?? 0) + 1;
+  }
+  return counts;
+}
+function moduleSource(path: string): ts.SourceFile { return sourceFile(join(ROOT, path)); }
+function calls(source: ts.SourceFile, predicate: (call: ts.CallExpression) => boolean): ts.CallExpression[] {
+  const found: ts.CallExpression[] = [];
+  const visit = (node: ts.Node) => { if (ts.isCallExpression(node) && predicate(node)) found.push(node); ts.forEachChild(node, visit); };
+  visit(source); return found;
+}
+function functionDeclaration(source: ts.SourceFile, name: string): ts.FunctionDeclaration {
+  const found = source.statements.find((node): node is ts.FunctionDeclaration => ts.isFunctionDeclaration(node) && node.name?.text === name);
+  if (!found || !found.body) throw new Error(`missing function ${name}`);
+  return found;
+}
+function assertLiteralCallers(source: ts.SourceFile, name: string, allowed: readonly string[], expected: number): void {
+  const found = calls(source, (call) => ts.isIdentifier(call.expression) && call.expression.text === name);
+  expect(found.length).toBeGreaterThan(0);
+  expect(found.length).toBeLessThanOrEqual(expected);
+  for (const call of found) expect(call.arguments[0] && ts.isStringLiteral(call.arguments[0]) && allowed.includes(call.arguments[0].text)).toBe(true);
+}
+function assertCheckedExecutables(source: ts.SourceFile, name: string, param: string, allowed: readonly string[]): void {
+  const fn = functionDeclaration(source, name);
+  const type = fn.parameters[0]?.type;
+  expect(type && ts.isUnionTypeNode(type) ? type.types.map((part) => part.getText(source).replaceAll('"', "")).sort() : []).toEqual([...allowed].sort());
+  const first = fn.body!.statements[0];
+  expect(first && ts.isIfStatement(first)).toBe(true);
+  if (!first || !ts.isIfStatement(first)) return;
+  const expected = allowed.map((value) => `${param}!=="${value}"`).join("&&");
+  expect(first.expression.getText(source).replace(/\s+/g, "")).toBe(expected);
+  expect(first.thenStatement.getText(source)).toContain("throw ");
+}
+function objectFields(node: ts.Expression | undefined): string[] {
+  if (!node || !ts.isObjectLiteralExpression(node)) return ["not-object"];
+  return node.properties.map((property) => property.name?.getText() ?? "spread").sort();
+}
+
+describe("worker process source boundary", () => {
+  test("only inventoried starts exist across worker roots and their local import closure", () => {
+    const found = counts(allSites());
+    expect(Object.entries(found).filter(([key, count]) => !Object.hasOwn(ALLOWED, key) || count > ALLOWED[key]!)).toEqual([]);
+  });
+  test("worker third-party imports are classified, including process-starting dependencies", () => {
+    // The marks trace installed versions, not every transitive dependency; process trees run in the worker sandbox, not the command runner.
+    const classified: Readonly<Record<string, string>> = {
+      "@remotion/renderer": "Chromium and Remotion compositor",
+      "@remotion/bundler": "esbuild native service through webpack",
+      react: "none known", remotion: "none known", yauzl: "none known", yazl: "none known",
+    };
+    const imported = new Set<string>();
+    const builtins = new Set(builtinModules.flatMap((name) => [name, `node:${name}`]));
+    for (const file of workerSources()) {
+      const source = sourceFile(file);
+      const visit = (node: ts.Node) => {
+        let specifier: string | null = null;
+        if (ts.isImportDeclaration(node) && !node.importClause?.isTypeOnly && ts.isStringLiteral(node.moduleSpecifier)) specifier = node.moduleSpecifier.text;
+        else if (ts.isExportDeclaration(node) && !node.isTypeOnly && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) specifier = node.moduleSpecifier.text;
+        else if (ts.isCallExpression(node) && (node.expression.kind === ts.SyntaxKind.ImportKeyword || (ts.isIdentifier(node.expression) && node.expression.text === "require")) && node.arguments[0] && ts.isStringLiteral(node.arguments[0])) specifier = node.arguments[0].text;
+        if (specifier && !specifier.startsWith(".") && !builtins.has(specifier)) {
+          const parts = specifier.split("/");
+          imported.add(specifier.startsWith("@") ? parts.slice(0, 2).join("/") : parts[0]!);
+        }
+        ts.forEachChild(node, visit);
+      };
+      visit(source);
+    }
+    expect([...imported].sort()).toEqual(Object.keys(classified).sort());
+    expect(Object.entries(classified).filter(([, process]) => process !== "none known").map(([name]) => name).sort()).toEqual(["@remotion/bundler", "@remotion/renderer"]);
+    const renderer = dirname(import.meta.resolveSync("@remotion/renderer/package.json"));
+    expect(readFileSync(join(renderer, "dist/browser/BrowserRunner.js"), "utf8")).toContain("childProcess.spawn(launch.executablePath");
+    expect(readFileSync(join(renderer, "dist/compositor/compositor.js"), "utf8")).toContain("node_child_process_1.spawn)(launch.executablePath");
+    const bundler = import.meta.resolveSync("@remotion/bundler");
+    expect(readFileSync(join(dirname(bundler), "esbuild-loader/index.js"), "utf8")).toContain("await transform(source, transformOptions)");
+    expect(readFileSync(import.meta.resolveSync("esbuild", bundler), "utf8")).toContain("child_process.spawn(command, args.concat");
+  });
+  test("a newly planted Bun.spawn fails the inventory", () => {
+    const dir = mkdtempSync(join(tmpdir(), "studio-spawn-scan-"));
+    try {
+      const path = join(dir, "planted.ts");
+      writeFileSync(path, 'export function planted() { Bun.spawn(["echo", "unexpected"]); }');
+      expect(counts(starts(path, dir))).toEqual({ "planted.ts#planted": 1 });
+      expect(Object.keys(counts(starts(path, dir))).every((key) => Object.hasOwn(ALLOWED, key))).toBe(false);
+      writeFileSync(path, 'const launch = Bun.spawn; export function planted() { launch(["echo", "unexpected"]); }');
+      expect(counts(starts(path, dir))).toEqual({ "planted.ts#planted": 1 });
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+  test("legacy inspection starts check their executable before spawning", () => {
+    const index = moduleSource("packages/bridge/src/inspection/index.ts");
+    const review = moduleSource("packages/bridge/src/inspection/review-media.ts");
+    const transcribe = moduleSource("packages/bridge/src/inspection/transcribe.ts");
+    const decoder = moduleSource("packages/bridge/inspection-worker/decode.ts");
+    for (const [source, name, param, allowed, count] of [
+      [index, "run", "command", ["ffmpeg", "ffprobe"], 6],
+      [review, "runTool", "command", ["ffmpeg", "ffprobe"], 8],
+      [transcribe, "runTranscribeTool", "command", ["ffmpeg", "whisper-cli", "whisper-vad-speech-segments"], 4],
+      [decoder, "runBinary", "executable", ["ffmpeg", "ffprobe"], 3],
+    ] as const) {
+      if (starts(source.fileName).some((site) => site.functionName === name)) {
+        assertCheckedExecutables(source, name, param, allowed);
+        assertLiteralCallers(source, name, allowed, count);
+      }
+    }
+  });
+  test("both narrowed helpers reject an undeclared executable before spawn", async () => {
+    for (const [file, name] of [
+      ["packages/bridge/src/inspection/index.ts", "run"],
+      ["packages/bridge/src/inspection/transcribe.ts", "runTranscribeTool"],
+    ] as const) {
+      const source = moduleSource(file);
+      if (!starts(source.fileName).some((site) => site.functionName === name)) continue;
+      const fn = functionDeclaration(source, name).getText(source).replace(/^export\s+/, "");
+      const js = ts.transpileModule(`${fn}\nglobalThis.subject = ${name};`, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
+      let spawned = 0;
+      class TranscribeError extends Error {}
+      const sandbox: { subject?: (command: string, args: string[], timeout: number) => Promise<unknown>; spawn: () => never; TranscribeError: typeof TranscribeError } = {
+        spawn: () => { spawned++; throw new Error("process started"); }, TranscribeError,
+      };
+      runInNewContext(js, sandbox);
+      await expect(sandbox.subject!("sh", ["-c", "exit 0"], 1000)).rejects.toThrow();
+      expect(spawned).toBe(0);
+    }
+  });
+  test("canary entry points choose their ffmpeg themselves", () => {
+    for (const file of ["packages/bridge/inspection-worker/isolation-canary.ts", "packages/bridge/assembly-worker/assembly-canary.ts"]) {
+      const source = moduleSource(file);
+      if (starts(source.fileName).some((site) => site.functionName === "run")) assertLiteralCallers(source, "run", ["/usr/bin/ffmpeg"], 2);
+    }
+  });
+  test("launcher readiness uses fixed scripts and a separately passed nonce", () => {
+    const source = moduleSource("packages/bridge/src/sandbox-launch.ts");
+    const declarations: Record<string, ts.VariableDeclaration> = {};
+    const visit = (node: ts.Node) => {
+      if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && ["marker", "readyArgs"].includes(node.name.text)) declarations[node.name.text] = node;
+      ts.forEachChild(node, visit);
+    };
+    visit(functionDeclaration(source, "session"));
+    const marker = declarations.marker?.initializer;
+    expect(marker && ts.isConditionalExpression(marker)).toBe(true);
+    if (!marker || !ts.isConditionalExpression(marker)) return;
+    expect(marker.condition.getText(source).replace(/\s+/g, "")).toBe('options.exposure==="file"');
+    expect(ts.isStringLiteral(marker.whenTrue) && marker.whenTrue.text).toBe('printf %s "$1"');
+    expect(ts.isStringLiteral(marker.whenFalse) && marker.whenFalse.text).toBe('if [ -e /sandbox-root ]; then printf parent-root; else printf %s "$1"; fi');
+    const ready = declarations.readyArgs?.initializer;
+    expect(ready && ts.isArrayLiteralExpression(ready)).toBe(true);
+    if (ready && ts.isArrayLiteralExpression(ready)) expect(ready.elements.map((element) => element.getText(source))).toEqual(['"exec"', "name", '"--"', '"/bin/sh"', '"-c"', "marker", '"sh"', "nonce"]);
+  });
+  test("canary shells run fixed scripts or a fixed finite exit-code list", () => {
+    const source = moduleSource("packages/bridge/src/sandbox-canary.ts");
+    const shellArrays: string[][] = [];
+    const envNames: string[] = [];
+    const scripts: Record<string, ts.Expression | undefined> = {};
+    const visit = (node: ts.Node) => {
+      if (ts.isArrayLiteralExpression(node) && node.elements[0] && ts.isStringLiteral(node.elements[0]) && node.elements[0].text === "/bin/sh") shellArrays.push(node.elements.map((part) => part.getText(source)));
+      if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && ["PROBE_WRAPPER", "NET_CENSUS"].includes(node.name.text)) scripts[node.name.text] = node.initializer;
+      if (ts.isPropertyAccessExpression(node) && ts.isPropertyAccessExpression(node.expression) && node.expression.getText(source) === "process.env") envNames.push(node.name.text);
+      ts.forEachChild(node, visit);
+    };
+    visit(source);
+    expect(shellArrays).toEqual([
+      ['"/bin/sh"', '"-c"', "PROBE_WRAPPER", "nonce", "...argv"],
+      ['"/bin/sh"', '"-c"', '`printf %s "$0"; exit ${code}`', "codeNonce"],
+      ['"/bin/sh"', '"-c"', '\'printf %s "$0"; kill -KILL $$\'', "killNonce"],
+      ['"/bin/sh"', '"-c"', "PROBE_WRAPPER", "probeDiscrimNonce", '"/usr/bin/true"'],
+      ['"/bin/sh"', '"-c"', '\'printf overwrite > "$1"; cat "$1"\'', '"sh"', "sentinelPath"],
+      ['"/bin/sh"', '"-c"', '\'printf %s "$1" > /tmp/backlot-scratch && cat /tmp/backlot-scratch\'', '"sh"', "token"],
+      ['"/bin/sh"', '"-c"', '\'mkdir -p /workspace && printf %s "$1" > /workspace/marker\'', '"sh"', "marker"],
+      ['"/bin/sh"', '"-c"', "NET_CENSUS"],
+    ]);
+    expect(scripts.PROBE_WRAPPER && ts.isStringLiteral(scripts.PROBE_WRAPPER)).toBe(true);
+    const census = scripts.NET_CENSUS;
+    expect(census && ts.isTaggedTemplateExpression(census) && ts.isNoSubstitutionTemplateLiteral(census.template)).toBe(true);
+    expect(envNames).toEqual(["CANARY_HTTPS_URL", "CLOUD_RUN_EXECUTION", "CANARY_HTTPS_URL"]);
+    const host = calls(source, (call) => ts.isIdentifier(call.expression) && call.expression.text === "runHost");
+    expect(host.map((call) => call.arguments[0]?.getText(source))).toEqual(["SANDBOX_LAUNCHER", '"/bin/cat"', '"/bin/sh"', '"/usr/bin/curl"', '"/usr/bin/curl"', '"/usr/bin/perl"']);
+    const shell = host.find((call) => call.arguments[0]?.getText(source) === '"/bin/sh"')!;
+    expect(shell.arguments[1]?.getText(source)).toBe('["-c", NET_CENSUS]');
+    expect(source.text).toContain("for (const code of [0, 1, 7, 126, 127, 128, 255])");
+  });
+  test("canary and launcher pass only their documented environment values", () => {
+    const canary = moduleSource("packages/bridge/src/sandbox-canary.ts");
+    expect(functionDeclaration(canary, "runHost").body!.getText(canary)).toContain('env: { PATH: "/usr/bin:/bin:/usr/local/bin" }');
+    const direct = starts(join(ROOT, "packages/bridge/src/sandbox-canary.ts")).filter((site) => site.functionName === "proveSandboxConfinement");
+    expect(direct.map((site) => site.node.arguments[0]?.getText(canary))).toEqual(["SANDBOX_LAUNCHER", "SANDBOX_LAUNCHER", "SANDBOX_LAUNCHER"]);
+    const launcher = moduleSource("packages/bridge/src/sandbox-launch.ts");
+    const env = functionDeclaration(launcher, "sandboxChildEnv");
+    const names: string[] = [];
+    const visit = (node: ts.Node) => {
+      if (ts.isPropertyAccessExpression(node) && ts.isPropertyAccessExpression(node.expression) && node.expression.getText(launcher) === "process.env") names.push(node.name.text);
+      if (ts.isElementAccessExpression(node) && node.expression.getText(launcher) === "process.env") names.push("<computed>");
+      ts.forEachChild(node, visit);
+    };
+    visit(env);
+    expect(names).toEqual(["BACKLOT_CONTROL_STORE_ROOT", "BACKLOT_CONTROL_STORE_ROOT", "BACKLOT_CONTROL_STORE_ROOT", "BACKLOT_CONTROLS_DIR", "BACKLOT_CONTROLS_DIR", "BACKLOT_CONTROLS_DIR"]);
+    const pushes = calls(launcher, (call) => containingFunction(call) === "sandboxChildEnv" && ts.isPropertyAccessExpression(call.expression) && call.expression.getText(launcher) === "env.push");
+    expect(pushes.map((call) => call.arguments[0]?.getText(launcher))).toEqual([
+      '`BACKLOT_CONTROL_STORE_ROOT=${process.env.BACKLOT_CONTROL_STORE_ROOT}`',
+      '`BACKLOT_CONTROLS_DIR=${process.env.BACKLOT_CONTROLS_DIR}`',
+    ]);
+    expect(launcher.text).toContain('Object.freeze({ PATH: "/usr/bin:/bin" })');
+  });
+  test("worker gate constructors do not take executable paths from requests", () => {
+    const decoder = moduleSource("packages/bridge/inspection-worker/decode.ts");
+    const gates = moduleSource("packages/bridge/inspection-worker/shot-gates.ts");
+    const constructors: ts.NewExpression[] = [];
+    for (const source of [decoder, gates]) {
+      const visit = (node: ts.Node) => {
+        if (ts.isNewExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "FfprobeTechnicalGate") constructors.push(node);
+        ts.forEachChild(node, visit);
+      };
+      visit(source);
+    }
+    expect(constructors).toHaveLength(3);
+    for (const ctor of constructors) { expect(ctor.arguments).toHaveLength(1); expect(objectFields(ctor.arguments?.[0])).toEqual(["resolvePath"]); }
+    const camera = calls(gates, (call) => ts.isPropertyAccessExpression(call.expression) && call.expression.name.text === "inspect" && ts.isNewExpression(call.expression.expression) && call.expression.expression.expression.getText() === "CameraStabilityGate");
+    expect(camera).toHaveLength(1);
+    const invocation = camera[0]!;
+    expect(invocation.arguments).toHaveLength(1);
+    const construction = (invocation.expression as ts.PropertyAccessExpression).expression as ts.NewExpression;
+    expect(construction.arguments?.[0]?.getText(gates).replace(/\s+/g, "")).toBe('{ffmpegPath:"/usr/bin/ffmpeg"}');
+    const technical = moduleSource("packages/gates/src/technical.ts");
+    const selectors = calls(technical, (call) => ts.isIdentifier(call.expression) && call.expression.text === "findExecutable");
+    expect(selectors.map((call) => call.arguments[1]?.getText(technical))).toEqual(['"ffprobe"', '"ffmpeg"']);
+    expect(functionDeclaration(technical, "findExecutable").body!.getText(technical)).toContain("/opt/homebrew/bin/${defaultName}");
+    for (const [file, helper] of [["motion-presence.ts", "measureMotion"], ["shot-continuity.ts", "motionAnalysis"]] as const) {
+      const source = moduleSource(`packages/gates/src/${file}`);
+      const inspectCalls = calls(source, (call) => ts.isIdentifier(call.expression) && call.expression.text === helper && containingFunction(call) === "inspect");
+      expect(inspectCalls).toHaveLength(1);
+      expect(inspectCalls[0]!.arguments.map((arg) => arg.getText(source))).toEqual(["videoPath"]);
+      expect(functionDeclaration(source, "resolveFfmpeg").body!.getText(source)).toContain('["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "ffmpeg"]');
+    }
+    for (const name of ["MotionPresenceGate", "ShotContinuityGate"]) {
+      const found = calls(gates, (call) => ts.isPropertyAccessExpression(call.expression) && call.expression.name.text === "inspect" && ts.isNewExpression(call.expression.expression) && call.expression.expression.expression.getText() === name);
+      expect(found).toHaveLength(1);
+      expect(found[0]!.arguments.map((arg) => arg.getText(gates))).toEqual(["path"]);
+    }
+  });
+  test("legacy assembly uses fixed executables, including its bundle entry", () => {
+    const assembly = moduleSource("packages/assembly/src/assemble.ts");
+    const sites = starts(join(ROOT, "packages/assembly/src/assemble.ts"));
+    expect(sites).toHaveLength(9);
+    for (const site of sites) {
+      const first = site.node.arguments[0];
+      if (site.functionName === "stitchChunkRenders") {
+        expect(first?.getText(assembly)).toBe("args");
+        const body = functionDeclaration(assembly, "stitchChunkRenders").body!.getText(assembly);
+        expect(body).toContain('const args = ["ffmpeg",');
+        expect(body).not.toMatch(/args\s*\[\s*0\s*\]\s*=/);
+        expect(body).not.toMatch(/args\.(unshift|splice|shift|reverse|sort)\s*\(/);
+      } else {
+        expect(first && ts.isArrayLiteralExpression(first)).toBe(true);
+        if (first && ts.isArrayLiteralExpression(first)) {
+          const executable = first.elements[0];
+          expect(executable && ts.isStringLiteral(executable) && ["ffmpeg", "ffprobe"].includes(executable.text)).toBe(true);
+        }
+      }
+    }
+    const film = starts(join(ROOT, "packages/assembly/src/film-look.ts"))[0]!;
+    const argv = film.node.arguments[0];
+    expect(argv && ts.isArrayLiteralExpression(argv) && argv.elements[0]?.getText(film.source)).toBe('"ffmpeg"');
+    const bundle = moduleSource("packages/assembly/src/bundle-subprocess.ts");
+    expect(functionDeclaration(bundle, "bundleInSubprocess").body!.getText(bundle)).toContain('path.resolve(__dirname, "bundle-entry.ts")');
+    const start = starts(join(ROOT, "packages/assembly/src/bundle-subprocess.ts"))[0]!;
+    expect(start.node.arguments[0]?.getText(bundle)).toBe("[process.execPath, entryScript]");
+  });
+  test("transcription declarations match the four worker invocations", () => {
+    const source = moduleSource("packages/bridge/src/inspection/transcribe.ts");
+    const sourceCalls = calls(source, (call) => ts.isIdentifier(call.expression) && call.expression.text === "runTranscribeTool");
+    const commands = loadStudioToolRegistry().commandsById;
+    const ids = ["ffmpeg/transcribe-audio", "whisper/version", "whisper/transcribe", "whisper/vad-speech-segments"];
+    expect(sourceCalls).toHaveLength(ids.length);
+    for (let i = 0; i < ids.length; i++) {
+      const call = sourceCalls[i]!, executable = call.arguments[0], args = call.arguments[1];
+      if (!executable || !ts.isStringLiteral(executable) || !args || !ts.isArrayLiteralExpression(args)) throw new Error("transcription command is not a fixed argument array");
+      const convert = (node: ts.Expression): string | { param: string } => {
+        if (ts.isStringLiteral(node)) return node.text;
+        const text = node.getText(source).replace(/\s+/g, "");
+        if (text === "String(MAX_WAV_BYTES)") return "536870912";
+        if (text === "MODEL") return "/opt/whisper/ggml-large-v3-turbo-q5_0.bin";
+        if (text === "VAD_MODEL") return "/opt/whisper/ggml-silero-v5.1.2.bin";
+        const symbols: Record<string, string> = { "AUDIO_FORMATS[request.mediaType]!": "format", path: "input", wav: i === 0 ? "output" : "input", native: "output" };
+        if (!Object.hasOwn(symbols, text)) throw new Error(`unexpected transcription argument ${text}`);
+        return { param: symbols[text]! };
+      };
+      expect([executable.text, ...args.elements.map(convert)]).toEqual(commands[ids[i]!]!.argv);
+    }
+  });
+  test("decoder declarations keep their three fixed argument arrays", () => {
+    const decoder = moduleSource("packages/bridge/inspection-worker/decode.ts");
+    const sourceCalls = calls(decoder, (call) => ts.isIdentifier(call.expression) && call.expression.text === "runBinary");
+    const commands = loadStudioToolRegistry().commandsById;
+    const ids = ["ffmpeg/contact-sheet", "ffprobe/audio-duration", "ffmpeg/image-to-video"];
+    expect(sourceCalls).toHaveLength(ids.length);
+    for (let i = 0; i < ids.length; i++) {
+      const call = sourceCalls[i]!, args = call.arguments[1];
+      const executable = call.arguments[0];
+      if (!args || !ts.isArrayLiteralExpression(args) || !executable || !ts.isStringLiteral(executable)) throw new Error("decoder command is not a fixed argument array");
+      const convert = (node: ts.Expression): string | { param: string } => {
+        if (ts.isStringLiteral(node)) return node.text;
+        const text = node.getText(decoder).replace(/\s+/g, "");
+        const symbols: Record<string, string> = { 'join(dir,"img_%d.png")': "input", tileFilter: "filter", outSheet: "output", path: "input", "String(fps)": "fps", scaleFilter: "filter", "String(targetFrames)": "frames", outPath: "output" };
+        if (!Object.hasOwn(symbols, text)) throw new Error(`unexpected decoder argument ${text}`);
+        return { param: symbols[text]! };
+      };
+      expect([executable.text, ...args.elements.map(convert)]).toEqual(commands[ids[i]!]!.argv);
+    }
+  });
+});

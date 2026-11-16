@@ -299,7 +299,7 @@ setInterval(() => {}, 60000);
  }, 15_000);
 
  it("refuses an undeclared binary", async () => {
-  await expect(runTranscribeTool("sh", ["-c", "exit 0"], 1000)).rejects.toThrow("Unsupported transcription tool");
+  await expect(runTranscribeTool("sh" as "ffmpeg", ["-c", "exit 0"], 1000)).rejects.toThrow("Unsupported transcription tool");
  });
 
  it("refuses source bytes that do not match the requested digest", async () => {

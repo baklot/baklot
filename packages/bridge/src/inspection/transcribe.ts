@@ -72,7 +72,7 @@ export function validMeasuredSourceDuration(value: unknown): value is number {
 }
 
 /** The operation declares these executables and supplies every argument itself. */
-export async function runTranscribeTool(command: string, args: readonly string[], timeoutMs: number): Promise<{ stdout: string; stderr: string }> {
+export async function runTranscribeTool(command: "ffmpeg" | "whisper-cli" | "whisper-vad-speech-segments", args: readonly string[], timeoutMs: number): Promise<{ stdout: string; stderr: string }> {
  if (command !== "ffmpeg" && command !== "whisper-cli" && command !== "whisper-vad-speech-segments") {
   throw new TranscribeError("worker_unavailable", "Unsupported transcription tool");
  }

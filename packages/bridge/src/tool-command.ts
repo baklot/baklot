@@ -1,0 +1,145 @@
+import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { createReadStream } from "node:fs";
+import { lstat, readdir, realpath } from "node:fs/promises";
+import { basename, isAbsolute, join, relative, sep } from "node:path";
+import { isSafeStudioToolFileName } from "../../core/src/studio/render-job.ts";
+import { validateStudioToolCommandReferences, type StudioToolCommand } from "../../core/src/studio/tool-command.ts";
+import type { StudioToolRegistry } from "../../pipeline/src/hosted/studio/tools.ts";
+
+export interface StudioCommandWorkspace {
+  /** Private per-job directory created by the worker, not supplied by a request. */
+  readonly directory: string;
+  /** The worker binds input names to authorized stored digests and local copies. */
+  readonly resolveInput: (name: string) => Promise<StudioCommandInput | null>;
+  readonly deadlineMs?: number;
+}
+export type StudioCommandInput = { readonly path: string; readonly digest: string } | { readonly sequence: readonly { readonly path: string; readonly digest: string }[] };
+export interface StudioCommandResult {
+  readonly tool: { readonly id: string; readonly version: string };
+  readonly argv: readonly string[];
+  readonly stdout: Buffer;
+  readonly stderr: Buffer;
+  readonly exitCode: number;
+  readonly outputs: Readonly<Record<string, string>>;
+}
+const DIGEST = /^sha256:[0-9a-f]{64}$/;
+// These are the filter expressions declared today. Additional filter grammars need an explicit safe parser.
+const SAFE_FILTER = /^scale=\d+:\d+:force_original_aspect_ratio=decrease,pad=\d+:\d+:\(ow-iw\)\/2:\(oh-ih\)\/2(?:,tile=\d+x\d+)?$/;
+const MAX_OUTPUT = 4 * 1024 * 1024;
+
+async function verifiedFile(input: { readonly path: string; readonly digest: string }, directory: string): Promise<string> {
+  if (!DIGEST.test(input.digest)) throw new Error("input is not authorized for this job");
+  const info = await lstat(input.path);
+  if (!info.isFile()) throw new Error("input is not a regular file");
+  const path = await realpath(input.path);
+  const within = relative(directory, path);
+  if (!within || within === ".." || within.startsWith(`..${sep}`) || isAbsolute(within)) throw new Error("input is outside the job directory");
+  const hash = createHash("sha256");
+  for await (const chunk of createReadStream(path)) hash.update(chunk as Buffer);
+  if (`sha256:${hash.digest("hex")}` !== input.digest) throw new Error("input digest mismatch");
+  return path;
+}
+
+async function verifiedInput(name: string, directory: string, workspace: StudioCommandWorkspace): Promise<string> {
+  if (!isSafeStudioToolFileName(name) || Buffer.byteLength(name) > 255) throw new Error("invalid input name");
+  const input = await workspace.resolveInput(name);
+  if (input === null) throw new Error("input is not authorized for this job");
+  if ("path" in input) {
+    if (name.includes("%")) throw new Error("a file name cannot select a sequence");
+    return verifiedFile(input, directory);
+  }
+  const parts = /^([^%]*)%d([^%]*)$/.exec(name);
+  if (!parts || input.sequence.length < 1 || input.sequence.length > 16) throw new Error("invalid input sequence");
+  const expected = input.sequence.map((_, index) => `${parts[1]}${index}${parts[2]}`);
+  const matching = (await readdir(directory)).filter((entry) => {
+    const prefix = parts[1]!, suffix = parts[2]!;
+    if (!entry.startsWith(prefix) || !entry.endsWith(suffix)) return false;
+    const middle = entry.slice(prefix.length, suffix ? -suffix.length : undefined);
+    return /^(0|[1-9][0-9]*)$/.test(middle);
+  });
+  if (matching.length !== expected.length || matching.some((entry) => !expected.includes(entry))) throw new Error("input sequence is not the bound set");
+  for (const [index, item] of input.sequence.entries()) {
+    const path = await verifiedFile(item, directory);
+    if (basename(path) !== expected[index] || relative(directory, path) !== expected[index]) throw new Error("input sequence is not the bound set");
+  }
+  return join(directory, name);
+}
+
+/** Expands only registered positions; paths come from authorized digests or the private job directory. */
+export async function buildToolCommand(registry: StudioToolRegistry, toolId: string, commandId: string, params: Readonly<Record<string, string | number>>, workspace: StudioCommandWorkspace): Promise<{ readonly command: StudioToolCommand; readonly argv: readonly string[]; readonly outputs: Readonly<Record<string, string>> }> {
+  const tool = registry.byId[toolId];
+  const command = registry.commandsById[`${toolId}/${commandId}`];
+  if (!tool || !command || command.tool !== toolId || command.id !== commandId) throw new Error("unknown tool command");
+  const references = validateStudioToolCommandReferences({ schemaVersion: 1, lane: "job", commands: [command] }, [tool]);
+  if (!references.valid) throw new Error(`invalid tool command: ${JSON.stringify(references.failures)}`);
+  if (!params || typeof params !== "object" || Array.isArray(params)) throw new Error("invalid command parameters");
+  for (const key of Object.keys(params)) if (!Object.hasOwn(command.params, key)) throw new Error(`undeclared command parameter: ${key}`);
+  const dirInfo = await lstat(workspace.directory);
+  if (!dirInfo.isDirectory() || (dirInfo.mode & 0o077) !== 0) throw new Error("job directory must be private");
+  const directory = await realpath(workspace.directory);
+  const values: Record<string, string> = Object.create(null) as Record<string, string>;
+  const outputs: Record<string, string> = Object.create(null) as Record<string, string>;
+  const outputNames = new Set<string>();
+  for (const [name, rule] of Object.entries(command.params)) {
+    if (!Object.hasOwn(params, name)) throw new Error(`missing command parameter: ${name}`);
+    const value = params[name];
+    if (rule.kind === "number") {
+      if (typeof value !== "number" || !Number.isFinite(value) || (rule.min !== null && value < rule.min) || (rule.max !== null && value > rule.max)) throw new Error(`invalid number: ${name}`);
+    } else if (typeof value !== "string" || value.length === 0 || value.length > 4096 || /[\x00-\x1f\x7f]/.test(value)) throw new Error(`invalid parameter: ${name}`);
+    const text = String(value);
+    if (rule.pattern !== null && !new RegExp(`^(?:${rule.pattern})$`).test(text)) throw new Error(`parameter does not match its pattern: ${name}`);
+    if (rule.kind === "input") values[name] = await verifiedInput(text, directory, workspace);
+    else if (rule.kind === "output") {
+      if (!isSafeStudioToolFileName(text) || Buffer.byteLength(text) > 255 || outputNames.has(text)) throw new Error(`invalid output name: ${name}`);
+      outputNames.add(text);
+      const target = join(directory, text);
+      try { await lstat(target); throw new Error(`output already exists: ${name}`); }
+      catch (error) { if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error; }
+      values[name] = target;
+      outputs[name] = target;
+    } else {
+      if (rule.kind === "text" && (rule.pattern === null || text.startsWith("-") || /[/\\]/.test(text))) throw new Error(`unsafe text parameter: ${name}`);
+      if (rule.kind === "filter" && (rule.pattern === null || !SAFE_FILTER.test(text))) throw new Error(`unsafe filter parameter: ${name}`);
+      if (rule.kind === "time" && !/^\d+(?::[0-5]\d){0,2}(?:\.\d+)?$/.test(text)) throw new Error(`invalid time parameter: ${name}`);
+      values[name] = text;
+    }
+  }
+  const argv = command.argv.map((part) => typeof part === "string" ? part : values[part.param]!);
+  return { command, argv, outputs };
+}
+
+/** Runs one declared command without a shell or inherited credentials. */
+export async function runToolCommand(registry: StudioToolRegistry, toolId: string, commandId: string, params: Readonly<Record<string, string | number>>, workspace: StudioCommandWorkspace): Promise<StudioCommandResult> {
+  const built = await buildToolCommand(registry, toolId, commandId, params, workspace);
+  const deadline = workspace.deadlineMs ?? built.command.timeoutMs;
+  if (!Number.isFinite(deadline) || deadline <= 0) throw new Error("command deadline expired");
+  const executable = built.argv[0]!;
+  const child = spawn(executable, built.argv.slice(1), {
+    cwd: workspace.directory, shell: false, detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"],
+    env: { PATH: "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin", HOME: workspace.directory, TMPDIR: workspace.directory, LANG: "C" },
+  });
+  const stdout: Buffer[] = [], stderr: Buffer[] = [];
+  let size = 0;
+  let failure: Error | undefined;
+  const stop = (error: Error) => {
+    failure ??= error;
+    if (process.platform !== "win32" && child.pid !== undefined) {
+      try { process.kill(-child.pid, "SIGKILL"); return; } catch { /* It may already have exited. */ }
+    }
+    child.kill("SIGKILL");
+  };
+  const timer = setTimeout(() => stop(new Error("tool command timed out")), Math.min(deadline, built.command.timeoutMs));
+  const collect = (target: Buffer[]) => (chunk: Buffer) => {
+    size += chunk.length;
+    if (size > MAX_OUTPUT) stop(new Error("tool command output exceeded its limit"));
+    else target.push(chunk);
+  };
+  child.stdout.on("data", collect(stdout));
+  child.stderr.on("data", collect(stderr));
+  const { promise, resolve, reject } = Promise.withResolvers<number>();
+  child.once("error", (error) => { failure ??= error; });
+  child.once("close", (code) => { clearTimeout(timer); if (failure) reject(failure); else resolve(code ?? -1); });
+  const exitCode = await promise;
+  return { tool: { id: toolId, version: registry.byId[toolId]!.version }, argv: built.argv, stdout: Buffer.concat(stdout), stderr: Buffer.concat(stderr), exitCode, outputs: built.outputs };
+}
