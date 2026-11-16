@@ -13,7 +13,7 @@ import {
 import { briefSchema, type Brief } from "./documents/brief.ts";
 import { validateWithZod, type StudioValidationResult } from "./validation.ts";
 
-export const STUDIO_STAGE_SCHEMA_SHA256 = "3eab2b5ffcde6227c4a2f4321c483c8529dd150f50f5a470bb44a03c724245cc";
+export const STUDIO_STAGE_SCHEMA_SHA256 = "d41031ed759d882e2f0afccc654f80a47188fd7a9da53afc311dca3af358589f";
 export const STUDIO_STAGE_FRAME_SCHEMA_SHA256 = "10ab5978e12c3208ebc8ccdca1367fee6d1b5b182b94b6d4e124cde6de12d73f";
 
 function uniqueStrings<T extends z.ZodType<string>>(item: T) {
@@ -85,8 +85,13 @@ export const studioStageSchema = z.object({
   empty: z.object({ tools: z.string().nullable(), agents: z.string().nullable() }).strict(),
   detailsNote: z.array(z.string()).nullable(),
 }).strict().superRefine((stage, ctx) => {
-  if (stage.change !== null && stage.change.artifactType !== stage.artifacts.primary?.split("/", 1)[0]) {
+  if (stage.change === null) return;
+  const { primary, patterns } = stage.artifacts;
+  const type = stage.change.artifactType;
+  if (primary !== null && type !== primary.split("/", 1)[0]) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["change", "artifactType"], message: "must match the primary artifact type" });
+  } else if (primary === null && patterns.some((pattern) => pattern.split("/", 1)[0] !== type)) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["change", "artifactType"], message: "must match every artifact pattern type when the primary is null" });
   }
 });
 
