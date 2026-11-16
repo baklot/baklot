@@ -25,7 +25,7 @@ import { withHostedExecution, withHostedSpendAuthority } from "../../../../core/
 import { capIn, loadStudioAdmissionFacts, selectionDraftOver, storedRoutingOf, type StudioAdmissionFacts, type StudioSelectionDraft } from "./admission.ts";
 import { readStudioArtifact } from "./artifact-store.ts";
 import { asJson, assertStudioLease, studioProduction, type StudioAddress } from "./controller-core.ts";
-import { studioDigest, type StudioChangeContext, type StudioChangeInterpreter, type StudioInterpretation } from "./contract.ts";
+import { studioDigest, type StudioChangeContext, type StudioChangeInterpreter, type StudioInterpretation, type StudioInterpretationQuote } from "./contract.ts";
 import { INTERPRETATION_CLASS } from "./interpretation-availability.ts";
 import { quoteInterpretationCandidates, rateGeminiInterpretationReceipt, rateOpenAIInterpretationReceipt, type InterpretationFacts, type InterpretationUsageEvidence } from "./interpretation-pricing.ts";
 import { STUDIO_INTERPRET_ACTION_FORMAT, STUDIO_INTERPRET_ACTION_KIND } from "./kind.ts";
@@ -180,6 +180,7 @@ interface InterpretInput {
  readonly stationId: string;
  readonly request: ChangeRequest;
  readonly context: StudioChangeContext;
+ readonly ceilingMicros?: number;
 }
 
 /** The target's current pointer, or null while the artifact has no revision. */
@@ -265,7 +266,8 @@ export function createHostedChangeInterpreter(options: HostedChangeInterpreterOp
  return {
   id: options.id ?? HOSTED_INTERPRETER_ID,
   contextLimitBytes: INTERPRETATION_CONTEXT_LIMIT_BYTES,
-  interpret: (input) => interpretChange(resolved, { address: input.address, stationId: input.stationId, request: input.request, context: input.context }),
+  quote: (input) => interpretChange(resolved, input, "quote"),
+  interpret: (input) => interpretChange(resolved, input, "interpret"),
  };
 }
 
@@ -644,7 +646,10 @@ async function finishAction(resolved: Resolved, ctx: Ctx, outcome: "succeeded" |
  });
 }
 
-async function interpretChange(resolved: Resolved, input: InterpretInput): Promise<StudioInterpretation> {
+async function interpretChange(resolved: Resolved, input: InterpretInput, mode: "quote"): Promise<StudioInterpretationQuote>;
+async function interpretChange(resolved: Resolved, input: InterpretInput, mode: "interpret"): Promise<StudioInterpretation>;
+async function interpretChange(resolved: Resolved, input: InterpretInput, mode: "quote" | "interpret"): Promise<StudioInterpretation | StudioInterpretationQuote> {
+ if (input.ceilingMicros !== undefined && (!Number.isSafeInteger(input.ceilingMicros) || input.ceilingMicros < 0)) throw new StateConflict("invalid interpretation ceiling");
  const { db } = resolved;
  const { address, stationId, request, context } = input;
  const { accountId, productionId } = address;
@@ -685,6 +690,15 @@ async function interpretChange(resolved: Resolved, input: InterpretInput): Promi
 
  const first = await priceAttempt(resolved, frame, [], authorizeUnchanged);
  if (first.status === "held") return { kind: "held", reason: first.reason, detail: first.detail };
+ const firstMaximum = first.priced.quote.maximumMicros;
+ if (mode === "quote") {
+  if (facts.cap.kind !== "set") throw new StateConflict("a priced interpretation has no cap");
+  const quote = first.priced.quote as TrustedQuote & { readonly quotedCandidates: number };
+  return { kind: "quoted", provider: first.priced.model.provider, model: first.priced.model.model,
+   maximumMicros: firstMaximum, capMicros: facts.cap.maxOperationMicroUsd,
+   quotedCandidates: quote.quotedCandidates, quoteDigest: quote.quoteDigest };
+ }
+ if (input.ceilingMicros !== undefined && firstMaximum > input.ceilingMicros) return { kind: "over_quote", maximumMicros: firstMaximum };
 
  // Nothing is written before a selection is made. The action is enqueued and claimed only now, and holds its operations.
  const requestDigest = operationInputDigest({ requestId: request.requestId, contextDigest: context.digest, target: request.target as unknown as Json });
@@ -722,6 +736,7 @@ async function interpretChange(resolved: Resolved, input: InterpretInput): Promi
 
  const ctx: Ctx = { frame, address, lease, expectedRevision: enqueued.production.revision, state: enqueued.production.state, actionId, logicalStepId };
  const operationIds: string[] = [];
+ let chargedMicros = 0;
  const authorizeUnderLease = async (): Promise<void> => authorizeLease(resolved, ctx);
  try {
   let priced = first.priced;
@@ -746,10 +761,25 @@ async function interpretChange(resolved: Resolved, input: InterpretInput): Promi
     await finishAction(resolved, ctx, "succeeded", asJson({ outcome: "unsupported", operationIds }));
     return { kind: "proposal", proposal: unsupportedProposal(identityOf(ctx, priced), detail), operationIds: [...operationIds] };
    }
+   if (input.ceilingMicros !== undefined) {
+    const operation = await db.get<ProviderOperation>(hostedOperationPath(accountId, run.operationId));
+    const charged = operation?.state === "settled"
+     ? operation.actualMicros ?? (operation.accounting?.basis === "metered_list_price" ? operation.accounting.provisionalMicros : null)
+     : null;
+    if (charged === null || charged === undefined) {
+     await finishAction(resolved, ctx, "succeeded", asJson({ outcome: "unsupported", operationIds }));
+     return { kind: "proposal", proposal: unsupportedProposal(identityOf(ctx, priced), "the retry cannot be priced while the first cost is unsettled"), operationIds: [...operationIds] };
+    }
+    chargedMicros += charged;
+   }
    const next = await priceAttempt(resolved, frame, [steeringOf(run.answer.detail)], authorizeUnderLease);
    if (next.status === "held") {
     await finishAction(resolved, ctx, "succeeded", asJson({ outcome: "unsupported", operationIds }));
     return { kind: "proposal", proposal: unsupportedProposal(identityOf(ctx, priced), `the retry was held: ${next.reason}`), operationIds: [...operationIds] };
+   }
+   if (input.ceilingMicros !== undefined && chargedMicros + next.priced.quote.maximumMicros > input.ceilingMicros) {
+    await finishAction(resolved, ctx, "succeeded", asJson({ outcome: "unsupported", operationIds }));
+    return { kind: "proposal", proposal: unsupportedProposal(identityOf(ctx, priced), "the retry would exceed the quoted maximum"), operationIds: [...operationIds] };
    }
    priced = next.priced;
   }

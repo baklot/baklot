@@ -28,6 +28,7 @@ function failingInterpreter(error: Error): StudioChangeInterpreter & { readonly 
  return {
   id: "failing",
   contextLimitBytes: 65_536,
+  quote: async () => ({ kind: "held", reason: "quote_unavailable", detail: "not priced by this fixture" }),
   interpret: async () => {
    sent += 1;
    throw error;

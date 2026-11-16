@@ -1,6 +1,7 @@
 import { STUDIO_AGENT_ROLES } from "../../../../core/src/studio/agent-roles.ts";
 import { statusReasonCodeSchema, type CreativeStation, type Principal, type StatusReasonCode, type WorkflowStatus } from "../../../../core/src/studio/common.ts";
 import { validateBrief, type Brief } from "../../../../core/src/studio/documents/brief.ts";
+import { validateShotContract } from "../../../../core/src/studio/documents/shot-contract.ts";
 import type { StudioStageDefinition } from "../../../../core/src/studio/stage.ts";
 import { validateStudioPointer, validateStudioRevision, type StudioPointer, type StudioRevision } from "../../../../core/src/studio/revision.ts";
 import { STUDIO_INSTRUMENTS } from "./instruments/index.ts";
@@ -701,11 +702,22 @@ async function noteViews(db: StateDatabase, person: StudioPerson, reads: StudioR
 }
 
 async function changeOf(rt: StudioRuntime, address: StudioAddress, stage: StageProjection): Promise<StudioStageChange | null> {
-  const primary = stage.definition.artifacts.primary;
-  const revision = stage.binding?.artifacts.find((item) => item.artifactId === primary);
-  if (stage.definition.change === null || primary === null || revision === undefined) return null;
-  const target = { artifactId: primary, baseRevision: revision.revision, label: stage.definition.label };
-  const targets = [target];
+  if (stage.definition.change === null) return null;
+  let targets: StudioStageChange["targets"];
+  if (stage.definition.id === "shot-plan") {
+    targets = (stage.artifacts ?? []).filter((item) => item.revision.type === "shot-contract").map((item) => {
+      const shot = validateShotContract(item.content);
+      if (!shot.valid) throw new StateValueIntegrityError("invalid shot contract");
+      return { artifactId: item.revision.artifactId, baseRevision: item.revision.revision,
+        label: `${shot.value.id}: ${shot.value.subjectAction ?? shot.value.narrativePurpose}` };
+    });
+  } else {
+    const primary = stage.definition.artifacts.primary;
+    const revision = stage.binding?.artifacts.find((item) => item.artifactId === primary);
+    targets = primary === null || revision === undefined ? [] : [{ artifactId: primary, baseRevision: revision.revision, label: stage.definition.label }];
+  }
+  const target = targets[0];
+  if (target === undefined) return null;
   if (rt.interpreter === null) return { target, targets, available: false, hold: STUDIO_COPY.changeUnavailable, holdLinks: [], link: null };
   const availability = await studioInterpretationAvailability(rt.db, address, stage.definition.id);
   if (availability.status === "available") return { target, targets, available: true, hold: null, holdLinks: [], link: null };
