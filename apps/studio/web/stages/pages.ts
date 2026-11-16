@@ -81,7 +81,11 @@ function changeForm(view: StudioStageView, change: StudioStageChange, session: S
   return form;
 }
 
-/** Script: the script page, then the Change form whenever the stage has a change scope. */
+/**
+ * Script: the script page, then the Change form whenever the stage has a change scope. The two stand in one work area that
+ * puts the form beside the script when the work area is wide enough, so at desktop width the artifact and its Change control
+ * are both in the first viewport under the stage head; a narrower work area stacks the form under the script.
+ */
 export const stage: StudioClientStageModule = {
   made({ view, session, actions }) {
     const made = view.made;
@@ -93,6 +97,7 @@ export const stage: StudioClientStageModule = {
       }
     }
     if (view.change !== null) content.push(changeForm(view, view.change, session, actions));
-    return content.length === 0 ? null : content;
+    if (content.length === 0) return null;
+    return [h("div", { class: "script-work" }, h("div", { class: "script-work-grid" }, content))];
   },
 };
