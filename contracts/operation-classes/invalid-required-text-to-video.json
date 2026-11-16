@@ -16,7 +16,7 @@
     "lip-sync": { "serviceCapabilities": ["lip_sync"], "spendClass": "production", "owningStation": { "kind": "fixed", "station": "takes" }, "routedByPrice": true, "launchProviders": ["kie"], "job": "Lip sync", "sharedLibrary": false, "requiredCapabilities": ["lipSync"] },
     "model-review": { "serviceCapabilities": ["review"], "spendClass": "analysis", "owningStation": { "kind": "requesting" }, "routedByPrice": true, "launchProviders": ["gemini", "openai"], "job": "Reviewing the work", "sharedLibrary": true, "requiredCapabilities": ["structuredOutput"] },
     "gate-instrument": { "serviceCapabilities": ["vision", "video_understanding", "speech_recognition"], "spendClass": "analysis", "owningStation": { "kind": "requesting" }, "routedByPrice": false, "launchProviders": ["gemini", "openai"], "job": "Checks that hold a decision", "sharedLibrary": false, "requiredCapabilities": ["structuredOutput"] },
-    "change-interpretation": { "serviceCapabilities": ["text"], "spendClass": "analysis", "owningStation": { "kind": "requesting" }, "routedByPrice": true, "launchProviders": ["gemini", "openai"], "job": "Reading change requests", "sharedLibrary": false, "requiredCapabilities": ["structuredOutput"] }
+    "change-interpretation": { "serviceCapabilities": ["text"], "spendClass": "analysis", "owningStation": { "kind": "requesting" }, "routedByPrice": true, "launchProviders": ["gemini", "openai"], "job": "Reading change requests", "sharedLibrary": true, "requiredCapabilities": ["structuredOutput"] }
   },
   "findings": []
 }
