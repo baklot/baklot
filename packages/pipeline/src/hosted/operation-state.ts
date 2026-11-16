@@ -8,6 +8,7 @@ import { hostedActionOperationIndexPath, prepareOperationIndexAppend, prepareOpe
 import { parseOpenAIReviewReceipt } from "./review-receipt.ts";
 import { STUDIO_ADMISSION } from "./studio/kind.ts";
 import { OPERATION_CLASSES, OPERATION_CLASS_IDS, type OperationClass } from "../../../core/src/operation-classes.ts";
+import { atlasPollRoute } from "../../../core/src/atlas-poll-route.ts";
 import { appendOperationLedgerEntry, type OperationLedgerLayer } from "./operation-ledger.ts";
 import { isStudioChecks, isStudioLibrary } from "./studio/library.ts";
 export { emptyActionOperationIndex, hostedActionOperationIndexPath, prepareActionOperationMembership, readActionOperationIndexInTransaction, verifyPreparedActionOperationMembershipInTransaction } from "./operation-index.ts";
@@ -403,7 +404,8 @@ export class OperationRepository {
    const parts = operation.model.split("/");
    const falRoot = parts.length >= 2 && parts.slice(0, 2).every((part) => /^[a-zA-Z0-9_-]+$/.test(part)) ? `/${parts[0]}/${parts[1]}/requests/${operation.providerJobId}` : "";
    const fal = (operation.provider === "fal.video" || (operation.provider === "fal" && endpoint === "fal.queue" && (operation.operationClass === "still-edit" || operation.operationClass === "model-3d"))) && falRoot !== "" && url.host === "queue.fal.run" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(operation.providerJobId) && !url.search && (url.pathname === falRoot || url.pathname === `${falRoot}/status`);
-   const atlas = (endpoint === "atlas.video" || endpoint === "atlas.image" || endpoint === "atlas.audio" || endpoint === "atlas.3d") && url.host === "api.atlascloud.ai" && /^[a-zA-Z0-9_-]{1,500}$/.test(operation.providerJobId) && !url.search && url.pathname === `/api/v1/model/prediction/${operation.providerJobId}`;
+   const atlasRoute = atlasPollRoute(operation.model);
+   const atlas = (endpoint === "atlas.video" || endpoint === "atlas.image" || endpoint === "atlas.audio" || endpoint === "atlas.3d") && atlasRoute !== null && url.host === "api.atlascloud.ai" && /^[a-zA-Z0-9_-]{1,500}$/.test(operation.providerJobId) && !url.search && url.pathname === `/api/v1/model/${atlasRoute.path}/${operation.providerJobId}`;
    const oxen = endpoint === "oxen.video" && url.host === "hub.oxen.ai" && /^[A-Za-z0-9_-]+$/.test(operation.providerJobId) && !url.search && url.pathname === `/api/ai/queue/${operation.providerJobId}`;
    const expectedTransport = endpoint === "oxen.video" ? "oxen.video.poll" : endpoint;
    if ((!kie && !fal && !atlas && !oxen) || transport.endpointId !== expectedTransport || transport.method !== "GET" || transport.bodyDigest !== emptyBody || url.protocol !== "https:" || url.username || url.password || url.hash) throw new StateConflict("poll transport binding conflict");

@@ -1,29 +1,17 @@
 import { createHash } from "node:crypto";
 import type { FetchImpl } from "../../../core/src/spend-authority.ts";
+import { falQueueModelShape, falRequestShape, type FalQueueModelShape } from "../../../core/src/fal-request-shape.ts";
 import type {
   StudioGenerationRequest, StudioInputRef, StudioMediaRequest, StudioMediaTransport, StudioPollResult,
   StudioPreparedTransport, StudioProviderResponse, StudioSendContext, StudioSendResult,
 } from "../../../pipeline/src/hosted/studio/contract.ts";
+import { studioClassHold } from "../../../pipeline/src/hosted/studio/class-holds.ts";
+import { responseContainsCredential } from "../../../core/src/secret-scan.ts";
 import { FalQueueClient, FAL_QUEUE_ENDPOINT, falQueueUrl } from "../../../providers/src/fal-queue.ts";
 
-/** Input and output fields come from these committed fal model pages. */
-export const FAL_QUEUE_INPUTS = {
-  // contracts/provider-catalog/sources/raw/fal/kontext-llms.txt:31-33,72-74,105-108
-  "fal-ai/flux-pro/kontext": { kind: "image_edit", image: "image_url", output: "images" },
-  // contracts/provider-catalog/sources/raw/fal/nano-banana-edit-llms.txt:33-35,64-67,109-112
-  "fal-ai/nano-banana/edit": { kind: "image_edit", image: "image_urls", output: "images" },
-  // contracts/provider-catalog/sources/raw/fal/trellis-llms.txt:33-35,95-100
-  "fal-ai/trellis": { kind: "mesh", image: "image_url", output: "model_mesh" },
-  // contracts/provider-catalog/sources/raw/fal/trellis-2-llms.txt:36-39,175-177,223-229
-  "fal-ai/trellis-2": { kind: "mesh", image: "image_url", output: "model_glb" },
-  // contracts/provider-catalog/sources/raw/fal/hunyuan3d-v2-llms.txt:33-35,56-58,82-88
-  "fal-ai/hunyuan3d/v2": { kind: "mesh", image: "input_image_url", output: "model_mesh" },
-} as const;
-
-type FalQueueModel = keyof typeof FAL_QUEUE_INPUTS;
 type FalRequest = Extract<StudioMediaRequest, { readonly kind: "image_edit" | "mesh" }>;
 interface FalQueueHandle {
-  readonly model: FalQueueModel;
+  readonly model: string;
   readonly operationClass: "still-edit" | "model-3d";
   readonly input: Readonly<Record<string, unknown>>;
 }
@@ -59,37 +47,41 @@ export function validateFalOutputUrl(value: unknown): string {
   return url.href;
 }
 
-function modelOf(value: string): FalQueueModel {
-  if (!Object.hasOwn(FAL_QUEUE_INPUTS, value)) throw new StudioFalQueueRefused("fal queue model is not supported");
-  return value as FalQueueModel;
+function modelOf(value: string): FalQueueModelShape {
+  const shape = falQueueModelShape(value);
+  if (shape === null) throw new StudioFalQueueRefused("fal queue model is not supported");
+  return shape;
 }
 
-function requestOf(request: StudioGenerationRequest | StudioMediaRequest): FalRequest {
-  if (!("kind" in request) || request.provider !== "fal" ||
-      !((request.kind === "image_edit" && request.operationClass === "still-edit") || (request.kind === "mesh" && request.operationClass === "model-3d"))) {
+function requestOf(request: StudioGenerationRequest | StudioMediaRequest): { readonly request: FalRequest; readonly shape: FalQueueModelShape } {
+  if (!("kind" in request) || request.provider !== "fal") throw new StudioFalQueueRefused("the request is not a fal edit or mesh");
+  const result = falRequestShape({ model: request.model, operationClass: request.operationClass }, request);
+  if (!result.usable) {
+    switch (result.reason) {
+      case "queueModel": throw new StudioFalQueueRefused("fal queue model is not supported");
+      case "modelKind": throw new StudioFalQueueRefused("fal model does not accept this request kind");
+      case "editArea": throw new StudioFalQueueRefused("fal does not document an edit area for this model");
+      case "singleImage": throw new StudioFalQueueRefused("this fal model needs exactly one image");
+      case "untextured": throw new StudioFalQueueRefused("this fal model does not document an untextured output");
+      default: throw new StudioFalQueueRefused("the request is not a fal edit or mesh");
+    }
+  }
+  if ((request.kind !== "image_edit" && request.kind !== "mesh") || result.kind === "image") {
     throw new StudioFalQueueRefused("the request is not a fal edit or mesh");
   }
-  const model = modelOf(request.model);
-  if (FAL_QUEUE_INPUTS[model].kind !== request.kind) throw new StudioFalQueueRefused("fal model does not accept this request kind");
-  if (request.kind === "image_edit" && request.area !== null) throw new StudioFalQueueRefused("fal does not document an edit area for this model");
-  if (request.kind === "mesh" && request.images.length !== 1) throw new StudioFalQueueRefused("this fal model needs exactly one image");
-  if (request.kind === "mesh" && !request.textured && model !== "fal-ai/hunyuan3d/v2") throw new StudioFalQueueRefused("this fal model does not document an untextured output");
-  return request as FalRequest;
+  return { request, shape: result.shape };
 }
 
-function inputOf(request: FalRequest, url: string): Readonly<Record<string, unknown>> {
-  switch (request.model) {
-    case "fal-ai/flux-pro/kontext":
-      if (request.kind !== "image_edit") break;
-      return { prompt: request.instruction, image_url: url };
-    case "fal-ai/nano-banana/edit":
-      if (request.kind !== "image_edit") break;
-      return { prompt: request.instruction, image_urls: [url] };
-    case "fal-ai/trellis": return { image_url: url };
-    case "fal-ai/trellis-2": return { image_url: url, resolution: 1024 };
-    case "fal-ai/hunyuan3d/v2":
-      if (request.kind !== "mesh") break;
-      return { input_image_url: url, textured_mesh: request.textured };
+function inputOf(request: FalRequest, url: string, shape: FalQueueModelShape): Readonly<Record<string, unknown>> {
+  if (request.kind === "image_edit" && shape.kind === "image_edit") {
+    return { prompt: request.instruction, [shape.image]: shape.image === "image_urls" ? [url] : url };
+  }
+  if (request.kind === "mesh" && shape.kind === "mesh") {
+    return {
+      [shape.image]: url,
+      ...(shape.resolution === undefined ? {} : { resolution: shape.resolution }),
+      ...(shape.texturedField === true ? { textured_mesh: request.textured } : {}),
+    };
   }
   throw new StudioFalQueueRefused("fal model does not accept this request");
 }
@@ -108,25 +100,30 @@ function evidenceOf(response: { readonly httpStatus: number; readonly responseBy
 export function createStudioFalQueueTransport(options: StudioFalQueueTransportOptions): StudioMediaTransport {
   return {
     async prepare(request, context?: FalPrepareContext): Promise<StudioPreparedTransport> {
-      const input = requestOf(request);
+      const hold = studioClassHold(request.operationClass);
+      if (hold !== null) throw new StudioFalQueueRefused(`fal 3D output is unavailable: ${hold.reason}`);
+      const { request: input, shape } = requestOf(request);
       const ref = input.kind === "image_edit" ? input.base : input.images[0]!;
       if (!context) throw new StudioFalQueueRefused("a fal queue input needs an action-bound publisher");
       const published = await context.publishInput(ref);
       let url: URL;
       try { url = new URL(published.url); } catch { throw new StudioFalQueueRefused("the published input URL is invalid"); }
       if (url.protocol !== "https:" || url.username || url.password || url.hash) throw new StudioFalQueueRefused("the published input URL is invalid");
-      const model = modelOf(input.model);
-      const body = inputOf(input, url.href);
+      const model = input.model;
+      const body = inputOf(input, url.href, shape);
       const operationClass = input.kind === "image_edit" ? "still-edit" : "model-3d";
       const handle: FalQueueHandle = { model, operationClass, input: body };
       return { operationClass, handle, transport: { endpointId: FAL_QUEUE_ENDPOINT, method: "POST", url: falQueueUrl(model), bodyDigest: createHash("sha256").update(JSON.stringify(body)).digest("hex") } };
     },
 
     async send(prepared: StudioPreparedTransport, context?: StudioSendContext): Promise<StudioSendResult> {
+      const hold = studioClassHold(prepared.operationClass);
+      if (hold !== null) throw new StudioFalQueueRefused(`fal 3D output is unavailable: ${hold.reason}`);
       if (!context) throw new StudioFalQueueRefused("a fal queue send needs the operation credential");
       const handle = prepared.handle as FalQueueHandle | null;
       if (!handle || (handle.operationClass !== "still-edit" && handle.operationClass !== "model-3d")) throw new StudioFalQueueRefused("invalid fal queue preparation");
-      const model = modelOf(handle.model);
+      const model = handle.model;
+      modelOf(model);
       queueContext(context, handle.operationClass, model);
       if (prepared.operationClass !== handle.operationClass || prepared.transport.endpointId !== FAL_QUEUE_ENDPOINT || prepared.transport.method !== "POST" ||
           prepared.transport.url !== falQueueUrl(model) || prepared.transport.bodyDigest !== createHash("sha256").update(JSON.stringify(handle.input)).digest("hex")) {
@@ -137,8 +134,9 @@ export function createStudioFalQueueTransport(options: StudioFalQueueTransportOp
     },
 
     async poll(context: FalPollContext): Promise<StudioPollResult> {
-      const model = modelOf(context.operation.model);
-      const kind = FAL_QUEUE_INPUTS[model].kind;
+      const model = context.operation.model;
+      const shape = modelOf(model);
+      const kind = shape.kind;
       queueContext(context, kind === "mesh" ? "model-3d" : "still-edit", model);
       if (context.operation.providerJobId !== context.providerJobId) throw new StudioFalQueueRefused("fal poll does not match the acknowledged request");
       const client = new FalQueueClient({ apiKey: context.apiKey, fetch: options.fetch });
@@ -154,11 +152,21 @@ export function createStudioFalQueueTransport(options: StudioFalQueueTransportOp
       }
       if (context.phase !== FAL_RESULT_PHASE) throw new StudioFalQueueRefused("invalid fal queue poll phase");
       const result = await client.result(model, context.providerJobId);
-      const field = FAL_QUEUE_INPUTS[model].output;
+      const field = shape.output;
       const output = result.value[field];
       const file = field === "images" && Array.isArray(output) ? output[0] : output;
       const url = validateFalOutputUrl(typeof file === "object" && file !== null ? (file as Record<string, unknown>)["url"] : undefined);
-      const media = await context.downloadMedia(FAL_QUEUE_ENDPOINT, url);
+      let media: { readonly bytes: Uint8Array; readonly mediaType: string };
+      try {
+        media = await context.downloadMedia(FAL_QUEUE_ENDPOINT, url);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (responseContainsCredential(message, context.apiKey)) throw new StudioFalQueueRefused("fal media download failed");
+        throw error;
+      }
+      if (responseContainsCredential(media.bytes, context.apiKey) || responseContainsCredential(media.mediaType, context.apiKey)) {
+        throw new StudioFalQueueRefused("fal media contained a credential");
+      }
       return { state: "result", bytes: media.bytes, mediaType: media.mediaType, evidence: evidenceOf(result) };
     },
   };

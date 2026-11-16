@@ -20,16 +20,14 @@ export class MissingLipSyncSourceError extends Error {
 export interface KieLipSyncConfig extends KieConfig {
   readonly host: TemporaryAssetHost;
   readonly client?: KieJobClient | undefined;
+  /** Caller-supplied admission ceiling when no documented bound is available. */
+  readonly maxCostCents?: number;
 }
 
-/**
- * Conservative maximum cost admitted before a KIE lip-sync submission.
- * Volcengine video-to-video-lip-sync typically consumes 100 credits (~50 cents)
- * in lite mode, and 150 credits (~75 cents) in pro mode.
- */
+/** Legacy lite estimate, not a provider-committed maximum. Basic needs a separately supplied bound. */
 export function kieLipSyncMaxCostCents(mode = "lite", centsPerCredit = 0.5): number {
-  const credits = mode === "pro" ? 150 : 100;
-  return Math.round(credits * centsPerCredit);
+  if (mode !== "lite") throw new Error("KIE lip-sync estimate is only available for lite mode");
+  return Math.round(100 * centsPerCredit);
 }
 
 /**
@@ -45,8 +43,10 @@ export class KieLipSyncGenerator implements LipSyncGenerator {
 
   private readonly host: TemporaryAssetHost;
   private readonly client: KieJobClient;
+  private readonly maxCostCents: number | undefined;
 
   constructor(config: KieLipSyncConfig) {
+    this.maxCostCents = config.maxCostCents;
     if (!config.host) {
       throw new Error("KieLipSyncGenerator requires a TemporaryAssetHost");
     }
@@ -68,6 +68,9 @@ export class KieLipSyncGenerator implements LipSyncGenerator {
       throw new MissingLipSyncSourceError("Missing required audio artifact for lip-sync generation");
     }
 
+    const mode = req.settings["mode"] === undefined ? req.mode : req.settings["mode"];
+    if (req.mode === "pro" || (mode !== "lite" && mode !== "basic")) throw new Error("Unsupported KIE lip-sync mode");
+    if (mode === "basic" && (!Number.isFinite(this.maxCostCents) || this.maxCostCents! <= 0)) throw new Error("KIE basic lip-sync requires an admission bound");
     // Host both video and audio assets through the same TemporaryAssetHost
     const hostedVideo = await this.host.publish(
       req.video,
@@ -78,7 +81,6 @@ export class KieLipSyncGenerator implements LipSyncGenerator {
       `input_audio_${req.audio.digest.replace(/[^a-zA-Z0-9]/g, "_").slice(0, 24)}.mp3`
     );
 
-    const mode = typeof req.settings["mode"] === "string" ? req.settings["mode"] : req.mode;
     const separateVocal =
       typeof req.settings["separate_vocal"] === "boolean"
         ? req.settings["separate_vocal"]
@@ -102,7 +104,7 @@ export class KieLipSyncGenerator implements LipSyncGenerator {
       }
     }
 
-    const maxCents = kieLipSyncMaxCostCents(mode, this.client.centsPerCredit);
+    const maxCents = mode === "basic" ? this.maxCostCents! : kieLipSyncMaxCostCents(mode, this.client.centsPerCredit);
 
     return await this.client.createTask(this.model, input, idempotencyKey, maxCents);
   }

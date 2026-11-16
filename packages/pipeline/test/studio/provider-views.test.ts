@@ -21,6 +21,7 @@ import { hostedActionPath, type Action, type Json, type StateDatabase, type Stat
 import { shotUnit, type StudioPricing } from "../../src/hosted/studio/contract.ts";
 import { runProviderProbe, type ProbeCredentialReader } from "../../src/hosted/studio/probes.ts";
 import * as views from "../../src/hosted/studio/provider-views.ts";
+import { studioProvidersView, studioProviderPageView } from "../../src/hosted/studio/provider-pages.ts";
 import { STUDIO_GENERATE_ACTION_FORMAT, STUDIO_GENERATE_ACTION_KIND } from "../../src/hosted/studio/kind.ts";
 import { recordStudioPollEvidence, settleStudioOperation, type StudioSettlementOptions } from "../../src/hosted/studio/settlement.ts";
 import { F3_ACCOUNT_ID, F3_PRODUCTION_ID } from "./fixtures/produce-production.ts";
@@ -299,8 +300,8 @@ async function quoteCallInAView(): Promise<void> {
 /** Every view of the surfaces, run once against the same database. */
 async function runEveryView(db: StateDatabase, release: F4Seeded["release"]): Promise<void> {
  const options = { clock, release, pricing: PRICING };
- await views.studioProviderPanel(db, ADDRESS, { clock });
- views.studioModelCatalog({ clock });
+ await studioProvidersView(db, ACCOUNT, "video", { now: clock() });
+ await studioProviderPageView(db, ACCOUNT, "kie", { now: clock() });
  await views.studioBudgetPanel(db, ADDRESS, { clock, stationIds: [TAKES, STILLS] });
  await views.studioOperationLedger(db, ADDRESS);
  await views.studioHolds(db, ADDRESS, { clock, stationIds: [TAKES, STILLS] });
@@ -382,9 +383,10 @@ describe("E12: the read models behind the provider surfaces", () => {
   const run = await runProviderProbe(w.db, ACCOUNT, "kie", { credentials: readerFor(w.db, { kie: "kie-revoked-key" }), fetch: kie.fetch, clock });
   expect(run).toMatchObject({ status: "recorded", record: { provider: "kie", credentialRevision: 1, result: "unauthorized" } });
 
-  const panel = await views.studioProviderPanel(w.db, ADDRESS, { clock });
-  expect(panel.find((row) => row.provider === "kie")).toMatchObject({ credential: { state: "failing", revision: 1 }, probeState: "failing", probe: { result: "unauthorized", credentialRevision: 1 } });
-  expect(panel.find((row) => row.provider === "atlasCloud")).toMatchObject({ credential: { state: "active" }, probeState: "unprobed" });
+  const page = await studioProviderPageView(w.db, ACCOUNT, "kie", { now: clock() });
+  expect(page?.key.stamp).toBe("Not working");
+  const atlas = await studioProviderPageView(w.db, ACCOUNT, "atlasCloud", { now: clock() });
+  expect(atlas?.key.stamp).toBe("Saved");
  });
 
  test("no view writes (the write count is unchanged) and none fetches (the fetch guard is set)", async () => {
@@ -440,16 +442,4 @@ describe("E12: the read models behind the provider surfaces", () => {
   expect(take.budgets.station).toBeNull();
  });
 
- test("the surface table maps every mock surface to an exported view, and Evidence and Comparison wait", () => {
-  expect(Object.keys(views.PROVIDER_SURFACE_VIEWS).sort()).toEqual(["Admission preview (stills and takes)", "Budgets", "Holds", "Model catalog", "Operations", "Providers", "Shot contracts: routing"]);
-  for (const name of Object.values(views.PROVIDER_SURFACE_VIEWS)) expect(typeof Reflect.get(views, name)).toBe("function");
-  expect(Object.keys(views.PROVIDER_SURFACE_VIEWS).some((surface) => /Evidence|Comparison/.test(surface))).toBe(false);
- });
-
- test("the model catalog lists every studio model with its facts as the catalog holds them", () => {
-  const rows = views.studioModelCatalog({ clock });
-  const kie = rows.find((row) => row.provider === "kie" && row.model === "kling-3.0/video");
-  expect(kie).toMatchObject({ provider: "kie", operationClasses: ["shot-video"] });
-  expect(rows.some((row) => row.provider === "fal" && row.operationClasses.includes("shot-still"))).toBe(true);
- });
 });

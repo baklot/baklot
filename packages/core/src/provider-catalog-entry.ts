@@ -11,7 +11,7 @@ import { priceUnitSchema, type PriceUnit } from "./studio/common.ts";
  * start-frame fact is not eligible for a generated shot, whose video must start from its approved still.
  */
 
-export const BACKLOT_PROVIDER_CATALOG_ENTRY_SCHEMA_SHA256 = "6ae298efb60dda794f2b649de9b72b21bf340fb13559c3ba4ac84f7a8c862a0f";
+export const BACKLOT_PROVIDER_CATALOG_ENTRY_SCHEMA_SHA256 = "cb882b0794ea5052016690d4fe86b1b598796dc52d3cf769898cab4d4ab60640";
 
 /** The capability names, in schema order (the modelCapability enum of common.schema.json). */
 export const MODEL_CAPABILITIES = [
@@ -44,6 +44,7 @@ export interface FactSource {
   readonly url?: string | undefined;
   readonly sha256?: string | undefined;
   readonly observedAt: string;
+  readonly title?: string | undefined;
   /** owner_decision only: the basis the owner recorded, and the decision record that states it. */
   readonly basis?: "published_terms" | "owner_accepted_terms_silent" | undefined;
   readonly decision?: string | undefined;
@@ -113,6 +114,18 @@ export interface CatalogEntry {
     readonly termsDigest?: string | undefined;
   };
   readonly deprecation: Fact<Deprecation>;
+  readonly mediaInputRates?: Readonly<Partial<Record<"image" | "video" | "audio", { readonly value: { readonly inputMicros: number; readonly cachedInputMicros: number | null }; readonly source: FactSource } | undefined>>> | undefined;
+  /** A sourced white-mesh charge per output; absent when the source does not identify one. */
+  readonly meshWhiteRate?: { readonly value: number; readonly source: FactSource } | undefined;
+  readonly meshTexturedMultiplier?: { readonly value: number; readonly source: FactSource } | undefined;
+  readonly requestShape?: {
+    readonly editInput?: Fact<boolean> | undefined;
+    readonly editArea?: Fact<boolean> | undefined;
+    readonly instrumental?: Fact<boolean> | undefined;
+    readonly untextured?: Fact<boolean> | undefined;
+    readonly maxImages?: { readonly value: number; readonly source: FactSource } | undefined;
+    readonly voiceModel?: { readonly value: string; readonly source: FactSource } | undefined;
+  } | undefined;
   readonly listPrice: Fact<ListPrice>;
   readonly revision: string;
 }
@@ -163,6 +176,7 @@ const factSource = z
     url: httpsUrl.optional(),
     sha256: digest.optional(),
     observedAt: z.union([date, timestamp]),
+    title: nonEmptyString.optional(),
   })
   .strict();
 
@@ -172,6 +186,7 @@ const priceIndexSource = z
     url: httpsUrl.optional(),
     sha256: digest.optional(),
     observedAt: z.union([date, timestamp]),
+    title: nonEmptyString.optional(),
   })
   .strict();
 
@@ -282,6 +297,21 @@ const catalogEntry = z
         })
         .strict(),
     ),
+    mediaInputRates: z.object({
+      image: z.object({ value: z.object({ inputMicros: nonNegativeInteger, cachedInputMicros: nonNegativeInteger.nullable() }).strict(), source: factSource }).strict().optional(),
+      video: z.object({ value: z.object({ inputMicros: nonNegativeInteger, cachedInputMicros: nonNegativeInteger.nullable() }).strict(), source: factSource }).strict().optional(),
+      audio: z.object({ value: z.object({ inputMicros: nonNegativeInteger, cachedInputMicros: nonNegativeInteger.nullable() }).strict(), source: factSource }).strict().optional(),
+    }).strict().optional(),
+    meshWhiteRate: z.object({ value: positiveInteger, source: factSource }).strict().optional(),
+    meshTexturedMultiplier: z.object({ value: z.number().finite().positive().max(Number.MAX_SAFE_INTEGER), source: factSource }).strict().optional(),
+    requestShape: z.object({
+      editInput: booleanFact.optional(),
+      editArea: booleanFact.optional(),
+      instrumental: booleanFact.optional(),
+      untextured: booleanFact.optional(),
+      maxImages: z.object({ value: positiveInteger, source: factSource }).strict().optional(),
+      voiceModel: z.object({ value: nonEmptyString, source: factSource }).strict().optional(),
+    }).strict().optional(),
     listPrice: fact(z.object({
       amountMicroUsd: nonNegativeInteger,
       unit: priceUnitSchema,

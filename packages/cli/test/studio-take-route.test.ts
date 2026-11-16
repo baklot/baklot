@@ -18,7 +18,7 @@ import { installGlobalFetch, type RecordedRequest } from "../../providers/test/w
 import { MemoryStateDatabase } from "../../pipeline/src/hosted/memory-state.ts";
 import { reservationPath, type Reservation } from "../../pipeline/src/hosted/budget-state.ts";
 import { ProductionRepository, type Json, type Lease, type StateDatabase } from "../../pipeline/src/hosted/production-state.ts";
-import { currentHostedOperationId, hostedOperationPath, type ProviderOperation } from "../../pipeline/src/hosted/operation-state.ts";
+import { currentHostedOperationId, hostedOperationId, hostedOperationPath, type ProviderOperation } from "../../pipeline/src/hosted/operation-state.ts";
 import { TariffRepository } from "../../pipeline/src/hosted/tariff-state.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../pipeline/src/hosted/studio/artifact-store.ts";
 import { loadStudioBindingState, openStudioStillRound, readStudioLiveReviewBindings } from "../../pipeline/src/hosted/studio/controller.ts";
@@ -553,7 +553,13 @@ describe("T1: one generated take end to end through the real studio transports",
         startFrame,
         seed: null,
       } as unknown as StudioGenerationRequest;
-      const prepared = await transport.prepare(request);
+      const operationId = hostedOperationId(PRODUCTION, TAKE_STEP, 0);
+      const prepared = await transport.prepare(request, { operationId, async publishInput() { throw new Error("take preparation does not publish media job inputs"); } });
+      if (candidate.provider === "oxen") {
+        if (typeof prepared.handle !== "object" || prepared.handle === null || !("body" in prepared.handle) || typeof prepared.handle.body !== "string") throw new Error("missing prepared body");
+        expect(JSON.parse(prepared.handle.body).target_directory).toBe(`studio-op/${operationId}`);
+        expect(postsTo(wires.oxen.requests, "/api/ai/queue")).toHaveLength(0);
+      }
       const quote = await withKieFetch(wires.kie, () =>
         quotes.quote({ accountId: ACCOUNT, productionId: PRODUCTION, actionId: "action-quote-three", candidate, operationClass: "shot-video", request, prepared, authorize: async () => { } }),
       );

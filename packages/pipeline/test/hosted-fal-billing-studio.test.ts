@@ -11,11 +11,14 @@ import type { ArtifactStore } from "../../core/src/ports.ts";
 import { BudgetRepository, reservationPath, type Reservation } from "../src/hosted/budget-state.ts";
 import { CostAttestationRepository, costAttestationSigningBytes, type SignedCostAttestation, type VerifiedCostAttestationStatement } from "../src/hosted/cost-attestation.ts";
 import { reconcileHostedFalBilling } from "../src/hosted/fal-billing.ts";
+import { appendOperationLedgerEntry } from "../src/hosted/operation-ledger.ts";
 import { MemoryStateDatabase } from "../src/hosted/memory-state.ts";
 import { emptyActionOperationIndex, hostedActionOperationIndexPath, prepareOperationIndexAppend, readActionOperationIndexInTransaction, type ActionOperationIndex } from "../src/hosted/operation-index.ts";
 import { hostedOperationId, hostedOperationPath, type ProviderOperation } from "../src/hosted/operation-state.ts";
-import { hostedActionPath, hostedProductionPath, type Json, type StateDatabase } from "../src/hosted/production-state.ts";
-import { createStudioCostVerifier, settleStudioOperation } from "../src/hosted/studio/settlement.ts";
+import { hostedAccountKey, hostedActionPath, hostedProductionPath, type Json, type StateDatabase } from "../src/hosted/production-state.ts";
+import { createStudioCostVerifier, readStudioSettlementHold, settleStudioOpenOperations, settleStudioOperation } from "../src/hosted/studio/settlement.ts";
+import { personAccountAuthority, prepareOwnerAct, recordOwnerAct } from "../src/hosted/studio/owner-acts.ts";
+import { studioSpendPage } from "../src/hosted/studio/spend.ts";
 import { STUDIO_ADMISSION } from "../src/hosted/studio/kind.ts";
 
 const ACCOUNT = "fal-studio-account";
@@ -171,6 +174,18 @@ describe("E11b: a studio fal still settles from its billing event or its operato
   expect(await budget.getStationBudget(PRODUCTION, STATION)).toMatchObject({ spentMicros: 35_000, reservedMicros: 0 });
  });
 
+ test("fal decimal billing rounds sub-micro amounts upward without binary overcharge at exact micro boundaries", async () => {
+  // The billing fetch is synthetic: no raw fal billing recording is committed.
+  for (const { price, expected, breached } of [{ price: 0.000253, expected: 253, breached: false }, { price: 0.0002531, expected: 254, breached: true }]) {
+   const db = new MemoryStateDatabase();
+   const budget = await seed(db);
+   const op = stillOperation(FIRST, 253);
+   await admit(db, budget, op);
+   expect(await reconcile(db, op.id, billingFetch([{ request_id: REQUEST_ID, cost_total: price }]))).toMatchObject({ status: "settled", actualMicros: expected });
+   expect(await budget.getAccountBudget()).toMatchObject({ spentMicros: expected, reservedMicros: 0, breached });
+  }
+ });
+
  test("a fal queue operation reconciles its own billing event", async () => {
   const db = new MemoryStateDatabase();
   const budget = await seed(db);
@@ -189,6 +204,106 @@ describe("E11b: a studio fal still settles from its billing event or its operato
   expect(await reconcile(db, op.id, billingFetch([]))).toMatchObject({ status: "pending", reason: "billing_event_pending" });
   expect(await db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, op.id))).toMatchObject({ state: "result_ready", costEvidenceDigest: null });
   expect(await db.get<Reservation>(reservationPath(ACCOUNT, op.id))).toMatchObject({ status: "reserved", actualMicros: null });
+ });
+
+ test("a pending studio billing read refuses evidence if the operation or parent changes during fetch", async () => {
+  for (const changed of ["operation", "parent"] as const) {
+   const db = new MemoryStateDatabase();
+   const budget = await seed(db);
+   const op = stillOperation(FIRST, 50_000);
+   await admit(db, budget, op);
+   const fetchImpl = (async () => {
+    await db.transaction(async (tx) => {
+     if (changed === "operation") {
+      const path = hostedOperationPath(ACCOUNT, op.id);
+      const current = await tx.get<ProviderOperation>(path);
+      if (!current) throw new Error("missing operation");
+      tx.set(path, { ...current, providerJobId: "another-request" });
+     } else {
+      const path = hostedActionPath(ACCOUNT, PARENT);
+      const current = await tx.get<Record<string, Json>>(path);
+      if (!current) throw new Error("missing parent");
+      tx.set(path, { ...current, status: "running" });
+     }
+    });
+    return new Response(JSON.stringify({ billing_events: [] }), { status: 200 });
+   }) as unknown as typeof fetch;
+   await expect(reconcile(db, op.id, fetchImpl)).rejects.toThrow(
+    changed === "operation" ? "operation identity or binding changed during settlement" : "operation parent action not finished",
+   );
+   expect(await readStudioSettlementHold(db, ACCOUNT, op.id)).toBeNull();
+   expect(await db.get<Reservation>(reservationPath(ACCOUNT, op.id))).toMatchObject({ status: "reserved", actualMicros: null });
+  }
+ });
+
+ test("an incomplete billing page or damaged pending evidence never becomes an owner settlement offer", async () => {
+  const db = new MemoryStateDatabase();
+  const budget = await seed(db);
+  const op = stillOperation(FIRST, 50_000);
+  await admit(db, budget, op);
+  const incomplete = (async () => new Response(JSON.stringify({ billing_events: [], has_more: true, next_cursor: null }))) as unknown as typeof fetch;
+  expect(await reconcile(db, op.id, incomplete)).toMatchObject({ status: "held", reason: "fal_billing_pagination_incomplete" });
+  expect(await readStudioSettlementHold(db, ACCOUNT, op.id)).toBeNull();
+  expect(await settleStudioOperation(db, { accountId: ACCOUNT, productionId: PRODUCTION }, op.id, { ...invoiceOptions([]), resolveCredential: async () => KEY, fetchImpl: billingFetch([]) })).toMatchObject({ status: "waiting", reason: "billing_event_pending" });
+  const hold = await readStudioSettlementHold(db, ACCOUNT, op.id);
+  expect(hold?.reason).toBe("billing_pending");
+  const path = `hostedAccounts/${hostedAccountKey(ACCOUNT)}/falBillingPendingEvidence/${hold!.evidenceDigest.slice(7)}`;
+  await db.transaction(async (tx) => {
+   const record = await tx.get<Record<string, unknown>>(path);
+   if (!record) throw new Error("missing pending evidence");
+   tx.set(path, { ...record, providerJobId: "another-job" });
+  });
+  expect(await readStudioSettlementHold(db, ACCOUNT, op.id)).toBeNull();
+  expect((await budget.getAccountBudget())?.reservedMicros).toBe(50_000);
+ });
+
+ test("a pending fal billing read is offered distinctly and an arriving event invalidates a prepared owner act", async () => {
+  const db = new MemoryStateDatabase();
+  const budget = await seed(db);
+  const op = stillOperation(FIRST, 50_000);
+  await admit(db, budget, op);
+  await db.transaction(async (tx) => { (await appendOperationLedgerEntry(tx, ACCOUNT, PRODUCTION, { operationId: op.id, actionId: PARENT, operationClass: "shot-still", stationId: STATION, createdAtMs: CLOCK_MS })).commit(); });
+  const address = { accountId: ACCOUNT, productionId: PRODUCTION };
+  const options = { ...invoiceOptions([]), resolveCredential: async () => KEY, fetchImpl: billingFetch([]) };
+  expect(await settleStudioOpenOperations(db, address, options)).toMatchObject([{ status: "waiting", reason: "billing_event_pending" }]);
+  expect(await readStudioSettlementHold(db, ACCOUNT, op.id)).toMatchObject({ reason: "billing_pending" });
+  expect((await studioSpendPage(db, address)).toSettle).toMatchObject([{ operationId: op.id, why: "billing_pending", whyLine: "The provider has not reported a charge yet. It records the reserved amounts as spent." }]);
+  const actor = { kind: "person", accountId: ACCOUNT } as const;
+  const authority = personAccountAuthority;
+  const prepared = await prepareOwnerAct(db, ACCOUNT, { actor, act: { kind: "write_off", operationId: op.id } }, { authority, clock: () => CLOCK_MS });
+  const event = billingFetch([{ request_id: REQUEST_ID, cost_total: 0.035 }]);
+  expect(await settleStudioOpenOperations(db, address, { ...options, fetchImpl: event })).toMatchObject([{ status: "settled", basis: "provider_billed", micros: 35_000 }]);
+  expect(await readStudioSettlementHold(db, ACCOUNT, op.id)).toBeNull();
+  expect((await studioSpendPage(db, address)).toSettle).toEqual([]);
+  await expect(recordOwnerAct(db, ACCOUNT, { actor, challengeId: prepared.challengeId, response: "passkey-ok" }, { authority, clock: () => CLOCK_MS, verifier: { verify: async () => ({ credentialId: "key" }) } })).rejects.toMatchObject({ code: "moved" });
+  expect(await budget.getAccountBudget()).toMatchObject({ spentMicros: 35_000, reservedMicros: 0 });
+ });
+
+ test("a pending fal run settled by its owner is final and the sweep does not read it again", async () => {
+  const db = new MemoryStateDatabase();
+  const budget = await seed(db);
+  const op = stillOperation(FIRST, 50_000);
+  await admit(db, budget, op);
+  await db.transaction(async (tx) => { (await appendOperationLedgerEntry(tx, ACCOUNT, PRODUCTION, { operationId: op.id, actionId: PARENT, operationClass: "shot-still", stationId: STATION, createdAtMs: CLOCK_MS })).commit(); });
+  const address = { accountId: ACCOUNT, productionId: PRODUCTION };
+  const pendingOptions = { ...invoiceOptions([]), resolveCredential: async () => KEY, fetchImpl: billingFetch([]) };
+  expect(await settleStudioOperation(db, address, op.id, pendingOptions)).toMatchObject({ status: "waiting", reason: "billing_event_pending" });
+  expect(await readStudioSettlementHold(db, ACCOUNT, op.id)).toMatchObject({ reason: "billing_pending" });
+  expect((await studioSpendPage(db, address)).toSettle).toMatchObject([{ operationId: op.id, why: "billing_pending", whyLine: "The provider has not reported a charge yet. It records the reserved amounts as spent." }]);
+  const actor = { kind: "person", accountId: ACCOUNT } as const;
+  const authority = personAccountAuthority;
+  const prepared = await prepareOwnerAct(db, ACCOUNT, { actor, act: { kind: "write_off", operationId: op.id } }, { authority, clock: () => CLOCK_MS });
+  await recordOwnerAct(db, ACCOUNT, { actor, challengeId: prepared.challengeId, response: "passkey-ok" }, { authority, clock: () => CLOCK_MS, verifier: { verify: async () => ({ credentialId: "key" }) } });
+  const before = await budget.getAccountBudget();
+  let requests = 0;
+  const options = { ...pendingOptions, fetchImpl: (async () => { requests++; return new Response("{}"); }) as unknown as typeof fetch };
+  await settleStudioOpenOperations(db, address, options);
+  const current = await db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, op.id));
+  expect(current?.accounting).toEqual({ schema: 1, basis: "owner_write_off" });
+  expect(requests).toBe(0);
+  expect(await budget.getAccountBudget()).toEqual(before);
+  expect(await readStudioSettlementHold(db, ACCOUNT, op.id)).toBeNull();
+  expect((await studioSpendPage(db, address)).toSettle).toEqual([]);
  });
 
  test("a fal billing event for another request does not settle the still", async () => {

@@ -77,14 +77,25 @@ function decimalFraction(value: number): { numerator: bigint; denominator: bigin
 
 /** Prices one request at its sourced unit rate, never rounding a bounded quote down. */
 export function quoteFromRate(entry: CatalogEntry, request: StudioGenerationRequest | StudioMediaRequest): number | null {
+  const media = "kind" in request ? request : null;
+  if (entry.provider === "fal" && entry.model === "fal-ai/hunyuan3d/v2" && media?.kind === "mesh" && media.textured) {
+    const white = entry.meshWhiteRate;
+    const multiplier = entry.meshTexturedMultiplier;
+    if (white === undefined || multiplier === undefined || !Number.isSafeInteger(white.value) || white.value <= 0 ||
+        !["provider_document", "provider_api", "measurement"].includes(white.source.kind) ||
+        !["provider_document", "provider_api", "measurement"].includes(multiplier.source.kind)) return null;
+    const fraction = decimalFraction(multiplier.value);
+    if (fraction === null) return null;
+    const numerator = BigInt(white.value) * fraction.numerator;
+    const micros = (numerator + fraction.denominator - 1n) / fraction.denominator;
+    return micros > BigInt(Number.MAX_SAFE_INTEGER) ? null : Number(micros);
+  }
   const rate = knownValue(entry.quoteRate);
   if (rate === undefined || !Number.isSafeInteger(rate.amountMicroUsd) || rate.amountMicroUsd <= 0) return null;
   if (!("source" in entry.quoteRate) || !["provider_document", "provider_api", "measurement"].includes(entry.quoteRate.source.kind)) return null;
-  const media = "kind" in request ? request : null;
+  // Other request shapes use the ordinary sourced rate.
   if (media?.kind === "video_edit" && (media.base.durationSeconds === null || !Number.isFinite(media.base.durationSeconds) || media.base.durationSeconds <= 0)) return null;
   if (media?.kind === "lip_sync" && (media.video.durationSeconds === null || media.audio.durationSeconds === null || !Number.isFinite(media.video.durationSeconds) || !Number.isFinite(media.audio.durationSeconds) || media.video.durationSeconds <= 0 || media.audio.durationSeconds <= 0)) return null;
-  // The sourced base rate does not describe the provider's textured option.
-  if (entry.provider === "fal" && entry.model === "fal-ai/hunyuan3d/v2" && media?.kind === "mesh" && media.textured) return null;
   let units: number | null = null;
   let divisor = 1;
   switch (rate.unit) {

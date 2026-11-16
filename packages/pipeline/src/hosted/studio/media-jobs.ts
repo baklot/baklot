@@ -4,7 +4,7 @@ import type { ArtifactDigest } from "../../../../core/src/domain.ts";
 import type { ArtifactStore } from "../../../../core/src/ports.ts";
 import { defaultClassRoutingRecords } from "../../../../core/src/default-class-routing.ts";
 import { OPERATION_CLASSES, type OperationClass, type ServiceCapability } from "../../../../core/src/operation-classes.ts";
-import { studioRouteFor } from "../../../../core/src/provider-endpoints.ts";
+import { studioRequestShape } from "./request-shape.ts";
 import type { ModelRef } from "../../../../core/src/provider-vocabulary.ts";
 import type { ClassRoutingRecord, RoutingRecordRevision } from "../../../../core/src/routing-record.ts";
 import { artifactIdSchema, artifactRefSchema, artifactTypeSchema, aspectRatioSchema, creativeStationSchema, digestSchema, modelCapabilitySchema, operationClassSchema, type CreativeStation, type ModelCapability } from "../../../../core/src/studio/common.ts";
@@ -249,20 +249,15 @@ async function trustedDraft(db: StateDatabase, address: StudioAddress, payload: 
  return requestRefsWithDuration(payload.draft, durations);
 }
 
-function pinnedRoute(record: RoutingRecordRevision | null, pin: StudioMediaActionPayload["pin"], draft: StudioMediaRequestDraft): RoutingRecordRevision | null {
- if (record === null || record.record.scope.kind !== "class") return record;
+function pinnedRoute(record: RoutingRecordRevision | null, pin: StudioMediaActionPayload["pin"]): RoutingRecordRevision | null {
+ if (record === null || record.record.scope.kind !== "class" || pin === null) return record;
  const classRecord = record.record as ClassRoutingRecord;
- let permitted = classRecord.rules.permitted;
- if (draft.kind === "speech") permitted = permitted.filter((model) => model.provider === draft.voice.provider);
- if (pin !== null && !permitted.some((model) => model.provider === pin.provider && model.model === pin.model)) throw new StudioAdmissionHeld("route_unavailable", "the pinned model is not permitted for this job");
- if (permitted.length === 0) throw new StudioAdmissionHeld("route_unavailable", "no permitted model can use this job's input");
- if (pin === null && draft.kind !== "speech") return record;
- const rules = pin === null ? { ...classRecord.rules, permitted } : { ...classRecord.rules, permitted, mode: "pinned" as const, pin };
- return { ...record, record: { ...classRecord, rules } };
+ if (!classRecord.rules.permitted.some((model) => model.provider === pin.provider && model.model === pin.model)) throw new StudioAdmissionHeld("route_unavailable", "the pinned model is not permitted for this job");
+ return { ...record, record: { ...classRecord, rules: { ...classRecord.rules, mode: "pinned", pin } } };
 }
 
-function prepareContext(db: StateDatabase, address: StudioAddress, lease: Lease, expectedRevision: number, runtime: StudioMediaRuntime): StudioPrepareContext {
- return { async publishInput(input) {
+function prepareContext(db: StateDatabase, address: StudioAddress, lease: Lease, expectedRevision: number, runtime: StudioMediaRuntime, operationId: string, admittedTransportDigest?: string): StudioPrepareContext {
+ return { operationId, ...(admittedTransportDigest === undefined ? {} : { admittedTransportDigest }), async publishInput(input) {
   const publisher = runtime.providerInput;
   if (publisher === undefined) throw new StateConflict("provider input signer is not configured");
   const binding = await publishStudioProviderInput(db, address, { lease, expectedRevision }, input, runtime.artifacts, publisher.sign, {
@@ -284,14 +279,13 @@ async function prepareMedia(db: StateDatabase, address: StudioAddress, payload: 
  const draft = await trustedDraft(db, address, payload, runtime);
  const catalog = runtime.catalog?.() ?? loadProviderCatalog();
  const facts = await loadStudioAdmissionFacts(db, address, payload.operationClass, runtime.clock ?? Date.now, catalog, payload.stationId);
- if (!catalog.forClass(payload.operationClass).some((entry) => studioRouteFor(entry.provider, payload.operationClass) !== null)) throw new StudioAdmissionHeld("route_unavailable", "no provider route is available for this job");
  const library = payload.stationId === null;
  let record: RoutingRecordRevision | null;
  if (library) {
   const route = defaultClassRoutingRecords({ productionId: address.productionId, catalog: catalog.entries, operationClasses: [payload.operationClass] }).records[0];
   record = route === undefined ? null : { record: route, revision: 1, digest: studioDigest(route) };
  } else record = await storedRoutingOf(db, address, `routing/class/${payload.operationClass}`);
- record = pinnedRoute(record, payload.pin, draft);
+ record = pinnedRoute(record, payload.pin);
  const policy = library ? null : await readStudioPolicy(db, address);
  const constraints = library ? null : await readStudioArtifact(db, { ...address, artifactId: "constraints" });
  const checkedConstraints = constraints?.content == null ? null : validateConstraints(constraints.content);
@@ -316,8 +310,9 @@ async function prepareMedia(db: StateDatabase, address: StudioAddress, payload: 
   expectedOrdinal = (previous.admissionOrdinal ?? 0) + 1;
  }
  return admitStudioRequest({ db, address, actionId, operationClass: payload.operationClass, scope: payload.scope, payload, facts, plan, fence, logicalStepId: payload.logicalStepId, expectedOrdinal, readmissionBound, clock: runtime.clock ?? Date.now, lease, maxClockSkewMs: runtime.maxClockSkewMs,
+  requestShape: studioRequestShape,
   requestFor: (candidate: ModelRef): StudioMediaRequest => ({ ...draft, schemaVersion: 1, operationClass: payload.operationClass, provider: candidate.provider, model: candidate.model }),
-  prepare: (request) => runtime.transport.prepare(request, prepareContext(db, address, lease, expectedRevision, runtime)),
+  prepare: (request, operationId) => runtime.transport.prepare(request, prepareContext(db, address, lease, expectedRevision, runtime, operationId)),
   quote: ({ candidate, request, prepared, authorize }) => runtime.quotes.quote({ accountId: address.accountId, productionId: address.productionId, actionId, candidate, operationClass: payload.operationClass, request, prepared, authorize }),
  });
 }
@@ -543,7 +538,7 @@ export async function advanceStudioMediaJob(db: StateDatabase, address: StudioAd
    const draft = await trustedDraft(db, address, payload, runtime);
    const request: StudioMediaRequest = { ...draft, schemaVersion: 1, operationClass: payload.operationClass, provider: operation.provider, model: operation.model };
    const requestDigest = operationInputDigest(request as unknown as Json);
-   const ready = await runtime.transport.prepare(request, prepareContext(db, address, lease, production.revision, runtime));
+   const ready = await runtime.transport.prepare(request, prepareContext(db, address, lease, production.revision, runtime, operation.id, operation.transportDigest));
    const transportDigest = operationTransportDigest(ready.transport);
    if (ready.operationClass === payload.operationClass && requestDigest === operation.requestDigest && transportDigest === operation.transportDigest) rebuilt = { requestDigest, transport: ready.transport, transportDigest, handle: ready.handle };
   } catch (error) {

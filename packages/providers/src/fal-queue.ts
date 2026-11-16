@@ -1,4 +1,5 @@
 import { paidFetch, type FetchImpl, PAID_ENDPOINTS } from "../../core/src/spend-authority.ts";
+import { responseContainsCredential } from "../../core/src/secret-scan.ts";
 
 /** fal queue submit and authentication: raw/fal/provider-docs/fal-queue.md:90-111,149-151,272-274. */
 export const FAL_QUEUE_ENDPOINT = "fal.queue";
@@ -71,7 +72,7 @@ export class FalQueueClient {
     try { bytes = new Uint8Array(await response.arrayBuffer()); }
     catch { throw new FalQueueError(response.status, "fal queue response could not be read"); }
     const text = new TextDecoder().decode(bytes);
-    if (text.includes(this.options.apiKey)) throw new FalQueueError(response.status, "fal queue response contained a credential");
+    if (responseContainsCredential(text, this.options.apiKey)) throw new FalQueueError(response.status, "fal queue response contained a credential");
     if (!response.ok) throw new FalQueueError(response.status, `fal queue returned HTTP ${response.status}`);
     let value: unknown;
     try { value = JSON.parse(text); } catch { throw new FalQueueError(response.status, "fal queue returned invalid JSON"); }

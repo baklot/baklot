@@ -11,13 +11,16 @@ import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { operationClassSettingsPath } from "../../src/hosted/operation-class-settings.ts";
 import { readOperationLedger } from "../../src/hosted/operation-ledger.ts";
 import { emptyActionOperationIndex, hostedActionOperationIndexPath, hostedOperationPath, operationInputDigest, operationTransportDigest, OperationRepository, type OperationAuthority, type OperationTransport, type ProviderOperation } from "../../src/hosted/operation-state.ts";
-import { hostedActionPath, type Action, type Json, type Lease, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
+import { hostedAccountKey, hostedActionPath, type Action, type Json, type Lease, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
 import { loadProviderCatalog, type ProviderCatalog } from "../../src/hosted/provider-catalog.ts";
 import { StudioAdmissionHeld } from "../../src/hosted/studio/admission.ts";
 import { assertStudioLease } from "../../src/hosted/studio/controller-core.ts";
 import { interpretationQuote } from "../../src/hosted/studio/interpretation-pricing.ts";
 import { ensureStudioChecks, ensureStudioLibrary, studioChecksAddress, studioLibraryAddress } from "../../src/hosted/studio/library.ts";
 import { callStudioModel, StudioModelCallRefused, type StudioModelCallRequest, type StudioModelPort } from "../../src/hosted/studio/model-call.ts";
+import { studioDigest } from "../../src/hosted/studio/contract.ts";
+import { readStudioSettlementHold } from "../../src/hosted/studio/settlement.ts";
+import { personAccountAuthority, prepareOwnerAct, recordOwnerAct } from "../../src/hosted/studio/owner-acts.ts";
 import { commissionStudioProduction } from "../../src/hosted/studio/production.ts";
 import { ADDRESS, NOW_MS } from "./fixtures/interpretation-harness.ts";
 import { f3Policy } from "./fixtures/produce-production.ts";
@@ -80,6 +83,67 @@ async function harness(input: { address?: "library" | "checks"; keys?: readonly 
 
 function video(request: StudioModelCallRequest): StudioModelCallRequest {
  return { ...request, parts: [...request.parts, { kind: "video", input: MEDIA_REF }] };
+}
+
+function withUsage(port: StudioModelPort, kind: "missing" | "unrateable" | "unsafe" | "escaped" | "null" | "array" | "bad_json" | "not_object"): StudioModelPort {
+ return { ...port, async send(call, options) {
+  const outcome = await port.send(call, options);
+  if (!outcome.ok) return outcome;
+  if (kind === "bad_json" || kind === "not_object") return { ...outcome, receipt: new TextEncoder().encode(kind === "bad_json" ? "not JSON" : "[]") };
+  const root = JSON.parse(new TextDecoder().decode(outcome.receipt)) as Record<string, unknown>;
+  const field = call.transport.endpointId === "openai.responses" ? "usage" : "usageMetadata";
+  if (kind === "missing") delete root[field];
+  else if (kind === "unsafe") root[field] = { unrecognized: `nested ${options.apiKey}` };
+  else if (kind === "escaped") root[field] = { nested: options.apiKey.split("").map((char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`).join("") };
+  else if (kind === "null") root[field] = null;
+  else if (kind === "array") root[field] = [1, { nested: "unexpected" }];
+  else root[field] = { promptTokenCount: 42, unsupportedCharge: { units: 17, currency: "USD" } };
+  return { ...outcome, receipt: new TextEncoder().encode(JSON.stringify(root)) };
+ } };
+}
+
+function withNumericUsage(port: StudioModelPort, literal: string): StudioModelPort {
+ return { ...port, async send(call, options) {
+  const outcome = await port.send(call, options);
+  if (!outcome.ok) return outcome;
+  const root = JSON.parse(new TextDecoder().decode(outcome.receipt)) as Record<string, unknown>;
+  const field = call.transport.endpointId === "openai.responses" ? "usage" : "usageMetadata";
+  root[field] = "usage-numeric-sentinel";
+  const raw = JSON.stringify(root).replace('"usage-numeric-sentinel"', `{"unpriced":${literal}}`);
+  return { ...outcome, receipt: new TextEncoder().encode(raw) };
+ } };
+}
+
+function withEscapedCredential(port: StudioModelPort, location: "id" | "usage" | "answer"): StudioModelPort {
+ return { ...port, async send(call, options) {
+  const outcome = await port.send(call, options);
+  if (!outcome.ok) return outcome;
+  const root = JSON.parse(new TextDecoder().decode(outcome.receipt)) as Record<string, unknown>;
+  const sentinel = "injected-secret-sentinel";
+  const openai = call.transport.endpointId === "openai.responses";
+  if (location === "id") root[openai ? "id" : "responseId"] = sentinel;
+  if (location === "usage") root[openai ? "usage" : "usageMetadata"] = { nested: sentinel };
+  if (location === "answer") {
+   if (openai) root["output"] = [{ type: "message", content: [{ type: "output_text", text: sentinel }] }];
+   else root["candidates"] = [{ content: { role: "model", parts: [{ text: sentinel }] }, finishReason: "STOP" }];
+  }
+  const escaped = [...options.apiKey].map((char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`).join("");
+  const raw = JSON.stringify(root).replace(JSON.stringify(sentinel), `"${escaped}"`);
+  return {
+   ...outcome,
+   ...(location === "id" ? { providerResponseId: options.apiKey } : {}),
+   ...(location === "answer" ? { answer: options.apiKey } : {}),
+   receipt: new TextEncoder().encode(raw),
+  };
+ } };
+}
+
+async function failedModelCall(h: Awaited<ReturnType<typeof harness>>, port: StudioModelPort): Promise<string> {
+ let error: unknown;
+ try { await callStudioModel(h.db, h.address, h.claim, h.request, port, h.options); } catch (caught) { error = caught; }
+ expect(error).toBeInstanceOf(StudioModelCallRefused);
+ expect(error).toMatchObject({ code: "cost_unknown" });
+ return (error as StudioModelCallRefused).operationId;
 }
 
 /** Recreates an operation left by a dead worker through the real reservation repository. */
@@ -235,6 +299,13 @@ describe("hosted studio model calls", () => {
   expect(result.provider).toBe("openai");
   expect(result.model).toBe(OPENAI.model);
   expect(h.gemini.requests).toHaveLength(0);
+ });
+
+ test("a judge pinned outside its permitted models holds before upload or quotation", async () => {
+  const h = await harness({ address: "checks", keys: ["gemini"], models: [GEMINI] });
+  await expect(callStudioModel(h.db, h.address, h.claim, { ...h.request, pin: OPENAI }, h.port, h.options)).rejects.toMatchObject({ reason: "route_unavailable" });
+  expect(h.gemini.requests).toHaveLength(0);
+  expect(await readOperationLedger(h.db, h.address.accountId, h.address.productionId)).toHaveLength(0);
  });
 
  test("the shared library charges its account and library, and checks charge only the account", async () => {
@@ -575,6 +646,243 @@ describe("hosted studio model calls", () => {
    expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(saved!.maximumMicros);
    expect((await h.budget.getAccountBudget())?.spentMicros).toBe(0);
    expect(h.gemini.generations).toHaveLength(1);
+  }
+ });
+
+ test("missing model usage is recorded as an unreported hold for either provider", async () => {
+  for (const model of [OPENAI, GEMINI]) {
+   const h = await harness({ keys: [model.provider], models: [model] });
+   const id = await failedModelCall(h, withUsage(h.port, "missing"));
+   const hold = await readStudioSettlementHold(h.db, h.address.accountId, id);
+   expect(hold?.reason).toBe("unreported");
+   expect(hold?.evidenceDigest).toMatch(/^sha256:[a-f0-9]{64}$/);
+   const path = `hostedAccounts/${hostedAccountKey(h.address.accountId)}/studioModelUsageEvidence/${hold!.evidenceDigest.slice(7)}`;
+   const evidence = await h.db.get<Record<string, unknown>>(path);
+   expect(evidence).toMatchObject({ format: "studio-model-usage-evidence-v1", accountId: h.address.accountId, productionId: h.address.productionId, operationId: id, provider: model.provider, model: model.model, reason: "unreported", usage: { present: false } });
+   expect(studioDigest(evidence)).toBe(hold!.evidenceDigest);
+   expect(JSON.stringify(evidence)).not.toContain("proposed");
+   expect(JSON.stringify(evidence)).not.toContain(KEY[model.provider]);
+   expect((await h.budget.getAccountBudget())?.reservedMicros).toBeGreaterThan(0);
+  }
+ });
+
+ test("served but unrateable model usage is retained exactly and exposed as unrated", async () => {
+  for (const model of [OPENAI, GEMINI]) {
+   const h = await harness({ keys: [model.provider], models: [model] });
+   const id = await failedModelCall(h, withUsage(h.port, "unrateable"));
+   const hold = await readStudioSettlementHold(h.db, h.address.accountId, id);
+   expect(hold?.reason).toBe("unrated");
+   const evidence = await h.db.get<Record<string, unknown>>(`hostedAccounts/${hostedAccountKey(h.address.accountId)}/studioModelUsageEvidence/${hold!.evidenceDigest.slice(7)}`);
+   expect(evidence).toMatchObject({ operationId: id, provider: model.provider, reason: "unrated", usage: { present: true, value: { promptTokenCount: 42, unsupportedCharge: { units: 17, currency: "USD" } } } });
+   expect(studioDigest(evidence)).toBe(hold!.evidenceDigest);
+   expect(JSON.stringify(evidence)).not.toContain("proposed");
+   expect(JSON.stringify(evidence)).not.toContain(KEY[model.provider]);
+  }
+ });
+
+ test("a present null or array usage is preserved and is not mistaken for missing usage", async () => {
+  for (const kind of ["null", "array"] as const) {
+   const h = await harness({ keys: ["gemini"], models: [GEMINI] });
+   const id = await failedModelCall(h, withUsage(h.port, kind));
+   const hold = await readStudioSettlementHold(h.db, h.address.accountId, id);
+   expect(hold?.reason).toBe("unrated");
+   const evidence = await h.db.get<{ usage: unknown }>(`hostedAccounts/${hostedAccountKey(h.address.accountId)}/studioModelUsageEvidence/${hold!.evidenceDigest.slice(7)}`);
+   expect(evidence?.usage).toEqual({ present: true, value: kind === "null" ? null : [1, { nested: "unexpected" }] });
+  }
+ });
+
+ for (const literal of ["9007199254740993", "1e400", "9007199254740991.1"] as const) test(`unrepresentable usage number ${literal} is withheld rather than changed`, async () => {
+  for (const model of [OPENAI, GEMINI]) {
+   const h = await harness({ keys: [model.provider], models: [model] });
+   const id = await failedModelCall(h, withNumericUsage(h.port, literal));
+   const hold = await readStudioSettlementHold(h.db, h.address.accountId, id);
+   expect(hold?.reason).toBe("unrated");
+   const evidence = await h.db.get<Record<string, unknown>>(`hostedAccounts/${hostedAccountKey(h.address.accountId)}/studioModelUsageEvidence/${hold!.evidenceDigest.slice(7)}`);
+   expect(evidence?.usage).toEqual({ present: true, withheld: "unrepresentable" });
+   expect(JSON.stringify(evidence)).not.toContain("9007199254740992");
+  }
+ });
+
+ test("round-trippable usage numbers keep their actual values", async () => {
+  for (const literal of ["0.1", "1.20e2", "[1,2e1,0.0001]"] as const) {
+   const h = await harness({ keys: ["gemini"], models: [GEMINI] });
+   const id = await failedModelCall(h, withNumericUsage(h.port, literal));
+   const hold = await readStudioSettlementHold(h.db, h.address.accountId, id);
+   const evidence = await h.db.get<{ usage: unknown }>(`hostedAccounts/${hostedAccountKey(h.address.accountId)}/studioModelUsageEvidence/${hold!.evidenceDigest.slice(7)}`);
+   expect(evidence?.usage).toEqual({ present: true, value: { unpriced: JSON.parse(literal) } });
+  }
+ });
+
+ test("a credential echoed inside usage is withheld while the owner can settle", async () => {
+  for (const kind of ["unsafe", "escaped"] as const) {
+   const h = await harness({ keys: ["gemini"], models: [GEMINI] });
+   const id = await failedModelCall(h, withUsage(h.port, kind));
+   const hold = await readStudioSettlementHold(h.db, h.address.accountId, id);
+   expect(hold?.reason).toBe("unrated");
+   const evidence = await h.db.get<Record<string, unknown>>(`hostedAccounts/${hostedAccountKey(h.address.accountId)}/studioModelUsageEvidence/${hold!.evidenceDigest.slice(7)}`);
+   expect(evidence).toMatchObject({ reason: "unrated", usage: { present: true, withheld: "credential" } });
+   expect(JSON.stringify({ evidence, hold })).not.toContain(GEMINI_FAKE_API_KEY);
+  }
+ });
+
+ for (const location of ["id", "usage", "answer"] as const) test(`an escaped credential in the response ${location} is never retained or returned`, async () => {
+  for (const model of [OPENAI, GEMINI]) {
+   const h = await harness({ keys: [model.provider], models: [model] });
+   const port = withEscapedCredential(h.port, location);
+   const writes: string[] = [];
+   const db: StateDatabase = {
+    get: <T>(path: string) => h.db.get<T>(path),
+    listActions: (accountKey, productionId) => h.db.listActions(accountKey, productionId),
+    transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => h.db.transaction((tx) => body({
+     get: <V>(path: string) => tx.get<V>(path),
+     create: (path, value) => { writes.push(JSON.stringify(value)); tx.create(path, value); },
+     set: (path, value) => { writes.push(JSON.stringify(value)); tx.set(path, value); },
+     delete: (path) => tx.delete(path),
+    })),
+   };
+   const warning = spyOn(console, "warn").mockImplementation(() => {});
+   try {
+    let refused: unknown;
+    try { await callStudioModel(db, h.address, h.claim, h.request, port, h.options); } catch (error) { refused = error; }
+    expect(refused).toBeInstanceOf(StudioModelCallRefused);
+    expect(refused).toMatchObject({ code: "cost_unknown" });
+    const id = (refused as StudioModelCallRefused).operationId;
+    const hold = await readStudioSettlementHold(h.db, h.address.accountId, id);
+    expect(hold?.reason).toBe("unrated");
+    const evidence = await h.db.get<Record<string, unknown>>(`hostedAccounts/${hostedAccountKey(h.address.accountId)}/studioModelUsageEvidence/${hold!.evidenceDigest.slice(7)}`);
+    expect(evidence).toMatchObject({ usage: { present: true, withheld: "credential" } });
+    const operation = await h.db.get<ProviderOperation>(hostedOperationPath(h.address.accountId, id));
+    expect(operation?.state).toBe("result_ready");
+    expect(operation?.providerJobId).toBe("withheld");
+    const secret = KEY[model.provider];
+    const escaped = [...secret].map((char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`).join("");
+    expect(JSON.stringify({ operation, hold, evidence, writes, logs: warning.mock.calls, refused })).not.toContain(secret);
+    expect(JSON.stringify({ operation, hold, evidence, writes, logs: warning.mock.calls, refused })).not.toContain(escaped);
+    const before = writes.length;
+    await expect(callStudioModel(db, h.address, h.claim, h.request, port, h.options)).rejects.toMatchObject({ code: "submission_unknown" });
+    expect(writes).toHaveLength(before);
+    expect(model.provider === "openai" ? h.openai.generations : h.gemini.generations).toHaveLength(1);
+   } finally { warning.mockRestore(); }
+  }
+ });
+
+ test("rateable model usage settles without a hold", async () => {
+  const h = await harness({ keys: ["gemini"], models: [GEMINI] });
+  const result = await callStudioModel(h.db, h.address, h.claim, h.request, h.port, h.options);
+  expect(await readStudioSettlementHold(h.db, h.address.accountId, result.operationId)).toBeNull();
+  expect((await h.db.get<ProviderOperation>(hostedOperationPath(h.address.accountId, result.operationId)))?.state).toBe("settled");
+  expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(0);
+ });
+
+ test("replaying a cost-unknown model step creates no second operation or hold", async () => {
+  const h = await harness({ keys: ["gemini"], models: [GEMINI] });
+  const port = withUsage(h.port, "missing");
+  const id = await failedModelCall(h, port);
+  const hold = await readStudioSettlementHold(h.db, h.address.accountId, id);
+  expect(hold?.reason).toBe("unreported");
+  const before = { operation: await h.db.get(hostedOperationPath(h.address.accountId, id)), index: await h.db.get(hostedActionOperationIndexPath(h.address.accountId, h.claim.lease.actionId)), budget: await h.budget.getAccountBudget() };
+  await expect(callStudioModel(h.db, h.address, h.claim, h.request, port, h.options)).rejects.toMatchObject({ code: "submission_unknown" });
+  expect(await readStudioSettlementHold(h.db, h.address.accountId, id)).toEqual(hold);
+  expect({ operation: await h.db.get(hostedOperationPath(h.address.accountId, id)), index: await h.db.get(hostedActionOperationIndexPath(h.address.accountId, h.claim.lease.actionId)), budget: await h.budget.getAccountBudget() }).toEqual(before);
+  expect(h.gemini.generations).toHaveLength(1);
+ });
+
+ test("a failed evidence write cannot leave a result without its settlement hold", async () => {
+  const h = await harness({ keys: ["gemini"], models: [GEMINI] });
+  const db: StateDatabase = {
+   get: <T>(path: string) => h.db.get<T>(path),
+   listActions: (accountKey, productionId) => h.db.listActions(accountKey, productionId),
+   transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => h.db.transaction((tx) => body({
+    get: <V>(path: string) => tx.get<V>(path),
+    create: (path, value) => {
+     if (path.includes("/studioModelUsageEvidence/")) throw new Error("evidence store unavailable");
+     tx.create(path, value);
+    },
+    set: (path, value) => tx.set(path, value),
+    delete: (path) => tx.delete(path),
+   })),
+  };
+  await expect(callStudioModel(db, h.address, h.claim, h.request, withUsage(h.port, "missing"), h.options)).rejects.toThrow("evidence store unavailable");
+  const [entry] = await readOperationLedger(h.db, h.address.accountId, h.address.productionId);
+  const operation = await h.db.get<ProviderOperation>(hostedOperationPath(h.address.accountId, entry!.operationId));
+  expect(operation?.state).toBe("dispatching");
+  expect(operation?.providerJobId).toBeNull();
+  expect(operation?.resultDigest).toBeNull();
+  expect(await readStudioSettlementHold(h.db, h.address.accountId, entry!.operationId)).toBeNull();
+  expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(operation!.maximumMicros);
+  expect(h.gemini.generations).toHaveLength(1);
+ });
+
+ test("a stale worker cannot record a missing-usage hold or result", async () => {
+  const h = await harness({ keys: ["gemini"], models: [GEMINI] });
+  const returned = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+  const base = withUsage(h.port, "missing");
+  const port: StudioModelPort = { ...base, async send(call, options) {
+   const outcome = await base.send(call, options);
+   returned.resolve();
+   await resume.promise;
+   return outcome;
+  } };
+  const run = callStudioModel(h.db, h.address, h.claim, h.request, port, h.options);
+  await returned.promise;
+  const [entry] = await readOperationLedger(h.db, h.address.accountId, h.address.productionId);
+  const next = await reclaim(h);
+  await expect(callStudioModel(h.db, h.address, next, h.request, h.port, h.options)).rejects.toMatchObject({ code: "submission_unknown" });
+  resume.resolve();
+  await expect(run).rejects.toThrow("stale or expired lease");
+  expect(await readStudioSettlementHold(h.db, h.address.accountId, entry!.operationId)).toBeNull();
+  const operation = await h.db.get<ProviderOperation>(hostedOperationPath(h.address.accountId, entry!.operationId));
+  expect(operation?.state).toBe("unknown");
+  expect(operation?.resultDigest).toBeNull();
+ });
+
+ test("owner settlement closes the reservation and removes the usage hold", async () => {
+  for (const kind of ["missing", "unrateable", "unsafe", "escaped"] as const) {
+   const h = await harness({ keys: ["gemini"], models: [GEMINI] });
+   const id = await failedModelCall(h, withUsage(h.port, kind));
+   const hold = await readStudioSettlementHold(h.db, h.address.accountId, id);
+   expect(hold?.reason).toBe(kind === "missing" ? "unreported" : "unrated");
+   if (kind === "unsafe" || kind === "escaped") {
+    const evidence = await h.db.get<Record<string, unknown>>(`hostedAccounts/${hostedAccountKey(h.address.accountId)}/studioModelUsageEvidence/${hold!.evidenceDigest.slice(7)}`);
+    expect(evidence).toMatchObject({ reason: "unrated", usage: { present: true, withheld: "credential" } });
+    expect(JSON.stringify({ evidence, hold })).not.toContain(GEMINI_FAKE_API_KEY);
+    expect(JSON.stringify(evidence)).not.toContain(GEMINI_FAKE_API_KEY.split("").map((char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`).join(""));
+   }
+   await h.db.transaction(async (tx) => {
+    const path = hostedActionPath(h.address.accountId, h.claim.lease.actionId);
+    const action = await tx.get<Action>(path);
+    if (!action) throw new Error("missing action");
+    tx.set(path, { ...action, status: "failed" });
+   });
+   const actor = { kind: "person" as const, accountId: h.address.accountId };
+   const opts = { authority: personAccountAuthority, clock: () => NOW_MS };
+   const challenge = await prepareOwnerAct(h.db, h.address.accountId, { actor, act: { kind: "write_off", operationId: id } }, opts);
+   const record = { challengeId: challenge.challengeId, actor, response: "approved" };
+   const recordOpts = { ...opts, verifier: { verify: async () => ({ credentialId: "test-passkey" }) } };
+   await recordOwnerAct(h.db, h.address.accountId, record, recordOpts);
+   const settled = await h.db.get<ProviderOperation>(hostedOperationPath(h.address.accountId, id));
+   expect(settled?.state).toBe("settled");
+   expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(0);
+   expect((await h.budget.getAccountBudget())?.spentMicros).toBe(settled!.maximumMicros);
+   expect(await readStudioSettlementHold(h.db, h.address.accountId, id)).toBeNull();
+   await expect(recordOwnerAct(h.db, h.address.accountId, record, recordOpts)).rejects.toMatchObject({ code: "consumed" });
+   expect((await h.budget.getAccountBudget())?.spentMicros).toBe(settled!.maximumMicros);
+  }
+ });
+
+ test("an unreadable returned receipt is marked unknown and never resent", async () => {
+  for (const kind of ["bad_json", "not_object"] as const) {
+   const h = await harness({ keys: ["openai"], models: [OPENAI] });
+   const port = withUsage(h.port, kind);
+   let error: unknown;
+   try { await callStudioModel(h.db, h.address, h.claim, h.request, port, h.options); } catch (caught) { error = caught; }
+   expect(error).toMatchObject({ code: "submission_unknown" });
+   const id = (error as StudioModelCallRefused).operationId;
+   expect((await h.db.get<ProviderOperation>(hostedOperationPath(h.address.accountId, id)))?.state).toBe("unknown");
+   expect((await h.budget.getAccountBudget())?.reservedMicros).toBeGreaterThan(0);
+   expect(await readStudioSettlementHold(h.db, h.address.accountId, id)).toBeNull();
+   await expect(callStudioModel(h.db, h.address, h.claim, h.request, port, h.options)).rejects.toMatchObject({ code: "submission_unknown" });
+   expect(h.openai.generations).toHaveLength(1);
   }
  });
 });

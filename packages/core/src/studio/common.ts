@@ -2,7 +2,7 @@ import { z } from "zod";
 import { validateWithZod, type StudioValidationResult } from "./validation.ts";
 
 /** The sha256 of contracts/studio/common.schema.json. The mirror agreement test checks this pin. */
-export const STUDIO_COMMON_SCHEMA_SHA256 = "ca5acab779eb48ecac64b864f33434f158371b99a8d4ba9dae7a6e9539e0a74a";
+export const STUDIO_COMMON_SCHEMA_SHA256 = "f7a7f83c0516c43479f9b02668297f1966c262b8bd794f40585e2860804b1059";
 
 /** Every JSON Schema maximum in this file is Number.MAX_SAFE_INTEGER. */
 const MAX_SAFE = Number.MAX_SAFE_INTEGER;
@@ -390,6 +390,7 @@ export const factSourceSchema = z
   .object({
     kind: z.enum(["provider_document", "provider_api", "measurement", "price_index"]),
     url: z.string().regex(/^https:\/\//).optional(),
+    title: nonEmptyStringSchema.optional(),
     sha256: digestSchema.optional(),
     observedAt: z.union([dateSchema, timestampSchema]),
   })

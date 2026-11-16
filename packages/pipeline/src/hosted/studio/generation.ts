@@ -629,7 +629,11 @@ async function rebuildRequest(runtime: StudioGenerationRuntime, context: StudioG
  }
  const requestDigest = operationInputDigest(request as unknown as Json);
  if (requestDigest !== operation.requestDigest) return null;
- const prepared = await runtime.transport.prepare(request);
+ const prepared = await runtime.transport.prepare(request, {
+  operationId: operation.id,
+  ...(operation.transportDigest === undefined ? {} : { admittedTransportDigest: operation.transportDigest }),
+  publishInput: async () => { throw new StateConflict("shot generation does not publish media job inputs"); },
+ });
  if (prepared.operationClass !== payload.operationClass) return null;
  const transportDigest = operationTransportDigest(prepared.transport);
  if (transportDigest !== operation.transportDigest) return null;

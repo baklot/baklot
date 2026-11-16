@@ -56,6 +56,23 @@ describe("provider catalog entry mirror", () => {
     }
   });
 
+  test("optional media rates preserve old records and require a sourced rate", () => {
+    const validate = validatorFor(schemaIdOf(SCHEMA));
+    const old = clone(fixture(KIE));
+    expect(validate(old)).toBe(true);
+    expect(validateCatalogEntry(old).valid).toBe(true);
+    const entry = clone(old);
+    const source = { kind: "provider_document", url: "https://example.org/rates", observedAt: "2026-11-16" };
+    entry.mediaInputRates = { image: { value: { inputMicros: 123, cachedInputMicros: null }, source } };
+    entry.meshWhiteRate = { value: 100, source };
+    entry.meshTexturedMultiplier = { value: 3, source };
+    expect(validate(entry)).toBe(true);
+    expect(validateCatalogEntry(entry).valid).toBe(true);
+    entry.mediaInputRates = { image: { value: { inputMicros: 123, cachedInputMicros: null } } };
+    expect(validate(entry)).toBe(false);
+    expect(validateCatalogEntry(entry).valid).toBe(false);
+  });
+
   test("each new capability requires a sourced boolean or an unknown fact", () => {
     const validate = validatorFor(schemaIdOf(SCHEMA));
     for (const capability of ["imageEdit", "videoEdit", "imageTo3d", "textTo3d", "readsImages", "readsVideo", "readsAudio", "structuredOutput"]) {

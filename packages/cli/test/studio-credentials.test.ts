@@ -1,14 +1,18 @@
 import { describe, expect, test } from "bun:test";
+import type { Firestore } from "@google-cloud/firestore";
 import type { HostedCredentialReaderOptions } from "../src/hosted-credentials.ts";
-import { CredentialVault, type CredentialMasterProvider, type CredentialRecord, type CredentialRepository } from "../src/hosted-vault/credential-vault.ts";
+import { CredentialVault, type CredentialMasterProvider, type CredentialProvider, type CredentialRecord, type CredentialRepository } from "../src/hosted-vault/credential-vault.ts";
 import { createStudioProcessCredentials, type StudioHeldQuoteClaim } from "../src/studio/credentials.ts";
 import { MemoryStateDatabase } from "../../pipeline/src/hosted/memory-state.ts";
+import { hostedOperationPath, type ProviderOperation } from "../../pipeline/src/hosted/operation-state.ts";
+import { hostedActionPath, ProductionRepository, type Action } from "../../pipeline/src/hosted/production-state.ts";
+import { reservationPath, type Reservation } from "../../pipeline/src/hosted/budget-state.ts";
 
 /** Phase E step 8 (the process credential readers, L53): a probe key follows its revision, a quote key needs a held claim. */
 
 const ACCOUNT = "account";
 const MASTER: CredentialMasterProvider = { getMaster: async () => ({ material: Buffer.alloc(32, 12), version: "1" }) };
-const SETTINGS = { marker: "operation-settings" } as unknown as HostedCredentialReaderOptions;
+const SETTINGS = { marker: "operation-settings", accountId: ACCOUNT } as unknown as HostedCredentialReaderOptions;
 
 function repositoryOf(db: MemoryStateDatabase): CredentialRepository {
   return {
@@ -34,8 +38,8 @@ function credentialsOf(db: MemoryStateDatabase, reads: unknown[] = []) {
     repository: repositoryOf(db),
     master: MASTER,
     operation: SETTINGS,
-    createOperationReader: () => async (endpointId, revision, operationId) => {
-      reads.push([endpointId, revision, operationId]);
+    createOperationReader: () => async (provider, revision, operationId) => {
+      reads.push([provider, revision, operationId]);
       return "operation-key";
     },
   });
@@ -130,14 +134,76 @@ describe("the operation key", () => {
       operation: SETTINGS,
       createOperationReader: (settings) => {
         reads.push(settings);
-        return async (endpointId, revision, operationId) => {
-          reads.push([endpointId, revision, operationId]);
+        return async (provider, revision, operationId) => {
+          reads.push([provider, revision, operationId]);
           return "operation-key";
         };
       },
     });
-    expect(await credentials.forOperation({ endpointId: "kie.video", credentialRevision: 1, id: "op-1" })).toBe("operation-key");
+    expect(await credentials.forOperation({ provider: "kie", credentialRevision: 1, id: "op-1" })).toBe("operation-key");
     expect(reads[0]).toBe(SETTINGS);
-    expect(reads[1]).toEqual(["kie.video", 1, "op-1"]);
+    expect(reads[1]).toEqual(["kie", 1, "op-1"]);
+  });
+
+  test("the real hosted reader binds all seven routed providers to the recorded operation and lease", async () => {
+    const db = new MemoryStateDatabase();
+    const repository = repositoryOf(db);
+    const vault = vaultOf(db);
+    let now = 100;
+    const production = new ProductionRepository(db, ACCOUNT, { clock: () => now, maxClockSkewMs: 0 });
+    await production.create("film", null);
+    await production.enqueue({ productionId: "film", expectedRevision: 0, nextStatus: "active", nextState: null, action: { id: "action", kind: "studio.media", paid: false, payload: null } });
+    const lease = await production.claim("film", "action", 1, "worker", "claim", 1000);
+    if (!lease) throw new Error("lease missing");
+    const providers: readonly CredentialProvider[] = ["fal", "kie", "atlasCloud", "oxen", "elevenLabs", "openai", "gemini"];
+    for (const provider of providers) {
+      await vault.save(ACCOUNT, provider, `key-${provider}`);
+      const operation: ProviderOperation = {
+        id: `op-${provider}`, productionId: "film", parentActionId: "action", logicalStepId: provider, inputBindingDigest: "input",
+        provider, model: "model", endpointId: "not-a-credential-alias", credentialRevision: 1, requestDigest: "request", quoteDigest: "quote", maximumMicros: 1,
+        state: "reserved", dispatchNonce: null, providerJobId: null, acknowledgementDigest: null, resultDigest: null, costEvidenceDigest: null, actualMicros: null,
+      };
+      await db.transaction(async (tx) => {
+        tx.create(hostedOperationPath(ACCOUNT, operation.id), operation);
+        tx.create(reservationPath(ACCOUNT, operation.id), { actionId: operation.id, productionId: "film", maximumMicros: 1, status: "reserved", actualMicros: null, settlementEvidence: null } satisfies Reservation);
+      });
+    }
+    const operation = { accountId: ACCOUNT, productionId: "film", expectedRevision: 1, lease, state: db, firestore: null as unknown as Firestore, maxClockSkewMs: 0, clock: () => now, projectId: "test", masterSecretName: "test", master: MASTER, repository };
+    const credentials = createStudioProcessCredentials({ accountId: ACCOUNT, repository, master: MASTER, operation });
+    for (const provider of providers) expect(await credentials.forOperation({ provider, credentialRevision: 1, id: `op-${provider}` })).toBe(`key-${provider}`);
+    expect(await credentials.forOperation({ provider: "fal", credentialRevision: 1, id: "op-kie" })).toBeNull();
+    expect(await credentials.forOperation({ provider: "fal", credentialRevision: 2, id: "op-fal" })).toBeNull();
+    const kiePath = hostedOperationPath(ACCOUNT, "op-kie");
+    const kie = await db.get<ProviderOperation>(kiePath);
+    if (!kie) throw new Error("operation missing");
+    await db.transaction(async (tx) => tx.set(kiePath, { ...kie, state: "dispatching", dispatchNonce: "nonce", dispatchConsumed: false }));
+    expect(await credentials.forOperation({ provider: "kie", credentialRevision: 1, id: "op-kie" })).toBe("key-kie");
+    await db.transaction(async (tx) => tx.set(kiePath, { ...kie, state: "dispatching", dispatchNonce: "nonce", dispatchConsumed: true }));
+    expect(await credentials.forOperation({ provider: "kie", credentialRevision: 1, id: "op-kie" })).toBeNull();
+    await db.transaction(async (tx) => {
+      tx.set(kiePath, kie);
+      tx.set(reservationPath(ACCOUNT, "op-kie"), { actionId: "op-kie", productionId: "film", maximumMicros: 2, status: "reserved", actualMicros: null, settlementEvidence: null } satisfies Reservation);
+    });
+    expect(await credentials.forOperation({ provider: "kie", credentialRevision: 1, id: "op-kie" })).toBeNull();
+    await db.transaction(async (tx) => tx.set(reservationPath(ACCOUNT, "op-kie"), { actionId: "op-kie", productionId: "film", maximumMicros: 1, status: "reserved", actualMicros: null, settlementEvidence: null } satisfies Reservation));
+    const movingMaster: CredentialMasterProvider = { async getMaster() {
+      await db.transaction(async (tx) => tx.set(reservationPath(ACCOUNT, "op-kie"), { actionId: "op-kie", productionId: "film", maximumMicros: 2, status: "reserved", actualMicros: null, settlementEvidence: null } satisfies Reservation));
+      return { material: Buffer.alloc(32, 12), version: "1" };
+    } };
+    const duringDecrypt = createStudioProcessCredentials({ accountId: ACCOUNT, repository, master: MASTER, operation: { ...operation, master: movingMaster } });
+    expect(await duringDecrypt.forOperation({ provider: "kie", credentialRevision: 1, id: "op-kie" })).toBeNull();
+    await db.transaction(async (tx) => tx.set(reservationPath(ACCOUNT, "op-kie"), { actionId: "op-kie", productionId: "film", maximumMicros: 1, status: "reserved", actualMicros: null, settlementEvidence: null } satisfies Reservation));
+    await vault.save(ACCOUNT, "fal", "new-fal", 1);
+    expect(await credentials.forOperation({ provider: "fal", credentialRevision: 1, id: "op-fal" })).toBeNull();
+    expect(() => createStudioProcessCredentials({ accountId: "other-account", repository, master: MASTER, operation })).toThrow("account does not match");
+    now = 1101;
+    expect(await credentials.forOperation({ provider: "kie", credentialRevision: 1, id: "op-kie" })).toBeNull();
+    now = 100;
+    await db.transaction(async (tx) => {
+      const action = await tx.get<Action>(hostedActionPath(ACCOUNT, "action"));
+      if (!action) throw new Error("action missing");
+      tx.set(hostedActionPath(ACCOUNT, "action"), { ...action, claimId: "moved" });
+    });
+    expect(await credentials.forOperation({ provider: "kie", credentialRevision: 1, id: "op-kie" })).toBeNull();
   });
 });

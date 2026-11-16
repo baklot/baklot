@@ -43,6 +43,32 @@ export interface FalBillingEvidence {
  readonly digest: string;
 }
 
+interface FalBillingPendingEvidence {
+ readonly format: "fal-billing-pending-v1";
+ readonly accountId: string;
+ readonly productionId: string;
+ readonly operationId: string;
+ readonly providerJobId: string;
+ readonly dispatchNonce: string;
+ readonly pageDigests: readonly string[];
+}
+function pendingEvidenceDigest(evidence: FalBillingPendingEvidence): string {
+ return `sha256:${createHash("sha256").update(JSON.stringify([evidence.format, evidence.accountId, evidence.productionId, evidence.operationId, evidence.providerJobId, evidence.dispatchNonce, evidence.pageDigests])).digest("hex")}`;
+}
+function pendingEvidencePath(accountId: string, digest: string): string {
+ return `hostedAccounts/${hostedAccountKey(accountId)}/falBillingPendingEvidence/${digest.slice(7)}`;
+}
+/** A pending hold is backed by a complete, successful billing read bound to this operation. */
+export async function verifyFalBillingPendingEvidence(reader: Pick<StateDatabase, "get">, accountId: string, operation: ProviderOperation, digest: string): Promise<boolean> {
+ if (!/^sha256:[a-f0-9]{64}$/.test(digest)) return false;
+ const evidence = await reader.get<FalBillingPendingEvidence>(pendingEvidencePath(accountId, digest));
+ return evidence !== null && evidence.format === "fal-billing-pending-v1" && evidence.accountId === accountId && evidence.productionId === operation.productionId &&
+  evidence.operationId === operation.id && evidence.providerJobId === operation.providerJobId && evidence.dispatchNonce === operation.dispatchNonce &&
+  Array.isArray(evidence.pageDigests) && evidence.pageDigests.length > 0 && evidence.pageDigests.length <= 10 &&
+  evidence.pageDigests.every((page) => typeof page === "string" && /^sha256:[a-f0-9]{64}$/.test(page)) && pendingEvidenceDigest(evidence) === digest;
+}
+
+
 export const falBillingEvidencePath = (accountId: string, digest: string) =>
  `hostedAccounts/${hostedAccountKey(accountId)}/falBillingEvidence/${digest.replace(/^sha256:/, "")}`;
 
@@ -365,7 +391,7 @@ export interface ReconcileHostedFalBillingOptions {
 
 export type ReconcileHostedFalBillingResult =
  | { status: "settled"; operationId: string; actualMicros: number; evidenceDigest: string }
- | { status: "pending"; operationId: string; reason: string }
+ | { status: "pending"; operationId: string; reason: string; evidenceDigest?: string }
  | { status: "held"; operationId: string; reason: string };
 
 /** Retrieve first-party billing event from fal.ai and idempotently settle a result_ready operation. */
@@ -465,6 +491,8 @@ export async function reconcileHostedFalBilling(options: ReconcileHostedFalBilli
  let matchingEvent: FalBillingEvent | undefined;
  let rawText = "";
  let cursor: string | null = null;
+ const pageDigests: string[] = [];
+ let complete = false;
  const MAX_PAGES = 10;
  for (let page = 0; page < MAX_PAGES; page++) {
   if (options.expectedProductionId && snapshot) {
@@ -515,8 +543,13 @@ export async function reconcileHostedFalBilling(options: ReconcileHostedFalBilli
   if (!data || typeof data !== "object" || !Array.isArray((data as { billing_events?: unknown }).billing_events)) {
    return { status: "held", operationId: operation.id, reason: "invalid_fal_billing_response_schema" };
   }
+  pageDigests.push(`sha256:${createHash("sha256").update(text).digest("hex")}`);
 
   const parsedData = data as FalBillingEventsResponse;
+  if ((parsedData.has_more !== undefined && typeof parsedData.has_more !== "boolean") ||
+   (parsedData.next_cursor !== undefined && parsedData.next_cursor !== null && typeof parsedData.next_cursor !== "string")) {
+   return { status: "held", operationId: operation.id, reason: "invalid_fal_billing_response_schema" };
+  }
   const events = parsedData.billing_events ?? [];
   const found = events.find(e => e && typeof e === "object" && e.request_id === operation.providerJobId);
   if (found) {
@@ -525,13 +558,32 @@ export async function reconcileHostedFalBilling(options: ReconcileHostedFalBilli
    break;
   }
 
-  if (!parsedData.has_more || !parsedData.next_cursor) {
+  if (parsedData.has_more !== true) {
+   complete = true;
    break;
   }
+  if (!parsedData.next_cursor || parsedData.next_cursor === cursor) return { status: "held", operationId: operation.id, reason: "fal_billing_pagination_incomplete" };
   cursor = parsedData.next_cursor;
  }
 
  if (!matchingEvent) {
+  if (!complete) return { status: "held", operationId: operation.id, reason: "fal_billing_pagination_incomplete" };
+  if (options.expectedProductionId && snapshot) {
+   const digest = await db.transaction(async (tx) => {
+    const { operation: current } = await validatePostActionFalOperation(tx, accountId, options.expectedProductionId!, operationId, snapshot);
+    // Legacy outbox operations have no studio settlement hold to support.
+    if (current.endpointId === undefined) return null;
+    const evidence: FalBillingPendingEvidence = { format: "fal-billing-pending-v1", accountId, productionId: current.productionId, operationId: current.id, providerJobId: current.providerJobId!, dispatchNonce: current.dispatchNonce!, pageDigests };
+    const digest = pendingEvidenceDigest(evidence);
+    const path = pendingEvidencePath(accountId, digest);
+    const existing = await tx.get<FalBillingPendingEvidence>(path);
+    if (current.state !== "result_ready") throw new StateConflict("fal billing operation moved");
+    if (existing && pendingEvidenceDigest(existing) !== digest) throw new StateConflict("fal billing pending evidence conflict");
+    if (!existing) tx.create(path, evidence);
+    return digest;
+   });
+   if (digest !== null) return { status: "pending", operationId: operation.id, reason: "billing_event_pending", evidenceDigest: digest };
+  }
   return { status: "pending", operationId: operation.id, reason: "billing_event_pending" };
  }
 

@@ -14,25 +14,28 @@
  * determine. The runtime reconciles it and never resends.
  */
 import { createHash } from "node:crypto";
-import type { OperationTransport } from "../../../pipeline/src/hosted/operation-state.ts";
+import { atlasRequestShape } from "../../../core/src/atlas-request-shape.ts";
+import { falRequestShape } from "../../../core/src/fal-request-shape.ts";
+import { operationTransportDigest, type OperationTransport } from "../../../pipeline/src/hosted/operation-state.ts";
 import type {
   StudioGenerationRequest,
   StudioMediaRequest,
   StudioMediaTransport,
   StudioPollResult,
   StudioPreparedTransport,
+  StudioPrepareContext,
   StudioSendContext,
   StudioSendResult,
 } from "../../../pipeline/src/hosted/studio/contract.ts";
 import {
-  ATLAS_IMAGE_DESCRIPTOR,
   AtlasImageGenerator,
   type AtlasPollOutcome,
   type PreparedAtlasImageRequest,
 } from "../../../providers/src/atlas-image.ts";
 import { AtlasError } from "../../../providers/src/atlas-client.ts";
-import { FAL_FLUX_DESCRIPTOR, FalError, FalFluxImageGenerator, type PreparedFalImageRequest } from "../../../providers/src/fal.ts";
+import { FalError, FalFluxImageGenerator, type PreparedFalImageRequest } from "../../../providers/src/fal.ts";
 import type { HostedProviderOperation } from "../../../providers/src/kie.ts";
+import { responseContainsCredential } from "../../../core/src/secret-scan.ts";
 import { validateFalOutputUrl } from "./fal-queue-transport.ts";
 
 const ATLAS_ENDPOINT = "atlas.image";
@@ -95,10 +98,20 @@ function isStillClass(value: string): boolean {
 
 export function createStudioStillTransport(options: StudioStillTransportOptions): StudioMediaTransport {
   return {
-    async prepare(request: StudioGenerationRequest | StudioMediaRequest): Promise<StudioPreparedTransport> {
-      refuseUnroutable(request);
-      if (request.provider === "fal") return prepareFal(request, configured(options.fal, "fal"));
-      return prepareAtlas(request, configured(options.atlas, "atlasCloud"));
+    async prepare(request: StudioGenerationRequest | StudioMediaRequest, context?: StudioPrepareContext): Promise<StudioPreparedTransport> {
+      refuseUnroutable(request, options);
+      const prepareStill = (input: StillRequest) => input.provider === "fal"
+        ? prepareFal(input, configured(options.fal, "fal"))
+        : prepareAtlas(input, configured(options.atlas, "atlasCloud"));
+      const current = prepareStill(request);
+      if (context?.admittedTransportDigest === undefined || request.steering.length === 0 ||
+          operationTransportDigest(current.transport) === context.admittedTransportDigest) return current;
+      const earlier = prepareStill({
+        ...request,
+        prompt: [request.prompt, ...request.steering.map((reason) => `Avoid: ${reason}`)].join("\n"),
+        steering: [],
+      });
+      return operationTransportDigest(earlier.transport) === context.admittedTransportDigest ? earlier : current;
     },
 
     async send(prepared: StudioPreparedTransport, context?: StudioSendContext): Promise<StudioSendResult> {
@@ -206,10 +219,13 @@ async function sendFal(handle: FalStillHandle, context: StillSendContext | undef
   } catch (error) {
     // The provider answered and refused, or answered with no image: the request was processed and produced nothing.
     // Network, download and parse failures leave the outcome unknown, so they propagate for reconciliation.
-    if (error instanceof FalError && (error.code === "API_ERROR" || error.code === "EMPTY_OUTPUT")) {
+    if (error instanceof FalError && (error.code === "API_ERROR" || error.code === "EMPTY_OUTPUT" ||
+        (error.code === "SECRET_IN_RESPONSE" && error.status >= 400))) {
       return { providerJobId: acknowledged.providerJobId, failed: error.code === "EMPTY_OUTPUT" ? "fal returned no image" : `fal refused the image request (${error.status})` };
     }
-    if (error instanceof FalError && (error.message.includes(context?.apiKey ?? handle.apiKey) || error.responseBody.includes(context?.apiKey ?? handle.apiKey))) {
+    const key = context?.apiKey ?? handle.apiKey;
+    const message = error instanceof Error ? error.message : String(error);
+    if (responseContainsCredential(message, key) || (error instanceof FalError && responseContainsCredential(error.responseBody, key))) {
       throw new StudioStillRefused("fal image request failed");
     }
     throw error;
@@ -260,7 +276,7 @@ function hostedFalContext(context: StudioSendContext): StillSendContext {
   return context as StillSendContext;
 }
 
-function refuseUnroutable(request: StudioGenerationRequest | StudioMediaRequest): asserts request is StillRequest {
+function refuseUnroutable(request: StudioGenerationRequest | StudioMediaRequest, options: StudioStillTransportOptions): asserts request is StillRequest {
   if (!isStillClass(request.operationClass)) {
     throw new StudioStillRefused(`operation class ${request.operationClass} is not a still`);
   }
@@ -271,18 +287,30 @@ function refuseUnroutable(request: StudioGenerationRequest | StudioMediaRequest)
     if (request.startFrame !== null) throw new StudioStillRefused("a still takes no start frame");
   }
   if (request.provider === "fal") {
-    if (!FAL_FLUX_DESCRIPTOR.models.includes(request.model)) {
-      throw new StudioStillRefused(`fal model ${request.model} is not a fal image model`);
+    const shape = falRequestShape({ model: request.model, operationClass: request.operationClass }, request);
+    if (!shape.usable) {
+      if (shape.reason === "stillModel") throw new StudioStillRefused(`fal model ${request.model} is not a fal image model`);
+      if (shape.reason === "resolution") throw new StudioStillRefused(`still size ${request.width}x${request.height} must be positive integers`);
+      throw new StudioStillRefused(`fal cannot prepare this still: ${shape.reason}`);
     }
   } else if (request.provider === "atlasCloud") {
-    if (!ATLAS_IMAGE_DESCRIPTOR.models.includes(request.model)) {
-      throw new StudioStillRefused(`atlasCloud model ${request.model} is not an Atlas image model`);
+    const shape = atlasRequestShape({ model: request.model, operationClass: request.operationClass }, request);
+    if (!shape.usable) {
+      if (shape.reason === "stillModel") {
+        throw new StudioStillRefused(`atlasCloud model ${request.model} is not an Atlas image model`);
+      }
+      if (shape.reason === "resolution") {
+        throw new StudioStillRefused(`still size ${request.width}x${request.height} must be positive integers`);
+      }
+      if (shape.reason === "aspect") {
+        configured(options.atlas, "atlasCloud");
+        // Keep the adapter's existing unsupported-aspect error while sharing the acceptance predicate.
+        new AtlasImageGenerator().prepare({ model: request.model, prompt: request.prompt, width: request.width, height: request.height });
+      }
+      throw new StudioStillRefused(`atlasCloud cannot prepare this still: ${shape.reason}`);
     }
   } else {
     throw new StudioStillRefused(`provider ${request.provider} has no still transport`);
-  }
-  if (!Number.isInteger(request.width) || request.width < 1 || !Number.isInteger(request.height) || request.height < 1) {
-    throw new StudioStillRefused(`still size ${request.width}x${request.height} must be positive integers`);
   }
 }
 

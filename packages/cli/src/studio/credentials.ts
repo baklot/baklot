@@ -18,7 +18,7 @@ export interface StudioHeldQuoteClaim {
 export type StudioCredentialPurpose = { readonly kind: "probe" } | { readonly kind: "quote"; readonly claim: StudioHeldQuoteClaim };
 
 export interface StudioOperationReadRequest {
- readonly endpointId: string;
+ readonly provider: string;
  readonly credentialRevision: number;
  /** The reserved operation id. */
  readonly id: string;
@@ -46,11 +46,12 @@ function isCredentialProvider(provider: string): provider is CredentialProvider 
 
 /** The process credential readers of one account. A provider outside the vault, or a revision that moved, releases nothing. */
 export function createStudioProcessCredentials(options: StudioProcessCredentialOptions): StudioProcessCredentials {
+ if (options.operation.accountId !== options.accountId) throw new Error("Studio credential account does not match the operation reader");
  const vault = new CredentialVault(options.repository, options.master, async (account: string) => account);
  const readOperation = (options.createOperationReader ?? createHostedCredentialReader)(options.operation);
  return {
   async forOperation(request) {
-   return readOperation(request.endpointId, request.credentialRevision, request.id);
+   return readOperation(request.provider, request.credentialRevision, request.id);
   },
   async forRead(provider, credentialRevision, purpose) {
    if (!isCredentialProvider(provider)) return null;

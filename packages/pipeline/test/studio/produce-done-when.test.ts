@@ -19,6 +19,7 @@ import {
   passAudio,
   passCutLock,
   produceUnitViews,
+  requireGenerated,
   refusalOf,
   revisionOf,
   reviewStills,
@@ -45,7 +46,7 @@ const spend: Spend = (run) => withSpendGrant(grantTestSpend(), run);
 
 /** Generates one shot's still and judges it with the still instrument. */
 async function stillOf(db: StateDatabase, runtime: Runtime, release: StudioGateRelease, shotId: string): Promise<void> {
-  await generate(db, runtime, shotId, "shot-still");
+  await requireGenerated(db, runtime, shotId, "shot-still");
   await judgeStillGate(db, runtime, release, shotId);
 }
 
@@ -54,7 +55,7 @@ async function passAllShots(db: StateDatabase, runtime: Runtime, release: Studio
   for (const shotId of F3_SHOT_IDS) await stillOf(db, runtime, release, shotId);
   await reviewStills(db, release, F3_SHOT_IDS, Object.fromEntries(F3_SHOT_IDS.map((shotId) => [shotId, "approve" as const])));
   for (const shotId of F3_SHOT_IDS) {
-    await generate(db, runtime, shotId, "take");
+    await requireGenerated(db, runtime, shotId, "take");
     await runGate(db, release, shotUnit(shotId), "technical", "instrument");
     await runGate(db, release, shotUnit(shotId), "review", "agent");
   }
@@ -162,7 +163,12 @@ describe("selection end to end under the test quotes", () => {
     await judgeStillGate(db, runtime, release, "SH02");
     await judgeStillGate(db, runtime, release, "SH04");
     await reviewStills(db, release, ["SH02", "SH04"], { SH02: "approve", SH04: "approve" });
-    await generate(db, runtime, "SH02", "take");
+    const preparedBefore = routed.takes.prepared.length;
+    const sentBefore = routed.takes.sent.length;
+    const take = await generate(db, runtime, "SH02", "take");
+    expect(take.finished.outcome.outcome).toBe("result");
+    expect([...new Set(routed.takes.prepared.slice(preparedBefore).map((request) => request.provider))].sort()).toEqual(["atlasCloud", "kie", "oxen"]);
+    expect(routed.takes.sent).toHaveLength(sentBefore + 1);
     expect(routed.takes.sent.at(-1)?.provider).toBe("oxen");
   });
 });

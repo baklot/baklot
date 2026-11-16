@@ -323,10 +323,10 @@ async function providerQuote(db: StateDatabase, input: Parameters<Quote>[0], clo
 }
 
 describe("the eligibility pre-pass (L45): only permitted, eligible candidates are prepared and priced", () => {
-  const routedStill: ModelRef[] = loadProviderCatalog()
-    .forClass("shot-still")
-    .filter((entry) => studioRouteFor(entry.provider, "shot-still") !== null)
-    .map((entry) => ({ provider: entry.provider, model: entry.model }));
+  const routedStill: ModelRef[] = [
+    { provider: "fal", model: "fal-ai/flux/dev" },
+    { provider: "atlasCloud", model: "atlas:black-forest-labs/flux-dev" },
+  ];
 
   test("a permitted model removed from the catalog and a model the rule does not permit are never quoted", async () => {
     const [first, second] = routedStill;

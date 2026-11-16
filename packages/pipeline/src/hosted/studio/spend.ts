@@ -1,12 +1,33 @@
-import { OPERATION_CLASSES, type OperationClass } from "../../../../core/src/operation-classes.ts";
+import { OPERATION_CLASSES, owningStation, type OperationClass } from "../../../../core/src/operation-classes.ts";
 import { categoryOfClass, PROVIDER_CATEGORIES, PROVIDER_RECORDS, type StudioCategoryId } from "../../../../core/src/provider-records.ts";
-import { accountBudgetPath, stationBudgetPath, type Budget } from "../budget-state.ts";
+import { accountBudgetPath, productionBudgetPath, stationBudgetPath, type Budget } from "../budget-state.ts";
+import { readOperationLedger, type OperationLedgerLayer } from "../operation-ledger.ts";
 import { hostedProductionPath, StateConflict, type Production, type StateDatabase } from "../production-state.ts";
 import type { StudioAddress } from "./controller-core.ts";
-import { STUDIO_CHECKS_PRODUCTION_ID, STUDIO_LIBRARY_PRODUCTION_ID } from "./library.ts";
+import { STUDIO_CHECKS_PRODUCTION_ID, STUDIO_LIBRARY_PRODUCTION_ID, studioLibraryAddress } from "./library.ts";
 import { readStudioLedger, type LedgerReadout, type LedgerRow } from "./provider-views.ts";
+import { readStudioSettlementHold, STUDIO_SETTLEMENT_HOLD_LINES } from "./settlement.ts";
 import { loadStudioStageRegistry } from "./stage-registry.ts";
 import { readStudioProductionSpend, studioMoney, type StageId, type StageLink, type StudioSpendView } from "./stage-view.ts";
+import { readStudioIndexNewestFirst } from "./views.ts";
+import type { StatusReasonCode } from "../../../../core/src/studio/common.ts";
+import { loadProviderCatalog } from "../provider-catalog.ts";
+import { capIn } from "./admission.ts";
+import { studioClassReadiness } from "./class-readiness.ts";
+import type { StudioRuntime } from "./contract.ts";
+import { readStudioPolicy } from "./production.ts";
+import { isStudioState } from "./kind.ts";
+
+export interface StudioCeilingItem {
+ readonly stageId: StageId;
+ readonly operationClass: OperationClass;
+ readonly quantity: number;
+ readonly attempts: number;
+}
+export type StudioCostCeiling =
+ | { readonly kind: "priced"; readonly maximumMicros: number; readonly withinLimits: boolean }
+ | { readonly kind: "connected" }
+ | { readonly kind: "held"; readonly reason: StatusReasonCode };
 
 export interface StudioSpendAmounts {
  readonly spentMicros: number;
@@ -33,7 +54,7 @@ export interface StudioSpendPage {
  readonly byStageRoundingNote: string | null;
  readonly byCategory: readonly StudioCategorySpendRow[];
  readonly byCategoryRoundingNote: string | null;
- readonly toSettle: readonly { readonly operationId: string; readonly what: string; readonly providerName: string; readonly reservedMicros: number; readonly reserved: string; readonly why: "submission_unknown"; readonly whyLine: string }[];
+ readonly toSettle: readonly { readonly operationId: string; readonly what: string; readonly providerName: string; readonly reservedMicros: number; readonly reserved: string; readonly why: "submission_unknown" | "unreported" | "billing_pending" | "unrated"; readonly whyLine: string }[];
  readonly note: string | null;
  readonly empty: string | null;
 }
@@ -43,6 +64,7 @@ export interface StudioSpendTotals {
  readonly spent: string;
  readonly reserved: string;
  readonly productions: readonly ({ readonly productionId: string } & StudioSpendAmounts)[];
+ readonly library: StudioSpendAmounts;
  readonly byCategory: readonly StudioCategorySpendRow[];
  readonly byCategoryRoundingNote: string | null;
  readonly note: string | null;
@@ -204,9 +226,16 @@ async function pageFrom(db: StateDatabase, address: StudioAddress): Promise<Stud
   return `${providerName}: ${joined}`;
  }).join("; ");
  const accountBudgetMicros = accountBudget !== null && accountBudget.limitMicros > 0 ? accountBudget.limitMicros : null;
- const toSettle = ledger.rows.filter((row) => row.state === "unknown" && row.reservedMicros > 0 && (row.actionStatus === "succeeded" || row.actionStatus === "failed"))
-  .map((row) => ({ operationId: row.operationId, what: studioRunWhat(row), providerName: studioProviderName(row.provider), reservedMicros: row.reservedMicros,
-   reserved: studioMoney(row.reservedMicros), why: "submission_unknown" as const, whyLine: "It may have reached the provider; nothing came back." }));
+ const eligible = ledger.rows.filter((row) => row.reservedMicros > 0 && (row.actionStatus === "succeeded" || row.actionStatus === "failed"));
+ const toSettle: StudioSpendPage["toSettle"][number][] = [];
+ for (const row of eligible) {
+  const hold = row.state === "unknown" ? null : await readStudioSettlementHold(db, address.accountId, row.operationId);
+  const why: StudioSpendPage["toSettle"][number]["why"] | null = row.state === "unknown" ? "submission_unknown" : hold?.reason ?? null;
+  if (why === null) continue;
+  toSettle.push({ operationId: row.operationId, what: studioRunWhat(row), providerName: studioProviderName(row.provider),
+   reservedMicros: row.reservedMicros, reserved: studioMoney(row.reservedMicros), why,
+   whyLine: why === "submission_unknown" ? "It may have reached the provider; nothing came back." : STUDIO_SETTLEMENT_HOLD_LINES[why] });
+ }
  return {
   productionId: address.productionId, headline, accountBudgetMicros,
   amounts: { spent: studioMoney(headline.spentMicros), reserved: studioMoney(headline.reservedMicros),
@@ -226,8 +255,78 @@ export async function studioSpendPage(db: StateDatabase, address: StudioAddress)
  return withStudioSpendRead(db, (snapshot) => pageFrom(snapshot, address));
 }
 
+async function libraryRowsFrom(db: StateDatabase, accountId: string, layers: readonly OperationLedgerLayer[]): Promise<readonly LedgerRow[]> {
+ const unique = [...new Map(layers.map((layer) => [JSON.stringify([layer.kind, layer.id]), layer])).values()];
+ const [ledger, groups] = await Promise.all([
+  readStudioLedger(db, studioLibraryAddress(accountId)),
+  Promise.all(unique.map((layer) => readOperationLedger(db, accountId, STUDIO_LIBRARY_PRODUCTION_ID, { layer }))),
+ ]);
+ const ids = new Set(groups.flat().map((entry) => entry.operationId));
+ return ledger.rows.filter((row) => ids.has(row.operationId));
+}
+
+export function readStudioSharedLibrarySpend(db: StateDatabase, accountId: string, layers: readonly OperationLedgerLayer[]): Promise<{ spentMicros: number; reservedMicros: number }> {
+ return withStudioSpendRead(db, async (snapshot) => sum(await libraryRowsFrom(snapshot, accountId, layers)));
+}
+
+export function readStudioSharedLibraryBudget(db: StateDatabase, accountId: string): Promise<{ limitMicros: number; spentMicros: number; reservedMicros: number } | null> {
+ return withStudioSpendRead(db, async (snapshot) => {
+  const budget = checkedBudget(await snapshot.get<Budget>(productionBudgetPath(accountId, STUDIO_LIBRARY_PRODUCTION_ID)));
+  return budget === null ? null : { limitMicros: budget.limitMicros, spentMicros: budget.spentMicros, reservedMicros: budget.reservedMicros };
+ });
+}
+
+export interface StudioAccountSpend {
+ readonly monthMicros: number;
+ readonly reservedMicros: number;
+ readonly spentMicros: number;
+ readonly accountBudgetMicros: number | null;
+ readonly amounts: { readonly month: string; readonly reserved: string; readonly spent: string; readonly budget: string };
+ readonly note: string | null;
+ readonly byProvider: readonly { readonly provider: string; readonly monthMicros: number; readonly reservedMicros: number; readonly month: string; readonly reserved: string }[];
+}
+
+/** Monthly spend is settled spend on work admitted in the person's calendar month. Earlier undated work stays in the account headline. */
+export function studioAccountSpend(db: StateDatabase, accountId: string, now: number, timeZone = "UTC"): Promise<StudioAccountSpend> {
+ let formatter: Intl.DateTimeFormat;
+ try {
+  formatter = new Intl.DateTimeFormat("en-US", { timeZone, year: "numeric", month: "2-digit" });
+ } catch {
+  formatter = new Intl.DateTimeFormat("en-US", { timeZone: "UTC", year: "numeric", month: "2-digit" });
+ }
+ const month = formatter.format(new Date(now));
+ return withStudioSpendRead(db, async (snapshot) => {
+  const [index, account] = await Promise.all([
+   readStudioIndexNewestFirst(snapshot, accountId),
+   snapshot.get<Budget>(accountBudgetPath(accountId)),
+  ]);
+  const ids = new Set(index.map((entry) => entry.productionId));
+  ids.add(STUDIO_LIBRARY_PRODUCTION_ID);
+  ids.add(STUDIO_CHECKS_PRODUCTION_ID);
+  const ledgers = await Promise.all([...ids].map((productionId) => readStudioLedger(snapshot, { accountId, productionId })));
+  const rows = ledgers.flatMap((ledger) => ledger.rows);
+  const providers = new Map<string, { provider: string; monthMicros: number; reservedMicros: number }>();
+  let monthMicros = 0;
+  for (const row of rows) {
+   const group = providers.get(row.provider) ?? { provider: row.provider, monthMicros: 0, reservedMicros: 0 };
+   const inMonth = row.createdAtMs !== null && formatter.format(new Date(row.createdAtMs)) === month;
+   if (inMonth) { monthMicros += row.spentMicros; group.monthMicros += row.spentMicros; }
+   group.reservedMicros += row.reservedMicros;
+   providers.set(row.provider, group);
+  }
+  const budget = checkedBudget(account);
+  const headline = budget ?? { spentMicros: 0, reservedMicros: 0, limitMicros: 0 };
+  const missing = difference(headline, sum(rows));
+  const accountBudgetMicros = budget !== null && budget.limitMicros > 0 ? budget.limitMicros : null;
+  return { monthMicros, reservedMicros: headline.reservedMicros, spentMicros: headline.spentMicros, accountBudgetMicros,
+   amounts: { month: studioMoney(monthMicros), reserved: studioMoney(headline.reservedMicros), spent: studioMoney(headline.spentMicros),
+    budget: accountBudgetMicros === null ? "Not set" : studioMoney(accountBudgetMicros) },
+   note: nonzero(missing) ? EARLIER_WORK : null, byProvider: [...providers.values()].map((row) => ({ ...row, month: studioMoney(row.monthMicros), reserved: studioMoney(row.reservedMicros) })) };
+ });
+}
+
 /** Production totals exclude shared and checks addresses, which have separate budgets. */
-export function studioSpendTotals(db: StateDatabase, accountId: string, input: { readonly productionIds: readonly string[] }): Promise<StudioSpendTotals> {
+export function studioSpendTotals(db: StateDatabase, accountId: string, input: { readonly productionIds: readonly string[]; readonly libraryScopes?: readonly OperationLedgerLayer[] }): Promise<StudioSpendTotals> {
  const requestedIds = [...new Set(input.productionIds)];
  return withStudioSpendRead(db, async (snapshot) => {
   const records = await Promise.all(requestedIds.map((id) => snapshot.get<Production>(hostedProductionPath(accountId, id))));
@@ -242,11 +341,90 @@ export function studioSpendTotals(db: StateDatabase, accountId: string, input: {
    return { productionId, headline, ledger };
   }));
   const productions = results.map(({ productionId, headline }) => ({ productionId, ...figures(headline.spentMicros, headline.reservedMicros) }));
-  const total = sum(productions);
-  const categories = categoryRows(results.flatMap(({ ledger }) => ledger.rows), total);
+  const libraryRows = await libraryRowsFrom(snapshot, accountId, input.libraryScopes ?? []);
+  const libraryAmounts = sum(libraryRows);
+  const library = figures(libraryAmounts.spentMicros, libraryAmounts.reservedMicros);
+  const total = add(sum(productions), libraryAmounts);
+  const categories = categoryRows([...results.flatMap(({ ledger }) => ledger.rows), ...libraryRows], total);
   const line = !nonzero(total) ? "Nothing spent yet."
-   : `${studioMoney(total.spentMicros)} spent across ${ids.length} ${ids.length === 1 ? "production" : "productions"}${total.reservedMicros > 0 ? ` · ${studioMoney(total.reservedMicros)} reserved for work in progress` : ""}`;
-  return { ...figures(total.spentMicros, total.reservedMicros), productions, byCategory: categories.rows,
+   : `${studioMoney(total.spentMicros)} spent across ${ids.length} ${ids.length === 1 ? "production" : "productions"}${nonzero(libraryAmounts) ? " and the shared library" : ""}${total.reservedMicros > 0 ? ` · ${studioMoney(total.reservedMicros)} reserved for work in progress` : ""}`;
+  return { ...figures(total.spentMicros, total.reservedMicros), productions, library, byCategory: categories.rows,
    byCategoryRoundingNote: roundingNote(categories.rows, total), note: categories.missing ? EARLIER_WORK : null, line };
+ });
+}
+
+/** Bound all work started by a call against the caps and budget snapshot admission enforces. */
+export async function studioClassCeiling(rt: StudioRuntime, address: StudioAddress, items: readonly StudioCeilingItem[]): Promise<StudioCostCeiling> {
+ if (items.length === 0 || items.some((item) => !Number.isSafeInteger(item.quantity) || item.quantity <= 0 || !Number.isSafeInteger(item.attempts) || item.attempts <= 0)) throw new StateConflict("invalid ceiling item");
+ return withStudioSpendRead(rt.db, async (db): Promise<StudioCostCeiling> => {
+  const record = await db.get<Production>(hostedProductionPath(address.accountId, address.productionId));
+  if (record === null || record.id !== address.productionId || !isStudioState(record.state)) return { kind: "held", reason: "route_unavailable" };
+  const policy = await readStudioPolicy(db, address);
+  const commercial = policy.nonCommercial !== true;
+  const headroom = (budget: Budget): bigint => {
+   const value = BigInt(budget.limitMicros) - BigInt(budget.spentMicros);
+   return value > 0n ? value : 0n;
+  };
+  const room = (budget: Budget): bigint => {
+   const value = headroom(budget) - BigInt(budget.reservedMicros);
+   return value > 0n ? value : 0n;
+  };
+  const validate = (budget: Budget | null): Budget | null => {
+   if (budget === null) return null;
+   checkedBudget(budget);
+   if (typeof budget.breached !== "boolean") throw new StateConflict("invalid budget");
+   return budget;
+  };
+  const account = validate(await db.get<Budget>(accountBudgetPath(address.accountId)));
+  if (account === null) return { kind: "held", reason: "spend_refused" };
+  if (account.breached) return { kind: "held", reason: "budget_breached" };
+  if (headroom(account) === 0n) return { kind: "held", reason: "spend_refused" };
+  const production = validate(await db.get<Budget>(productionBudgetPath(address.accountId, address.productionId)));
+  if (production === null) return { kind: "held", reason: "spend_refused" };
+  if (production.breached) return { kind: "held", reason: "budget_breached" };
+  if (headroom(production) === 0n) return { kind: "held", reason: "spend_refused" };
+  const loaded = loadProviderCatalog();
+  const catalog = rt.catalog === undefined ? loaded : {
+   revision: loaded.revision, entries: rt.catalog,
+   entry: (provider: string, model: string) => rt.catalog!.find((entry) => entry.provider === provider && entry.model === model),
+   forClass: (operationClass: OperationClass) => rt.catalog!.filter((entry) => entry.operationClasses.includes(operationClass)),
+  };
+  const classCaps = new Map<OperationClass, bigint>();
+  const stations = new Map<string, { budget: Budget | null; need: bigint }>();
+  let total = 0n;
+  let unrestricted = 0n;
+  for (const item of items) {
+   let cap = classCaps.get(item.operationClass);
+   if (cap === undefined) {
+    const ready = await studioClassReadiness(db, address.accountId, item.operationClass, { commercial, pin: null, catalog, now: (rt.clock ?? Date.now)(), draft: "any" });
+    if (ready.kind !== "ready") return { kind: "held", reason: ready.kind === "no_cap" ? "spend_refused" : ready.kind === "needs_key" ? "credential_unavailable" : "route_unavailable" };
+    const configured = await capIn(db, address.accountId, item.operationClass);
+    if (configured.kind === "unset") return { kind: "held", reason: "spend_refused" };
+    cap = BigInt(configured.maxOperationMicroUsd);
+    classCaps.set(item.operationClass, cap);
+   }
+   const stationId = owningStation(item.operationClass, item.stageId);
+   let station = stations.get(stationId);
+   if (station === undefined) {
+    station = { budget: validate(await db.get<Budget>(stationBudgetPath(address.accountId, address.productionId, stationId))), need: 0n };
+    stations.set(stationId, station);
+   }
+   if (station.budget?.breached) return { kind: "held", reason: "budget_breached" };
+   if (station.budget !== null && headroom(station.budget) === 0n) return { kind: "held", reason: "spend_refused" };
+   const need = cap * BigInt(item.quantity) * BigInt(item.attempts);
+   total += need;
+   if (station.budget === null) unrestricted += need;
+   else station.need += need;
+  }
+  let stageBound = unrestricted;
+  let withinLimits = total <= room(account) && total <= room(production);
+  for (const station of stations.values()) {
+   if (station.budget === null) continue;
+   const limit = headroom(station.budget);
+   stageBound += station.need < limit ? station.need : limit;
+   if (station.need > room(station.budget)) withinLimits = false;
+  }
+  const maximum = [headroom(account), headroom(production), stageBound].reduce((left, right) => left < right ? left : right);
+  return { kind: "priced", maximumMicros: Number(maximum), withinLimits };
  });
 }

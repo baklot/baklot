@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { describe, expect, test } from "bun:test";
 import { MODEL_CAPABILITIES, type CatalogEntry, type Fact, type ModelCapability } from "../../../core/src/provider-catalog-entry.ts";
 import { selectProvider, type SelectionQuote } from "../../../core/src/provider-selection.ts";
@@ -6,7 +7,7 @@ import type { ModelRef } from "../../../core/src/provider-vocabulary.ts";
 import { accountBudgetPath, BudgetRepository, productionBudgetPath, reservationPath, type Budget, type Reservation } from "../../src/hosted/budget-state.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { appendOperationLedgerEntry, ledgerAmounts, operationLedgerHeadPath, operationLedgerPagePath, readOperationLedger, type OperationLedgerEntry, type OperationLedgerHead, type OperationLedgerLayer, type OperationLedgerPage } from "../../src/hosted/operation-ledger.ts";
-import { emptyActionOperationIndex, hostedActionOperationIndexPath, hostedOperationPath, operationTransportDigest, OperationRepository, type OperationAuthority, type OperationTransport } from "../../src/hosted/operation-state.ts";
+import { emptyActionOperationIndex, hostedActionOperationIndexPath, hostedOperationId, hostedOperationPath, operationTransportDigest, OperationRepository, type OperationAuthority, type OperationTransport } from "../../src/hosted/operation-state.ts";
 import { hostedAccountKey, hostedActionPath, ProductionRepository, type Action, type Json, type Lease, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
 import { loadProviderCatalog, type ProviderCatalog } from "../../src/hosted/provider-catalog.ts";
 import { admitStudioRequest, loadStudioAdmissionFacts, selectionDraftOver, studioReadmissionRemaining, type StudioAdmissionFacts } from "../../src/hosted/studio/admission.ts";
@@ -90,7 +91,7 @@ async function harness(options: { db?: StateDatabase; productionId?: string; sta
  let basis: "metered_list_price" | "provider_billed" = "metered_list_price";
  const authority: OperationAuthority = {
   quote: async () => ({ provider: "fal", model: "test", credentialRevision: 1, requestDigest: "request", quoteDigest: "quote", maximumMicros: 50, transportDigest: operationTransportDigest(TRANSPORT), ...(options.quotedClass === undefined ? {} : { operationClass: options.quotedClass }), ...(options.scope === undefined ? {} : { scope: options.scope }), ...(options.station === null ? {} : { stationId: options.station ?? STAGE }) }),
-  dispatch: async () => {},
+  dispatch: async () => { },
   cost: async (_tx, _operation, evidenceDigest) => ({ basis, micros: cost, evidenceDigest }),
  };
  return { db, budget, productionId, state, leases, operations: new OperationRepository(db, ACCOUNT, { clock: () => NOW, maxClockSkewMs: 0, authority }), setCost(micros, nextBasis = "metered_list_price") { cost = micros; basis = nextBasis; } };
@@ -118,7 +119,7 @@ class RetryingMemory implements StateDatabase {
  listActions(accountKey: string, productionId?: string): Promise<Action[]> { return this.inner.listActions(accountKey, productionId); }
  async transaction<T>(body: (tx: StateTransaction) => Promise<T>): Promise<T> {
   if (!this.enabled) return this.inner.transaction(body);
-  for (;;) {
+  for (; ;) {
    this.attempts++;
    const reads = new Map<string, unknown>();
    const writes: { kind: "create" | "set" | "delete"; path: string; value?: unknown }[] = [];
@@ -162,6 +163,60 @@ class RetryingMemory implements StateDatabase {
 }
 
 describe("studio admission and lasting operation ledger", () => {
+ test("candidate preparation binds the created operation id and concurrent loser cannot dispatch", async () => {
+  const h = await harness({ count: 2, operationClass: "model-review" });
+  const models: ModelRef[] = [{ provider: "gemini", model: "first" }, { provider: "gemini", model: "second" }];
+  const catalog = catalogOf(models.map((model) => entryFor(model, { structuredOutput: measured(true), readsVideo: measured(true) })));
+  const facts: StudioAdmissionFacts = { accountId: ACCOUNT, productionId: FILM, operationClass: "model-review", stationId: STAGE, catalog, nowDate: "2026-11-12", cap: { kind: "set", maxOperationMicroUsd: 100 }, credentials: new Map([["gemini", { revision: 1, state: "active" }]]), budgets: { account: FULL, production: FULL, station: FULL } };
+  const record = { schemaVersion: 1 as const, scope: { kind: "class" as const, operationClass: "model-review" as const }, rules: { permitted: models, mode: "cheapest_eligible" as const, fallback: false, estimates: false } };
+  const plan = selectionDraftOver({ accountId: ACCOUNT, operationClass: "model-review", facts, requirements: { generatorProhibited: false, capabilities: ["readsVideo"], limits: {}, commercialUse: false }, routing: () => ({ classRecord: { record, revision: 1, digest: "routing" }, shotRecord: null }) });
+  if (plan.status !== "ready") throw new Error("selection held");
+  const seen: string[] = [];
+  const step = "same-step";
+  const prepare = (actionId: string, expectedOrdinal = 0, db = h.db) => admitStudioRequest({
+   db, address: { accountId: ACCOUNT, productionId: FILM }, actionId, operationClass: "model-review" as const,
+   payload: {}, facts, plan, fence: { artifacts: "fence", reviewSequence: null }, logicalStepId: step, expectedOrdinal, clock: () => NOW,
+   requestShape: null,
+   requestFor: (candidate: ModelRef) => candidate,
+   prepare: async (_request, operationId) => {
+    seen.push(operationId);
+    const body = JSON.stringify({ target_directory: `studio-op/${operationId}` });
+    return { operationClass: "model-review" as const, transport: { ...TRANSPORT, bodyDigest: createHash("sha256").update(body).digest("hex") }, handle: body };
+   },
+   quote: async ({ candidate }) => ({ ...candidate, ref: candidate.model, accountId: ACCOUNT, maximumMicroUsd: candidate.model === "first" ? 10 : 20, source: "provider_facts" as const, current: true }),
+  });
+  const [one, two] = await Promise.all([prepare("action-0"), prepare("action-1")]);
+  const authority: OperationAuthority = { quote: async () => one.quote, dispatch: async () => { }, cost: async () => { throw new Error("not settling"); } };
+  const operations = new OperationRepository(h.db, ACCOUNT, { clock: () => NOW, maxClockSkewMs: 0, authority });
+  const beginRequest = (n: number, prepared: typeof one) => ({ productionId: FILM, expectedRevision: 0, lease: h.leases[n]!, logicalStepId: step, inputBindingDigest: prepared.requestDigest });
+  const outcomes = await Promise.allSettled([operations.beginOperation(beginRequest(0, one)), operations.beginOperation(beginRequest(1, two))]);
+  const winner = outcomes.find((outcome) => outcome.status === "fulfilled");
+  const loser = outcomes.find((outcome) => outcome.status === "rejected");
+  if (!winner || winner.status !== "fulfilled" || !loser || loser.status !== "rejected") throw new Error("expected one admitted operation");
+  const id = hostedOperationId(FILM, step, 0);
+  expect(winner.value.operation.id).toBe(id);
+  expect(seen).toEqual([id, id, id, id]);
+  expect(one.chosen.model).toBe("first");
+  const permit = await operations.authorizeDispatch({ operationId: id, productionId: FILM, expectedRevision: 0, lease: h.leases[winner.value.operation.parentActionId === "action-0" ? 0 : 1]! });
+  const lease = h.leases[winner.value.operation.parentActionId === "action-0" ? 0 : 1]!;
+  await expect(operations.consumeDispatch({ permit, productionId: FILM, expectedRevision: 0, lease, transport: { ...one.transport, bodyDigest: "tampered" } })).rejects.toThrow("transport binding conflict");
+  await operations.consumeDispatch({ permit, productionId: FILM, expectedRevision: 0, lease, transport: one.transport });
+  expect(JSON.parse(String(one.handle))).toEqual({ target_directory: `studio-op/${id}` });
+  expect((await readOperationLedger(h.db, ACCOUNT, FILM))).toHaveLength(1);
+  const again = await harness({ operationClass: "model-review" });
+  let preparedAgain = await prepare("action-0", 0, again.db);
+  const retryAuthority: OperationAuthority = { quote: async () => preparedAgain.quote, dispatch: async () => { }, cost: async () => { throw new Error("not settling"); } };
+  const retryOps = new OperationRepository(again.db, ACCOUNT, { clock: () => NOW, maxClockSkewMs: 0, authority: retryAuthority });
+  const retryInput = { productionId: FILM, expectedRevision: 0, lease: again.leases[0]!, logicalStepId: step, inputBindingDigest: preparedAgain.requestDigest };
+  const original = await retryOps.beginOperation(retryInput);
+  await retryOps.cancelReservedOperation(original.operation.id, { reason: "catalog_changed" });
+  preparedAgain = await prepare("action-0", 1, again.db);
+  const readmitted = await retryOps.beginOperation({ ...retryInput, inputBindingDigest: preparedAgain.requestDigest });
+  const nextId = hostedOperationId(FILM, step, 1);
+  expect(readmitted.operation.id).toBe(nextId);
+  expect(JSON.parse(String(preparedAgain.handle))).toEqual({ target_directory: `studio-op/${nextId}` });
+ });
+
  test("class capabilities are merged before unpriced and priced selection; stage limits only tighten it", () => {
   const noStage = selection(false, 0);
   expect(noStage.plan.status).toBe("ready");
@@ -296,6 +351,7 @@ describe("studio admission and lasting operation ledger", () => {
    payload: {}, facts: { accountId: ACCOUNT, productionId: FILM, operationClass: "model-review" as const, stationId: STAGE, catalog: { ...catalogOf([]), revision: nextCatalog.revision }, nowDate: "2026-11-12", cap: { kind: "set" as const, maxOperationMicroUsd: 100 }, credentials: new Map([["gemini", { revision: 1, state: "active" }]]), budgets: { account: FULL, production: FULL, station: FULL } },
    plan: nextPlan, fence: { artifacts: "fence", reviewSequence: null }, logicalStepId: "third-attempt", expectedOrdinal: 0,
    readmissionBound: bound, clock: () => NOW,
+   requestShape: null,
    requestFor: (model: ModelRef) => ({ model: model.model }),
    prepare: async () => ({ operationClass: "model-review" as const, transport: TRANSPORT, handle: null }),
   };

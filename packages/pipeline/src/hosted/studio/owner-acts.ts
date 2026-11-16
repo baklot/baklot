@@ -249,6 +249,7 @@ async function readBound(tx: StateTransaction, accountId: string, act: OwnerAct)
  if ("targets" in act) {
   const settings = act.targets.some((entry) => "operationClass" in entry) ? await readOperationClassSettingsInTransaction(tx, accountId) : null;
   const entries: OwnerLimitBound[] = [];
+  let adoptionWrites = 0;
   for (const entry of act.targets) {
    if ("operationClass" in entry) {
     entries.push({ kind: "cap", revision: settings?.revision ?? 0, cap: operationCapFor(settings, entry.operationClass) });
@@ -256,25 +257,31 @@ async function readBound(tx: StateTransaction, accountId: string, act: OwnerAct)
    }
    const productionExists = entry.target.kind === "account" ? null : (await tx.get<Production>(hostedProductionPath(accountId, entry.target.productionId))) !== null;
    const budget = await readBudget(tx, accountId, entry.target);
-   if (entry.target.kind !== "station" || budget !== null || productionExists === false) {
+   if (entry.target.kind === "account" || budget !== null || productionExists === false) {
     entries.push({ kind: "budget", budget, productionExists });
     continue;
    }
-   const stationId = entry.target.stationId;
-   const rows = (await readOperationLedger(tx, accountId, entry.target.productionId)).filter((row) => row.stationId === stationId);
+   const target = entry.target;
+   const rows = (await readOperationLedger(tx, accountId, target.productionId)).filter((row) => target.kind !== "station" || row.stationId === target.stationId);
    let spentMicros = 0;
    let reservedMicros = 0;
    const open: { operationId: string; reservation: Reservation }[] = [];
    for (const row of rows) {
     const reservation = await tx.get<Reservation>(reservationPath(accountId, row.operationId));
-    if (reservation === null || reservation.actionId !== row.operationId || reservation.productionId !== entry.target.productionId || reservation.accountOnly || reservation.stationId !== undefined) throw new StateConflict("stage ledger reservation is missing or invalid");
+    if (reservation === null || reservation.actionId !== row.operationId || reservation.productionId !== target.productionId) throw new StateConflict("budget ledger reservation is missing or invalid");
+    if (reservation.accountOnly) {
+     if (target.kind === "station") throw new StateConflict("stage ledger reservation is missing or invalid");
+     continue;
+    }
+    if (target.kind === "station" && reservation.stationId !== undefined) throw new StateConflict("stage ledger reservation is missing or invalid");
     const amounts = ledgerAmounts(reservation);
     spentMicros += amounts.spentMicros;
     reservedMicros += amounts.reservedMicros;
-    if (!Number.isSafeInteger(spentMicros) || !Number.isSafeInteger(reservedMicros) || !Number.isSafeInteger(spentMicros + reservedMicros)) throw new StateConflict("stage spend overflow");
-    if (reservation.status === "reserved") {
+    if (!Number.isSafeInteger(spentMicros) || !Number.isSafeInteger(reservedMicros) || !Number.isSafeInteger(spentMicros + reservedMicros)) throw new StateConflict("budget spend overflow");
+    // Provisional debits may later be replaced by an invoice or billing event.
+    if (target.kind === "station" && (reservation.status === "reserved" || reservation.accounting?.basis === "metered_list_price")) {
      open.push({ operationId: row.operationId, reservation });
-     if (open.length > 400) refuse("invalid_payload", "too many runs are in progress on this stage to add a budget now");
+     if (++adoptionWrites > 400) refuse("invalid_payload", "too many runs are in progress on this stage to add a budget now");
     }
    }
    entries.push({ kind: "budget", budget, productionExists, ...(rows.length === 0 ? {} : { adoption: { spentMicros, reservedMicros, open } }) });

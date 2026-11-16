@@ -6,6 +6,7 @@ import { selectProvider, type SelectionInput, type SelectionQuote, type UnitRequ
 import type { ModelRef } from "../../../../core/src/provider-vocabulary.ts";
 import { studioRouteFor } from "../../../../core/src/provider-endpoints.ts";
 import { withHostedExecution, withHostedSpendAuthority } from "../../../../core/src/spend-authority.ts";
+import { responseContainsCredential } from "../../../../core/src/secret-scan.ts";
 import { hostedCredentialDocumentId } from "../credential-identity.ts";
 import { hostedAccountKey, hostedActionPath, hostedProductionPath, StateConflict, type Action, type Json, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { currentHostedOperationId, hostedOperationPath, operationInputDigest, operationTransportDigest, OperationRepository, prepareActionOperationMembership, type OperationAuthority, type OperationTransport, type ProviderOperation } from "../operation-state.ts";
@@ -15,11 +16,12 @@ import { loadProviderCatalog, type ProviderCatalog } from "../provider-catalog.t
 import { admitStudioRequest, capIn, loadStudioAdmissionFacts, selectionDraftOver, storedRoutingOf, studioReadmissionRemaining, StudioAdmissionHeld, StudioCatalogChanged, type StudioReadmissionBound, type StudioSelectionPlan, type StudioStateFence } from "./admission.ts";
 import { studioArtifactFence } from "./artifact-store.ts";
 import { assertStudioLease, type StudioAddress } from "./controller-core.ts";
-import { studioReviewHeadPath, type StudioInputRef, type StudioPreparedTransport } from "./contract.ts";
+import { studioDigest, studioReviewHeadPath, type StudioInputRef, type StudioPreparedTransport } from "./contract.ts";
 import type { StudioGenerationClaim } from "./generation.ts";
 import { interpretationQuote, quoteRefusal, rateGeminiInterpretationReceipt, rateOpenAIInterpretationReceipt, type InterpretationFacts, type InterpretationMediaKind, type InterpretationUsageEvidence } from "./interpretation-pricing.ts";
 import { STUDIO_CHECKS_PRODUCTION_ID, STUDIO_LIBRARY_PRODUCTION_ID } from "./library.ts";
 import type { StudioReviewHead } from "./review.ts";
+import { prepareStudioSettlementHold, studioModelUsageEvidencePath, type StudioModelUsageEvidence } from "./settlement.ts";
 
 export type StudioModelPart =
  | { readonly kind: "text"; readonly text: string }
@@ -87,6 +89,43 @@ const usagePath = (accountId: string, digest: string): string => `hostedAccounts
 const modelKey = (model: ModelRef): string => `${model.provider}\u0000${model.model}`;
 const messageOf = (error: unknown): string => error instanceof Error ? error.message : String(error);
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
+
+/** Canonical decimal value, used only while reading a receipt, never stored. */
+function decimalValue(source: string): string | null {
+ const match = /^(-?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(source);
+ if (!match) return null;
+ let digits = `${match[2]}${match[3] ?? ""}`.replace(/^0+/, "");
+ if (!digits) return "0";
+ const trailing = /0*$/.exec(digits)?.[0].length ?? 0;
+ if (trailing) digits = digits.slice(0, -trailing);
+ try { return `${match[1]}${digits}e${BigInt(match[4] ?? "0") - BigInt((match[3] ?? "").length) + BigInt(trailing)}`; }
+ catch { return null; }
+}
+
+/** Detect numeric values whose JSON round trip would change the provider's usage. */
+function parseModelReceipt(raw: Uint8Array, usageField: "usage" | "usageMetadata"): { readonly root: Record<string, unknown>; readonly unrepresentable: boolean } | null {
+ const tainted = new WeakSet<object>();
+ const fields = new WeakMap<object, Set<string>>();
+ const parse = JSON.parse as (text: string, reviver: (this: object, key: string, value: unknown, context?: { readonly source?: string }) => unknown) => unknown;
+ let root: unknown;
+ try {
+  root = parse(new TextDecoder("utf-8", { fatal: true }).decode(raw), function (key, value, context) {
+   const numberChanged = typeof value === "number" && (
+    !Number.isFinite(value) || (Number.isInteger(value) && !Number.isSafeInteger(value)) || Object.is(value, -0) ||
+    context?.source === undefined || decimalValue(context.source) !== decimalValue(JSON.stringify(value))
+   );
+   const childChanged = value !== null && typeof value === "object" && tainted.has(value);
+   if (numberChanged || childChanged) {
+    tainted.add(this);
+    const names = fields.get(this) ?? new Set<string>();
+    names.add(key);
+    fields.set(this, names);
+   }
+   return value;
+  });
+ } catch { return null; }
+ return isRecord(root) ? { root, unrepresentable: fields.get(root)?.has(usageField) === true } : null;
+}
 
 /** Recovery may release an unsent reservation, but has no authority to admit or dispatch. */
 const recoveryRefused = async (): Promise<never> => { throw new StateConflict("recovery cannot admit or dispatch an operation"); };
@@ -240,6 +279,9 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
  }
  if (plan.status === "held") throw new StudioAdmissionHeld(plan.reason, plan.detail);
  const selectionPin = plan.draft.input.rule.mode === "pinned" ? plan.draft.input.rule.pin : undefined;
+ if (selectionPin !== undefined && !("identity" in selectionPin) && !plan.draft.input.rule.permitted.some((candidate) => candidate.provider === selectionPin.provider && candidate.model === selectionPin.model)) {
+  throw new StudioAdmissionHeld("route_unavailable", `the pinned model ${selectionPin.provider}/${selectionPin.model} is not permitted`);
+ }
  if (selectionPin !== undefined && !("identity" in selectionPin)) {
   plan = { ...plan, draft: { ...plan.draft, input: { ...plan.draft.input, candidates: plan.draft.input.candidates.filter((candidate) => candidate.provider === selectionPin.provider && candidate.model === selectionPin.model) } } };
  }
@@ -290,6 +332,7 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
   const prepared = await admitStudioRequest({
    db, address, actionId, operationClass: request.operationClass, scope, payload: { logicalStepId: options.logicalStepId }, facts, plan, fence,
    logicalStepId: options.logicalStepId, expectedOrdinal, readmissionBound, clock, lease: claim.lease, maxClockSkewMs: skew,
+   requestShape: null,
    requestFor: (model) => ({ provider: model.provider, model: model.model, request }),
    prepare: async (candidate) => {
     const model = { provider: candidate.provider, model: candidate.model };
@@ -377,12 +420,14 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
    throw error;
   }
   let outcome: Awaited<ReturnType<StudioModelPort["send"]>>;
+  let unsafeResponse = false;
   try {
    outcome = await withHostedExecution(() => withHostedSpendAuthority(async (observed: OperationTransport) => {
     if (operationTransportDigest(observed) !== prepared.transportDigest) throw new StateConflict("the submitted request differs from the permitted transport");
     await authorize();
    }, () => port.send({ operationClass: request.operationClass, transport: prepared.transport, handle: prepared.handle }, { apiKey: key })));
-   if (outcome.ok && (outcome.model !== prepared.chosen.model || (prepared.chosen.provider === "gemini" && (() => { try { const root: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(outcome.receipt)); return isRecord(root) && typeof root["modelVersion"] === "string" && root["modelVersion"] !== prepared.chosen.model; } catch { return true; } })()))) throw new Error("provider model mismatch");
+   if (outcome.ok) unsafeResponse = responseContainsCredential(outcome.receipt, key);
+   if (outcome.ok && !unsafeResponse && (outcome.model !== prepared.chosen.model || (prepared.chosen.provider === "gemini" && (() => { try { const root: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(outcome.receipt)); return isRecord(root) && typeof root["modelVersion"] === "string" && root["modelVersion"] !== prepared.chosen.model; } catch { return true; } })()))) throw new Error("provider model mismatch");
   } catch (error) {
    try { await markUnresolved(operation.id, permit.nonce); } catch { reportCleanup("studio_model_unknown_record_failed", 1, operation.id); }
    throw new StudioModelCallRefused("submission_unknown", operation.id, `the result was not recorded and the request will not be sent again (${messageOf(error)})`);
@@ -392,13 +437,47 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
    throw new StudioModelCallRefused("submission_unknown", operation.id, `the provider answered HTTP ${outcome.status}; its cost is unknown`);
   }
   const digest = `sha256:${createHash("sha256").update(outcome.receipt).digest("hex")}`;
-  const jobId = outcome.providerResponseId ?? `receipt-${digest.slice(7, 39)}`;
-  await operations.recordAcknowledgement(permit, jobId, operationInputDigest({ providerJobId: jobId, transportDigest: prepared.transportDigest }), { guard });
-  await operations.recordResultPendingCost(permit, digest, { guard });
-  const evidence = priced.provider === "openai"
+  const jobId = unsafeResponse ? "withheld" : outcome.providerResponseId ?? `receipt-${digest.slice(7, 39)}`;
+  const usageField = priced.provider === "openai" ? "usage" : "usageMetadata";
+  const parsed = unsafeResponse ? null : parseModelReceipt(outcome.receipt, usageField);
+  if (!unsafeResponse && parsed === null) {
+   try { await markUnresolved(operation.id, permit.nonce); } catch { reportCleanup("studio_model_unknown_record_failed", 1, operation.id); }
+   throw new StudioModelCallRefused("submission_unknown", operation.id, "the provider receipt could not be read");
+  }
+  const hasUsage = unsafeResponse || (parsed !== null && Object.hasOwn(parsed.root, usageField));
+  const value = !unsafeResponse && parsed !== null && hasUsage ? parsed.root[usageField] as Json : null;
+  const evidence = unsafeResponse || parsed?.unrepresentable ? null : priced.provider === "openai"
    ? rateOpenAIInterpretationReceipt(outcome.receipt, priced, { model: prepared.chosen.model, responseId: outcome.providerResponseId ?? "" })
    : rateGeminiInterpretationReceipt(outcome.receipt, priced, { model: prepared.chosen.model, ...(outcome.providerResponseId === null ? {} : { responseId: outcome.providerResponseId }), modalities });
-  if (!evidence) throw new StudioModelCallRefused("cost_unknown", operation.id, "the usage receipt cannot be rated; the reservation remains in place");
+  if (!evidence) {
+   const reason = hasUsage ? "unrated" as const : "unreported" as const;
+   const usage: StudioModelUsageEvidence["usage"] = unsafeResponse ? { present: true, withheld: "credential" } : !hasUsage ? { present: false } : parsed?.unrepresentable ? { present: true, withheld: "unrepresentable" } : { present: true, value };
+   if (!operation.endpointId) throw new StateConflict("the model operation has no endpoint");
+   const record: StudioModelUsageEvidence = {
+    format: "studio-model-usage-evidence-v1", accountId: address.accountId, productionId: address.productionId,
+    operationId: operation.id, endpointId: operation.endpointId, provider: operation.provider, model: operation.model,
+    credentialRevision: operation.credentialRevision, dispatchNonce: permit.nonce, resultDigest: digest, reason, usage,
+   };
+   const evidenceDigest = studioDigest(record);
+   const path = studioModelUsageEvidencePath(address.accountId, evidenceDigest);
+   await db.transaction(async (tx) => {
+    const current = await tx.get<ProviderOperation>(hostedOperationPath(address.accountId, operation.id));
+    if (!current || current.dispatchNonce !== permit.nonce) throw new StateConflict("the model operation moved");
+    const existing = await tx.get<StudioModelUsageEvidence>(path);
+    if (existing !== null && studioDigest(existing) !== evidenceDigest) throw new StateConflict("model usage evidence conflict");
+    const transition = current.state === "result_ready" ? null : await prepareOperationIndexTransition(tx, address.accountId, current, "result_ready");
+    const commitHold = await prepareStudioSettlementHold(tx, address.accountId, current, {
+     reason, evidenceDigest, resultDigest: digest, guard,
+     acknowledgement: { providerJobId: jobId, acknowledgementDigest: operationInputDigest({ providerJobId: jobId, transportDigest: prepared.transportDigest }) },
+    });
+    if (existing === null) tx.create(path, record as unknown as Json);
+    commitHold();
+    transition?.();
+   });
+   throw new StudioModelCallRefused("cost_unknown", operation.id, "the usage receipt cannot be rated; the reservation remains in place");
+  }
+  await operations.recordAcknowledgement(permit, jobId, operationInputDigest({ providerJobId: jobId, transportDigest: prepared.transportDigest }), { guard });
+  await operations.recordResultPendingCost(permit, digest, { guard });
   await db.transaction(async (tx) => {
    const current = await tx.get<ProviderOperation>(hostedOperationPath(address.accountId, operation.id));
    if (!current || current.dispatchNonce !== permit.nonce || current.state !== "result_ready" || current.resultDigest !== digest) throw new StateConflict("the model result is no longer current");

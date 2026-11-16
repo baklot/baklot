@@ -1,11 +1,13 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
+import * as falShapes from "../../core/src/fal-request-shape.ts";
 import { grantTestSpend, withHostedExecution, withHostedSpendAuthority, withSpendGrant, type HostedTransport } from "../../core/src/spend-authority.ts";
 import type { StudioInputRef, StudioMediaRequest, StudioPollResult, StudioSendContext } from "../../pipeline/src/hosted/studio/contract.ts";
 import { BudgetRepository } from "../../pipeline/src/hosted/budget-state.ts";
 import { MemoryStateDatabase } from "../../pipeline/src/hosted/memory-state.ts";
 import { emptyActionOperationIndex, hostedActionOperationIndexPath, hostedOperationPath, OperationRepository, operationInputDigest, type OperationTransport, type ProviderOperation } from "../../pipeline/src/hosted/operation-state.ts";
 import { ProductionRepository } from "../../pipeline/src/hosted/production-state.ts";
+import { FalQueueClient } from "../../providers/src/fal-queue.ts";
 import { createFalWireFake } from "../../providers/test/wire-fakes/fal.ts";
 import { createStudioFalQueueTransport, FAL_RESULT_PHASE } from "../src/studio/fal-queue-transport.ts";
 
@@ -35,7 +37,44 @@ const CASES: ReadonlyArray<{ model: string; kind: "image_edit" | "mesh"; body: R
 ];
 
 describe("fal queue transport", () => {
-  for (const scenario of CASES) test(`${scenario.model}: prepare, one send, persisted status and result`, async () => {
+  test("fal mesh candidates refuse before publishing input or sending a paid request", async () => {
+    const fake = createFalWireFake({ apiKey: KEY });
+    const transport = createStudioFalQueueTransport({ fetch: fake.fetch });
+    let publications = 0;
+    for (const model of ["fal-ai/trellis", "fal-ai/trellis-2", "fal-ai/hunyuan3d/v2"]) {
+      await expect(transport.prepare(request(model, "mesh"), { publishInput: async () => { publications++; return { url: INPUT_URL }; } })).rejects.toThrow("fal 3D output is unavailable");
+    }
+    const stale = { operationClass: "model-3d" as const, transport: { endpointId: "fal.queue", url: "https://queue.fal.run/fal-ai/trellis", method: "POST" as const, bodyDigest: "x" }, handle: {} };
+    await expect(transport.send(stale, context("fal-ai/trellis", "mesh", null, async () => { throw new Error("must not download"); }))).rejects.toThrow("mesh_delivery");
+    expect(publications).toBe(0);
+    expect(fake.requests).toEqual([]);
+  });
+
+  test("fal image edits use the shared candidate shape before publishing", async () => {
+    const fake = createFalWireFake({ apiKey: KEY });
+    const transport = createStudioFalQueueTransport({ fetch: fake.fetch });
+    const shared = spyOn(falShapes, "falRequestShape");
+    let publications = 0;
+    const publishInput = async () => { publications++; return { url: INPUT_URL }; };
+    try {
+      for (const model of ["fal-ai/flux-pro/kontext", "fal-ai/nano-banana/edit"]) {
+        const draft = request(model, "image_edit");
+        await transport.prepare(draft, { publishInput });
+        expect(shared.mock.calls.at(-1)).toEqual([{ model, operationClass: "still-edit" }, draft]);
+      }
+      const edit = request("fal-ai/flux-pro/kontext", "image_edit");
+      if (edit.kind !== "image_edit") throw new Error("wrong test request");
+      const regional = { ...edit, area: { x: 0, y: 0, width: 0.5, height: 0.5 } };
+      await expect(transport.prepare(regional, { publishInput })).rejects.toThrow("edit area");
+      expect(shared.mock.calls.at(-1)).toEqual([{ model: regional.model, operationClass: "still-edit" }, regional]);
+      expect(publications).toBe(2);
+      expect(fake.requests).toEqual([]);
+    } finally {
+      shared.mockRestore();
+    }
+  });
+
+  for (const scenario of CASES.filter((item) => item.kind === "image_edit")) test(`${scenario.model}: prepare, one send, persisted status and result`, async () => {
     const fake = createFalWireFake({ apiKey: KEY, statusScript: ["IN_QUEUE", "COMPLETED"] });
     const transport = createStudioFalQueueTransport({ fetch: fake.fetch });
     const downloads: string[] = [];
@@ -80,6 +119,25 @@ describe("fal queue transport", () => {
     expect(JSON.stringify(evidence)).not.toContain(KEY);
   });
 
+  for (const scenario of CASES.filter((item) => item.kind === "mesh")) test(`${scenario.model}: an acknowledged mesh remains pollable while new mesh work is held`, async () => {
+    const fake = createFalWireFake({ apiKey: KEY, statusScript: ["COMPLETED"] });
+    const client = new FalQueueClient({ apiKey: KEY, fetch: fake.fetch });
+    const { requestId } = await granted(() => client.submit(scenario.model, scenario.body));
+    const transport = createStudioFalQueueTransport({ fetch: fake.fetch });
+    const download: StudioSendContext["downloadMedia"] = async (_endpoint, url) => {
+      const response = await fake.fetch(url);
+      return { bytes: new Uint8Array(await response.arrayBuffer()), mediaType: response.headers.get("content-type")! };
+    };
+    const pollContext = { ...context(scenario.model, "mesh", requestId, download), providerJobId: requestId, phase: null };
+    expect(await granted(() => transport.poll!(pollContext))).toEqual({ state: "pending", nextPhase: FAL_RESULT_PHASE });
+    const result = await granted(() => transport.poll!({ ...pollContext, phase: FAL_RESULT_PHASE }));
+    expect(result.state).toBe("result");
+    if (result.state !== "result") throw new Error("fal returned no mesh");
+    expect(result.mediaType).toBe("model/gltf-binary");
+    expect(Array.from(result.bytes.subarray(0, 4))).toEqual([0x67, 0x6c, 0x54, 0x46]);
+    expect(result.evidence?.httpStatus).toBe(200);
+  });
+
   test("a lost submit response throws after exactly one accepted submit", async () => {
     const fake = createFalWireFake({ apiKey: KEY });
     fake.inject("queue.submit", { kind: "network_after_accept" });
@@ -105,13 +163,10 @@ describe("fal queue transport", () => {
     expect(fake.requests.map((item) => item.method)).toEqual(["POST", "GET"]);
   });
 
-  test("Hunyuan forwards an untextured request instead of charging for a textured mesh", async () => {
+  test("the Hunyuan wire fake accepts an untextured request", async () => {
     const fake = createFalWireFake({ apiKey: KEY });
-    const transport = createStudioFalQueueTransport({ fetch: fake.fetch });
-    const draft = request("fal-ai/hunyuan3d/v2", "mesh");
-    if (draft.kind !== "mesh") throw new Error("wrong test request");
-    const prepared = await transport.prepare({ ...draft, textured: false }, publisher);
-    await granted(() => transport.send(prepared, context(draft.model, "mesh", null, async () => { throw new Error("must not download"); })));
+    const client = new FalQueueClient({ apiKey: KEY, fetch: fake.fetch });
+    await granted(() => client.submit("fal-ai/hunyuan3d/v2", { input_image_url: INPUT_URL, textured_mesh: false }));
     expect(fake.requests[0]?.json).toEqual({ input_image_url: INPUT_URL, textured_mesh: false });
   });
 
@@ -147,16 +202,37 @@ describe("fal queue transport", () => {
     expect(String(error)).toContain("credential");
   });
 
-  test("refuses an unplaceable area or additional mesh images before publishing", async () => {
+  test("a JSON-escaped credential in a completed failure is not retained as evidence", async () => {
+    const fake = createFalWireFake({ apiKey: KEY });
+    const escaped = KEY.replace("a", "\\u0061");
+    fake.inject("video.status", { kind: "status", status: 200, body: `{"status":"COMPLETED","error":"bad key ${escaped}"}` });
+    const transport = createStudioFalQueueTransport({ fetch: fake.fetch });
+    const job = "00000000-0000-4000-8000-000000000001";
+    const pollContext = { ...context(CASES[0]!.model, "image_edit", job, async () => { throw new Error("must not download"); }), providerJobId: job, phase: null };
+    await expect(granted(() => transport.poll!(pollContext))).rejects.toThrow("credential");
+    expect(JSON.stringify(fake.requests)).not.toContain(KEY);
+  });
+
+  test("a JSON-escaped credential in a successful media URL never reaches the broker", async () => {
+    const fake = createFalWireFake({ apiKey: KEY });
+    const escaped = KEY.replace("a", "\\u0061");
+    fake.inject("video.result", { kind: "status", status: 200, body: `{"images":[{"url":"https://v3.fal.media/image/${escaped}.png"}]}` });
+    const transport = createStudioFalQueueTransport({ fetch: fake.fetch });
+    const job = "00000000-0000-4000-8000-000000000001";
+    const downloads: string[] = [];
+    const pollContext = { ...context(CASES[0]!.model, "image_edit", job, async (_endpoint, url) => { downloads.push(url); return { bytes: new Uint8Array([1]), mediaType: "image/png" }; }), providerJobId: job, phase: FAL_RESULT_PHASE };
+    await expect(granted(() => transport.poll!(pollContext))).rejects.toThrow("credential");
+    expect(downloads).toEqual([]);
+    expect(JSON.stringify(fake.requests)).not.toContain(KEY);
+  });
+
+  test("refuses an unplaceable area before publishing", async () => {
     const transport = createStudioFalQueueTransport({});
     let published = 0;
     const publish = { publishInput: async () => { published++; return { url: INPUT_URL }; } };
     const edit = request(CASES[0]!.model, "image_edit");
     if (edit.kind !== "image_edit") throw new Error("bad test request");
     await expect(transport.prepare({ ...edit, area: { x: 0, y: 0, width: 0.5, height: 0.5 } }, publish)).rejects.toThrow("edit area");
-    const mesh = request("fal-ai/trellis", "mesh");
-    if (mesh.kind !== "mesh") throw new Error("bad test request");
-    await expect(transport.prepare({ ...mesh, images: [INPUT, INPUT] }, publish)).rejects.toThrow("exactly one image");
     expect(published).toBe(0);
   });
 });

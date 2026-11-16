@@ -328,7 +328,8 @@ describe("hosted studio seams: owner write-off validity", () => {
 describe("hosted studio seams: studio Atlas routes", () => {
   for (const endpointId of ["atlas.image", "atlas.audio"] as const) {
     test(`a studio operation with provider atlasCloud, endpointId ${endpointId} polls its acknowledged prediction on transport ${endpointId}`, async () => {
-      const s = await fixture({ provider: "atlasCloud", model: "atlas/route-model", endpointId });
+      const model = endpointId === "atlas.image" ? "black-forest-labs/flux-3/text-to-image" : "elevenlabs/v3/text-to-speech";
+      const s = await fixture({ provider: "atlasCloud", model, endpointId });
       const id = await acknowledged(s, "prediction_9");
       const url = "https://api.atlascloud.ai/api/v1/model/prediction/prediction_9";
       await poll(s, id, endpointId, url);
@@ -337,6 +338,11 @@ describe("hosted studio seams: studio Atlas routes", () => {
       await expect(poll(s, id, endpointId, `${url}?q=search`)).rejects.toThrow("binding conflict");
     });
   }
+  test("an Atlas model without a captured poll route is refused", async () => {
+    const s = await fixture({ provider: "atlasCloud", model: "atlas/route-model", endpointId: "atlas.image" });
+    const id = await acknowledged(s, "prediction_9");
+    await expect(poll(s, id, "atlas.image", "https://api.atlascloud.ai/api/v1/model/prediction/prediction_9")).rejects.toThrow("binding conflict");
+  });
 });
 
 describe("hosted studio seams: quote validation is not weakened", () => {

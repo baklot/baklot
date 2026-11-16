@@ -29,6 +29,17 @@ export const KNOWN_FACT_POINTERS: readonly string[] = [
   "/licence/inputTraining",
   "/deprecation",
   "/listPrice",
+  "/mediaInputRates/image",
+  "/mediaInputRates/video",
+  "/mediaInputRates/audio",
+  "/meshWhiteRate",
+  "/meshTexturedMultiplier",
+  "/requestShape/editInput",
+  "/requestShape/editArea",
+  "/requestShape/instrumental",
+  "/requestShape/untextured",
+  "/requestShape/maxImages",
+  "/requestShape/voiceModel",
 ];
 
 const CATALOG_FILE_PATTERN = /^contracts\/provider-catalog\/catalog\/([a-z][A-Za-z0-9]*)\.json$/;
@@ -61,6 +72,7 @@ const unitFactMirror = z
       .object({
         kind: z.enum(["provider_document", "provider_api", "measurement"]),
         url: z.string().regex(/^https:\/\//).optional(),
+        title: z.string().refine(nonBlank, "must be a non-empty string").optional(),
         sha256: z.string().optional(),
         observedAt: z.string().refine(nonBlank, "must be a non-empty string"),
       })
@@ -115,6 +127,17 @@ function factsOf(entry: CatalogEntry): Record<string, unknown> {
   facts["/licence/inputTraining"] = entry.licence.inputTraining;
   facts["/deprecation"] = entry.deprecation;
   facts["/listPrice"] = entry.listPrice;
+  facts["/mediaInputRates/image"] = entry.mediaInputRates?.image;
+  facts["/mediaInputRates/video"] = entry.mediaInputRates?.video;
+  facts["/mediaInputRates/audio"] = entry.mediaInputRates?.audio;
+  facts["/meshWhiteRate"] = entry.meshWhiteRate;
+  facts["/meshTexturedMultiplier"] = entry.meshTexturedMultiplier;
+  facts["/requestShape/editInput"] = entry.requestShape?.editInput;
+  facts["/requestShape/editArea"] = entry.requestShape?.editArea;
+  facts["/requestShape/instrumental"] = entry.requestShape?.instrumental;
+  facts["/requestShape/untextured"] = entry.requestShape?.untextured;
+  facts["/requestShape/maxImages"] = entry.requestShape?.maxImages;
+  facts["/requestShape/voiceModel"] = entry.requestShape?.voiceModel;
   return facts;
 }
 
@@ -205,7 +228,7 @@ export function loadProviderCatalog(): ProviderCatalog {
 export interface UnitPrice {
   readonly amountMicroUsd: number;
   readonly unit: string;
-  readonly source: { readonly kind: string; readonly url?: string | undefined; readonly observedAt: string };
+  readonly source: { readonly kind: string; readonly url?: string | undefined; readonly title?: string | undefined; readonly observedAt: string };
 }
 
 /** The sourced price of one unit of a provider, or undefined when the catalog states none. Verifies the catalog first. */

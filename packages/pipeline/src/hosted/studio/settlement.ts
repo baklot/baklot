@@ -14,11 +14,12 @@ import type { KeyLike } from "node:crypto";
 import type { ArtifactDigest } from "../../../../core/src/domain.ts";
 import type { ArtifactStore } from "../../../../core/src/ports.ts";
 import type { FetchImpl } from "../../../../core/src/spend-authority.ts";
+import { reservationPath, type Reservation } from "../budget-state.ts";
 import { CostAttestationRepository, type SignedCostAttestation } from "../cost-attestation.ts";
-import { reconcileHostedFalBilling, verifyFalBillingCostInTransaction } from "../fal-billing.ts";
-import { hostedAccountKey, StateConflict, type StateDatabase, type StateTransaction } from "../production-state.ts";
+import { reconcileHostedFalBilling, validatePostActionFalOperation, verifyFalBillingCostInTransaction, verifyFalBillingPendingEvidence } from "../fal-billing.ts";
+import { hostedAccountKey, StateConflict, type Json, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { OperationRepository, hostedOperationPath, type ProviderOperation, type VerifiedAccountingObservation } from "../operation-state.ts";
-import { readOperationLedger } from "../operation-ledger.ts";
+import { ledgerAmounts, readOperationLedger } from "../operation-ledger.ts";
 import type { ProviderPollEvidence } from "../provider-poll-evidence.ts";
 import { loadProviderCatalog, unitPrice, type ProviderCatalog } from "../provider-catalog.ts";
 import { studioDigest, type StudioRunValue, type StudioSynchronousReceipt } from "./contract.ts";
@@ -27,8 +28,6 @@ import { studioQuoteDigest, type StudioQuoteBinding, type StudioQuotedSettlement
 export const STUDIO_COST_EVIDENCE_FORMAT = "studio-cost-evidence-v1";
 export const STUDIO_POLL_EVIDENCE_POINTER_FORMAT = "studio-poll-evidence-pointer-v1";
 
-/** The credits a KIE success is priced at when its field is absent. Null: a missing field is no evidence (L51). */
-export const KIE_MISSING_CREDITS_FALLBACK: number | null = null;
 
 export type MeteredKind = "atlas-prediction-price-v1" | "kie-credits-v1" | "elevenlabs-characters-v1";
 
@@ -121,13 +120,88 @@ export async function captureStudioSynchronousReceipt(db: StateDatabase, account
  });
 }
 
-export interface StudioSettlementHold { readonly reason: "unreported"; readonly evidenceDigest: string }
+export interface StudioSettlementHold { readonly reason: "unreported" | "billing_pending" | "unrated"; readonly evidenceDigest: string }
 
-/** Only a result still awaiting settlement exposes its verified unreported-charge reason. */
+/** Complete server-written reason and action lines for settlement holds. */
+export const STUDIO_SETTLEMENT_HOLD_LINES: Readonly<Record<StudioSettlementHold["reason"], string>> = {
+ unreported: "The provider does not report what it charged. It records the reserved amounts as spent.",
+ billing_pending: "The provider has not reported a charge yet. It records the reserved amounts as spent.",
+ unrated: "The provider reported its usage, but the studio could not price it. It records the reserved amounts as spent.",
+};
+
+export interface StudioModelUsageEvidence {
+ readonly format: "studio-model-usage-evidence-v1";
+ readonly accountId: string;
+ readonly productionId: string;
+ readonly operationId: string;
+ readonly endpointId: string;
+ readonly provider: string;
+ readonly model: string;
+ readonly credentialRevision: number;
+ readonly dispatchNonce: string;
+ readonly resultDigest: string;
+ readonly reason: "unreported" | "unrated";
+ readonly usage: { readonly present: false } | { readonly present: true; readonly value: Json } | { readonly present: true; readonly withheld: "credential" | "unrepresentable" };
+}
+
+export function studioModelUsageEvidencePath(accountId: string, evidenceDigest: string): string {
+ if (!isSha256Digest(evidenceDigest)) throw new StateConflict("invalid model usage evidence digest");
+ return `hostedAccounts/${hostedAccountKey(accountId)}/studioModelUsageEvidence/${evidenceDigest.slice(7)}`;
+}
+
+/** Read and fence the operation and reservation before the caller commits its result and hold together. */
+export async function prepareStudioSettlementHold(
+ tx: StateTransaction,
+ accountId: string,
+ operation: ProviderOperation,
+ input: { readonly reason: StudioSettlementHold["reason"]; readonly evidenceDigest: string; readonly resultDigest: string; readonly guard: (tx: StateTransaction, current: ProviderOperation) => Promise<void>; readonly acknowledgement?: { readonly providerJobId: string; readonly acknowledgementDigest: string } },
+): Promise<() => void> {
+ if (!["unreported", "billing_pending", "unrated"].includes(input.reason) || !isSha256Digest(input.evidenceDigest) || !isSha256Digest(input.resultDigest) || typeof input.guard !== "function") throw new StateConflict("invalid studio settlement hold");
+ const path = hostedOperationPath(accountId, operation.id);
+ const current = await tx.get<ProviderOperation & { settlementHold?: StudioSettlementHold }>(path);
+ const reservation = await tx.get<Reservation>(reservationPath(accountId, operation.id));
+ if (!current || current.id !== operation.id || current.productionId !== operation.productionId || current.parentActionId !== operation.parentActionId ||
+  current.provider !== operation.provider || current.model !== operation.model || current.endpointId !== operation.endpointId || current.credentialRevision !== operation.credentialRevision ||
+  current.dispatchNonce === null || current.dispatchNonce !== operation.dispatchNonce ||
+  (current.providerJobId !== operation.providerJobId && !(input.acknowledgement && current.providerJobId === input.acknowledgement.providerJobId && current.acknowledgementDigest === input.acknowledgement.acknowledgementDigest)) ||
+  !["dispatching", "acknowledged", "unknown", "result_ready"].includes(current.state) ||
+  (current.state !== "result_ready" && current.dispatchConsumed !== true) ||
+  (current.resultDigest !== null && current.resultDigest !== input.resultDigest)) throw new StateConflict("settlement operation changed");
+ const acknowledgement = input.acknowledgement;
+ if (acknowledgement !== undefined && (!acknowledgement.providerJobId.trim() || Buffer.byteLength(acknowledgement.providerJobId, "utf8") > 500 ||
+  !acknowledgement.acknowledgementDigest.trim() || Buffer.byteLength(acknowledgement.acknowledgementDigest, "utf8") > 500 ||
+  (current.providerJobId !== null && (current.providerJobId !== acknowledgement.providerJobId || current.acknowledgementDigest !== acknowledgement.acknowledgementDigest)))) throw new StateConflict("settlement acknowledgement conflict");
+ if (!reservation || reservation.actionId !== current.id || reservation.productionId !== current.productionId || reservation.maximumMicros !== current.maximumMicros ||
+  reservation.status !== "reserved" || ledgerAmounts(reservation).reservedMicros !== current.maximumMicros) throw new StateConflict("settlement reservation is not open");
+ await input.guard(tx, current);
+ const hold: StudioSettlementHold = { reason: input.reason, evidenceDigest: input.evidenceDigest };
+ if (current.settlementHold !== undefined) {
+  if (current.state !== "result_ready" || current.settlementHold.reason !== hold.reason || current.resultDigest !== input.resultDigest) throw new StateConflict("studio settlement hold conflict");
+  if (current.settlementHold.evidenceDigest === hold.evidenceDigest) return () => {};
+  if (hold.reason !== "billing_pending") throw new StateConflict("studio settlement hold conflict");
+ }
+ return () => tx.set(path, { ...current, ...(acknowledgement === undefined ? {} : acknowledgement), state: "result_ready", resultDigest: input.resultDigest, settlementHold: hold });
+}
+
+/** Only a result still awaiting settlement exposes its verified hold reason. */
 export async function readStudioSettlementHold(reader: Pick<StateDatabase, "get">, accountId: string, operationId: string): Promise<StudioSettlementHold | null> {
  const operation = await reader.get<ProviderOperation & { settlementHold?: StudioSettlementHold }>(hostedOperationPath(accountId, operationId));
  const hold = operation?.settlementHold;
- return operation?.state === "result_ready" && hold?.reason === "unreported" && isSha256Digest(hold.evidenceDigest) ? hold : null;
+ if (operation?.state !== "result_ready" || !hold || !isSha256Digest(hold.evidenceDigest)) return null;
+ if (hold.reason === "billing_pending" && (operation.endpointId === "fal.flux" || operation.endpointId === "fal.queue") && await verifyFalBillingPendingEvidence(reader, accountId, operation, hold.evidenceDigest)) return hold;
+ if ((hold.reason === "unreported" || hold.reason === "unrated") && (operation.endpointId === "openai.responses" || operation.endpointId === "gemini.generate-content")) {
+  const evidence = await reader.get<StudioModelUsageEvidence>(studioModelUsageEvidencePath(accountId, hold.evidenceDigest));
+  if (evidence === null || evidence.format !== "studio-model-usage-evidence-v1" || evidence.accountId !== accountId || evidence.productionId !== operation.productionId ||
+   evidence.operationId !== operation.id || evidence.endpointId !== operation.endpointId || evidence.provider !== operation.provider || evidence.model !== operation.model ||
+   evidence.credentialRevision !== operation.credentialRevision || evidence.dispatchNonce !== operation.dispatchNonce || evidence.resultDigest !== operation.resultDigest || evidence.reason !== hold.reason ||
+   !isObject(evidence.usage)) return null;
+  const usage = evidence.usage as Record<string, unknown>;
+  const usageKeys = Object.keys(usage).sort().join(",");
+  if (hold.reason === "unreported" ? usage.present !== false || usageKeys !== "present" :
+   usage.present !== true || !((usageKeys === "present,value") || (usageKeys === "present,withheld" && (usage.withheld === "credential" || usage.withheld === "unrepresentable")))) return null;
+  try { return studioDigest(evidence) === hold.evidenceDigest ? hold : null; } catch { return null; }
+ }
+ return hold.reason === "unreported" ? hold : null;
 }
 
 /** The poll evidence record a digest names, at the path `captureProviderPollEvidence` writes it. */
@@ -143,6 +217,19 @@ export async function recordStudioPollEvidence(tx: StateTransaction, accountId: 
  const existing = await tx.get<StudioPollEvidencePointer>(path);
  if (existing && existing.pollEvidenceDigest !== pollEvidenceDigest) throw new StateConflict("studio poll evidence conflict");
  if (!existing) tx.create(path, { format: STUDIO_POLL_EVIDENCE_POINTER_FORMAT, operationId, pollEvidenceDigest });
+}
+
+/** Multiply a reported decimal by an integer rate and round once in integer arithmetic. */
+function decimalCostMicros(value: number, multiplier: number): number | null {
+ if (!Number.isFinite(value) || value < 0 || value > Number.MAX_SAFE_INTEGER || !Number.isSafeInteger(multiplier) || multiplier < 0) return null;
+ const match = /^(\d+)(?:\.(\d+))?(?:e([+-]?\d+))?$/i.exec(value.toString());
+ if (match === null) return null;
+ const fractional = match[2] ?? "";
+ const exponent = Number(match[3] ?? 0) - fractional.length;
+ const digits = BigInt(match[1]! + fractional) * BigInt(multiplier);
+ const denominator = exponent < 0 ? 10n ** BigInt(-exponent) : 1n;
+ const micros = exponent >= 0 ? digits * 10n ** BigInt(exponent) : (digits + denominator - 1n) / denominator;
+ return micros <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(micros) : null;
 }
 
 /**
@@ -167,17 +254,17 @@ export function studioMeteredSettlement(endpointId: string, response: unknown, q
  if (kind === "atlas-prediction-price-v1") {
   const price = data["price"];
   if (data["status"] !== "completed" || typeof price !== "number" || !Number.isFinite(price) || price < 0) return null;
-  const micros = Math.ceil(price * 1_000_000);
-  return Number.isSafeInteger(micros) ? { kind, quantity: 1, rateMicros: null, micros } : null;
+  const micros = decimalCostMicros(price, 1_000_000);
+  return micros === null ? null : { kind, quantity: 1, rateMicros: null, micros };
  }
  if (data["state"] !== "success") return null;
- const credits = data["creditsConsumed"] ?? KIE_MISSING_CREDITS_FALLBACK;
- if (typeof credits !== "number" || !Number.isSafeInteger(credits) || credits < 0) return null;
+ const credits = data["creditsConsumed"];
+ if (typeof credits !== "number" || !Number.isFinite(credits) || credits < 0 || credits > Number.MAX_SAFE_INTEGER) return null;
  if (quotedRate !== undefined && quotedRate.kind !== "kie-credit") return null;
  const rate = quotedRate?.amountMicros ?? unitPrice("kie", "credit")?.amountMicroUsd;
  if (rate === undefined || !Number.isSafeInteger(rate) || rate < 0) return null;
- const micros = credits * rate;
- return Number.isSafeInteger(micros) ? { kind, quantity: credits, rateMicros: rate, micros } : null;
+ const micros = decimalCostMicros(credits, rate);
+ return micros === null ? null : { kind, quantity: credits, rateMicros: rate, micros };
 }
 
 export function studioSettlementOperationIds(run: StudioRunValue): string[] {
@@ -348,6 +435,19 @@ export async function settleStudioOperation(db: StateDatabase, address: { readon
    ...(options.maxClockSkewMs === undefined ? {} : { maxClockSkewMs: options.maxClockSkewMs }),
   });
   if (result.status === "settled") return { status: "settled", operationId: operation.id, basis: "provider_billed", micros: result.actualMicros, evidenceDigest: result.evidenceDigest };
+  if (result.status === "pending" && result.evidenceDigest !== undefined) {
+   const evidenceDigest = result.evidenceDigest;
+   await db.transaction(async (tx) => {
+    const commit = await prepareStudioSettlementHold(tx, accountId, operation, {
+     reason: "billing_pending", evidenceDigest, resultDigest: operation.resultDigest ?? "",
+     guard: async (guardTx, current) => {
+      const validated = await validatePostActionFalOperation(guardTx, accountId, productionId, current.id);
+      if (validated.operation.state !== "result_ready" || !(await verifyFalBillingPendingEvidence(guardTx, accountId, current, evidenceDigest))) throw new StateConflict("fal billing pending evidence changed");
+     },
+    });
+    commit();
+   });
+  }
   return { status: "waiting", operationId: operation.id, reason: result.reason };
  }
  if (METERED_KINDS[endpointId] === undefined && endpointId !== "oxen.video" && endpointId !== "elevenlabs.sfx") return { status: "waiting", operationId: operation.id, reason: "no metered price for this endpoint: needs an operator attestation" };
@@ -357,18 +457,21 @@ export async function settleStudioOperation(db: StateDatabase, address: { readon
 /** Persist only a cost absence backed by a completed, operation-bound response. */
 async function markUnreported(db: StateDatabase, accountId: string, operation: ProviderOperation, evidenceDigest: string, source: "poll" | "sync"): Promise<void> {
  await db.transaction(async (tx) => {
-  const current = await tx.get<ProviderOperation & { settlementHold?: StudioSettlementHold }>(hostedOperationPath(accountId, operation.id));
-  if (!current || current.state !== "result_ready" || current.resultDigest !== operation.resultDigest || current.dispatchNonce !== operation.dispatchNonce || current.endpointId !== operation.endpointId || current.providerJobId !== operation.providerJobId) throw new StateConflict("settlement operation changed");
-  if (source === "sync") {
-   const receipt = await tx.get<StudioSynchronousReceiptRecord>(studioSynchronousReceiptPath(accountId, operation.id));
-   if (receipt === null || !receiptMatches(receipt, accountId, current) || studioDigest(receipt) !== evidenceDigest) throw new StateConflict("synchronous receipt changed");
-  } else {
-   const pointer = await tx.get<StudioPollEvidencePointer>(studioPollEvidencePointerPath(accountId, operation.id));
-   const poll = await tx.get<ProviderPollEvidence>(pollEvidencePath(accountId, evidenceDigest));
-   if (pointer?.pollEvidenceDigest !== evidenceDigest || poll === null || !pollMatches(poll, accountId, current)) throw new StateConflict("studio poll evidence changed");
-  }
-  if (current.settlementHold?.reason === "unreported" && current.settlementHold.evidenceDigest === evidenceDigest) return;
-  tx.set(hostedOperationPath(accountId, operation.id), { ...current, settlementHold: { reason: "unreported", evidenceDigest } });
+  const commit = await prepareStudioSettlementHold(tx, accountId, operation, {
+   reason: "unreported", evidenceDigest, resultDigest: operation.resultDigest ?? "",
+   guard: async (guardTx, current) => {
+    if (current.state !== "result_ready") throw new StateConflict("settlement operation changed");
+    if (source === "sync") {
+     const receipt = await guardTx.get<StudioSynchronousReceiptRecord>(studioSynchronousReceiptPath(accountId, operation.id));
+     if (receipt === null || !receiptMatches(receipt, accountId, current) || studioDigest(receipt) !== evidenceDigest) throw new StateConflict("synchronous receipt changed");
+    } else {
+     const pointer = await guardTx.get<StudioPollEvidencePointer>(studioPollEvidencePointerPath(accountId, operation.id));
+     const poll = await guardTx.get<ProviderPollEvidence>(pollEvidencePath(accountId, evidenceDigest));
+     if (pointer?.pollEvidenceDigest !== evidenceDigest || poll === null || !pollMatches(poll, accountId, current)) throw new StateConflict("studio poll evidence changed");
+    }
+   },
+  });
+  commit();
  });
 }
 
@@ -399,9 +502,9 @@ async function settleMetered(db: StateDatabase, address: { readonly accountId: s
  const data = isObject(response) && isObject(response["data"]) ? response["data"] : null;
  const unreported = endpointId === "elevenlabs.sfx" ||
   (endpointId === "elevenlabs.tts" && isObject(response) && isObject(response["headers"]) && response["headers"]["character-cost"] === undefined) ||
-  ((endpointId === "kie.video" || endpointId === "kie.music") && data?.["state"] === "success" && data["creditsConsumed"] == null) ||
-  (endpointId.startsWith("atlas.") && !atlasMeterAllowed(operation) && data?.["status"] === "completed") ||
-  (endpointId === "oxen.video" && (data?.["status"] === "COMPLETED" || data?.["status"] === "completed"));
+  ((endpointId === "kie.video" || endpointId === "kie.music") && data?.["state"] === "success" && data["taskId"] === operation.providerJobId && data["creditsConsumed"] == null) ||
+  (endpointId.startsWith("atlas.") && data?.["status"] === "completed" && data["id"] === operation.providerJobId && (!atlasMeterAllowed(operation) || data["price"] == null)) ||
+  (endpointId === "oxen.video" && isObject(response) && response["status"] === "succeeded" && response["generation_id"] === operation.providerJobId);
  if (unreported) {
   await markUnreported(db, accountId, operation, evidenceDigest, sync ? "sync" : "poll");
   return waiting(endpointId === "oxen.video" || endpointId === "elevenlabs.sfx" ? "no metered price for this endpoint: needs an operator attestation" : "the completed response reports no metered price");

@@ -32,12 +32,17 @@ describe("provider-facts upper bounds", () => {
  test("rounds every supported unit up at its boundary and counts Unicode code points", () => {
   expect(quoteFromRate(entry(rate("per_image", 17)), image)).toBe(17);
   expect(quoteFromRate(entry(rate("per_megapixel", 1)), image)).toBe(2);
-  expect(quoteFromRate(entry(rate("per_second_output", 1000)), edit)).toBe(1001);
+  expect(quoteFromRate(entry(rate("per_second_output", 1)), edit)).toBe(2);
   expect(quoteFromRate(entry(rate("per_minute_output", 61)), sound)).toBe(2);
   expect(quoteFromRate(entry(rate("per_request", 13)), sound)).toBe(13);
   expect(quoteFromRate(entry(rate("per_output", 19)), mesh)).toBe(19);
   expect(quoteFromRate(entry(rate("per_model", 23)), mesh)).toBe(23);
   expect(quoteFromRate(entry(rate("per_1k_characters", 501)), speech)).toBe(2);
+  expect(quoteFromRate(entry(rate("per_1k_characters", 1000)), speech)).toBe(2);
+ });
+ test("token rates are not guessed for a media request", () => {
+  expect(quoteFromRate(entry(rate("per_million_input_tokens", 1000)), speech)).toBeNull();
+  expect(quoteFromRate(entry(rate("per_million_output_tokens", 1000)), speech)).toBeNull();
  });
  test("lip sync bounds both measured inputs and never guesses a missing duration", () => {
   // KIE says output follows the audio, looping or trimming the video: https://docs.kie.ai/market/volcengine/video-to-video-lip-sync.md
@@ -58,6 +63,16 @@ describe("provider-facts upper bounds", () => {
    expect(selection.status === "refused" ? null : selection.considered[0]?.excluded?.code).toBe("no_quote");
   }
   expect(quoteFromRate(entry(rate("per_model", 10), "fal-ai/hunyuan3d/v2", "fal"), { ...mesh, textured: true })).toBeNull();
+ });
+ test("textured Hunyuan uses both sourced white rate and multiplier", () => {
+  const hunyuan = entry(rate("per_model", 999), "fal-ai/hunyuan3d/v2", "fal");
+  const textured = { ...mesh, textured: true };
+  const white = { value: 100, source };
+  const multiplier = { value: 3, source };
+  expect(quoteFromRate({ ...hunyuan, meshWhiteRate: white, meshTexturedMultiplier: multiplier }, textured)).toBe(300);
+  expect(quoteFromRate({ ...hunyuan, meshWhiteRate: white, meshTexturedMultiplier: { ...multiplier, value: 4 } }, textured)).toBe(400);
+  expect(quoteFromRate({ ...hunyuan, meshWhiteRate: white }, textured)).toBeNull();
+  expect(quoteFromRate({ ...hunyuan, meshTexturedMultiplier: multiplier }, textured)).toBeNull();
  });
  test("selection compares task totals across different units rather than listed rates", () => {
   const bySecond = entry(rate("per_second_output", 100), "seconds", "kie");

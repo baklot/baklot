@@ -63,7 +63,19 @@ export function createHostedCredentialReader(options: HostedCredentialReaderOpti
   const production = await tx.get<Production>(hostedProductionPath(accountId, productionId));
   const action = await tx.get<Action>(hostedActionPath(accountId, lease.actionId));
   const operation = await tx.get<ProviderOperation>(hostedOperationPath(accountId, operationId));
-  return !!production && production.id === productionId && production.revision === expectedRevision && !!action && (action.kind === "model_review" ? production.status === "awaiting_review" : production.status === "active") && action.productionId === productionId && action.status === "running" && action.owner === lease.owner && action.claimId === lease.claimId && action.epoch === lease.epoch && action.expiresAtMs !== null && action.expiresAtMs > clock() + options.maxClockSkewMs && !!operation && operation.id === operationId && operation.productionId === productionId && operation.parentActionId === action.id && operation.provider === provider && operation.credentialRevision === revision && (operation.state === "reserved" || operation.state === "acknowledged" || operation.state === "result_ready");
+  const reservation = await tx.get<Reservation>(reservationPath(accountId, operationId));
+  if (!operation || !reservation || reservation.actionId !== operationId || reservation.productionId !== productionId ||
+   reservation.status !== "reserved" || reservation.maximumMicros !== operation.maximumMicros ||
+   reservation.actualMicros !== null || reservation.settlementEvidence !== null) return false;
+  return !!production && production.id === productionId && production.revision === expectedRevision &&
+   !!action && (action.kind === "model_review" ? production.status === "awaiting_review" : production.status === "active") &&
+   action.productionId === productionId && action.status === "running" && action.owner === lease.owner &&
+   action.claimId === lease.claimId && action.epoch === lease.epoch && action.expiresAtMs !== null &&
+   action.expiresAtMs > clock() + options.maxClockSkewMs &&
+   operation.id === operationId && operation.productionId === productionId && operation.parentActionId === action.id &&
+   operation.provider === provider && operation.credentialRevision === revision &&
+   (operation.state === "reserved" || operation.state === "acknowledged" || operation.state === "result_ready" ||
+    (operation.state === "dispatching" && operation.dispatchConsumed === false));
  });
  return async (provider: string, revision: number, operationId: string): Promise<string | null> => {
   const vaultProvider = providers[provider];

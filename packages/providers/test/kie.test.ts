@@ -278,6 +278,38 @@ describe("KieVideoGenerator", () => {
     }
   });
 
+  it("KIE escaped provider credential never reaches video poll evidence or failure text", async () => {
+    const originalFetch = globalThis.fetch;
+    const key = "credential-private-key";
+    const raw = `{"code":200,"data":{"taskId":"task","state":"fail","failMsg":"\\u0063${key.slice(1)}"}}`;
+    const evidence: Uint8Array[] = [];
+    globalThis.fetch = createMockFetch(async () => new Response(raw, { status: 200 }));
+    try {
+      for (const recordPollEvidence of [undefined, async (item: { responseBytes: Uint8Array }) => { evidence.push(item.responseBytes); }]) {
+        const generator = new KieVideoGenerator({ apiKey: key, ...(recordPollEvidence === undefined ? {} : { recordPollEvidence }) });
+        await expect(withSpendGrant(grantTestSpend(), () => generator.poll("task"))).rejects.toThrow("KIE poll response cannot be retained safely");
+      }
+      expect(evidence).toEqual([]);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("KIE safe video failure preserves exact poll evidence", async () => {
+    const originalFetch = globalThis.fetch;
+    const raw = '{ "code": 200, "data": {"taskId":"task", "state":"fail", "failCode":"400", "failMsg":"rejected"} }';
+    const evidence: Uint8Array[] = [];
+    globalThis.fetch = createMockFetch(async () => new Response(raw, { status: 200 }));
+    try {
+      const generator = new KieVideoGenerator({ apiKey: "private-key", recordPollEvidence: async (item) => { evidence.push(item.responseBytes); } });
+      const outcome = await withSpendGrant(grantTestSpend(), () => generator.poll("task"));
+      expect(outcome.kind).toBe("failed");
+      expect(evidence).toEqual([new TextEncoder().encode(raw)]);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("handles poll states: pending, ready with bytes, and failure with honest retryable flag", async () => {
     let mockResponseText = "";
     let mockResponseStatus = 200;

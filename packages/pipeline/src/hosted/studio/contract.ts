@@ -420,6 +420,8 @@ export interface StudioSendContext {
 
 /** Per-action publisher: an input is authorized under the preparing action's current lease. */
 export interface StudioPrepareContext {
+  readonly operationId?: string;
+  readonly admittedTransportDigest?: string;
   publishInput(input: StudioInputRef): Promise<{ readonly url: string }>;
 }
 

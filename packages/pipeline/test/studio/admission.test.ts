@@ -67,6 +67,10 @@ const BIG = 1_000_000_000_000;
 function planWith(prohibitions: readonly Record<string, string>[]): ProductionPlanV3 {
   const raw = JSON.parse(readFileSync(FIXTURE, "utf8")) as Record<string, unknown>;
   raw["prohibitions"] = prohibitions;
+  const shot = (raw["shots"] as Array<Record<string, unknown>>).find((item) => item["stillSource"] === "generated");
+  if (!shot) throw new Error("missing generated shot fixture");
+  shot["targetFrames"] = 84;
+  (shot["requirements"] as Record<string, unknown>)["durationSeconds"] = 4;
   const checked = validateProductionPlanV3(raw);
   if (!checked.valid || checked.plan === undefined) throw new Error(`plan fixture does not validate: ${JSON.stringify(checked.failures)}`);
   return checked.plan;

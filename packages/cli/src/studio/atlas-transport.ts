@@ -1,12 +1,17 @@
 import { createHash } from "node:crypto";
 import { studioRouteFor } from "../../../core/src/provider-endpoints.ts";
+import { atlasPollRoute } from "../../../core/src/atlas-poll-route.ts";
+import { atlasRequestShape, type AtlasShapeRefusal } from "../../../core/src/atlas-request-shape.ts";
+import { paidFetch } from "../../../core/src/spend-authority.ts";
 import type { OperationTransport } from "../../../pipeline/src/hosted/operation-state.ts";
 import type {
   StudioInputRef, StudioMediaRequest, StudioMediaTransport, StudioPollResult,
   StudioPreparedTransport, StudioProviderResponse, StudioSendContext, StudioSendResult,
 } from "../../../pipeline/src/hosted/studio/contract.ts";
 import { ATLAS_API_BASE_URL, AtlasClient, AtlasError, type FetchFn } from "../../../providers/src/atlas-client.ts";
-import { ATLAS_3D_MODELS, buildAtlas3DPayload, type Atlas3DModel } from "../../../providers/src/atlas-3d.ts";
+import { buildAtlas3DPayload, type Atlas3DModel } from "../../../providers/src/atlas-3d.ts";
+import { studioClassHold } from "../../../pipeline/src/hosted/studio/class-holds.ts";
+import { responseContainsCredential } from "../../../core/src/secret-scan.ts";
 
 export interface StudioAtlasTransportOptions {
   readonly fetch?: FetchFn | undefined;
@@ -25,34 +30,6 @@ interface AtlasHandle {
   readonly body: string;
 }
 
-/* Each edit model's request fields are in contracts/provider-catalog/sources/raw/atlasCloud/
- * <model-id-with-slashes-replaced-by-hyphens>.json, components.schemas.Input.properties.
- * These lists bind the selected model to its documented single-image placement. */
-const IMAGE_ARRAY_MODELS: readonly string[] = [
-  "alibaba/wan-2.5/image-edit", "alibaba/wan-2.6/image-edit", "alibaba/wan-2.7-pro/image-edit", "alibaba/wan-2.7/image-edit",
-  "black-forest-labs/flux-2-flex/edit", "black-forest-labs/flux-2-pro/edit",
-  "bytedance/seedream-v4/edit", "bytedance/seedream-v4/edit-sequential", "bytedance/seedream-v4.5/edit", "bytedance/seedream-v4.5/edit-sequential",
-  "bytedance/seedream-v4.7/edit", "bytedance/seedream-v4.7/edit-sequential", "bytedance/seedream-v5.0-flash/edit", "bytedance/seedream-v5.0-lite/edit", "bytedance/seedream-v5.0-lite/edit-sequential", "bytedance/seedream-v5.0-pro/edit",
-  "google/nano-banana/edit", "google/nano-banana/edit-developer", "google/nano-banana-pro/edit", "google/nano-banana-pro/edit-developer", "google/nano-banana-pro/edit-ultra",
-  "google/nano-banana-2/edit", "google/nano-banana-2/edit-developer", "google/nano-banana-2-lite/edit", "google/nano-banana-2-lite/edit-developer",
-  "openai/gpt-image-1-mini/edit", "openai/gpt-image-1.5/edit", "openai/gpt-image-2/edit", "openai/gpt-image-2-developer/edit",
-  "openai/gpt-image-2.5-flare/edit", "openai/gpt-image-2.5-flare-developer/edit", "openai/gpt-image-2.5-sunburst/edit", "openai/gpt-image-2.5-sunburst-developer/edit", "openai/gpt-image-2.6-flare/edit", "openai/gpt-image-2.6-sunburst/edit",
-  "qwen/qwen-image-2.0/edit", "qwen/qwen-image-2.0-pro/edit",
-];
-const IMAGE_SINGLE_MODELS: readonly string[] = [
-  "atlascloud/qwen-image/edit", "black-forest-labs/flux-kontext-dev", "black-forest-labs/flux-kontext-dev-lora", "luma/uni-1/edit", "luma/uni-1-max/edit",
-  "microsoft/mai-image-2.5/edit", "microsoft/mai-image-2.5-flash/edit", "microsoft/mai-image-2.5-pro/edit",
-  "tencent/vega-image-1.0-flash/edit", "tencent/vega-image-1.0-lite/edit", "tencent/vega-image-1.0-pro/edit", "tencent/vega-image-1.5-pro/edit",
-];
-const IMAGE_REFERENCE_MODELS: readonly string[] = [
-  "black-forest-labs/flux-3/edit", "bytedance/seedream-v5.5/edit", "google/nano-banana-2.1/edit", "google/nano-banana-2.1-developer/edit",
-  "microsoft/mai-image-2.6/edit", "microsoft/mai-image-2.6-flash/edit", "minimax/h3-image/edit", "minimax/h3-image-highspeed/edit",
-];
-const IMAGE_URLS_MODELS: readonly string[] = ["xai/grok-imagine-image/edit", "xai/grok-imagine-image-quality/edit", "xai/grok-imagine-image-2.0/edit", "xai/grok-imagine-image-2.0-developer/edit"];
-const VIDEO_EDIT_MODELS: readonly string[] = [
-  "alibaba/happyhorse-1.0/video-edit", "alibaba/wan-2.7/video-edit", "google/gemini-omni-flash/video-edit", "google/gemini-omni-1.1-flash/video-edit", "google/gemini-omni-1.2-flash/video-edit",
-  "kwaivgi/kling-v4.0/video-edit", "kwaivgi/kling-v4.0-flash/video-edit", "kwaivgi/kling-video-o3-pro/video-edit", "kwaivgi/kling-video-o3-std/video-edit", "luma/ray-3.2/video-to-video",
-];
 
 function digest(body: string): string { return createHash("sha256").update(body).digest("hex"); }
 function reject(message: string): never { throw new StudioAtlasRefused(message); }
@@ -74,76 +51,80 @@ async function bodyFor(request: StudioMediaRequest, publishInput: ((input: Studi
   };
   switch (request.kind) {
     case "image_edit": {
-      if (request.operationClass !== "still-edit") reject("The request is not a still edit");
-      if (request.area !== null) reject("Atlas Cloud has no documented rectangular edit input for this request");
-      let field: string;
-      if (IMAGE_ARRAY_MODELS.includes(model)) field = "images";
-      else if (IMAGE_SINGLE_MODELS.includes(model)) field = "image";
-      else if (IMAGE_REFERENCE_MODELS.includes(model)) field = "reference_images";
-      else if (IMAGE_URLS_MODELS.includes(model)) field = "image_urls";
-      else reject("This Atlas image edit model has no documented input mapping");
+      const shape = atlasRequestShape({ model }, request);
+      if (!shape.usable) return reject(shapeMessage(shape.reason, request.kind));
+      const field = shape.inputField;
+      if (!field || !["image", "images", "reference_images", "image_urls"].includes(field)) return reject("This Atlas image edit model has no documented input mapping");
       const url = await publish(request.base);
       return { endpointId: "atlas.image", body: { model, prompt: request.instruction, [field]: field === "image" ? url : [url] } };
     }
     case "video_edit": {
-      if (request.operationClass !== "shot-edit") reject("The request is not a shot edit");
-      if (request.area !== null) reject("Atlas Cloud has no documented rectangular video edit input for this request");
-      if (model === "google/gemini-omni-flash/reference-to-video-developer") {
-        // google-gemini-omni-flash-reference-to-video-developer.json documents a single
-        // video_clips entry with integer start and ends, at most ten seconds long.
-        const duration = request.base.durationSeconds;
-        if (duration === null || !Number.isInteger(duration) || duration < 1 || duration > 10) reject("This Atlas model cannot represent the whole input video");
-        return { endpointId: "atlas.video", body: { model, prompt: request.instruction, video_clips: [{ url: await publish(request.base), start: 0, ends: duration }] } };
+      const shape = atlasRequestShape({ model }, request);
+      if (!shape.usable) return reject(shapeMessage(shape.reason, request.kind));
+      if (shape.inputField === "video_clips") {
+        return { endpointId: "atlas.video", body: { model, prompt: request.instruction, video_clips: [{ url: await publish(request.base), start: 0, ends: request.base.durationSeconds }] } };
       }
-      if (!VIDEO_EDIT_MODELS.includes(model)) reject("This Atlas video edit model has no documented input mapping");
+      if (shape.inputField !== "video") return reject("This Atlas video edit model has no documented input mapping");
       return { endpointId: "atlas.video", body: { model, prompt: request.instruction, video: await publish(request.base) } };
     }
     case "mesh": {
-      if (request.operationClass !== "model-3d") reject("The request is not a 3D model");
-      if (request.images.length < 1 || request.images.length > 4) reject("A 3D model needs one to four input images");
-      const multi = model === "meshy-v7/multi-image-to-3d" || model.startsWith("hi3d/");
-      if (!multi && request.images.length !== 1) reject("This Atlas 3D model accepts one input image");
-      // The Seed3D and Hunyuan rapid schemas do not document an untextured mode.
-      if (!request.textured && (model === "bytedance/seed3d-v2.0/image-to-3d" || model === "tencent/hunyuan3d-rapid/image-to-3d")) reject("This Atlas 3D model does not document an untextured mode");
+      const shape = atlasRequestShape({ model }, request);
+      if (!shape.usable) return reject(shapeMessage(shape.reason, request.kind));
       const images = await Promise.all(request.images.map(publish));
       const first = images[0]!;
-      if ((ATLAS_3D_MODELS as readonly string[]).includes(model)) {
-        // The five model-specific image, texture and GLB fields are documented by their captured schemas.
-        const body = buildAtlas3DPayload({ model: model as Atlas3DModel, images, should_texture: request.textured, enable_pbr: request.textured, ...(model === "tencent/hunyuan3d-pro/image-to-3d" ? { generate_type: request.textured ? "Normal" as const : "Geometry" as const } : {}) });
+      if (shape.meshProfile === "standard") {
+        const body = buildAtlas3DPayload({ model: model as Atlas3DModel, images, should_texture: request.textured, enable_pbr: request.textured, generate_type: request.textured ? "Normal" : "Geometry" });
         return { endpointId: "atlas.3d", body };
       }
-      // hi3d-v2.1-{fast,pro} and hi3d-v3.0-master image-to-3d schemas document the same fields as quality.
-      if (["hi3d/v2.1-fast/image-to-3d", "hi3d/v2.1-pro/image-to-3d", "hi3d/v3.0-master/image-to-3d"].includes(model)) {
+      if (shape.meshProfile === "hi3d") {
         return { endpointId: "atlas.3d", body: { ...buildAtlas3DPayload({ model: "hi3d/v3.0-quality/image-to-3d", images, should_texture: request.textured, enable_pbr: request.textured }), model } };
       }
-      // meshy-v7-image-to-3d.json and tencent-hunyuan3d-rapid-image-to-3d.json.
-      if (model === "meshy-v7/image-to-3d") return { endpointId: "atlas.3d", body: { model, image: first, should_texture: request.textured, enable_pbr: request.textured, target_formats: ["glb"] } };
-      if (model === "tencent/hunyuan3d-rapid/image-to-3d") return { endpointId: "atlas.3d", body: { model, image: first, format: "GLB" } };
+      if (shape.meshProfile === "meshy_single") return { endpointId: "atlas.3d", body: { model, image: first, should_texture: request.textured, enable_pbr: request.textured, target_formats: ["glb"] } };
+      if (shape.meshProfile === "hunyuan_rapid") return { endpointId: "atlas.3d", body: { model, image: first, format: "GLB" } };
       return reject("This Atlas 3D model has no documented input mapping");
     }
     case "speech": {
-      if (request.operationClass !== "scratch-narration" && request.operationClass !== "final-voice") reject("The request is not speech");
-      if (model !== "elevenlabs/v3/text-to-speech" || request.voice.provider !== "atlasCloud") reject("This Atlas voice has no documented speech mapping");
-      const settings = request.settings;
-      if (settings !== null && (typeof settings !== "object" || Array.isArray(settings))) reject("Invalid Atlas speech settings");
-      const values = (settings ?? {}) as Record<string, unknown>;
-      if (Object.keys(values).some((key) => key !== "stability" && key !== "apply_text_normalization")) reject("Unsupported Atlas speech setting");
-      const stability = values["stability"] ?? 0.5;
-      const normalization = values["apply_text_normalization"] ?? "auto";
-      if (typeof stability !== "number" || !Number.isFinite(stability) || stability < 0 || stability > 1 || !["auto", "on", "off"].includes(String(normalization))) reject("Invalid Atlas speech settings");
-      // elevenlabs-v3-text-to-speech.json documents each field and its defaults.
-      return { endpointId: "atlas.audio", body: { model, text: request.text, voice: request.voice.id, stability, apply_text_normalization: normalization, ...(request.languageCode === null ? {} : { language_code: request.languageCode }) } };
+      const shape = atlasRequestShape({ model }, request);
+      if (!shape.usable) return reject(shapeMessage(shape.reason, request.kind));
+      if (!shape.speechSettings) return reject("Invalid Atlas speech settings");
+      return { endpointId: "atlas.audio", body: { model, text: request.text, voice: request.voice.id, stability: shape.speechSettings.stability, apply_text_normalization: shape.speechSettings.normalization, ...(request.languageCode === null ? {} : { language_code: request.languageCode }) } };
     }
     case "music": {
-      if (request.operationClass !== "temp-score" && request.operationClass !== "score") reject("The request is not music");
-      if (model !== "suno/chirp-v6") reject("This Atlas music model has no documented input mapping");
-      if (!Number.isInteger(request.durationSeconds) || request.durationSeconds < 10 || request.durationSeconds > 360) reject("Atlas music requires a whole duration from 10 to 360 seconds");
-      if (Array.from(request.brief).length > 500) reject("Atlas music style allows at most 500 characters");
-      if (!request.instrumental) reject("Atlas custom music requires lyrics for a vocal request");
-      // suno-chirp-v6.json documents custom mode, style, title, duration, variety and instrumental.
+      const shape = atlasRequestShape({ model }, request);
+      if (!shape.usable) return reject(shapeMessage(shape.reason, request.kind));
       return { endpointId: "atlas.audio", body: { model, custom: true, instrumental: request.instrumental, style: request.brief, negative_tags: "", title: request.title, duration: request.durationSeconds, variety: "off" } };
     }
     default: return reject("This media kind is not an Atlas edit, audio or 3D request");
+  }
+}
+
+function shapeMessage(reason: AtlasShapeRefusal, kind: StudioMediaRequest["kind"]): string {
+  switch (reason) {
+    case "stillModel":
+    case "resolution":
+    case "aspect":
+    case "startFrame":
+    case "seed":
+    case "promptLength":
+    case "videoModel": return "This Atlas request shape is unavailable";
+    case "operationClass": return kind === "image_edit" ? "The request is not a still edit" : kind === "video_edit" ? "The request is not a shot edit" : kind === "mesh" ? "The request is not a 3D model" : kind === "speech" ? "The request is not speech" : "The request is not music";
+    case "unsupported":
+    case "extraFields": return "This Atlas request shape is unavailable";
+    case "editArea": return kind === "video_edit" ? "Atlas Cloud has no documented rectangular video edit input for this request" : "Atlas Cloud has no documented rectangular edit input for this request";
+    case "submitRoute": return "The documented submit route is not available for this Atlas image edit";
+    case "editInput": return "This Atlas image edit model has no documented input mapping";
+    case "videoInput": return "This Atlas video edit model has no documented input mapping";
+    case "durationSeconds": return kind === "music" ? "Atlas music requires a whole duration from 10 to 360 seconds" : "This Atlas model cannot represent the whole input video";
+    case "maxImages": return "A 3D model needs one to four input images";
+    case "singleImage": return "This Atlas 3D model accepts one input image";
+    case "untextured": return "This Atlas 3D model does not document an untextured mode";
+    case "meshModel": return "This Atlas 3D model has no documented input mapping";
+    case "voiceModel": return "This Atlas voice has no documented speech mapping";
+    case "voiceSettings": return "Invalid Atlas speech settings";
+    case "voiceSettingsUnsupported": return "Unsupported Atlas speech setting";
+    case "musicModel": return "This Atlas music model has no documented input mapping";
+    case "musicStyle": return "Atlas music style allows at most 500 characters";
+    case "instrumental": return "Atlas custom music requires lyrics for a vocal request";
   }
 }
 
@@ -168,6 +149,9 @@ export function createStudioAtlasTransport(options: StudioAtlasTransportOptions 
   return {
     async prepare(request, context) {
       if (!("kind" in request)) reject("Atlas shot requests use the existing still and video transports");
+      const hold = studioClassHold(request.operationClass);
+      if (hold !== null) reject(hold.reason);
+      if (atlasPollRoute(request.model) === null) reject("This Atlas model has no documented result endpoint");
       const made = await bodyFor(request, context?.publishInput);
       const body = JSON.stringify(made.body);
       const url = routeUrl(made.endpointId);
@@ -179,7 +163,11 @@ export function createStudioAtlasTransport(options: StudioAtlasTransportOptions 
       if (!context) reject("An Atlas send needs its operation context");
       const handle = handleOf(prepared);
       assertContext(context, handle.endpointId, prepared.operationClass, handle.model);
-      const fetchFn: FetchFn = (input, init) => (options.fetch ?? globalThis.fetch)(input, { ...init, redirect: "error" });
+      const fetchFn: FetchFn = async (input, init) => {
+        const response = await (options.fetch ?? globalThis.fetch)(input, { ...init, redirect: "error" });
+        if (responseContainsCredential(new Uint8Array(await response.clone().arrayBuffer()), context.apiKey)) throw new StudioAtlasRefused("Atlas response cannot be retained safely");
+        return response;
+      };
       const client = new AtlasClient({ apiKey: context.apiKey, disableKeychain: true, fetchFn });
       try {
         const result = await client.submit(handle.url, handle.body, { endpointId: handle.endpointId, idempotencyKey: context.operation.id });
@@ -195,24 +183,39 @@ export function createStudioAtlasTransport(options: StudioAtlasTransportOptions 
       if (!["atlas.image", "atlas.video", "atlas.audio", "atlas.3d"].includes(endpoint)) reject("Invalid Atlas poll endpoint");
       assertContext(context, endpoint, context.operation.operationClass);
       if (!/^[A-Za-z0-9_-]{1,500}$/.test(context.providerJobId) || context.providerJobId !== context.operation.providerJobId) reject("Atlas poll does not name the acknowledged prediction");
-      let evidence: StudioProviderResponse | null = null;
-      const fetchFn: FetchFn = async (input, init) => {
-        const response = await (options.fetch ?? globalThis.fetch)(input, { ...init, redirect: "error" });
-        const bytes = new Uint8Array(await response.clone().arrayBuffer());
-        if (new TextDecoder().decode(bytes).includes(context.apiKey)) throw new StudioAtlasRefused("Atlas response cannot be retained safely");
-        evidence = { httpStatus: response.status, responseBytes: bytes };
-        return response;
-      };
-      const client = new AtlasClient({ apiKey: context.apiKey, disableKeychain: true, fetchFn });
-      let status;
-      try { status = await client.poll(context.providerJobId, { endpointId: endpoint }); }
-      catch { throw new StudioAtlasRefused("Atlas prediction could not be read"); }
-      if (status.status === "failed") return { state: "failed", reason: "Atlas reported that the prediction failed", evidence };
-      if (status.status !== "completed") return { state: "pending" };
-      const url = status.outputs?.[0];
+      const route = atlasPollRoute(context.operation.model);
+      if (route === null) reject("This Atlas model has no documented result endpoint");
+      const target = `${ATLAS_API_BASE_URL}/api/v1/model/${route.path}/${context.providerJobId}`;
+      let response: Response;
+      try {
+        response = await paidFetch(endpoint, target, { method: "GET", headers: { Authorization: `Bearer ${context.apiKey}`, "User-Agent": "backlot" }, redirect: "error" }, options.fetch);
+      } catch {
+        throw new StudioAtlasRefused("Atlas prediction could not be read");
+      }
+      const responseBytes = new Uint8Array(await response.arrayBuffer());
+      if (responseContainsCredential(responseBytes, context.apiKey)) reject("Atlas response cannot be retained safely");
+      if (!response.ok) reject("Atlas prediction could not be read");
+      const evidence: StudioProviderResponse = { httpStatus: response.status, responseBytes };
+      let parsed: unknown;
+      try { parsed = JSON.parse(new TextDecoder().decode(responseBytes)); }
+      catch { return reject("Atlas prediction returned invalid JSON"); }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) reject("Atlas prediction returned invalid JSON");
+      if ("code" in parsed && parsed.code !== 200 && parsed.code !== "200") reject("Atlas prediction could not be read");
+      const nested = "data" in parsed ? parsed.data : null;
+      const value = nested && typeof nested === "object" && !Array.isArray(nested) ? nested : parsed;
+      if ("id" in value && value.id !== context.providerJobId) reject("Atlas prediction returned a different job");
+      const status = "status" in value && typeof value.status === "string" ? value.status.toLowerCase() : "";
+      if (status === "failed" || status === "timeout") return { state: "failed", reason: "Atlas reported that the prediction failed", evidence };
+      if (status !== "completed" && status !== "succeeded" && status !== "success") return { state: "pending" };
+      const outputs = route.output in value ? value[route.output as keyof typeof value] : undefined;
+      const url = Array.isArray(outputs) && typeof outputs[0] === "string" ? outputs[0] : undefined;
       if (!url) return { state: "failed", reason: "Atlas completed without an output", evidence };
+      if (responseContainsCredential(url, context.apiKey)) reject("Atlas output URL cannot be used safely");
       // The injected broker applies the endpoint's configured host, redirect and public-address policy.
-      const result = await context.downloadMedia(endpoint, url);
+      let result: { readonly bytes: Uint8Array; readonly mediaType: string };
+      try { result = await context.downloadMedia(endpoint, url); }
+      catch { throw new StudioAtlasRefused("Atlas media download failed"); }
+      if (responseContainsCredential(result.bytes, context.apiKey) || responseContainsCredential(result.mediaType, context.apiKey)) reject("Atlas output cannot be retained safely");
       return { state: "result", bytes: result.bytes, mediaType: result.mediaType, evidence };
     },
   };

@@ -24,22 +24,10 @@ import { loadStudioBindingState } from "./controller.ts";
 import { studioProduction, type StudioAddress } from "./controller-core.ts";
 import { type StudioBindingState, type StudioGenerateActionPayload, type StudioPricing, type StudioStartFrame } from "./contract.ts";
 import { STUDIO_GENERATE_ACTION_FORMAT, STUDIO_GENERATE_ACTION_KIND } from "./kind.ts";
-import { probeCredentialState, readProviderProbe, type ProbeCredentialState, type ProviderProbeRecord } from "./probe-record.ts";
+import { probeCredentialState, readProviderProbe } from "./probe-record.ts";
 import { studioQuoteEvidencePath, type StudioQuoteEvidence } from "./quotes.ts";
 
-/** The operation classes the studio generates. The audio classes wait for their stations (Phase H). */
-export const STUDIO_VIEW_CLASSES: readonly OperationClass[] = ["shot-still", "shot-video"];
-
-/** The mock surface each view backs. Evidence and Comparison have no view yet (DISPATCH section 11). */
-export const PROVIDER_SURFACE_VIEWS: Readonly<Record<string, string>> = {
- Providers: "studioProviderPanel",
- "Model catalog": "studioModelCatalog",
- Budgets: "studioBudgetPanel",
- "Shot contracts: routing": "studioShotRouting",
- "Admission preview (stills and takes)": "studioAdmissionPreview",
- Operations: "studioOperationLedger",
- Holds: "studioHolds",
-};
+const SHOT_CLASSES: readonly OperationClass[] = ["shot-still", "shot-video"];
 
 export interface ViewOptions {
  readonly catalog?: ProviderCatalog;
@@ -57,27 +45,6 @@ export interface BudgetViewOptions extends ViewOptions {
  readonly stationIds: readonly string[];
 }
 
-/** The key state a provider's panel shows: the stored state, or failing when a probe fails at the current revision (L53). */
-export type ProviderKeyState = "active" | "revoked" | "failing" | "missing";
-
-export interface ProviderPanelRow {
- readonly provider: string;
- readonly credential: { readonly state: ProviderKeyState; readonly revision: number | null };
- readonly probe: { readonly result: ProviderProbeRecord["result"]; readonly credentialRevision: number; readonly httpStatus: number | null; readonly checkedAt: number } | null;
- readonly probeState: ProbeCredentialState;
- readonly models: readonly { readonly model: string; readonly operationClass: OperationClass }[];
-}
-
-export interface CatalogRow {
- readonly provider: string;
- readonly model: string;
- readonly operationClasses: readonly OperationClass[];
- readonly capabilities: unknown;
- readonly limits: unknown;
- readonly licence: unknown;
- readonly deprecation: unknown;
- readonly listPrice: unknown;
-}
 
 export interface BudgetRow {
  readonly target: BudgetTarget;
@@ -194,47 +161,6 @@ function isGeneratePayload(value: unknown): value is StudioGenerateActionPayload
  return isObject(value) && value["format"] === STUDIO_GENERATE_ACTION_FORMAT && typeof value["logicalStepId"] === "string" && typeof value["shotId"] === "string" && typeof value["artifact"] === "string";
 }
 
-/** The Providers surface: each provider's key state, its latest probe at the revision it names, and its studio models. */
-export async function studioProviderPanel(db: StateDatabase, address: StudioAddress, options: ViewOptions): Promise<ProviderPanelRow[]> {
- const catalog = options.catalog ?? loadProviderCatalog();
- const rows: ProviderPanelRow[] = [];
- for (const provider of [...new Set(STUDIO_VIEW_CLASSES.flatMap((cls) => catalog.forClass(cls).map((entry) => entry.provider)))].sort()) {
-  const record = await db.get<{ schema: number; revision: number; state: string }>(`providerCredentials/${hostedCredentialDocumentId(address.accountId, provider)}`);
-  const stored = record !== null && record.schema === 1 && Number.isSafeInteger(record.revision) && record.revision >= 1 ? record : null;
-  const probe = await readProviderProbe(db, address.accountId, provider);
-  const probeState = probeCredentialState(probe, stored?.revision ?? 0);
-  let state: ProviderKeyState = "missing";
-  if (stored !== null && probeState === "failing" && stored.state === "active") state = "failing";
-  else if (stored !== null && (stored.state === "active" || stored.state === "revoked")) state = stored.state;
-  const models: { model: string; operationClass: OperationClass }[] = [];
-  for (const cls of STUDIO_VIEW_CLASSES) {
-   for (const entry of catalog.forClass(cls)) if (entry.provider === provider) models.push({ model: entry.model, operationClass: cls });
-  }
-  rows.push({
-   provider,
-   credential: { state, revision: stored?.revision ?? null },
-   probe: probe === null ? null : { result: probe.result, credentialRevision: probe.credentialRevision, httpStatus: probe.httpStatus, checkedAt: probe.checkedAt },
-   probeState,
-   models,
-  });
- }
- return rows;
-}
-
-/** The Model catalog surface: models as data, each fact as the catalog holds it, with the studio classes it serves. */
-export function studioModelCatalog(options: ViewOptions): CatalogRow[] {
- const catalog = options.catalog ?? loadProviderCatalog();
- return catalog.entries.map((entry) => ({
-  provider: entry.provider,
-  model: entry.model,
-  operationClasses: STUDIO_VIEW_CLASSES.filter((cls) => catalog.forClass(cls).some((item) => item.provider === entry.provider && item.model === entry.model)),
-  capabilities: entry.capabilities,
-  limits: entry.limits,
-  licence: entry.licence,
-  deprecation: entry.deprecation,
-  listPrice: entry.listPrice,
- }));
-}
 
 /**
  * The amount a settlement recorded: the reservation's actual figure, else the provisional figure of a metered settlement
@@ -349,11 +275,15 @@ export async function studioHolds(db: StateDatabase, address: StudioAddress, opt
   const subject = budget.target.kind === "station" ? `station ${budget.target.stationId}` : budget.target.kind;
   holds.push({ reason: "budget_breached", shotId: null, subject, detail: `breached by ${budget.evidence.length} settled operation(s)`, clearedBy: "clear_breach" });
  }
- for (const provider of await studioProviderPanel(db, address, options)) {
-  if (provider.credential.state !== "active") holds.push({ reason: "credential_unavailable", shotId: null, subject: provider.provider, detail: `credential is ${provider.credential.state}`, clearedBy: "credential" });
- }
  const catalog = options.catalog ?? loadProviderCatalog();
- for (const cls of STUDIO_VIEW_CLASSES) {
+ for (const provider of [...new Set(SHOT_CLASSES.flatMap((cls) => catalog.forClass(cls).map((entry) => entry.provider)))].sort()) {
+  const stored = await db.get<{ schema: number; revision: number; state: string }>(`providerCredentials/${hostedCredentialDocumentId(address.accountId, provider)}`);
+  const valid = stored !== null && stored.schema === 1 && Number.isSafeInteger(stored.revision) && stored.revision >= 1;
+  const probe = valid ? await readProviderProbe(db, address.accountId, provider) : null;
+  const state = !valid ? "missing" : stored.state === "active" && probeCredentialState(probe, stored.revision) === "failing" ? "failing" : stored.state;
+  if (state !== "active") holds.push({ reason: "credential_unavailable", shotId: null, subject: provider, detail: `credential is ${state}`, clearedBy: "credential" });
+ }
+ for (const cls of SHOT_CLASSES) {
   if (catalog.forClass(cls).length === 0) continue;
   if ((await capIn(db, address.accountId, cls)).kind === "unset") holds.push({ reason: "spend_refused", shotId: null, subject: cls, detail: `no operation cap is set for ${cls}`, clearedBy: "set_limit" });
  }
@@ -461,11 +391,11 @@ export async function studioShotRouting(db: StateDatabase, address: StudioAddres
  const prohibited = state.plan.plan.prohibitions.some((item) => item.kind === "generated_imagery" && (item.scope === "production" || item.shotId === shotId));
  const generated = shot.stillSource === "generated" && !prohibited;
  const classRecords: Record<string, RoutingRecordRevision | null> = {};
- for (const cls of STUDIO_VIEW_CLASSES) classRecords[cls] = await storedRoutingOf(db, address, `routing/class/${cls}`);
+ for (const cls of SHOT_CLASSES) classRecords[cls] = await storedRoutingOf(db, address, `routing/class/${cls}`);
  let previews: Record<string, StudioAdmissionPreview> | null = null;
  if (generated) {
   previews = {};
-  for (const cls of STUDIO_VIEW_CLASSES) previews[cls] = await studioAdmissionPreview(db, address, shotId, cls, options);
+  for (const cls of SHOT_CLASSES) previews[cls] = await studioAdmissionPreview(db, address, shotId, cls, options);
  }
  return {
   shotId,

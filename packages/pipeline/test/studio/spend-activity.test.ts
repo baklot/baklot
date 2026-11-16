@@ -8,7 +8,14 @@ import { hostedActionPath, hostedProductionPath, ProductionRepository, type Acti
 import { formatStudioActivityRuns, studioActivity } from "../../src/hosted/studio/activity.ts";
 import { STUDIO_ADMISSION, STUDIO_GENERATE_ACTION_FORMAT, STUDIO_STATE_FORMAT } from "../../src/hosted/studio/kind.ts";
 import { readStudioLedger } from "../../src/hosted/studio/provider-views.ts";
-import { studioSpendPage, studioSpendTotals, studioStageSpend } from "../../src/hosted/studio/spend.ts";
+import { readStudioSharedLibraryBudget, readStudioSharedLibrarySpend, studioAccountSpend, studioClassCeiling, studioSpendPage, studioSpendTotals, studioStageSpend } from "../../src/hosted/studio/spend.ts";
+import { STUDIO_PRODUCTION_INDEX_FORMAT, studioIndexPath } from "../../src/hosted/studio/views.ts";
+import { studioDigest, studioPolicyPath } from "../../src/hosted/studio/contract.ts";
+import { studioModelUsageEvidencePath, STUDIO_SETTLEMENT_HOLD_LINES } from "../../src/hosted/studio/settlement.ts";
+import { loadProviderCatalog } from "../../src/hosted/provider-catalog.ts";
+import { operationClassSettingsPath } from "../../src/hosted/operation-class-settings.ts";
+import { hostedCredentialDocumentId } from "../../src/hosted/credential-identity.ts";
+import { f1Policy } from "./fixtures/synthetic-production.ts";
 
 const ACCOUNT = "spend-test";
 const ADDRESS = { accountId: ACCOUNT, productionId: "film-a" };
@@ -29,6 +36,7 @@ interface RunInput {
  actionStatus?: Action["status"];
  provider?: string;
  model?: string;
+ scope?: { kind: "client" | "series"; id: string };
 }
 
 async function seedBudget(db: StateDatabase, productionId = ADDRESS.productionId, accountId = ACCOUNT): Promise<void> {
@@ -75,7 +83,7 @@ async function addRun(db: StateDatabase, input: RunInput): Promise<void> {
   actionId: input.id, productionId, maximumMicros: input.amount, status: pending ? "reserved" : "settled",
   actualMicros, settlementEvidence: pending ? null : "evidence", accounting,
  };
- const entry: OperationLedgerEntry = { operationId: input.id, actionId, operationClass: input.operationClass ?? "shot-still", stationId, createdAtMs };
+ const entry: OperationLedgerEntry = { operationId: input.id, actionId, operationClass: input.operationClass ?? "shot-still", stationId, createdAtMs, ...(input.scope ? { scope: input.scope } : {}) };
  await db.transaction(async (tx) => {
   const ledger = await appendOperationLedgerEntry(tx, accountId, productionId, entry);
   const production = await tx.get<Budget>(productionBudgetPath(accountId, productionId));
@@ -198,6 +206,146 @@ describe("lasting spend and activity views", () => {
   expect(page.keysLine).toContain("fal: shot stills");
   expect(await studioStageSpend(db, ADDRESS, "sources")).toEqual({ spentMicros: 350_000, reservedMicros: 1_000_000, limitMicros: null });
  });
+ test("only finished operations with a verified unreported hold or unknown submission can be settled", async () => {
+  const db = new MemoryStateDatabase();
+  await seedBudget(db);
+  for (const id of ["reported", "unverified", "running", "unknown-finished"]) {
+   await addRun(db, { id, basis: id === "unknown-finished" ? "unknown" : "pending", amount: 100,
+    actionStatus: id === "running" ? "running" : "succeeded" });
+  }
+  await db.transaction(async (tx) => {
+   const ids = ["reported", "unverified", "running"];
+   const operations = await Promise.all(ids.map((id) => tx.get<ProviderOperation>(hostedOperationPath(ACCOUNT, id))));
+   for (const [index, id] of ids.entries()) {
+    const path = hostedOperationPath(ACCOUNT, id);
+    const operation = operations[index];
+    tx.set(path, { ...operation!, state: "result_ready", settlementHold: {
+     reason: "unreported", evidenceDigest: id === "unverified" ? "invalid" : `sha256:${"a".repeat(64)}`,
+    } });
+   }
+  });
+  const rows = (await studioSpendPage(db, ADDRESS)).toSettle;
+  expect(rows.map(({ operationId, why, whyLine }) => ({ operationId, why, whyLine }))).toEqual([
+   { operationId: "reported", why: "unreported", whyLine: "The provider does not report what it charged. It records the reserved amounts as spent." },
+   { operationId: "unknown-finished", why: "submission_unknown", whyLine: "It may have reached the provider; nothing came back." },
+  ]);
+ });
+
+ test("settlement reasons share the approved action sentence", () => {
+  expect(STUDIO_SETTLEMENT_HOLD_LINES).toEqual({
+   unreported: "The provider does not report what it charged. It records the reserved amounts as spent.",
+   billing_pending: "The provider has not reported a charge yet. It records the reserved amounts as spent.",
+   unrated: "The provider reported its usage, but the studio could not price it. It records the reserved amounts as spent.",
+  });
+ });
+
+ test("unrated usage shows its distinct verified settlement line", async () => {
+  const db = new MemoryStateDatabase();
+  await seedBudget(db);
+  await addRun(db, { id: "unrated", basis: "pending", amount: 100, provider: "openai", model: "model-a" });
+  const evidence = { format: "studio-model-usage-evidence-v1", accountId: ACCOUNT, productionId: ADDRESS.productionId,
+   operationId: "unrated", endpointId: "openai.responses", provider: "openai", model: "model-a", credentialRevision: 1,
+   dispatchNonce: "nonce", resultDigest: `sha256:${"b".repeat(64)}`, reason: "unrated", usage: { present: true, value: { tokens: 1 } } } as const;
+  const digest = studioDigest(evidence);
+  await db.transaction(async (tx) => {
+   const path = hostedOperationPath(ACCOUNT, "unrated");
+   const operation = await tx.get<ProviderOperation>(path);
+   tx.set(path, { ...operation!, state: "result_ready", endpointId: evidence.endpointId, dispatchNonce: evidence.dispatchNonce,
+    resultDigest: evidence.resultDigest, settlementHold: { reason: "unrated", evidenceDigest: digest } });
+   tx.set(studioModelUsageEvidencePath(ACCOUNT, digest), evidence);
+  });
+  expect((await studioSpendPage(db, ADDRESS)).toSettle.map(({ why, whyLine }) => ({ why, whyLine }))).toEqual([
+   { why: "unrated", whyLine: "The provider reported its usage, but the studio could not price it. It records the reserved amounts as spent." },
+  ]);
+ });
+
+ test("class ceiling bounds all requests by caps and clips shared budget headroom", async () => {
+  const db = new MemoryStateDatabase();
+  await seedBudget(db);
+  const source = { kind: "provider_document" as const, observedAt: "2026-11-16", url: "https://example.org/model" };
+  const catalog = loadProviderCatalog();
+  const known = { value: true as const, source };
+  const ready = (entry: typeof catalog.entries[number]) => ({ ...entry, licence: { commercialUse: { value: "allowed" as const, source } },
+   deprecation: { value: { status: "active" as const }, source } });
+  const videoBase = catalog.forClass("shot-video").find((entry) => entry.provider === "kie")!;
+  const stillBase = catalog.forClass("shot-still").find((entry) => entry.provider === "fal")!;
+  const video = ready({ ...videoBase, capabilities: { ...videoBase.capabilities, startFrame: known, imageToVideo: known } });
+  const still = ready(stillBase);
+  const policy = f1Policy();
+  await db.transaction(async (tx) => {
+   tx.set(studioPolicyPath(ACCOUNT, ADDRESS.productionId, 1), { ...policy, productionId: ADDRESS.productionId, memberships: policy.memberships.map((member) => ({ ...member, scopeId: ADDRESS.productionId })) });
+   tx.set(accountBudgetPath(ACCOUNT), { ...EMPTY, limitMicros: 20_000_000 });
+   tx.set(productionBudgetPath(ACCOUNT, ADDRESS.productionId), { ...EMPTY, limitMicros: 20_000_000 });
+   tx.set(operationClassSettingsPath(ACCOUNT), { schemaVersion: 1, revision: 1, classes: { "shot-video": { maxOperationMicroUsd: 3_000_000 }, "shot-still": { maxOperationMicroUsd: 500_000 } } });
+   for (const provider of ["kie", "fal"]) tx.set(`providerCredentials/${hostedCredentialDocumentId(ACCOUNT, provider)}`, { schema: 1, revision: 1, state: "active" });
+  });
+  const runtime = { db, clock: () => NOW, leaseMs: 1000, maxClockSkewMs: 0, isProven: () => false, interpreter: null, catalog: [video, still] };
+  const take = { operationClass: "shot-video" as const, stageId: "takes" as const, quantity: 2, attempts: 2 };
+  const stills = { operationClass: "shot-still" as const, stageId: "sources" as const, quantity: 3, attempts: 2 };
+  expect(await studioClassCeiling(runtime, ADDRESS, [take])).toEqual({ kind: "priced", maximumMicros: 12_000_000, withinLimits: true });
+  const noPrices = [video, still].map((entry) => ({ ...entry, listPrice: { unknown: true as const }, quoteRate: { unknown: true as const } }));
+  expect(await studioClassCeiling({ ...runtime, catalog: noPrices }, ADDRESS, [take])).toEqual({ kind: "priced", maximumMicros: 12_000_000, withinLimits: true });
+  await db.transaction(async (tx) => { tx.set(productionBudgetPath(ACCOUNT, ADDRESS.productionId), { ...EMPTY, limitMicros: 10_000_000 }); });
+  expect(await studioClassCeiling(runtime, ADDRESS, [take])).toEqual({ kind: "priced", maximumMicros: 10_000_000, withinLimits: false });
+  await db.transaction(async (tx) => { tx.set(stationBudgetPath(ACCOUNT, ADDRESS.productionId, "takes"), { ...EMPTY, limitMicros: 2_000_000 }); });
+  expect(await studioClassCeiling(runtime, ADDRESS, [take, stills])).toEqual({ kind: "priced", maximumMicros: 5_000_000, withinLimits: false });
+  await db.transaction(async (tx) => { tx.set(accountBudgetPath(ACCOUNT), { ...EMPTY, limitMicros: 4_000_000 }); });
+  expect(await studioClassCeiling(runtime, ADDRESS, [take, stills])).toEqual({ kind: "priced", maximumMicros: 4_000_000, withinLimits: false });
+  await db.transaction(async (tx) => {
+   tx.set(accountBudgetPath(ACCOUNT), { ...EMPTY, limitMicros: 20_000_000 });
+   tx.set(productionBudgetPath(ACCOUNT, ADDRESS.productionId), { ...EMPTY, reservedMicros: 9_000_000 });
+  });
+  expect(await studioClassCeiling(runtime, ADDRESS, [take, stills])).toEqual({ kind: "priced", maximumMicros: 5_000_000, withinLimits: false });
+  expect(await studioClassCeiling(runtime, ADDRESS, [stills])).toEqual({ kind: "priced", maximumMicros: 3_000_000, withinLimits: false });
+  expect(await studioClassCeiling(runtime, ADDRESS, [{ ...stills, quantity: Number.MAX_SAFE_INTEGER }])).toEqual({ kind: "priced", maximumMicros: 10_000_000, withinLimits: false });
+  await expect(studioClassCeiling(runtime, ADDRESS, [])).rejects.toThrow("invalid ceiling item");
+  await expect(studioClassCeiling(runtime, ADDRESS, [{ ...take, quantity: 0 }])).rejects.toThrow("invalid ceiling item");
+  await expect(studioClassCeiling(runtime, ADDRESS, [{ ...take, attempts: 0 }])).rejects.toThrow("invalid ceiling item");
+  expect(await studioClassCeiling(runtime, { ...ADDRESS, productionId: "absent" }, [take])).toEqual({ kind: "held", reason: "route_unavailable" });
+ });
+
+ test("ceiling holds only certain failures and respects the production's commercial policy", async () => {
+  const db = new MemoryStateDatabase();
+  await seedBudget(db);
+  const policy = f1Policy();
+  const savedPolicy = { ...policy, productionId: ADDRESS.productionId, memberships: policy.memberships.map((member) => ({ ...member, scopeId: ADDRESS.productionId })) };
+  const source = { kind: "provider_document" as const, observedAt: "2026-11-16", url: "https://example.org/model" };
+  const catalog = loadProviderCatalog();
+  const editBase = catalog.forClass("still-edit").find((entry) => entry.provider === "fal")!;
+  const judgeBase = catalog.forClass("gate-instrument").find((entry) => entry.provider === "gemini")!;
+  const edit = { ...editBase, capabilities: { ...editBase.capabilities, imageEdit: { value: true as const, source } },
+   licence: { commercialUse: { unknown: true as const } }, deprecation: { value: { status: "active" as const }, source } };
+  const judge = { ...judgeBase, capabilities: { ...judgeBase.capabilities, structuredOutput: { value: true as const, source } },
+   licence: { commercialUse: { value: "allowed" as const, source } }, deprecation: { value: { status: "active" as const }, source } };
+  const runtime = { db, clock: () => NOW, leaseMs: 1000, maxClockSkewMs: 0, isProven: () => false, interpreter: null, catalog: [edit, judge] };
+  const item = { operationClass: "still-edit" as const, stageId: "sources" as const, quantity: 2, attempts: 2 };
+  await db.transaction(async (tx) => { tx.set(studioPolicyPath(ACCOUNT, ADDRESS.productionId, 1), { ...savedPolicy, nonCommercial: true }); });
+  expect(await studioClassCeiling(runtime, ADDRESS, [item])).toEqual({ kind: "held", reason: "spend_refused" });
+  await db.transaction(async (tx) => { tx.set(operationClassSettingsPath(ACCOUNT), { schemaVersion: 1, revision: 1, classes: { "still-edit": { maxOperationMicroUsd: 1000 }, "gate-instrument": { maxOperationMicroUsd: 2000 }, "model-3d": { maxOperationMicroUsd: 1000 } } }); });
+  expect(await studioClassCeiling(runtime, ADDRESS, [item])).toEqual({ kind: "held", reason: "credential_unavailable" });
+  await db.transaction(async (tx) => {
+   tx.set(`providerCredentials/${hostedCredentialDocumentId(ACCOUNT, "fal")}`, { schema: 1, revision: 1, state: "active" });
+   tx.set(`providerCredentials/${hostedCredentialDocumentId(ACCOUNT, "gemini")}`, { schema: 1, revision: 1, state: "active" });
+  });
+  await db.transaction(async (tx) => { tx.set(studioPolicyPath(ACCOUNT, ADDRESS.productionId, 1), savedPolicy); });
+  expect(await studioClassCeiling(runtime, ADDRESS, [item])).toEqual({ kind: "held", reason: "route_unavailable" });
+  await db.transaction(async (tx) => { tx.set(studioPolicyPath(ACCOUNT, ADDRESS.productionId, 1), { ...savedPolicy, nonCommercial: true }); });
+  expect(await studioClassCeiling(runtime, ADDRESS, [item])).toEqual({ kind: "priced", maximumMicros: 4000, withinLimits: true });
+  expect(await studioClassCeiling(runtime, ADDRESS, [{ operationClass: "gate-instrument", stageId: "sources", quantity: 2, attempts: 2 }])).toEqual({ kind: "priced", maximumMicros: 8000, withinLimits: true });
+  expect(await studioClassCeiling(runtime, ADDRESS, [{ operationClass: "model-3d", stageId: "sources", quantity: 1, attempts: 1 }])).toEqual({ kind: "held", reason: "route_unavailable" });
+  await db.transaction(async (tx) => { tx.set(stationBudgetPath(ACCOUNT, ADDRESS.productionId, "sources"), { ...EMPTY, breached: true }); });
+  expect(await studioClassCeiling(runtime, ADDRESS, [item])).toEqual({ kind: "held", reason: "budget_breached" });
+  await db.transaction(async (tx) => {
+   tx.delete(stationBudgetPath(ACCOUNT, ADDRESS.productionId, "sources"));
+   tx.delete(productionBudgetPath(ACCOUNT, ADDRESS.productionId));
+  });
+  expect(await studioClassCeiling(runtime, ADDRESS, [item])).toEqual({ kind: "held", reason: "spend_refused" });
+  await db.transaction(async (tx) => { tx.set(productionBudgetPath(ACCOUNT, ADDRESS.productionId), { ...EMPTY, spentMicros: LIMIT }); });
+  expect(await studioClassCeiling(runtime, ADDRESS, [item])).toEqual({ kind: "held", reason: "spend_refused" });
+  await db.transaction(async (tx) => { tx.set(productionBudgetPath(ACCOUNT, ADDRESS.productionId), { ...EMPTY, breached: true }); });
+  expect(await studioClassCeiling(runtime, ADDRESS, [item])).toEqual({ kind: "held", reason: "budget_breached" });
+ });
+
 
  test("the larger of stage budget and ledger wins independently, including equal amounts", async () => {
   const db = new MemoryStateDatabase();
@@ -235,6 +383,47 @@ describe("lasting spend and activity views", () => {
   expect(totals.byCategory.at(-1)).toMatchObject({ category: null, label: "Earlier work", spentMicros: 200_000, reservedMicros: 300_000 });
   expect(totals.note).toBe(page.note);
  });
+ test("shared library totals distinguish layer kind, deduplicate and leave legacy work unattributed", async () => {
+  const db = new MemoryStateDatabase();
+  await seedBudget(db);
+  await seedBudget(db, "studio-library");
+  await addRun(db, { id: "film", basis: "actual", amount: 50 });
+  await addRun(db, { id: "client", productionId: "studio-library", basis: "actual", amount: 100, scope: { kind: "client", id: "same" } });
+  await addRun(db, { id: "series", productionId: "studio-library", basis: "pending", amount: 200, scope: { kind: "series", id: "same" } });
+  await addRun(db, { id: "legacy", productionId: "studio-library", basis: "actual", amount: 300 });
+  const client = { kind: "client" as const, id: "same" };
+  const series = { kind: "series" as const, id: "same" };
+  expect(await readStudioSharedLibrarySpend(db, ACCOUNT, [client, client])).toEqual({ spentMicros: 100, reservedMicros: 0 });
+  expect(await readStudioSharedLibrarySpend(db, ACCOUNT, [series])).toEqual({ spentMicros: 0, reservedMicros: 200 });
+  expect(await readStudioSharedLibraryBudget(db, ACCOUNT)).toEqual({ limitMicros: LIMIT, spentMicros: 400, reservedMicros: 200 });
+  const result = await studioSpendTotals(db, ACCOUNT, { productionIds: [ADDRESS.productionId, ADDRESS.productionId], libraryScopes: [client, client, series] });
+  expect(result.library).toMatchObject({ spentMicros: 100, reservedMicros: 200 });
+  expect(result).toMatchObject({ spentMicros: 150, reservedMicros: 200 });
+  expect(result.productions).toHaveLength(1);
+  expect(result.line).toContain("and the shared library");
+ });
+ test("account month follows admission in the person's time zone and excludes reservations", async () => {
+  const db = new MemoryStateDatabase();
+  await seedBudget(db);
+  const admitted = Date.UTC(2026, 10, 1, 3);
+  await addRun(db, { id: "boundary", basis: "actual", amount: 100, createdAtMs: admitted });
+  await addRun(db, { id: "pending", basis: "pending", amount: 200, createdAtMs: admitted });
+  await db.transaction(async (tx) => {
+   tx.set(studioIndexPath(ACCOUNT), { format: STUDIO_PRODUCTION_INDEX_FORMAT, productions: [{ productionId: ADDRESS.productionId, createdAt: new Date(admitted).toISOString() }] });
+   tx.set(accountBudgetPath(ACCOUNT), { ...EMPTY, spentMicros: 400, reservedMicros: 200 });
+  });
+  const now = Date.UTC(2026, 10, 15);
+  const losAngeles = await studioAccountSpend(db, ACCOUNT, now, "America/Los_Angeles");
+  const tokyo = await studioAccountSpend(db, ACCOUNT, now, "Asia/Tokyo");
+  expect(losAngeles.monthMicros).toBe(0);
+  expect(tokyo.monthMicros).toBe(100);
+  expect(tokyo.reservedMicros).toBe(200);
+  expect(tokyo.spentMicros).toBe(400);
+  expect(tokyo.note).toBe("Earlier work is counted in the total and is not listed here yet.");
+  expect((await studioAccountSpend(db, ACCOUNT, now, "not/a-zone")).monthMicros).toBe(100);
+ });
+
+
 
  test("production totals, singular and plural lines, zero, and address isolation", async () => {
   const db = new MemoryStateDatabase();
