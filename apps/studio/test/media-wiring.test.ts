@@ -9,7 +9,7 @@ import { MemoryGcsStorageDriver } from "../../../packages/core/src/gcs-driver.ts
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
 import { hostedProductionPath, type Production } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { createStudioMediaStore } from "../../../packages/pipeline/src/hosted/studio/media-store.ts";
-import { requestStudioReviewMedia, type StudioReviewRuntime, type StudioReviewMediaState } from "../../../packages/pipeline/src/hosted/studio/review-media.ts";
+import { requestStudioReviewMedia, runStudioReviewMedia, type StudioReviewRuntime, type StudioReviewMediaState } from "../../../packages/pipeline/src/hosted/studio/review-media.ts";
 import { executeStudioMediaJob } from "../server/media-job.ts";
 import { localMediaJobs } from "../server/media-jobs.ts";
 import { writeStudioArtifact } from "../../../packages/pipeline/src/hosted/studio/artifact-store.ts";
@@ -72,6 +72,25 @@ test("duplicate execution cannot signal a finished copy twice", async () => {
   expect(await executeStudioMediaJob(w.rt, address, w.requested.id, "winner", signal)).toBe(0);
   expect(await executeStudioMediaJob(w.rt, address, w.requested.id, "replay", signal)).toBe(0);
   expect(acts).toEqual([{ kind: "media_ready", stageId: "animatic", version: 2 }]);
+});
+
+test("a finished copy without a signal is recovered once by concurrent replays", async () => {
+  const w = await world();
+  const finished = await runStudioReviewMedia(w.rt, address, w.requested.id, { runner: "original-winner" });
+  expect(finished.state).toBe("finished");
+  expect(await w.db.get(`${w.root}/signal/media-ready`)).toBeNull();
+  const acts: unknown[] = [];
+  const signal = async (_rt: unknown, _address: unknown, act: unknown) => { acts.push(act); };
+  expect(await Promise.all([
+    executeStudioMediaJob(w.rt, address, w.requested.id, "replay-one", signal),
+    executeStudioMediaJob(w.rt, address, w.requested.id, "replay-two", signal),
+  ])).toEqual([0, 0]);
+  expect(acts).toEqual([{ kind: "media_ready", stageId: "animatic", version: 2 }]);
+  expect(await w.db.get(`${w.root}/signal/media-ready`)).toEqual({
+    schemaVersion: 1, runner: "original-winner", attempt: finished.attempt,
+    generation: 1, timelineDigest: finished.outputs?.timeline.digest,
+  });
+  expect(await w.db.get(`${w.root}/state/current`)).toEqual(finished);
 });
 
 test("a lost lease never signals and its replacement signals once", async () => {

@@ -3,11 +3,12 @@ import { join } from "node:path";
 import { Firestore } from "@google-cloud/firestore";
 import { IsolatedMediaClient, isolatedStudioMediaProbe } from "../../../packages/bridge/src/isolated-media.ts";
 import { createIsProvenFromRegistry, loadControlsRegistry, type IsProvenPredicate } from "../../../packages/core/src/measurability.ts";
-import { validateReviewMediaRecord } from "../../../packages/core/src/studio/review-media.ts";
+import { validateReviewMediaRecord, validateReviewMediaState } from "../../../packages/core/src/studio/review-media.ts";
 import { CloudGcsStorageDriver } from "../../../packages/core/src/gcs-driver.ts";
 import { GcsArtifactStore } from "../../../packages/core/src/gcs-store.ts";
 import { FirestoreStateDatabase } from "../../../packages/pipeline/src/hosted/firestore-state.ts";
 import { hostedProductionPath } from "../../../packages/pipeline/src/hosted/production-state.ts";
+import { canonicalStateJson } from "../../../packages/pipeline/src/hosted/state-values.ts";
 import { afterStudioAct } from "../../../packages/pipeline/src/hosted/studio/after-act.ts";
 import type { StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import type { StudioAddress } from "../../../packages/pipeline/src/hosted/studio/controller-core.ts";
@@ -54,24 +55,32 @@ export function readStudioMediaJobArguments(args: readonly string[]): { readonly
   return { address: { accountId, productionId }, id };
 }
 
-/** A duplicate execution leaves an already settled or another worker's claim alone. */
+/** A settled finished execution may claim an undelivered signal, never repeat a claimed one. */
 export async function executeStudioMediaJob(rt: StudioReviewJobRuntime & StudioRuntime, address: StudioAddress, id: string, runner: string, afterAct: typeof afterStudioAct = afterStudioAct): Promise<0 | 1> {
   if (!/^rm_[a-f0-9]{40}$/.test(id)) throw new Error("Invalid media job record");
   const claim: { disposition: StudioReviewJobDisposition | null } = { disposition: null };
   const state = await runStudioReviewMedia(rt, address, id, { runner, onDisposition: (value) => { claim.disposition = value; } });
-  if (claim.disposition === "settled" || claim.disposition === "busy" || claim.disposition === "lost") return 0;
-  if (claim.disposition !== "claimed" || state.state !== "finished" || state.outputs === null) return 1;
+  if (claim.disposition === "busy" || claim.disposition === "lost") return 0;
+  if (claim.disposition === "settled" && state.state !== "finished") return 0;
+  if ((claim.disposition !== "claimed" && claim.disposition !== "settled") || state.state !== "finished" || state.outputs === null) return 1;
+  const outputs = state.outputs;
   const root = `${hostedProductionPath(address.accountId, address.productionId)}/reviewMedia/${id}`;
   const event = await rt.db.transaction(async (tx) => {
-    const [record, stored, fence] = await Promise.all([
+    const [record, rawStored, fence, generation] = await Promise.all([
       tx.get<unknown>(root),
-      tx.get<typeof state>(`${root}/state/current`),
+      tx.get<unknown>(`${root}/state/current`),
       tx.get<unknown>(`${root}/signal/media-ready`),
+      tx.get<{ readonly schemaVersion: number; readonly generation: number }>(`${root}/claim/current`),
     ]);
     const checked = validateReviewMediaRecord(record);
-    if (!checked.valid || checked.value.id !== id || checked.value.productionId !== address.productionId || stored?.state !== "finished" || stored.runner !== runner ||
-        stored.attempt !== state.attempt || stored.outputs?.timeline.digest !== state.outputs!.timeline.digest || fence !== null) return null;
-    tx.create(`${root}/signal/media-ready`, { schemaVersion: 1, runner, attempt: state.attempt });
+    const validState = validateReviewMediaState(rawStored);
+    if (!checked.valid || checked.value.id !== id || checked.value.productionId !== address.productionId ||
+        !validState.valid || validState.value.state !== "finished" || validState.value.outputs === null ||
+        state.runner === null || state.attempt < 1 || validState.value.runner !== state.runner ||
+        validState.value.attempt !== state.attempt ||
+        canonicalStateJson(validState.value.outputs) !== canonicalStateJson(outputs) ||
+        generation?.schemaVersion !== 1 || !Number.isSafeInteger(generation.generation) || generation.generation < 1 || fence !== null) return null;
+    tx.create(`${root}/signal/media-ready`, { schemaVersion: 1, runner: state.runner, attempt: state.attempt, generation: generation.generation, timelineDigest: outputs.timeline.digest });
     return { kind: "media_ready" as const, stageId: checked.value.stageId, version: checked.value.version };
   });
   if (event !== null) {
