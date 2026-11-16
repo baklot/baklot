@@ -1,0 +1,39 @@
+{
+  "schemaVersion": 1,
+  "id": "series-memory",
+  "label": "Series continuity",
+  "craft": null,
+  "purpose": "What carries from episode to episode, and what each episode adds.",
+  "question": "Should the series carry this forward?",
+  "accept": "Accept",
+  "inputs": [
+    "constitution"
+  ],
+  "kind": "authoring",
+  "decision": null,
+  "artifacts": {
+    "patterns": [
+      "series-state"
+    ],
+    "primary": "series-state"
+  },
+  "maker": {
+    "kind": "agent",
+    "role": "continuity"
+  },
+  "readers": [
+    "continuity"
+  ],
+  "change": null,
+  "flow": {
+    "waitsForLock": false,
+    "gate": null,
+    "gateTarget": null,
+    "runningLine": null
+  },
+  "empty": {
+    "tools": null,
+    "agents": null
+  },
+  "detailsNote": null
+}

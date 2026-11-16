@@ -1,0 +1,37 @@
+{
+  "schemaVersion": 1,
+  "id": "brief",
+  "label": "Brief",
+  "craft": null,
+  "purpose": "What was asked for: the film, who it is for, and what it must never do.",
+  "question": "Is this the film you are asking for?",
+  "accept": "Accept",
+  "inputs": [],
+  "kind": "authoring",
+  "decision": null,
+  "artifacts": {
+    "patterns": [
+      "brief"
+    ],
+    "primary": "brief"
+  },
+  "maker": {
+    "kind": "agent",
+    "role": "unregistered-role"
+  },
+  "readers": [
+    "producer"
+  ],
+  "change": null,
+  "flow": {
+    "waitsForLock": false,
+    "gate": null,
+    "gateTarget": null,
+    "runningLine": null
+  },
+  "empty": {
+    "tools": null,
+    "agents": null
+  },
+  "detailsNote": null
+}

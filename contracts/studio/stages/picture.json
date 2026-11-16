@@ -1,0 +1,40 @@
+{
+  "schemaVersion": 1,
+  "id": "picture",
+  "label": "Color",
+  "craft": "Also called the grade",
+  "purpose": "The color and light of each shot set so the film looks like one film.",
+  "question": "Is this the look?",
+  "accept": "Accept",
+  "inputs": [
+    "takes",
+    "direction-book"
+  ],
+  "kind": "authoring",
+  "decision": null,
+  "artifacts": {
+    "patterns": [
+      "picture-treatment"
+    ],
+    "primary": "picture-treatment"
+  },
+  "maker": {
+    "kind": "agent",
+    "role": "colorist"
+  },
+  "readers": [
+    "colorist"
+  ],
+  "change": null,
+  "flow": {
+    "waitsForLock": false,
+    "gate": null,
+    "gateTarget": null,
+    "runningLine": null
+  },
+  "empty": {
+    "tools": null,
+    "agents": null
+  },
+  "detailsNote": null
+}

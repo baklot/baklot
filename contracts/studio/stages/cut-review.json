@@ -1,0 +1,46 @@
+{
+  "schemaVersion": 1,
+  "id": "cut-review",
+  "label": "Cut review",
+  "craft": null,
+  "purpose": "The whole cut watched, with your notes pinned where they belong. Locking the picture means the cut stops changing, so color, sound and captions can be finished against it.",
+  "question": "Is the picture ready to lock?",
+  "accept": "Lock picture",
+  "inputs": [
+    "cut",
+    "continuity",
+    "sound-edit"
+  ],
+  "kind": "decision",
+  "decision": {
+    "humanStage": "cut",
+    "gate": "cut_lock",
+    "handler": "cut-lock",
+    "applies": "always"
+  },
+  "artifacts": {
+    "patterns": [
+      "edit-decision"
+    ],
+    "primary": "edit-decision"
+  },
+  "maker": {
+    "kind": "agent",
+    "role": "editor"
+  },
+  "readers": [
+    "editor"
+  ],
+  "change": null,
+  "flow": {
+    "waitsForLock": false,
+    "gate": null,
+    "gateTarget": null,
+    "runningLine": null
+  },
+  "empty": {
+    "tools": null,
+    "agents": null
+  },
+  "detailsNote": null
+}

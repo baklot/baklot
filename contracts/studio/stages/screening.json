@@ -1,0 +1,42 @@
+{
+  "schemaVersion": 1,
+  "id": "screening",
+  "label": "Screening",
+  "craft": null,
+  "purpose": "The animatic watched straight through, the way an audience will see it.",
+  "question": "Is it ready to make?",
+  "accept": "Approve for production",
+  "inputs": [
+    "animatic"
+  ],
+  "kind": "decision",
+  "decision": {
+    "humanStage": "screening",
+    "gate": "screening",
+    "handler": "screening",
+    "applies": "always"
+  },
+  "artifacts": {
+    "patterns": [],
+    "primary": null
+  },
+  "maker": {
+    "kind": "agent",
+    "role": "editor"
+  },
+  "readers": [
+    "audience"
+  ],
+  "change": null,
+  "flow": {
+    "waitsForLock": false,
+    "gate": null,
+    "gateTarget": null,
+    "runningLine": null
+  },
+  "empty": {
+    "tools": "No tool measures a screening.",
+    "agents": null
+  },
+  "detailsNote": null
+}

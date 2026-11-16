@@ -1,0 +1,39 @@
+{
+  "schemaVersion": 1,
+  "id": "beat-map",
+  "label": "Story beats",
+  "craft": "Also called the beat sheet",
+  "purpose": "The film's beats in order, each a line of narration and what it has to do.",
+  "question": "Is this the right order?",
+  "accept": "Accept",
+  "inputs": [
+    "synopsis"
+  ],
+  "kind": "authoring",
+  "decision": null,
+  "artifacts": {
+    "patterns": [
+      "beats"
+    ],
+    "primary": "beats"
+  },
+  "maker": {
+    "kind": "agent",
+    "role": "story-editor"
+  },
+  "readers": [
+    "story-editor"
+  ],
+  "change": null,
+  "flow": {
+    "waitsForLock": false,
+    "gate": null,
+    "gateTarget": null,
+    "runningLine": null
+  },
+  "empty": {
+    "tools": null,
+    "agents": null
+  },
+  "detailsNote": null
+}

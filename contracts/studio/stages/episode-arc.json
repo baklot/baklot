@@ -1,0 +1,40 @@
+{
+  "schemaVersion": 1,
+  "id": "episode-arc",
+  "label": "Episode arc",
+  "craft": null,
+  "purpose": "Where this episode starts the viewer, and where it leaves them.",
+  "question": "Does this episode do its job in the series?",
+  "accept": "Accept",
+  "inputs": [
+    "treatment",
+    "series-memory"
+  ],
+  "kind": "authoring",
+  "decision": null,
+  "artifacts": {
+    "patterns": [
+      "episode-arc"
+    ],
+    "primary": "episode-arc"
+  },
+  "maker": {
+    "kind": "agent",
+    "role": "story-editor"
+  },
+  "readers": [
+    "story-editor"
+  ],
+  "change": null,
+  "flow": {
+    "waitsForLock": false,
+    "gate": null,
+    "gateTarget": null,
+    "runningLine": null
+  },
+  "empty": {
+    "tools": null,
+    "agents": null
+  },
+  "detailsNote": null
+}

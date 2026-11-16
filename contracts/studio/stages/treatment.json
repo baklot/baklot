@@ -1,0 +1,39 @@
+{
+  "schemaVersion": 1,
+  "id": "treatment",
+  "label": "Treatment",
+  "craft": null,
+  "purpose": "The film told in prose, scene by scene, before it is written as a script.",
+  "question": "Does the film hold together as told?",
+  "accept": "Accept",
+  "inputs": [
+    "beat-map"
+  ],
+  "kind": "authoring",
+  "decision": null,
+  "artifacts": {
+    "patterns": [
+      "treatment"
+    ],
+    "primary": "treatment"
+  },
+  "maker": {
+    "kind": "agent",
+    "role": "story-editor"
+  },
+  "readers": [
+    "story-editor"
+  ],
+  "change": null,
+  "flow": {
+    "waitsForLock": false,
+    "gate": null,
+    "gateTarget": null,
+    "runningLine": null
+  },
+  "empty": {
+    "tools": null,
+    "agents": null
+  },
+  "detailsNote": null
+}

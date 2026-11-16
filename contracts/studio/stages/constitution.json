@@ -1,0 +1,40 @@
+{
+  "schemaVersion": 1,
+  "id": "constitution",
+  "label": "Creative rules",
+  "craft": "Also called the series bible",
+  "purpose": "The rules every episode keeps, so the series looks and sounds like one thing.",
+  "question": "Should every episode keep these rules?",
+  "accept": "Accept",
+  "inputs": [
+    "directions",
+    "constraints"
+  ],
+  "kind": "authoring",
+  "decision": null,
+  "artifacts": {
+    "patterns": [
+      "canon"
+    ],
+    "primary": "canon"
+  },
+  "maker": {
+    "kind": "agent",
+    "role": "continuity"
+  },
+  "readers": [
+    "continuity"
+  ],
+  "change": null,
+  "flow": {
+    "waitsForLock": false,
+    "gate": null,
+    "gateTarget": null,
+    "runningLine": null
+  },
+  "empty": {
+    "tools": null,
+    "agents": null
+  },
+  "detailsNote": null
+}

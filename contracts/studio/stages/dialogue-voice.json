@@ -1,0 +1,40 @@
+{
+  "schemaVersion": 1,
+  "id": "dialogue-voice",
+  "label": "Delivery notes",
+  "craft": "Also called line readings",
+  "purpose": "How each line should be spoken: pace, weight and where to breathe.",
+  "question": "Is this how the lines should sound?",
+  "accept": "Accept",
+  "inputs": [
+    "pages",
+    "people"
+  ],
+  "kind": "authoring",
+  "decision": null,
+  "artifacts": {
+    "patterns": [
+      "voice-direction"
+    ],
+    "primary": "voice-direction"
+  },
+  "maker": {
+    "kind": "agent",
+    "role": "voice-director"
+  },
+  "readers": [
+    "voice-director"
+  ],
+  "change": null,
+  "flow": {
+    "waitsForLock": false,
+    "gate": null,
+    "gateTarget": null,
+    "runningLine": null
+  },
+  "empty": {
+    "tools": null,
+    "agents": null
+  },
+  "detailsNote": null
+}

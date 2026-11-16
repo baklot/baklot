@@ -1,0 +1,42 @@
+{
+  "schemaVersion": 1,
+  "fixtures": {
+    "valid-frame.json": {
+      "class": "authored-from-facts",
+      "sources": [
+        "contracts/studio/stage-frame.json"
+      ],
+      "assumptions": [],
+      "dropped": []
+    },
+    "invalid-missing-story-word.json": {
+      "class": "upgraded",
+      "sources": [
+        "contracts/studio/stage-frame.json"
+      ],
+      "assumptions": [
+        "The interview story word is removed."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "schema",
+        "instancePath": "/storyWords",
+        "keyword": "required"
+      }
+    },
+    "invalid-unknown-override.json": {
+      "class": "upgraded",
+      "sources": [
+        "contracts/studio/stage-frame.json"
+      ],
+      "assumptions": [
+        "An override is attached to an unknown stage."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "mirror",
+        "field": "forms.audio.unregistered-stage"
+      }
+    }
+  }
+}

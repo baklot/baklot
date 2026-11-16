@@ -1,0 +1,40 @@
+{
+  "schemaVersion": 1,
+  "id": "score",
+  "label": "Music",
+  "craft": "Also called the score",
+  "purpose": "The music written for the film, cue by cue, under the narration.",
+  "question": "Is this the music?",
+  "accept": "Accept",
+  "inputs": [
+    "directions",
+    "screening"
+  ],
+  "kind": "gate",
+  "decision": null,
+  "artifacts": {
+    "patterns": [
+      "score-take/*"
+    ],
+    "primary": null
+  },
+  "maker": {
+    "kind": "generation",
+    "operationClass": "score"
+  },
+  "readers": [
+    "music"
+  ],
+  "change": null,
+  "flow": {
+    "waitsForLock": false,
+    "gate": null,
+    "gateTarget": null,
+    "runningLine": null
+  },
+  "empty": {
+    "tools": null,
+    "agents": null
+  },
+  "detailsNote": null
+}

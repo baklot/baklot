@@ -1,0 +1,37 @@
+{
+  "schemaVersion": 1,
+  "id": "continuity",
+  "label": "Continuity",
+  "craft": null,
+  "purpose": "Each cut checked against the shots either side: place, light, direction and story.",
+  "question": "Do the cuts hold together?",
+  "accept": "Accept",
+  "inputs": [
+    "cut"
+  ],
+  "kind": "gate",
+  "decision": null,
+  "artifacts": {
+    "patterns": [],
+    "primary": null
+  },
+  "maker": {
+    "kind": "agent",
+    "role": "continuity"
+  },
+  "readers": [
+    "continuity"
+  ],
+  "change": null,
+  "flow": {
+    "waitsForLock": false,
+    "gate": null,
+    "gateTarget": null,
+    "runningLine": null
+  },
+  "empty": {
+    "tools": null,
+    "agents": null
+  },
+  "detailsNote": null
+}

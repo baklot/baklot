@@ -1,0 +1,41 @@
+{
+  "schemaVersion": 1,
+  "id": "titles-captions",
+  "label": "Titles & captions",
+  "craft": null,
+  "purpose": "The words on screen: titles, credits and captions timed to the narration.",
+  "question": "Are the words on screen right?",
+  "accept": "Accept",
+  "inputs": [
+    "cut-review",
+    "pages"
+  ],
+  "kind": "authoring",
+  "decision": null,
+  "artifacts": {
+    "patterns": [
+      "titles",
+      "captions"
+    ],
+    "primary": null
+  },
+  "maker": {
+    "kind": "agent",
+    "role": "caption"
+  },
+  "readers": [
+    "caption"
+  ],
+  "change": null,
+  "flow": {
+    "waitsForLock": true,
+    "gate": null,
+    "gateTarget": null,
+    "runningLine": null
+  },
+  "empty": {
+    "tools": null,
+    "agents": null
+  },
+  "detailsNote": null
+}

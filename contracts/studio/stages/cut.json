@@ -1,0 +1,43 @@
+{
+  "schemaVersion": 1,
+  "id": "cut",
+  "label": "First cut",
+  "craft": "Also called the assembly",
+  "purpose": "The takes cut together to the narration: the film's first full shape.",
+  "question": "Is it ready for a full review?",
+  "accept": "Accept",
+  "inputs": [
+    "takes",
+    "voice",
+    "score",
+    "sound"
+  ],
+  "kind": "authoring",
+  "decision": null,
+  "artifacts": {
+    "patterns": [
+      "timeline",
+      "cut-proxy"
+    ],
+    "primary": "timeline"
+  },
+  "maker": {
+    "kind": "agent",
+    "role": "editor"
+  },
+  "readers": [
+    "editor"
+  ],
+  "change": null,
+  "flow": {
+    "waitsForLock": false,
+    "gate": null,
+    "gateTarget": null,
+    "runningLine": null
+  },
+  "empty": {
+    "tools": null,
+    "agents": null
+  },
+  "detailsNote": null
+}

@@ -1,0 +1,37 @@
+{
+  "schemaVersion": 1,
+  "id": "master-spec",
+  "label": "Master format",
+  "craft": "Also called the delivery specification",
+  "purpose": "The exact format the finished film is mastered to.",
+  "question": "Is this the format?",
+  "accept": "Accept",
+  "inputs": [
+    "deliverable-intent"
+  ],
+  "kind": "authoring",
+  "decision": null,
+  "artifacts": {
+    "patterns": [
+      "master-spec/*"
+    ],
+    "primary": null
+  },
+  "maker": {
+    "kind": "agent",
+    "role": "producer"
+  },
+  "readers": [],
+  "change": null,
+  "flow": {
+    "waitsForLock": false,
+    "gate": null,
+    "gateTarget": null,
+    "runningLine": null
+  },
+  "empty": {
+    "tools": null,
+    "agents": null
+  },
+  "detailsNote": null
+}

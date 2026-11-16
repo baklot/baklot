@@ -1,0 +1,45 @@
+{
+  "schemaVersion": 1,
+  "id": "release",
+  "label": "Release",
+  "craft": null,
+  "purpose": "The decision to publish, once everything it depends on is accepted.",
+  "question": "Release the film?",
+  "accept": "Release",
+  "inputs": [
+    "qc",
+    "package",
+    "master-spec"
+  ],
+  "kind": "decision",
+  "decision": {
+    "humanStage": "package",
+    "gate": "package",
+    "handler": "release"
+  },
+  "artifacts": {
+    "patterns": [],
+    "primary": null
+  },
+  "maker": {
+    "kind": "none"
+  },
+  "readers": [],
+  "change": null,
+  "flow": {
+    "waitsForLock": false,
+    "gate": [
+      "cut-review",
+      "mix",
+      "qc",
+      "package"
+    ],
+    "gateTarget": null,
+    "runningLine": null
+  },
+  "empty": {
+    "tools": null,
+    "agents": null
+  },
+  "detailsNote": null
+}

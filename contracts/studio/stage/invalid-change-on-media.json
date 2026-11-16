@@ -1,0 +1,57 @@
+{
+  "schemaVersion": 1,
+  "id": "takes",
+  "label": "Takes",
+  "craft": null,
+  "purpose": "The generated footage for each shot.",
+  "question": "Are these the takes to cut with?",
+  "accept": "Accept",
+  "inputs": [
+    "shot-plan",
+    "screening"
+  ],
+  "kind": "gate",
+  "decision": null,
+  "artifacts": {
+    "patterns": [
+      "take/*/*"
+    ],
+    "primary": null
+  },
+  "maker": {
+    "kind": "generation",
+    "operationClass": "shot-video"
+  },
+  "readers": [
+    "picture-reviewer"
+  ],
+  "change": {
+    "artifactType": "script",
+    "editablePaths": [
+      "/scenes/*/heading",
+      "/scenes/*/argumentPurpose",
+      "/lines/*/text",
+      "/lines/*/beatId",
+      "/lines/*/hold",
+      "/lines/*/hold/frames",
+      "/lines/*/hold/intent"
+    ],
+    "maxOperations": 8,
+    "maxChangedBytes": 2000,
+    "context": [
+      "beats",
+      "constraints"
+    ]
+  },
+  "flow": {
+    "waitsForLock": false,
+    "gate": null,
+    "gateTarget": null,
+    "runningLine": null
+  },
+  "empty": {
+    "tools": null,
+    "agents": null
+  },
+  "detailsNote": null
+}

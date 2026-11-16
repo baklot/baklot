@@ -1,0 +1,40 @@
+{
+  "schemaVersion": 1,
+  "id": "claims",
+  "label": "Fact check",
+  "craft": "Also called claims and sources",
+  "purpose": "Every factual claim in the script, matched to the source that supports it.",
+  "question": "Is every claim supported?",
+  "accept": "Accept",
+  "inputs": [
+    "pages",
+    "references"
+  ],
+  "kind": "gate",
+  "decision": null,
+  "artifacts": {
+    "patterns": [
+      "claims"
+    ],
+    "primary": "claims"
+  },
+  "maker": {
+    "kind": "agent",
+    "role": "fact-checker"
+  },
+  "readers": [
+    "fact-checker"
+  ],
+  "change": null,
+  "flow": {
+    "waitsForLock": false,
+    "gate": null,
+    "gateTarget": null,
+    "runningLine": null
+  },
+  "empty": {
+    "tools": null,
+    "agents": null
+  },
+  "detailsNote": null
+}
