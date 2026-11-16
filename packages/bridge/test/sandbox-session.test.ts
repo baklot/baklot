@@ -8,12 +8,20 @@ import { launcherSucceeded, SandboxRun, runSession } from "../src/sandbox-sessio
 
 const fake = `
 const fs = require('fs');
-const [log, op, output, behavior] = process.argv.slice(1);
+const [log, op, output, behavior, name] = process.argv.slice(1);
 fs.appendFileSync(log, op + '\\n');
 // A real child must remain alive to exercise close racing process creation.
 if (op === 'run' && behavior === 'slow') await new Promise(r => setTimeout(r, 250));
 if (op === 'run' && behavior.includes('fail-start')) process.exit(2);
 if (op === 'delete' && behavior.includes('fail-delete')) process.exit(3);
+if (op === 'delete' && behavior.includes('delete-missing')) {
+  process.stderr.write('Error: sandbox not found: sandbox ' + name + ' is not running\\n');
+  process.exit(behavior.includes('code-2') ? 2 : 1);
+}
+if (op === 'delete' && behavior.includes('delete-denied')) {
+  process.stderr.write('permission denied\\n');
+  process.exit(1);
+}
 if (op === 'ready') {
   const n = fs.readFileSync(log, 'utf8').split('\\n').filter(x => x === 'ready').length;
   if (behavior === 'retry' && n < 3) process.exit(4);
@@ -31,7 +39,7 @@ async function setup(behavior = "") {
   if (op === "exec" && behavior === "sigpipe-exec") {
    return spawn("/bin/sh", ["-c", 'printf "exec\\n" >>"$1"; cat >/dev/null; printf %s "$2"; kill -PIPE $$', "sh", log, "hello"], { stdio: ["pipe", "pipe", "pipe"] });
   }
-  return spawn(process.execPath, ["-e", fake, log, op ?? "unknown", session.nonce, behavior], { stdio: ["pipe", "pipe", "pipe"] });
+  return spawn(process.execPath, ["-e", fake, log, op ?? "unknown", session.nonce, behavior, session.name], { stdio: ["pipe", "pipe", "pipe"] });
  }) as typeof spawn;
  const events = async () => (await readFile(log, "utf8")).trim().split("\n");
  return { dir, session, fakeSpawn, events };
@@ -68,6 +76,38 @@ describe("sandbox session lifecycle", () => {
    expect(result.error?.message).toContain("root identity");
    expect(await fixture.events()).toEqual(["run", "ready", "delete"]);
   } finally { await rm(fixture.dir, { recursive: true, force: true }); }
+ });
+ it("accepts a missing sandbox after the session child exits", async () => {
+  const fixture = await setup("delete-missing");
+  try {
+   const result = await runSession(fixture.session, { input: Buffer.from("hello"), spawnChild: fixture.fakeSpawn });
+   expect(result.error).toBeUndefined();
+   expect(result.status).toBe(0);
+   expect(result.stdout.toString()).toBe("hello");
+   expect(await fixture.events()).toEqual(["run", "ready", "exec", "delete"]);
+  } finally { await rm(fixture.dir, { recursive: true, force: true }); }
+ });
+ it("still reports a failed start when cleanup finds no sandbox", async () => {
+  const fixture = await setup("fail-start,delete-missing");
+  try {
+   const result = await runSession(fixture.session, { spawnChild: fixture.fakeSpawn });
+   expect(result.error?.message).toContain("start failed");
+   expect(await fixture.events()).toEqual(["run", "delete"]);
+  } finally { await rm(fixture.dir, { recursive: true, force: true }); }
+ });
+ it("reports other delete failures with their exit code and message", async () => {
+  for (const [behavior, code, message] of [
+   ["delete-denied", 1, "permission denied"],
+   ["delete-missing,code-2", 2, "sandbox not found"],
+  ] as const) {
+   const fixture = await setup(behavior);
+   try {
+    const result = await runSession(fixture.session, { spawnChild: fixture.fakeSpawn });
+    expect(result.error?.message).toContain(`code=${code}`);
+    expect(result.error?.message).toContain(message);
+    expect((await fixture.events()).at(-1)).toBe("delete");
+   } finally { await rm(fixture.dir, { recursive: true, force: true }); }
+  }
  });
  it("fails closed on start and deletion failures", async () => {
   for (const behavior of ["fail-start", "fail-delete", "fail-start,fail-delete"]) {
