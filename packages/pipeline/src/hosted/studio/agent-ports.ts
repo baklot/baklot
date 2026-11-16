@@ -1,4 +1,4 @@
-import type { StudioAgentWorkRecord } from "../../../../core/src/studio/agent-work.ts";
+import type { StudioAgentWorkIndex, StudioAgentWorkRecord } from "../../../../core/src/studio/agent-work.ts";
 export type { StudioAgentWorkRecord } from "../../../../core/src/studio/agent-work.ts";
 import type { ChangeOperation } from "../../../../core/src/studio/change-proposal.ts";
 import type { Json } from "../production-state.ts";
@@ -15,8 +15,19 @@ export interface StudioAgentOutput {
   readonly executor: { readonly kind: "hosted" | "connected"; readonly provider: string | null; readonly model: string | null; readonly clientId: string | null; readonly promptDigest: string };
 }
 
+export type StudioAgentRunnerLease = NonNullable<StudioAgentWorkIndex["runner"]>;
+export type StudioAgentWorkLease = NonNullable<StudioAgentWorkRecord["lease"]>;
+
+/** Admission, dispatch and completion fence their writes with both current leases. */
+export interface StudioAgentRunContext {
+  readonly runner: StudioAgentRunnerLease;
+  currentWorkLease(): StudioAgentWorkLease;
+  withWorkLease<T>(operation: (lease: StudioAgentWorkLease) => Promise<T>): Promise<T>;
+  complete(output: StudioAgentOutput): Promise<void>;
+}
+
 export interface StudioHostedExecutor {
-  run(rt: StudioRuntime, address: StudioAddress, work: StudioAgentWorkRecord): Promise<StudioAgentOutput>;
+  run(rt: StudioRuntime, address: StudioAddress, work: StudioAgentWorkRecord, context: StudioAgentRunContext): Promise<void>;
 }
 
 

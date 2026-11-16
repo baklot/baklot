@@ -56,3 +56,19 @@ export async function startStudioCloudRunJob(config: StudioCloudRunJobConfig, jo
   }
   if (!response.ok) throw new Error(`Cloud Run job refused (${response.status})`);
 }
+
+/** Dispatches only the work already queued by an act or an executor switch. */
+export function createCloudRunJobDispatcher(
+  options: Omit<StudioCloudRunJobConfig, "taskTimeoutSeconds"> & { readonly job: string },
+): { dispatch(address: { readonly accountId: string; readonly productionId: string }): Promise<void> } {
+  const { job, ...config } = options;
+  return {
+    dispatch(address) {
+      return startStudioCloudRunJob(
+        { ...config, taskTimeoutSeconds: 900 },
+        job,
+        ["--account", address.accountId, "--production", address.productionId],
+      );
+    },
+  };
+}

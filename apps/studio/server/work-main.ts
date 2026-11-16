@@ -1,0 +1,242 @@
+import { Firestore } from "@google-cloud/firestore";
+import { SecretManagerServiceClient } from "@google-cloud/secret-manager";
+import { createCloudRunJobDispatcher } from "../../../packages/bridge/src/cloud-run-job.ts";
+import { FirestoreStateDatabase } from "../../../packages/pipeline/src/hosted/firestore-state.ts";
+import type { StateDatabase } from "../../../packages/pipeline/src/hosted/production-state.ts";
+import type { StudioAgentTaskLookup } from "../../../packages/pipeline/src/hosted/studio/agent-availability.ts";
+import { readAgentExecutor } from "../../../packages/pipeline/src/hosted/studio/agent-executor.ts";
+import type { StudioAgentOutput, StudioAgentRunContext, StudioAgentRunnerLease, StudioAgentWorkLease, StudioAgentWorkRecord } from "../../../packages/pipeline/src/hosted/studio/agent-ports.ts";
+import { effectiveAgentExecutor, readAgentWork, readAgentWorkIndex } from "../../../packages/pipeline/src/hosted/studio/agent-records.ts";
+import { claimAgentRunner, claimAgentWork, releaseAgentRunner } from "../../../packages/pipeline/src/hosted/studio/agent-work.ts";
+import type { StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
+import type { StudioAddress } from "../../../packages/pipeline/src/hosted/studio/controller-core.ts";
+import { studioRuntimeOf } from "./app.ts";
+import { readDeployedConfig, type DeployedEnvironment } from "./config.ts";
+import type { StudioClock, StudioSecretReader, StudioServerDeps, VendorFetch } from "./deps.ts";
+
+const WORK_BUDGET_MS = 12 * 60_000;
+const WORK_RENEW_MS = 60_000;
+const VAULT_MASTER_BYTES = 32;
+
+/** The completion implementation records the result and finishes the work in one fenced transaction. */
+export type StudioWorkCompletion = (
+  rt: StudioRuntime,
+  address: StudioAddress,
+  work: StudioAgentWorkRecord,
+  output: StudioAgentOutput,
+  leases: { readonly runner: StudioAgentRunnerLease; readonly work: StudioAgentWorkLease },
+) => Promise<void>;
+
+export interface RunProductionWorkOptions {
+  readonly taskFor?: StudioAgentTaskLookup;
+  readonly complete?: StudioWorkCompletion;
+  readonly budgetMs?: number;
+  /** Schedule the renewal callback. Returning a function stops further callbacks. */
+  readonly scheduleRenewal?: (renew: () => Promise<void>, intervalMs: number) => () => void;
+}
+
+function nowOf(rt: StudioRuntime): number {
+  const now = (rt.clock ?? Date.now)();
+  if (!Number.isSafeInteger(now) || now < 0) throw new Error("invalid work clock");
+  return now;
+}
+
+function enabled(taskFor: StudioAgentTaskLookup, work: StudioAgentWorkRecord): boolean {
+  const stageId = work.kind === "revise" ? work.notesStageId ?? work.stageId : work.stageId;
+  const task = taskFor(stageId);
+  if (work.kind === "read") return task?.reads.some((read) => read.role === work.role && read.enabled) === true;
+  if (work.kind === "make") return task?.make?.enabled === true && task.make.role === work.role;
+  return task?.revise?.enabled === true && task.revise.role === work.role && (task.revise.at ?? stageId) === work.stageId;
+}
+
+/** Read the stored records, not index order, to preserve oldest-first execution. */
+async function claimable(rt: StudioRuntime, address: StudioAddress, taskFor: StudioAgentTaskLookup): Promise<StudioAgentWorkRecord[]> {
+  const [index, choice] = await Promise.all([readAgentWorkIndex(rt.db, address), readAgentExecutor(rt.db, address.accountId)]);
+  const records = await Promise.all(index.open.map((entry) => readAgentWork(rt.db, address, entry.workId)));
+  const now = nowOf(rt);
+  const result: StudioAgentWorkRecord[] = [];
+  for (const work of records) {
+    if (work === null) throw new Error("agent work index names missing work");
+    if (effectiveAgentExecutor(work, choice.choice, now, rt.maxClockSkewMs) === "studio" && enabled(taskFor, work)) result.push(work);
+  }
+  return result.sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt) || a.workId.localeCompare(b.workId));
+}
+
+async function executeClaim(
+  rt: StudioRuntime,
+  address: StudioAddress,
+  claimed: StudioAgentWorkRecord,
+  runner: StudioAgentRunnerLease,
+  taskFor: StudioAgentTaskLookup,
+  complete: StudioWorkCompletion,
+  scheduleRenewal?: RunProductionWorkOptions["scheduleRenewal"],
+): Promise<void> {
+  if (claimed.lease === null || rt.agentExecutor === undefined) throw new Error("agent work claim is missing its executor or lease");
+  let lease = claimed.lease;
+  let completed = false;
+  let closed = false;
+  let renewalError: unknown;
+  let renewalFailed = false;
+  let tail: Promise<void> = Promise.resolve();
+  const locked = <T>(operation: () => Promise<T>): Promise<T> => {
+    const result = tail.then(operation);
+    tail = result.then(() => undefined, () => undefined);
+    return result;
+  };
+  const current = (): StudioAgentWorkLease => {
+    if (closed || completed) throw new Error("agent work claim is closed");
+    if (renewalFailed) throw renewalError;
+    if (lease.expiresAtMs <= nowOf(rt) + rt.maxClockSkewMs) throw new Error("agent work lease expired");
+    return lease;
+  };
+  const renew = async (): Promise<void> => {
+    try {
+      await locked(async () => {
+        if (closed || completed) return;
+        const previous = current();
+        const updated = await claimAgentWork(rt, address, { workId: claimed.workId, owner: "studio-work", runner, taskFor });
+        if (updated?.lease === null || updated?.lease === undefined || updated.lease.epoch !== previous.epoch || updated.lease.claimId !== previous.claimId) {
+          throw new Error("agent work lease lost");
+        }
+        lease = updated.lease;
+      });
+    } catch (error) {
+      renewalFailed = true;
+      renewalError = error;
+      throw error;
+    }
+  };
+  const schedule = scheduleRenewal ?? ((callback, intervalMs) => {
+    const timer = setInterval(() => { void callback().catch(() => undefined); }, intervalMs);
+    return () => clearInterval(timer);
+  });
+  const stop = schedule(renew, WORK_RENEW_MS);
+  const context: StudioAgentRunContext = {
+    runner,
+    currentWorkLease: current,
+    withWorkLease: (operation) => locked(() => operation(current())),
+    complete: (output) => locked(async () => {
+      const workLease = current();
+      if (output.workId !== claimed.workId) throw new Error("agent output names different work");
+      await complete(rt, address, claimed, output, { runner, work: workLease });
+      completed = true;
+    }),
+  };
+  try {
+    await rt.agentExecutor.run(rt, address, claimed, context);
+    await tail;
+    if (renewalFailed) throw renewalError;
+    const after = await readAgentWork(rt.db, address, claimed.workId);
+    if (after === null || after.state === "queued" || after.state === "running") throw new Error("agent executor returned with work still running");
+  } finally {
+    stop();
+    await tail;
+    closed = true;
+  }
+}
+
+/** Runs work from one person's already-dispatched production, never discovers or queues work. */
+export async function runProductionWork(rt: StudioRuntime, address: StudioAddress, options: RunProductionWorkOptions = {}): Promise<void> {
+  if (rt.agentExecutor === undefined) return;
+  if (options.taskFor === undefined || options.complete === undefined) throw new Error("agent work task lookup and completion are required");
+  const { taskFor, complete } = options;
+  const budget = options.budgetMs ?? WORK_BUDGET_MS;
+  if (!Number.isSafeInteger(budget) || budget < 1 || budget > WORK_BUDGET_MS) throw new Error("invalid agent work budget");
+  const runner = await claimAgentRunner(rt, address);
+  if (runner === null) return;
+  const started = nowOf(rt);
+  let failure: { readonly error: unknown } | undefined;
+  const refused = new Set<string>();
+  try {
+    while (nowOf(rt) - started < budget) {
+      const candidates = await claimable(rt, address, taskFor);
+      let claimed: StudioAgentWorkRecord | null = null;
+      for (const candidate of candidates) {
+        claimed = await claimAgentWork(rt, address, { workId: candidate.workId, owner: "studio-work", runner, taskFor });
+        if (claimed !== null) break;
+        refused.add(candidate.workId);
+      }
+      if (claimed === null) break;
+      refused.clear();
+      await executeClaim(rt, address, claimed, runner, taskFor, complete, options.scheduleRenewal);
+    }
+  } catch (error) {
+    failure = { error };
+  }
+  try {
+    await releaseAgentRunner(rt, address, runner);
+  } catch (error) {
+    if (failure === undefined) failure = { error };
+  }
+  if (failure !== undefined) throw failure.error;
+  // Recheck after releasing: an act may have dispatched while this runner still held the lease.
+  if ((await claimable(rt, address, taskFor)).some((work) => !refused.has(work.workId))) {
+    if (rt.workDispatcher === undefined) throw new Error("agent work dispatcher is required for the successor");
+    await rt.workDispatcher.dispatch(address);
+  }
+}
+
+export function parseWorkAddress(args: readonly string[]): StudioAddress {
+  if (args.length !== 4 || args[0] !== "--account" || args[2] !== "--production" || !args[1]?.trim() || !args[3]?.trim()) {
+    throw new Error("expected --account <accountId> --production <productionId>");
+  }
+  return { accountId: args[1], productionId: args[3] };
+}
+
+export interface DeployedWorkInjection {
+  readonly openDatabase: (projectId: string, databaseId: string) => StateDatabase;
+  readonly secrets: StudioSecretReader;
+  readonly clock?: StudioClock;
+  readonly vendorFetch?: VendorFetch;
+  /** The wiring binds the hosted executor and the fenced result recorder here. */
+  readonly bind?: (runtime: StudioRuntime, deps: StudioServerDeps, environment: DeployedEnvironment) => { readonly runtime: StudioRuntime; readonly options: RunProductionWorkOptions };
+}
+
+/** Validates the job configuration before opening the store or reading the vault key. */
+export async function startDeployedWork(env: Readonly<Record<string, string | undefined>>, args: readonly string[], injected: DeployedWorkInjection): Promise<void> {
+  const address = parseWorkAddress(args);
+  const environment = readDeployedConfig(env);
+  if (environment.work === undefined) throw new Error("STUDIO_WORK_JOB and STUDIO_RENDER_URL are required for studio-work");
+  const vaultMaster = await injected.secrets.access(environment.vaultMasterSecret);
+  if (vaultMaster.byteLength !== VAULT_MASTER_BYTES) throw new Error("the STUDIO_VAULT_MASTER_SECRET payload must be 32 bytes");
+  const deps: StudioServerDeps = {
+    config: environment.config,
+    db: injected.openDatabase(environment.gcpProject, environment.firestoreDatabase),
+    clock: injected.clock ?? { now: () => Date.now() },
+    vendorFetch: injected.vendorFetch ?? ((input, init) => fetch(input, init)),
+    vaultMaster,
+  };
+  const runtime: StudioRuntime = { ...studioRuntimeOf(deps), workDispatcher: createCloudRunJobDispatcher({ job: environment.work.job }) };
+  const bound = injected.bind?.(runtime, deps, environment);
+  await runProductionWork(bound?.runtime ?? runtime, address, bound?.options);
+}
+
+export async function main(env: Readonly<Record<string, string | undefined>> = process.env, args: readonly string[] = process.argv.slice(2)): Promise<void> {
+  const secrets = new SecretManagerServiceClient();
+  let firestore: Firestore | undefined;
+  try {
+    await startDeployedWork(env, args, {
+      openDatabase: (projectId, databaseId) => {
+        firestore = new Firestore({ projectId, databaseId });
+        return new FirestoreStateDatabase(firestore);
+      },
+      secrets: {
+        async access(name) {
+          const [version] = await secrets.accessSecretVersion({ name });
+          const data = version.payload?.data;
+          if (!data) throw new Error(`secret version ${name} has no payload`);
+          return typeof data === "string" ? Buffer.from(data, "utf8") : data;
+        },
+      },
+    });
+  } finally {
+    await Promise.all([firestore?.terminate(), secrets.close()]);
+  }
+}
+
+if (import.meta.main) {
+  main().catch((error: unknown) => {
+    console.error(error instanceof Error ? error.message : "studio work failed");
+    process.exitCode = 1;
+  });
+}
