@@ -484,6 +484,19 @@ export function studioProposalViewOf(preview: StudioProposalPreview, record: Stu
  const status: StudioProposalStatus =
   preview.decision !== null ? (preview.decision.outcome === "accepted" ? "accepted" : "rejected") : preview.expired ? "expired" : preview.status;
  const decision = preview.decision;
+ const namesOf = (stale: StudioProposalPreview["stale"]): string[] => stale.map((item) =>
+  item.kind === "decision" && item.name.startsWith("the greenlight by ")
+   ? `the greenlight by ${item.name.slice("the greenlight by ".length) === viewer.accountId ? "you" : "a person"}` : item.name);
+ let goesOutOfDate = namesOf(preview.stale);
+ if (preview.clarification !== null && preview.readingId === null) {
+  const alternatives = preview.clarification.readings.map((reading) => namesOf(readings[reading.id]!.stale));
+  const first = alternatives[0];
+  if (first !== undefined) {
+   goesOutOfDate = alternatives.every((items) => items.length === first.length && items.every((item, index) => item === first[index]))
+    ? first : ["What goes out of date depends on the reading."];
+  }
+ }
+ if (goesOutOfDate.length === 0) goesOutOfDate = ["Nothing goes out of date."];
  return {
   proposalId: preview.proposalId,
   status,
@@ -497,8 +510,7 @@ export function studioProposalViewOf(preview: StudioProposalPreview, record: Stu
   },
   diff: preview.diff,
   preflight: preview.preflight === null ? null : preview.preflight.checks.map((check) => ({ instrument: check.instrument, check: check.check, result: check.result, reasons: check.reasons })),
-  goesOutOfDate: preview.stale.map((item) => item.kind === "decision" && item.name.startsWith("the greenlight by ")
-   ? `the greenlight by ${item.name.slice("the greenlight by ".length) === viewer.accountId ? "you" : "a person"}` : item.name),
+  goesOutOfDate,
   paidRegeneration: preview.paidRegeneration,
   decision: decision === null ? null : {
    outcome: decision.outcome, by: decision.actor.accountId === viewer.accountId ? "you" : "a person",

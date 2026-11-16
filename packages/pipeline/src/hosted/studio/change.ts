@@ -25,7 +25,7 @@ import { canonicalStateJson } from "../state-values.ts";
 import { loadStudioArtifacts, readStudioArtifact, StudioArtifactConflict, writeStudioArtifact } from "./artifact-store.ts";
 import { buildStudioBindingState } from "./binding-state.ts";
 import { changeScopeOf, isEditablePath, touchesProhibition, type StudioChangeScope } from "./change-scope.ts";
-import { PLAN_ARTIFACT, asJson, iso, nowOf, studioProduction, type StudioAddress, type StudioClockOptions } from "./controller-core.ts";
+import { PLAN_ARTIFACT, asJson, iso, loadStudioRun, nowOf, readStudioHead, studioProduction, type StudioAddress, type StudioClockOptions } from "./controller-core.ts";
 import { loadStudioBindingState, recompileStudioPlan } from "./controller.ts";
 import { STUDIO_DEPENDENCY_GRAPH } from "./dependency-graph.ts";
 import { studioArtifactCurrency, studioArtifactInputDigest, studioDecisionBinding, studioGateBinding } from "./graph.ts";
@@ -689,26 +689,31 @@ async function currentGreenlight(db: StateDatabase, address: StudioAddress): Pro
  let found: StudioReviewDecision | null = null;
  for (const id of version.state.decisionIds) {
   const decision = await db.get<StudioReviewDecision>(studioReviewDecisionPath(address.accountId, address.productionId, id));
-  if (decision !== null && decision.decision === "approve") found = decision;
+  if (decision !== null && decision.decision !== undefined && (found === null || decision.committedSequence > found.committedSequence)) found = decision;
  }
- return found;
+ return found?.decision === "approve" ? found : null;
 }
 
 /** What goes stale when the target changes, by name: gate bindings, the current greenlight and artifact currency. */
 async function staleOf(db: StateDatabase, address: StudioAddress, before: StudioBindingState, after: StudioBindingState): Promise<StudioStaleItem[]> {
  const stale: StudioStaleItem[] = [];
  const planRevision = before.artifacts.get(PLAN_ARTIFACT)?.revision ?? null;
- for (const record of before.policy.gates) {
-  if (record.station !== "intent" || record.unitKind !== "intent") continue;
+ const head = await readStudioHead(db, address);
+ const evidence = head === null ? [] : (await loadStudioRun(db, address, head)).evidence;
+ const gates = before.policy.gates.filter((record) => record.station === "intent" && record.unitKind === "intent");
+ gates.sort((a, b) => Number(b.gate === "plan") - Number(a.gate === "plan"));
+ for (const record of gates) {
   const was = studioGateBinding(before, INTENT_UNIT, record.gate);
-  if (!was.ok) continue;
+  if (!was.ok || !evidence.some((item) => item.unitId === INTENT_UNIT.id && item.station === record.station
+   && item.gate === record.gate && item.authority !== "human" && sameBinding(item.binding, was.binding))) continue;
   const now = studioGateBinding(after, INTENT_UNIT, record.gate);
   if (now.ok && sameBinding(was.binding, now.binding)) continue;
   const name = readsPlan(record.gate) && planRevision !== null ? `${record.gate} gate evidence on plan revision ${planRevision}` : `${record.gate} gate evidence`;
   stale.push({ kind: "gate", name });
  }
  const greenlight = await currentGreenlight(db, address);
- if (greenlight !== null) {
+ const previousDecision = studioDecisionBinding(before, "board", { kind: "production" });
+ if (greenlight !== null && previousDecision.ok && HUMAN_CURRENCY_KEYS.every((key) => greenlight.digests[key] === previousDecision.binding[key])) {
   const now = studioDecisionBinding(after, "board", { kind: "production" });
   const moved = !now.ok || HUMAN_CURRENCY_KEYS.some((key) => greenlight.digests[key] !== now.binding[key]);
   if (moved) stale.push({ kind: "decision", name: `the greenlight by ${greenlight.actor.accountId}` });
