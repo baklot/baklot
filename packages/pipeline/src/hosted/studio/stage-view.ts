@@ -21,6 +21,7 @@ import { studioArtifactCurrency, studioDecisionBinding } from "./graph.ts";
 import { studioInterpretationAvailability } from "./interpretation-availability.ts";
 import { readStudioLedger, type LedgerReadout } from "./provider-views.ts";
 import { HUMAN_CURRENCY_KEYS } from "./review.ts";
+import { readStudioPlacement, type StudioPlacementView } from "./scopes.ts";
 import {
   assertStageBindingSourceCurrent, loadStageBindingSource, stageBindingFrom, noteStates, readStageCalls,
   readStageCallsHead, readStageNotes, readStageNotesHead, readStageNoteSends, stageCallFence, stageCallState, stageViewDigest,
@@ -137,7 +138,8 @@ export type StudioStageCall = (
 export type StudioStageMade =
   | { readonly kind: "not_applicable"; readonly text: string }
   | { readonly kind: "nothing"; readonly text: string }
-  | { readonly kind: "document" | "table" | "checks"; readonly madeBy: StudioMadeBy; readonly blocks: readonly StudioBlock[] }
+  | { readonly kind: "document"; readonly madeBy: StudioMadeBy | null; readonly blocks: readonly StudioBlock[] }
+  | { readonly kind: "table" | "checks"; readonly madeBy: StudioMadeBy; readonly blocks: readonly StudioBlock[] }
   | { readonly kind: "board"; readonly madeBy: StudioMadeBy; readonly board: StudioBoard }
   | { readonly kind: "player"; readonly madeBy: StudioMadeBy; readonly player: StudioPlayerSource };
 
@@ -302,6 +304,7 @@ interface StudioProjection {
   readonly registry: StudioStageRegistry;
   readonly source: StudioStageBindingSource;
   readonly production: StudioProductionView;
+  readonly placement: StudioPlacementView | null;
   readonly spend: StudioSpendView | null;
   readonly title: string;
   readonly brief: Brief | null;
@@ -361,12 +364,16 @@ function definitionOf(base: StudioStageDefinition, brief: Brief | null, registry
   };
 }
 
-function notApplicableOf(stage: StudioStageDefinition, brief: Brief | null, registry: StudioStageRegistry): NotApplicable | null {
+function notApplicableOf(stage: StudioStageDefinition, brief: Brief | null, registry: StudioStageRegistry, placement: StudioPlacementView | null): NotApplicable | null {
   return registry.frame.notApplicable.find((rule) => {
     if (rule.stage !== stage.id) return false;
     if ("medium" in rule.when) return rule.when.medium === "picture";
     if (brief === null) return false;
-    return "form" in rule.when ? rule.when.form === brief.form : rule.when.story === brief.story;
+    if ("form" in rule.when) {
+      if (rule.when.placement === "standalone" && placement?.seriesId != null) return false;
+      return rule.when.form === brief.form;
+    }
+    return rule.when.story === brief.story;
   }) ?? null;
 }
 
@@ -496,11 +503,12 @@ async function projectOnce(rt: StudioRuntime, address: StudioAddress, person: St
     includeSpend ? spendOf(db, address, selected ?? undefined) : Promise.resolve(null),
   ]);
   const production = await source.productionView();
+  const placement = await readStudioPlacement(db, address);
   if (title === null) throw new StateValueIntegrityError("studio production has no title record");
   const brief = briefOf(production);
   const projections = await Promise.all(registry.inPhaseOrder.map(async (base): Promise<StageProjection> => {
     const definition = definitionOf(base, brief, registry);
-    const notApplicable = notApplicableOf(definition, brief, registry);
+    const notApplicable = notApplicableOf(definition, brief, registry, placement);
     const module = STUDIO_STAGE_MODULES[definition.id];
     const [binding, decisionView] = await Promise.all([
       stageBindingFrom(db, address, source, definition),
@@ -537,7 +545,7 @@ async function projectOnce(rt: StudioRuntime, address: StudioAddress, person: St
       notesHead: selected === definition.id ? notesHead : null, notes, decisionStage, decisionView, current, engine, version, status
     };
   }));
-  return { registry, source, production, spend, title, brief, stages: new Map(projections.map((item) => [item.definition.id, item])) };
+  return { registry, source, production, placement, spend, title, brief, stages: new Map(projections.map((item) => [item.definition.id, item])) };
 }
 
 async function withProjection<T>(rt: StudioRuntime, address: StudioAddress, person: StudioPerson, options: StudioStageViewOptions,
@@ -796,10 +804,11 @@ async function noteViews(db: StateDatabase, person: StudioPerson, reads: StudioR
   }));
 }
 
-async function changeOf(rt: StudioRuntime, address: StudioAddress, stage: StageProjection): Promise<StudioStageChange | null> {
+async function changeOf(rt: StudioRuntime, address: StudioAddress, stage: StageProjection, placement: StudioPlacementView | null): Promise<StudioStageChange | null> {
   const primary = stage.definition.artifacts.primary;
   const revision = stage.binding?.artifacts.find((item) => item.artifactId === primary);
-  if (stage.definition.change === null || primary === null || revision === undefined) return null;
+  if (stage.definition.change === null || primary === null || revision === undefined
+    || (stage.definition.id === "series-memory" && placement === null)) return null;
   const target = { artifactId: primary, baseRevision: revision.revision, label: stage.definition.label };
   const targets = [target];
   if (rt.interpreter === null) return { target, targets, available: false, hold: STUDIO_COPY.changeUnavailable, holdLinks: [], link: null };
@@ -1194,8 +1203,7 @@ async function versionsOf(db: StateDatabase, address: StudioAddress, person: Stu
   const revisions = await Promise.all(Array.from({ length: primary.revision.revision }, (_, index) =>
     index === 0 ? Promise.resolve(primary)
       : readStudioArtifact(db, { ...address, artifactId: primary.revision.artifactId, revision: primary.revision.revision - index })));
-  return Promise.all(revisions.map(async (item) => {
-    if (item === null) throw new StateValueIntegrityError("a stage revision is missing");
+  return Promise.all(revisions.filter((item): item is StudioArtifactRead => item !== null).map(async (item) => {
     return {
       version: item.revision.revision, date: item.revision.createdAt, when: dayMonth(item.revision.createdAt, formatter), summary: item.revision.summary,
       by: await principalName(db, person, item.revision.author, reads.agentGrants),
@@ -1243,12 +1251,12 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
     ? Promise.resolve({ kind: "not_applicable" as const, text: selected.notApplicable.text })
     : madeBy.then((maker) => STUDIO_STAGE_MODULES[stageId].made({
       rt, address, person, reads: options.reads,
-      definition: selected.definition, artifacts, primary, madeBy: maker,
+      definition: selected.definition, artifacts, primary, madeBy: maker, binding: projection.production.state, placement: projection.placement,
       effective: primary === null || primary.content === null ? null
         : { content: primary.content, digest: primary.revision.digest, revision: primary.revision.revision },
     }));
   const [notes, change, evidence, files, versions, ledger, madeResult, initialCall] = await Promise.all([
-    noteViews(rt.db, person, options.reads, selected.notes, formatter, selected.version), changeOf(rt, address, selected),
+    noteViews(rt.db, person, options.reads, selected.notes, formatter, selected.version), changeOf(rt, address, selected, projection.placement),
     evidenceOf(rt.db, address, person, projection, selected, options.reads, formatter), filesOf(rt.db, address, artifacts),
     versionsOf(rt.db, address, person, options.reads, primary, formatter), readStudioLedger(rt.db, address), made,
     callOf(rt, person, projection, selected, options, formatter), madeBy,
@@ -1290,7 +1298,7 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
       craft: selected.definition.craft, purpose: selected.definition.purpose, question: selected.definition.question, kind: selected.definition.kind
     },
     status, version: selected.version, call, made: madeResult, inherited: [], share: null,
-    madeWhen: madeResult.kind === "nothing" || madeResult.kind === "not_applicable" ? null : dayMonth(madeResult.madeBy.at, formatter),
+    madeWhen: madeResult.kind === "nothing" || madeResult.kind === "not_applicable" || madeResult.madeBy === null ? null : dayMonth(madeResult.madeBy.at, formatter),
     change, notes, tools: evidence.tools, agents: evidence.agents,
     empty: { tools: selected.definition.empty.tools ?? "No tool measures this stage.", agents: selected.definition.empty.agents ?? "No agent has read this stage." },
     versions, inputs, feeds, spend, cost, costEmpty, costNote, files, detailsNote: selected.definition.detailsNote ?? [],

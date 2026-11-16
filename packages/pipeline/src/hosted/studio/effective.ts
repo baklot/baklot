@@ -4,7 +4,7 @@ import type { StudioSharedFreeze } from "../../../../core/src/studio/shared-free
 import { validateStudioPointer, validateStudioRevision, type StudioPointer, type StudioRevision } from "../../../../core/src/studio/revision.ts";
 import type { Json, StateDatabase } from "../production-state.ts";
 import { loadJsonValueByDigest, StateValueIntegrityError } from "../state-values.ts";
-import { readStudioArtifact, type StudioFailure } from "./artifact-store.ts";
+import { loadStudioArtifacts, readStudioArtifact, STUDIO_REMOVED_DIGEST, studioPointerRemoved, type StudioFailure } from "./artifact-store.ts";
 import { studioDigest, type StudioArtifactIndex, type StudioArtifactSnapshot, type StudioEffectiveSource } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { STUDIO_ARTIFACT_INDEX_FORMAT } from "./kind.ts";
@@ -23,7 +23,10 @@ export interface StudioLayers {
   readonly shared: readonly StudioLayerSnapshot[];
   readonly seriesState: readonly StudioArtifactSnapshot[];
 }
-export type StudioLayerOverride = { readonly writes: readonly { readonly layer: StudioWriteLayer; readonly artifactId: string; readonly type: ArtifactType; readonly content: Json }[] };
+export type StudioLayerOverride = { readonly writes: readonly (
+  | { readonly layer: StudioWriteLayer; readonly artifactId: string; readonly type: ArtifactType; readonly content: Json; readonly remove?: never }
+  | { readonly layer: { readonly kind: "production"; readonly productionId: string }; readonly artifactId: string; readonly type: ArtifactType; readonly remove: true; readonly content?: never }
+)[] };
 export type StudioLayerTitles = { readonly client: string; readonly series: string | null };
 
 function sameLayer(a: StudioWriteLayer, b: StudioWriteLayer): boolean {
@@ -71,7 +74,7 @@ function overrideShared(shared: readonly StudioLayerSnapshot[], layers: StudioLa
   if (override === undefined || layers.freeze !== null) return result;
   const seen = new Set<string>();
   for (const write of override.writes) {
-    if (write.layer.kind === "production") continue;
+    if (write.remove === true || write.layer.kind === "production") continue;
     const kind = write.layer.kind === "client" && layers.client?.clientId === write.layer.clientId ? "client"
       : write.layer.kind === "series" && layers.series?.seriesId === write.layer.seriesId ? layers.series.kind : null;
     if (kind === null || !sharedLayerTypes(kind).includes(write.type) || write.artifactId.split("/", 1)[0] !== write.type) throw new StateValueIntegrityError("override names a layer or artifact the production does not inherit");
@@ -136,6 +139,11 @@ function overrideOwn(own: readonly StudioArtifactSnapshot[], productionId: strin
     const index = result.findIndex((item) => item.artifactId === write.artifactId);
     const before = index < 0 ? undefined : result[index];
     if (before !== undefined && before.type !== write.type) throw new StateValueIntegrityError("override changes artifact type");
+    if (write.remove === true) {
+      if (before === undefined || sharedAssetDefinitionOf(write.type)?.merge !== "one_layer" || !studioPointerRemoved({ type: write.type, digest: STUDIO_REMOVED_DIGEST })) throw new StateValueIntegrityError("invalid production removal override");
+      result.splice(index, 1);
+      continue;
+    }
     const next: StudioArtifactSnapshot = { artifactId: write.artifactId, type: write.type, revision: (before?.revision ?? 0) + 1, digest: studioDigest(write.content), content: write.content, inputDigest: before?.inputDigest ?? null };
     if (index < 0) result.push(next); else result[index] = next;
   }
@@ -170,16 +178,18 @@ export function effectiveStudioArtifacts(own: readonly StudioArtifactSnapshot[],
   }
   const groups = new Map<string, { snapshot: StudioArtifactSnapshot; layer: StudioWriteLayer }[]>();
   for (const snapshot of shared) {
-    const list = groups.get(snapshot.artifactId) ?? [];
+    const id = sharedAssetDefinitionOf(snapshot.type)?.merge === "keyed_union" ? snapshot.type : snapshot.artifactId;
+    const list = groups.get(id) ?? [];
     list.push({ snapshot, layer: snapshot.layer });
-    groups.set(snapshot.artifactId, list);
+    groups.set(id, list);
   }
   const untouched: StudioArtifactSnapshot[] = [];
   for (const snapshot of ownArtifacts) {
     if (sharedAssetDefinitionOf(snapshot.type) === undefined) { untouched.push(snapshot); continue; }
-    const list = groups.get(snapshot.artifactId) ?? [];
+    const id = sharedAssetDefinitionOf(snapshot.type)?.merge === "keyed_union" ? snapshot.type : snapshot.artifactId;
+    const list = groups.get(id) ?? [];
     list.push({ snapshot, layer: { kind: "production", productionId: layers.placement.productionId } });
-    groups.set(snapshot.artifactId, list);
+    groups.set(id, list);
   }
   for (const [artifactId, holders] of groups) {
     const first = holders[0]!;
@@ -201,7 +211,7 @@ export function effectiveStudioArtifacts(own: readonly StudioArtifactSnapshot[],
           seen.add(entry.key);
           entries.push(entry);
         }
-        sourceRows.push({ layer: holder.layer, artifactId, revision: holder.snapshot.revision, digest: holder.snapshot.digest, keys: values.map((item) => item.key).sort() });
+        sourceRows.push({ layer: holder.layer, artifactId: holder.snapshot.artifactId, revision: holder.snapshot.revision, digest: holder.snapshot.digest, keys: values.map((item) => item.key).sort() });
       }
       entries.sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
       content[def.collection.slice(1)] = entries.map((entry) => entry.value);
@@ -246,10 +256,18 @@ export function studioLayerConflicts(type: ArtifactType, content: Json, at: Stud
 
 export async function readStudioEffectiveDocument(db: StateDatabase, address: StudioAddress, artifactId: string): Promise<{ readonly content: Json; readonly digest: string; readonly revision: number; readonly sources: readonly StudioEffectiveSource[] } | null> {
   const own = await readStudioArtifact(db, { ...address, artifactId });
-  const snapshots: StudioArtifactSnapshot[] = own === null ? [] : [{ artifactId, type: own.revision.type, revision: own.revision.revision, digest: own.revision.digest, content: own.content, inputDigest: own.revision.inputDigest ?? null }];
   const layers = await loadStudioLayers(db, address);
+  const inherited = layers.shared.find((item) => item.artifactId === artifactId);
+  const canonicalType = sharedAssetDefinitionOf(artifactId as ArtifactType) === undefined ? null : artifactId as ArtifactType;
+  const type = own?.revision.type ?? inherited?.type ?? canonicalType;
+  if (own === null && inherited === undefined && canonicalType === null) return null;
+  const definition = type === null ? undefined : sharedAssetDefinitionOf(type);
+  const snapshots: StudioArtifactSnapshot[] = definition !== undefined && type !== null
+    ? await loadStudioArtifacts(db, address, [type])
+    : own === null ? [] : [{ artifactId, type: own.revision.type, revision: own.revision.revision, digest: own.revision.digest, content: own.content, inputDigest: own.revision.inputDigest ?? null }];
   const effective = effectiveStudioArtifacts(snapshots, layers);
-  const found = effective.artifacts.find((artifact) => artifact.artifactId === artifactId);
+  const effectiveId = layers.placement !== null && definition?.merge === "keyed_union" && type !== null ? type : artifactId;
+  const found = effective.artifacts.find((artifact) => artifact.artifactId === effectiveId);
   if (found === undefined || found.content === null) return null;
-  return { content: found.content, digest: found.digest, revision: found.revision, sources: effective.sources.get(artifactId) ?? [{ layer: { kind: "production", productionId: address.productionId }, artifactId, revision: found.revision, digest: found.digest, keys: "whole" }] };
+  return { content: found.content, digest: found.digest, revision: found.revision, sources: effective.sources.get(effectiveId) ?? [{ layer: { kind: "production", productionId: address.productionId }, artifactId: found.artifactId, revision: found.revision, digest: found.digest, keys: "whole" }] };
 }

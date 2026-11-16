@@ -275,7 +275,15 @@ export async function loadStudioBindingState(db: StateDatabase, address: StudioA
     : layers.series?.kind === "series" ? { seriesId: layers.series.seriesId, artifacts: layers.seriesState } : null;
    result = buildStudioBindingState({
     productionId: address.productionId, artifacts, policy, release, series,
-    ...(layers.placement === null ? {} : { layers: { placement: layers.placement, sources, freeze: layers.freeze } }),
+    ...(layers.placement === null ? {} : { layers: {
+     placement: layers.placement,
+     sources,
+     freeze: layers.freeze,
+     sourceSnapshots: [
+      ...layers.shared,
+      ...own.map((snapshot) => ({ ...snapshot, layer: { kind: "production" as const, productionId: address.productionId } })),
+     ],
+    } }),
    });
   } catch (error) {
    failed = true;

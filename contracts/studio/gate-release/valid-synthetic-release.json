@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "graphSha256": "ecb5d22095df9b0eff5f8cc283d755c760a22f6b0e6467324352788a03aa0703",
+  "graphSha256": "336789864e3b6fbed187f5f3059daedd0f02fba4d4bd6a8a641a94e694e1cd62",
   "instruments": {
     "animatic-currency": {
       "implementationDigest": "sha256:3e721961a56fa69b7b1ebb08dce0c34f3c66a5bb27a5c9bea8ca487c73b9f55b",
@@ -162,6 +162,16 @@
         "document": "sha256:679c02320497e3286ae07c53557fb69f3e5947e8fb94ddddbef7ad78a388c8cb"
       }
     },
+    "intro-conformance": {
+      "implementationDigest": "sha256:40ed3314277e7a8a07c67ad8d936ecf28629e82b6afde50132d85709fc6c1710",
+      "controls": {
+        "cel_animation": "sha256:46f022a80375c7d548119a19ee73288c0c9b7f9b02dd817d87176e9b78805d66",
+        "photoreal": "sha256:6d667b6bb1c4b0af5b94e85b857b349937a32c12cd5d117a5197d7e4361bb3c7",
+        "image": "sha256:9a435d8f4ca77df5c3fab1c9ddcb11eab193a0f8b1ee877ea7de68605c2973de",
+        "audio": "sha256:d762a0d8e4a38c58049edcda2b94231dc0a5973e591ae54f0362eb8deb84d177",
+        "document": "sha256:54a01729656d69592fd10d748a657cddefb451479ef793a9305bfb1ccfb94729"
+      }
+    },
     "join-review-agent": {
       "implementationDigest": "sha256:1ee92b675b71a2b18b6defd3748986f83043623c1fd7946940f0f7a089749c15",
       "controls": {
@@ -286,6 +296,16 @@
         "image": "sha256:483571df505d55d13969d7a31b3c5d95b1beb5f0b7ac1f88e8d7927111f62623",
         "audio": "sha256:577117abdeb7f117c11a23b1fb187097aca19973984da9da18e2fc4675bc3ef7",
         "document": "sha256:cf36b43294e2f1be66ae5a91c32f0a64ccc69a29959ef693bdd99b90824d3ba5"
+      }
+    },
+    "shared-inheritance-digest": {
+      "implementationDigest": "sha256:101aa201118a6d5abd71547a2383d51e738d9cf4b6c69df4f17aa87ddaf1a618",
+      "controls": {
+        "cel_animation": "sha256:cb6e908bdcfff2868066ccf12c70a11bcd19e954aa37c4b56985becc9fc7ca2b",
+        "photoreal": "sha256:99258aa1fa1372fd1cdf4fa4875ab1c9a861601b6bfe1f659b6594acaa222848",
+        "image": "sha256:730a7764c4bddfc06dcba40b7134261eceb11f62e125b3dfe09941d49e57c4d5",
+        "audio": "sha256:b337196dddfec90c6bb711bd807587d07534d3670887cfb5b3af5ee046ec4c9a",
+        "document": "sha256:376ceb813b4b07c1960119c294ae2b11883f2f27aad81011c0c2bec4f2769a83"
       }
     },
     "shot-inspection": {

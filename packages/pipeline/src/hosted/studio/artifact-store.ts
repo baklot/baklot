@@ -106,6 +106,11 @@ export interface StudioArtifactRead {
 }
 
 const DIGEST = /^sha256:[a-f0-9]{64}$/;
+/** The content-addressed tombstone is not an authored document version. */
+export const STUDIO_REMOVED_DIGEST = studioDigest(null);
+export function studioPointerRemoved(pointer: Pick<StudioPointer, "type" | "digest"> | null | undefined): boolean {
+  return pointer !== null && pointer !== undefined && pointer.digest === STUDIO_REMOVED_DIGEST && studioDocumentValidator(pointer.type) !== undefined;
+}
 
 function refuse(message: string, failures: readonly StudioFailure[] = [{ field: "artifact", reason: message }]): never {
   throw new StudioArtifactRefused(message, failures);
@@ -135,6 +140,8 @@ export interface StudioPreparedArtifactWrite {
   readonly write: StudioArtifactWrite;
   readonly digest: string;
   readonly schemaVersion: number | null;
+  /** Only the atomic shared-proposal writer supplies a removed document. */
+  readonly removed?: true;
 }
 
 export interface StudioPreparedArtifactRevision {
@@ -159,6 +166,10 @@ export async function prepareStudioArtifactWrite(db: StateDatabase, write: Studi
     if (validator === undefined) refuse(`no runtime schema for ${type}`);
     const checked = validator(content);
     if (!checked.valid) refuse(`${type} does not match its schema`, checked.failures);
+    if (type === "product") {
+      const product = checked.value as { readonly id: string };
+      if (artifactId !== `product/${product.id}`) refuse(`${artifactId} does not name this product`);
+    }
     if (type === "shot-contract") {
       // L-PROV P4 removes this guard after widening the production plan schema and mirror.
       const shot = checked.value as unknown as ShotContract;
@@ -207,12 +218,15 @@ export async function prepareStudioArtifactRevision(tx: StateTransaction, prepar
     throw new StudioArtifactConflict(`base revision ${write.baseRevision ?? "none"} is not current (${currentRevision ?? "none"})`, pointer);
   }
   const entry = index?.entries[artifactId];
-  if (pointer === null) {
-    if (entry !== undefined) throw new StateValueIntegrityError("artifact index names an artifact without a pointer");
+  if (pointer === null || studioPointerRemoved(pointer)) {
+    if (entry !== undefined) throw new StateValueIntegrityError("artifact index names an absent artifact");
   } else if (entry === undefined || entry.revision !== pointer.revision || entry.digest !== pointer.digest) {
     throw new StateValueIntegrityError("artifact index is out of step with its pointer");
   }
-  if (content !== null) {
+  if (prepared.removed === true) {
+    if (pointer === null || studioPointerRemoved(pointer) || content !== null || digest !== STUDIO_REMOVED_DIGEST || schemaVersion !== null) refuse("invalid shared document removal");
+    await verifyPublishedJsonValueByDigest(tx, scope, "studio-document", digest);
+  } else if (content !== null) {
     await verifyPublishedJsonValueByDigest(tx, scope, "studio-document", digest);
   } else {
     const owned = await tx.get<OwnedArtifact>(hostedArtifactPath(accountId, digest));
@@ -257,7 +271,10 @@ export function writePreparedStudioArtifactRevisions(tx: StateTransaction, revis
       indexes.set(item.indexPath, index);
     }
     if (index.next.type !== item.record.type) throw new StateValueIntegrityError("artifact index type mismatch");
-    index.next = { ...index.next, entries: { ...index.next.entries, [item.record.artifactId]: { revision: item.record.revision, digest: item.record.digest } } };
+    const entries = { ...index.next.entries };
+    if (studioPointerRemoved(item.pointer)) delete entries[item.record.artifactId];
+    else entries[item.record.artifactId] = { revision: item.record.revision, digest: item.record.digest };
+    index.next = { ...index.next, entries };
   }
   for (const path of indexes.keys()) {
     if (paths.has(path)) throw new StateValueIntegrityError("duplicate artifact mutation");
@@ -303,6 +320,7 @@ export async function readStudioArtifact(db: StateDatabase, address: StudioArtif
   const pointer = await db.get<StudioPointer>(studioArtifactPointerPath(accountId, productionId, artifactId));
   if (pointer === null) return null;
   if (!validateStudioPointer(pointer).valid) throw new StateValueIntegrityError("invalid artifact pointer");
+  if (address.revision === undefined && studioPointerRemoved(pointer)) return null;
   const wanted = address.revision ?? pointer.revision;
   if (!Number.isSafeInteger(wanted) || wanted < 1 || wanted > pointer.revision) return null;
   const record = await db.get<StudioRevision>(studioArtifactRevisionPath(accountId, productionId, artifactId, wanted));
@@ -311,18 +329,18 @@ export async function readStudioArtifact(db: StateDatabase, address: StudioArtif
   if (!valid || record.artifactId !== artifactId || record.revision !== wanted || (wanted === pointer.revision && record.digest !== pointer.digest)) {
     throw new StateValueIntegrityError("artifact revision record does not match its pointer");
   }
+  if (studioPointerRemoved(record)) return null;
   const content = studioDocumentValidator(record.type) === undefined ? null : await loadJsonValueByDigest(db, studioProductionScope(accountId, productionId), "studio-document", record.digest);
   return { pointer, revision: record, content };
 }
 
-/** Every current artifact of the production: each type index, verified against its pointer and revision record. */
-export async function loadStudioArtifacts(db: StateDatabase, address: { readonly accountId: string; readonly productionId: string }): Promise<StudioArtifactSnapshot[]> {
+/** Current artifacts of the production, with each selected type index verified against its pointers and records. */
+export async function loadStudioArtifacts(db: StateDatabase, address: { readonly accountId: string; readonly productionId: string }, types: readonly ArtifactType[] = artifactTypeSchema.options): Promise<StudioArtifactSnapshot[]> {
   const { accountId, productionId } = address;
   const valueOf = <T>(result: PromiseSettledResult<T>): T => {
     if (result.status === "rejected") throw result.reason;
     return result.value;
   };
-  const types = artifactTypeSchema.options;
   const indexes = await Promise.allSettled(types.map((type) =>
     Promise.resolve().then(() => db.get<StudioArtifactIndex>(studioArtifactIndexPath(accountId, productionId, type))),
   ));

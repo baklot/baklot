@@ -174,6 +174,11 @@ export interface StudioEffectiveSource {
   readonly keys: readonly string[] | "whole";
 }
 
+/** The original content of one source included in a bound effective document. */
+export type StudioBindingSourceSnapshot = StudioArtifactSnapshot & {
+  readonly layer: StudioEffectiveSource["layer"];
+};
+
 /** One shot's compiled contract: the authored contract plus its inherited pointers (L5). */
 export type StudioCompiledShotContract = {
   readonly shotId: string;
@@ -219,6 +224,8 @@ export interface StudioBindingState {
       readonly placedBy: Principal;
     };
     readonly sources: ReadonlyMap<string, readonly StudioEffectiveSource[]>;
+    /** Original revisions captured in the same fenced read as the effective documents. */
+    readonly sourceSnapshots?: readonly StudioBindingSourceSnapshot[];
     readonly freeze: StudioBindingFreeze | null;
   };
 }

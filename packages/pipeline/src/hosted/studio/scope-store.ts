@@ -3,15 +3,17 @@ import { studioDocumentValidator } from "../../../../core/src/studio/documents/i
 import { validateSeriesState } from "../../../../core/src/studio/documents/series-state.ts";
 import { validateStudioScopes, type StudioScopes } from "../../../../core/src/studio/scopes.ts";
 import { sharedAssetDefinitionOf, STUDIO_SHARED_ASSETS } from "../../../../core/src/studio/shared-assets.ts";
+import type { StudioAssetRef } from "../../../../core/src/studio/shared-proposal.ts";
 import type { StudioLayer } from "../../../../core/src/studio/shared-freeze.ts";
 import { validateStudioPointer, validateStudioRevision, type StudioPointer, type StudioRevision } from "../../../../core/src/studio/revision.ts";
 import { hostedProductionPath, StateConflict, type Json, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { canonicalStateJson, loadJsonValueByDigest, publishJsonValue, stateScopePath, StateValueIntegrityError, verifyPublishedJsonValueByDigest, type StateScope } from "../state-values.ts";
-import { prepareStudioArtifactRevision, prepareStudioArtifactWrite, readStudioArtifact, StudioArtifactConflict, StudioArtifactRefused, writePreparedStudioArtifactRevisions, type StudioArtifactRead, type StudioFailure, type StudioPreparedArtifactRevision, type StudioPreparedArtifactWrite } from "./artifact-store.ts";
+import { prepareStudioArtifactRevision, prepareStudioArtifactWrite, readStudioArtifact, STUDIO_REMOVED_DIGEST, studioPointerRemoved, StudioArtifactConflict, StudioArtifactRefused, writePreparedStudioArtifactRevisions, type StudioArtifactRead, type StudioFailure, type StudioPreparedArtifactRevision, type StudioPreparedArtifactWrite } from "./artifact-store.ts";
 import { studioArtifactIndexPath, studioArtifactPointerPath, studioDigest, type StudioArtifactIndex, type StudioArtifactSnapshot } from "./contract.ts";
 import { matchStudioArtifactId } from "./graph.ts";
 import { STUDIO_ARTIFACT_INDEX_FORMAT } from "./kind.ts";
 import { studioClientName, studioPlacementOf, studioScopeUsers, studioScopesPath, StudioScopeUnplaced, type StudioSeriesKind } from "./scopes.ts";
+import { authorizeStudioSharedWrite } from "./shared-proposal-write.ts";
 import { STUDIO_STARTER } from "./starter.ts";
 import { parseStudioTitle, studioTitlePath } from "./title.ts";
 
@@ -19,7 +21,7 @@ export type { StudioLayer } from "../../../../core/src/studio/shared-freeze.ts";
 export type StudioWriteLayer = StudioLayer | { readonly kind: "production"; readonly productionId: string };
 export const SERIES_BIBLE_ID = "series-state";
 
-export interface StudioLayerWrite {
+export type StudioLayerWrite = {
   readonly layer: StudioWriteLayer;
   readonly artifactId: string;
   readonly type: ArtifactType;
@@ -31,7 +33,17 @@ export interface StudioLayerWrite {
   readonly proposalId?: string;
   readonly inputs?: readonly ArtifactRef[];
   readonly inputDigest?: string;
-}
+  readonly remove?: never;
+} | {
+  readonly layer: { readonly kind: "production"; readonly productionId: string };
+  readonly artifactId: string;
+  readonly type: ArtifactType;
+  readonly baseRevision: number;
+  readonly author: Principal;
+  readonly proposalId: string;
+  readonly remove: true;
+  readonly content?: never;
+};
 
 export function studioLayerStateScope(accountId: string, layer: StudioLayer): StateScope {
   return layer.kind === "client" ? { kind: "client", accountId, clientId: layer.clientId } : { kind: "series", accountId, seriesId: layer.seriesId };
@@ -79,12 +91,14 @@ export async function readStudioLayerArtifact(db: StateDatabase, accountId: stri
   const pointer = await db.get<StudioPointer>(studioLayerArtifactPointerPath(accountId, layer, artifactId));
   if (pointer === null) return null;
   if (!validateStudioPointer(pointer).valid || pointer.artifactId !== artifactId) throw new StateValueIntegrityError("invalid artifact pointer");
+  if (revision === undefined && studioPointerRemoved(pointer)) return null;
   const wanted = revision ?? pointer.revision;
   if (!Number.isSafeInteger(wanted) || wanted < 1 || wanted > pointer.revision) return null;
   const record = await db.get<StudioRevision>(studioLayerArtifactRevisionPath(accountId, layer, artifactId, wanted));
   if (record === null || !validateStudioRevision(record).valid || record.artifactId !== artifactId || record.type !== pointer.type || record.revision !== wanted || (wanted === pointer.revision && record.digest !== pointer.digest)) {
     throw new StateValueIntegrityError("artifact revision record does not match its pointer");
   }
+  if (studioPointerRemoved(record)) return null;
   const content = await loadJsonValueByDigest(db, studioLayerStateScope(accountId, layer), "studio-document", record.digest);
   return { pointer, revision: record, content };
 }
@@ -161,7 +175,7 @@ function conflicts(type: ArtifactType, content: Json, other: Json, describe: (na
 
 /** Read conflict inputs outside the transaction; all of these records are re-read before committing. */
 export async function prepareStudioLayerRefusals(db: StateDatabase, accountId: string, writes: readonly StudioLayerWrite[]): Promise<StudioLayerRefusalsPrepared> {
-  const relevant = writes.filter((write) => write.type === "series-state" || sharedAssetDefinitionOf(write.type) !== undefined);
+  const relevant = writes.filter((write): write is Extract<StudioLayerWrite, { readonly content: Json }> => write.remove !== true && (write.type === "series-state" || sharedAssetDefinitionOf(write.type) !== undefined));
   if (relevant.length === 0) return { fences: [], failures: [] };
   const scopePath = studioScopesPath(accountId);
   const raw = await db.get<unknown>(scopePath);
@@ -194,11 +208,16 @@ export async function prepareStudioLayerRefusals(db: StateDatabase, accountId: s
       if ((write.type === "product" || write.type === "ident") && artifactId !== write.artifactId) continue;
       const path = layer.kind === "production" ? studioArtifactPointerPath(accountId, layer.productionId, artifactId) : studioLayerArtifactPointerPath(accountId, layer, artifactId);
       const pointer = await capture(path) as StudioPointer | null;
+      if (pointer !== null && (!validateStudioPointer(pointer).valid || pointer.artifactId !== artifactId || pointer.type !== write.type)) throw new StateValueIntegrityError("invalid artifact pointer");
       const entry = index?.entries[artifactId];
-      if (pointer === null ? entry !== undefined : !validateStudioPointer(pointer).valid || pointer.artifactId !== artifactId || pointer.type !== write.type || entry === undefined || entry.revision !== pointer.revision || entry.digest !== pointer.digest) throw new StateValueIntegrityError("artifact index is out of step with its pointer");
+      if (pointer === null || studioPointerRemoved(pointer)) {
+        if (entry !== undefined) throw new StateValueIntegrityError("artifact index names an absent artifact");
+      } else if (!validateStudioPointer(pointer).valid || pointer.artifactId !== artifactId || pointer.type !== write.type || entry === undefined || entry.revision !== pointer.revision || entry.digest !== pointer.digest) {
+        throw new StateValueIntegrityError("artifact index is out of step with its pointer");
+      }
       const replacement = writes.find((item) => sameLayer(item.layer, layer) && item.artifactId === artifactId);
-      if (replacement !== undefined) { values.push(replacement.content); continue; }
-      if (pointer === null) continue;
+      if (replacement !== undefined) { if (replacement.remove !== true) values.push(replacement.content); continue; }
+      if (pointer === null || studioPointerRemoved(pointer)) continue;
       const read = layer.kind === "production"
         ? await readStudioArtifact(db, { accountId, productionId: layer.productionId, artifactId })
         : await readStudioLayerArtifact(db, accountId, layer, artifactId);
@@ -301,7 +320,7 @@ export async function assertStudioLayerRefusalsCurrent(tx: StateTransaction, pre
   if (prepared.failures.length > 0) refuse("the artifact conflicts with its layers", prepared.failures);
 }
 
-function checkSharedWrite(accountId: string, write: StudioLayerWrite & { readonly layer: StudioLayer }): void {
+function checkSharedWrite(accountId: string, write: Extract<StudioLayerWrite, { readonly content: Json }> & { readonly layer: StudioLayer }): void {
   if (write.type === "series-state") {
     if (write.layer.kind !== "series") refuse("a series-state belongs to a series");
     if (write.author.kind !== "person" || write.author.accountId !== accountId) refuse("a series-state is written by a person of the series' account");
@@ -329,7 +348,7 @@ function checkSharedWrite(accountId: string, write: StudioLayerWrite & { readonl
   }
 }
 
-interface PreparedSharedWrite { readonly write: StudioLayerWrite & { readonly layer: StudioLayer }; readonly digest: string }
+interface PreparedSharedWrite { readonly write: Extract<StudioLayerWrite, { readonly content: Json }> & { readonly layer: StudioLayer }; readonly digest: string }
 async function prepareSharedRevision(tx: StateTransaction, accountId: string, prepared: PreparedSharedWrite, createdAt: string): Promise<StudioPreparedArtifactRevision> {
   const { write, digest } = prepared;
   const { layer, artifactId, type, content } = write;
@@ -356,17 +375,41 @@ async function prepareSharedRevision(tx: StateTransaction, accountId: string, pr
 }
 
 /** Publishes first, then checks every fence and writes the whole batch in one transaction. */
-export async function writeStudioLayerArtifacts(db: StateDatabase, accountId: string, writes: readonly StudioLayerWrite[], options: { readonly clock?: () => number; readonly within?: (tx: StateTransaction) => Promise<void> } = {}): Promise<StudioRevision[]> {
+export async function writeStudioLayerArtifacts(db: StateDatabase, accountId: string, writes: readonly StudioLayerWrite[], options: { readonly clock?: () => number; readonly within?: (tx: StateTransaction) => Promise<void>; readonly sharedAsset?: StudioAssetRef } = {}): Promise<StudioRevision[]> {
+  const removals = writes.filter((write): write is Extract<StudioLayerWrite, { readonly remove: true }> => write.remove === true);
+  if (removals.length > 0) {
+    const raw = await db.get<unknown>(studioScopesPath(accountId));
+    const checked = validateStudioScopes(raw);
+    if (!checked.valid) refuse("a shared removal needs a placed production");
+    for (const removal of removals) {
+      if (options.sharedAsset === undefined || typeof removal.proposalId !== "string" || removal.layer.kind !== "production" || Object.hasOwn(removal, "content") || sharedAssetDefinitionOf(removal.type)?.merge !== "one_layer") refuse("only an authorized whole shared document can be removed");
+      const placement = studioPlacementOf(checked.value, removal.layer.productionId);
+      if (placement === null) refuse("a shared removal needs a placed production");
+      const current = await readStudioArtifact(db, { accountId, productionId: removal.layer.productionId, artifactId: removal.artifactId });
+      if (current === null || current.pointer.revision !== removal.baseRevision) throw new StudioArtifactConflict("the document to share moved", current?.pointer ?? null);
+      const normalize = (content: Json): Json => object(content) && "scope" in content ? { ...content, scope: "production" } : content;
+      const destination = writes.find((write) => write.remove !== true && write.type === removal.type && write.artifactId === removal.artifactId && (write.layer.kind === "client" ? write.layer.clientId === placement.clientId : write.layer.kind === "series" && write.layer.seriesId === placement.seriesId));
+      if (destination === undefined || destination.remove === true || current.content === null || canonicalStateJson(normalize(current.content)) !== canonicalStateJson(normalize(destination.content))) refuse("a shared removal needs an identical document at an inherited layer");
+    }
+  }
   for (const write of writes) {
-    if (write.layer.kind !== "production") checkSharedWrite(accountId, write as StudioLayerWrite & { readonly layer: StudioLayer });
+    if (write.remove !== true && write.layer.kind !== "production") checkSharedWrite(accountId, write as Extract<StudioLayerWrite, { readonly content: Json }> & { readonly layer: StudioLayer });
   }
   const prepared: ({ readonly kind: "production"; readonly value: StudioPreparedArtifactWrite } | { readonly kind: "shared"; readonly value: PreparedSharedWrite })[] = [];
   for (const write of writes) {
-    if (write.layer.kind === "production") {
+    if (write.remove === true) {
+      const scope = { kind: "production" as const, accountId, productionId: write.layer.productionId };
+      const published = await publishJsonValue(db, scope, "studio-document", null);
+      if (published.digest !== STUDIO_REMOVED_DIGEST) throw new StateValueIntegrityError("removed document digest differs");
+      prepared.push({ kind: "production", value: { removed: true, digest: published.digest, schemaVersion: null, write: {
+        accountId, productionId: write.layer.productionId, artifactId: write.artifactId, type: write.type, baseRevision: write.baseRevision,
+        content: null, author: write.author, origin: "change_request", proposalId: write.proposalId, summary: "Shared with the series",
+      } } });
+    } else if (write.layer.kind === "production") {
       const { layer, ...rest } = write;
       prepared.push({ kind: "production", value: await prepareStudioArtifactWrite(db, { ...rest, accountId, productionId: layer.productionId }) });
     } else {
-      const shared = write as StudioLayerWrite & { readonly layer: StudioLayer };
+      const shared = write as Extract<StudioLayerWrite, { readonly content: Json }> & { readonly layer: StudioLayer };
       const published = await publishJsonValue(db, studioLayerStateScope(accountId, shared.layer), "studio-document", shared.content);
       if (published.digest !== studioDigest(shared.content)) throw new StateValueIntegrityError("published digest differs from the content digest");
       prepared.push({ kind: "shared", value: { write: shared, digest: published.digest } });
@@ -378,6 +421,7 @@ export async function writeStudioLayerArtifacts(db: StateDatabase, accountId: st
     const revisions: StudioPreparedArtifactRevision[] = [];
     for (const item of prepared) revisions.push(item.kind === "production" ? await prepareStudioArtifactRevision(tx, item.value, createdAt) : await prepareSharedRevision(tx, accountId, item.value, createdAt));
     await assertStudioLayerRefusalsCurrent(tx, fences);
+    const sharedDecision = await authorizeStudioSharedWrite(tx, accountId, writes, revisions.map((item) => item.record), options.sharedAsset, STUDIO_REMOVED_DIGEST);
     const extra: { path: string; value: unknown; create: boolean }[] = [];
     if (options.within !== undefined) {
       await options.within({
@@ -385,10 +429,17 @@ export async function writeStudioLayerArtifacts(db: StateDatabase, accountId: st
           if (extra.length > 0) throw new Error("Firestore transactions require all reads before writes");
           return tx.get<T>(path);
         },
-        create: (path, value) => { extra.push({ path, value, create: true }); },
-        set: (path, value) => { extra.push({ path, value, create: false }); },
+        create: (path, value) => {
+          if (path.includes("/sharedProposalDecisions/")) throw new StateValueIntegrityError("shared proposal decisions are written only by the shared proposal authorizer");
+          extra.push({ path, value, create: true });
+        },
+        set: (path, value) => {
+          if (path.includes("/sharedProposalDecisions/")) throw new StateValueIntegrityError("shared proposal decisions are written only by the shared proposal authorizer");
+          extra.push({ path, value, create: false });
+        },
       });
     }
+    if (sharedDecision !== null) extra.push({ ...sharedDecision, create: true });
     writePreparedStudioArtifactRevisions(tx, revisions, extra);
     return revisions.map((item) => item.record);
   });

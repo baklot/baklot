@@ -273,7 +273,22 @@ function documentField(state: StudioBindingState, document: string, key: string,
  return { selector: text, entries: [{ id: document, digest: value === undefined ? null : studioDigest(value) }] };
 }
 
+/** The placement and normalized effective content, independent of which layer holds each entry. */
+function sharedLayers(state: StudioBindingState, _parsed: StudioSelector, _params: Params, text: string): Outcome {
+ const layers = state.layers;
+ const placement = layers === undefined ? null : {
+  productionId: layers.placement.productionId, clientId: layers.placement.clientId, seriesId: layers.placement.seriesId,
+ };
+ const documents = layers === undefined ? [] : [...layers.sources].map(([artifactId, entries]) => ({
+  artifactId,
+  digest: state.artifacts.get(artifactId)?.digest ?? null,
+  keys: entries.some((item) => item.keys === "whole") ? "whole" : [...new Set(entries.flatMap((item) => item.keys === "whole" ? [] : item.keys))].sort(),
+ })).sort((a, b) => a.artifactId.localeCompare(b.artifactId));
+ return { selector: text, entries: [{ id: "shared-layers", digest: studioDigest({ placement, documents, available: layers?.sourceSnapshots !== undefined }) }] };
+}
+
 const PROJECTION_HANDLERS: Readonly<Record<string, (state: StudioBindingState, parsed: StudioSelector, params: Params, text: string) => Outcome>> = {
+ "production-plan#shared-layers": sharedLayers,
  "cast#present": castPresent,
  "canon#refs": canonRefs,
  "voice-direction#cues": narrationCues,
@@ -421,7 +436,7 @@ export function resolveStudioSelector(
  if (parsed.projection !== undefined && projection === undefined) {
   return unavailable(`${parsed.projectionKey} is not a declared projection`);
  }
- if (projection !== undefined && projection.source !== "artifact") {
+ if (projection !== undefined && projection.source !== "artifact" && projection.source !== "binding") {
   const home = projection.source === "policy" ? "the gate record (L3)" : "the release the process runs (L19)";
   return unavailable(`${parsed.projectionKey} is a ${projection.source} slot, which studioGateBinding reads from ${home}`);
  }
@@ -444,7 +459,7 @@ const byText = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 /** A bind selector whose projection is a policy or release slot. studioGateBinding reads slots, never as inputs (L21). */
 function isSlot(selector: string): boolean {
  const source = projectionNode(parseStudioSelector(selector).projectionKey)?.source;
- return source !== undefined && source !== "artifact";
+ return source === "policy" || source === "release";
 }
 
 /**
