@@ -1,5 +1,6 @@
 import { hostedAccountKey, hostedProductionPath, StateConflict } from "./production-state.ts";
 import type { Action, PaidReservation, Production, StateDatabase, StateTransaction } from "./production-state.ts";
+import type { ProviderOperation } from "./operation-state.ts";
 import {
  applyAccountingBudgetChange,
  computeAccountingTransition,
@@ -268,6 +269,48 @@ export class BudgetRepository {
   if (stationNext !== null) tx.set(stationNext.path, stationNext.budget);
   tx.set(path, updated);
   return updated;
+ }
+ /** Prepare all budget updates before writing any of them, including shared budgets. */
+ async prepareOwnerWriteOffManyInTransaction(tx: StateTransaction, items: readonly { readonly operation: ProviderOperation; readonly evidenceDigest: string }[]): Promise<{ readonly reservations: readonly Reservation[]; commit(): void }> {
+  if (items.length === 0 || new Set(items.map((item) => item.operation.id)).size !== items.length) throw new StateConflict("invalid write-off operations");
+  const budgets = new Map<string, Budget>();
+  const updates: { path: string; reservation: Reservation }[] = [];
+  const readBudget = async (path: string): Promise<Budget> => {
+   const existing = budgets.get(path);
+   if (existing !== undefined) return existing;
+   const value = checkedBudget(await tx.get<Budget>(path));
+   budgets.set(path, value);
+   return value;
+  };
+  for (const { operation, evidenceDigest } of items) {
+   const path = reservationPath(this.accountId, operation.id);
+   const reservation = await tx.get<Reservation>(path);
+   if (!reservation || reservation.accounting === undefined || operation.accounting === undefined) throw new StateConflict("accounting_legacy_unclassified");
+   if (reservation.actionId !== operation.id || reservation.productionId !== operation.productionId || reservation.maximumMicros !== operation.maximumMicros) throw new StateConflict("reservation does not match operation identity");
+   validateAccountedOperation(operation, reservation);
+   const observation: VerifiedAccountingObservation = { basis: "owner_write_off", micros: operation.maximumMicros, evidenceDigest };
+   const transition = computeAccountingTransition(reservation.accounting, reservation.status, reservation.actualMicros, reservation.settlementEvidence, observation, reservation.maximumMicros);
+   if (!transition.releaseReservation || reservation.status !== "reserved") throw new StateConflict("invalid reservation");
+   const paths = [accountBudgetPath(this.accountId)];
+   if (!reservation.accountOnly) paths.push(productionBudgetPath(this.accountId, reservation.productionId));
+   if (reservation.stationId !== undefined) {
+    if (reservation.accountOnly) throw new StateConflict("invalid account-only reservation");
+    paths.push(stationBudgetPath(this.accountId, reservation.productionId, reservation.stationId));
+   }
+   for (const budgetPath of paths) {
+    const budget = await readBudget(budgetPath);
+    if (budget.reservedMicros < reservation.maximumMicros) throw new StateConflict("invalid reservation");
+    budgets.set(budgetPath, applyAccountingBudgetChange(budget, transition.deltaUsed, -reservation.maximumMicros, observation.micros, reservation.maximumMicros, transition.provisionalDebitToCover));
+   }
+   updates.push({ path, reservation: { ...reservation, status: "settled", actualMicros: transition.nextActualMicros, settlementEvidence: transition.nextEvidenceDigest, accounting: transition.nextAccounting } });
+  }
+  return {
+   reservations: updates.map((item) => item.reservation),
+   commit() {
+    for (const [path, budget] of budgets) tx.set(path, budget);
+    for (const item of updates) tx.set(item.path, item.reservation);
+   },
+  };
  }
  async account(actionId: string, observation: VerifiedAccountingObservation): Promise<Reservation> {
   return this.db.transaction((tx) => this.accountInTransaction(tx, actionId, observation));

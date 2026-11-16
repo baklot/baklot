@@ -5,6 +5,7 @@ import { prepareActionOperationMembership, hostedActionOperationIndexPath, type 
 import { reservationPath, type Reservation } from "./budget-state.ts";
 import { hostedAccountKey, hostedActionPath, hostedProductionPath, StateConflict, type Action, type Production, type StateDatabase, type StateTransaction } from "./production-state.ts";
 import { STUDIO_ADMISSION } from "./studio/kind.ts";
+import { isStudioLibrary } from "./studio/library.ts";
 
 const NINETY_DAYS_MS = 90 * 24 * 60 * 60 * 1000;
 
@@ -86,7 +87,7 @@ export async function verifyFalBillingCostInTransaction(
 ): Promise<number> {
  if (kind !== "result") throw new StateConflict("fal billing non-submission not established");
  const endpoint = operation.endpointId ?? operation.provider;
- if (endpoint !== "fal.flux" && endpoint !== "fal.video") {
+ if (endpoint !== "fal.flux" && endpoint !== "fal.video" && endpoint !== "fal.queue") {
   throw new StateConflict("operation provider is not fal");
  }
  const path = falBillingEvidencePath(accountId, evidenceDigest);
@@ -300,7 +301,7 @@ async function validateStudioFalOperation(getter: { get<T>(path: string): Promis
   return getter.transaction((tx) => validateStudioFalOperation(tx, accountId, expectedProductionId, operationId, snapshot));
  }
  const production = await getter.get<Production>(hostedProductionPath(accountId, expectedProductionId));
- if (!production || production.id !== expectedProductionId || !isJsonObject(production.state) || production.state.hostedAdmission !== STUDIO_ADMISSION) {
+ if (!production || production.id !== expectedProductionId || (!isStudioLibrary(production) && (!isJsonObject(production.state) || production.state.hostedAdmission !== STUDIO_ADMISSION))) {
   throw new StateConflict("hosted production invalid or not studio-v1");
  }
  const operation = await getter.get<ProviderOperation>(hostedOperationPath(accountId, operationId));
@@ -308,7 +309,7 @@ async function validateStudioFalOperation(getter: { get<T>(path: string): Promis
   throw new StateConflict("hosted operation not found or production mismatch");
  }
  if (operation.id !== expectedHostedOperationId(operation)) throw new StateConflict("operation deterministic id mismatch");
- if (operation.endpointId !== "fal.flux") throw new StateConflict("operation endpoint is not a studio fal still");
+ if (operation.endpointId !== "fal.flux" && operation.endpointId !== "fal.queue") throw new StateConflict("operation endpoint is not a studio fal route");
  if (!operation.dispatchConsumed || !operation.dispatchNonce || !operation.providerJobId || !operation.resultDigest) {
   throw new StateConflict("operation dispatch incomplete or missing digests");
  }
@@ -421,7 +422,7 @@ export async function reconcileHostedFalBilling(options: ReconcileHostedFalBilli
   return { status: "held", operationId: operation.id, reason: `operation_state_${operation.state}` };
  }
  const endpoint = operation.endpointId ?? operation.provider;
- if (endpoint !== "fal.flux" && endpoint !== "fal.video") {
+ if (endpoint !== "fal.flux" && endpoint !== "fal.video" && endpoint !== "fal.queue") {
   return { status: "held", operationId: operation.id, reason: "unsupported_provider" };
  }
  if (!operation.providerJobId || !operation.dispatchNonce || !operation.resultDigest) {

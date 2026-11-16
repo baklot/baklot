@@ -3,9 +3,9 @@ import { MODEL_CAPABILITIES, type CatalogEntry, type Fact, type ModelCapability 
 import { selectProvider, type SelectionQuote } from "../../../core/src/provider-selection.ts";
 import type { OperationClass } from "../../../core/src/operation-classes.ts";
 import type { ModelRef } from "../../../core/src/provider-vocabulary.ts";
-import { accountBudgetPath, BudgetRepository, productionBudgetPath, type Budget, type Reservation } from "../../src/hosted/budget-state.ts";
+import { accountBudgetPath, BudgetRepository, productionBudgetPath, reservationPath, type Budget, type Reservation } from "../../src/hosted/budget-state.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
-import { appendOperationLedgerEntry, ledgerAmounts, operationLedgerHeadPath, operationLedgerPagePath, readOperationLedger, type OperationLedgerEntry, type OperationLedgerHead, type OperationLedgerPage } from "../../src/hosted/operation-ledger.ts";
+import { appendOperationLedgerEntry, ledgerAmounts, operationLedgerHeadPath, operationLedgerPagePath, readOperationLedger, type OperationLedgerEntry, type OperationLedgerHead, type OperationLedgerLayer, type OperationLedgerPage } from "../../src/hosted/operation-ledger.ts";
 import { emptyActionOperationIndex, hostedActionOperationIndexPath, hostedOperationPath, operationTransportDigest, OperationRepository, type OperationAuthority, type OperationTransport } from "../../src/hosted/operation-state.ts";
 import { hostedAccountKey, hostedActionPath, ProductionRepository, type Action, type Json, type Lease, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
 import { loadProviderCatalog, type ProviderCatalog } from "../../src/hosted/provider-catalog.ts";
@@ -15,6 +15,7 @@ import { createHostedChangeInterpreter } from "../../src/hosted/studio/interpret
 import { readStudioHomeView, type StudioStageViewOptions } from "../../src/hosted/studio/stage-view.ts";
 import type { StudioRuntime } from "../../src/hosted/studio/contract.ts";
 import { STUDIO_ADMISSION, STUDIO_STATE_FORMAT } from "../../src/hosted/studio/kind.ts";
+import { personAccountAuthority, prepareOwnerAct, recordOwnerAct } from "../../src/hosted/studio/owner-acts.ts";
 import { ensureStudioChecks, ensureStudioLibrary, isStudioChecks, isStudioLibrary, studioChecksAddress, studioLibraryAddress } from "../../src/hosted/studio/library.ts";
 import { ADDRESS, NOW_MS, PERSON, budgetsOf, changeContext, changeRequest, fakesWith, interpreterFor, newLog, providerPort, requestCounts, seed, storedOperations, testKeys } from "./fixtures/interpretation-harness.ts";
 
@@ -63,7 +64,7 @@ interface Harness {
  state: Json;
  setCost(micros: number, basis?: "metered_list_price" | "provider_billed"): void;
 }
-async function harness(options: { db?: StateDatabase; productionId?: string; state?: Json; accountLimit?: number; productionLimit?: number | null; stationLimit?: number | null; count?: number; station?: string | null; operationClass?: string; quotedClass?: OperationClass } = {}): Promise<Harness> {
+async function harness(options: { db?: StateDatabase; productionId?: string; state?: Json; accountLimit?: number; productionLimit?: number | null; stationLimit?: number | null; count?: number; station?: string | null; operationClass?: string; quotedClass?: OperationClass; scope?: OperationLedgerLayer } = {}): Promise<Harness> {
  const db = options.db ?? new MemoryStateDatabase();
  const productionId = options.productionId ?? FILM;
  const state = options.state ?? STUDIO;
@@ -88,7 +89,7 @@ async function harness(options: { db?: StateDatabase; productionId?: string; sta
  let cost = 30;
  let basis: "metered_list_price" | "provider_billed" = "metered_list_price";
  const authority: OperationAuthority = {
-  quote: async () => ({ provider: "fal", model: "test", credentialRevision: 1, requestDigest: "request", quoteDigest: "quote", maximumMicros: 50, transportDigest: operationTransportDigest(TRANSPORT), ...(options.quotedClass === undefined ? {} : { operationClass: options.quotedClass }), ...(options.station === null ? {} : { stationId: options.station ?? STAGE }) }),
+  quote: async () => ({ provider: "fal", model: "test", credentialRevision: 1, requestDigest: "request", quoteDigest: "quote", maximumMicros: 50, transportDigest: operationTransportDigest(TRANSPORT), ...(options.quotedClass === undefined ? {} : { operationClass: options.quotedClass }), ...(options.scope === undefined ? {} : { scope: options.scope }), ...(options.station === null ? {} : { stationId: options.station ?? STAGE }) }),
   dispatch: async () => {},
   cost: async (_tx, _operation, evidenceDigest) => ({ basis, micros: cost, evidenceDigest }),
  };
@@ -204,6 +205,37 @@ describe("studio admission and lasting operation ledger", () => {
   expect(await h.budget.getStationBudget(FILM, STAGE)).toBeNull();
  });
 
+ test("a stage budget adopts earlier spend and open reservations, then tracks their settlement", async () => {
+  const h = await harness({ stationLimit: null, count: 2 });
+  const first = await begin(h, 0);
+  const second = await begin(h, 1);
+  await settle(h, 0, first.operation.id);
+  const actor = { kind: "person", accountId: ACCOUNT } as const;
+  const act = (limitMicros: number) => ({ kind: "set_limit", targets: [{ target: { kind: "station", productionId: FILM, stationId: STAGE }, limitMicros }] });
+  const options = { authority: personAccountAuthority, clock: () => NOW };
+  await expect(prepareOwnerAct(h.db, ACCOUNT, { actor, act: act(79) }, options)).rejects.toMatchObject({ code: "invalid_payload" });
+  const prepared = await prepareOwnerAct(h.db, ACCOUNT, { actor, act: act(80) }, options);
+  await recordOwnerAct(h.db, ACCOUNT, { actor, challengeId: prepared.challengeId, response: null }, { ...options, verifier: { verify: async () => ({ credentialId: "key" }) } });
+  expect(await h.budget.getStationBudget(FILM, STAGE)).toMatchObject({ limitMicros: 80, spentMicros: 30, reservedMicros: 50 });
+  expect((await h.budget.getReservation(second.operation.id))?.stationId).toBe(STAGE);
+  await settle(h, 1, second.operation.id);
+  expect(await h.budget.getStationBudget(FILM, STAGE)).toMatchObject({ spentMicros: 60, reservedMicros: 0 });
+ });
+
+ test("a stage with more than 400 open reservations refuses a new budget before writing", async () => {
+  const h = await harness({ stationLimit: null });
+  for (let n = 0; n < 401; n++) {
+   const id = `open-${n}`;
+   await h.db.transaction(async (tx) => {
+    const append = await appendOperationLedgerEntry(tx, ACCOUNT, FILM, { operationId: id, actionId: "old-action", operationClass: "shot-still", stationId: STAGE, createdAtMs: n });
+    tx.create(reservationPath(ACCOUNT, id), { actionId: id, productionId: FILM, maximumMicros: 1, status: "reserved", actualMicros: null, settlementEvidence: null, accounting: { schema: 1, basis: "pending" } });
+    append.commit();
+   });
+  }
+  await expect(prepareOwnerAct(h.db, ACCOUNT, { actor: { kind: "person", accountId: ACCOUNT }, act: { kind: "set_limit", targets: [{ target: { kind: "station", productionId: FILM, stationId: STAGE }, limitMicros: 1000 }] } }, { authority: personAccountAuthority, clock: () => NOW })).rejects.toMatchObject({ code: "invalid_payload", message: "too many runs are in progress on this stage to add a budget now" });
+  expect(await h.budget.getStationBudget(FILM, STAGE)).toBeNull();
+ });
+
  test("a stage limit created after preparation is enforced in the reservation transaction", async () => {
   const h = await harness({ stationLimit: null });
   const facts = await loadStudioAdmissionFacts(h.db, { accountId: ACCOUNT, productionId: FILM }, "shot-still", () => NOW, catalogOf([]));
@@ -313,6 +345,19 @@ describe("studio admission and lasting operation ledger", () => {
   await expect(db.transaction(async (tx) => { (await appendOperationLedgerEntry(tx, ACCOUNT, FILM, { ...entry(0), stationId: "takes" })).commit(); })).rejects.toThrow("membership conflict");
  });
 
+ test("layer-filtered ledger reads distinguish clients, series and legacy entries", async () => {
+  const db = new MemoryStateDatabase();
+  const rows: OperationLedgerEntry[] = [
+   { operationId: "old", actionId: "a", operationClass: "model-review", stationId: null, createdAtMs: 1 },
+   { operationId: "client", actionId: "b", operationClass: "model-review", stationId: null, createdAtMs: 2, scope: { kind: "client", id: "acme" } },
+   { operationId: "series", actionId: "c", operationClass: "model-review", stationId: null, createdAtMs: 3, scope: { kind: "series", id: "acme" } },
+  ];
+  for (const row of rows) await db.transaction(async (tx) => { (await appendOperationLedgerEntry(tx, ACCOUNT, FILM, row)).commit(); });
+  expect(await readOperationLedger(db, ACCOUNT, FILM)).toEqual(rows);
+  expect((await readOperationLedger(db, ACCOUNT, FILM, { layer: { kind: "client", id: "acme" } })).map((row) => row.operationId)).toEqual(["client"]);
+  expect((await readOperationLedger(db, ACCOUNT, FILM, { layer: { kind: "series", id: "acme" } })).map((row) => row.operationId)).toEqual(["series"]);
+ });
+
  test("a missing ledger page refuses reads and appends instead of silently losing entries", async () => {
   const db = new MemoryStateDatabase();
   const first: OperationLedgerEntry = { operationId: "first", actionId: "action", operationClass: "shot-still", stationId: STAGE, createdAtMs: NOW };
@@ -340,7 +385,7 @@ describe("studio admission and lasting operation ledger", () => {
  });
 
  test("the shared library charges its own production and account, and checks charge only the account", async () => {
-  const library = await harness({ productionId: "studio-library", state: { format: "studio-library-v1" }, station: null, operationClass: "shot-still" });
+  const library = await harness({ productionId: "studio-library", state: { format: "studio-library-v1" }, station: null, operationClass: "shot-still", scope: { kind: "client", id: "client-1" } });
   const lib = await begin(library, 0);
   expect(isStudioLibrary(await library.db.get(`hostedAccounts/${hostedAccountKey(ACCOUNT)}/productions/${Buffer.from("studio-library").toString("base64url")}`))).toBe(true);
   const home = await readStudioHomeView({ db: library.db } as StudioRuntime, ACCOUNT, { kind: "person", accountId: ACCOUNT }, {} as StudioStageViewOptions);
@@ -354,6 +399,8 @@ describe("studio admission and lasting operation ledger", () => {
   expect(await library.budget.getAccountBudget()).toMatchObject({ reservedMicros: 50 });
   expect(await library.budget.getProductionBudget("studio-library")).toMatchObject({ reservedMicros: 50 });
   expect((await readOperationLedger(library.db, ACCOUNT, "studio-library"))[0]?.stationId).toBeNull();
+  expect((await readOperationLedger(library.db, ACCOUNT, "studio-library", { layer: { kind: "client", id: "client-1" } })).map((row) => row.operationId)).toEqual([lib.operation.id]);
+  expect((lib.operation as typeof lib.operation & { scope?: OperationLedgerLayer }).scope).toEqual({ kind: "client", id: "client-1" });
   await settle(library, 0, lib.operation.id);
   expect(await library.budget.getProductionBudget("studio-library")).toMatchObject({ spentMicros: 30, reservedMicros: 0 });
   const disallowed = await harness({ productionId: "studio-library", state: { format: "studio-library-v1" }, station: null, operationClass: "shot-video" });

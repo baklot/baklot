@@ -6,7 +6,7 @@
  * the credential revision, the cap and the admitted step inside their transactions, so a moved state stops the spend (L18).
  */
 import type { ProductionPlanShotV3, ProductionPlanV3 } from "../../../../core/src/production-plan-v3.ts";
-import type { ModelCapability } from "../../../../core/src/provider-catalog-entry.ts";
+import { knownValue, type ModelCapability } from "../../../../core/src/provider-catalog-entry.ts";
 import { resolveRoutingRule, validateRoutingRecord, type RoutingRecordRevision } from "../../../../core/src/routing-record.ts";
 import { operationCapFor, validateOperationClassSettings, type OperationCap, type OperationClassSettings } from "../../../../core/src/operation-class-settings.ts";
 import { operationClassSettingsPath } from "../operation-class-settings.ts";
@@ -17,15 +17,15 @@ import { BOUNDED_QUOTE_SOURCES, type ModelRef, type SpendHoldReason } from "../.
 import { BudgetRepository, reservationPath, type Budget, type Reservation } from "../budget-state.ts";
 import { hostedCredentialDocumentId } from "../credential-identity.ts";
 import { currentHostedOperationId, hostedOperationPath, nextStudioAdmissionOrdinal, operationInputDigest, operationTransportDigest, prepareActionOperationMembership, type OperationAuthority, type OperationTransport, type ProviderOperation, type TrustedQuote, type VerifiedAccountingObservation } from "../operation-state.ts";
-import { loadProviderCatalog, type ProviderCatalog } from "../provider-catalog.ts";
-import { ledgerAmounts } from "../operation-ledger.ts";
+import { loadProviderCatalog, unitPrice, type ProviderCatalog } from "../provider-catalog.ts";
+import { ledgerAmounts, type OperationLedgerLayer } from "../operation-ledger.ts";
 import { hostedActionPath, hostedProductionPath, StateConflict, type Action, type Json, type Lease, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { studioShotAttempts } from "./attempts.ts";
 import { StudioControllerRefused, studioProduction, type StudioAddress } from "./controller-core.ts";
 import { shotUnit, studioReviewHeadPath, type StudioBindingState, type StudioGenerateActionPayload, type StudioGenerationRequest, type StudioMediaTransport, type StudioPreparedTransport, type StudioPricing, type StudioQuoteSource, type StudioRunValue, type StudioStartFrame } from "./contract.ts";
 import { STUDIO_GENERATE_ACTION_FORMAT, STUDIO_GENERATE_ACTION_KIND } from "./kind.ts";
 import { readStudioArtifact, studioArtifactFence } from "./artifact-store.ts";
-import { authorizeStudioQuoteRead, studioQuoteDigest, verifyStudioQuoteInTransaction, type StudioQuoteBinding, type StudioQuoteSourceKind } from "./quotes.ts";
+import { authorizeStudioQuoteRead, studioQuoteDigest, verifyStudioQuoteInTransaction, type StudioQuoteBinding, type StudioQuoteSourceKind, type StudioQuotedSettlementRate } from "./quotes.ts";
 import { probeCredentialState, readProviderProbe } from "./probe-record.ts";
 import type { StudioReviewHead, StudioReviewState } from "./review.ts";
 import { isStudioChecks, isStudioLibrary } from "./library.ts";
@@ -93,6 +93,9 @@ export interface StudioOperationExtras {
  readonly catalogRevision: string;
  readonly transportDigest: string;
  readonly studioFence: StudioStateFence;
+ /** Absent on operations admitted before layer attribution. */
+ readonly scope?: OperationLedgerLayer | null;
+ readonly settlementRate?: StudioQuotedSettlementRate;
  readonly readmissionBound?: StudioReadmissionBound;
 }
 
@@ -422,6 +425,7 @@ export interface StudioAdmitInput<Request, Payload> {
  readonly address: StudioAddress;
  readonly actionId: string;
  readonly operationClass: OperationClass;
+ readonly scope?: OperationLedgerLayer | null;
  readonly payload: Payload;
  readonly facts: StudioAdmissionFacts;
  readonly plan: StudioSelectionPlan;
@@ -490,10 +494,23 @@ export async function admitStudioRequest<Request, Payload>(input: StudioAdmitInp
  if (credential === undefined) throw new StudioControllerRefused(`no valid credential for ${chosen.provider}`, []);
  const ordinal = await nextStudioAdmissionOrdinal(db, accountId, { productionId, logicalStepId: input.logicalStepId, inputBindingDigest: bound.requestDigest });
  if (ordinal !== input.expectedOrdinal) throw new StudioControllerRefused("the admission ordinal moved after the action was queued", [`expected ${input.expectedOrdinal}, now ${ordinal}`]);
+ let settlementRate: StudioQuotedSettlementRate | undefined;
+ if (bound.endpointId === "kie.video" || bound.endpointId === "kie.music") {
+  const rate = unitPrice("kie", "credit");
+  if (rate === undefined || !Number.isSafeInteger(rate.amountMicroUsd) || rate.amountMicroUsd < 0) throw new StudioAdmissionHeld("quote_unavailable", "the KIE credit rate is not sourced");
+  settlementRate = { kind: "kie-credit", amountMicros: rate.amountMicroUsd };
+ } else if (bound.endpointId === "elevenlabs.tts") {
+  const entry = facts.catalog.entry(chosen.provider, chosen.model);
+  const rate = entry === undefined ? undefined : knownValue(entry.quoteRate);
+  if (rate === undefined || rate.unit !== "per_1k_characters" || !Number.isSafeInteger(rate.amountMicroUsd) || rate.amountMicroUsd <= 0) throw new StudioAdmissionHeld("quote_unavailable", "the speech character rate is not sourced");
+  settlementRate = { kind: "elevenlabs-characters", amountMicros: rate.amountMicroUsd };
+ }
  const fields = {
   operationClass, provider: chosen.provider, model: chosen.model, endpointId: bound.endpointId, quoteSource: chosen.quote.source,
   quoteRef: chosen.quote.ref, maximumMicros: chosen.quote.maximumMicroUsd, catalogRevision: facts.catalog.revision,
   requestDigest: bound.requestDigest, transportDigest: bound.transportDigest,
+  ...(input.scope === undefined ? {} : { scope: input.scope }),
+  ...(settlementRate === undefined ? {} : { settlementRate }),
  };
  const quote: StudioTrustedQuote = {
   ...fields, quoteDigest: studioQuoteDigest(fields), credentialRevision: credential.revision, quoteKind: "bounded",
@@ -584,6 +601,8 @@ function bindingOf(quote: StudioTrustedQuote & { readonly createdAtMs?: number |
   requestDigest: quote.requestDigest,
   transportDigest: quote.transportDigest,
   maximumMicros: quote.maximumMicros,
+  ...(quote.scope === undefined ? {} : { scope: quote.scope }),
+  ...(quote.settlementRate === undefined ? {} : { settlementRate: quote.settlementRate }),
   createdAtMs: quote.createdAtMs,
  };
 }

@@ -2,12 +2,26 @@ import type { Reservation } from "./budget-state.ts";
 import { validateOperationAccounting } from "./operation-accounting.ts";
 import { hostedProductionPath, StateConflict, type StateDatabase, type StateTransaction } from "./production-state.ts";
 
+/** A shared-library layer to which an operation's spend belongs. */
+export interface OperationLedgerLayer {
+ readonly kind: "client" | "series";
+ readonly id: string;
+}
+
+function validLayer(layer: unknown): layer is OperationLedgerLayer {
+ if (typeof layer !== "object" || layer === null || Array.isArray(layer)) return false;
+ const value = layer as Record<string, unknown>;
+ return (value.kind === "client" || value.kind === "series") && typeof value.id === "string" && /^[A-Za-z0-9][A-Za-z0-9._~-]{0,199}$/.test(value.id);
+}
+
 export interface OperationLedgerEntry {
  readonly operationId: string;
  readonly actionId: string;
  readonly operationClass: string;
  readonly stationId: string | null;
  readonly createdAtMs: number;
+ /** Absent on older entries; null on production work. */
+ readonly scope?: OperationLedgerLayer | null;
 }
 
 export interface OperationLedgerHead {
@@ -37,7 +51,8 @@ function validEntry(entry: OperationLedgerEntry): boolean {
  return !!entry && typeof entry.operationId === "string" && entry.operationId.length > 0 && Buffer.byteLength(entry.operationId) <= 500 &&
   typeof entry.actionId === "string" && entry.actionId.length > 0 && typeof entry.operationClass === "string" && entry.operationClass.length > 0 &&
   (entry.stationId === null || (typeof entry.stationId === "string" && entry.stationId.length > 0)) &&
-  Number.isSafeInteger(entry.createdAtMs) && entry.createdAtMs >= 0;
+  Number.isSafeInteger(entry.createdAtMs) && entry.createdAtMs >= 0 &&
+  (entry.scope === undefined || entry.scope === null || validLayer(entry.scope));
 }
 function validHead(head: OperationLedgerHead): boolean {
  return head.format === "studio-operation-ledger-v1" && head.pageSize === PAGE_SIZE && Number.isSafeInteger(head.count) && head.count >= 0;
@@ -56,7 +71,7 @@ export async function appendOperationLedgerEntry(tx: StateTransaction, accountId
  if (head !== null && !validHead(head)) throw new StateConflict("invalid operation ledger head");
  if (member !== null) {
   if (head === null || head.count === 0) throw new StateConflict("operation ledger head missing for member");
-  if (member.operationId !== entry.operationId || member.actionId !== entry.actionId || member.operationClass !== entry.operationClass || member.stationId !== entry.stationId || member.createdAtMs !== entry.createdAtMs) throw new StateConflict("operation ledger membership conflict");
+  if (member.operationId !== entry.operationId || member.actionId !== entry.actionId || member.operationClass !== entry.operationClass || member.stationId !== entry.stationId || member.createdAtMs !== entry.createdAtMs || member.scope?.kind !== entry.scope?.kind || member.scope?.id !== entry.scope?.id) throw new StateConflict("operation ledger membership conflict");
   return { appended: false, commit() {} };
  }
  const count = head?.count ?? 0;
@@ -78,7 +93,8 @@ export async function appendOperationLedgerEntry(tx: StateTransaction, accountId
 }
 
 /** Read the immutable prefix named by the head; a concurrent append may lengthen its final page. */
-export async function readOperationLedger(db: StateDatabase, accountId: string, productionId: string): Promise<readonly OperationLedgerEntry[]> {
+export async function readOperationLedger(db: Pick<StateDatabase, "get">, accountId: string, productionId: string, options: { readonly layer?: OperationLedgerLayer } = {}): Promise<readonly OperationLedgerEntry[]> {
+ if (options.layer !== undefined && !validLayer(options.layer)) throw new StateConflict("invalid operation ledger layer");
  const head = await db.get<OperationLedgerHead>(operationLedgerHeadPath(accountId, productionId));
  if (head === null) return [];
  if (!validHead(head)) throw new StateConflict("invalid operation ledger head");
@@ -90,7 +106,7 @@ export async function readOperationLedger(db: StateDatabase, accountId: string, 
   entries.push(...value.entries.slice(0, needed));
  }
  if (new Set(entries.map((entry) => entry.operationId)).size !== entries.length) throw new StateConflict("duplicate operation ledger entry");
- return entries;
+ return options.layer === undefined ? entries : entries.filter((entry) => entry.scope?.kind === options.layer?.kind && entry.scope?.id === options.layer?.id);
 }
 
 /** The debit and reservation counted by budget accounting, including legacy classified-by-status records. */

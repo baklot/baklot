@@ -159,6 +159,46 @@ function beginNext(s: Fixture, logicalStepId: string) {
   return s.operations.beginOperation({ ...s.binding, logicalStepId, inputBindingDigest: `binding-${logicalStepId}` });
 }
 
+describe("owner acts: batch write-off", () => {
+  test("invalid counts and duplicate ids are refused before any state or money read", async () => {
+    let reads = 0;
+    const db: StateDatabase = {
+      get: async () => { reads++; throw new Error("unexpected read"); },
+      transaction: async () => { reads++; throw new Error("unexpected transaction"); },
+      listActions: async () => { reads++; throw new Error("unexpected list"); },
+    };
+    for (const operationIds of [[], ["same", "same"], Array.from({ length: 51 }, (_, n) => `id-${n}`)]) {
+      expect(await refusal(prepareOwnerAct(db, ACCOUNT, { actor: OWNER, act: { kind: "write_off_many", operationIds } }, { authority: personAccountAuthority }))).toBe("invalid_payload");
+    }
+    expect(reads).toBe(0);
+  });
+
+  test("a failed member rolls back the whole batch; a valid batch updates shared budgets and its action index once", async () => {
+    const s = await fixture(true);
+    const first = await dispatching(s, "batch-1");
+    const second = await dispatching(s, "batch-2");
+    await s.operations.markUnknown(first.permit);
+    await s.operations.markUnknown(second.permit);
+    await setActionStatus(s, "failed");
+    const prepared = await prepareOwnerAct(s.db, ACCOUNT, { actor: OWNER, act: { kind: "write_off_many", operationIds: [first.id, second.id] } }, ownerOptions(s));
+    const path = reservationPath(ACCOUNT, second.id);
+    const reservation = (await s.db.get<Reservation>(path))!;
+    await s.db.transaction(async (tx) => { tx.set(path, { ...reservation, status: "settled" }); });
+    const before = await budgetsOf(s);
+    await expect(recordFor(s, prepared.challengeId)).rejects.toThrow();
+    expect(await budgetsOf(s)).toEqual(before);
+    expect((await s.operations.getOperation(first.id))?.state).toBe("unknown");
+    expect((await s.operations.getOperation(second.id))?.state).toBe("unknown");
+    expect(await s.db.get(ownerActConsumedPath(ACCOUNT, prepared.challengeId))).toBeNull();
+    await s.db.transaction(async (tx) => { tx.set(path, reservation); });
+    await recordFor(s, prepared.challengeId);
+    expect((await s.operations.getOperation(first.id))?.actualMicros).toBe(60);
+    expect((await s.operations.getOperation(second.id))?.actualMicros).toBe(60);
+    for (const budget of await budgetsOf(s)) expect(budget).toMatchObject({ spentMicros: 120, reservedMicros: 0 });
+    expect((await s.db.get<ActionOperationIndex>(hostedActionOperationIndexPath(ACCOUNT, "action")))?.stateCounts).toMatchObject({ unknown: 0, settled: 2 });
+  });
+});
+
 describe("owner acts: write-off", () => {
   test("writing off an unknown take operation settles owner_write_off at its maximum, releases the reservation, raises spent by the maximum on all three budgets, and the next SH02 enqueue succeeds", async () => {
     const s = await fixture(true);

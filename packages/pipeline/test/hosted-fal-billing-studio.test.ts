@@ -171,6 +171,15 @@ describe("E11b: a studio fal still settles from its billing event or its operato
   expect(await budget.getStationBudget(PRODUCTION, STATION)).toMatchObject({ spentMicros: 35_000, reservedMicros: 0 });
  });
 
+ test("a fal queue operation reconciles its own billing event", async () => {
+  const db = new MemoryStateDatabase();
+  const budget = await seed(db);
+  const op = { ...stillOperation(FIRST, 50_000), endpointId: "fal.queue" };
+  await admit(db, budget, op);
+  expect(await reconcile(db, op.id, billingFetch([{ request_id: REQUEST_ID, cost_total: 0.035 }]))).toMatchObject({ status: "settled", actualMicros: 35_000 });
+  expect(await budget.getAccountBudget()).toMatchObject({ spentMicros: 35_000, reservedMicros: 0 });
+ });
+
  test("a fal still whose billing event has not appeared yet stays result_ready with its reservation held", async () => {
   const db = new MemoryStateDatabase();
   const budget = await seed(db);
