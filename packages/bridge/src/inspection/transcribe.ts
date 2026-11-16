@@ -12,6 +12,9 @@ export const TRANSCRIBE_MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
 const MAX_WAV_BYTES = 512 * 1024 * 1024;
 // whisper.cpp's full JSON offsets are centiseconds, multiplied by 10 for milliseconds.
 const WORD_TIME_RESOLUTION_MS = 10;
+// AAC can decode one padded 1024-sample frame beyond its probed duration.
+// At 7350 Hz that is 139.32 ms; 140 ms also covers 16 kHz sample rounding.
+export const TRANSCRIBE_DURATION_TOLERANCE_MS = 140;
 const MAX_NATIVE_JSON_BYTES = 32 * 1024 * 1024;
 const MAX_TOOL_OUTPUT_BYTES = 4 * 1024 * 1024;
 const MAX_WORDS = 200_000;
@@ -26,6 +29,10 @@ const VAD_MODEL = "/opt/whisper/ggml-silero-v5.1.2.bin";
 export interface TranscribeRequest {
  readonly sourceDigest: string;
  readonly mediaType: string;
+}
+/** The duration comes from the stored media record for sourceDigest, not the worker. */
+export interface MeasuredTranscribeRequest extends TranscribeRequest {
+ readonly measuredSourceDurationMs: number;
 }
 export interface TranscribedWord {
  readonly text: string;
@@ -50,7 +57,7 @@ export interface TranscribeResult {
  readonly file: ConstituentFile;
  readonly cleanup: () => Promise<void>;
 }
-export type TranscribeFailureCode = "invalid_source" | "source_unreadable" | "too_long" | "worker_unavailable";
+export type TranscribeFailureCode = "invalid_source" | "source_unreadable" | "too_long" | "worker_unavailable" | "duration_unavailable";
 export class TranscribeError extends Error {
  constructor(readonly code: TranscribeFailureCode, message: string, readonly detail?: string) { super(message); this.name = "TranscribeError"; }
 }
@@ -58,6 +65,10 @@ export class TranscribeError extends Error {
 export function validTranscribeRequest(request: TranscribeRequest): boolean {
  return !!request && typeof request.sourceDigest === "string" && DIGEST.test(request.sourceDigest) &&
   typeof request.mediaType === "string" && Object.hasOwn(AUDIO_FORMATS, request.mediaType);
+}
+
+export function validMeasuredSourceDuration(value: unknown): value is number {
+ return typeof value === "number" && Number.isFinite(value) && value > 0;
 }
 
 /** The operation declares these executables and supplies every argument itself. */
@@ -251,14 +262,15 @@ export async function runTranscription(path: string, request: TranscribeRequest,
 }
 
 /** Parse a framed transcript, verify its source and payload before returning it. */
-export async function readTranscriptionResponse(source: Readable, sourceDigest: string): Promise<{ outcome: TranscribeOutcome; transcription: Transcription; bytes: Buffer }> {
+export async function readTranscriptionResponse(source: Readable, sourceDigest: string, measuredSourceDurationMs: number): Promise<{ outcome: TranscribeOutcome; transcription: Transcription; bytes: Buffer }> {
+ if (!validMeasuredSourceDuration(measuredSourceDurationMs)) throw new TranscribeError("duration_unavailable", "Measured source duration is unavailable");
  if (!DIGEST.test(sourceDigest)) throw new Error("Invalid transcription source digest");
  const parser = new FramedMediaStreamParser(source);
  const size = (await parser.getExactBytes(4)).readUInt32BE(0);
  if (size < 1 || size > 64 * 1024) throw new Error("Invalid transcription outcome size");
  const value: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(await parser.getExactBytes(size)));
  if (record(value) && value.kind === "transcription-error") {
-  const codes: readonly string[] = ["invalid_source", "source_unreadable", "too_long", "worker_unavailable"];
+  const codes: readonly string[] = ["invalid_source", "source_unreadable", "too_long", "worker_unavailable", "duration_unavailable"];
   if (value.sourceDigest !== sourceDigest || typeof value.code !== "string" || !codes.includes(value.code) ||
    (value.detail !== undefined && (typeof value.detail !== "string" || value.detail.length > 1000))) throw new Error("Invalid transcription failure");
   throw new TranscribeError(value.code as TranscribeFailureCode, "The isolated transcription failed", value.detail as string | undefined);
@@ -282,6 +294,11 @@ export async function readTranscriptionResponse(source: Readable, sourceDigest: 
   data.words.some((word: unknown) => !record(word) || typeof word.text !== "string" || word.text.length < 1 || word.text.length > 100 ||
    !Number.isSafeInteger(word.startMs) || !Number.isSafeInteger(word.endMs) || Number(word.startMs) < 0 || Number(word.endMs) < Number(word.startMs) ||
    (word.probability !== null && (typeof word.probability !== "number" || !Number.isFinite(word.probability) || word.probability < 0 || word.probability > 1)) || typeof word.voiced !== "boolean") ||
-  !wordTimesValid(data.words, value.durationMs) || data.text !== data.words.map((word: { text: string }) => word.text).join(" ")) throw new Error("Invalid transcription contents");
+  !wordTimesValid(data.words, Math.min(value.durationMs, measuredSourceDurationMs + TRANSCRIBE_DURATION_TOLERANCE_MS)) ||
+  data.text !== data.words.map((word: { text: string }) => word.text).join(" ")) throw new Error("Invalid transcription contents");
+ // A shorter worker measurement only tightens the bound and is retained in the outcome.
+ if (value.durationMs > measuredSourceDurationMs + TRANSCRIBE_DURATION_TOLERANCE_MS) {
+  throw new Error(`Transcription duration exceeds measured source duration (${value.durationMs} ms, measured ${measuredSourceDurationMs} ms)`);
+ }
  return { outcome: value as unknown as TranscribeOutcome, transcription: data as unknown as Transcription, bytes };
 }

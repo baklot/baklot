@@ -15,11 +15,11 @@ import {
 } from "./media-framing.ts";
 import { ASSEMBLY_METADATA_LIMIT, DECODER_TIMEOUT_MS, REVIEW_MEDIA_TIMEOUT_MS, TRANSCRIBE_TIMEOUT_MS } from "./sandbox-launch.ts";
 import { ReviewMediaError, type ReviewMediaFailureCode, type ReviewMediaOutcome, type ReviewMediaRequest } from "./inspection/review-media.ts";
-import { readTranscriptionResponse, TRANSCRIBE_MAX_RESPONSE_BYTES, validTranscribeRequest, TranscribeError, type TranscribeRequest, type TranscribeOutcome, type Transcription } from "./inspection/transcribe.ts";
+import { readTranscriptionResponse, TRANSCRIBE_MAX_RESPONSE_BYTES, validMeasuredSourceDuration, validTranscribeRequest, TranscribeError, type MeasuredTranscribeRequest, type TranscribeOutcome, type Transcription } from "./inspection/transcribe.ts";
 import { MEDIA_PROBE_TIMEOUT_MS, REVIEW_MAX_FRAMES, REVIEW_MAX_WINDOWS, REVIEW_MAX_WINDOW_FRAMES, reviewKeyframeInterval } from "./review-profile.ts";
 export type { ReviewImage, ReviewMediaFailureCode, ReviewMediaOutcome, ReviewMediaRequest, ReviewMediaResult } from "./inspection/review-media.ts";
 export { ReviewMediaError } from "./inspection/review-media.ts";
-export type { TranscribeOutcome, TranscribeRequest, Transcription, TranscribedWord } from "./inspection/transcribe.ts";
+export type { MeasuredTranscribeRequest, TranscribeOutcome, TranscribeRequest, Transcription, TranscribedWord } from "./inspection/transcribe.ts";
 export { TranscribeError } from "./inspection/transcribe.ts";
 import type { ArtifactDigest, ShotId } from "../../core/src/domain.ts";
 import type {
@@ -111,7 +111,7 @@ export interface IsolatedMediaClientOptions {
 
 export interface IsolatedMediaPort {
  reviewMedia(req: ReviewMediaRequest & { readonly sourceDigest: ArtifactDigest }, out: ArtifactStore): Promise<ReviewMediaOutcome>;
- transcribe(req: TranscribeRequest & { readonly sourceDigest: ArtifactDigest }, out: ArtifactStore): Promise<{ readonly outcome: TranscribeOutcome; readonly transcription: Transcription }>;
+ transcribe(req: MeasuredTranscribeRequest & { readonly sourceDigest: ArtifactDigest }, out: ArtifactStore): Promise<{ readonly outcome: TranscribeOutcome; readonly transcription: Transcription }>;
  probeMedia(source: { readonly path: string }, mediaType: string): Promise<{ readonly durationSeconds: number }>;
  technicalGate(store: ArtifactStore): TechnicalGate;
  shotGates(req: { readonly sourceDigest: ArtifactDigest; readonly controlDigest: string; readonly medium: string; readonly expectation: TechnicalExpectation }): Promise<ShotGateMeasurement>;
@@ -607,7 +607,8 @@ export class IsolatedMediaClient implements IsolatedMediaPort {
   }
  }
 
- async transcribe(request: TranscribeRequest & { readonly sourceDigest: ArtifactDigest }, out: ArtifactStore): Promise<{ readonly outcome: TranscribeOutcome; readonly transcription: Transcription }> {
+ async transcribe(request: MeasuredTranscribeRequest & { readonly sourceDigest: ArtifactDigest }, out: ArtifactStore): Promise<{ readonly outcome: TranscribeOutcome; readonly transcription: Transcription }> {
+  if (!request || !validMeasuredSourceDuration(request.measuredSourceDurationMs)) throw new TranscribeError("duration_unavailable", "Measured source duration is unavailable");
   if (!validTranscribeRequest(request)) throw new TranscribeError("invalid_source", "Invalid transcription request");
   const item = await this.store.get(request.sourceDigest);
   if (!item || item.digest !== request.sourceDigest || !await this.store.verify(request.sourceDigest)) throw new TranscribeError("source_unreadable", "Transcription source is unavailable");
@@ -663,7 +664,7 @@ export class IsolatedMediaClient implements IsolatedMediaPort {
     if (headers.status !== 200 || !headers.contentType.startsWith("application/octet-stream")) throw new TranscribeError("worker_unavailable", `Decoder request failed (${headers.status})`);
     source = meter;
    }
-   const result = await readTranscriptionResponse(source, request.sourceDigest);
+   const result = await readTranscriptionResponse(source, request.sourceDigest, request.measuredSourceDurationMs);
    if (transfer) await transfer;
    if (upload) await upload;
    const saved = await out.put(result.bytes, "application/json");

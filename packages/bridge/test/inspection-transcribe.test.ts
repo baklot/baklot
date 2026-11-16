@@ -12,7 +12,8 @@ import { Readable } from "node:stream";
 import { FileSystemArtifactStore } from "../../core/src/store.ts";
 import type { ArtifactDigest } from "../../core/src/domain.ts";
 import { IsolatedMediaClient } from "../src/isolated-media.ts";
-import { readTranscriptionResponse, runTranscribeTool, runTranscription, TRANSCRIBE_MAX_RESPONSE_BYTES, TRANSCRIBE_MAX_SOURCE_BYTES } from "../src/inspection/transcribe.ts";
+import { readTranscriptionResponse, runTranscribeTool, runTranscription, TRANSCRIBE_DURATION_TOLERANCE_MS, TRANSCRIBE_MAX_RESPONSE_BYTES, TRANSCRIBE_MAX_SOURCE_BYTES, type MeasuredTranscribeRequest } from "../src/inspection/transcribe.ts";
+import { probeMediaDuration } from "../src/inspection/review-media.ts";
 import { createInspectionServer, isServerHttp2Stream } from "../inspection-worker/server.ts";
 import { SANDBOX_LAUNCHER, TRANSCRIBE_TIMEOUT_MS } from "../src/sandbox-launch.ts";
 
@@ -118,7 +119,7 @@ describe("inspection transcription", () => {
    const source = await input.put(wav, "audio/wav");
    server = await decoderServer(dir);
    const client = new IsolatedMediaClient(input, { decoderServiceUrl: server.url, getAuthToken: async () => "test" });
-   const result = await client.transcribe({ sourceDigest: source.digest, mediaType: "audio/wav" }, output);
+   const result = await client.transcribe({ sourceDigest: source.digest, mediaType: "audio/wav", measuredSourceDurationMs: 1000 }, output);
    expect(result.transcription).toEqual({ text: "Hello, world!", words: [
     { text: "Hello,", startMs: 100, endMs: 410, probability: 0.8500000000000001, voiced: true },
     { text: "world!", startMs: 450, endMs: 910, probability: 0.75, voiced: true },
@@ -141,8 +142,31 @@ describe("inspection transcription", () => {
    const source = await input.put(wav, "audio/wav");
    server = await decoderServer(dir);
    const client = new IsolatedMediaClient(input, { decoderServiceUrl: server.url, getAuthToken: async () => "test" });
-   const result = await client.transcribe({ sourceDigest: source.digest, mediaType: "audio/wav" }, output);
+   const result = await client.transcribe({ sourceDigest: source.digest, mediaType: "audio/wav", measuredSourceDurationMs: 1000.0625 }, output);
    expect(result.outcome.durationMs).toBe(1000.0625);
+  } finally { server?.server.close(); await rm(dir, { recursive: true, force: true }); }
+ }, 60_000);
+
+ it("compares PCM duration to the stored probe across supported audio containers", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "transcribe-measured-formats-"));
+  let server: DecoderServer | undefined;
+  try {
+   await fakeTools(dir);
+   const input = new FileSystemArtifactStore(join(dir, "input")), output = new FileSystemArtifactStore(join(dir, "output"));
+   server = await decoderServer(dir);
+   const client = new IsolatedMediaClient(input, { decoderServiceUrl: server.url, getAuthToken: async () => "test" });
+   for (const [filename, mediaType, options] of [
+    ["source.wav", "audio/wav", []], ["source.flac", "audio/flac", []], ["source.mp3", "audio/mpeg", []],
+    ["source.m4a", "audio/mp4", []], ["low-rate.m4a", "audio/mp4", ["-ar", "7350"]],
+   ] as const) {
+    const path = join(dir, filename);
+    command("ffmpeg", ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=1", ...options, "-y", path]);
+    const measuredSourceDurationMs = (await probeMediaDuration(path, mediaType)) * 1000;
+    const source = await input.put(await readFile(path), mediaType);
+    const result = await client.transcribe({ sourceDigest: source.digest, mediaType, measuredSourceDurationMs }, output);
+    expect(result.outcome.durationMs).toBeLessThanOrEqual(measuredSourceDurationMs + TRANSCRIBE_DURATION_TOLERANCE_MS);
+    if (filename === "low-rate.m4a") expect(result.outcome.durationMs - measuredSourceDurationMs).toBeGreaterThan(1);
+   }
   } finally { server?.server.close(); await rm(dir, { recursive: true, force: true }); }
  }, 60_000);
 
@@ -162,7 +186,7 @@ describe("inspection transcription", () => {
     const source = await input.put(wav, "audio/wav");
     server = await decoderServer(dir);
     const client = new IsolatedMediaClient(input, { decoderServiceUrl: server.url, getAuthToken: async () => "test" });
-    await expect(client.transcribe({ sourceDigest: source.digest, mediaType: "audio/wav" }, output)).rejects.toMatchObject({
+    await expect(client.transcribe({ sourceDigest: source.digest, mediaType: "audio/wav", measuredSourceDurationMs: 1000 }, output)).rejects.toMatchObject({
      code: "source_unreadable", detail: "Speech recognition returned word times outside the audio or out of order",
     });
     expect(existsSync(join(dir, "output"))).toBe(false);
@@ -194,7 +218,7 @@ if (op === "exec") { for await (const _ of process.stdin) {} process.stdout.writ
    const address = server.address();
    if (!address || typeof address === "string") throw new Error("Loopback server has no port");
    const client = new IsolatedMediaClient(input, { decoderServiceUrl: `http://127.0.0.1:${address.port}`, getAuthToken: async () => "test" });
-   const result = await client.transcribe({ sourceDigest: source.digest, mediaType: "audio/wav" }, output);
+   const result = await client.transcribe({ sourceDigest: source.digest, mediaType: "audio/wav", measuredSourceDurationMs: 1000 }, output);
    expect(result.transcription.text).toBe("hello");
    expect(startArgs.at(-1)).toBe(String(Math.ceil(TRANSCRIBE_TIMEOUT_MS / 1000) + 60));
    expect(await output.verify(digest(payload))).toBe(true);
@@ -235,7 +259,7 @@ if (op === "exec") { for await (const _ of process.stdin) {} process.stdout.writ
    const source = await input.put(wav, "audio/wav");
    server = await decoderServer(dir);
    const client = new IsolatedMediaClient(input, { decoderServiceUrl: server.url, getAuthToken: async () => "test" });
-   await expect(client.transcribe({ sourceDigest: source.digest, mediaType: "audio/wav" }, output)).rejects.toMatchObject({ code: "source_unreadable" });
+   await expect(client.transcribe({ sourceDigest: source.digest, mediaType: "audio/wav", measuredSourceDurationMs: 1000 }, output)).rejects.toMatchObject({ code: "source_unreadable" });
    const temporaryFile = await readFile(marker, "utf8");
    expect(existsSync(dirname(temporaryFile))).toBe(false);
   } finally { server?.server.close(); await rm(dir, { recursive: true, force: true }); }
@@ -293,7 +317,7 @@ setInterval(() => {}, 60000);
    const payload = Buffer.from(JSON.stringify({ text: "hello", words: [{ text: "hello", startMs: 0, endMs: 100, probability: 0.9, voiced: true }] }));
    const wire = frame(source.digest, payload); wire[wire.length - 1] = wire[wire.length - 1]! ^ 1;
    const client = new IsolatedMediaClient(input, { localRunner: async () => wire });
-   await expect(client.transcribe({ sourceDigest: source.digest, mediaType: "audio/wav" }, output)).rejects.toThrow("digest mismatch");
+   await expect(client.transcribe({ sourceDigest: source.digest, mediaType: "audio/wav", measuredSourceDurationMs: 1000 }, output)).rejects.toThrow("digest mismatch");
    expect(await output.get(digest(payload))).toBeNull();
   } finally { await rm(dir, { recursive: true, force: true }); }
  });
@@ -302,14 +326,14 @@ setInterval(() => {}, 60000);
   const source = digest(Buffer.from("audio"));
   const body = Buffer.from(JSON.stringify({ kind: "transcription-error", sourceDigest: source, code: "source_unreadable", detail: "ffmpeg failed" }));
   const prefix = Buffer.alloc(4); prefix.writeUInt32BE(body.length);
-  await expect(readTranscriptionResponse(Readable.from([Buffer.concat([prefix, body])]), source)).rejects.toMatchObject({ code: "source_unreadable" });
+  await expect(readTranscriptionResponse(Readable.from([Buffer.concat([prefix, body])]), source, 1000)).rejects.toMatchObject({ code: "source_unreadable" });
  });
 
  it("refuses a response whose declared size exceeds the bound", async () => {
   const source = digest(Buffer.from("audio"));
   const outcome = Buffer.from(JSON.stringify({ kind: "transcription", sourceDigest: source, durationMs: 1000, transcript: { digest: source, bytes: TRANSCRIBE_MAX_RESPONSE_BYTES, mediaType: "application/json" }, tool: { name: "whisper.cpp", version: "1.9.5" } }));
   const prefix = Buffer.alloc(4); prefix.writeUInt32BE(outcome.length);
-  await expect(readTranscriptionResponse(Readable.from([Buffer.concat([prefix, outcome])]), source)).rejects.toThrow("Invalid transcription outcome");
+  await expect(readTranscriptionResponse(Readable.from([Buffer.concat([prefix, outcome])]), source, 1000)).rejects.toThrow("Invalid transcription outcome");
  });
 
  it("refuses an invalid media type, a mismatched source binding and invalid word timing", async () => {
@@ -319,13 +343,13 @@ setInterval(() => {}, 60000);
    const source = await input.put(Buffer.from("audio"), "audio/wav");
    let called = false;
    const client = new IsolatedMediaClient(input, { localRunner: async () => { called = true; throw new Error("decoder should not run"); } });
-   await expect(client.transcribe({ sourceDigest: source.digest, mediaType: "text/plain" }, output)).rejects.toMatchObject({ code: "invalid_source" });
+   await expect(client.transcribe({ sourceDigest: source.digest, mediaType: "text/plain", measuredSourceDurationMs: 1000 }, output)).rejects.toMatchObject({ code: "invalid_source" });
    expect(called).toBe(false);
    const good = Buffer.from(JSON.stringify({ text: "hello", words: [{ text: "hello", startMs: 0, endMs: 100, probability: 0.9, voiced: true }] }));
-   await expect(readTranscriptionResponse(Readable.from([frame(digest(Buffer.from("other")), good)]), source.digest)).rejects.toThrow("Invalid transcription outcome");
+   await expect(readTranscriptionResponse(Readable.from([frame(digest(Buffer.from("other")), good)]), source.digest, 1000)).rejects.toThrow("Invalid transcription outcome");
    const bad = Buffer.from(JSON.stringify({ text: "hello", words: [{ text: "hello", startMs: 100, endMs: 99, probability: 0.9, voiced: true }] }));
-   await expect(readTranscriptionResponse(Readable.from([frame(source.digest, bad)]), source.digest)).rejects.toThrow("Invalid transcription contents");
-   await expect(readTranscriptionResponse(Readable.from([Buffer.concat([frame(source.digest, good), Buffer.from("extra")])]), source.digest)).rejects.toThrow("trailing");
+   await expect(readTranscriptionResponse(Readable.from([frame(source.digest, bad)]), source.digest, 1000)).rejects.toThrow("Invalid transcription contents");
+   await expect(readTranscriptionResponse(Readable.from([Buffer.concat([frame(source.digest, good), Buffer.from("extra")])]), source.digest, 1000)).rejects.toThrow("trailing");
   } finally { await rm(dir, { recursive: true, force: true }); }
  });
 
@@ -344,14 +368,70 @@ setInterval(() => {}, 60000);
    ]) {
     const payload = makePayload(words);
     const client = new IsolatedMediaClient(input, { localRunner: async () => frame(source.digest, payload) });
-    await expect(client.transcribe({ sourceDigest: source.digest, mediaType: "audio/wav" }, output)).rejects.toThrow("Invalid transcription contents");
+    await expect(client.transcribe({ sourceDigest: source.digest, mediaType: "audio/wav", measuredSourceDurationMs: 1000 }, output)).rejects.toThrow("Invalid transcription contents");
     expect(await output.get(digest(payload))).toBeNull();
    }
    const within = makePayload([{ text: "edge", startMs: 1000, endMs: 1010 }]);
-   expect((await readTranscriptionResponse(Readable.from([frame(source.digest, within)]), source.digest)).transcription.text).toBe("edge");
+   expect((await readTranscriptionResponse(Readable.from([frame(source.digest, within)]), source.digest, 1000)).transcription.text).toBe("edge");
    const badDuration = frame(source.digest, within, 1000.01);
-   await expect(readTranscriptionResponse(Readable.from([badDuration]), source.digest)).rejects.toThrow("Invalid transcription outcome");
+   await expect(readTranscriptionResponse(Readable.from([badDuration]), source.digest, 1000)).rejects.toThrow("Invalid transcription outcome");
   } finally { await rm(dir, { recursive: true, force: true }); }
+ });
+
+ it("refuses a missing or invalid measured source duration before any request", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "transcribe-missing-duration-"));
+  try {
+   const input = new FileSystemArtifactStore(join(dir, "input")), output = new FileSystemArtifactStore(join(dir, "output"));
+   let attempted = false;
+   const client = new IsolatedMediaClient(input, {
+    decoderServiceUrl: "http://127.0.0.1:9",
+    getAuthToken: async () => { attempted = true; throw new Error("unexpected token request"); },
+    dialSession: () => { attempted = true; throw new Error("unexpected connection"); },
+   });
+   for (const measuredSourceDurationMs of [undefined, null, 0, -1, NaN, Infinity]) {
+    const request = { sourceDigest: digest(Buffer.from("audio")), mediaType: "audio/wav", measuredSourceDurationMs } as unknown as MeasuredTranscribeRequest & { sourceDigest: ArtifactDigest };
+    await expect(client.transcribe(request, output)).rejects.toMatchObject({ code: "duration_unavailable" });
+   }
+   expect(attempted).toBe(false);
+   expect(existsSync(join(dir, "output"))).toBe(false);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+ });
+
+ it("refuses an inflated worker duration before storing its transcript", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "transcribe-inflated-duration-"));
+  try {
+   const input = new FileSystemArtifactStore(join(dir, "input")), output = new FileSystemArtifactStore(join(dir, "output"));
+   const source = await input.put(Buffer.from("audio"), "audio/wav");
+   const payload = Buffer.from(JSON.stringify({ text: "hello", words: [{ text: "hello", startMs: 100, endMs: 200, probability: 0.9, voiced: true }] }));
+   const client = new IsolatedMediaClient(input, { localRunner: async () => frame(source.digest, payload, 2000) });
+   await expect(client.transcribe({ sourceDigest: source.digest, mediaType: "audio/wav", measuredSourceDurationMs: 1000 }, output)).rejects.toThrow("Transcription duration exceeds measured source duration");
+   expect(await output.get(digest(payload))).toBeNull();
+  } finally { await rm(dir, { recursive: true, force: true }); }
+ });
+
+ it("refuses a word past the measured bound even when the claimed duration permits it", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "transcribe-inflated-word-"));
+  try {
+   const input = new FileSystemArtifactStore(join(dir, "input")), output = new FileSystemArtifactStore(join(dir, "output"));
+   const source = await input.put(Buffer.from("audio"), "audio/wav");
+   const payload = Buffer.from(JSON.stringify({ text: "late", words: [{ text: "late", startMs: 1400, endMs: 1500, probability: 0.9, voiced: true }] }));
+   const client = new IsolatedMediaClient(input, { localRunner: async () => frame(source.digest, payload, 2000) });
+   await expect(client.transcribe({ sourceDigest: source.digest, mediaType: "audio/wav", measuredSourceDurationMs: 1000 }, output)).rejects.toThrow("Invalid transcription contents");
+   expect(await output.get(digest(payload))).toBeNull();
+  } finally { await rm(dir, { recursive: true, force: true }); }
+ });
+
+ it("allows only the decoding and timestamp tolerance and preserves a shorter worker duration", async () => {
+  const source = digest(Buffer.from("audio"));
+  const payload = (startMs: number, endMs: number) => Buffer.from(JSON.stringify({
+   text: "word", words: [{ text: "word", startMs, endMs, probability: 0.9, voiced: true }],
+  }));
+  const edge = await readTranscriptionResponse(Readable.from([frame(source, payload(1140, 1150), 1140)]), source, 1000);
+  expect(edge.outcome.durationMs).toBe(1140);
+  await expect(readTranscriptionResponse(Readable.from([frame(source, payload(100, 200), 1140.0625)]), source, 1000)).rejects.toThrow("Transcription duration exceeds measured source duration");
+  const shorter = await readTranscriptionResponse(Readable.from([frame(source, payload(900, 910), 900)]), source, 1000);
+  expect(shorter.outcome.durationMs).toBe(900);
+  await expect(readTranscriptionResponse(Readable.from([frame(source, payload(900, 911), 900)]), source, 1000)).rejects.toThrow("Invalid transcription contents");
  });
 
  it.skipIf(!hasRealSpeech)("recognizes a spoken clip over loopback with existing verified local models", async () => {
@@ -368,7 +448,7 @@ setInterval(() => {}, 60000);
    const source = await input.put(await readFile(wav), "audio/wav");
    server = await decoderServer(dir);
    const client = new IsolatedMediaClient(input, { decoderServiceUrl: server.url, getAuthToken: async () => "test" });
-   const result = await client.transcribe({ sourceDigest: source.digest, mediaType: "audio/wav" }, output);
+   const result = await client.transcribe({ sourceDigest: source.digest, mediaType: "audio/wav", measuredSourceDurationMs: (await probeMediaDuration(wav, "audio/wav")) * 1000 }, output);
    expect(result.transcription.text.toLowerCase()).toContain("hello");
    expect(result.transcription.words.length).toBeGreaterThan(0);
    expect(result.transcription.words.every(word => word.endMs >= word.startMs)).toBe(true);
