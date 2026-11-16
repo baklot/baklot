@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import {
+  CAPABILITY_TIE_ORDER,
   nextFallback,
   selectProvider,
   type CredentialState,
@@ -60,6 +61,9 @@ function entryFor(model: ModelRef, capabilities: Partial<Record<ModelCapability,
     schemaVersion: 1,
     provider: model.provider,
     model: model.model,
+    name: model.model,
+    identity: UNKNOWN,
+    quoteRate: UNKNOWN,
     operationClasses: [],
     capabilities: capabilityFacts,
     limits: { durationSeconds: UNKNOWN, aspectRatios: UNKNOWN, resolutions: UNKNOWN, inputBytes: UNKNOWN, promptChars: UNKNOWN },
@@ -71,6 +75,20 @@ function entryFor(model: ModelRef, capabilities: Partial<Record<ModelCapability,
     listPrice: UNKNOWN,
     revision: "sha256:" + "0".repeat(64),
   };
+}
+
+function sameIdentityEntry(model: ModelRef, capabilities: Partial<Record<ModelCapability, Fact<boolean>>> = {}): CatalogEntry {
+  return {
+    ...entryFor(model, capabilities),
+    identity: {
+      value: { id: "shared-model", name: "Shared model" },
+      source: { kind: "price_index", observedAt: "2026-11-01" },
+    },
+  };
+}
+
+function catalog(entries: readonly CatalogEntry[]): Extract<SelectionInput["catalog"], { kind: "consulted" }> {
+  return { kind: "consulted", revision: "sha256:" + "0".repeat(64), entries, nowDate: "2026-11-11" };
 }
 
 function selectionOf(result: ProviderSelection): Extract<ProviderSelection, { status: "selected" }> {
@@ -117,8 +135,8 @@ describe("provider selection", () => {
       status: "held",
       reason: "quote_unavailable",
       considered: [
-        { provider: "alpha", model: "image-a", excluded: { step: 7, code: "no_quote", detail: "no usable quote for alpha/image-a (no_quote)" }, limitsUnknown: [] },
-        { provider: "beta", model: "image-b", excluded: { step: 7, code: "no_quote", detail: "no usable quote for beta/image-b (no_quote)" }, limitsUnknown: [] },
+        { provider: "alpha", model: "image-a", excluded: { step: 7, code: "no_quote", detail: "no usable quote for alpha/image-a (no_quote)" }, limitsUnknown: [], tieBrokenBy: null },
+        { provider: "beta", model: "image-b", excluded: { step: 7, code: "no_quote", detail: "no usable quote for beta/image-b (no_quote)" }, limitsUnknown: [], tieBrokenBy: null },
       ],
     });
   });
@@ -364,5 +382,243 @@ describe("provider selection", () => {
     );
     expect(result).toMatchObject({ mode: "balanced", effectiveMode: "cheapest_eligible", note: "weights_undefined" });
     expect(result.chosen.provider).toBe("beta");
+  });
+
+  it("keeps the single-provider choice with no tie", () => {
+    const result = selectionOf(selectProvider(input({
+      candidates: [ALPHA],
+      rule: { mode: "cheapest_eligible", permitted: [ALPHA], fallback: false, estimates: false },
+      catalog: catalog([sameIdentityEntry(ALPHA, { startFrame: measured(true) })]),
+      quotes: [quote(ALPHA, 25)],
+    })));
+    expect(result.chosen).toEqual({ ...ALPHA, quote: quote(ALPHA, 25) });
+    expect(result.considered).toEqual([{ ...ALPHA, quote: quote(ALPHA, 25), limitsUnknown: [], tieBrokenBy: null }]);
+  });
+
+  it("chooses the cheaper provider of a shared model identity", () => {
+    const cheaper = selectionOf(selectProvider(input({
+      catalog: catalog([sameIdentityEntry(ALPHA), sameIdentityEntry(BETA)]),
+      quotes: [quote(ALPHA, 41), quote(BETA, 40)],
+    })));
+    expect(cheaper.chosen).toEqual({ ...BETA, quote: quote(BETA, 40) });
+    expect(cheaper.considered.map((row) => row.tieBrokenBy)).toEqual([null, null]);
+  });
+
+  it("uses the first differing sourced capability to break an equal quote", () => {
+    const tied = selectionOf(selectProvider(input({
+      catalog: catalog([
+        sameIdentityEntry(ALPHA, { endFrame: measured(true) }),
+        sameIdentityEntry(BETA, { startFrame: measured(true) }),
+      ]),
+      quotes: [quote(ALPHA, 50), quote(BETA, 50)],
+    })));
+    expect(tied.chosen.provider).toBe("beta");
+    expect(tied.considered.map((row) => [row.provider, row.tieBrokenBy])).toEqual([
+      ["alpha", "startFrame"],
+      ["beta", "startFrame"],
+    ]);
+  });
+
+  it("uses the written capability order for every adjacent pair", () => {
+    const expected: readonly ModelCapability[] = [
+      "startFrame", "endFrame", "imageToVideo", "videoEdit", "imageEdit", "imageTo3d", "structuredOutput",
+      "readsVideo", "readsAudio", "readsImages", "referenceImage", "referenceVideo", "nativeAudio",
+      "lipSync", "seedControl", "deterministic",
+    ];
+    expect(CAPABILITY_TIE_ORDER).toEqual(expected);
+    for (let i = 0; i < expected.length - 1; i += 1) {
+      const first = expected[i]!;
+      const second = expected[i + 1]!;
+      const result = selectionOf(selectProvider(input({
+        catalog: catalog([
+          sameIdentityEntry(ALPHA, { [second]: measured(true) }),
+          sameIdentityEntry(BETA, { [first]: measured(true) }),
+        ]),
+        quotes: [quote(ALPHA, 50), quote(BETA, 50)],
+      })));
+      expect(result.chosen.provider).toBe("beta");
+      expect(result.considered.map((row) => row.tieBrokenBy)).toEqual([first, first]);
+    }
+  });
+
+  it("never lets a more capable offer outrank a cheaper quote", () => {
+    const entries = [
+      sameIdentityEntry(ALPHA, { startFrame: measured(true), endFrame: measured(true) }),
+      sameIdentityEntry(BETA, { startFrame: measured(false) }),
+    ];
+    for (const mode of ["cheapest_eligible", "best_quality_eligible", "balanced"] as const) {
+      const result = selectionOf(selectProvider(input({
+        rule: { mode, permitted: CANDIDATES, fallback: true, estimates: false },
+        catalog: catalog(entries),
+        quotes: [quote(ALPHA, 51), quote(BETA, 50)],
+      })));
+      expect(result.chosen.provider).toBe("beta");
+      expect(result.fallbacks.map((choice) => choice.provider)).toEqual(["alpha"]);
+      expect(result.considered.map((row) => row.tieBrokenBy)).toEqual([null, null]);
+    }
+  });
+
+  it("counts only sourced true facts and ignores text-only generation in ties", () => {
+    const unsourced = { value: true } as unknown as Fact<boolean>;
+    const sourced = selectionOf(selectProvider(input({
+      catalog: catalog([
+        sameIdentityEntry(ALPHA, { startFrame: unsourced, endFrame: measured(true) }),
+        sameIdentityEntry(BETA, { startFrame: measured(true) }),
+      ]),
+      quotes: [quote(ALPHA, 50), quote(BETA, 50)],
+    })));
+    expect(sourced.chosen.provider).toBe("beta");
+    expect(sourced.considered.map((row) => row.tieBrokenBy)).toEqual(["startFrame", "startFrame"]);
+
+    const ignored = selectionOf(selectProvider(input({
+      catalog: catalog([
+        sameIdentityEntry(ALPHA, { startFrame: measured(false) }),
+        sameIdentityEntry(BETA, { textToVideo: measured(true), textTo3d: measured(true) }),
+      ]),
+      quotes: [quote(ALPHA, 50), quote(BETA, 50)],
+    })));
+    expect(ignored.chosen.provider).toBe("alpha");
+    expect(ignored.considered.map((row) => row.tieBrokenBy)).toEqual([null, null]);
+  });
+
+  it("retains model, provider and quote ordering when capabilities are equal", () => {
+    const alpha: ModelRef = { provider: "alpha", model: "shared" };
+    const zeta: ModelRef = { provider: "zeta", model: "shared" };
+    const refs = [zeta, alpha];
+    const result = selectionOf(selectProvider(input({
+      candidates: refs,
+      rule: { mode: "cheapest_eligible", permitted: refs, fallback: true, estimates: false },
+      catalog: catalog([sameIdentityEntry(zeta), sameIdentityEntry(alpha)]),
+      credentials: [{ provider: "zeta", state: "active" }, { provider: "alpha", state: "active" }],
+      quotes: [quote(zeta, 50), quote(alpha, 50, { ref: "z-ref" }), quote(alpha, 50, { ref: "a-ref" })],
+    })));
+    expect(result.chosen).toEqual({ ...alpha, quote: quote(alpha, 50, { ref: "a-ref" }) });
+    expect(result.fallbacks.map((choice) => choice.provider)).toEqual(["zeta"]);
+    expect(result.considered.map((row) => row.tieBrokenBy)).toEqual([null, null]);
+  });
+
+  it("excludes an incapable or unquoted offer before comparing prices", () => {
+    const required = { generatorProhibited: false, capabilities: ["startFrame" as const], limits: {}, commercialUse: false };
+    const entries = [
+      sameIdentityEntry(ALPHA, { startFrame: measured(false) }),
+      sameIdentityEntry(BETA, { startFrame: measured(true) }),
+    ];
+    const incapable = selectProvider(input({ catalog: catalog(entries), requirements: required, quotes: [quote(ALPHA, 1), quote(BETA, 20)] }));
+    expect(chosenProvider(incapable)).toBe("beta");
+    expect(exclusionOf(incapable, "alpha")?.code).toBe("capability_missing");
+
+    const unquoted = selectProvider(input({
+      catalog: catalog([sameIdentityEntry(ALPHA, { startFrame: measured(true) }), entries[1]!]),
+      requirements: required,
+      quotes: [quote(BETA, 20)],
+    }));
+    expect(chosenProvider(unquoted)).toBe("beta");
+    expect(exclusionOf(unquoted, "alpha")).toEqual({ step: 7, code: "no_quote", detail: "no usable quote for alpha/image-a (no_quote)" });
+  });
+
+  it("keeps a pinned gate model over an otherwise cheaper model", () => {
+    const result = selectionOf(selectProvider(input({
+      rule: { mode: "pinned", permitted: CANDIDATES, pin: ALPHA, fallback: true, estimates: false },
+      catalog: catalog([sameIdentityEntry(ALPHA), entryFor(BETA)]),
+      quotes: [quote(ALPHA, 50), quote(BETA, 1)],
+    })));
+    expect(result.chosen.provider).toBe("alpha");
+    expect(result.fallbacks).toEqual([]);
+    expect(result.considered.map((row) => row.tieBrokenBy)).toEqual([null, null]);
+  });
+
+  it("pins a model identity and chooses its cheapest eligible provider", () => {
+    const other = { provider: "gamma", model: ALPHA.model };
+    const refs = [ALPHA, BETA, other];
+    const rule = { mode: "pinned" as const, permitted: refs, pin: { identity: "shared-model" }, fallback: true, estimates: false };
+    const result = selectionOf(selectProvider(input({
+      candidates: refs,
+      rule,
+      catalog: catalog([sameIdentityEntry(ALPHA), sameIdentityEntry(BETA), entryFor(other)]),
+      credentials: [{ provider: "alpha", state: "active" }, { provider: "beta", state: "active" }, { provider: "gamma", state: "active" }],
+      quotes: [quote(ALPHA, 50), quote(BETA, 20), quote(other, 1)],
+    })));
+    expect(result.chosen).toEqual({ ...BETA, quote: quote(BETA, 20) });
+    expect(result.considered.map((row) => row.provider)).toEqual(["alpha", "beta"]);
+    expect(result.fallbacks).toEqual([]);
+    expect(result.fallbackEnabled).toBe(false);
+  });
+
+  it("identity pins exclude incapable providers before comparing quotes", () => {
+    const result = selectProvider(input({
+      rule: { mode: "pinned", permitted: CANDIDATES, pin: { identity: "shared-model" }, fallback: false, estimates: false },
+      requirements: { generatorProhibited: false, capabilities: ["readsVideo"], limits: {}, commercialUse: false },
+      catalog: catalog([
+        sameIdentityEntry(ALPHA, { readsVideo: measured(false) }),
+        sameIdentityEntry(BETA, { readsVideo: measured(true) }),
+      ]),
+      quotes: [quote(ALPHA, 1), quote(BETA, 20)],
+    }));
+    expect(chosenProvider(result)).toBe("beta");
+    expect(exclusionOf(result, "alpha")?.code).toBe("capability_missing");
+  });
+
+  it("identity pins use the same capability order on tied bounded quotes", () => {
+    const result = selectionOf(selectProvider(input({
+      rule: { mode: "pinned", permitted: CANDIDATES, pin: { identity: "shared-model" }, fallback: false, estimates: false },
+      catalog: catalog([
+        sameIdentityEntry(ALPHA, { endFrame: measured(true) }),
+        sameIdentityEntry(BETA, { startFrame: measured(true) }),
+      ]),
+      quotes: [quote(ALPHA, 20), quote(BETA, 20)],
+    })));
+    expect(result.chosen.provider).toBe("beta");
+    expect(result.considered.map((row) => row.tieBrokenBy)).toEqual(["startFrame", "startFrame"]);
+  });
+
+  it("identity pins hold when their identity has no eligible member", () => {
+    const rule = { mode: "pinned" as const, permitted: CANDIDATES, pin: { identity: "shared-model" }, fallback: false, estimates: false };
+    const absent = selectProvider(input({ rule, catalog: catalog([entryFor(ALPHA), entryFor(BETA)]) }));
+    expect(absent).toEqual({ status: "held", reason: "route_unavailable", considered: [] });
+
+    const incapable = selectProvider(input({
+      rule,
+      catalog: catalog([sameIdentityEntry(ALPHA, { readsVideo: measured(false) })]),
+      candidates: [ALPHA],
+      requirements: { generatorProhibited: false, capabilities: ["readsVideo"], limits: {}, commercialUse: false },
+      quotes: [quote(ALPHA, 1)],
+    }));
+    expect(incapable.status).toBe("held");
+    if (incapable.status !== "held") throw new Error("expected an identity hold");
+    expect(incapable.reason).toBe("route_unavailable");
+    expect(incapable.considered[0]?.excluded?.code).toBe("capability_missing");
+
+    const unquoted = selectProvider(input({ rule, catalog: catalog([sameIdentityEntry(ALPHA)]), candidates: [ALPHA], quotes: [] }));
+    expect(unquoted.status).toBe("held");
+    if (unquoted.status !== "held") throw new Error("expected an identity hold");
+    expect(unquoted.reason).toBe("quote_unavailable");
+    expect(unquoted.considered[0]?.excluded?.code).toBe("no_quote");
+    expect(selectProvider(input({ rule: { ...rule, pin: { identity: "" } } })).status).toBe("refused");
+  });
+
+  it("identity pins honor the same estimate setting as provider and model pins", () => {
+    const rule = { mode: "pinned" as const, permitted: CANDIDATES, pin: { identity: "shared-model" }, fallback: false, estimates: false };
+    const request = input({
+      rule,
+      catalog: catalog([sameIdentityEntry(ALPHA), sameIdentityEntry(BETA)]),
+      quotes: [quote(ALPHA, 1, { source: "provider_estimate" }), quote(BETA, 20)],
+    });
+    const bounded = selectProvider(request);
+    expect(chosenProvider(bounded)).toBe("beta");
+    expect(exclusionOf(bounded, "alpha")?.code).toBe("estimate_not_allowed");
+    const optedIn = selectProvider({ ...request, rule: { ...rule, estimates: true } });
+    expect(chosenProvider(optedIn)).toBe("alpha");
+  });
+
+  it("keeps the result unchanged when catalog offers are reordered", () => {
+    const entries = [
+      sameIdentityEntry(ALPHA, { endFrame: measured(true) }),
+      sameIdentityEntry(BETA, { startFrame: measured(true) }),
+    ];
+    const request = input({ catalog: catalog(entries), quotes: [quote(ALPHA, 50), quote(BETA, 50)] });
+    const forward = selectProvider(request);
+    const reversed = selectProvider({ ...request, candidates: [...CANDIDATES].reverse(), catalog: catalog([...entries].reverse()), quotes: [...request.quotes].reverse() });
+    expect(forward).toEqual(reversed);
+    expect(chosenProvider(forward)).toBe("beta");
   });
 });

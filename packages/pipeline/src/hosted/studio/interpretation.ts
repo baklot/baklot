@@ -667,7 +667,7 @@ async function interpretChange(resolved: Resolved, input: InterpretInput): Promi
  const noQuote = unpriced.considered.filter((row) => row.excluded?.step === 7 && row.excluded.code === "no_quote").map((row) => ({ provider: row.provider, model: row.model }));
  // A pinned rule chooses its pin alone, so only the pin is counted: a cheaper model's count could skip the pin's (L77).
  const pin = planned.draft.input.rule.pin;
- const eligible = planned.draft.input.rule.mode === "pinned" && pin !== undefined ? noQuote.filter((row) => row.provider === pin.provider && row.model === pin.model) : noQuote;
+ const eligible = planned.draft.input.rule.mode === "pinned" && pin !== undefined && !("identity" in pin) ? noQuote.filter((row) => row.provider === pin.provider && row.model === pin.model) : noQuote;
 
  const expectedRevision = production.revision;
  const authorizeUnchanged = async (): Promise<void> => {
