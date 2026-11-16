@@ -168,6 +168,45 @@ describe("rights ledger", () => {
   expect(studioRightsCover([shot], { ...ask, scope: "shot", scopeId: "SH01" })).toEqual({ covered: true, grant: shot });
  });
 
+ test("a recorded shot use cannot cover a request for a different shot", async () => {
+  const db = await fixture();
+  const shot = grant({ useId: "shot_grant", scope: "shot", scopeId: "SH01" });
+  await recordStudioRights(db, accountId, production, shot);
+  await recordStudioRights(db, accountId, production, use({ useId: "shot_use", cites: "shot_grant" }));
+  const records = await listStudioRights(db, accountId, [own, series, production]);
+  const request: StudioRightsUse = { kind: "likeness", subject: "Presenter", at: "2026-11-16T12:00:00Z", scope: "shot", scopeId: "SH02" };
+  expect(studioRightsCover(records, request)).toEqual({ covered: false, reason: "rights_missing" });
+  expect(studioRightsCover(records, { ...request, scopeId: "SH01" })).toEqual({ covered: true, grant: shot });
+ });
+
+ test("a recorded cue use cannot cover a request for a different cue", async () => {
+  const db = await fixture();
+  const cue = grant({ useId: "cue_grant", scope: "cue", scopeId: "C01" });
+  await recordStudioRights(db, accountId, production, cue);
+  await recordStudioRights(db, accountId, production, use({ useId: "cue_use", cites: "cue_grant", scope: "cue", scopeId: "C01" }));
+  const records = await listStudioRights(db, accountId, [own, series, production]);
+  const request: StudioRightsUse = { kind: "likeness", subject: "Presenter", at: "2026-11-16T12:00:00Z", scope: "cue", scopeId: "C02" };
+  expect(studioRightsCover(records, request)).toEqual({ covered: false, reason: "rights_missing" });
+  expect(studioRightsCover(records, { ...request, scopeId: "C01" })).toEqual({ covered: true, grant: cue });
+ });
+
+ for (const [restriction, terms] of [
+  ["commercial use", { commercialUse: "allowed", territory: "US", expires: "2026-12-01" }],
+  ["territory", { commercialUse: "prohibited", territory: "CA", expires: "2026-12-01" }],
+  ["expiry", { commercialUse: "prohibited", territory: "US", expires: "2027-02-01" }],
+ ] as const) {
+  test(`a recorded use cannot widen its grant's ${restriction}`, async () => {
+   const db = await fixture();
+   const limited = grant({ terms: { commercialUse: "prohibited", territory: "US", expires: "2027-01-01" } });
+   await recordStudioRights(db, accountId, own, limited);
+   await recordStudioRights(db, accountId, production, use({ terms: limited.terms }));
+   const records = await listStudioRights(db, accountId, [own, series, production]);
+   const request: StudioRightsUse = { kind: "likeness", subject: "Presenter", at: "2026-11-16T12:00:00Z", terms };
+   expect(studioRightsCover(records, request)).toEqual({ covered: false, reason: "rights_missing" });
+   expect(studioRightsCover(records, { ...request, terms: limited.terms })).toEqual({ covered: true, grant: limited });
+  });
+ }
+
  test("a production use cites one active matching grant from its own inherited layers", async () => {
   const db = await fixture();
   await recordStudioRights(db, accountId, own, grant());

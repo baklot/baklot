@@ -138,7 +138,6 @@ export function studioRightsCover(records: readonly RightsRecord[], use: StudioR
   if (withdrawn) return withdrawn;
   const missing = checks.find((check) => !check.covered);
   if (missing) return missing;
-  return checks[0]!;
  }
  return matchingGrant(records, use);
 }
