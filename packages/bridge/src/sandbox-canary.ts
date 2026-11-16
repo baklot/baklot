@@ -15,6 +15,7 @@ import {
   deployedLauncherRefusal,
   exposureFileSession,
   exposureNetworkSession,
+  requireSandboxDeleted,
   sandboxChildEnv,
   type SandboxProfile,
   type SandboxSession,
@@ -62,6 +63,16 @@ function runHost(command: string, args: readonly string[], input?: Buffer): Spaw
     env: { PATH: "/usr/bin:/bin:/usr/local/bin" },
   });
 }
+export function probeMissingSandbox(
+  runLauncher: (command: string, args: readonly string[]) => SpawnSyncReturns<Buffer> = runHost,
+  report: (message: string) => void = console.log,
+): void {
+  const name = `backlot-missing-${randomBytes(12).toString("hex")}`;
+  const result = runLauncher(SANDBOX_LAUNCHER, ["delete", "--force", name]);
+  const outcome = requireSandboxDeleted(name, { code: result.status, signal: result.signal, stderr: result.stderr, ...(result.error ? { error: result.error } : {}) }, "delete nonexistent sandbox");
+  report(`delete nonexistent sandbox: ${outcome} (code=${result.status})`);
+}
+
 
 function requireSuccess(result: { status: number | null; signal?: NodeJS.Signals | null; error?: Error; stderr: Buffer | null }, name: string): void {
   if (result.error || !launcherSucceeded(result.status, result.signal ?? null)) {
@@ -271,8 +282,7 @@ export async function proveSandboxConfinement(profile: SandboxProfile): Promise<
   if (serviceSession.start.args.includes("--allow-egress") || serviceSession.start.args.includes("--mount")) {
     throw new Error("Service launch would lift confinement");
   }
-  const missingDelete = runHost(SANDBOX_LAUNCHER, ["delete", "--force", `backlot-missing-${randomBytes(12).toString("hex")}`]);
-  requireSuccess(missingDelete, "delete nonexistent sandbox");
+  probeMissingSandbox();
 
   // Each sandbox gets a private /tmp, even with the default parent rootfs.
   const dir = mkdtempSync("/backlot-canary-sentinels/sentinel-");
