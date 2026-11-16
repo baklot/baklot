@@ -1,0 +1,7 @@
+{
+  "schemaVersion": 1, "id": "rm_64bb5133a55b09ead971595739a1b266cde6e2d9",
+  "productionId": "studio-example", "stageId": "animatic", "version": 2,
+  "sourceDigest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+  "profile": "review-h264-v1", "requestedAt": "2026-11-15T12:00:00Z",
+  "requestedBy": { "kind": "person", "accountId": "acct_example" }
+}
