@@ -13,6 +13,7 @@ import { createKieWireFake } from "../../../providers/test/wire-fakes/kie.ts";
 import { BudgetRepository, accountBudgetPath, productionBudgetPath, reservationPath, stationBudgetPath, type Budget, type Reservation } from "../../src/hosted/budget-state.ts";
 import { hostedCredentialDocumentId } from "../../src/hosted/credential-identity.ts";
 import { emptyActionOperationIndex, hostedActionOperationIndexPath, prepareOperationIndexAppend, readActionOperationIndexInTransaction, type ActionOperationIndex, type IndexedOperationState } from "../../src/hosted/operation-index.ts";
+import { appendOperationLedgerEntry } from "../../src/hosted/operation-ledger.ts";
 import { hostedOperationId, hostedOperationPath, OperationRepository, type ProviderOperation } from "../../src/hosted/operation-state.ts";
 import { captureProviderPollEvidence } from "../../src/hosted/provider-poll-evidence.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
@@ -217,9 +218,14 @@ async function admit(db: MemoryStateDatabase, budget: BudgetRepository, operatio
  await db.transaction(async (tx) => {
   const head = await readActionOperationIndexInTransaction(tx, ACCOUNT, PRODUCTION, operation.parentActionId);
   const append = await prepareOperationIndexAppend(tx, ACCOUNT, head, operation.id);
+  const ledger = await appendOperationLedgerEntry(tx, ACCOUNT, PRODUCTION, {
+   operationId: operation.id, actionId: operation.parentActionId,
+   operationClass: stationId === STILLS ? "shot-still" : "shot-video", stationId, createdAtMs: operation.createdAtMs!,
+  });
   await budget.reserveInTransaction(tx, PRODUCTION, operation.id, operation.maximumMicros, { stationId });
   tx.create(hostedOperationPath(ACCOUNT, operation.id), { ...operation, indexOrdinal: append.ordinal });
   append.commit();
+  ledger.commit();
  });
  await db.transaction(async (tx) => {
   const head = await readActionOperationIndexInTransaction(tx, ACCOUNT, PRODUCTION, operation.parentActionId);
@@ -332,7 +338,7 @@ describe("E12: the read models behind the provider surfaces", () => {
   const byId = new Map(rows.map((row) => [row.operationId, row]));
 
   expect(byId.get(still.id)).toMatchObject({ shotId: "SH02", artifact: "shot-still", endpointId: "fal.flux", state: "result_ready", quoteSource: "attested", maximumMicros: 50_000, settledMicros: null, basis: "pending", hold: null });
-  expect(byId.get(atlas.id)).toMatchObject({ shotId: "SH02", artifact: "take", endpointId: "atlas.video", state: "settled", quoteSource: "provider_quote", maximumMicros: 530_000, settledMicros: 476_000, basis: "metered_list_price", overrun: false, hold: null });
+  expect(byId.get(atlas.id)).toMatchObject({ shotId: "SH02", artifact: "take", endpointId: "atlas.video", state: "settled", quoteSource: "provider_quote", maximumMicros: 530_000, settledMicros: 476_000, basis: "provisional", overrun: false, hold: null });
   expect(byId.get(oxen.id)).toMatchObject({ shotId: "SH03", endpointId: "oxen.video", state: "result_ready", quoteSource: "attested", maximumMicros: 900_000, settledMicros: null, basis: "pending", hold: null });
  });
 
@@ -414,6 +420,24 @@ describe("E12: the read models behind the provider surfaces", () => {
   expect(preview.excluded.length).toBeGreaterThan(0);
   expect(preview.excluded.every((row) => row.step < 7)).toBe(true);
   expect(preview.budgets.account.breached).toBe(false);
+ });
+
+ test("an unset stage budget is null in both the admission preview and shot routing", async () => {
+  const w = await world();
+  const options = { clock, release: w.seeded.release, pricing: PRICING };
+  const withLimit = await views.studioAdmissionPreview(w.db, ADDRESS, "SH02", "shot-video", options);
+  if (withLimit.status !== "previewed") throw new Error("preview held");
+  expect(withLimit.budgets.station).not.toBeNull();
+  await w.db.transaction(async (tx) => { tx.delete(stationBudgetPath(ACCOUNT, PRODUCTION, TAKES)); });
+  const withoutLimit = await views.studioAdmissionPreview(w.db, ADDRESS, "SH02", "shot-video", options);
+  if (withoutLimit.status !== "previewed") throw new Error("preview held");
+  expect(withoutLimit.budgets.station).toBeNull();
+  expect(withoutLimit.budgets.account).toEqual(withLimit.budgets.account);
+  expect(withoutLimit.budgets.production).toEqual(withLimit.budgets.production);
+  const routing = await views.studioShotRouting(w.db, ADDRESS, "SH02", options);
+  const take = routing.previews?.["shot-video"];
+  if (take?.status !== "previewed") throw new Error("routing preview held");
+  expect(take.budgets.station).toBeNull();
  });
 
  test("the surface table maps every mock surface to an exported view, and Evidence and Comparison wait", () => {

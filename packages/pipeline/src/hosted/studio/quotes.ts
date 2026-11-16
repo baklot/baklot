@@ -13,9 +13,9 @@ import { STUDIO_QUOTE_READS, studioRouteFor } from "../../../../core/src/provide
 import { operationInputDigest, type OperationTransport } from "../operation-state.ts";
 import { hostedAccountKey, hostedActionPath, StateConflict, type Action, type Json, type Lease, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { TariffRepository, tariffDigest } from "../tariff-state.ts";
-import { STUDIO_GENERATE_ACTION_KIND } from "./kind.ts";
+import { STUDIO_GENERATE_ACTION_KIND, STUDIO_MEDIA_ACTION_FORMAT, STUDIO_MEDIA_ACTION_KIND } from "./kind.ts";
 import { assertStudioLease, type StudioAddress } from "./controller-core.ts";
-import { studioDigest, type StudioGenerateActionPayload, type StudioPricing } from "./contract.ts";
+import { studioDigest, type StudioGenerateActionPayload, type StudioMediaActionPayload, type StudioPricing } from "./contract.ts";
 
 /** The record format of a provider quote's evidence (section 4). */
 export const STUDIO_QUOTE_EVIDENCE_FORMAT = "studio-quote-evidence-v1" as const;
@@ -159,7 +159,7 @@ export interface StudioQuoteReadOptions {
 
 /**
  * The authorization of one quote read (L48): the claim is held (the action runs under exactly this lease and is not
- * expiring), the action is a studio generation for this operation class, and the destination is exactly the one the
+ * expiring), the action is a studio generation or media job for this operation class, and the destination is exactly the one the
  * provider's quote read names. Called before the read, outside any transaction, so a refusal sends nothing.
  */
 export async function authorizeStudioQuoteRead(
@@ -174,9 +174,10 @@ export async function authorizeStudioQuoteRead(
  const clock = options.clock ?? Date.now;
  const action = await db.get<Action>(hostedActionPath(address.accountId, claim.actionId));
  assertStudioLease(action, claim, address.productionId, clock(), options.maxClockSkewMs ?? 0);
- if (action.kind !== STUDIO_GENERATE_ACTION_KIND) throw new StateConflict("quote read is not for a studio generation");
- // The payload's operation class is the only field read here. Its shape was validated when the action was queued.
- const payload = action.payload as unknown as StudioGenerateActionPayload;
+ if (action.kind !== STUDIO_GENERATE_ACTION_KIND && action.kind !== STUDIO_MEDIA_ACTION_KIND) throw new StateConflict("quote read is not for a studio generation or media job");
+ // The action's class was validated on enqueue. Media jobs also carry their own format marker.
+ const payload = action.payload as unknown as StudioGenerateActionPayload | StudioMediaActionPayload | null;
+ if (payload === null || typeof payload !== "object" || (action.kind === STUDIO_MEDIA_ACTION_KIND && payload.format !== STUDIO_MEDIA_ACTION_FORMAT)) throw new StateConflict("quote read has an invalid action payload");
  if (payload.operationClass !== operationClass) throw new StateConflict("quote read is not for this operation class");
  const read = STUDIO_QUOTE_READS[provider];
  if (read === undefined || studioRouteFor(provider, operationClass) === null) throw new StateConflict(`${provider} has no quote read for ${operationClass}`);

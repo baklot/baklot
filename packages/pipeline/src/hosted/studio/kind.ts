@@ -21,6 +21,9 @@ export const STUDIO_GATE_ACTION_FORMAT = "studio-gate-action-v1";
 export const STUDIO_GENERATE_ACTION_KIND = "studio.generate";
 /** `payload.format` of a studio generation action. */
 export const STUDIO_GENERATE_ACTION_FORMAT = "studio-generate-action-v1";
+/** `kind` and `payload.format` of a studio media action. */
+export const STUDIO_MEDIA_ACTION_KIND = "studio.media";
+export const STUDIO_MEDIA_ACTION_FORMAT = "studio-media-action-v1";
 /** `kind` of a studio interpretation action: one hosted change interpretation, one operation (L78). */
 export const STUDIO_INTERPRET_ACTION_KIND = "studio.interpret";
 /** `payload.format` of a studio interpretation action. */

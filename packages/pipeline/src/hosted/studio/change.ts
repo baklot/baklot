@@ -79,8 +79,8 @@ export type RequestStudioChangeInput = {
  readonly text: string;
 };
 
-/** A proposal is recorded, even when a server validation refused it; a held interpretation writes nothing (L80). */
-export type RequestStudioChangeResult = { readonly kind: "proposal"; readonly proposalId: string } | { readonly kind: "held"; readonly reason: SpendHoldReason; readonly detail: string };
+/** A proposal is recorded even when validation refuses it. A hold creates no proposal but may follow a paid attempt whose operation ids it carries. */
+export type RequestStudioChangeResult = { readonly kind: "proposal"; readonly proposalId: string } | { readonly kind: "held"; readonly reason: SpendHoldReason | "catalog_changed"; readonly detail: string; readonly operationIds?: readonly string[] };
 
 export type DecideStudioProposalInput = {
  readonly person: StudioPerson;
@@ -589,12 +589,12 @@ export async function requestStudioChange(rt: StudioRuntime, address: StudioAddr
  const operationIds: string[] = [];
 
  const first = await ask();
- if (first.kind === "held") return { kind: "held", reason: first.reason, detail: first.detail };
+ if (first.kind === "held") return { kind: "held", reason: first.reason, detail: first.detail, ...(first.operationIds === undefined ? {} : { operationIds: first.operationIds }) };
  operationIds.push(...first.operationIds);
  let proposal = fillProposal(first.proposal, { requestId, target: requestTarget, contextDigest: context.digest });
  if (proposal === null) {
   const second = await ask();
-  if (second.kind === "held") return { kind: "held", reason: second.reason, detail: second.detail };
+  if (second.kind === "held") return { kind: "held", reason: second.reason, detail: second.detail, ...((operationIds.length === 0 && second.operationIds === undefined) ? {} : { operationIds: [...operationIds, ...(second.operationIds ?? [])] }) };
   operationIds.push(...second.operationIds);
   proposal = fillProposal(second.proposal, { requestId, target: requestTarget, contextDigest: context.digest });
  }

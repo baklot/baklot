@@ -12,6 +12,8 @@
  */
 import { createHash } from "node:crypto";
 import { hostedCredentialDocumentId } from "../credential-identity.ts";
+import { reservationPath, type Reservation } from "../budget-state.ts";
+import { ledgerAmounts } from "../operation-ledger.ts";
 import { hostedActionId } from "../controller.ts";
 import { hostedAccountKey, hostedActionPath, ProductionRepository, StateConflict, type Action, type Json, type Lease, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { currentHostedOperationId, emptyActionOperationIndex, hostedActionOperationIndexPath, hostedOperationPath, OperationRepository, operationInputDigest, operationTransportDigest, type DispatchPermit, type OperationAuthority, type OperationTransport, type ProviderOperation, type TrustedQuote } from "../operation-state.ts";
@@ -22,13 +24,14 @@ import type { ModelRef, SpendHoldReason } from "../../../../core/src/provider-vo
 import { routingArtifactId } from "../../../../core/src/routing-record.ts";
 import { validateChangeProposal, type ChangeRequest } from "../../../../core/src/studio/change-proposal.ts";
 import { withHostedExecution, withHostedSpendAuthority } from "../../../../core/src/spend-authority.ts";
-import { capIn, loadStudioAdmissionFacts, selectionDraftOver, storedRoutingOf, type StudioAdmissionFacts, type StudioSelectionDraft } from "./admission.ts";
+import { capIn, loadStudioAdmissionFacts, selectionDraftOver, storedRoutingOf, StudioCatalogChanged, type StudioAdmissionFacts, type StudioSelectionDraft } from "./admission.ts";
 import { readStudioArtifact } from "./artifact-store.ts";
 import { asJson, assertStudioLease, studioProduction, type StudioAddress } from "./controller-core.ts";
 import { studioDigest, type StudioChangeContext, type StudioChangeInterpreter, type StudioInterpretation } from "./contract.ts";
 import { INTERPRETATION_CLASS } from "./interpretation-availability.ts";
 import { quoteInterpretationCandidates, rateGeminiInterpretationReceipt, rateOpenAIInterpretationReceipt, type InterpretationFacts, type InterpretationUsageEvidence } from "./interpretation-pricing.ts";
 import { STUDIO_INTERPRET_ACTION_FORMAT, STUDIO_INTERPRET_ACTION_KIND } from "./kind.ts";
+import { studioMoney } from "./stage-view.ts";
 
 /** The context limit the interpreter accepts (L77, D-L58): a context over it is refused before any count. */
 export const INTERPRETATION_CONTEXT_LIMIT_BYTES = 65_536;
@@ -230,7 +233,7 @@ interface Identity {
 type AnswerCheck = { readonly ok: true; readonly proposal: Record<string, unknown> } | { readonly ok: false; readonly detail: string };
 
 type AttemptRun =
- | { readonly kind: "held"; readonly reason: SpendHoldReason; readonly detail: string }
+ | { readonly kind: "held"; readonly reason: SpendHoldReason | "catalog_changed"; readonly detail: string }
  | { readonly kind: "refused"; readonly operationId: string; readonly detail: string }
  | { readonly kind: "answered"; readonly operationId: string; readonly settled: boolean; readonly answer: AnswerCheck };
 
@@ -461,7 +464,7 @@ function authorityOf(resolved: Resolved, ctx: Ctx, priced: Priced): OperationAut
   if (record === null || record.schema !== 1 || record.state !== "active" || record.revision !== priced.credentialRevision) throw new StateConflict("provider credential unavailable or changed");
   const cap = await capIn(tx, accountId, INTERPRETATION_CLASS);
   if (cap.kind !== "set" || cap.maxOperationMicroUsd < priced.quote.maximumMicros) throw new StateConflict("operation cap unavailable or changed");
-  if (resolved.catalog().revision !== ctx.frame.facts.catalog.revision) throw new StateConflict("provider catalog changed after the admission");
+  if (resolved.catalog().revision !== ctx.frame.facts.catalog.revision) throw new StudioCatalogChanged();
  }
  return {
   prepare: async () => priced,
@@ -599,6 +602,7 @@ async function runAttempt(resolved: Resolved, ctx: Ctx, priced: Priced): Promise
   if (begun.disposition !== "send") return { kind: "held", reason: "spend_refused", detail: `the step already holds an operation in state ${begun.operation.state}` };
   operation = begun.operation;
  } catch (error) {
+  if (error instanceof StudioCatalogChanged) return { kind: "held", reason: "catalog_changed", detail: "The price list changed before this was sent. Nothing was sent or spent. Ask again to see the new price." };
   if (error instanceof StateConflict) return { kind: "held", reason: "spend_refused", detail: `the reservation was refused: ${error.message}` };
   throw error;
  }
@@ -622,13 +626,15 @@ async function runAttempt(resolved: Resolved, ctx: Ctx, priced: Priced): Promise
  } catch (error) {
   const current = await operations.getOperation(operation.id);
   if (current === null || current.state !== "reserved") throw error;
-  await operations.cancelReservedOperation(operation.id);
+  await operations.cancelReservedOperation(operation.id, error instanceof StudioCatalogChanged ? { reason: "catalog_changed" } : {});
+  if (error instanceof StudioCatalogChanged) return { kind: "held", reason: "catalog_changed", detail: "The price list changed before this was sent. Nothing was sent or spent. Ask again to see the new price." };
   return { kind: "held", reason: "spend_refused", detail: `the dispatch was not issued: ${messageOf(error)}` };
  }
  try {
   await operations.consumeDispatch({ permit, productionId, expectedRevision, lease, transport: priced.call.transport });
  } catch (error) {
-  await operations.cancelReservedOperation(operation.id, { unconsumedDispatch: true });
+  await operations.cancelReservedOperation(operation.id, { unconsumedDispatch: true, ...(error instanceof StudioCatalogChanged ? { reason: "catalog_changed" as const } : {}) });
+  if (error instanceof StudioCatalogChanged) return { kind: "held", reason: "catalog_changed", detail: "The price list changed before this was sent. Nothing was sent or spent. Ask again to see the new price." };
   return { kind: "held", reason: "spend_refused", detail: `the dispatch permit was not consumed: ${messageOf(error)}` };
  }
 
@@ -762,8 +768,24 @@ async function interpretChange(resolved: Resolved, input: InterpretInput): Promi
   for (let attempt = 1; ; attempt += 1) {
    const run = await runAttempt(resolved, ctx, priced);
    if (run.kind === "held") {
-    await finishAction(resolved, ctx, "succeeded", asJson({ outcome: "held", reason: run.reason }));
-    return { kind: "held", reason: run.reason, detail: run.detail };
+    let detail = run.detail;
+    if (run.reason === "catalog_changed" && operationIds.length > 0) {
+     let spent = 0;
+     let provisional = false;
+     for (const id of operationIds) {
+      const reservation = await db.get<Reservation>(reservationPath(accountId, id));
+      if (reservation === null) throw new StateConflict("the earlier interpretation's accounting is unavailable");
+      const amounts = ledgerAmounts(reservation);
+      if (amounts.reservedMicros !== 0) throw new StateConflict("the earlier interpretation's cost is unsettled");
+      spent += amounts.spentMicros;
+      if (!Number.isSafeInteger(spent)) throw new StateConflict("interpretation cost overflow");
+      provisional ||= reservation.accounting?.basis === "metered_list_price";
+     }
+     detail = `The price list changed before this was sent. Earlier work cost ${studioMoney(spent)}${provisional ? ", from the listed rate" : ""}. Ask again to see the new price.`;
+    }
+    const earlier = operationIds.length === 0 ? {} : { operationIds: [...operationIds] };
+    await finishAction(resolved, ctx, "succeeded", asJson({ outcome: "held", reason: run.reason, ...earlier }));
+    return { kind: "held", reason: run.reason, detail, ...earlier };
    }
    operationIds.push(run.operationId);
    if (run.kind === "refused") {
