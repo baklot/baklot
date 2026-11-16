@@ -69,7 +69,18 @@ export function probeMissingSandbox(
 ): void {
   const name = `backlot-missing-${randomBytes(12).toString("hex")}`;
   const result = runLauncher(SANDBOX_LAUNCHER, ["delete", "--force", name]);
-  const outcome = requireSandboxDeleted(name, { code: result.status, signal: result.signal, stderr: result.stderr, ...(result.error ? { error: result.error } : {}) }, "delete nonexistent sandbox");
+  let outcome: "deleted" | "already absent";
+  try {
+    outcome = requireSandboxDeleted(name, { code: result.status, signal: result.signal, stderr: result.stderr, ...(result.error ? { error: result.error } : {}) }, "delete nonexistent sandbox");
+  } catch {
+    // This invocation supplies only a random sandbox name and PATH, never user data or credentials.
+    // Launcher output can contain that name and platform diagnostics.
+    const escaped = (output: Buffer | null) => {
+      const text = output?.toString("utf8") ?? "";
+      return JSON.stringify(text.slice(0, 1024)) + (text.length > 1024 ? "[truncated]" : "");
+    };
+    throw new Error(`delete nonexistent sandbox failed: name=${name} code=${result.status} signal=${result.signal ?? "none"} error=${result.error ? result.error.name : "none"} stdout=${escaped(result.stdout)} stderr=${escaped(result.stderr)}`);
+  }
   report(`delete nonexistent sandbox: ${outcome} (code=${result.status})`);
 }
 
