@@ -219,9 +219,9 @@ export async function studioAcceptProposal(rt: StudioRuntime, address: StudioAdd
  if (input.person.kind !== "person" || input.person.accountId !== address.accountId) return acceptStudioProposal(rt, address, input);
  const record = await loadStudioProposal(rt.db, address, input.proposalId);
  const target = record?.request.target;
- const base = target === undefined ? null : await readStudioArtifact(rt.db, { ...address, artifactId: target.artifactId, revision: target.baseRevision });
  const recordedStage = creativeStationSchema.safeParse(record?.context.items.find((item) => item.kind === "station-scope")?.id);
- const stageId = (base === null ? null : changeScopeOf(base.revision.type)?.stageId) ?? (recordedStage.success ? recordedStage.data : null);
+ const base = recordedStage.success || target === undefined ? null : await readStudioArtifact(rt.db, { ...address, artifactId: target.artifactId, revision: target.baseRevision });
+ const stageId = recordedStage.success ? recordedStage.data : (base === null ? null : changeScopeOf(base.revision.type)?.stageId ?? null);
  const accepted = await acceptStudioProposal(rt, address, input);
  await afterStudioAct(rt, address, target !== undefined && stageId !== null
   ? { kind: "version", stageId, artifactId: target.artifactId, revision: accepted.revision }

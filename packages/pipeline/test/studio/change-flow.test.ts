@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { StudioChangeRefused, requestStudioChange, studioProposalPreview } from "../../src/hosted/studio/change.ts";
 import { createStudioProduction, studioAcceptProposal, studioProposalView } from "../../src/hosted/studio/front-door.ts";
-import { studioProposalDecisionPath, studioProposalPath, type StudioChangeInterpreter, type StudioInterpretation } from "../../src/hosted/studio/contract.ts";
+import { studioArtifactRevisionPath, studioProposalDecisionPath, studioProposalPath, type StudioChangeInterpreter, type StudioInterpretation } from "../../src/hosted/studio/contract.ts";
 import { StudioInterpretationRefused } from "../../src/hosted/studio/interpretation.ts";
 import { hostedOperationPath } from "../../src/hosted/operation-state.ts";
 import type { Json, StateDatabase, StateTransaction } from "../../src/hosted/production-state.ts";
@@ -100,6 +100,42 @@ test("accepting an alternate script id uses its type's stage and still advances 
   expect(acts).toEqual([{ kind: "version", stageId: "pages", artifactId: "script-alt", revision: 2 }]);
   committed = false;
   expect(await studioAcceptProposal(acceptanceRuntime, ADDRESS, { person: OWNER, proposalId: request.proposalId })).toEqual({ revision: 2 });
+  expect(acts).toEqual([
+   { kind: "version", stageId: "pages", artifactId: "script-alt", revision: 2 },
+   { kind: "version", stageId: "pages", artifactId: "script-alt", revision: 2 },
+  ]);
+ } finally {
+  steps.pop();
+ }
+});
+
+test("replaying an accepted change uses its recorded stage when the historical base cannot be read", async () => {
+ const db = await startedProduction();
+ await writeStudioArtifact(db, { ...ADDRESS, artifactId: "script-alt", type: "script", baseRevision: null, content: STARTER_SCRIPT, author: OWNER, origin: "human_edit", summary: "Alternate script" }, { clock });
+ const rt = runtimeOver(db, scriptedInterpreter(() => literalReplace(TEXT, STARTER_SCRIPT)));
+ const request = await requestStudioChange(rt, ADDRESS, { ...REQUEST, artifactId: "script-alt" });
+ if (request.kind !== "proposal") throw new Error("expected a proposal");
+ const acts: StudioAct[] = [];
+ const steps = STUDIO_AFTER_ACT_STEPS as unknown as Array<(typeof STUDIO_AFTER_ACT_STEPS)[number]>;
+ steps.push({ name: "agent", run: async (_rt, _address, act) => { acts.push(act); } });
+ try {
+  const first = await studioAcceptProposal(rt, ADDRESS, { person: OWNER, proposalId: request.proposalId });
+  expect(first).toEqual({ revision: 2 });
+  const basePath = studioArtifactRevisionPath(ACCOUNT, PRODUCTION, "script-alt", 1);
+  let baseReads = 0;
+  const unreadable: StateDatabase = {
+   get: <T>(path: string) => {
+    if (path === basePath) {
+     baseReads++;
+     throw new Error("artifact revision record missing");
+    }
+    return db.get<T>(path);
+   },
+   listActions: db.listActions.bind(db),
+   transaction: db.transaction.bind(db),
+  };
+  expect(await studioAcceptProposal({ ...rt, db: unreadable }, ADDRESS, { person: OWNER, proposalId: request.proposalId })).toEqual(first);
+  expect(baseReads).toBe(0);
   expect(acts).toEqual([
    { kind: "version", stageId: "pages", artifactId: "script-alt", revision: 2 },
    { kind: "version", stageId: "pages", artifactId: "script-alt", revision: 2 },
