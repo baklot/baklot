@@ -10,9 +10,9 @@ import { OPERATION_CLASS_IDS, type OperationClass } from "./operation-classes.ts
  * start-frame fact is not eligible for a generated shot, whose video must start from its approved still.
  */
 
-export const BACKLOT_PROVIDER_CATALOG_ENTRY_SCHEMA_SHA256 = "3b3e53e18664599a5f7bf4a9ddb36ac57dcc00e2e4f054e0b8b1c89049399fdd";
+export const BACKLOT_PROVIDER_CATALOG_ENTRY_SCHEMA_SHA256 = "1cf52f109c0dd8f07ea75428cf90a87bfa130a77209b5a1da27d7dcb31deb5ae";
 
-/** The ten capability names, in schema order (the modelCapability enum of common.schema.json). */
+/** The capability names, in schema order (the modelCapability enum of common.schema.json). */
 export const MODEL_CAPABILITIES = [
   "startFrame",
   "endFrame",
@@ -24,6 +24,14 @@ export const MODEL_CAPABILITIES = [
   "deterministic",
   "textToVideo",
   "imageToVideo",
+  "imageEdit",
+  "videoEdit",
+  "imageTo3d",
+  "textTo3d",
+  "readsImages",
+  "readsVideo",
+  "readsAudio",
+  "structuredOutput",
 ] as const;
 export type ModelCapability = (typeof MODEL_CAPABILITIES)[number];
 
@@ -172,6 +180,14 @@ const capabilities = z
     deterministic: booleanFact,
     textToVideo: booleanFact,
     imageToVideo: booleanFact,
+    imageEdit: booleanFact,
+    videoEdit: booleanFact,
+    imageTo3d: booleanFact,
+    textTo3d: booleanFact,
+    readsImages: booleanFact,
+    readsVideo: booleanFact,
+    readsAudio: booleanFact,
+    structuredOutput: booleanFact,
   })
   .strict();
 

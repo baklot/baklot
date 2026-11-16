@@ -1,0 +1,38 @@
+{
+  "schemaVersion": 1,
+  "fixtures": {
+    "valid-tellgarrow-brand.json": {
+      "class": "synthetic",
+      "sources": [],
+      "assumptions": [
+        "Synthetic client brand."
+      ],
+      "dropped": []
+    },
+    "invalid-no-marks.json": {
+      "class": "synthetic",
+      "sources": [],
+      "assumptions": [
+        "A brand needs at least one mark."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "schema",
+        "instancePath": "/marks",
+        "keyword": "minItems"
+      }
+    },
+    "invalid-background-not-in-palette.json": {
+      "class": "synthetic",
+      "sources": [],
+      "assumptions": [
+        "The mark refers to a missing palette entry."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "mirror",
+        "field": "marks[0].backgrounds[0]"
+      }
+    }
+  }
+}

@@ -3,7 +3,7 @@ import { digestSchema, localIdSchema, nonEmptyStringSchema } from "../common.ts"
 import { validateWithZod, type StudioValidationResult } from "../validation.ts";
 
 /** The sha256 of contracts/studio/documents/cast.schema.json. The mirror agreement test checks this pin. */
-export const STUDIO_CAST_SCHEMA_SHA256 = "37bf4326c6551b7e850d75edc9c2338890b83c0f73ee06a218f55f54c85c6392";
+export const STUDIO_CAST_SCHEMA_SHA256 = "07d467ca04e59ea9b96b723195a392cc74126c212a45e6f13d5e3fb7e3ea1dc4";
 
 const characterSchema = z
   .object({
@@ -12,6 +12,15 @@ const characterSchema = z
     name: nonEmptyStringSchema,
     visualIdentity: nonEmptyStringSchema,
     voiceDescription: nonEmptyStringSchema.optional(),
+    referenceImages: z.array(z.object({ digest: digestSchema, view: z.enum(["front", "three_quarter", "profile"]) }).strict())
+      .min(1).max(3).superRefine((images, ctx) => {
+        const seen = new Set<string>();
+        images.forEach((image, index) => {
+          if (seen.has(image.view)) ctx.addIssue({ code: z.ZodIssueCode.custom, path: [index, "view"], message: "duplicates an earlier reference view" });
+          seen.add(image.view);
+        });
+      }).optional(),
+    voice: z.object({ provider: nonEmptyStringSchema, voiceId: nonEmptyStringSchema, settings: z.record(z.string(), z.unknown()) }).strict().optional(),
   })
   .strict();
 
@@ -21,6 +30,8 @@ const narratorSchema = z
     id: localIdSchema,
     name: nonEmptyStringSchema,
     voiceId: nonEmptyStringSchema,
+    provider: nonEmptyStringSchema.optional(),
+    settings: z.record(z.string(), z.unknown()).optional(),
   })
   .strict();
 
@@ -41,7 +52,7 @@ const productSchema = z
     id: localIdSchema,
     name: nonEmptyStringSchema,
     identityDigest: digestSchema,
-    geometryReference: nonEmptyStringSchema,
+    geometryReference: z.union([nonEmptyStringSchema, z.object({ artifactId: z.string().regex(/^product\/[A-Za-z0-9][A-Za-z0-9._~-]*$/) }).strict()]),
   })
   .strict();
 

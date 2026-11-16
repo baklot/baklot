@@ -166,6 +166,20 @@
       ],
       "message": "The request could not be turned into a change to this artifact",
       "pointsTo": "none named in 06 section 4.2"
+    },
+    "inherited": {
+      "detectedBy": [
+        {
+          "layer": "interpreter",
+          "rule": "the request asks to change content the production takes from its series, campaign or client"
+        },
+        {
+          "layer": "server",
+          "rule": "no operation sets an entry or a whole document that a client, series or campaign layer of the production sets"
+        }
+      ],
+      "message": "This comes from the production's series, campaign or client, so it is changed there, for every production that uses it",
+      "pointsTo": "the shared asset"
     }
   },
   "findings": [

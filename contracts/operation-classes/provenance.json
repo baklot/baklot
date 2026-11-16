@@ -1,6 +1,21 @@
 {
   "schemaVersion": 1,
   "fixtures": {
+    "invalid-required-text-to-video.json": {
+      "class": "upgraded",
+      "sources": [
+        "contracts/operation-classes.json#/classes/shot-video/requiredCapabilities"
+      ],
+      "assumptions": [
+        "A required textToVideo capability is the single known-bad change."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "schema",
+        "instancePath": "/classes/shot-video/requiredCapabilities/2",
+        "keyword": "not"
+      }
+    },
     "invalid-unknown-spend-class.json": {
       "class": "upgraded",
       "sources": [

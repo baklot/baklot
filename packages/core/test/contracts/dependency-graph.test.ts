@@ -31,6 +31,7 @@ interface EvidenceNode {
   gate: string;
   instrument: string;
   authority: string;
+  decides: string;
   media: string[];
   inputs: InputRef[];
   requiredFor?: string[];
@@ -134,6 +135,7 @@ const EXPECTED_DECISIONS: { stage: string; gate: string; subject: string; binds:
     subject: "shot",
     binds: ["shot-still/{shotId}/{n}", "shot-contract/{shotId}", "canon#refs(shot-contract/{shotId})"],
   },
+  { stage: "take", gate: "review", subject: "shot", binds: ["take/{shotId}/{n}", "shot-contract/{shotId}", "shot-still/{shotId}@approved"] },
   { stage: "escalation", gate: "review", subject: "shot", binds: ["shot-contract/{shotId}", "shot-still/{shotId}/{n}", "take/{shotId}/{n}"] },
   { stage: "cut", gate: "cut_lock", subject: "production", binds: ["edit-decision"] },
   { stage: "package", gate: "package", subject: "production", binds: ["delivery-manifest", "master/{deliverable}"] },
@@ -362,8 +364,12 @@ const graphMirror: Mirror = (value, target): MirrorResult => {
           failures.push({ field, reason: `${key} takes a list of names` });
         }
         if (projection.args === "selector" && parsed.args !== undefined) {
-          const inner = parseSelector(parsed.args);
-          if (inner === undefined || !types.has(inner.type)) failures.push({ field, reason: `${key} takes an artifact selector` });
+          if (key === "script#line" || key === "voice-direction#line") {
+            if (!/^(?:\{[A-Za-z]+\}|[A-Za-z0-9][A-Za-z0-9._-]*)$/.test(parsed.args)) failures.push({ field, reason: `${key} takes a line id` });
+          } else {
+            const inner = parseSelector(parsed.args);
+            if (inner === undefined || !types.has(inner.type)) failures.push({ field, reason: `${key} takes an artifact selector` });
+          }
         }
       }
     }
@@ -521,6 +527,8 @@ describe("the committed graph and its contract checks", () => {
       ["production-plan", "production-plan", "D", "production", "production-plan-v3"],
       ["board-study", "board-study/{shotId}", "P", "production", null],
       ["board", "board", "D", "production", null],
+      ["scratch-narration", "scratch-narration/{lineId}", "P", "production", null],
+      ["temp-score", "temp-score", "P", "production", null],
       ["animatic", "animatic", "D", "production", null],
       ["source", "source/{id}", "P", "production", null],
       ["shot-still", "shot-still/{shotId}/{n}", "P", "production", null],
@@ -529,7 +537,13 @@ describe("the committed graph and its contract checks", () => {
       ["voice-take", "voice-take/{cueId}/{n}", "P", "production", null],
       ["score-take", "score-take/{n}", "P", "production", null],
       ["sound", "sound/{id}/{n}", "P", "production", null],
+      ["takes-reel", "reel/takes", "D", "production", null],
+      ["voice-reel", "reel/voice", "D", "production", null],
+      ["score-reel", "reel/score", "D", "production", null],
+      ["sound-reel", "reel/sound", "D", "production", null],
       ["cut-proxy", "cut-proxy", "D", "production", null],
+      ["program-mix", "program-mix", "D", "production", null],
+      ["finished-cut", "finished-cut", "D", "production", null],
       ["master", "master/{deliverable}", "D", "production", null],
       ["timeline", "timeline", "P", "production", "studio/documents/timeline"],
       ["sound-edit", "sound-edit", "P", "production", "studio/documents/sound-edit"],
@@ -540,6 +554,9 @@ describe("the committed graph and its contract checks", () => {
       ["captions", "captions", "P", "production", "studio/documents/captions"],
       ["master-spec", "master-spec/{deliverable}", "P", "production", "studio/documents/master-spec"],
       ["delivery-manifest", "delivery-manifest", "D", "production", "studio/documents/delivery-manifest"],
+      ["brand", "brand", "C", "client", "studio/documents/brand"],
+      ["product", "product/{productId}", "C", "client,campaign,production", "studio/documents/product"],
+      ["ident", "ident/{identId}", "C", "client,campaign", "studio/documents/ident"],
     ];
     const types = loadGraph().artifactTypes;
     for (const [type, ids, cls, scopes, schema] of spec) {
@@ -551,6 +568,36 @@ describe("the committed graph and its contract checks", () => {
       expect(node.schema).toBe(schema === null ? null : `contracts/${schema}.schema.json`);
     }
     expect(spec.length).toBe(Object.keys(types).length);
+  });
+
+  test("editorial artifacts and checks bind the cut and finished media", () => {
+    const graph = loadGraph();
+    const selectors = (type: string) => graph.artifactTypes[type]?.inputs.map((input) => [input.selector, input.edge]);
+    expect(selectors("program-mix")).toStrictEqual([["edit-decision@locked", "derives"], ["mix", "derives"]]);
+    expect(selectors("finished-cut")).toStrictEqual([
+      ["edit-decision@locked", "derives"], ["picture-treatment", "derives"], ["titles", "derives"], ["program-mix", "derives"],
+    ]);
+    expect(selectors("picture-treatment")).toStrictEqual([["direction-book", "derives"]]);
+    expect(selectors("mix")).toStrictEqual([["edit-decision@locked", "derives"], ["sound-edit", "derives"]]);
+    expect(selectors("titles")).toStrictEqual([["edit-decision@locked", "derives"], ["brief", "derives"], ["cast", "derives"]]);
+    expect(selectors("captions")).toStrictEqual([["sound-edit", "derives"], ["script", "derives"], ["edit-decision@locked", "derives"]]);
+
+    const evidence = (instrument: string) => {
+      const node = graph.evidence.find((entry) => entry.instrument === instrument);
+      check(node !== undefined, `no ${instrument} evidence`);
+      return { station: node.station, gate: node.gate, inputs: node.inputs.map((input) => [input.selector, input.edge]) };
+    };
+    expect(evidence("inspect-cut-windows")).toStrictEqual({
+      station: "continuity", gate: "cut_lock", inputs: [["cut-proxy", "binds"], ["timeline", "binds"]],
+    });
+    expect(evidence("audio-cohesion-rendered-mix")).toStrictEqual({
+      station: "mix", gate: "assembly", inputs: [["program-mix", "binds"], ["sound-edit", "binds"]],
+    });
+    expect(evidence("loudness-measured").inputs).toStrictEqual([["program-mix", "binds"], ["mix", "binds"]]);
+    expect(evidence("text-integrity-titled-windows").inputs).toStrictEqual([["titles", "binds"], ["finished-cut", "binds"]]);
+    expect(evidence("conformance-to-locked-edit").inputs).toStrictEqual([["finished-cut", "binds"], ["edit-decision", "binds"]]);
+    expect(evidence("archive-matches-request").inputs).toStrictEqual([["finished-cut", "binds"]]);
+    expect(graph.evidence.some((entry) => entry.instrument === "final-evaluation-report")).toBe(false);
   });
 
   test("still first: every video output takes an approved still, and every shot technical or review node reaches it through the take", () => {
@@ -578,6 +625,22 @@ describe("the committed graph and its contract checks", () => {
 
 describe("schema rejections (inline mutations of the committed graph)", () => {
   const schemaId = schemaIdOf(SCHEMA);
+
+  test("evidence must say when it decides", () => {
+    const missing = mutated((graph) => {
+      const node = graph.evidence[0];
+      check(node !== undefined, "no evidence");
+      Reflect.deleteProperty(node, "decides");
+    });
+    expectRejected(schemaId, missing, { instancePath: "/evidence/0", keyword: "required" });
+
+    const unknown = mutated((graph) => {
+      const node = graph.evidence[0];
+      check(node !== undefined, "no evidence");
+      node.decides = "always";
+    });
+    expectRejected(schemaId, unknown, { instancePath: "/evidence/0/decides", keyword: "enum" });
+  });
 
   test("a generated_from edge on a decision is rejected at the edge", () => {
     const graph = mutated((g) => {
@@ -671,6 +734,17 @@ describe("schema rejections (inline mutations of the committed graph)", () => {
 });
 
 describe("mirror rejections over mutated copies of the committed graph", () => {
+  test("line projections reject an argument that is not a line id", () => {
+    for (const [index, type] of [[0, "script"], [1, "voice-direction"]] as const) {
+      const graph = mutated((g) => {
+        const input = g.artifactTypes["scratch-narration"]?.inputs[index];
+        check(input !== undefined, "no narration line input");
+        input.selector = `${type}#line(shot-contract/SH01)`;
+      });
+      expectFailureAt(graph, `/artifactTypes/scratch-narration/inputs/${index}`);
+    }
+  });
+
   test("an undeclared projection is rejected at the input that names it", () => {
     const index = evidenceIndex("shot-inspection");
     const graph = mutated((g) => {
@@ -975,6 +1049,60 @@ describe("the committed C3 and C4 graph", () => {
     });
   });
 
+  test("the existing still decision binding remains valid while an unknown stage is rejected", () => {
+    const validate = validatorFor(schemaIdOf(SCHEMA) + "#/properties/decisions/items");
+    const existing: DecisionNode = {
+      stage: "still", gate: "still", subject: "shot",
+      inputs: [
+        { selector: "shot-still/{shotId}/{n}", edge: "binds" },
+        { selector: "shot-contract/{shotId}", edge: "binds" },
+        { selector: "canon#refs(shot-contract/{shotId})", edge: "binds" },
+      ],
+      voidedBy: ["shot-still/{shotId}/{n}", "shot-contract/{shotId}", "canon#refs(shot-contract/{shotId})"],
+    };
+    expect(loadGraph().decisions.find((decision) => decision.stage === "still")).toStrictEqual(existing);
+    expect(validate(existing)).toBe(true);
+    expect(validate({ ...existing, stage: "takes" })).toBe(false);
+    const invalid = mutated((graph) => {
+      const decision = graph.decisions.find((entry) => entry.stage === "take");
+      check(decision !== undefined, "take decision is missing");
+      decision.stage = "takes";
+    });
+    expect(validatorFor(schemaIdOf(SCHEMA))(invalid)).toBe(false);
+    expect(graphMirror(invalid, undefined).valid).toBe(false);
+  });
+
+  test("production reels, line bindings and audio checks stay on their owning stage", () => {
+    const graph = loadGraph();
+    for (const [type, source] of [["takes-reel", "take"], ["voice-reel", "voice-take"], ["score-reel", "score-take"], ["sound-reel", "sound"]] as const) {
+      expect(graph.artifactTypes[type]?.inputs).toStrictEqual([
+        { selector: source, edge: "derives" },
+        { selector: "production-plan", edge: "derives" },
+      ]);
+    }
+    expect(graph.artifactTypes["voice-take"]?.inputs).toStrictEqual([
+      { selector: "script#line({cueId})", edge: "generated_from" },
+      { selector: "voice-direction#line({cueId})", edge: "generated_from" },
+      { selector: "cast", edge: "generated_from" },
+    ]);
+    const inputs = (instrument: string) => graph.evidence.find((node) => node.instrument === instrument);
+    expect(inputs("audio-duration-transcript-continuity")?.inputs).toStrictEqual([{ selector: "voice-take", edge: "binds" }]);
+    expect(inputs("audio-review")?.inputs).toStrictEqual([{ selector: "voice-take", edge: "binds" }, { selector: "rubric", edge: "binds" }]);
+    for (const [instrument, station, medium, bound] of [
+      ["score-duration-continuity", "score", "audio", ["score-take"]],
+      ["sound-duration-continuity", "sound", "audio", ["sound"]],
+      ["voice-continuity", "voice", "document", ["voice-take", "cast"]],
+    ] as const) {
+      const node = inputs(instrument);
+      expect(node).toMatchObject({
+        station, unitKind: "audio", unit: "audio", gate: "technical", authority: "instrument",
+        decides: "when_armed", media: [medium], inputs: bound.map((selector) => ({ selector, edge: "binds" })),
+      });
+    }
+    expect(graph.decisions.find((decision) => decision.stage === "take")?.voidedBy)
+      .toStrictEqual(["take/{shotId}/{n}", "shot-contract/{shotId}"]);
+  });
+
   test("the escalation decision is voided by the two attempt selectors, its still and its take", () => {
     const voidedBy = loadGraph().decisions[decisionIndex("escalation")]?.voidedBy ?? [];
     expect([...voidedBy].sort()).toStrictEqual(["shot-still/{shotId}/{n}", "take/{shotId}/{n}"]);
@@ -1014,5 +1142,38 @@ describe("PG0: applicability (L84) and series inputs (L95) in the committed grap
 
   test("series-state's idPatterns are series-state and series-state/{episodeNumber}", () => {
     expect(loadGraph().artifactTypes["series-state"]?.idPatterns).toStrictEqual(["series-state", "series-state/{episodeNumber}"]);
+  });
+});
+
+describe("evidence decision policy", () => {
+  test("every evidence node has its specified decision policy", () => {
+    const whenArmed: Record<string, true> = {
+      "source-capture-citation-assessment": true, "still-forbidden-text": true, "still-plate-state": true, "shot-inspection": true,
+      "audio-review": true, "inspect-cut-windows": true, "text-integrity-titled-windows": true, "final-evaluation-report": true,
+      "passage-join-instruments": true, "join-review-agent": true, "identity-garment-continuity": true,
+      "score-duration-continuity": true, "sound-duration-continuity": true, "voice-continuity": true,
+    };
+    for (const node of loadGraph().evidence) {
+      expect(node.decides).toBe(node.instrument === "shot-semantic-review" ? "never" : whenArmed[node.instrument] ? "when_armed" : "required");
+    }
+  });
+
+  test("identity continuity binds the unlocked cut, timeline and cast at cut lock", () => {
+    const nodes = loadGraph().evidence.filter((node) => node.instrument === "identity-garment-continuity");
+    expect(nodes).toStrictEqual([{
+      station: "continuity",
+      unitKind: "cut",
+      unit: "cut",
+      gate: "cut_lock",
+      instrument: "identity-garment-continuity",
+      authority: "agent",
+      decides: "when_armed",
+      media: ["cel_animation", "photoreal"],
+      inputs: [
+        { selector: "cut-proxy", edge: "binds" },
+        { selector: "timeline", edge: "binds" },
+        { selector: "cast", edge: "binds" },
+      ],
+    }]);
   });
 });

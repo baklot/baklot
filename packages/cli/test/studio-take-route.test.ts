@@ -351,7 +351,7 @@ function withoutAtlasStartFrame(inner: StudioMediaTransport): StudioMediaTranspo
       delete body["image"];
       const text = JSON.stringify(body);
       const transport = { ...prepared.transport, bodyDigest: createHash("sha256").update(text).digest("hex") };
-      return { transport, handle: { ...(prepared.handle as object), body: text, prepared: { ...handle.prepared, body: text } } };
+      return { ...prepared, transport, handle: { ...(prepared.handle as object), body: text, prepared: { ...handle.prepared, body: text } } };
     },
   };
 }

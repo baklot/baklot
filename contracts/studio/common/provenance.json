@@ -1,6 +1,76 @@
 {
   "schemaVersion": 1,
   "fixtures": {
+    "valid-human-stage-take.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/common.schema.json#/$defs/humanStage"],
+      "assumptions": [],
+      "dropped": [],
+      "target": "#/$defs/humanStage"
+    },
+    "invalid-human-stage-typo.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/common/valid-human-stage-take.json"],
+      "assumptions": ["The plural is not a human stage."],
+      "dropped": [],
+      "target": "#/$defs/humanStage",
+      "rejects": { "layer": "schema", "instancePath": "", "keyword": "enum" }
+    },
+    "valid-artifact-type-takes-reel.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/common.schema.json#/$defs/artifactType"],
+      "assumptions": [],
+      "dropped": [],
+      "target": "#/$defs/artifactType"
+    },
+    "valid-artifact-type-voice-reel.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/common.schema.json#/$defs/artifactType"],
+      "assumptions": [],
+      "dropped": [],
+      "target": "#/$defs/artifactType"
+    },
+    "valid-artifact-type-score-reel.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/common.schema.json#/$defs/artifactType"],
+      "assumptions": [],
+      "dropped": [],
+      "target": "#/$defs/artifactType"
+    },
+    "valid-artifact-type-sound-reel.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/common.schema.json#/$defs/artifactType"],
+      "assumptions": [],
+      "dropped": [],
+      "target": "#/$defs/artifactType"
+    },
+    "invalid-price-unit.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/common.schema.json#/$defs/priceUnit"
+      ],
+      "assumptions": [
+        "per_story is not a listed price unit."
+      ],
+      "dropped": [],
+      "target": "#/$defs/priceUnit",
+      "rejects": {
+        "layer": "schema",
+        "instancePath": "",
+        "keyword": "enum"
+      }
+    },
+    "valid-price-unit.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/common.schema.json#/$defs/priceUnit"
+      ],
+      "assumptions": [
+        "per_million_input_tokens is a listed price unit."
+      ],
+      "dropped": [],
+      "target": "#/$defs/priceUnit"
+    },
     "invalid-anchor-region-artifact-revision.json": {
       "class": "synthetic",
       "sources": ["contracts/studio/common.schema.json#/$defs/anchor"],

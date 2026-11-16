@@ -1,6 +1,8 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, test } from "bun:test";
 import type { Principal } from "../../../core/src/studio/common.ts";
 import { validateStudioPolicySnapshot, type StudioPolicySnapshot } from "../../../core/src/studio/policy.ts";
+import { validateReviewVersion } from "../../../core/src/studio/review.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { hostedAccountKey, hostedActionPath, hostedProductionPath, type Json, type Production, type StateDatabase } from "../../src/hosted/production-state.ts";
 import { canonicalStateJson } from "../../src/hosted/state-values.ts";
@@ -12,6 +14,7 @@ import {
  openStudioReviewVersion,
  prepareStudioDecision,
  recordStudioDecision,
+ studioEligibility,
  studioHumanAuthority,
  studioStillRejects,
  StudioDecisionRefused,
@@ -207,6 +210,29 @@ async function authorityOf(db: StateDatabase) {
 const shotUnit = (shotId: string) => `shot/${shotId}`;
 
 describe("review decisions: one assertion, currency and refusals (S1, L25 to L27)", () => {
+ test("take rounds use the shot review gate and still-review eligibility", () => {
+  const data = JSON.parse(readFileSync(new URL("../../../../contracts/studio/review/valid-take-round.json", import.meta.url), "utf8"));
+  const parsed = validateReviewVersion(data);
+  if (!parsed.valid) throw new Error(JSON.stringify(parsed.failures));
+  expect(reviewTargetsOf(parsed.value)).toEqual([{
+   subjectKey: "take|shot:SH01", station: "produce", unitId: "shot/SH01", gate: "review",
+   binding: parsed.value.round!.items[0]!.binding,
+  }]);
+  expect(studioEligibility(reviewPolicy(), OWNER, "take", ACCOUNT)?.role).toBe("owner");
+  expect(studioEligibility(reviewPolicy(), APPROVER_1, "take", ACCOUNT)?.role).toBe("approver");
+  expect(studioEligibility(reviewPolicy(), SCREENER, "take", ACCOUNT)).toBeNull();
+ });
+
+ test("the existing decision API refuses a model-bearing substitution until the production writer is installed", async () => {
+  const db = await commissioned();
+  const before = await snapshot(db);
+  expect(await refusalOf(prepareStudioDecision(db, ADDRESS, {
+   actor: OWNER, version: 1, outcome: { kind: "execute_substitution", substitution: "alternate_model", model: { provider: "kie", model: "example" } },
+  }, { clock }))).toBe("invalid_payload");
+  expect(await snapshot(db)).toBe(before);
+  expect((await loadStudioReviewState(db, ADDRESS)).head).toBeNull();
+ });
+
  test("one assertion approves two shots and rejects one with a reason: three records, one challengeId, one consumed marker; human evidence passes on two units and fails on the third", async () => {
   const db = await commissioned();
   await plantControllerState(db);

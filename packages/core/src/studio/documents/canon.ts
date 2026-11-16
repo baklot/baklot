@@ -3,7 +3,7 @@ import { canonKeySchema, digestSchema, nonEmptyStringSchema } from "../common.ts
 import { validateWithZod, type StudioValidationResult } from "../validation.ts";
 
 /** The sha256 of contracts/studio/documents/canon.schema.json. The mirror agreement test checks this pin. */
-export const STUDIO_CANON_SCHEMA_SHA256 = "60ac790df5091eadbe28f75a4c24b8d04f4e1fe8bf38704723e3dae195a3880e";
+export const STUDIO_CANON_SCHEMA_SHA256 = "e68207394ab535ee2ce346a133c63d0eeebad309d782e29223e1201156eb0e6e";
 
 const referenceAssetSchema = z
   .object({
@@ -25,7 +25,7 @@ const canonEntrySchema = z
 export const canonSchema = z
   .object({
     schemaVersion: z.literal(1),
-    scope: z.enum(["production", "series"]),
+    scope: z.enum(["production", "series", "campaign", "client"]),
     entries: z.array(canonEntrySchema).superRefine((entries, ctx) => {
       // Cross-item invariant: canon keys are unique across entries.
       const seen = new Set<string>();
