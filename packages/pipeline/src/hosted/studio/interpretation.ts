@@ -376,8 +376,29 @@ async function priceAttempt(resolved: Resolved, frame: Frame, steering: readonly
  if (selection.status === "held") {
   const refusedAuth = [...counted.values()].some((outcome) => !outcome.ok && (outcome.status === 401 || outcome.status === 403));
   const reason: SpendHoldReason = refusedAuth && selection.reason === "quote_unavailable" ? "credential_unavailable" : selection.reason;
-  const excluded = selection.considered.flatMap((row) => (row.excluded === undefined ? [] : [`${row.provider}/${row.model} ${row.excluded.code}`]));
-  return { status: "held", reason, detail: `change interpretation at stage ${input.stationId}: ${excluded.slice(0, 3).join("; ") || "no candidate is eligible"}` };
+  const amounts = new Map<string, number>();
+  for (const quote of quotes) {
+   const key = modelId(quote);
+   const previous = amounts.get(key);
+   if (quote.current && Number.isSafeInteger(quote.maximumMicroUsd) && quote.maximumMicroUsd > 0 && (previous === undefined || quote.maximumMicroUsd < previous)) {
+    amounts.set(key, quote.maximumMicroUsd);
+   }
+  }
+  const excluded = selection.considered.flatMap((row) => row.excluded === undefined ? [] : [{ ...row, excluded: row.excluded }]);
+  excluded.sort((a, b) => {
+   const step = b.excluded.step - a.excluded.step;
+   if (step !== 0) return step;
+   const aKey = modelId(a);
+   const bKey = modelId(b);
+   const aAmount = amounts.get(aKey) ?? Number.POSITIVE_INFINITY;
+   const bAmount = amounts.get(bKey) ?? Number.POSITIVE_INFINITY;
+   if (aAmount !== bAmount) return aAmount - bAmount;
+   return aKey < bKey ? -1 : aKey > bKey ? 1 : 0;
+  });
+  const lines = excluded.slice(0, 3).map((row) => `${row.provider}/${row.model} ${row.excluded.code}`);
+  const omitted = excluded.length - lines.length;
+  const detail = `${lines.join("; ") || "no candidate is eligible"}${omitted > 0 ? `; ${omitted} more` : ""}`;
+  return { status: "held", reason, detail: `change interpretation at stage ${input.stationId}: ${detail}` };
  }
 
  const chosen = selection.chosen;

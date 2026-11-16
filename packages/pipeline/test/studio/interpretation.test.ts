@@ -3,12 +3,13 @@ import { validateRoutingRecord } from "../../../core/src/routing-record.ts";
 import { lookupTextModelFacts, type TextProvider } from "../../../providers/src/text-model-facts.ts";
 import { literalReplaceAnswer, type ScenarioAnswer } from "../../../providers/test/wire-fakes/text-scenarios.ts";
 import { hostedOperationPath, type ProviderOperation } from "../../src/hosted/operation-state.ts";
+import { loadProviderCatalog, type ProviderCatalog } from "../../src/hosted/provider-catalog.ts";
 import { ProductionRepository } from "../../src/hosted/production-state.ts";
 import { studioProduction } from "../../src/hosted/studio/controller-core.ts";
-import { StudioInterpretationRefused } from "../../src/hosted/studio/interpretation.ts";
+import { createHostedChangeInterpreter, StudioInterpretationRefused } from "../../src/hosted/studio/interpretation.ts";
 import { interpretationQuote, type InterpretationFacts } from "../../src/hosted/studio/interpretation-pricing.ts";
 import { PAGES_STATION } from "../../src/hosted/studio/interpretation-availability.ts";
-import { ADDRESS, ALL_MODELS, MODELS, PERSON, ROUTING_TARGET, TODAY, budgetsOf, changeContext, changeRequest, fakesWith, interpreterFor, meteredMicrosOf, moveTarget, newLog, requestCounts, seed, storedActions, storedOperations, storedText, type CountLog, type Fakes, type RoutingRule } from "./fixtures/interpretation-harness.ts";
+import { ADDRESS, ALL_MODELS, MODELS, NOW_MS, PERSON, ROUTING_TARGET, TODAY, budgetsOf, changeContext, changeRequest, fakesWith, interpreterFor, meteredMicrosOf, moveTarget, newLog, providerPort, requestCounts, seed, storedActions, storedOperations, storedText, testKeys, type CountLog, type Fakes, type RoutingRule } from "./fixtures/interpretation-harness.ts";
 
 /** The quote the pricing module gives a model at a counted input, from the facts the registry holds. */
 function quoteOf(model: string, countedInput: number): number {
@@ -125,6 +126,42 @@ describe("change interpretation (IN3)", () => {
   test("a quote over the class cap is held spend_refused with nothing reserved", async () => {
     // The negative control of this test removes the cap from the selection: the request is then admitted and the test fails.
     await expectHeld(await seed({ keys: ["openai", "gemini"], cap: 10 }), fakesWith(), "spend_refused", "over_operation_cap");
+  });
+
+  test("the hold detail leads with the cheapest cap exclusion even when earlier steps exclude four alphabetically earlier models", async () => {
+    const original = loadProviderCatalog();
+    const base = original.entry(MODELS.openaiCheap.provider, MODELS.openaiCheap.model);
+    if (base === undefined) throw new Error("no admitted model");
+    const early = Array.from({ length: 4 }, (_, index) => ({
+      ...base, provider: "gemini", model: `aaa-unavailable-${index}`,
+      capabilities: { ...base.capabilities, structuredOutput: { unknown: true } as const },
+    }));
+    const admitted = ALL_MODELS.map((model) => {
+      const entry = original.entry(model.provider, model.model);
+      if (entry === undefined) throw new Error(`missing ${model.provider}/${model.model}`);
+      return entry;
+    });
+    const entries = [...early, ...admitted];
+    const catalog: ProviderCatalog = {
+      revision: original.revision,
+      entries,
+      entry: (provider, model) => entries.find((entry) => entry.provider === provider && entry.model === model),
+      forClass: (operationClass) => entries.filter((entry) => entry.operationClasses.includes(operationClass)),
+    };
+    const log = newLog();
+    const db = await seed({ keys: ["openai", "gemini"], cap: 10 });
+    const interpreter = createHostedChangeInterpreter({ db, text: providerPort(fakesWith(), log), keys: testKeys, clock: () => NOW_MS, catalog: () => catalog });
+    const result = await interpret(interpreter);
+    if (result.kind !== "held") throw new Error("expected an operation-cap hold");
+    expect(result.reason).toBe("spend_refused");
+    const ranked = log.counts.map((count) => {
+      const ref = ALL_MODELS.find((model) => model.model === count.model);
+      if (ref === undefined) throw new Error(`no routing entry for ${count.model}`);
+      return { key: `${ref.provider}/${ref.model}`, quote: quoteOf(count.model, count.inputTokens) };
+    }).sort((a, b) => a.quote - b.quote || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+    expect(ranked).toHaveLength(4);
+    const expected = ranked.slice(0, 3).map((row) => `${row.key} over_operation_cap`).join("; ");
+    expect(result.detail).toBe(`change interpretation at stage pages: ${expected}; 5 more`);
   });
 
   test("a schema-invalid first answer admits a second operation at the next ordinal with a fresh quote; a second invalid answer returns unsupported; never more than two paid requests", async () => {
