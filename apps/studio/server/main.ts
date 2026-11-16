@@ -4,6 +4,7 @@ import { Firestore } from "@google-cloud/firestore";
 import { SecretManagerServiceClient } from "@google-cloud/secret-manager";
 import { FirestoreStateDatabase } from "../../../packages/pipeline/src/hosted/firestore-state.ts";
 import type { StateDatabase } from "../../../packages/pipeline/src/hosted/production-state.ts";
+import { loadStudioStageRegistry } from "../../../packages/pipeline/src/hosted/studio/stage-registry.ts";
 import { createStudioServer } from "./app.ts";
 import { readDeployedConfig } from "./config.ts";
 import type { StudioClock, StudioMail, StudioSecretReader, StudioServerDeps, VendorFetch } from "./deps.ts";
@@ -39,6 +40,7 @@ export interface DeployedStudio {
  */
 export async function startDeployedStudio(env: Readonly<Record<string, string | undefined>>, injected: DeployedInjection): Promise<DeployedStudio> {
   const environment = readDeployedConfig(env);
+  loadStudioStageRegistry();
   // The client bundle is checked before any secret is read or store is opened. STUDIO_BUNDLE_DIR names it in the image.
   const bundle = await loadStudioBundle(env.STUDIO_BUNDLE_DIR ?? STUDIO_DIST_DIR);
   const vaultMaster = await injected.secrets.access(environment.vaultMasterSecret);

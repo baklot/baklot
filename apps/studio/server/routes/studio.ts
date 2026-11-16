@@ -1,4 +1,3 @@
-import type { Json } from "../../../../packages/pipeline/src/hosted/production-state.ts";
 import type { StudioPerson } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
 import type { StudioAddress } from "../../../../packages/pipeline/src/hosted/studio/controller-core.ts";
 import { loadStudioProposal, StudioChangeRefused } from "../../../../packages/pipeline/src/hosted/studio/change.ts";
@@ -6,25 +5,16 @@ import {
  createStudioProduction,
  studioAcceptProposal,
  studioAgentsView,
- studioGreenlightView,
- studioHomeItem,
- studioHomeList,
  studioKeysView,
  studioLimitsView,
  studioNewView,
- studioPagesView,
- studioPrepareGreenlight,
  studioProposalView,
- studioRecordGreenlight,
  studioRejectProposal,
  studioRequestChange,
  type StudioRuntime,
 } from "../../../../packages/pipeline/src/hosted/studio/front-door.ts";
-import { StudioGreenlightRefused, type StudioGreenlightRefusalCode } from "../../../../packages/pipeline/src/hosted/studio/greenlight.ts";
-import { StudioDecisionRefused, type StudioDecisionRefusalCode } from "../../../../packages/pipeline/src/hosted/studio/review.ts";
-import { StudioViewRefused, type StudioViewRefusalCode } from "../../../../packages/pipeline/src/hosted/studio/views.ts";
+import { StudioViewRefused, studioProductionOf, type StudioViewRefusalCode } from "../../../../packages/pipeline/src/hosted/studio/views.ts";
 import { HttpError, type StudioContext, type StudioRoute, type StudioRouteModule } from "../http.ts";
-import { createStudioAssertionVerifier, relyingPartyOf } from "../passkeys.ts";
 import { requireBrowserSession, requireSignedInWrite } from "../session.ts";
 import { listAgentGrants, type AgentGrantView } from "../oauth.ts";
 /** A production id is `studio-` and base32 (front-door.ts). Anything else is not an id and never reaches a store path. */
@@ -44,28 +34,9 @@ const REFUSAL_STATUS: Record<StudioViewRefusalCode, number> = {
  unsupported_in_m1: 409,
 };
 
-const GREENLIGHT_STATUS: Record<StudioGreenlightRefusalCode, number> = {
- invalid_payload: 400,
- not_eligible: 403,
- not_ready: 409,
- view_changed: 409,
-};
-
-const DECISION_STATUS: Record<StudioDecisionRefusalCode, number> = {
- invalid_payload: 400,
- invalid_assertion: 403,
- not_found: 404,
- version_superseded: 409,
- binding_moved: 409,
- challenge_consumed: 409,
- challenge_expired: 410,
-};
-
 /**
- * The studio routes of Phase D, milestones M1 to M4: the table routes, the Change routes (M2), the greenlight routes (M4) and their session. The
- * account is the session's and is never read from the request: every read and write is addressed to it, so a production
- * or a proposal of another account answers 404 exactly as a miss does. A state-changing route checks the Origin and the
- * CSRF token before it reads its body or writes (L69).
+ * The account and change routes use the session's account. A production or proposal belonging to another account
+ * answers 404, and a state-changing route checks the Origin and CSRF token before reading its body.
  */
 export function studioRoutes(rt: StudioRuntime): StudioRouteModule {
  const routes: readonly StudioRoute[] = [
@@ -96,14 +67,6 @@ export function studioRoutes(rt: StudioRuntime): StudioRouteModule {
   },
   {
    method: "GET",
-   path: "/api/studio/home",
-   handle: async (ctx) => {
-    const session = await requireBrowserSession(ctx);
-    ctx.json(200, await studioHomeList(rt, session.accountId, { agentGrants: await grantsOf(rt, session.accountId) }));
-   },
-  },
-  {
-   method: "GET",
    path: "/api/studio/new",
    handle: async (ctx) => {
     await requireBrowserSession(ctx);
@@ -119,19 +82,6 @@ export function studioRoutes(rt: StudioRuntime): StudioRouteModule {
     const person: StudioPerson = { kind: "person", accountId: session.accountId };
     const created = await refusals(() => createStudioProduction(rt, { accountId: session.accountId, person, title: body.title, createToken: body.createToken }));
     ctx.json(200, { productionId: created.productionId });
-   },
-  },
-  {
-   method: "GET",
-   path: "/api/studio/productions/:id/pages",
-   handle: async (ctx) => {
-    const session = await requireBrowserSession(ctx);
-    const productionId = ctx.params["id"] ?? "";
-    if (!PRODUCTION_ID.test(productionId)) throw new HttpError(404, "not_found");
-    const address: StudioAddress = { accountId: session.accountId, productionId };
-    const person: StudioPerson = { kind: "person", accountId: session.accountId };
-    const agentGrants = await grantsOf(rt, session.accountId);
-    ctx.json(200, await refusals(() => studioPagesView(rt, address, person, { agentGrants })));
    },
   },
   {
@@ -186,44 +136,6 @@ export function studioRoutes(rt: StudioRuntime): StudioRouteModule {
     });
    },
   },
-  {
-   method: "GET",
-   path: "/api/studio/productions/:id/greenlight",
-   handle: async (ctx) => {
-    const session = await requireBrowserSession(ctx);
-    const productionId = ctx.params["id"] ?? "";
-    if (!PRODUCTION_ID.test(productionId)) throw new HttpError(404, "not_found");
-    const address: StudioAddress = { accountId: session.accountId, productionId };
-    const person: StudioPerson = { kind: "person", accountId: session.accountId };
-    const agentGrants = await grantsOf(rt, session.accountId);
-    ctx.json(200, await refusals(() => studioGreenlightView(rt, address, person, { agentGrants })));
-   },
-  },
-  {
-   method: "POST",
-   path: "/api/studio/productions/:id/greenlight/prepare",
-   handle: async (ctx) => {
-    const session = await requireSignedInWrite(ctx);
-    const address = await studioAddressOf(rt, ctx, session.accountId);
-    const body = prepareGreenlightBodyOf(ctx);
-    const person: StudioPerson = { kind: "person", accountId: session.accountId };
-    const prepared = await greenlightCall(() => studioPrepareGreenlight(rt, address, { person, ...body }));
-    ctx.json(200, { challengeId: prepared.challengeId, challenge: prepared.challenge, webAuthnChallenge: prepared.webAuthnChallenge });
-   },
-  },
-  {
-   method: "POST",
-   path: "/api/studio/productions/:id/greenlight/record",
-   handle: async (ctx) => {
-    const session = await requireSignedInWrite(ctx);
-    const address = await studioAddressOf(rt, ctx, session.accountId);
-    const body = recordGreenlightBodyOf(ctx);
-    const person: StudioPerson = { kind: "person", accountId: session.accountId };
-    const verifier = createStudioAssertionVerifier({ db: rt.db, rp: relyingPartyOf(ctx.deps.config), person });
-    const recorded = await greenlightCall(() => studioRecordGreenlight(rt, address, { person, ...body }, { verifier }));
-    ctx.json(200, { decisionIds: recorded.decisionIds });
-   },
-  },
  ];
  // Every studio route refuses an Authorization header with 401 before its handler, body or session check runs (SR-1 N7).
  return routes.map((route) => ({ ...route, bearerRefusalStatus: 401 as const }));
@@ -234,8 +146,7 @@ async function studioAddressOf(rt: StudioRuntime, ctx: StudioContext, accountId:
  const productionId = ctx.params["id"] ?? "";
  if (!PRODUCTION_ID.test(productionId)) throw new HttpError(404, "not_found");
  const address: StudioAddress = { accountId, productionId };
- const agentGrants = await grantsOf(rt, accountId);
- await refusals(() => studioHomeItem(rt, address, { agentGrants }));
+ await refusals(() => studioProductionOf(rt.db, address));
  return address;
 }
 
@@ -320,44 +231,3 @@ async function refusals<T>(action: () => Promise<T>): Promise<T> {
  }
 }
 
-function greenlightObjectBodyOf(ctx: StudioContext): object {
- const body: unknown = ctx.readJson();
- if (typeof body !== "object" || body === null || Array.isArray(body)) throw new HttpError(400, "invalid_payload");
- return body;
-}
-
-function prepareGreenlightBodyOf(ctx: StudioContext): { readonly viewDigest: string; readonly decision?: { readonly value: "approve" | "reject"; readonly reason?: string } } {
- const body = greenlightObjectBodyOf(ctx);
- const viewDigest: unknown = Reflect.get(body, "viewDigest");
- if (typeof viewDigest !== "string" || viewDigest.length === 0 || viewDigest.length > TEXT_MAX_BYTES) throw new HttpError(400, "invalid_payload");
- const decision: unknown = Reflect.get(body, "decision");
- if (decision === undefined) return { viewDigest };
- if (typeof decision !== "object" || decision === null || Array.isArray(decision)) throw new HttpError(400, "invalid_payload");
- const value: unknown = Reflect.get(decision, "value");
- if (value !== "approve" && value !== "reject") throw new HttpError(400, "invalid_payload");
- const reason: unknown = Reflect.get(decision, "reason");
- if (reason !== undefined && (typeof reason !== "string" || Buffer.byteLength(reason, "utf8") > TEXT_MAX_BYTES)) {
-  throw new HttpError(400, "invalid_payload");
- }
- return { viewDigest, decision: reason === undefined ? { value } : { value, reason } };
-}
-
-function recordGreenlightBodyOf(ctx: StudioContext): { readonly challengeId: string; readonly response: Json } {
- const body = greenlightObjectBodyOf(ctx);
- const challengeId: unknown = Reflect.get(body, "challengeId");
- const response: unknown = Reflect.get(body, "response");
- if (typeof challengeId !== "string" || challengeId.length === 0 || challengeId.length > TEXT_MAX_BYTES) throw new HttpError(400, "invalid_payload");
- if (response === undefined) throw new HttpError(400, "invalid_payload");
- return { challengeId, response: response as Json };
-}
-
-/** Maps greenlight and review refusals to status and code only, so nothing about stored records leaks. */
-async function greenlightCall<T>(action: () => Promise<T>): Promise<T> {
- try {
-  return await refusals(action);
- } catch (error) {
-  if (error instanceof StudioGreenlightRefused) throw new HttpError(GREENLIGHT_STATUS[error.code], error.code);
-  if (error instanceof StudioDecisionRefused) throw new HttpError(DECISION_STATUS[error.code], error.code);
-  throw error;
- }
-}

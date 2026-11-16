@@ -4,7 +4,7 @@ import type { StateTransaction } from "../../../packages/pipeline/src/hosted/pro
 import type { StudioConfig } from "./config.ts";
 import type { StudioServerDeps } from "./deps.ts";
 import { HttpError, type SetCookieOptions, type StudioContext } from "./http.ts";
-import { digestOf } from "./identity.ts";
+import { accountPath, digestOf, type StudioAccountRecord } from "./identity.ts";
 
 export const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 export const SESSION_TTL_SECONDS = SESSION_TTL_MS / 1000;
@@ -93,14 +93,16 @@ export function openSession(
   return token;
 }
 
-/** The session for a token, or null when it is unknown, signed out or expired. */
+/** The session for a token, or null when it is unknown, signed out, expired or its account no longer exists. */
 export async function loadSession(deps: StudioServerDeps, token: string, now: number): Promise<LiveSession | null> {
   const record = await deps.db.get<StudioSessionRecord | RevokedSessionRecord>(sessionPath(token));
   if (record === null || !("accountId" in record) || now >= record.expiresAt) return null;
+  const account = await deps.db.get<StudioAccountRecord>(accountPath(record.accountId));
+  if (account === null) return null;
   return {
     token,
     accountId: record.accountId,
-    email: record.email,
+    email: account.email,
     fresh: record.freshUntil !== undefined && now < record.freshUntil,
     freshUntil: record.freshUntil ?? 0,
     operatorIssued: record.origin === "operator",

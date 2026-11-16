@@ -151,9 +151,32 @@ describe("studio static responses", () => {
     }
   });
 
-  test("an unknown path answers 404 JSON and not the shell", async () => {
-    const response = await loopbackRequest(port, { method: "GET", path: "/not-a-screen" });
+  test("an unknown browser page receives the shell with a 404 and the same policy and cache headers", async () => {
+    const response = await loopbackRequest(port, { method: "GET", path: "/not-a-screen", headers: { accept: "text/html" } });
+    const shell = await loopbackRequest(port, { method: "GET", path: "/signin", headers: { accept: "text/html" } });
     expect(response.status).toBe(404);
-    expect(JSON.parse(response.body)).toEqual({ error: "not_found" });
+    expect(response.body).toBe(shell.body);
+    expect(response.body).toContain('<script type="module" src="/app.js"></script>');
+    for (const header of ["content-type", "content-security-policy", "cache-control", "x-content-type-options", "referrer-policy", "x-studio-revision"]) {
+      expect(response.headers[header]).toBe(shell.headers[header]);
+    }
+    expect(response.headers["content-security-policy"]).toBe(CSP);
+  });
+
+  test("unknown JSON reads, API namespaces and asset paths keep their 404 responses", async () => {
+    const noAccept = await loopbackRequest(port, { method: "GET", path: "/not-a-screen" });
+    const json = await loopbackRequest(port, { method: "GET", path: "/not-a-screen", headers: { accept: "application/json" } });
+    for (const response of [noAccept, json]) {
+      expect(response.status).toBe(404);
+      expect(JSON.parse(response.body)).toEqual({ error: "not_found" });
+    }
+    for (const path of ["/api/nowhere", "/auth/nowhere", "/oauth/nowhere", "/mcp/nowhere", "/__operator/nowhere", "/.well-known/missing", "/assets/missing", "/fonts/missing", "/images/missing", "/missing.js", "/missing%2Ejs"]) {
+      const response = await loopbackRequest(port, { method: "GET", path, headers: { accept: "text/html" } });
+      expect({ path, status: response.status }).toEqual({ path, status: 404 });
+      expect(JSON.parse(response.body)).toEqual({ error: "not_found" });
+    }
+    const wrongMethod = await loopbackRequest(port, { method: "POST", path: "/not-a-screen", headers: { accept: "text/html" } });
+    expect(wrongMethod.status).toBe(404);
+    expect(JSON.parse(wrongMethod.body)).toEqual({ error: "not_found" });
   });
 });

@@ -21,6 +21,11 @@ export interface StudioBundle {
   readonly shell: StudioBundleFile;
 }
 
+/** A shell route also supplies the identical document for an unmatched browser navigation. */
+export interface StudioShellRoute extends StudioRoute {
+  readonly notFound: (ctx: StudioContext) => void;
+}
+
 /** Raised when the bundle on disk is not the bundle its provenance names. The server does not start. */
 export class StudioBundleError extends Error {
   constructor(message: string) {
@@ -75,11 +80,13 @@ export function studioAssetRoutes(bundle: StudioBundle): StudioRouteModule {
  * The shell at every screen path. A screen path is also an API path for some routes (keys, limits), so the shell is served
  * only to a page load (text/html); an API read of the same path gets the JSON route.
  */
-export function studioShellRoutes(bundle: StudioBundle): StudioRouteModule {
+export function studioShellRoutes(bundle: StudioBundle): readonly StudioShellRoute[] {
+  const notFound = (ctx: StudioContext) => ctx.send(404, cacheHeaders(bundle.shell.contentType), bundle.shell.bytes);
   return STUDIO_CLIENT_PATHS.map((screen) => ({
     method: "GET",
     path: screen,
     handle: (ctx: StudioContext) => ctx.send(200, cacheHeaders(bundle.shell.contentType), bundle.shell.bytes),
+    notFound,
   }));
 }
 

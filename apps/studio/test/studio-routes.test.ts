@@ -91,11 +91,11 @@ function home(h: SignInHarness, session: Session): Promise<LoopbackResponse> {
 }
 
 describe("the studio routes need a session", () => {
-  test("home, new, pages and create answer 401 without a session, and an unsigned create writes nothing", async () => {
+  test("home, new, production and create answer 401 without a session, and an unsigned create writes nothing", async () => {
     const h = await harness();
     const before = h.store.transactions();
 
-    for (const path of ["/api/studio/home", "/api/studio/new", "/api/studio/productions/studio-unknown/pages"]) {
+    for (const path of ["/api/studio/home", "/api/studio/new", "/api/studio/productions/studio-unknown"]) {
       const res = await call(h, { method: "GET", path });
       expect(res.status).toBe(401);
       expect(jsonOf(res)).toEqual({ error: "unauthenticated" });
@@ -114,7 +114,7 @@ describe("the studio routes need a session", () => {
 });
 
 describe("a production is created from the starter and read back", () => {
-  test("a create writes the starter; home lists it and pages reads it back", async () => {
+  test("a create writes the starter; home lists it and the production frame reads it back", async () => {
     const h = await harness();
     const owner = await signIn(h, LISTED);
 
@@ -125,9 +125,9 @@ describe("a production is created from the starter and read back", () => {
 
     expect(jsonOf(await home(h, owner))).toEqual({ items: [expect.objectContaining({ productionId })] });
 
-    const pages = await call(h, { method: "GET", path: `/api/studio/productions/${productionId}/pages`, session: owner });
-    expect(pages.status).toBe(200);
-    expect(jsonOf(pages)).toMatchObject({ productionId, title: TITLE });
+    const frame = await call(h, { method: "GET", path: `/api/studio/productions/${productionId}`, session: owner });
+    expect(frame.status).toBe(200);
+    expect(jsonOf(frame)).toMatchObject({ productionId, title: TITLE });
 
     const starter = await call(h, { method: "GET", path: "/api/studio/new", session: owner });
     expect(starter.status).toBe(200);
@@ -145,7 +145,7 @@ describe("a production is created from the starter and read back", () => {
   test("a production id outside the id shape answers 404 before any read", async () => {
     const h = await harness();
     const owner = await signIn(h, LISTED);
-    const res = await call(h, { method: "GET", path: "/api/studio/productions/a%2Fb/pages", session: owner });
+    const res = await call(h, { method: "GET", path: "/api/studio/productions/a%2Fb", session: owner });
     expect(res.status).toBe(404);
     expect(jsonOf(res)).toEqual({ error: "not_found" });
   });
@@ -159,20 +159,20 @@ describe("the account comes from the session only", () => {
     expect(stranger.accountId).not.toBe(owner.accountId);
     const productionId = textOf(await create(h, owner, TITLE, "owned-1"), "productionId");
 
-    const miss = await call(h, { method: "GET", path: `/api/studio/productions/${productionId}/pages`, session: stranger });
+    const miss = await call(h, { method: "GET", path: `/api/studio/productions/${productionId}`, session: stranger });
     expect(miss.status).toBe(404);
     expect(jsonOf(miss)).toEqual({ error: "not_found" });
 
     // Negative control: the account in the request must not open the owner's production (L69, the account is the session's).
     const named = await call(h, {
       method: "GET",
-      path: `/api/studio/productions/${productionId}/pages?accountId=${encodeURIComponent(owner.accountId)}`,
+      path: `/api/studio/productions/${productionId}?accountId=${encodeURIComponent(owner.accountId)}`,
       session: stranger,
     });
     expect(named.status).toBe(404);
 
     expect(jsonOf(await home(h, stranger))).toEqual({ items: [] });
-    const own = await call(h, { method: "GET", path: `/api/studio/productions/${productionId}/pages`, session: owner });
+    const own = await call(h, { method: "GET", path: `/api/studio/productions/${productionId}`, session: owner });
     expect(own.status).toBe(200);
   });
 });
