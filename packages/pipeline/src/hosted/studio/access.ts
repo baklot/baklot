@@ -14,6 +14,10 @@ export interface StudioAccess {
   readonly person: StudioPerson;
   readonly viewer: StudioViewer;
   readonly ownerEmail: string;
+  /** The authorization observed in the same snapshot as the access decision. */
+  readonly authorization:
+    | { readonly kind: "owner"; readonly email: string }
+    | { readonly kind: "member"; readonly email: string; readonly invitationId: string; readonly policyVersion: number };
 }
 
 export class StudioAccessRefused extends Error {
@@ -111,30 +115,54 @@ async function memberAccess(reader: Pick<StateTransaction, "get">, person: Studi
     && membership.principal.accountId === person.accountId && membership.role === entry.role
     && membership.revokedAt === undefined && membership.grantedAt === invitation.data.createdAt
     && membership.grantedBy.kind === "person" && membership.grantedBy.accountId === address.accountId);
-  return grant === undefined ? null : { address, person, viewer: { kind: "member", role: entry.role }, ownerEmail };
+  return grant === undefined ? null : {
+    address, person, viewer: { kind: "member", role: entry.role }, ownerEmail,
+    authorization: { kind: "member", email, invitationId: entry.invitationId, policyVersion: state.policyVersion as number },
+  };
+}
+
+/** Resolve access using the caller's snapshot or write transaction. */
+export async function studioAccessFrom(reader: Pick<StateTransaction, "get">,
+  session: { readonly accountId: string; readonly email: string }, productionId: string): Promise<StudioAccess> {
+  if (!opaqueAccountIdSchema.safeParse(session.accountId).success || !normalizedEmailSchema.safeParse(session.email).success
+    || !productionIdSchema.safeParse(productionId).success) throw new StudioAccessRefused();
+  const person: StudioPerson = { kind: "person", accountId: session.accountId };
+  if (await accountEmail(reader, session.accountId) !== session.email) throw new StudioAccessRefused();
+  const ownAddress = { accountId: session.accountId, productionId };
+  const own = await reader.get<Production>(hostedProductionPath(session.accountId, productionId));
+  if (studioOrImported(own, productionId)) {
+    return { address: ownAddress, person, viewer: { kind: "owner" }, ownerEmail: session.email,
+      authorization: { kind: "owner", email: session.email } };
+  }
+  const entries = studioMemberEntries(await reader.get<unknown>(studioMemberIndexPath(session.accountId)))
+    .filter((entry) => entry.productionId === productionId);
+  const matches: StudioAccess[] = [];
+  for (const entry of entries) {
+    const access = await memberAccess(reader, person, session.email, entry);
+    if (access !== null) matches.push(access);
+  }
+  if (matches.length !== 1) throw new StudioAccessRefused();
+  return matches[0]!;
 }
 
 /** The session is supplied by the authenticated server, not by request data. */
 export async function studioAccessOf(db: StateDatabase, session: { readonly accountId: string; readonly email: string },
   productionId: string): Promise<StudioAccess> {
-  if (!opaqueAccountIdSchema.safeParse(session.accountId).success || !normalizedEmailSchema.safeParse(session.email).success
-    || !productionIdSchema.safeParse(productionId).success) throw new StudioAccessRefused();
-  return db.transaction(async (tx) => {
-    const person: StudioPerson = { kind: "person", accountId: session.accountId };
-    if (await accountEmail(tx, session.accountId) !== session.email) throw new StudioAccessRefused();
-    const ownAddress = { accountId: session.accountId, productionId };
-    const own = await tx.get<Production>(hostedProductionPath(session.accountId, productionId));
-    if (studioOrImported(own, productionId)) return { address: ownAddress, person, viewer: { kind: "owner" }, ownerEmail: session.email };
-    const entries = studioMemberEntries(await tx.get<unknown>(studioMemberIndexPath(session.accountId)))
-      .filter((entry) => entry.productionId === productionId);
-    const matches: StudioAccess[] = [];
-    for (const entry of entries) {
-      const access = await memberAccess(tx, person, session.email, entry);
-      if (access !== null) matches.push(access);
-    }
-    if (matches.length !== 1) throw new StudioAccessRefused();
-    return matches[0]!;
-  });
+  return db.transaction((tx) => studioAccessFrom(tx, session, productionId));
+}
+
+/** Call before every read result or write in its own transaction, not in a preceding transaction. */
+export async function assertStudioAccessCurrent(reader: Pick<StateTransaction, "get">, access: StudioAccess): Promise<void> {
+  const authorization = access.authorization;
+  if (authorization === undefined) throw new StudioAccessRefused();
+  const current = await studioAccessFrom(reader, { accountId: access.person.accountId, email: authorization.email }, access.address.productionId);
+  if (current.address.accountId !== access.address.accountId || current.ownerEmail !== access.ownerEmail
+    || current.viewer.kind !== access.viewer.kind || current.authorization.kind !== authorization.kind) throw new StudioAccessRefused();
+  if (authorization.kind === "member") {
+    if (current.authorization.kind !== "member" || access.viewer.kind !== "member" || current.viewer.kind !== "member"
+      || current.viewer.role !== access.viewer.role || current.authorization.invitationId !== authorization.invitationId
+      || current.authorization.policyVersion !== authorization.policyVersion) throw new StudioAccessRefused();
+  }
 }
 
 /** Lists only productions whose invitation and current membership still authorize the account. */
