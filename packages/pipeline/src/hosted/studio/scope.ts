@@ -118,7 +118,7 @@ export interface StudioMemberPatternDocument {
 const PATTERN_DOCUMENT_BLOCKS = {
   rows: true, read: true, heading: true, list: true, quote: true, points: true, table: true,
   page: true, shots: true, beats: true, source: true, archive: true,
-  sketch: false, release: false, board: false,
+  sketch: false, release: false, board: false, mark: false, swatches: false,
 } as const satisfies Record<StudioBlock["type"], boolean>;
 
 /** A producer calls this with output made from this one stored artifact, never the combined owner view. */
@@ -259,7 +259,7 @@ function memberCall(input: StudioMemberProjectionInput, visible: ReadonlySet<Sta
       : input.hasPasskey ? null : "Add a passkey";
     const next = `/studio/${encodeURIComponent(access.address.productionId)}/${stageId}`;
     return {
-      kind: "decide", question: stage.stage.question,
+      kind: "decide", question: stage.stage.question, starts: null,
       accept: { label: registry.byId[stageId].accept, enabled: why === null, why,
         whyLinks: why === "Add a passkey" ? [{ text: "Add a passkey", path: `/account/passkey?next=${encodeURIComponent(next)}` }] : [],
         passkey: true, hasPasskey: input.hasPasskey },
