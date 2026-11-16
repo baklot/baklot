@@ -96,9 +96,9 @@ runFixtureDirectory(CLASSES_SCHEMA);
 runFixtureDirectory(ROLES_SCHEMA);
 
 describe("A1 key sets equal the common enums exactly", () => {
-  test("25 status reasons", () => {
+  test("28 status reasons", () => {
     const data = readJson(STATUS_DATA) as StatusData;
-    expect(commonEnum("statusReasonCode")).toHaveLength(25);
+    expect(commonEnum("statusReasonCode")).toHaveLength(28);
     expect(sorted(Object.keys(data.reasons))).toEqual(sorted(commonEnum("statusReasonCode")));
   });
 
@@ -108,9 +108,9 @@ describe("A1 key sets equal the common enums exactly", () => {
     expect(sorted(Object.keys(data.refusals))).toEqual(sorted(commonEnum("refusalCode")));
   });
 
-  test("16 operation classes", () => {
+  test("17 operation classes", () => {
     const data = readJson(CLASSES_DATA) as ClassData;
-    expect(commonEnum("operationClass")).toHaveLength(16);
+    expect(commonEnum("operationClass")).toHaveLength(17);
     expect(sorted(Object.keys(data.classes))).toEqual(sorted(commonEnum("operationClass")));
   });
 
@@ -147,7 +147,7 @@ describe("A1 facts the spec states", () => {
     const requesting = Object.entries(data.classes)
       .filter(([, record]) => record.owningStation.kind === "requesting")
       .map(([name]) => name);
-    expect(sorted(requesting)).toEqual(["change-interpretation", "gate-instrument", "model-3d", "model-review", "shot-edit", "still-edit"]);
+    expect(sorted(requesting)).toEqual(["agent-authoring", "change-interpretation", "gate-instrument", "model-3d", "model-review", "shot-edit", "still-edit"]);
   });
 
   test("the screener exclusion names the owner and the approver", () => {

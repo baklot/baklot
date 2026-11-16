@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://backlot.local/contracts/operation-classes.schema.json",
   "title": "Operation classes",
-  "description": "The sixteen operation classes: capability, spend class, owning station, routing, launch providers and job metadata. The data file contracts/operation-classes.json is the real instance. Its keys are the operationClass enum exactly.",
+  "description": "Operation classes: capability, spend class, owning station, routing, launch providers and job metadata. The data file contracts/operation-classes.json is the real instance.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -16,7 +16,7 @@
     },
     "classes": {
       "type": "object",
-      "description": "Keyed by operation class. Each class is a named property, required, and no other key is allowed, so the key set equals the operationClass enum exactly.",
+      "description": "Keyed by operation class. Earlier records may omit classes added after their creation.",
       "propertyNames": {
         "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/operationClass"
       },
@@ -86,6 +86,9 @@
           "$ref": "https://backlot.local/contracts/operation-classes.schema.json#/$defs/classRecord"
         },
         "change-interpretation": {
+          "$ref": "https://backlot.local/contracts/operation-classes.schema.json#/$defs/classRecord"
+        },
+        "agent-authoring": {
           "$ref": "https://backlot.local/contracts/operation-classes.schema.json#/$defs/classRecord"
         }
       }

@@ -2,7 +2,7 @@ import { z } from "zod";
 import { validateWithZod, type StudioValidationResult } from "./validation.ts";
 
 /** The sha256 of contracts/studio/common.schema.json. The mirror agreement test checks this pin. */
-export const STUDIO_COMMON_SCHEMA_SHA256 = "096f7868bf523fa6185c51802468e3e827c7dc98b7d9ff6a879ef1221b750dc1";
+export const STUDIO_COMMON_SCHEMA_SHA256 = "33821f58a0951d279d2dc0797c3bb6a554456733400cea35e785d1b13f82b809";
 
 /** Every JSON Schema maximum in this file is Number.MAX_SAFE_INTEGER. */
 const MAX_SAFE = Number.MAX_SAFE_INTEGER;
@@ -271,6 +271,9 @@ export const statusReasonCodeSchema = z.enum([
   "binding_moved",
   "gate_failed",
   "rights_withdrawn",
+  "work_unusable",
+  "context_too_large",
+  "no_technique",
 ]);
 export const refusalCodeSchema = z.enum([
   "authority_request",
@@ -372,6 +375,7 @@ export const operationClassSchema = z.enum([
   "model-review",
   "gate-instrument",
   "change-interpretation",
+  "agent-authoring",
 ]);
 export const spendClassSchema = z.enum(["analysis", "sketch", "animatic", "still", "production", "finishing"]);
 export const roleSchema = z.enum(["owner", "approver", "screener", "delegate", "director", "editor", "agent"]);

@@ -8,12 +8,14 @@ import type { StudioGateRelease } from "../../../../core/src/studio/gate-release
 import type { StageNoteAnchor } from "../../../../core/src/studio/stage-note.ts";
 import { hostedProductionPath, type Json, type Production, type StateDatabase } from "../production-state.ts";
 import { studioDigest, type StudioAssertionVerifier, type StudioChangeInterpreter, type StudioPerson } from "./contract.ts";
+import type { StudioHostedExecutor, StudioToolPort, StudioWorkDispatcher } from "./agent-ports.ts";
+import { afterStudioAct } from "./after-act.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { recompileStudioPlan } from "./controller.ts";
+import { matchStudioArtifactId } from "./graph.ts";
 import { isStudioState } from "./kind.ts";
 import { seedStudioStarter } from "./starter.ts";
 import { acceptStudioProposal, loadStudioProposal, rejectStudioProposal, requestStudioChange, studioProposalPreview, type DecideStudioProposalInput, type RequestStudioChangeInput, type RequestStudioChangeResult } from "./change.ts";
-import { advanceStudio } from "./loop.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { assertStageNotesCanAccept, assertStageNotesCanSendBack, noteStates, openNoteBodies, pinStageNote, readStageCalls, readStageCallsHead, readStageNoteSends, readStageNotes, readStageNotesHead, readStageSourceFence, recordStageCall, stageCallFence, StudioStageCallRefused, withdrawStageNote, type StudioNoteState, type StudioStageCallView, type StudioStageDecisionHandler } from "./stage-calls.ts";
 import { loadStudioStageRegistry } from "./stage-registry.ts";
@@ -60,6 +62,9 @@ export interface StudioRuntime {
  readonly interpreter: StudioChangeInterpreter | null;
  /** The gate release the bindings read. Absent: the generated release (release-data.ts). */
  readonly release?: StudioGateRelease;
+ readonly agentExecutor?: StudioHostedExecutor;
+ readonly workDispatcher?: StudioWorkDispatcher;
+ readonly tools?: StudioToolPort;
 }
 
 
@@ -105,7 +110,7 @@ export async function createStudioProduction(rt: StudioRuntime, input: CreateStu
  if (compiled.failures.length > 0) throw new StudioViewRefused("conflict", "the starter does not compile");
  await ensureTitle(rt.db, address, title);
  await ensureIndexEntry(rt.db, input.accountId, productionId, new Date(clock()).toISOString());
- await advanceIntent(rt, address);
+ await afterStudioAct(rt, address, { kind: "commission" });
  return { productionId };
 }
 
@@ -142,10 +147,6 @@ export async function studioWithdrawStageNote(rt: StudioRuntime, address: Studio
  return withdrawStageNote(rt, address, input);
 }
 
-/** Advances the production's intent after a write (loop.ts): the plan and board instruments run, and the agent assessment is enqueued. */
-async function advanceIntent(rt: StudioRuntime, address: StudioAddress): Promise<void> {
- await advanceStudio(rt.db, address, { isProven: rt.isProven, clock: rt.clock, release: rt.release ?? STUDIO_GATE_RELEASE, leaseMs: rt.leaseMs, maxClockSkewMs: rt.maxClockSkewMs });
-}
 
 function boundedText(value: string): boolean {
  return value.length > 0 && Buffer.byteLength(value, "utf8") <= 200;
@@ -214,7 +215,13 @@ export async function studioProposalView(
 /** Accepts a proposal (L59). A replay returns the revision it wrote. */
 export async function studioAcceptProposal(rt: StudioRuntime, address: StudioAddress, input: DecideStudioProposalInput): Promise<{ readonly revision: number }> {
  const accepted = await acceptStudioProposal(rt, address, input);
- await advanceIntent(rt, address);
+ const record = await loadStudioProposal(rt.db, address, input.proposalId);
+ if (record === null) throw new Error("accepted proposal is missing");
+ const artifactId = record.request.target.artifactId;
+ const stage = loadStudioStageRegistry().inPhaseOrder.find((entry) =>
+  entry.change !== null && matchStudioArtifactId(entry.change.artifactType, artifactId) !== null);
+ if (stage === undefined) throw new Error("accepted proposal has no change stage");
+ await afterStudioAct(rt, address, { kind: "version", stageId: stage.id, artifactId, revision: accepted.revision });
  return accepted;
 }
 

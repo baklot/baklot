@@ -698,7 +698,10 @@
         "decision_required",
         "binding_moved",
         "gate_failed",
-        "rights_withdrawn"
+        "rights_withdrawn",
+        "work_unusable",
+        "context_too_large",
+        "no_technique"
       ]
     },
     "refusalCode": {
@@ -862,7 +865,8 @@
         "lip-sync",
         "model-review",
         "gate-instrument",
-        "change-interpretation"
+        "change-interpretation",
+        "agent-authoring"
       ]
     },
     "spendClass": {

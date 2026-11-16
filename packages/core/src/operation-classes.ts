@@ -23,10 +23,11 @@ export const OPERATION_CLASS_IDS = [
   "model-review",
   "gate-instrument",
   "change-interpretation",
+  "agent-authoring",
 ] as const;
 export type OperationClass = (typeof OPERATION_CLASS_IDS)[number];
 
-export const OPERATION_CLASSES_DATA_SHA256 = "29463d6589864f10bc6974e045115af38bcd7c42942ac093c15e1e7fa976ba1f";
+export const OPERATION_CLASSES_DATA_SHA256 = "67cb706267098ad22a232dfd9c45df4829fa8a2d3175e8d987392e5914b6abd8";
 
 export type ServiceCapability =
   | "image"
@@ -217,6 +218,16 @@ export const OPERATION_CLASSES: Readonly<Record<OperationClass, OperationClassDe
     routedByPrice: true,
     launchProviders: ["gemini", "openai"],
     job: "Reading change requests",
+    sharedLibrary: true,
+    requiredCapabilities: ["structuredOutput"],
+  },
+  "agent-authoring": {
+    serviceCapabilities: ["text"],
+    spendClass: "analysis",
+    owningStation: { kind: "requesting" },
+    routedByPrice: true,
+    launchProviders: ["gemini", "openai"],
+    job: "Making the work",
     sharedLibrary: true,
     requiredCapabilities: ["structuredOutput"],
   },

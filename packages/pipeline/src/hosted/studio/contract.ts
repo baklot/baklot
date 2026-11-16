@@ -9,11 +9,13 @@ import type { HistoryHead } from "../state-history.ts";
 import { canonicalStateJson, type JsonValueRef, type StateScope } from "../state-values.ts";
 import type { WorkflowBinding, WorkflowEvidence } from "../workflow-graph.ts";
 import type { SelectionQuote } from "../../../../core/src/provider-selection.ts";
+import type { CatalogEntry } from "../../../../core/src/provider-catalog-entry.ts";
 import type { SpendHoldReason } from "../../../../core/src/provider-vocabulary.ts";
 import type { ModelRef } from "../../../../core/src/provider-vocabulary.ts";
 import type { OperationTransport, ProviderOperation } from "../operation-state.ts";
 import type { IsProvenPredicate } from "../../../../core/src/measurability.ts";
 import type { ChangeProposal, ChangeRefusal, ChangeRequest } from "../../../../core/src/studio/change-proposal.ts";
+import type { StudioHostedExecutor, StudioToolPort, StudioWorkDispatcher } from "./agent-ports.ts";
 import {
   STUDIO_ADMISSION,
   STUDIO_ARTIFACT_INDEX_FORMAT,
@@ -563,6 +565,12 @@ export interface StudioRuntime {
   isProven: IsProvenPredicate;
   /** Null means Change is unavailable for this account. */
   interpreter: StudioChangeInterpreter | null;
+  /** The gate release used by post-act advancement, when not using the shipped release. */
+  release?: StudioGateRelease;
+  catalog?: readonly CatalogEntry[];
+  agentExecutor?: StudioHostedExecutor;
+  workDispatcher?: StudioWorkDispatcher;
+  tools?: StudioToolPort;
 }
 
 export function studioProposalPath(accountId: AccountId, productionId: string, proposalId: string): string {
