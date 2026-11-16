@@ -11,6 +11,15 @@ import type { OperationClass } from "./operation-classes.ts";
  */
 
 export type StudioRouteMode = "synchronous" | "asynchronous";
+export type StudioTransportPart = "still" | "video" | "edit" | "audio" | "mesh" | "model";
+export type StudioQuoteBasis = "provider_quote" | "provider_facts" | "attested";
+export type StudioSettlementBasis =
+  | "atlas-prediction-price-v1"
+  | "kie-credits-v1"
+  | "fal-billing-event-v1"
+  | "elevenlabs-characters-v1"
+  | "usage-receipt"
+  | "owner-write-off";
 
 export interface StudioRoute {
   readonly provider: string;
@@ -18,28 +27,54 @@ export interface StudioRoute {
   readonly endpointId: string;
   readonly pollEndpointId: string | null;
   readonly mode: StudioRouteMode;
+  readonly transport: StudioTransportPart;
+  readonly quote: StudioQuoteBasis;
+  readonly settles: StudioSettlementBasis;
 }
 
-function route(provider: string, operationClass: OperationClass, endpointId: string, pollEndpointId: string | null): StudioRoute {
-  return { provider, operationClass, endpointId, pollEndpointId, mode: pollEndpointId === null ? "synchronous" : "asynchronous" };
+function route(
+  provider: string,
+  operationClass: OperationClass,
+  endpointId: string,
+  pollEndpointId: string | null,
+  transport: StudioTransportPart,
+  quote: StudioQuoteBasis,
+  settles: StudioSettlementBasis,
+): StudioRoute {
+  return { provider, operationClass, endpointId, pollEndpointId, mode: pollEndpointId === null ? "synchronous" : "asynchronous", transport, quote, settles };
 }
 
-/** Every studio route. The audio classes are included under Q2 answer A; their stations and actions come in Phase H. */
+/** Routes with no launch providers are registered when their sourced catalog entries are available. */
 export const STUDIO_ROUTES: readonly StudioRoute[] = [
-  route("fal", "shot-still", "fal.flux", null),
-  route("atlasCloud", "shot-still", "atlas.image", "atlas.image"),
-  route("kie", "shot-video", "kie.video", "kie.video"),
-  route("atlasCloud", "shot-video", "atlas.video", "atlas.video"),
-  route("oxen", "shot-video", "oxen.video", "oxen.video.poll"),
-  route("elevenLabs", "final-voice", "elevenlabs.tts", null),
-  route("atlasCloud", "final-voice", "atlas.audio", "atlas.audio"),
-  route("kie", "score", "kie.music", "kie.music"),
-  route("atlasCloud", "score", "atlas.audio", "atlas.audio"),
-  route("elevenLabs", "sound-effect", "elevenlabs.sfx", null),
-  route("kie", "lip-sync", "kie.video", "kie.video"),
-  route("openai", "change-interpretation", "openai.responses", null),
-  route("gemini", "change-interpretation", "gemini.generate-content", null),
+  route("fal", "poc-study", "fal.flux", null, "still", "provider_facts", "fal-billing-event-v1"),
+  route("atlasCloud", "poc-study", "atlas.image", "atlas.image", "still", "provider_quote", "atlas-prediction-price-v1"),
+  route("fal", "board-study", "fal.flux", null, "still", "provider_facts", "fal-billing-event-v1"),
+  route("atlasCloud", "board-study", "atlas.image", "atlas.image", "still", "provider_quote", "atlas-prediction-price-v1"),
+  route("fal", "shot-still", "fal.flux", null, "still", "provider_facts", "fal-billing-event-v1"),
+  route("atlasCloud", "shot-still", "atlas.image", "atlas.image", "still", "provider_quote", "atlas-prediction-price-v1"),
+  route("kie", "shot-video", "kie.video", "kie.video", "video", "provider_facts", "kie-credits-v1"),
+  route("atlasCloud", "shot-video", "atlas.video", "atlas.video", "video", "provider_quote", "atlas-prediction-price-v1"),
+  route("oxen", "shot-video", "oxen.video", "oxen.video.poll", "video", "attested", "owner-write-off"),
+  route("elevenLabs", "scratch-narration", "elevenlabs.tts", null, "audio", "provider_facts", "elevenlabs-characters-v1"),
+  route("atlasCloud", "scratch-narration", "atlas.audio", "atlas.audio", "audio", "provider_quote", "atlas-prediction-price-v1"),
+  route("elevenLabs", "final-voice", "elevenlabs.tts", null, "audio", "provider_facts", "elevenlabs-characters-v1"),
+  route("atlasCloud", "final-voice", "atlas.audio", "atlas.audio", "audio", "provider_quote", "atlas-prediction-price-v1"),
+  route("kie", "temp-score", "kie.music", "kie.music", "audio", "provider_facts", "kie-credits-v1"),
+  route("atlasCloud", "temp-score", "atlas.audio", "atlas.audio", "audio", "provider_quote", "atlas-prediction-price-v1"),
+  route("kie", "score", "kie.music", "kie.music", "audio", "provider_facts", "kie-credits-v1"),
+  route("atlasCloud", "score", "atlas.audio", "atlas.audio", "audio", "provider_quote", "atlas-prediction-price-v1"),
+  route("elevenLabs", "sound-effect", "elevenlabs.sfx", null, "audio", "provider_facts", "owner-write-off"),
+  route("kie", "lip-sync", "kie.video", "kie.video", "audio", "provider_facts", "kie-credits-v1"),
+  route("openai", "model-review", "openai.responses", null, "model", "provider_facts", "usage-receipt"),
+  route("gemini", "model-review", "gemini.generate-content", null, "model", "provider_facts", "usage-receipt"),
+  route("openai", "gate-instrument", "openai.responses", null, "model", "provider_facts", "usage-receipt"),
+  route("gemini", "gate-instrument", "gemini.generate-content", null, "model", "provider_facts", "usage-receipt"),
+  route("openai", "change-interpretation", "openai.responses", null, "model", "provider_facts", "usage-receipt"),
+  route("gemini", "change-interpretation", "gemini.generate-content", null, "model", "provider_facts", "usage-receipt"),
 ];
+
+/** Every provider with at least one studio route. */
+export const STUDIO_KEY_PROVIDERS: readonly string[] = [...new Set(STUDIO_ROUTES.map((row) => row.provider))].sort();
 
 /** The host a paid endpoint is served from. The quote read below takes its host from the endpoint table, not from a literal. */
 function hostOf(endpointId: string): string {
