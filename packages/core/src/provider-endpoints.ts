@@ -77,6 +77,8 @@ export const STUDIO_ROUTES: readonly StudioRoute[] = [
   route("gemini", "gate-instrument", "gemini.generate-content", null, "model", "provider_facts", "usage-receipt"),
   route("openai", "change-interpretation", "openai.responses", null, "model", "provider_facts", "usage-receipt"),
   route("gemini", "change-interpretation", "gemini.generate-content", null, "model", "provider_facts", "usage-receipt"),
+  route("openai", "agent-authoring", "openai.responses", null, "model", "provider_facts", "usage-receipt"),
+  route("gemini", "agent-authoring", "gemini.generate-content", null, "model", "provider_facts", "usage-receipt"),
 ];
 
 /** Every provider with at least one studio route. */

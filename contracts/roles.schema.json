@@ -58,7 +58,7 @@
     },
     "actions": {
       "type": "object",
-      "description": "Keyed by action id. The keys are the seventeen actions of 07 section 4 and nothing else, and each action grants every role.",
+      "description": "Keyed by action id. Each named action grants every role.",
       "additionalProperties": false,
       "required": [
         "read_production",
@@ -77,7 +77,10 @@
         "revoke_provider_key",
         "manage_membership",
         "clear_breach_or_write_off",
-        "import_production"
+        "import_production",
+        "read_shared_assets",
+        "edit_shared_assets",
+        "withdraw_rights_grant"
       ],
       "properties": {
         "read_production": {
@@ -129,6 +132,15 @@
           "$ref": "https://backlot.local/contracts/roles.schema.json#/$defs/action"
         },
         "import_production": {
+          "$ref": "https://backlot.local/contracts/roles.schema.json#/$defs/action"
+        },
+        "read_shared_assets": {
+          "$ref": "https://backlot.local/contracts/roles.schema.json#/$defs/action"
+        },
+        "edit_shared_assets": {
+          "$ref": "https://backlot.local/contracts/roles.schema.json#/$defs/action"
+        },
+        "withdraw_rights_grant": {
           "$ref": "https://backlot.local/contracts/roles.schema.json#/$defs/action"
         }
       }

@@ -9,7 +9,9 @@ import { studioDigest, type StudioArtifactSnapshot, type StudioPerson, type Stud
 import { STUDIO_DEPENDENCY_GRAPH, STUDIO_DEPENDENCY_GRAPH_SHA256 } from "../../src/hosted/studio/dependency-graph.ts";
 import { studioGateBinding } from "../../src/hosted/studio/graph.ts";
 import { STUDIO_INSTRUMENTS } from "../../src/hosted/studio/instruments/index.ts";
+import { instrumentOutcome } from "../../src/hosted/studio/loop.ts";
 import { STUDIO_GATE_RELEASE } from "../../src/hosted/studio/release-data.ts";
+import { SERIES_BIBLE_ID } from "../../src/hosted/studio/series-store.ts";
 import { STUDIO_STARTER, studioStarterPolicy } from "../../src/hosted/studio/starter.ts";
 import {
  buildGateRelease,
@@ -216,4 +218,57 @@ describe("the shared implementation files (B5, lead decision)", () => {
    }
   });
  }
+});
+
+describe("registry 8 re-binding", () => {
+ const earlierImplementation: Readonly<Record<string, string>> = {
+  "board-index": "sha256:3badd5adbbfff6f50531fe9f9bfaaacf1bcfb5c7410e9d6fb6026beb7ce488e2",
+  "canon-guard": "sha256:d5279b9e624fe7edbd1a0f3c0fcf733f37dafde7ec749c1ddec057936d7978f2",
+  "plan-preflight": "sha256:eec8b48b211486a9701da26da3fda03f72056a14f42d39946ea79191fddc277a",
+  "plan-preflight-new-checks": "sha256:eecc7eb365a82dfbe54d8336e8e468c489ec14fc933c7a377719d93b899889d2",
+  "series-inheritance-digest": "sha256:5966849014c7db7f65c1ba554e687ab10c4884fbf31746e99e65d408579034be",
+ };
+
+ test("plan and board re-bind but all five released instruments return the same checks", () => {
+  // Keep the current graph identity on both releases to isolate the earlier implementation digests.
+  const earlier = structuredClone(STUDIO_GATE_RELEASE);
+  for (const id of IMPLEMENTED) {
+   const entry = earlier.instruments[id];
+   const digest = earlierImplementation[id];
+   if (entry === undefined || digest === undefined) throw new Error(`missing earlier implementation for ${id}`);
+   expect(entry.implementationDigest).not.toBe(digest);
+   entry.implementationDigest = digest;
+  }
+  for (const gate of ["plan", "board", "greenlight", "animatic", "screening"] as const) {
+   const before = bindingOf(gate, earlier);
+   const after = bindingOf(gate, STUDIO_GATE_RELEASE);
+   const { implementationDigest: beforeImplementation, ...beforeOther } = before;
+   const { implementationDigest: afterImplementation, ...afterOther } = after;
+   expect(afterOther).toEqual(beforeOther);
+   if (gate === "plan" || gate === "board") expect(afterImplementation).not.toBe(beforeImplementation);
+   else expect(afterImplementation).toBe(beforeImplementation);
+  }
+
+  const withSeries = (release: StudioGateRelease) => {
+   const bible = STUDIO_STARTER.series.bible;
+   return {
+    ...starterState(release),
+    series: {
+     seriesId: STUDIO_STARTER.series.seriesId,
+     artifacts: new Map([[SERIES_BIBLE_ID, {
+      artifactId: SERIES_BIBLE_ID, type: "series-state" as const, revision: 1, digest: studioDigest(bible), content: bible, inputDigest: null,
+     }]]),
+    },
+   };
+  };
+  const observed = new Set<string>();
+  for (const gate of ["plan", "board"] as const) {
+   const before = instrumentOutcome(withSeries(earlier), "intent", gate, "registry-8", earlier, BASE_INPUT.deps);
+   const after = instrumentOutcome(withSeries(STUDIO_GATE_RELEASE), "intent", gate, "registry-8", STUDIO_GATE_RELEASE, BASE_INPUT.deps);
+   expect(after.result).toBe("pass");
+   expect(after).toEqual(before);
+   for (const check of after.checks ?? []) observed.add(check.instrument);
+  }
+  expect([...observed].sort()).toEqual([...IMPLEMENTED].sort());
+ });
 });

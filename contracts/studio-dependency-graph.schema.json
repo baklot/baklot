@@ -75,7 +75,9 @@
               "type": "string",
               "enum": [
                 "production",
-                "series"
+                "series",
+                "client",
+                "campaign"
               ]
             }
           },
@@ -131,6 +133,7 @@
           "gate",
           "instrument",
           "authority",
+          "decides",
           "media",
           "inputs"
         ],
@@ -185,6 +188,15 @@
               "instrument",
               "agent",
               "human"
+            ]
+          },
+          "decides": {
+            "type": "string",
+            "description": "Whether this evidence decides always, only when armed, or never.",
+            "enum": [
+              "required",
+              "when_armed",
+              "never"
             ]
           },
           "media": {
@@ -253,6 +265,7 @@
               "plan",
               "screening",
               "still",
+              "take",
               "escalation",
               "cut",
               "package"

@@ -1,5 +1,5 @@
 import { STUDIO_AGENT_ROLES } from "../../../../core/src/studio/agent-roles.ts";
-import { statusReasonCodeSchema, type CreativeStation, type Principal, type StatusReasonCode, type WorkflowStatus } from "../../../../core/src/studio/common.ts";
+import { statusReasonCodeSchema, type ControlMedium, type CreativeStation, type Principal, type StatusReasonCode, type WorkflowStatus } from "../../../../core/src/studio/common.ts";
 import { validateBrief, type Brief } from "../../../../core/src/studio/documents/brief.ts";
 import type { StudioStageDefinition } from "../../../../core/src/studio/stage.ts";
 import { validateStudioPointer, validateStudioRevision, type StudioPointer, type StudioRevision } from "../../../../core/src/studio/revision.ts";
@@ -13,7 +13,7 @@ import { hostedActionPath, type Action, type StateDatabase } from "../production
 import { canonicalStateJson, StateValueIntegrityError } from "../state-values.ts";
 import type { WorkflowBinding, WorkflowEvidence } from "../workflow-graph.ts";
 import { readStudioArtifact, type StudioArtifactRead } from "./artifact-store.ts";
-import { studioArtifactPointerPath, studioArtifactRevisionPath, studioDigest, studioSubjectKey, type StudioArtifactSnapshot, type StudioPerson, type StudioRuntime, type StudioSubject } from "./contract.ts";
+import { studioArtifactPointerPath, studioArtifactRevisionPath, studioDigest, studioSubjectKey, type StudioArtifactSnapshot, type StudioCheckRead, type StudioPerson, type StudioRuntime, type StudioSubject } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { unitViewOf, type StudioProductionView } from "./controller.ts";
 import { STUDIO_DEPENDENCY_GRAPH, type StudioEvidenceNode } from "./dependency-graph.ts";
@@ -36,6 +36,9 @@ export type StageId = CreativeStation;
 export type StageStamp = "passed" | "held" | "failed" | "stale" | "waiting_human" | "pending";
 export interface StageLink { readonly id: StageId; readonly label: string }
 export interface StudioLineLink { readonly text: string; readonly path: string }
+export type StudioViewer =
+  | { readonly kind: "owner" }
+  | { readonly kind: "member"; readonly role: "approver" | "screener" | "delegate" };
 
 export interface StudioSpendView {
   readonly spentMicros: number;
@@ -45,6 +48,7 @@ export interface StudioSpendView {
   readonly line: string;
 }
 export interface StudioHomeView {
+  readonly canCreate: boolean;
   readonly items: readonly {
     readonly productionId: string; readonly title: string; readonly form: string | null; readonly formWord: string; readonly scope: string;
     readonly waiting: StageLink & { readonly stamp: StageStamp; readonly word: string };
@@ -52,6 +56,7 @@ export interface StudioHomeView {
   }[];
 }
 export interface StudioProductionFrameView {
+  readonly viewer: StudioViewer;
   readonly productionId: string; readonly title: string; readonly scope: string;
   readonly waiting: StageId;
   readonly spend: StudioSpendView;
@@ -60,7 +65,19 @@ export interface StudioProductionFrameView {
     readonly stages: readonly (StageLink & { readonly purpose: string; readonly stamp: StageStamp; readonly word: string })[];
   }[];
 }
+export interface StudioFrom {
+  readonly scope: "client" | "series" | "campaign";
+  readonly line: string;
+  readonly links: readonly StudioLineLink[];
+  readonly note: string | null;
+}
+export interface StudioShareOffer {
+  readonly question: string;
+  readonly button: string;
+  readonly names: readonly string[];
+}
 export interface StudioStageView {
+  readonly viewer: StudioViewer;
   readonly productionId: string;
   readonly productionTitle: string;
   readonly stage: StageLink & {
@@ -73,6 +90,8 @@ export interface StudioStageView {
   readonly call: StudioStageCall;
   readonly made: StudioStageMade;
   readonly madeWhen: string | null;
+  readonly inherited: readonly StudioFrom[];
+  readonly share: StudioShareOffer | null;
   readonly change: StudioStageChange | null;
   readonly notes: readonly StudioStageNote[];
   readonly tools: readonly StudioStageMeasurement[];
@@ -97,23 +116,34 @@ export interface StudioStageStatus {
   readonly links: readonly StudioLineLink[];
   readonly engine: { readonly status: WorkflowStatus; readonly reason: StatusReasonCode | null; readonly missing: string | null } | null;
 }
+/** Each line is a complete server-printed sentence, with amounts from studioMoney. */
+export interface StudioStageStarts {
+  readonly accept: { readonly line: string; readonly links: readonly StudioLineLink[] } | null;
+  readonly sendBack: { readonly line: string; readonly links: readonly StudioLineLink[] } | null;
+}
 export type StudioStageCall = (
   | { readonly kind: "not_applicable"; readonly text: string; readonly go: StageLink | null; readonly next: StageLink | null }
   | {
     readonly kind: "decide"; readonly question: string | null;
+    readonly starts: StudioStageStarts | null;
     readonly accept: { readonly label: string; readonly enabled: boolean; readonly why: string | null; readonly whyLinks: readonly StudioLineLink[]; readonly passkey: boolean; readonly hasPasskey: boolean };
-    readonly sendBack: { readonly enabled: boolean; readonly passkey: boolean }
+    readonly sendBack: { readonly enabled: boolean; readonly passkey: boolean };
+    readonly invite: StudioLineLink | null;
   }
   | { readonly kind: "made"; readonly outcome: "accepted" | "sent_back"; readonly by: string; readonly at: string; readonly line: string; readonly passkey: boolean; readonly question: string | null; readonly next: StageLink | null }
   | { readonly kind: "running"; readonly line: string; readonly question: string | null; readonly target: StageLink | null }
-  | { readonly kind: "waiting"; readonly line: string; readonly question: string | null; readonly target: StageLink | null }
+  | { readonly kind: "waiting"; readonly line: string; readonly question: string | null; readonly target: StageLink | null; readonly invite: StudioLineLink | null }
 ) & { readonly links: readonly StudioLineLink[] };
 export type StudioStageMade =
   | { readonly kind: "not_applicable"; readonly text: string }
-  | { readonly kind: "nothing" }
+  | { readonly kind: "nothing"; readonly text: string }
   | { readonly kind: "document" | "table" | "checks"; readonly madeBy: StudioMadeBy; readonly blocks: readonly StudioBlock[] }
   | { readonly kind: "board"; readonly madeBy: StudioMadeBy; readonly board: StudioBoard }
   | { readonly kind: "player"; readonly madeBy: StudioMadeBy; readonly player: StudioPlayerSource };
+
+export function studioNothingMade(): Extract<StudioStageMade, { readonly kind: "nothing" }> {
+  return { kind: "nothing", text: "Nothing here yet." };
+}
 export interface StudioMadeBy {
   readonly maker: { readonly kind: "person"; readonly name: string }
   | { readonly kind: "agent"; readonly role: string; readonly label: string; readonly executor: "hosted" | "connected"; readonly model: string | null; readonly client: string | null }
@@ -134,6 +164,9 @@ export type StudioBlock =
   | { readonly type: "shots"; readonly rows: readonly { readonly shot: string; readonly scene: string; readonly line: string; readonly seconds: string; readonly shows: string }[] }
   | { readonly type: "beats"; readonly beats: readonly { readonly id: string; readonly order: number; readonly purpose: string; readonly line: string | null }[] }
   | { readonly type: "sketch"; readonly shotId: string; readonly media: StudioMediaRef; readonly caption: string }
+  // `media` is null while the mark has no picture yet; `caption` then carries the server's sentence.
+  | { readonly type: "mark"; readonly media: StudioMediaRef | null; readonly background: string; readonly caption: string }
+  | { readonly type: "swatches"; readonly items: readonly { readonly name: string; readonly hex: string; readonly use: string }[] }
   | { readonly type: "source"; readonly entries: readonly { readonly id: string; readonly claim: string; readonly supportingPassage: string; readonly useLimit: string; readonly published: string | null }[] }
   | { readonly type: "archive"; readonly rows: readonly { readonly what: string; readonly version: number; readonly date: string | null; readonly digest: string; readonly record: string }[] }
   | { readonly type: "release"; readonly gates: readonly (StageLink & { readonly stamp: StageStamp; readonly word: string })[] }
@@ -141,13 +174,15 @@ export type StudioBlock =
 export interface StudioBoard {
   readonly cards: readonly { readonly shotId: string; readonly label: string; readonly frames: number; readonly textOnly: boolean; readonly clauses: readonly string[]; readonly line: string; readonly sketch: StudioMediaRef | null }[];
 }
-export interface StudioMediaRef { readonly artifactId: string; readonly revision: number; readonly digest: string; readonly url: string; readonly kind: "image" | "video" | "audio" }
+export interface StudioMediaRef { readonly artifactId: string; readonly revision: number; readonly digest: string; readonly url: string; readonly kind: "image" | "video" | "audio" | "timeline" }
+export type StudioPlayerFocus = "picture" | "sound" | "screening" | "review" | "captions" | "takes" | "handoff" | "grade";
 export interface StudioPlayerSource {
   readonly timelines: readonly { readonly version: number; readonly label: string; readonly otio: StudioMediaRef; readonly media: Readonly<Record<string, StudioMediaRef>> }[];
-  readonly current: number; readonly focus: "picture" | "sound" | "screening"; readonly range: readonly [number, number] | null;
+  readonly current: number; readonly focus: StudioPlayerFocus; readonly range: readonly [number, number] | null;
 }
 export interface StudioStageChange {
-  readonly target: { readonly artifactId: string; readonly baseRevision: number };
+  readonly target: { readonly artifactId: string; readonly baseRevision: number; readonly label: string };
+  readonly targets: readonly { readonly artifactId: string; readonly baseRevision: number; readonly label: string }[];
   readonly available: boolean;
   readonly hold: string | null;
   readonly holdLinks: readonly StudioLineLink[];
@@ -156,11 +191,24 @@ export interface StudioStageChange {
 export interface StudioStageNote {
   readonly id: string; readonly author: string; readonly createdAt: string; readonly when: string; readonly body: string;
   readonly madeOn: number | null; readonly anchor: StudioNoteAnchor | null;
+  readonly anchorWords: string;
+  readonly pointsAt: "same" | "changed" | null;
+  readonly unansweredIn: number | null;
+  readonly mayAnswer: boolean;
   readonly state: "open" | "sent" | "answered" | "withdrawn";
   readonly answer: { readonly author: string; readonly body: string; readonly createdAt: string; readonly when: string; readonly version: number | null } | null;
   readonly mayWithdraw: boolean;
 }
 export type StudioNoteAnchor = StageNoteAnchor;
+/** An accepted set whose call record matches the release. Counts are present only when the call records both. */
+export interface StudioStageConfirmation {
+  readonly medium: ControlMedium;
+  readonly confirmedBy: string;
+  readonly confirmedAt: string;
+  readonly line: string;
+  readonly goodCount?: number;
+  readonly badCount?: number;
+}
 export interface StudioStageMeasurement {
   readonly lead: string;
   readonly value: string;
@@ -170,22 +218,29 @@ export interface StudioStageMeasurement {
     readonly command: string | null; readonly input: readonly string[]; readonly sha256: string;
     readonly values: Readonly<Record<string, string | number>> | null; readonly ran: string | null; readonly ranWhen: string | null; readonly note: string | null;
     readonly record: { readonly instrument: string; readonly check: string | null; readonly planRevision: number | null; readonly notRequiredFor: string | null };
+    readonly decides?: boolean;
+    readonly confirmations?: readonly StudioStageConfirmation[];
+    readonly measuredTool?: string;
+    readonly toolVersion?: string;
+    readonly modelRead?: StudioCheckRead | null;
   };
 }
 export interface StudioStageRead {
-  readonly role: string; readonly read: string; readonly status: "passed" | "held"; readonly answered: string | null;
-  readonly detail: { readonly watched: string; readonly source: string | null; readonly executor: "hosted" | "connected"; readonly model: string | null; readonly client: string | null };
+  readonly role: string; readonly read: string; readonly status: "passed" | "held" | "pending"; readonly answered: string | null;
+  readonly detail: { readonly watched: string; readonly source: string | null; readonly executor: "hosted" | "connected"; readonly model: string | null; readonly client: string | null; readonly decides?: boolean; readonly confirmations?: readonly StudioStageConfirmation[] };
   readonly waiting: { readonly state: "waiting" | "connect"; readonly text: string; readonly links: readonly StudioLineLink[] } | null;
 }
 export interface StudioStageVersion { readonly version: number; readonly date: string; readonly when: string; readonly summary: string; readonly by: string; readonly origin: string; readonly proposalId: string | null }
 export interface StudioStageCost { readonly provider: string; readonly model: string; readonly quoted: string; readonly reserved: string; readonly hasReservation: boolean; readonly spent: string | null; readonly provisional: boolean; readonly record: string; readonly exact: { readonly quotedMicros: number; readonly reservedMicros: number; readonly spentMicros: number | null } }
 export interface StudioStageFile { readonly name: string; readonly bytes: number; readonly sha256: string }
 
+const UNCONFIRMED_CHECK = "This check does not decide yet: it has no confirmed examples. A person is the check here.";
+
 export const STAGE_STATUS_WORDS = ["Accepted", "Waiting for you", "Sent back", "Out of date", "Not started", "Not needed", "In progress", "Held", "Failed", "Waiting for picture lock", "Cancelled"] as const;
 export const STAGE_REASON_LINES: Readonly<Record<StatusReasonCode, string>> = {
   evidence_missing: "A check ran but its result was not recorded.",
   instrument_unavailable: "A check could not run, so nothing was judged.",
-  unarmed: "A person is the check here: this check has no confirmed examples yet.",
+  unarmed: UNCONFIRMED_CHECK,
   inconclusive: "A read came back without an answer.",
   policy_invalid: "Who decides this is not set for this production.",
   binding_unavailable: "What this was checked against could not be worked out.",
@@ -193,6 +248,7 @@ export const STAGE_REASON_LINES: Readonly<Record<StatusReasonCode, string>> = {
   clause_unmeasured: "A shot asks for something no check can confirm yet. A person is the check.",
   prohibition: "The contract forbids what was asked for.",
   rights_missing: "A likeness, voice or source licence is not on record for this use.",
+  rights_withdrawn: "A rights grant it relies on was withdrawn.",
   handle_deficit: "A transition needs more footage than the shots either side have.",
   spend_refused: "This would go over a spending limit.",
   budget_breached: "A spending limit was breached. Nothing more is spent until it is cleared.",
@@ -207,6 +263,9 @@ export const STAGE_REASON_LINES: Readonly<Record<StatusReasonCode, string>> = {
   decision_required: "",
   binding_moved: "It changed after it was checked or decided. The call is made again.",
   gate_failed: "A check did not pass.",
+  work_unusable: "What came back could not be used, so nothing was made.",
+  context_too_large: "What this stage reads is more than any allowed model can take at once.",
+  no_technique: "Nothing the studio can use can do this yet.",
 };
 
 export interface StudioStageViewOptions { readonly reads: StudioReads; readonly hasPasskey: boolean; readonly timeZone: string }
@@ -216,6 +275,7 @@ interface DecisionView {
   readonly why: string | null;
   readonly viewDigest: string;
   readonly current: StudioDecisionCall | null;
+  readonly invite?: StudioLineLink | null;
 }
 interface RecordedStageDecision { readonly call: StudioDecisionCall; readonly subjectKey: string }
 type NotApplicable = StudioStageRegistry["frame"]["notApplicable"][number];
@@ -352,6 +412,16 @@ function stageEngine(stage: StudioStageDefinition, production: StudioProductionV
 
 function dayMonth(iso: string, formatter: Intl.DateTimeFormat): string {
   return formatter.format(new Date(iso));
+}
+
+export function studioDayMonth(iso: string, timeZone: string): string {
+  let formatter: Intl.DateTimeFormat;
+  try {
+    formatter = new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "long", timeZone: timeZone || "UTC" });
+  } catch {
+    formatter = new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "long", timeZone: "UTC" });
+  }
+  return dayMonth(iso, formatter);
 }
 
 export function studioStageStatusOf(stage: StudioStageDefinition, notApplicable: NotApplicable | null, engine: EngineStatus | null,
@@ -553,7 +623,7 @@ function frameOf(projection: StudioProjection, address: StudioAddress, spend: St
   const waiting = ordered.find((stage) => stage.status.stamp === "waiting_human")
     ?? ordered.find((stage) => stage.status.stamp !== "passed" && stage.status.word !== "Not needed");
   return {
-    productionId: address.productionId, title: projection.title, scope: scopeOf(projection.brief, projection.registry),
+    viewer: { kind: "owner" }, productionId: address.productionId, title: projection.title, scope: scopeOf(projection.brief, projection.registry),
     waiting: waiting?.definition.id ?? "archive", spend,
     phases: projection.registry.frame.phases.map((phase, index) => ({
       id: phase.id, name: phase.name, number: String(index + 1).padStart(2, "0"),
@@ -587,7 +657,7 @@ export async function readStudioHomeView(rt: StudioRuntime, accountId: string, p
       };
     });
   }));
-  return { items };
+  return { items, canCreate: true };
 }
 
 function currentCallView(stage: StageProjection): StudioStageCallView {
@@ -679,8 +749,39 @@ async function madeByOf(db: StateDatabase, person: StudioPerson, stage: StudioSt
   return { maker: { kind: "system", label: latest.author.component }, at: latest.createdAt };
 }
 
+function anchorWords(anchor: StudioNoteAnchor | null): string {
+  if (anchor === null) return "Not pinned";
+  switch (anchor.kind) {
+    case "frame":
+      return `Frame ${anchor.frame}`;
+    case "time": {
+      const seconds = Math.floor(anchor.ms / 1000);
+      return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+    }
+    case "region":
+      return `Frame ${anchor.frame}, a region`;
+    case "line":
+      return anchor.range.from === anchor.range.to ? `Line ${anchor.range.from}` : `Lines ${anchor.range.from} to ${anchor.range.to}`;
+    case "timeline": {
+      const rate = BigInt(anchor.rate);
+      const tc = (frame: bigint): string => {
+        const seconds = frame / rate;
+        const pad = (value: bigint): string => String(value).padStart(2, "0");
+        return `${pad(seconds / 3600n)}:${pad((seconds / 60n) % 60n)}:${pad(seconds % 60n)}:${pad(frame % rate)}`;
+      };
+      const first = tc(BigInt(anchor.start));
+      const span = `${first} to ${tc(BigInt(anchor.start) + BigInt(anchor.duration) - 1n)}`;
+      if (anchor.itemLabel !== null && anchor.trackLabel !== null) return `${anchor.itemLabel}, ${anchor.trackLabel.toLowerCase()}, ${span}`;
+      if (anchor.trackLabel !== null) return `${anchor.trackLabel} track, ${span}`;
+      return anchor.duration === 1 ? first : span;
+    }
+    case "object":
+      return anchor.objectId;
+  }
+}
+
 async function noteViews(db: StateDatabase, person: StudioPerson, reads: StudioReads, notes: readonly StudioNoteState[],
-  formatter: Intl.DateTimeFormat): Promise<StudioStageNote[]> {
+  formatter: Intl.DateTimeFormat, version: number | null): Promise<StudioStageNote[]> {
   return Promise.all(notes.map(async ({ note, answer, state }) => {
     const [author, answerAuthor] = await Promise.all([
       principalName(db, person, note.author, reads.agentGrants),
@@ -688,7 +789,9 @@ async function noteViews(db: StateDatabase, person: StudioPerson, reads: StudioR
     ]);
     return {
       id: note.id, author, createdAt: note.createdAt, when: dayMonth(note.createdAt, formatter), body: note.body, madeOn: note.madeOn.version,
-      anchor: note.anchor, state,
+      anchor: note.anchor, anchorWords: anchorWords(note.anchor), pointsAt: null,
+      unansweredIn: state === "sent" && version !== null && note.madeOn.version !== null && version > note.madeOn.version ? version : null,
+      mayAnswer: state === "open" || state === "sent", state,
       answer: answer === null || answerAuthor === null ? null : {
         author: answerAuthor, body: answer.body, createdAt: answer.createdAt, when: dayMonth(answer.createdAt, formatter), version: answer.version
       },
@@ -701,13 +804,14 @@ async function changeOf(rt: StudioRuntime, address: StudioAddress, stage: StageP
   const primary = stage.definition.artifacts.primary;
   const revision = stage.binding?.artifacts.find((item) => item.artifactId === primary);
   if (stage.definition.change === null || primary === null || revision === undefined) return null;
-  const target = { artifactId: primary, baseRevision: revision.revision };
-  if (rt.interpreter === null) return { target, available: false, hold: STUDIO_COPY.changeUnavailable, holdLinks: [], link: null };
+  const target = { artifactId: primary, baseRevision: revision.revision, label: stage.definition.label };
+  const targets = [target];
+  if (rt.interpreter === null) return { target, targets, available: false, hold: STUDIO_COPY.changeUnavailable, holdLinks: [], link: null };
   const availability = await studioInterpretationAvailability(rt.db, address, stage.definition.id);
-  if (availability.status === "available") return { target, available: true, hold: null, holdLinks: [], link: null };
+  if (availability.status === "available") return { target, targets, available: true, hold: null, holdLinks: [], link: null };
   const { hold } = availability;
   return {
-    target, available: false, hold: hold.reason === "credential_unavailable" ? STUDIO_NO_KEY_TEXT : `${hold.why} ${hold.clears}`,
+    target, targets, available: false, hold: hold.reason === "credential_unavailable" ? STUDIO_NO_KEY_TEXT : `${hold.why} ${hold.clears}`,
     holdLinks: hold.link === null ? [] : [{ text: hold.link === "keys" ? "Save an OpenAI or Gemini key" : "Limits", path: `/account/${hold.link}` }],
     link: hold.link === null ? null : { href: `/account/${hold.link}`, label: hold.link === "keys" ? "Keys" : "Limits" }
   };
@@ -735,7 +839,7 @@ async function callOf(rt: StudioRuntime, person: StudioPerson, projection: Studi
         : needsPasskey ? "Add a passkey"
           : stage.decisionStage && stage.decisionView?.ready === false ? stage.decisionView.why : null;
     return {
-      kind: "decide", question: definition.question, links: [],
+      kind: "decide", question: definition.question, starts: null, links: [], invite: stage.decisionView?.invite ?? null,
       accept: {
         label: definition.accept, enabled: why === null, why,
         whyLinks: needsPasskey ? [{ text: "Add a passkey", path: `/account/passkey?next=${encodeURIComponent(`/studio/${projection.production.production.id}/${definition.id}`)}` }] : [],
@@ -773,16 +877,16 @@ async function callOf(rt: StudioRuntime, person: StudioPerson, projection: Studi
     const names: Partial<Record<StageId, string>> = { "cut-review": "picture lock", mix: "the mix", qc: "the final checks", package: "the handoff" };
     const words = waiting.map((id) => names[id] ?? projection.stages.get(id)!.definition.label);
     const joined = words.length < 2 ? words.join("") : `${words.slice(0, -1).join(", ")} and ${words[words.length - 1]}`;
-    if (words.length > 0) return { kind: "waiting", line: `Release waits for ${joined}.`, links: [], question: definition.question, target: link(projection, waiting[0]!) };
+    if (words.length > 0) return { kind: "waiting", line: `Release waits for ${joined}.`, links: [], question: definition.question, target: link(projection, waiting[0]!), invite: stage.decisionView?.invite ?? null };
   }
   if (stage.status.word === "Waiting for picture lock") {
-    return { kind: "waiting", line: "This stage waits for picture lock: the cut has to stop changing first.", links: [], question: definition.question, target: link(projection, "cut-review") };
+    return { kind: "waiting", line: "This stage waits for picture lock: the cut has to stop changing first.", links: [], question: definition.question, target: link(projection, "cut-review"), invite: stage.decisionView?.invite ?? null };
   }
   if (blockedInputs.length > 0) {
     const input = link(projection, blockedInputs[0]!);
-    return { kind: "waiting", line: `This stage starts when ${input.label} is accepted.`, links: [], question: definition.question, target: input };
+    return { kind: "waiting", line: `This stage starts when ${input.label} is accepted.`, links: [], question: definition.question, target: input, invite: stage.decisionView?.invite ?? null };
   }
-  return { kind: "waiting", line: stage.status.line, links: stage.status.links, question: definition.question, target };
+  return { kind: "waiting", line: stage.status.line, links: stage.status.links, question: definition.question, target, invite: stage.decisionView?.invite ?? null };
 }
 
 function sameBinding(a: WorkflowBinding, b: WorkflowBinding): boolean {
@@ -791,7 +895,116 @@ function sameBinding(a: WorkflowBinding, b: WorkflowBinding): boolean {
     && a.controlDigest === b.controlDigest && a.implementationDigest === b.implementationDigest;
 }
 
-async function evidenceOf(db: StateDatabase, address: StudioAddress, projection: StudioProjection, stage: StageProjection,
+const NEVER_READ = "This read is advice and never decides. A person is the check here.";
+
+// These are presentation words for checks not registered until their lane's instrument ships.
+const CHECK_WORDS: Readonly<Record<string, { readonly name: string; readonly labels: Readonly<Record<string, string>> }>> = {
+  "still-decode-dimensions": { name: "Checked with ffprobe", labels: { decodes: "Opens", size: "Size", shape: "Shape", blank: "Not blank" } },
+  "still-forbidden-text": { name: "Read with Tesseract, then a vision model", labels: { text: "Text in the picture" } },
+  "container-facts-ffprobe": { name: "Checked with ffprobe on the take", labels: { frames: "Length", rate: "Frame rate", size: "Size", sound: "Sound" } },
+  "shot-inspection": { name: "Measured with ffmpeg", labels: { motion: "Movement", continuity: "No jumps", camera: "Steady camera", text: "Text in the picture", state: "What happens", eyes: "Eyes", orbit: "Circling", dissolve: "No melting" } },
+  "audio-duration-transcript-continuity": { name: "Measured with ffmpeg and speech recognition", labels: { duration: "Length", words: "Heard back", continuity: "No clicks or cuts" } },
+  "narration-overlap": { name: "Checked against the cue sheet", labels: { overlap: "Talk-over", truncation: "Cut off", crowding: "Room to breathe", order: "Order" } },
+  "audio-cohesion-rendered-mix": { name: "The studio's audio check, with speech recognition", labels: { talk_over: "Talk-over", lines: "Lines heard back", bed: "Bed check", seams: "Joins", ending: "Ending" } },
+  "loudness-measured": { name: "Measured with ffmpeg ebur128", labels: { integrated: "How loud it plays", true_peak: "Loudest peak" } },
+  "animatic-render-otio": { name: "Checked with ffprobe and the timeline file", labels: { frames: "Frame timing", bundle: "Timeline file" } },
+  "animatic-currency": { name: "Checked against the plan", labels: { current: "Made from the current plan" } },
+  "edit-validity-buildtimeline": { name: "Built from the edit", labels: { builds: "Builds", handles: "Footage to spare", placed: "Every shot accepted" } },
+  "conformance-to-locked-edit": { name: "Compared with the locked edit", labels: { order: "Order", timing: "Timing" } },
+  "archive-matches-request": { name: "Checked with SHA-256 over each file", labels: { files: "Every file", request: "As asked" } },
+  "caption-timing-vs-narration-cues": { name: "Checked against the narration cues", labels: { timing: "Captions on cue" } },
+  "technique-starts-on-still": { name: "Frame match", labels: { start: "Starts on its still" } },
+  "package-inspection": { name: "Checked the package", labels: { manifest: "Manifest", files: "Every file", sizes: "Sizes", spec: "As specified" } },
+  "claim-integrity": { name: "Checked for banned claims", labels: { claims: "Banned claims" } },
+  "text-integrity-titled-windows": { name: "Read with Tesseract, then a vision model", labels: { text: "Titles read cleanly" } },
+};
+
+function measurementOf(value: unknown): { command: string; input: readonly string[]; sha256: string; values: Readonly<Record<string, string | number>>; ran: string; tool: string; toolVersion: string; read: StudioCheckRead | null } | null {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
+  const item = value as Record<string, unknown>;
+  if (!Array.isArray(item.command) || item.command.some((part) => typeof part !== "string")
+    || !Array.isArray(item.input) || item.input.some((part) => typeof part !== "string")
+    || typeof item.sha256 !== "string" || typeof item.ran !== "string" || !Number.isFinite(Date.parse(item.ran))
+    || typeof item.tool !== "string" || typeof item.toolVersion !== "string"
+    || item.values === null || typeof item.values !== "object" || Array.isArray(item.values)
+    || Object.values(item.values).some((part) => typeof part !== "string" && (typeof part !== "number" || !Number.isFinite(part)))) return null;
+  let read: StudioCheckRead | null = null;
+  if (item.read !== null) {
+    if (typeof item.read !== "object" || item.read === undefined || Array.isArray(item.read)) return null;
+    const candidate = item.read as Record<string, unknown>;
+    if (typeof candidate.instructionsDigest !== "string" || candidate.model === null || typeof candidate.model !== "object" || Array.isArray(candidate.model)) return null;
+    const model = candidate.model as Record<string, unknown>;
+    if (typeof model.provider !== "string" || typeof model.model !== "string") return null;
+    read = { model: { provider: model.provider, model: model.model } as StudioCheckRead["model"], instructionsDigest: candidate.instructionsDigest };
+  }
+  return { command: item.command.join("; "), input: item.input as string[], sha256: item.sha256,
+    values: item.values as Record<string, string | number>, ran: item.ran, tool: item.tool, toolVersion: item.toolVersion, read };
+}
+
+function measurementReason(reason: string, values: Readonly<Record<string, string | number>>): string | null {
+  const words: Readonly<Record<string, string>> = {
+    does_not_decode: "It does not open.", wrong_shape: "Its shape does not match the plan.", blank: "It is blank.",
+    text_present: "There is text where the shot allows none.", abrupt_end: "The sound stops abruptly.",
+    overlap: "Two lines overlap.", digest_mismatch: "A file does not match its recorded digest.",
+    handle_deficit: "A clip needs more footage than its take has.", off_cue: "A caption is off its line.",
+  };
+  if (words[reason] !== undefined) return words[reason];
+  if (reason === "wrong_size" && values.w !== undefined && values.h !== undefined && values.W !== undefined && values.H !== undefined) return `It is ${values.w} by ${values.h}; the plan asks for ${values.W} by ${values.H}.`;
+  if (reason === "wrong_rate" && values.f !== undefined && values.F !== undefined) return `It runs at ${values.f} frames a second; the plan asks for ${values.F}.`;
+  if (reason === "too_few_frames" && values.n !== undefined && values.N !== undefined) return `It has ${values.n} frames; the shot needs ${values.N}.`;
+  if (reason === "words_missing" && values.words !== undefined) return `Speech recognition did not hear: ${values.words}.`;
+  if ((reason === "too_loud" || reason === "too_quiet") && values.x !== undefined && values.t !== undefined) return `It plays at ${values.x} LUFS; the target is ${values.t}.`;
+  return null;
+}
+
+async function confirmedSets(db: StateDatabase, person: StudioPerson, node: StudioEvidenceNode, reads: StudioReads,
+  formatter: Intl.DateTimeFormat): Promise<StudioStageConfirmation[]> {
+  const entry = reads.release.instruments[node.instrument];
+  if (entry?.armed === undefined) return [];
+  const confirmations: StudioStageConfirmation[] = [];
+  for (const medium of node.media) {
+    const armed = entry.armed[medium];
+    const manifestDigest = entry.controls[medium];
+    if (armed === undefined || manifestDigest === undefined) continue;
+    const path = `studioChecks/${node.instrument}~${medium}/calls/${Buffer.from(armed.confirmation.callId).toString("base64url")}`;
+    const value = await db.get<unknown>(path);
+    if (value === null || typeof value !== "object" || Array.isArray(value)) continue;
+    const record = value as Record<string, unknown>;
+    if (record.format !== "studio-check-call-v1" || record.call !== "accept" || record.callId !== armed.confirmation.callId
+      || record.instrument !== node.instrument || record.medium !== medium || record.manifestDigest !== manifestDigest
+      || record.recordDigest !== armed.confirmation.recordDigest || typeof record.runId !== "string" || typeof record.runDigest !== "string"
+      || !Array.isArray(record.checks) || record.checks.some((check) => typeof check !== "string")
+      || record.checks.length !== armed.checks.length || record.checks.some((check, index) => check !== armed.checks[index])
+      || record.actor === null || typeof record.actor !== "object" || Array.isArray(record.actor)) continue;
+    const actor = record.actor as Record<string, unknown>;
+    if (actor.kind !== "person" || typeof actor.accountId !== "string") continue;
+    let matches = false;
+    try {
+      matches = studioDigest(record.judge) === studioDigest(armed.judge)
+        && studioDigest({ schema: "studio-check-confirmation-v1", instrument: node.instrument, medium, manifestDigest,
+          runId: record.runId, runDigest: record.runDigest, checks: armed.checks, judge: armed.judge }) === armed.confirmation.recordDigest;
+    } catch { continue; }
+    if (!matches) continue;
+    const at = typeof record.at === "number" ? record.at : typeof record.at === "string" ? Date.parse(record.at) : NaN;
+    if (!Number.isFinite(at) || !Number.isFinite(new Date(at).getTime())) continue;
+    const confirmedBy = await principalName(db, person, { kind: "person", accountId: actor.accountId }, reads.agentGrants);
+    const confirmedAt = new Date(at).toISOString();
+    const when = dayMonth(confirmedAt, formatter);
+    const goodCount = record.goodCount;
+    const badCount = record.badCount;
+    const hasCounts = typeof goodCount === "number" && Number.isSafeInteger(goodCount) && goodCount >= 0
+      && typeof badCount === "number" && Number.isSafeInteger(badCount) && badCount >= 0;
+    confirmations.push({
+      medium, confirmedBy, confirmedAt,
+      line: hasCounts ? `Examples confirmed by ${confirmedBy} on ${when}: ${goodCount} known good, ${badCount} known bad.`
+        : `Examples confirmed by ${confirmedBy} on ${when}.`,
+      ...(hasCounts ? { goodCount, badCount } : {}),
+    });
+  }
+  return confirmations;
+}
+
+async function evidenceOf(db: StateDatabase, address: StudioAddress, person: StudioPerson, projection: StudioProjection, stage: StageProjection,
   reads: StudioReads, formatter: Intl.DateTimeFormat): Promise<{ tools: StudioStageMeasurement[]; agents: StudioStageRead[] }> {
   const evaluation = projection.production.evaluation;
   if (evaluation === null || projection.production.run === null) return { tools: [], agents: [] };
@@ -808,6 +1021,17 @@ async function evidenceOf(db: StateDatabase, address: StudioAddress, projection:
   }
   const tools: StudioStageMeasurement[] = [];
   const agents: StudioStageRead[] = [];
+  const represented = new Set<string>();
+  const confirmationCache = new Map<string, Promise<StudioStageConfirmation[]>>();
+  const confirmationsOf = (node: StudioEvidenceNode): Promise<StudioStageConfirmation[]> => {
+    const key = `${node.instrument}\u0000${node.media.join("\u0000")}`;
+    let found = confirmationCache.get(key);
+    if (found === undefined) {
+      found = confirmedSets(db, person, node, reads, formatter);
+      confirmationCache.set(key, found);
+    }
+    return found;
+  };
   const outcomes = await Promise.all([...latest.values()].map(async (evidence) => ({
     evidence, action: await db.get<Action>(hostedActionPath(address.accountId, evidence.evidenceId)),
   })));
@@ -846,17 +1070,38 @@ async function evidenceOf(db: StateDatabase, address: StudioAddress, projection:
           || (owners.length === 0 && stage.definition.evidence.selectors.some((selector) => selector.authority === "instrument"
             && selector.gate === evidence.gate && selector.instrument === raw.instrument));
         if (!selected) continue;
-        const instrument = STUDIO_INSTRUMENTS[raw.instrument] as { readonly name?: string; readonly labels?: Readonly<Record<string, string>> } | undefined;
+        represented.add(`${evidence.unitId}\u0000${evidence.gate}\u0000${raw.instrument}`);
+        const node = owners.find((item) => item.station === stage.definition.id);
+        const measured = measurementOf(raw.measured);
+        const instrument = STUDIO_INSTRUMENTS[raw.instrument] ?? (measured === null && raw.decides !== false ? undefined : CHECK_WORDS[raw.instrument]);
+        const instrumentId = raw.instrument;
+        const checkId = raw.check;
+        const confirmations = node === undefined || node.media.length !== 1 ? [] : (await confirmationsOf(node))
+          .filter((item) => reads.release.instruments[instrumentId]?.armed?.[item.medium]?.checks.includes(checkId));
+        const release = reads.release.instruments[raw.instrument];
+        const legacyDocument = node?.media.length === 1 && node.media[0] === "document" && STUDIO_INSTRUMENTS[raw.instrument] !== undefined
+          && release?.controls.document !== undefined && release.armed?.document === undefined;
+        const confirmed = node?.media.length === 1 && confirmations.some((item) => item.medium === node.media[0]);
+        const doesNotDecide = raw.decides === false || outcome.decides === false || evidence.decides === false
+          || node?.decides === "never" || (!legacyDocument && !confirmed);
+        const note = doesNotDecide ? (legacyDocument || confirmations.length > 0
+          ? "This check does not decide. A person is the check here." : UNCONFIRMED_CHECK) : null;
         const code = raw.reasons.length === 0 ? null : reasonCode(raw.reasons[0] as string);
-        const value = raw.result === "pass" ? "Passed." : code !== null ? STAGE_REASON_LINES[code]
-          : raw.result === "fail" ? "Did not pass." : "Could not run.";
+        const reason = measured === null || raw.reasons.length === 0 ? null : measurementReason(raw.reasons[0] as string, measured.values);
+        const finding = raw.result === "pass" ? "Passed." : reason ?? (code !== null ? STAGE_REASON_LINES[code]
+          : raw.result === "fail" ? "Did not pass." : "Could not run.");
         tools.push({
-          lead: instrument?.labels?.[raw.check] ?? label(raw.check), value,
+          lead: instrument?.labels?.[raw.check] ?? label(raw.check), value: note === null ? finding : `${finding} ${note}`,
           tool: instrument?.name ?? label(raw.instrument),
-          status: raw.result === "pass" ? "passed" : raw.result === "fail" ? "failed" : "held",
+          status: doesNotDecide ? "pending" : raw.result === "pass" ? "passed" : raw.result === "fail" ? "failed" : "held",
           detail: {
-            ...detail, note: raw.reasons.length > 0 ? raw.reasons.join("; ") : null,
+            ...detail,
+            ...(measured === null ? {} : { command: measured.command, input: measured.input, sha256: measured.sha256, values: measured.values,
+              ran: measured.ran, ranWhen: dayMonth(measured.ran, formatter), measuredTool: measured.tool, toolVersion: measured.toolVersion, modelRead: measured.read }),
+            note: [...raw.reasons, ...(note === null ? [] : [note]), ...confirmations.map((item) => item.line)].join("; ") || null,
             record: { instrument: raw.instrument, check: raw.check, planRevision, notRequiredFor: null },
+            ...(doesNotDecide ? { decides: false } : confirmations.length > 0 ? { decides: true } : {}),
+            ...(confirmations.length > 0 ? { confirmations } : {}),
           },
         });
       }
@@ -865,6 +1110,7 @@ async function evidenceOf(db: StateDatabase, address: StudioAddress, projection:
           throw new StateValueIntegrityError(`gate evidence ${evidence.evidenceId} has an invalid not-required entry`);
         }
         if (!possible.some((node) => node.station === stage.definition.id && node.instrument === raw.instrument)) continue;
+        represented.add(`${evidence.unitId}\u0000${evidence.gate}\u0000${raw.instrument}`);
         const instrument = STUDIO_INSTRUMENTS[raw.instrument] as { readonly name?: string } | undefined;
         const name = instrument?.name ?? label(raw.instrument);
         tools.push({
@@ -877,14 +1123,18 @@ async function evidenceOf(db: StateDatabase, address: StudioAddress, projection:
       if (actor === null || typeof actor !== "object" || Array.isArray(actor) || actor.kind !== "agent" || typeof actor.clientId !== "string") continue;
       const client = reads.agentGrants.find((grant) => grant.clientId === actor.clientId)?.clientName ?? actor.clientId;
       const role = stage.definition.readers[0];
+      const nodes = STUDIO_DEPENDENCY_GRAPH.evidence.filter((node) => node.unitKind === evaluation.units.find((item) => item.unit.id === evidence.unitId)?.unit.kind
+        && node.gate === evidence.gate && node.authority === "agent" && matches(evidence.unitId, node.unit) && selectedNode(stage.definition, node));
+      const confirmations = (await Promise.all(nodes.filter((node) => node.media.length === 1).map((node) => confirmationsOf(node)))).flat();
       const words = evidence.result === "pass" ? "No concerns." : evidence.result === "fail" ? "Raised a concern." : "Could not give an answer.";
       agents.push({
         role: role === undefined ? client : STUDIO_AGENT_ROLES[role].label,
-        read: `${words} Its written read was not kept for this version.`,
-        status: evidence.result === "pass" ? "passed" : "held", answered: null,
+        read: `${words} Its written read was not kept for this version. ${NEVER_READ}${confirmations.length === 0 ? "" : ` ${confirmations.map((item) => item.line).join(" ")}`}`,
+        status: "pending", answered: null,
         detail: {
           watched: evidence.unitId, source: typeof outcome.detail === "string" ? outcome.detail : null,
-          executor: "connected", model: null, client
+          executor: "connected", model: null, client, decides: false,
+          ...(confirmations.length > 0 ? { confirmations } : {}),
         },
         waiting: null,
       });
@@ -893,7 +1143,7 @@ async function evidenceOf(db: StateDatabase, address: StudioAddress, projection:
   for (const unit of evaluation.units) {
     for (const node of STUDIO_DEPENDENCY_GRAPH.evidence) {
       if (node.authority !== "instrument" || node.unitKind !== unit.unit.kind || !matches(unit.unit.id, node.unit)
-        || !selectedNode(stage.definition, node) || latest.has(`${unit.unit.id}\u0000${node.gate}\u0000instrument`)) continue;
+        || !selectedNode(stage.definition, node) || represented.has(`${unit.unit.id}\u0000${node.gate}\u0000${node.instrument}`)) continue;
       const binding = unit.bindings[node.gate];
       if (binding === undefined) continue;
       const instrument = STUDIO_INSTRUMENTS[node.instrument] as { readonly name?: string } | undefined;
@@ -998,10 +1248,12 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
     : madeBy.then((maker) => STUDIO_STAGE_MODULES[stageId].made({
       rt, address, person, reads: options.reads,
       definition: selected.definition, artifacts, primary, madeBy: maker,
+      effective: primary === null || primary.content === null ? null
+        : { content: primary.content, digest: primary.revision.digest, revision: primary.revision.revision },
     }));
   const [notes, change, evidence, files, versions, ledger, madeResult, initialCall] = await Promise.all([
-    noteViews(rt.db, person, options.reads, selected.notes, formatter), changeOf(rt, address, selected),
-    evidenceOf(rt.db, address, projection, selected, options.reads, formatter), filesOf(rt.db, address, artifacts),
+    noteViews(rt.db, person, options.reads, selected.notes, formatter, selected.version), changeOf(rt, address, selected),
+    evidenceOf(rt.db, address, person, projection, selected, options.reads, formatter), filesOf(rt.db, address, artifacts),
     versionsOf(rt.db, address, person, options.reads, primary, formatter), readStudioLedger(rt.db, address), made,
     callOf(rt, person, projection, selected, options, formatter), madeBy,
   ]);
@@ -1036,12 +1288,12 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
   const costNote = spend.spentMicros > listedSpent ? "Earlier work on this stage is counted in the total and is not listed here yet." : null;
   const costEmpty = cost.length === 0 && spend.spentMicros === 0 && spend.reservedMicros === 0 ? "No generation at this stage." : null;
   const result: StudioStageView = {
-    productionId: address.productionId, productionTitle: projection.title,
+    viewer: { kind: "owner" }, productionId: address.productionId, productionTitle: projection.title,
     stage: {
       id: stageId, label: selected.definition.label, phase: { id: phase.id, name: phase.name, number: String(phaseIndex + 1).padStart(2, "0") },
       craft: selected.definition.craft, purpose: selected.definition.purpose, question: selected.definition.question, kind: selected.definition.kind
     },
-    status, version: selected.version, call, made: madeResult,
+    status, version: selected.version, call, made: madeResult, inherited: [], share: null,
     madeWhen: madeResult.kind === "nothing" || madeResult.kind === "not_applicable" ? null : dayMonth(madeResult.madeBy.at, formatter),
     change, notes, tools: evidence.tools, agents: evidence.agents,
     empty: { tools: selected.definition.empty.tools ?? "No tool measures this stage.", agents: selected.definition.empty.agents ?? "No agent has read this stage." },

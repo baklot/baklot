@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { createIsProvenFromRegistry, loadControlsRegistry } from "../../../core/src/measurability.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
-import { hostedActionPath, type Action, type Json, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
+import { hostedActionPath, hostedProductionPath, type Action, type Json, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
 import { studioDigest, type StudioBindingState, type StudioGateActionPayload, type StudioRunValue } from "../../src/hosted/studio/contract.ts";
 import { loadStudioArtifacts, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { gateStatusOf, loadStudioBindingState, readStudioWorkflow } from "../../src/hosted/studio/controller.ts";
@@ -329,6 +329,33 @@ describe("completeStudioPlanAssessment: the recorded verdict (L87)", () => {
 
     const planAgentActions = (await outstandingStudioActions(db, ADDRESS)).filter((item) => item.kind === STUDIO_GATE_ACTION_KIND && payloadOf(item).gate === "plan");
     expect(planAgentActions).toEqual([]);
+    expect(await planGateStatus(db)).toBe("passed");
+  });
+
+  test("a completed agent read resumes the intent loop after its result is recorded", async () => {
+    const db = await starterWithPendingAssessment();
+    const { action } = await pendingAssessment(db);
+    const bound = await readStudioPlanBound(db, ADDRESS, { productionId: PRODUCTION, principal: AGENT });
+    const readsAfterFinish: string[] = [];
+    let finished = false;
+    const traced: StateDatabase = {
+      get: <T>(path: string) => {
+        if (finished) readsAfterFinish.push(path);
+        return db.get<T>(path);
+      },
+      listActions: db.listActions.bind(db),
+      transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => db.transaction((tx) => body({
+        get: tx.get.bind(tx),
+        create: tx.create.bind(tx),
+        set: <V>(path: string, value: V) => {
+          if (path === hostedActionPath(ACCOUNT, action.id) && typeof value === "object" && value !== null && "status" in value && value.status === "succeeded") finished = true;
+          tx.set(path, value);
+        },
+        delete: tx.delete.bind(tx),
+      })),
+    };
+    await completeStudioPlanAssessment(traced, ADDRESS, completion(action.id, bound.challengeId), { ...COMPLETE_OPTIONS, loop: RUNTIME });
+    expect(readsAfterFinish).toContain(hostedProductionPath(ACCOUNT, PRODUCTION));
     expect(await planGateStatus(db)).toBe("passed");
   });
 });

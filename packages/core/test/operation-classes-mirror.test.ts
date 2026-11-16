@@ -34,6 +34,7 @@ const EXPECTED_CLASSES: Readonly<Record<OperationClass, OperationClassDefinition
   "model-review": { serviceCapabilities: ["review"], spendClass: "analysis", owningStation: { kind: "requesting" }, routedByPrice: true, launchProviders: ["gemini", "openai"], job: "Reviewing the work", sharedLibrary: true, requiredCapabilities: ["structuredOutput"] },
   "gate-instrument": { serviceCapabilities: ["vision", "video_understanding", "speech_recognition"], spendClass: "analysis", owningStation: { kind: "requesting" }, routedByPrice: false, launchProviders: ["gemini", "openai"], job: "Checks that hold a decision", sharedLibrary: false, requiredCapabilities: ["structuredOutput"] },
   "change-interpretation": { serviceCapabilities: ["text"], spendClass: "analysis", owningStation: { kind: "requesting" }, routedByPrice: true, launchProviders: ["gemini", "openai"], job: "Reading change requests", sharedLibrary: true, requiredCapabilities: ["structuredOutput"] },
+  "agent-authoring": { serviceCapabilities: ["text"], spendClass: "analysis", owningStation: { kind: "requesting" }, routedByPrice: true, launchProviders: ["gemini", "openai"], job: "Making the work", sharedLibrary: true, requiredCapabilities: ["structuredOutput"] },
 };
 
 /** The new classes require a sourced capable offer; older classes retain their existing unknown-fact rule. */
@@ -66,13 +67,13 @@ describe("operation classes mirror", () => {
     expect<unknown>(OPERATION_CLASSES).toStrictEqual(asObject(readJson(DATA)).classes);
   });
 
-  test("OPERATION_CLASS_IDS lists sixteen classes in file order", () => {
+  test("OPERATION_CLASS_IDS lists seventeen classes in file order", () => {
     const classes = asObject(asObject(readJson(DATA)).classes);
     expect<string[]>([...OPERATION_CLASS_IDS]).toEqual(Object.keys(classes));
     expect(OPERATION_CLASS_IDS).toEqual([
       "poc-study", "board-study", "shot-still", "still-edit", "shot-video", "shot-edit", "model-3d",
       "scratch-narration", "final-voice", "temp-score", "score", "sound-effect", "lip-sync",
-      "model-review", "gate-instrument", "change-interpretation",
+      "model-review", "gate-instrument", "change-interpretation", "agent-authoring",
     ]);
   });
 
@@ -136,7 +137,7 @@ describe("operation classes mirror", () => {
         expect(owningStation(operationClass, "elsewhere")).toBe(owner.station);
       }
     }
-    for (const operationClass of ["still-edit", "shot-edit", "model-3d", "model-review", "gate-instrument", "change-interpretation"] as const) {
+    for (const operationClass of ["still-edit", "shot-edit", "model-3d", "model-review", "gate-instrument", "change-interpretation", "agent-authoring"] as const) {
       expect(OPERATION_CLASSES[operationClass].owningStation).toEqual({ kind: "requesting" });
       expect(() => owningStation(operationClass)).toThrow("must be given");
       expect(() => owningStation(operationClass, "  ")).toThrow("must be given");

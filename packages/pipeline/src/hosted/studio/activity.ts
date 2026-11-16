@@ -4,7 +4,7 @@ import type { StudioAddress } from "./controller-core.ts";
 import { STUDIO_CHECKS_PRODUCTION_ID, STUDIO_LIBRARY_PRODUCTION_ID } from "./library.ts";
 import { readStudioLedger } from "./provider-views.ts";
 import { studioProviderName, studioRunWhat, withStudioSpendRead } from "./spend.ts";
-import { readStudioProductionSpend, studioMoney } from "./stage-view.ts";
+import { readStudioProductionSpend, studioDayMonth, studioMoney } from "./stage-view.ts";
 
 export interface StudioActivityRun {
  readonly what: string;
@@ -50,12 +50,10 @@ export function formatStudioActivityRuns(runs: readonly StudioActivityRun[], opt
  try { new Intl.DateTimeFormat("en-GB", { timeZone }); } catch { timeZone = "UTC"; }
  const year = new Intl.DateTimeFormat("en-GB", { year: "numeric", timeZone });
  const currentYear = year.format(new Date(options.now ?? Date.now()));
- const dayMonth = new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "long", timeZone });
- const dayMonthYear = new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "long", year: "numeric", timeZone });
  return [...runs].sort((a, b) => (b.atMs ?? -1) - (a.atMs ?? -1)).map(({ what, who, atMs, cost }) => {
   const date = atMs === null ? null : new Date(atMs);
   const when = date === null || !Number.isFinite(date.getTime()) ? "Not recorded"
-   : (year.format(date) === currentYear ? dayMonth : dayMonthYear).format(date);
+   : `${studioDayMonth(date.toISOString(), timeZone)}${year.format(date) === currentYear ? "" : ` ${year.format(date)}`}`;
   return { what, who, when, cost: cost ?? "Not recorded" };
  });
 }

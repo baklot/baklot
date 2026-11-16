@@ -1,6 +1,49 @@
 {
   "schemaVersion": 1,
   "fixtures": {
+    "valid-human-stage-take.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/common.schema.json#/$defs/humanStage"],
+      "assumptions": [],
+      "dropped": [],
+      "target": "#/$defs/humanStage"
+    },
+    "invalid-human-stage-typo.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/common/valid-human-stage-take.json"],
+      "assumptions": ["The plural is not a human stage."],
+      "dropped": [],
+      "target": "#/$defs/humanStage",
+      "rejects": { "layer": "schema", "instancePath": "", "keyword": "enum" }
+    },
+    "valid-artifact-type-takes-reel.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/common.schema.json#/$defs/artifactType"],
+      "assumptions": [],
+      "dropped": [],
+      "target": "#/$defs/artifactType"
+    },
+    "valid-artifact-type-voice-reel.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/common.schema.json#/$defs/artifactType"],
+      "assumptions": [],
+      "dropped": [],
+      "target": "#/$defs/artifactType"
+    },
+    "valid-artifact-type-score-reel.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/common.schema.json#/$defs/artifactType"],
+      "assumptions": [],
+      "dropped": [],
+      "target": "#/$defs/artifactType"
+    },
+    "valid-artifact-type-sound-reel.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/common.schema.json#/$defs/artifactType"],
+      "assumptions": [],
+      "dropped": [],
+      "target": "#/$defs/artifactType"
+    },
     "invalid-price-unit.json": {
       "class": "synthetic",
       "sources": [
@@ -27,6 +70,184 @@
       ],
       "dropped": [],
       "target": "#/$defs/priceUnit"
+    },
+    "invalid-anchor-region-artifact-revision.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/common.schema.json#/$defs/anchor"],
+      "assumptions": ["The referenced artifact has revision 0, below the minimum."],
+      "dropped": [],
+      "target": "#/$defs/anchor",
+      "rejects": { "layer": "schema", "instancePath": "/artifact/revision", "keyword": "minimum" }
+    },
+    "invalid-anchor-timeline-duration-fractional.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/common.schema.json#/$defs/anchor"],
+      "assumptions": ["A duration in frames must be an integer."],
+      "dropped": [],
+      "target": "#/$defs/anchor",
+      "rejects": { "layer": "schema", "instancePath": "/duration", "keyword": "type" }
+    },
+    "invalid-anchor-timeline-duration-high.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/common.schema.json#/$defs/anchor"],
+      "assumptions": ["A duration exceeds 216000 frames."],
+      "dropped": [],
+      "target": "#/$defs/anchor",
+      "rejects": { "layer": "schema", "instancePath": "/duration", "keyword": "maximum" }
+    },
+    "invalid-anchor-timeline-duration-low.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/common.schema.json#/$defs/anchor"],
+      "assumptions": ["A duration cannot be zero."],
+      "dropped": [],
+      "target": "#/$defs/anchor",
+      "rejects": { "layer": "schema", "instancePath": "/duration", "keyword": "minimum" }
+    },
+    "invalid-anchor-timeline-item-label-missing.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/common.schema.json#/$defs/anchor"],
+      "assumptions": ["An item has no non-null label."],
+      "dropped": [],
+      "target": "#/$defs/anchor",
+      "rejects": { "layer": "mirror", "field": "itemLabel" }
+    },
+    "invalid-anchor-timeline-item-label-without-item.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/common.schema.json#/$defs/anchor"],
+      "assumptions": ["A label names an item but the item is null."],
+      "dropped": [],
+      "target": "#/$defs/anchor",
+      "rejects": { "layer": "mirror", "field": "itemLabel" }
+    },
+    "invalid-anchor-timeline-item-without-track.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/common.schema.json#/$defs/anchor"],
+      "assumptions": ["An item cannot be pinned without a track."],
+      "dropped": [],
+      "target": "#/$defs/anchor",
+      "rejects": { "layer": "mirror", "field": "item" }
+    },
+    "invalid-anchor-timeline-label-empty.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/common.schema.json#/$defs/anchor"],
+      "assumptions": ["A non-null label cannot be empty."],
+      "dropped": [],
+      "target": "#/$defs/anchor",
+      "rejects": { "layer": "schema", "instancePath": "/trackLabel", "keyword": "minLength" }
+    },
+    "invalid-anchor-timeline-label-too-long.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/common.schema.json#/$defs/anchor"],
+      "assumptions": ["A label exceeds 200 characters."],
+      "dropped": [],
+      "target": "#/$defs/anchor",
+      "rejects": { "layer": "schema", "instancePath": "/trackLabel", "keyword": "maxLength" }
+    },
+    "invalid-anchor-timeline-missing-field.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/common.schema.json#/$defs/anchor"],
+      "assumptions": ["A timeline anchor is missing itemLabel, even though its value may be null."],
+      "dropped": [],
+      "target": "#/$defs/anchor",
+      "rejects": { "layer": "schema", "instancePath": "", "keyword": "required" }
+    },
+    "invalid-anchor-timeline-rate-fractional.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/common.schema.json#/$defs/anchor"],
+      "assumptions": ["The review source uses whole frames per second."],
+      "dropped": [],
+      "target": "#/$defs/anchor",
+      "rejects": { "layer": "schema", "instancePath": "/rate", "keyword": "type" }
+    },
+    "invalid-anchor-timeline-rate-high.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/common.schema.json#/$defs/anchor"],
+      "assumptions": ["The frame rate exceeds 120."],
+      "dropped": [],
+      "target": "#/$defs/anchor",
+      "rejects": { "layer": "schema", "instancePath": "/rate", "keyword": "maximum" }
+    },
+    "invalid-anchor-timeline-rate-low.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/common.schema.json#/$defs/anchor"],
+      "assumptions": ["The frame rate cannot be zero."],
+      "dropped": [],
+      "target": "#/$defs/anchor",
+      "rejects": { "layer": "schema", "instancePath": "/rate", "keyword": "minimum" }
+    },
+    "invalid-anchor-timeline-start-negative.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/common.schema.json#/$defs/anchor"],
+      "assumptions": ["The start frame cannot be negative."],
+      "dropped": [],
+      "target": "#/$defs/anchor",
+      "rejects": { "layer": "schema", "instancePath": "/start", "keyword": "minimum" }
+    },
+    "invalid-anchor-timeline-track-id.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/common.schema.json#/$defs/anchor"],
+      "assumptions": ["A local track id cannot contain a slash."],
+      "dropped": [],
+      "target": "#/$defs/anchor",
+      "rejects": { "layer": "schema", "instancePath": "/track", "keyword": "pattern" }
+    },
+    "invalid-anchor-timeline-track-label-missing.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/common.schema.json#/$defs/anchor"],
+      "assumptions": ["A track has no non-null label."],
+      "dropped": [],
+      "target": "#/$defs/anchor",
+      "rejects": { "layer": "mirror", "field": "trackLabel" }
+    },
+    "invalid-anchor-timeline-track-label-without-track.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/common.schema.json#/$defs/anchor"],
+      "assumptions": ["A label names a track but the track is null."],
+      "dropped": [],
+      "target": "#/$defs/anchor",
+      "rejects": { "layer": "mirror", "field": "trackLabel" }
+    },
+    "valid-anchor-region-artifact.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/common.schema.json#/$defs/anchor"],
+      "assumptions": ["The still, revision and digest are example values."],
+      "dropped": [],
+      "target": "#/$defs/anchor"
+    },
+    "valid-anchor-region.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/common.schema.json#/$defs/anchor"],
+      "assumptions": ["A region may omit its artifact reference."],
+      "dropped": [],
+      "target": "#/$defs/anchor"
+    },
+    "valid-anchor-timeline-moment.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/common.schema.json#/$defs/anchor"],
+      "assumptions": ["A single-frame moment does not name a track or an item."],
+      "dropped": [],
+      "target": "#/$defs/anchor"
+    },
+    "valid-anchor-timeline-track.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/common.schema.json#/$defs/anchor"],
+      "assumptions": ["A track-only range may use the maximum duration and frame rate."],
+      "dropped": [],
+      "target": "#/$defs/anchor"
+    },
+    "valid-anchor-timeline-unicode-label.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/common.schema.json#/$defs/anchor"],
+      "assumptions": ["A label counts Unicode characters rather than UTF-16 code units."],
+      "dropped": [],
+      "target": "#/$defs/anchor"
+    },
+    "valid-anchor-timeline.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/common.schema.json#/$defs/anchor"],
+      "assumptions": ["The track, item and frame range are example values."],
+      "dropped": [],
+      "target": "#/$defs/anchor"
     },
     "invalid-artifact-ref-zero-revision.json": {
       "class": "synthetic",

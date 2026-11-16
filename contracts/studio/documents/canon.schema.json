@@ -9,8 +9,8 @@
   "properties": {
     "schemaVersion": { "const": 1 },
     "scope": {
-      "enum": ["production", "series"],
-      "description": "Canon can be production or series scope (SD3; station 03 field 10)."
+      "enum": ["production", "series", "campaign", "client"],
+      "description": "Canon can be scoped to a production, series, campaign or client."
     },
     "entries": {
       "type": "array",
@@ -32,7 +32,7 @@
             "x-finding": {
               "ref": "stations/03-world-people-constitution.md, section 8 build items C-3",
               "status": "open",
-              "note": "The shape of typed canon rules is not defined (C-3), the canon for audio is undefined (C-5), and campaign canon is not separated from standalone canon (C-6), so the body stays open until those are decided."
+              "note": "The shape of typed canon rules is not defined (C-3), and the canon for audio is undefined (C-5), so the body stays open until those are decided."
             }
           },
           "referenceAssets": {

@@ -43,6 +43,11 @@ export interface StudioProofEnvironment {
   /** The SPKI PEM public key that verifies the operator's signed requests (L75). */
   readonly operatorPublicKeyPem: string;
 }
+export interface StudioWorkEnvironment {
+  readonly job: string;
+  readonly renderUrl: string;
+}
+
 
 /** The deployed environment, validated. Built only by readDeployedConfig. */
 export interface DeployedEnvironment {
@@ -54,6 +59,7 @@ export interface DeployedEnvironment {
   readonly vaultMasterSecret: string;
   readonly mail?: StudioMailEnvironment;
   readonly proof?: StudioProofEnvironment;
+  readonly work?: StudioWorkEnvironment;
 }
 
 type Env = Readonly<Record<string, string | undefined>>;
@@ -62,6 +68,7 @@ const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const GCP_PROJECT = /^[a-z][a-z0-9-]{4,28}[a-z0-9]$/;
 const FIRESTORE_DATABASE = /^(?:\(default\)|[a-z][a-z0-9-]{2,61}[a-z0-9])$/;
 const SECRET_VERSION = /^projects\/[a-z][a-z0-9-]{4,28}[a-z0-9]\/secrets\/[A-Za-z0-9_-]+\/versions\/[A-Za-z0-9_-]+$/;
+const CLOUD_RUN_JOB = /^projects\/(?:[a-z][a-z0-9-]{4,28}[a-z0-9]|[0-9]+)\/locations\/[a-z0-9]+(?:-[a-z0-9]+)*\/jobs\/[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const REVISION = /^[0-9a-f]{40}$/;
 const MAIL_FROM = /^(?:[^<>\r\n]+ <[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+>|[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+)$/;
 
@@ -104,12 +111,17 @@ export function readDeployedConfig(env: Env): DeployedEnvironment {
 
   const mailPair = pair(env, "STUDIO_MAIL_FROM", "STUDIO_RESEND_KEY_SECRET");
   const proofPair = pair(env, "STUDIO_PROOF_ACCOUNT_EMAIL", "STUDIO_PROOF_OPERATOR_PUBLIC_KEY");
+  const workPair = pair(env, "STUDIO_WORK_JOB", "STUDIO_RENDER_URL");
   const mail: StudioMailEnvironment | undefined =
     mailPair === undefined ? undefined : { from: parseMailFrom(mailPair[0]), resendKeySecret: parseSecretVersion(mailPair[1], "STUDIO_RESEND_KEY_SECRET") };
   const proof: StudioProofEnvironment | undefined =
     proofPair === undefined
       ? undefined
       : { accountEmail: parseEmail(proofPair[0], "STUDIO_PROOF_ACCOUNT_EMAIL"), operatorPublicKeyPem: parsePublicKey(proofPair[1]) };
+  const work: StudioWorkEnvironment | undefined = workPair === undefined ? undefined : {
+    job: parseWorkJob(workPair[0]),
+    renderUrl: parseRenderOrigin(workPair[1]),
+  };
 
   return {
     config: {
@@ -127,6 +139,7 @@ export function readDeployedConfig(env: Env): DeployedEnvironment {
     vaultMasterSecret,
     ...(mail === undefined ? {} : { mail }),
     ...(proof === undefined ? {} : { proof }),
+    ...(work === undefined ? {} : { work }),
   };
 }
 
@@ -165,6 +178,24 @@ function parseOrigin(value: string): URL {
   }
   return url;
 }
+function parseWorkJob(value: string): string {
+  if (!CLOUD_RUN_JOB.test(value)) throw new Error("STUDIO_WORK_JOB must be a Cloud Run job resource name");
+  return value;
+}
+
+function parseRenderOrigin(value: string): string {
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    throw new Error("STUDIO_RENDER_URL must be an https origin");
+  }
+  if (url.protocol !== "https:" || url.pathname !== "/" || url.search !== "" || url.hash !== "" || url.username !== "" || url.password !== "") {
+    throw new Error("STUDIO_RENDER_URL must be an https origin");
+  }
+  return url.origin;
+}
+
 
 function parseAccounts(value: string): readonly string[] {
   const accounts = new Set<string>();

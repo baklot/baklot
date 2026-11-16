@@ -16,10 +16,11 @@ import {
   unitKindSchema,
   type Principal,
 } from "./common.ts";
+import { STUDIO_LOUDNESS_STANDARDS } from "./loudness-standards.ts";
 import { validateWithZod, type StudioValidationResult } from "./validation.ts";
 
 /** The sha256 of contracts/studio/policy.schema.json. The mirror agreement test checks this pin. */
-export const STUDIO_POLICY_SCHEMA_SHA256 = "70c71e4679ab1586fa50ff056297fde4c1c9de2c98f5899f26b1e44c071e9e06";
+export const STUDIO_POLICY_SCHEMA_SHA256 = "964102b282a3aa5449bf5282c12c9ec5d77c10cabb8988c8776108b41d8ef237";
 
 const MAX_SAFE = Number.MAX_SAFE_INTEGER;
 
@@ -88,6 +89,30 @@ const animaticSoundSchema = z
   })
   .passthrough();
 
+const programLoudnessSchema = z.object({
+  standard: nonEmptyStringSchema.regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/),
+  targetLufs: z.number(),
+  toleranceLu: z.number().min(0),
+  maxTruePeakDbfs: z.number(),
+  maxLoudnessRangeLu: z.number().min(0).nullable(),
+  chosenBy: principalSchema,
+  chosenAt: timestampSchema,
+}).strict().superRefine((loudness, ctx) => {
+  if (loudness.chosenBy.kind !== "person") {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["chosenBy"], message: "must be a person" });
+  }
+  const standard = STUDIO_LOUDNESS_STANDARDS.standards.find((entry) => entry.id === loudness.standard);
+  if (standard === undefined) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["standard"], message: "must name a listed standard" });
+    return;
+  }
+  for (const field of ["targetLufs", "toleranceLu", "maxTruePeakDbfs", "maxLoudnessRangeLu"] as const) {
+    if (loudness[field] !== standard[field]) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: [field], message: "must equal the named standard" });
+    }
+  }
+});
+
 /** The membership principal key. A person and an invitee with the same email are different principals. */
 function principalKey(principal: Principal | { kind: "invitee"; email: string }): string {
   if (principal.kind === "invitee") return `invitee:${principal.email}`;
@@ -112,6 +137,7 @@ export const studioPolicySnapshotSchema = z
     maxEvaluationsPerArtifact: positiveIntegerSchema,
     interpreterPin: modelRefSchema.optional(),
     animaticSound: animaticSoundSchema,
+    programLoudness: programLoudnessSchema.optional(),
     nonCommercial: z.literal(true).optional(),
   })
   .strict()
@@ -144,6 +170,7 @@ export const studioPolicyDefSchemas = {
   membershipPrincipal: membershipPrincipalSchema,
   gate: gateSchema,
   instrument: instrumentSchema,
+  programLoudness: programLoudnessSchema,
 } as const;
 
 export type StudioPolicySnapshot = z.infer<typeof studioPolicySnapshotSchema>;

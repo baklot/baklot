@@ -125,6 +125,7 @@ function noteBodyOf(body: Record<string, unknown>): { viewDigest: string; body: 
   if (anchor === undefined) return { viewDigest, body: text };
   const parsed = anchorSchema.safeParse(anchor);
   if (!parsed.success) throw new HttpError(400, "invalid_body");
+  if (parsed.data.kind === "timeline" || (parsed.data.kind === "region" && parsed.data.artifact !== undefined)) throw new HttpError(400, "invalid_body");
   return { viewDigest, body: text, anchor: parsed.data };
 }
 

@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1, "productionId": "studio-example", "stageId": "picture", "version": 1,
+  "label": "Version 1", "title": "The grade", "rate": 30, "frames": 180,
+  "programs": [
+    { "key": "AS_CUT", "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "mediaType": "video/mp4" },
+    { "key": "GRADED", "digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "mediaType": "video/mp4" }
+  ],
+  "tracks": [{ "id": "V1", "kind": "Video", "label": "Picture", "items": [{ "id": "SH001", "label": "SH001", "description": null, "start": 0, "duration": 180, "source": null }] }],
+  "markers": [], "joins": []
+}
