@@ -463,24 +463,29 @@ function projectionEntries(ctx: Ctx, key: string, args: string | undefined, para
     const argument = bindText(args ?? "", params);
     const passages = input.artifacts.filter((artifact) => artifact.type === "passage");
     let shots: string[] = [];
+    const selection: Entry[] = [];
     if (key === "passage#takes") {
       const passage = passages.find((artifact) => artifact.artifactId === argument);
-      shots = arrayOf(field(passage?.content, "segments")).filter((item): item is string => typeof item === "string");
+      if (passage !== undefined) {
+        selection.push({ artifact: passage.artifactId, pointer: "/segments" });
+        shots = arrayOf(field(passage.content, "segments")).filter((item): item is string => typeof item === "string");
+      }
     } else {
       const shotId = argument.startsWith("shot-contract/") ? argument.slice("shot-contract/".length) : "";
       for (const passage of passages) {
+        selection.push({ artifact: passage.artifactId, pointer: "/construction" }, { artifact: passage.artifactId, pointer: "/segments" });
         if (field(passage.content, "construction") !== "stitched") continue;
         const segments = arrayOf(field(passage.content, "segments")).filter((item): item is string => typeof item === "string");
         const index = segments.indexOf(shotId);
         if (index > 0) shots.push(segments[index - 1]!);
       }
     }
-    return shots.flatMap((shotId) => {
+    return [...selection, ...shots.flatMap((shotId) => {
       const take = candidateOf(input, "take", shotId);
       if (take === undefined) return [];
       declareQualifiedInto(ctx, `${key}(${argument})@accepted`, `take/${shotId}`, "accepted", { shotId });
       return [{ artifact: take, pointer: "/digest" }];
-    });
+    })];
   }
   if (key === "cast#present" || key === "canon#refs") {
     const shotId = bindText(args ?? "", params);

@@ -1132,6 +1132,9 @@ describe("audio and passage graph contracts", () => {
     expect(validate(node)).toBe(true);
     delete node.requiredForMedium;
     expect(validate(node)).toBe(true);
+    const restricted = structuredClone(loadGraph().evidence.find((item) => item.instrument === "board-index")!);
+    restricted.requiredForMedium = ["picture"];
+    expect(validate(restricted)).toBe(true);
     node.requiredForMedium = [];
     expect(validate(node)).toBe(false);
     node.requiredForMedium = ["picture", "picture"];
