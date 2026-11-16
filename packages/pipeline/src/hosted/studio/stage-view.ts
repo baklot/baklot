@@ -13,7 +13,7 @@ import { hostedActionPath, type Action, type StateDatabase } from "../production
 import { canonicalStateJson, StateValueIntegrityError } from "../state-values.ts";
 import type { WorkflowBinding, WorkflowEvidence } from "../workflow-graph.ts";
 import { readStudioArtifact, type StudioArtifactRead } from "./artifact-store.ts";
-import { studioArtifactPointerPath, studioArtifactRevisionPath, studioDigest, studioSubjectKey, type StudioArtifactSnapshot, type StudioPerson, type StudioRuntime } from "./contract.ts";
+import { studioArtifactPointerPath, studioArtifactRevisionPath, studioDigest, studioSubjectKey, type StudioArtifactSnapshot, type StudioPerson, type StudioRuntime, type StudioSubject } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { unitViewOf, type StudioProductionView } from "./controller.ts";
 import { STUDIO_DEPENDENCY_GRAPH, type StudioEvidenceNode } from "./dependency-graph.ts";
@@ -216,6 +216,7 @@ interface DecisionView {
   readonly viewDigest: string;
   readonly current: StudioDecisionCall | null;
 }
+interface RecordedStageDecision { readonly call: StudioDecisionCall; readonly subjectKey: string }
 type NotApplicable = StudioStageRegistry["frame"]["notApplicable"][number];
 type EngineStatus = NonNullable<StudioStageStatus["engine"]>;
 interface StageProjection {
@@ -320,7 +321,7 @@ function selectedNode(stage: StudioStageDefinition, node: StudioEvidenceNode): b
     && (selector.authority !== "instrument" || selector.instrument === undefined || selector.instrument === node.instrument));
 }
 
-function stageEngine(stage: StudioStageDefinition, production: StudioProductionView): EngineStatus | null {
+function stageEngine(stage: StudioStageDefinition, production: StudioProductionView, rejectedSubjectKey: string | null = null): EngineStatus | null {
   const evaluation = production.evaluation;
   if (production.run === null || evaluation === null) return null;
   const candidates: EngineStatus[] = [];
@@ -334,6 +335,13 @@ function stageEngine(stage: StudioStageDefinition, production: StudioProductionV
         && STUDIO_DEPENDENCY_GRAPH.decisions.some((node) => node.stage === stage.decision?.humanStage
           && node.gate === gate.id && (node.subject === "production" ? unit.unit.kind === "intent" || unit.unit.kind === "cut" || unit.unit.kind === "deliver" : unit.unit.kind === "shot"));
       if (!belongs && !decision) continue;
+      if (decision && stage.decision !== null && rejectedSubjectKey !== null && gate.status === "failed" && gate.reason === "Human review rejected") {
+        const shotId = unit.unit.params["shotId"];
+        const subject: StudioSubject | null = unit.unit.kind === "shot"
+          ? shotId === undefined ? null : { kind: "shot", shotId }
+          : { kind: "production" };
+        if (subject !== null && studioSubjectKey(stage.decision.humanStage, subject) === rejectedSubjectKey) continue;
+      }
       candidates.push({ status: gate.status, reason: reasonCode(gate.reason), missing: gate.reason });
     }
   }
@@ -385,7 +393,7 @@ export function studioStageStatusOf(stage: StudioStageDefinition, notApplicable:
 }
 
 async function recordedDecision(db: StateDatabase, person: StudioPerson, reads: StudioReads,
-  production: StudioProductionView, stage: StudioStageDefinition): Promise<StudioDecisionCall | null> {
+  production: StudioProductionView, stage: StudioStageDefinition): Promise<RecordedStageDecision | null> {
   if (stage.decision === null || production.review.head === null) return null;
   const candidates = production.review.versions.flatMap((record) => record.decisions).filter((decision) => {
     if (decision.stage !== stage.decision?.humanStage || decision.decision === undefined) return false;
@@ -397,8 +405,11 @@ async function recordedDecision(db: StateDatabase, person: StudioPerson, reads: 
   const current = candidates[0];
   if (current === undefined) return null;
   return {
-    outcome: current.decision === "approve" ? "accepted" : "sent_back",
-    by: await principalName(db, person, current.actor, reads.agentGrants), at: current.createdAt
+    call: {
+      outcome: current.decision === "approve" ? "accepted" : "sent_back",
+      by: await principalName(db, person, current.actor, reads.agentGrants), at: current.createdAt
+    },
+    subjectKey: studioSubjectKey(current.stage, current.subject),
   };
 }
 
@@ -428,22 +439,23 @@ async function projectOnce(rt: StudioRuntime, address: StudioAddress, person: St
     ]);
     const decisionStage = definition.decision !== null
       && (definition.decision.applies === "always" || (module.decision !== undefined && decisionView?.ready === true));
-    const engine = stageEngine(definition, production);
-    const engineBlocksCall = engine !== null && ["failed", "held", "stale", "running", "waiting_provider", "waiting_agent", "cancelled"].includes(engine.status);
+    const initialEngine = stageEngine(definition, production);
+    const engineBlocksCall = initialEngine !== null && ["failed", "held", "stale", "running", "waiting_provider", "waiting_agent", "cancelled"].includes(initialEngine.status);
     // A call on an empty binding cannot be recorded. Other stages need calls only when they can affect their status.
     const watchCallsHead = selected === definition.id || (notApplicable === null && !engineBlocksCall && !decisionStage
       && (binding.artifacts.length > 0 || binding.evidence.length > 0));
-    const [callsHead, decisionCurrent, records, artifacts] = await Promise.all([
+    const [callsHead, decisionRecord, records, artifacts] = await Promise.all([
       watchCallsHead ? readStageCallsHead(db, address, definition.id) : Promise.resolve(null),
-      decisionStage && (selected === definition.id || (notApplicable === null && !engineBlocksCall))
-        ? definition.decision?.applies === "when_open" ? Promise.resolve(decisionView?.current ?? null)
-          : recordedDecision(db, person, options.reads, production, definition)
-        : Promise.resolve(null),
+      decisionStage && definition.decision?.applies === "always" && (selected === definition.id || notApplicable === null)
+        ? recordedDecision(db, person, options.reads, production, definition) : Promise.resolve(null),
       selected === definition.id && notesHead !== null ? readStageNotes(db, address, definition.id, notesHead) : Promise.resolve([]),
       selected === definition.id && includeSpend ? boundArtifacts(db, address, binding, source.snapshots) : Promise.resolve(null),
     ]);
     const calls = callsHead === null ? [] : await readStageCalls(db, address, definition.id, callsHead);
+    const decisionCurrent = definition.decision?.applies === "when_open" ? decisionView?.current ?? null : decisionRecord?.call ?? null;
     const current = decisionStage ? decisionCurrent : stageCallState(calls, binding.digest);
+    const engine = decisionRecord?.call.outcome === "sent_back"
+      ? stageEngine(definition, production, decisionRecord.subjectKey) : initialEngine;
     const sends = records.length > 0 ? await readStageNoteSends(db, address, definition.id, calls) : [];
     const notes = noteStates(records, sends);
     const version = definition.artifacts.primary === null ? null
@@ -498,12 +510,16 @@ function statusLink(projection: StudioProjection, id: StageId): StageLink & { re
   return { id, label: stage.definition.label, stamp: stage.status.stamp, word: stage.status.word };
 }
 
-/** Formats exact micro-dollars without rounding nonzero amounts down to zero. */
+/** Formats whole cents in two places and other amounts in four, without rounding nonzero values to zero. */
 export function studioMoney(micros: number): string {
   if (!Number.isSafeInteger(micros) || micros < 0) throw new StateValueIntegrityError("invalid money amount");
-  if (micros > 0 && micros < 10_000) return "under $0.01";
-  const cents = Math.floor(micros / 10_000) + (micros % 10_000 >= 5_000 ? 1 : 0);
-  return `$${Math.floor(cents / 100)}.${String(cents % 100).padStart(2, "0")}`;
+  if (micros > 0 && micros < 100) return "under $0.0001";
+  if (micros % 10_000 === 0) {
+    const cents = micros / 10_000;
+    return `$${Math.floor(cents / 100)}.${String(cents % 100).padStart(2, "0")}`;
+  }
+  const units = Math.floor(micros / 100) + (micros % 100 >= 50 ? 1 : 0);
+  return `$${Math.floor(units / 10_000)}.${String(units % 10_000).padStart(4, "0")}`;
 }
 
 async function spendOf(db: StateDatabase, address: StudioAddress, stageId?: StageId): Promise<StudioSpendView> {
