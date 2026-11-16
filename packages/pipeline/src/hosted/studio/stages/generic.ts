@@ -8,7 +8,7 @@ import type { StudioPerson, StudioRuntime } from "../contract.ts";
 import type { StudioAddress } from "../controller-core.ts";
 import type { StageId, StudioStageDecisionHandler } from "../stage-calls.ts";
 import type { StudioMakerAvailability } from "../stage-executor.ts";
-import { studioNothingMade, type StudioLineLink, type StudioMadeBy, type StudioStageMade } from "../stage-view.ts";
+import { studioNothingMade, type StudioLineLink, type StudioMadeBy, type StudioStageMade, type StudioStageMeasurement } from "../stage-view.ts";
 import type { StudioReads } from "../views.ts";
 
 export interface StudioStageContext {
@@ -35,6 +35,9 @@ export interface StudioStageModule {
   readonly decision?: StudioStageDecisionHandler;
   /** Shot list reads the production's medium asynchronously; callers await this and fall back on null. */
   readonly makerAvailability?: (ctx: StudioStageContext) => StudioMakerAvailability | null | Promise<StudioMakerAvailability | null>;
+  readonly measurements?: (ctx: StudioStageContext) => Promise<readonly StudioStageMeasurement[]>;
+  readonly callReadiness?: (ctx: StudioStageContext) => Promise<{ readonly ready: true } | { readonly ready: false; readonly line: string }>;
+  readonly requiresRenderedGateInputs?: boolean;
   readonly reviewSource?: (rt: StudioRuntime, address: StudioAddress, version: number) => Promise<StudioReviewSource | null>;
   readonly starts?: (ctx: StudioStageContext, call: "accept" | "send_back" | "choose", choice: string | null) => Promise<readonly StudioStartsItem[]>;
   readonly agentContext?: (rt: StudioRuntime, address: StudioAddress, work: StudioAgentWorkRecord) => Promise<{ readonly kind: string; readonly value: Json } | null>;

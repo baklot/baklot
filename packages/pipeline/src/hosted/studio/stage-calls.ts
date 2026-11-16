@@ -41,9 +41,9 @@ export interface StudioStageDecisionHandler {
  record(rt: StudioRuntime, address: StudioAddress, input: { person: StudioPerson; challengeId: string; response: Json }, options: { verifier: StudioAssertionVerifier }): Promise<{ readonly decisionIds: readonly string[] }>;
 }
 
-export type StudioStageCallRefusalCode = "not_found" | "view_changed" | "notes_open" | "note_required" | "not_waiting" | "passkey_required" | "invalid_body" | "not_author" | "not_open" | "not_a_decision" | "not_eligible" | "challenge_expired" | "choice_unavailable" | "model_not_eligible";
+export type StudioStageCallRefusalCode = "not_found" | "view_changed" | "notes_open" | "note_required" | "not_waiting" | "not_ready" | "passkey_required" | "invalid_body" | "not_author" | "not_open" | "not_a_decision" | "not_eligible" | "challenge_expired" | "choice_unavailable" | "model_not_eligible";
 export class StudioStageCallRefused extends Error {
- constructor(readonly code: StudioStageCallRefusalCode, message: string) { super(message); this.name = "StudioStageCallRefused"; }
+ constructor(readonly code: StudioStageCallRefusalCode, message: string, readonly line?: string) { super(message); this.name = "StudioStageCallRefused"; }
 }
 function refuse(code: StudioStageCallRefusalCode, message: string): never { throw new StudioStageCallRefused(code, message); }
 
@@ -96,6 +96,7 @@ export interface StudioStageCallView {
  readonly version: number | null;
  readonly binding: StudioStageBinding;
  readonly viewDigest: string;
+ readonly notReadyLine?: string;
  readonly fence: StudioStageCallFence;
 }
 export interface StudioStageBindingRead { readonly binding: StudioStageBinding; readonly source: StudioStageSourceFence }
@@ -407,6 +408,10 @@ function checkView(address: StudioAddress, person: StudioPerson, clientViewDiges
 function checkWaiting(view: StudioStageCallView, calls: readonly StageCall[]): void {
  if (!view.waiting || (view.binding.artifacts.length === 0 && view.binding.evidence.length === 0) || (!view.decisionStage && stageCallState(calls, view.binding.digest) !== null)) refuse("not_waiting", "There is nothing to make a call on yet.");
 }
+/** Refuses a call while its stage's review media is being prepared. */
+export function assertStageCallReady(view: StudioStageCallView): void {
+ if (view.notReadyLine !== undefined) throw new StudioStageCallRefused("not_ready", view.notReadyLine, view.notReadyLine);
+}
 function nextId(prefix: "call" | "note"): string { return `${prefix}_${randomBytes(16).toString("hex")}`; }
 
 export async function recordStageCall(rt: StudioRuntime, address: StudioAddress, input: { readonly person: StudioPerson; readonly call: "accept" | "send_back"; readonly clientViewDigest: string; readonly view: StudioStageCallView }): Promise<{ readonly callId: string }> {
@@ -416,6 +421,7 @@ export async function recordStageCall(rt: StudioRuntime, address: StudioAddress,
  return rt.db.transaction(async (tx) => {
   const current = await stageContext(tx, address, input.view);
   checkWaiting(input.view, current.calls);
+  assertStageCallReady(input.view);
   if (input.call === "accept") assertStageNotesCanAccept(current.notes);
   const noteIds = input.call === "send_back" ? assertStageNotesCanSendBack(current.notes, input.view.binding.digest) : [];
   const candidate = { schemaVersion: 1, id: callId, productionId: address.productionId, stageId: input.view.stageId, call: input.call, binding: input.view.binding, version: input.view.version, noteIds, actor: input.person, createdAt };

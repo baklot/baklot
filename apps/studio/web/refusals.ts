@@ -124,7 +124,12 @@ export function stageRefusal(error: unknown): string {
       case "forbidden":
         return "You cannot make this call on this production.";
       case "not_ready":
-        return "This call cannot be made yet. The checks it rests on must have evidence first.";
+        return typeof error.body["line"] === "string" && error.body["line"] !== ""
+          ? error.body["line"] : "This call cannot be made yet. The checks it rests on must have evidence first.";
+      case "loudness_fixed":
+        return "The mix has been made, so this standard stays.";
+      case "invalid_standard":
+        return "Choose one of the standards.";
       case "not_author":
         return "Only the person who pinned this note can withdraw it.";
       case "invalid_body":

@@ -1,5 +1,6 @@
 import type { SessionView, StudioMadeBy, StudioStageView } from "../api.ts";
 import { h } from "../dom.ts";
+import { genericBlock } from "../stage/blocks.ts";
 import { detailsPanel } from "../stage/details.ts";
 import { stageEvidence } from "../stage/evidence.ts";
 import { linkedLine, stageHead } from "../stage/head.ts";
@@ -50,6 +51,7 @@ function madeSection(view: StudioStageView, session: SessionView, actions: Stage
     { class: "stage-made", "aria-labelledby": "made-h" },
     h("div", { class: "made-head glass-pane" }, h("h2", { id: "made-h" }, "What was made"), h("p", { class: "made-by" }, view.madeWhen === null || made.kind === "not_applicable" || made.kind === "nothing" ? by : `${by}, ${view.madeWhen}`)),
     content,
+    made.kind === "player" ? made.blocks.map(genericBlock) : null,
   );
 }
 
