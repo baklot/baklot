@@ -2,11 +2,13 @@ import { STUDIO_AGENT_ROLES } from "../../../../core/src/studio/agent-roles.ts";
 import { creativeStationSchema, type ArtifactRef, type Principal } from "../../../../core/src/studio/common.ts";
 import { StudioAccessRefused, type StudioAccess, type StudioViewer } from "./access.ts";
 import { studioDigest } from "./contract.ts";
+import { studioMediaUrl } from "./media-store.ts";
+import { studioReviewTargetUrl } from "./review-timeline.ts";
 import type { StudioNoteState, StudioStageBinding } from "./stage-calls.ts";
 import type { StudioStageRegistry } from "./stage-registry.ts";
 import {
   studioDayMonth, studioNothingMade, type StageId, type StageLink, type StudioHomeView,
-  type StudioProductionFrameView, type StudioStageCall, type StudioStageMade, type StudioStageNote,
+  type StudioMediaRef, type StudioProductionFrameView, type StudioStageCall, type StudioStageMade, type StudioStageNote,
   type StudioStageView,
 } from "./stage-view.ts";
 
@@ -97,6 +99,15 @@ export interface StudioMemberStageView {
   readonly viewDigest: string;
 }
 
+/** Read from this production's review-media records and source stage's note records, not from a request. */
+export interface StudioMemberPlayerSource {
+  readonly address: StudioAccess["address"];
+  readonly stageId: StageId;
+  readonly versions: readonly { readonly version: number; readonly recordId: string; readonly digests: readonly string[] }[];
+  readonly notes: readonly StudioStageNote[];
+  readonly noteRecords: readonly StudioNoteState[];
+}
+
 export interface StudioMemberProjectionInput {
   /** Obtained on this request from studioAccessOf, not from request data. */
   readonly access: StudioAccess & { readonly viewer: Extract<StudioViewer, { kind: "member" }> };
@@ -106,6 +117,8 @@ export interface StudioMemberProjectionInput {
   readonly frame: StudioProductionFrameView;
   readonly binding: StudioStageBinding;
   readonly notes: readonly StudioNoteState[];
+  /** Required for a player; sourced from its own stage, not the embedding stage. */
+  readonly playerSource?: StudioMemberPlayerSource | null;
   /** Review documents supplied by the review engine, including their exact revisions and digests. */
   readonly shown: readonly ArtifactRef[];
   readonly versionAuthors: ReadonlyMap<number, Principal>;
@@ -117,33 +130,57 @@ export interface StudioMemberProjectionInput {
   readonly timeZone: string;
 }
 
-function personName(principal: Principal | null, input: StudioMemberProjectionInput): string {
+function personName(principal: Principal | null, input: StudioMemberProjectionInput, stageId: StageId = input.stage.stage.id): string {
   if (principal?.kind === "person") {
     if (principal.accountId === input.access.person.accountId) return "You";
     return principal.accountId === input.access.address.accountId ? input.access.ownerEmail : "Another reviewer";
   }
   if (principal?.kind === "agent") {
-    const definition = input.registry.byId[input.stage.stage.id];
+    const definition = input.registry.byId[stageId];
     const role = definition.maker.kind === "agent" ? definition.maker.role : definition.readers[0];
     return role === undefined ? "Agent" : STUDIO_AGENT_ROLES[role].label;
   }
   return principal?.kind === "system" ? "Studio" : "Another reviewer";
 }
 
-function memberNotes(input: StudioMemberProjectionInput): readonly StudioStageNote[] {
-  const records = new Map(input.notes.map((record) => [record.note.id, record]));
-  return input.stage.notes.map((item) => {
+function memberStatus(input: StudioMemberProjectionInput): StudioStageView["status"] {
+  const status = input.stage.status;
+  const call = input.stage.call;
+  const line = status.word === "Accepted"
+    ? call.kind === "made" && call.outcome === "accepted"
+      ? `Accepted by ${personName(input.callActor, input)}, ${studioDayMonth(call.at, input.timeZone)}`
+      : "Accepted."
+    : status.line;
+  return {
+    stamp: status.stamp, word: status.word, line,
+    links: status.links.map((link) => ({ text: link.text, path: link.path })),
+    engine: status.engine === null ? null : {
+      status: status.engine.status, reason: status.engine.reason, missing: status.engine.missing,
+    },
+  };
+}
+
+function memberNotes(input: StudioMemberProjectionInput, items: readonly StudioStageNote[] = input.stage.notes,
+  sourceRecords: readonly StudioNoteState[] = input.notes, stageId: StageId = input.stage.stage.id): readonly StudioStageNote[] {
+  const records = new Map(sourceRecords.map((record) => [record.note.id, record]));
+  if (records.size !== sourceRecords.length || new Set(items.map((item) => item.id)).size !== items.length) throw new StudioAccessRefused();
+  return items.map((item) => {
     const record = records.get(item.id);
-    if (record === undefined || (record.answer === null) !== (item.answer === null)) throw new StudioAccessRefused();
+    if (record === undefined || record.note.productionId !== input.access.address.productionId || record.note.stageId !== stageId
+      || record.note.body !== item.body || record.note.createdAt !== item.createdAt || record.note.madeOn.version !== item.madeOn
+      || record.state !== item.state || studioDigest(record.note.anchor) !== studioDigest(item.anchor)
+      || (record.answer === null) !== (item.answer === null)
+      || (record.answer !== null && (item.answer === null || record.answer.body !== item.answer.body
+        || record.answer.createdAt !== item.answer.createdAt || record.answer.version !== item.answer.version))) throw new StudioAccessRefused();
     const open = record.state === "open" || record.state === "sent";
     const own = record.note.author.accountId === input.access.person.accountId;
     return {
-      id: item.id, author: personName(record.note.author, input), createdAt: item.createdAt, when: item.when,
+      id: item.id, author: personName(record.note.author, input, stageId), createdAt: item.createdAt, when: item.when,
       body: item.body, madeOn: item.madeOn, anchor: item.anchor, anchorWords: item.anchorWords,
       pointsAt: item.pointsAt, unansweredIn: item.unansweredIn,
       mayAnswer: open && (own || input.access.viewer.role === "delegate"), state: record.state,
       answer: item.answer === null || record.answer === null ? null : {
-        author: personName(record.answer.author, input), body: item.answer.body, createdAt: item.answer.createdAt,
+        author: personName(record.answer.author, input, stageId), body: item.answer.body, createdAt: item.answer.createdAt,
         when: item.answer.when, version: item.answer.version,
       },
       mayWithdraw: open && own,
@@ -208,7 +245,67 @@ export function studioMemberViewDigest(view: Omit<StudioMemberStageView, "viewDi
   return studioDigest({ view, fence });
 }
 
-function memberMade(made: StudioStageMade, input: StudioMemberProjectionInput): StudioStageMade {
+function memberPlayer(made: Extract<StudioStageMade, { kind: "player" }>, input: StudioMemberProjectionInput,
+  visible: ReadonlySet<StageId>, madeBy: Extract<StudioStageMade, { kind: "player" }>["madeBy"]): StudioStageMade {
+  const player = made.player;
+  if (!("stageId" in player) || !("title" in player) || typeof player.title !== "string"
+    || !("emphasize" in player) || !Array.isArray(player.emphasize) || !player.emphasize.every((item) => typeof item === "string")
+    || !("shotDetails" in player) || typeof player.shotDetails !== "boolean"
+    || !("pins" in player) || !Array.isArray(player.pins)
+    || !("state" in player) || (player.state !== "ready" && player.state !== "preparing" && player.state !== "failed" && player.state !== "missing")
+    || !("line" in player) || typeof player.line !== "string"
+    || !("records" in player) || !Array.isArray(player.records) || !player.records.every((id) => typeof id === "string")) return studioNothingMade();
+  const parsedStage = creativeStationSchema.safeParse(player.stageId);
+  const source = input.playerSource;
+  if (!parsedStage.success || !visible.has(parsedStage.data) || source === undefined || source === null
+    || source.stageId !== parsedStage.data || source.address.accountId !== input.access.address.accountId
+    || source.address.productionId !== input.access.address.productionId) return studioNothingMade();
+  const byVersion = new Map(source.versions.map((record) => [record.version, record]));
+  if (byVersion.size !== source.versions.length || source.versions.some((record) =>
+    !Number.isSafeInteger(record.version) || record.version < 1 || !/^rm_[a-f0-9]{40}$/.test(record.recordId)
+    || record.digests.some((digest) => !/^sha256:[a-f0-9]{64}$/.test(digest)))) return studioNothingMade();
+  if (player.records.some((id) => !source.versions.some((record) => record.recordId === id))) return studioNothingMade();
+  const validRef = (ref: StudioMediaRef, version: number, kind: StudioMediaRef["kind"]): boolean => {
+    const record = byVersion.get(version);
+    return record !== undefined && ref.kind === kind && ref.revision === version && ref.artifactId === record.recordId
+      && /^sha256:[a-f0-9]{64}$/.test(ref.digest) && record.digests.includes(ref.digest)
+      && ref.url === studioMediaUrl(input.access.address.productionId, parsedStage.data, ref.digest);
+  };
+  const copyRef = (ref: StudioMediaRef): StudioMediaRef =>
+    ({ artifactId: ref.artifactId, revision: ref.revision, digest: ref.digest, url: ref.url, kind: ref.kind });
+  const timelines: typeof player.timelines[number][] = [];
+  const seenVersions = new Set<number>();
+  for (const timeline of player.timelines) {
+    if (seenVersions.has(timeline.version) || !validRef(timeline.otio, timeline.version, "timeline")) return studioNothingMade();
+    seenVersions.add(timeline.version);
+    const media: Record<string, StudioMediaRef> = {};
+    for (const [target, ref] of Object.entries(timeline.media)) {
+      if ((ref.kind !== "audio" && ref.kind !== "video") || !validRef(ref, timeline.version, ref.kind)
+        || target !== studioReviewTargetUrl(ref.digest, ref.kind === "audio" ? "audio/mp4" : "video/mp4")) return studioNothingMade();
+      media[target] = copyRef(ref);
+    }
+    timelines.push({ version: timeline.version, label: timeline.label, otio: copyRef(timeline.otio), media });
+  }
+  const sourceNotes = memberNotes(input, source.notes, source.noteRecords, parsedStage.data);
+  const notesById = new Map(sourceNotes.map((note) => [note.id, note]));
+  const pins: StudioStageNote[] = [];
+  const pinIds = new Set<string>();
+  for (const raw of player.pins) {
+    if (raw === null || typeof raw !== "object" || !("id" in raw) || typeof raw.id !== "string" || pinIds.has(raw.id)) return studioNothingMade();
+    const note = notesById.get(raw.id);
+    if (note === undefined || note.anchor?.kind !== "timeline") return studioNothingMade();
+    pinIds.add(raw.id);
+    pins.push(note);
+  }
+  const rebuilt = {
+    stageId: parsedStage.data, title: player.title, focus: player.focus, emphasize: [...player.emphasize],
+    shotDetails: player.shotDetails, range: player.range, current: player.current, timelines, pins,
+    state: player.state, line: player.line, records: [...player.records],
+  };
+  return { kind: "player", madeBy, player: rebuilt };
+}
+
+function memberMade(made: StudioStageMade, input: StudioMemberProjectionInput, visible: ReadonlySet<StageId>): StudioStageMade {
   if (made.kind === "nothing" || made.kind === "not_applicable") return made;
   const maker = made.madeBy.maker.kind === "person"
     ? { kind: "person" as const, name: personName(input.madeAuthor, input) }
@@ -219,8 +316,25 @@ function memberMade(made: StudioStageMade, input: StudioMemberProjectionInput): 
     case "table":
     case "checks": return { kind: made.kind, madeBy, blocks: made.blocks };
     case "board": return { kind: "board", madeBy, board: made.board };
-    case "player": return { kind: "player", madeBy, player: made.player };
+    case "player": return memberPlayer(made, input, visible, madeBy);
   }
+}
+
+/** Pattern stages can contain several documents; expose only rows tied to the exact shown references. */
+function memberPatternMade(input: StudioMemberProjectionInput, visible: ReadonlySet<StageId>,
+  currentShown: readonly ArtifactRef[]): StudioStageMade {
+  if (currentShown.length === 0) return studioNothingMade();
+  const made = memberMade(input.stage.made, input, visible);
+  if (made.kind !== "document" && made.kind !== "table" && made.kind !== "checks") return studioNothingMade();
+  if (input.stage.stage.id === "shot-plan") {
+    const allowed = new Set(currentShown.map((ref) => ref.artifactId));
+    const rows = made.blocks.flatMap((block) => block.type === "shots"
+      ? block.rows.filter((row) => allowed.has(`shot-contract/${row.shot}`)) : []);
+    return rows.length === 0 ? studioNothingMade() : { kind: made.kind, madeBy: made.madeBy, blocks: [{ type: "shots", rows }] };
+  }
+  const allowed = new Set(currentShown.map((ref) => `${ref.artifactId}, version ${ref.revision}`));
+  const items = made.blocks.flatMap((block) => block.type === "list" ? block.items.filter((item) => allowed.has(item)) : []);
+  return items.length === 0 ? studioNothingMade() : { kind: made.kind, madeBy: made.madeBy, blocks: [{ type: "list", items }] };
 }
 
 /** Rebuilds a member view from named fields. It never copies the owner view wholesale. */
@@ -233,17 +347,12 @@ export function scopeStudioStageView(input: StudioMemberProjectionInput): Studio
   if (!visible.has(id)) throw new StudioAccessRefused();
   const documentRefs = shownAt(registry, id, shown);
   const primary = registry.byId[id].artifacts.primary;
-  const shownCurrent = primary !== null && documentRefs.some((ref) => ref.artifactId === primary
-    && binding.artifacts.some((current) => current.artifactId === ref.artifactId && current.revision === ref.revision && current.digest === ref.digest));
+  const currentShown = documentRefs.filter((ref) => binding.artifacts.some((current) =>
+    current.artifactId === ref.artifactId && current.revision === ref.revision && current.digest === ref.digest));
   const decision = eligible(access.viewer, id) && registry.byId[id].decision !== null;
-  let made = access.viewer.role === "delegate" || decision || shownCurrent ? memberMade(stage.made, input) : studioNothingMade();
-  if (made.kind === "player") {
-    const sourceStage = "stageId" in made.player ? made.player.stageId : undefined;
-    if (sourceStage !== undefined) {
-      const parsed = creativeStationSchema.safeParse(sourceStage);
-      if (!parsed.success || !visible.has(parsed.data)) made = studioNothingMade();
-    }
-  }
+  const made = access.viewer.role === "delegate" || decision ? memberMade(stage.made, input, visible)
+    : primary === null ? memberPatternMade(input, visible, currentShown)
+      : currentShown.some((ref) => ref.artifactId === primary) ? memberMade(stage.made, input, visible) : studioNothingMade();
   const shownStages = new Set(registry.inPhaseOrder.filter((item) => shownAt(registry, item.id, shown).length > 0).map((item) => item.id));
   const inputs = frame.phases.flatMap((phase) => phase.stages)
     .filter((item) => item.id !== id && visible.has(item.id) && shownStages.has(item.id))
@@ -251,9 +360,9 @@ export function scopeStudioStageView(input: StudioMemberProjectionInput): Studio
   const revisions = new Set(documentRefs.map((ref) => ref.revision));
   const versions = stage.versions.filter((version) => access.viewer.role === "delegate" || decision || revisions.has(version.version))
     .map((version) => ({ version: version.version, date: version.date, when: version.when, summary: version.summary,
-      by: personName(input.versionAuthors.get(version.version) ?? null, input), origin: version.origin, proposalId: version.proposalId }));
+      by: personName(input.versionAuthors.get(version.version) ?? null, input), origin: version.origin, proposalId: null }));
   const result: Omit<StudioMemberStageView, "viewDigest"> = {
-    viewer: { kind: "member", role: access.viewer.role }, stage: stage.stage, status: stage.status,
+    viewer: { kind: "member", role: access.viewer.role }, stage: stage.stage, status: memberStatus(input),
     version: stage.version, call: memberCall(input, visible), made, change: null, notes: memberNotes(input),
     tools: stage.tools, agents: stage.agents, empty: stage.empty, detailsNote: stage.detailsNote,
     versions, inputs, feeds: [], cost: [], files: [], next: nextVisible(registry, id, visible),
