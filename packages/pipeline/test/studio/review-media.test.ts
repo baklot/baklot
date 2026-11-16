@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -10,8 +11,8 @@ import { validateReviewSource, type StudioReviewSource } from "../../../core/src
 import { hostedArtifactPath } from "../../src/hosted/artifact-grants.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { hostedProductionPath, type Production } from "../../src/hosted/production-state.ts";
-import { createStudioMediaStore, type StudioMediaOwner } from "../../src/hosted/studio/media-store.ts";
-import { requestStudioReviewMedia, runStudioReviewMedia, studioPlayerMade, studioReviewMediaFor, studioViewMediaDigests, studioViewingDigests, type StudioReviewMediaTool, type StudioReviewRuntime } from "../../src/hosted/studio/review-media.ts";
+import { createStudioMediaStore, type StudioMediaOwner, type StudioMediaStore } from "../../src/hosted/studio/media-store.ts";
+import { requestStudioReviewMedia, runStudioReviewMedia, studioPlayerMade, studioReviewMediaFor, studioViewMediaDigests, studioViewingDigests, type StudioReviewMediaState, type StudioReviewMediaTool, type StudioReviewRuntime } from "../../src/hosted/studio/review-media.ts";
 import type { StudioMadeBy, StudioStageView } from "../../src/hosted/studio/stage-view.ts";
 
 const ADDRESS = { accountId: "acct_review", productionId: "studio-example" };
@@ -125,6 +126,54 @@ describe("studio review media engine", () => {
     expect(w.calls).toHaveLength(callCount);
   });
 
+  test("a player keeps its source stage when embedded on another stage", async () => {
+    const w = await world();
+    const queued = await requestStudioReviewMedia(w.rt, ADDRESS, w.source, null);
+    await runStudioReviewMedia(w.rt, ADDRESS, queued.id, { runner: "animatic" });
+    const made = await studioPlayerMade(w.rt, ADDRESS, { stageId: "animatic", madeBy: MADE_BY, title: "The animatic", focus: "screening", versions: [2] });
+    expect(made.player.stageId).toBe("animatic");
+    const screeningView = { stage: { id: "screening" }, made };
+    expect(screeningView.stage.id).toBe("screening");
+    expect(screeningView.made.player.stageId).toBe("animatic");
+    expect(Object.values(screeningView.made.player.timelines[0]!.media).every((ref) => ref.url.includes("/stages/animatic/media/"))).toBe(true);
+  });
+
+  test("a request relaunches an expired running claim and the launched worker finishes it", async () => {
+    const w = await world();
+    const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    const relaunched = Promise.withResolvers<StudioReviewMediaState>();
+    w.setHook(async (_input, call) => { if (call === 1) { entered.resolve(); await release.promise; } });
+    let rt: StudioReviewRuntime;
+    rt = {
+      ...w.rt, media: { ...w.rt.media, jobs: { async start(target) {
+        await w.rt.media.jobs.start(target);
+        if (w.starts.length === 2) void runStudioReviewMedia(rt, ADDRESS, target.id, { runner: "relaunched" }).then(relaunched.resolve, relaunched.reject);
+        return true;
+      } } },
+    };
+    const queued = await requestStudioReviewMedia(rt, ADDRESS, w.source, null);
+    const claimDoc = `${hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId)}/reviewMedia/${queued.id}/claim/current`;
+    expect(await w.db.get(claimDoc)).toBeNull();
+    expect((await studioReviewMediaFor(w.db, ADDRESS, "animatic", 2))?.state.state).toBe("queued");
+    const abandoned = runStudioReviewMedia(rt, ADDRESS, queued.id, { runner: "abandoned" });
+    await entered.promise;
+    await requestStudioReviewMedia(rt, ADDRESS, w.source, null);
+    expect(w.starts).toEqual([queued.id]);
+    w.setTime(INITIAL_TIME + 10 * 60_000);
+    let winner: StudioReviewMediaState | null = null;
+    try {
+      await requestStudioReviewMedia(rt, ADDRESS, w.source, null);
+      if (w.starts.length === 2) winner = await relaunched.promise;
+    } finally {
+      release.resolve();
+      await abandoned;
+    }
+    expect(w.starts).toEqual([queued.id, queued.id]);
+    expect(winner?.state).toBe("finished");
+    expect(winner?.attempt).toBe(2);
+    expect(await w.db.get(claimDoc)).toEqual({ schemaVersion: 1, generation: 2 });
+  });
+
   test("recovers an expired lease and fences a late worker's output", async () => {
     const w = await world();
     const queued = await requestStudioReviewMedia(w.rt, ADDRESS, w.source, null);
@@ -144,6 +193,126 @@ describe("studio review media engine", () => {
     const late = await old;
     expect(late).toEqual(winner);
     expect((await studioReviewMediaFor(w.db, ADDRESS, "animatic", 2))?.state).toEqual(winner);
+  });
+
+  for (const staleOutcome of ["output", "failure"] as const) {
+    test(`a retry with a reused runner rejects the old claim's ${staleOutcome}`, async () => {
+      const w = await world();
+      const queued = await requestStudioReviewMedia(w.rt, ADDRESS, w.source, null);
+      const claimDoc = `${hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId)}/reviewMedia/${queued.id}/claim/current`;
+      const oldEntered = Promise.withResolvers<void>(), oldRelease = Promise.withResolvers<void>();
+      const newEntered = Promise.withResolvers<void>(), newRelease = Promise.withResolvers<void>();
+      w.setHook(async (_input, call) => {
+        if (call === 1) {
+          oldEntered.resolve();
+          await oldRelease.promise;
+          if (staleOutcome === "failure") throw new Error("Late worker failed");
+        } else if (call === 2) {
+          throw new Error("Takeover failed");
+        } else if (call === 3) {
+          newEntered.resolve();
+          await newRelease.promise;
+        }
+      });
+      const old = runStudioReviewMedia(w.rt, ADDRESS, queued.id, { runner: "runner-R" });
+      let fresh: Promise<StudioReviewMediaState> | null = null;
+      try {
+        await oldEntered.promise;
+        const firstGeneration = await w.db.get(claimDoc);
+        w.setTime(INITIAL_TIME + 11 * 60_000);
+        const failed = await runStudioReviewMedia(w.rt, ADDRESS, queued.id, { runner: "takeover" });
+        expect(failed.state).toBe("failed");
+        expect(failed.attempt).toBe(2);
+        const takeoverGeneration = await w.db.get(claimDoc);
+        const retry = await requestStudioReviewMedia(w.rt, ADDRESS, w.source, null);
+        expect(retry.state.state).toBe("queued");
+        expect(retry.state.attempt).toBe(0);
+        const queuedGeneration = await w.db.get(claimDoc);
+        fresh = runStudioReviewMedia(w.rt, ADDRESS, queued.id, { runner: "runner-R" });
+        await newEntered.promise;
+        const freshGeneration = await w.db.get(claimDoc);
+        const before = (await studioReviewMediaFor(w.db, ADDRESS, "animatic", 2))!.state;
+        expect([before.state, before.runner, before.attempt]).toEqual(["running", "runner-R", 1]);
+        w.setTime(INITIAL_TIME + 11 * 60_000 + 1000);
+        oldRelease.resolve();
+        const stale = await old;
+        const after = (await studioReviewMediaFor(w.db, ADDRESS, "animatic", 2))!.state;
+        newRelease.resolve();
+        const winner = await fresh;
+        expect(stale).toEqual(before);
+        expect(after).toEqual(before);
+        expect(after.leaseUntil).toBe(before.leaseUntil);
+        expect(after.outputs).toBeNull();
+        expect(after.failure).toBeNull();
+        expect(winner.state).toBe("finished");
+        const newCopy = `sha256:${createHash("sha256").update(`copy-${w.program.digest}-3`).digest("hex")}`;
+        expect(winner.outputs?.proxies[0]?.digest).toBe(newCopy);
+        expect((await studioReviewMediaFor(w.db, ADDRESS, "animatic", 2))?.state).toEqual(winner);
+        expect([firstGeneration, takeoverGeneration, queuedGeneration, freshGeneration]).toEqual([
+          { schemaVersion: 1, generation: 1 }, { schemaVersion: 1, generation: 2 },
+          { schemaVersion: 1, generation: 2 }, { schemaVersion: 1, generation: 3 },
+        ]);
+      } finally {
+        oldRelease.resolve();
+        newRelease.resolve();
+        await old.catch(() => undefined);
+        if (fresh !== null) await fresh.catch(() => undefined);
+      }
+    });
+  }
+
+  test("a stale output commit cannot finish a retry that reused the runner", async () => {
+    const w = await world();
+    const timelineEntered = Promise.withResolvers<void>(), timelineRelease = Promise.withResolvers<void>();
+    const newEntered = Promise.withResolvers<void>(), newRelease = Promise.withResolvers<void>();
+    let timelinePaused = false;
+    const store: StudioMediaStore = {
+      ...w.store,
+      async put(owner, bytes, mediaType) {
+        if (!timelinePaused && mediaType === "application/json" && Buffer.from(bytes).toString("utf8").includes('"OTIO_SCHEMA": "Timeline.1"')) {
+          timelinePaused = true;
+          timelineEntered.resolve();
+          await timelineRelease.promise;
+        }
+        return w.store.put(owner, bytes, mediaType);
+      },
+    };
+    const rt: StudioReviewRuntime = { ...w.rt, media: { ...w.rt.media, store } };
+    w.setHook(async (_input, call) => {
+      if (call === 2) throw new Error("Takeover failed");
+      if (call === 3) { newEntered.resolve(); await newRelease.promise; }
+    });
+    const queued = await requestStudioReviewMedia(rt, ADDRESS, w.source, null);
+    const old = runStudioReviewMedia(rt, ADDRESS, queued.id, { runner: "runner-R" });
+    let fresh: Promise<StudioReviewMediaState> | null = null;
+    try {
+      await timelineEntered.promise;
+      w.setTime(INITIAL_TIME + 11 * 60_000);
+      const failed = await runStudioReviewMedia(rt, ADDRESS, queued.id, { runner: "takeover" });
+      expect([failed.state, failed.attempt]).toEqual(["failed", 2]);
+      const retry = await requestStudioReviewMedia(rt, ADDRESS, w.source, null);
+      expect([retry.state.state, retry.state.attempt]).toEqual(["queued", 0]);
+      fresh = runStudioReviewMedia(rt, ADDRESS, queued.id, { runner: "runner-R" });
+      await newEntered.promise;
+      const before = (await studioReviewMediaFor(w.db, ADDRESS, "animatic", 2))!.state;
+      expect([before.state, before.runner, before.attempt]).toEqual(["running", "runner-R", 1]);
+      timelineRelease.resolve();
+      const stale = await old;
+      const after = (await studioReviewMediaFor(w.db, ADDRESS, "animatic", 2))!.state;
+      newRelease.resolve();
+      const winner = await fresh;
+      expect(stale).toEqual(before);
+      expect(after).toEqual(before);
+      expect(after.outputs).toBeNull();
+      expect(winner.state).toBe("finished");
+      const newCopy = `sha256:${createHash("sha256").update(`copy-${w.program.digest}-3`).digest("hex")}`;
+      expect(winner.outputs?.proxies[0]?.digest).toBe(newCopy);
+    } finally {
+      timelineRelease.resolve();
+      newRelease.resolve();
+      await old.catch(() => undefined);
+      if (fresh !== null) await fresh.catch(() => undefined);
+    }
   });
 
   test("uses the decoder's measured length for a legacy source without a stored duration", async () => {

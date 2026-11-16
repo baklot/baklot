@@ -44,6 +44,7 @@ export interface StudioPlayerTimeline {
   readonly media: Readonly<Record<string, StudioMediaRef>>;
 }
 export interface StudioPlayerSource {
+  readonly stageId: StageId;
   readonly title: string;
   readonly focus: StudioPlayerFocus;
   readonly emphasize: readonly string[];
@@ -94,6 +95,9 @@ function recordPath(address: StudioAddress, id: string): string {
 function statePath(address: StudioAddress, id: string): string {
   return `${recordPath(address, id)}/state/current`;
 }
+function claimPath(address: StudioAddress, id: string): string {
+  return `${recordPath(address, id)}/claim/current`;
+}
 function indexPath(address: StudioAddress, stageId: StageId, version: number): string {
   if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(stageId) || !Number.isSafeInteger(version) || version < 1) throw new StudioReviewMediaRefused("invalid_source", "Invalid review version");
   return `${hostedProductionPath(address.accountId, address.productionId)}/reviewMediaIndex/${stageId}/versions/${String(version).padStart(20, "0")}`;
@@ -107,6 +111,14 @@ function checkedState(value: unknown): StudioReviewMediaState {
   const checked = validateReviewMediaState(value);
   if (!checked.valid) throw new StateConflict("invalid review media state");
   return checked.value;
+}
+function claimGeneration(value: unknown): number {
+  if (value === null) return 0;
+  if (typeof value !== "object" || Array.isArray(value) || !("schemaVersion" in value) || value.schemaVersion !== 1 ||
+    !("generation" in value) || typeof value.generation !== "number" || !Number.isSafeInteger(value.generation) || value.generation < 1) {
+    throw new StateConflict("invalid review claim generation");
+  }
+  return value.generation;
 }
 function imported(production: Production | null): boolean {
   const value = production?.state;
@@ -180,7 +192,8 @@ export async function requestStudioReviewMedia(rt: StudioReviewRuntime, address:
         state = { schemaVersion: 1, state: "queued", attempt: 0, runner: null, leaseUntil: null, updatedAt: new Date(at).toISOString(), outputs: null, failure: null };
         tx.set(stateDoc, state);
         start = true;
-      } else if (state.state === "queued" && Date.parse(state.updatedAt) + RESTART_MS < at) {
+      } else if ((state.state === "queued" && Date.parse(state.updatedAt) + RESTART_MS < at) ||
+        (state.state === "running" && (state.leaseUntil === null || !(Date.parse(state.leaseUntil) > at)))) {
         start = true;
       }
     }
@@ -216,11 +229,14 @@ export async function studioReviewMediaFor(db: StateDatabase, address: StudioAdd
   });
 }
 
-type Claim = { readonly runner: string; readonly attempt: number };
+type Claim = { readonly runner: string; readonly attempt: number; readonly generation: number };
 async function updateClaim(rt: StudioReviewRuntime, address: StudioAddress, id: string, claim: Claim, change: "renew" | { readonly outputs: ReviewMediaOutputs } | { readonly failure: ReviewMediaFailure }): Promise<{ readonly held: boolean; readonly state: StudioReviewMediaState }> {
   return rt.db.transaction(async (tx) => {
-    const path = statePath(address, id), state = checkedState(await tx.get<unknown>(path)), now = clock(rt);
-    const held = state.state === "running" && state.runner === claim.runner && state.attempt === claim.attempt && state.leaseUntil !== null && Date.parse(state.leaseUntil) > now;
+    const path = statePath(address, id);
+    const [rawState, rawGeneration] = await Promise.all([tx.get<unknown>(path), tx.get<unknown>(claimPath(address, id))]);
+    const state = checkedState(rawState), now = clock(rt);
+    const held = state.state === "running" && state.runner === claim.runner && state.attempt === claim.attempt &&
+      state.leaseUntil !== null && Date.parse(state.leaseUntil) > now && claimGeneration(rawGeneration) === claim.generation;
     if (!held) return { held: false, state };
     const updated: StudioReviewMediaState = change === "renew"
       ? { ...state, leaseUntil: new Date(now + LEASE_MS).toISOString(), updatedAt: new Date(now).toISOString() }
@@ -281,8 +297,11 @@ export async function runStudioReviewMedia(rt: StudioReviewRuntime, address: Stu
       tx.set(statePath(address, id), failed);
       return { record, state: failed, claim: null };
     }
-    const claim = { runner: options.runner, attempt: state.attempt + 1 };
+    const generation = claimGeneration(await tx.get<unknown>(claimPath(address, id)));
+    if (generation === Number.MAX_SAFE_INTEGER) throw new StateConflict("review claim generation exhausted");
+    const claim = { runner: options.runner, attempt: state.attempt + 1, generation: generation + 1 };
     const running: StudioReviewMediaState = { ...state, state: "running", attempt: claim.attempt, runner: claim.runner, leaseUntil: new Date(now + LEASE_MS).toISOString(), updatedAt: new Date(now).toISOString(), outputs: null, failure: null };
+    tx.set(claimPath(address, id), { schemaVersion: 1, generation: claim.generation });
     tx.set(statePath(address, id), running);
     return { record, state: running, claim };
   });
@@ -383,7 +402,7 @@ export async function studioPlayerMade(rt: StudioReviewRuntime, address: StudioA
   const currentRead = reads[reads.length - 1];
   const state: StudioPlayerSource["state"] = currentRead === null || currentRead === undefined ? "missing" : currentRead.state.state === "finished" ? "ready" : currentRead.state.state === "failed" ? "failed" : "preparing";
   const line = state === "ready" ? "" : state === "failed" && currentRead?.state.failure ? `The review copy could not be made. ${ERROR_LINES[currentRead.state.failure.code]}` : "Preparing this for review.";
-  return { kind: "player", madeBy: input.madeBy, player: { title: input.title, focus: input.focus, emphasize: input.emphasize ?? [], shotDetails: input.shotDetails ?? false, range: input.range ?? null, current, timelines, pins: (input.pins ?? []).filter((note) => note.anchor?.kind === "timeline"), state, line, records } };
+  return { kind: "player", madeBy: input.madeBy, player: { stageId: input.stageId, title: input.title, focus: input.focus, emphasize: input.emphasize ?? [], shotDetails: input.shotDetails ?? false, range: input.range ?? null, current, timelines, pins: (input.pins ?? []).filter((note) => note.anchor?.kind === "timeline"), state, line, records } };
 }
 
 /** Only media actually present in this viewer's stage projection may be served. */
