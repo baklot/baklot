@@ -1,0 +1,283 @@
+import { describe, expect, it } from "bun:test";
+import { createHash } from "node:crypto";
+import { spawn, spawnSync } from "node:child_process";
+import { createReadStream, existsSync } from "node:fs";
+import { chmod, mkdtemp, readFile, rm, truncate, writeFile } from "node:fs/promises";
+import { createServer, type Http2Server } from "node:http2";
+import { once } from "node:events";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { pipeline } from "node:stream/promises";
+import { Readable } from "node:stream";
+import { FileSystemArtifactStore } from "../../core/src/store.ts";
+import type { ArtifactDigest } from "../../core/src/domain.ts";
+import { IsolatedMediaClient } from "../src/isolated-media.ts";
+import { readTranscriptionResponse, runTranscribeTool, runTranscription, TRANSCRIBE_MAX_RESPONSE_BYTES, TRANSCRIBE_MAX_SOURCE_BYTES } from "../src/inspection/transcribe.ts";
+import { createInspectionServer, isServerHttp2Stream } from "../inspection-worker/server.ts";
+import { SANDBOX_LAUNCHER, TRANSCRIBE_TIMEOUT_MS } from "../src/sandbox-launch.ts";
+
+const decoder = resolve(import.meta.dir, "../inspection-worker/decode.ts");
+const digest = (bytes: Uint8Array) => `sha256:${createHash("sha256").update(bytes).digest("hex")}` as ArtifactDigest;
+const model = join(homedir(), ".cache/whisper-models/ggml-large-v3-turbo-q5_0.bin");
+const vadModel = join(homedir(), ".cache/whisper/ggml-silero-v5.1.2.bin");
+const whisper = Bun.which("whisper-cli"), vad = Bun.which("whisper-vad-speech-segments");
+const hasRealSpeech = process.platform === "darwin" && existsSync("/usr/bin/say") && existsSync(model) && existsSync(vadModel) && !!whisper && !!vad;
+
+interface DecoderServer {
+ readonly server: Http2Server;
+ readonly url: string;
+ readonly metadata: () => unknown;
+ readonly received: () => Buffer;
+}
+
+function command(executable: string, args: string[]): Buffer {
+ const result = spawnSync(executable, args, { maxBuffer: 4 * 1024 * 1024 });
+ if (result.error || result.status !== 0) throw new Error(`${executable} failed: ${result.error?.message ?? result.stderr.toString("utf8")}`);
+ return result.stdout;
+}
+async function executable(path: string, source: string): Promise<void> {
+ await writeFile(path, `#!${process.execPath}\n${source}`, { mode: 0o755 });
+ await chmod(path, 0o755);
+}
+async function fakeTools(dir: string): Promise<void> {
+ await executable(join(dir, "whisper-cli"), `
+import { writeFileSync } from "node:fs";
+const args = process.argv.slice(2);
+if (args.includes("--version")) { console.log("whisper.cpp version: 1.9.5"); process.exit(0); }
+if (args[args.indexOf("-m") + 1] !== "/opt/whisper/ggml-large-v3-turbo-q5_0.bin") process.exit(2);
+writeFileSync(args[args.indexOf("-of") + 1] + ".json", JSON.stringify({ transcription: [{ tokens: [
+ {text:" Hello", offsets:{from:100,to:400}, p:0.9}, {text:",", offsets:{from:400,to:410}, p:0.8},
+ {text:" world", offsets:{from:450,to:900}, p:0.7}, {text:"!", offsets:{from:900,to:910}, p:0.8}
+] }] }));
+`);
+ await executable(join(dir, "whisper-vad-speech-segments"), `
+const args = process.argv.slice(2);
+if (args[args.indexOf("-vm") + 1] !== "/opt/whisper/ggml-silero-v5.1.2.bin") process.exit(2);
+console.log("Detected 1 speech segments:\\nSpeech segment 0: start = 0.10, end = 0.95");
+`);
+}
+async function realToolWrappers(dir: string): Promise<void> {
+ for (const [name, binary] of [["whisper-cli", whisper], ["whisper-vad-speech-segments", vad]] as const) {
+  if (!binary) throw new Error("Host speech tool unavailable");
+  await executable(join(dir, name), `
+import { spawnSync } from "node:child_process";
+const mapping = ${JSON.stringify({ "/opt/whisper/ggml-large-v3-turbo-q5_0.bin": model, "/opt/whisper/ggml-silero-v5.1.2.bin": vadModel })};
+const args = process.argv.slice(2).map(arg => mapping[arg] ?? arg);
+const result = spawnSync(${JSON.stringify(binary)}, args, { stdio: "inherit" });
+process.exit(result.status ?? 1);
+`);
+ }
+}
+async function fileDigest(path: string): Promise<string> {
+ const hash = createHash("sha256");
+ for await (const chunk of createReadStream(path)) hash.update(chunk as Buffer);
+ return hash.digest("hex");
+}
+async function decoderServer(path: string): Promise<DecoderServer> {
+ const server = createServer();
+ let metadata: unknown;
+ let received = Buffer.alloc(0);
+ server.on("stream", (stream, headers) => {
+  if (!isServerHttp2Stream(stream)) throw new Error("Not an HTTP/2 server stream");
+  const encoded = String(headers["x-backlot-inspection"] ?? "");
+  metadata = JSON.parse(Buffer.from(encoded, "base64url").toString("utf8"));
+  const child = spawn(process.execPath, ["run", decoder, encoded], { env: { ...process.env, PATH: `${path}:${process.env.PATH ?? ""}` }, stdio: ["pipe", "pipe", "pipe"] });
+  const output: Buffer[] = [], errors: Buffer[] = [];
+  stream.on("data", chunk => { received = Buffer.concat([received, Buffer.from(chunk)]); });
+  child.stdout.on("data", chunk => output.push(Buffer.from(chunk)));
+  child.stderr.on("data", chunk => errors.push(Buffer.from(chunk)));
+  void pipeline(stream, child.stdin).catch(() => { });
+  child.once("close", code => {
+   if (stream.destroyed || stream.closed) return;
+   stream.respond({ ":status": code === 0 ? 200 : 503, "content-type": "application/octet-stream" });
+   stream.end(code === 0 ? Buffer.concat(output) : Buffer.concat(errors));
+  });
+ });
+ server.listen(0, "127.0.0.1"); await once(server, "listening");
+ const address = server.address();
+ if (!address || typeof address === "string") throw new Error("Loopback server has no port");
+ return { server, url: `http://127.0.0.1:${address.port}`, metadata: () => metadata, received: () => received };
+}
+function frame(sourceDigest: string, payload: Buffer): Buffer {
+ const outputDigest = digest(payload);
+ const outcome = Buffer.from(JSON.stringify({ kind: "transcription", sourceDigest, transcript: { digest: outputDigest, bytes: payload.length, mediaType: "application/json" }, tool: { name: "whisper.cpp", version: "1.9.5" } }));
+ const name = Buffer.from(outputDigest), header = Buffer.alloc(4 + name.length + 8), prefix = Buffer.alloc(4);
+ prefix.writeUInt32BE(outcome.length); header.writeUInt32BE(name.length); name.copy(header, 4); header.writeBigUInt64BE(BigInt(payload.length), 4 + name.length);
+ return Buffer.concat([prefix, outcome, header, payload]);
+}
+
+describe("inspection transcription", () => {
+ it("transcribes a generated audio clip through the loopback decoder and stores its verified transcript", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "transcribe-loopback-"));
+  let server: DecoderServer | undefined;
+  try {
+   await fakeTools(dir);
+   const wav = command("ffmpeg", ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=1", "-f", "wav", "pipe:1"]);
+   const input = new FileSystemArtifactStore(join(dir, "input")), output = new FileSystemArtifactStore(join(dir, "output"));
+   const source = await input.put(wav, "audio/wav");
+   server = await decoderServer(dir);
+   const client = new IsolatedMediaClient(input, { decoderServiceUrl: server.url, getAuthToken: async () => "test" });
+   const result = await client.transcribe({ sourceDigest: source.digest, mediaType: "audio/wav" }, output);
+   expect(result.transcription).toEqual({ text: "Hello, world!", words: [
+    { text: "Hello,", startMs: 100, endMs: 410, probability: 0.8500000000000001, voiced: true },
+    { text: "world!", startMs: 450, endMs: 910, probability: 0.75, voiced: true },
+   ] });
+   expect(result.outcome.sourceDigest).toBe(source.digest);
+   expect(server.metadata()).toEqual({ operation: "transcribe", sourceDigest: source.digest, mediaType: "audio/wav" });
+   expect(server.received()).toEqual(wav);
+   expect(await output.verify(result.outcome.transcript.digest as ArtifactDigest)).toBe(true);
+  } finally { server?.server.close(); await rm(dir, { recursive: true, force: true }); }
+ }, 60_000);
+
+ it("serves framed transcription through the inspection server with its own deadline", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "transcribe-server-"));
+  const input = new FileSystemArtifactStore(join(dir, "input")), output = new FileSystemArtifactStore(join(dir, "output"));
+  const source = await input.put(Buffer.from("audio"), "audio/wav");
+  const payload = Buffer.from(JSON.stringify({ text: "hello", words: [{ text: "hello", startMs: 0, endMs: 100, probability: 0.9, voiced: true }] }));
+  const wire = frame(source.digest, payload);
+  const fixture = `
+const [op, nonce, wire] = process.argv.slice(1);
+if (op === "ready") process.stdout.write(nonce);
+if (op === "exec") { for await (const _ of process.stdin) {} process.stdout.write(Buffer.from(wire, "base64")); }
+`;
+  let startArgs: readonly string[] = [];
+  const spawnChild = ((binary: string, args: readonly string[]) => {
+   if (binary !== SANDBOX_LAUNCHER) throw new Error("Unexpected launcher");
+   const operation = args[0] === "exec" ? (args.includes("/bin/sh") ? "ready" : "exec") : args[0];
+   if (operation === "run") startArgs = args;
+   return spawn(process.execPath, ["-e", fixture, operation ?? "", args.at(-1) ?? "", wire.toString("base64")], { stdio: ["pipe", "pipe", "pipe"] });
+  }) as typeof spawn;
+  const server = createInspectionServer(spawnChild);
+  server.listen(0, "127.0.0.1"); await once(server, "listening");
+  try {
+   const address = server.address();
+   if (!address || typeof address === "string") throw new Error("Loopback server has no port");
+   const client = new IsolatedMediaClient(input, { decoderServiceUrl: `http://127.0.0.1:${address.port}`, getAuthToken: async () => "test" });
+   const result = await client.transcribe({ sourceDigest: source.digest, mediaType: "audio/wav" }, output);
+   expect(result.transcription.text).toBe("hello");
+   expect(startArgs.at(-1)).toBe(String(Math.ceil(TRANSCRIBE_TIMEOUT_MS / 1000) + 60));
+   expect(await output.verify(digest(payload))).toBe(true);
+  } finally {
+   const closed = once(server, "close"); server.close(); await closed;
+   await rm(dir, { recursive: true, force: true });
+  }
+ });
+
+ it("refuses a source larger than the operation limit before starting any binary", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "transcribe-large-"));
+  try {
+   const path = join(dir, "large.wav");
+   await writeFile(path, "x"); await truncate(path, TRANSCRIBE_MAX_SOURCE_BYTES + 1);
+   await expect(runTranscription(path, { sourceDigest: digest(Buffer.from("x")), mediaType: "audio/wav" }, 5000)).rejects.toMatchObject({ code: "too_long" });
+  } finally { await rm(dir, { recursive: true, force: true }); }
+ });
+
+ it("refuses a playlist disguised as WAV instead of opening its referenced file", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "transcribe-playlist-"));
+  try {
+   const clip = join(dir, "clip.wav"), path = join(dir, "source.bin");
+   command("ffmpeg", ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "sine=duration=1", "-y", clip]);
+   const source = Buffer.from("ffconcat version 1.0\nfile clip.wav\n");
+   await writeFile(path, source);
+   await expect(runTranscription(path, { sourceDigest: digest(source), mediaType: "audio/wav" }, 5000)).rejects.toMatchObject({ code: "source_unreadable" });
+  } finally { await rm(dir, { recursive: true, force: true }); }
+ });
+
+ it("removes temporary audio after a decoder failure", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "transcribe-cleanup-"));
+  let server: DecoderServer | undefined;
+  try {
+   const wav = command("ffmpeg", ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "sine=duration=1", "-f", "wav", "pipe:1"]);
+   const marker = join(dir, "output-path");
+   await executable(join(dir, "ffmpeg"), `import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(marker)}, process.argv.at(-1)); process.exit(1);`);
+   const input = new FileSystemArtifactStore(join(dir, "input")), output = new FileSystemArtifactStore(join(dir, "output"));
+   const source = await input.put(wav, "audio/wav");
+   server = await decoderServer(dir);
+   const client = new IsolatedMediaClient(input, { decoderServiceUrl: server.url, getAuthToken: async () => "test" });
+   await expect(client.transcribe({ sourceDigest: source.digest, mediaType: "audio/wav" }, output)).rejects.toMatchObject({ code: "source_unreadable" });
+   const temporaryFile = await readFile(marker, "utf8");
+   expect(existsSync(dirname(temporaryFile))).toBe(false);
+  } finally { server?.server.close(); await rm(dir, { recursive: true, force: true }); }
+ });
+
+ it("kills a declared binary at its deadline", async () => {
+  await expect(runTranscribeTool("ffmpeg", ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "anullsrc", "-f", "null", "-"], 30)).rejects.toThrow("timed out");
+ }, 10_000);
+
+ it("refuses an undeclared binary", async () => {
+  await expect(runTranscribeTool("sh", ["-c", "exit 0"], 1000)).rejects.toThrow("Unsupported transcription tool");
+ });
+
+ it("refuses source bytes that do not match the requested digest", async () => {
+  const input = Buffer.from("wrong audio"), metadata = Buffer.from(JSON.stringify({ operation: "transcribe", sourceDigest: digest(Buffer.from("right audio")), mediaType: "audio/wav" })).toString("base64url");
+  const child = spawnSync(process.execPath, ["run", decoder, metadata], { input, maxBuffer: 1024 * 1024 });
+  expect(child.status).not.toBe(0);
+  expect(child.stdout.length).toBe(0);
+ });
+
+ it("refuses a corrupted response digest before storing the transcript", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "transcribe-digest-"));
+  try {
+   const input = new FileSystemArtifactStore(join(dir, "input")), output = new FileSystemArtifactStore(join(dir, "output"));
+   const source = await input.put(Buffer.from("audio"), "audio/wav");
+   const payload = Buffer.from(JSON.stringify({ text: "hello", words: [{ text: "hello", startMs: 0, endMs: 100, probability: 0.9, voiced: true }] }));
+   const wire = frame(source.digest, payload); wire[wire.length - 1] = wire[wire.length - 1]! ^ 1;
+   const client = new IsolatedMediaClient(input, { localRunner: async () => wire });
+   await expect(client.transcribe({ sourceDigest: source.digest, mediaType: "audio/wav" }, output)).rejects.toThrow("digest mismatch");
+   expect(await output.get(digest(payload))).toBeNull();
+  } finally { await rm(dir, { recursive: true, force: true }); }
+ });
+
+ it("returns a framed decoder failure", async () => {
+  const source = digest(Buffer.from("audio"));
+  const body = Buffer.from(JSON.stringify({ kind: "transcription-error", sourceDigest: source, code: "source_unreadable", detail: "ffmpeg failed" }));
+  const prefix = Buffer.alloc(4); prefix.writeUInt32BE(body.length);
+  await expect(readTranscriptionResponse(Readable.from([Buffer.concat([prefix, body])]), source)).rejects.toMatchObject({ code: "source_unreadable" });
+ });
+
+ it("refuses a response whose declared size exceeds the bound", async () => {
+  const source = digest(Buffer.from("audio"));
+  const outcome = Buffer.from(JSON.stringify({ kind: "transcription", sourceDigest: source, transcript: { digest: source, bytes: TRANSCRIBE_MAX_RESPONSE_BYTES, mediaType: "application/json" }, tool: { name: "whisper.cpp", version: "1.9.5" } }));
+  const prefix = Buffer.alloc(4); prefix.writeUInt32BE(outcome.length);
+  await expect(readTranscriptionResponse(Readable.from([Buffer.concat([prefix, outcome])]), source)).rejects.toThrow("Invalid transcription outcome");
+ });
+
+ it("refuses an invalid media type, a mismatched source binding and invalid word timing", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "transcribe-invalid-"));
+  try {
+   const input = new FileSystemArtifactStore(join(dir, "input")), output = new FileSystemArtifactStore(join(dir, "output"));
+   const source = await input.put(Buffer.from("audio"), "audio/wav");
+   let called = false;
+   const client = new IsolatedMediaClient(input, { localRunner: async () => { called = true; throw new Error("decoder should not run"); } });
+   await expect(client.transcribe({ sourceDigest: source.digest, mediaType: "text/plain" }, output)).rejects.toMatchObject({ code: "invalid_source" });
+   expect(called).toBe(false);
+   const good = Buffer.from(JSON.stringify({ text: "hello", words: [{ text: "hello", startMs: 0, endMs: 100, probability: 0.9, voiced: true }] }));
+   await expect(readTranscriptionResponse(Readable.from([frame(digest(Buffer.from("other")), good)]), source.digest)).rejects.toThrow("Invalid transcription outcome");
+   const bad = Buffer.from(JSON.stringify({ text: "hello", words: [{ text: "hello", startMs: 100, endMs: 99, probability: 0.9, voiced: true }] }));
+   await expect(readTranscriptionResponse(Readable.from([frame(source.digest, bad)]), source.digest)).rejects.toThrow("Invalid transcription contents");
+   await expect(readTranscriptionResponse(Readable.from([Buffer.concat([frame(source.digest, good), Buffer.from("extra")])]), source.digest)).rejects.toThrow("trailing");
+  } finally { await rm(dir, { recursive: true, force: true }); }
+ });
+
+ it.skipIf(!hasRealSpeech)("recognizes a spoken clip over loopback with existing verified local models", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "transcribe-real-"));
+  let server: DecoderServer | undefined;
+  try {
+   expect(await fileDigest(model)).toBe("394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2");
+   expect(await fileDigest(vadModel)).toBe("29940d98d42b91fbd05ce489f3ecf7c72f0a42f027e4875919a28fb4c04ea2cf");
+   await realToolWrappers(dir);
+   const spoken = join(dir, "spoken.aiff"), wav = join(dir, "spoken.wav");
+   command("/usr/bin/say", ["-o", spoken, "Hello, this is a test."]);
+   command("ffmpeg", ["-nostdin", "-v", "error", "-i", spoken, "-ar", "16000", "-ac", "1", "-y", wav]);
+   const input = new FileSystemArtifactStore(join(dir, "input")), output = new FileSystemArtifactStore(join(dir, "output"));
+   const source = await input.put(await readFile(wav), "audio/wav");
+   server = await decoderServer(dir);
+   const client = new IsolatedMediaClient(input, { decoderServiceUrl: server.url, getAuthToken: async () => "test" });
+   const result = await client.transcribe({ sourceDigest: source.digest, mediaType: "audio/wav" }, output);
+   expect(result.transcription.text.toLowerCase()).toContain("hello");
+   expect(result.transcription.words.length).toBeGreaterThan(0);
+   expect(result.transcription.words.every(word => word.endMs >= word.startMs)).toBe(true);
+   expect(await output.verify(result.outcome.transcript.digest as ArtifactDigest)).toBe(true);
+  } finally { server?.server.close(); await rm(dir, { recursive: true, force: true }); }
+ }, 180_000);
+});
