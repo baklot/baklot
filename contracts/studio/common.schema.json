@@ -4,6 +4,158 @@
   "title": "Studio shared definitions",
   "description": "Shared definitions for the studio contracts (phase B, section 3.7). Other contracts reference these by $ref and never redefine them.",
   "$defs": {
+    "anchor": {
+      "description": "Where a stage note points.",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "frame"
+          ],
+          "properties": {
+            "kind": {
+              "const": "frame"
+            },
+            "frame": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonNegativeInteger"
+            },
+            "sourceShotId": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/localId"
+            },
+            "sourceFrame": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonNegativeInteger"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "ms"
+          ],
+          "properties": {
+            "kind": {
+              "const": "time"
+            },
+            "ms": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonNegativeInteger"
+            },
+            "sourceCueId": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/localId"
+            },
+            "sourceShotId": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/localId"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "frame",
+            "x",
+            "y",
+            "width",
+            "height"
+          ],
+          "properties": {
+            "kind": {
+              "const": "region"
+            },
+            "frame": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonNegativeInteger"
+            },
+            "x": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1,
+              "description": "A normalized rectangle on the frame, with x and y from the top left."
+            },
+            "y": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "width": {
+              "type": "number",
+              "exclusiveMinimum": 0,
+              "maximum": 1
+            },
+            "height": {
+              "type": "number",
+              "exclusiveMinimum": 0,
+              "maximum": 1
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "artifactId",
+            "path",
+            "range",
+            "revision"
+          ],
+          "properties": {
+            "kind": {
+              "const": "line"
+            },
+            "artifactId": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/artifactId"
+            },
+            "path": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+            },
+            "range": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "from",
+                "to"
+              ],
+              "properties": {
+                "from": {
+                  "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonNegativeInteger"
+                },
+                "to": {
+                  "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonNegativeInteger"
+                }
+              },
+              "description": "A character range in the reviewed revision."
+            },
+            "revision": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "objectId",
+            "digest"
+          ],
+          "properties": {
+            "kind": {
+              "const": "object"
+            },
+            "objectId": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+            },
+            "digest": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+            }
+          }
+        }
+      ]
+    },
     "nonEmptyString": {
       "type": "string",
       "minLength": 1,

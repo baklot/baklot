@@ -1,0 +1,54 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backlot.local/contracts/studio/stage-note.schema.json",
+  "title": "Stage note",
+  "description": "An immutable person-made note on one stage binding. Answers and withdrawals are separate immutable records.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "id", "productionId", "stageId", "madeOn", "anchor", "author", "body", "createdAt"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "id": { "type": "string", "pattern": "^note_[A-Za-z0-9_-]{1,123}$" },
+    "productionId": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/productionId" },
+    "stageId": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/creativeStation" },
+    "madeOn": {
+      "type": "object", "additionalProperties": false, "required": ["version", "bindingDigest"],
+      "properties": {
+        "version": { "anyOf": [{ "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger" }, { "type": "null" }] },
+        "bindingDigest": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest" }
+      }
+    },
+    "anchor": { "anyOf": [{ "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/anchor" }, { "type": "null" }] },
+    "author": { "$ref": "https://backlot.local/contracts/studio/stage-note.schema.json#/$defs/person" },
+    "body": { "$ref": "https://backlot.local/contracts/studio/stage-note.schema.json#/$defs/body" },
+    "createdAt": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/timestamp" }
+  },
+  "$defs": {
+    "person": {
+      "type": "object", "additionalProperties": false, "required": ["kind", "accountId"],
+      "properties": { "kind": { "const": "person" }, "accountId": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/opaqueAccountId" } }
+    },
+    "body": { "type": "string", "minLength": 1, "maxLength": 2000, "description": "Untrusted text, rendered as text." },
+    "answer": {
+      "type": "object", "additionalProperties": false, "required": ["author", "body", "createdAt", "version"],
+      "properties": {
+        "author": {
+          "allOf": [
+            { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/principal" },
+            { "type": "object", "additionalProperties": true, "description": "The principal's kind must be person or agent; the shared principal defines its other properties.", "required": ["kind"], "properties": { "kind": { "enum": ["person", "agent"] } } }
+          ]
+        },
+        "body": { "$ref": "https://backlot.local/contracts/studio/stage-note.schema.json#/$defs/body" },
+        "createdAt": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/timestamp" },
+        "version": { "anyOf": [{ "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger" }, { "type": "null" }] }
+      }
+    },
+    "withdrawal": {
+      "type": "object", "additionalProperties": false, "required": ["by", "at"],
+      "properties": {
+        "by": { "$ref": "https://backlot.local/contracts/studio/stage-note.schema.json#/$defs/person" },
+        "at": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/timestamp" }
+      }
+    }
+  }
+}

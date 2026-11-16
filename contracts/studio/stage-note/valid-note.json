@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "id": "note_example",
+  "productionId": "studio-example",
+  "stageId": "brief",
+  "madeOn": { "version": 1, "bindingDigest": "sha256:1111111111111111111111111111111111111111111111111111111111111111" },
+  "anchor": null,
+  "author": { "kind": "person", "accountId": "account_example" },
+  "body": "Explain what the audience should learn.",
+  "createdAt": "2026-11-15T12:00:00Z"
+}
