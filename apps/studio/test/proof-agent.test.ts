@@ -109,7 +109,13 @@ describe("the proof agent against the local stack (AG2)", () => {
     expect(grants.status).toBe(200);
     expect(member(jsonOf(grants), "agents")).toEqual([expect.objectContaining({ clientId: result.clientId, status: "connected" })]);
     const gate = await planGateOf(stack, session, productionId);
-    expect(gate.agents).toEqual(expect.arrayContaining([expect.objectContaining({ status: "passed", read: expect.stringContaining("No concerns."), waiting: null })]));
+    expect(gate.agents).toEqual(expect.arrayContaining([expect.objectContaining({
+      status: "pending",
+      answered: null,
+      read: "No concerns. Its written read was not kept for this version. This read is advice and never decides. A person is the check here.",
+      detail: expect.objectContaining({ executor: "connected", decides: false }),
+      waiting: null,
+    })]));
     expect(gate.status.engine?.status).toBe("passed");
   });
 
