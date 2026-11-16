@@ -1,4 +1,5 @@
 import { randomBytes, randomInt, timingSafeEqual } from "node:crypto";
+import { studioInvitationAdmits, studioInvitationAdmitsFrom } from "../../../packages/pipeline/src/hosted/studio/invitations.ts";
 import type { StudioMail, StudioServerDeps } from "./deps.ts";
 import { createResendSender, ResendRefusal } from "./mail.ts";
 import { digestOf, mintAccountId, normalizeEmail, readIdentity, writeIdentity } from "./identity.ts";
@@ -104,15 +105,15 @@ function sameHash(stored: string, candidate: string): boolean {
 }
 
 /**
- * The mail that carries a code to this address, or null. Mail is off without STUDIO_MAIL_FROM and its key. An unlisted
- * address and the proof account never receive a code (L69, L75).
+ * The mail that carries a code to this address, or null. Mail is off without STUDIO_MAIL_FROM and its key. Only
+ * listed or currently invited addresses receive a code; the proof account never does.
  */
-function deliveryFor(deps: StudioServerDeps, email: string): StudioMail | null {
+async function deliveryFor(deps: StudioServerDeps, email: string): Promise<StudioMail | null> {
   const mail = deps.mail;
   if (mail === undefined) return null;
-  if (!deps.config.accounts.includes(email)) return null;
   const proof = deps.proof;
   if (proof !== undefined && normalizeEmail(proof.accountEmail) === email) return null;
+  if (!deps.config.accounts.includes(email) && !(await studioInvitationAdmits(deps.db, email))) return null;
   return mail;
 }
 
@@ -165,7 +166,7 @@ export async function requestSignInCode(deps: StudioServerDeps, rawEmail: string
   if (hourWait !== null) return { kind: "rate_limited", retryAfterSeconds: hourWait };
   limits.lastSendAt.set(email, now);
 
-  const mail = deliveryFor(deps, email);
+  const mail = await deliveryFor(deps, email);
   if (mail === null) {
     dummyCompare(email, DUMMY_CODE);
     return { kind: "sent" };
@@ -174,9 +175,15 @@ export async function requestSignInCode(deps: StudioServerDeps, rawEmail: string
   const code = generateCode();
   const salt = randomBytes(16).toString("hex");
   const record: StudioEmailCodeRecord = { salt, hash: codeHash(salt, email, code), expiresAt: now + CODE_TTL_MS, attempts: 0 };
-  await deps.db.transaction(async (tx) => {
+  const issued = await deps.db.transaction(async (tx) => {
+    if (!deps.config.accounts.includes(email) && !(await studioInvitationAdmitsFrom(tx, email))) return false;
     tx.set<StudioEmailCodeRecord>(codePath(email), record);
+    return true;
   });
+  if (!issued) {
+    dummyCompare(email, DUMMY_CODE);
+    return { kind: "sent" };
+  }
 
   const address = digestOf(email).slice(0, 16);
   // The mail goes after the response is determined and is not awaited: a slow or stuck vendor holds neither response, and a failure is an event, never thrown (SR1-SERVER-006).
@@ -211,6 +218,11 @@ export async function verifySignInCode(deps: StudioServerDeps, rawEmail: string,
       return { kind: "refused" };
     }
     if (!sameHash(record.hash, codeHash(record.salt, email, code))) {
+      tx.set<StudioEmailCodeRecord>(codePath(email), { ...record, attempts: record.attempts + 1 });
+      return { kind: "refused" };
+    }
+    // An invited code is bound to the minted identity and the current grant in this transaction.
+    if (!deps.config.accounts.includes(email) && (existing === null || !(await studioInvitationAdmitsFrom(tx, email, existing)))) {
       tx.set<StudioEmailCodeRecord>(codePath(email), { ...record, attempts: record.attempts + 1 });
       return { kind: "refused" };
     }

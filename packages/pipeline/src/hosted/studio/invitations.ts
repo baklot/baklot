@@ -4,7 +4,7 @@ import { invitationSchema, type StudioInvitation, type StudioInvitedRole } from 
 import { validateStudioPolicySnapshot, type StudioPolicySnapshot } from "../../../../core/src/studio/policy.ts";
 import { hostedProductionPath, StateConflict, type Json, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { canonicalStateJson } from "../state-values.ts";
-import { StudioAccessRefused, studioAccessOf, studioInvitationPath, studioInvitationWithdrawalPath,
+import { StudioAccessRefused, studioAccessFrom, studioInvitationPath, studioInvitationWithdrawalPath,
   studioMemberEntries, studioMemberIndexPath, type StudioMemberEntry } from "./access.ts";
 import { studioPolicyPath, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
@@ -407,22 +407,29 @@ export async function listStudioInvitations(db: StateDatabase, address: StudioAd
   });
 }
 
-/** A stale invitee index never admits sign-in: the invitation and current membership are rechecked. */
-export async function studioInvitationAdmits(db: StateDatabase, email: string): Promise<boolean> {
+/** Resolve admission using the same transaction that issues or verifies a sign-in code. */
+export async function studioInvitationAdmitsFrom(reader: Pick<StateTransaction, "get">, email: string, accountId?: string): Promise<boolean> {
   if (typeof email !== "string") return false;
   const normalized = email.trim().toLowerCase();
   if (!normalizedEmailSchema.safeParse(normalized).success) return false;
-  const entries = inviteeEntries(await db.get<unknown>(studioInviteeIndexPath(normalized)));
+  const entries = inviteeEntries(await reader.get<unknown>(studioInviteeIndexPath(normalized)));
   for (const entry of entries) {
     const address = { accountId: entry.ownerAccountId, productionId: entry.productionId };
-    const invitation = invitationSchema.safeParse(await db.get<unknown>(studioInvitationPath(address, entry.invitationId)));
-    if (!invitation.success || invitation.data.email !== normalized) continue;
+    const invitation = invitationSchema.safeParse(await reader.get<unknown>(studioInvitationPath(address, entry.invitationId)));
+    if (!invitation.success || invitation.data.email !== normalized
+      || (accountId !== undefined && invitation.data.accountId !== accountId)) continue;
     try {
-      const access = await studioAccessOf(db, { accountId: invitation.data.accountId, email: normalized }, entry.productionId);
-      if (access.viewer.kind === "member" && access.address.accountId === entry.ownerAccountId) return true;
+      const access = await studioAccessFrom(reader, { accountId: invitation.data.accountId, email: normalized }, entry.productionId);
+      if (access.viewer.kind === "member" && access.address.accountId === entry.ownerAccountId
+        && access.authorization.kind === "member" && access.authorization.invitationId === entry.invitationId) return true;
     } catch (error) {
       if (!(error instanceof StudioAccessRefused)) throw error;
     }
   }
   return false;
+}
+
+/** A stale invitee index never admits sign-in: the invitation and current membership are rechecked. */
+export async function studioInvitationAdmits(db: StateDatabase, email: string): Promise<boolean> {
+  return db.transaction((tx) => studioInvitationAdmitsFrom(tx, email));
 }

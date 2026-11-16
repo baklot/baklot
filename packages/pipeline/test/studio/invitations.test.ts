@@ -4,7 +4,7 @@ import type { StudioInvitedRole } from "../../../core/src/studio/invitation.ts";
 import { validateStudioPolicySnapshot } from "../../../core/src/studio/policy.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { hostedProductionPath, ProductionRepository, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
-import { inviteToStudioProduction, withdrawStudioInvitation, planStudioInvitation, planStudioInvitationWithdrawal, listStudioInvitations, studioInvitationAdmits,
+import { inviteToStudioProduction, withdrawStudioInvitation, planStudioInvitation, planStudioInvitationWithdrawal, listStudioInvitations, studioInvitationAdmits, studioInvitationAdmitsFrom,
   studioInvitationIndexPath, studioInviteeIndexPath, type PlanStudioInvitationInput, type StudioInvitationRefusalCode } from "../../src/hosted/studio/invitations.ts";
 import { studioAccessOf, studioInvitationPath, studioInvitationWithdrawalPath, studioMemberIndexPath } from "../../src/hosted/studio/access.ts";
 import { studioPolicyPath } from "../../src/hosted/studio/contract.ts";
@@ -153,6 +153,31 @@ describe("transactional studio invitations", () => {
     expect(await studioInvitationAdmits(db, invitation.email)).toBe(false);
     await expect(studioAccessOf(db, { accountId: invitation.accountId, email: invitation.email }, ADDRESS.productionId))
       .rejects.toMatchObject({ code: "not_found", message: "studio production not found" });
+  });
+
+  test("a code issued before withdrawal cannot create a session after withdrawal", async () => {
+    const db = await writerWorld();
+    const invitation = await inviteToStudioProduction(writer(db), ADDRESS,
+      { owner: OWNER, email: "member@example.com", role: "approver", mintAccount: (email) => mint(db, email) });
+    expect(await db.transaction((tx) => studioInvitationAdmitsFrom(tx, invitation.email, invitation.accountId))).toBe(true);
+    expect(await db.transaction((tx) => studioInvitationAdmitsFrom(tx, invitation.email, "acct_different"))).toBe(false);
+    expect(await db.transaction((tx) => studioInvitationAdmitsFrom(tx, invitation.email, ""))).toBe(false);
+    const issued = await db.transaction(async (tx) => {
+      if (!await studioInvitationAdmitsFrom(tx, invitation.email)) return false;
+      tx.create("testCodes/issued", { email: invitation.email });
+      return true;
+    });
+    expect(issued).toBe(true);
+    await withdrawStudioInvitation(writer(db, LATER), ADDRESS, { by: OWNER, invitationId: invitation.id });
+    const verified = await db.transaction(async (tx) => {
+      const code = await tx.get<{ email: string }>("testCodes/issued");
+      if (code === null || !await studioInvitationAdmitsFrom(tx, code.email, invitation.accountId)) return false;
+      tx.create("testSessions/member", { email: code.email });
+      return true;
+    });
+    expect(verified).toBe(false);
+    expect(await db.get("testSessions/member")).toBeNull();
+    expect(await studioInvitationAdmits(db, invitation.email)).toBe(false);
   });
 
   test("owner, email, role, own address and invitation limits are refused before minting", async () => {
