@@ -553,7 +553,7 @@ class FailingArtifacts extends MemoryArtifacts {
 describe("recovery, retries and fences: a provider answer is never lost or resent, a hold or a cancel is retried (L29, L37)", () => {
   const STILL = { shotId: "SH02", artifact: "shot-still" } as const;
 
-  test("a crash after the provider answered and its result was recorded finishes from that result on a fresh claim: one attempt, one revision, one provider call", async () => {
+  test("a provider answer after lease expiry stays unknown and is not resent", async () => {
     const w = await world();
     let now = CLOCK_MS;
     const clockNow = () => now;
@@ -564,17 +564,18 @@ describe("recovery, retries and fences: a provider answer is never lost or resen
     });
     await expect(executeStudioGeneration(w.db, ADDRESS, first, { ...w.runtime, transport: crashing, clock: clockNow })).rejects.toThrow("stale or expired lease");
     expect(crashing.sent).toHaveLength(1);
-    expect((await operationOf(w.db, "shot/SH02/still/1"))!.state).toBe("result_ready");
+    expect((await operationOf(w.db, "shot/SH02/still/1"))!.state).toBe("dispatching");
     expect(await attemptsOf(w.db)).toHaveLength(0);
 
     const fresh = await new ProductionRepository(w.db, ACCOUNT, { maxClockSkewMs: 0, clock: clockNow }).claim(PRODUCTION, enqueued.actionId, first.expectedRevision, "worker", "claim-2", LEASE_MS);
     if (fresh === null) throw new Error("the fresh claim failed");
     const finished = await executeStudioGeneration(w.db, ADDRESS, { lease: fresh, expectedRevision: first.expectedRevision }, { ...w.runtime, clock: clockNow });
-    expect(finished.outcome).toMatchObject({ outcome: "result", artifactId: "shot-still/SH02/1" });
+    expect(finished.outcome).toMatchObject({ outcome: "failed", reason: "dispatched; its result was not recorded" });
+    expect((await operationOf(w.db, "shot/SH02/still/1"))!.state).toBe("unknown");
     expect(w.transport.sent).toHaveLength(0);
     expect(await attemptsOf(w.db)).toHaveLength(1);
-    expect((await readStudioArtifact(w.db, { accountId: ACCOUNT, productionId: PRODUCTION, artifactId: "shot-still/SH02/1" }))!.revision.revision).toBe(1);
-    expect((await w.db.get<Action>(hostedActionPath(ACCOUNT, enqueued.actionId)))!.status).toBe("succeeded");
+    expect(await readStudioArtifact(w.db, { accountId: ACCOUNT, productionId: PRODUCTION, artifactId: "shot-still/SH02/1" })).toBeNull();
+    expect((await w.db.get<Action>(hostedActionPath(ACCOUNT, enqueued.actionId)))!.status).toBe("failed");
   });
 
   test("a crash after dispatch with no result recorded finishes failed on a fresh claim, without a second provider call", async () => {
@@ -990,6 +991,42 @@ describe("S7 review corrections: one execution per claim, a hold that yields to 
     expect(finished.outcome).toMatchObject({ outcome: "failed", reason: "dispatched; its result was not recorded" });
     expect(w.transport.sent).toHaveLength(1);
     expect((await operationOf(w.db, "shot/SH02/still/1"))!.state).toBe("unknown");
+  });
+
+  test("a late shot acknowledgement cannot change a finished unknown operation", async () => {
+    const w = await world();
+    const accepted = Promise.withResolvers<void>();
+    const reply = Promise.withResolvers<void>();
+    let sends = 0;
+    let now = CLOCK_MS;
+    const transport: StudioMediaTransport = {
+      prepare: (request) => {
+        if (!("shotId" in request)) throw new Error("expected shot request");
+        return w.transport.prepare(request);
+      },
+      async send() {
+        sends++;
+        accepted.resolve();
+        await reply.promise;
+        return { providerJobId: "late-shot-job", pending: true };
+      },
+    };
+    const runtime: StudioGenerationRuntime = { ...w.runtime, transport, clock: () => now };
+    const enqueued = await enqueueStudioGeneration(w.db, ADDRESS, STILL, { release: w.seeded.release, clock });
+    const first = await claim(w.db, enqueued.actionId, enqueued.production.revision);
+    const stale = executeStudioGeneration(w.db, ADDRESS, first, runtime);
+    await accepted.promise;
+    now = CLOCK_MS + LEASE_MS + 1_000;
+    const later = await new ProductionRepository(w.db, ACCOUNT, { maxClockSkewMs: 0, clock: () => now }).claim(PRODUCTION, enqueued.actionId, first.expectedRevision, "worker-2", "claim-2", LEASE_MS);
+    if (later === null) throw new Error("later claim failed");
+    const finished = await executeStudioGeneration(w.db, ADDRESS, { lease: later, expectedRevision: first.expectedRevision }, runtime);
+    expect(finished.outcome).toMatchObject({ outcome: "failed", reason: "dispatched; its result was not recorded" });
+    reply.resolve();
+    await expect(stale).rejects.toThrow();
+    const operation = await operationOf(w.db, "shot/SH02/still/1");
+    expect(operation?.state).toBe("unknown");
+    expect(operation?.providerJobId).toBeNull();
+    expect(sends).toBe(1);
   });
 
   test("a reservation cancelled as not submitted, whose finish never landed, finishes not_submitted on a fresh claim", async () => {

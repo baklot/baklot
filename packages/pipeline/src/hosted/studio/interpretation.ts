@@ -15,7 +15,7 @@ import { hostedCredentialDocumentId } from "../credential-identity.ts";
 import { reservationPath, type Reservation } from "../budget-state.ts";
 import { ledgerAmounts } from "../operation-ledger.ts";
 import { hostedActionId } from "../controller.ts";
-import { hostedAccountKey, hostedActionPath, ProductionRepository, StateConflict, type Action, type Json, type Lease, type StateDatabase, type StateTransaction } from "../production-state.ts";
+import { hostedAccountKey, hostedActionPath, hostedProductionPath, ProductionRepository, StateConflict, type Action, type Json, type Lease, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { currentHostedOperationId, emptyActionOperationIndex, hostedActionOperationIndexPath, hostedOperationPath, OperationRepository, operationInputDigest, operationTransportDigest, type DispatchPermit, type OperationAuthority, type OperationTransport, type ProviderOperation, type TrustedQuote } from "../operation-state.ts";
 import { loadProviderCatalog, type ProviderCatalog } from "../provider-catalog.ts";
 import { studioRouteFor } from "../../../../core/src/provider-endpoints.ts";
@@ -662,13 +662,19 @@ async function runAttempt(resolved: Resolved, ctx: Ctx, priced: Priced): Promise
 
  const resultDigest = sha256Of(outcome.receipt);
  const jobId = outcome.providerResponseId ?? `receipt-${resultDigest.slice(7, 39)}`;
- await operations.recordAcknowledgement(permit, jobId, operationInputDigest({ providerJobId: jobId, transportDigest: priced.transportDigest }));
- await operations.recordResultPendingCost(permit, resultDigest);
+ const guard = async (tx: StateTransaction, current: ProviderOperation): Promise<void> => {
+  const production = await tx.get<Production>(hostedProductionPath(accountId, productionId));
+  const action = await tx.get<Action>(hostedActionPath(accountId, lease.actionId));
+  if (production === null || production.revision !== expectedRevision || current.parentActionId !== lease.actionId) throw new StateConflict("interpretation claim moved");
+  assertStudioLease(action, lease, productionId, resolved.clock(), resolved.maxClockSkewMs);
+ };
+ await operations.recordAcknowledgement(permit, jobId, operationInputDigest({ providerJobId: jobId, transportDigest: priced.transportDigest }), { guard });
+ await operations.recordResultPendingCost(permit, resultDigest, { guard });
  const answer = answerOf(outcome.answer, identityOf(ctx, priced));
  const evidence = usageOf(outcome.receipt, priced.facts, priced.model.model, outcome.providerResponseId);
  if (evidence === null) return { kind: "answered", operationId: operation.id, settled: false, answer };
  await writeUsage(db, accountId, evidence);
- await operations.recordResultAndAccount(permit, resultDigest, evidence.evidenceDigest);
+ await operations.recordResultAndAccount(permit, resultDigest, evidence.evidenceDigest, { guard });
  return { kind: "answered", operationId: operation.id, settled: true, answer };
 }
 

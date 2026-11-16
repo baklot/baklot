@@ -299,6 +299,48 @@ describe("change interpretation (IN3)", () => {
     expect(requestCounts(fakes).paid).toBe(1);
   });
 
+  test("a late interpretation acknowledgement cannot revive a finished unknown operation", async () => {
+    const db = await seed({ keys: ["openai", "gemini"] });
+    const fakes = fakesWith();
+    const port = providerPort(fakes, newLog());
+    const received = Promise.withResolvers<void>();
+    const reply = Promise.withResolvers<void>();
+    let now = NOW_MS;
+    const interpreter = createHostedChangeInterpreter({
+      db, keys: testKeys, clock: () => now, leaseMs: 1000,
+      text: { ...port, async send(call, options) {
+        const result = await port.send(call, options);
+        received.resolve();
+        await reply.promise;
+        return result;
+      } },
+    });
+    const stale = interpret(interpreter, "req-late-ack");
+    await received.promise;
+    const operation = storedOperations(db)[0];
+    const action = (await storedActions(db))[0];
+    if (!operation?.dispatchNonce || !action) throw new Error("dispatched interpretation missing");
+    now = NOW_MS + 1001;
+    const production = await studioProduction(db, ADDRESS);
+    const repository = new ProductionRepository(db, ADDRESS.accountId, { maxClockSkewMs: 0, clock: () => now });
+    const lease = await repository.claim(ADDRESS.productionId, action.id, production.revision, "recovery", "later", 1000);
+    if (lease === null) throw new Error("recovery claim missing");
+    const operations = new OperationRepository(db, ADDRESS.accountId, { maxClockSkewMs: 0, clock: () => now, authority: {
+      quote: async () => { throw new Error("no quote in recovery"); },
+      dispatch: async () => {},
+      cost: async () => { throw new Error("no accounting in recovery"); },
+    } });
+    await operations.markUnknown({ operationId: operation.id, nonce: operation.dispatchNonce });
+    await repository.finish({ productionId: ADDRESS.productionId, expectedRevision: production.revision, lease, outcome: "failed", result: { outcome: "submission_unknown" }, nextStatus: "active", nextState: production.state });
+    reply.resolve();
+    await expect(stale).rejects.toThrow();
+    const after = await operationOf(db, operation.id);
+    expect(after.state).toBe("unknown");
+    expect(after.providerJobId).toBeNull();
+    expect((await budgetsOf(db)).account?.reservedMicros).toBeGreaterThan(0);
+    expect(requestCounts(fakes).paid).toBe(1);
+  });
+
   test("a 401 at the count excludes that provider before admission and nothing is reserved", async () => {
     const db = await seed({ keys: ["openai", "gemini"] });
     const fakes = fakesWith();

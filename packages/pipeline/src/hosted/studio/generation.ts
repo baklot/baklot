@@ -581,7 +581,7 @@ async function dispatchAdmitted(db: StateDatabase, address: StudioAddress, claim
   sent = { providerJobId: null, failed: messageOf(error) };
  }
  if (sent.providerJobId !== null) {
-  await operations.recordAcknowledgement(permit, sent.providerJobId, operationInputDigest({ providerJobId: sent.providerJobId, transportDigest: prepared.transportDigest }));
+  await operations.recordAcknowledgement(permit, sent.providerJobId, operationInputDigest({ providerJobId: sent.providerJobId, transportDigest: prepared.transportDigest }), { guard: leaseGuard(address, claim, runtime) });
  }
  if ("failed" in sent) {
   // A failed request may have been submitted: its cost is unknown, so the reservation stays held (E11 settles it).
@@ -611,7 +611,7 @@ async function dispatchAdmitted(db: StateDatabase, address: StudioAddress, claim
    ...generatorDigests(prepared.request, operation),
   },
  });
- await operations.recordResultPendingCost(permit, stored.digest);
+ await operations.recordResultPendingCost(permit, stored.digest, { guard: leaseGuard(address, claim, runtime) });
  const outcome: StudioGenerationOutcome = { outcome: "result", artifactId, revision: revision.revision, digest: stored.digest, operationId: operation.id };
  return finish(db, address, claim, runtime, context, payload, attemptOf(payload, { mode: "generation", operationId: operation.id, artifactId, outcome: "result" }, clock()), outcome);
 }
@@ -667,7 +667,7 @@ async function resumeAcknowledged(db: StateDatabase, address: StudioAddress, cla
  const artifactId = `${payload.artifact}/${payload.shotId}/${payload.attempt}`;
  const stored = await readStudioArtifact(db, { accountId: address.accountId, productionId: address.productionId, artifactId });
  if (stored !== null && stored.revision.operationId === operation.id) {
-  await repositoryOf(db, address, runtime).recordResultPendingCost({ operationId: operation.id, nonce: operation.dispatchNonce ?? "" }, stored.pointer.digest);
+  await repositoryOf(db, address, runtime).recordResultPendingCost({ operationId: operation.id, nonce: operation.dispatchNonce ?? "" }, stored.pointer.digest, { guard: leaseGuard(address, claim, runtime) });
   return resultFinish(db, address, claim, runtime, context, payload, operation, artifactId, stored.pointer.revision, stored.pointer.digest);
  }
  if (runtime.transport.poll !== undefined) return pollAcknowledged(db, address, claim, runtime, context, payload, operation);
@@ -767,7 +767,7 @@ async function pollResult(db: StateDatabase, address: StudioAddress, claim: Stud
   operationId: operation.id,
   generator: { provider: operation.provider, model: operation.model, ...generatorDigests(rebuilt.request, operation) },
  });
- await repositoryOf(db, address, runtime).recordResultPendingCost({ operationId: operation.id, nonce: operation.dispatchNonce ?? "" }, stored.digest);
+ await repositoryOf(db, address, runtime).recordResultPendingCost({ operationId: operation.id, nonce: operation.dispatchNonce ?? "" }, stored.digest, { guard: leaseGuard(address, claim, runtime) });
  return resultFinish(db, address, claim, runtime, context, payload, operation, artifactId, revision.revision, stored.digest);
 }
 

@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { defaultClassRoutingRecords } from "../../../core/src/default-class-routing.ts";
 import { MODEL_CAPABILITIES, type CatalogEntry, type Fact } from "../../../core/src/provider-catalog-entry.ts";
 import { OPERATION_CLASSES, type OperationClass } from "../../../core/src/operation-classes.ts";
@@ -6,7 +7,7 @@ import { STUDIO_QUOTE_READS, STUDIO_ROUTES, studioRouteFor } from "../../../core
 import { paidFetch } from "../../../core/src/spend-authority.ts";
 import type { CreativeStation } from "../../../core/src/studio/common.ts";
 import { BudgetRepository, reservationPath, type Reservation } from "../../src/hosted/budget-state.ts";
-import { createOwnedArtifactStore } from "../../src/hosted/artifact-registry-v2.ts";
+import { createOwnedArtifactStore, hostedArtifactPath, hostedArtifactProductionGrantPath } from "../../src/hosted/artifact-registry-v2.ts";
 import { hostedCredentialDocumentId } from "../../src/hosted/credential-identity.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { operationClassSettingsPath } from "../../src/hosted/operation-class-settings.ts";
@@ -34,7 +35,7 @@ const fact = <T>(value: T): Fact<T> => ({ value, source: { kind: "measurement", 
 
 function entry(provider: string, model: string, operationClass: OperationClass): CatalogEntry {
  return {
-  schemaVersion: 1, provider, model, name: model, identity: UNKNOWN, quoteRate: UNKNOWN, operationClasses: [operationClass],
+  schemaVersion: 1, provider, model, name: model, identity: UNKNOWN, quoteRate: provider === "elevenLabs" ? fact({ unit: "per_1k_characters" as const, amountMicroUsd: 1000, tier: "test" }) : UNKNOWN, operationClasses: [operationClass],
   capabilities: Object.fromEntries(MODEL_CAPABILITIES.map((name) => [name, fact(true)])) as CatalogEntry["capabilities"],
   limits: { durationSeconds: UNKNOWN, aspectRatios: UNKNOWN, resolutions: UNKNOWN, inputBytes: UNKNOWN, promptChars: UNKNOWN },
   outputHosts: UNKNOWN, rate: { requestsPerMinute: UNKNOWN, concurrentJobs: UNKNOWN }, region: UNKNOWN,
@@ -56,10 +57,10 @@ interface Harness {
  setDuration(value: number | null): void;
  setSend(mode: "result" | "pending" | "lost"): void;
 }
-async function world(operationClass: OperationClass, providers: readonly string[], options: { library?: boolean; routing?: boolean; prices?: Readonly<Record<string, number>> } = {}): Promise<Harness> {
+async function world(operationClass: OperationClass, providers: readonly string[], options: { library?: boolean; routing?: boolean; prices?: Readonly<Record<string, number>>; models?: Readonly<Record<string, string>> } = {}): Promise<Harness> {
  const db = new MemoryStateDatabase();
  const store = new MemoryArtifacts();
- const entries = providers.map((provider) => entry(provider, `test-${provider}`, operationClass));
+ const entries = providers.map((provider) => entry(provider, options.models?.[provider] ?? `test-${provider}`, operationClass));
  const catalog = catalogOf(entries);
  const routing = defaultClassRoutingRecords({ productionId: ADDRESS.productionId, catalog: entries }).records;
  await commissionStudioProduction(db, { ...ADDRESS, budgetLimitMicros: 100_000, policy: f3Policy(), ...(options.routing === false ? {} : { classRouting: routing }) }, { clock: () => NOW });
@@ -134,6 +135,29 @@ async function inputFor(w: Harness, operationClass: OperationClass, address = AD
  const stationId = address.productionId === LIBRARY.productionId ? null : definition.owningStation.kind === "fixed" ? definition.owningStation.station as CreativeStation : "sources";
  const output = operationClass === "poc-study" ? "poc-study" : operationClass === "board-study" ? "board-study" : operationClass === "still-edit" ? "shot-still" : operationClass === "shot-edit" || operationClass === "lip-sync" ? "take" : operationClass === "model-3d" ? "source" : operationClass === "scratch-narration" || operationClass === "final-voice" ? "voice-take" : operationClass === "sound-effect" ? "sound" : "score-take";
  return { operationClass, unit: { kind: "test", id: "one" }, stationId, scope: stationId === null ? { kind: "client", id: "client-1" } : null, draft, technique: operationClass === "still-edit" || operationClass === "shot-edit" ? "edit-by-note" : null, pin: null, attempt: 1, result: { artifactId: `${output}/output/1`, type: output, summary: "Generated test output", inputs: [] } };
+}
+
+async function publisherWorld() {
+ const w = await world("still-edit", ["fal"]);
+ const job = await inputFor(w, "still-edit");
+ if (job.draft.kind !== "image_edit") throw new Error("expected image edit");
+ const input = job.draft.base;
+ const queued = await enqueueStudioMediaJob(w.db, ADDRESS, job);
+ const production = await w.db.get<Production>(hostedProductionPath(ACCOUNT, ADDRESS.productionId));
+ if (production === null) throw new Error("production missing");
+ const lease = await new ProductionRepository(w.db, ACCOUNT, { clock: () => NOW, maxClockSkewMs: 0 }).claim(ADDRESS.productionId, queued.actionId, production.revision, "worker", "publisher", 1000);
+ if (lease === null) throw new Error("publisher claim missing");
+ const claim = { lease, expectedRevision: production.revision };
+ const options = { clock: w.runtime.clock!, maxClockSkewMs: 0, minValidityMs: 10, maxValidityMs: 100_000, allowedHosts: ["storage.googleapis.com"] };
+ const headKey = createHash("sha256").update(JSON.stringify([queued.actionId, input.digest])).digest("hex");
+ const headPath = `${hostedProductionPath(ACCOUNT, ADDRESS.productionId)}/studioProviderAssets/${headKey}`;
+ return { w, input, claim, options, headPath };
+}
+
+async function replacePublisherInput(w: Harness, input: StudioInputRef): Promise<void> {
+ const owned = createOwnedArtifactStore({ accountId: ACCOUNT, source: { productionId: ADDRESS.productionId, unitId: "replacement", operation: "fixture" }, state: w.db, store: w.store });
+ const replacement = await owned.put("new input revision", input.mediaType);
+ await writeStudioArtifact(w.db, { ...ADDRESS, artifactId: input.artifactId, type: "shot-still", baseRevision: input.revision, content: null, digest: replacement.digest, author: { kind: "system", component: "test" }, origin: "transform", summary: "Updated input", inputs: [], inputDigest: studioDigest({ replacement: true }) }, { clock: () => NOW });
 }
 
 const classes: readonly OperationClass[] = ["poc-study", "board-study", "still-edit", "shot-edit", "model-3d", "scratch-narration", "final-voice", "sound-effect", "lip-sync", "temp-score", "score"];
@@ -246,6 +270,10 @@ describe("studio media jobs", () => {
   expect(second.actionId).not.toBe(first.actionId);
   expect(second.payload.logicalStepId).toBe("media/client/client-2/test/one/temp-score/1");
   await advanceStudioMediaJob(w.db, LIBRARY, second.actionId, w.runtime);
+  expect((await readOperationLedger(w.db, ACCOUNT, LIBRARY.productionId)).map((entry) => entry.scope)).toEqual([
+   { kind: "client", id: "client-1" },
+   { kind: "client", id: "client-2" },
+  ]);
   const firstView = await readStudioMediaJob(w.db, LIBRARY, first.actionId);
   const secondView = await readStudioMediaJob(w.db, LIBRARY, second.actionId);
   if (firstView.outcome?.outcome !== "result" || secondView.outcome?.outcome !== "result") throw new Error("library results missing");
@@ -384,6 +412,34 @@ describe("studio media jobs", () => {
   expect(await clearStudioOpenWork(w.db, ADDRESS)).toBe(false);
  });
 
+ test("a late provider acknowledgement cannot move an unknown hold after the claim expires", async () => {
+  const w = await world("poc-study", ["fal"]);
+  const accepted = Promise.withResolvers<void>();
+  const reply = Promise.withResolvers<void>();
+  let sends = 0;
+  const transport: StudioMediaTransport = { ...w.runtime.transport, async send() {
+   sends++;
+   accepted.resolve();
+   await reply.promise;
+   return { providerJobId: "late-job", pending: true };
+  } };
+  const runtime: StudioMediaRuntime = { ...w.runtime, transport };
+  const queued = await enqueueStudioMediaJob(w.db, ADDRESS, await inputFor(w, "poc-study"));
+  const stale = advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, runtime);
+  await accepted.promise;
+  w.setNow(NOW + 1001);
+  expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, runtime)).kind).toBe("held");
+  const held = await readStudioMediaJob(w.db, ADDRESS, queued.actionId);
+  expect(held.outcome).toMatchObject({ outcome: "held", reason: "submission_unknown" });
+  reply.resolve();
+  await expect(stale).rejects.toThrow();
+  const operation = await w.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, held.operationId!));
+  expect(operation?.state).toBe("unknown");
+  expect(operation?.providerJobId).toBeNull();
+  expect((await w.budget.getAccountBudget())?.reservedMicros).toBe(100);
+  expect(sends).toBe(1);
+ });
+
  test("a stored synchronous result survives a lost operation update without another submit", async () => {
   const w = await world("poc-study", ["fal"]);
   const queued = await enqueueStudioMediaJob(w.db, ADDRESS, await inputFor(w, "poc-study"));
@@ -428,6 +484,86 @@ describe("studio media jobs", () => {
   expect(reads).toBe(1);
   expect(w.sent).toHaveLength(1);
   expect(await readOperationLedger(w.db, ACCOUNT, ADDRESS.productionId)).toHaveLength(1);
+ });
+
+ test("a completed fal status persists its result phase across fresh runtimes and claims", async () => {
+  const w = await world("still-edit", ["fal"], { models: { fal: "fal-ai/flux-pro/kontext" } });
+  const id = "764cabcf-b745-4b3e-ae38-1200304cf45b";
+  const root = `https://queue.fal.run/fal-ai/flux-pro/requests/${id}`;
+  const reads: string[] = [];
+  const phases: (Json | null)[] = [];
+  let sends = 0;
+  const makeTransport = (): StudioMediaTransport => ({ ...w.runtime.transport,
+   async send() { sends++; return { providerJobId: id, pending: true }; },
+   async poll(context) {
+    const phase = context.phase ?? null;
+    phases.push(phase);
+    const url = phase === null ? `${root}/status` : root;
+    if (phase !== null && phase !== "fal-result") throw new Error("invalid phase");
+    await paidFetch("fal.queue", url, { method: "GET" }, async () => { reads.push(url); return new Response("{}"); });
+    return phase === null
+     ? { state: "pending", nextPhase: "fal-result" }
+     : { state: "result", bytes: new TextEncoder().encode("fal result"), mediaType: "image/png", evidence: null };
+   },
+  });
+  const queued = await enqueueStudioMediaJob(w.db, ADDRESS, await inputFor(w, "still-edit"));
+  expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, { ...w.runtime, transport: makeTransport() })).kind).toBe("sent");
+  expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, { ...w.runtime, transport: makeTransport() })).kind).toBe("polled");
+  expect(reads).toEqual([`${root}/status`]);
+  expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, { ...w.runtime, transport: makeTransport() })).kind).toBe("finished");
+  expect(phases).toEqual([null, "fal-result"]);
+  expect(reads).toEqual([`${root}/status`, root]);
+  expect(sends).toBe(1);
+  expect((await readStudioMediaJob(w.db, ADDRESS, queued.actionId)).outcome?.outcome).toBe("result");
+ });
+
+ test("a poll cannot make two paid GETs in one sweep", async () => {
+  const w = await world("temp-score", ["kie"]);
+  w.setSend("pending");
+  let reads = 0;
+  const transport: StudioMediaTransport = { ...w.runtime.transport, async poll(context) {
+   const url = `https://api.kie.ai/api/v1/jobs/recordInfo?taskId=${context.providerJobId}`;
+   const fake = async () => { reads++; return new Response("{}"); };
+   await paidFetch("kie.music", url, { method: "GET" }, fake);
+   await paidFetch("kie.music", url, { method: "GET" }, fake);
+   return { state: "result", bytes: new TextEncoder().encode("unreachable"), mediaType: "audio/wav", evidence: null };
+  } };
+  const runtime: StudioMediaRuntime = { ...w.runtime, transport };
+  const queued = await enqueueStudioMediaJob(w.db, ADDRESS, await inputFor(w, "temp-score"));
+  expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, runtime)).kind).toBe("sent");
+  expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, runtime)).kind).toBe("polled");
+  expect(reads).toBe(1);
+  expect((await readStudioMediaJob(w.db, ADDRESS, queued.actionId)).state).toBe("queued");
+  expect(w.sent).toHaveLength(1);
+ });
+
+ test("a stale polling claim cannot overwrite a newer persisted phase", async () => {
+  const w = await world("temp-score", ["kie"]);
+  w.setSend("pending");
+  const started = Promise.withResolvers<void>();
+  const unblock = Promise.withResolvers<void>();
+  const read = async (job: string) => paidFetch("kie.music", `https://api.kie.ai/api/v1/jobs/recordInfo?taskId=${job}`, { method: "GET" }, async () => new Response("{}"));
+  const slow: StudioMediaTransport = { ...w.runtime.transport, async poll(context) {
+   await read(context.providerJobId);
+   started.resolve();
+   await unblock.promise;
+   return { state: "pending", nextPhase: "stale-phase" };
+  } };
+  const fast: StudioMediaTransport = { ...w.runtime.transport, async poll(context) {
+   await read(context.providerJobId);
+   return { state: "pending", nextPhase: "fal-result" };
+  } };
+  const queued = await enqueueStudioMediaJob(w.db, ADDRESS, await inputFor(w, "temp-score"));
+  await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, { ...w.runtime, transport: slow });
+  const stale = advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, { ...w.runtime, transport: slow });
+  await started.promise;
+  w.setNow(NOW + 1001);
+  expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, { ...w.runtime, transport: fast })).kind).toBe("polled");
+  unblock.resolve();
+  await expect(stale).rejects.toThrow();
+  const view = await readStudioMediaJob(w.db, ADDRESS, queued.actionId);
+  const record = await w.db.get<{ phase: Json }>(`${hostedOperationPath(ACCOUNT, view.operationId!)}/studioMediaPoll/current`);
+  expect(record?.phase).toBe("fal-result");
  });
 
  test("user text reaches the transport unchanged", async () => {
@@ -547,11 +683,101 @@ describe("studio media jobs", () => {
   if (!lease) throw new Error("claim missing");
   let signatures = 0;
   const sign = async () => { signatures++; return { url: "https://storage.googleapis.com/signed", expiresAtMs: NOW + 100_000 }; };
-  const options = { clock: () => NOW, maxClockSkewMs: 0, minValidityMs: 10, allowedHosts: ["storage.googleapis.com"] };
+  const options = { clock: () => NOW, maxClockSkewMs: 0, minValidityMs: 10, maxValidityMs: 100_000, allowedHosts: ["storage.googleapis.com"] };
   const claim = { lease, expectedRevision: production.revision };
   const first = await publishStudioProviderInput(w.db, ADDRESS, claim, input.draft.base, w.store, sign, options);
   expect(await publishStudioProviderInput(w.db, ADDRESS, claim, input.draft.base, w.store, sign, options)).toEqual(first);
   await expect(publishStudioProviderInput(w.db, ADDRESS, claim, { ...input.draft.base, digest: `sha256:${"f".repeat(64)}` }, w.store, sign, options)).rejects.toThrow(/not named/);
   expect(signatures).toBe(1);
+ });
+
+ test("media preparation publishes only the claimed action's input and expires with its lease", async () => {
+  const w = await world("still-edit", ["fal"]);
+  const job = await inputFor(w, "still-edit");
+  if (job.draft.kind !== "image_edit") throw new Error("expected image edit");
+  const input = job.draft.base;
+  let publishLater: ((ref: StudioInputRef) => Promise<{ readonly url: string }>) | null = null;
+  let signed = 0;
+  const base = w.runtime.transport;
+  const transport: StudioMediaTransport = { ...base, async prepare(request, context) {
+   if (!("kind" in request) || request.kind !== "image_edit" || context === undefined) throw new Error("missing media publisher context");
+   publishLater = context.publishInput;
+   await expect(context.publishInput({ ...input, digest: `sha256:${"f".repeat(64)}` })).rejects.toThrow(/not named/);
+   expect((await context.publishInput(request.base)).url).toBe("https://storage.googleapis.com/signed");
+   return base.prepare(request);
+  } };
+  const runtime: StudioMediaRuntime = { ...w.runtime, transport, providerInput: {
+   sign: async () => { signed++; return { url: "https://storage.googleapis.com/signed", expiresAtMs: NOW + 100_000 }; },
+   minValidityMs: 10, maxValidityMs: 100_000, allowedHosts: ["storage.googleapis.com"],
+  } };
+  const queued = await enqueueStudioMediaJob(w.db, ADDRESS, job);
+  await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, runtime);
+  expect((await readStudioMediaJob(w.db, ADDRESS, queued.actionId)).outcome?.outcome).toBe("result");
+  if (publishLater === null) throw new Error("publisher was not supplied");
+  await expect((publishLater as (ref: StudioInputRef) => Promise<{ readonly url: string }>)(input)).rejects.toThrow(/lease/);
+  expect(signed).toBe(1);
+ });
+
+ for (const change of ["revision", "grant", "ownership", "lease"] as const) {
+  test(`a changed input ${change} during signing prevents publication`, async () => {
+   const { w, input, claim, options, headPath } = await publisherWorld();
+   const entered = Promise.withResolvers<void>();
+   const resume = Promise.withResolvers<void>();
+   const sign = async () => { entered.resolve(); await resume.promise; return { url: "https://storage.googleapis.com/signed", expiresAtMs: NOW + 100_000 }; };
+   const publishing = publishStudioProviderInput(w.db, ADDRESS, claim, input, w.store, sign, options);
+   await entered.promise;
+   if (change === "revision") await replacePublisherInput(w, input);
+   else if (change === "grant") await w.db.transaction(async (tx) => tx.delete(hostedArtifactProductionGrantPath(ACCOUNT, input.digest, ADDRESS.productionId)));
+   else if (change === "ownership") await w.db.transaction(async (tx) => tx.delete(hostedArtifactPath(ACCOUNT, input.digest)));
+   else w.setNow(NOW + 1001);
+   resume.resolve();
+   await expect(publishing).rejects.toThrow();
+   expect(await w.db.get(headPath)).toBeNull();
+  });
+ }
+
+ for (const change of ["revision", "grant", "ownership"] as const) {
+  test(`cached input rechecks ${change} in the binding transaction`, async () => {
+   const { w, input, claim, options } = await publisherWorld();
+   let signed = 0;
+   const sign = async () => { signed++; return { url: "https://storage.googleapis.com/signed", expiresAtMs: NOW + 100_000 }; };
+   await publishStudioProviderInput(w.db, ADDRESS, claim, input, w.store, sign, options);
+   const entered = Promise.withResolvers<void>();
+   const resume = Promise.withResolvers<void>();
+   let delay = true;
+   const interleaved: StateDatabase = {
+    get: (path) => w.db.get(path),
+    listActions: (key, id) => w.db.listActions(key, id),
+    async transaction(body) {
+     if (delay) { delay = false; entered.resolve(); await resume.promise; }
+     return w.db.transaction(body);
+    },
+   };
+   const cached = publishStudioProviderInput(interleaved, ADDRESS, claim, input, w.store, sign, options);
+   await entered.promise;
+   if (change === "revision") await replacePublisherInput(w, input);
+   else if (change === "grant") await w.db.transaction(async (tx) => tx.delete(hostedArtifactProductionGrantPath(ACCOUNT, input.digest, ADDRESS.productionId)));
+   else await w.db.transaction(async (tx) => tx.delete(hostedArtifactPath(ACCOUNT, input.digest)));
+   resume.resolve();
+   await expect(cached).rejects.toThrow();
+   expect(signed).toBe(1);
+  });
+ }
+
+ test("input signatures cannot exceed the required maximum and an overlong cached URL is not reused", async () => {
+  const { w, input, claim, options, headPath } = await publisherWorld();
+  const tooLong = async () => ({ url: "https://storage.googleapis.com/too-long", expiresAtMs: NOW + 100_001 });
+  await expect(publishStudioProviderInput(w.db, ADDRESS, claim, input, w.store, tooLong, options)).rejects.toThrow(/maximum validity/);
+  expect(await w.db.get(headPath)).toBeNull();
+  let calls = 0;
+  const sign = async () => {
+   calls++;
+   return { url: `https://storage.googleapis.com/signed-${calls}`, expiresAtMs: NOW + (calls === 1 ? 100_000 : 20_000) };
+  };
+  const first = await publishStudioProviderInput(w.db, ADDRESS, claim, input, w.store, sign, options);
+  const second = await publishStudioProviderInput(w.db, ADDRESS, claim, input, w.store, sign, { ...options, maxValidityMs: 50_000 });
+  expect(first.url).not.toBe(second.url);
+  expect(second.expiresAtMs).toBe(NOW + 20_000);
+  expect(calls).toBe(2);
  });
 });

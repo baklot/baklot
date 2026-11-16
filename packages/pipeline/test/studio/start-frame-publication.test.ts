@@ -106,7 +106,7 @@ function readStateWith(digest: string): () => Promise<{ readonly state: StudioBi
 }
 
 function optionsFor(digest: string): StudioStartFrameOptions {
-  return { clock, maxClockSkewMs: SKEW_MS, minValidityMs: MIN_VALIDITY_MS, allowedHosts: [HOST], readState: readStateWith(digest) };
+  return { clock, maxClockSkewMs: SKEW_MS, minValidityMs: MIN_VALIDITY_MS, maxValidityMs: TTL_MS, allowedHosts: [HOST], readState: readStateWith(digest) };
 }
 
 /** A signer that counts its calls and returns a fresh URL each time, valid for the full time to live. */
