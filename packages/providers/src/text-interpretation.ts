@@ -19,12 +19,21 @@ const GEMINI_MODELS = "https://generativelanguage.googleapis.com/v1beta/models/"
 
 export type TextEndpointId = "openai.responses" | "gemini.generate-content";
 
+/** User content only. A file URI is a Gemini Files API resource, never a user-supplied URL. */
+export type TextRequestPart =
+  | { readonly kind: "text"; readonly text: string }
+  | { readonly kind: "image"; readonly mediaType: string; readonly base64: string }
+  | { readonly kind: "video" | "audio"; readonly mediaType: string; readonly fileUri: string };
+
 export interface TextInterpretationRequest {
   readonly instructions: string;
   /** The user message as the caller serialized it. The transport sends it as data, never as an instruction. */
   readonly userMessage: string;
   readonly schemaName: string;
   readonly schema: Record<string, unknown>;
+  /** Omitted for the existing interpreter, which sends userMessage as its only part. */
+  readonly parts?: readonly TextRequestPart[];
+  readonly maxOutputTokens?: number;
 }
 
 export interface TextRequestParameters {
@@ -115,24 +124,36 @@ function canonical(value: unknown): string {
 export function prepareTextRequest(facts: TextModelFacts, request: TextInterpretationRequest): PreparedTextRequest {
   if (!facts.structuredOutput) throw new Error("text model has no structured output");
   if (typeof request.instructions !== "string" || request.instructions.length === 0) throw new Error("instructions are required");
-  if (typeof request.userMessage !== "string" || request.userMessage.length === 0) throw new Error("user message is required");
+  const parts = request.parts ?? [{ kind: "text" as const, text: request.userMessage }];
+  if (parts.length === 0 || parts.some((part) => part.kind === "text" && (typeof part.text !== "string" || part.text.length === 0))) throw new Error("user content is required");
+  const outputCap = request.maxOutputTokens ?? TEXT_OUTPUT_CAP;
+  if (!Number.isSafeInteger(outputCap) || outputCap < 1 || outputCap > 8192 || outputCap > facts.limits.maxOutputTokens) throw new Error("output cap is invalid");
+  for (const part of parts) {
+    if (part.kind === "image" && (!/^image\/[a-z0-9.+-]+$/i.test(part.mediaType) || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(part.base64) || part.base64.length === 0 || Buffer.byteLength(part.base64, "base64") > 20_000_000)) throw new Error("image input is invalid or too large");
+    if ((part.kind === "video" || part.kind === "audio") && (!new RegExp(`^${part.kind}/[a-z0-9.+-]+$`, "i").test(part.mediaType) || !/^https:\/\/generativelanguage\.googleapis\.com\/v1beta\/files\/[A-Za-z0-9_-]+$/.test(part.fileUri))) throw new Error("file input is invalid");
+    if (facts.provider === "openai" && (part.kind === "video" || part.kind === "audio")) throw new Error("OpenAI does not accept video or audio");
+  }
   if (typeof request.schemaName !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(request.schemaName)) throw new Error("schema name is invalid");
   if (!isRecord(request.schema)) throw new Error("schema must be an object");
 
   const thinkingDisabled = !facts.thinking.boundedByOutputCap && facts.thinking.canDisable === true;
-  const parameters: TextRequestParameters = { outputCap: TEXT_OUTPUT_CAP, thinkingDisabled, schemaName: request.schemaName };
+  const parameters: TextRequestParameters = { outputCap, thinkingDisabled, schemaName: request.schemaName };
   const instructionsDigest = prefixed(sha256Hex(request.instructions));
   const schemaDigest = prefixed(sha256Hex(canonical(request.schema)));
 
   let endpointId: TextEndpointId, url: string, countUrl: string, body: string, countBody: string;
   if (facts.provider === "openai") {
     // The count projection is exactly the fields the vendor counts: model, instructions, input and text (L77).
-    const input = [{ role: "user", content: [{ type: "input_text", text: request.userMessage }] }];
+    const input = [{ role: "user", content: parts.map((part) => {
+      if (part.kind === "text") return { type: "input_text", text: part.text };
+      if (part.kind === "image") return { type: "input_image", image_url: `data:${part.mediaType};base64,${part.base64}` };
+      throw new Error("OpenAI does not accept video or audio");
+    }) }];
     const text = { format: { type: "json_schema", name: request.schemaName, strict: true, schema: request.schema } };
     countBody = JSON.stringify({ model: facts.model, instructions: request.instructions, input, text });
     body = JSON.stringify({
       model: facts.model, instructions: request.instructions, input, text,
-      max_output_tokens: TEXT_OUTPUT_CAP, service_tier: "default", truncation: "disabled", store: false,
+      max_output_tokens: outputCap, service_tier: "default", truncation: "disabled", store: false,
       ...(thinkingDisabled ? { reasoning: { effort: "none" } } : {}),
     });
     endpointId = "openai.responses";
@@ -140,14 +161,19 @@ export function prepareTextRequest(facts: TextModelFacts, request: TextInterpret
     countUrl = "https://api.openai.com/v1/responses/input_tokens";
   } else {
     const systemInstruction = { parts: [{ text: request.instructions }] };
-    const contents = [{ role: "user", parts: [{ text: request.userMessage }] }];
+    const contents = [{ role: "user", parts: parts.map((part) => {
+      if (part.kind === "text") return { text: part.text };
+      if (part.kind === "image") return { inline_data: { mime_type: part.mediaType, data: part.base64 } };
+      return { file_data: { mime_type: part.mediaType, file_uri: part.fileUri } };
+    }) }];
     body = JSON.stringify({
       systemInstruction, contents,
       generationConfig: {
-        maxOutputTokens: TEXT_OUTPUT_CAP, responseMimeType: "application/json", responseSchema: request.schema,
+        maxOutputTokens: outputCap, responseMimeType: "application/json", responseSchema: request.schema,
         ...(thinkingDisabled ? { thinkingConfig: { thinkingBudget: 0 } } : {}),
       },
     });
+    if (parts.some((part) => part.kind === "image") && Buffer.byteLength(body, "utf8") > 20_000_000) throw new Error("Gemini inline image request exceeds 20 MB");
     countBody = JSON.stringify({ generateContentRequest: { model: `models/${facts.model}`, systemInstruction, contents } });
     endpointId = "gemini.generate-content";
     url = `${GEMINI_MODELS}${encodeURIComponent(facts.model)}:generateContent`;

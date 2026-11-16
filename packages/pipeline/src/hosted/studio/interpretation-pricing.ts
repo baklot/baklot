@@ -11,6 +11,14 @@ export const INTERPRETATION_OUTPUT_CAP = 4096;
 
 const MILLION = 1_000_000n;
 
+export type InterpretationMediaKind = "image" | "video" | "audio";
+
+export interface InterpretationMediaInputRate {
+ readonly inputMicros: number;
+ readonly cachedInputMicros: number | null;
+ readonly source: { readonly url: string; readonly sha256: string; readonly observedAt: string };
+}
+
 /** The text facts a quote or settlement reads. TextModelFacts from providers/src/text-model-facts.ts satisfies it. */
 export interface InterpretationFacts {
  readonly provider: "openai" | "gemini";
@@ -27,6 +35,7 @@ export interface InterpretationFacts {
   readonly validUntil: string | null;
   readonly longContextAboveInputTokens: number | null;
  };
+ readonly mediaInputRates?: Readonly<Partial<Record<InterpretationMediaKind, InterpretationMediaInputRate>>>;
  readonly limits: { readonly contextTokens: number | null; readonly maxInputTokens: number | null; readonly maxOutputTokens: number };
  readonly thinking: { readonly billedAsOutput: boolean; readonly boundedByOutputCap: boolean; readonly canDisable: boolean | null };
  readonly revision: string;
@@ -71,20 +80,34 @@ const isWhole = (value: unknown): value is number => typeof value === "number" &
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 const sha256 = (text: string): string => `sha256:${createHash("sha256").update(text).digest("hex")}`;
 
+function sourcedMediaRate(rate: InterpretationMediaInputRate | undefined): rate is InterpretationMediaInputRate {
+ return !!rate && isWhole(rate.inputMicros) && (rate.cachedInputMicros === null || isWhole(rate.cachedInputMicros)) &&
+  !!rate.source && typeof rate.source.url === "string" && /^https:\/\//.test(rate.source.url) &&
+  typeof rate.source.sha256 === "string" && /^[a-f0-9]{64}$/.test(rate.source.sha256) &&
+  typeof rate.source.observedAt === "string" && rate.source.observedAt.length > 0;
+}
+
 function ceilMicros(numerator: bigint): number | null {
  const value = (numerator + MILLION - 1n) / MILLION;
  return value <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(value) : null;
 }
 
 /** The reason a candidate has no quote whatever its counted input is, or null when it is quotable. */
-export function quoteRefusal(facts: InterpretationFacts, today: string): string | null {
+export function quoteRefusal(facts: InterpretationFacts, today: string, options: { readonly outputCap?: number; readonly modalities?: readonly InterpretationMediaKind[] } = {}): string | null {
  const { rates, limits, thinking } = facts;
  if (rates.currency !== "USD" || rates.per !== "1M tokens") return "rates are not USD per 1M tokens";
  if (!isWhole(rates.inputMicros) || !isWhole(rates.outputMicros)) return "a stated rate is not an integer micro-USD";
  if (rates.cachedInputMicros !== null && !isWhole(rates.cachedInputMicros)) return "the cached input rate is not an integer micro-USD";
  if (rates.cacheWriteMicros !== null && !isWhole(rates.cacheWriteMicros)) return "the cache-write rate is not an integer micro-USD";
  if (rates.validUntil !== null && today > rates.validUntil) return `the stated rates end ${rates.validUntil}`;
- if (!isWhole(limits.maxOutputTokens) || limits.maxOutputTokens < INTERPRETATION_OUTPUT_CAP) return "the output cap exceeds the model's output limit";
+ const outputCap = options.outputCap ?? INTERPRETATION_OUTPUT_CAP;
+ if (!isWhole(outputCap) || outputCap < 1 || outputCap > 8192 || !isWhole(limits.maxOutputTokens) || limits.maxOutputTokens < outputCap) return "the output cap exceeds the model's output limit";
+ for (const kind of options.modalities ?? []) {
+  const rate = facts.mediaInputRates?.[kind];
+  if (!sourcedMediaRate(rate)) return `no sourced ${kind} input rate`;
+  // Responses usage has no image-token split. It is rateable only when the source states identical rates.
+  if (facts.provider === "openai" && (rate.inputMicros !== rates.inputMicros || rate.cachedInputMicros !== rates.cachedInputMicros || rates.cacheWriteMicros !== null)) return `no separable ${kind} usage rate`;
+ }
  if (!thinking.billedAsOutput) return "thinking is not billed as output";
  if (!thinking.boundedByOutputCap && thinking.canDisable !== true) return "thinking is unbounded and cannot be disabled";
  return null;
@@ -95,17 +118,23 @@ export function quoteRefusal(facts: InterpretationFacts, today: string): string 
  * outputBound the output cap. Null above any sourced input, context or long-context band, and null when the facts
  * cannot quote (see quoteRefusal).
  */
-export function interpretationQuote(facts: InterpretationFacts, input: { readonly countedInput: number; readonly today: string }): number | null {
- if (quoteRefusal(facts, input.today) !== null) return null;
+export function interpretationQuote(facts: InterpretationFacts, input: { readonly countedInput: number; readonly today: string; readonly outputCap?: number; readonly modalities?: readonly InterpretationMediaKind[] }): number | null {
+ if (quoteRefusal(facts, input.today, input) !== null) return null;
  const counted = input.countedInput;
  if (!isWhole(counted)) return null;
  const { rates, limits } = facts;
  if (limits.maxInputTokens !== null && counted > limits.maxInputTokens) return null;
- if (limits.contextTokens !== null && counted + INTERPRETATION_OUTPUT_CAP > limits.contextTokens) return null;
+ const outputCap = input.outputCap ?? INTERPRETATION_OUTPUT_CAP;
+ if (limits.contextTokens !== null && counted + outputCap > limits.contextTokens) return null;
  if (rates.longContextAboveInputTokens !== null && counted > rates.longContextAboveInputTokens) return null;
  const inputRates = [rates.inputMicros, rates.cachedInputMicros, rates.cacheWriteMicros].filter((rate): rate is number => rate !== null);
+ for (const kind of input.modalities ?? []) {
+  const rate = facts.mediaInputRates![kind]!;
+  inputRates.push(rate.inputMicros);
+  if (rate.cachedInputMicros !== null) inputRates.push(rate.cachedInputMicros);
+ }
  const inputRate = Math.max(...inputRates);
- return ceilMicros(BigInt(counted) * BigInt(inputRate) + BigInt(INTERPRETATION_OUTPUT_CAP) * BigInt(rates.outputMicros));
+ return ceilMicros(BigInt(counted) * BigInt(inputRate) + BigInt(outputCap) * BigInt(rates.outputMicros));
 }
 
 /** The output-only lower bound of a candidate's quote, in micro-USD: no full quote can be below it. */
@@ -205,11 +234,10 @@ export function rateOpenAIInterpretationReceipt(raw: Uint8Array, facts: Interpre
 }
 
 /**
- * Gemini generateContent usage at metered list price. Prompt tokens less cached tokens are input; cached tokens use the
- * cached rate; candidates and thoughts are output, and thinking tokens are billed at the output rate. An unknown token
- * category, a non-text modality, or a missing counter writes no evidence.
+ * Rates each Gemini input modality at its own sourced price. Media requests need a complete
+ * per-modality usage breakdown; an absent or unknown price or counter leaves the cost pending.
  */
-export function rateGeminiInterpretationReceipt(raw: Uint8Array, facts: InterpretationFacts, expected: { readonly model: string; readonly responseId?: string }): InterpretationUsageEvidence | null {
+export function rateGeminiInterpretationReceipt(raw: Uint8Array, facts: InterpretationFacts, expected: { readonly model: string; readonly responseId?: string; readonly modalities?: readonly InterpretationMediaKind[] }): InterpretationUsageEvidence | null {
  if (facts.provider !== "gemini" || facts.apiFamily !== "generate-content" || facts.model !== expected.model) return null;
  const root = parseRoot(raw);
  if (!root) return null;
@@ -221,13 +249,22 @@ export function rateGeminiInterpretationReceipt(raw: Uint8Array, facts: Interpre
  const prompt = usage["promptTokenCount"], cached = usage["cachedContentTokenCount"], candidates = usage["candidatesTokenCount"], thoughts = usage["thoughtsTokenCount"], total = usage["totalTokenCount"];
  if (!isWhole(prompt) || !isWhole(cached) || !isWhole(candidates) || !isWhole(thoughts) || !isWhole(total)) return null;
  if (total !== prompt + candidates + thoughts || cached > prompt) return null;
- if (!textOnlyDetails(usage["promptTokensDetails"], prompt) || !textOnlyDetails(usage["cacheTokensDetails"], cached) || !textOnlyDetails(usage["candidatesTokensDetails"], candidates)) return null;
- if (!fitsInputLimits(facts, prompt, total)) return null;
- const { rates } = facts;
- if (rates.cachedInputMicros === null && cached > 0) return null;
- const numerator = BigInt(prompt - cached) * BigInt(rates.inputMicros)
-  + BigInt(cached) * BigInt(rates.cachedInputMicros ?? 0)
-  + BigInt(candidates + thoughts) * BigInt(rates.outputMicros);
+ if (!textOnlyDetails(usage["candidatesTokensDetails"], candidates) || !fitsInputLimits(facts, prompt, total)) return null;
+ const requireDetail = (expected.modalities?.length ?? 0) > 0;
+ const promptDetails = modalityDetails(usage["promptTokensDetails"], prompt, requireDetail);
+ const cacheDetails = modalityDetails(usage["cacheTokensDetails"], cached, requireDetail && cached > 0);
+ if (promptDetails === null || cacheDetails === null) return null;
+ let numerator = BigInt(candidates + thoughts) * BigInt(facts.rates.outputMicros);
+ for (const kind of ["text", "image", "video", "audio"] as const) {
+  const count = promptDetails[kind], cachedCount = cacheDetails[kind];
+  if (kind !== "text" && count > 0 && !expected.modalities?.includes(kind)) return null;
+  if (cachedCount > count) return null;
+  if (kind !== "text" && count > 0 && !sourcedMediaRate(facts.mediaInputRates?.[kind])) return null;
+  const rate = kind === "text" ? { inputMicros: facts.rates.inputMicros, cachedInputMicros: facts.rates.cachedInputMicros } : facts.mediaInputRates?.[kind];
+  if ((count > 0 || cachedCount > 0) && (!rate || !isWhole(rate.inputMicros))) return null;
+  if (cachedCount > 0 && (!rate || rate.cachedInputMicros === null || !isWhole(rate.cachedInputMicros))) return null;
+  numerator += BigInt(count - cachedCount) * BigInt(rate?.inputMicros ?? 0) + BigInt(cachedCount) * BigInt(rate?.cachedInputMicros ?? 0);
+ }
  return usageEvidence({
   kind: "gemini-generate-usage-v1", basis: "metered_list_price", provisional: true, model: expected.model, responseId: expected.responseId ?? null,
   factsRevision: facts.revision, rawReceiptDigest: sha256Bytes(raw), inputTokens: prompt, cachedInputTokens: cached, cacheWriteTokens: 0,
@@ -249,6 +286,26 @@ function writeTtlsSum(value: unknown, cacheWrite: number): boolean {
  return isWhole(twelve) && isWhole(thirty) && twelve + thirty === cacheWrite && Object.keys(value).every((key) => key === "ttl_12h_tokens" || key === "ttl_30m_tokens");
 }
 
+
+function modalityDetails(value: unknown, counter: number, required: boolean): Record<"text" | InterpretationMediaKind, number> | null {
+ const totals = { text: 0, image: 0, video: 0, audio: 0 };
+ if (value === undefined) {
+  if (required) return null;
+  totals.text = counter;
+  return totals;
+ }
+ if (!Array.isArray(value)) return null;
+ let sum = 0;
+ for (const entry of value) {
+  if (!isRecord(entry) || typeof entry["modality"] !== "string" || !isWhole(entry["tokenCount"])) return null;
+  const kind = entry["modality"].toLowerCase();
+  if (kind !== "text" && kind !== "image" && kind !== "video" && kind !== "audio") return null;
+  totals[kind] += entry["tokenCount"];
+  sum += entry["tokenCount"];
+  if (!Number.isSafeInteger(sum) || !Number.isSafeInteger(totals[kind])) return null;
+ }
+ return sum === counter ? totals : null;
+}
 /** A Gemini detail list is optional. When present, every entry must be TEXT and the entries must sum to the counter. */
 function textOnlyDetails(value: unknown, counter: number): boolean {
  if (value === undefined) return true;
