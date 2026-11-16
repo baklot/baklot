@@ -1,0 +1,480 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backlot.local/contracts/studio/agent-work.schema.json",
+  "title": "Agent work record",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "format",
+    "workId",
+    "productionId",
+    "stageId",
+    "role",
+    "kind",
+    "executor",
+    "startedBy",
+    "attempt",
+    "bases",
+    "from",
+    "subject",
+    "noteIds",
+    "inputBindingDigest",
+    "instructionsDigest",
+    "contextDigest",
+    "context",
+    "state",
+    "hold",
+    "lease",
+    "operationIds",
+    "resultId",
+    "createdAt",
+    "updatedAt"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "format": {
+      "const": "studio-agent-work-v1"
+    },
+    "workId": {
+      "type": "string",
+      "pattern": "^work_[a-f0-9]{64}$"
+    },
+    "productionId": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/productionId"
+    },
+    "stageId": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/creativeStation"
+    },
+    "role": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+    },
+    "kind": {
+      "enum": [
+        "make",
+        "revise",
+        "read"
+      ]
+    },
+    "executor": {
+      "enum": [
+        "assistant",
+        "studio"
+      ]
+    },
+    "startedBy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "id",
+        "at",
+        "person"
+      ],
+      "properties": {
+        "kind": {
+          "enum": [
+            "commission",
+            "stage_call",
+            "decision",
+            "version",
+            "make_again"
+          ]
+        },
+        "id": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+        },
+        "at": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/timestamp"
+        },
+        "person": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/principal"
+        }
+      }
+    },
+    "attempt": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger"
+    },
+    "bases": {
+      "type": "array",
+      "items": {
+        "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/artifactRef"
+      }
+    },
+    "from": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "candidateId"
+          ],
+          "properties": {
+            "candidateId": {
+              "type": "string",
+              "pattern": "^cand_[a-f0-9]{32}$"
+            }
+          }
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "subject": {
+      "anyOf": [
+        {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "kind",
+                "candidateId"
+              ],
+              "properties": {
+                "kind": {
+                  "const": "candidate"
+                },
+                "candidateId": {
+                  "type": "string",
+                  "pattern": "^cand_[a-f0-9]{32}$"
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "kind",
+                "artifactId",
+                "revision",
+                "digest"
+              ],
+              "properties": {
+                "kind": {
+                  "const": "revision"
+                },
+                "artifactId": {
+                  "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/artifactId"
+                },
+                "revision": {
+                  "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger"
+                },
+                "digest": {
+                  "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "kind",
+                "actionId"
+              ],
+              "properties": {
+                "kind": {
+                  "const": "gate"
+                },
+                "actionId": {
+                  "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "noteIds": {
+      "type": "array",
+      "items": {
+        "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+      }
+    },
+    "inputBindingDigest": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+    },
+    "instructionsDigest": {
+      "anyOf": [
+        {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "contextDigest": {
+      "anyOf": [
+        {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "context": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "items",
+            "digest"
+          ],
+          "properties": {
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "kind",
+                  "id",
+                  "digest"
+                ],
+                "properties": {
+                  "kind": {
+                    "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+                  },
+                  "id": {
+                    "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+                  },
+                  "digest": {
+                    "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+                  }
+                }
+              }
+            },
+            "digest": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+            }
+          }
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "state": {
+      "enum": [
+        "queued",
+        "running",
+        "done",
+        "held",
+        "unusable",
+        "superseded"
+      ]
+    },
+    "hold": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "reason",
+            "detail"
+          ],
+          "properties": {
+            "reason": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/statusReasonCode"
+            },
+            "detail": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "lease": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "owner",
+            "claimId",
+            "epoch",
+            "expiresAtMs"
+          ],
+          "properties": {
+            "owner": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+            },
+            "claimId": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+            },
+            "epoch": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonNegativeInteger"
+            },
+            "expiresAtMs": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonNegativeInteger"
+            }
+          }
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "operationIds": {
+      "type": "array",
+      "items": {
+        "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+      }
+    },
+    "resultId": {
+      "anyOf": [
+        {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "createdAt": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/timestamp"
+    },
+    "updatedAt": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/timestamp"
+    }
+  },
+  "$defs": {
+    "index": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "format",
+        "open",
+        "runner"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 1
+        },
+        "format": {
+          "const": "studio-agent-work-index-v1"
+        },
+        "open": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "workId",
+              "stageId",
+              "kind",
+              "executor",
+              "state"
+            ],
+            "properties": {
+              "workId": {
+                "type": "string",
+                "pattern": "^work_[a-f0-9]{64}$"
+              },
+              "stageId": {
+                "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/creativeStation"
+              },
+              "kind": {
+                "enum": [
+                  "make",
+                  "revise",
+                  "read"
+                ]
+              },
+              "executor": {
+                "enum": [
+                  "assistant",
+                  "studio"
+                ]
+              },
+              "state": {
+                "enum": [
+                  "queued",
+                  "running",
+                  "done",
+                  "held",
+                  "unusable",
+                  "superseded"
+                ]
+              }
+            }
+          }
+        },
+        "runner": {
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "executionNonce",
+                "expiresAtMs"
+              ],
+              "properties": {
+                "executionNonce": {
+                  "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+                },
+                "expiresAtMs": {
+                  "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonNegativeInteger"
+                }
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "openIndex": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "format",
+        "items"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 1
+        },
+        "format": {
+          "const": "studio-agent-work-open-v1"
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "productionId",
+              "workId"
+            ],
+            "properties": {
+              "productionId": {
+                "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/productionId"
+              },
+              "workId": {
+                "type": "string",
+                "pattern": "^work_[a-f0-9]{64}$"
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "description": "A done work record must name its result."
+}

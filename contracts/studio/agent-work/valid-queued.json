@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "format": "studio-agent-work-v1",
+  "workId": "work_1111111111111111111111111111111111111111111111111111111111111111",
+  "productionId": "production-example",
+  "stageId": "pages",
+  "role": "story-editor",
+  "kind": "make",
+  "executor": "assistant",
+  "startedBy": {
+    "kind": "commission",
+    "id": "production-example",
+    "at": "2026-11-15T12:00:00Z",
+    "person": {
+      "kind": "person",
+      "accountId": "account_example"
+    }
+  },
+  "attempt": 1,
+  "bases": [],
+  "from": null,
+  "subject": null,
+  "noteIds": [],
+  "inputBindingDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "instructionsDigest": null,
+  "contextDigest": null,
+  "context": null,
+  "state": "queued",
+  "hold": null,
+  "lease": null,
+  "operationIds": [],
+  "resultId": null,
+  "createdAt": "2026-11-15T12:00:00Z",
+  "updatedAt": "2026-11-15T12:00:00Z"
+}

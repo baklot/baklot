@@ -1,0 +1,33 @@
+{
+  "schemaVersion": 1,
+  "stage": "pages",
+  "make": {
+    "role": "producer",
+    "returns": "document",
+    "targets": [
+      "script"
+    ],
+    "task": "Write the script.",
+    "maxOutputTokens": 4096,
+    "enabled": true,
+    "gate": false
+  },
+  "revise": {
+    "role": "story-editor",
+    "returns": "document",
+    "at": null,
+    "task": "Revise the script.",
+    "maxOutputTokens": 4096,
+    "enabled": true
+  },
+  "reads": [
+    {
+      "role": "story-editor",
+      "medium": "text",
+      "task": "Read the script.",
+      "maxOutputTokens": 1024,
+      "enabled": true,
+      "gate": false
+    }
+  ]
+}

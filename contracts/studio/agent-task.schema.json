@@ -1,0 +1,174 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backlot.local/contracts/studio/agent-task.schema.json",
+  "title": "Agent stage task",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "stage",
+    "make",
+    "revise",
+    "reads"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "stage": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/creativeStation"
+    },
+    "make": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "role",
+            "returns",
+            "targets",
+            "task",
+            "maxOutputTokens",
+            "enabled",
+            "gate"
+          ],
+          "properties": {
+            "role": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+            },
+            "returns": {
+              "enum": [
+                "document",
+                "read"
+              ]
+            },
+            "targets": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^[a-z][a-z0-9-]*(/(\\*|[A-Za-z0-9][A-Za-z0-9._~-]*))*$"
+              }
+            },
+            "task": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 600
+            },
+            "maxOutputTokens": {
+              "type": "integer",
+              "minimum": 256,
+              "maximum": 16384
+            },
+            "enabled": {
+              "type": "boolean"
+            },
+            "gate": {
+              "type": "boolean"
+            }
+          }
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "revise": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "role",
+            "returns",
+            "at",
+            "task",
+            "maxOutputTokens",
+            "enabled"
+          ],
+          "properties": {
+            "role": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+            },
+            "returns": {
+              "enum": [
+                "document",
+                "generation_request"
+              ]
+            },
+            "at": {
+              "anyOf": [
+                {
+                  "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/creativeStation"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "task": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 600
+            },
+            "maxOutputTokens": {
+              "type": "integer",
+              "minimum": 256,
+              "maximum": 16384
+            },
+            "enabled": {
+              "type": "boolean"
+            }
+          }
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "reads": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "role",
+          "medium",
+          "task",
+          "maxOutputTokens",
+          "enabled",
+          "gate"
+        ],
+        "properties": {
+          "role": {
+            "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+          },
+          "medium": {
+            "enum": [
+              "text",
+              "image",
+              "video",
+              "audio"
+            ]
+          },
+          "task": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 600
+          },
+          "maxOutputTokens": {
+            "type": "integer",
+            "minimum": 256,
+            "maximum": 16384
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "gate": {
+            "type": "boolean"
+          }
+        }
+      }
+    }
+  },
+  "description": "The loader checks roles, targets and return types against the stage registry and registered document validators."
+}

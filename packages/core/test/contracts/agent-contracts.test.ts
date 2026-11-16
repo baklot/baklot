@@ -1,0 +1,82 @@
+import { describe, expect, test } from "bun:test";
+import { AGENT_RULES_SCHEMA_SHA256, validateStudioAgentRules } from "../../src/studio/agent-rules.ts";
+import { AGENT_CHARTER_SCHEMA_SHA256, validateStudioAgentCharter } from "../../src/studio/agent-charter.ts";
+import { AGENT_TASK_SCHEMA_SHA256, validateStudioAgentTask, validateStudioAgentTaskForStage } from "../../src/studio/agent-task.ts";
+import { AGENT_EXECUTOR_SCHEMA_SHA256, validateStudioAgentExecutor } from "../../src/studio/agent-executor.ts";
+import {
+  AGENT_CANDIDATE_SCHEMA_SHA256, AGENT_READ_SCHEMA_SHA256, AGENT_WORK_SCHEMA_SHA256,
+  studioAgentCandidateDefValidators, studioAgentReadDefValidators, studioAgentWorkDefValidators,
+  validateStudioAgentCandidate, validateStudioAgentRead, validateStudioAgentWorkRecord,
+} from "../../src/studio/agent-work.ts";
+import { validateStudioStageDefinition } from "../../src/studio/stage.ts";
+import { readJson, type Mirror } from "./harness.ts";
+import { runMirrorAgreement, zodMirror } from "./mirror-agreement.ts";
+
+const taskMirror: Mirror = (value) => {
+  const parsed = validateStudioAgentTask(value);
+  if (!parsed.valid) return parsed;
+  const stage = validateStudioStageDefinition(readJson(`contracts/studio/stages/${parsed.value.stage}.json`));
+  if (!stage.valid) throw new Error(`invalid stage ${parsed.value.stage}: ${JSON.stringify(stage.failures)}`);
+  return validateStudioAgentTaskForStage(value, stage.value);
+};
+
+runMirrorAgreement("contracts/studio/agent-rules.schema.json", zodMirror(validateStudioAgentRules), AGENT_RULES_SCHEMA_SHA256);
+runMirrorAgreement("contracts/studio/agent-charter.schema.json", zodMirror(validateStudioAgentCharter), AGENT_CHARTER_SCHEMA_SHA256);
+runMirrorAgreement("contracts/studio/agent-task.schema.json", taskMirror, AGENT_TASK_SCHEMA_SHA256);
+runMirrorAgreement("contracts/studio/agent-executor.schema.json", zodMirror(validateStudioAgentExecutor), AGENT_EXECUTOR_SCHEMA_SHA256);
+runMirrorAgreement("contracts/studio/agent-work.schema.json", zodMirror(validateStudioAgentWorkRecord, studioAgentWorkDefValidators), AGENT_WORK_SCHEMA_SHA256);
+runMirrorAgreement("contracts/studio/agent-candidate.schema.json", zodMirror(validateStudioAgentCandidate, studioAgentCandidateDefValidators), AGENT_CANDIDATE_SCHEMA_SHA256);
+runMirrorAgreement("contracts/studio/agent-read.schema.json", zodMirror(validateStudioAgentRead, studioAgentReadDefValidators), AGENT_READ_SCHEMA_SHA256);
+
+describe("agent contract context", () => {
+  test("a charter's role must match its filename", () => {
+    const value = readJson("contracts/studio/agent-charter/valid-charter.json");
+    expect(validateStudioAgentCharter(value, "story-editor").valid).toBe(true);
+    const wrong = validateStudioAgentCharter(value, "producer");
+    expect(wrong.valid).toBe(false);
+    if (!wrong.valid) expect(wrong.failures.map((f) => f.field)).toEqual(["role"]);
+  });
+
+  test("a task cannot be checked against a different stage", () => {
+    const task = readJson("contracts/studio/agent-task/valid-pages.json");
+    const stage = validateStudioStageDefinition(readJson("contracts/studio/stages/audience.json"));
+    if (!stage.valid) throw new Error("invalid audience stage");
+    const result = validateStudioAgentTaskForStage(task, stage.value);
+    expect(result.valid).toBe(false);
+    if (!result.valid) expect(result.failures.some((failure) => failure.field === "stage")).toBe(true);
+  });
+
+  test("a routed revision validates the destination task's targets, not every stage artifact", () => {
+    const parsed = validateStudioAgentTask(readJson("contracts/studio/agent-task/valid-pages.json"));
+    const pages = validateStudioStageDefinition(readJson("contracts/studio/stages/pages.json"));
+    const cut = validateStudioStageDefinition(readJson("contracts/studio/stages/cut.json"));
+    if (!parsed.valid || !pages.valid || !cut.valid || !parsed.value.revise || !parsed.value.make) throw new Error("invalid task or stage fixture");
+    const routed = { ...parsed.value, revise: { ...parsed.value.revise, at: "cut" as const } };
+    const target = { ...parsed.value, stage: "cut" as const, make: { ...parsed.value.make, role: "editor" as const, targets: ["timeline"] }, revise: null, reads: [] };
+    expect(validateStudioAgentTaskForStage(routed, pages.value, { cut: cut.value }, { cut: target }).valid).toBe(true);
+    const missing = validateStudioAgentTaskForStage(routed, pages.value, { cut: cut.value });
+    expect(missing.valid).toBe(false);
+    if (!missing.valid) expect(missing.failures.some((failure) => failure.field === "revise.at")).toBe(true);
+    const unvalidated = { ...target, make: { ...target.make, targets: ["cut-proxy"] } };
+    const rejected = validateStudioAgentTaskForStage(routed, pages.value, { cut: cut.value }, { cut: unvalidated });
+    expect(rejected.valid).toBe(false);
+    if (!rejected.valid) expect(rejected.failures.some((failure) => failure.field === "revise.at")).toBe(true);
+  });
+
+  test("bounded instructions and reads count Unicode code points", () => {
+    expect(validateStudioAgentRules({ schemaVersion: 1, rules: ["\u{1D11E}".repeat(400)] }).valid).toBe(true);
+    expect(validateStudioAgentRules({ schemaVersion: 1, rules: ["\u{1D11E}".repeat(401)] }).valid).toBe(false);
+    const value = readJson("contracts/studio/agent-read/valid-revision.json") as Record<string, unknown>;
+    expect(validateStudioAgentRead({ ...value, text: "\u{1D11E}".repeat(2000) }).valid).toBe(true);
+    expect(validateStudioAgentRead({ ...value, text: "\u{1D11E}".repeat(2001) }).valid).toBe(false);
+  });
+
+  test("every read outcome maps to its gate result", () => {
+    const value = readJson("contracts/studio/agent-read/valid-gate.json") as Record<string, unknown>;
+    for (const [outcome, result] of [["no_concerns", "pass"], ["concern", "fail"], ["inconclusive", "env_blocked"]]) {
+      const gate = { ...(value.gate as Record<string, unknown>), result };
+      expect(validateStudioAgentRead({ ...value, outcome, gate }).valid).toBe(true);
+      expect(validateStudioAgentRead({ ...value, outcome, gate: { ...gate, result: "wrong" } }).valid).toBe(false);
+    }
+  });
+});

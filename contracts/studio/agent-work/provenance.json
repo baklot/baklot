@@ -1,0 +1,121 @@
+{
+  "schemaVersion": 1,
+  "fixtures": {
+    "valid-queued.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/agent-work.schema.json"
+      ],
+      "assumptions": [
+        "Record and identifiers are synthetic."
+      ],
+      "dropped": []
+    },
+    "valid-done.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/agent-work.schema.json"
+      ],
+      "assumptions": [
+        "Record and identifiers are synthetic."
+      ],
+      "dropped": []
+    },
+    "invalid-done-no-result.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/agent-work.schema.json"
+      ],
+      "assumptions": [
+        "One contract rule is violated."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "mirror",
+        "field": "resultId"
+      }
+    },
+    "invalid-held-no-reason.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/agent-work.schema.json"
+      ],
+      "assumptions": [
+        "One contract rule is violated."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "mirror",
+        "field": "hold"
+      }
+    },
+    "invalid-context-digest.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/agent-work.schema.json"
+      ],
+      "assumptions": [
+        "One contract rule is violated."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "mirror",
+        "field": "contextDigest"
+      }
+    },
+    "valid-index.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/agent-work.schema.json"
+      ],
+      "assumptions": [
+        "Record and identifiers are synthetic."
+      ],
+      "dropped": [],
+      "target": "#/$defs/index"
+    },
+    "valid-open-index.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/agent-work.schema.json"
+      ],
+      "assumptions": [
+        "Record and identifiers are synthetic."
+      ],
+      "dropped": [],
+      "target": "#/$defs/openIndex"
+    },
+    "invalid-index-state.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/agent-work.schema.json"
+      ],
+      "assumptions": [
+        "One contract rule is violated."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "schema",
+        "instancePath": "/open/0/state",
+        "keyword": "enum"
+      },
+      "target": "#/$defs/index"
+    },
+    "invalid-open-index-work-id.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/agent-work.schema.json"
+      ],
+      "assumptions": [
+        "One contract rule is violated."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "schema",
+        "instancePath": "/items/0/workId",
+        "keyword": "pattern"
+      },
+      "target": "#/$defs/openIndex"
+    }
+  }
+}
