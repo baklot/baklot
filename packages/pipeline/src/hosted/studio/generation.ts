@@ -542,7 +542,7 @@ async function dispatchAdmitted(db: StateDatabase, address: StudioAddress, claim
     if (operationTransportDigest(observed) !== prepared.transportDigest) throw new StateConflict("the submitted request differs from the transport its permit consumed");
     await assertClaimHeld(db, address, claim, runtime);
    },
-   () => runtime.transport.send({ transport: prepared.transport, handle: prepared.handle }, sendContextOf(address.accountId, operation, apiKey, runtime, null)),
+   () => runtime.transport.send({ operationClass: prepared.request.operationClass, transport: prepared.transport, handle: prepared.handle }, sendContextOf(address.accountId, operation, payload, apiKey, runtime, null)),
   );
  } catch (error) {
   sent = { providerJobId: null, failed: messageOf(error) };
@@ -597,6 +597,7 @@ async function rebuildRequest(runtime: StudioGenerationRuntime, context: StudioG
  const requestDigest = operationInputDigest(request as unknown as Json);
  if (requestDigest !== operation.requestDigest) return null;
  const prepared = await runtime.transport.prepare(request);
+ if (prepared.operationClass !== payload.operationClass) return null;
  const transportDigest = operationTransportDigest(prepared.transport);
  if (transportDigest !== operation.transportDigest) return null;
  return { request, requestDigest, transport: prepared.transport, transportDigest, handle: prepared.handle };
@@ -645,11 +646,18 @@ function oneRequest<T>(authorize: (transport: OperationTransport) => Promise<voi
  return withHostedExecution(() => withHostedSpendAuthority(authorize, request));
 }
 
-/** The send context of one operation: its credential, the broker and the job it names, if any (L48). */
-function sendContextOf(accountId: string, operation: ProviderOperation, apiKey: string, runtime: StudioGenerationRuntime, providerJobId: string | null): StudioSendContext {
+/** Reads the persisted operation class, falling back to its stored action for pre-class operations. */
+function operationClassOf(operation: ProviderOperation, payload: StudioGenerateActionPayload): NonNullable<StudioGenerateActionPayload["operationClass"]> {
+ if (payload.operationClass === null) throw new StateConflict("studio generation operation has no class");
+ if (operation.operationClass !== undefined && operation.operationClass !== payload.operationClass) throw new StateConflict("studio operation class does not match its action");
+ return operation.operationClass ?? payload.operationClass;
+}
+
+/** The send context of one operation: its class, credential, broker and job, if any. */
+function sendContextOf(accountId: string, operation: ProviderOperation, payload: StudioGenerateActionPayload, apiKey: string, runtime: StudioGenerationRuntime, providerJobId: string | null): StudioSendContext {
  return {
   accountId,
-  operation: { id: operation.id, provider: operation.provider, model: operation.model, credentialRevision: operation.credentialRevision, endpointId: operation.endpointId ?? operation.provider, providerJobId },
+  operation: { operationClass: operationClassOf(operation, payload), id: operation.id, provider: operation.provider, model: operation.model, credentialRevision: operation.credentialRevision, endpointId: operation.endpointId ?? operation.provider, providerJobId },
   apiKey,
   downloadMedia: (endpointId, url) => runtime.downloadMedia(endpointId, url),
  };
@@ -659,7 +667,7 @@ function sendContextOf(accountId: string, operation: ProviderOperation, apiKey: 
  * One poll of an acknowledged job (L46). The read is authorized by its own `authorizePoll` before the network sees it. A refusal
  * of that authorization propagates. Any other failure of the read is null, and the job is polled again on a later claim.
  */
-async function pollOnce(db: StateDatabase, address: StudioAddress, claim: StudioGenerationClaim, runtime: StudioGenerationRuntime, operation: ProviderOperation, apiKey: string): Promise<StudioPollResult | null> {
+async function pollOnce(db: StateDatabase, address: StudioAddress, claim: StudioGenerationClaim, runtime: StudioGenerationRuntime, payload: StudioGenerateActionPayload, operation: ProviderOperation, apiKey: string): Promise<StudioPollResult | null> {
  const transport = runtime.transport;
  if (transport.poll === undefined) refuse("an asynchronous submit has no poll route", [operation.id]);
  if (operation.providerJobId === null) refuse("the operation has no provider job to poll", [operation.id]);
@@ -677,7 +685,7 @@ async function pollOnce(db: StateDatabase, address: StudioAddress, claim: Studio
      throw error;
     }
    },
-   () => transport.poll!({ ...sendContextOf(address.accountId, operation, apiKey, runtime, jobId), providerJobId: jobId }),
+   () => transport.poll!({ ...sendContextOf(address.accountId, operation, payload, apiKey, runtime, jobId), providerJobId: jobId }),
   );
  } catch (error) {
   if (refusal.refused) throw refusal.error;
@@ -700,7 +708,7 @@ async function waitingProvider(db: StateDatabase, address: StudioAddress, claim:
 /** Polls an acknowledged job once and finishes from what it answers (L46). A pending read, or a read that failed, waits. */
 async function pollAcknowledged(db: StateDatabase, address: StudioAddress, claim: StudioGenerationClaim, runtime: StudioGenerationRuntime, context: StudioGenerationContext, payload: StudioGenerateActionPayload, operation: ProviderOperation): Promise<StudioGenerationFinished> {
  const apiKey = await runtime.credentials.forOperation(operation);
- const poll = apiKey === null ? null : await pollOnce(db, address, claim, runtime, operation, apiKey);
+ const poll = apiKey === null ? null : await pollOnce(db, address, claim, runtime, payload, operation, apiKey);
  if (poll === null || poll.state === "pending") return waitingProvider(db, address, claim, runtime, context, operation.id);
  await captureEvidence(db, address, runtime, operation, poll.evidence);
  if (poll.state === "failed") {
@@ -831,7 +839,10 @@ export async function executeStudioGeneration(db: StateDatabase, address: Studio
  if (payload.mode === "transform") return executeTransform(db, address, claim, runtime, context, payload);
 
  const admitted = await ownOperationOf(db, address, claim, payload);
- if (admitted !== null) return resumeOperation(db, address, claim, runtime, context, payload, admitted);
+ if (admitted !== null) {
+  operationClassOf(admitted, payload);
+  return resumeOperation(db, address, claim, runtime, context, payload, admitted);
+ }
 
  let begun: StudioBegun;
  try {

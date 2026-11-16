@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { existsSync } from "node:fs";
-import { ASSEMBLY_METADATA_LIMIT, DECODER_METADATA_LIMIT, SANDBOX_LAUNCHER, SANDBOX_LAUNCHER_ENV, SANDBOX_ROOTFS, assertConfined, confinedSandboxSession, deployedLauncherRefusal, exposureFileSession, exposureNetworkSession, sandboxChildEnv } from "../src/sandbox-launch.ts";
+import { ASSEMBLY_METADATA_LIMIT, DECODER_METADATA_LIMIT, SANDBOX_LAUNCHER, SANDBOX_LAUNCHER_ENV, SANDBOX_ROOTFS, assertConfined, confinedSandboxSession, deployedLauncherRefusal, exposureFileSession, exposureNetworkSession, requireSandboxDeleted, sandboxChildEnv } from "../src/sandbox-launch.ts";
 
 describe("sandbox session arguments (not deployed confinement proof)", () => {
  it("binds unique detached sessions to the isolated root and a credential-free environment", () => {
@@ -37,5 +37,35 @@ describe("sandbox session arguments (not deployed confinement proof)", () => {
   if (!existsSync(SANDBOX_LAUNCHER)) expect(deployedLauncherRefusal()).toContain("REFUSED");
   expect(DECODER_METADATA_LIMIT).toBe(4096);
   expect(ASSEMBLY_METADATA_LIMIT).toBe(16_384);
+ });
+});
+
+describe("sandbox delete result", () => {
+ const name = "backlot-missing-b8b280144c679268921bb2ad";
+ const logged = "Error: sandbox not found: sandbox backlot-missing-b8b280144c679268921bb2ad is not running";
+ const missing = { code: 1, signal: null, stderr: Buffer.from(`${logged}\n`) };
+
+ it("accepts exit zero and the exact deployed missing-sandbox response", () => {
+  expect(requireSandboxDeleted(name, { code: 0, signal: null, stderr: Buffer.alloc(0) })).toBe("deleted");
+  expect(requireSandboxDeleted(name, missing)).toBe("already absent");
+  expect(requireSandboxDeleted(name, { ...missing, stderr: Buffer.from(logged) })).toBe("already absent");
+  expect(requireSandboxDeleted(name, { ...missing, stderr: Buffer.from(`${logged}\r\n`) })).toBe("already absent");
+ });
+ it("rejects other exit codes, errors, signals, and messages", () => {
+  for (const result of [
+   { ...missing, code: 2 },
+   { ...missing, stderr: Buffer.from("permission denied\n") },
+   { ...missing, stderr: Buffer.from(`warning\n${logged}\n`) },
+   { ...missing, stderr: Buffer.from(`${logged}\npermission denied\n`) },
+   { ...missing, stderr: Buffer.from(`${logged.replace(name, "another-sandbox")}\n`) },
+   { ...missing, stderr: Buffer.from("sandbox is not running\n") },
+   { ...missing, signal: "SIGKILL" as const },
+   { ...missing, error: new Error("launcher timed out") },
+   { ...missing, code: 0, error: new Error("launcher failed") },
+  ]) {
+   expect(() => requireSandboxDeleted(name, result)).toThrow();
+  }
+  expect(() => requireSandboxDeleted(name, { ...missing, code: 2 })).toThrow(`code=2 signal=none error=none ${logged}`);
+  expect(() => requireSandboxDeleted(name, { ...missing, stderr: Buffer.from("permission denied\n") })).toThrow("code=1 signal=none error=none permission denied");
  });
 });

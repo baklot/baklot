@@ -13,7 +13,7 @@ import {
 import { briefSchema, type Brief } from "./documents/brief.ts";
 import { validateWithZod, type StudioValidationResult } from "./validation.ts";
 
-export const STUDIO_STAGE_SCHEMA_SHA256 = "d41031ed759d882e2f0afccc654f80a47188fd7a9da53afc311dca3af358589f";
+export const STUDIO_STAGE_SCHEMA_SHA256 = "6dd375f4e647c41d92f14a489829a3458c23860de4a509a93ac181bb352f1195";
 export const STUDIO_STAGE_FRAME_SCHEMA_SHA256 = "10ab5978e12c3208ebc8ccdca1367fee6d1b5b182b94b6d4e124cde6de12d73f";
 
 function uniqueStrings<T extends z.ZodType<string>>(item: T) {

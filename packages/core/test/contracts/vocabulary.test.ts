@@ -31,6 +31,9 @@ const ACTIONS = [
   "manage_membership",
   "clear_breach_or_write_off",
   "import_production",
+  "read_shared_assets",
+  "edit_shared_assets",
+  "withdraw_rights_grant",
 ];
 
 interface StatusData {
@@ -52,6 +55,7 @@ interface ClassData {
       owningStation: { kind: string; station?: string };
       routedByPrice: boolean;
       launchProviders: string[];
+      requiredCapabilities: string[];
     }
   >;
   findings: unknown[];
@@ -92,21 +96,21 @@ runFixtureDirectory(CLASSES_SCHEMA);
 runFixtureDirectory(ROLES_SCHEMA);
 
 describe("A1 key sets equal the common enums exactly", () => {
-  test("24 status reasons", () => {
+  test("28 status reasons", () => {
     const data = readJson(STATUS_DATA) as StatusData;
-    expect(commonEnum("statusReasonCode")).toHaveLength(24);
+    expect(commonEnum("statusReasonCode")).toHaveLength(28);
     expect(sorted(Object.keys(data.reasons))).toEqual(sorted(commonEnum("statusReasonCode")));
   });
 
-  test("15 refusals", () => {
+  test("16 refusals", () => {
     const data = readJson(REFUSALS_DATA) as RefusalData;
-    expect(commonEnum("refusalCode")).toHaveLength(15);
+    expect(commonEnum("refusalCode")).toHaveLength(16);
     expect(sorted(Object.keys(data.refusals))).toEqual(sorted(commonEnum("refusalCode")));
   });
 
-  test("13 operation classes", () => {
+  test("17 operation classes", () => {
     const data = readJson(CLASSES_DATA) as ClassData;
-    expect(commonEnum("operationClass")).toHaveLength(13);
+    expect(commonEnum("operationClass")).toHaveLength(17);
     expect(sorted(Object.keys(data.classes))).toEqual(sorted(commonEnum("operationClass")));
   });
 
@@ -116,7 +120,7 @@ describe("A1 key sets equal the common enums exactly", () => {
     expect(sorted(Object.keys(data.roles))).toEqual(sorted(commonEnum("role")));
   });
 
-  test("every role has a grant on every action, and the actions are the seventeen of 07 section 4", () => {
+  test("every role has a grant on every action, including shared asset actions", () => {
     const data = readJson(ROLES_DATA) as RolesData;
     expect(sorted(Object.keys(data.actions))).toEqual(sorted(ACTIONS));
     for (const action of ACTIONS) {
@@ -138,12 +142,12 @@ describe("A1 facts the spec states", () => {
     expect(need(data.classes["change-interpretation"], "change-interpretation").launchProviders).toEqual(["gemini", "openai"]);
   });
 
-  test("the requesting classes are model-review, gate-instrument and change-interpretation", () => {
+  test("editing, 3D and reading classes are owned by the requesting station", () => {
     const data = readJson(CLASSES_DATA) as ClassData;
     const requesting = Object.entries(data.classes)
       .filter(([, record]) => record.owningStation.kind === "requesting")
       .map(([name]) => name);
-    expect(sorted(requesting)).toEqual(["change-interpretation", "gate-instrument", "model-review"]);
+    expect(sorted(requesting)).toEqual(["agent-authoring", "change-interpretation", "gate-instrument", "model-3d", "model-review", "shot-edit", "still-edit"]);
   });
 
   test("the screener exclusion names the owner and the approver", () => {
@@ -151,12 +155,31 @@ describe("A1 facts the spec states", () => {
     expect(data.exclusions).toEqual([{ role: "screener", excludes: ["owner", "approver"], scope: "production" }]);
   });
 
-  test("browser-only and passkey are set for the three browser decisions of 13 section 6", () => {
+  test("sensitive browser actions require a passkey", () => {
     const data = readJson(ROLES_DATA) as RolesData;
-    for (const action of ["write_provider_key", "change_budget_or_cap", "decide_approval", "decide_screening"]) {
+    for (const action of ["write_provider_key", "change_budget_or_cap", "decide_approval", "decide_screening", "withdraw_rights_grant"]) {
       const record = need(data.actions[action], action);
       expect({ action, browserOnly: record.browserOnly, passkey: record.passkey }).toEqual({ action, browserOnly: true, passkey: true });
     }
+  });
+
+  test("shared asset actions keep their scoped grants and withdrawal requires a passkey", () => {
+    const actions = (readJson(ROLES_DATA) as RolesData).actions;
+    expect(actions["read_shared_assets"]).toEqual({
+      grants: { owner: "yes", approver: "bound_material", screener: "bound_material", delegate: "bound_material", director: "bound_material", editor: "bound_material", agent: "bound_material" },
+      browserOnly: false,
+      passkey: false,
+    });
+    expect(actions["edit_shared_assets"]).toEqual({
+      grants: { owner: "yes", approver: "no", screener: "no", delegate: "no", director: "no", editor: "no", agent: "proposes" },
+      browserOnly: false,
+      passkey: false,
+    });
+    expect(actions["withdraw_rights_grant"]).toEqual({
+      grants: { owner: "yes", approver: "no", screener: "no", delegate: "no", director: "no", editor: "no", agent: "no" },
+      browserOnly: true,
+      passkey: true,
+    });
   });
 });
 
@@ -207,6 +230,14 @@ describe("A1 inline mutations, each one a single rule", () => {
     const value = clone(readJson(CLASSES_DATA) as ClassData);
     need(value.classes["poc-study"], "poc-study").serviceCapabilities = ["picture"];
     expectRejected(schemaIdOf(CLASSES_SCHEMA), value, { instancePath: "/classes/poc-study/serviceCapabilities/0", keyword: "enum" });
+  });
+
+  test("classes cannot require text-only video or 3D generation", () => {
+    for (const capability of ["textToVideo", "textTo3d"]) {
+      const value = clone(readJson(CLASSES_DATA) as ClassData);
+      need(value.classes["shot-video"], "shot-video").requiredCapabilities = [capability];
+      expectRejected(schemaIdOf(CLASSES_SCHEMA), value, { instancePath: "/classes/shot-video/requiredCapabilities/0", keyword: "not" });
+    }
   });
 
   test("a fixed owning station that is not a creative station is rejected by enum", () => {

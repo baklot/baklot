@@ -3,7 +3,7 @@ import { h } from "../dom.ts";
 import { changeWork } from "../stage/change.ts";
 import { detailsPanel } from "../stage/details.ts";
 import { stageEvidence } from "../stage/evidence.ts";
-import { stageHead } from "../stage/head.ts";
+import { linkedLine, stageHead } from "../stage/head.ts";
 import { type ComposerState, stageNotes } from "../stage/notes.ts";
 import { STUDIO_CLIENT_STAGE_MODULES } from "../stages/index.ts";
 
@@ -28,10 +28,23 @@ function madeByText(madeBy: StudioMadeBy): string {
   }
 }
 
+/**
+ * Where what was made comes from: one line for each client, series or campaign the stage takes content from, printed as
+ * the server sent it with its links, its note after it as a sentence of its own. Nothing at all when it takes none.
+ */
+function inheritedLines(view: StudioStageView): HTMLElement | null {
+  if (view.inherited.length === 0) return null;
+  return h(
+    "div",
+    { class: "stage-inherited glass-pane" },
+    view.inherited.map((from) => h("p", { class: "inherited", "data-scope": from.scope }, linkedLine(from.line, from.links), from.note === null ? null : ` ${from.note}`)),
+  );
+}
+
 /** What was made: its head with the Made by line, then the stage module's content. */
 function madeSection(view: StudioStageView, session: SessionView, actions: StageScreenActions): HTMLElement {
   const made = view.made;
-  const by = made.kind === "not_applicable" ? made.text : made.kind === "nothing" ? "Nothing here yet." : madeByText(made.madeBy);
+  const by = made.kind === "not_applicable" || made.kind === "nothing" ? made.text : madeByText(made.madeBy);
   const content = changeWork(view, session, actions, STUDIO_CLIENT_STAGE_MODULES[view.stage.id].made({ view, session, actions }));
   return h(
     "section",
@@ -42,8 +55,9 @@ function madeSection(view: StudioStageView, session: SessionView, actions: Stage
 }
 
 /**
- * The stage page: the head with the call, What was made, Notes, How it was checked, and Details beside them (closed by
- * default), with the Stage and Details tabs on a small window. Every call goes to the server and then `actions.reload`.
+ * The stage page: the head with the call, where inherited content comes from, What was made, Notes, How it was checked,
+ * and Details beside them (closed by default), with the Stage and Details tabs on a small window. Every call goes to the
+ * server and then `actions.reload`.
  */
 export function stageScreen(view: StudioStageView, session: SessionView, actions: StageScreenActions): HTMLElement {
   let composer: ComposerState = { open: false, why: null };
@@ -89,7 +103,7 @@ export function stageScreen(view: StudioStageView, session: SessionView, actions
     }
   };
 
-  const canvas = h("div", { class: view.made.kind === "player" ? "canvas has-player" : "canvas" }, madeSection(view, session, actions), notesNode, stageEvidence(view));
+  const canvas = h("div", { class: view.made.kind === "player" ? "canvas has-player" : "canvas" }, inheritedLines(view), madeSection(view, session, actions), notesNode, stageEvidence(view));
   drawNotes();
   workgrid.append(canvas, aside);
 

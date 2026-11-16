@@ -73,6 +73,7 @@ function requestOf(model: string): StudioGenerationRequest {
 /** A prepared Atlas video request: the adapter's JSON body, which the quote prices field by field. */
 function preparedVideo(body: Record<string, unknown>) {
   return {
+    operationClass: "shot-video" as const,
     transport: { endpointId: "atlas.video", url: "https://api.atlascloud.ai/api/v1/model/generateVideo", method: "POST", bodyDigest: "0".repeat(64) },
     handle: { body: JSON.stringify({ ...body, multi_shot: false, prompt: "A slow pan" }) },
   };
@@ -163,7 +164,7 @@ describe("attested routes price from their signed tariff (L43)", () => {
     candidate: { provider: "kie", model: kie.model },
     operationClass: "shot-video",
     request: requestOf(kie.model),
-    prepared: { transport: { endpointId: "kie.video", url: "https://api.kie.ai/api/v1/jobs/createTask", method: "POST", bodyDigest: "0".repeat(64) }, handle: {} },
+    prepared: { operationClass: "shot-video", transport: { endpointId: "kie.video", url: "https://api.kie.ai/api/v1/jobs/createTask", method: "POST", bodyDigest: "0".repeat(64) }, handle: {} },
     authorize: async () => { },
   };
   const noWire = { fetch: async () => new Response("unused") };
@@ -214,6 +215,7 @@ describe("Atlas answers beyond a video price (L43)", () => {
       operationClass: "shot-still",
       request: { ...requestOf(FLUX_MODEL), operationClass: "shot-still" } as unknown as StudioGenerationRequest,
       prepared: {
+        operationClass: "shot-still",
         transport: { endpointId: "atlas.image", url: "https://api.atlascloud.ai/api/v1/model/generateImage", method: "POST", bodyDigest: "0".repeat(64) },
         handle: { provider: "atlasCloud", prepared: { atlasModel: FLUX_MODEL, shape: { resolution: "1k" } } },
       },

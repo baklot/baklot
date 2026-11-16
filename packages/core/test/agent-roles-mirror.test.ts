@@ -24,9 +24,9 @@ describe("studio agent roles mirror", () => {
     expect(data.roles).toStrictEqual(STUDIO_AGENT_ROLES);
   });
 
-  test("the sixteen role ids are in data-file order", () => {
+  test("the seventeen role ids are in data-file order", () => {
     const data = readJson(DATA) as { roles: Record<string, unknown> };
-    expect(STUDIO_AGENT_ROLE_IDS).toHaveLength(16);
+    expect(STUDIO_AGENT_ROLE_IDS).toHaveLength(17);
     expect<readonly string[]>([...STUDIO_AGENT_ROLE_IDS]).toEqual(Object.keys(data.roles));
   });
 

@@ -1,15 +1,20 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { describe, expect, test } from "bun:test";
-import { STUDIO_DEPENDENCY_GRAPH, STUDIO_DEPENDENCY_GRAPH_SHA256 } from "../../src/hosted/studio/dependency-graph.ts";
+import { STUDIO_DEPENDENCY_GRAPH, STUDIO_DEPENDENCY_GRAPH_SCHEMA_SHA256, STUDIO_DEPENDENCY_GRAPH_SHA256 } from "../../src/hosted/studio/dependency-graph.ts";
 import { matchStudioArtifactId, parseStudioSelector } from "../../src/hosted/studio/graph.ts";
 
 /** Phase C1 slice P0: the embedded graph is the committed JSON file, byte for byte in content. */
 const GRAPH_FILE = new URL("../../../../contracts/studio-dependency-graph.json", import.meta.url);
+const GRAPH_SCHEMA_FILE = new URL("../../../../contracts/studio-dependency-graph.schema.json", import.meta.url);
 
 describe("the embedded studio dependency graph", () => {
   test("the sha256 of the JSON file is the pinned constant", () => {
     expect(createHash("sha256").update(readFileSync(GRAPH_FILE)).digest("hex")).toBe(STUDIO_DEPENDENCY_GRAPH_SHA256);
+  });
+
+  test("the sha256 of the schema file is the pinned constant", () => {
+    expect(createHash("sha256").update(readFileSync(GRAPH_SCHEMA_FILE)).digest("hex")).toBe(STUDIO_DEPENDENCY_GRAPH_SCHEMA_SHA256);
   });
 
   test("the parsed file deep-equals the typed constant", () => {
@@ -19,7 +24,7 @@ describe("the embedded studio dependency graph", () => {
   test("authoring checks bind the plan and every document they read", () => {
     expect(STUDIO_DEPENDENCY_GRAPH.evidence.filter((node) => node.instrument === "authoring-checks")).toEqual([{
       station: "shot-plan", unitKind: "intent", unit: "intent", gate: "plan", instrument: "authoring-checks",
-      authority: "instrument", media: ["document"], inputs: [
+      authority: "instrument", decides: "required", media: ["document"], inputs: [
         { selector: "production-plan", edge: "binds" }, { selector: "claims", edge: "binds" },
         { selector: "references", edge: "binds" }, { selector: "script", edge: "binds" }, { selector: "deliverables", edge: "binds" },
       ],
@@ -38,6 +43,32 @@ describe("the embedded studio dependency graph", () => {
     expect(matchStudioArtifactId("scratch-narration", "scratch-narration/line-1")).toEqual({ lineId: "line-1" });
     expect(matchStudioArtifactId("temp-score", "temp-score")).toEqual({});
     expect(matchStudioArtifactId("temp-score", "temp-score/line-1")).toBeNull();
+  });
+
+  test("narration, score and animatic declare every authoring input and line projection", () => {
+    expect(STUDIO_DEPENDENCY_GRAPH.artifactTypes["scratch-narration"].inputs).toEqual([
+      { selector: "script#line({lineId})", edge: "generated_from" },
+      { selector: "voice-direction#line({lineId})", edge: "generated_from" },
+      { selector: "cast", edge: "generated_from" },
+    ]);
+    expect(STUDIO_DEPENDENCY_GRAPH.artifactTypes["temp-score"].inputs).toEqual([
+      { selector: "production-plan", edge: "generated_from" },
+      { selector: "directions", edge: "generated_from" },
+    ]);
+    expect(STUDIO_DEPENDENCY_GRAPH.artifactTypes.animatic.inputs).toEqual([
+      { selector: "production-plan", edge: "derives" },
+      { selector: "voice-direction", edge: "derives" },
+      { selector: "board", edge: "derives" },
+      { selector: "scratch-narration", edge: "derives" },
+      { selector: "temp-score", edge: "derives" },
+      { selector: "transition-intent", edge: "derives" },
+    ]);
+    expect(STUDIO_DEPENDENCY_GRAPH.projections["script#line"]).toEqual({
+      source: "artifact", args: "selector", description: "The script line with the id named by the argument.",
+    });
+    expect(STUDIO_DEPENDENCY_GRAPH.projections["voice-direction#line"]).toEqual({
+      source: "artifact", args: "selector", description: "The voice direction for the line with the id named by the argument.",
+    });
   });
 });
 

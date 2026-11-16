@@ -201,5 +201,19 @@ export const CHANGE_REFUSALS: Record<RefusalCode, ChangeRefusalRow> = {
         "serverValidation": 6
       }
     ]
+  },
+  "inherited": {
+    "message": "This comes from the production's series, campaign or client, so it is changed there, for every production that uses it",
+    "pointer": "the shared asset",
+    "detectedBy": [
+      {
+        "layer": "interpreter",
+        "rule": "the request asks to change content the production takes from its series, campaign or client"
+      },
+      {
+        "layer": "server",
+        "rule": "no operation sets an entry or a whole document that a client, series or campaign layer of the production sets"
+      }
+    ]
   }
 };

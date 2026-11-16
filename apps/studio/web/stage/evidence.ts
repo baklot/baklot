@@ -22,7 +22,7 @@ function agentRead(read: StudioStageRead): HTMLElement {
   return h(
     "li",
     { class: "agent-read" },
-    h("div", { class: "finding-head" }, h("p", { class: "agent-role" }, read.role), h("span", { class: "stamp", "data-status": read.status }, read.status === "held" ? "Concern" : "No concerns")),
+    h("div", { class: "finding-head" }, h("p", { class: "agent-role" }, read.role), h("span", { class: "stamp", "data-status": read.status }, read.status === "pending" ? read.detail.decides === false && read.read !== "" ? "Does not decide" : "Not read yet." : read.status === "held" ? "Concern" : "No concerns")),
     h("p", { class: "read" }, read.read),
     read.answered === null ? null : h("p", { class: "answered" }, `Answered: ${read.answered}`),
   );
