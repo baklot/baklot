@@ -44,9 +44,13 @@ function memoHead(view: StudioProposalView): Child[] {
   ];
 }
 
+/**
+ * The way back to the Script stage. On a proposal that can no longer be decided (refused, expired, accepted, rejected) it is
+ * the only next action, so it is the screen's primary control; it keeps the mock's plain `a.button` style.
+ */
 function scriptLink(view: StudioProposalView, productionId: string): HTMLElement {
   const revision = view.decision?.revision ?? view.request.baseRevision;
-  return h("p", null, h("a", { class: "button", href: `/studio/${encodeURIComponent(productionId)}/pages` }, `Script revision ${revision}`));
+  return h("p", null, h("a", { class: "button", href: `/studio/${encodeURIComponent(productionId)}/pages`, "data-primary": true }, `Script revision ${revision}`));
 }
 
 function memoBody(view: StudioProposalView, productionId: string, chosen: string | null, choose: (id: string) => void): Child {
