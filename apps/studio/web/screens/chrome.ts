@@ -1,42 +1,70 @@
+import type { StudioSpendView } from "../api.ts";
 import { h, replaceChildren } from "../dom.ts";
+import { spendBlock } from "./studio.ts";
+
+/** The page the person is on, for `aria-current`. The studio's own link is current on Productions only. */
+export type ChromePlace = "studio" | "passkey" | "keys" | "limits" | null;
 
 export interface ChromeOptions {
-  /** Whether the person is signed in. The sign-out control shows only then. */
-  readonly signedIn: boolean;
-  /** The production the page is in: its title, its id and its tab. */
-  readonly production?: { readonly id: string; readonly title: string; readonly tab: "pages" | "greenlight" };
-  /** Current studio section, for aria-current. */
-  readonly section: "studio" | "account" | null;
-  /** Called when the person chooses Sign out. */
+  /** The email of the signed-in person, or null when signed out. */
+  readonly email: string | null;
+  /** The page the person is on: its link alone carries `aria-current`. */
+  readonly place: ChromePlace;
+  /** The production the page is in: its title, its scope words and its spend. Inside one the bar carries the Phases toggle. */
+  readonly production?: { readonly title: string; readonly scope: string; readonly spend: StudioSpendView };
+  /** Whether the bar carries About. Sign-in carries it on the door's corner instead. */
+  readonly about: boolean;
   readonly onSignOut: () => void;
+  readonly onAbout: () => void;
+  /** Called with the Phases toggle, which opens and closes the rail at narrow widths. */
+  readonly onPhases: (toggle: HTMLButtonElement) => void;
 }
 
-/** Draws the topbar: the wordmark, the place in the studio, the production's tabs, and the account controls. */
+/**
+ * The top bar: the wordmark, the place in the studio (a production's title), inside a production its scope words and
+ * spend and the Phases toggle, then the person's email, the account links, Sign out and About.
+ */
 export function renderChrome(topbar: Element, options: ChromeOptions): void {
   const current = (on: boolean) => (on ? "page" : undefined);
-  const place = h(
-    "nav",
-    { class: "place", "aria-label": "Studio" },
-    h("a", { href: "/studio", "aria-current": current(options.section === "studio") }, "Studio"),
-    options.production === undefined ? null : h("span", { class: "sep", "aria-hidden": "true" }, "/"),
-    options.production === undefined ? null : h("span", { class: "ptitle" }, options.production.title),
-  );
-  const tabs = options.production === undefined
-    ? null
-    : h(
-      "nav",
-      { class: "tabs", "aria-label": "Production" },
-      h("a", { href: `/studio/${encodeURIComponent(options.production.id)}/pages`, "aria-current": current(options.production.tab === "pages") }, "Pages"),
-      h("a", { href: `/studio/${encodeURIComponent(options.production.id)}/greenlight`, "aria-current": current(options.production.tab === "greenlight") }, "Greenlight"),
-    );
-  const account = options.signedIn
+  const signedIn = options.email !== null;
+  const wordmark = h("a", { class: "wordmark", href: signedIn ? "/studio" : "/signin" }, h("img", { src: "/assets/wordmark.svg", alt: "Baklot", width: 97, height: 24 }));
+  const place = signedIn
     ? h(
-      "div",
-      { class: "who" },
-      h("a", { class: "quiet", href: "/account/passkey", "aria-current": current(options.section === "account") }, "Passkey"),
-      h("button", { type: "button", class: "quiet", "data-action": "sign-out" }, "Sign out"),
+      "nav",
+      { class: "rail-links place", "aria-label": "Studio" },
+      h("a", { href: "/studio", "aria-current": current(options.place === "studio") }, "Studio"),
+      options.production === undefined
+        ? null
+        : [h("span", { class: "sep", "aria-hidden": "true" }, "/"), h("span", { class: "rail-text ptitle" }, options.production.title)],
     )
-    : h("div", { class: "who" });
-  replaceChildren(topbar, h("a", { class: "wordmark", href: options.signedIn ? "/studio" : "/signin" }, "Baklot"), place, tabs, account);
-  topbar.querySelector("[data-action='sign-out']")?.addEventListener("click", () => options.onSignOut());
+    : null;
+  // A production's facts stay in view on every page of it: its scope words over what it has spent against its limit.
+  const facts = options.production === undefined
+    ? null
+    : h("div", { class: "facts" }, h("span", { class: "scope" }, options.production.scope), spendBlock(options.production.spend));
+  const phases = options.production === undefined
+    ? null
+    : h("button", { type: "button", class: "quiet phase-toggle", "aria-expanded": "false", "aria-controls": "rail" }, "Phases");
+  const about = options.about ? h("button", { type: "button", class: "quiet" }, "About") : null;
+  const signOut = signedIn ? h("button", { type: "button", class: "quiet", "data-action": "sign-out" }, "Sign out") : null;
+  const who = h(
+    "div",
+    { class: "who" },
+    signedIn ? h("span", { class: "email" }, options.email) : null,
+    signedIn
+      ? h(
+        "nav",
+        { class: "rail-links", "aria-label": "Account" },
+        h("a", { href: "/account/passkey", "aria-current": current(options.place === "passkey") }, "Passkey"),
+        h("a", { href: "/account/keys", "aria-current": current(options.place === "keys") }, "Keys"),
+        h("a", { href: "/account/limits", "aria-current": current(options.place === "limits") }, "Spending limits"),
+      )
+      : null,
+    signOut,
+    about,
+  );
+  replaceChildren(topbar, wordmark, place, facts, phases, who);
+  signOut?.addEventListener("click", () => options.onSignOut());
+  about?.addEventListener("click", () => options.onAbout());
+  if (phases !== null) options.onPhases(phases);
 }

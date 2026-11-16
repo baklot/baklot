@@ -1,17 +1,19 @@
-import { api, ApiError, type SessionView } from "./api.ts";
+import { api, ApiError, useSession, type SessionView, type StudioProductionFrameView } from "./api.ts";
 import { h, replaceChildren } from "./dom.ts";
-import { Router, type RouteContext } from "./router.ts";
-import { renderChrome } from "./screens/chrome.ts";
+import { openAbout } from "./frame/dialogs.ts";
+import { bindPhasesToggle, frameShell } from "./frame/rail.ts";
+import { STUDIO_CLIENT_PATHS } from "./paths.ts";
+import { Router, type RouteContext, type RouteHandler } from "./router.ts";
+import { renderChrome, type ChromePlace } from "./screens/chrome.ts";
 import { agentsScreen } from "./screens/agents.ts";
 import { consentScreen, consentUnavailable } from "./screens/consent.ts";
 import { keysScreen } from "./screens/keys.ts";
 import { limitsScreen } from "./screens/limits.ts";
 import { newProductionScreen } from "./screens/new-production.ts";
-import { greenlightScreen } from "./screens/greenlight.ts";
-import { pagesScreen } from "./screens/pages.ts";
 import { passkeyScreen } from "./screens/passkey.ts";
 import { proposalScreen } from "./screens/proposal.ts";
 import { signInScreen } from "./screens/sign-in.ts";
+import { stageScreen } from "./screens/stage.ts";
 import { studioScreen } from "./screens/studio.ts";
 
 const topbar = requireElement("topbar");
@@ -24,23 +26,24 @@ let session: SessionView | null = null;
 /** False until a session check has been made, or after a change that makes the last check stale. */
 let checked = false;
 
-const router: Router = new Router(
-  [
-    { pattern: "/", handle: () => router.navigate("/studio", { replace: true }) },
-    { pattern: "/signin", handle: renderSignIn },
-    { pattern: "/account/passkey", handle: (context) => guarded(context, (_context, signedIn) => renderPasskey(context, signedIn)) },
-    { pattern: "/account/keys", handle: (context) => guarded(context, (_context, signedIn) => renderKeys(signedIn)) },
-    { pattern: "/account/limits", handle: (context) => guarded(context, (_context, signedIn) => renderLimits(signedIn)) },
-    { pattern: "/account/agents", handle: (context) => guarded(context, (_context, signedIn) => renderAgents(signedIn)) },
-    { pattern: "/connect-agent", handle: (context) => guarded(context, (_context, signedIn) => renderConsent(context, signedIn)) },
-    { pattern: "/studio", handle: (context) => guarded(context, renderStudio) },
-    { pattern: "/studio/new", handle: (context) => guarded(context, renderNew) },
-    { pattern: "/studio/:productionId/pages", handle: (context) => guarded(context, (_context, signedIn) => renderPages(context, signedIn)) },
-    { pattern: "/studio/:productionId/pages/proposals/:proposalId", handle: (context) => guarded(context, (_context, signedIn) => renderProposal(context, signedIn)) },
-    { pattern: "/studio/:productionId/greenlight", handle: (context) => guarded(context, (_context, signedIn) => renderGreenlight(context, signedIn)) },
-  ],
-  renderNotFound,
-);
+/** One handler for each client path of `paths.ts`, so a path the server serves the shell for always has a screen. */
+const HANDLERS: Readonly<Record<(typeof STUDIO_CLIENT_PATHS)[number], RouteHandler>> = {
+  "/": () => router.navigate("/studio", { replace: true }),
+  "/signin": renderSignIn,
+  "/account/passkey": (context) => guarded(context, renderPasskey),
+  "/account/keys": (context) => guarded(context, (_context, signedIn) => renderKeys(signedIn)),
+  "/account/limits": (context) => guarded(context, (_context, signedIn) => renderLimits(signedIn)),
+  "/account/agents": (context) => guarded(context, (_context, signedIn) => renderAgents(signedIn)),
+  "/connect-agent": (context) => guarded(context, renderConsent),
+  "/studio": (context) => guarded(context, renderStudio),
+  "/studio/new": (context) => guarded(context, renderNew),
+  "/studio/:productionId": (context) => guarded(context, openProduction),
+  "/studio/:productionId/:stageId": (context) => guarded(context, (_context, signedIn) => renderStage(context, signedIn)),
+  "/studio/:productionId/pages/proposals/:proposalId": (context) => guarded(context, renderProposal),
+};
+
+// In the order of `paths.ts`: `/studio/new` comes before `/studio/:productionId`.
+const router: Router = new Router(STUDIO_CLIENT_PATHS.map((pattern) => ({ pattern, handle: HANDLERS[pattern] })), renderNotFound);
 
 router.start();
 
@@ -60,6 +63,7 @@ async function currentSession(): Promise<Check> {
     else return "unreachable";
   }
   checked = true;
+  useSession(session);
   return session;
 }
 
@@ -88,6 +92,7 @@ async function failed(error: unknown): Promise<void> {
   if (error instanceof ApiError && error.status === 401) {
     session = null;
     checked = true;
+    useSession(null);
     router.navigate("/signin", { replace: true });
     return;
   }
@@ -95,25 +100,28 @@ async function failed(error: unknown): Promise<void> {
   showMessage("The studio could not be reached. Reload to try again.");
 }
 
-function show(name: string, title: string, nodes: Node[]): void {
+function show(name: string, title: string, nodes: Node[], options: { keepScroll?: boolean } = {}): void {
   replaceChildren(main, ...nodes);
   main.dataset.screen = name;
   main.dataset.ready = "true";
   document.title = `${title} · Baklot`;
-  window.scrollTo(0, 0);
+  if (options.keepScroll !== true) window.scrollTo(0, 0);
 }
 
 function showMessage(text: string): void {
-  drawChrome({ section: null });
-  show("message", "Baklot", [h("p", { class: "empty", role: "alert" }, text)]);
+  drawChrome({ place: null });
+  show("message", "Baklot", [h("section", { class: "glass-pane note-pane" }, h("p", { class: "empty", role: "alert" }, text))]);
 }
 
-function drawChrome(options: { section: "studio" | "account" | null; production?: { id: string; title: string; tab: "pages" | "greenlight" } }): void {
+function drawChrome(options: { place: ChromePlace; frame?: StudioProductionFrameView; about?: boolean }): void {
   renderChrome(topbar, {
-    signedIn: session !== null,
-    section: options.section,
-    ...(options.production === undefined ? {} : { production: options.production }),
+    email: session?.email ?? null,
+    place: options.place,
+    ...(options.frame === undefined ? {} : { production: { title: options.frame.title, scope: options.frame.scope, spend: options.frame.spend } }),
+    about: options.about ?? true,
     onSignOut: () => void signOut(),
+    onAbout: openAbout,
+    onPhases: bindPhasesToggle,
   });
 }
 
@@ -123,6 +131,7 @@ async function signOut(): Promise<void> {
   }
   session = null;
   checked = true;
+  useSession(null);
   router.navigate("/signin", { replace: true });
 }
 
@@ -141,15 +150,16 @@ function continueTo(path: string): void {
   else router.navigate(path, { replace: true });
 }
 
-function pagesPath(productionId: string): string {
-  return `/studio/${encodeURIComponent(productionId)}/pages`;
+function productionPath(productionId: string): string {
+  return `/studio/${encodeURIComponent(productionId)}`;
 }
 
 async function renderSignIn(context: RouteContext): Promise<void> {
   const current = await currentSession();
   const next = nextPath(context);
   if (current !== null && current !== "unreachable") return continueTo(next);
-  drawChrome({ section: null });
+  // The door carries About on its corner, so the bar carries none here.
+  drawChrome({ place: null, about: false });
   show("signin", "Sign in", [
     signInScreen(async () => {
       checked = false;
@@ -157,37 +167,37 @@ async function renderSignIn(context: RouteContext): Promise<void> {
       // An agent's connection request resumes at the server, with no passkey step. Other sign-ins offer the passkey step first.
       if (next.startsWith("/oauth/")) window.location.assign(next);
       else router.navigate(`/account/passkey?next=${encodeURIComponent(next)}`, { replace: true });
-    }),
+    }, openAbout),
   ]);
 }
 
 async function renderPasskey(context: RouteContext, signedIn: SessionView): Promise<void> {
-  drawChrome({ section: "account" });
+  drawChrome({ place: "passkey" });
   show("passkey", "Passkey", [passkeyScreen(signedIn, nextPath(context))]);
 }
 
 async function renderKeys(signedIn: SessionView, notice = ""): Promise<void> {
   const view = await api.keys();
-  drawChrome({ section: "account" });
+  drawChrome({ place: "keys" });
   show("keys", "Keys", [keysScreen(view, signedIn, (message) => void renderKeys(signedIn, message).catch(failed), notice)]);
 }
 
 async function renderLimits(signedIn: SessionView, notice = ""): Promise<void> {
   const view = await api.limits();
-  drawChrome({ section: "account" });
+  drawChrome({ place: "limits" });
   show("limits", "Spending limits", [limitsScreen(view, signedIn, (message) => void renderLimits(signedIn, message).catch(failed), notice)]);
 }
 
 async function renderAgents(signedIn: SessionView, notice = ""): Promise<void> {
   const view = await api.agents();
-  drawChrome({ section: "account" });
+  drawChrome({ place: null });
   show("agents", "Connected agents", [agentsScreen(view, signedIn, (message) => void renderAgents(signedIn, message).catch(failed), notice)]);
 }
 
 /** The consent screen of a connection request, named by its `request` query. A missing or unknown request says so. */
 async function renderConsent(context: RouteContext, signedIn: SessionView): Promise<void> {
   const requestId = context.query.get("request") ?? "";
-  drawChrome({ section: null });
+  drawChrome({ place: null });
   if (requestId === "") {
     show("consent", "Connect an agent", [consentUnavailable(null)]);
     return;
@@ -201,14 +211,14 @@ async function renderConsent(context: RouteContext, signedIn: SessionView): Prom
 }
 
 async function renderStudio(): Promise<void> {
-  const list = await api.home();
-  drawChrome({ section: "studio" });
-  show("studio", "Studio", [studioScreen(list)]);
+  const view = await api.studioHome();
+  drawChrome({ place: "studio" });
+  show("studio", "Productions", [studioScreen(view)]);
 }
 
 async function renderNew(): Promise<void> {
   const view = await api.newView();
-  drawChrome({ section: "studio" });
+  drawChrome({ place: null });
   show("new", "New production", [newProductionScreen(view, createProduction)]);
 }
 
@@ -216,40 +226,87 @@ async function createProduction(title: string, createToken: string): Promise<voi
   const current = await currentSession();
   if (current === null || current === "unreachable") throw new ApiError(401, "unauthenticated", {});
   const created = await api.createProduction(current.csrfToken, title, createToken);
-  router.navigate(pagesPath(created.productionId));
+  router.navigate(productionPath(created.productionId));
 }
 
-async function renderPages(context: RouteContext, signedIn: SessionView): Promise<void> {
+/** A production's own address opens it on the stage that waits. */
+async function openProduction(context: RouteContext): Promise<void> {
   const productionId = context.params.productionId ?? "";
-  const view = await api.pages(productionId);
-  drawChrome({ section: "studio", production: { id: productionId, title: view.title, tab: "pages" } });
-  show("pages", `Pages · ${view.title}`, [pagesScreen(view, signedIn, (proposalId) => router.navigate(`${pagesPath(productionId)}/proposals/${encodeURIComponent(proposalId)}`))]);
+  const frame = await api.productionFrame(productionId);
+  router.navigate(`${productionPath(productionId)}/${encodeURIComponent(frame.waiting)}`, { replace: true });
+}
+
+/**
+ * A stage inside its production's frame: the top bar with the production, the rail, and the stage page in the work column.
+ * A stage id the production does not have is the frame's not-found page, which lists every stage.
+ */
+async function renderStage(context: RouteContext, signedIn: SessionView, notice = "", keepScroll = false): Promise<void> {
+  const productionId = context.params.productionId ?? "";
+  const stageId = context.params.stageId ?? "";
+  const frame = await api.productionFrame(productionId);
+  const known = frame.phases.some((phase) => phase.stages.some((stage) => stage.id === stageId));
+  if (!known) return showStageNotFound(frame);
+  const view = await api.stage(productionId, stageId);
+  const stage = stageScreen(view, signedIn, {
+    reload: (message) => renderStage(context, signedIn, message ?? "", true).catch(failed),
+    go: (path) => router.navigate(path),
+  });
+  const content = notice === "" ? stage : h("div", { class: "frame-content" }, h("p", { class: "frame-notice glass-pane", role: "status" }, notice), stage);
+  drawChrome({ place: null, frame });
+  show(stageId, `${view.stage.label} · ${frame.title}`, [frameShell(frame, stageId, content)], { keepScroll });
+}
+
+function showStageNotFound(frame: StudioProductionFrameView): void {
+  const page = h(
+    "div",
+    { class: "frame-content" },
+    h(
+      "header",
+      { class: "page-head glass-pane" },
+      h("h1", { tabindex: "-1" }, "This page does not exist"),
+      h("p", { class: "stage-purpose" }, "There is no stage at this address. Every stage is listed here."),
+    ),
+    h(
+      "div",
+      { class: "glass-pane page-list" },
+      h(
+        "ul",
+        { class: "route-index" },
+        frame.phases.flatMap((phase) => phase.stages).map((stage) => h("li", null, h("a", { href: `${productionPath(frame.productionId)}/${encodeURIComponent(stage.id)}` }, stage.label))),
+      ),
+    ),
+  );
+  drawChrome({ place: null, frame });
+  show("not-found", "This page does not exist", [frameShell(frame, null, page)]);
 }
 
 async function renderProposal(context: RouteContext, signedIn: SessionView): Promise<void> {
   const productionId = context.params.productionId ?? "";
   const proposalId = context.params.proposalId ?? "";
-  const [pages, view] = await Promise.all([api.pages(productionId), api.proposal(productionId, proposalId)]);
-  drawChrome({ section: "studio", production: { id: productionId, title: pages.title, tab: "pages" } });
-  show("proposal", `Proposal · ${pages.title}`, [
-    proposalScreen(view, productionId, signedIn, (outcome) => {
-      if (outcome === "accepted") router.navigate(pagesPath(productionId));
-      else void renderProposal(context, signedIn).catch(failed);
-    }),
+  const [frame, view] = await Promise.all([api.productionFrame(productionId), api.proposal(productionId, proposalId)]);
+  drawChrome({ place: null, frame });
+  show("proposal", `Proposal · ${frame.title}`, [
+    frameShell(
+      frame,
+      null,
+      proposalScreen(view, productionId, signedIn, (outcome) => {
+        if (outcome === "accepted") router.navigate(`${productionPath(productionId)}/pages`);
+        else void renderProposal(context, signedIn).catch(failed);
+      }),
+    ),
   ]);
 }
 
-/** Screen 11, the greenlight of a production. The screen is read again after a decision is recorded. */
-async function renderGreenlight(context: RouteContext, signedIn: SessionView): Promise<void> {
-  const productionId = context.params.productionId ?? "";
-  const view = await api.greenlight(productionId);
-  drawChrome({ section: "studio", production: { id: productionId, title: view.title, tab: "greenlight" } });
-  show("greenlight", `Greenlight · ${view.title}`, [greenlightScreen(view, signedIn, () => void renderGreenlight(context, signedIn).catch(failed))]);
-}
-
-function renderNotFound(): void {
-  drawChrome({ section: null });
+/** An address the studio has no page for. The bar is drawn for the session the person has, signed in or not. */
+async function renderNotFound(): Promise<void> {
+  await currentSession();
+  drawChrome({ place: null });
   show("not-found", "Not found", [
-    h("section", { class: "panel", "aria-labelledby": "not-found-title" }, h("h1", { id: "not-found-title" }, "Not found"), h("p", null, h("a", { class: "button", href: "/studio" }, "Back to the studio"))),
+    h(
+      "section",
+      { class: "panel glass-page", "aria-labelledby": "not-found-title" },
+      h("h1", { id: "not-found-title" }, "Not found"),
+      h("p", null, h("a", { class: "button", href: "/studio" }, "Back to the studio")),
+    ),
   ]);
 }

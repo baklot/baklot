@@ -1,63 +1,72 @@
-import type { StudioGateView, StudioHomeItem, StudioHomeList } from "../../../../packages/pipeline/src/hosted/studio/views.ts";
-import { drawnStatus, stamp } from "./parts.ts";
+import frame from "../../../../contracts/studio/stage-frame.json";
+import type { StudioHomeView, StudioSpendView } from "../api.ts";
 import { h } from "../dom.ts";
 
-/** Screen 5, the studio home: each production as a strip with its script, plan, gates and greenlight. */
-export function studioScreen(list: StudioHomeList): HTMLElement {
+const SVG_NS = "http://www.w3.org/2000/svg";
+/** The word for each form, from the registry's frame (the same map the server's scope words use). */
+const FORM_WORDS: Readonly<Record<string, string>> = frame.formWords;
+
+/** Productions: each production as one row to the stage that waits, with its form, its scope words and its spend. */
+export function studioScreen(view: StudioHomeView): HTMLElement {
   const head = h(
-    "div",
-    { class: "board-head" },
-    h("h1", null, "Studio"),
-    h("a", { class: "button primary", href: "/studio/new", "data-primary": true }, "New production"),
+    "header",
+    { class: "studio-head glass-pane" },
+    h(
+      "div",
+      null,
+      h("h1", { tabindex: "-1" }, "Productions"),
+      h("p", { class: "lead" }, "Films, episodes, commercials and podcasts, each through the same 44 stages."),
+    ),
+    h("a", { class: "button lit", href: "/studio/new", "data-primary": true }, "New production"),
   );
-  if (list.items.length === 0) return h("div", { class: "studio" }, head, h("p", { class: "empty" }, "No studio productions yet."));
+  if (view.items.length === 0) {
+    return h("div", { class: "studio" }, head, h("section", { class: "board glass-pane is-empty", "aria-label": "Productions" }, h("p", { class: "empty" }, "No studio productions yet.")));
+  }
   return h(
     "div",
     { class: "studio" },
     head,
     h(
-      "div",
-      { class: "strip-head", "aria-hidden": "true" },
-      h("span"),
-      h("span", null, "Production"),
-      h("span", null, "Script"),
-      h("span", null, "Plan"),
-      h("span", null, "Plan gate"),
-      h("span", null, "Board gate"),
-      h("span", null, "Greenlight"),
-    ),
-    h("ol", { class: "strips" }, list.items.map(strip)),
-  );
-}
-
-function strip(item: StudioHomeItem): HTMLElement {
-  return h(
-    "li",
-    { class: "strip", "data-status": drawnStatus(item.planGate.status) },
-    h("span", { class: "tab", "aria-hidden": "true" }),
-    h(
-      "div",
-      { class: "prod" },
-      h("h2", null, h("a", { href: `/studio/${encodeURIComponent(item.productionId)}/pages` }, item.title)),
-      h("p", { class: "pid" }, item.productionId),
-    ),
-    h(
-      "dl",
-      { class: "fields" },
-      field("Script", `revision ${item.scriptRevision}`),
-      field("Plan", item.planRevision === null ? "none yet" : `revision ${item.planRevision}`),
-      field("Plan gate", planGateCell(item.planGate)),
-      field("Board gate", stamp(item.boardGate.status)),
-      field("Greenlight", stamp(item.greenlight.status)),
+      "section",
+      { class: "project-list glass-pane", "aria-label": "Productions" },
+      view.items.map((item) => {
+        const row = h(
+          "a",
+          { class: "project-row", href: `/studio/${encodeURIComponent(item.productionId)}/${encodeURIComponent(item.waiting.id)}` },
+          h("div", { class: "project-thumb viewer form-tile" }, h("span", null, item.form === null ? "" : (FORM_WORDS[item.form] ?? item.form))),
+          h("div", null, h("h2", null, item.title), h("p", { class: "project-form" }, item.scope), spendBlock(item.spend)),
+          h("p", { class: "project-stage" }, h("span", null, item.waiting.label), h("span", { class: "stamp", "data-status": item.waiting.stamp }, item.waiting.word)),
+        );
+        // A row is one link, so the way to set a limit sits just under it.
+        return item.spend.budgetMicros === null || item.spend.budgetMicros === 0
+          ? [row, h("p", { class: "row-limits" }, h("a", { href: "/account/limits" }, "Spending limits"))]
+          : row;
+      }),
     ),
   );
 }
 
-/** The plan gate's stamp, and beside it the agent row's line (screen 5 with the agent row). */
-function planGateCell(gate: StudioGateView): HTMLElement {
-  return h("span", { class: "plan-gate-cell" }, stamp(gate.status), gate.agent === null ? null : h("span", { class: "agent-note", "data-agent-state": gate.agent.state }, gate.agent.text));
+/**
+ * What a production has spent against its limit: the server's line as it is, and under it, when a limit is set, a thin
+ * meter of spent (solid) then reserved (outline) against the limit. The words say both; the meter is not read aloud.
+ */
+export function spendBlock(spend: StudioSpendView): HTMLElement {
+  const limit = spend.budgetMicros;
+  return h("div", { class: "spend" }, h("p", { class: "spend-line" }, spend.line), limit === null || limit === 0 ? null : meter(spend.spentMicros, spend.reservedMicros, limit));
 }
 
-function field(term: string, value: Node | string): HTMLElement {
-  return h("div", null, h("dt", null, term), h("dd", null, value));
+function meter(spentMicros: number, reservedMicros: number, limit: number): SVGSVGElement {
+  const spent = Math.min(100, (100 * spentMicros) / limit);
+  const reserved = Math.min(100 - spent, (100 * reservedMicros) / limit);
+  const root = document.createElementNS(SVG_NS, "svg");
+  for (const [name, value] of Object.entries({ class: "spend-meter", viewBox: "0 0 100 4", preserveAspectRatio: "none", "aria-hidden": "true", focusable: "false" })) root.setAttribute(name, value);
+  const bar = (cls: string, x: number, width: number) => {
+    const rect = document.createElementNS(SVG_NS, "rect");
+    for (const [name, value] of Object.entries({ class: cls, x: x.toFixed(2), width: width.toFixed(2), height: "4" })) rect.setAttribute(name, value);
+    root.appendChild(rect);
+  };
+  bar("spend-track", 0, 100);
+  if (spent > 0) bar("spend-spent", 0, spent);
+  if (reserved > 0) bar("spend-reserved", spent, reserved);
+  return root;
 }

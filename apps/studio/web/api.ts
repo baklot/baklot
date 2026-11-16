@@ -1,8 +1,17 @@
-import type { StudioAgentsView, StudioGreenlightScreen, StudioHomeList, StudioKeysView, StudioLimitsView, StudioNewView, StudioPagesView, StudioProposalView } from "../../../packages/pipeline/src/hosted/studio/views.ts";
+import type { StudioAgentsView, StudioKeysView, StudioLimitsView, StudioNewView, StudioProposalView } from "../../../packages/pipeline/src/hosted/studio/views.ts";
+import type { StudioHomeView, StudioNoteAnchor, StudioProductionFrameView, StudioStageView } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
+
+/** The stage views, as the server's types (type-only: no server code reaches the client). */
+export type {
+  StageId, StageLink, StageStamp, StudioBlock, StudioBoard, StudioHomeView, StudioLineLink, StudioMadeBy, StudioMediaRef, StudioNoteAnchor,
+  StudioPlayerSource, StudioProductionFrameView, StudioSpendView, StudioStageCall, StudioStageChange, StudioStageCost, StudioStageFile,
+  StudioStageMade, StudioStageMeasurement, StudioStageNote, StudioStageRead, StudioStageStatus, StudioStageVersion, StudioStageView,
+} from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
 
 /** The session the server reports to the page. `csrfToken` is the value of the x-csrf-token header on every write (L69). */
 export interface SessionView {
   readonly accountId: string;
+  readonly email: string;
   readonly fresh: boolean;
   readonly csrfToken: string;
 }
@@ -53,11 +62,6 @@ export interface ConsentReply {
   readonly redirect: string;
 }
 
-/** The body the prepare request posts: the view digest the person saw, and the decision (approve by default; a reject carries its reason). */
-export interface GreenlightPrepare {
-  readonly viewDigest: string;
-  readonly decision?: { readonly value: "approve" | "reject"; readonly reason?: string };
-}
 
 /**
  * The keys, limits and agents views the server computes. They sit under /api/studio: the same paths as the screens (section 7)
@@ -72,10 +76,21 @@ export const api = {
   session: () => getJson<SessionView>("/auth/session"),
   requestCode: (email: string) => postJson<{ status: string }>("/auth/code", { email }),
   verifyCode: (email: string, code: string) => postJson<{ status: string; accountId: string }>("/auth/verify", { email, code }),
-  signOut: (csrfToken: string) => postJson<{ status: string }>("/auth/sign-out", {}, csrfToken),
+  studioHome: () => getJson<StudioHomeView>(withZone("/api/studio/home")),
+  productionFrame: (productionId: string) => getJson<StudioProductionFrameView>(withZone(productionPath(productionId))),
+  stage: (productionId: string, stageId: string) => getJson<StudioStageView>(withZone(stagePath(productionId, stageId))),
+  pinStageNote: (productionId: string, stageId: string, input: { viewDigest: string; body: string; anchor?: StudioNoteAnchor }) =>
+    postJson<{ noteId: string }>(`${stagePath(productionId, stageId)}/notes`, { ...input, tz: timeZone() }, sessionToken),
+  withdrawStageNote: (productionId: string, stageId: string, noteId: string) =>
+    postJson<{ noteId: string }>(`${stagePath(productionId, stageId)}/notes/${encodeURIComponent(noteId)}/withdraw`, {}, sessionToken),
+  stageCall: (productionId: string, stageId: string, input: { viewDigest: string; call: "accept" | "send_back" }) =>
+    postJson<{ callId: string }>(`${stagePath(productionId, stageId)}/calls`, { ...input, tz: timeZone() }, sessionToken),
+  prepareStageDecision: (productionId: string, stageId: string, input: { viewDigest: string; call: "accept" | "send_back" }) =>
+    postJson<{ challengeId: string; webAuthnChallenge: string }>(`${stagePath(productionId, stageId)}/calls/prepare`, { ...input, tz: timeZone() }, sessionToken),
+  recordStageDecision: (productionId: string, stageId: string, input: { challengeId: string; response: unknown }) =>
+    postJson<{ callId: null; decisionIds: readonly string[] }>(`${stagePath(productionId, stageId)}/calls/record`, input, sessionToken),
   passkeyOptions: (csrfToken: string) => postJson<{ challengeId: string; options: Readonly<Record<string, unknown>> }>("/account/passkeys/options", {}, csrfToken),
   passkeyVerify: (csrfToken: string, challengeId: string, response: unknown) => postJson<{ credentialId: string; createdAt: string }>("/account/passkeys/verify", { challengeId, response }, csrfToken),
-  home: () => getJson<StudioHomeList>("/api/studio/home"),
   newView: () => getJson<StudioNewView>("/api/studio/new"),
   createProduction: (csrfToken: string, title: string, createToken: string) => postJson<{ productionId: string }>("/api/studio/productions", { title, createToken }, csrfToken),
   pages: (productionId: string) => getJson<StudioPagesView>(`/api/studio/productions/${encodeURIComponent(productionId)}/pages`),
@@ -98,19 +113,38 @@ export const api = {
   decideConsent: (csrfToken: string, requestId: string, decision: "allow" | "deny") => postJson<ConsentReply>(consentPath(requestId), { decision }, csrfToken),
   agents: () => getJson<StudioAgentsView>(AGENTS_PATH),
   revokeAgent: (csrfToken: string, path: string) => postJson<{ status: string }>(path, {}, csrfToken),
-  greenlight: (productionId: string) => getJson<StudioGreenlightScreen>(greenlightPath(productionId)),
-  greenlightPrepare: (csrfToken: string, productionId: string, body: GreenlightPrepare) =>
-    postJson<{ challengeId: string; webAuthnChallenge: string }>(`${greenlightPath(productionId)}/prepare`, body, csrfToken),
-  greenlightRecord: (csrfToken: string, productionId: string, body: { readonly challengeId: string; readonly response: unknown }) =>
-    postJson<{ decisionIds: readonly string[] }>(`${greenlightPath(productionId)}/record`, body, csrfToken),
 };
 
-function proposalPath(productionId: string, proposalId: string): string {
-  return `/api/studio/productions/${encodeURIComponent(productionId)}/proposals/${encodeURIComponent(proposalId)}`;
+/**
+ * The CSRF token of the session the page last read. The stage calls take no token argument: the page sets it when it reads
+ * the session (`useSession`), and a write without one is refused by the server as any unsigned write is.
+ */
+let sessionToken: string | undefined;
+
+/** Records the session the page holds, so the stage calls carry its CSRF token. Null on sign-out. */
+export function useSession(session: SessionView | null): void {
+  sessionToken = session?.csrfToken;
 }
 
-function greenlightPath(productionId: string): string {
-  return `/api/studio/productions/${encodeURIComponent(productionId)}/greenlight`;
+/** The person's IANA time zone, which the server uses only for the day and month in lines. */
+function timeZone(): string {
+  return Intl.DateTimeFormat().resolvedOptions().timeZone;
+}
+
+function withZone(path: string): string {
+  return `${path}?tz=${encodeURIComponent(timeZone())}`;
+}
+
+function productionPath(productionId: string): string {
+  return `/api/studio/productions/${encodeURIComponent(productionId)}`;
+}
+
+function stagePath(productionId: string, stageId: string): string {
+  return `${productionPath(productionId)}/stages/${encodeURIComponent(stageId)}`;
+}
+
+function proposalPath(productionId: string, proposalId: string): string {
+  return `${productionPath(productionId)}/proposals/${encodeURIComponent(proposalId)}`;
 }
 
 function consentPath(requestId: string): string {
