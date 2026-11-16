@@ -240,7 +240,7 @@ async function sendVideo(handle: VideoHandle, context: StudioSendContext, option
         ...(options.atlas?.baseUrl === undefined ? {} : { baseUrl: options.atlas.baseUrl }),
         ...(options.atlas?.fetch === undefined ? {} : { fetchFn: options.atlas.fetch }),
       });
-      return submitted(() => generator.submitPrepared(handle.prepared));
+      return submitted(() => generator.submitPrepared(handle.prepared, context.operation.id));
     }
     case "oxen": {
       const oxen = options.oxen;

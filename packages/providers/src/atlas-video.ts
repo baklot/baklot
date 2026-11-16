@@ -149,7 +149,7 @@ export class AtlasVideoGenerator {
         return Object.freeze({ endpointId: "atlas.video", url: `${this.baseUrl}/api/v1/model/generateVideo`, method: "POST", body: JSON.stringify(input), model, maxCostCents: null });
     }
 
-    async submitPrepared(request: PreparedProviderRequest): Promise<Submission> {
+    async submitPrepared(request: PreparedProviderRequest, idempotencyKey?: string): Promise<Submission> {
         if (!this.client) throw new AtlasError(401, "ATLAS_CREDENTIAL_MISSING", "Atlas preparation-only mode cannot dispatch");
         if (this.hosted && !this.downloadMedia) throw new AtlasError(500, "MEDIA_BROKER_REQUIRED", "Hosted Atlas video requires a safe media broker");
         const prepared = Object.freeze({ ...request });
@@ -164,7 +164,7 @@ export class AtlasVideoGenerator {
             throw new AtlasError(400, "INVALID_TRANSPORT", "Atlas video request body does not match the selected model");
         }
         const dispatch = async (): Promise<{ value: Submission; acknowledgement: { providerJobId: string } }> => {
-            const result = await this.client!.submit(prepared.url, prepared.body, { endpointId: "atlas.video" });
+            const result = await this.client!.submit(prepared.url, prepared.body, { endpointId: "atlas.video", idempotencyKey });
             const providerJobId = result.predictionId;
             if (!/^[A-Za-z0-9_-]+$/.test(providerJobId)) throw new AtlasError(502, "INVALID_PREDICTION_ID", "Atlas returned an invalid prediction ID");
             return { value: { providerJobId, maxCents: null }, acknowledgement: { providerJobId } };

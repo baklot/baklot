@@ -238,13 +238,13 @@ export class AtlasImageGenerator implements ImageGenerator {
    * because the quote was taken at admission. The hosted authorization pins the admitted URL and body digest. A 4xx answer
    * refuses the request and creates no prediction. Any other failure may have created one, so it throws and stays unknown.
    */
-  async submitPrepared(prepared: PreparedAtlasImageRequest, call: AtlasHostedKey): Promise<AtlasSubmitOutcome> {
+  async submitPrepared(prepared: PreparedAtlasImageRequest, call: AtlasHostedKey, idempotencyKey?: string): Promise<AtlasSubmitOutcome> {
     assertHostedKey(call.apiKey);
     assertPreparedTransport(prepared);
     const res = await paidFetch(
       ATLAS_IMAGE_ENDPOINT,
       prepared.url,
-      { method: prepared.method, headers: atlasHeaders(call.apiKey, true), body: prepared.body },
+      { method: prepared.method, headers: { ...atlasHeaders(call.apiKey, true), ...(idempotencyKey ? { "Idempotency-Key": idempotencyKey } : {}) }, body: prepared.body },
       this.fetchFn,
     );
     const responseBytes = new Uint8Array(await res.arrayBuffer());
