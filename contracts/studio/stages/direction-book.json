@@ -26,7 +26,27 @@
   "readers": [
     "art-director"
   ],
-  "change": null,
+  "change": {
+    "artifactType": "direction-book",
+    "editablePaths": [
+      "/look",
+      "/gradeIntent",
+      "/cameraLanguage/*",
+      "/cameraLanguage/-",
+      "/shotTypes/*",
+      "/shotTypes/-",
+      "/rules/*",
+      "/rules/-",
+      "/shotDefaults/*",
+      "/shotDefaults/-"
+    ],
+    "maxOperations": 8,
+    "maxChangedBytes": 2000,
+    "context": [
+      "directions",
+      "canon"
+    ]
+  },
   "flow": {
     "waitsForLock": false,
     "gate": null,

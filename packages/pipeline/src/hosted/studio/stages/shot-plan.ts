@@ -3,9 +3,13 @@ import { validateScript } from "../../../../../core/src/studio/documents/script.
 import { validateShotContract } from "../../../../../core/src/studio/documents/shot-contract.ts";
 import { StateValueIntegrityError } from "../../state-values.ts";
 import { readStudioArtifact } from "../artifact-store.ts";
+import { readStudioCommission } from "../change-scope.ts";
 import type { StudioStageModule } from "./generic.ts";
 
 export const stage: StudioStageModule = {
+ async makerAvailability({ rt, address }) {
+  return (await readStudioCommission(rt.db, address))?.medium === "audio" ? "not_built" : null;
+ },
  async made({ rt, address, artifacts, madeBy }) {
   if (artifacts.length === 0 || madeBy === null) return { kind: "nothing" };
   const [scriptArtifact, constraintsArtifact] = await Promise.all([

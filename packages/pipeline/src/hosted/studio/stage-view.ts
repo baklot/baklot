@@ -1,6 +1,7 @@
 import { STUDIO_AGENT_ROLES } from "../../../../core/src/studio/agent-roles.ts";
 import { statusReasonCodeSchema, type CreativeStation, type Principal, type StatusReasonCode, type WorkflowStatus } from "../../../../core/src/studio/common.ts";
 import { validateBrief, type Brief } from "../../../../core/src/studio/documents/brief.ts";
+import { validateShotContract } from "../../../../core/src/studio/documents/shot-contract.ts";
 import type { StudioStageDefinition } from "../../../../core/src/studio/stage.ts";
 import { validateStudioPointer, validateStudioRevision, type StudioPointer, type StudioRevision } from "../../../../core/src/studio/revision.ts";
 import { STUDIO_INSTRUMENTS } from "./instruments/index.ts";
@@ -136,11 +137,11 @@ export type StudioBlock =
   | { readonly type: "quote"; readonly text: string }
   | { readonly type: "points"; readonly items: readonly (readonly [string, string])[] }
   | { readonly type: "table"; readonly head: readonly string[]; readonly rows: readonly (readonly string[])[] }
-  | { readonly type: "page"; readonly note: string; readonly scenes: readonly { readonly id: string; readonly heading: string; readonly purpose: string; readonly lines: readonly { readonly id: string; readonly beatId: string; readonly text: string; readonly hold: { readonly frames: number; readonly intent: string } | null }[] }[] }
+  | { readonly type: "page"; readonly note: string; readonly scenes: readonly { readonly id: string; readonly heading: string; readonly purpose: string; readonly lines: readonly { readonly id: string; readonly beatId: string; readonly text: string; readonly hold: { readonly frames: number; readonly intent: string; readonly line: string } | null }[] }[] }
   | { readonly type: "shots"; readonly rows: readonly { readonly shot: string; readonly scene: string; readonly line: string; readonly seconds: string; readonly shows: string }[] }
   | { readonly type: "beats"; readonly beats: readonly { readonly id: string; readonly order: number; readonly purpose: string; readonly line: string | null }[] }
   | { readonly type: "sketch"; readonly shotId: string; readonly media: StudioMediaRef; readonly caption: string }
-  | { readonly type: "source"; readonly entries: readonly { readonly id: string; readonly claim: string; readonly supportingPassage: string; readonly useLimit: string; readonly published: string | null }[] }
+  | { readonly type: "source"; readonly entries: readonly { readonly id: string | null; readonly claim: string; readonly supportingPassage: string | null; readonly useLimit: string | null; readonly published: string | null; readonly note: string | null }[] }
   | { readonly type: "archive"; readonly rows: readonly { readonly what: string; readonly version: number; readonly date: string | null; readonly digest: string; readonly record: string }[] }
   | { readonly type: "release"; readonly gates: readonly (StageLink & { readonly stamp: StageStamp; readonly word: string })[] }
   | { readonly type: "board"; readonly board: StudioBoard };
@@ -701,11 +702,30 @@ async function noteViews(db: StateDatabase, person: StudioPerson, reads: StudioR
 }
 
 async function changeOf(rt: StudioRuntime, address: StudioAddress, stage: StageProjection): Promise<StudioStageChange | null> {
+  const scope = stage.definition.change;
+  if (scope === null) return null;
   const primary = stage.definition.artifacts.primary;
-  const revision = stage.binding?.artifacts.find((item) => item.artifactId === primary);
-  if (stage.definition.change === null || primary === null || revision === undefined) return null;
-  const target = { artifactId: primary, baseRevision: revision.revision, label: stage.definition.label };
-  const targets = [target];
+  let targets: StudioStageChange["targets"];
+  if (primary !== null) {
+    const revision = stage.binding?.artifacts.find((item) => item.artifactId === primary);
+    if (revision === undefined) return null;
+    targets = [{ artifactId: primary, baseRevision: revision.revision, label: stage.definition.label }];
+  } else if (stage.definition.id === "shot-plan") {
+    const artifacts = (stage.artifacts ?? []).filter((item) => item.revision.type === scope.artifactType);
+    const shots = artifacts.map((item) => {
+      const shot = validateShotContract(item.content);
+      if (!shot.valid) throw new StateValueIntegrityError("a shot contract does not match its document schema");
+      return { item, shot: shot.value };
+    }).sort((a, b) => a.shot.ordinal - b.shot.ordinal || a.shot.id.localeCompare(b.shot.id));
+    targets = shots.map(({ item, shot }) => ({
+      artifactId: item.revision.artifactId, baseRevision: item.revision.revision,
+      label: `${shot.id}: ${shot.subjectAction ?? shot.narrativePurpose}`,
+    }));
+  } else {
+    return null;
+  }
+  const target = targets[0];
+  if (target === undefined) return null;
   if (rt.interpreter === null) return { target, targets, available: false, hold: STUDIO_COPY.changeUnavailable, holdLinks: [], link: null };
   const availability = await studioInterpretationAvailability(rt.db, address, stage.definition.id);
   if (availability.status === "available") return { target, targets, available: true, hold: null, holdLinks: [], link: null };
@@ -1011,16 +1031,23 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
   ]);
   const spend = projection.spend;
   let call = initialCall;
-  if (call.kind === "waiting" && call.line === "" && selected.status.word === "Not started") {
-    const availability = await makerAvailability(rt, address, selected.definition);
-    if (availability === "ready") call = { ...call, line: "This stage is being made." };
-    else if (availability === "not_built") call = { ...call, line: "The studio cannot make this stage yet." };
-    else if (availability === "needs_executor" && selected.definition.maker.kind === "agent") {
-      const role = STUDIO_AGENT_ROLES[selected.definition.maker.role].label.toLowerCase();
-      call = {
-        ...call, line: `This stage is made by the ${role}. Save a model key or connect an assistant to have it made.`,
-        links: [{ text: "model key", path: "/account/keys" }, { text: "connect an assistant", path: "/account/agents" }]
-      };
+  if (call.kind === "waiting" && selected.status.word === "Not started") {
+    const hook = STUDIO_STAGE_MODULES[stageId].makerAvailability;
+    const override = hook === undefined ? null : await hook({
+      rt, address, person, reads: options.reads,
+      definition: selected.definition, artifacts, primary, madeBy: await madeBy,
+    });
+    const availability = override ?? (call.line === "" ? await makerAvailability(rt, address, selected.definition) : null);
+    if (call.line === "" || override === "not_built") {
+      if (availability === "ready") call = { ...call, line: "This stage is being made." };
+      else if (availability === "not_built") call = { ...call, line: "The studio cannot make this stage yet." };
+      else if (availability === "needs_executor" && selected.definition.maker.kind === "agent") {
+        const role = STUDIO_AGENT_ROLES[selected.definition.maker.role].label.toLowerCase();
+        call = {
+          ...call, line: `This stage is made by the ${role}. Save a model key or connect an assistant to have it made.`,
+          links: [{ text: "model key", path: "/account/keys" }, { text: "connect an assistant", path: "/account/agents" }]
+        };
+      }
     }
   }
   const phaseIndex = projection.registry.frame.phases.findIndex((phase) => phase.stages.includes(stageId));
