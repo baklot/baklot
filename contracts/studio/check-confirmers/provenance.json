@@ -108,6 +108,6 @@
     }
   },
   "external": [
-    "manifests/studio-controls/confirmers.json"
+    "manifests/studio-checks/confirmers.json"
   ]
 }

@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { renderGateRelease, repoInput } from "../../../../scripts/studio/gate-release.ts";
 import { STUDIO_MEDIA_CONTROLS_SCHEMA_SHA256, mediaControlsSchema, validateStudioMediaControls } from "../../src/studio/media-controls.ts";
 import { STUDIO_CHECK_CONFIRMATION_SCHEMA_SHA256, hasStudioReleaseOrderedChecks, validateStudioCheckConfirmation } from "../../src/studio/check-confirmation.ts";
 import { STUDIO_CHECK_CONFIRMERS_SCHEMA_SHA256, isStudioCheckConfirmer, validateStudioCheckConfirmers } from "../../src/studio/check-confirmers.ts";
@@ -15,7 +16,7 @@ runMirrorAgreement(confirmersSchema, zodMirror(validateStudioCheckConfirmers), S
 
 const media = mediaControlsSchema.parse(readJson("contracts/studio/media-controls/valid-measurement.json"));
 const confirmation = readJson("contracts/studio/check-confirmation/valid-measurement.json");
-const confirmers = readJson("manifests/studio-controls/confirmers.json");
+const confirmers = readJson("manifests/studio-checks/confirmers.json");
 
 function mutate(value: unknown, path: readonly (string | number)[], change: { set: unknown } | { remove: true }): unknown {
   const result: unknown = structuredClone(value);
@@ -162,6 +163,18 @@ describe("confirmer authorization data", () => {
     for (const value of [null, undefined, {}, { schemaVersion: 1 }, { schemaVersion: 1, confirmers: [] }, { schemaVersion: 1, confirmers: ["jason@waldrip.net"], everyone: true }, { schemaVersion: 1, confirmers: ["Jason@waldrip.net"] }]) {
       expect(isStudioCheckConfirmer(value, "jason@waldrip.net")).toBe(false);
       expect(isStudioCheckConfirmer(value, "other@example.com")).toBe(false);
+    }
+  });
+  test("the gate release does not depend on the confirmer list in either location", () => {
+    const input = repoInput();
+    const expected = renderGateRelease(input);
+    const paths = ["manifests/studio-controls/confirmers.json", "manifests/studio-checks/confirmers.json"];
+    expect(input.controls.some((control) => paths.includes(control.file))).toBe(false);
+    for (const file of paths) {
+      for (const list of [confirmers, { schemaVersion: 1, confirmers: [] }]) {
+        const bytes = new TextEncoder().encode(JSON.stringify(list));
+        expect(renderGateRelease({ ...input, controls: [...input.controls, { file, bytes }] })).toBe(expected);
+      }
     }
   });
 });
