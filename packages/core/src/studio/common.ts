@@ -2,7 +2,7 @@ import { z } from "zod";
 import { validateWithZod, type StudioValidationResult } from "./validation.ts";
 
 /** The sha256 of contracts/studio/common.schema.json. The mirror agreement test checks this pin. */
-export const STUDIO_COMMON_SCHEMA_SHA256 = "3113de02e1f7a885dea0182a902d2e939add36df3c9837c6c89005c344d8055d";
+export const STUDIO_COMMON_SCHEMA_SHA256 = "e18d322d56e345fc81a4fd1af0f5f4704dbeaacf6da3d8f12edef166d0a7d171";
 
 /** Every JSON Schema maximum in this file is Number.MAX_SAFE_INTEGER. */
 const MAX_SAFE = Number.MAX_SAFE_INTEGER;
@@ -82,6 +82,8 @@ const agentPrincipalSchema = z
   .strict();
 const systemPrincipalSchema = z.object({ kind: z.literal("system"), component: nonEmptyStringSchema }).strict();
 export const principalSchema = z.discriminatedUnion("kind", [personPrincipalSchema, agentPrincipalSchema, systemPrincipalSchema]);
+const timelineLabelSchema = z.string().min(1).refine((label) => [...label].length <= 200, "must be at most 200 characters");
+
 export const anchorSchema = z.discriminatedUnion("kind", [
   z
     .object({
@@ -107,6 +109,7 @@ export const anchorSchema = z.discriminatedUnion("kind", [
       y: z.number().min(0).max(1),
       width: z.number().gt(0).max(1),
       height: z.number().gt(0).max(1),
+      artifact: artifactRefSchema.optional(),
     })
     .strict(),
   z
@@ -125,7 +128,30 @@ export const anchorSchema = z.discriminatedUnion("kind", [
       digest: digestSchema,
     })
     .strict(),
-]);
+  z
+    .object({
+      kind: z.literal("timeline"),
+      start: nonNegativeIntegerSchema,
+      duration: z.number().int().min(1).max(216000),
+      rate: z.number().int().min(1).max(120),
+      track: localIdSchema.nullable(),
+      trackLabel: timelineLabelSchema.nullable(),
+      item: localIdSchema.nullable(),
+      itemLabel: timelineLabelSchema.nullable(),
+    })
+    .strict(),
+]).superRefine((anchor, ctx) => {
+  if (anchor.kind !== "timeline") return;
+  if (anchor.item !== null && anchor.track === null) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["item"], message: "an item requires a track" });
+  }
+  if ((anchor.track === null) !== (anchor.trackLabel === null)) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["trackLabel"], message: "a track and its label must be present together" });
+  }
+  if ((anchor.item === null) !== (anchor.itemLabel === null)) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["itemLabel"], message: "an item and its label must be present together" });
+  }
+});
 
 export const canonKeySchema = nonEmptyStringSchema;
 export const canonRefSchema = z.object({ key: canonKeySchema, digest: digestSchema }).strict();
