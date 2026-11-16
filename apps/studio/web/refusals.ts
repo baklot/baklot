@@ -145,3 +145,21 @@ export function stageRefusal(error: unknown): string {
   }
   return passkeyRefusal(error);
 }
+
+/** Words for a refused recording upload. */
+export function recordingRefusal(error: unknown): string {
+  if (error instanceof ApiError) {
+    switch (error.code) {
+      case "not_audio": return "This production has no recordings: it is not sound only.";
+      case "not_started": return "Recordings are added once the listening review is approved.";
+      case "consent_missing":
+      case "consent_withdrawn":
+        if (typeof error.body["line"] === "string" && error.body["line"] !== "") return error.body["line"];
+        break;
+      case "digest_mismatch": return "The file changed on the way. Send it again.";
+      case "too_large": return "A recording can be at most 256 MB.";
+      case "not_audio_file": return "The studio reads WAV, MP3, M4A and FLAC recordings.";
+    }
+  }
+  return UNREACHABLE;
+}
