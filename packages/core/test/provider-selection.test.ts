@@ -570,6 +570,27 @@ describe("provider selection", () => {
     expect(result.fallbackEnabled).toBe(false);
   });
 
+  it("accepts exact provider API identities while refusing document-sourced and different ids", () => {
+    const document = { provider: "gamma", model: "document" };
+    const other = { provider: "delta", model: "different" };
+    const refs = [ALPHA, BETA, document, other];
+    const providerIdentity = { value: { id: "shared-model", name: "Shared model" }, source: { kind: "provider_api" as const, observedAt: "2026-11-01" } };
+    const result = selectionOf(selectProvider(input({
+      candidates: refs,
+      rule: { mode: "pinned", permitted: refs, pin: { identity: "shared-model" }, fallback: false, estimates: false },
+      catalog: catalog([
+        sameIdentityEntry(ALPHA),
+        { ...entryFor(BETA), identity: providerIdentity },
+        { ...entryFor(document), identity: { ...providerIdentity, source: { ...providerIdentity.source, kind: "provider_document" } } },
+        { ...entryFor(other), identity: { ...providerIdentity, value: { ...providerIdentity.value, id: "shared-model-extra" } } },
+      ]),
+      credentials: refs.map(({ provider }) => ({ provider, state: "active" as const })),
+      quotes: [quote(ALPHA, 50), quote(BETA, 20), quote(document, 1), quote(other, 2)],
+    })));
+    expect(result.chosen).toEqual({ ...BETA, quote: quote(BETA, 20) });
+    expect(result.considered.map((row) => row.provider)).toEqual(["alpha", "beta"]);
+  });
+
   it("identity pins exclude incapable providers before comparing quotes", () => {
     const result = selectProvider(input({
       rule: { mode: "pinned", permitted: CANDIDATES, pin: { identity: "shared-model" }, fallback: false, estimates: false },

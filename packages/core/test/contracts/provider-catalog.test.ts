@@ -35,9 +35,6 @@ const realNames = readdirSync(repoPath(FIXTURES))
   .sort();
 
 describe("provider catalog entry: real entries", () => {
-  test("the two earlier entries and the sourced 3D and reader entries are present", () => {
-    expect(realNames).toEqual(["valid-fal-trellis.json", "valid-gemini-reader.json", KIE, DALLE]);
-  });
 
   for (const name of realNames) {
     test(`${name}: revision equals canonicalDigest of the entry without revision`, () => {

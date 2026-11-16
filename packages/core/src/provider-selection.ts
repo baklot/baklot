@@ -487,7 +487,7 @@ export function selectProvider(input: SelectionInput): ProviderSelection {
   const candidates = uniqueModels(input.candidates).filter((candidate) => {
     if (identityPin === null) return true;
     const identity = entries.get(modelKey(candidate))?.identity;
-    return identity !== undefined && "value" in identity && identity.source?.kind === "price_index" && identity.value.id === identityPin;
+    return identity !== undefined && "value" in identity && (identity.source?.kind === "price_index" || identity.source?.kind === "provider_api") && identity.value.id === identityPin;
   });
   const evaluations = candidates.map((model) => evaluate(model, input));
   const offers: Choice[] = evaluations

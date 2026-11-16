@@ -1,4 +1,4 @@
-import type { CatalogEntry, ModelCapability } from "../../../../core/src/provider-catalog-entry.ts";
+import type { CatalogEntry, Fact, ModelCapability } from "../../../../core/src/provider-catalog-entry.ts";
 import { OPERATION_CLASSES, type OperationClass } from "../../../../core/src/operation-classes.ts";
 import { categoryOfClass, PROVIDER_CATEGORIES, PROVIDER_RECORDS, type StudioCategoryId } from "../../../../core/src/provider-records.ts";
 import { studioRouteFor } from "../../../../core/src/provider-endpoints.ts";
@@ -111,6 +111,7 @@ export interface StudioModelRow {
  readonly listed: string; readonly referenceMicros: number | null;
  readonly commercial: "Allowed" | "Not cleared" | "Not allowed";
  readonly standing: readonly StudioJobStanding[];
+ readonly language: null | { readonly formats: string; readonly context: string; readonly longestAnswer: string };
  readonly alsoOfferedBy: readonly { readonly provider: string; readonly providerName: string }[];
 }
 
@@ -174,6 +175,52 @@ function listedRate(entry: CatalogEntry): string {
  return `${print(amountMicroUsd)} ${unitWords[unit]}${unit === "per_million_input_tokens" && outputAmountMicroUsd !== undefined ? `, ${print(outputAmountMicroUsd)} out` : ""}`;
 }
 
+const PROTOCOL_WORDS = new Map<string, string>([
+ ["openai.chat.completions", "OpenAI Chat Completions"],
+ ["/chat/completions", "OpenAI Chat Completions"],
+ ["v1/chat/completions", "OpenAI Chat Completions"],
+ ["gemini.generate", "Google Gemini"],
+ ["v1/responses", "OpenAI Responses"],
+ ["v1/batch", "OpenAI Batch"],
+]);
+
+function tokenLimit(fact: Fact<number> | undefined): string {
+ return fact !== undefined && "value" in fact ? `${fact.value.toLocaleString("en-US")} tokens` : "Not confirmed";
+}
+
+function languageSummary(entry: CatalogEntry): NonNullable<StudioModelRow["language"]> {
+ const language = entry.language;
+ const protocols = language?.protocols;
+ return {
+  formats: protocols !== undefined && "value" in protocols
+   ? [...new Set(protocols.value.map((protocol) => PROTOCOL_WORDS.get(protocol) ?? protocol))].join(", ")
+   : "Not confirmed",
+  context: tokenLimit(language?.contextTokens),
+  longestAnswer: tokenLimit(language?.outputTokens),
+ };
+}
+
+/** Project sourced limits for the category without inferring missing facts. */
+export function studioModelLimits(entry: CatalogEntry, category: StudioCategoryId): readonly (readonly [string, string])[] {
+ const limits = entry.limits;
+ if (category === "language") {
+  const summary = languageSummary(entry);
+  return [
+   ["Request formats", summary.formats],
+   ["Context", summary.context],
+   ["Longest input", tokenLimit(entry.language?.inputTokens)],
+   ["Longest answer", summary.longestAnswer],
+   ["Largest file", entry.language !== undefined && "value" in limits.inputBytes ? `${limits.inputBytes.value} bytes` : "Not confirmed"],
+  ];
+ }
+ const duration = "value" in limits.durationSeconds ? `${limits.durationSeconds.value.min} to ${limits.durationSeconds.value.max} seconds` : "Not confirmed";
+ return [[category === "video" ? "Shot length" : "Length", duration],
+  ["Shapes", "value" in limits.aspectRatios ? limits.aspectRatios.value.join(", ") : "Not confirmed"],
+  ["Sizes", "value" in limits.resolutions ? limits.resolutions.value.map((size) => `${size.width} by ${size.height}`).join(", ") : "Not confirmed"],
+  ["Largest input", "value" in limits.inputBytes ? `${limits.inputBytes.value} bytes` : "Not confirmed"],
+  ["Longest prompt", "value" in limits.promptChars ? `${limits.promptChars.value} characters` : "Not confirmed"]];
+}
+
 async function credentialsFor(db: StateDatabase, accountId: string, providers: readonly string[]): Promise<CredentialState[]> {
  return Promise.all([...new Set(providers)].map(async (provider): Promise<CredentialState> => {
   const stored = await db.get<{ schema: number; revision: number; state: string }>(`providerCredentials/${hostedCredentialDocumentId(accountId, provider)}`);
@@ -227,6 +274,16 @@ function sourceDetails(entries: readonly CatalogEntry[], timeZone: string): { so
    { what: "Retirement", fact: entry.deprecation },
    ...Object.values(entry.capabilities).map((fact) => ({ what: "Capabilities", fact })),
    ...Object.values(entry.limits).map((fact) => ({ what: "Limits", fact })),
+   ...(entry.language === undefined ? [] : [
+    { what: "Request formats", fact: entry.language.protocols },
+    { what: "Capabilities", fact: entry.language.inputModalities },
+    { what: "Capabilities", fact: entry.language.outputModalities },
+    { what: "Limits", fact: entry.language.contextTokens },
+    { what: "Limits", fact: entry.language.inputTokens },
+    { what: "Limits", fact: entry.language.outputTokens },
+    { what: "Listed price", fact: entry.language.rateCard },
+    { what: "Listed price", fact: entry.language.actualRateCard },
+   ]),
   ];
   for (const { what, fact } of facts) if (fact !== undefined && "source" in fact) {
    const source = fact.source;
@@ -288,6 +345,7 @@ function modelRow(entry: CatalogEntry, catalog: ProviderCatalog, credentials: re
   facts: categoryRecord.facts.map((cap) => ({ phrase: CAPABILITY_LABELS[cap], value: !("value" in entry.capabilities[cap]) ? "Not confirmed" : entry.capabilities[cap].value ? "Yes" : "No" })),
   listed: listedRate(entry), referenceMicros: studioListedJobPrice(entry, cls).micros, commercial: commercialOf(entry),
   standing: stands.map((stand) => jobStanding(entry, stand, catalog)),
+  language: category === "language" ? languageSummary(entry) : null,
   alsoOfferedBy: identity === null ? [] : catalog.entries.filter((other) => identityOf(other) === identity && other.provider !== entry.provider).map((other) => ({ provider: other.provider, providerName: providerName(other.provider) })) };
 }
 
@@ -355,8 +413,6 @@ export async function studioModelPageView(
  const categoryWord = categoryId === "3d" ? "3D" : category.label.toLowerCase();
  const allCredentials = await credentialsFor(db, accountId, catalog.entries.map((item) => item.provider));
  const row = modelRow(entry, catalog, allCredentials, options);
- const limits = entry.limits;
- const duration = "value" in limits.durationSeconds ? `${limits.durationSeconds.value.min} to ${limits.durationSeconds.value.max} seconds` : "Not confirmed";
  const source = entry.listPrice;
  const amount = studioListedJobPrice(entry, operationClass).micros;
  const price = !("value" in source) ? "No listed price. The studio compares it on the price quoted when the work runs."
@@ -366,11 +422,7 @@ export async function studioModelPageView(
   leadLinks: [{ text: providerName(provider), path: `/account/providers/${encodeURIComponent(provider)}` }], row,
   neverLine: "value" in entry.capabilities.textToVideo && entry.capabilities.textToVideo.value ? "The studio never makes video from words alone. Every shot starts from a still you approve."
    : "value" in entry.capabilities.textTo3d && entry.capabilities.textTo3d.value ? "The studio never makes a 3D model from words alone. Every 3D model starts from pictures." : null,
-  limits: [[categoryId === "video" ? "Shot length" : "Length", duration],
-   ["Shapes", "value" in limits.aspectRatios ? limits.aspectRatios.value.join(", ") : "Not confirmed"],
-   ["Sizes", "value" in limits.resolutions ? limits.resolutions.value.map((size) => `${size.width} by ${size.height}`).join(", ") : "Not confirmed"],
-   ["Largest input", "value" in limits.inputBytes ? `${limits.inputBytes.value} bytes` : "Not confirmed"],
-   ["Longest prompt", "value" in limits.promptChars ? `${limits.promptChars.value} characters` : "Not confirmed"]],
+  limits: studioModelLimits(entry, categoryId),
   price, commercialLine: commercialLine(entry), jobs: row.standing, comparison: comparisonLine(categoryId), ...sourceDetails([entry], options.timeZone ?? "UTC"),
   offeredBy: offers.length < 2 ? null : { lead: `The same model from every provider that offers it. Listed prices are compared on ${category.referenceWords}.`, rows } };
 }

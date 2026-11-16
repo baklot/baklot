@@ -11,7 +11,7 @@ import { priceUnitSchema, type PriceUnit } from "./studio/common.ts";
  * start-frame fact is not eligible for a generated shot, whose video must start from its approved still.
  */
 
-export const BACKLOT_PROVIDER_CATALOG_ENTRY_SCHEMA_SHA256 = "cb882b0794ea5052016690d4fe86b1b598796dc52d3cf769898cab4d4ab60640";
+export const BACKLOT_PROVIDER_CATALOG_ENTRY_SCHEMA_SHA256 = "5cda82317b62faea87215dce55d75cea5ec8e8af367407badaad991908dbc311";
 
 /** The capability names, in schema order (the modelCapability enum of common.schema.json). */
 export const MODEL_CAPABILITIES = [
@@ -71,6 +71,39 @@ export interface ListPrice {
   readonly outputAmountMicroUsd?: number | undefined;
 }
 
+/** Token prices are micro-USD per million tokens. A stated zero is retained. */
+export interface LanguageRateCard {
+  readonly inputMicros: number;
+  readonly outputMicros: number;
+  readonly cacheMicros?: number | undefined;
+  readonly cacheCreationMicros?: number | undefined;
+  readonly cacheCreation1hMicros?: number | undefined;
+  readonly inputAudioMicros?: number | undefined;
+  readonly cacheAudioMicros?: number | undefined;
+  readonly inputImageMicros?: number | undefined;
+  readonly outputImageMicros?: number | undefined;
+  readonly promptThresholds?: readonly {
+    readonly threshold: number;
+    readonly inputMicros: number;
+    readonly outputMicros: number;
+    readonly cacheMicros?: number | undefined;
+    readonly cacheCreationMicros?: number | undefined;
+    readonly cacheCreation1hMicros?: number | undefined;
+  }[] | undefined;
+}
+
+export interface LanguageFacts {
+  readonly protocols: Fact<readonly string[]>;
+  readonly inputModalities: Fact<readonly string[]>;
+  readonly outputModalities: Fact<readonly string[]>;
+  readonly contextTokens: Fact<number>;
+  readonly inputTokens: Fact<number>;
+  readonly outputTokens: Fact<number>;
+  readonly rateCard: Fact<LanguageRateCard>;
+  /** Atlas's second card. The raw discount has no documented meaning for this card. */
+  readonly actualRateCard: Fact<LanguageRateCard & { readonly discount?: number | undefined }>;
+}
+
 export interface ModelIdentity {
   readonly id: string;
   readonly name: string;
@@ -104,6 +137,7 @@ export interface CatalogEntry {
     readonly inputBytes: Fact<number>;
     readonly promptChars: Fact<number>;
   };
+  readonly language?: LanguageFacts | undefined;
   readonly outputHosts: Fact<readonly string[]>;
   readonly rate: { readonly requestsPerMinute: Fact<number>; readonly concurrentJobs: Fact<number> };
   readonly region: Fact<readonly string[]>;
@@ -190,6 +224,8 @@ const priceIndexSource = z
   })
   .strict();
 
+const providerApiSource = factSource.extend({ kind: z.literal("provider_api") }).strict();
+
 const ownerDecisionSource = z
   .object({
     kind: z.literal("owner_decision"),
@@ -209,6 +245,41 @@ function fact<T extends z.ZodTypeAny>(value: T) {
 }
 
 const booleanFact = fact(z.boolean());
+
+/** Language fields mirror the stricter sourced-value shape in the entry schema. */
+function languageFact<T extends z.ZodTypeAny>(value: T) {
+  return z.union([z.object({ value, source: factSource }).strict(), unknownFact]);
+}
+const stringListFact = languageFact(z.array(nonEmptyString).min(1).refine(distinct<string>((item) => item)));
+const languageRateCardFields = {
+  inputMicros: nonNegativeInteger,
+  outputMicros: nonNegativeInteger,
+  cacheMicros: nonNegativeInteger.optional(),
+  cacheCreationMicros: nonNegativeInteger.optional(),
+  cacheCreation1hMicros: nonNegativeInteger.optional(),
+  inputAudioMicros: nonNegativeInteger.optional(),
+  cacheAudioMicros: nonNegativeInteger.optional(),
+  inputImageMicros: nonNegativeInteger.optional(),
+  outputImageMicros: nonNegativeInteger.optional(),
+  promptThresholds: z.array(z.object({
+    threshold: positiveInteger,
+    inputMicros: nonNegativeInteger,
+    outputMicros: nonNegativeInteger,
+    cacheMicros: nonNegativeInteger.optional(),
+    cacheCreationMicros: nonNegativeInteger.optional(),
+    cacheCreation1hMicros: nonNegativeInteger.optional(),
+  }).strict()).min(1).optional(),
+};
+const language = z.object({
+  protocols: stringListFact,
+  inputModalities: stringListFact,
+  outputModalities: stringListFact,
+  contextTokens: languageFact(positiveInteger),
+  inputTokens: languageFact(positiveInteger),
+  outputTokens: languageFact(positiveInteger),
+  rateCard: languageFact(z.object(languageRateCardFields).strict()),
+  actualRateCard: languageFact(z.object({ ...languageRateCardFields, discount: nonNegativeInteger.optional() }).strict()),
+}).strict();
 
 const capabilities = z
   .object({
@@ -242,7 +313,7 @@ const catalogEntry = z
     identity: z.union([
       z.object({
         value: z.object({ id: nonEmptyString, name: nonEmptyString }).strict(),
-        source: priceIndexSource,
+        source: z.union([priceIndexSource, providerApiSource]),
         parserVersion: nonEmptyString.optional(),
       }).strict(),
       unknownFact,
@@ -264,6 +335,7 @@ const catalogEntry = z
         promptChars: fact(nonNegativeInteger),
       })
       .strict(),
+    language: language.optional(),
     outputHosts: fact(z.array(hostname).min(1).refine(distinct<string>((item) => item))),
     rate: z
       .object({
