@@ -1,6 +1,6 @@
 import { validateBrief } from "../../../../../core/src/studio/documents/brief.ts";
 import { StateValueIntegrityError } from "../../state-values.ts";
-import { readStudioCommission } from "../change-scope.ts";
+import { readStudioCommission } from "../commission-store.ts";
 import { loadStudioStageRegistry } from "../stage-registry.ts";
 import { studioNothingMade } from "../stage-view.ts";
 import type { StudioStageModule } from "./generic.ts";

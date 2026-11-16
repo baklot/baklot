@@ -1,4 +1,5 @@
-import type { StudioDiffRow, StudioProposalView } from "../../../../packages/pipeline/src/hosted/studio/views.ts";
+import type { StudioDiffRow, StudioProposalPageView as StudioProposalView } from "../../../../packages/pipeline/src/hosted/studio/views.ts";
+import { CHANGE_REFUSALS } from "../../../../packages/core/src/studio/change-refusals-data.ts";
 import { api, type SessionView } from "../api.ts";
 import { type Child, h, replaceChildren, timeElement } from "../dom.ts";
 import { proposalRefusal } from "../refusals.ts";
@@ -6,17 +7,23 @@ import { checkRow, stamp } from "./parts.ts";
 
 type Outcome = "accepted" | "rejected";
 
+/** The stage a change was asked on, as the production's frame names it. */
+export interface ProposalStage {
+  readonly id: string;
+  readonly label: string;
+}
+
 /** The mock's line under Goes out of date: a change never pays for regeneration by itself. */
 const PAID = "Paid regeneration: none";
 
 /**
- * The proposal, inside the production's frame. The memo states the request, the script revision it names and the
- * interpreter line, then what the change would do as a redline (or, for a clarification, its readings to choose from), or
- * the refusal, expiry or decision. While it can be decided, the consequences stand beside it: what goes out of date, the
- * plan preflight on the proposed plan, Accept and Reject. `onDecided` moves the person on: an acceptance goes to the Script
- * stage, a rejection redraws this proposal.
+ * The proposal, inside the production's frame. The memo states the request, the revision of the stage's document it names
+ * and the interpreter line, then what the change would do as a redline (or, for a clarification, its readings to choose
+ * from), or the refusal, expiry or decision. While it can be decided, the consequences stand beside it: what goes out of
+ * date, the plan preflight on the proposed plan, Accept and Reject. `onDecided` moves the person on: an acceptance goes back
+ * to the stage, a rejection redraws this proposal.
  */
-export function proposalScreen(view: StudioProposalView, productionId: string, session: SessionView, onDecided: (outcome: Outcome) => void): HTMLElement {
+export function proposalScreen(view: StudioProposalView, productionId: string, stage: ProposalStage, session: SessionView, onDecided: (outcome: Outcome) => void): HTMLElement {
   const root = h("div", { class: "proposal", "data-proposal": true });
   let chosen: string | null = null;
   const draw = (): void => {
@@ -24,7 +31,7 @@ export function proposalScreen(view: StudioProposalView, productionId: string, s
     root.className = decidable ? "proposal" : "proposal single";
     replaceChildren(
       root,
-      h("article", { class: "memo glass-page", "aria-labelledby": "proposal-title" }, memoHead(view), memoBody(view, productionId, chosen, (id) => {
+      h("article", { class: "memo glass-page", "aria-labelledby": "proposal-title" }, memoHead(view, stage), memoBody(view, productionId, stage, chosen, (id) => {
         chosen = id;
         draw();
       })),
@@ -35,35 +42,34 @@ export function proposalScreen(view: StudioProposalView, productionId: string, s
   return root;
 }
 
-function memoHead(view: StudioProposalView): Child[] {
+function memoHead(view: StudioProposalView, stage: ProposalStage): Child[] {
   return [
     h("header", { class: "memo-head" }, h("h1", { id: "proposal-title" }, "Proposal"), h("p", { class: "verdict" }, stamp(view.status))),
-    h("p", { class: "memo-meta" }, h("span", { class: "pid code" }, view.proposalId), ` · script revision ${view.request.baseRevision}`),
+    h("p", { class: "memo-meta" }, h("span", { class: "pid code" }, view.proposalId), ` · ${view.revisionLine}`),
     h("p", { class: "request read" }, view.request.text),
     view.interpreterLine === null ? h("p", { class: "interp" }, "No model was used for this proposal.") : h("p", { class: "interp" }, view.interpreterLine),
   ];
 }
 
 /**
- * The way back to the Script stage. On a proposal that can no longer be decided (refused, expired, accepted, rejected) it is
- * the only next action, so it is the screen's primary control; it keeps the mock's plain `a.button` style.
+ * The way back to the stage. On a proposal that can no longer be decided (refused, expired, accepted, rejected) it is the
+ * only next action, so it is the screen's primary control; it keeps the mock's plain `a.button` style.
  */
-function scriptLink(view: StudioProposalView, productionId: string): HTMLElement {
-  const revision = view.decision?.revision ?? view.request.baseRevision;
-  return h("p", null, h("a", { class: "button", href: `/studio/${encodeURIComponent(productionId)}/pages`, "data-primary": true }, `Script revision ${revision}`));
+function stageLink(view: StudioProposalView, productionId: string, stage: ProposalStage): HTMLElement {
+  return h("p", null, h("a", { class: "button", href: view.stageLink.path, "data-primary": true }, view.stageLink.text));
 }
 
-function memoBody(view: StudioProposalView, productionId: string, chosen: string | null, choose: (id: string) => void): Child {
+function memoBody(view: StudioProposalView, productionId: string, stage: ProposalStage, chosen: string | null, choose: (id: string) => void): Child {
   switch (view.status) {
     case "refused":
       return h(
         "div",
         { class: "refusal", "data-status": "failed", role: "alert" },
         view.refusal === null ? null : [h("p", null, h("span", { class: "code" }, view.refusal.code)), h("p", { class: "refusal-message read" }, view.refusal.message)],
-        scriptLink(view, productionId),
+        stageLink(view, productionId, stage),
       );
     case "expired":
-      return h("div", { class: "refusal", "data-status": "stale" }, h("p", null, h("span", { class: "code" }, "expired")), h("p", { class: "refusal-message read" }, "The target changed. Ask again against the current revision"), scriptLink(view, productionId));
+      return h("div", { class: "refusal", "data-status": "stale" }, h("p", null, h("span", { class: "code" }, "expired")), h("p", { class: "refusal-message read" }, CHANGE_REFUSALS.expired.message), stageLink(view, productionId, stage));
     case "accepted":
     case "rejected": {
       const decision = view.decision;
@@ -72,7 +78,7 @@ function memoBody(view: StudioProposalView, productionId: string, chosen: string
         { class: "refusal", "data-status": view.status === "accepted" ? "passed" : "failed" },
         decision === null ? null : h("p", { class: "meta" }, `${view.status === "accepted" ? "Accepted" : "Rejected"} by ${decision.by} · `, timeElement(decision.at)),
         decision?.reason === null || decision?.reason === undefined ? null : h("p", { class: "read" }, decision.reason),
-        scriptLink(view, productionId),
+        stageLink(view, productionId, stage),
       );
     }
     case "needs_clarification": {

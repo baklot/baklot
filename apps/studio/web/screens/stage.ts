@@ -1,5 +1,7 @@
 import type { SessionView, StudioMadeBy, StudioStageView } from "../api.ts";
 import { h } from "../dom.ts";
+import { changeWork } from "../stage/change.ts";
+import { genericBlock } from "../stage/blocks.ts";
 import { detailsPanel } from "../stage/details.ts";
 import { stageEvidence } from "../stage/evidence.ts";
 import { linkedLine, stageHead } from "../stage/head.ts";
@@ -44,12 +46,13 @@ function inheritedLines(view: StudioStageView): HTMLElement | null {
 function madeSection(view: StudioStageView, session: SessionView, actions: StageScreenActions): HTMLElement {
   const made = view.made;
   const by = made.kind === "not_applicable" || made.kind === "nothing" ? made.text : madeByText(made.madeBy);
-  const content = STUDIO_CLIENT_STAGE_MODULES[view.stage.id].made({ view, session, actions });
+  const content = changeWork(view, session, actions, STUDIO_CLIENT_STAGE_MODULES[view.stage.id].made({ view, session, actions }));
   return h(
     "section",
     { class: "stage-made", "aria-labelledby": "made-h" },
     h("div", { class: "made-head glass-pane" }, h("h2", { id: "made-h" }, "What was made"), h("p", { class: "made-by" }, view.madeWhen === null || made.kind === "not_applicable" || made.kind === "nothing" ? by : `${by}, ${view.madeWhen}`)),
     content,
+    made.kind === "player" ? made.blocks.map(genericBlock) : null,
   );
 }
 

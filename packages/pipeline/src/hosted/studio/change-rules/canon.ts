@@ -3,6 +3,7 @@ import type { StudioChangeRules } from "./types.ts";
 
 export const rules: StudioChangeRules = {
  identities: [{ array: "/entries", key: "key" }],
+ operationRestrictions: { "/entries/*": ["remove"] },
  check({ before, after, reads }) {
   if (before === null) return null;
   const old = before as unknown as Canon;

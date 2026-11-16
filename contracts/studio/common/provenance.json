@@ -1,6 +1,23 @@
 {
   "schemaVersion": 1,
   "fixtures": {
+    "valid-studio-medium-audio.json": {
+      "class": "synthetic", "sources": [], "assumptions": ["A sound production."], "dropped": [], "target": "#/$defs/studioMedium"
+    },
+    "invalid-studio-medium.json": {
+      "class": "synthetic", "sources": [], "assumptions": ["Video is not a production medium."], "dropped": [],
+      "target": "#/$defs/studioMedium", "rejects": { "layer": "schema", "instancePath": "", "keyword": "enum" }
+    },
+    "valid-engine-gate-bridge.json": {
+      "class": "synthetic", "sources": [], "assumptions": ["The bridge continuity gate."], "dropped": [], "target": "#/$defs/engineGate"
+    },
+    "valid-artifact-type-destinations.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/common.schema.json#/$defs/artifactType"],
+      "assumptions": [],
+      "dropped": [],
+      "target": "#/$defs/artifactType"
+    },
     "valid-human-stage-take.json": {
       "class": "synthetic",
       "sources": ["contracts/studio/common.schema.json#/$defs/humanStage"],

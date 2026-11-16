@@ -3,7 +3,7 @@ import { validateScript } from "../../../../../core/src/studio/documents/script.
 import { validateShotContract } from "../../../../../core/src/studio/documents/shot-contract.ts";
 import { StateValueIntegrityError } from "../../state-values.ts";
 import { readStudioArtifact } from "../artifact-store.ts";
-import { readStudioCommission } from "../change-scope.ts";
+import { readStudioCommission } from "../commission-store.ts";
 import { studioNothingMade } from "../stage-view.ts";
 import type { StudioStageModule } from "./generic.ts";
 

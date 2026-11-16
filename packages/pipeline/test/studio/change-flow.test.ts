@@ -3,7 +3,7 @@ import { StudioChangeRefused, requestStudioChange, studioProposalPreview } from 
 import { createStudioProduction, studioAcceptProposal, studioProposalView } from "../../src/hosted/studio/front-door.ts";
 import { studioArtifactRevisionPath, studioProposalDecisionPath, studioProposalPath, type StudioChangeInterpreter, type StudioInterpretation } from "../../src/hosted/studio/contract.ts";
 import { StudioInterpretationRefused } from "../../src/hosted/studio/interpretation.ts";
-import { hostedOperationPath } from "../../src/hosted/operation-state.ts";
+import { hostedOperationPath, type OperationAccounting } from "../../src/hosted/operation-state.ts";
 import type { Json, StateDatabase, StateTransaction } from "../../src/hosted/production-state.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
@@ -30,6 +30,7 @@ function failingInterpreter(error: Error): StudioChangeInterpreter & { readonly 
  return {
   id: "failing",
   contextLimitBytes: 65_536,
+  quote: async () => ({ kind: "held", reason: "quote_unavailable", detail: "not priced by this fixture" }),
   interpret: async () => {
    sent += 1;
    throw error;
@@ -146,7 +147,7 @@ test("replaying an accepted change uses its recorded stage when the historical b
 });
 
 describe("the proposal view (screen 8) reads its interpreter line from the proposal's operations", () => {
- test("the line names the provider, model, reserved maximum and settled cost; the view holds exactly screen 8's fields", async () => {
+ test("the line names the provider, model and settled cost; the view holds exactly screen 8's fields", async () => {
   const db = await startedProduction();
   const answered = scriptedInterpreter(() => withOperations(literalReplace(TEXT, STARTER_SCRIPT), ["change-op-1"]));
   await seedSettledOperation(db, "change-op-1", 3_700, 4_000);
@@ -154,7 +155,7 @@ describe("the proposal view (screen 8) reads its interpreter line from the propo
   if (result.kind !== "proposal") throw new Error("expected a proposal");
   const view = await studioProposalView(runtimeOver(db, answered), ADDRESS, { person: OWNER, proposalId: result.proposalId, release: releaseForTests() });
   expect(Object.keys(view).sort()).toEqual(["clarification", "decision", "diff", "goesOutOfDate", "interpreter", "interpreterLine", "paidRegeneration", "preflight", "proposalId", "refusal", "request", "status"]);
-  expect(view.interpreterLine).toBe("Hosted · openai gpt-5.4-mini · reserved up to $0.0040 · cost $0.0037 (provisional, from the provider's reported usage)");
+  expect(view.interpreterLine).toBe("Hosted · openai gpt-5.4-mini · cost $0.0037");
   expect(view.interpreter).toEqual({
    operationId: "change-op-1",
    provider: "openai",
@@ -172,6 +173,26 @@ describe("the proposal view (screen 8) reads its interpreter line from the propo
   expect(view.goesOutOfDate).toEqual(["Nothing goes out of date."]);
   expect(view.paidRegeneration).toBe("none");
   expect(view.decision).toBeNull();
+ });
+
+ test("the displayed interpreter line distinguishes metered, billed and pending accounting", async () => {
+  const cases: readonly { accounting: OperationAccounting; actualMicros: number | null; provisional: boolean; line: string }[] = [
+   { accounting: { schema: 1, basis: "metered_list_price", provisionalMicros: 3_700 }, actualMicros: null, provisional: true, line: "Hosted · openai gpt-5.4-mini · cost $0.0037 (provisional, from the listed rate)" },
+   { accounting: { schema: 1, basis: "provider_billed", priorMetered: null }, actualMicros: 3_700, provisional: false, line: "Hosted · openai gpt-5.4-mini · cost $0.0037" },
+   { accounting: { schema: 1, basis: "pending" }, actualMicros: null, provisional: false, line: "Hosted · openai gpt-5.4-mini · reserved up to $0.0040" },
+  ];
+  for (const scenario of cases) {
+   const db = await startedProduction();
+   const id = `change-${scenario.accounting.basis}`;
+   await seedSettledOperation(db, id, scenario.actualMicros, 4_000, undefined, scenario.accounting);
+   const answered = scriptedInterpreter(() => withOperations(literalReplace(TEXT, STARTER_SCRIPT), [id]));
+   const result = await requestStudioChange(runtimeOver(db, answered), ADDRESS, REQUEST);
+   if (result.kind !== "proposal") throw new Error("expected a proposal");
+   const view = await studioProposalView(runtimeOver(db, answered), ADDRESS, { person: OWNER, proposalId: result.proposalId, release: releaseForTests() });
+   expect(view.interpreter?.provisional).toBe(scenario.provisional);
+   expect(view.interpreter?.settledMicros).toBe(scenario.accounting.basis === "pending" ? null : 3_700);
+   expect(view.interpreterLine).toBe(scenario.line);
+  }
  });
 
  test("clarification readings show each operation's before and after values", async () => {
@@ -246,7 +267,7 @@ describe("the proposal view (screen 8) reads its interpreter line from the propo
   const result = await requestStudioChange(runtimeOver(db, answered), ADDRESS, REQUEST);
   if (result.kind !== "proposal") throw new Error("expected a proposal");
   const view = await studioProposalView(runtimeOver(db, answered), ADDRESS, { person: OWNER, proposalId: result.proposalId, release: releaseForTests() });
-  expect(view.interpreterLine).toBe("Hosted · openai gpt-5.4-mini · cheapest of 2 quoted · reserved up to $0.0040 · cost $0.0037 (provisional, from the provider's reported usage)");
+  expect(view.interpreterLine).toBe("Hosted · openai gpt-5.4-mini · cheapest of 2 quoted · cost $0.0037");
   expect(view.interpreter).toMatchObject({ operationId: "change-op-2", settledMicros: 3_700, quotedCandidates: 2 });
  });
 
@@ -262,21 +283,22 @@ describe("the proposal view (screen 8) reads its interpreter line from the propo
  });
 });
 
-/** A settled operation of the proposal's account: the record the interpreter line reads. Its usage is the metered amount. */
-async function seedSettledOperation(db: StateDatabase, id: string, actualMicros: number, maximumMicros: number, quotedCandidates?: number): Promise<void> {
+/** An operation of the proposal's account, for the interpreter line. */
+async function seedSettledOperation(db: StateDatabase, id: string, actualMicros: number | null, maximumMicros: number, quotedCandidates?: number, accounting?: OperationAccounting): Promise<void> {
  const operation: Json = {
   id,
   productionId: PRODUCTION,
   parentActionId: "action-change",
   logicalStepId: "interpret/change",
   inputBindingDigest: `sha256:${id}-input`,
-  state: "settled",
+  state: accounting?.basis === "pending" ? "result_ready" : "settled",
   dispatchNonce: null,
   providerJobId: null,
   acknowledgementDigest: null,
   resultDigest: null,
-  costEvidenceDigest: null,
+  costEvidenceDigest: accounting === undefined || accounting.basis === "pending" ? null : `sha256:${id}-cost`,
   actualMicros,
+  ...(accounting === undefined ? {} : { accounting }),
   provider: "openai",
   model: "gpt-5.4-mini",
   credentialRevision: 1,

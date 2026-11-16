@@ -1,3 +1,4 @@
+import { CHANGE_REFUSALS } from "../../../packages/core/src/studio/change-refusals-data.ts";
 import { ApiError } from "./api.ts";
 import { PasskeyCancelled } from "./webauthn.ts";
 
@@ -35,12 +36,36 @@ export function passkeyRefusal(error: unknown): string {
   return UNREACHABLE;
 }
 
-/** What a refused change request says. A held request is an answer, not a refusal, and is shown by the change control. */
+/** Whether a code is one the change pipeline registers (contracts/change-refusals.json), so its registered message says it. */
+function isRegisteredChangeRefusal(code: string): code is keyof typeof CHANGE_REFUSALS {
+  return Object.hasOwn(CHANGE_REFUSALS, code);
+}
+
+/**
+ * What a refused change request or send says, on any stage. A code the change pipeline registers says its registered
+ * message; each other code the change routes answer has one sentence here. A held request, or a send already running, is
+ * an answer and not a refusal: the change control and the quote print the server's line for it.
+ */
 export function changeRefusal(error: unknown): string {
   if (error instanceof ApiError) {
-    if (error.code === "invalid_input" || error.code === "invalid_payload") return "Describe the change in a sentence and try again.";
-    if (error.code === "conflict") return "The script changed since this page loaded. Reload and ask again.";
-    if (error.code === "not_found") return "This production is not in your studio.";
+    if (isRegisteredChangeRefusal(error.code)) return CHANGE_REFUSALS[error.code].message;
+    switch (error.code) {
+      case "invalid_body":
+      case "invalid_input":
+      case "invalid_payload":
+        return "Describe the change in a sentence and try again.";
+      case "conflict":
+        return "This changed since the page loaded. Reload and ask again.";
+      case "no_interpreter":
+        return "No interpreter is available for this account yet.";
+      case "submission_unknown":
+        return "A paid request for this change may have reached the provider, so the studio will not send it again.";
+      case "not_permitted":
+      case "forbidden":
+        return "You cannot change this production.";
+      case "not_found":
+        return "This production is not in your studio.";
+    }
   }
   return UNREACHABLE;
 }
@@ -102,6 +127,10 @@ export const NOTE_REQUIRED = "Add a note first: say what should change.";
 export function stageRefusal(error: unknown): string {
   if (error instanceof ApiError) {
     switch (error.code) {
+      case "choice_unavailable":
+        return "That choice is not open for this shot any more. Reload and choose again.";
+      case "model_not_eligible":
+        return "That model cannot make this shot on your keys.";
       case "view_changed":
       case "binding_moved":
       case "version_superseded":
@@ -120,7 +149,12 @@ export function stageRefusal(error: unknown): string {
       case "forbidden":
         return "You cannot make this call on this production.";
       case "not_ready":
-        return "This call cannot be made yet. The checks it rests on must have evidence first.";
+        return typeof error.body["line"] === "string" && error.body["line"] !== ""
+          ? error.body["line"] : "This call cannot be made yet. The checks it rests on must have evidence first.";
+      case "loudness_fixed":
+        return "The mix has been made, so this standard stays.";
+      case "invalid_standard":
+        return "Choose one of the standards.";
       case "not_author":
         return "Only the person who pinned this note can withdraw it.";
       case "invalid_body":
@@ -135,4 +169,22 @@ export function stageRefusal(error: unknown): string {
     }
   }
   return passkeyRefusal(error);
+}
+
+/** Words for a refused recording upload. */
+export function recordingRefusal(error: unknown): string {
+  if (error instanceof ApiError) {
+    switch (error.code) {
+      case "not_audio": return "This production has no recordings: it is not sound only.";
+      case "not_started": return "Recordings are added once the listening review is approved.";
+      case "consent_missing":
+      case "consent_withdrawn":
+        if (typeof error.body["line"] === "string" && error.body["line"] !== "") return error.body["line"];
+        break;
+      case "digest_mismatch": return "The file changed on the way. Send it again.";
+      case "too_large": return "A recording can be at most 256 MB.";
+      case "not_audio_file": return "The studio reads WAV, MP3, M4A and FLAC recordings.";
+    }
+  }
+  return UNREACHABLE;
 }

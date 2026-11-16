@@ -1,0 +1,1 @@
+{"schemaVersion":1,"recordings":[{"id":"intro","order":1,"segmentId":"opening","where":"Studio","speakerIds":["host"],"lineIds":["line1"],"targetSeconds":30},{"id":"interview","order":1,"segmentId":"discussion","where":"Studio","speakerIds":["host"],"lineIds":[],"targetSeconds":30}]}

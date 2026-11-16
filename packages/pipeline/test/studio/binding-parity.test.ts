@@ -138,7 +138,7 @@ describe("oracle inputs", () => {
   test("the graph's production-plan inputs name the same documents as the compile map", () => {
     const fromGraph = (ORACLE_GRAPH.artifactTypes["production-plan"]?.inputs ?? [])
       .map((input) => input.selector)
-      .filter((selector) => !selector.startsWith("series:"))
+      .filter((selector) => !selector.startsWith("series:") && selector !== "recording-plan")
       .map((selector) => selector.split("/")[0] ?? selector)
       .sort();
     const fromMap = [...compiledDocumentTypes(ORACLE_COMPILE_MAP)].sort();

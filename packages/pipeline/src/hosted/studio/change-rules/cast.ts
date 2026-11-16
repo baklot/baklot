@@ -8,7 +8,8 @@ export const rules: StudioChangeRules = {
   const members = (after as unknown as Cast).members;
   for (const previous of (before as unknown as Cast).members) {
    if (previous.role !== "known_person") continue;
-   const current = members.find((member) => member.id === previous.id || (member.role === "known_person" && member.personId === previous.personId));
+   const current = members.find((member) => member.id === previous.id)
+    ?? members.find((member) => member.role === "known_person" && member.personId === previous.personId);
    if (current === undefined) continue;
    if (current.role !== "known_person" || current.id !== previous.id || current.personId !== previous.personId
     || (previous.rightsRequired.likeness && !current.rightsRequired.likeness)

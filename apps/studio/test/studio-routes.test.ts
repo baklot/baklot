@@ -123,7 +123,7 @@ describe("a production is created from the starter and read back", () => {
     const productionId = textOf(created, "productionId");
     expect(productionId).toMatch(/^studio-[a-z2-7]{26}$/);
 
-    expect(jsonOf(await home(h, owner))).toEqual({ items: [expect.objectContaining({ productionId })] });
+    expect(jsonOf(await home(h, owner))).toEqual({ items: [expect.objectContaining({ productionId })], canCreate: true });
 
     const frame = await call(h, { method: "GET", path: `/api/studio/productions/${productionId}`, session: owner });
     expect(frame.status).toBe(200);
@@ -139,7 +139,7 @@ describe("a production is created from the starter and read back", () => {
     const first = textOf(await create(h, owner, TITLE, "replay-1"), "productionId");
     const second = textOf(await create(h, owner, TITLE, "replay-1"), "productionId");
     expect(second).toBe(first);
-    expect(jsonOf(await home(h, owner))).toEqual({ items: [expect.objectContaining({ productionId: first })] });
+    expect(jsonOf(await home(h, owner))).toEqual({ items: [expect.objectContaining({ productionId: first })], canCreate: true });
   });
 
   test("a production id outside the id shape answers 404 before any read", async () => {
@@ -171,7 +171,7 @@ describe("the account comes from the session only", () => {
     });
     expect(named.status).toBe(404);
 
-    expect(jsonOf(await home(h, stranger))).toEqual({ items: [] });
+    expect(jsonOf(await home(h, stranger))).toEqual({ items: [], canCreate: true });
     const own = await call(h, { method: "GET", path: `/api/studio/productions/${productionId}`, session: owner });
     expect(own.status).toBe(200);
   });
@@ -210,7 +210,7 @@ describe("state-changing requests are checked before anything is written", () =>
 
     expect(h.store.transactions()).toBe(transactions);
     expect(h.store.writes()).toHaveLength(writes);
-    expect(jsonOf(await home(h, owner))).toEqual({ items: [] });
+    expect(jsonOf(await home(h, owner))).toEqual({ items: [], canCreate: true });
   });
 
   test("a create whose body is not an object of two strings, or whose title is blank, is refused before any write", async () => {
