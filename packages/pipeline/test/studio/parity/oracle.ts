@@ -473,11 +473,17 @@ function projectionEntries(ctx: Ctx, key: string, args: string | undefined, para
     } else {
       const shotId = argument.startsWith("shot-contract/") ? argument.slice("shot-contract/".length) : "";
       for (const passage of passages) {
-        selection.push({ artifact: passage.artifactId, pointer: "/construction" }, { artifact: passage.artifactId, pointer: "/segments" });
-        if (field(passage.content, "construction") !== "stitched") continue;
-        const segments = arrayOf(field(passage.content, "segments")).filter((item): item is string => typeof item === "string");
+        const segments = arrayOf(field(passage.content, "segments"));
         const index = segments.indexOf(shotId);
-        if (index > 0) shots.push(segments[index - 1]!);
+        if (index < 1) continue;
+        selection.push({ artifact: passage.artifactId, pointer: "/construction" });
+        if (field(passage.content, "construction") !== "stitched") continue;
+        selection.push(
+          { artifact: passage.artifactId, pointer: `/segments/${index - 1}` },
+          { artifact: passage.artifactId, pointer: `/segments/${index}` },
+        );
+        const predecessor = segments[index - 1];
+        if (typeof predecessor === "string") shots.push(predecessor);
       }
     }
     return [...selection, ...shots.flatMap((shotId) => {

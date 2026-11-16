@@ -459,6 +459,7 @@ describe("stitched passage qualifiers", () => {
     const cases = [
       { pointer: "/construction", documents: edited(documents, "passage/p1", (content) => ({ ...content, construction: "bridged" })) },
       { pointer: "/segments/0", documents: edited(documents, "passage/p1", (content) => ({ ...content, segments: ["f1-s3", "f1-s2"] })) },
+      { pointer: "/segments/1", documents: edited(documents, "passage/p1", (content) => ({ ...content, segments: ["f1-s1", "f1-s3"] })) },
     ];
     const read = (value: StudioBindingState) => {
       const result = studioArtifactInputDigest(value, "shot-still/f1-s2/1");
@@ -471,9 +472,56 @@ describe("stitched passage qualifiers", () => {
       const declared = selectorsDeclaring(oracle, "passage/p1", pointer).length > 0;
       return declared === (measure(next) !== measure(state)) ? [] : [pointer];
     });
-    expect(cases.map(({ pointer }) => selectorsDeclaring(oracle, "passage/p1", pointer).length > 0)).toEqual([true, true]);
+    expect(cases.map(({ pointer }) => selectorsDeclaring(oracle, "passage/p1", pointer).length > 0)).toEqual([true, true, true]);
     expect(mismatches(read)).toEqual([]);
-    expect(mismatches(() => baseline)).toEqual(["/construction", "/segments/0"]);
+    expect(mismatches(() => baseline)).toEqual(["/construction", "/segments/0", "/segments/1"]);
+  });
+
+  test("changing the successor of a first segment leaves its still input and oracle declaration unchanged", () => {
+    const documents = edited(DOCUMENTS, "passage/p1", (content) => ({
+      ...content, construction: "stitched", segments: ["f1-s1", "f1-s2"],
+    }));
+    const changed = edited(documents, "passage/p1", (content) => ({ ...content, segments: ["f1-s1", "f1-s3"] }));
+    const media = [still("f1-s1", 1)];
+    const before = passState([...documents, ...media]);
+    const after = passState([...changed, ...media]);
+    expect(before.plan.ok).toBe(true);
+    expect(after.plan.ok).toBe(true);
+    const initial = studioArtifactInputDigest(before, "shot-still/f1-s1/1");
+    const next = studioArtifactInputDigest(after, "shot-still/f1-s1/1");
+    expect(initial.ok).toBe(true);
+    expect(next).toEqual(initial);
+    const oracle = declareArtifact({
+      graph: ORACLE_GRAPH, compileMap: ORACLE_COMPILE_MAP,
+      artifacts: [...before.artifacts.values()].map(({ artifactId, type, content }) => ({ artifactId, type, content })),
+      policy: POLICY, release: f1Release(),
+    }, "shot-still/f1-s1/1");
+    expect(selectorsDeclaring(oracle, "passage/p1", "/segments/1")).toEqual([]);
+  });
+
+  test("changing an unrelated passage leaves a still input and oracle declaration unchanged", () => {
+    const first = edited(DOCUMENTS, "passage/p1", (content) => ({
+      ...content, construction: "stitched", segments: ["f1-s1", "f1-s2"],
+    }));
+    const source = first.find((item) => item.artifactId === "passage/p1")!;
+    const content = { ...(source.content as Content), id: "p2", construction: "stitched", segments: ["f1-s2", "f1-s3"] };
+    const documents = [...first, { ...source, artifactId: "passage/p2", content, digest: studioDigest(content) }];
+    const changed = edited(documents, "passage/p2", (value) => ({ ...value, construction: "bridged" }));
+    const media = [still("f1-s1", 1)];
+    const before = passState([...documents, ...media]);
+    const after = passState([...changed, ...media]);
+    expect(before.plan.ok).toBe(true);
+    expect(after.plan.ok).toBe(true);
+    const initial = studioArtifactInputDigest(before, "shot-still/f1-s1/1");
+    const next = studioArtifactInputDigest(after, "shot-still/f1-s1/1");
+    expect(initial.ok).toBe(true);
+    expect(next).toEqual(initial);
+    const oracle = declareArtifact({
+      graph: ORACLE_GRAPH, compileMap: ORACLE_COMPILE_MAP,
+      artifacts: [...before.artifacts.values()].map(({ artifactId, type, content }) => ({ artifactId, type, content })),
+      policy: POLICY, release: f1Release(),
+    }, "shot-still/f1-s1/1");
+    expect(selectorsDeclaring(oracle, "passage/p2", "/construction")).toEqual([]);
   });
 
   test("a cyclic stitched dependency remains unavailable instead of inventing accepted takes", () => {
