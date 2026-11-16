@@ -310,6 +310,9 @@ function declareReleaseInto(ctx: Ctx, judging: readonly OracleEvidence[]): void 
       if (seenControl.has(key) || typeof field(field(entry, "controls"), medium) !== "string") continue;
       seenControl.add(key);
       controls.push({ artifact: RELEASE_ARTIFACT, pointer: `/instruments/${node.instrument}/controls/${medium}` });
+      if (field(field(entry, "armed"), medium) !== undefined) {
+        controls.push({ artifact: RELEASE_ARTIFACT, pointer: `/instruments/${node.instrument}/armed/${medium}` });
+      }
     }
   }
   if (implementation.length > 0) put(ctx.acc, "release:implementation", implementation);

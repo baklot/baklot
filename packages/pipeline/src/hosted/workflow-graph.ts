@@ -38,6 +38,10 @@ export interface WorkflowUnitInput {
  readonly unitKind?: string;
  /** A gate with no current binding that waits on an upstream input: the reason, read as pending. */
  readonly waiting?: Readonly<Record<string, string>>;
+ /** Authorities whose graph nodes do not decide on this unit under the live release. */
+ readonly nonDecidingAuthorities?: Readonly<Record<string, readonly Authority[]>>;
+ /** Required authorities whose confirmation is unavailable. */
+ readonly unarmedAuthorities?: Readonly<Record<string, readonly Authority[]>>;
 }
 
 export interface WorkflowEvidence {
@@ -155,13 +159,20 @@ function gateView(input: WorkflowGraphInput, station: StationSlug, unitId: strin
   return nonempty(waiting) ? { id: gate, status: "pending", reason: waiting } : { id: gate, status: "held", reason: "Current evidence binding unavailable or invalid" };
  }
  const records = input.evidence.filter((e) => e.station === station && e.unitId === unitId && e.gate === gate);
- if (runStatus === "fail") return { id: gate, status: "failed", reason: "Persisted gate failed" };
- if (runStatus === "env_blocked") return { id: gate, status: "held", reason: "Gate instrument unavailable" };
+ if (policy.authorities.some((authority) => unit?.unarmedAuthorities?.[gate]?.includes(authority))) {
+  return { id: gate, status: "held", reason: "unarmed" };
+ }
+ const last = records.at(-1);
+ const ignoredStatus = last !== undefined && last.authority !== "human"
+  && (last.decides === false || unit?.nonDecidingAuthorities?.[gate]?.includes(last.authority) === true);
+ if (runStatus === "fail" && !ignoredStatus) return { id: gate, status: "failed", reason: "Persisted gate failed" };
+ if (runStatus === "env_blocked" && !ignoredStatus) return { id: gate, status: "held", reason: "Gate instrument unavailable" };
  if (!runStatus) return { id: gate, status: "pending", reason: "Gate has not run" };
  if (!records.length) return { id: gate, status: "held", reason: "Gate evidence is missing" };
  const current = records.filter((record) => validBinding(record.binding) && sameBinding(record.binding, binding));
  if (!current.length) return { id: gate, status: "stale", reason: "Evidence does not match current bindings" };
  for (const authority of policy.authorities) {
+  if (authority !== "human" && unit?.nonDecidingAuthorities?.[gate]?.includes(authority)) continue;
   const candidates = current.filter((record) => record.authority === authority && nonempty(record.evidenceId));
   if (authority === "human") {
    const minimum = policy.minimumHumanApprovals;
@@ -189,8 +200,9 @@ function gateView(input: WorkflowGraphInput, station: StationSlug, unitId: strin
    if (eligible.some((r) => r.result === "fail")) return { id: gate, status: "failed", reason: "Human review rejected" };
    if (new Set(eligible.filter((r) => r.result === "pass").map((r) => r.reviewerId)).size < minimum) return { id: gate, status: "waiting_human", reason: "Required eligible human approvals missing" };
   } else {
-   if (candidates.some((r) => r.instrumentAvailable && r.result === "fail")) return { id: gate, status: "failed", reason: `${authority} evidence failed` };
-   if (!candidates.some((r) => r.instrumentAvailable && r.result === "pass")) return { id: gate, status: candidates.length ? "held" : authority === "agent" ? "waiting_agent" : "held", reason: `${authority} evidence or instrument unavailable` };
+   const deciding = candidates.filter((record) => record.decides !== false);
+   if (deciding.some((r) => r.instrumentAvailable && r.result === "fail")) return { id: gate, status: "failed", reason: `${authority} evidence failed` };
+   if (!deciding.some((r) => r.instrumentAvailable && r.result === "pass")) return { id: gate, status: candidates.length ? "held" : authority === "agent" ? "waiting_agent" : "held", reason: `${authority} evidence or instrument unavailable` };
   }
  }
  return { id: gate, status: "passed", reason: "All required evidence matches current bindings" };
@@ -205,7 +217,7 @@ export function evaluateWorkflowGate(input: WorkflowGraphInput, station: Station
  const review = input.humanAuthority?.reviews.find((item) => item.station === station && item.unitId === unitId && item.gate === gate);
  const records = input.evidence.filter((item) => item.station === station && item.unitId === unitId && item.gate === gate
   && validBinding(item.binding) && sameBinding(item.binding, binding) && item.instrumentAvailable
-  && item.result === "pass" && nonempty(item.evidenceId) && policy?.authorities.includes(item.authority)
+  && item.result === "pass" && item.decides !== false && nonempty(item.evidenceId) && policy?.authorities.includes(item.authority)
   && (item.authority !== "human" || (!!review && item.productionId === review.productionId
    && item.productionRevision === review.productionRevision && item.reviewVersion === review.reviewVersion
    && item.policyVersion === review.binding.policyVersion && nonempty(item.reviewerId)

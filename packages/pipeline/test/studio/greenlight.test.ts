@@ -104,6 +104,36 @@ async function prepare(db: StateDatabase, actor: Principal = OWNER, at: number =
  return prepareStudioGreenlight(db, ADDRESS, { actor, release, viewingDigest: await viewDigestOf(db) }, { clock: () => at });
 }
 
+async function confirmedGreenlight(instrument: "plan-preflight" | "source-capture-citation-assessment") {
+ const db = await started();
+ const medium = "document";
+ const entry = release.instruments[instrument]!;
+ const manifestDigest = entry.controls.document ?? studioDigest("confirmed plan examples");
+ const runId = "greenlight-confirmation-run";
+ const runDigest = studioDigest(runId);
+ const checks = instrument === "plan-preflight" ? ["schema"] : [];
+ const judge = instrument === "plan-preflight" ? null
+  : { model: { provider: "openai", model: "reader" }, identity: null, instructionsDigest: studioDigest("reader instructions") };
+ const recordDigest = studioDigest({ schema: "studio-check-confirmation-v1", instrument, medium, manifestDigest, runId, runDigest, checks, judge });
+ const callId = `check-call-${studioDigest({ instrument, runId })}`;
+ const call = { format: "studio-check-call-v1", callId, call: "accept", instrument, medium, manifestDigest, runId, runDigest, checks, judge, recordDigest };
+ const path = `studioChecks/${instrument}~${medium}/calls/${Buffer.from(callId).toString("base64url")}`;
+ const armed: StudioGateRelease = { ...release, instruments: { ...release.instruments, [instrument]: { ...entry,
+  controls: { ...entry.controls, document: manifestDigest }, armed: { document: { confirmation: { callId, recordDigest }, checks, judge } } } } };
+ await db.transaction(async (tx) => { tx.set(path, call); });
+ for (const [gate, authority] of [["plan", "instrument"], ...(judge === null ? [] : [["plan", "agent"]]), ["board", "instrument"]] as const) {
+  const action = await enqueueStudioGateAction(db, ADDRESS, { unit: INTENT_UNIT, gate: gate as "plan" | "board", authority: authority as "instrument" | "agent" }, { ...OPTIONS, release: armed });
+  const lease = await new ProductionRepository(db, ACCOUNT, { maxClockSkewMs: SKEW_MS, clock }).claim(PRODUCTION, action.action.id, action.production.revision, "runner", `confirmed-${action.action.id}`, LEASE_MS);
+  if (lease === null) throw new Error("missing claim");
+  await finishStudioGateAction(db, ADDRESS, { lease, expectedRevision: action.production.revision,
+   outcome: { result: "pass", evidenceId: action.action.id, instrumentAvailable: true, detail: "confirmed" } }, OPTIONS);
+ }
+ const shown = await readStudioGreenlightView(db, ADDRESS, armed);
+ if (!shown.ok) throw new Error(shown.reasons.join("; "));
+ const prepared = await prepareStudioGreenlight(db, ADDRESS, { actor: OWNER, release: armed, viewingDigest: shown.digest }, { clock });
+ return { db, path, call, armed, prepared };
+}
+
 /**
  * The greenlight gate's status as the production view reads it (L98): the evaluation over the persisted run, with the human
  * decisions recorded on the live binding. No run entry is written for a human-only gate, and nothing is written here.
@@ -144,21 +174,55 @@ describe("greenlight prepare (L55)", () => {
   expect(await fullSnapshot(db)).toBe(withPlan);
  });
 
- test("prepare is refused while the plan gate has no agent evidence, and accepted once it exists (B9b)", async () => {
+ test("an unarmed optional agent does not hold greenlight after the plan and board instruments pass", async () => {
   const db = await started();
   await gateEvidence(db, "plan", "instrument");
   await gateEvidence(db, "board", "instrument");
   const view = await readStudioProductionView(db, ADDRESS, release);
   if (view.evaluation === null) throw new Error("intent is not started");
-  expect(gateStatusOf(view.evaluation.graph, INTENT_UNIT.id, "plan")).toBe("waiting_agent");
-  const before = await fullSnapshot(db);
-  const refused = await prepareStudioGreenlight(db, ADDRESS, { actor: OWNER, release, viewingDigest: studioDigest("any view") }, { clock }).catch((error: unknown) => error);
-  expect(refused).toBeInstanceOf(StudioGreenlightRefused);
-  expect((refused as StudioGreenlightRefused).reasons.join(" ")).toContain("agent");
-  expect(await fullSnapshot(db)).toBe(before);
-  await gateEvidence(db, "plan", "agent");
+  expect(gateStatusOf(view.evaluation.graph, INTENT_UNIT.id, "plan")).toBe("passed");
+  expect(await greenlightStatus(db)).toBe("pending");
   const prepared = await prepare(db);
   expect(prepared.challenge.stage).toBe("board");
+  await recordStudioGreenlight(db, ADDRESS, { challengeId: prepared.challengeId, actor: OWNER, response: assertionOf(prepared) }, { verifier, release, clock });
+  expect(await greenlightStatus(db)).toBe("passed");
+ });
+
+ test("a confirmed deciding agent still requires its own evidence on the live binding", async () => {
+  const db = await started();
+  const instrument = "source-capture-citation-assessment";
+  const existing = release.instruments[instrument]!;
+  const manifestDigest = existing.controls.document ?? studioDigest("read examples");
+  const judge = { model: { provider: "openai", model: "reader" }, identity: null, instructionsDigest: studioDigest("read instructions") };
+  const runId = "confirmed-run";
+  const runDigest = studioDigest(runId);
+  const checks: string[] = [];
+  const recordDigest = studioDigest({ schema: "studio-check-confirmation-v1", instrument, medium: "document", manifestDigest, runId, runDigest, checks, judge });
+  const callId = `check-call-${studioDigest("confirmed call")}`;
+  const armed: StudioGateRelease = { ...release, instruments: { ...release.instruments, [instrument]: { ...existing,
+   controls: { ...existing.controls, document: manifestDigest }, armed: { document: { confirmation: { callId, recordDigest }, checks, judge } } } } };
+  await db.transaction(async (tx) => { tx.set(`studioChecks/${instrument}~document/calls/${Buffer.from(callId).toString("base64url")}`,
+   { format: "studio-check-call-v1", callId, call: "accept", instrument, medium: "document", manifestDigest, runId, runDigest, checks, judge, recordDigest }); });
+  for (const gate of ["plan", "board"] as const) {
+   const action = await enqueueStudioGateAction(db, ADDRESS, { unit: INTENT_UNIT, gate, authority: "instrument" }, { ...OPTIONS, release: armed });
+   const lease = await new ProductionRepository(db, ACCOUNT, { maxClockSkewMs: SKEW_MS, clock }).claim(PRODUCTION, action.action.id, action.production.revision, "runner", `armed-${gate}`, LEASE_MS);
+   if (lease === null) throw new Error("missing claim");
+   await finishStudioGateAction(db, ADDRESS, { lease, expectedRevision: action.production.revision,
+    outcome: { result: "pass", evidenceId: action.action.id, instrumentAvailable: true, detail: "measured" } }, OPTIONS);
+  }
+  const withoutAgent = await readStudioGreenlightView(db, ADDRESS, armed);
+  expect(withoutAgent.ok).toBe(false);
+  if (withoutAgent.ok) throw new Error("the deciding read is missing");
+  expect(withoutAgent.reasons).toContain("plan has no agent evidence on its live binding");
+  const action = await enqueueStudioGateAction(db, ADDRESS, { unit: INTENT_UNIT, gate: "plan", authority: "agent" }, { ...OPTIONS, release: armed });
+  const lease = await new ProductionRepository(db, ACCOUNT, { maxClockSkewMs: SKEW_MS, clock }).claim(PRODUCTION, action.action.id, action.production.revision, "runner", "advice-only", LEASE_MS);
+  if (lease === null) throw new Error("missing agent claim");
+  await finishStudioGateAction(db, ADDRESS, { lease, expectedRevision: action.production.revision,
+   outcome: { result: "pass", evidenceId: action.action.id, instrumentAvailable: true, detail: "advice", decides: false } }, OPTIONS);
+  const advice = await readStudioGreenlightView(db, ADDRESS, armed);
+  expect(advice.ok).toBe(false);
+  if (advice.ok) throw new Error("advice did not satisfy the deciding read");
+  expect(advice.reasons).toContain("plan has no agent evidence on its live binding");
  });
 
  test("after both gates have evidence, prepare opens one board version over the live greenlight binding, with L56's form", async () => {
@@ -225,6 +289,49 @@ describe("greenlight prepare (L55)", () => {
 });
 
 describe("greenlight record (L55, L56)", () => {
+ test("missing or invalid required confirmation after prepare refuses without recording", async () => {
+  for (const invalid of ["missing", "send_back"] as const) {
+   const { db, path, call, armed, prepared } = await confirmedGreenlight("plan-preflight");
+   await db.transaction(async (tx) => { tx.set(path, invalid === "missing" ? null : { ...call, call: "send_back" }); });
+   const before = await fullSnapshot(db);
+   await expect(recordStudioGreenlight(db, ADDRESS, { challengeId: prepared.challengeId, actor: OWNER, response: assertionOf(prepared) },
+    { verifier, release: armed, clock })).rejects.toMatchObject({ code: "view_changed" });
+   expect(await fullSnapshot(db)).toBe(before);
+   expect(await db.get(studioReviewConsumedPath(ACCOUNT, PRODUCTION, prepared.challengeId))).toBeNull();
+  }
+ });
+
+ test("losing a confirmed optional authority after prepare refuses even if its evidence remains", async () => {
+  const { db, path, call, armed, prepared } = await confirmedGreenlight("source-capture-citation-assessment");
+  await db.transaction(async (tx) => { tx.set(path, { ...call, call: "send_back" }); });
+  const before = await fullSnapshot(db);
+  await expect(recordStudioGreenlight(db, ADDRESS, { challengeId: prepared.challengeId, actor: OWNER, response: assertionOf(prepared) },
+   { verifier, release: armed, clock })).rejects.toMatchObject({ code: "view_changed" });
+  expect(await fullSnapshot(db)).toBe(before);
+  expect(await db.get(studioReviewConsumedPath(ACCOUNT, PRODUCTION, prepared.challengeId))).toBeNull();
+ });
+
+ test("confirmation invalidated during verification refuses inside the decision transaction", async () => {
+  const { db, path, call, armed, prepared } = await confirmedGreenlight("plan-preflight");
+  const before = await fullSnapshot(db);
+  const invalidating: StudioAssertionVerifier = { async verify(input) {
+   const verified = await verifier.verify(input);
+   await db.transaction(async (tx) => { tx.set(path, { ...call, recordDigest: studioDigest("invalid") }); });
+   return verified;
+  } };
+  await expect(recordStudioGreenlight(db, ADDRESS, { challengeId: prepared.challengeId, actor: OWNER, response: assertionOf(prepared) },
+   { verifier: invalidating, release: armed, clock })).rejects.toMatchObject({ code: "view_changed" });
+  expect(await fullSnapshot(db)).toBe(before);
+  expect(await db.get(studioReviewConsumedPath(ACCOUNT, PRODUCTION, prepared.challengeId))).toBeNull();
+ });
+
+ test("an unchanged confirmed standing permits the greenlight record", async () => {
+  const { db, armed, prepared } = await confirmedGreenlight("plan-preflight");
+  const decisions = await recordStudioGreenlight(db, ADDRESS, { challengeId: prepared.challengeId, actor: OWNER, response: assertionOf(prepared) },
+   { verifier, release: armed, clock });
+  expect(decisions.map((decision) => decision.decision)).toEqual(["approve"]);
+ });
+
  test("a passkey record passes the greenlight gate, names the credential and challenge, and moves nothing the controller owns", async () => {
   const db = await started();
   await seedBothGates(db);

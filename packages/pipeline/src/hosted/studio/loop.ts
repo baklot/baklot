@@ -13,7 +13,7 @@
  * Pure engine code: it reads no file and imports no provider, gate or assembly package. The registry, the release and the
  * instrument predicates come in through the runtime or the generated release value.
  */
-import type { EngineGate, UnitKind } from "../../../../core/src/studio/common.ts";
+import type { ControlMedium, EngineGate, UnitKind } from "../../../../core/src/studio/common.ts";
 import type { IsProvenPredicate } from "../../../../core/src/measurability.ts";
 import type { CatalogEntry } from "../../../../core/src/provider-catalog-entry.ts";
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
@@ -44,12 +44,15 @@ import {
  type StudioGateOutcome,
  type StudioInstrumentCheck,
  type StudioInstrumentResult,
+ type StudioUnitRef,
  type StudioRunValue,
 } from "./contract.ts";
-import { STUDIO_DEPENDENCY_GRAPH, STUDIO_DEPENDENCY_GRAPH_SHA256, type StudioEvidenceNode, type StudioProductionForm } from "./dependency-graph.ts";
+import { STUDIO_DEPENDENCY_GRAPH, type StudioEvidenceNode, type StudioProductionForm } from "./dependency-graph.ts";
 import { isStudioState, STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND } from "./kind.ts";
 import { studioGateBinding } from "./graph.ts";
-import { STUDIO_INSTRUMENTS, type StudioInstrumentDeps } from "./instruments/index.ts";
+import { STUDIO_INSTRUMENTS, type StudioInstrumentDeps, type StudioInstrumentRegistry } from "./instruments/index.ts";
+import type { StudioMediaSubjects, StudioMeasurePort } from "./instruments/media/port.ts";
+import { loadStudioCheckCalls, studioAuthorityUnarmed, studioCheckArming, studioCheckStanding, type StudioConfirmedChecks } from "./control-standing.ts";
 import { readStudioProduction } from "./production.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 
@@ -71,6 +74,8 @@ export interface StudioAdvanceRuntime {
  readonly catalog?: readonly CatalogEntry[] | undefined;
  /** The gate release the process runs. Absent: the generated release (release-data.ts). */
  readonly release?: StudioGateRelease | undefined;
+ /** Free media measurements use the process's port; the engine never imports a worker. */
+ readonly measure?: StudioMeasurePort | undefined;
  readonly clock?: (() => number) | undefined;
  readonly leaseMs: number;
  readonly maxClockSkewMs: number;
@@ -103,6 +108,7 @@ export interface StudioAdvance {
 interface Resolved {
  readonly release: StudioGateRelease;
  readonly deps: StudioInstrumentDeps;
+ readonly measure?: StudioMeasurePort | undefined;
  readonly clock: () => number;
  readonly leaseMs: number;
  readonly maxClockSkewMs: number;
@@ -125,6 +131,7 @@ function resolve(runtime: StudioAdvanceRuntime): Resolved {
  return {
   release: runtime.release ?? STUDIO_GATE_RELEASE,
   deps: { isProven: runtime.isProven, catalog },
+  measure: runtime.measure,
   clock: runtime.clock ?? Date.now,
   leaseMs: runtime.leaseMs,
   maxClockSkewMs: runtime.maxClockSkewMs,
@@ -178,10 +185,22 @@ async function liveDigest(loop: Loop, payload: StudioGateActionPayload): Promise
 }
 
 /** The run's evidence for one intent gate, authority and binding. */
-function evidenceOn(run: StudioRunValue | null, gate: string, authority: "instrument" | "agent", binding: WorkflowBinding): WorkflowEvidence[] {
+function evidenceOn(run: StudioRunValue | null, gate: string, authority: "instrument" | "agent", binding: WorkflowBinding, unitId = INTENT_UNIT.id): WorkflowEvidence[] {
  if (run === null) return [];
  const key = digestOf(binding);
- return run.evidence.filter((item) => item.unitId === INTENT_UNIT.id && item.gate === gate && item.authority === authority && digestOf(item.binding) === key);
+ return run.evidence.filter((item) => item.unitId === unitId && item.gate === gate && item.authority === authority && digestOf(item.binding) === key);
+}
+
+function gateHasPaidChecks(unit: StudioUnitRef, gate: string, rt: Resolved, confirmed: StudioConfirmedChecks): boolean {
+ return EVIDENCE.some((node) => {
+  if (node.unitKind !== unit.kind || node.gate !== gate || node.authority !== "instrument" || node.decides === "never") return false;
+  const entry = STUDIO_INSTRUMENTS[node.instrument];
+  if (entry === undefined || entry.kind !== "media" || entry.judged.length === 0) return false;
+  return node.media.some((medium) => {
+   const arming = studioCheckArming({ node, medium, release: rt.release, confirmed, catalog: rt.deps.catalog ?? [] });
+   return arming?.judge != null && arming.checks.some((check) => entry.judged.includes(check));
+  });
+ });
 }
 
 function reasonsOf(error: unknown): string[] {
@@ -190,13 +209,17 @@ function reasonsOf(error: unknown): string[] {
 }
 
 /** Claims one studio gate action and runs it. Returns false when the claim is not available (held, finished or running). */
-async function claimAndRun(loop: Loop, action: Action, gate: string, authority: "instrument" | "agent"): Promise<boolean> {
+async function claimAndRun(loop: Loop, action: Action, gate: string, authority: "instrument" | "agent", freeOnly = false): Promise<boolean> {
  const production = await studioProduction(loop.db, loop.address);
+ const payload = payloadOf(action, loop.address.productionId);
+ const unit = payload === null ? null : studioUnitOf(payload.unitId);
+ const confirmed = freeOnly ? await loadStudioCheckCalls(loop.db, loop.rt.release, loop.rt.deps.catalog ?? []) : undefined;
+ if (freeOnly && (unit === null || gateHasPaidChecks(unit, gate, loop.rt, confirmed!))) return false;
  const repository = new ProductionRepository(loop.db, loop.address.accountId, { maxClockSkewMs: loop.rt.maxClockSkewMs, clock: loop.rt.clock });
  const claimId = `${STUDIO_LOOP_OWNER}:${action.id}:${action.epoch + 1}:${production.revision}`;
  const lease = await repository.claim(loop.address.productionId, action.id, production.revision, STUDIO_LOOP_OWNER, claimId, loop.rt.leaseMs);
  if (lease === null) return false;
- const finished = await runGate(loop.db, loop.address, lease, production.revision, loop.rt);
+ const finished = await runGate(loop.db, loop.address, lease, production.revision, loop.rt, confirmed);
  loop.actions.push({ actionId: action.id, gate, authority, step: "finished", result: finished.evidence.result });
  return true;
 }
@@ -238,12 +261,12 @@ async function replanIfBehind(loop: Loop): Promise<boolean> {
 }
 
 /** Enqueues one intent gate action. A refusal is recorded as a wait, and the step returns null. */
-async function enqueueGate(loop: Loop, gate: string, authority: "instrument" | "agent"): Promise<Action | null> {
+async function enqueueGate(loop: Loop, gate: string, authority: "instrument" | "agent", unit: StudioUnitRef = INTENT_UNIT): Promise<Action | null> {
  try {
   const enqueued = await enqueueStudioGateAction(
    loop.db,
    loop.address,
-   { unit: INTENT_UNIT, gate: gate as EngineGate, authority },
+   { unit, gate: gate as EngineGate, authority },
    { release: loop.rt.release, clock: loop.rt.clock, maxClockSkewMs: loop.rt.maxClockSkewMs },
   );
   loop.actions.push({ actionId: enqueued.action.id, gate, authority, step: "enqueued", result: null });
@@ -288,8 +311,15 @@ async function enqueueAgentGates(loop: Loop): Promise<boolean> {
    loop.waiting.push({ step: `${gate} agent`, reasons: bound.reasons });
    continue;
   }
-  if (!evidenceOn(view.run, gate, "instrument", bound.binding).some((item) => item.result === "pass" && item.instrumentAvailable)) continue;
+  if (!evidenceOn(view.run, gate, "instrument", bound.binding).some((item) => item.result === "pass" && item.instrumentAvailable && item.decides !== false)) continue;
   if (evidenceOn(view.run, gate, "agent", bound.binding).length > 0) continue;
+  const confirmed = await loadStudioCheckCalls(loop.db, loop.rt.release, loop.rt.deps.catalog ?? []);
+  const nodes = EVIDENCE.filter((node) => node.unitKind === INTENT_UNIT.kind && node.gate === gate && node.authority === "agent");
+  const blocked = nodes.find((node) => studioAuthorityUnarmed({ nodes: [node], release: loop.rt.release, confirmed, catalog: loop.rt.deps.catalog ?? [] }));
+  if (blocked !== undefined) {
+   loop.waiting.push({ step: `${gate} agent`, reasons: [`unarmed: ${blocked.instrument}`] });
+   continue;
+  }
   const key = digestOf(bound.binding);
   const outstanding = await outstandingGateActions(loop);
   const pending = outstanding.some((action) => {
@@ -345,6 +375,45 @@ export async function advanceStudio(db: StateDatabase, address: StudioAddress, r
  throw new StudioControllerRefused("advanceStudio did not settle", [`a pass still changed the production after ${STUDIO_LOOP_MAX_PASSES} passes`]);
 }
 
+/**
+ * Refreshes only stale free instrument evidence. It never starts an agent read, paid model step, replan or decision.
+ * A gate with an armed paid model step waits for the normal engine rather than recording a partial result as current.
+ */
+export async function refreshStudioChecks(db: StateDatabase, address: StudioAddress, runtime: StudioAdvanceRuntime): Promise<StudioAdvance> {
+ await requireStudio(db, address);
+ const loop: Loop = { db, address, rt: resolve(runtime), actions: [], waiting: [], intentStarted: false };
+ const initial = await currentView(loop);
+ if (initial.evaluation !== null) {
+  for (const evaluated of initial.evaluation.units) {
+   const unit = evaluated.unit;
+   const gates = [...new Set(EVIDENCE.filter((node) => node.unitKind === unit.kind && node.authority === "instrument"
+    && Object.hasOwn(STUDIO_INSTRUMENTS, node.instrument)).map((node) => node.gate))];
+   for (const gate of gates) {
+    const confirmed = await loadStudioCheckCalls(db, loop.rt.release, loop.rt.deps.catalog ?? []);
+    if (gateHasPaidChecks(unit, gate, loop.rt, confirmed)) continue;
+    const view = await currentView(loop);
+    if (!view.state.policy.gates.some((record) => record.unitKind === unit.kind && record.gate === gate && record.authorities.includes("instrument"))) continue;
+    const bound = view.evaluation?.units.find((item) => item.unit.id === unit.id)?.bindings[gate];
+    if (bound === undefined || evidenceOn(view.run, gate, "instrument", bound, unit.id).length > 0) continue;
+    const outstanding = await outstandingGateActions(loop);
+    const pending = outstanding.find((action) => {
+     const payload = payloadOf(action, address.productionId);
+     return payload !== null && payload.authority === "instrument" && payload.unitId === unit.id
+      && payload.gate === gate && digestOf(payload.binding) === digestOf(bound);
+    });
+    if (pending !== undefined) {
+     await claimAndRun(loop, pending, gate, "instrument", true);
+    } else if (outstanding.length === 0) {
+     const action = await enqueueGate(loop, gate, "instrument", unit);
+     if (action !== null) await claimAndRun(loop, action, gate, "instrument", true);
+    }
+   }
+  }
+ }
+ const pointer = await readStudioPlanPointer(db, address);
+ return { passes: 1, intentStarted: false, planRevision: pointer?.revision ?? null, actions: loop.actions, waiting: loop.waiting };
+}
+
 /** The outcome of a gate action whose binding moved, or whose binding is unavailable now (L52). */
 function bindingMoved(actionId: string, live: StudioGateBindingResult): StudioGateOutcome {
  const reason = live.ok ? "the live binding differs from the action's binding" : live.reasons.join("; ");
@@ -359,70 +428,126 @@ function formOf(state: StudioBindingState): string | null {
  return typeof form === "string" ? form : null;
 }
 
-/** Why an evidence node cannot run: its instrument is not implemented, or the release holds no slot for it (L50). */
-function unarmedReason(node: StudioEvidenceNode, release: StudioGateRelease): string | null {
- if (release.graphSha256 !== STUDIO_DEPENDENCY_GRAPH_SHA256) return `unarmed: the release names another dependency graph, for ${node.instrument}`;
- if (!Object.hasOwn(STUDIO_INSTRUMENTS, node.instrument)) return `unimplemented: ${node.instrument} has no registry entry`;
- if (!Object.hasOwn(release.instruments, node.instrument)) return `unarmed: the release has no entry for ${node.instrument}`;
- const entry = release.instruments[node.instrument]!;
- if (entry.implementationDigest === null) return `unarmed: ${node.instrument} has no implementation digest in the release`;
- for (const medium of node.media) {
-  if (typeof entry.controls[medium] !== "string") return `unarmed: ${node.instrument} has no ${medium} control digest in the release`;
- }
- return null;
+/** Optional dependencies used while running a gate's instrument nodes. */
+export interface StudioInstrumentOutcomeOptions {
+ readonly confirmed?: StudioConfirmedChecks;
+ readonly measure?: StudioMeasurePort;
+ readonly registry?: StudioInstrumentRegistry;
+ readonly nodes?: readonly StudioEvidenceNode[];
 }
 
-/** Runs one registered instrument over the state. A throwing instrument is a held check, and the run continues. */
-function runInstrument(name: string, state: StudioBindingState, deps: StudioInstrumentDeps): StudioInstrumentResult {
- const entry = STUDIO_INSTRUMENTS[name]!;
- try {
-  return entry.run(state, deps);
- } catch {
-  return { instrument: name, result: "held", checks: [{ instrument: name, check: "run", result: "held", reasons: [`instrument_error: ${name} threw`] }] };
- }
-}
-
-/**
- * The composed outcome of an instrument action (L50, L84). Every instrument node of the gate that the production's form
- * requires runs, each once; every other node is listed as not required and never counted. A node the release cannot arm,
- * or an instrument that holds, makes the gate env_blocked with its reasons first. A failing instrument fails the gate.
- * Only when neither happens does the gate pass.
- */
-export function instrumentOutcome(state: StudioBindingState, unitKind: UnitKind, gate: string, actionId: string, release: StudioGateRelease, deps: StudioInstrumentDeps): StudioGateOutcome {
+/** A unit-kind-only call is synchronous for the document-only legacy callers. */
+export function instrumentOutcome(state: StudioBindingState, unit: UnitKind, gate: string, actionId: string, release: StudioGateRelease, deps: StudioInstrumentDeps, options?: StudioInstrumentOutcomeOptions): StudioGateOutcome;
+export function instrumentOutcome(state: StudioBindingState, unit: StudioUnitRef, gate: string, actionId: string, release: StudioGateRelease, deps: StudioInstrumentDeps, options?: StudioInstrumentOutcomeOptions): StudioGateOutcome | Promise<StudioGateOutcome>;
+export function instrumentOutcome(state: StudioBindingState, unitInput: UnitKind | StudioUnitRef, gate: string, actionId: string, release: StudioGateRelease, deps: StudioInstrumentDeps, options: StudioInstrumentOutcomeOptions = {}): StudioGateOutcome | Promise<StudioGateOutcome> {
+ const unit: StudioUnitRef = typeof unitInput === "string" ? { kind: unitInput, id: unitInput, params: {} } : unitInput;
+ const registry = options.registry ?? STUDIO_INSTRUMENTS;
+ const confirmed = options.confirmed ?? new Map();
+ const catalog = deps.catalog ?? [];
  const form = formOf(state);
  const notRequired: { instrument: string; form: string }[] = [];
- const checks: StudioInstrumentCheck[] = [];
+ const parts: (StudioInstrumentCheck[] | Promise<StudioInstrumentCheck[]>)[] = [];
  const ran = new Set<string>();
- for (const node of EVIDENCE.filter((item) => item.unitKind === unitKind && item.gate === gate && item.authority === "instrument")) {
+ const nodes = (options.nodes ?? EVIDENCE).filter((node) => node.unitKind === unit.kind && node.gate === gate && node.authority === "instrument");
+ for (const node of nodes) {
   if (form !== null && node.requiredFor !== undefined && !node.requiredFor.includes(form as StudioProductionForm)) {
    notRequired.push({ instrument: node.instrument, form });
    continue;
   }
-  const unarmed = unarmedReason(node, release);
-  if (unarmed !== null) {
-   checks.push({ instrument: node.instrument, check: "release", result: "held", reasons: [unarmed] });
-   continue;
-  }
   if (ran.has(node.instrument)) continue;
   ran.add(node.instrument);
-  const result = runInstrument(node.instrument, state, deps);
-  checks.push(...result.checks);
-  if (result.result !== "pass" && !result.checks.some((check) => check.result === result.result)) {
-   checks.push({ instrument: node.instrument, check: "instrument", result: result.result, reasons: [`${node.instrument} ${result.result}`] });
+  const entry = registry[node.instrument];
+  if (entry === undefined) {
+   parts.push([{ instrument: node.instrument, check: "release", result: "held", reasons: [`unimplemented: ${node.instrument} has no registry entry`],
+    ...(node.decides === "required" ? {} : { decides: false as const }) }]);
+   continue;
+  }
+  if (entry.requiredArtifacts?.some((type) => ![...state.artifacts.values()].some((artifact) => artifact.type === type))) continue;
+  if (entry.kind !== "media") {
+   const medium: ControlMedium = "document";
+   const standing = studioCheckStanding({ node, medium, release, confirmed, judgeModel: null, catalog, judged: false });
+   if ("holds" in standing) {
+    parts.push([{ instrument: node.instrument, check: "release", result: "held", reasons: [`${standing.holds}: ${node.instrument}`] }]);
+    continue;
+   }
+   let result: StudioInstrumentResult;
+   try { result = entry.run(state, deps); }
+   catch { result = { instrument: node.instrument, result: "held", checks: [{ instrument: node.instrument, check: "run", result: "held", reasons: [`instrument_error: ${node.instrument} threw`] }] }; }
+   const checks = result.checks.map((check) => {
+    const checkStanding = studioCheckStanding({ node, medium, release, confirmed, judgeModel: null, catalog, check: check.check, judged: false });
+    return "decides" in checkStanding && checkStanding.decides === true ? check : { ...check, decides: false as const };
+   });
+   if (result.result !== "pass" && !result.checks.some((check) => check.result === result.result)) {
+    checks.push({ instrument: node.instrument, check: "instrument", result: result.result, reasons: [`${node.instrument} ${result.result}`],
+     ...(standing.decides === false ? { decides: false as const } : {}) });
+   }
+   parts.push(checks);
+   continue;
+  }
+  if (typeof unitInput === "string") throw new Error("a media instrument requires a complete unit reference");
+  let subjects: StudioMediaSubjects;
+  try { subjects = entry.subject(state, unit); }
+  catch { subjects = { unavailable: `instrument_error: ${node.instrument} threw` }; }
+  if ("unavailable" in subjects) {
+   const medium = node.media.length === 1 ? node.media[0] : undefined;
+   const standing = medium === undefined ? null : studioCheckStanding({ node, medium, release, confirmed, judgeModel: null, catalog, judged: false });
+   parts.push([{ instrument: node.instrument, check: "measure", result: "held", reasons: [subjects.unavailable],
+    ...(node.decides !== "required" && (standing === null || ("decides" in standing && standing.decides === false)) ? { decides: false as const } : {}) }]);
+   continue;
+  }
+  for (const subject of subjects.subjects) {
+   const medium = subject.medium;
+   const standing = studioCheckStanding({ node, medium, release, confirmed, judgeModel: null, catalog, judged: false });
+   if ("holds" in standing) {
+    parts.push([{ instrument: node.instrument, check: "release", medium, result: "held", reasons: [`${standing.holds}: ${node.instrument}`] }]);
+    continue;
+   }
+   const measure = options.measure;
+   if (measure === undefined) {
+    parts.push([{ instrument: node.instrument, check: "measure", medium, result: "held", reasons: ["measure_unavailable: the measurement port is not configured"],
+     ...(standing.decides === false ? { decides: false as const } : {}) }]);
+    continue;
+   }
+   const arming = studioCheckArming({ node, medium, release, confirmed, catalog });
+   if (node.decides === "required" && arming !== null && arming.judge === null
+    && arming.checks.some((check) => entry.judged.includes(check))) {
+    parts.push([{ instrument: node.instrument, check: "judge", medium, result: "held", reasons: ["unarmed: the confirmed read has no judge"] }]);
+    continue;
+   }
+   const checks = Object.keys(entry.labels).filter((check) => !entry.judged.includes(check)
+    || (node.decides !== "never" && arming?.judge != null && arming.checks.includes(check)));
+   const judge = checks.some((check) => entry.judged.includes(check)) ? arming?.judge ?? null : null;
+   parts.push(entry.operation(subject, { measure, checks, judge }).then((measured): StudioInstrumentCheck[] => {
+    if ("unavailable" in measured) return [{ instrument: node.instrument, check: "measure", medium, result: "held", reasons: [measured.unavailable],
+     ...(standing.decides === false ? { decides: false as const } : {}) }];
+    const reported: StudioInstrumentCheck[] = measured.checks.map((check) => {
+     const checkStanding = studioCheckStanding({ node, medium, release, confirmed, judgeModel: check.measured.read, catalog,
+      check: check.check, judged: entry.judged.includes(check.check) });
+     return { instrument: node.instrument, medium, ...check,
+      ...(!checks.includes(check.check) || !("decides" in checkStanding) || checkStanding.decides === false ? { decides: false as const } : {}) };
+    });
+    if (node.decides === "required" && reported.some((check) => entry.judged.includes(check.check)
+     && arming?.checks.includes(check.check) && check.decides === false)) {
+     reported.push({ instrument: node.instrument, check: "judge", medium, result: "held", reasons: ["judge_mismatch: the read does not match the confirmed judge"] });
+    }
+    return reported;
+   }).catch(() => [{ instrument: node.instrument, check: "run", medium, result: "held", reasons: [`instrument_error: ${node.instrument} threw`],
+    ...(standing.decides === false ? { decides: false as const } : {}) }]));
   }
  }
- const held = checks.filter((check) => check.result === "held");
- const failed = checks.filter((check) => check.result === "fail");
- const result: StudioGateOutcome["result"] = failed.length > 0 ? "fail" : held.length > 0 ? "env_blocked" : "pass";
- const reasons = [...held, ...failed].flatMap((check) => check.reasons);
- return {
-  result,
-  evidenceId: actionId,
-  instrumentAvailable: held.length === 0,
-  detail: reasons.length > 0 ? reasons.join("; ") : "every required instrument passed",
-  checks,
-  notRequired,
+ const finish = (groups: StudioInstrumentCheck[][]): StudioGateOutcome => {
+  const checks = groups.flat();
+  const deciding = checks.filter((check) => check.decides !== false);
+  const held = deciding.filter((check) => check.result === "held");
+  const failed = deciding.filter((check) => check.result === "fail");
+  const result: StudioGateOutcome["result"] = failed.length > 0 ? "fail" : held.length > 0 ? "env_blocked" : "pass";
+  const reasons = [...held, ...failed].flatMap((check) => check.reasons);
+  return { result, evidenceId: actionId, instrumentAvailable: held.length === 0,
+   detail: reasons.length > 0 ? reasons.join("; ") : "every required instrument passed", checks, notRequired,
+   ...(checks.length > 0 && deciding.length === 0 ? { decides: false as const } : {}) };
  };
+ if (parts.some((part) => part instanceof Promise)) return Promise.all(parts).then(finish);
+ return finish(parts as StudioInstrumentCheck[][]);
 }
 
 /**
@@ -434,7 +559,7 @@ export async function runStudioGate(db: StateDatabase, address: StudioAddress, l
  return runGate(db, address, lease, expectedRevision, resolve(runtime));
 }
 
-async function runGate(db: StateDatabase, address: StudioAddress, lease: Lease, expectedRevision: number, rt: Resolved): Promise<StudioGateFinished> {
+async function runGate(db: StateDatabase, address: StudioAddress, lease: Lease, expectedRevision: number, rt: Resolved, knownCalls?: StudioConfirmedChecks): Promise<StudioGateFinished> {
  const action = await db.get<Action>(hostedActionPath(address.accountId, lease.actionId));
  const payload = action === null ? null : payloadOf(action, address.productionId);
  if (payload === null) throw new StudioControllerRefused("not a studio gate action", [`action ${lease.actionId} is not a studio gate action`]);
@@ -449,7 +574,9 @@ async function runGate(db: StateDatabase, address: StudioAddress, lease: Lease, 
  } else if (payload.authority === "agent") {
   throw new StudioControllerRefused("the loop never runs an agent action", [`action ${lease.actionId} is a live agent action`]);
  } else {
-  outcome = instrumentOutcome(state, unit.kind, payload.gate, lease.actionId, rt.release, rt.deps);
+  const confirmed = knownCalls ?? await loadStudioCheckCalls(db, rt.release, rt.deps.catalog ?? []);
+  outcome = await instrumentOutcome(state, unit, payload.gate, lease.actionId, rt.release, rt.deps,
+   { confirmed, ...(rt.measure === undefined ? {} : { measure: rt.measure }) });
  }
  return finishStudioGateAction(db, address, { lease, expectedRevision, outcome }, { clock: rt.clock, maxClockSkewMs: rt.maxClockSkewMs });
 }

@@ -1,6 +1,6 @@
 import { createHash, type KeyLike } from "node:crypto";
 import type { ProductionPlanShotV3, ProductionPlanV3 } from "../../../../core/src/production-plan-v3.ts";
-import type { ArtifactRef, ArtifactType, AspectRatio, AudioMode, EngineGate, EngineStation, HumanStage, OperationClass, Principal, UnitKind } from "../../../../core/src/studio/common.ts";
+import type { ArtifactRef, ArtifactType, AspectRatio, AudioMode, ControlMedium, EngineGate, EngineStation, HumanStage, OperationClass, Principal, UnitKind } from "../../../../core/src/studio/common.ts";
 import type { StudioPolicySnapshot } from "../../../../core/src/studio/policy.ts";
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
 import type { BacklotRunState } from "../../run.ts";
@@ -16,6 +16,7 @@ import type { OperationTransport, ProviderOperation } from "../operation-state.t
 import type { IsProvenPredicate } from "../../../../core/src/measurability.ts";
 import type { ChangeProposal, ChangeRefusal, ChangeRequest } from "../../../../core/src/studio/change-proposal.ts";
 import type { StudioHostedExecutor, StudioToolPort, StudioWorkDispatcher } from "./agent-ports.ts";
+import type { StudioMeasurePort } from "./instruments/media/port.ts";
 import {
   STUDIO_ADMISSION,
   STUDIO_ARTIFACT_INDEX_FORMAT,
@@ -126,6 +127,8 @@ export type StudioInstrumentCheck = {
   readonly reasons: readonly string[];
   /** False when this check is recorded as advice rather than a deciding result. */
   readonly decides?: false;
+  /** The measured subject's medium; absent in results written before media checks existed. */
+  readonly medium?: ControlMedium;
   /** Present on media checks and on document checks that record a command. */
   readonly measured?: StudioInstrumentMeasured;
 };
@@ -570,6 +573,7 @@ export interface StudioRuntime {
   catalog?: readonly CatalogEntry[];
   agentExecutor?: StudioHostedExecutor;
   workDispatcher?: StudioWorkDispatcher;
+  measure?: StudioMeasurePort;
   tools?: StudioToolPort;
 }
 

@@ -467,12 +467,15 @@ function releaseSlots(release: StudioGateRelease, nodes: readonly StudioEvidence
  const implementation = [...entries]
   .sort(([a], [b]) => byText(a, b))
   .map(([instrument, entry]) => ({ instrument, implementationDigest: entry.implementationDigest }));
- const controls = new Map<string, { instrument: string; medium: ControlMedium; controlDigest: string | null }>();
+ const controls = new Map<string, { instrument: string; medium: ControlMedium; controlDigest: string | null; armingDigest?: string }>();
  for (const node of judging) {
   for (const medium of node.media) {
    const key = `${node.instrument}/${medium}`;
    if (controls.has(key)) continue;
-   controls.set(key, { instrument: node.instrument, medium, controlDigest: entries.get(node.instrument)?.controls[medium] ?? null });
+   const entry = entries.get(node.instrument);
+   const arming = entry?.armed?.[medium];
+   controls.set(key, { instrument: node.instrument, medium, controlDigest: entry?.controls[medium] ?? null,
+    ...(arming === undefined ? {} : { armingDigest: studioDigest(arming) }) });
   }
  }
  const controlSlot = [...controls.values()].sort((a, b) => byText(a.instrument, b.instrument) || byText(a.medium, b.medium));
