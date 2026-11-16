@@ -1,13 +1,11 @@
 import { z } from "zod";
 import {
-  artifactIdSchema,
   artifactRefSchema,
   decisionValueSchema,
   digestSchema,
   humanStageSchema,
   localIdSchema,
   nonEmptyStringSchema,
-  nonNegativeIntegerSchema,
   positiveIntegerSchema,
   principalSchema,
   productionIdSchema,
@@ -18,10 +16,9 @@ import {
 import { validateWithZod, type StudioValidationResult } from "./validation.ts";
 
 /** The sha256 of contracts/studio/review.schema.json. The mirror agreement test checks this pin. */
-export const STUDIO_REVIEW_SCHEMA_SHA256 = "9421d4a9fdfc066fb769bb18d3e295fa49acb2640e72916285120be4dc56967e";
+export const STUDIO_REVIEW_SCHEMA_SHA256 = "f72d3c7df64c221774fd80bd138ffd8f63d5f70ed9ecd4a338f12a62f98740a9";
 
 const PRODUCTION_STAGES: readonly string[] = ["board", "plan", "screening", "cut", "package"];
-const COMMENT_BODY_LIMIT = 2000;
 
 /** The canonical form of a JSON value with sorted keys, so two objects compare as the schema's uniqueItems does. */
 function canonicalKey(value: unknown): string {
@@ -204,68 +201,7 @@ const decisionSchema = z
     }
   });
 
-const anchorSchema = z.discriminatedUnion("kind", [
-  z
-    .object({
-      kind: z.literal("frame"),
-      frame: nonNegativeIntegerSchema,
-      sourceShotId: localIdSchema.optional(),
-      sourceFrame: nonNegativeIntegerSchema.optional(),
-    })
-    .strict(),
-  z
-    .object({
-      kind: z.literal("time"),
-      ms: nonNegativeIntegerSchema,
-      sourceCueId: localIdSchema.optional(),
-      sourceShotId: localIdSchema.optional(),
-    })
-    .strict(),
-  z
-    .object({
-      kind: z.literal("region"),
-      frame: nonNegativeIntegerSchema,
-      x: z.number().min(0).max(1),
-      y: z.number().min(0).max(1),
-      width: z.number().gt(0).max(1),
-      height: z.number().gt(0).max(1),
-    })
-    .strict(),
-  z
-    .object({
-      kind: z.literal("line"),
-      artifactId: artifactIdSchema,
-      path: nonEmptyStringSchema,
-      range: z.object({ from: nonNegativeIntegerSchema, to: nonNegativeIntegerSchema }).strict(),
-      revision: positiveIntegerSchema,
-    })
-    .strict(),
-  z
-    .object({
-      kind: z.literal("object"),
-      objectId: nonEmptyStringSchema,
-      digest: digestSchema,
-    })
-    .strict(),
-]);
 
-const commentSchema = z
-  .object({
-    schemaVersion: z.literal(1),
-    id: recordIdSchema,
-    version: positiveIntegerSchema,
-    author: reviewerSchema,
-    body: z
-      .string()
-      .min(1)
-      .refine((body) => [...body].length <= COMMENT_BODY_LIMIT, `must be at most ${COMMENT_BODY_LIMIT} characters`),
-    anchor: anchorSchema,
-    replyTo: recordIdSchema.optional(),
-    madeOnDigest: digestSchema,
-    createdAt: timestampSchema,
-    resolution: z.object({ by: reviewerSchema, at: timestampSchema }).strict().optional(),
-  })
-  .strict();
 
 /**
  * A review version (review.schema.json root). Its stage and subject must agree: an escalation is for a shot, the
@@ -318,7 +254,6 @@ export const reviewVersionSchema = z
 export const studioReviewDefSchemas = {
   decision: decisionSchema,
   challenge: challengeSchema,
-  comment: commentSchema,
   round: roundSchema,
   roundItem: roundItemSchema,
   outcome: outcomeSchema,
@@ -328,7 +263,6 @@ export const studioReviewDefSchemas = {
 export type StudioReviewVersion = z.infer<typeof reviewVersionSchema>;
 export type StudioReviewDecision = z.infer<typeof decisionSchema>;
 export type StudioReviewChallenge = z.infer<typeof challengeSchema>;
-export type StudioReviewComment = z.infer<typeof commentSchema>;
 export type StudioReviewRound = z.infer<typeof roundSchema>;
 export type StudioReviewOutcome = z.infer<typeof outcomeSchema>;
 
@@ -344,9 +278,6 @@ export function validateReviewChallenge(value: unknown): StudioValidationResult<
   return validateWithZod(challengeSchema, value);
 }
 
-export function validateReviewComment(value: unknown): StudioValidationResult<StudioReviewComment> {
-  return validateWithZod(commentSchema, value);
-}
 
 export function validateReviewRound(value: unknown): StudioValidationResult<StudioReviewRound> {
   return validateWithZod(roundSchema, value);

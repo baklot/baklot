@@ -1,0 +1,41 @@
+{
+  "schemaVersion": 1,
+  "id": "shot-plan",
+  "evidence": { "selectors": [] },
+  "label": "Shot list",
+  "craft": null,
+  "purpose": "Every shot in order, with what it must show and how long it runs.",
+  "question": "Is this the shot list?",
+  "accept": "Accept",
+  "inputs": [
+    "pages",
+    "direction-book"
+  ],
+  "kind": "gate",
+  "decision": null,
+  "artifacts": {
+    "patterns": [
+      "shot-contract/*"
+    ],
+    "primary": null
+  },
+  "maker": {
+    "kind": "agent",
+    "role": "art-director"
+  },
+  "readers": [
+    "continuity"
+  ],
+  "change": null,
+  "flow": {
+    "waitsForLock": false,
+    "gate": null,
+    "gateTarget": null,
+    "runningLine": null
+  },
+  "empty": {
+    "tools": null,
+    "agents": null
+  },
+  "detailsNote": null
+}

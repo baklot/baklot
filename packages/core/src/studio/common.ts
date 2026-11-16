@@ -2,7 +2,7 @@ import { z } from "zod";
 import { validateWithZod, type StudioValidationResult } from "./validation.ts";
 
 /** The sha256 of contracts/studio/common.schema.json. The mirror agreement test checks this pin. */
-export const STUDIO_COMMON_SCHEMA_SHA256 = "6dd345c1f3ca4c6bfa2a476a40154a65208bf64decdcea06b8aad077fcb651f4";
+export const STUDIO_COMMON_SCHEMA_SHA256 = "dcc9ccb3bf3c91a9472f2817502e09aa09fe5db07718545342a5770d9b634572";
 
 /** Every JSON Schema maximum in this file is Number.MAX_SAFE_INTEGER. */
 const MAX_SAFE = Number.MAX_SAFE_INTEGER;
@@ -82,6 +82,50 @@ const agentPrincipalSchema = z
   .strict();
 const systemPrincipalSchema = z.object({ kind: z.literal("system"), component: nonEmptyStringSchema }).strict();
 export const principalSchema = z.discriminatedUnion("kind", [personPrincipalSchema, agentPrincipalSchema, systemPrincipalSchema]);
+export const anchorSchema = z.discriminatedUnion("kind", [
+  z
+    .object({
+      kind: z.literal("frame"),
+      frame: nonNegativeIntegerSchema,
+      sourceShotId: localIdSchema.optional(),
+      sourceFrame: nonNegativeIntegerSchema.optional(),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal("time"),
+      ms: nonNegativeIntegerSchema,
+      sourceCueId: localIdSchema.optional(),
+      sourceShotId: localIdSchema.optional(),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal("region"),
+      frame: nonNegativeIntegerSchema,
+      x: z.number().min(0).max(1),
+      y: z.number().min(0).max(1),
+      width: z.number().gt(0).max(1),
+      height: z.number().gt(0).max(1),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal("line"),
+      artifactId: artifactIdSchema,
+      path: nonEmptyStringSchema,
+      range: z.object({ from: nonNegativeIntegerSchema, to: nonNegativeIntegerSchema }).strict(),
+      revision: positiveIntegerSchema,
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal("object"),
+      objectId: nonEmptyStringSchema,
+      digest: digestSchema,
+    })
+    .strict(),
+]);
 
 export const canonKeySchema = nonEmptyStringSchema;
 export const canonRefSchema = z.object({ key: canonKeySchema, digest: digestSchema }).strict();
@@ -331,6 +375,7 @@ export const STUDIO_COMMON_DEFS = {
   opaqueAccountId: opaqueAccountIdSchema,
   normalizedEmail: normalizedEmailSchema,
   principal: principalSchema,
+  anchor: anchorSchema,
   canonKey: canonKeySchema,
   canonRef: canonRefSchema,
   prohibitionKind: prohibitionKindSchema,

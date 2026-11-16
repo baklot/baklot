@@ -1,0 +1,51 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backlot.local/contracts/studio/stage-call.schema.json",
+  "title": "Ordinary stage call",
+  "description": "An immutable person-made stage call, bound to current artifacts or evidence. It is not a human review decision and passes no engine gate.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "id", "productionId", "stageId", "call", "binding", "version", "noteIds", "actor", "createdAt"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "id": { "type": "string", "pattern": "^call_[A-Za-z0-9_-]{1,123}$" },
+    "productionId": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/productionId" },
+    "stageId": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/creativeStation" },
+    "call": { "enum": ["accept", "send_back"] },
+    "binding": { "$ref": "https://backlot.local/contracts/studio/stage-call.schema.json#/$defs/binding" },
+    "version": { "anyOf": [{ "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger" }, { "type": "null" }] },
+    "noteIds": {
+      "type": "array", "uniqueItems": true,
+      "description": "A send-back names the open notes it sends. An acceptance names no notes.",
+      "items": { "type": "string", "pattern": "^note_[A-Za-z0-9_-]{1,123}$" }
+    },
+    "actor": { "$ref": "https://backlot.local/contracts/studio/stage-call.schema.json#/$defs/person" },
+    "createdAt": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/timestamp" }
+  },
+  "allOf": [
+    { "if": { "type": "object", "properties": { "call": { "const": "accept" } }, "required": ["call"] }, "then": { "type": "object", "additionalProperties": true, "description": "The root schema governs all other fields.", "properties": { "noteIds": { "type": "array", "maxItems": 0 } } } },
+    { "if": { "type": "object", "properties": { "call": { "const": "send_back" } }, "required": ["call"] }, "then": { "type": "object", "additionalProperties": true, "description": "The root schema governs all other fields.", "properties": { "noteIds": { "type": "array", "minItems": 1 } } } }
+  ],
+  "$defs": {
+    "person": {
+      "type": "object", "additionalProperties": false, "required": ["kind", "accountId"],
+      "properties": { "kind": { "const": "person" }, "accountId": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/opaqueAccountId" } }
+    },
+    "evidence": {
+      "type": "object", "additionalProperties": false, "required": ["id", "inputDigest"],
+      "properties": {
+        "id": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" },
+        "inputDigest": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest" }
+      }
+    },
+    "binding": {
+      "type": "object", "additionalProperties": false, "required": ["artifacts", "evidence", "digest"],
+      "description": "Artifact references and evidence are sorted and unique by id. The digest is SHA-256 of canonical JSON containing artifacts and evidence, excluding the digest itself. Evidence is included for evidence-only stages.",
+      "properties": {
+        "artifacts": { "type": "array", "uniqueItems": true, "items": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/artifactRef" } },
+        "evidence": { "type": "array", "uniqueItems": true, "items": { "$ref": "https://backlot.local/contracts/studio/stage-call.schema.json#/$defs/evidence" } },
+        "digest": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest" }
+      }
+    }
+  }
+}

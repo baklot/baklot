@@ -1,0 +1,36 @@
+{
+  "schemaVersion": 1,
+  "id": "archive",
+  "evidence": { "selectors": [] },
+  "label": "Archive",
+  "craft": null,
+  "purpose": "Every version of every stage, kept with its digest, so any decision can be traced back.",
+  "question": null,
+  "accept": "Accept",
+  "inputs": [
+    "*"
+  ],
+  "kind": "projection",
+  "decision": null,
+  "artifacts": {
+    "patterns": [],
+    "primary": null
+  },
+  "maker": {
+    "kind": "tool",
+    "tool": "archive"
+  },
+  "readers": [],
+  "change": null,
+  "flow": {
+    "waitsForLock": false,
+    "gate": null,
+    "gateTarget": "release",
+    "runningLine": "There is nothing to decide here while it runs."
+  },
+  "empty": {
+    "tools": null,
+    "agents": null
+  },
+  "detailsNote": null
+}

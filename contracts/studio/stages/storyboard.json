@@ -1,0 +1,46 @@
+{
+  "schemaVersion": 1,
+  "id": "storyboard",
+  "evidence": { "selectors": [] },
+  "label": "Storyboard",
+  "craft": null,
+  "purpose": "A sketch for every shot, so the film can be seen before it is made.",
+  "question": "Do these sketches show the film?",
+  "accept": "Accept",
+  "inputs": [
+    "shot-plan"
+  ],
+  "kind": "decision",
+  "decision": {
+    "humanStage": "board",
+    "gate": "greenlight",
+    "handler": "greenlight",
+    "applies": "always"
+  },
+  "artifacts": {
+    "patterns": [
+      "board-study/*",
+      "board"
+    ],
+    "primary": "board"
+  },
+  "maker": {
+    "kind": "generation",
+    "operationClass": "board-study"
+  },
+  "readers": [
+    "art-director"
+  ],
+  "change": null,
+  "flow": {
+    "waitsForLock": false,
+    "gate": null,
+    "gateTarget": null,
+    "runningLine": null
+  },
+  "empty": {
+    "tools": null,
+    "agents": null
+  },
+  "detailsNote": null
+}

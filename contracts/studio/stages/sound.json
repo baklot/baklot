@@ -1,0 +1,40 @@
+{
+  "schemaVersion": 1,
+  "id": "sound",
+  "evidence": { "selectors": [] },
+  "label": "Sound effects",
+  "craft": "Also called ambience and effects",
+  "purpose": "The room tone, ambience and effects under each scene.",
+  "question": "Does each place sound right?",
+  "accept": "Accept",
+  "inputs": [
+    "shot-plan"
+  ],
+  "kind": "gate",
+  "decision": null,
+  "artifacts": {
+    "patterns": [
+      "sound/*/*"
+    ],
+    "primary": null
+  },
+  "maker": {
+    "kind": "generation",
+    "operationClass": "sound-effect"
+  },
+  "readers": [
+    "sound-reviewer"
+  ],
+  "change": null,
+  "flow": {
+    "waitsForLock": false,
+    "gate": null,
+    "gateTarget": null,
+    "runningLine": null
+  },
+  "empty": {
+    "tools": null,
+    "agents": null
+  },
+  "detailsNote": null
+}

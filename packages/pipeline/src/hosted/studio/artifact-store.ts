@@ -243,27 +243,40 @@ export async function readStudioArtifact(db: StateDatabase, address: StudioArtif
 /** Every current artifact of the production: each type index, verified against its pointer and revision record. */
 export async function loadStudioArtifacts(db: StateDatabase, address: { readonly accountId: string; readonly productionId: string }): Promise<StudioArtifactSnapshot[]> {
   const { accountId, productionId } = address;
-  const snapshots: StudioArtifactSnapshot[] = [];
-  for (const type of artifactTypeSchema.options) {
-    const index = await db.get<StudioArtifactIndex>(studioArtifactIndexPath(accountId, productionId, type));
-    if (index === null) continue;
+  const valueOf = <T>(result: PromiseSettledResult<T>): T => {
+    if (result.status === "rejected") throw result.reason;
+    return result.value;
+  };
+  const types = artifactTypeSchema.options;
+  const indexes = await Promise.allSettled(types.map((type) =>
+    Promise.resolve().then(() => db.get<StudioArtifactIndex>(studioArtifactIndexPath(accountId, productionId, type))),
+  ));
+  const byType = await Promise.allSettled(types.map(async (type, indexOfType) => {
+    const index = valueOf(indexes[indexOfType]!);
+    if (index === null) return [];
     if (index.format !== STUDIO_ARTIFACT_INDEX_FORMAT || index.type !== type) throw new StateValueIntegrityError("invalid artifact index");
-    for (const artifactId of Object.keys(index.entries).sort()) {
+    const artifacts = await Promise.allSettled(Object.keys(index.entries).sort().map(async (artifactId): Promise<StudioArtifactSnapshot> => {
       const entry = index.entries[artifactId];
       if (entry === undefined) throw new StateValueIntegrityError("artifact index entry missing");
-      const pointer = await db.get<StudioPointer>(studioArtifactPointerPath(accountId, productionId, artifactId));
+      const [pointerResult, recordResult, contentResult] = await Promise.allSettled([
+        Promise.resolve().then(() => db.get<StudioPointer>(studioArtifactPointerPath(accountId, productionId, artifactId))),
+        Promise.resolve().then(() => db.get<StudioRevision>(studioArtifactRevisionPath(accountId, productionId, artifactId, entry.revision))),
+        Promise.resolve().then(() => studioDocumentValidator(type) === undefined ? null : loadJsonValueByDigest(db, studioProductionScope(accountId, productionId), "studio-document", entry.digest)),
+      ] as const);
+      const pointer = valueOf(pointerResult);
       if (pointer === null || !validateStudioPointer(pointer).valid || pointer.type !== type || pointer.revision !== entry.revision || pointer.digest !== entry.digest) {
         throw new StateValueIntegrityError("artifact index is out of step with its pointer");
       }
-      const record = await db.get<StudioRevision>(studioArtifactRevisionPath(accountId, productionId, artifactId, entry.revision));
+      const record = valueOf(recordResult);
       if (record === null || !validateStudioRevision(record).valid || record.digest !== entry.digest) {
         throw new StateValueIntegrityError("artifact revision record missing or mismatched");
       }
-      const content = studioDocumentValidator(type) === undefined ? null : await loadJsonValueByDigest(db, studioProductionScope(accountId, productionId), "studio-document", entry.digest);
-      snapshots.push({ artifactId, type, revision: entry.revision, digest: entry.digest, content, inputDigest: record.inputDigest ?? null });
-    }
-  }
-  return snapshots;
+      const content = valueOf(contentResult);
+      return { artifactId, type, revision: entry.revision, digest: entry.digest, content, inputDigest: record.inputDigest ?? null };
+    }));
+    return artifacts.map((result) => valueOf(result));
+  }));
+  return byType.flatMap((result) => valueOf(result));
 }
 
 /**
@@ -274,9 +287,14 @@ export async function loadStudioArtifacts(db: StateDatabase, address: { readonly
  */
 export async function studioArtifactFence(reader: Pick<StateTransaction, "get">, address: { readonly accountId: string; readonly productionId: string }): Promise<string> {
   const entries: Record<string, StudioArtifactIndex["entries"]> = {};
-  for (const type of artifactTypeSchema.options) {
-    const index = await reader.get<StudioArtifactIndex>(studioArtifactIndexPath(address.accountId, address.productionId, type));
-    if (index !== null) entries[type] = index.entries;
+  const types = artifactTypeSchema.options;
+  const indexes = await Promise.allSettled(types.map((type) =>
+    Promise.resolve().then(() => reader.get<StudioArtifactIndex>(studioArtifactIndexPath(address.accountId, address.productionId, type))),
+  ));
+  for (let i = 0; i < types.length; i++) {
+    const result = indexes[i]!;
+    if (result.status === "rejected") throw result.reason;
+    if (result.value !== null) entries[types[i]!] = result.value.entries;
   }
   return studioDigest(entries);
 }

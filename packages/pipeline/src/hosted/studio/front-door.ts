@@ -1,36 +1,32 @@
 /**
- * The studio service facade (Phase D slice B11, milestones M1 to M4): the functions the studio server calls, over the
- * starter (starter.ts), the views (views.ts), the greenlight (greenlight.ts) and the loop (loop.ts). M1 exports `createStudioProduction`, `studioHomeItem`,
- * `studioHomeList`, `studioNewView`, `studioPagesView` and `studioProductionIdOf`. M2 adds `studioRequestChange`,
- * `studioProposalView`, `studioAcceptProposal`, `studioRejectProposal`, `studioKeysView` and `studioLimitsView`. M3 adds
- * `studioAgentsView`. M4 adds `studioGreenlightView`, `studioPrepareGreenlight` and `studioRecordGreenlight`. Create and accept advance the intent after their writes. isolation.test.ts and front-door.test.ts pin this list.
- *
- * Every call that names a production refuses an outbox-v2 production before it reads a view or writes a record. The
- * import closure of this module excludes admission.ts, generation.ts and every media transport: a studio production is
- * only ever created, shown and read here.
+ * The studio service facade: production, account and stage operations used by the server.
+ * Create and proposal acceptance advance the production's intent after their writes.
  */
 import { createHash } from "node:crypto";
 import type { IsProvenPredicate } from "../../../../core/src/measurability.ts";
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
+import type { StageNoteAnchor } from "../../../../core/src/studio/stage-note.ts";
 import { hostedProductionPath, type Json, type Production, type StateDatabase } from "../production-state.ts";
-import type { StudioAssertionVerifier, StudioChangeInterpreter, StudioPerson } from "./contract.ts";
-import type { StudioAddress, StudioClockOptions } from "./controller-core.ts";
+import { studioDigest, type StudioAssertionVerifier, type StudioChangeInterpreter, type StudioPerson } from "./contract.ts";
+import type { StudioAddress } from "./controller-core.ts";
 import { recompileStudioPlan } from "./controller.ts";
 import { isStudioState } from "./kind.ts";
 import { seedStudioStarter } from "./starter.ts";
 import { acceptStudioProposal, loadStudioProposal, rejectStudioProposal, requestStudioChange, studioProposalPreview, type DecideStudioProposalInput, type RequestStudioChangeInput, type RequestStudioChangeResult } from "./change.ts";
 import { advanceStudio } from "./loop.ts";
-import { prepareStudioGreenlight, recordStudioGreenlight, type PrepareStudioGreenlightInput, type PreparedStudioGreenlight } from "./greenlight.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
+import { assertStageNotesCanAccept, assertStageNotesCanSendBack, noteStates, openNoteBodies, pinStageNote, readStageCalls, readStageCallsHead, readStageNoteSends, readStageNotes, readStageNotesHead, readStageSourceFence, recordStageCall, stageCallFence, StudioStageCallRefused, withdrawStageNote, type StudioNoteState, type StudioStageCallView, type StudioStageDecisionHandler } from "./stage-calls.ts";
+import { loadStudioStageRegistry } from "./stage-registry.ts";
+import { readStudioHomeView, readStudioProductionFrame, readStudioStageCallView, readStudioStageView, type StageId, type StudioHomeView, type StudioProductionFrameView, type StudioStageView, type StudioStageViewOptions } from "./stage-view.ts";
+import { STUDIO_STAGE_MODULES } from "./stages/index.ts";
+import type { PreparedStudioDecision } from "./review.ts";
 import {
  parseStudioIndex,
  parseStudioTitle,
- readStudioHomeItem,
- readStudioHomeList,
  readStudioKeysView,
  readStudioLimitsView,
- readStudioPagesView,
  studioAgentsViewOf,
+ studioProductionOf,
  StudioViewRefused,
  STUDIO_PRODUCTION_INDEX_FORMAT,
  STUDIO_TITLE_FORMAT,
@@ -39,20 +35,15 @@ import {
  studioTitlePath,
  type StudioAgentGrant,
  type StudioAgentsView,
- type StudioHomeItem,
- type StudioHomeList,
  type StudioKeysView,
  type StudioLimitsView,
- type StudioPagesView,
  type StudioProposalView,
- type StudioReads,
 } from "./views.ts";
-import { readStudioGreenlightScreen, studioProductionOf, type StudioGreenlightScreen } from "./views.ts";
 
 export { studioNewView } from "./views.ts";
-export type { StudioAgentGrant, StudioAgentsView, StudioHomeItem, StudioHomeList, StudioKeysView, StudioLimitsView, StudioNewView, StudioPagesView, StudioProposalView } from "./views.ts";
-export type { StudioDeciderView, StudioGreenlightCard, StudioGreenlightDecisionView, StudioGreenlightRow, StudioGreenlightScreen, StudioGreenlightState, StudioShownDocument } from "./views.ts";
-export type { PreparedStudioGreenlight, PrepareStudioGreenlightInput } from "./greenlight.ts";
+export type { StudioAgentGrant, StudioAgentsView, StudioKeysView, StudioLimitsView, StudioNewView, StudioProposalView } from "./views.ts";
+export type { StageId, StudioHomeView, StudioProductionFrameView, StudioStageView, StudioStageViewOptions } from "./stage-view.ts";
+export type { PreparedStudioDecision } from "./review.ts";
 
 /**
  * The runtime the server builds once per process (spec section 5). `interpreter` is the hosted change interpreter, or null
@@ -71,10 +62,6 @@ export interface StudioRuntime {
  readonly release?: StudioGateRelease;
 }
 
-/** The options a view call takes: the account's agent grants, which the server reads (oauth.ts listAgentGrants). */
-export interface StudioViewOptions {
- readonly agentGrants?: readonly StudioAgentGrant[];
-}
 
 export interface CreateStudioProductionInput {
  /** The account the production belongs to. Opaque; minted by the identity layer, never read from the request body. */
@@ -122,24 +109,37 @@ export async function createStudioProduction(rt: StudioRuntime, input: CreateStu
  return { productionId };
 }
 
-/** The studio home row of one production. Refuses an outbox-v2 production. */
-export async function studioHomeItem(rt: StudioRuntime, address: StudioAddress, options: StudioViewOptions = {}): Promise<StudioHomeItem> {
- return readStudioHomeItem(rt.db, address, readsOf(rt, options));
+export function studioHomeView(rt: StudioRuntime, accountId: string, person: StudioPerson, options: StudioStageViewOptions): Promise<StudioHomeView> {
+ return readStudioHomeView(rt, accountId, person, options);
 }
 
-/** The studio home list of an account, newest first. Lists only the account's studio productions. */
-export async function studioHomeList(rt: StudioRuntime, accountId: string, options: StudioViewOptions = {}): Promise<StudioHomeList> {
- return readStudioHomeList(rt.db, accountId, readsOf(rt, options));
+export async function studioProductionFrame(rt: StudioRuntime, address: StudioAddress, person: StudioPerson, options: StudioStageViewOptions): Promise<StudioProductionFrameView> {
+ await assertStudioPerson(rt.db, address, person);
+ return readStudioProductionFrame(rt, address, person, options);
 }
 
-/** The pages screen of one production for a signed-in person. Refuses an outbox-v2 production and another account's person. */
-export async function studioPagesView(rt: StudioRuntime, address: StudioAddress, person: StudioPerson, options: StudioViewOptions = {}): Promise<StudioPagesView> {
- return readStudioPagesView(rt.db, address, person, { interpreter: rt.interpreter !== null, reads: readsOf(rt, options) });
+export async function studioStageView(rt: StudioRuntime, address: StudioAddress, person: StudioPerson, stageId: StageId, options: StudioStageViewOptions): Promise<StudioStageView> {
+ await assertStudioPerson(rt.db, address, person);
+ return readStudioStageView(rt, address, person, stageId, options);
 }
 
-/** The gate release and the account's grants a view reads. The release is the runtime's, else the generated release. */
-function readsOf(rt: StudioRuntime, options: StudioViewOptions): StudioReads {
- return { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants: options.agentGrants ?? [] };
+export interface StudioStageCallInput { readonly person: StudioPerson; readonly stageId: StageId; readonly call: "accept" | "send_back"; readonly viewDigest: string }
+export async function studioStageCall(rt: StudioRuntime, address: StudioAddress, input: StudioStageCallInput, options: StudioStageViewOptions): Promise<{ readonly callId: string }> {
+ const view = await readStudioStageCallView(rt, address, input.person, input.stageId, options);
+ if (view.viewDigest !== input.viewDigest) throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
+ return recordStageCall(rt, address, { person: input.person, call: input.call, clientViewDigest: input.viewDigest, view });
+}
+
+export interface StudioPinStageNoteInput { readonly person: StudioPerson; readonly stageId: StageId; readonly viewDigest: string; readonly body: string; readonly anchor?: StageNoteAnchor }
+export async function studioPinStageNote(rt: StudioRuntime, address: StudioAddress, input: StudioPinStageNoteInput, options: StudioStageViewOptions): Promise<{ readonly noteId: string }> {
+ const view = await readStudioStageCallView(rt, address, input.person, input.stageId, options);
+ if (view.viewDigest !== input.viewDigest) throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
+ return pinStageNote(rt, address, { person: input.person, clientViewDigest: input.viewDigest, view, body: input.body, ...(input.anchor === undefined ? {} : { anchor: input.anchor }) });
+}
+
+export async function studioWithdrawStageNote(rt: StudioRuntime, address: StudioAddress, input: { readonly person: StudioPerson; readonly stageId: StageId; readonly noteId: string }): Promise<{ readonly noteId: string }> {
+ await assertStudioPerson(rt.db, address, input.person);
+ return withdrawStageNote(rt, address, input);
 }
 
 /** Advances the production's intent after a write (loop.ts): the plan and board instruments run, and the agent assessment is enqueued. */
@@ -204,8 +204,11 @@ export async function studioProposalView(
 ): Promise<StudioProposalView> {
  const record = await loadStudioProposal(rt.db, address, input.proposalId);
  if (record === null) throw new StudioViewRefused("not_found", "proposal not found");
- const preview = await studioProposalPreview(rt, address, input);
- return studioProposalViewOf(preview, record);
+ const previewInput = { ...input, release: input.release ?? rt.release ?? STUDIO_GATE_RELEASE };
+ const preview = await studioProposalPreview(rt, address, previewInput);
+ const readings = await Promise.all((preview.clarification?.readings ?? []).map(async (reading) =>
+  [reading.id, await studioProposalPreview(rt, address, { ...previewInput, readingId: reading.id })] as const));
+ return studioProposalViewOf(preview, record, input.person, Object.fromEntries(readings));
 }
 
 /** Accepts a proposal (L59). A replay returns the revision it wrote. */
@@ -241,45 +244,75 @@ function accountOf(person: StudioPerson): string {
  return person.accountId;
 }
 
-/** The greenlight screen (screen 11) for a signed-in person. Reads the gates, the board card and the decision; writes nothing. */
-export async function studioGreenlightView(rt: StudioRuntime, address: StudioAddress, person: StudioPerson, options: StudioViewOptions = {}): Promise<StudioGreenlightScreen> {
- return readStudioGreenlightScreen(rt.db, address, person, readsOf(rt, options));
-}
-
-/** The input a passkey decision is prepared with: the person, the viewing digest the screen showed, and the decision (approve by default; a reject carries its reason). */
-export interface StudioPrepareGreenlightInput {
- readonly person: StudioPerson;
- /** The `viewDigest` of the screen the person was shown. The server refuses view_changed when the live view differs. */
- readonly viewDigest: string;
- readonly decision?: PrepareStudioGreenlightInput["decision"];
-}
-
-/** Prepares the passkey challenge of one greenlight decision (L55, L56). It refuses, writing nothing, the cases greenlight.ts lists. */
-export async function studioPrepareGreenlight(rt: StudioRuntime, address: StudioAddress, input: StudioPrepareGreenlightInput): Promise<PreparedStudioGreenlight> {
+export interface StudioPrepareStageDecisionInput { readonly person: StudioPerson; readonly stageId: StageId; readonly call: "accept" | "send_back"; readonly viewDigest: string }
+export async function studioPrepareStageDecision(rt: StudioRuntime, address: StudioAddress, input: StudioPrepareStageDecisionInput, options: StudioStageViewOptions): Promise<PreparedStudioDecision> {
  await assertStudioPerson(rt.db, address, input.person);
- const clock: StudioClockOptions = rt.clock === undefined ? {} : { clock: rt.clock };
- return prepareStudioGreenlight(rt.db, address, { actor: input.person, release: rt.release ?? STUDIO_GATE_RELEASE, viewingDigest: input.viewDigest, ...(input.decision === undefined ? {} : { decision: input.decision }) }, clock);
+ const definition = loadStudioStageRegistry().byId[input.stageId];
+ const handler = decisionHandler(input.stageId);
+ if (definition.decision?.applies === "when_open" && !(await handler.view(rt, address, input.person, options.reads)).ready) {
+  throw new StudioStageCallRefused("not_a_decision", "this stage has no decision open");
+ }
+ const view = await readStudioStageCallView(rt, address, input.person, input.stageId, options);
+ if (!view.decisionStage) throw new StudioStageCallRefused("not_a_decision", "this stage has no decision open");
+ if (view.viewDigest !== input.viewDigest) throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
+ const notes = await decisionNotes(rt.db, address, input.stageId, view);
+ let reason: string | null = null;
+ if (input.call === "accept") assertStageNotesCanAccept(notes);
+ else {
+  assertStageNotesCanSendBack(notes);
+  reason = openNoteBodies(notes).join("\n\n");
+ }
+ const shown = await handler.view(rt, address, input.person, options.reads);
+ await assertDecisionFence(rt.db, address, view);
+ return handler.prepare(rt, address, { person: input.person, viewDigest: shown.viewDigest, call: input.call, reason });
 }
 
-/** The input a passkey response is recorded with: the person, the challenge and the browser's response. */
-export interface StudioRecordGreenlightInput {
- readonly person: StudioPerson;
- readonly challengeId: string;
- /** The passkey response. The verifier decides what it must name. */
- readonly response: Json;
-}
-
-/** Records one passkey response to a greenlight challenge with the injected verifier (L55, L56). The decision is written once, or nothing is. */
-export async function studioRecordGreenlight(rt: StudioRuntime, address: StudioAddress, input: StudioRecordGreenlightInput, options: { readonly verifier: StudioAssertionVerifier }): Promise<{ readonly decisionIds: readonly string[] }> {
+export interface StudioRecordStageDecisionInput { readonly person: StudioPerson; readonly stageId: StageId; readonly challengeId: string; readonly response: Json }
+export async function studioRecordStageDecision(rt: StudioRuntime, address: StudioAddress, input: StudioRecordStageDecisionInput, options: { readonly verifier: StudioAssertionVerifier }): Promise<{ readonly decisionIds: readonly string[] }> {
  await assertStudioPerson(rt.db, address, input.person);
- const clock: StudioClockOptions = rt.clock === undefined ? {} : { clock: rt.clock };
- const decisions = await recordStudioGreenlight(rt.db, address, { challengeId: input.challengeId, actor: input.person, response: input.response }, { verifier: options.verifier, release: rt.release ?? STUDIO_GATE_RELEASE, ...clock });
- return { decisionIds: decisions.map((decision) => decision.id) };
+ const handler = decisionHandler(input.stageId);
+ const prepared = await handler.prepared(rt, address, input.challengeId);
+ if (prepared?.call === "accept") {
+  const notes = await decisionNotes(rt.db, address, input.stageId);
+  // A note pinned between this check and the handler's transaction is not caught.
+  assertStageNotesCanAccept(notes);
+ }
+ // The handler preserves its own unknown, expired and consumed challenge refusals.
+ return handler.record(rt, address, { person: input.person, challengeId: input.challengeId, response: input.response }, options);
 }
 
-/** Refuses an outbox-v2 or missing production, and a person outside its account, before any read or write. */
+function decisionHandler(stageId: StageId): StudioStageDecisionHandler {
+ const definition = loadStudioStageRegistry().byId[stageId];
+ if (definition === undefined) throw new StudioStageCallRefused("not_found", "stage not found");
+ const handler = STUDIO_STAGE_MODULES[stageId].decision;
+ if (definition.decision === null || handler === undefined || handler.id !== definition.decision.handler) {
+  throw new StudioStageCallRefused("not_a_decision", "this stage has no decision handler");
+ }
+ return handler;
+}
+
+async function decisionNotes(db: StateDatabase, address: StudioAddress, stageId: StageId, view?: StudioStageCallView): Promise<readonly StudioNoteState[]> {
+ if (view !== undefined) await assertDecisionFence(db, address, view);
+ const [callsHead, notesHead] = await Promise.all([readStageCallsHead(db, address, stageId), readStageNotesHead(db, address, stageId)]);
+ const [calls, records] = await Promise.all([readStageCalls(db, address, stageId, callsHead), readStageNotes(db, address, stageId, notesHead)]);
+ const sends = await readStageNoteSends(db, address, stageId, calls);
+ if (view !== undefined) await assertDecisionFence(db, address, view);
+ return noteStates(records, sends);
+}
+
+async function assertDecisionFence(db: StateDatabase, address: StudioAddress, view: StudioStageCallView): Promise<void> {
+ const [calls, notes, source] = await Promise.all([
+  readStageCallsHead(db, address, view.stageId), readStageNotesHead(db, address, view.stageId),
+  readStageSourceFence(db, address, view.fence.source.series?.id ?? null),
+ ]);
+ if (studioDigest(stageCallFence(view.binding, calls, notes, source)) !== studioDigest(view.fence)) {
+  throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
+ }
+}
+
+/** Refuses another account before reading the production. */
 async function assertStudioPerson(db: StateDatabase, address: StudioAddress, person: StudioPerson): Promise<void> {
+ if (person.kind !== "person" || person.accountId !== address.accountId) throw new StudioStageCallRefused("not_found", "studio production not found");
  await studioProductionOf(db, address);
- if (person.accountId !== address.accountId) throw new StudioViewRefused("not_found", "studio production not found");
 }
 

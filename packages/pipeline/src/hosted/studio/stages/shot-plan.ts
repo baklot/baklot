@@ -1,0 +1,45 @@
+import { validateConstraints } from "../../../../../core/src/studio/documents/constraints.ts";
+import { validateScript } from "../../../../../core/src/studio/documents/script.ts";
+import { validateShotContract } from "../../../../../core/src/studio/documents/shot-contract.ts";
+import { StateValueIntegrityError } from "../../state-values.ts";
+import { readStudioArtifact } from "../artifact-store.ts";
+import type { StudioStageModule } from "./generic.ts";
+
+export const stage: StudioStageModule = {
+ async made({ rt, address, artifacts, madeBy }) {
+  if (artifacts.length === 0 || madeBy === null) return { kind: "nothing" };
+  const [scriptArtifact, constraintsArtifact] = await Promise.all([
+   readStudioArtifact(rt.db, { ...address, artifactId: "script" }),
+   readStudioArtifact(rt.db, { ...address, artifactId: "constraints" }),
+  ]);
+  const script = scriptArtifact?.content == null ? null : validateScript(scriptArtifact.content);
+  const constraints = constraintsArtifact?.content == null ? null : validateConstraints(constraintsArtifact.content);
+  if (script !== null && !script.valid) throw new StateValueIntegrityError("the script does not match its document schema");
+  if (constraints !== null && !constraints.valid) throw new StateValueIntegrityError("the constraints do not match their document schema");
+  const lines = script?.valid ? script.value.lines : [];
+  const fps = constraints?.valid && constraints.value.timebase.kind === "picture" ? constraints.value.timebase.fps : null;
+  const shots = artifacts.map(({ content }) => {
+   const checked = validateShotContract(content);
+   if (!checked.valid) throw new StateValueIntegrityError("a shot contract does not match its document schema");
+   return checked.value;
+  }).sort((a, b) => a.ordinal - b.ordinal || a.id.localeCompare(b.id));
+  return {
+   kind: "table", madeBy,
+   blocks: [{
+    type: "shots",
+    rows: shots.map((shot) => {
+     const range = shot.narration;
+     const startBoundary = range?.start;
+     const endBoundary = range?.end;
+     const start = startBoundary === undefined || typeof startBoundary === "string" ? 0 : lines.findIndex((line) => line.beatId === startBoundary.beatId);
+     const end = endBoundary === undefined || typeof endBoundary === "string" ? lines.length - 1 : lines.findLastIndex((line) => line.beatId === endBoundary.beatId);
+     const narration = range === undefined || start < 0 || end < start ? [] : lines.slice(start, end + 1);
+     return {
+      shot: shot.id, scene: shot.sceneId, line: narration.map((line) => line.id).join(", "),
+      seconds: fps === null ? "" : (shot.targetFrames / fps).toFixed(1), shows: shot.subjectAction ?? "",
+     };
+    }),
+   }],
+  };
+ },
+};

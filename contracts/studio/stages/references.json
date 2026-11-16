@@ -1,0 +1,41 @@
+{
+  "schemaVersion": 1,
+  "id": "references",
+  "evidence": { "selectors": [] },
+  "label": "References",
+  "craft": null,
+  "purpose": "The sources the film rests on, and what each may be used to say.",
+  "question": "Should the film rest on these sources?",
+  "accept": "Accept",
+  "inputs": [
+    "brief",
+    "constraints"
+  ],
+  "kind": "authoring",
+  "decision": null,
+  "artifacts": {
+    "patterns": [
+      "references"
+    ],
+    "primary": "references"
+  },
+  "maker": {
+    "kind": "agent",
+    "role": "fact-checker"
+  },
+  "readers": [
+    "fact-checker"
+  ],
+  "change": null,
+  "flow": {
+    "waitsForLock": false,
+    "gate": null,
+    "gateTarget": null,
+    "runningLine": null
+  },
+  "empty": {
+    "tools": null,
+    "agents": null
+  },
+  "detailsNote": null
+}

@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 1,
+  "id": "call_sent",
+  "productionId": "studio-example",
+  "stageId": "script-review",
+  "call": "send_back",
+  "binding": { "artifacts": [], "evidence": [{ "id": "evidence-example", "inputDigest": "sha256:1111111111111111111111111111111111111111111111111111111111111111" }], "digest": "sha256:56e05b454e0980ebe28a3dea96e2f1d3788de30832dfeba8b365c6d349d9b524" },
+  "version": null,
+  "noteIds": ["note_example"],
+  "actor": { "kind": "person", "accountId": "account_example" },
+  "createdAt": "2026-11-15T12:01:00Z"
+}

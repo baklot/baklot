@@ -1,7 +1,7 @@
 /**
  * The hosted change interpreter (studio-application phase D, slice IN3; decisions L76 to L82). One change request is read by
  * one of the account's own OpenAI or Gemini text models under a `studio.interpret` action. Each paid request is one operation
- * reserved on the account, production and pages budgets under the class cap before its single request is sent, and at most
+ * reserved on the account, production and requesting stage budgets under the class cap before its single request is sent, and at most
  * two operations serve one request. The provider calls are injected: this module imports no provider, so the prepared
  * requests, the free counts, the sends and the sourced facts are the process's to supply.
  *
@@ -377,7 +377,7 @@ async function priceAttempt(resolved: Resolved, frame: Frame, steering: readonly
   const refusedAuth = [...counted.values()].some((outcome) => !outcome.ok && (outcome.status === 401 || outcome.status === 403));
   const reason: SpendHoldReason = refusedAuth && selection.reason === "quote_unavailable" ? "credential_unavailable" : selection.reason;
   const excluded = selection.considered.flatMap((row) => (row.excluded === undefined ? [] : [`${row.provider}/${row.model} ${row.excluded.code}`]));
-  return { status: "held", reason, detail: `change interpretation at station ${input.stationId}: ${excluded.slice(0, 3).join("; ") || "no candidate is eligible"}` };
+  return { status: "held", reason, detail: `change interpretation at stage ${input.stationId}: ${excluded.slice(0, 3).join("; ") || "no candidate is eligible"}` };
  }
 
  const chosen = selection.chosen;

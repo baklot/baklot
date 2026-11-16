@@ -1,0 +1,40 @@
+{
+  "schemaVersion": 1,
+  "id": "people",
+  "evidence": { "selectors": [] },
+  "label": "People & voices",
+  "craft": null,
+  "purpose": "Who appears and who speaks.",
+  "question": "Are these the right people and voices?",
+  "accept": "Accept",
+  "inputs": [
+    "constitution"
+  ],
+  "kind": "authoring",
+  "decision": null,
+  "artifacts": {
+    "patterns": [
+      "cast"
+    ],
+    "primary": "cast"
+  },
+  "maker": {
+    "kind": "agent",
+    "role": "casting"
+  },
+  "readers": [
+    "casting"
+  ],
+  "change": null,
+  "flow": {
+    "waitsForLock": false,
+    "gate": null,
+    "gateTarget": null,
+    "runningLine": null
+  },
+  "empty": {
+    "tools": null,
+    "agents": null
+  },
+  "detailsNote": null
+}

@@ -9,11 +9,12 @@ import { flag } from "./parts.ts";
  */
 export function newProductionScreen(view: StudioNewView, onCreate: (title: string, createToken: string) => Promise<void>): HTMLElement {
   const title = h("input", { id: "title", name: "title", type: "text", value: view.defaultTitle, required: true, autocomplete: "off" });
-  const status = h("p", { class: "status", role: "alert", id: "create-status" });
-  const create = h("button", { type: "submit", class: "create", "data-primary": true }, "Create");
+  const status = h("p", { class: "status-line", role: "alert", id: "create-status" });
+  const create = h("button", { type: "submit", class: "lit create", "data-primary": true }, "Create");
   const form = h(
     "form",
-    { class: "slate", "data-action": "create", novalidate: true },
+    { class: "slate glass-pane", "data-action": "create", novalidate: true },
+    h("div", { class: "clapper", "aria-hidden": "true" }),
     h(
       "div",
       { class: "slate-body" },
@@ -38,19 +39,19 @@ export function newProductionScreen(view: StudioNewView, onCreate: (title: strin
   return h(
     "div",
     { class: "new" },
-    h("h1", null, "New production"),
+    h("header", { class: "screen-head glass-rail" }, h("h1", null, "New production")),
     h(
       "section",
-      { class: "sheet page-sheet starter", "aria-labelledby": "starter-summary" },
+      { class: "starter glass-page", "aria-labelledby": "starter-summary" },
       h("p", { class: "starter-summary", id: "starter-summary" }, summary),
-      view.generatedImagery === null ? null : h("div", { class: "starter-flag" }, flag(view.generatedImagery)),
+      view.generatedImagery === null ? null : flag(view.generatedImagery),
       h(
         "div",
-        { class: "page" },
-        h("p", { class: "margin-id" }, "Scene ", h("span", null, view.scene.id)),
-        h("div", { class: "page-text" }, h("h2", { class: "slug read" }, view.scene.heading)),
-        h("p", { class: "margin-id" }, "Line ", h("span", null, view.line.id), h("br"), "Beat ", h("span", null, view.line.beatId)),
-        h("div", { class: "page-text" }, h("p", { class: "line-text read" }, view.line.text)),
+        { class: "page-grid" },
+        h("p", { class: "margin-id" }, "Scene ", h("span", { class: "code" }, view.scene.id)),
+        h("div", { class: "page-text" }, h("p", { class: "slug read" }, view.scene.heading)),
+        h("p", { class: "margin-id" }, "Line ", h("span", { class: "code" }, view.line.id), h("br"), "Beat ", h("span", { class: "code" }, view.line.beatId)),
+        h("div", { class: "page-text" }, h("p", { class: "line-text read read-lg" }, view.line.text)),
       ),
     ),
     form,

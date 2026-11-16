@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { digestOf, mintAccountId, resolveAccount } from "../server/identity.ts";
+import { beginPasskeyEnrollment, completePasskeyEnrollment, hasStudioPasskey, passkeySummaryPath, relyingPartyOf } from "../server/passkeys.ts";
+import { SoftwareAuthenticator } from "./software-authenticator.ts";
 import { fieldsOf, LISTED, latestCode, requestCode, startHarness, STRANGER, verifyCode, type SignInHarness } from "./sign-in-harness.ts";
 
 const MINUTE = 60 * 1000;
@@ -39,8 +41,31 @@ describe("studio identity", () => {
     expect(identity).toHaveLength(1);
     expect(account).toHaveLength(1);
     expect(identity[0]?.transaction).toBe(account[0]?.transaction);
+    const summary = h.store.writes().filter((write) => write.path === passkeySummaryPath(accountId));
+    expect(summary).toHaveLength(1);
+    expect(summary[0]?.transaction).toBe(account[0]?.transaction);
+    expect(summary[0]?.value).toEqual({ format: "studio-passkey-summary-v1", active: 0, complete: true });
     expect(fieldsOf(identity[0]?.value)["accountId"]).toBe(accountId);
     expect(fieldsOf(account[0]?.value)["format"]).toBe("studio-account-v1");
+  });
+
+  test("a signed-in account reports its passkeys as they are enrolled", async () => {
+    const h = await harness();
+    const accountId = await signIn(h);
+    const path = passkeySummaryPath(accountId);
+    expect(await hasStudioPasskey(h.store.db, accountId)).toBe(false);
+    expect(await h.store.db.get(path)).toEqual({ format: "studio-passkey-summary-v1", active: 0, complete: true });
+
+    const rp = relyingPartyOf(h.deps.config);
+    const session = { accountId, freshUntil: h.clock.now() + MINUTE, operatorIssued: false };
+    for (const active of [1, 2]) {
+      const auth = new SoftwareAuthenticator();
+      const begun = await beginPasskeyEnrollment(h.store.db, rp, session, h.clock);
+      const response = auth.register({ challenge: begun.options.challenge, rpId: rp.id, origin: rp.origin });
+      await completePasskeyEnrollment(h.store.db, rp, session, { challengeId: begun.challengeId, response }, h.clock);
+      expect(await hasStudioPasskey(h.store.db, accountId)).toBe(true);
+      expect(await h.store.db.get(path)).toEqual({ format: "studio-passkey-summary-v1", active, complete: true });
+    }
   });
 
   test("a second sign-in returns the same id and writes no second identity", async () => {

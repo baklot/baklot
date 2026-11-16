@@ -1,0 +1,435 @@
+import { describe, expect, test } from "bun:test";
+import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
+import { hostedActionPath, hostedProductionPath, ProductionRepository, type Json, type Production, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
+import { publishJsonValue } from "../../src/hosted/state-values.ts";
+import { loadStudioArtifacts, readStudioArtifact, studioArtifactFence, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
+import { INTENT_UNIT, studioArtifactIndexPath, studioArtifactPointerPath, studioArtifactRevisionPath, studioDigest, studioProductionScope, type StudioArtifactIndex } from "../../src/hosted/studio/contract.ts";
+import { enqueueStudioGateAction, finishStudioGateAction, readStudioProductionView, startStudioIntent } from "../../src/hosted/studio/controller.ts";
+import { STUDIO_STAGE_CALL_HEAD_FORMAT, STUDIO_STAGE_NOTE_HEAD_FORMAT } from "../../src/hosted/studio/kind.ts";
+import { commissionStudioProduction } from "../../src/hosted/studio/production.ts";
+import { studioStarterPolicy } from "../../src/hosted/studio/starter.ts";
+import { STUDIO_GATE_RELEASE } from "../../src/hosted/studio/release-data.ts";
+import { loadStudioReviewState, openStudioReviewVersion, prepareStudioDecision, recordStudioDecision } from "../../src/hosted/studio/review.ts";
+import { loadStudioStageRegistry } from "../../src/hosted/studio/stage-registry.ts";
+import {
+ answerStageNote,
+ assertStageNotesCanAccept,
+ assertStageBindingSourceCurrent,
+ loadStageBindingSource,
+ noteStates,
+ openNoteBodies,
+ pinStageNote,
+ readStageBinding,
+ readStageCalls,
+ readStageCallsHead,
+ readStageNotes,
+ readStageNotesHead,
+ readStageNoteSends,
+ recordStageCall,
+ stageBindingFrom,
+ stageCallFence,
+ stageCallState,
+ stageViewDigest,
+ studioStageCallPath,
+ studioStageCallsHeadPath,
+ studioStageNoteAnswerPath,
+ studioStageNotePath,
+ studioStageNotesHeadPath,
+ studioStageNoteWithdrawalPath,
+ withdrawStageNote,
+ type StudioStageCallView,
+ type StudioStageCallsHead,
+ type StudioStageNotesHead,
+} from "../../src/hosted/studio/stage-calls.ts";
+import { gateReleaseFor } from "./fixtures/synthetic-production.ts";
+import { ADDRESS, OWNER, STRANGER, clock, runtimeOver, startedProduction } from "./fixtures/change-harness.ts";
+
+async function briefView(db: MemoryStateDatabase): Promise<StudioStageCallView> {
+ const stage = loadStudioStageRegistry().byId.brief;
+ const { binding, source } = await readStageBinding(db, ADDRESS, stage);
+ const callsHead = await readStageCallsHead(db, ADDRESS, stage.id);
+ const notesHead = await readStageNotesHead(db, ADDRESS, stage.id);
+ const calls = await readStageCalls(db, ADDRESS, stage.id, callsHead);
+ const records = await readStageNotes(db, ADDRESS, stage.id, notesHead);
+ const notes = noteStates(records, await readStageNoteSends(db, ADDRESS, stage.id, calls));
+ const current = stageCallState(calls, binding.digest);
+ const status = current === null ? { stamp: "waiting_human", word: "Waiting for you" } : current.call === "accept" ? { stamp: "passed", word: "Accepted" } : { stamp: "held", word: "Sent back" };
+ return {
+  stageId: stage.id,
+  decisionStage: false,
+  waiting: current === null,
+  version: binding.artifacts.find((item) => item.artifactId === "brief")?.revision ?? null,
+  binding,
+  viewDigest: stageViewDigest({ binding, status, notes, current, decisionViewDigest: null }),
+  fence: stageCallFence(binding, callsHead, notesHead, source),
+ };
+}
+
+function validDocument(content: Json | null): Record<string, Json> {
+ if (content === null || typeof content !== "object" || Array.isArray(content)) throw new Error("brief content missing");
+ return content;
+}
+
+function recordingWrites(db: StateDatabase): { readonly db: StateDatabase; readonly writes: { readonly op: "create" | "set"; readonly path: string }[] } {
+ const writes: { op: "create" | "set"; path: string }[] = [];
+ const recorded: StateDatabase = {
+  get: <T>(path: string) => db.get<T>(path),
+  listActions: (accountId, productionId) => db.listActions(accountId, productionId),
+  transaction<T>(body: (tx: StateTransaction) => Promise<T>): Promise<T> {
+   return db.transaction((tx) => body({
+    get: <V>(path: string) => tx.get<V>(path),
+    create: <V>(path: string, value: V) => { writes.push({ op: "create", path }); tx.create(path, value); },
+    set: <V>(path: string, value: V) => { writes.push({ op: "set", path }); tx.set(path, value); },
+   }));
+  },
+ };
+ return { db: recorded, writes };
+}
+describe("ordinary stage calls and immutable notes", () => {
+ test("another account cannot accept or send back or create a call record", async () => {
+  for (const call of ["accept", "send_back"] as const) {
+   const db = await startedProduction();
+   let view = await briefView(db);
+   if (call === "send_back") {
+    await pinStageNote(runtimeOver(db, null), ADDRESS, { person: OWNER, clientViewDigest: view.viewDigest, view, body: "Clarify the audience." });
+    view = await briefView(db);
+   }
+   const observed = recordingWrites(db);
+   await expect(recordStageCall(runtimeOver(observed.db, null), ADDRESS, { person: STRANGER, call, clientViewDigest: view.viewDigest, view })).rejects.toMatchObject({ code: "not_found" });
+   expect(await db.get(studioStageCallsHeadPath(ADDRESS, "brief"))).toBeNull();
+   expect(await readStageCalls(db, ADDRESS, "brief")).toEqual([]);
+   expect(observed.writes).toEqual([]);
+  }
+ });
+
+ test("another account cannot pin a note or create any note record", async () => {
+  const db = await startedProduction(); const view = await briefView(db);
+  const observed = recordingWrites(db);
+  await expect(pinStageNote(runtimeOver(observed.db, null), ADDRESS, { person: STRANGER, clientViewDigest: view.viewDigest, view, body: "Clarify the audience." })).rejects.toMatchObject({ code: "not_found" });
+  expect(await db.get(studioStageNotesHeadPath(ADDRESS, "brief"))).toBeNull();
+  expect(await readStageNotes(db, ADDRESS, "brief")).toEqual([]);
+  expect(observed.writes).toEqual([]);
+ });
+
+ test("an agent answer cannot create an acceptance or send-back record", async () => {
+  for (const call of ["accept", "send_back"] as const) {
+   const db = await startedProduction(); const view = await briefView(db);
+   const { noteId } = await pinStageNote(runtimeOver(db, null), ADDRESS, { person: OWNER, clientViewDigest: view.viewDigest, view, body: "Clarify the audience." });
+   const notePath = studioStageNotePath(ADDRESS, "brief", noteId);
+   const originalNote = await db.get(notePath);
+   const reviews = await loadStudioReviewState(db, ADDRESS);
+   const observed = recordingWrites(db);
+   const author = { kind: "agent" as const, clientId: "story-editor", onBehalfOf: ADDRESS.accountId };
+   const input = { stageId: "brief" as const, noteId, author, body: "The audience is clearer.", version: null, call };
+   await answerStageNote(runtimeOver(observed.db, null), ADDRESS, input);
+   const answerPath = studioStageNoteAnswerPath(ADDRESS, "brief", noteId);
+   expect(observed.writes).toEqual([
+    { op: "create", path: answerPath },
+    { op: "set", path: studioStageNotesHeadPath(ADDRESS, "brief") },
+   ]);
+   expect(await db.get(answerPath)).toEqual({ author, body: input.body, version: null, createdAt: new Date(clock()).toISOString() });
+   expect(await db.get(notePath)).toEqual(originalNote);
+   expect(await db.get(studioStageCallsHeadPath(ADDRESS, "brief"))).toBeNull();
+   expect(await readStageCalls(db, ADDRESS, "brief")).toEqual([]);
+   expect(await loadStudioReviewState(db, ADDRESS)).toEqual(reviews);
+  }
+ });
+ test("artifact fence reads overlap and preserve the digest", async () => {
+  const db = await startedProduction();
+  const expected = await studioArtifactFence(db, ADDRESS);
+  let active = 0; let peak = 0;
+  const reader = {
+   async get<T>(path: string): Promise<T | null> {
+    active += 1; peak = Math.max(peak, active);
+    try { await Promise.resolve(); return await db.get<T>(path); } finally { active -= 1; }
+   },
+  };
+  expect(await studioArtifactFence(reader, ADDRESS)).toBe(expected);
+  expect(peak).toBeGreaterThan(1);
+ });
+
+ test("concurrent artifact reads report the first integrity error in schema order", async () => {
+  const db = await startedProduction();
+  const brief = await readStudioArtifact(db, { ...ADDRESS, artifactId: "brief" });
+  const constraintsPath = studioArtifactIndexPath(ADDRESS.accountId, ADDRESS.productionId, "constraints");
+  const constraints = await db.get<StudioArtifactIndex>(constraintsPath);
+  if (brief === null || constraints === null) throw new Error("starter artifact missing");
+  await db.transaction(async (tx) => {
+   tx.set(studioArtifactPointerPath(ADDRESS.accountId, ADDRESS.productionId, "brief"), { ...brief.pointer, digest: studioDigest("wrong brief") });
+   tx.set(constraintsPath, { ...constraints, format: "invalid-index" });
+  });
+  await expect(loadStudioArtifacts(db, ADDRESS)).rejects.toThrow("artifact index is out of step with its pointer");
+ });
+
+ test("concurrent stage record reads preserve the first missing-record error", async () => {
+  const reader = {
+   async get<T>(path: string): Promise<T | null> {
+    if (path.includes("second")) throw new Error("later record read failed");
+    return null;
+   },
+  };
+  const calls = { format: STUDIO_STAGE_CALL_HEAD_FORMAT, productionId: ADDRESS.productionId, stageId: "brief", callIds: ["call_first", "call_second"] } satisfies StudioStageCallsHead;
+  const notes = { format: STUDIO_STAGE_NOTE_HEAD_FORMAT, productionId: ADDRESS.productionId, stageId: "brief", notes: [{ id: "note_first", answer: true, withdrawal: true }, { id: "note_second", answer: false, withdrawal: false }] } satisfies StudioStageNotesHead;
+  await expect(readStageCalls(reader, ADDRESS, "brief", calls)).rejects.toThrow("stage call call_first is missing or invalid");
+  await expect(readStageNotes(reader, ADDRESS, "brief", notes)).rejects.toThrow("stage note note_first is missing or invalid");
+ });
+
+
+ test("an open note holds acceptance until its author withdraws it, and no gate or review decision changes", async () => {
+  const db = await startedProduction(); const rt = runtimeOver(db, null);
+  const reviewBefore = await loadStudioReviewState(db, ADDRESS);
+  const engineBefore = await readStudioProductionView(db, ADDRESS, STUDIO_GATE_RELEASE);
+  const first = await briefView(db);
+  const { noteId } = await pinStageNote(rt, ADDRESS, { person: OWNER, clientViewDigest: first.viewDigest, view: first, body: "Clarify the audience." });
+  const stored = await db.get(studioStageNotePath(ADDRESS, "brief", noteId));
+  const noted = await briefView(db);
+  await expect(recordStageCall(rt, ADDRESS, { person: OWNER, call: "accept", clientViewDigest: noted.viewDigest, view: noted })).rejects.toMatchObject({ code: "notes_open" });
+  await expect(withdrawStageNote(rt, ADDRESS, { person: STRANGER, stageId: "brief", noteId })).rejects.toMatchObject({ code: "not_author" });
+  await withdrawStageNote(rt, ADDRESS, { person: OWNER, stageId: "brief", noteId });
+  expect(await db.get(studioStageNotePath(ADDRESS, "brief", noteId))).toEqual(stored);
+  const withdrawn = await briefView(db);
+  const { callId } = await recordStageCall(rt, ADDRESS, { person: OWNER, call: "accept", clientViewDigest: withdrawn.viewDigest, view: withdrawn });
+  expect(await db.get(studioStageCallPath(ADDRESS, "brief", callId))).toMatchObject({ call: "accept", noteIds: [] });
+  expect(await loadStudioReviewState(db, ADDRESS)).toEqual(reviewBefore);
+  const engineAfter = await readStudioProductionView(db, ADDRESS, STUDIO_GATE_RELEASE);
+  expect(engineAfter.human).toEqual(engineBefore.human);
+  expect(engineAfter.evaluation?.graph).toEqual(engineBefore.evaluation?.graph);
+ });
+
+ test("unanswered notes on an earlier version still hold acceptance", async () => {
+  const db = await startedProduction(); const rt = runtimeOver(db, null); const initial = await briefView(db);
+  await pinStageNote(rt, ADDRESS, { person: OWNER, clientViewDigest: initial.viewDigest, view: initial, body: "Do not lose this change." });
+  const brief = await readStudioArtifact(db, { ...ADDRESS, artifactId: "brief" });
+  if (brief === null) throw new Error("starter brief missing");
+  await writeStudioArtifact(db, { ...ADDRESS, artifactId: "brief", type: "brief", baseRevision: brief.pointer.revision, content: { ...validDocument(brief.content), title: "A new version" }, author: OWNER, origin: "human_edit", summary: "Revise the brief" }, { clock });
+  const updated = await briefView(db);
+  await expect(recordStageCall(rt, ADDRESS, { person: OWNER, call: "accept", clientViewDigest: updated.viewDigest, view: updated })).rejects.toMatchObject({ code: "notes_open" });
+ });
+
+ test("a new bound revision makes the earlier acceptance noncurrent", async () => {
+  const db = await startedProduction(); const rt = runtimeOver(db, null);
+  const initial = await briefView(db);
+  await recordStageCall(rt, ADDRESS, { person: OWNER, call: "accept", clientViewDigest: initial.viewDigest, view: initial });
+  const brief = await readStudioArtifact(db, { ...ADDRESS, artifactId: "brief" });
+  if (brief === null) throw new Error("starter brief missing");
+  await writeStudioArtifact(db, { ...ADDRESS, artifactId: "brief", type: "brief", baseRevision: brief.pointer.revision, content: { ...validDocument(brief.content), title: "A revised brief" }, author: OWNER, origin: "human_edit", summary: "Revise the brief" }, { clock });
+  const current = await briefView(db);
+  const calls = await readStageCalls(db, ADDRESS, "brief");
+  expect(calls).toHaveLength(1);
+  expect(stageCallState(calls, initial.binding.digest)?.call).toBe("accept");
+  expect(current.binding.digest).not.toBe(initial.binding.digest);
+  expect(stageCallState(calls, current.binding.digest)).toBeNull();
+ });
+
+ test("send back requires a note and names open notes without editing them", async () => {
+  const db = await startedProduction(); const rt = runtimeOver(db, null);
+  const initial = await briefView(db);
+  await expect(recordStageCall(rt, ADDRESS, { person: OWNER, call: "send_back", clientViewDigest: initial.viewDigest, view: initial })).rejects.toMatchObject({ code: "note_required" });
+  const { noteId } = await pinStageNote(rt, ADDRESS, { person: OWNER, clientViewDigest: initial.viewDigest, view: initial, body: "Narrow the subject." });
+  const path = studioStageNotePath(ADDRESS, "brief", noteId);
+  const before = await db.get(path); const view = await briefView(db);
+  const result = await recordStageCall(rt, ADDRESS, { person: OWNER, call: "send_back", clientViewDigest: view.viewDigest, view });
+  expect(await db.get(studioStageCallPath(ADDRESS, "brief", result.callId))).toMatchObject({ call: "send_back", noteIds: [noteId] });
+  expect(await db.get(path)).toEqual(before);
+  const states = noteStates(await readStageNotes(db, ADDRESS, "brief"), await readStageNoteSends(db, ADDRESS, "brief"));
+  expect(states[0]?.state).toBe("sent");
+  expect(() => assertStageNotesCanAccept(states)).toThrow();
+  await answerStageNote(rt, ADDRESS, { stageId: "brief", noteId, author: OWNER, body: "The subject is narrower in version two.", version: 2 });
+  const answered = noteStates(await readStageNotes(db, ADDRESS, "brief"), await readStageNoteSends(db, ADDRESS, "brief"));
+  expect(answered[0]?.state).toBe("answered");
+  expect(() => assertStageNotesCanAccept(answered)).not.toThrow();
+ });
+
+ test("two calls against one view cannot both commit", async () => {
+  const db = await startedProduction(); const rt = runtimeOver(db, null);
+  const view = await briefView(db);
+  const results = await Promise.allSettled([
+   recordStageCall(rt, ADDRESS, { person: OWNER, call: "accept", clientViewDigest: view.viewDigest, view }),
+   recordStageCall(rt, ADDRESS, { person: OWNER, call: "accept", clientViewDigest: view.viewDigest, view }),
+  ]);
+  expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+  const rejected = results.find((result) => result.status === "rejected");
+  expect(rejected?.status === "rejected" && rejected.reason).toMatchObject({ code: "view_changed" });
+  expect((await readStageCalls(db, ADDRESS, "brief"))).toHaveLength(1);
+ });
+
+ test("a newly pinned note invalidates a concurrent acceptance view", async () => {
+  const db = await startedProduction(); const rt = runtimeOver(db, null); const view = await briefView(db);
+  await pinStageNote(rt, ADDRESS, { person: OWNER, clientViewDigest: view.viewDigest, view, body: "Clarify the scope." });
+  await expect(recordStageCall(rt, ADDRESS, { person: OWNER, call: "accept", clientViewDigest: view.viewDigest, view })).rejects.toMatchObject({ code: "view_changed" });
+  expect(await readStageCalls(db, ADDRESS, "brief")).toHaveLength(0);
+ });
+
+ test("a blank note is refused without creating an index or a record", async () => {
+  const db = await startedProduction(); const rt = runtimeOver(db, null); const view = await briefView(db);
+  await expect(pinStageNote(rt, ADDRESS, { person: OWNER, clientViewDigest: view.viewDigest, view, body: "" })).rejects.toMatchObject({ code: "invalid_body" });
+  expect(await readStageNotesHead(db, ADDRESS, "brief")).toBeNull();
+ });
+
+ test("an artifact changed after the view was read refuses the write", async () => {
+  const db = await startedProduction(); const rt = runtimeOver(db, null); const view = await briefView(db);
+  const brief = await readStudioArtifact(db, { ...ADDRESS, artifactId: "brief" });
+  if (brief === null) throw new Error("starter brief missing");
+  await writeStudioArtifact(db, { ...ADDRESS, artifactId: "brief", type: "brief", baseRevision: brief.pointer.revision, content: { ...validDocument(brief.content), title: "A changed view" }, author: OWNER, origin: "human_edit", summary: "Change the brief" }, { clock });
+  await expect(recordStageCall(rt, ADDRESS, { person: OWNER, call: "accept", clientViewDigest: view.viewDigest, view })).rejects.toMatchObject({ code: "view_changed" });
+  expect(await readStageCalls(db, ADDRESS, "brief")).toHaveLength(0);
+ });
+
+ test("a shared source is rejected after an artifact revision moves", async () => {
+  const db = await startedProduction();
+  const loaded = await loadStageBindingSource(db, ADDRESS);
+  const brief = await readStudioArtifact(db, { ...ADDRESS, artifactId: "brief" });
+  if (brief === null) throw new Error("starter brief missing");
+  await writeStudioArtifact(db, { ...ADDRESS, artifactId: "brief", type: "brief", baseRevision: brief.pointer.revision, content: { ...validDocument(brief.content), title: "A newer source" }, author: OWNER, origin: "human_edit", summary: "Revise the brief" }, { clock });
+  await expect(assertStageBindingSourceCurrent(db, ADDRESS, loaded)).rejects.toMatchObject({ code: "view_changed" });
+ });
+
+ test("a mismatched release refuses an artifact-stage binding", async () => {
+  const db = await startedProduction();
+  const release = { ...STUDIO_GATE_RELEASE, graphSha256: studioDigest("another graph") };
+  await expect(readStageBinding(db, ADDRESS, loadStudioStageRegistry().byId.brief, release)).rejects.toThrow("release names graph");
+ });
+
+ test("a production without series-state still has an empty stage binding", async () => {
+  const db = new MemoryStateDatabase();
+  const policy = studioStarterPolicy(ADDRESS.productionId, OWNER, new Date(clock()).toISOString());
+  await commissionStudioProduction(db, { ...ADDRESS, budgetLimitMicros: 5_000_000, policy }, { clock });
+  const result = await readStageBinding(db, ADDRESS, loadStudioStageRegistry().byId.brief);
+  expect(result.binding.artifacts).toEqual([]);
+  expect(result.binding.evidence).toEqual([]);
+  expect(result.source.series).toBeNull();
+ });
+
+ test("an invalid stored series-state still refuses a stage binding", async () => {
+  const db = await startedProduction();
+  const series = await readStudioArtifact(db, { ...ADDRESS, artifactId: "series-state" });
+  if (series === null) throw new Error("starter series-state missing");
+  const invalid = await publishJsonValue(db, studioProductionScope(ADDRESS.accountId, ADDRESS.productionId), "studio-document", { schemaVersion: 1, scope: "episode", seriesId: 42 });
+  const indexPath = studioArtifactIndexPath(ADDRESS.accountId, ADDRESS.productionId, "series-state");
+  await db.transaction(async (tx) => {
+   const index = await tx.get<StudioArtifactIndex>(indexPath);
+   if (index === null) throw new Error("starter series-state index missing");
+   tx.set(studioArtifactPointerPath(ADDRESS.accountId, ADDRESS.productionId, "series-state"), { ...series.pointer, digest: invalid.digest });
+   tx.set(studioArtifactRevisionPath(ADDRESS.accountId, ADDRESS.productionId, "series-state", series.pointer.revision), { ...series.revision, digest: invalid.digest });
+   tx.set(indexPath, { ...index, entries: { ...index.entries, "series-state": { revision: series.pointer.revision, digest: invalid.digest } } });
+  });
+  await expect(readStageBinding(db, ADDRESS, loadStudioStageRegistry().byId.brief)).rejects.toThrow("invalid production series-state");
+ });
+
+ test("an evidence-only stage binds live gate evidence and changes when new evidence arrives", async () => {
+  const db = await startedProduction();
+  const release = gateReleaseFor(ADDRESS.productionId);
+  await startStudioIntent(db, ADDRESS, { clock });
+  const recordEvidence = async (gate: "plan" | "board", authority: "instrument" | "agent") => {
+   const enqueued = await enqueueStudioGateAction(db, ADDRESS, { unit: INTENT_UNIT, gate, authority }, { release, clock, maxClockSkewMs: 1000 });
+   const repo = new ProductionRepository(db, ADDRESS.accountId, { clock, maxClockSkewMs: 1000 });
+   const lease = await repo.claim(ADDRESS.productionId, enqueued.action.id, enqueued.production.revision, "runner", `claim-${enqueued.action.id}`, 60_000);
+   if (lease === null) throw new Error("gate action could not be claimed");
+   const evidenceId = `ev-${enqueued.action.id}`;
+   const detail = authority === "agent"
+    ? { actor: { kind: "agent" as const, clientId: "fixture-agent", onBehalfOf: ADDRESS.accountId } }
+    : { checks: [{ instrument: gate === "board" ? "board-index" : "plan-preflight", check: "run", result: "pass" as const, reasons: [] }] };
+   await finishStudioGateAction(db, ADDRESS, { lease, expectedRevision: enqueued.production.revision, outcome: { result: "pass", evidenceId, instrumentAvailable: true, detail: "fixture", ...detail } }, { clock, maxClockSkewMs: 1000 });
+   return evidenceId;
+  };
+  await recordEvidence("plan", "instrument");
+  const registry = loadStudioStageRegistry();
+  const beforeRead = await readStageBinding(db, ADDRESS, registry.byId["script-review"], release);
+  const agentEvidenceId = await recordEvidence("plan", "agent");
+  const afterRead = await readStageBinding(db, ADDRESS, registry.byId["script-review"], release);
+  expect(afterRead.binding.evidence.some((item) => item.id.startsWith(`${agentEvidenceId}/agent/`))).toBe(true);
+  expect(afterRead.binding.digest).not.toBe(beforeRead.binding.digest);
+  const references = await readStageBinding(db, ADDRESS, registry.byId.references, release);
+  expect(references.binding.evidence.some((item) => item.id.startsWith(`${agentEvidenceId}/`))).toBe(false);
+  const stage = registry.byId.storyboard;
+  const before = await readStageBinding(db, ADDRESS, stage, release);
+  const evidenceId = await recordEvidence("board", "instrument");
+  const after = await readStageBinding(db, ADDRESS, stage, release);
+  expect(before.binding.artifacts).toEqual([]);
+  expect(after.binding.evidence.some((item) => item.id.startsWith(`${evidenceId}/board-index/`))).toBe(true);
+  expect(after.binding.digest).not.toBe(before.binding.digest);
+  expect(after.source.controller).not.toBe(before.source.controller);
+  let agentActionReads = 0;
+  let briefIndexReads = 0;
+  const briefIndexPath = studioArtifactIndexPath(ADDRESS.accountId, ADDRESS.productionId, "brief");
+  const agentActionPath = hostedActionPath(ADDRESS.accountId, agentEvidenceId.slice(3));
+  const counted: StateDatabase = {
+   get<T>(path: string): Promise<T | null> {
+    if (path === agentActionPath) agentActionReads += 1;
+    if (path === briefIndexPath) briefIndexReads += 1;
+    return db.get<T>(path);
+   },
+   transaction<T>(body: (tx: StateTransaction) => Promise<T>): Promise<T> {
+    return db.transaction(body);
+   },
+   listActions: (accountId, productionId) => db.listActions(accountId, productionId),
+  };
+  const loaded = await loadStageBindingSource(counted, ADDRESS, release);
+  expect(briefIndexReads).toBe(3);
+  expect(loaded.snapshots).toEqual(await loadStudioArtifacts(db, ADDRESS));
+  const briefBinding = await stageBindingFrom(counted, ADDRESS, loaded, registry.byId.brief);
+  const scriptBinding = await stageBindingFrom(counted, ADDRESS, loaded, registry.byId["script-review"]);
+  const boardBinding = await stageBindingFrom(counted, ADDRESS, loaded, stage);
+  expect(await stageBindingFrom(counted, ADDRESS, loaded, registry.byId["script-review"])).toEqual(scriptBinding);
+  expect(briefBinding).toEqual((await readStageBinding(db, ADDRESS, registry.byId.brief, release)).binding);
+  expect(scriptBinding).toEqual((await readStageBinding(db, ADDRESS, registry.byId["script-review"], release)).binding);
+  expect(boardBinding).toEqual((await readStageBinding(db, ADDRESS, stage, release)).binding);
+  expect(scriptBinding.evidence.some((item) => item.id.startsWith(`${agentEvidenceId}/agent/`))).toBe(true);
+  expect(boardBinding.evidence.some((item) => item.id.startsWith(`${evidenceId}/board-index/`))).toBe(true);
+  expect(agentActionReads).toBe(1);
+  expect(loaded.productionView()).toBe(loaded.productionView());
+  await assertStageBindingSourceCurrent(counted, ADDRESS, loaded);
+  await expect(stageBindingFrom(counted, { ...ADDRESS, accountId: "another-account" }, loaded, stage)).rejects.toThrow("another database or production");
+ });
+
+ test("a claimed named agent outcome cannot be taken by another stage's selector", async () => {
+  const db = await startedProduction(); const release = gateReleaseFor(ADDRESS.productionId);
+  await startStudioIntent(db, ADDRESS, { clock });
+  const gate = await enqueueStudioGateAction(db, ADDRESS, { unit: INTENT_UNIT, gate: "plan", authority: "agent" }, { release, clock, maxClockSkewMs: 1000 });
+  const repo = new ProductionRepository(db, ADDRESS.accountId, { clock, maxClockSkewMs: 1000 });
+  const lease = await repo.claim(ADDRESS.productionId, gate.action.id, gate.production.revision, "runner", "claim-source", 60_000);
+  if (lease === null) throw new Error("gate action could not be claimed");
+  const evidenceId = `ev-${gate.action.id}`;
+  await finishStudioGateAction(db, ADDRESS, { lease, expectedRevision: gate.production.revision, outcome: { result: "pass", evidenceId, instrumentAvailable: true, detail: "fixture", actor: { kind: "agent", clientId: "source-agent", onBehalfOf: ADDRESS.accountId }, checks: [{ instrument: "source-capture-citation-assessment", check: "sources", result: "pass", reasons: [] }] } }, { clock, maxClockSkewMs: 1000 });
+  const registry = loadStudioStageRegistry();
+  const references = await readStageBinding(db, ADDRESS, registry.byId.references, release);
+  const script = await readStageBinding(db, ADDRESS, registry.byId["script-review"], release);
+  expect(references.binding.evidence.some((item) => item.id.startsWith(`${evidenceId}/source-capture-citation-assessment/`))).toBe(true);
+  expect(script.binding.evidence.some((item) => item.id.startsWith(`${evidenceId}/`))).toBe(false);
+ });
+
+ test("decision stages cannot receive an ordinary call", async () => {
+  const db = await startedProduction(); const rt = runtimeOver(db, null); const initial = await briefView(db);
+  const view = { ...initial, stageId: "storyboard" as const, decisionStage: true };
+  await expect(recordStageCall(rt, ADDRESS, { person: OWNER, call: "accept", clientViewDigest: view.viewDigest, view })).rejects.toMatchObject({ code: "passkey_required" });
+  await expect(recordStageCall(rt, ADDRESS, { person: OWNER, call: "accept", clientViewDigest: view.viewDigest, view: { ...view, decisionStage: false } })).rejects.toThrow("stage decision status disagrees with the registry");
+  await expect(recordStageCall(rt, ADDRESS, { person: OWNER, call: "accept", clientViewDigest: initial.viewDigest, view: { ...initial, decisionStage: true } })).rejects.toThrow("stage decision status disagrees with the registry");
+  expect(await readStageCalls(db, ADDRESS, "storyboard")).toHaveLength(0);
+ });
+
+ test("decision sends are read from actual reject records, not stage calls", async () => {
+  const db = await startedProduction();
+  const production = await db.get<Production>(hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId));
+  if (production === null) throw new Error("starter production missing");
+  const digest = studioDigest("reviewed material");
+  const binding = { artifactDigest: digest, inputDigest: digest, rubricDigest: digest, configDigest: digest, controlDigest: digest, implementationDigest: digest };
+  const version = await openStudioReviewVersion(db, ADDRESS, { stage: "board", subject: { kind: "production" }, binding, eligibleReviewersByRole: { owner: [OWNER] }, viewingDigests: [], workingDocumentsShown: [], openedAtProductionRevision: production.revision }, { clock });
+  const challenge = await prepareStudioDecision(db, ADDRESS, { actor: OWNER, version: version.version, decision: { value: "reject", reason: "Change the board." } }, { clock });
+  const decisions = await recordStudioDecision(db, ADDRESS, { actor: OWNER, challengeId: challenge.challengeId, response: {} }, { clock, verifier: { verify: async () => ({ credentialId: "test-credential" }) } });
+  expect(await readStageNoteSends(db, ADDRESS, "storyboard")).toEqual([{ kind: "decision", decisionId: decisions[0]!.id, at: decisions[0]!.createdAt }]);
+  expect(await readStageCalls(db, ADDRESS, "storyboard")).toEqual([]);
+ });
+
+ test("decision rejects mark prior notes sent, while later notes stay open", () => {
+  const note = { schemaVersion: 1 as const, id: "note_first", productionId: ADDRESS.productionId, stageId: "brief" as const, madeOn: { version: 1, bindingDigest: `sha256:${"a".repeat(64)}` }, anchor: null, author: OWNER, body: "Change this.", createdAt: "2026-11-15T12:00:00.000Z" };
+  const records = [{ note, answer: null, withdrawal: null }, { note: { ...note, id: "note_later", body: "Also change this.", createdAt: "2026-11-15T12:02:00.000Z" }, answer: null, withdrawal: null }];
+  const states = noteStates(records, [{ kind: "decision", decisionId: "decision-example", at: "2026-11-15T12:01:00.000Z" }]);
+  expect(states.map((item) => item.state)).toEqual(["sent", "open"]);
+  expect(openNoteBodies(states)).toEqual(["Also change this."]);
+ });
+
+ test("every record and head path is a Firestore document path", () => {
+  const paths = [studioStageCallsHeadPath(ADDRESS, "brief"), studioStageCallPath(ADDRESS, "brief", "call_example"), studioStageNotesHeadPath(ADDRESS, "brief"), studioStageNotePath(ADDRESS, "brief", "note_example"), studioStageNoteAnswerPath(ADDRESS, "brief", "note_example"), studioStageNoteWithdrawalPath(ADDRESS, "brief", "note_example")];
+  for (const path of paths) expect(path.split("/").length % 2).toBe(0);
+ });
+});

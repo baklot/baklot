@@ -1,0 +1,335 @@
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { createConnection } from "node:net";
+import type { StageNote } from "../../../packages/core/src/studio/stage-note.ts";
+import { productionBudgetPath } from "../../../packages/pipeline/src/hosted/budget-state.ts";
+import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
+import { studioReviewChallengePath, studioReviewDecisionPath } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
+import { openStudioIntentReview } from "../../../packages/pipeline/src/hosted/studio/controller.ts";
+import { STUDIO_GATE_RELEASE } from "../../../packages/pipeline/src/hosted/studio/release-data.ts";
+import { readStudioReviewChallenge, readStudioReviewVersion, type StudioReviewChallengeRecord } from "../../../packages/pipeline/src/hosted/studio/review.ts";
+import { studioStageNotePath } from "../../../packages/pipeline/src/hosted/studio/stage-calls.ts";
+import type { StudioHomeView, StudioProductionFrameView, StudioStageView } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
+import type { StudioLocalStack } from "../server/local-stack.ts";
+import { JSON_BODY_LIMIT } from "../server/http.ts";
+import { storedText } from "./browser-acts.ts";
+import { assessPlan, assertionFor, greenlightOf, prepareWith, preparedOf, recordWith, STALE_VIEW_DIGEST } from "./greenlight-support.ts";
+import { createProduction, enrollPasskey, jsonOf, LISTED, OTHER_LISTED, send, signIn, startChangeStack, textOf, type Session } from "./integration-change-support.ts";
+import type { LoopbackResponse } from "./support.ts";
+
+const started: StudioLocalStack[] = [];
+afterEach(async () => {
+  for (const stack of started.splice(0)) await stack.close();
+});
+
+async function world(token: string) {
+  const db = new MemoryStateDatabase();
+  const stack = await startChangeStack({ db, accounts: [LISTED, OTHER_LISTED] });
+  started.push(stack);
+  const session = await signIn(stack, LISTED);
+  const productionId = await createProduction(stack, session, token);
+  return { db, stack, session, productionId };
+}
+
+function rawMalformedRequest(port: number, accept: string): Promise<string> {
+  const { promise, resolve, reject } = Promise.withResolvers<string>();
+  const socket = createConnection({ host: "127.0.0.1", port });
+  let response = "";
+  let ended = false;
+  socket.setEncoding("utf8");
+  socket.setTimeout(5_000, () => socket.destroy(new Error("raw HTTP request timed out")));
+  socket.once("connect", () => socket.write(`GET // HTTP/1.1\r\nHost: localhost\r\nAccept: ${accept}\r\nConnection: close\r\n\r\n`));
+  socket.on("data", (chunk: string) => { response += chunk; });
+  socket.once("end", () => { ended = true; resolve(response); });
+  socket.once("error", reject);
+  socket.once("close", (hadError) => {
+    if (!ended && !hadError) reject(new Error("socket closed before a complete response"));
+  });
+  return promise;
+}
+
+function stagePath(productionId: string, stage: string): string {
+  return `/api/studio/productions/${productionId}/stages/${stage}`;
+}
+
+async function stageOf(stack: StudioLocalStack, session: Session, productionId: string, stage: string, tz = "UTC"): Promise<StudioStageView> {
+  const reply = await send(stack, "GET", `${stagePath(productionId, stage)}?tz=${encodeURIComponent(tz)}`, { cookie: session.cookie });
+  expect(reply.status).toBe(200);
+  return JSON.parse(reply.body) as StudioStageView;
+}
+
+function refused(reply: LoopbackResponse, status: number, code: string): void {
+  expect(reply.status).toBe(status);
+  expect(jsonOf(reply)).toEqual({ error: code });
+}
+
+describe("studio stage routes", () => {
+  test("an unparseable raw request target gets a controlled response and leaves the server running", async () => {
+    const stack = await startChangeStack({ accounts: [LISTED] });
+    started.push(stack);
+    const log = spyOn(console, "log").mockImplementation(() => { });
+    try {
+      for (const accept of ["application/json", "text/html"]) {
+        const raw = await rawMalformedRequest(stack.port, accept);
+        const separator = raw.indexOf("\r\n\r\n");
+        expect(separator).toBeGreaterThanOrEqual(0);
+        if (separator < 0) throw new Error("the response has no header terminator");
+        const headers = raw.slice(0, separator);
+        const body = raw.slice(separator + 4);
+        const expected = JSON.stringify({ error: "internal_error" });
+        expect(headers).toMatch(/^HTTP\/1\.1 500 /);
+        expect(headers.toLowerCase()).toContain("content-type: application/json; charset=utf-8");
+        expect(headers.toLowerCase()).toContain("content-security-policy: default-src 'self'; frame-ancestors 'none'; base-uri 'none'");
+        expect(headers.toLowerCase()).toContain("x-content-type-options: nosniff");
+        expect(headers.toLowerCase()).toContain("referrer-policy: no-referrer");
+        if (/^transfer-encoding:\s*chunked\s*$/im.test(headers)) {
+          expect(body).toBe(`${Buffer.byteLength(expected).toString(16)}\r\n${expected}\r\n0\r\n\r\n`);
+        } else {
+          expect(body).toBe(expected);
+          const length = /^content-length:\s*(\d+)\s*$/im.exec(headers);
+          if (length !== null) expect(Number(length[1])).toBe(Buffer.byteLength(expected));
+        }
+        const health = await send(stack, "GET", "/health");
+        expect(health.status).toBe(200);
+        expect(jsonOf(health)).toEqual({ status: "ok" });
+      }
+      expect(log).toHaveBeenCalledTimes(2);
+      for (const [line] of log.mock.calls) {
+        expect(JSON.parse(String(line))).toMatchObject({ severity: "ERROR", event: "request_failed", method: "GET", route: "(outside a route)" });
+      }
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  test("home, frame and stages read real records with the same budget lines", async () => {
+    const { db, stack, session, productionId } = await world("stage-routes-home");
+    const noLimitId = await createProduction(stack, session, "stage-routes-no-limit");
+    await db.transaction(async (tx) => {
+      tx.set(productionBudgetPath(session.accountId, productionId), { limitMicros: 50_000_000, spentMicros: 12_400_000, reservedMicros: 1_200_000, breached: false });
+    });
+    const homeReply = await send(stack, "GET", "/api/studio/home?tz=UTC", { cookie: session.cookie });
+    expect(homeReply.status).toBe(200);
+    const home = JSON.parse(homeReply.body) as StudioHomeView;
+    expect(home.items.find((item) => item.productionId === productionId)).toMatchObject({
+      title: "Summer card", waiting: { id: "brief" },
+      spend: { line: "$12.40 spent of $50.00 · $1.20 reserved for work in progress" },
+    });
+    expect(home.items.find((item) => item.productionId === noLimitId)?.spend.line)
+      .toBe("No spending limit set. Nothing can be spent until you set one.");
+    const frameReply = await send(stack, "GET", `/api/studio/productions/${productionId}?tz=UTC`, { cookie: session.cookie });
+    expect(frameReply.status).toBe(200);
+    const frame = JSON.parse(frameReply.body) as StudioProductionFrameView;
+    expect(frame).toMatchObject({ productionId, title: "Summer card", waiting: "brief", spend: { line: "$12.40 spent of $50.00 · $1.20 reserved for work in progress" } });
+    const emptyFrame = await send(stack, "GET", `/api/studio/productions/${noLimitId}`, { cookie: session.cookie });
+    expect((JSON.parse(emptyFrame.body) as StudioProductionFrameView).spend.line)
+      .toBe("No spending limit set. Nothing can be spent until you set one.");
+    const brief = await stageOf(stack, session, productionId, "brief");
+    expect(brief).toMatchObject({ productionId, stage: { id: "brief" }, version: 1, status: { stamp: "waiting_human" }, call: { kind: "decide" } });
+    expect((await stageOf(stack, session, productionId, "audience")).status).toMatchObject({ stamp: "pending", word: "Not started" });
+    expect((await stageOf(stack, session, productionId, "brief", "bad zone")).viewDigest).toBe(brief.viewDigest);
+  });
+
+  test("every route needs a browser session; every write rejects a bearer, foreign origin and wrong CSRF before writing", async () => {
+    const { db, stack, session, productionId } = await world("stage-routes-auth");
+    const stage = stagePath(productionId, "brief");
+    const writes = [
+      { path: `${stage}/notes`, json: { viewDigest: STALE_VIEW_DIGEST, body: "Change this." } },
+      { path: `${stage}/notes/note_missing/withdraw`, json: {} },
+      { path: `${stage}/calls`, json: { viewDigest: STALE_VIEW_DIGEST, call: "accept" } },
+      { path: `${stage}/calls/prepare`, json: { viewDigest: STALE_VIEW_DIGEST, call: "accept" } },
+      { path: `${stage}/calls/record`, json: { challengeId: "challenge-missing", response: {} } },
+    ];
+    for (const path of ["/api/studio/home", `/api/studio/productions/${productionId}`, stage]) {
+      refused(await send(stack, "GET", path), 401, "unauthenticated");
+      refused(await send(stack, "GET", path, { cookie: session.cookie, authorization: "Bearer fake" }), 401, "bearer_refused");
+    }
+    const before = storedText(db);
+    for (const input of writes) {
+      refused(await send(stack, "POST", input.path, { json: input.json }), 401, "unauthenticated");
+      refused(await send(stack, "POST", input.path, { ...session, authorization: "Bearer fake", json: input.json }), 401, "bearer_refused");
+      refused(await send(stack, "POST", input.path, { ...session, origin: "https://elsewhere.example", json: input.json }), 403, "origin_refused");
+      refused(await send(stack, "POST", input.path, { ...session, csrf: "wrong", json: input.json }), 403, "csrf_refused");
+    }
+    expect(storedText(db)).toBe(before);
+    expect((await stageOf(stack, session, productionId, "brief")).notes).toEqual([]);
+  });
+
+  test("another account gets not_found on the frame and every stage route, and an unknown stage is refused before any store read", async () => {
+    const { db, stack, session, productionId } = await world("stage-routes-isolation");
+    const other = await signIn(stack, OTHER_LISTED);
+    const stage = stagePath(productionId, "brief");
+    for (const path of [`/api/studio/productions/${productionId}`, stage]) refused(await send(stack, "GET", path, { cookie: other.cookie }), 404, "not_found");
+    for (const input of [
+      { path: `${stage}/notes`, json: { viewDigest: STALE_VIEW_DIGEST, body: "Change this." } },
+      { path: `${stage}/notes/note_missing/withdraw`, json: {} },
+      { path: `${stage}/calls`, json: { viewDigest: STALE_VIEW_DIGEST, call: "accept" } },
+      { path: `${stage}/calls/prepare`, json: { viewDigest: STALE_VIEW_DIGEST, call: "accept" } },
+      { path: `${stage}/calls/record`, json: { challengeId: "challenge-missing", response: {} } },
+    ]) refused(await send(stack, "POST", input.path, { ...other, json: input.json }), 404, "not_found");
+    const spy = spyOn(db, "get");
+    try {
+      refused(await send(stack, "GET", stagePath(productionId, "not-a-stage"), { cookie: session.cookie }), 404, "not_found");
+      const unknown = stagePath(productionId, "not-a-stage");
+      for (const path of [`${unknown}/notes`, `${unknown}/notes/note_missing/withdraw`, `${unknown}/calls`, `${unknown}/calls/prepare`, `${unknown}/calls/record`]) {
+        refused(await send(stack, "POST", path, { ...session, json: {} }), 404, "not_found");
+      }
+      expect(spy).not.toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+    }
+    refused(await send(stack, "GET", "/api/studio/productions/a%2Fb/stages/brief", { cookie: session.cookie }), 404, "not_found");
+    expect((await stageOf(stack, session, productionId, "brief")).notes).toEqual([]);
+  });
+
+  test("ordinary calls and notes enforce their binding, note requirement, withdrawal and waiting state", async () => {
+    const { stack, session, productionId } = await world("stage-routes-notes");
+    const base = stagePath(productionId, "brief");
+    const first = await stageOf(stack, session, productionId, "brief");
+    refused(await send(stack, "POST", `${base}/calls`, { ...session, json: { viewDigest: first.viewDigest, call: "send_back" } }), 400, "note_required");
+    refused(await send(stack, "POST", `${base}/notes`, { ...session, json: { viewDigest: STALE_VIEW_DIGEST, body: "Change the scope." } }), 409, "view_changed");
+    for (const body of ["", "x".repeat(2001), 4]) {
+      refused(await send(stack, "POST", `${base}/notes`, { ...session, json: { viewDigest: first.viewDigest, body } }), 400, "invalid_body");
+    }
+    refused(await send(stack, "POST", `${base}/notes`, { ...session, json: { viewDigest: first.viewDigest, body: "Change the scope.", anchor: { kind: "time", ms: -1 } } }), 400, "invalid_body");
+    refused(await send(stack, "POST", `${base}/notes`, { ...session, json: { viewDigest: first.viewDigest, body: "x".repeat(JSON_BODY_LIMIT) } }), 413, "payload_too_large");
+    const pinned = await send(stack, "POST", `${base}/notes`, { ...session, json: { viewDigest: first.viewDigest, body: "Change the scope.", anchor: { kind: "time", ms: 1000 }, tz: "America/Denver" } });
+    expect(pinned.status).toBe(200);
+    const noteId = textOf(pinned, "noteId");
+    refused(await send(stack, "POST", `${base}/calls`, { ...session, json: { viewDigest: first.viewDigest, call: "accept" } }), 409, "view_changed");
+    const withNote = await stageOf(stack, session, productionId, "brief");
+    expect(withNote.notes).toMatchObject([{ id: noteId, body: "Change the scope.", state: "open", anchor: { kind: "time", ms: 1000 } }]);
+    expect(withNote.call).toMatchObject({ kind: "decide", accept: { enabled: false, why: "Each open note needs an answer, or withdraw it, before you accept." } });
+    refused(await send(stack, "POST", `${base}/calls`, { ...session, json: { viewDigest: withNote.viewDigest, call: "accept", tz: "UTC" } }), 409, "notes_open");
+    refused(await send(stack, "POST", `${base}/notes/note_missing/withdraw`, { ...session, json: {} }), 404, "not_found");
+    const withdrawal = await send(stack, "POST", `${base}/notes/${noteId}/withdraw`, { ...session, json: {} });
+    expect(jsonOf(withdrawal)).toEqual({ noteId });
+    refused(await send(stack, "POST", `${base}/notes/${noteId}/withdraw`, { ...session, json: {} }), 409, "not_open");
+    const fresh = await stageOf(stack, session, productionId, "brief");
+    const accepted = await send(stack, "POST", `${base}/calls`, { ...session, json: { viewDigest: fresh.viewDigest, call: "accept", tz: "not valid" } });
+    expect(accepted.status).toBe(200);
+    expect(textOf(accepted, "callId")).toMatch(/^call_/);
+    const after = await stageOf(stack, session, productionId, "brief");
+    expect(after.call).toMatchObject({ kind: "made", outcome: "accepted", by: "you", passkey: false });
+    expect(after.notes).toMatchObject([{ id: noteId, state: "withdrawn" }]);
+    refused(await send(stack, "POST", `${base}/calls`, { ...session, json: { viewDigest: after.viewDigest, call: "accept" } }), 409, "not_waiting");
+    refused(await send(stack, "POST", `${base}/notes`, { ...session, json: { viewDigest: after.viewDigest, body: "Another." } }), 409, "not_waiting");
+    expect((await stageOf(stack, session, productionId, "brief", "bad zone")).status.line).toBe(after.status.line);
+  });
+
+  test("send back records its note, and a different note author cannot withdraw it", async () => {
+    const { db, stack, session, productionId } = await world("stage-routes-send-back");
+    const other = await signIn(stack, OTHER_LISTED);
+    const base = stagePath(productionId, "brief");
+    const initial = await stageOf(stack, session, productionId, "brief");
+    const pin = await send(stack, "POST", `${base}/notes`, { ...session, json: { viewDigest: initial.viewDigest, body: "Make the scope narrower." } });
+    const noteId = textOf(pin, "noteId");
+    const path = studioStageNotePath({ accountId: session.accountId, productionId }, "brief", noteId);
+    const note = await db.get<StageNote>(path);
+    if (note === null) throw new Error("the pinned note is missing");
+    await db.transaction(async (tx) => { tx.set(path, { ...note, author: { kind: "person", accountId: other.accountId } }); });
+    refused(await send(stack, "POST", `${base}/notes/${noteId}/withdraw`, { ...session, json: {} }), 403, "not_author");
+    await db.transaction(async (tx) => { tx.set(path, note); });
+    const current = await stageOf(stack, session, productionId, "brief");
+    const sent = await send(stack, "POST", `${base}/calls`, { ...session, json: { viewDigest: current.viewDigest, call: "send_back" } });
+    expect(sent.status).toBe(200);
+    expect(textOf(sent, "callId")).toMatch(/^call_/);
+    const after = await stageOf(stack, session, productionId, "brief");
+    expect(after.call).toMatchObject({ kind: "made", outcome: "sent_back" });
+    expect(after.notes).toMatchObject([{ id: noteId, state: "sent" }]);
+  });
+
+  test("decision stages require a passkey and repeat the open-notes check at record", async () => {
+    const { stack, session, productionId } = await world("stage-routes-decision");
+    const base = stagePath(productionId, "storyboard");
+    const notReady = await stageOf(stack, session, productionId, "storyboard");
+    refused(await prepareWith(stack, session, productionId, notReady.viewDigest), 409, "not_ready");
+    const brief = await stageOf(stack, session, productionId, "brief");
+    refused(await send(stack, "POST", `${stagePath(productionId, "brief")}/calls/prepare`, { ...session, json: { viewDigest: brief.viewDigest, call: "accept" } }), 409, "not_a_decision");
+    await assessPlan(stack, session, productionId);
+    const withoutPasskey = await greenlightOf(stack, session, productionId);
+    expect(withoutPasskey.call).toMatchObject({ kind: "decide", accept: { enabled: false, hasPasskey: false, passkey: true, why: "Add a passkey" } });
+    const auth = await enrollPasskey(stack, session);
+    const ready = await greenlightOf(stack, session, productionId);
+    expect(ready.call).toMatchObject({ kind: "decide", accept: { enabled: true, hasPasskey: true, passkey: true } });
+    refused(await send(stack, "POST", `${base}/calls`, { ...session, json: { viewDigest: ready.viewDigest, call: "accept" } }), 409, "passkey_required");
+    refused(await prepareWith(stack, session, productionId, ready.viewDigest, "send_back"), 400, "note_required");
+    const pinned = await send(stack, "POST", `${base}/notes`, { ...session, json: { viewDigest: ready.viewDigest, body: "Reconsider this." } });
+    const noteId = textOf(pinned, "noteId");
+    const noteView = await greenlightOf(stack, session, productionId);
+    refused(await prepareWith(stack, session, productionId, noteView.viewDigest), 409, "notes_open");
+    expect((await send(stack, "POST", `${base}/notes/${noteId}/withdraw`, { ...session, json: {} })).status).toBe(200);
+    const withdrawn = await greenlightOf(stack, session, productionId);
+    const prepared = preparedOf(await prepareWith(stack, session, productionId, withdrawn.viewDigest));
+    const afterPrepare = await greenlightOf(stack, session, productionId);
+    const added = await send(stack, "POST", `${base}/notes`, { ...session, json: { viewDigest: afterPrepare.viewDigest, body: "One more thing." } });
+    const addedId = textOf(added, "noteId");
+    const assertion = assertionFor(stack, auth, prepared.webAuthnChallenge);
+    refused(await recordWith(stack, session, productionId, prepared.challengeId, assertion), 409, "notes_open");
+    expect((await send(stack, "POST", `${base}/notes/${addedId}/withdraw`, { ...session, json: {} })).status).toBe(200);
+    const recorded = await recordWith(stack, session, productionId, prepared.challengeId, assertion);
+    expect(recorded.status).toBe(200);
+    const decision = JSON.parse(recorded.body) as { callId: null; decisionIds: unknown[] };
+    expect(decision.callId).toBeNull();
+    expect(decision.decisionIds).toHaveLength(1);
+    expect(typeof decision.decisionIds[0]).toBe("string");
+    expect((await greenlightOf(stack, session, productionId)).call).toMatchObject({ kind: "made", outcome: "accepted", passkey: true });
+    refused(await recordWith(stack, session, productionId, prepared.challengeId, assertion), 409, "challenge_consumed");
+  });
+
+  test("a decision send back joins the open notes in order and records a passkey rejection", async () => {
+    const { db, stack, session, productionId } = await world("stage-routes-reject");
+    const auth = await enrollPasskey(stack, session);
+    await assessPlan(stack, session, productionId);
+    const base = stagePath(productionId, "storyboard");
+    for (const body of ["First change.", "Second change."]) {
+      const view = await greenlightOf(stack, session, productionId);
+      expect((await send(stack, "POST", `${base}/notes`, { ...session, json: { viewDigest: view.viewDigest, body } })).status).toBe(200);
+    }
+    const shown = await greenlightOf(stack, session, productionId);
+    const prepared = preparedOf(await prepareWith(stack, session, productionId, shown.viewDigest, "send_back"));
+    const recorded = await recordWith(stack, session, productionId, prepared.challengeId, assertionFor(stack, auth, prepared.webAuthnChallenge));
+    expect(recorded.status).toBe(200);
+    const { callId, decisionIds } = JSON.parse(recorded.body) as { callId: null; decisionIds: string[] };
+    expect(callId).toBeNull();
+    expect(decisionIds).toHaveLength(1);
+    const decision = await db.get(studioReviewDecisionPath(session.accountId, productionId, decisionIds[0]!));
+    expect(decision).toMatchObject({ decision: "reject", reason: "First change.\n\nSecond change.", credentialId: auth.credentialId });
+    const after = await greenlightOf(stack, session, productionId);
+    expect(after.call).toMatchObject({ kind: "made", outcome: "sent_back", passkey: true });
+    expect(after.notes.map((note) => note.state)).toEqual(["sent", "sent"]);
+  });
+
+  test("an expired challenge is refused 410", async () => {
+    const { db, stack, session, productionId } = await world("stage-routes-expiry");
+    const auth = await enrollPasskey(stack, session);
+    await assessPlan(stack, session, productionId);
+    const first = await greenlightOf(stack, session, productionId);
+    const expired = preparedOf(await prepareWith(stack, session, productionId, first.viewDigest));
+    const expiredPath = studioReviewChallengePath(session.accountId, productionId, expired.challengeId);
+    const stored = await db.get<StudioReviewChallengeRecord>(expiredPath);
+    if (stored === null) throw new Error("the challenge is missing");
+    await db.transaction(async (tx) => { tx.set(expiredPath, { ...stored, expiresAt: "1970-01-01T00:00:00.000Z" }); });
+    refused(await recordWith(stack, session, productionId, expired.challengeId, assertionFor(stack, auth, expired.webAuthnChallenge)), 410, "challenge_expired");
+  });
+
+  test("a superseded review is refused 409", async () => {
+    const { db, stack, session, productionId } = await world("stage-routes-superseded");
+    const auth = await enrollPasskey(stack, session);
+    await assessPlan(stack, session, productionId);
+    const address = { accountId: session.accountId, productionId };
+
+    const view = await greenlightOf(stack, session, productionId);
+    const prepared = preparedOf(await prepareWith(stack, session, productionId, view.viewDigest));
+    const challenge = await readStudioReviewChallenge(db, address, prepared.challengeId);
+    if (challenge === null) throw new Error("the challenge is missing");
+    const original = await readStudioReviewVersion(db, address, challenge.challenge.version);
+    if (original === null) throw new Error("the review version is missing");
+    await openStudioIntentReview(db, address, "board", {
+      release: STUDIO_GATE_RELEASE,
+      eligibleReviewersByRole: original.version.eligibleReviewersByRole,
+      viewingDigests: original.version.viewingDigests,
+      workingDocumentsShown: original.version.workingDocumentsShown,
+    });
+    refused(await recordWith(stack, session, productionId, prepared.challengeId, assertionFor(stack, auth, prepared.webAuthnChallenge)), 409, "version_superseded");
+  });
+});

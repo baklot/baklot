@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
  * differs from that record (server/static.ts).
  */
 
-export const STUDIO_PROVENANCE_FORMAT = "studio-bundle-provenance-v1";
+export const STUDIO_PROVENANCE_FORMAT = "studio-bundle-provenance-v2";
 export const STUDIO_ENTRY = "web/main.ts";
 export const STUDIO_PROVENANCE_FILE = "provenance.json";
 
@@ -21,7 +21,7 @@ export interface ProvenanceFile {
 
 export interface StudioProvenance {
   readonly format: typeof STUDIO_PROVENANCE_FORMAT;
-  /** sha256 over the sorted list of every file under web/, each by its relative path and content digest. */
+  /** sha256 over the sorted paths and content digests of web/ and the copied identity files. */
   readonly sourceTreeDigest: string;
   readonly entry: string;
   readonly bunVersion: string;
@@ -30,6 +30,7 @@ export interface StudioProvenance {
 }
 
 const here = path.dirname(fileURLToPath(import.meta.url));
+const identityRoot = path.resolve(here, "../../packages/identity");
 export const STUDIO_APP_ROOT = here;
 export const STUDIO_DIST_DIR = path.join(here, "dist");
 
@@ -39,12 +40,17 @@ export const SHELL_HTML = `<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
 <title>Baklot</title>
+<link rel="icon" href="/assets/gate.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/identity.css">
 <link rel="stylesheet" href="/app.css">
+<script src="/identity.js" defer></script>
 </head>
 <body>
-<header id="topbar" class="topbar"></header>
+<header id="topbar" class="topbar glass-rail is-bar"></header>
 <main id="main" tabindex="-1"></main>
+<dialog id="dialog" aria-labelledby="dialog-title"></dialog>
 <script type="module" src="/app.js"></script>
 </body>
 </html>
@@ -69,10 +75,23 @@ export async function buildStudioBundle(options: { readonly outDir?: string } = 
     throw new Error(`studio client build failed:\n${messages}`);
   }
 
-  await writeFile(path.join(outDir, "app.css"), await readFile(path.join(here, "web/styles/app.css")));
-  await mkdir(path.join(outDir, "fonts"), { recursive: true });
-  for (const font of await listFiles(path.join(here, "web/fonts"))) {
-    if (font.endsWith(".woff2")) await copyFile(path.join(here, "web/fonts", font), path.join(outDir, "fonts", font));
+  const stylesDir = path.join(here, "web/styles");
+  const styles = await listFiles(stylesDir).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return [];
+    throw error;
+  });
+  const css: Buffer[] = [];
+  for (const relative of styles) {
+    if (relative.includes("/") || !relative.endsWith(".css")) continue;
+    css.push(await readFile(path.join(stylesDir, relative)), Buffer.from("\n"));
+  }
+  await writeFile(path.join(outDir, "app.css"), Buffer.concat(css));
+
+  const identityFiles = (await listFiles(identityRoot)).filter(isStudioIdentityFile);
+  for (const relative of identityFiles) {
+    const destination = path.join(outDir, relative);
+    await mkdir(path.dirname(destination), { recursive: true });
+    await copyFile(path.join(identityRoot, relative), destination);
   }
   await writeFile(path.join(outDir, "index.html"), SHELL_HTML);
 
@@ -83,7 +102,7 @@ export async function buildStudioBundle(options: { readonly outDir?: string } = 
   }
   const provenance: StudioProvenance = {
     format: STUDIO_PROVENANCE_FORMAT,
-    sourceTreeDigest: await sourceTreeDigest(),
+    sourceTreeDigest: await sourceTreeDigest(identityFiles),
     entry: STUDIO_ENTRY,
     bunVersion: Bun.version,
     files,
@@ -92,12 +111,27 @@ export async function buildStudioBundle(options: { readonly outDir?: string } = 
   return provenance;
 }
 
-/** The digest of every source file under web/, by relative path and content. It needs no git, so the image builds without one. */
-async function sourceTreeDigest(): Promise<string> {
+function isStudioIdentityFile(relative: string): boolean {
+  return relative === "identity.css"
+    || relative === "identity.js"
+    || relative === "assets/gate.svg"
+    || relative === "assets/wordmark.svg"
+    || /^assets\/fonts\/[^/]+\.woff2$/.test(relative)
+    || /^assets\/fonts\/OFL-[^/]+\.txt$/.test(relative)
+    || /^assets\/images\/[^/]+\.webp$/.test(relative)
+    || /^assets\/marks\/[^/]+\.svg$/.test(relative);
+}
+
+/** The digest needs no git, so the image builds without one. */
+async function sourceTreeDigest(identityFiles: readonly string[]): Promise<string> {
   const lines: string[] = [];
-  for (const relative of await listFiles(path.join(here, "web"))) {
-    lines.push(`${relative}\t${digest(await readFile(path.join(here, "web", relative)))}`);
+  for (const relative of identityFiles) {
+    lines.push(`identity/${relative}\t${digest(await readFile(path.join(identityRoot, relative)))}`);
   }
+  for (const relative of await listFiles(path.join(here, "web"))) {
+    lines.push(`web/${relative}\t${digest(await readFile(path.join(here, "web", relative)))}`);
+  }
+  lines.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   return digest(Buffer.from(lines.join("\n") + "\n"));
 }
 

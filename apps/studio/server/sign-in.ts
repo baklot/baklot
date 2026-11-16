@@ -3,6 +3,7 @@ import type { StudioMail, StudioServerDeps } from "./deps.ts";
 import { createResendSender, ResendRefusal } from "./mail.ts";
 import { digestOf, mintAccountId, normalizeEmail, readIdentity, writeIdentity } from "./identity.ts";
 import { openSession } from "./session.ts";
+import { signInMail } from "./sign-in-mail.ts";
 
 /** cld's rules, email-auth.ts:1-40 (L69). */
 export const CODE_TTL_MS = 10 * 60 * 1000;
@@ -130,12 +131,7 @@ function decoyRecord(now: number): StudioEmailCodeRecord {
 async function sendCodeMail(deps: StudioServerDeps, mail: StudioMail, email: string, code: string, address: string): Promise<void> {
   try {
     const sender = createResendSender({ apiKey: mail.apiKey, fetch: deps.vendorFetch });
-    const sent = await sender.send({
-      from: mail.from,
-      to: email,
-      subject: "Your Baklot Studio sign-in code",
-      text: `Your Baklot Studio sign-in code is: ${code}\n\nThis code expires in 10 minutes. If you did not ask for it, you can ignore this email.\n`,
-    });
+    const sent = await sender.send({ from: mail.from, to: email, ...signInMail(code) });
     logLine("sign_in_mail_sent", { id: sent.id, address });
   } catch (error) {
     logLine("sign_in_mail_refused", { reason: refusalReason(error), address });

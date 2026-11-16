@@ -1,0 +1,41 @@
+{
+  "schemaVersion": 1,
+  "id": "premise",
+  "evidence": { "selectors": [] },
+  "label": "Premise",
+  "craft": null,
+  "purpose": "The one idea the film argues.",
+  "question": "Is this the idea the film should argue?",
+  "accept": "Accept",
+  "inputs": [
+    "brief",
+    "audience"
+  ],
+  "kind": "authoring",
+  "decision": null,
+  "artifacts": {
+    "patterns": [
+      "premise"
+    ],
+    "primary": "premise"
+  },
+  "maker": {
+    "kind": "agent",
+    "role": "story-editor"
+  },
+  "readers": [
+    "story-editor"
+  ],
+  "change": null,
+  "flow": {
+    "waitsForLock": false,
+    "gate": null,
+    "gateTarget": null,
+    "runningLine": null
+  },
+  "empty": {
+    "tools": null,
+    "agents": null
+  },
+  "detailsNote": null
+}

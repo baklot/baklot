@@ -1,0 +1,41 @@
+{
+  "schemaVersion": 1,
+  "id": "voice",
+  "evidence": { "selectors": [] },
+  "label": "Narration",
+  "craft": "Also called the voice-over",
+  "purpose": "The narration, recorded line by line in one voice.",
+  "question": "Does the narration sound right?",
+  "accept": "Accept",
+  "inputs": [
+    "dialogue-voice",
+    "pages"
+  ],
+  "kind": "gate",
+  "decision": null,
+  "artifacts": {
+    "patterns": [
+      "voice-take/*/*"
+    ],
+    "primary": null
+  },
+  "maker": {
+    "kind": "generation",
+    "operationClass": "final-voice"
+  },
+  "readers": [
+    "voice-director"
+  ],
+  "change": null,
+  "flow": {
+    "waitsForLock": false,
+    "gate": null,
+    "gateTarget": null,
+    "runningLine": null
+  },
+  "empty": {
+    "tools": null,
+    "agents": null
+  },
+  "detailsNote": null
+}

@@ -1,0 +1,38 @@
+{
+  "schemaVersion": 1,
+  "id": "qc",
+  "evidence": { "selectors": [] },
+  "label": "Final checks",
+  "craft": "Also called QC",
+  "purpose": "The finished film checked by tools before anything is delivered.",
+  "question": "Is it ready to master?",
+  "accept": "Accept",
+  "inputs": [
+    "picture",
+    "mix",
+    "titles-captions"
+  ],
+  "kind": "gate",
+  "decision": null,
+  "artifacts": {
+    "patterns": [],
+    "primary": null
+  },
+  "maker": {
+    "kind": "tool",
+    "tool": "final-checks"
+  },
+  "readers": [],
+  "change": null,
+  "flow": {
+    "waitsForLock": true,
+    "gate": null,
+    "gateTarget": null,
+    "runningLine": null
+  },
+  "empty": {
+    "tools": null,
+    "agents": "Final checks are tools only."
+  },
+  "detailsNote": null
+}

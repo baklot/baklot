@@ -2,12 +2,13 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { createIsProvenFromRegistry, loadControlsRegistry, type IsProvenPredicate } from "../../../packages/core/src/measurability.ts";
 import type { StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/front-door.ts";
 import type { StudioServerDeps } from "./deps.ts";
-import { CONTENT_SECURITY_POLICY, compileRoutes, dispatchRequest, logRequestFailure, matchRoute, sendJson, type CompiledRoute, type StudioRouteModule } from "./http.ts";
+import { CONTENT_SECURITY_POLICY, compileRoutes, createContext, dispatchRequest, logRequestFailure, matchRoute, sendJson, type CompiledRoute, type StudioRouteModule } from "./http.ts";
 import { authRoutes } from "./routes/auth.ts";
 import { passkeyRoutes } from "./routes/passkeys.ts";
 import { keysRoutes } from "./routes/keys.ts";
 import { limitsRoutes } from "./routes/limits.ts";
 import { studioRoutes } from "./routes/studio.ts";
+import { stageRoutes } from "./routes/stages.ts";
 import { oauthRoutes } from "./routes/oauth.ts";
 import { mcpRoutes } from "./mcp.ts";
 import { operatorProofRoutes } from "./operator-proof.ts";
@@ -15,6 +16,7 @@ import { browserSessionOf } from "./session.ts";
 import { studioChangeInterpreterOf } from "./interpreter.ts";
 import { createStudioPlanAssessmentAdapter } from "./plan-assessment-adapter.ts";
 import { STUDIO_GATE_RELEASE } from "../../../packages/pipeline/src/hosted/studio/release-data.ts";
+import type { StudioShellRoute } from "./static.ts";
 
 // Not /healthz: Cloud Run answers some paths ending in z itself, and that one never reached the container.
 const healthRoutes: StudioRouteModule = [
@@ -80,18 +82,27 @@ export function createStudioRequestListener(deps: StudioServerDeps, extraModules
     keysRoutes(browserSessionOf),
     limitsRoutes(browserSessionOf),
     studioRoutes(runtime),
+    stageRoutes(runtime),
     oauthRoutes,
     mcpRoutes(planAssessment),
     operatorProofRoutes(deps.proof),
   ];
   const compiled = compileRoutes([...withoutReplaced(production, extraModules), ...extraModules]);
   const shells = compileRoutes(shellModules);
+  const shell = shellModules.flat().find((route): route is StudioShellRoute =>
+    route.method === "GET" && route.path === "/" && "notFound" in route && typeof route.notFound === "function");
   return (req, res) => {
     res.setHeader("content-security-policy", CONTENT_SECURITY_POLICY);
     res.setHeader("x-content-type-options", "nosniff");
     res.setHeader("referrer-policy", "no-referrer");
     res.setHeader("x-studio-revision", deps.config.sourceRevision);
-    dispatchRequest(req, res, deps, isShellNavigation(req, shells) ? shells : compiled).catch((error: unknown) => {
+    Promise.resolve().then(() => {
+      const url = new URL(req.url ?? "/", "http://localhost");
+      if (shell !== undefined && isMissingShellNavigation(req, url.pathname, compiled, shells)) {
+        return shell.notFound(createContext({ req, res, url, params: {}, body: Buffer.alloc(0), deps }));
+      }
+      return dispatchRequest(req, res, deps, isShellNavigation(req, shells) ? shells : compiled);
+    }).catch((error: unknown) => {
       logRequestFailure(req.method ?? "GET", "(outside a route)", error);
       if (res.headersSent) {
         res.end();
@@ -106,6 +117,21 @@ export function createStudioRequestListener(deps: StudioServerDeps, extraModules
 function isShellNavigation(req: IncomingMessage, shells: readonly CompiledRoute[]): boolean {
   if (req.method !== "GET" || !String(req.headers.accept ?? "").includes("text/html")) return false;
   return matchRoute(shells, "GET", new URL(req.url ?? "/", "http://localhost").pathname).kind === "route";
+}
+
+/** A missing browser page gets the shell, but an API, asset, or existing route keeps its own response. */
+function isMissingShellNavigation(req: IncomingMessage, pathname: string, routes: readonly CompiledRoute[], shells: readonly CompiledRoute[]): boolean {
+  if (req.method !== "GET" || !String(req.headers.accept ?? "").includes("text/html")) return false;
+  if (matchRoute(routes, "GET", pathname).kind !== "not_found" || matchRoute(shells, "GET", pathname).kind !== "not_found") return false;
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(pathname);
+  } catch {
+    return false;
+  }
+  const reserved = ["/api", "/auth", "/oauth", "/mcp", "/__operator", "/assets", "/fonts", "/images", "/.well-known"];
+  if (reserved.some((prefix) => decoded === prefix || decoded.startsWith(`${prefix}/`))) return false;
+  return !(decoded.split("/").pop() ?? "").includes(".");
 }
 
 /** The studio HTTP server. The caller listens; this never binds an address. */

@@ -8,20 +8,26 @@ import { stamp } from "./parts.ts";
 const MICROS_PER_USD = 1_000_000;
 
 /**
- * Screen 4, spending limits. The table shows what is set, spent and reserved. The form is one owner act with four targets
+ * Screen 4, spending limits. The ledger shows what is set, spent and reserved. The form is one owner act with four targets
  * for one production: the account budget, that production's budget, its pages budget and the change cap per request. Saving
  * asks for the owner's passkey, and applies all four or none. Amounts are typed in dollars with up to six decimal places.
  * A field with no limit set starts empty, so no zero limit is saved by accident.
  */
 export function limitsScreen(view: StudioLimitsView, session: SessionView, refresh: (notice: string) => void, notice = ""): HTMLElement {
   return h(
-    "section",
-    { class: "limits", "aria-labelledby": "limits-title" },
-    h("h1", { id: "limits-title" }, "Spending limits"),
-    h("p", { class: "lead" }, "Each limit caps spending on changes made with your own model key. Saving limits asks for your passkey."),
-    h("p", { class: "status", role: "status" }, notice),
-    table(view),
-    view.productions.length === 0 ? h("p", { class: "empty" }, "Create a production to set its budgets.") : form(view, session, refresh),
+    "div",
+    { class: "account limits" },
+    h(
+      "header",
+      { class: "screen-head glass-rail stacked" },
+      h("h1", { id: "limits-title" }, "Spending limits"),
+      h("p", { class: "lead" }, "Each limit caps spending on changes made with your own model key. Saving limits asks for your passkey."),
+      h("p", { class: "status-line", role: "status" }, notice),
+    ),
+    h("section", { class: "ledger-pane glass-pane", "aria-label": "Budgets" }, table(view)),
+    view.productions.length === 0
+      ? h("section", { class: "glass-pane note-pane" }, h("p", { class: "empty" }, "Create a production to set its budgets."))
+      : form(view, session, refresh),
   );
 }
 
@@ -43,7 +49,7 @@ function table(view: StudioLimitsView): HTMLElement {
   }
   return h(
     "table",
-    { class: "limits-table" },
+    { class: "ledger limits-table" },
     h("caption", { class: "sr-only" }, "Budgets, spent and reserved"),
     h("thead", null, h("tr", null, h("th", { scope: "col" }, "Budget"), h("th", { scope: "col" }, "Limit"), h("th", { scope: "col" }, "Spent"), h("th", { scope: "col" }, "Reserved"))),
     h("tbody", null, rows),
@@ -55,7 +61,7 @@ function budgetRow(label: string, row: StudioBudgetRow): HTMLElement {
     "tr",
     null,
     h("th", { scope: "row" }, label),
-    h("td", { "data-label": "Limit", class: "num" }, money(row.limitMicros), row.breached ? [" ", stamp("failed"), " Breached"] : null),
+    h("td", { "data-label": "Limit", class: "num" }, row.breached ? h("span", { class: "with-status" }, money(row.limitMicros), " ", stamp("failed"), " Breached") : money(row.limitMicros)),
     h("td", { "data-label": "Spent", class: "num" }, money(row.spentMicros)),
     h("td", { "data-label": "Reserved", class: "num" }, money(row.reservedMicros)),
   );
@@ -68,7 +74,7 @@ function form(view: StudioLimitsView, session: SessionView, refresh: (notice: st
   const production = input("limits-production-budget", "Production budget (USD)", dollarsText(first?.budget.limitMicros ?? null));
   const pages = input("limits-pages-budget", "Pages budget (USD)", dollarsText(first?.pages.limitMicros ?? null));
   const cap = input("limits-cap", "Change cap per request (USD)", dollarsText(view.changeCapMicros));
-  const status = h("p", { class: "status", role: "status", id: "limits-status" });
+  const status = h("p", { class: "status-line", role: "status", id: "limits-status" });
   select.addEventListener("change", () => {
     const chosen = view.productions.find((entry) => entry.productionId === select.value);
     production.input.value = dollarsText(chosen?.budget.limitMicros ?? null);
@@ -76,13 +82,13 @@ function form(view: StudioLimitsView, session: SessionView, refresh: (notice: st
   });
   const formElement = h(
     "form",
-    { class: "limits-form", novalidate: true, "data-action": "save-limits" },
+    { class: "limits-form glass-pane", novalidate: true, "data-action": "save-limits" },
     h("div", null, h("label", { for: "limits-production" }, "Production"), select),
     account.field,
     production.field,
     pages.field,
     cap.field,
-    h("div", { class: "actions" }, h("button", { type: "submit", class: "primary", "data-primary": true }, "Save limits"), h("span", { class: "meta" }, "Saving asks for your passkey.")),
+    h("div", { class: "actions" }, h("button", { type: "submit", class: "lit", "data-primary": true }, "Save limits"), h("span", { class: "meta" }, "Saving asks for your passkey.")),
     status,
   );
   formElement.addEventListener("submit", (event) => {

@@ -25,7 +25,7 @@ export const DESKTOP_VIEWPORT: StudioViewport = { width: 1440, height: 900 };
 export interface MeasureOptions {
   /** The screen's primary control (marked data-primary) must be visible. */
   readonly primary?: boolean;
-  /** The artifact and its Change control must be visible without scrolling in the first viewport. */
+  /** The artifact must start in the first viewport and the Change control must fit inside it. */
   readonly artifact?: boolean;
   /** Tab through every control: each must be reached, and show a visible focus outline. */
   readonly keyboard?: boolean;
@@ -77,12 +77,12 @@ function measureInPage(options: MeasureOptions): PageMeasurement {
   const rgb = (text: string): number[] => (text.match(/[\d.]+/g) ?? []).map(Number);
   const over = (top: number[], bottom: number[]): number[] => {
     const alpha = top.length > 3 ? top[3] ?? 1 : 1;
-    return [0, 1, 2].map((i) => (top[i] ?? 0) * alpha + (bottom[i] ?? 255) * (1 - alpha));
+    return [0, 1, 2].map((i) => (top[i] ?? 0) * alpha + (bottom[i] ?? 124) * (1 - alpha));
   };
   const backgroundBehind = (element: Element | null): number[] => {
     const layers: number[][] = [];
     for (let node: Element | null = element; node; node = node.parentElement) layers.unshift(rgb(getComputedStyle(node).backgroundColor));
-    return layers.reduce((below: number[], layer) => (layer.length > 0 ? over(layer, below) : below), [255, 255, 255]);
+    return layers.reduce((below: number[], layer) => (layer.length > 0 ? over(layer, below) : below), [124, 124, 124]);
   };
   const luminance = (colour: number[]): number => {
     const channel = (value: number) => {
@@ -170,7 +170,7 @@ function measureInPage(options: MeasureOptions): PageMeasurement {
     }
   }
 
-  // Reading text: Literata, 18 to 20 px, line height of at least 1.5.
+  // Reading text: Source Serif 4, 18 to 20 px, line height of at least 1.5.
   for (const element of Array.from(document.querySelectorAll(".read"))) {
     if (!shown(element)) continue;
     const style = getComputedStyle(element);
@@ -182,7 +182,7 @@ function measureInPage(options: MeasureOptions): PageMeasurement {
     note("readingLeading", leading);
     if (size < 17.99 || size > 20.01) failures.push(`Reading text "${text}": ${size}px outside 18 to 20`);
     if (leading < 1.495) failures.push(`Reading leading "${text}": ${leading.toFixed(2)} < 1.5`);
-    if (!/^Literata/.test(style.fontFamily)) failures.push(`Reading text not in Literata: ${style.fontFamily}`);
+    if (!/^["']?Source Serif 4/.test(style.fontFamily)) failures.push(`Reading text not in Source Serif 4: ${style.fontFamily}`);
   }
 
   // No horizontal overflow at any of the five viewports.
@@ -204,8 +204,11 @@ function measureInPage(options: MeasureOptions): PageMeasurement {
       }
       const box = element.getBoundingClientRect();
       geometry[name] = { top: Math.round(box.top), bottom: Math.round(box.bottom), viewportHeight: innerHeight };
-      if (box.top < -0.5 || box.bottom > innerHeight + 0.5 || box.left < -0.5 || box.right > innerWidth + 0.5) {
-        failures.push(`${name} not visible without scrolling: bottom ${Math.round(box.bottom)} > ${innerHeight}`);
+      if (name === "Artifact") {
+        if (box.top < 0 || box.top >= innerHeight) failures.push(`Artifact does not start in the first viewport: top ${Math.round(box.top)} of ${innerHeight}`);
+        if (box.left < -0.5 || box.right > innerWidth + 0.5) failures.push("Artifact outside the horizontal viewport");
+      } else if (box.top < 0 || box.bottom > innerHeight || box.left < -0.5 || box.right > innerWidth + 0.5) {
+        failures.push(`Change control not visible without scrolling: bottom ${Math.round(box.bottom)} > ${innerHeight}`);
       }
     }
   }
@@ -252,6 +255,8 @@ function measureInPage(options: MeasureOptions): PageMeasurement {
     }
     const ariaLabel = element.getAttribute("aria-label");
     if (ariaLabel !== null && normalise(ariaLabel) !== "") return normalise(ariaLabel);
+    const imageName = Array.from(element.querySelectorAll("img[alt]")).map((image) => image.getAttribute("alt") ?? "").join(" ");
+    if (normalise(imageName) !== "") return normalise(imageName);
     if (element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement) {
       const labelText = Array.from(element.labels ?? []).map((label) => label.textContent ?? "").join(" ");
       if (normalise(labelText) !== "") return normalise(labelText);
@@ -268,7 +273,16 @@ function measureInPage(options: MeasureOptions): PageMeasurement {
 async function checkKeyboard(page: Page): Promise<string[]> {
   const controls = await page.evaluate(() => {
     const selector = "a[href], button, input:not([type=hidden]), textarea, select, summary";
-    const visible = (element: Element): boolean => element.getClientRects().length > 0 && !element.closest("[hidden]") && !(element as HTMLButtonElement).disabled;
+    const visible = (element: Element): boolean => {
+      if (element.closest("[hidden], [inert], dialog:not([open])") !== null || (element as HTMLButtonElement).disabled) return false;
+      if ((element as HTMLElement).tabIndex < 0 || element.getClientRects().length === 0) return false;
+      const style = getComputedStyle(element);
+      if (style.visibility === "hidden" || style.display === "none") return false;
+      for (let child: Element = element, parent = element.parentElement; parent; child = parent, parent = parent.parentElement) {
+        if (parent.tagName === "DETAILS" && !(parent as HTMLDetailsElement).open && !(child.tagName === "SUMMARY" && child.parentElement === parent)) return false;
+      }
+      return true;
+    };
     const found = Array.from(document.querySelectorAll(selector)).filter(visible);
     found.forEach((element, index) => element.setAttribute("data-measure-id", String(index)));
     (document.activeElement as HTMLElement | null)?.blur();

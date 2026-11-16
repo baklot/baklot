@@ -92,30 +92,46 @@ export function revokeRefusal(error: unknown): string {
   return UNREACHABLE;
 }
 
+/** The words a note needs before a send back (A2, the mock's sentence). */
+export const NOTE_REQUIRED = "Add a note first: say what should change.";
+
 /**
- * What a refused greenlight decision says. The codes are the server's: the prepare refusals (greenlight.ts) and the record
- * refusals (review.ts). Anything else is the passkey ceremony's own refusal.
+ * What a refused stage call or note says (section 7.5): the front door's refusals, and a decision handler's own refusals
+ * passed through (the greenlight's prepare and record). Anything else is the passkey ceremony's own refusal.
  */
-export function greenlightRefusal(error: unknown): string {
+export function stageRefusal(error: unknown): string {
   if (error instanceof ApiError) {
     switch (error.code) {
-      case "not_eligible":
-      case "forbidden":
-        return "Only a board member can decide the greenlight.";
-      case "not_ready":
-        return "The greenlight is not ready. The plan and board gates must have evidence first.";
       case "view_changed":
       case "binding_moved":
       case "version_superseded":
-        return "The plan or script changed after you read the greenlight. Reload and decide again.";
-      case "challenge_expired":
-        return "That took too long. Greenlight again.";
-      case "challenge_consumed":
-        return "That decision was already recorded.";
+        return "This stage changed while you were reading it. Reload and make the call again.";
+      case "notes_open":
+        return "Each open note needs an answer, or withdraw it, before you accept.";
+      case "note_required":
+        return NOTE_REQUIRED;
+      case "not_waiting":
+        return "There is nothing to make a call on yet.";
+      case "passkey_required":
+        return "This call needs your passkey. Reload and make the call again.";
+      case "not_a_decision":
+        return "This stage takes no decision now. Reload to see where it stands.";
+      case "not_eligible":
+      case "forbidden":
+        return "You cannot make this call on this production.";
+      case "not_ready":
+        return "This call cannot be made yet. The checks it rests on must have evidence first.";
+      case "not_author":
+        return "Only the person who pinned this note can withdraw it.";
+      case "invalid_body":
       case "invalid_payload":
-        return "The decision could not be read. Check what you entered and try again.";
+        return "The note could not be read. Write it again and pin it.";
+      case "challenge_expired":
+        return "That took too long. Make the call again.";
+      case "challenge_consumed":
+        return "That call was already recorded.";
       case "not_found":
-        return "This production is not in your studio.";
+        return "This stage is not in your studio.";
     }
   }
   return passkeyRefusal(error);

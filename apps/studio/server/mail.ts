@@ -1,11 +1,21 @@
 import type { VendorFetch, VendorFetchMount } from "./deps.ts";
 
-/** One message as the sign-in path builds it. The text is the only place a sign-in code appears. */
+/** One inline image, referenced by its content ID in the HTML message. */
+export interface MailInlineImage {
+  readonly contentId: string;
+  readonly filename: string;
+  readonly contentType: "image/png";
+  readonly content: Uint8Array;
+}
+
+/** One message as the sign-in path builds it. */
 export interface MailMessage {
   readonly from: string;
   readonly to: string;
   readonly subject: string;
   readonly text: string;
+  readonly html: string;
+  readonly inline: readonly MailInlineImage[];
 }
 
 export interface EmailSender {
@@ -48,7 +58,19 @@ export function createResendSender(options: ResendSenderOptions): EmailSender {
           "content-type": "application/json",
           "user-agent": STUDIO_USER_AGENT,
         },
-        body: JSON.stringify({ from: message.from, to: [message.to], subject: message.subject, text: message.text }),
+        body: JSON.stringify({
+          from: message.from,
+          to: [message.to],
+          subject: message.subject,
+          text: message.text,
+          html: message.html,
+          attachments: message.inline.map((image) => ({
+            filename: image.filename,
+            content: Buffer.from(image.content).toString("base64"),
+            content_type: image.contentType,
+            content_id: image.contentId,
+          })),
+        }),
       });
       if (!res.ok) throw new ResendRefusal(res.status, await resendErrorName(res));
       const body: unknown = await res.json();
@@ -126,7 +148,30 @@ function mailOf(body: unknown): MailMessage | null {
   const to: unknown = Reflect.get(body, "to");
   const subject: unknown = Reflect.get(body, "subject");
   const text: unknown = Reflect.get(body, "text");
+  const html: unknown = Reflect.get(body, "html");
+  const attachments: unknown = Reflect.get(body, "attachments");
   const recipient: unknown = Array.isArray(to) ? to[0] : undefined;
-  if (typeof from !== "string" || typeof recipient !== "string" || typeof subject !== "string" || typeof text !== "string") return null;
-  return { from, to: recipient, subject, text };
+  if (
+    typeof from !== "string" || typeof recipient !== "string" || typeof subject !== "string" ||
+    typeof text !== "string" || typeof html !== "string" || !Array.isArray(attachments)
+  ) return null;
+
+  const inline: MailInlineImage[] = [];
+  for (const attachment of attachments) {
+    if (typeof attachment !== "object" || attachment === null) return null;
+    const contentId: unknown = Reflect.get(attachment, "content_id");
+    const filename: unknown = Reflect.get(attachment, "filename");
+    const contentType: unknown = Reflect.get(attachment, "content_type");
+    const encoded: unknown = Reflect.get(attachment, "content");
+    if (
+      typeof contentId !== "string" || contentId.length === 0 || contentId.length >= 128 ||
+      typeof filename !== "string" || filename.length === 0 || contentType !== "image/png" ||
+      typeof encoded !== "string" || encoded.length === 0 ||
+      !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(encoded)
+    ) return null;
+    const content = Buffer.from(encoded, "base64");
+    if (content.toString("base64") !== encoded) return null;
+    inline.push({ contentId, filename, contentType, content });
+  }
+  return { from, to: recipient, subject, text, html, inline };
 }
