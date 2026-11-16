@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
 import { copyFile, mkdir, mkdtemp, readFile, rm, stat } from "node:fs/promises";
-import { createServer } from "node:http2";
+import { connect, createServer, type ClientHttp2Session } from "node:http2";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FileSystemArtifactStore } from "../../core/src/store.ts";
@@ -85,6 +85,33 @@ function frame(outcome: ReviewMediaOutcome, payload: Buffer, extra = Buffer.allo
  const name = Buffer.from(outcome.copy.digest), header = Buffer.alloc(4 + name.length + 8);
  header.writeUInt32BE(name.length); name.copy(header, 4); header.writeBigUInt64BE(BigInt(payload.length), 4 + name.length);
  return Buffer.concat([prefix, json, header, payload, extra]);
+}
+
+function framedError(sourceDigest: string, code: string): Buffer {
+ const json = Buffer.from(JSON.stringify({ kind: "review-media-error", sourceDigest, code, detail: "fixture refusal" }));
+ const prefix = Buffer.alloc(4);
+ prefix.writeUInt32BE(json.length);
+ return Buffer.concat([prefix, json]);
+}
+
+async function refusalWithin(promise: Promise<unknown>, timeoutMs: number): Promise<unknown> {
+ const deadline = Promise.withResolvers<never>();
+ // This integration test measures a real HTTP/2 response deadline.
+ const timer = setTimeout(() => deadline.reject(new Error("Timed out waiting for the decoder refusal")), timeoutMs);
+ try {
+  return await Promise.race([promise.then(() => { throw new Error("Expected a decoder refusal"); }, error => error), deadline.promise]);
+ } finally { clearTimeout(timer); }
+}
+
+function sessionWithObservedReader(origin: string, observe: (attached: boolean) => void): ClientHttp2Session {
+ const session = connect(origin);
+ const request = session.request.bind(session);
+ session.request = (headers, options) => {
+  const stream = request(headers, options);
+  stream.once("response", () => observe(stream.readableFlowing === true));
+  return stream;
+ };
+ return session;
 }
 
 describe("review media decoder", () => {
@@ -359,6 +386,111 @@ describe("review media decoder", () => {
    await rm(dir, { recursive: true, force: true });
   }
  }, 30_000);
+
+ it("returns a complete immediate review refusal before the upload finishes", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "review-fast-refusal-"));
+  const server = createServer();
+  let connection: ClientHttp2Session | undefined, requestFinished = false, finishedAtResponse = true, readerAtHeaders = false;
+  try {
+   const store = new FileSystemArtifactStore(dir), source = await store.put(Buffer.alloc(4 * 1024 * 1024, 65), "audio/mpeg");
+   server.on("stream", stream => {
+    if (!isServerHttp2Stream(stream)) throw new Error("Not an HTTP/2 server stream");
+    stream.on("error", () => { });
+    stream.once("end", () => { requestFinished = true; });
+    finishedAtResponse = requestFinished;
+    stream.respond({ ":status": 200, "content-type": "application/octet-stream" });
+    stream.end(framedError(source.digest, "invalid_source"));
+   });
+   server.listen(0, "127.0.0.1"); await once(server, "listening");
+   const address = server.address();
+   if (!address || typeof address === "string") throw new Error("Loopback server has no port");
+   const client = new IsolatedMediaClient(store, {
+    decoderServiceUrl: `http://127.0.0.1:${address.port}`, getAuthToken: async () => "test",
+    dialSession: origin => { connection = sessionWithObservedReader(origin, attached => { readerAtHeaders = attached; }); return connection; },
+   });
+   const start = performance.now();
+   const error = await refusalWithin(client.reviewMedia({ sourceDigest: source.digest, programMediaType: "audio/mpeg", rate: 25, windows: [] }, store), 3000);
+   const elapsed = performance.now() - start;
+   console.log(`REVIEW_FAST_REFUSAL_MS ${elapsed.toFixed(1)}`);
+   expect(finishedAtResponse).toBe(false);
+   expect(readerAtHeaders).toBe(true);
+   expect(error).toBeInstanceOf(ReviewMediaError);
+   if (!(error instanceof ReviewMediaError)) throw new Error("Expected a typed review refusal");
+   expect(error.code).toBe("invalid_source");
+   expect(elapsed).toBeLessThan(3000);
+  } finally {
+   connection?.destroy(); server.close(); await rm(dir, { recursive: true, force: true });
+  }
+ }, 10_000);
+
+ it("returns an immediate duration-probe refusal without waiting for the upload", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "probe-fast-refusal-"));
+  const server = createServer();
+  let connection: ClientHttp2Session | undefined, requestFinished = false, finishedAtResponse = true, readerAtHeaders = false;
+  try {
+   const store = new FileSystemArtifactStore(dir), source = await store.put(Buffer.alloc(4 * 1024 * 1024, 66), "audio/mpeg");
+   server.on("stream", stream => {
+    if (!isServerHttp2Stream(stream)) throw new Error("Not an HTTP/2 server stream");
+    stream.on("error", () => { });
+    stream.once("end", () => { requestFinished = true; });
+    finishedAtResponse = requestFinished;
+    stream.respond({ ":status": 200, "content-type": "application/json" });
+    stream.end(JSON.stringify({ kind: "media-probe-error", sourceDigest: source.digest, code: "source_unreadable", detail: "fixture refusal" }));
+   });
+   server.listen(0, "127.0.0.1"); await once(server, "listening");
+   const address = server.address();
+   if (!address || typeof address === "string") throw new Error("Loopback server has no port");
+   const client = new IsolatedMediaClient(store, {
+    decoderServiceUrl: `http://127.0.0.1:${address.port}`, getAuthToken: async () => "test",
+    dialSession: origin => { connection = sessionWithObservedReader(origin, attached => { readerAtHeaders = attached; }); return connection; },
+   });
+   const start = performance.now();
+   const error = await refusalWithin(client.probeMedia({ path: source.path }, "audio/mpeg"), 3000);
+   const elapsed = performance.now() - start;
+   console.log(`PROBE_FAST_REFUSAL_MS ${elapsed.toFixed(1)}`);
+   expect(finishedAtResponse).toBe(false);
+   expect(readerAtHeaders).toBe(true);
+   expect(error).toBeInstanceOf(ReviewMediaError);
+   if (!(error instanceof ReviewMediaError)) throw new Error("Expected a typed probe refusal");
+   expect(error.code).toBe("source_unreadable");
+   expect(elapsed).toBeLessThan(3000);
+  } finally {
+   connection?.destroy(); server.close(); await rm(dir, { recursive: true, force: true });
+  }
+ }, 10_000);
+
+ it("returns a review refusal after the worker finishes reading the upload", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "review-slow-refusal-"));
+  const server = createServer();
+  let connection: ClientHttp2Session | undefined, requestFinished = false;
+  try {
+   const store = new FileSystemArtifactStore(dir), source = await store.put(Buffer.from("local source"), "audio/mpeg");
+   server.on("stream", stream => {
+    if (!isServerHttp2Stream(stream)) throw new Error("Not an HTTP/2 server stream");
+    stream.on("error", () => { });
+    stream.on("data", () => { });
+    stream.once("end", () => {
+     requestFinished = true;
+     stream.respond({ ":status": 200, "content-type": "application/octet-stream" });
+     stream.end(framedError(source.digest, "too_long"));
+    });
+   });
+   server.listen(0, "127.0.0.1"); await once(server, "listening");
+   const address = server.address();
+   if (!address || typeof address === "string") throw new Error("Loopback server has no port");
+   const client = new IsolatedMediaClient(store, {
+    decoderServiceUrl: `http://127.0.0.1:${address.port}`, getAuthToken: async () => "test",
+    dialSession: origin => { connection = connect(origin); return connection; },
+   });
+   const error = await refusalWithin(client.reviewMedia({ sourceDigest: source.digest, programMediaType: "audio/mpeg", rate: 25, windows: [] }, store), 3000);
+   expect(requestFinished).toBe(true);
+   expect(error).toBeInstanceOf(ReviewMediaError);
+   if (!(error instanceof ReviewMediaError)) throw new Error("Expected a typed review refusal");
+   expect(error.code).toBe("too_long");
+  } finally {
+   connection?.destroy(); server.close(); await rm(dir, { recursive: true, force: true });
+  }
+ }, 10_000);
 
  it("kills the local decoder process group and removes its spool on timeout", async () => {
   const dir = await mkdtemp(join(tmpdir(), "review-timeout-test-"));
