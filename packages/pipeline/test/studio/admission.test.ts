@@ -646,18 +646,25 @@ describe("admission through the operation repository", () => {
   test("an artifact written while the admission is prepared refuses it, and reserves nothing", async () => {
     const state = stateOf();
     let armed = false;
+    let writes = 0;
     const r = await rig(state, {
       onPrepare: async (db) => {
         if (!armed) return;
+        armed = false;
         await db.transaction(async (tx) => {
           tx.create(studioArtifactIndexPath(ACCOUNT, "film", "shot-still"), { format: STUDIO_ARTIFACT_INDEX_FORMAT, productionId: "film", type: "shot-still", entries: { [`shot-still/${SHOT}/9`]: { revision: 1, digest: DIGEST } } });
         });
+        writes += 1;
       },
     });
     const run = await enqueue(r, "action-1", 0, stillPayload(digestOf(state, `shot-still/${SHOT}/1`)));
     const prepared = await prepareOf(r, run);
+    const firstPreparations = [...r.requests];
+    expect(firstPreparations.length).toBeGreaterThan(1);
     armed = true;
     await expect(r.operations.beginOperation({ productionId: "film", expectedRevision: run.expectedRevision, lease: run.lease, logicalStepId: `shot/${SHOT}/still/1`, inputBindingDigest: prepared.requestDigest })).rejects.toThrow("moved after the admission it was prepared");
+    expect(writes).toBe(1);
+    expect(r.requests.slice(firstPreparations.length)).toEqual(firstPreparations);
     expect((await r.budget.getStationBudget("film", "sources"))?.reservedMicros ?? 0).toBe(0);
   });
 
