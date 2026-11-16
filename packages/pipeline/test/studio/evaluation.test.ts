@@ -469,13 +469,116 @@ describe("stitched passage qualifiers", () => {
     const baseline = read(state);
     const mismatches = (measure: (value: StudioBindingState) => string) => cases.flatMap(({ pointer, documents: changed }) => {
       const next = { ...passState([...changed, ...media]), qualified };
-      const declared = selectorsDeclaring(oracle, "passage/p1", pointer).length > 0;
+      const declared = selectorsDeclaring(oracle, "passage/p1", pointer, next.artifacts.get("passage/p1")).length > 0;
       return declared === (measure(next) !== measure(state)) ? [] : [pointer];
     });
-    expect(cases.map(({ pointer }) => selectorsDeclaring(oracle, "passage/p1", pointer).length > 0)).toEqual([true, true, true]);
+    expect(cases.map(({ pointer, documents: changed }) => selectorsDeclaring(oracle, "passage/p1", pointer, changed.find((item) => item.artifactId === "passage/p1")).length > 0)).toEqual([true, true, true]);
     expect(mismatches(read)).toEqual([]);
     expect(mismatches(() => baseline)).toEqual(["/construction", "/segments/0", "/segments/1"]);
   });
+
+  test("a shot entering a stitched passage declares its newly selected predecessor", () => {
+    const documents = edited(DOCUMENTS, "passage/p1", (content) => ({
+      ...content, construction: "stitched", segments: ["f1-s2", "f1-s3"],
+    }));
+    const changed = edited(documents, "passage/p1", (content) => ({ ...content, segments: ["f1-s2", "f1-s1"] }));
+    const media = [still("f1-s1", 1), take("f1-s2", 1)];
+    const before = passState([...documents, ...media]);
+    const after = passState([...changed, ...media]);
+    expect(before.plan.ok).toBe(true);
+    expect(after.plan.ok).toBe(true);
+    const qualified = new Map(tableOf({}));
+    qualified.set("accepted", new Map([["shot/f1-s2", approvedOf(before, "take/f1-s2/1")]]));
+    const original = studioArtifactInputDigest({ ...before, qualified }, "shot-still/f1-s1/1");
+    const next = studioArtifactInputDigest({ ...after, qualified }, "shot-still/f1-s1/1");
+    expect(original.ok).toBe(true);
+    expect(next.ok).toBe(true);
+    expect(next).not.toEqual(original);
+    const oracle = declareArtifact({
+      graph: ORACLE_GRAPH, compileMap: ORACLE_COMPILE_MAP,
+      artifacts: [...before.artifacts.values()].map(({ artifactId, type, content }) => ({ artifactId, type, content })),
+      policy: POLICY, release: f1Release(),
+    }, "shot-still/f1-s1/1");
+    expect(selectorsDeclaring(oracle, "passage/p1", "/segments/1", after.artifacts.get("passage/p1"))).toContain("passage#previous(shot-contract/f1-s1)");
+  });
+
+  // A passage mutation matters when the target's selection changes between no predecessor, a predecessor shot,
+  // or conflicting stitched passages. Compare both passage states: membership, position, predecessor and construction
+  // can change that selection; a first segment's successor and unrelated passages cannot unless they create a conflict.
+  const selectionCases = [
+    { name: "the target enters", before: ["f1-s2", "f1-s3"], after: ["f1-s2", "f1-s1"], pointer: "/segments/1", moves: true },
+    { name: "the target leaves", before: ["f1-s2", "f1-s1"], after: ["f1-s2", "f1-s3"], pointer: "/segments/1", moves: true },
+    { name: "the target changes position and predecessor", before: ["f1-s2", "f1-s1", "f1-s3"], after: ["f1-s2", "f1-s3", "f1-s1"], pointer: "/segments", moves: true },
+    { name: "the predecessor changes", before: ["f1-s2", "f1-s1"], after: ["f1-s3", "f1-s1"], pointer: "/segments/0", moves: true },
+    { name: "stitched becomes bridged", before: ["f1-s2", "f1-s1"], after: ["f1-s2", "f1-s1"], pointer: "/construction", moves: true, nextConstruction: "bridged" },
+    { name: "bridged becomes stitched", before: ["f1-s2", "f1-s1"], after: ["f1-s2", "f1-s1"], pointer: "/construction", moves: true, construction: "bridged", nextConstruction: "stitched" },
+    { name: "a first segment changes its successor", before: ["f1-s1", "f1-s2"], after: ["f1-s1", "f1-s3"], pointer: "/segments/1", moves: false },
+    { name: "an absent target enters first", before: ["f1-s2", "f1-s3"], after: ["f1-s1", "f1-s3"], pointer: "/segments/0", moves: false },
+    { name: "a first segment leaves", before: ["f1-s1", "f1-s3"], after: ["f1-s2", "f1-s3"], pointer: "/segments/0", moves: false },
+    { name: "the target moves with the same predecessor", before: ["f1-s2", "f1-s1", "f1-s3"], after: ["f1-s3", "f1-s2", "f1-s1"], pointer: "/segments", moves: false },
+    { name: "a second passage contains the target", before: ["f1-s2", "f1-s3"], after: ["f1-s2", "f1-s1"], pointer: "/segments/1", moves: true, secondPassage: true, conflict: true },
+    { name: "a second passage contains the target first", before: ["f1-s2", "f1-s3"], after: ["f1-s1", "f1-s3"], pointer: "/segments/0", moves: true, secondPassage: true, conflict: true },
+    { name: "the target leaves a conflicting second passage", before: ["f1-s2", "f1-s1"], after: ["f1-s2", "f1-s3"], pointer: "/segments/1", moves: true, secondPassage: true, conflictBefore: true },
+    { name: "a conflicting second passage becomes bridged", before: ["f1-s2", "f1-s1"], after: ["f1-s2", "f1-s1"], pointer: "/construction", moves: true, secondPassage: true, conflictBefore: true, nextConstruction: "bridged" },
+    { name: "an unrelated passage changes", before: ["f1-s2", "f1-s3"], after: ["f1-s3", "f1-s2"], pointer: "/segments", moves: false, secondPassage: true },
+  ] as const;
+
+  for (const item of selectionCases) {
+    test(`predecessor selection: ${item.name}`, () => {
+      const first = edited(DOCUMENTS, "passage/p1", (content) => ({
+        ...content, construction: "stitched", segments: ["f1-s3", "f1-s1"],
+      }));
+      const source = first.find((artifact) => artifact.artifactId === "passage/p1")!;
+      const second = "secondPassage" in item;
+      const artifactId = second ? "passage/p2" : "passage/p1";
+      const content = {
+        ...(source.content as Content), id: second ? "p2" : "p1",
+        construction: "construction" in item ? item.construction : "stitched", segments: [...item.before]
+      };
+      const documents = second
+        ? [...first, { ...source, artifactId, content, digest: studioDigest(content) }]
+        : edited(first, artifactId, () => content);
+      const changed = edited(documents, artifactId, (value) => ({
+        ...value, construction: "nextConstruction" in item && typeof item.nextConstruction === "string" ? item.nextConstruction : "construction" in item && typeof item.construction === "string" ? item.construction : "stitched",
+        segments: [...item.after],
+      }));
+      const media = [still("f1-s1", 1), take("f1-s2", 1), take("f1-s3", 1)];
+      const before = passState([...documents, ...media]);
+      const after = passState([...changed, ...media]);
+      expect(before.plan.ok).toBe(true);
+      expect(after.plan.ok).toBe(true);
+      const qualified = new Map(tableOf({}));
+      qualified.set("accepted", new Map([
+        ["shot/f1-s2", approvedOf(before, "take/f1-s2/1")],
+        ["shot/f1-s3", approvedOf(before, "take/f1-s3/1")],
+      ]));
+      const original = studioArtifactInputDigest({ ...before, qualified }, "shot-still/f1-s1/1");
+      const next = studioArtifactInputDigest({ ...after, qualified }, "shot-still/f1-s1/1");
+      if ("conflictBefore" in item) {
+        expect(original.ok).toBe(false);
+        if (original.ok) throw new Error("expected the original two-passage conflict");
+        expect(original.reasons.join("; ")).toContain("more than one stitched passage");
+        expect(next.ok).toBe(true);
+      } else if ("conflict" in item) {
+        expect(original.ok).toBe(true);
+        expect(next.ok).toBe(false);
+        if (next.ok) throw new Error("expected the two-passage conflict");
+        expect(next.reasons.join("; ")).toContain("more than one stitched passage");
+      } else {
+        expect(original.ok).toBe(true);
+        expect(next.ok).toBe(true);
+        expect(JSON.stringify(next) !== JSON.stringify(original)).toBe(item.moves);
+      }
+      const oracle = declareArtifact({
+        graph: ORACLE_GRAPH, compileMap: ORACLE_COMPILE_MAP,
+        artifacts: [...before.artifacts.values()].map(({ artifactId: id, type, content: body }) => ({ artifactId: id, type, content: body })),
+        policy: POLICY, release: f1Release(),
+      }, "shot-still/f1-s1/1");
+      const replacement = after.artifacts.get(artifactId);
+      if (replacement === undefined) throw new Error("the changed passage is missing");
+      expect(selectorsDeclaring(oracle, artifactId, item.pointer, replacement).includes("passage#previous(shot-contract/f1-s1)")).toBe(item.moves);
+    });
+  }
 
   test("changing the successor of a first segment leaves its still input and oracle declaration unchanged", () => {
     const documents = edited(DOCUMENTS, "passage/p1", (content) => ({
@@ -496,7 +599,7 @@ describe("stitched passage qualifiers", () => {
       artifacts: [...before.artifacts.values()].map(({ artifactId, type, content }) => ({ artifactId, type, content })),
       policy: POLICY, release: f1Release(),
     }, "shot-still/f1-s1/1");
-    expect(selectorsDeclaring(oracle, "passage/p1", "/segments/1")).toEqual([]);
+    expect(selectorsDeclaring(oracle, "passage/p1", "/segments/1", after.artifacts.get("passage/p1"))).toEqual([]);
   });
 
   test("changing an unrelated passage leaves a still input and oracle declaration unchanged", () => {
@@ -521,7 +624,7 @@ describe("stitched passage qualifiers", () => {
       artifacts: [...before.artifacts.values()].map(({ artifactId, type, content }) => ({ artifactId, type, content })),
       policy: POLICY, release: f1Release(),
     }, "shot-still/f1-s1/1");
-    expect(selectorsDeclaring(oracle, "passage/p2", "/construction")).toEqual([]);
+    expect(selectorsDeclaring(oracle, "passage/p2", "/construction", after.artifacts.get("passage/p2"))).toEqual([]);
   });
 
   test("a cyclic stitched dependency remains unavailable instead of inventing accepted takes", () => {
