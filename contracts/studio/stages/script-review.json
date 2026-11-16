@@ -1,6 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "script-review",
+  "evidence": { "selectors": [{ "gate": "plan", "authority": "agent" }] },
   "label": "Script review",
   "craft": null,
   "purpose": "An editor's read of the whole script before it is recorded.",

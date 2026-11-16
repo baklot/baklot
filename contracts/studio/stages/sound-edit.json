@@ -1,6 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "sound-edit",
+  "evidence": { "selectors": [] },
   "label": "Sound edit",
   "craft": null,
   "purpose": "The narration, music and beds joined so nothing jumps or clicks.",

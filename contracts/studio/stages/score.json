@@ -1,6 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "score",
+  "evidence": { "selectors": [] },
   "label": "Music",
   "craft": "Also called the score",
   "purpose": "The music written for the film, cue by cue, under the narration.",

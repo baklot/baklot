@@ -1,6 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "mix",
+  "evidence": { "selectors": [] },
   "label": "Mix",
   "craft": null,
   "purpose": "Narration, music and sound balanced into the final soundtrack.",

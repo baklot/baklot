@@ -1,6 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "master-spec",
+  "evidence": { "selectors": [] },
   "label": "Master format",
   "craft": "Also called the delivery specification",
   "purpose": "The exact format the finished film is mastered to.",

@@ -1,6 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "destinations",
+  "evidence": { "selectors": [] },
   "label": "Destinations",
   "craft": null,
   "purpose": "Where the film goes when it is released, and in what form.",

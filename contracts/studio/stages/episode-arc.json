@@ -1,6 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "episode-arc",
+  "evidence": { "selectors": [] },
   "label": "Episode arc",
   "craft": null,
   "purpose": "Where this episode starts the viewer, and where it leaves them.",

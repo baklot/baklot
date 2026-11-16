@@ -1,6 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "continuity",
+  "evidence": { "selectors": [] },
   "label": "Continuity",
   "craft": null,
   "purpose": "Each cut checked against the shots either side: place, light, direction and story.",

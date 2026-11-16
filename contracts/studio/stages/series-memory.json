@@ -1,6 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "series-memory",
+  "evidence": { "selectors": [] },
   "label": "Series continuity",
   "craft": null,
   "purpose": "What carries from episode to episode, and what each episode adds.",

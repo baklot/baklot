@@ -1,6 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "constitution",
+  "evidence": { "selectors": [] },
   "label": "Creative rules",
   "craft": "Also called the series bible",
   "purpose": "The rules every episode keeps, so the series looks and sounds like one thing.",

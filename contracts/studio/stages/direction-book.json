@@ -1,6 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "direction-book",
+  "evidence": { "selectors": [] },
   "label": "Look & direction",
   "craft": "Also called the direction book",
   "purpose": "How the film is drawn and shot: the style, the light and the camera rules.",

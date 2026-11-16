@@ -1,6 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "cut-review",
+  "evidence": { "selectors": [] },
   "label": "Cut review",
   "craft": null,
   "purpose": "The whole cut watched, with your notes pinned where they belong. Locking the picture means the cut stops changing, so color, sound and captions can be finished against it.",

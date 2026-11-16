@@ -17,6 +17,7 @@
     "kind",
     "decision",
     "artifacts",
+    "evidence",
     "maker",
     "readers",
     "change",
@@ -122,6 +123,41 @@
           "type": "null"
         }
       ]
+    },
+    "evidence": {
+      "type": "object",
+      "description": "A gate outcome claimed by a graph evidence node with the same gate, authority and instrument belongs only to that node's station. A selector matches only outcomes that no graph node claims.",
+      "additionalProperties": false,
+      "required": ["selectors"],
+      "properties": {
+        "selectors": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["gate", "authority"],
+                "properties": {
+                  "gate": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/engineGate" },
+                  "authority": { "const": "instrument" },
+                  "instrument": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["gate", "authority"],
+                "properties": {
+                  "gate": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/engineGate" },
+                  "authority": { "const": "agent" }
+                }
+              }
+            ]
+          }
+        }
+      }
     },
     "artifacts": {
       "type": "object",

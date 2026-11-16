@@ -1,6 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "unregistered-stage",
+  "evidence": { "selectors": [] },
   "label": "Script",
   "craft": null,
   "purpose": "Every word the narrator says, with the pauses that matter.",

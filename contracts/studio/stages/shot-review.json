@@ -1,6 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "shot-review",
+  "evidence": { "selectors": [] },
   "label": "Shot review",
   "craft": null,
   "purpose": "Each take checked against what its shot has to show.",

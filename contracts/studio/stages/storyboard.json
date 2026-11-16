@@ -1,6 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "storyboard",
+  "evidence": { "selectors": [] },
   "label": "Storyboard",
   "craft": null,
   "purpose": "A sketch for every shot, so the film can be seen before it is made.",

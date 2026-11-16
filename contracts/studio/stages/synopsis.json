@@ -1,6 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "synopsis",
+  "evidence": { "selectors": [] },
   "label": "Synopsis",
   "craft": null,
   "purpose": "The whole film in a paragraph.",

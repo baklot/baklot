@@ -17,6 +17,13 @@
       "assumptions": [],
       "dropped": []
     },
+    "invalid-agent-instrument.json": {
+      "class": "upgraded",
+      "sources": ["contracts/studio/stages/script-review.json"],
+      "assumptions": ["An agent outcome selector is given an instrument."],
+      "dropped": [],
+      "rejects": { "layer": "schema", "instancePath": "/evidence/selectors/0", "keyword": "additionalProperties" }
+    },
     "invalid-decision-missing-applies.json": {
       "class": "upgraded",
       "sources": ["contracts/studio/stages/release.json"],

@@ -1,6 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "archive",
+  "evidence": { "selectors": [] },
   "label": "Archive",
   "craft": null,
   "purpose": "Every version of every stage, kept with its digest, so any decision can be traced back.",

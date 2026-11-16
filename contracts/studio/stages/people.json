@@ -1,6 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "people",
+  "evidence": { "selectors": [] },
   "label": "People & voices",
   "craft": null,
   "purpose": "Who appears and who speaks.",

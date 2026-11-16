@@ -1,6 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "deliverable-intent",
+  "evidence": { "selectors": [] },
   "label": "Deliverables",
   "craft": null,
   "purpose": "What will be delivered at the end, and in what shapes.",

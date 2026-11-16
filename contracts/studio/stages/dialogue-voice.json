@@ -1,6 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "dialogue-voice",
+  "evidence": { "selectors": [] },
   "label": "Delivery notes",
   "craft": "Also called line readings",
   "purpose": "How each line should be spoken: pace, weight and where to breathe.",

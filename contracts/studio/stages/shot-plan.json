@@ -1,6 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "shot-plan",
+  "evidence": { "selectors": [] },
   "label": "Shot list",
   "craft": null,
   "purpose": "Every shot in order, with what it must show and how long it runs.",

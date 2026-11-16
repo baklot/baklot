@@ -1,6 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "release",
+  "evidence": { "selectors": [] },
   "label": "Release",
   "craft": null,
   "purpose": "The decision to publish, once everything it depends on is accepted.",

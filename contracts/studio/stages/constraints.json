@@ -1,6 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "constraints",
+  "evidence": { "selectors": [] },
   "label": "Constraints",
   "craft": null,
   "purpose": "The creative, factual and rights limits the film has to keep.",

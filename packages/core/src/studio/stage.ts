@@ -13,7 +13,7 @@ import {
 import { briefSchema, type Brief } from "./documents/brief.ts";
 import { validateWithZod, type StudioValidationResult } from "./validation.ts";
 
-export const STUDIO_STAGE_SCHEMA_SHA256 = "744e826d255b135bdbff35240bd6e1aaa08c098b9656fe77a8e92876d5c096aa";
+export const STUDIO_STAGE_SCHEMA_SHA256 = "3eab2b5ffcde6227c4a2f4321c483c8529dd150f50f5a470bb44a03c724245cc";
 export const STUDIO_STAGE_FRAME_SCHEMA_SHA256 = "32d27963c966b63cd570374ed44adeed8bf434415fc2deb0162f884e8c734ce0";
 
 function uniqueStrings<T extends z.ZodType<string>>(item: T) {
@@ -47,6 +47,18 @@ const decisionSchema = z.object({
   handler: nonEmptyStringSchema,
   applies: z.enum(["always", "when_open"]),
 }).strict();
+const evidenceSelectorSchema = z.discriminatedUnion("authority", [
+  z.object({ gate: engineGateSchema, authority: z.literal("instrument"), instrument: nonEmptyStringSchema.optional() }).strict(),
+  z.object({ gate: engineGateSchema, authority: z.literal("agent") }).strict(),
+]);
+const evidenceSelectorsSchema = z.array(evidenceSelectorSchema).superRefine((selectors, ctx) => {
+  const seen = new Set<string>();
+  selectors.forEach((selector, index) => {
+    const key = JSON.stringify([selector.gate, selector.authority, selector.authority === "instrument" ? selector.instrument ?? null : null]);
+    if (seen.has(key)) ctx.addIssue({ code: z.ZodIssueCode.custom, path: [index], message: "must be unique" });
+    seen.add(key);
+  });
+});
 
 export const studioStageSchema = z.object({
   schemaVersion: z.literal(1),
@@ -60,6 +72,7 @@ export const studioStageSchema = z.object({
   kind: z.enum(["authoring", "gate", "decision", "projection"]),
   decision: decisionSchema.nullable(),
   artifacts: z.object({ patterns: uniqueStrings(artifactPatternSchema), primary: artifactIdSchema.nullable() }).strict(),
+  evidence: z.object({ selectors: evidenceSelectorsSchema }).strict(),
   maker: makerSchema,
   readers: uniqueStrings(agentRoleIdSchema),
   change: changeScopeSchema.nullable(),
@@ -126,6 +139,7 @@ export const studioStageFrameSchema = z.object({
 
 export type StudioStageDefinition = z.infer<typeof studioStageSchema>;
 export type StudioStageDecision = z.infer<typeof decisionSchema>;
+export type StudioEvidenceSelector = z.infer<typeof evidenceSelectorSchema>;
 export type StudioStageMaker = z.infer<typeof makerSchema>;
 export type StudioStageChangeScope = z.infer<typeof changeScopeSchema>;
 export type StudioStageFrame = z.infer<typeof studioStageFrameSchema>;

@@ -1,6 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "qc",
+  "evidence": { "selectors": [] },
   "label": "Final checks",
   "craft": "Also called QC",
   "purpose": "The finished film checked by tools before anything is delivered.",

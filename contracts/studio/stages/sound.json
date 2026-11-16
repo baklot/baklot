@@ -1,6 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "sound",
+  "evidence": { "selectors": [] },
   "label": "Sound effects",
   "craft": "Also called ambience and effects",
   "purpose": "The room tone, ambience and effects under each scene.",

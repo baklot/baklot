@@ -1,6 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "treatment",
+  "evidence": { "selectors": [] },
   "label": "Treatment",
   "craft": null,
   "purpose": "The film told in prose, scene by scene, before it is written as a script.",

@@ -1,6 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "audience",
+  "evidence": { "selectors": [] },
   "label": "Audience",
   "craft": null,
   "purpose": "Who will watch, and what they should be left with.",

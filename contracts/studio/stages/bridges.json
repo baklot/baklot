@@ -1,6 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "bridges",
+  "evidence": { "selectors": [] },
   "label": "Transitions",
   "craft": null,
   "purpose": "How each shot hands over to the next: a cut, a dissolve, or sound that carries across.",

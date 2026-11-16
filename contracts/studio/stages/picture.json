@@ -1,6 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "picture",
+  "evidence": { "selectors": [] },
   "label": "Color",
   "craft": "Also called the grade",
   "purpose": "The color and light of each shot set so the film looks like one film.",

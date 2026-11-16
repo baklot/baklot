@@ -1,6 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "package",
+  "evidence": { "selectors": [] },
   "label": "Handoff",
   "craft": "Also called the turnover",
   "purpose": "Everything an editor or a distributor needs, in open formats: the timeline, the media and the notes.",

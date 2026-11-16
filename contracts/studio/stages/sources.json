@@ -1,6 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "sources",
+  "evidence": { "selectors": [] },
   "label": "Sources",
   "craft": null,
   "purpose": "Every file the film is made from, where it came from, and its digest.",

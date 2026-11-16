@@ -1,6 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "cut",
+  "evidence": { "selectors": [] },
   "label": "First cut",
   "craft": "Also called the assembly",
   "purpose": "The takes cut together to the narration: the film's first full shape.",

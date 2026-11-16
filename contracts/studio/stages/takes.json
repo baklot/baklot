@@ -1,6 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "takes",
+  "evidence": { "selectors": [] },
   "label": "Takes",
   "craft": null,
   "purpose": "The generated footage for each shot.",

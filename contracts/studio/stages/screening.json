@@ -1,6 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "screening",
+  "evidence": { "selectors": [] },
   "label": "Screening",
   "craft": null,
   "purpose": "The animatic watched straight through, the way an audience will see it.",

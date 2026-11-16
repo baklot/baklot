@@ -1,6 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "proof-of-concept",
+  "evidence": { "selectors": [] },
   "label": "Proof of concept",
   "craft": null,
   "purpose": "One shot made all the way through, to prove the look works before the rest is made.",

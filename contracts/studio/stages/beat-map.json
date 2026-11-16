@@ -1,6 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "beat-map",
+  "evidence": { "selectors": [] },
   "label": "Story beats",
   "craft": "Also called the beat sheet",
   "purpose": "The film's beats in order, each a line of narration and what it has to do.",

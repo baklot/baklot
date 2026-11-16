@@ -1,6 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "claims",
+  "evidence": { "selectors": [] },
   "label": "Fact check",
   "craft": "Also called claims and sources",
   "purpose": "Every factual claim in the script, matched to the source that supports it.",

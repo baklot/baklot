@@ -10,6 +10,7 @@ import {
   type StudioStageDefinition,
   type StudioStageFrame,
 } from "../../../../core/src/studio/stage.ts";
+import { STUDIO_INSTRUMENTS } from "./instruments/index.ts";
 
 export interface StudioStageRegistry {
   readonly byId: Readonly<Record<CreativeStation, StudioStageDefinition>>;
@@ -69,6 +70,11 @@ export function readStudioStageRegistry(directory: string): StudioStageRegistry 
     }
     for (const role of stage.readers) {
       if (!roles.has(role)) throw new Error(`${path}: unknown reader role ${role}`);
+    }
+    for (const selector of stage.evidence.selectors) {
+      if (selector.authority === "instrument" && selector.instrument !== undefined && !Object.hasOwn(STUDIO_INSTRUMENTS, selector.instrument)) {
+        throw new Error(`${path}: unknown evidence instrument ${selector.instrument}`);
+      }
     }
     byId[stage.id] = stage;
   }

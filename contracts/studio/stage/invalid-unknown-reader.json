@@ -1,6 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "brief",
+  "evidence": { "selectors": [] },
   "label": "Brief",
   "craft": null,
   "purpose": "What was asked for: the film, who it is for, and what it must never do.",

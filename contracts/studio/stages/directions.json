@@ -1,6 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "directions",
+  "evidence": { "selectors": [] },
   "label": "Creative directions",
   "craft": null,
   "purpose": "The look and sound the film is made in, chosen from the options the agents drew up.",

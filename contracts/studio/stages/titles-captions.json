@@ -1,6 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "titles-captions",
+  "evidence": { "selectors": [] },
   "label": "Titles & captions",
   "craft": null,
   "purpose": "The words on screen: titles, credits and captions timed to the narration.",

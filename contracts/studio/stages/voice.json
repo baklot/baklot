@@ -1,6 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "voice",
+  "evidence": { "selectors": [] },
   "label": "Narration",
   "craft": "Also called the voice-over",
   "purpose": "The narration, recorded line by line in one voice.",

@@ -1,6 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "premise",
+  "evidence": { "selectors": [] },
   "label": "Premise",
   "craft": null,
   "purpose": "The one idea the film argues.",

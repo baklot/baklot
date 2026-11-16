@@ -1,6 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "animatic",
+  "evidence": { "selectors": [] },
   "label": "Animatic",
   "craft": null,
   "purpose": "The sketches timed to the narration and music, so the pace can be judged before any footage is made.",
