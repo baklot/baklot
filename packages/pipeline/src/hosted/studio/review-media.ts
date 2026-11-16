@@ -169,10 +169,10 @@ export async function requestStudioReviewMedia(rt: StudioReviewRuntime, address:
   const stored = await rt.media.store.put(ownerOf(address, checked.value.stageId, id), content, "application/json");
   if (stored.digest !== digest || stored.bytes !== content.byteLength || stored.mediaType !== "application/json") throw new StateConflict("review source storage mismatch");
   const at = clock(rt);
-  const path = recordPath(address, id), stateDoc = statePath(address, id), index = indexPath(address, checked.value.stageId, checked.value.version);
+  const path = recordPath(address, id), stateDoc = statePath(address, id), claimDoc = claimPath(address, id), index = indexPath(address, checked.value.stageId, checked.value.version);
   const result = await rt.db.transaction(async (tx) => {
-    const [production, existingRecord, existingState, existingIndex] = await Promise.all([
-      tx.get<Production>(hostedProductionPath(address.accountId, address.productionId)), tx.get<unknown>(path), tx.get<unknown>(stateDoc), tx.get<unknown>(index),
+    const [production, existingRecord, existingState, existingIndex, existingClaim] = await Promise.all([
+      tx.get<Production>(hostedProductionPath(address.accountId, address.productionId)), tx.get<unknown>(path), tx.get<unknown>(stateDoc), tx.get<unknown>(index), tx.get<unknown>(claimDoc),
     ]);
     requireWritableProduction(production, address);
     let state: StudioReviewMediaState;
@@ -198,16 +198,21 @@ export async function requestStudioReviewMedia(rt: StudioReviewRuntime, address:
       }
     }
     if (existingIndex === null || typeof existingIndex !== "object" || !("schemaVersion" in existingIndex) || existingIndex.schemaVersion !== 1 || !("id" in existingIndex) || existingIndex.id !== id) tx.set(index, { schemaVersion: 1, id });
-    return { state, start };
+    return { state, start, generation: start ? claimGeneration(existingClaim) : null };
   });
   if (result.start) {
     let started = false;
     try { started = await rt.media.jobs.start({ ...address, id }); } catch { /* A later request restarts a queued record. */ }
     if (!started && rt.media.tool === null) {
       const state = await rt.db.transaction(async (tx) => {
-        const current = checkedState(await tx.get<unknown>(stateDoc));
-        if (current.state !== "queued" || current.attempt !== result.state.attempt || current.updatedAt !== result.state.updatedAt) return current;
-        const failed: StudioReviewMediaState = { ...current, state: "failed", updatedAt: new Date(clock(rt)).toISOString(), failure: { code: "worker_unavailable", detail: "Media tool unavailable" } };
+        const [rawState, rawClaim] = await Promise.all([tx.get<unknown>(stateDoc), tx.get<unknown>(claimDoc)]);
+        const current = checkedState(rawState), now = clock(rt);
+        const unclaimed = current.state === "queued" ||
+          (current.state === "running" && (current.leaseUntil === null || !(Date.parse(current.leaseUntil) > now)));
+        const unchanged = current.state === result.state.state && current.attempt === result.state.attempt &&
+          current.runner === result.state.runner && current.leaseUntil === result.state.leaseUntil && current.updatedAt === result.state.updatedAt;
+        if (!unclaimed || !unchanged || claimGeneration(rawClaim) !== result.generation) return current;
+        const failed: StudioReviewMediaState = { ...current, state: "failed", leaseUntil: null, updatedAt: new Date(now).toISOString(), failure: { code: "worker_unavailable", detail: "Media tool unavailable" } };
         tx.set(stateDoc, failed);
         return failed;
       });

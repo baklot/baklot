@@ -78,6 +78,17 @@ describe("studio review media engine", () => {
     return { db, store, program, starts, calls, rt, source, setTime(value: number) { now = value; }, setHook(value: typeof hook) { hook = value; } };
   }
 
+  async function persistedRunning(w: { readonly db: MemoryStateDatabase; readonly rt: StudioReviewRuntime; readonly source: StudioReviewSource }, leaseUntil: string | null) {
+    const queued = await requestStudioReviewMedia(w.rt, ADDRESS, w.source, null);
+    const root = `${hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId)}/reviewMedia/${queued.id}`;
+    const state: StudioReviewMediaState = { ...queued.state, state: "running", attempt: 1, runner: "previous", leaseUntil };
+    await w.db.transaction(async (tx) => {
+      tx.set(`${root}/state/current`, state);
+      tx.set(`${root}/claim/current`, { schemaVersion: 1, generation: 1 });
+    });
+    return { id: queued.id, state, claimDoc: `${root}/claim/current` };
+  }
+
   test("deduplicates requests, claims once, then shows two finished versions and their actual viewing digests", async () => {
     const w = await world();
     const current = w.source, earlier = { ...current, version: 1, label: "Version 1" };
@@ -440,6 +451,70 @@ describe("studio review media engine", () => {
     const made = await studioPlayerMade(unavailable, ADDRESS, { stageId: "animatic", madeBy: MADE_BY, title: "The cut", focus: "review", versions: [2] });
     expect(made.player.line).toBe("The review copy could not be made. The studio's media tool did not answer.");
     expect(w.calls).toHaveLength(0);
+  });
+
+  for (const lease of ["expired", "missing"] as const) {
+    test(`an unavailable worker marks a running record with ${lease === "expired" ? "an expired lease" : "a missing lease"} failed`, async () => {
+      const w = await world();
+      const previous = await persistedRunning(w, lease === "expired" ? new Date(INITIAL_TIME).toISOString() : null);
+      let starts = 0;
+      const unavailable: StudioReviewRuntime = { ...w.rt, media: { ...w.rt.media, tool: null, jobs: { async start() { starts++; return false; } } } };
+      const requested = await requestStudioReviewMedia(unavailable, ADDRESS, w.source, null);
+      expect(starts).toBe(1);
+      expect(requested.state.state).toBe("failed");
+      expect(requested.state.failure?.code).toBe("worker_unavailable");
+      expect(requested.state.leaseUntil).toBeNull();
+      expect(await w.db.get(previous.claimDoc)).toEqual({ schemaVersion: 1, generation: 1 });
+      const made = await studioPlayerMade(unavailable, ADDRESS, { stageId: "animatic", madeBy: MADE_BY, title: "The cut", focus: "review", versions: [2] });
+      expect(made.player.line).toBe("The review copy could not be made. The studio's media tool did not answer.");
+      const retry = await requestStudioReviewMedia(w.rt, ADDRESS, w.source, null);
+      expect([retry.state.state, retry.state.attempt]).toEqual(["queued", 0]);
+      expect((await runStudioReviewMedia(w.rt, ADDRESS, previous.id, { runner: "retry" })).state).toBe("finished");
+    });
+  }
+
+  test("an unavailable worker leaves an existing live claim untouched", async () => {
+    const w = await world();
+    const previous = await persistedRunning(w, new Date(INITIAL_TIME + 60_000).toISOString());
+    let starts = 0;
+    const unavailable: StudioReviewRuntime = { ...w.rt, media: { ...w.rt.media, tool: null, jobs: { async start() { starts++; return false; } } } };
+    const requested = await requestStudioReviewMedia(unavailable, ADDRESS, w.source, null);
+    expect(starts).toBe(0);
+    expect(requested.state).toEqual(previous.state);
+    expect((await studioReviewMediaFor(w.db, ADDRESS, "animatic", 2))?.state).toEqual(previous.state);
+    expect(await w.db.get(previous.claimDoc)).toEqual({ schemaVersion: 1, generation: 1 });
+  });
+
+  test("an unavailable launch cannot overwrite a replacement worker's live claim", async () => {
+    const w = await world();
+    const previous = await persistedRunning(w, new Date(INITIAL_TIME).toISOString());
+    const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    const completed = Promise.withResolvers<StudioReviewMediaState>();
+    let started = false;
+    w.setHook(async () => { entered.resolve(); await release.promise; });
+    const unavailable: StudioReviewRuntime = {
+      ...w.rt, media: { ...w.rt.media, tool: null, jobs: { async start() {
+        started = true;
+        void runStudioReviewMedia(w.rt, ADDRESS, previous.id, { runner: "replacement" }).then(completed.resolve, completed.reject);
+        await entered.promise;
+        return false;
+      } } },
+    };
+    try {
+      const requested = await requestStudioReviewMedia(unavailable, ADDRESS, w.source, null);
+      const current = (await studioReviewMediaFor(w.db, ADDRESS, "animatic", 2))!.state;
+      const generation = await w.db.get(previous.claimDoc);
+      release.resolve();
+      const finished = await completed.promise;
+      expect(started).toBe(true);
+      expect([current.state, current.runner, current.attempt]).toEqual(["running", "replacement", 2]);
+      expect(requested.state).toEqual(current);
+      expect(generation).toEqual({ schemaVersion: 1, generation: 2 });
+      expect(finished.state).toBe("finished");
+    } finally {
+      release.resolve();
+      if (started) await completed.promise.catch(() => undefined);
+    }
   });
 
   test("rejects an unknown-length marker beyond the measured program and keeps enough join sound handle", async () => {
