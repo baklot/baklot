@@ -10,7 +10,7 @@
     "schemaVersion": { "const": 1 },
     "roles": {
       "type": "object",
-      "description": "Keyed by role id. Each of the sixteen roles is required and no other key is allowed.",
+      "description": "Keyed by role id. Earlier records may omit roles added after their creation.",
       "additionalProperties": false,
       "required": [
         "producer", "story-editor", "art-director", "music", "continuity", "casting", "fact-checker", "voice-director",
@@ -32,7 +32,8 @@
         "mix": { "$ref": "https://backlot.local/contracts/studio/agent-roles.schema.json#/$defs/roleRecord" },
         "caption": { "$ref": "https://backlot.local/contracts/studio/agent-roles.schema.json#/$defs/roleRecord" },
         "audience": { "$ref": "https://backlot.local/contracts/studio/agent-roles.schema.json#/$defs/roleRecord" },
-        "rights": { "$ref": "https://backlot.local/contracts/studio/agent-roles.schema.json#/$defs/roleRecord" }
+        "rights": { "$ref": "https://backlot.local/contracts/studio/agent-roles.schema.json#/$defs/roleRecord" },
+        "brand": { "$ref": "https://backlot.local/contracts/studio/agent-roles.schema.json#/$defs/roleRecord" }
       }
     }
   },

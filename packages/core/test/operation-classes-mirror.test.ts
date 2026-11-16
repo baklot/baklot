@@ -20,13 +20,13 @@ describe("operation classes mirror", () => {
     expect<unknown>(OPERATION_CLASSES).toStrictEqual(asObject(readJson(DATA)).classes);
   });
 
-  test("OPERATION_CLASS_IDS lists sixteen classes in file order", () => {
+  test("OPERATION_CLASS_IDS lists seventeen classes in file order", () => {
     const classes = asObject(asObject(readJson(DATA)).classes);
     expect<string[]>([...OPERATION_CLASS_IDS]).toEqual(Object.keys(classes));
     expect(OPERATION_CLASS_IDS).toEqual([
       "poc-study", "board-study", "shot-still", "still-edit", "shot-video", "shot-edit", "model-3d",
       "scratch-narration", "final-voice", "temp-score", "score", "sound-effect", "lip-sync",
-      "model-review", "gate-instrument", "change-interpretation",
+      "model-review", "gate-instrument", "change-interpretation", "agent-authoring",
     ]);
   });
 
@@ -75,7 +75,7 @@ describe("operation classes mirror", () => {
         expect(owningStation(operationClass, "elsewhere")).toBe(owner.station);
       }
     }
-    for (const operationClass of ["still-edit", "shot-edit", "model-3d", "model-review", "gate-instrument", "change-interpretation"] as const) {
+    for (const operationClass of ["still-edit", "shot-edit", "model-3d", "model-review", "gate-instrument", "change-interpretation", "agent-authoring"] as const) {
       expect(OPERATION_CLASSES[operationClass].owningStation).toEqual({ kind: "requesting" });
       expect(() => owningStation(operationClass)).toThrow("must be given");
       expect(() => owningStation(operationClass, "  ")).toThrow("must be given");

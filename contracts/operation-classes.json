@@ -262,6 +262,23 @@
       "job": "Reading change requests",
       "sharedLibrary": false,
       "requiredCapabilities": ["structuredOutput"]
+    },
+    "agent-authoring": {
+      "serviceCapabilities": [
+        "text"
+      ],
+      "spendClass": "analysis",
+      "owningStation": {
+        "kind": "requesting"
+      },
+      "routedByPrice": true,
+      "launchProviders": [
+        "gemini",
+        "openai"
+      ],
+      "job": "Making the work",
+      "sharedLibrary": true,
+      "requiredCapabilities": ["structuredOutput"]
     }
   },
   "findings": []

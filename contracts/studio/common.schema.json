@@ -632,7 +632,10 @@
         "upstream_not_passed",
         "decision_required",
         "binding_moved",
-        "gate_failed"
+        "gate_failed",
+        "work_unusable",
+        "context_too_large",
+        "no_technique"
       ]
     },
     "refusalCode": {
@@ -795,7 +798,8 @@
         "lip-sync",
         "model-review",
         "gate-instrument",
-        "change-interpretation"
+        "change-interpretation",
+        "agent-authoring"
       ]
     },
     "spendClass": {
