@@ -1,9 +1,8 @@
-import type { StudioDiffRow, StudioProposalView } from "../../../../packages/pipeline/src/hosted/studio/views.ts";
+import type { StudioDiffRow, StudioProposalPageView as StudioProposalView } from "../../../../packages/pipeline/src/hosted/studio/views.ts";
 import { CHANGE_REFUSALS } from "../../../../packages/core/src/studio/change-refusals-data.ts";
 import { api, type SessionView } from "../api.ts";
 import { type Child, h, replaceChildren, timeElement } from "../dom.ts";
 import { proposalRefusal } from "../refusals.ts";
-import { stagePath } from "../stage/head.ts";
 import { checkRow, stamp } from "./parts.ts";
 
 type Outcome = "accepted" | "rejected";
@@ -46,7 +45,7 @@ export function proposalScreen(view: StudioProposalView, productionId: string, s
 function memoHead(view: StudioProposalView, stage: ProposalStage): Child[] {
   return [
     h("header", { class: "memo-head" }, h("h1", { id: "proposal-title" }, "Proposal"), h("p", { class: "verdict" }, stamp(view.status))),
-    h("p", { class: "memo-meta" }, h("span", { class: "pid code" }, view.proposalId), ` · ${stage.label.toLowerCase()} revision ${view.request.baseRevision}`),
+    h("p", { class: "memo-meta" }, h("span", { class: "pid code" }, view.proposalId), ` · ${view.revisionLine}`),
     h("p", { class: "request read" }, view.request.text),
     view.interpreterLine === null ? h("p", { class: "interp" }, "No model was used for this proposal.") : h("p", { class: "interp" }, view.interpreterLine),
   ];
@@ -57,8 +56,7 @@ function memoHead(view: StudioProposalView, stage: ProposalStage): Child[] {
  * only next action, so it is the screen's primary control; it keeps the mock's plain `a.button` style.
  */
 function stageLink(view: StudioProposalView, productionId: string, stage: ProposalStage): HTMLElement {
-  const revision = view.decision?.revision ?? view.request.baseRevision;
-  return h("p", null, h("a", { class: "button", href: stagePath(productionId, stage.id), "data-primary": true }, `${stage.label} revision ${revision}`));
+  return h("p", null, h("a", { class: "button", href: view.stageLink.path, "data-primary": true }, view.stageLink.text));
 }
 
 function memoBody(view: StudioProposalView, productionId: string, stage: ProposalStage, chosen: string | null, choose: (id: string) => void): Child {

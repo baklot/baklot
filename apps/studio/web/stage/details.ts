@@ -33,7 +33,7 @@ function costRecord(cost: StudioStageCost): HTMLElement {
       ["Provider key", `${cost.provider} · ${cost.model}`],
       ["Quoted", cost.quoted],
       ["Reserved", cost.hasReservation ? cost.reserved : null],
-      ["Spent", cost.spent],
+      ["Spent", cost.spent !== null && cost.provisional ? `${cost.spent} (provisional, from the listed rate)` : cost.spent],
       ["Record", h("code", null, cost.record)],
     ]),
   );

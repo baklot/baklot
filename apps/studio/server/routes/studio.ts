@@ -14,7 +14,7 @@ import {
  studioRejectProposal,
  type StudioRuntime,
 } from "../../../../packages/pipeline/src/hosted/studio/front-door.ts";
-import { StudioViewRefused, studioProductionOf, type StudioViewRefusalCode } from "../../../../packages/pipeline/src/hosted/studio/views.ts";
+import { StudioViewRefused, studioProductionOf, studioProposalPageView, type StudioViewRefusalCode } from "../../../../packages/pipeline/src/hosted/studio/views.ts";
 import { HttpError, type StudioContext, type StudioRoute, type StudioRouteModule } from "../http.ts";
 import { requireBrowserSession, requireSignedInWrite } from "../session.ts";
 import { listAgentGrants, type AgentGrantView } from "../oauth.ts";
@@ -129,7 +129,12 @@ export function studioRoutes(rt: StudioRuntime): StudioRouteModule {
     const proposalId = await proposalOf(rt, ctx, address);
     const readingId = optionalStringOf(ctx.url.searchParams.get("readingId") ?? undefined, "readingId");
     const person: StudioPerson = { kind: "person", accountId: session.accountId };
-    await changeCall(ctx, () => refusals(() => studioProposalView(rt, address, { person, proposalId, release: null, ...(readingId === undefined ? {} : { readingId }) })));
+    await changeCall(ctx, () => refusals(async () => {
+     const record = await loadStudioProposal(rt.db, address, proposalId);
+     if (record === null) throw new StudioViewRefused("not_found", "proposal not found");
+     const view = await studioProposalView(rt, address, { person, proposalId, release: null, ...(readingId === undefined ? {} : { readingId }) });
+     return studioProposalPageView(rt.db, address, record, view);
+    }));
    },
   },
   {

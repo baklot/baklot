@@ -15,12 +15,12 @@ export function quoteScreen(view: StudioChangeRequestView, session: SessionView,
   const memo = h(
     "article",
     { class: "memo glass-page", "aria-labelledby": "proposal-title" },
-    h("header", { class: "memo-head" }, h("h1", { id: "proposal-title" }, "Proposal"), h("p", { class: "verdict" }, view.expired ? stamp("expired") : h("span", { class: "stamp", "data-status": "pending" }, "Not sent"))),
+    h("header", { class: "memo-head" }, h("h1", { id: "proposal-title" }, "Proposal"), h("p", { class: "verdict" }, view.expired && view.inProgress === null ? stamp("expired") : h("span", { class: "stamp", "data-status": "pending" }, "Not sent"))),
     h("p", { class: "memo-meta" }, h("span", { class: "pid code" }, view.requestId), ` · ${view.metaLine}`),
     h("p", { class: "request read" }, view.text),
     h("p", { class: "interp" }, view.interpreterLine),
     h("p", { class: "meta" }, view.selectionLine),
-    view.expired
+    view.expired && view.inProgress === null
       ? h(
         "div",
         { class: "refusal", "data-status": "stale" },
@@ -29,7 +29,7 @@ export function quoteScreen(view: StudioChangeRequestView, session: SessionView,
       )
       : null,
   );
-  if (view.expired) return h("div", { class: "proposal single" }, memo);
+  if (view.expired && view.inProgress === null) return h("div", { class: "proposal single" }, memo);
   return h("div", { class: "proposal" }, memo, h("div", { class: "consequences" }, price(view, session, go)));
 }
 
@@ -38,6 +38,41 @@ function price(view: StudioChangeRequestView, session: SessionView, go: (path: s
   const status = h("p", { class: "status-line", role: "status", id: "send-status" });
   const button = h("button", { class: "lit", type: "submit", "data-primary": true }, "Send");
   const send = h("form", { "data-action": "send", novalidate: true }, button);
+  let polling = false;
+  const follow = (sent: NonNullable<StudioChangeRequestView["sent"]>): void => {
+    go(sent.kind === "proposal" ? proposalPath(view.productionId, view.stageId, sent.proposalId) : requestPath(view.productionId, view.stageId, sent.requestId));
+  };
+  const poll = (): void => {
+    if (polling) return;
+    polling = true;
+    const read = (): void => {
+      window.setTimeout(() => {
+        if (!send.isConnected) { polling = false; return; }
+        void api.changeRequest(view.productionId, view.requestId).then((current) => {
+          if (!send.isConnected) { polling = false; return; }
+          if (current.sent !== null) { polling = false; follow(current.sent); return; }
+          if (current.inProgress !== null) {
+            replaceChildren(status, linkedLine(current.inProgress.line, current.inProgress.links));
+            read();
+            return;
+          }
+          if (current.expired) { polling = false; go(requestPath(view.productionId, view.stageId, view.requestId)); return; }
+          polling = false;
+          button.disabled = false;
+          status.textContent = current.readyLine;
+        }).catch(() => {
+          if (send.isConnected) read();
+          else polling = false;
+        });
+      }, 2000);
+    };
+    read();
+  };
+  if (view.inProgress !== null) {
+    button.disabled = true;
+    replaceChildren(status, linkedLine(view.inProgress.line, view.inProgress.links));
+    poll();
+  }
   send.addEventListener("submit", (event) => {
     event.preventDefault();
     button.disabled = true;
@@ -53,9 +88,13 @@ function price(view: StudioChangeRequestView, session: SessionView, go: (path: s
             go(requestPath(view.productionId, view.stageId, reply.requestId));
             return;
           case "held":
-          case "in_progress":
             replaceChildren(status, linkedLine(reply.line, reply.links));
             button.disabled = false;
+            return;
+          case "in_progress":
+            replaceChildren(status, linkedLine(reply.line, reply.links));
+            poll();
+            return;
         }
       })
       .catch((error: unknown) => {

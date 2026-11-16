@@ -72,8 +72,9 @@ describe("a hosted change over a real loopback server (M2)", () => {
   const preview = await proposalOf(first, session, productionId, proposalId);
   expect(preview.diff).toEqual([expect.objectContaining({ op: "set", path: "/lines/0/text" })]);
   expect(preview.interpreterLine).toMatch(/^Hosted · (openai|gemini) /);
-  expect(preview.interpreterLine).toContain("reserved up to $");
+  expect(preview.interpreterLine).not.toContain("reserved up to $");
   expect(preview.interpreterLine).toMatch(/· cost \$/);
+  expect(preview.interpreterLine).toContain("(provisional, from the listed rate)");
   expect(preview.interpreterLine).not.toContain("cost pending");
   expect(preview.status).toBe("proposed");
 

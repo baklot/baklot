@@ -113,6 +113,7 @@ export type StudioProposalPreview = {
   readonly reservedMaximumMicros: number;
   /** The settled amount, or null while any operation is unsettled. */
   readonly settledMicros: number | null;
+  /** True when any operation uses metered list-price accounting, including when another operation remains pending. */
   readonly provisional: boolean;
   /** How many candidate models were quoted for the request, when the operations record it. Absent for an unpriced request. */
   readonly quotedCandidates?: number;
@@ -866,7 +867,7 @@ async function costOf(db: StateDatabase, address: StudioAddress, operationIds: r
   model: found[0]?.model ?? null,
   reservedMaximumMicros: found.reduce((sum, operation) => sum + operation.maximumMicros, 0),
   settledMicros: settled ? charged.reduce<number>((sum, amount) => sum + (amount ?? 0), 0) : null,
-  provisional: !settled,
+  provisional: found.some((operation) => operation.accounting?.basis === "metered_list_price"),
   operationCount: found.length,
   ...(quoted === undefined ? {} : { quotedCandidates: quoted }),
  };

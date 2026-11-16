@@ -146,6 +146,7 @@ describe("change quote routes", () => {
   const proposal = await send(w.stack, "GET", `/api/studio/productions/${w.productionId}/proposals/${proposalId}`, { cookie: w.session.cookie });
   expect(proposal.status).toBe(200);
   const details = Reflect.get(jsonOf(proposal) as object, "interpreter") as { reservedMaximumMicros: number; settledMicros: number | null };
+  expect(jsonOf(proposal)).toMatchObject({ stageId: "pages", revisionLine: "script revision 1", stageLink: { text: "Script revision 1", path: `/studio/${w.productionId}/pages` } });
   expect(details.reservedMaximumMicros).toBeLessThanOrEqual(quoted.view.quote.maximumMicros);
   expect(details.settledMicros).not.toBeNull();
   expect(details.settledMicros!).toBeLessThanOrEqual(quoted.view.quote.maximumMicros);
@@ -168,6 +169,8 @@ describe("change quote routes", () => {
   };
   const first = sendQuote(w.stack, w.session, w.productionId, quoted.requestId);
   await entered.promise;
+  const during = await send(w.stack, "GET", requestPath(w.productionId, quoted.requestId), { cookie: w.session.cookie });
+  expect((jsonOf(during) as StudioChangeRequestView).inProgress).toEqual({ kind: "in_progress", line: "This request is being interpreted.", links: [] });
   const second = sendQuote(w.stack, w.session, w.productionId, quoted.requestId);
   const winner = await Promise.race([second.then(() => "response" as const), secondCount.promise.then(() => "second_count" as const)]);
   release.resolve();
@@ -182,6 +185,7 @@ describe("change quote routes", () => {
   expect(w.counted.completedMarkers()).toBe(1);
   const reread = await send(w.stack, "GET", requestPath(w.productionId, quoted.requestId), { cookie: w.session.cookie });
   expect((jsonOf(reread) as StudioChangeRequestView).sent).toEqual({ kind: "proposal", proposalId });
+  expect((jsonOf(reread) as StudioChangeRequestView).inProgress).toBeNull();
   expect(jsonOf(await sendQuote(w.stack, w.session, w.productionId, quoted.requestId))).toEqual({ kind: "proposal", proposalId });
   expect(requestCounts(w.fakes).paid).toBe(1);
  });
@@ -407,6 +411,7 @@ describe("change quote routes", () => {
   expect(w.counted.reservations()).toBe(reservations);
   const view = await send(w.stack, "GET", requestPath(w.productionId, quoted.requestId), { cookie: w.session.cookie });
   expect((jsonOf(view) as StudioChangeRequestView).sent).toBeNull();
+  expect((jsonOf(view) as StudioChangeRequestView).inProgress).toBeNull();
   expect(requestCounts(w.fakes).paid).toBe(0);
  });
 

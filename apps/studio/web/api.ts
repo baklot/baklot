@@ -1,4 +1,4 @@
-import type { StudioAgentsView, StudioKeysView, StudioLimitsView, StudioNewView, StudioProposalView } from "../../../packages/pipeline/src/hosted/studio/views.ts";
+import type { StudioAgentsView, StudioKeysView, StudioLimitsView, StudioNewView, StudioProposalPageView } from "../../../packages/pipeline/src/hosted/studio/views.ts";
 import type { StudioChangeQuoteResult, StudioChangeRequestView, StudioChangeSendResult } from "../../../packages/pipeline/src/hosted/studio/change-quote.ts";
 import type { StageId, StudioHomeView, StudioNoteAnchor, StudioProductionFrameView, StudioStageView } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
 
@@ -107,7 +107,7 @@ export const api = {
     postJson<StudioChangeQuoteResult>(`${productionPath(productionId)}/changes`, change, csrfToken),
   changeRequest: (productionId: string, requestId: string) => getJson<StudioChangeRequestView>(changeRequestPath(productionId, requestId)),
   sendChange: (csrfToken: string, productionId: string, requestId: string) => postJson<StudioChangeSendResult>(`${changeRequestPath(productionId, requestId)}/send`, {}, csrfToken),
-  proposal: (productionId: string, proposalId: string) => getJson<StudioProposalView>(proposalPath(productionId, proposalId)),
+  proposal: (productionId: string, proposalId: string) => getJson<StudioProposalPageView>(proposalPath(productionId, proposalId)),
   acceptProposal: (csrfToken: string, productionId: string, proposalId: string, readingId: string | undefined) =>
     postJson<unknown>(`${proposalPath(productionId, proposalId)}/accept`, readingId === undefined ? {} : { readingId }, csrfToken),
   rejectProposal: (csrfToken: string, productionId: string, proposalId: string, reason: string | undefined) =>

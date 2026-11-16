@@ -51,6 +51,8 @@ export interface StudioChangeRequestView {
  readonly expiredLine: string | null;
  readonly stageLink: { readonly text: string; readonly path: string };
  readonly sent: SentResult | null;
+ readonly inProgress: StudioChangeInProgress | null;
+ readonly readyLine: string;
 }
 
 function requestPath(address: StudioAddress, requestId: string): string {
@@ -240,6 +242,12 @@ export async function studioChangeRequestView(rt: StudioRuntime, address: Studio
  const current = await currentOf(rt.db, address, record.request.target.artifactId);
  const expired = current === null || current.revision !== record.request.target.baseRevision;
  const sent = await rt.db.get<StudioChangeSendMarker>(sentPath(address, input.requestId));
+ if (sent !== null && sent.format !== STUDIO_CHANGE_REQUEST_SENT_FORMAT) throw new StateValueIntegrityError("invalid change send marker");
+ if (sent !== null && !("result" in sent) && sent.state === "sending"
+  && (!Number.isSafeInteger(sent.expiresAtMs) || typeof sent.claimId !== "string")) throw new StateValueIntegrityError("invalid change send claim");
+ if (sent !== null && !("result" in sent) && sent.state !== "sending" && sent.state !== "idle") throw new StateValueIntegrityError("invalid change send marker");
+ const inProgress = sent !== null && !("result" in sent) && sent.state === "sending"
+  && sent.expiresAtMs > (rt.clock ?? Date.now)() - rt.maxClockSkewMs ? IN_PROGRESS : null;
  const provider = providerName(record.quote.provider);
  return {
   requestId: input.requestId, productionId: address.productionId, productionTitle: view.productionTitle,
@@ -252,6 +260,8 @@ export async function studioChangeRequestView(rt: StudioRuntime, address: Studio
   expiredLine: expired ? CHANGE_REFUSALS.expired.message : null,
   stageLink: { text: `${view.stage.label} revision ${current?.revision ?? record.request.target.baseRevision}`, path: `/studio/${address.productionId}/${record.stageId}` },
   sent: sent !== null && "result" in sent ? sent.result : null,
+  inProgress,
+  readyLine: "The request was not sent. You can send it again.",
  };
 }
 

@@ -314,6 +314,7 @@ async function renderProposal(context: RouteContext, signedIn: SessionView): Pro
   const stageId = context.params.stageId ?? "";
   const proposalId = context.params.proposalId ?? "";
   const [frame, view] = await Promise.all([api.productionFrame(productionId), api.proposal(productionId, proposalId)]);
+  if (view.stageId !== stageId) return renderNotFound();
   const stage = frame.phases.flatMap((phase) => phase.stages).find((candidate) => candidate.id === stageId);
   if (stage === undefined) return showStageNotFound(frame);
   drawChrome({ place: null, frame });
