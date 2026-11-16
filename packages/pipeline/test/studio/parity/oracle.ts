@@ -35,6 +35,7 @@ export type OracleEvidence = {
   readonly authority: string;
   readonly media: readonly string[];
   readonly inputs: readonly GraphInput[];
+  readonly requiredForMedium?: readonly string[];
 };
 
 export type OracleResolvedBy = { readonly artifactType: string; readonly unitKind: string; readonly gates: readonly string[] };
@@ -59,6 +60,7 @@ export type OracleInput = {
   readonly artifacts: readonly OracleArtifact[];
   readonly policy: unknown;
   readonly release: unknown;
+  readonly medium?: "picture" | "audio";
 };
 
 export type Entry = { readonly artifact: string; readonly pointer: string };
@@ -191,7 +193,7 @@ function declareGateInto(ctx: Ctx, unitKind: string, gate: string, params: Reado
   ctx.stack.push(key);
   const judging: OracleEvidence[] = [];
   for (const node of ctx.input.graph.evidence) {
-    if (node.unitKind !== unitKind || node.gate !== gate) continue;
+    if (node.unitKind !== unitKind || node.gate !== gate || (node.requiredForMedium !== undefined && !node.requiredForMedium.includes(ctx.input.medium ?? "picture"))) continue;
     for (const edge of node.inputs) {
       if (edge.edge === "binds") declareSelectorInto(ctx, edge.selector, params, false);
     }
@@ -456,6 +458,29 @@ function projectionEntries(ctx: Ctx, key: string, args: string | undefined, para
   if (pointers !== undefined) {
     const type = key.split("#")[0] ?? key;
     return input.artifacts.filter((artifact) => artifact.type === type).flatMap((artifact) => pointers.map((pointer) => ({ artifact: artifact.artifactId, pointer })));
+  }
+  if (key === "passage#previous" || key === "passage#takes") {
+    const argument = bindText(args ?? "", params);
+    const passages = input.artifacts.filter((artifact) => artifact.type === "passage");
+    let shots: string[] = [];
+    if (key === "passage#takes") {
+      const passage = passages.find((artifact) => artifact.artifactId === argument);
+      shots = arrayOf(field(passage?.content, "segments")).filter((item): item is string => typeof item === "string");
+    } else {
+      const shotId = argument.startsWith("shot-contract/") ? argument.slice("shot-contract/".length) : "";
+      for (const passage of passages) {
+        if (field(passage.content, "construction") !== "stitched") continue;
+        const segments = arrayOf(field(passage.content, "segments")).filter((item): item is string => typeof item === "string");
+        const index = segments.indexOf(shotId);
+        if (index > 0) shots.push(segments[index - 1]!);
+      }
+    }
+    return shots.flatMap((shotId) => {
+      const take = candidateOf(input, "take", shotId);
+      if (take === undefined) return [];
+      declareQualifiedInto(ctx, `${key}(${argument})@accepted`, `take/${shotId}`, "accepted", { shotId });
+      return [{ artifact: take, pointer: "/digest" }];
+    });
   }
   if (key === "cast#present" || key === "canon#refs") {
     const shotId = bindText(args ?? "", params);

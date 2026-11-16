@@ -3,6 +3,7 @@ import { describe, expect, test } from "bun:test";
 import { SHOT_CONTRACT_INHERITS, studioDigest, type StudioBindingState, type StudioQualifiedEntry, type StudioQualifier } from "../../src/hosted/studio/contract.ts";
 import { studioCandidate } from "../../src/hosted/studio/evaluation.ts";
 import { derivedShotContractInherits } from "./parity/oracle.ts";
+import { buildStudioBindingState } from "../../src/hosted/studio/binding-state.ts";
 import { studioArtifactInputDigest, studioGateBinding } from "../../src/hosted/studio/graph.ts";
 import { FILM_GATES, ORACLE_GRAPH, runParity, type ArtifactFn, type BindingFn, type DisagreementRow, type ParityRun } from "./parity/harness.ts";
 import { f1ParityFixture, planMutations } from "./parity/perturb.ts";
@@ -25,11 +26,24 @@ export const overReachBoardEnvelope: BindingFn = (state, unit, gate) => {
   const envelopeDigest = studioDigest(timebase?.envelope);
   return { ok: true, resolutions: result.resolutions, binding: { ...result.binding, inputDigest: studioDigest([result.binding.inputDigest, envelopeDigest]) } };
 };
+const BASELINE_VOICE = f1ParityFixture().artifacts.find((artifact) => artifact.type === "voice-direction");
 
-/** Under-reach: the animatic gate drops voice-direction from its input digest. */
+/** Under-reach: the animatic gate reads neither voice-direction nor its contribution through the production plan. */
 export const underReachAnimaticVoiceDirection: BindingFn = (state, unit, gate) => {
-  const result = studioGateBinding(state, unit, gate);
-  if (gate !== "animatic" || !result.ok) return result;
+  if (gate !== "animatic") return studioGateBinding(state, unit, gate);
+  if (BASELINE_VOICE === undefined) throw new Error("the parity fixture has no voice direction");
+  let input = state;
+  if (state.artifacts.get(BASELINE_VOICE.artifactId)?.digest !== BASELINE_VOICE.digest) {
+    const neutral = buildStudioBindingState({
+      productionId: state.productionId,
+      artifacts: [...state.artifacts.values()].map((artifact) => artifact.type === "voice-direction" ? BASELINE_VOICE : artifact),
+      policy: state.policy,
+      release: state.release,
+    });
+    input = neutral;
+  }
+  const result = studioGateBinding(input, unit, gate);
+  if (!result.ok) return result;
   const resolutions = result.resolutions.filter((resolution) => resolution.selector !== "voice-direction");
   const inputDigest = studioDigest(
     resolutions.map((resolution) => ({ selector: resolution.selector, entries: resolution.entries.map((entry) => ({ id: entry.id, digest: entry.digest })) })),
@@ -39,13 +53,13 @@ export const underReachAnimaticVoiceDirection: BindingFn = (state, unit, gate) =
 
 /** The non-human instruments a gate's evidence nodes name, read from the graph JSON: the test's own reading, not the engine's. */
 function instrumentsOf(unitKind: string, gate: string): string[] {
-  const names = ORACLE_GRAPH.evidence.filter((node) => node.unitKind === unitKind && node.gate === gate && node.authority !== "human").map((node) => node.instrument);
+  const names = ORACLE_GRAPH.evidence.filter((node) => (node.requiredForMedium === undefined || node.requiredForMedium.includes("picture")) && node.unitKind === unitKind && node.gate === gate && node.authority !== "human").map((node) => node.instrument);
   return [...new Set(names)].sort();
 }
 
 /** The media a gate judges for one instrument, read from the graph JSON. */
 function judgedMedia(unitKind: string, gate: string, instrument: string): Set<string> {
-  const nodes = ORACLE_GRAPH.evidence.filter((node) => node.unitKind === unitKind && node.gate === gate && node.instrument === instrument && node.authority !== "human");
+  const nodes = ORACLE_GRAPH.evidence.filter((node) => (node.requiredForMedium === undefined || node.requiredForMedium.includes("picture")) && node.unitKind === unitKind && node.gate === gate && node.instrument === instrument && node.authority !== "human");
   return new Set(nodes.flatMap((node) => node.media));
 }
 
@@ -117,7 +131,7 @@ describe("binding parity self-tests: the harness fails when the engine breaks", 
     expect(keyed(run.rows)).toEqual(keyed(expected));
   }, TIMEOUT_MS);
 
-  test("under-reach: the animatic gate drops voice-direction, and every voice-direction leaf is a row", () => {
+  test("under-reach: the animatic gate drops voice-direction directly and through the plan", () => {
     const fixture = f1ParityFixture();
     const run = runParity(fixture, underReachAnimaticVoiceDirection);
     const expected: DisagreementRow[] = planMutations(fixture, ["voice-direction"]).mutations.map((mutation) => ({

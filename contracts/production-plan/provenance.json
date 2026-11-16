@@ -1,0 +1,1 @@
+{"schemaVersion":1,"fixtures":{"valid-synthetic-audio.json":{"class":"synthetic","sources":[],"assumptions":["Synthetic audio production plan."],"dropped":[]},"invalid-unknown-plan.json":{"class":"synthetic","sources":[],"assumptions":["No supported plan has version seven."],"dropped":[],"rejects":{"layer":"schema","instancePath":"","keyword":"oneOf"}}}}
