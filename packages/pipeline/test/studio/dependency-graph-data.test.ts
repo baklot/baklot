@@ -16,6 +16,16 @@ describe("the embedded studio dependency graph", () => {
     expect(JSON.parse(readFileSync(GRAPH_FILE, "utf8"))).toEqual(STUDIO_DEPENDENCY_GRAPH);
   });
 
+  test("authoring checks bind the plan and every document they read", () => {
+    expect(STUDIO_DEPENDENCY_GRAPH.evidence.filter((node) => node.instrument === "authoring-checks")).toEqual([{
+      station: "shot-plan", unitKind: "intent", unit: "intent", gate: "plan", instrument: "authoring-checks",
+      authority: "instrument", media: ["document"], inputs: [
+        { selector: "production-plan", edge: "binds" }, { selector: "claims", edge: "binds" },
+        { selector: "references", edge: "binds" }, { selector: "script", edge: "binds" }, { selector: "deliverables", edge: "binds" },
+      ],
+    }]);
+  });
+
   test("scratch narration and temp score identify production media", () => {
     const narration = STUDIO_DEPENDENCY_GRAPH.artifactTypes["scratch-narration"];
     const score = STUDIO_DEPENDENCY_GRAPH.artifactTypes["temp-score"];

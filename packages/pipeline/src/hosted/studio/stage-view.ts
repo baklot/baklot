@@ -4,7 +4,7 @@ import { validateBrief, type Brief } from "../../../../core/src/studio/documents
 import { validateShotContract } from "../../../../core/src/studio/documents/shot-contract.ts";
 import type { StudioStageDefinition } from "../../../../core/src/studio/stage.ts";
 import { validateStudioPointer, validateStudioRevision, type StudioPointer, type StudioRevision } from "../../../../core/src/studio/revision.ts";
-import { STUDIO_INSTRUMENTS } from "./instruments/index.ts";
+import { STUDIO_INSTRUMENTS, studioCheckOnStage, studioInstrumentOnStage } from "./instruments/index.ts";
 import type { StageNoteAnchor } from "../../../../core/src/studio/stage-note.ts";
 import type { StageCall } from "../../../../core/src/studio/stage-call.ts";
 import { hostedArtifactProductionGrantPath, type ArtifactProductionGrant } from "../artifact-grants.ts";
@@ -818,7 +818,7 @@ async function evidenceOf(db: StateDatabase, address: StudioAddress, projection:
     if (unit === undefined || live === undefined || !sameBinding(evidence.binding, live)) continue;
     const nodes = STUDIO_DEPENDENCY_GRAPH.evidence.filter((node) => node.unitKind === unit.unit.kind
       && node.gate === evidence.gate && node.authority === evidence.authority && matches(unit.unit.id, node.unit));
-    if (!nodes.some((node) => selectedNode(stage.definition, node))
+    if (!nodes.some((node) => selectedNode(stage.definition, node) || (node.authority === "instrument" && studioInstrumentOnStage(stage.definition, node)))
       && !stage.definition.evidence.selectors.some((selector) => selector.gate === evidence.gate && selector.authority === evidence.authority)) continue;
     latest.set(`${evidence.unitId}\u0000${evidence.gate}\u0000${evidence.authority}`, evidence);
   }
@@ -857,14 +857,10 @@ async function evidenceOf(db: StateDatabase, address: StudioAddress, projection:
           || !Array.isArray(raw.reasons) || raw.reasons.some((reason) => typeof reason !== "string")) {
           throw new StateValueIntegrityError(`gate evidence ${evidence.evidenceId} has an invalid check`);
         }
-        const owners = possible.filter((node) => node.instrument === raw.instrument);
-        const selected = owners.some((node) => node.station === stage.definition.id)
-          || (owners.length === 0 && stage.definition.evidence.selectors.some((selector) => selector.authority === "instrument"
-            && selector.gate === evidence.gate && selector.instrument === raw.instrument));
-        if (!selected) continue;
+        if (!studioCheckOnStage(stage.definition, possible, evidence.gate, raw.instrument, raw.check)) continue;
         const instrument = STUDIO_INSTRUMENTS[raw.instrument] as { readonly name?: string; readonly labels?: Readonly<Record<string, string>> } | undefined;
         const code = raw.reasons.length === 0 ? null : reasonCode(raw.reasons[0] as string);
-        const value = raw.result === "pass" ? "Passed." : code !== null ? STAGE_REASON_LINES[code]
+        const value = typeof raw.value === "string" ? raw.value : raw.result === "pass" ? "Passed." : code !== null ? STAGE_REASON_LINES[code]
           : raw.result === "fail" ? "Did not pass." : "Could not run.";
         tools.push({
           lead: instrument?.labels?.[raw.check] ?? label(raw.check), value,
@@ -880,7 +876,7 @@ async function evidenceOf(db: StateDatabase, address: StudioAddress, projection:
         if (raw === null || typeof raw !== "object" || Array.isArray(raw) || typeof raw.instrument !== "string" || typeof raw.form !== "string") {
           throw new StateValueIntegrityError(`gate evidence ${evidence.evidenceId} has an invalid not-required entry`);
         }
-        if (!possible.some((node) => node.station === stage.definition.id && node.instrument === raw.instrument)) continue;
+        if (!possible.some((node) => node.instrument === raw.instrument && studioInstrumentOnStage(stage.definition, node))) continue;
         const instrument = STUDIO_INSTRUMENTS[raw.instrument] as { readonly name?: string } | undefined;
         const name = instrument?.name ?? label(raw.instrument);
         tools.push({
@@ -909,11 +905,23 @@ async function evidenceOf(db: StateDatabase, address: StudioAddress, projection:
   for (const unit of evaluation.units) {
     for (const node of STUDIO_DEPENDENCY_GRAPH.evidence) {
       if (node.authority !== "instrument" || node.unitKind !== unit.unit.kind || !matches(unit.unit.id, node.unit)
-        || !selectedNode(stage.definition, node) || latest.has(`${unit.unit.id}\u0000${node.gate}\u0000instrument`)) continue;
+        || !(selectedNode(stage.definition, node) || studioInstrumentOnStage(stage.definition, node)) || latest.has(`${unit.unit.id}\u0000${node.gate}\u0000instrument`)) continue;
       const binding = unit.bindings[node.gate];
       if (binding === undefined) continue;
       const instrument = STUDIO_INSTRUMENTS[node.instrument] as { readonly name?: string } | undefined;
       const label = instrument?.name ?? node.instrument.replace(/[-_]/g, " ").replace(/^./, (letter) => letter.toUpperCase());
+      if (node.station !== stage.definition.id && !selectedNode(stage.definition, node) && instrument !== undefined) {
+        for (const [check, stages] of Object.entries(STUDIO_INSTRUMENTS[node.instrument]?.stages ?? {})) {
+          if (!stages.includes(stage.definition.id)) continue;
+          tools.push({
+            lead: STUDIO_INSTRUMENTS[node.instrument]?.labels[check] ?? check, value: "Waiting to run.", tool: label, status: "pending",
+            detail: { command: null, input: (stage.binding?.artifacts ?? []).map((item) => `${item.artifactId} revision ${item.revision}`),
+              sha256: binding.inputDigest, values: null, ran: null, ranWhen: null, note: null,
+              record: { instrument: node.instrument, check, planRevision: null, notRequiredFor: null } },
+          });
+        }
+        continue;
+      }
       tools.push({
         lead: label, value: "Waiting to run.", tool: label, status: "pending",
         detail: {

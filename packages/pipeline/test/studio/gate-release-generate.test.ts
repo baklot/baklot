@@ -36,7 +36,8 @@ const BASE: StudioGateRelease = buildGateRelease(BASE_INPUT);
 const RELEASE_SCHEMA = "contracts/studio/gate-release.schema.json";
 const BOARD_SOURCE = "packages/pipeline/src/hosted/studio/instruments/board-index.ts";
 const BOARD_MANIFEST = "manifests/studio-controls/board-index.json";
-const IMPLEMENTED = ["board-index", "canon-guard", "plan-preflight", "plan-preflight-new-checks", "series-inheritance-digest"];
+const IMPLEMENTED = ["animatic-currency", "animatic-render-otio", "authoring-checks", "board-index", "canon-guard", "plan-preflight", "plan-preflight-new-checks", "series-inheritance-digest"];
+const UNARMED = ["animatic-currency", "animatic-render-otio"];
 const PRODUCTION = "b5-production";
 const OWNER: StudioPerson = { kind: "person", accountId: "b5-account" };
 const POLICY = studioStarterPolicy(PRODUCTION, OWNER, new Date(Date.UTC(2026, 10, 12, 9, 0, 0)).toISOString());
@@ -112,13 +113,16 @@ describe("the committed release value (B5, L54)", () => {
   expect(Object.keys(STUDIO_GATE_RELEASE.instruments).sort()).toEqual(expected);
  });
 
- test("plan-preflight, plan-preflight-new-checks, canon-guard, series-inheritance-digest and board-index carry implementation and document control digests", () => {
+ test("all eight instruments have implementation digests and the two animatic entries have no controls", () => {
   expect(Object.keys(STUDIO_INSTRUMENTS).sort()).toEqual([...IMPLEMENTED].sort());
   for (const id of IMPLEMENTED) {
    const entry = STUDIO_GATE_RELEASE.instruments[id];
    expect(entry?.implementationDigest).toMatch(DIGEST);
-   expect(entry?.controls.document).toMatch(DIGEST);
-   expect(Object.keys(entry?.controls ?? {})).toEqual(["document"]);
+   if (UNARMED.includes(id)) expect(entry?.controls).toEqual({});
+   else {
+    expect(entry?.controls.document).toMatch(DIGEST);
+    expect(Object.keys(entry?.controls ?? {})).toEqual(["document"]);
+   }
   }
  });
 
