@@ -2,6 +2,7 @@ import { STUDIO_AGENT_ROLES } from "../../../../core/src/studio/agent-roles.ts";
 import { statusReasonCodeSchema, type CreativeStation, type Principal, type StatusReasonCode, type WorkflowStatus } from "../../../../core/src/studio/common.ts";
 import { validateBrief, type Brief } from "../../../../core/src/studio/documents/brief.ts";
 import type { StudioStageDefinition } from "../../../../core/src/studio/stage.ts";
+import { validateStudioPointer, validateStudioRevision, type StudioPointer, type StudioRevision } from "../../../../core/src/studio/revision.ts";
 import { STUDIO_INSTRUMENTS } from "./instruments/index.ts";
 import type { StageNoteAnchor } from "../../../../core/src/studio/stage-note.ts";
 import type { StageCall } from "../../../../core/src/studio/stage-call.ts";
@@ -12,7 +13,7 @@ import { hostedActionPath, type Action, type StateDatabase } from "../production
 import { canonicalStateJson, StateValueIntegrityError } from "../state-values.ts";
 import type { WorkflowBinding, WorkflowEvidence } from "../workflow-graph.ts";
 import { readStudioArtifact, type StudioArtifactRead } from "./artifact-store.ts";
-import { studioDigest, studioSubjectKey, type StudioPerson, type StudioRuntime } from "./contract.ts";
+import { studioArtifactPointerPath, studioArtifactRevisionPath, studioDigest, studioSubjectKey, type StudioArtifactSnapshot, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { unitViewOf, type StudioProductionView } from "./controller.ts";
 import { STUDIO_DEPENDENCY_GRAPH, type StudioEvidenceNode } from "./dependency-graph.ts";
@@ -220,8 +221,10 @@ interface StageProjection {
   readonly definition: StudioStageDefinition;
   readonly notApplicable: NotApplicable | null;
   readonly binding: StudioStageBinding | null;
+  readonly artifacts: readonly StudioArtifactRead[] | null;
   readonly source: StudioStageSourceFence | null;
   readonly callsHead: StudioStageCallsHead | null;
+  readonly watchCallsHead: boolean;
   readonly calls: readonly StageCall[];
   readonly notesHead: StudioStageNotesHead | null;
   readonly notes: readonly StudioNoteState[];
@@ -236,6 +239,7 @@ interface StudioProjection {
   readonly registry: StudioStageRegistry;
   readonly source: StudioStageBindingSource;
   readonly production: StudioProductionView;
+  readonly spend: StudioSpendView | null;
   readonly title: string;
   readonly brief: Brief | null;
   readonly stages: ReadonlyMap<StageId, StageProjection>;
@@ -393,64 +397,79 @@ async function recordedDecision(db: StateDatabase, person: StudioPerson, reads: 
   };
 }
 
+
 async function projectOnce(rt: StudioRuntime, address: StudioAddress, person: StudioPerson, options: StudioStageViewOptions,
-  selected: StageId | null): Promise<StudioProjection> {
+  selected: StageId | null, includeSpend: boolean): Promise<StudioProjection> {
   const { db } = rt;
   const registry = loadStudioStageRegistry();
-  const source = await loadStageBindingSource(db, address, options.reads.release);
-  const [production, title] = await Promise.all([source.productionView(), readStudioTitle(db, address)]);
+  const [source, title, notesHead, spend] = await Promise.all([
+    loadStageBindingSource(db, address, options.reads.release),
+    readStudioTitle(db, address),
+    selected === null ? Promise.resolve(null) : readStageNotesHead(db, address, selected),
+    includeSpend ? spendOf(db, address, selected ?? undefined) : Promise.resolve(null),
+  ]);
+  const production = await source.productionView();
   if (title === null) throw new StateValueIntegrityError("studio production has no title record");
   const brief = briefOf(production);
-  const heads = await Promise.all(registry.inPhaseOrder.map((stage) => readStageCallsHead(db, address, stage.id)));
-  const notesHead = selected === null ? null : await readStageNotesHead(db, address, selected);
-  const projections = await Promise.all(registry.inPhaseOrder.map(async (base, index): Promise<StageProjection> => {
+  const projections = await Promise.all(registry.inPhaseOrder.map(async (base): Promise<StageProjection> => {
     const definition = definitionOf(base, brief, registry);
     const notApplicable = notApplicableOf(definition, brief, registry);
-    const callsHead = heads[index] ?? null;
-    const [calls, binding] = await Promise.all([
-      callsHead === null ? Promise.resolve([]) : readStageCalls(db, address, definition.id, callsHead),
-      stageBindingFrom(db, address, source, definition),
-    ]);
     const module = STUDIO_STAGE_MODULES[definition.id];
-    const decisionView = definition.decision !== null && module.decision !== undefined
-      && (selected === definition.id || definition.decision.applies === "when_open")
-      ? await module.decision.view(rt, address, person, options.reads) : null;
+    const [binding, decisionView] = await Promise.all([
+      stageBindingFrom(db, address, source, definition),
+      definition.decision !== null && module.decision !== undefined
+        && (selected === definition.id || definition.decision.applies === "when_open")
+        ? module.decision.view(rt, address, person, options.reads) : Promise.resolve(null),
+    ]);
     const decisionStage = definition.decision !== null
       && (definition.decision.applies === "always" || (module.decision !== undefined && decisionView?.ready === true));
-    const current = decisionStage
-      ? definition.decision?.applies === "when_open" ? decisionView?.current ?? null : await recordedDecision(db, person, options.reads, production, definition)
-      : stageCallState(calls, binding.digest);
-    const records = selected === definition.id ? await readStageNotes(db, address, definition.id, notesHead) : [];
-    const sends = selected === definition.id ? await readStageNoteSends(db, address, definition.id, calls) : [];
+    const engine = stageEngine(definition, production);
+    const engineBlocksCall = engine !== null && ["failed", "held", "stale", "running", "waiting_provider", "waiting_agent", "cancelled"].includes(engine.status);
+    // A call on an empty binding cannot be recorded. Other stages need calls only when they can affect their status.
+    const watchCallsHead = selected === definition.id || (notApplicable === null && !engineBlocksCall && !decisionStage
+      && (binding.artifacts.length > 0 || binding.evidence.length > 0));
+    const [callsHead, decisionCurrent, records, artifacts] = await Promise.all([
+      watchCallsHead ? readStageCallsHead(db, address, definition.id) : Promise.resolve(null),
+      decisionStage && (selected === definition.id || (notApplicable === null && !engineBlocksCall))
+        ? definition.decision?.applies === "when_open" ? Promise.resolve(decisionView?.current ?? null)
+          : recordedDecision(db, person, options.reads, production, definition)
+        : Promise.resolve(null),
+      selected === definition.id && notesHead !== null ? readStageNotes(db, address, definition.id, notesHead) : Promise.resolve([]),
+      selected === definition.id && includeSpend ? boundArtifacts(db, address, binding, source.snapshots) : Promise.resolve(null),
+    ]);
+    const calls = callsHead === null ? [] : await readStageCalls(db, address, definition.id, callsHead);
+    const current = decisionStage ? decisionCurrent : stageCallState(calls, binding.digest);
+    const sends = records.length > 0 ? await readStageNoteSends(db, address, definition.id, calls) : [];
     const notes = noteStates(records, sends);
     const version = definition.artifacts.primary === null ? null
       : binding.artifacts.find((item) => item.artifactId === definition.artifacts.primary)?.revision ?? null;
-    const engine = stageEngine(definition, production);
     const status = studioStageStatusOf(definition, notApplicable, engine, current, binding, version, production, person, options.reads.agentGrants, options.timeZone);
     return {
-      definition, notApplicable, binding, source: source.source, callsHead, calls,
+      definition, notApplicable, binding, artifacts, source: source.source, callsHead, watchCallsHead, calls,
       notesHead: selected === definition.id ? notesHead : null, notes, decisionStage, decisionView, current, engine, version, status
     };
   }));
-  return { registry, source, production, title, brief, stages: new Map(projections.map((item) => [item.definition.id, item])) };
+  return { registry, source, production, spend, title, brief, stages: new Map(projections.map((item) => [item.definition.id, item])) };
 }
 
 async function withProjection<T>(rt: StudioRuntime, address: StudioAddress, person: StudioPerson, options: StudioStageViewOptions,
-  selected: StageId | null, build: (projection: StudioProjection) => Promise<T>): Promise<T> {
+  selected: StageId | null, includeSpend: boolean, build: (projection: StudioProjection) => Promise<T>): Promise<T> {
   assertPerson(address, person);
   let timeZone = options.timeZone || "UTC";
   try { new Intl.DateTimeFormat("en-GB", { timeZone }); } catch { timeZone = "UTC"; }
   const normalizedOptions = { ...options, timeZone };
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
-      const projection = await projectOnce(rt, address, person, normalizedOptions, selected);
+      const projection = await projectOnce(rt, address, person, normalizedOptions, selected, includeSpend);
       const result = await build(projection);
+      const watched = projection.registry.inPhaseOrder.map((stage) => projection.stages.get(stage.id)!)
+        .filter((stage) => stage.watchCallsHead);
       const [heads, notes] = await Promise.all([
-        Promise.all(projection.registry.inPhaseOrder.map((stage) => readStageCallsHead(rt.db, address, stage.id))),
+        Promise.all(watched.map((stage) => readStageCallsHead(rt.db, address, stage.definition.id))),
         selected === null ? Promise.resolve(null) : readStageNotesHead(rt.db, address, selected),
       ]);
       await assertStageBindingSourceCurrent(rt.db, address, projection.source);
-      if (studioDigest(heads) !== studioDigest(projection.registry.inPhaseOrder.map((stage) => projection.stages.get(stage.id)!.callsHead))
+      if (studioDigest(heads) !== studioDigest(watched.map((stage) => stage.callsHead))
         || (selected !== null && studioDigest(notes) !== studioDigest(projection.stages.get(selected)!.notesHead))) {
         throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
       }
@@ -519,8 +538,10 @@ function frameOf(projection: StudioProjection, address: StudioAddress, spend: St
 
 export async function readStudioProductionFrame(rt: StudioRuntime, address: StudioAddress, person: StudioPerson,
   options: StudioStageViewOptions): Promise<StudioProductionFrameView> {
-  return withProjection(rt, address, person, options, null, async (projection) =>
-    frameOf(projection, address, await spendOf(rt.db, address)));
+  return withProjection(rt, address, person, options, null, true, async (projection) => {
+    if (projection.spend === null) throw new StateValueIntegrityError("production spending was not read");
+    return frameOf(projection, address, projection.spend);
+  });
 }
 
 export async function readStudioHomeView(rt: StudioRuntime, accountId: string, person: StudioPerson,
@@ -529,8 +550,9 @@ export async function readStudioHomeView(rt: StudioRuntime, accountId: string, p
   const index = await readStudioIndexNewestFirst(rt.db, accountId);
   const items = await Promise.all(index.map(async ({ productionId }) => {
     const address = { accountId, productionId };
-    return withProjection(rt, address, person, options, null, async (projection) => {
-      const spend = await spendOf(rt.db, address);
+    return withProjection(rt, address, person, options, null, true, async (projection) => {
+      if (projection.spend === null) throw new StateValueIntegrityError("production spending was not read");
+      const spend = projection.spend;
       const frame = frameOf(projection, address, spend);
       return {
         productionId, title: frame.title, form: projection.brief?.form ?? null, scope: frame.scope,
@@ -561,7 +583,7 @@ function requireStage(projection: StudioProjection, id: StageId): StageProjectio
 export async function readStudioStageCallView(rt: StudioRuntime, address: StudioAddress, person: StudioPerson,
   stageId: StageId, options: StudioStageViewOptions): Promise<StudioStageCallView> {
   if (loadStudioStageRegistry().byId[stageId] === undefined) throw new StudioViewRefused("not_found", "stage not found");
-  return withProjection(rt, address, person, options, stageId, async (projection) => currentCallView(requireStage(projection, stageId)));
+  return withProjection(rt, address, person, options, stageId, false, async (projection) => currentCallView(requireStage(projection, stageId)));
 }
 
 async function principalName(db: StateDatabase, person: StudioPerson, principal: Principal,
@@ -575,13 +597,35 @@ async function principalName(db: StateDatabase, person: StudioPerson, principal:
   return principal.component;
 }
 
-async function boundArtifacts(db: StateDatabase, address: StudioAddress, binding: StudioStageBinding): Promise<StudioArtifactRead[]> {
+async function boundArtifacts(db: StateDatabase, address: StudioAddress, binding: StudioStageBinding,
+  snapshots: readonly StudioArtifactSnapshot[]): Promise<StudioArtifactRead[]> {
   return Promise.all(binding.artifacts.map(async (ref) => {
-    const item = await readStudioArtifact(db, { ...address, artifactId: ref.artifactId, revision: ref.revision });
-    if (item === null || item.revision.digest !== ref.digest || item.pointer.revision !== ref.revision) {
-      throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
+    const snapshot = snapshots.find((item) => item.artifactId === ref.artifactId && item.revision === ref.revision && item.digest === ref.digest);
+    if (snapshot === undefined) throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
+    const [pointerResult, recordResult] = await Promise.allSettled([
+      db.get<StudioPointer>(studioArtifactPointerPath(address.accountId, address.productionId, ref.artifactId)),
+      db.get<StudioRevision>(studioArtifactRevisionPath(address.accountId, address.productionId, ref.artifactId, ref.revision)),
+    ]);
+    if (pointerResult.status === "rejected") throw pointerResult.reason;
+    const pointer = pointerResult.value;
+    if (pointer === null) throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
+    if (!validateStudioPointer(pointer).valid) throw new StateValueIntegrityError("invalid artifact pointer");
+    if (ref.revision > pointer.revision) throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
+    if (recordResult.status === "rejected") throw recordResult.reason;
+    const revision = recordResult.value;
+    if (revision === null) throw new StateValueIntegrityError("artifact revision record missing");
+    if (!validateStudioRevision(revision).valid || revision.artifactId !== ref.artifactId || revision.revision !== ref.revision
+      || (ref.revision === pointer.revision && revision.digest !== pointer.digest)) {
+      throw new StateValueIntegrityError("artifact revision record does not match its pointer");
     }
-    return item;
+    if (revision.digest !== ref.digest || pointer.revision !== ref.revision || revision.type !== snapshot.type) {
+      const item = await readStudioArtifact(db, { ...address, artifactId: ref.artifactId, revision: ref.revision });
+      if (item === null || item.revision.digest !== ref.digest || item.pointer.revision !== ref.revision) {
+        throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
+      }
+      return item;
+    }
+    return { pointer, revision, content: snapshot.content };
   }));
 }
 
@@ -609,15 +653,20 @@ async function madeByOf(db: StateDatabase, person: StudioPerson, stage: StudioSt
 }
 
 async function noteViews(db: StateDatabase, person: StudioPerson, reads: StudioReads, notes: readonly StudioNoteState[]): Promise<StudioStageNote[]> {
-  return Promise.all(notes.map(async ({ note, answer, state }) => ({
-    id: note.id, author: await principalName(db, person, note.author, reads.agentGrants), createdAt: note.createdAt,
-    body: note.body, madeOn: note.madeOn.version, anchor: note.anchor, state,
-    answer: answer === null ? null : {
-      author: await principalName(db, person, answer.author, reads.agentGrants),
-      body: answer.body, createdAt: answer.createdAt, version: answer.version
-    },
-    mayWithdraw: note.author.accountId === person.accountId && (state === "open" || state === "sent"),
-  })));
+  return Promise.all(notes.map(async ({ note, answer, state }) => {
+    const [author, answerAuthor] = await Promise.all([
+      principalName(db, person, note.author, reads.agentGrants),
+      answer === null ? Promise.resolve(null) : principalName(db, person, answer.author, reads.agentGrants),
+    ]);
+    return {
+      id: note.id, author, createdAt: note.createdAt, body: note.body, madeOn: note.madeOn.version,
+      anchor: note.anchor, state,
+      answer: answer === null || answerAuthor === null ? null : {
+        author: answerAuthor, body: answer.body, createdAt: answer.createdAt, version: answer.version
+      },
+      mayWithdraw: note.author.accountId === person.accountId && (state === "open" || state === "sent"),
+    };
+  }));
 }
 
 async function changeOf(rt: StudioRuntime, address: StudioAddress, stage: StageProjection): Promise<StudioStageChange | null> {
@@ -724,8 +773,10 @@ async function evidenceOf(db: StateDatabase, address: StudioAddress, projection:
   }
   const tools: StudioStageMeasurement[] = [];
   const agents: StudioStageRead[] = [];
-  for (const evidence of latest.values()) {
-    const action = await db.get<Action>(hostedActionPath(address.accountId, evidence.evidenceId));
+  const outcomes = await Promise.all([...latest.values()].map(async (evidence) => ({
+    evidence, action: await db.get<Action>(hostedActionPath(address.accountId, evidence.evidenceId)),
+  })));
+  for (const { evidence, action } of outcomes) {
     if (action === null || action.productionId !== address.productionId || action.result === null
       || typeof action.result !== "object" || Array.isArray(action.result)) {
       throw new StateValueIntegrityError(`gate evidence ${evidence.evidenceId} has no action outcome`);
@@ -835,7 +886,8 @@ async function versionsOf(db: StateDatabase, address: StudioAddress, person: Stu
   primary: StudioArtifactRead | null): Promise<StudioStageVersion[]> {
   if (primary === null) return [];
   const revisions = await Promise.all(Array.from({ length: primary.revision.revision }, (_, index) =>
-    readStudioArtifact(db, { ...address, artifactId: primary.revision.artifactId, revision: primary.revision.revision - index })));
+    index === 0 ? Promise.resolve(primary)
+      : readStudioArtifact(db, { ...address, artifactId: primary.revision.artifactId, revision: primary.revision.revision - index })));
   return Promise.all(revisions.map(async (item) => {
     if (item === null) throw new StateValueIntegrityError("a stage revision is missing");
     return {
@@ -871,20 +923,23 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
   options: StudioStageViewOptions, projection: StudioProjection): Promise<StudioStageView> {
   const selected = requireStage(projection, stageId);
   if (selected.binding === null) throw new StateValueIntegrityError("the selected stage has no binding");
-  const artifacts = await boundArtifacts(rt.db, address, selected.binding);
+  if (selected.artifacts === null) throw new StateValueIntegrityError("stage artifacts were not read");
+  const artifacts = selected.artifacts;
   const primary = artifacts.find((item) => item.revision.artifactId === selected.definition.artifacts.primary) ?? null;
-  const [madeBy, notes, change, evidence, files, versions, ledger, spend] = await Promise.all([
-    madeByOf(rt.db, person, selected.definition, artifacts, options.reads),
+  if (projection.spend === null) throw new StateValueIntegrityError("stage spending was not read");
+  const madeBy = madeByOf(rt.db, person, selected.definition, artifacts, options.reads);
+  const made = selected.notApplicable !== null
+    ? Promise.resolve({ kind: "not_applicable" as const, text: selected.notApplicable.text })
+    : madeBy.then((maker) => STUDIO_STAGE_MODULES[stageId].made({
+      rt, address, person, reads: options.reads,
+      definition: selected.definition, artifacts, primary, madeBy: maker,
+    }));
+  const [notes, change, evidence, files, versions, ledger, madeResult] = await Promise.all([
     noteViews(rt.db, person, options.reads, selected.notes), changeOf(rt, address, selected),
     evidenceOf(rt.db, address, projection, selected, options.reads), filesOf(rt.db, address, artifacts),
-    versionsOf(rt.db, address, person, options.reads, primary), readStudioLedger(rt.db, address),
-    spendOf(rt.db, address, stageId),
+    versionsOf(rt.db, address, person, options.reads, primary), readStudioLedger(rt.db, address), made, madeBy,
   ]);
-  const made = selected.notApplicable !== null ? { kind: "not_applicable" as const, text: selected.notApplicable.text }
-    : await STUDIO_STAGE_MODULES[stageId].made({
-      rt, address, person, reads: options.reads,
-      definition: selected.definition, artifacts, primary, madeBy
-    });
+  const spend = projection.spend;
   let call = callOf(projection, selected, options);
   if (call.kind === "waiting" && call.line === "" && selected.status.word === "Not started") {
     const availability = await makerAvailability(rt, address, selected.definition);
@@ -920,7 +975,7 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
       id: stageId, label: selected.definition.label, phase: { id: phase.id, name: phase.name, number: String(phaseIndex + 1).padStart(2, "0") },
       craft: selected.definition.craft, purpose: selected.definition.purpose, question: selected.definition.question, kind: selected.definition.kind
     },
-    status, version: selected.version, call, made, change, notes, tools: evidence.tools, agents: evidence.agents,
+    status, version: selected.version, call, made: madeResult, change, notes, tools: evidence.tools, agents: evidence.agents,
     empty: { tools: selected.definition.empty.tools ?? "No tool measures this stage.", agents: selected.definition.empty.agents ?? "No agent has read this stage." },
     versions, inputs, feeds, spend, cost, costEmpty, costNote, files, detailsNote: selected.definition.detailsNote ?? [],
     next: nextId === undefined ? null : link(projection, nextId), viewDigest: callView.viewDigest,
@@ -931,5 +986,5 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
 export async function readStudioStageView(rt: StudioRuntime, address: StudioAddress, person: StudioPerson,
   stageId: StageId, options: StudioStageViewOptions): Promise<StudioStageView> {
   if (loadStudioStageRegistry().byId[stageId] === undefined) throw new StudioViewRefused("not_found", "stage not found");
-  return withProjection(rt, address, person, options, stageId, (projection) => viewOnce(rt, address, person, stageId, options, projection));
+  return withProjection(rt, address, person, options, stageId, true, (projection) => viewOnce(rt, address, person, stageId, options, projection));
 }
