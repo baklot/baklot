@@ -1,7 +1,7 @@
 import { api, type StudioNoteAnchor, type StudioStageNote, type StudioStageView } from "../api.ts";
 import { h } from "../dom.ts";
+import { NOTE_REQUIRED, stageRefusal } from "../refusals.ts";
 import type { StageScreenActions } from "../screens/stage.ts";
-import { NOTE_REQUIRED, stageRefusal } from "./head.ts";
 
 /** The composer's state, kept by the stage page across a redraw of the notes. */
 export interface ComposerState {

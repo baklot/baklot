@@ -4,9 +4,6 @@ import { NOTE_REQUIRED, stageRefusal } from "../refusals.ts";
 import type { StageScreenActions } from "../screens/stage.ts";
 import { signWithPasskey } from "../webauthn.ts";
 
-/** The refusal words live in `refusals.ts`; the notes take them from here with the rest of the call region. */
-export { NOTE_REQUIRED, stageRefusal };
-
 /**
  * A line the server sent, drawn as text with exactly the words of each link's `text` made an anchor to its `path`. The
  * server guarantees each `text` occurs once in its line; the client matches no other words.
