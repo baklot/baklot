@@ -49,6 +49,10 @@ export async function startStudioCloudRunJob(config: StudioCloudRunJobConfig, jo
   } catch {
     throw new Error("Cloud Run job request failed");
   }
-  await response.body?.cancel();
+  try {
+    await response.body?.cancel();
+  } catch {
+    // The response status already determines whether the job request was accepted.
+  }
   if (!response.ok) throw new Error(`Cloud Run job refused (${response.status})`);
 }
