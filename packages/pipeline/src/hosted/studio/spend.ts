@@ -1,7 +1,7 @@
 import { OPERATION_CLASSES, type OperationClass } from "../../../../core/src/operation-classes.ts";
 import { categoryOfClass, PROVIDER_CATEGORIES, PROVIDER_RECORDS, type StudioCategoryId } from "../../../../core/src/provider-records.ts";
 import { accountBudgetPath, stationBudgetPath, type Budget } from "../budget-state.ts";
-import { StateConflict, type StateDatabase } from "../production-state.ts";
+import { hostedProductionPath, StateConflict, type Production, type StateDatabase } from "../production-state.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { STUDIO_CHECKS_PRODUCTION_ID, STUDIO_LIBRARY_PRODUCTION_ID } from "./library.ts";
 import { readStudioLedger, type LedgerReadout, type LedgerRow } from "./provider-views.ts";
@@ -80,18 +80,21 @@ function nonzero(value: Figures): boolean {
 /** Compare the actual displayed decimal values, not the underlying unrounded micro-dollars. */
 function roundingNote(rows: readonly StudioSpendAmounts[], headline: Figures): string | null {
  if (rows.length <= 1) return null;
- if (rows.some((row) => row.spent === "under $0.0001" || row.reserved === "under $0.0001")) return ROUNDING_NOTE;
  const displayedMicros = (text: string): bigint => {
   const match = /^\$(\d+)\.(\d{2}|\d{4})$/.exec(text);
   if (match === null) throw new StateConflict("invalid formatted money");
   return BigInt(match[1]!) * 1_000_000n + BigInt(match[2]!.padEnd(6, "0"));
  };
  const differs = (column: "spent" | "reserved", total: string): boolean => {
+  const values = rows.map((row) => row[column]);
+  if (values.includes("under $0.0001")) {
+   const nonzero = values.filter((value) => value !== "$0.00");
+   return !(nonzero.length === 1 && nonzero[0] === "under $0.0001" && total === "under $0.0001");
+  }
   const expected = displayedMicros(total);
   let actual = 0n;
-  for (const row of rows) {
-   const value = displayedMicros(row[column]);
-   actual += value;
+  for (const value of values) {
+   actual += displayedMicros(value);
   }
   return actual !== expected;
  };
@@ -225,8 +228,13 @@ export async function studioSpendPage(db: StateDatabase, address: StudioAddress)
 
 /** Production totals exclude shared and checks addresses, which have separate budgets. */
 export function studioSpendTotals(db: StateDatabase, accountId: string, input: { readonly productionIds: readonly string[] }): Promise<StudioSpendTotals> {
- const ids = [...new Set(input.productionIds)].filter((id) => id !== STUDIO_LIBRARY_PRODUCTION_ID && id !== STUDIO_CHECKS_PRODUCTION_ID);
+ const requestedIds = [...new Set(input.productionIds)];
  return withStudioSpendRead(db, async (snapshot) => {
+  const records = await Promise.all(requestedIds.map((id) => snapshot.get<Production>(hostedProductionPath(accountId, id))));
+  if (records.some((record, index) => record === null || record.id !== requestedIds[index])) {
+   throw new StateConflict("studio production not found");
+  }
+  const ids = requestedIds.filter((id) => id !== STUDIO_LIBRARY_PRODUCTION_ID && id !== STUDIO_CHECKS_PRODUCTION_ID);
   const results: { productionId: string; headline: StudioSpendView; ledger: LedgerReadout }[] = await Promise.all(ids.map(async (productionId) => {
    const address = { accountId, productionId };
    const [headline, ledger] = await Promise.all([readStudioProductionSpend(snapshot, address), readStudioLedger(snapshot, address)]);

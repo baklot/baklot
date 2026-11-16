@@ -4,7 +4,7 @@ import { accountBudgetPath, BudgetRepository, productionBudgetPath, reservationP
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { appendOperationLedgerEntry, operationLedgerHeadPath, operationLedgerPagePath, type OperationLedgerEntry } from "../../src/hosted/operation-ledger.ts";
 import { emptyActionOperationIndex, hostedActionOperationIndexPath, hostedOperationPath, operationTransportDigest, OperationRepository, type ProviderOperation } from "../../src/hosted/operation-state.ts";
-import { hostedActionPath, ProductionRepository, type Action, type Json, type Lease, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
+import { hostedActionPath, hostedProductionPath, ProductionRepository, type Action, type Json, type Lease, type Production, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
 import { formatStudioActivityRuns, studioActivity } from "../../src/hosted/studio/activity.ts";
 import { STUDIO_ADMISSION, STUDIO_GENERATE_ACTION_FORMAT, STUDIO_STATE_FORMAT } from "../../src/hosted/studio/kind.ts";
 import { readStudioLedger } from "../../src/hosted/studio/provider-views.ts";
@@ -35,8 +35,13 @@ async function seedBudget(db: StateDatabase, productionId = ADDRESS.productionId
  await db.transaction(async (tx) => {
   const account = await tx.get<Budget>(accountBudgetPath(accountId));
   const production = await tx.get<Budget>(productionBudgetPath(accountId, productionId));
+  const record = await tx.get<Production>(hostedProductionPath(accountId, productionId));
   if (account === null) tx.create(accountBudgetPath(accountId), EMPTY);
   if (production === null) tx.create(productionBudgetPath(accountId, productionId), EMPTY);
+  if (record === null) tx.create(hostedProductionPath(accountId, productionId), {
+   id: productionId, revision: 0, status: "active", updatedAtMs: NOW,
+   state: { hostedAdmission: STUDIO_ADMISSION, stateFormat: STUDIO_STATE_FORMAT, policyVersion: 1, engine: null },
+  } satisfies Production);
  });
 }
 
@@ -256,6 +261,23 @@ describe("lasting spend and activity views", () => {
   await expect(studioActivity(db, { ...ADDRESS, productionId: "studio-checks" })).rejects.toThrow("production address");
  });
 
+ test("multi-production spend refuses missing, foreign and orphaned production ids", async () => {
+  const db = new MemoryStateDatabase();
+  await seedBudget(db);
+  await addRun(db, { id: "owned", basis: "actual", amount: 1_000_000 });
+  await seedBudget(db, "foreign-film", "other-account");
+  await addRun(db, { id: "foreign-run", productionId: "foreign-film", accountId: "other-account", basis: "actual", amount: 900_000 });
+  await db.transaction(async (tx) => {
+   tx.create(productionBudgetPath(ACCOUNT, "orphan-film"), { ...EMPTY, spentMicros: 400_000 });
+  });
+  for (const ids of [["film-a", "foreign-film"], ["foreign-film"], ["orphan-film"], ["missing-film"]]) {
+   await expect(studioSpendTotals(db, ACCOUNT, { productionIds: ids })).rejects.toThrow("studio production not found");
+  }
+  const owned = await studioSpendTotals(db, ACCOUNT, { productionIds: ["film-a", "film-a"] });
+  expect(owned.line).toBe("$1.00 spent across 1 production");
+  expect(owned.productions.map((item) => item.productionId)).toEqual(["film-a"]);
+ });
+
  test("activity prints every accounting basis and newest day first", async () => {
   const db = new MemoryStateDatabase();
   await fixture(db);
@@ -334,6 +356,23 @@ describe("lasting spend and activity views", () => {
   expect(page.byStageRoundingNote).toBeNull();
   expect(page.byCategoryRoundingNote).toBeNull();
   expect((await studioSpendTotals(db, ACCOUNT, { productionIds: [ADDRESS.productionId] })).byCategoryRoundingNote).toBeNull();
+ });
+
+ test("an under-minimum amount and zeros reconcile independently of another column", async () => {
+  const db = new MemoryStateDatabase();
+  await seedBudget(db);
+  await addRun(db, { id: "under-spent", basis: "actual", amount: 50 });
+  await addRun(db, { id: "reserved-in-another-stage", basis: "pending", amount: 10_000, stage: "takes", operationClass: "shot-video" });
+  const page = await studioSpendPage(db, ADDRESS);
+  expect(page.byStage.map((row) => [row.spent, row.reserved])).toEqual([["under $0.0001", "$0.00"], ["$0.00", "$0.01"]]);
+  expect([page.amounts.spent, page.amounts.reserved]).toEqual(["under $0.0001", "$0.01"]);
+  expect(page.byStageRoundingNote).toBeNull();
+  expect(page.byCategoryRoundingNote).toBeNull();
+  expect((await studioSpendTotals(db, ACCOUNT, { productionIds: [ADDRESS.productionId] })).byCategoryRoundingNote).toBeNull();
+  await addRun(db, { id: "another-spent", basis: "actual", amount: 100, stage: "takes", operationClass: "shot-video" });
+  const withAnotherSpent = await studioSpendPage(db, ADDRESS);
+  expect(withAnotherSpent.byStageRoundingNote).toBe("Rows are rounded to four decimal places and may not add up to the total exactly.");
+  expect(withAnotherSpent.byCategoryRoundingNote).toBe("Rows are rounded to four decimal places and may not add up to the total exactly.");
  });
 
  test("an unaddable under-minimum value needs a note only with multiple rows", async () => {
