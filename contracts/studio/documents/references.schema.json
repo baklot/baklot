@@ -5,9 +5,10 @@
   "description": "The source ledger: every source the production may cite, what the source supports and the use it permits (station 03 section 10; 02 section 3.4). It reuses the essay-film source ledger shape and enums (packages/cli/src/essay-film/schema.ts, parseSourceEntry and SourceClassification, SourceAccess). Licence evidence is not held here; it is a rights ledger entry.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["schemaVersion", "seriesId", "entries"],
+  "required": ["schemaVersion", "entries"],
   "properties": {
     "schemaVersion": { "const": 1 },
+    "scope": { "enum": ["production", "series", "campaign"], "description": "An absent scope is the production scope of a record written before scopes were introduced." },
     "seriesId": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" },
     "entries": {
       "type": "array",

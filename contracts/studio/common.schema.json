@@ -262,7 +262,10 @@
         "titles",
         "captions",
         "master-spec",
-        "delivery-manifest"
+        "delivery-manifest",
+        "brand",
+        "product",
+        "ident"
       ],
       "x-finding": {
         "ref": "docs/plans/studio-application/stations (station 09, open item O2)",
@@ -608,7 +611,8 @@
         "upstream_not_passed",
         "decision_required",
         "binding_moved",
-        "gate_failed"
+        "gate_failed",
+        "rights_withdrawn"
       ]
     },
     "refusalCode": {
@@ -628,7 +632,8 @@
         "read_only",
         "too_large",
         "expired",
-        "unsupported"
+        "unsupported",
+        "inherited"
       ]
     },
     "changeOrigin": {

@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "scope": "client",
+  "marks": [],
+  "palette": [
+    {
+      "name": "Ink",
+      "hex": "#202020",
+      "use": "Mark background"
+    }
+  ],
+  "type": [],
+  "rules": []
+}

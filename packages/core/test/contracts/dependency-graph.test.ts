@@ -540,6 +540,9 @@ describe("the committed graph and its contract checks", () => {
       ["captions", "captions", "P", "production", "studio/documents/captions"],
       ["master-spec", "master-spec/{deliverable}", "P", "production", "studio/documents/master-spec"],
       ["delivery-manifest", "delivery-manifest", "D", "production", "studio/documents/delivery-manifest"],
+      ["brand", "brand", "C", "client", "studio/documents/brand"],
+      ["product", "product/{productId}", "C", "client,campaign,production", "studio/documents/product"],
+      ["ident", "ident/{identId}", "C", "client,campaign", "studio/documents/ident"],
     ];
     const types = loadGraph().artifactTypes;
     for (const [type, ids, cls, scopes, schema] of spec) {

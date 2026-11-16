@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "fixtures": {
+    "valid-end-card.json": {
+      "class": "synthetic",
+      "sources": [],
+      "assumptions": [
+        "Synthetic end-card ident."
+      ],
+      "dropped": []
+    },
+    "invalid-composition.json": {
+      "class": "synthetic",
+      "sources": [],
+      "assumptions": [
+        "Only the title-ident composition is supported."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "schema",
+        "instancePath": "/compositionId",
+        "keyword": "const"
+      }
+    }
+  }
+}
