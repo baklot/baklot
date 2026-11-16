@@ -590,7 +590,7 @@ function currentCallView(stage: StageProjection): StudioStageCallView {
   return {
     stageId: stage.definition.id, decisionStage: stage.decisionStage,
     waiting: stage.status.stamp === "waiting_human", version: stage.version, binding: stage.binding,
-    viewDigest: stageViewDigest({ binding: stage.binding, status: stage.status, notes: stage.notes, current: stage.current }),
+    viewDigest: stageViewDigest({ binding: stage.binding, status: stage.status, notes: stage.notes, current: stage.current, decisionViewDigest: stage.decisionView?.viewDigest ?? null }),
     fence: stageCallFence(stage.binding, stage.callsHead, stage.notesHead, stage.source),
   };
 }

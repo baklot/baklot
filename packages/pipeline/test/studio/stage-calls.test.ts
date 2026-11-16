@@ -60,7 +60,7 @@ async function briefView(db: MemoryStateDatabase): Promise<StudioStageCallView> 
   waiting: current === null,
   version: binding.artifacts.find((item) => item.artifactId === "brief")?.revision ?? null,
   binding,
-  viewDigest: stageViewDigest({ binding, status, notes, current }),
+  viewDigest: stageViewDigest({ binding, status, notes, current, decisionViewDigest: null }),
   fence: stageCallFence(binding, callsHead, notesHead, source),
  };
 }
