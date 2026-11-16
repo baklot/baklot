@@ -72,6 +72,15 @@ export const PROJECTION_POINTERS: Readonly<Record<string, readonly string[]>> = 
   "constraints#prohibitions": ["/prohibitions"],
 };
 
+/** L-ASSETS S7: the checks' declared inputs, independently stated from the shared-assets specification and rulings. */
+export const SHARED_ASSET_GATE_INPUTS: Readonly<Record<string, readonly string[]>> = {
+  "intent/plan/shared-inheritance-digest": [
+    "production-plan", "production-plan#shared-layers", "cast", "canon", "references", "direction-book",
+    "series-state", "brand", "product/{productId}", "ident/{identId}",
+  ],
+  "intent/plan/intro-conformance": ["production-plan", "series-state", "series:series-state", "script", "shot-contract/{shotId}"],
+};
+
 /** The picture format of constraints#picture: aspect, resolution and fps. */
 export const PICTURE_FORMAT_POINTERS: readonly string[] = PROJECTION_POINTERS["constraints#picture"] ?? [];
 
@@ -192,9 +201,9 @@ function declareGateInto(ctx: Ctx, unitKind: string, gate: string, params: Reado
   const judging: OracleEvidence[] = [];
   for (const node of ctx.input.graph.evidence) {
     if (node.unitKind !== unitKind || node.gate !== gate) continue;
-    for (const edge of node.inputs) {
-      if (edge.edge === "binds") declareSelectorInto(ctx, edge.selector, params, false);
-    }
+    const independent = SHARED_ASSET_GATE_INPUTS[`${node.unitKind}/${node.gate}/${node.instrument}`];
+    const inputs = independent === undefined ? node.inputs.filter((edge) => edge.edge === "binds").map((edge) => edge.selector) : independent;
+    for (const selector of inputs) declareSelectorInto(ctx, selector, params, false);
     if (node.authority !== "human") judging.push(node);
   }
   declareReleaseInto(ctx, judging);
@@ -355,6 +364,12 @@ function declareSelectorInto(ctx: Ctx, text: string, params: Readonly<Record<str
   const projectionKey = hash === undefined ? base : `${base}#${hash}`;
   const projection = ctx.input.graph.projections[projectionKey];
   if (projection !== undefined) {
+    if (projection.source === "binding") {
+      if (projectionKey !== "production-plan#shared-layers") throw new Error(`oracle: unknown binding projection ${projectionKey}`);
+      // F1 to F3 have no placement or shared source state; no artifact leaf can perturb this binding input.
+      put(ctx.acc, name, []);
+      return;
+    }
     // A policy or release slot is declared by declareGateInto's rules, never by its projection (L21).
     if (projection.source !== "artifact") return;
     put(ctx.acc, name, projectionEntries(ctx, projectionKey, match[4], params));

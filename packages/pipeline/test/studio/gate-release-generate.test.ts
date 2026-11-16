@@ -38,7 +38,7 @@ const BASE: StudioGateRelease = buildGateRelease(BASE_INPUT);
 const RELEASE_SCHEMA = "contracts/studio/gate-release.schema.json";
 const BOARD_SOURCE = "packages/pipeline/src/hosted/studio/instruments/board-index.ts";
 const BOARD_MANIFEST = "manifests/studio-controls/board-index.json";
-const IMPLEMENTED = ["board-index", "canon-guard", "plan-preflight", "plan-preflight-new-checks", "series-inheritance-digest"];
+const IMPLEMENTED = ["board-index", "canon-guard", "intro-conformance", "plan-preflight", "plan-preflight-new-checks", "series-inheritance-digest", "shared-inheritance-digest"];
 const PRODUCTION = "b5-production";
 const OWNER: StudioPerson = { kind: "person", accountId: "b5-account" };
 const POLICY = studioStarterPolicy(PRODUCTION, OWNER, new Date(Date.UTC(2026, 10, 12, 9, 0, 0)).toISOString());
@@ -114,7 +114,7 @@ describe("the committed release value (B5, L54)", () => {
   expect(Object.keys(STUDIO_GATE_RELEASE.instruments).sort()).toEqual(expected);
  });
 
- test("plan-preflight, plan-preflight-new-checks, canon-guard, series-inheritance-digest and board-index carry implementation and document control digests", () => {
+ test("the seven implemented instruments carry implementation and document control digests", () => {
   expect(Object.keys(STUDIO_INSTRUMENTS).sort()).toEqual([...IMPLEMENTED].sort());
   for (const id of IMPLEMENTED) {
    const entry = STUDIO_GATE_RELEASE.instruments[id];
@@ -210,7 +210,7 @@ describe("the shared implementation files (B5, lead decision)", () => {
   [SHARED_IMPLEMENTATION_FILES[1]!]: "The runner is pure",
  };
  for (const file of SHARED_IMPLEMENTATION_FILES) {
-  test(`one changed byte in ${file} moves all five implementation digests and no control digest`, () => {
+  test(`one changed byte in ${file} moves all implemented digests and no control digest`, () => {
    const moved = buildGateRelease(withChangedByte(file, PHRASE[file]!));
    for (const id of IMPLEMENTED) {
     expect(moved.instruments[id]!.implementationDigest).not.toBe(BASE.instruments[id]!.implementationDigest);
@@ -232,7 +232,7 @@ describe("registry 8 re-binding", () => {
  test("plan and board re-bind but all five released instruments return the same checks", () => {
   // Keep the current graph identity on both releases to isolate the earlier implementation digests.
   const earlier = structuredClone(STUDIO_GATE_RELEASE);
-  for (const id of IMPLEMENTED) {
+  for (const id of Object.keys(earlierImplementation)) {
    const entry = earlier.instruments[id];
    const digest = earlierImplementation[id];
    if (entry === undefined || digest === undefined) throw new Error(`missing earlier implementation for ${id}`);
@@ -267,6 +267,9 @@ describe("registry 8 re-binding", () => {
    const after = instrumentOutcome(withSeries(STUDIO_GATE_RELEASE), "intent", gate, "registry-8", STUDIO_GATE_RELEASE, BASE_INPUT.deps);
    expect(after.result).toBe("pass");
    expect(after).toEqual(before);
+   for (const check of after.checks ?? []) {
+    if (Object.hasOwn(earlierImplementation, check.instrument)) expect(check.result).toBe("pass");
+   }
    for (const check of after.checks ?? []) observed.add(check.instrument);
   }
   expect([...observed].sort()).toEqual([...IMPLEMENTED].sort());

@@ -163,7 +163,7 @@ describe("advanceStudio on a new production", () => {
 
     expect(outcome.result).toBe("pass");
     expect(outcome.instrumentAvailable).toBe(true);
-    expect([...new Set(outcome.checks.map((check) => check.instrument))].sort()).toEqual(["canon-guard", "plan-preflight", "plan-preflight-new-checks", "series-inheritance-digest"]);
+    expect([...new Set(outcome.checks.map((check) => check.instrument))].sort()).toEqual(["canon-guard", "intro-conformance", "plan-preflight", "plan-preflight-new-checks", "series-inheritance-digest", "shared-inheritance-digest"]);
     expect(outcome.checks.every((check) => check.result === "pass")).toBe(true);
     expect(outcome.notRequired).toEqual([{ instrument: "claim-integrity", form: "episodic" }]);
     expect(outcome.checks.some((check) => check.instrument === "claim-integrity")).toBe(false);

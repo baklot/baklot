@@ -41,6 +41,8 @@ export const INSTRUMENT_MODULES: Readonly<Record<string, string>> = {
  "canon-guard": `${INSTRUMENTS_DIR}/canon-guard.ts`,
  "board-index": `${INSTRUMENTS_DIR}/board-index.ts`,
  "series-inheritance-digest": `${INSTRUMENTS_DIR}/series-inheritance.ts`,
+ "shared-inheritance-digest": `${INSTRUMENTS_DIR}/shared-inheritance.ts`,
+ "intro-conformance": `${INSTRUMENTS_DIR}/intro-conformance-check.ts`,
 };
 
 /** The files whose own bytes every implemented instrument's implementation digest covers, whatever its module. */
