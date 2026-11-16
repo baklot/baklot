@@ -10,6 +10,7 @@ import { studioArtifactInputDigest } from "./graph.ts";
 import { graphStateOf } from "./evaluation.ts";
 import { studioCurrentVersion, studioStillRejects, type StudioReviewState, type StudioStillReject } from "./review.ts";
 import type { StudioPolicySnapshot } from "../../../../core/src/studio/policy.ts";
+import type { StudioReviewDecision } from "../../../../core/src/studio/review.ts";
 
 export interface StudioAttemptContext {
  /** The digest that names the context, or null when an input of it does not resolve (`reasons` says which). */
@@ -90,6 +91,20 @@ function acceptedOf(state: StudioBindingState, shotId: string): boolean {
  const entry = state.qualified?.get("accepted")?.get(shotUnit(shotId).id);
  return entry !== undefined && "artifactId" in entry;
 }
+/** The latest recorded model choice for this shot. Older outcomes may omit their model and do not reset a budget. */
+function latestModelSubstitution(review: StudioReviewState, shotId: string): StudioReviewDecision | null {
+ let latest: StudioReviewDecision | null = null;
+ for (const record of review.versions) {
+  for (const decision of record.decisions) {
+   if (decision.stage !== "escalation" || decision.subject.kind !== "shot" || decision.subject.shotId !== shotId) continue;
+   const outcome = decision.outcome;
+   if (outcome?.kind !== "execute_substitution" || !("model" in outcome) || outcome.model === undefined) continue;
+   if (latest === null || decision.committedSequence > latest.committedSequence) latest = decision;
+  }
+ }
+ return latest;
+}
+
 
 /**
  * The attempts and escalation of one shot. A context with no resolvable input digest has no attempts: it is not
@@ -101,12 +116,23 @@ export function studioShotAttempts(input: StudioAttemptsInput): StudioShotAttemp
  const attempts = run.attempts ?? [];
  const budget = stillBudget(policy);
 
+ const substitution = latestModelSubstitution(review, shotId);
+ const substitutionAt = substitution === null ? null : Date.parse(substitution.createdAt);
+ if (substitutionAt !== null && !Number.isFinite(substitutionAt)) {
+  throw new Error(`invalid escalation decision ${substitution!.id}: createdAt`);
+ }
+ const afterSubstitution = (item: StudioAttempt): boolean => {
+  if (substitutionAt === null) return true;
+  const at = Date.parse(item.at);
+  if (!Number.isFinite(at)) throw new Error(`invalid ${item.kind} attempt ${item.n}: at`);
+  return at > substitutionAt;
+ };
  const still = contextDigest(state, `shot-still/${shotId}/1`);
- const stillAttempts = still.digest === null ? [] : attempts.filter((item) => item.unitId === unit && item.kind === "still" && item.inputDigest === still.digest && (item.outcome === "result" || item.outcome === "failed"));
+ const stillAttempts = still.digest === null ? [] : attempts.filter((item) => item.unitId === unit && item.kind === "still" && item.inputDigest === still.digest && (item.outcome === "result" || item.outcome === "failed") && afterSubstitution(item));
  // A reject counts in the context of the still it judged. One whose still cannot be found counts in the current
  // context: over-counting escalates early, which is safer than letting a rejected still go uncounted.
  const stillRejects = still.digest === null ? [] : studioStillRejects(review).filter((reject) => {
-  if (reject.shotId !== shotId) return false;
+  if (reject.shotId !== shotId || (substitution !== null && reject.committedSequence <= substitution.committedSequence)) return false;
   const digest = rejectedStillInputDigest(state, review, run, reject);
   return digest === null || digest === still.digest;
  });
@@ -122,7 +148,7 @@ export function studioShotAttempts(input: StudioAttemptsInput): StudioShotAttemp
  };
 
  const take = contextDigest(state, `take/${shotId}/1`);
- const takeAttempts = take.digest === null ? [] : attempts.filter((item) => item.unitId === unit && item.kind === "take" && item.inputDigest === take.digest && (item.outcome === "result" || item.outcome === "failed"));
+ const takeAttempts = take.digest === null ? [] : attempts.filter((item) => item.unitId === unit && item.kind === "take" && item.inputDigest === take.digest && (item.outcome === "result" || item.outcome === "failed") && afterSubstitution(item));
  const takeContext: StudioAttemptContext = {
   inputDigest: take.digest,
   reasons: take.reasons,
