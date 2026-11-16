@@ -1,4 +1,4 @@
-import { api, type SessionView, type StudioChangeRequestView } from "../api.ts";
+import { api, ApiError, type SessionView, type StudioChangeRequestView } from "../api.ts";
 import { h, replaceChildren } from "../dom.ts";
 import { proposalPath, requestPath } from "../paths.ts";
 import { changeRefusal } from "../refusals.ts";
@@ -11,7 +11,7 @@ import { stamp } from "./parts.ts";
  * cap, and Send runs it. Send opens the proposal, or the new quote when the price rose; a hold or a send already running
  * prints the server's line. A request whose target moved offers only the way back to its stage. Every line is the server's.
  */
-export function quoteScreen(view: StudioChangeRequestView, session: SessionView, go: (path: string) => void): HTMLElement {
+export function quoteScreen(view: StudioChangeRequestView, session: SessionView, go: (path: string) => void, signal: AbortSignal, failed: (error: unknown) => void): HTMLElement {
   const memo = h(
     "article",
     { class: "memo glass-page", "aria-labelledby": "proposal-title" },
@@ -30,15 +30,20 @@ export function quoteScreen(view: StudioChangeRequestView, session: SessionView,
       : null,
   );
   if (view.expired && view.inProgress === null) return h("div", { class: "proposal single" }, memo);
-  return h("div", { class: "proposal" }, memo, h("div", { class: "consequences" }, price(view, session, go)));
+  return h("div", { class: "proposal" }, memo, h("div", { class: "consequences" }, price(view, session, go, signal, failed)));
 }
 
 /** The price and Send. Send waits for the server's answer; a refusal or a hold leaves Send ready to press again. */
-function price(view: StudioChangeRequestView, session: SessionView, go: (path: string) => void): HTMLElement {
+function price(view: StudioChangeRequestView, session: SessionView, go: (path: string) => void, signal: AbortSignal, failed: (error: unknown) => void): HTMLElement {
   const status = h("p", { class: "status-line", role: "status", id: "send-status" });
   const button = h("button", { class: "lit", type: "submit", "data-primary": true }, "Send");
   const send = h("form", { "data-action": "send", novalidate: true }, button);
   let polling = false;
+  let timer: number | undefined;
+  signal.addEventListener("abort", () => {
+    if (timer !== undefined) window.clearTimeout(timer);
+    polling = false;
+  }, { once: true });
   const follow = (sent: NonNullable<StudioChangeRequestView["sent"]>): void => {
     go(sent.kind === "proposal" ? proposalPath(view.productionId, view.stageId, sent.proposalId) : requestPath(view.productionId, view.stageId, sent.requestId));
   };
@@ -46,10 +51,11 @@ function price(view: StudioChangeRequestView, session: SessionView, go: (path: s
     if (polling) return;
     polling = true;
     const read = (): void => {
-      window.setTimeout(() => {
-        if (!send.isConnected) { polling = false; return; }
+      timer = window.setTimeout(() => {
+        timer = undefined;
+        if (signal.aborted || !send.isConnected) { polling = false; return; }
         void api.changeRequest(view.productionId, view.requestId).then((current) => {
-          if (!send.isConnected) { polling = false; return; }
+          if (signal.aborted || !send.isConnected) { polling = false; return; }
           if (current.sent !== null) { polling = false; follow(current.sent); return; }
           if (current.inProgress !== null) {
             replaceChildren(status, linkedLine(current.inProgress.line, current.inProgress.links));
@@ -60,9 +66,14 @@ function price(view: StudioChangeRequestView, session: SessionView, go: (path: s
           polling = false;
           button.disabled = false;
           status.textContent = current.readyLine;
-        }).catch(() => {
-          if (send.isConnected) read();
-          else polling = false;
+        }).catch((error: unknown) => {
+          if (signal.aborted || !send.isConnected) { polling = false; return; }
+          if (error instanceof ApiError && error.status >= 400 && error.status < 500 && error.status !== 408 && error.status !== 429) {
+            polling = false;
+            failed(error);
+            return;
+          }
+          read();
         });
       }, 2000);
     };
@@ -80,6 +91,7 @@ function price(view: StudioChangeRequestView, session: SessionView, go: (path: s
     void api
       .sendChange(session.csrfToken, view.productionId, view.requestId)
       .then((reply) => {
+        if (signal.aborted) return;
         switch (reply.kind) {
           case "proposal":
             go(proposalPath(view.productionId, view.stageId, reply.proposalId));
@@ -98,6 +110,7 @@ function price(view: StudioChangeRequestView, session: SessionView, go: (path: s
         }
       })
       .catch((error: unknown) => {
+        if (signal.aborted) return;
         status.textContent = changeRefusal(error);
         button.disabled = false;
       });

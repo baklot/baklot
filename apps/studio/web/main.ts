@@ -76,12 +76,13 @@ async function currentSession(): Promise<Check> {
  */
 async function guarded(context: RouteContext, render: (context: RouteContext, signedIn: SessionView) => Promise<void>): Promise<void> {
   const current = await currentSession();
+  if (context.signal.aborted) return;
   if (current === "unreachable") return showMessage("The studio could not be reached. Reload to try again.");
   if (current === null) return router.navigate(`/signin?next=${encodeURIComponent(pathWithQuery(context))}`, { replace: true });
   try {
     await render(context, current);
   } catch (error) {
-    await failed(error);
+    if (!context.signal.aborted) await failed(error);
   }
 }
 
@@ -99,7 +100,9 @@ async function failed(error: unknown): Promise<void> {
     router.navigate("/signin", { replace: true });
     return;
   }
+  if (error instanceof ApiError && error.status === 403) return showMessage("You do not have access to this production.");
   if (error instanceof ApiError && error.status === 404) return showMessage("This production is not in your studio.");
+  if (error instanceof ApiError && error.status >= 400 && error.status < 500 && error.status !== 408 && error.status !== 429) return showMessage("The studio refused this request.");
   showMessage("The studio could not be reached. Reload to try again.");
 }
 
@@ -299,13 +302,14 @@ async function renderQuote(context: RouteContext, signedIn: SessionView): Promis
       throw error;
     }),
   ]);
+  if (context.signal.aborted) return;
   if (view === null || view.stageId !== stageId) return renderNotFound();
   if (view.sent !== null) {
     const next = view.sent.kind === "proposal" ? proposalPath(productionId, stageId, view.sent.proposalId) : requestPath(productionId, stageId, view.sent.requestId);
     return router.navigate(next, { replace: true });
   }
   drawChrome({ place: null, frame });
-  show("quote", `Proposal · ${frame.title}`, [frameShell(frame, null, quoteScreen(view, signedIn, (path) => router.navigate(path)))]);
+  show("quote", `Proposal · ${frame.title}`, [frameShell(frame, null, quoteScreen(view, signedIn, (path) => router.navigate(path), context.signal, (error) => void failed(error)))]);
 }
 
 /** A proposal, inside the production's frame, under the stage the change was asked on. Accepting it goes back to that stage. */
