@@ -6,6 +6,10 @@ import { validateWithZod, type StudioValidationResult } from "./validation.ts";
 export const STUDIO_RENDER_JOB_SCHEMA_SHA256 = "08107734f4186271d3dc87a734b2cd556f2cf0e87c52595797000109f90b35c9";
 const text = z.string().min(1);
 const id = z.string().regex(/^[a-z][a-z0-9-]*$/);
+/** Caller-supplied file parameters are names, never options or paths. */
+export function isSafeStudioToolFileName(value: string): boolean {
+  return value !== "" && value !== "." && value !== ".." && !value.startsWith("-") && !/[\/\\\u0000-\u001f\u007f-\u009f]/.test(value);
+}
 export const studioRenderInputSchema = z.object({ name: text, digest: digestSchema, bytes: z.number().int().min(1).max(536870912), mediaType: z.enum(["model/gltf-binary","image/png","image/jpeg","image/webp","image/svg+xml","video/mp4","audio/mp4"]) }).strict();
 const output = z.object({ name: text, digest: digestSchema, bytes: positiveIntegerSchema, mediaType: text }).strict();
 export const studioRenderJobSchema = z.object({ schemaVersion: z.literal(1), jobId: recordIdSchema, command: z.string().regex(/^[a-z][a-z0-9-]*\/[a-z][a-z0-9-]*$/), params: z.record(z.string(), z.union([z.string(), z.number()])), inputs: z.array(studioRenderInputSchema).max(16), deadlineMs: z.number().int().min(1).max(600000) }).strict().superRefine((job, ctx) => {
@@ -28,6 +32,7 @@ export function validateStudioRenderJob(value: unknown, commands: readonly Studi
     const field = "params." + name;
     if (!Object.hasOwn(params, name)) { failures.push({ field, reason: "missing parameter" }); continue; }
     if (rule.kind === "number" ? typeof v !== "number" : typeof v !== "string") { failures.push({ field, reason: "wrong parameter type" }); continue; }
+    if (typeof v === "string" && (rule.kind === "input" || rule.kind === "output") && !isSafeStudioToolFileName(v)) { failures.push({ field, reason: "must be a safe file name" }); continue; }
     if (typeof v === "number" && (!Number.isFinite(v) || (rule.min !== null && v < rule.min) || (rule.max !== null && v > rule.max))) failures.push({ field, reason: "outside parameter bounds" });
     if (typeof v === "string" && rule.pattern !== null) {
       try { if (!new RegExp(rule.pattern).test(v)) failures.push({ field, reason: "does not match parameter pattern" }); }

@@ -39,16 +39,26 @@ function sourceMatches(source: StudioToolSource, ids: string[], expectedRecord: 
     return source.digest === "sha256:" + createHash("sha256").update(bytes).digest("hex") && bytes.toString("utf8").includes(source.quote);
   });
 }
+function exactSourcedVersion(fact: Fact): string | null {
+  const debian = /^Debian \S+(?: amd64)? \S+ ([^;\s]+)(?:; .+)?$/.exec(fact.version);
+  if (debian) return debian[1]!;
+  const model = /^ggml-[^ ]+\.bin at repository revision ([a-f0-9]{40})$/.exec(fact.version);
+  if (model) return model[1]!;
+  const blender = /^(\d+(?:\.\d+)+) LTS, Linux x64$/.exec(fact.version);
+  if (blender) return blender[1]!;
+  const version = /^(?:@remotion\/(?:bundler|renderer) )?(v?\d+(?:\.\d+)+)$/.exec(fact.version);
+  return version?.[1] ?? null;
+}
 function evidenceMatches(tool: StudioTool): boolean {
   const fact = research.tools.find((t) => t.id === tool.id);
   if (!fact || !existsSync(repoPath(tool.commercialUse.source)) || tool.commercialUse.source !== researchPath + tool.id + ".md") return false;
   if (tool.kind !== "installed") return tool.licence === null;
-  if (!tool.licence || !tool.versionSource || tool.licence.spdx !== expectedSpdx[tool.id] || tool.licence.words !== fact.license || !fact.version.includes(tool.version)) return false;
+  if (!tool.licence || !tool.versionSource || tool.licence.spdx !== expectedSpdx[tool.id] || tool.licence.words !== fact.license || tool.version !== exactSourcedVersion(fact) || tool.versionSource.quote !== tool.version) return false;
   if (!fact.quotes.some((q) => q.text === tool.licence!.source.quote) || !sourceMatches(tool.licence.source, fact.licenseSources, tool.id) || !sourceMatches(tool.versionSource, fact.versionSources, tool.id)) return false;
   if (JSON.stringify(tool.artifacts) !== JSON.stringify(fact.artifacts.map((a) => ({ name: a.filename, url: a.url, digest: "sha256:" + a.digest })))) return false;
   return tool.dependencies.every((dep) => {
     const d = research.tools.find((t) => t.id === dep.name);
-    return !!d && dep.spdx === expectedSpdx[dep.name] && d.version.includes(dep.version) && d.quotes.some((q) => q.text === dep.source.quote) && sourceMatches(dep.source, d.licenseSources, dep.name) && sourceMatches(dep.versionSource, d.versionSources, dep.name) && JSON.stringify(dep.artifacts) === JSON.stringify(d.artifacts.map((a) => ({ name: a.filename, url: a.url, digest: "sha256:" + a.digest })));
+    return !!d && dep.spdx === expectedSpdx[dep.name] && dep.version === exactSourcedVersion(d) && dep.versionSource.quote === dep.version && d.quotes.some((q) => q.text === dep.source.quote) && sourceMatches(dep.source, d.licenseSources, dep.name) && sourceMatches(dep.versionSource, d.versionSources, dep.name) && JSON.stringify(dep.artifacts) === JSON.stringify(d.artifacts.map((a) => ({ name: a.filename, url: a.url, digest: "sha256:" + a.digest })));
   });
 }
 
@@ -67,6 +77,19 @@ describe("studio tool and technique records", () => {
     const whisper = readTool("whisper");
     const dependency = whisper.dependencies[0]!;
     expect(evidenceMatches({ ...whisper, dependencies: [{ ...dependency, spdx: "GPL-3.0-only" }, ...whisper.dependencies.slice(1)] })).toBe(false);
+  });
+  test("a partial sourced tool version is refused", () => {
+    const tool = readTool("ffmpeg");
+    if (!tool.versionSource) throw new Error("ffmpeg needs a version source");
+    expect(evidenceMatches({ ...tool, version: "7" })).toBe(false);
+    expect(evidenceMatches({ ...tool, version: "7.1" })).toBe(false);
+    expect(evidenceMatches({ ...tool, version: "7", versionSource: { ...tool.versionSource, quote: "7" } })).toBe(false);
+  });
+  test("a partial sourced dependency version is refused", () => {
+    const whisper = readTool("whisper");
+    const dependency = whisper.dependencies[0]!;
+    expect(evidenceMatches({ ...whisper, dependencies: [{ ...dependency, version: dependency.version.slice(0, 8) }, ...whisper.dependencies.slice(1)] })).toBe(false);
+    expect(evidenceMatches({ ...whisper, dependencies: [{ ...dependency, version: dependency.version.slice(0, 8), versionSource: { ...dependency.versionSource, quote: dependency.version.slice(0, 8) } }, ...whisper.dependencies.slice(1)] })).toBe(false);
   });
   test("inspection image installs the recorded package versions and model digests", () => {
     const image = readFileSync(repoPath("packages/bridge/inspection-worker.Dockerfile"), "utf8");
@@ -99,6 +122,32 @@ describe("studio tool and technique records", () => {
     expect(validateStudioToolCommandSet(bad).valid).toBe(false);
     const job = readJson("contracts/studio/render-job/valid-job.json") as { params: Record<string, unknown> };
     expect(validateStudioRenderJob({ ...job, params: { ...job.params, constructor: "unexpected" } }, commands).valid).toBe(false);
+  });
+  test("render inputs reject option-shaped file names", () => {
+    const fixture = readJson("contracts/studio/render-job/invalid-option-input.json") as Record<string, unknown>;
+    expect(validateStudioRenderJob({ ...fixture, params: { input: "audio.wav" } }, commands).valid).toBe(true);
+    const result = validateStudioRenderJob(fixture, commands);
+    expect(result.valid).toBe(false);
+    if (!result.valid) expect(result.failures.some((failure) => failure.field === "params.input")).toBe(true);
+  });
+  test("render outputs reject option-shaped file names", () => {
+    const fixture = readJson("contracts/studio/render-job/invalid-option-output.json") as Record<string, unknown>;
+    expect(validateStudioRenderJob({ ...fixture, params: { input: "audio.wav", output: "transcript" } }, commands).valid).toBe(true);
+    const result = validateStudioRenderJob(fixture, commands);
+    expect(result.valid).toBe(false);
+    if (!result.valid) expect(result.failures.some((failure) => failure.field === "params.output")).toBe(true);
+  });
+  test("file parameters accept only safe literal names", () => {
+    const fixture = readJson("contracts/studio/render-job/valid-job.json") as Record<string, unknown>;
+    for (const name of ["", ".", "..", "-version", "/tmp/input", "part/file", "part\\file", "\0bad", "a\u001f", "a\u007f", "a\u0085"]) {
+      for (const key of ["input", "output"]) {
+        const params = { input: "audio.wav", output: "transcript", [key]: name };
+        const result = validateStudioRenderJob({ ...fixture, params }, commands);
+        expect(result.valid).toBe(false);
+        if (!result.valid) expect(result.failures.some((failure) => failure.field === `params.${key}`)).toBe(true);
+      }
+    }
+    expect(validateStudioRenderJob({ ...fixture, params: { input: "音声.wav", output: "transcript.json" } }, commands).valid).toBe(true);
   });
   test("editorial commands allow their longer timeout and validate time strings", () => {
     const original = commands.find((entry) => entry.tool === "whisper" && entry.id === "transcribe");

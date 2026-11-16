@@ -8,7 +8,7 @@
   },
   "inputs": [
     {
-      "name": "sound",
+      "name": "audio.wav",
       "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "bytes": 10,
       "mediaType": "audio/mp4"

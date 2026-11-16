@@ -11,6 +11,8 @@
       ],
       "dropped": []
     },
+    "invalid-option-input.json": { "class": "synthetic", "sources": ["contracts/studio/render-job.schema.json"], "assumptions": ["The input parameter is an ffprobe option rather than a file name."], "dropped": [], "rejects": { "layer": "mirror", "field": "params.input" } },
+    "invalid-option-output.json": { "class": "synthetic", "sources": ["contracts/studio/render-job.schema.json"], "assumptions": ["The output parameter is an option rather than a file name."], "dropped": [], "rejects": { "layer": "mirror", "field": "params.output" } },
     "invalid-blend.json": {
       "class": "synthetic",
       "sources": [
