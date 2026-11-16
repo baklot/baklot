@@ -1,24 +1,27 @@
 import { api, ApiError } from "../api.ts";
-import { h } from "../dom.ts";
+import { h, type Child } from "../dom.ts";
 import { waitText } from "./wait.ts";
 
 const SENT = "If this address can use the studio, a code is on its way.";
 
 /**
  * Screen 1, sign in. The address is answered the same way whatever it is, so the page never says whether an address
- * can use the studio. The code step opens after a send, and each refusal says what to do next.
+ * can use the studio. The code step opens after a send, and each refusal says what to do next. The screen is the door
+ * and, at the window's foot where the top rail carries none, a corner with About.
  */
-export function signInScreen(onSignedIn: () => void): HTMLElement {
-  const requestStatus = h("p", { class: "status", role: "status", id: "request-status" });
-  const codeStatus = h("p", { class: "status", role: "alert", id: "code-status" });
-  const email = h("input", { id: "email", name: "email", type: "email", autocomplete: "email", required: true, spellcheck: false, "aria-describedby": "request-status" });
+export function signInScreen(onSignedIn: () => void, onAbout: () => void): DocumentFragment {
+  const requestStatus = h("p", { class: "status-line", role: "status", id: "request-status" });
+  const codeStatus = h("p", { class: "status-line", role: "alert", id: "code-status" });
+  const email = h("input", { id: "email", name: "email", type: "email", autocomplete: "email", required: true, spellcheck: "false", "aria-describedby": "request-status" });
   const code = h("input", { id: "code", name: "code", type: "text", inputmode: "numeric", autocomplete: "one-time-code", required: true, "aria-describedby": "code-status" });
+  const send = h("button", { type: "submit", class: "lit", "data-primary": true }, "Send code");
+  const signIn = h("button", { type: "submit", class: "lit" }, "Sign in");
   const codeForm = h(
     "form",
     { class: "panel-form", "data-action": "sign-in", hidden: true, novalidate: true },
     h("label", { for: "code" }, "Code from the email (8 digits)"),
     code,
-    h("button", { type: "submit", class: "primary", "data-primary": true }, "Sign in"),
+    signIn,
     codeStatus,
   );
   const requestForm = h(
@@ -26,7 +29,7 @@ export function signInScreen(onSignedIn: () => void): HTMLElement {
     { class: "panel-form", "data-action": "send-code", novalidate: true },
     h("label", { for: "email" }, "Email"),
     email,
-    h("button", { type: "submit", class: "primary", "data-primary": true }, "Send code"),
+    send,
     requestStatus,
   );
 
@@ -36,7 +39,7 @@ export function signInScreen(onSignedIn: () => void): HTMLElement {
   });
   codeForm.addEventListener("submit", (event) => {
     event.preventDefault();
-    void signIn(email.value.trim(), code.value.trim());
+    void verify(email.value.trim(), code.value.trim());
   });
 
   async function sendCode(address: string): Promise<void> {
@@ -45,13 +48,16 @@ export function signInScreen(onSignedIn: () => void): HTMLElement {
       await api.requestCode(address);
       requestStatus.textContent = SENT;
       codeForm.hidden = false;
+      // The code step's Sign in is now the action that moves the work.
+      send.removeAttribute("data-primary");
+      signIn.setAttribute("data-primary", "");
       code.focus();
     } catch (error) {
       requestStatus.textContent = requestRefusal(error);
     }
   }
 
-  async function signIn(address: string, digits: string): Promise<void> {
+  async function verify(address: string, digits: string): Promise<void> {
     codeStatus.textContent = "";
     try {
       await api.verifyCode(address, digits);
@@ -61,14 +67,59 @@ export function signInScreen(onSignedIn: () => void): HTMLElement {
     }
   }
 
-  return h(
-    "section",
-    { class: "panel", "aria-labelledby": "sign-in-title" },
-    h("h1", { id: "sign-in-title" }, "Sign in"),
-    h("p", { class: "lead" }, "We email a one-time code to your address. Enter it here to sign in."),
-    requestForm,
-    codeForm,
+  const about = h("button", { type: "button", class: "quiet" }, "About");
+  about.addEventListener("click", () => onAbout());
+  const screen = document.createDocumentFragment();
+  screen.append(
+    door(
+      h(
+        "section",
+        { class: "panel glass-page", "aria-labelledby": "sign-in-title" },
+        h("h1", { id: "sign-in-title" }, "Sign in"),
+        h("p", { class: "lead" }, "We email a one-time code to your address. Enter it here to sign in."),
+        requestForm,
+        codeForm,
+      ),
+    ),
+    h("p", { class: "corner glass-rail" }, about),
   );
+  return screen;
+}
+
+/**
+ * The door: sign in, passkey and connect an agent stand in front of a lens instead of the room. While a door is on the
+ * page the body carries `data-room="lens"` and `--door-top`, the line where the bars end. Below that line and beside the
+ * door's panel no glass can sit, so the lens shows ungraded there (20-account.css). Both go when the door leaves `main`.
+ */
+export function door(...children: Child[]): HTMLElement {
+  const element = h("div", { class: "door" }, ...children);
+  const main = document.getElementById("main");
+  if (main === null) return element;
+  const body = document.body;
+  const topbar = document.getElementById("topbar");
+  const place = () => body.style.setProperty("--door-top", `${Math.ceil(main.getBoundingClientRect().top + window.scrollY)}px`);
+  // The bar only changes where it ends when its own size changes (a resize, a font arriving, a wrap).
+  const bar = new ResizeObserver(place);
+  let shown = false;
+  const watch = new MutationObserver(() => {
+    if (element.isConnected) {
+      if (shown) return;
+      shown = true;
+      body.dataset.room = "lens";
+      if (topbar === null) place();
+      else bar.observe(topbar);
+      return;
+    }
+    watch.disconnect();
+    bar.disconnect();
+    // A door that replaced this one in the same change keeps the lens.
+    if (shown && main.querySelector(".door") === null) {
+      delete body.dataset.room;
+      body.style.removeProperty("--door-top");
+    }
+  });
+  watch.observe(main, { childList: true, subtree: true });
+  return element;
 }
 
 function requestRefusal(error: unknown): string {
