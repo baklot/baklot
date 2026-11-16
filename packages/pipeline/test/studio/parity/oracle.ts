@@ -35,6 +35,7 @@ export type OracleEvidence = {
   readonly authority: string;
   readonly media: readonly string[];
   readonly inputs: readonly GraphInput[];
+  readonly requiredForMedium?: readonly string[];
 };
 
 export type OracleResolvedBy = { readonly artifactType: string; readonly unitKind: string; readonly gates: readonly string[] };
@@ -59,11 +60,16 @@ export type OracleInput = {
   readonly artifacts: readonly OracleArtifact[];
   readonly policy: unknown;
   readonly release: unknown;
+  readonly medium?: "picture" | "audio";
 };
 
 export type Entry = { readonly artifact: string; readonly pointer: string };
 export type DeclaredSelector = { readonly name: string; readonly entries: readonly Entry[] };
-export type Declaration = { readonly selectors: readonly DeclaredSelector[] };
+export type Declaration = {
+  readonly selectors: readonly DeclaredSelector[];
+  readonly passages: readonly OracleArtifact[];
+  readonly predecessors: readonly { readonly selector: string; readonly shotId: string; readonly before: string }[];
+};
 
 /** The pointer(s) each artifact projection reads from its source document. The graph names projections, not pointers. */
 export const PROJECTION_POINTERS: Readonly<Record<string, readonly string[]>> = {
@@ -129,7 +135,7 @@ export function compiledDocumentTypes(map: OracleCompileMap): Set<string> {
 }
 
 type Acc = Map<string, Entry[]>;
-type Ctx = { readonly input: OracleInput; readonly compiled: ReadonlySet<string>; readonly acc: Acc; readonly stack: string[] };
+type Ctx = { readonly input: OracleInput; readonly compiled: ReadonlySet<string>; readonly acc: Acc; readonly stack: string[]; readonly predecessors: Map<string, string> };
 
 function put(acc: Acc, name: string, entries: readonly Entry[]): void {
   acc.set(name, [...(acc.get(name) ?? []), ...entries]);
@@ -138,30 +144,28 @@ function put(acc: Acc, name: string, entries: readonly Entry[]): void {
 
 /** The declaration of one (unit kind, gate) binding for the given placeholder values (for example `{ shotId: "SH02" }`). */
 export function declareGate(input: OracleInput, unitKind: string, gate: string, params: Readonly<Record<string, string>> = {}): Declaration {
-  const ctx: Ctx = { input, compiled: compiledDocumentTypes(input.compileMap), acc: new Map(), stack: [] };
+  const ctx: Ctx = { input, compiled: compiledDocumentTypes(input.compileMap), acc: new Map(), stack: [], predecessors: new Map() };
   declareGateInto(ctx, unitKind, gate, params);
-  return { selectors: [...ctx.acc].map(([name, entries]) => ({ name, entries })) };
+  return declarationOf(ctx);
 }
 
 /** The declaration of one artifact's input digest: the inputs its graph type names, with the id's placeholders bound. */
 export function declareArtifact(input: OracleInput, artifactId: string): Declaration {
-  const ctx: Ctx = { input, compiled: compiledDocumentTypes(input.compileMap), acc: new Map(), stack: [] };
+  const ctx: Ctx = { input, compiled: compiledDocumentTypes(input.compileMap), acc: new Map(), stack: [], predecessors: new Map() };
   declareArtifactInto(ctx, artifactId);
-  return { selectors: [...ctx.acc].map(([name, entries]) => ({ name, entries })) };
+  return declarationOf(ctx);
 }
 
-/** The selector names whose declared entries cover one leaf. Empty when no selector declares it. */
-export function selectorsDeclaring(declaration: Declaration, artifact: string, pointer: string): string[] {
-  return declaration.selectors
-    .filter((selector) => selector.entries.some((entry) => entry.artifact === artifact && covers(entry.pointer, pointer)))
-    .map((selector) => selector.name);
+/** The selectors that declare this mutation; a changed passage is needed for predecessor selection. */
+export function selectorsDeclaring(declaration: Declaration, artifact: string, pointer: string, replacement: OracleArtifact | undefined): string[] {
+  return indexDeclaration(declaration).namesFor(artifact, pointer, replacement);
 }
 
 /**
  * The same answer as selectorsDeclaring, from an index built once per declaration: the entries of each artifact, with the
- * index of their selector. A parity run asks this for every mutation and every target, so the scan is not repeated.
+ * index of their selector. For a passage document mutation, pass its changed snapshot to compare predecessor selection.
  */
-export type DeclarationIndex = { readonly namesFor: (artifact: string, pointer: string) => string[] };
+export type DeclarationIndex = { readonly namesFor: (artifact: string, pointer: string, replacement: OracleArtifact | undefined) => string[] };
 export function indexDeclaration(declaration: Declaration): DeclarationIndex {
   const byArtifact = new Map<string, { readonly selector: number; readonly pointer: string }[]>();
   declaration.selectors.forEach((selector, selectorIndex) => {
@@ -171,10 +175,20 @@ export function indexDeclaration(declaration: Declaration): DeclarationIndex {
       byArtifact.set(entry.artifact, items);
     }
   });
+  const predecessorWatches = declaration.predecessors.map((watch) => ({
+    ...watch, selectorIndex: declaration.selectors.findIndex((selector) => selector.name === watch.selector),
+  }));
   return {
-    namesFor: (artifact, pointer) => {
+    namesFor: (artifact, pointer, replacement) => {
       const hits = new Set<number>();
       for (const item of byArtifact.get(artifact) ?? []) if (covers(item.pointer, pointer)) hits.add(item.selector);
+      if (replacement !== undefined && replacement.artifactId === artifact && replacement.type === "passage") {
+        for (const watch of predecessorWatches) {
+          if (watch.selectorIndex >= 0 && predecessorChoice(declaration.passages, watch.shotId, replacement) !== watch.before) {
+            hits.add(watch.selectorIndex);
+          }
+        }
+      }
       return [...hits].sort((a, b) => a - b).map((selectorIndex) => declaration.selectors[selectorIndex]?.name ?? "");
     },
   };
@@ -185,13 +199,51 @@ function covers(declaredPointer: string, leafPointer: string): boolean {
   return leafPointer === declaredPointer || leafPointer.startsWith(`${declaredPointer}/`);
 }
 
+/**
+ * A predecessor selector depends on a passage mutation exactly when the target changes between no predecessor,
+ * a particular predecessor, and conflicting stitched passages. A first segment has no predecessor; a second
+ * stitched passage containing the target is a conflict even when the target is its first segment.
+ */
+function predecessorChoice(passages: readonly OracleArtifact[], shotId: string, replacement?: OracleArtifact): string {
+  let count = 0;
+  let choice = "none";
+  let replaced = false;
+  const consider = (passage: OracleArtifact): void => {
+    if (passage.type !== "passage" || field(passage.content, "construction") !== "stitched") return;
+    const segments = arrayOf(field(passage.content, "segments"));
+    const index = segments.indexOf(shotId);
+    if (index < 0) return;
+    count++;
+    if (index > 0 && typeof segments[index - 1] === "string") choice = `predecessor:${segments[index - 1]}`;
+  };
+  for (const passage of passages) {
+    if (replacement !== undefined && replacement.artifactId === passage.artifactId) {
+      replaced = true;
+      consider(replacement);
+    } else consider(passage);
+  }
+  if (replacement !== undefined && !replaced) consider(replacement);
+  return count > 1 ? "conflict" : choice;
+}
+
+function declarationOf(ctx: Ctx): Declaration {
+  const passages = ctx.input.artifacts.filter((artifact) => artifact.type === "passage");
+  return {
+    selectors: [...ctx.acc].map(([name, entries]) => ({ name, entries })),
+    passages,
+    predecessors: [...ctx.predecessors].map(([selector, shotId]) => ({
+      selector, shotId, before: predecessorChoice(passages, shotId),
+    })),
+  };
+}
+
 function declareGateInto(ctx: Ctx, unitKind: string, gate: string, params: Readonly<Record<string, string>>): void {
   const key = `gate|${unitKind}|${gate}|${JSON.stringify(params)}`;
   if (ctx.stack.includes(key)) return;
   ctx.stack.push(key);
   const judging: OracleEvidence[] = [];
   for (const node of ctx.input.graph.evidence) {
-    if (node.unitKind !== unitKind || node.gate !== gate) continue;
+    if (node.unitKind !== unitKind || node.gate !== gate || (node.requiredForMedium !== undefined && !node.requiredForMedium.includes(ctx.input.medium ?? "picture"))) continue;
     for (const edge of node.inputs) {
       if (edge.edge === "binds") declareSelectorInto(ctx, edge.selector, params, false);
     }
@@ -356,6 +408,12 @@ function declareSelectorInto(ctx: Ctx, text: string, params: Readonly<Record<str
   const projection = ctx.input.graph.projections[projectionKey];
   if (projection !== undefined) {
     // A policy or release slot is declared by declareGateInto's rules, never by its projection (L21).
+    if (projectionKey === "passage#previous") {
+      const argument = bindText(match[4] ?? "", params);
+      if (argument.startsWith("shot-contract/") && !argument.includes("{")) {
+        ctx.predecessors.set(name, argument.slice("shot-contract/".length));
+      }
+    }
     if (projection.source !== "artifact") return;
     put(ctx.acc, name, projectionEntries(ctx, projectionKey, match[4], params));
     return;
@@ -456,6 +514,34 @@ function projectionEntries(ctx: Ctx, key: string, args: string | undefined, para
   if (pointers !== undefined) {
     const type = key.split("#")[0] ?? key;
     return input.artifacts.filter((artifact) => artifact.type === type).flatMap((artifact) => pointers.map((pointer) => ({ artifact: artifact.artifactId, pointer })));
+  }
+  if (key === "passage#previous" || key === "passage#takes") {
+    const argument = bindText(args ?? "", params);
+    const passages = input.artifacts.filter((artifact) => artifact.type === "passage");
+    let shots: string[] = [];
+    const selection: Entry[] = [];
+    if (key === "passage#takes") {
+      const passage = passages.find((artifact) => artifact.artifactId === argument);
+      if (passage !== undefined) {
+        selection.push({ artifact: passage.artifactId, pointer: "/segments" });
+        shots = arrayOf(field(passage.content, "segments")).filter((item): item is string => typeof item === "string");
+      }
+    } else {
+      const shotId = argument.startsWith("shot-contract/") ? argument.slice("shot-contract/".length) : "";
+      for (const passage of passages) {
+        if (field(passage.content, "construction") !== "stitched") continue;
+        const segments = arrayOf(field(passage.content, "segments"));
+        const index = segments.indexOf(shotId);
+        const predecessor = index > 0 ? segments[index - 1] : undefined;
+        if (typeof predecessor === "string") shots.push(predecessor);
+      }
+    }
+    return [...selection, ...shots.flatMap((shotId) => {
+      const take = candidateOf(input, "take", shotId);
+      if (take === undefined) return [];
+      declareQualifiedInto(ctx, `${key}(${argument})@accepted`, `take/${shotId}`, "accepted", { shotId });
+      return [{ artifact: take, pointer: "/digest" }];
+    })];
   }
   if (key === "cast#present" || key === "canon#refs") {
     const shotId = bindText(args ?? "", params);

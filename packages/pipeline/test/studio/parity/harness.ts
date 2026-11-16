@@ -179,11 +179,12 @@ export function runParity(fixture: ParityFixture, bindingFn: BindingFn = studioG
   for (const mutation of plan.mutations) {
     const next = applyMutation(fixture, mutation);
     const state = buildStudioBindingState({ productionId: fixture.productionId, artifacts: next.artifacts, policy: next.policy, release: next.release });
+    const replacement = mutation.kind === "document" ? next.artifacts.find((artifact) => artifact.artifactId === mutation.artifact) : undefined;
     for (const { target, index } of checks) {
       const before = baseline.get(target.label);
       if (before === undefined) throw new Error(`parity: no baseline for ${target.label}`);
       const { moved, changed } = compareOutcomes(before, target.evaluate(state));
-      const names = index.namesFor(mutation.artifact, mutation.pointer);
+      const names = index.namesFor(mutation.artifact, mutation.pointer, replacement);
       if (moved) {
         for (const name of names) {
           const entry = coverage.get(`${target.label}\u0000${name}`);

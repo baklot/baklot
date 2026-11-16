@@ -60,6 +60,25 @@ describe("the embedded studio dependency graph", () => {
       source: "artifact", args: "selector", description: "The voice direction for the line with the id named by the argument.",
     });
   });
+  test("delivery's destinations and master derive from the registered finished inputs", () => {
+    expect(STUDIO_DEPENDENCY_GRAPH.artifactTypes.destinations).toEqual({
+      idPatterns: ["destinations"], class: "P", form: "document", scopes: ["production"],
+      schema: "contracts/studio/documents/destinations.schema.json",
+      inputs: [{ selector: "deliverables", edge: "derives" }],
+    });
+    expect(matchStudioArtifactId("destinations", "destinations")).toEqual({});
+    expect(matchStudioArtifactId("destinations", "destinations/other")).toBeNull();
+    expect(STUDIO_DEPENDENCY_GRAPH.artifactTypes["master-spec"].inputs).toEqual([{ selector: "deliverables", edge: "derives" }]);
+    expect(STUDIO_DEPENDENCY_GRAPH.artifactTypes.master.inputs).toEqual([
+      { selector: "edit-decision@locked", edge: "derives" },
+      { selector: "finished-cut", edge: "derives" },
+      { selector: "program-mix", edge: "derives" },
+      { selector: "master-spec", edge: "derives" },
+      { selector: "captions", edge: "derives" },
+      { selector: "script", edge: "derives" },
+    ]);
+    expect(Object.hasOwn(STUDIO_DEPENDENCY_GRAPH.artifactTypes, "program")).toBe(false);
+  });
 });
 
 describe("the series lock selector in the embedded graph", () => {

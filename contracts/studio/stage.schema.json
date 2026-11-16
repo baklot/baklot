@@ -237,6 +237,7 @@
               "enum": [
                 "source-ledger",
                 "final-checks",
+                "master",
                 "archive"
               ]
             }

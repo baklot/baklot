@@ -386,11 +386,11 @@ describe("lock", () => {
     const recompiled = await recompileStudioPlan(db, ADDRESS, { clock });
     expect(recompiled).toMatchObject({ changed: true, failures: [] });
     await replanStudioProduction(db, ADDRESS, { clock });
-    // The added shot moves the plan, so plan, board, greenlight and screening are re-passed. Animatic reads only its own
-    // artifact, so its evidence is still current and is not re-run (a re-run would reuse a finished action id).
+    // The added shot moves the plan, including the animatic's join-timing binding.
     await pass(db, INTENT_UNIT, "plan", "instrument", release);
     await pass(db, INTENT_UNIT, "plan", "agent", release);
     await pass(db, INTENT_UNIT, "board", "instrument", release);
+    await pass(db, INTENT_UNIT, "animatic", "instrument", release);
     await pass(db, INTENT_UNIT, "greenlight", "instrument", release);
     await decide(db, (await openStudioIntentReview(db, ADDRESS, "board", opening(release), OPTIONS)).version, APPROVER, { decision: { value: "approve" } });
     await pass(db, INTENT_UNIT, "screening", "instrument", release);
