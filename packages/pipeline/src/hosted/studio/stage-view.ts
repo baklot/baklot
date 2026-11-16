@@ -17,7 +17,7 @@ import { studioArtifactPointerPath, studioArtifactRevisionPath, studioDigest, st
 import type { StudioAddress } from "./controller-core.ts";
 import { unitViewOf, type StudioProductionView } from "./controller.ts";
 import { STUDIO_DEPENDENCY_GRAPH, type StudioEvidenceNode } from "./dependency-graph.ts";
-import { studioArtifactCurrency, studioDecisionBinding } from "./graph.ts";
+import { studioArtifactCurrency, studioDecisionBinding, studioEvidenceNodes } from "./graph.ts";
 import { studioInterpretationAvailability } from "./interpretation-availability.ts";
 import { readStudioLedger, type LedgerReadout } from "./provider-views.ts";
 import { HUMAN_CURRENCY_KEYS } from "./review.ts";
@@ -390,7 +390,7 @@ function stageEngine(stage: StudioStageDefinition, production: StudioProductionV
     const view = unitViewOf(evaluation.graph, unit.unit.id);
     if (view === undefined) continue;
     for (const gate of view.gates) {
-      const belongs = STUDIO_DEPENDENCY_GRAPH.evidence.some((node) => node.gate === gate.id
+      const belongs = studioEvidenceNodes(production.state).some((node) => node.gate === gate.id
         && node.unitKind === unit.unit.kind && matches(unit.unit.id, node.unit) && selectedNode(stage, node));
       const decision = stage.decision !== null && stage.decision.gate === gate.id
         && STUDIO_DEPENDENCY_GRAPH.decisions.some((node) => node.stage === stage.decision?.humanStage
@@ -1009,7 +1009,7 @@ async function evidenceOf(db: StateDatabase, address: StudioAddress, person: Stu
     const unit = evaluation.units.find((item) => item.unit.id === evidence.unitId);
     const live = unit?.bindings[evidence.gate];
     if (unit === undefined || live === undefined || !sameBinding(evidence.binding, live)) continue;
-    const nodes = STUDIO_DEPENDENCY_GRAPH.evidence.filter((node) => node.unitKind === unit.unit.kind
+    const nodes = studioEvidenceNodes(projection.production.state).filter((node) => node.unitKind === unit.unit.kind
       && node.gate === evidence.gate && node.authority === evidence.authority && matches(unit.unit.id, node.unit));
     if (!nodes.some((node) => selectedNode(stage.definition, node))
       && !stage.definition.evidence.selectors.some((selector) => selector.gate === evidence.gate && selector.authority === evidence.authority)) continue;
@@ -1039,7 +1039,7 @@ async function evidenceOf(db: StateDatabase, address: StudioAddress, person: Stu
     const outcome = action.result;
     if (evidence.authority === "instrument") {
       const unit = evaluation.units.find((item) => item.unit.id === evidence.unitId)!;
-      const possible = STUDIO_DEPENDENCY_GRAPH.evidence.filter((node) => node.unitKind === unit.unit.kind
+      const possible = studioEvidenceNodes(projection.production.state).filter((node) => node.unitKind === unit.unit.kind
         && node.gate === evidence.gate && node.authority === "instrument" && matches(unit.unit.id, node.unit));
       const checks = outcome.checks;
       const notRequired = outcome.notRequired;
@@ -1119,7 +1119,7 @@ async function evidenceOf(db: StateDatabase, address: StudioAddress, person: Stu
       if (actor === null || typeof actor !== "object" || Array.isArray(actor) || actor.kind !== "agent" || typeof actor.clientId !== "string") continue;
       const client = reads.agentGrants.find((grant) => grant.clientId === actor.clientId)?.clientName ?? actor.clientId;
       const role = stage.definition.readers[0];
-      const nodes = STUDIO_DEPENDENCY_GRAPH.evidence.filter((node) => node.unitKind === evaluation.units.find((item) => item.unit.id === evidence.unitId)?.unit.kind
+      const nodes = studioEvidenceNodes(projection.production.state).filter((node) => node.unitKind === evaluation.units.find((item) => item.unit.id === evidence.unitId)?.unit.kind
         && node.gate === evidence.gate && node.authority === "agent" && matches(evidence.unitId, node.unit) && selectedNode(stage.definition, node));
       const confirmations = (await Promise.all(nodes.filter((node) => node.media.length === 1).map((node) => confirmationsOf(node)))).flat();
       const words = evidence.result === "pass" ? "No concerns." : evidence.result === "fail" ? "Raised a concern." : "Could not give an answer.";
@@ -1137,7 +1137,7 @@ async function evidenceOf(db: StateDatabase, address: StudioAddress, person: Stu
     }
   }
   for (const unit of evaluation.units) {
-    for (const node of STUDIO_DEPENDENCY_GRAPH.evidence) {
+    for (const node of studioEvidenceNodes(projection.production.state)) {
       if (node.authority !== "instrument" || node.unitKind !== unit.unit.kind || !matches(unit.unit.id, node.unit)
         || !selectedNode(stage.definition, node) || represented.has(`${unit.unit.id}\u0000${node.gate}\u0000${node.instrument}`)) continue;
       const binding = unit.bindings[node.gate];

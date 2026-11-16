@@ -35,6 +35,7 @@ interface EvidenceNode {
   media: string[];
   inputs: InputRef[];
   requiredFor?: string[];
+  requiredForMedium?: string[];
 }
 interface DecisionNode {
   stage: string;
@@ -524,7 +525,13 @@ describe("the committed graph and its contract checks", () => {
       ["transition", "transition/{from}~{to}", "C", "production", "studio/documents/transition"],
       ["transition-intent", "transition-intent/{from}~{to}", "W", "production", "studio/documents/transition-intent"],
       ["passage", "passage/{id}", "C", "production", "studio/documents/passage"],
-      ["production-plan", "production-plan", "D", "production", "production-plan-v3"],
+      ["recording-plan", "recording-plan", "C", "production", "studio/documents/recording-plan"],
+      ["audio-relation", "audio-relation/{from}~{to}", "W", "production", "studio/documents/audio-relation"],
+      ["recording", "recording/{recordingId}/{n}", "P", "production", null],
+      ["recording-set", "recording-set", "D", "production", "studio/documents/recording-set"],
+      ["transcript", "transcript/{recordingId}/{n}", "D", "production", "studio/documents/transcript"],
+      ["bridge-frame", "bridge-frame/{from}~{to}/{edge}", "D", "production", null],
+      ["production-plan", "production-plan", "D", "production", "production-plan"],
       ["board-study", "board-study/{shotId}", "P", "production", null],
       ["board", "board", "D", "production", null],
       ["scratch-narration", "scratch-narration/{lineId}", "P", "production", null],
@@ -1086,8 +1093,8 @@ describe("the committed C3 and C4 graph", () => {
       { selector: "cast", edge: "generated_from" },
     ]);
     const inputs = (instrument: string) => graph.evidence.find((node) => node.instrument === instrument);
-    expect(inputs("audio-duration-transcript-continuity")?.inputs).toStrictEqual([{ selector: "voice-take", edge: "binds" }]);
-    expect(inputs("audio-review")?.inputs).toStrictEqual([{ selector: "voice-take", edge: "binds" }, { selector: "rubric", edge: "binds" }]);
+    expect(inputs("audio-duration-transcript-continuity")?.inputs).toStrictEqual([{ selector: "voice-take", edge: "binds" }, { selector: "recording", edge: "binds" }]);
+    expect(inputs("audio-review")?.inputs).toStrictEqual([{ selector: "voice-take", edge: "binds" }, { selector: "recording", edge: "binds" }, { selector: "rubric", edge: "binds" }]);
     for (const [instrument, station, medium, bound] of [
       ["score-duration-continuity", "score", "audio", ["score-take"]],
       ["sound-duration-continuity", "sound", "audio", ["sound"]],
@@ -1115,6 +1122,35 @@ describe("the committed C3 and C4 graph", () => {
       "bridge-take/{from}~{to}/{n}",
       "bridge-take/{from}~{to}/{n}",
     ]);
+  });
+});
+
+describe("audio and passage graph contracts", () => {
+  test("medium restrictions are optional, nonempty, unique and closed", () => {
+    const validate = validatorFor(schemaIdOf(SCHEMA) + "#/properties/evidence/items");
+    const node = structuredClone(loadGraph().evidence[0]!);
+    expect(validate(node)).toBe(true);
+    delete node.requiredForMedium;
+    expect(validate(node)).toBe(true);
+    node.requiredForMedium = [];
+    expect(validate(node)).toBe(false);
+    node.requiredForMedium = ["picture", "picture"];
+    expect(validate(node)).toBe(false);
+    node.requiredForMedium = ["other"];
+    expect(validate(node)).toBe(false);
+  });
+
+  test("the audio check and frame checks carry their exact medium and decision markings", () => {
+    const graph = loadGraph();
+    const audio = graph.evidence.find((node) => node.instrument === "audio-plan-preflight");
+    expect(audio?.requiredForMedium).toEqual(["audio"]);
+    expect(audio?.decides).toBe("required");
+    const frames = graph.evidence.filter((node) => node.instrument === "technique-starts-on-still");
+    expect(frames.map((node) => [node.station, node.unitKind, node.decides, node.requiredForMedium])).toEqual([
+      ["takes", "shot", "when_armed", ["picture"]], ["bridges", "passage", "when_armed", ["picture"]],
+    ]);
+    expect(graph.evidence.find((node) => node.instrument === "passage-join-instruments")?.decides).toBe("when_armed");
+    expect(graph.evidence.find((node) => node.instrument === "bridge-continuity-composite")?.decides).toBe("required");
   });
 });
 
@@ -1152,6 +1188,7 @@ describe("evidence decision policy", () => {
       "audio-review": true, "inspect-cut-windows": true, "text-integrity-titled-windows": true, "final-evaluation-report": true,
       "passage-join-instruments": true, "join-review-agent": true, "identity-garment-continuity": true,
       "score-duration-continuity": true, "sound-duration-continuity": true, "voice-continuity": true,
+      "join-sound-timing": true, "technique-starts-on-still": true,
     };
     for (const node of loadGraph().evidence) {
       expect(node.decides).toBe(node.instrument === "shot-semantic-review" ? "never" : whenArmed[node.instrument] ? "when_armed" : "required");
@@ -1168,6 +1205,7 @@ describe("evidence decision policy", () => {
       instrument: "identity-garment-continuity",
       authority: "agent",
       decides: "when_armed",
+      requiredForMedium: ["picture"],
       media: ["cel_animation", "photoreal"],
       inputs: [
         { selector: "cut-proxy", edge: "binds" },

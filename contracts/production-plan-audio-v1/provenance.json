@@ -1,0 +1,1 @@
+{"schemaVersion":1,"fixtures":{"valid-synthetic.json":{"class":"synthetic","sources":[],"assumptions":["Synthetic sound production plan."],"dropped":[]},"invalid-envelope.json":{"class":"synthetic","sources":[],"assumptions":["Synthetic plan with reversed duration bounds."],"dropped":[],"rejects":{"layer":"mirror","field":"durationEnvelope.maxSamples"}}}}

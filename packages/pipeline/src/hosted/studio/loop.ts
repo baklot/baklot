@@ -48,7 +48,7 @@ import {
 } from "./contract.ts";
 import { STUDIO_DEPENDENCY_GRAPH, STUDIO_DEPENDENCY_GRAPH_SHA256, type StudioEvidenceNode, type StudioProductionForm } from "./dependency-graph.ts";
 import { isStudioState, STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND } from "./kind.ts";
-import { studioGateBinding } from "./graph.ts";
+import { studioEvidenceNodes, studioGateBinding } from "./graph.ts";
 import { STUDIO_INSTRUMENTS, type StudioInstrumentDeps } from "./instruments/index.ts";
 import { readStudioProduction } from "./production.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
@@ -393,7 +393,7 @@ export function instrumentOutcome(state: StudioBindingState, unitKind: UnitKind,
  const notRequired: { instrument: string; form: string }[] = [];
  const checks: StudioInstrumentCheck[] = [];
  const ran = new Set<string>();
- for (const node of EVIDENCE.filter((item) => item.unitKind === unitKind && item.gate === gate && item.authority === "instrument")) {
+ for (const node of studioEvidenceNodes(state).filter((item) => item.unitKind === unitKind && item.gate === gate && item.authority === "instrument")) {
   if (form !== null && node.requiredFor !== undefined && !node.requiredFor.includes(form as StudioProductionForm)) {
    notRequired.push({ instrument: node.instrument, form });
    continue;

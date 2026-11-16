@@ -272,3 +272,20 @@ describe("registry 8 re-binding", () => {
   expect([...observed].sort()).toEqual([...IMPLEMENTED].sort());
  });
 });
+
+describe("registry 18 unimplemented instruments", () => {
+ test("unregistered checks are held on their gates until their implementations and G2 land", () => {
+  const state = starterState(STUDIO_GATE_RELEASE);
+  for (const [kind, gate, instrument] of [
+   ["intent", "animatic", "join-sound-timing"],
+   ["shot", "technical", "technique-starts-on-still"],
+   ["passage", "technical", "technique-starts-on-still"],
+   ["audio", "technical", "score-duration-continuity"],
+  ] as const) {
+   const outcome = instrumentOutcome(state, kind, gate, `unregistered-${instrument}`, STUDIO_GATE_RELEASE, BASE_INPUT.deps);
+   expect(outcome.result).toBe("env_blocked");
+   expect(outcome.instrumentAvailable).toBe(false);
+   expect(outcome.checks?.some((check) => check.instrument === instrument && check.result === "held")).toBe(true);
+  }
+ });
+});

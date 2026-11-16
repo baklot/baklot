@@ -2,7 +2,7 @@ import { z } from "zod";
 import { validateWithZod, type StudioValidationResult } from "./validation.ts";
 
 /** The sha256 of contracts/studio/common.schema.json. The mirror agreement test checks this pin. */
-export const STUDIO_COMMON_SCHEMA_SHA256 = "ca5acab779eb48ecac64b864f33434f158371b99a8d4ba9dae7a6e9539e0a74a";
+export const STUDIO_COMMON_SCHEMA_SHA256 = "9b4f0ed00cf5a3969203891d73003ecf964f70e64eda6b1fabec6fa235f8f015";
 
 /** Every JSON Schema maximum in this file is Number.MAX_SAFE_INTEGER. */
 const MAX_SAFE = Number.MAX_SAFE_INTEGER;
@@ -46,6 +46,12 @@ export const artifactTypeSchema = z.enum([
   "transition",
   "transition-intent",
   "passage",
+  "recording-plan",
+  "audio-relation",
+  "recording",
+  "recording-set",
+  "transcript",
+  "bridge-frame",
   "production-plan",
   "board-study",
   "board",
@@ -312,6 +318,7 @@ export const engineGateSchema = z.enum([
   "cut_lock",
   "assembly",
   "package",
+  "bridge_continuity",
 ]);
 export const humanStageSchema = z.enum(["board", "plan", "screening", "still", "take", "escalation", "cut", "package"]);
 export const decisionValueSchema = z.enum(["approve", "reject"]);
@@ -383,6 +390,7 @@ export const operationClassSchema = z.enum([
 ]);
 export const spendClassSchema = z.enum(["analysis", "sketch", "animatic", "still", "production", "finishing"]);
 export const roleSchema = z.enum(["owner", "approver", "screener", "delegate", "director", "editor", "agent"]);
+export const studioMediumSchema = z.enum(["picture", "audio"]);
 export const controlMediumSchema = z.enum(["cel_animation", "photoreal", "image", "audio", "document"]);
 export const providerIdSchema = z.string().regex(/^[a-z][A-Za-z0-9]*$/);
 export const modelRefSchema = z.object({ provider: providerIdSchema, model: nonEmptyStringSchema }).strict();
@@ -484,6 +492,7 @@ export const STUDIO_COMMON_DEFS = {
   operationClass: operationClassSchema,
   spendClass: spendClassSchema,
   role: roleSchema,
+  studioMedium: studioMediumSchema,
   controlMedium: controlMediumSchema,
   providerId: providerIdSchema,
   modelRef: modelRefSchema,
@@ -535,6 +544,7 @@ export type CreativeStation = z.infer<typeof creativeStationSchema>;
 export type OperationClass = z.infer<typeof operationClassSchema>;
 export type SpendClass = z.infer<typeof spendClassSchema>;
 export type Role = z.infer<typeof roleSchema>;
+export type StudioMedium = z.infer<typeof studioMediumSchema>;
 export type ControlMedium = z.infer<typeof controlMediumSchema>;
 export type ModelRef = z.infer<typeof modelRefSchema>;
 export type FactSource = z.infer<typeof factSourceSchema>;

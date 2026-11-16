@@ -13,7 +13,7 @@ import { readStudioArtifact, studioArtifactFence } from "./artifact-store.ts";
 import { studioDigest, type StudioArtifactSnapshot, type StudioAssertionVerifier, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import { iso, nowOf, readStudioHead, type StudioAddress, type StudioReader } from "./controller-core.ts";
 import { readStudioProductionView, type StudioProductionView } from "./controller.ts";
-import { STUDIO_DEPENDENCY_GRAPH } from "./dependency-graph.ts";
+import { studioEvidenceNodes } from "./graph.ts";
 import { isStudioState, STUDIO_STAGE_CALL_HEAD_FORMAT, STUDIO_STAGE_NOTE_HEAD_FORMAT } from "./kind.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { HUMAN_CURRENCY_KEYS, loadStudioReviewState, studioReviewSequence, type PreparedStudioDecision } from "./review.ts";
@@ -316,7 +316,7 @@ export async function stageBindingFrom(db: StateDatabase, address: StudioAddress
  const evidence: { id: string; inputDigest: string }[] = [];
  if (artifacts.length === 0) {
   const view = await loaded.productionView();
-  const nodes = STUDIO_DEPENDENCY_GRAPH.evidence;
+  const nodes = studioEvidenceNodes(view.state);
   const items = await Promise.allSettled([...(view.run?.evidence ?? []), ...view.human.evidence].map(async (item) => {
    const selectedEvidence: { id: string; inputDigest: string }[] = [];
    const unit = view.evaluation?.units.find((candidate) => candidate.unit.id === item.unitId);

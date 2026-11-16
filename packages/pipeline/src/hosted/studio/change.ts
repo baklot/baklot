@@ -27,8 +27,7 @@ import { buildStudioBindingState } from "./binding-state.ts";
 import { changeScopeOf, isEditablePath, touchesProhibition, type StudioChangeScope } from "./change-scope.ts";
 import { PLAN_ARTIFACT, asJson, iso, loadStudioRun, nowOf, readStudioHead, studioProduction, type StudioAddress, type StudioClockOptions } from "./controller-core.ts";
 import { loadStudioBindingState, recompileStudioPlan } from "./controller.ts";
-import { STUDIO_DEPENDENCY_GRAPH } from "./dependency-graph.ts";
-import { studioArtifactCurrency, studioArtifactInputDigest, studioDecisionBinding, studioGateBinding } from "./graph.ts";
+import { studioArtifactCurrency, studioArtifactInputDigest, studioDecisionBinding, studioEvidenceNodes, studioGateBinding } from "./graph.ts";
 import { STUDIO_PROPOSAL_DECISION_FORMAT, STUDIO_PROPOSAL_FORMAT } from "./kind.ts";
 import { runPlanPreflight } from "./instruments/plan-preflight.ts";
 import {
@@ -653,8 +652,8 @@ function manifestOf(context: StudioChangeContext): { readonly kind: string; read
 const sameBinding = (a: unknown, b: unknown): boolean => canonicalStateJson(a as Json) === canonicalStateJson(b as Json);
 
 /** Whether an intent gate's evidence is bound to the plan (the gate's graph node binds the production plan). */
-function readsPlan(gate: string): boolean {
- return STUDIO_DEPENDENCY_GRAPH.evidence.some((node) => node.unitKind === "intent" && node.gate === gate && node.inputs.some((input) => input.selector.startsWith(PLAN_ARTIFACT)));
+function readsPlan(state: StudioBindingState, gate: string): boolean {
+ return studioEvidenceNodes(state).some((node) => node.unitKind === "intent" && node.gate === gate && node.inputs.some((input) => input.selector.startsWith(PLAN_ARTIFACT)));
 }
 
 /**
@@ -708,7 +707,7 @@ async function staleOf(db: StateDatabase, address: StudioAddress, before: Studio
    && item.gate === record.gate && item.authority !== "human" && sameBinding(item.binding, was.binding))) continue;
   const now = studioGateBinding(after, INTENT_UNIT, record.gate);
   if (now.ok && sameBinding(was.binding, now.binding)) continue;
-  const name = readsPlan(record.gate) && planRevision !== null ? `${record.gate} gate evidence on plan revision ${planRevision}` : `${record.gate} gate evidence`;
+  const name = readsPlan(before, record.gate) && planRevision !== null ? `${record.gate} gate evidence on plan revision ${planRevision}` : `${record.gate} gate evidence`;
   stale.push({ kind: "gate", name });
  }
  const greenlight = await currentGreenlight(db, address);
