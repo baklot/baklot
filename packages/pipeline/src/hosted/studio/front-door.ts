@@ -2,7 +2,6 @@
  * The studio service facade: production, account and stage operations used by the server.
  * Create and proposal acceptance advance the production's intent after their writes.
  */
-import { createHash } from "node:crypto";
 import type { IsProvenPredicate } from "../../../../core/src/measurability.ts";
 import { creativeStationSchema } from "../../../../core/src/studio/common.ts";
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
@@ -12,6 +11,8 @@ import { studioDigest, type StudioAssertionVerifier, type StudioChangeInterprete
 import type { StudioHostedExecutor, StudioToolPort, StudioWorkDispatcher } from "./agent-ports.ts";
 import { readStudioArtifact } from "./artifact-store.ts";
 import { changeScopeOf } from "./change-scope.ts";
+import { createStudioCommission, ensureStudioIndexEntry, ensureStudioTitle, studioProductionIdOf, type CreateStudioCommissionInput } from "./commission.ts";
+import { readStudioCommission } from "./commission-store.ts";
 import { afterStudioAct } from "./after-act.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { recompileStudioPlan } from "./controller.ts";
@@ -25,16 +26,13 @@ import { readStudioHomeView, readStudioProductionFrame, readStudioStageCallView,
 import { STUDIO_STAGE_MODULES } from "./stages/index.ts";
 import type { PreparedStudioDecision } from "./review.ts";
 import {
- parseStudioIndex,
+ 
  parseStudioTitle,
  readStudioKeysView,
  readStudioLimitsView,
  studioAgentsViewOf,
  studioProductionOf,
  StudioViewRefused,
- STUDIO_PRODUCTION_INDEX_FORMAT,
- STUDIO_TITLE_FORMAT,
- studioIndexPath,
  studioProposalViewOf,
  studioTitlePath,
  type StudioAgentGrant,
@@ -45,6 +43,7 @@ import {
 } from "./views.ts";
 
 export { studioNewView } from "./views.ts";
+export { studioProductionIdOf } from "./commission.ts";
 export type { StudioAgentGrant, StudioAgentsView, StudioKeysView, StudioLimitsView, StudioNewView, StudioProposalView } from "./views.ts";
 export type { StageId, StudioHomeView, StudioProductionFrameView, StudioStageView, StudioStageViewOptions } from "./stage-view.ts";
 export type { PreparedStudioDecision } from "./review.ts";
@@ -70,27 +69,12 @@ export interface StudioRuntime {
 }
 
 
-export interface CreateStudioProductionInput {
- /** The account the production belongs to. Opaque; minted by the identity layer, never read from the request body. */
+export type CreateStudioProductionInput = {
  readonly accountId: string;
- /** The person who creates it. Must hold the account. */
  readonly person: StudioPerson;
- /** The title the create form carries. Trimmed; 1 to 200 bytes. */
  readonly title: string;
- /** A random value the create form carries, so a double submit replays to the same production. 1 to 200 bytes. */
  readonly createToken: string;
-}
-
-const BASE32_ALPHABET = "abcdefghijklmnopqrstuvwxyz234567";
-
-/**
- * The production id of a create: `studio-` plus the first 26 base32 characters of sha256(accountId, newline, createToken)
- * (decision L43). The same account and token always name the same production.
- */
-export function studioProductionIdOf(accountId: string, createToken: string): string {
- const digest = createHash("sha256").update(`${accountId}\n${createToken}`, "utf8").digest();
- return `studio-${base32(digest).slice(0, 26)}`;
-}
+} & ({ readonly from?: "example" } | ({ readonly from: "brief" } & Pick<CreateStudioCommissionInput, "form" | "medium" | "story" | "ask">));
 
 /**
  * Creates the studio production from the starter (L42 to L46), or replays a create with the same account and token. Writes
@@ -98,6 +82,7 @@ export function studioProductionIdOf(accountId: string, createToken: string): st
  * outbox-v2 production with the same id, a title that differs from the stored one, and a person outside the account.
  */
 export async function createStudioProduction(rt: StudioRuntime, input: CreateStudioProductionInput): Promise<{ readonly productionId: string }> {
+ if (input.from === "brief") return createStudioCommission(rt, input);
  const title = input.title.trim();
  if (!boundedText(title)) throw new StudioViewRefused("invalid_input", "a title is 1 to 200 bytes");
  if (!boundedText(input.createToken)) throw new StudioViewRefused("invalid_input", "a create token is 1 to 200 bytes");
@@ -106,12 +91,15 @@ export async function createStudioProduction(rt: StudioRuntime, input: CreateStu
  const address: StudioAddress = { accountId: input.accountId, productionId };
  const existing = await rt.db.get<Production>(hostedProductionPath(input.accountId, productionId));
  if (existing !== null && !isStudioState(existing.state)) throw new StudioViewRefused("not_studio", "the production id belongs to another kind of production");
+ if (await readStudioCommission(rt.db, address) !== null) throw new StudioViewRefused("conflict", "the create token already names a commission");
+ const storedTitle = await rt.db.get<Json>(studioTitlePath(input.accountId, productionId));
+ if (storedTitle !== null && parseStudioTitle(storedTitle) !== title) throw new StudioViewRefused("conflict", "the production already has a different title");
  const clock = rt.clock ?? Date.now;
  await seedStudioStarter(rt.db, address, input.person, { clock });
  const compiled = await recompileStudioPlan(rt.db, address, { clock });
  if (compiled.failures.length > 0) throw new StudioViewRefused("conflict", "the starter does not compile");
- await ensureTitle(rt.db, address, title);
- await ensureIndexEntry(rt.db, input.accountId, productionId, new Date(clock()).toISOString());
+ await ensureStudioTitle(rt.db, address, title);
+ await ensureStudioIndexEntry(rt.db, input.accountId, productionId, new Date(clock()).toISOString());
  await afterStudioAct(rt, address, { kind: "commission" });
  return { productionId };
 }
@@ -154,45 +142,6 @@ function boundedText(value: string): boolean {
  return value.length > 0 && Buffer.byteLength(value, "utf8") <= 200;
 }
 
-/** Writes the production's title once. A replay with the same title writes nothing; a different one refuses. */
-async function ensureTitle(db: StateDatabase, address: StudioAddress, title: string): Promise<void> {
- const path = studioTitlePath(address.accountId, address.productionId);
- await db.transaction(async (tx) => {
-  const stored = await tx.get<Json>(path);
-  if (stored === null) {
-   tx.create(path, { format: STUDIO_TITLE_FORMAT, title });
-   return;
-  }
-  if (parseStudioTitle(stored) !== title) throw new StudioViewRefused("conflict", "the production already has a different title");
- });
-}
-
-/** Appends the production to the account's index once, in creation order. */
-async function ensureIndexEntry(db: StateDatabase, accountId: string, productionId: string, createdAt: string): Promise<void> {
- const path = studioIndexPath(accountId);
- await db.transaction(async (tx) => {
-  const stored = await tx.get<Json>(path);
-  const entries = stored === null ? [] : [...parseStudioIndex(stored)];
-  if (entries.some((entry) => entry.productionId === productionId)) return;
-  tx.set(path, { format: STUDIO_PRODUCTION_INDEX_FORMAT, productions: [...entries, { productionId, createdAt }] });
- });
-}
-
-function base32(bytes: Uint8Array): string {
- let buffered = 0;
- let bits = 0;
- let out = "";
- for (const byte of bytes) {
-  buffered = ((buffered << 8) | byte) & 0xffffff;
-  bits += 8;
-  while (bits >= 5) {
-   out += BASE32_ALPHABET[(buffered >>> (bits - 5)) & 31];
-   bits -= 5;
-  }
- }
- if (bits > 0) out += BASE32_ALPHABET[(buffered << (5 - bits)) & 31];
- return out;
-}
 
 /** Requests a change to the script at a revision the person saw (L78 to L82). A held interpretation returns its hold and writes nothing. */
 export async function studioRequestChange(rt: StudioRuntime, address: StudioAddress, input: RequestStudioChangeInput): Promise<RequestStudioChangeResult> {

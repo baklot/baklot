@@ -81,8 +81,19 @@ export function studioRoutes(rt: StudioRuntime): StudioRouteModule {
     const session = await requireSignedInWrite(ctx);
     const body = createBodyOf(ctx);
     const person: StudioPerson = { kind: "person", accountId: session.accountId };
-    const created = await refusals(() => createStudioProduction(rt, { accountId: session.accountId, person, title: body.title, createToken: body.createToken }));
-    ctx.json(200, { productionId: created.productionId });
+    try {
+     const created = await createStudioProduction(rt, { accountId: session.accountId, person, ...body });
+     ctx.json(200, { productionId: created.productionId });
+    } catch (error) {
+     if (error instanceof StudioViewRefused) {
+      if (error.code === "invalid_input" && error.message === "A podcast is sound only.") {
+       ctx.json(400, { error: "invalid_input", message: error.message });
+       return;
+      }
+      throw new HttpError(REFUSAL_STATUS[error.code], error.code === "not_studio" ? "not_found" : error.code);
+     }
+     throw error;
+    }
    },
   },
   {
@@ -257,13 +268,30 @@ async function changeCall(ctx: StudioContext, action: () => Promise<unknown>): P
  }
 }
 
-function createBodyOf(ctx: StudioContext): { readonly title: string; readonly createToken: string } {
+function createBodyOf(ctx: StudioContext):
+ | { readonly title: string; readonly createToken: string; readonly from?: "example" }
+ | { readonly title: string; readonly createToken: string; readonly from: "brief"; readonly form: string; readonly medium: string; readonly story: string; readonly ask: string } {
  const body: unknown = ctx.readJson();
  if (typeof body !== "object" || body === null || Array.isArray(body)) throw new HttpError(400, "invalid_body");
  const title: unknown = Reflect.get(body, "title");
  const createToken: unknown = Reflect.get(body, "createToken");
  if (typeof title !== "string" || typeof createToken !== "string") throw new HttpError(400, "invalid_body");
- return { title, createToken };
+ const from: unknown = Reflect.get(body, "from");
+ if (from === undefined || from === "example") {
+  if (["form", "medium", "story", "ask", "client", "clientId", "part", "partId"].some((key) => Object.hasOwn(body, key))) {
+   throw new HttpError(400, "invalid_input");
+  }
+  return { title, createToken };
+ }
+ if (from !== "brief") throw new HttpError(400, "invalid_input");
+ const allowed = new Set(["createToken", "title", "from", "form", "medium", "story", "ask"]);
+ if (Object.keys(body).some((key) => !allowed.has(key))) throw new HttpError(400, "invalid_input");
+ const form: unknown = Reflect.get(body, "form");
+ const medium: unknown = Reflect.get(body, "medium");
+ const story: unknown = Reflect.get(body, "story");
+ const ask: unknown = Reflect.get(body, "ask");
+ if (typeof form !== "string" || typeof medium !== "string" || typeof story !== "string" || typeof ask !== "string") throw new HttpError(400, "invalid_input");
+ return { title, createToken, from, form, medium, story, ask };
 }
 
 /** Maps a view refusal to its status. A production that is not a studio one answers as a miss, so nothing is disclosed. */
