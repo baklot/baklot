@@ -169,21 +169,40 @@ function personName(principal: Principal | null, input: StudioMemberProjectionIn
   return principal?.kind === "system" ? "Studio" : "Another reviewer";
 }
 
-function memberStatus(input: StudioMemberProjectionInput): StudioStageView["status"] {
+function memberStatus(input: StudioMemberProjectionInput, visible: ReadonlySet<StageId>): StudioStageView["status"] {
   const status = input.stage.status;
   const call = input.stage.call;
-  const line = status.word === "Accepted"
+  const productionPath = `/studio/${encodeURIComponent(input.access.address.productionId)}`;
+  const allowedPaths = new Set([productionPath, ...[...visible].map((id) => `${productionPath}/${encodeURIComponent(id)}`)]);
+  const links = status.links.filter((link) => allowedPaths.has(link.path)).map((link) => ({ text: link.text, path: link.path }));
+  const removedLink = links.length !== status.links.length;
+  let line = status.word === "Accepted"
     ? call.kind === "made" && call.outcome === "accepted"
       ? `Accepted by ${personName(input.callActor, input)}, ${studioDayMonth(call.at, input.timeZone)}`
       : "Accepted."
     : status.line;
+  if (status.engine?.status === "waiting_agent") {
+    line = removedLink || status.line === "Connect an assistant to read it."
+      ? "Waiting for the owner to connect an assistant." : "Waiting for an agent to read it.";
+  } else if (removedLink && status.word !== "Accepted") {
+    line = "";
+  }
   return {
-    stamp: status.stamp, word: status.word, line,
-    links: status.links.map((link) => ({ text: link.text, path: link.path })),
+    stamp: status.stamp, word: status.word, line, links,
     engine: status.engine === null ? null : {
       status: status.engine.status, reason: status.engine.reason, missing: status.engine.missing,
     },
   };
+}
+
+function memberAgentReads(input: StudioMemberProjectionInput): StudioStageView["agents"] {
+  return input.stage.agents.map((agent) => {
+    if (agent.waiting === null) return agent;
+    const line = agent.waiting.state === "connect"
+      ? "Waiting for the owner to connect an assistant." : "Waiting for an agent to read it.";
+    return { role: agent.role, read: line, status: agent.status, answered: agent.answered, detail: agent.detail,
+      waiting: { state: "waiting", text: line, links: [] } };
+  });
 }
 
 function memberNotes(input: StudioMemberProjectionInput, items: readonly StudioStageNote[] = input.stage.notes,
@@ -340,7 +359,15 @@ function memberMade(made: StudioStageMade, input: StudioMemberProjectionInput, v
   switch (made.kind) {
     case "document":
     case "table":
-    case "checks": return { kind: made.kind, madeBy, blocks: made.blocks };
+    case "checks": {
+      const current = input.stage.versions.find((version) => version.version === input.stage.version);
+      const note = current === undefined ? "Script." : current.origin === "change_request"
+        ? "Changed as requested." : current.proposalId !== null ? "Updated." : null;
+      const blocks = input.stage.stage.id === "pages" && note !== null
+        ? made.blocks.map((block) => block.type === "page" ? { type: "page" as const, note, scenes: block.scenes } : block)
+        : made.blocks;
+      return { kind: made.kind, madeBy, blocks };
+    }
     case "board": return { kind: "board", madeBy, board: made.board };
     case "player": return memberPlayer(made, input, visible, madeBy);
   }
@@ -374,13 +401,9 @@ function memberPatternMade(input: StudioMemberProjectionInput, visible: Readonly
   }
   const made = memberMade(input.stage.made, input, visible);
   if (made.kind !== "document" && made.kind !== "table" && made.kind !== "checks") return studioNothingMade();
-  if (input.stage.stage.id === "shot-plan") {
-    if (made.blocks.some((block) => block.type !== "shots")) return studioNothingMade();
-    const allowed = new Set(currentShown.map((ref) => ref.artifactId));
-    const rows = made.blocks.flatMap((block) => block.type === "shots"
-      ? block.rows.filter((row) => allowed.has(`shot-contract/${row.shot}`)) : []);
-    return rows.length === 0 ? studioNothingMade() : { kind: made.kind, madeBy: made.madeBy, blocks: [{ type: "shots", rows }] };
-  }
+  // A shot row's displayed ID comes from document content, not the artifact key.
+  // Without the per-artifact producer output above, a row cannot be attributed safely.
+  if (input.stage.stage.id === "shot-plan") return studioNothingMade();
   if (made.blocks.some((block) => block.type !== "list")) return studioNothingMade();
   const allowed = new Set(currentShown.map((ref) => `${ref.artifactId}, version ${ref.revision}`));
   const items = made.blocks.flatMap((block) => block.type === "list" ? block.items.filter((item) => allowed.has(item)) : []);
@@ -409,12 +432,13 @@ export function scopeStudioStageView(input: StudioMemberProjectionInput): Studio
     .map((item) => ({ id: item.id, label: item.label, stamp: item.stamp, word: item.word }));
   const revisions = new Set(documentRefs.map((ref) => ref.revision));
   const versions = stage.versions.filter((version) => access.viewer.role === "delegate" || decision || revisions.has(version.version))
-    .map((version) => ({ version: version.version, date: version.date, when: version.when, summary: version.summary,
+    .map((version) => ({ version: version.version, date: version.date, when: version.when,
+      summary: version.origin === "change_request" ? "Changed as requested." : version.proposalId !== null ? "Updated." : version.summary,
       by: personName(input.versionAuthors.get(version.version) ?? null, input), origin: version.origin, proposalId: null }));
   const result: Omit<StudioMemberStageView, "viewDigest"> = {
-    viewer: { kind: "member", role: access.viewer.role }, stage: stage.stage, status: memberStatus(input),
+    viewer: { kind: "member", role: access.viewer.role }, stage: stage.stage, status: memberStatus(input, visible),
     version: stage.version, call: memberCall(input, visible), made, change: null, notes: memberNotes(input),
-    tools: stage.tools, agents: stage.agents, empty: stage.empty, detailsNote: stage.detailsNote,
+    tools: stage.tools, agents: memberAgentReads(input), empty: stage.empty, detailsNote: stage.detailsNote,
     versions, inputs, feeds: [], cost: [], files: [], next: nextVisible(registry, id, visible),
   };
   return { ...result, viewDigest: studioMemberViewDigest(result, {
