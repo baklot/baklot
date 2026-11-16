@@ -83,8 +83,8 @@ export interface SandboxSession {
  readonly remove: SandboxLaunch;
 }
 /**
- * A successful force-delete or the launcher's exact missing-sandbox response
- * means the named sandbox is gone. All other launcher outcomes are failures.
+ * A successful force-delete or the launcher's missing-sandbox line for this
+ * name means the named sandbox is gone. All other launcher outcomes fail.
  */
 export function requireSandboxDeleted(
  name: string,
@@ -95,7 +95,7 @@ export function requireSandboxDeleted(
  const message = stderr?.toString("utf8") ?? "";
  if (!error && signal === null && code === 0) return "deleted";
  const missing = `Error: sandbox not found: sandbox ${name} is not running`;
- if (!error && signal === null && code === 1 && (message === missing || message === `${missing}\n` || message === `${missing}\r\n`)) {
+ if (!error && signal === null && code === 1 && message.split(/\r\n|\r|\n/).some(line => line.trim() === missing)) {
   return "already absent";
  }
  throw new Error(`${description} failed: code=${code} signal=${signal ?? "none"} error=${error?.message ?? "none"} ${message}`.trim());

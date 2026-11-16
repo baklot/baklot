@@ -24,7 +24,7 @@ describe("the embedded studio dependency graph", () => {
   test("authoring checks bind the plan and every document they read", () => {
     expect(STUDIO_DEPENDENCY_GRAPH.evidence.filter((node) => node.instrument === "authoring-checks")).toEqual([{
       station: "shot-plan", unitKind: "intent", unit: "intent", gate: "plan", instrument: "authoring-checks",
-      authority: "instrument", decides: "required", media: ["document"], inputs: [
+      authority: "instrument", decides: "required", requiredForMedium: ["picture"], media: ["document"], inputs: [
         { selector: "production-plan", edge: "binds" }, { selector: "claims", edge: "binds" },
         { selector: "references", edge: "binds" }, { selector: "script", edge: "binds" }, { selector: "deliverables", edge: "binds" },
       ],
@@ -69,6 +69,25 @@ describe("the embedded studio dependency graph", () => {
     expect(STUDIO_DEPENDENCY_GRAPH.projections["voice-direction#line"]).toEqual({
       source: "artifact", args: "selector", description: "The voice direction for the line with the id named by the argument.",
     });
+  });
+  test("delivery's destinations and master derive from the registered finished inputs", () => {
+    expect(STUDIO_DEPENDENCY_GRAPH.artifactTypes.destinations).toEqual({
+      idPatterns: ["destinations"], class: "P", form: "document", scopes: ["production"],
+      schema: "contracts/studio/documents/destinations.schema.json",
+      inputs: [{ selector: "deliverables", edge: "derives" }],
+    });
+    expect(matchStudioArtifactId("destinations", "destinations")).toEqual({});
+    expect(matchStudioArtifactId("destinations", "destinations/other")).toBeNull();
+    expect(STUDIO_DEPENDENCY_GRAPH.artifactTypes["master-spec"].inputs).toEqual([{ selector: "deliverables", edge: "derives" }]);
+    expect(STUDIO_DEPENDENCY_GRAPH.artifactTypes.master.inputs).toEqual([
+      { selector: "edit-decision@locked", edge: "derives" },
+      { selector: "finished-cut", edge: "derives" },
+      { selector: "program-mix", edge: "derives" },
+      { selector: "master-spec", edge: "derives" },
+      { selector: "captions", edge: "derives" },
+      { selector: "script", edge: "derives" },
+    ]);
+    expect(Object.hasOwn(STUDIO_DEPENDENCY_GRAPH.artifactTypes, "program")).toBe(false);
   });
 });
 

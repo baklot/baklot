@@ -51,9 +51,23 @@ if (mode === "denied") {
   });
   it("fails without reporting success for other messages or exit codes", () => {
     const output: string[] = [];
-    expect(() => probeMissingSandbox(fakeLauncher("denied"), message => output.push(message))).toThrow("code=1 signal=none error=none permission denied");
-    expect(() => probeMissingSandbox(fakeLauncher("wrong-code"), message => output.push(message))).toThrow("code=2 signal=none error=none Error: sandbox not found:");
+    expect(() => probeMissingSandbox(fakeLauncher("denied"), message => output.push(message))).toThrow('stderr="permission denied\\n"');
+    expect(() => probeMissingSandbox(fakeLauncher("wrong-code"), message => output.push(message))).toThrow("code=2 signal=none error=none");
     expect(output).toEqual([]);
+  });
+  it("escapes and bounds both launcher output streams on failure", () => {
+    const base = spawnSync(process.execPath, ["-e", "process.exit(1)"]);
+    const run = () => ({ ...base, stdout: Buffer.from(" out\n\t"), stderr: Buffer.from(` denied\r\n${"x".repeat(5000)}`) });
+    expect(() => probeMissingSandbox(run)).toThrow('stdout=" out\\n\\t"');
+    try {
+      probeMissingSandbox(run);
+      throw new Error("expected failure");
+    } catch (error) {
+      const message = (error as Error).message;
+      expect(message).toContain('stderr=" denied\\r\\n');
+      expect(message).toContain("[truncated]");
+      expect(message.length).toBeLessThan(2500);
+    }
   });
 });
 

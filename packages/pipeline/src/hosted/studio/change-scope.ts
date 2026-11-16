@@ -4,43 +4,19 @@
  */
 import type { ArtifactType, CreativeStation } from "../../../../core/src/studio/common.ts";
 import type { ChangeOperation } from "../../../../core/src/studio/change-proposal.ts";
-import { validateStudioCommission, type StudioCommission } from "../../../../core/src/studio/commission.ts";
 import type { StudioStageChangeScope } from "../../../../core/src/studio/stage.ts";
-import { hostedProductionPath, type StateDatabase } from "../production-state.ts";
-import type { StudioAddress } from "./controller-core.ts";
 import { loadStudioStageRegistry } from "./stage-registry.ts";
 import { studioChangeRules } from "./change-rules/index.ts";
-import { STUDIO_COMMISSION_FORMAT } from "./kind.ts";
 
 export type StudioChangeScope = StudioStageChangeScope & {
  readonly stageId: CreativeStation;
  readonly operationRestrictions?: Readonly<Record<string, readonly ChangeOperation["op"][]>>;
 };
 
-export type StudioCommissionRecord = {
- readonly format: typeof STUDIO_COMMISSION_FORMAT;
- readonly commission: StudioCommission;
-};
 
 /** Default proposal bounds used by stage definitions. */
 export const STUDIO_CHANGE_BOUNDS = { maxOperations: 8, maxChangedBytes: 2_000 } as const;
 
-/** The immutable commission record for a production. */
-export function studioCommissionPath(address: StudioAddress): string {
- return `${hostedProductionPath(address.accountId, address.productionId)}/commission/current`;
-}
-
-/** Reads the validated immutable commission, or null for an earlier production. */
-export async function readStudioCommission(db: StateDatabase, address: StudioAddress): Promise<StudioCommission | null> {
- const value = await db.get<unknown>(studioCommissionPath(address));
- if (value === null) return null;
- if (typeof value !== "object" || Array.isArray(value) || !("format" in value) || value.format !== STUDIO_COMMISSION_FORMAT || !("commission" in value)) {
-  throw new Error("the production's commission is invalid");
- }
- const checked = validateStudioCommission(value.commission);
- if (!checked.valid || checked.value.productionId !== address.productionId) throw new Error("the production's commission is invalid");
- return checked.value;
-}
 
 /** The scope of a target type, or null when no stage permits changes to it. */
 export function changeScopeOf(type: ArtifactType): StudioChangeScope | null {

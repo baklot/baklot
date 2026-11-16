@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { existsSync } from "node:fs";
 import { ASSEMBLY_METADATA_LIMIT, DECODER_METADATA_LIMIT, SANDBOX_LAUNCHER, SANDBOX_LAUNCHER_ENV, SANDBOX_ROOTFS, assertConfined, confinedSandboxSession, deployedLauncherRefusal, exposureFileSession, exposureNetworkSession, requireSandboxDeleted, sandboxChildEnv } from "../src/sandbox-launch.ts";
+import canary from "./fixtures/sandbox-delete-canary.json";
 
 describe("sandbox session arguments (not deployed confinement proof)", () => {
  it("binds unique detached sessions to the isolated root and a credential-free environment", () => {
@@ -41,8 +42,8 @@ describe("sandbox session arguments (not deployed confinement proof)", () => {
 });
 
 describe("sandbox delete result", () => {
- const name = "backlot-missing-b8b280144c679268921bb2ad";
- const logged = "Error: sandbox not found: sandbox backlot-missing-b8b280144c679268921bb2ad is not running";
+ const name = "backlot-missing-7a8ea33877f0d209fcc49f12";
+ const logged = canary.line.split("error=none ")[1]!;
  const missing = { code: 1, signal: null, stderr: Buffer.from(`${logged}\n`) };
 
  it("accepts exit zero and the exact deployed missing-sandbox response", () => {
@@ -51,13 +52,18 @@ describe("sandbox delete result", () => {
   expect(requireSandboxDeleted(name, { ...missing, stderr: Buffer.from(logged) })).toBe("already absent");
   expect(requireSandboxDeleted(name, { ...missing, stderr: Buffer.from(`${logged}\r\n`) })).toBe("already absent");
  });
+ it("accepts the recorded sentence as a trimmed whole line in launcher output", () => {
+  for (const output of [logged, `  ${logged} \t`, `warning\n${logged}\nmore output`, `\r\n \t${logged}\r\n`]) {
+   expect(requireSandboxDeleted(name, { ...missing, stderr: Buffer.from(output) })).toBe("already absent");
+  }
+ });
  it("rejects other exit codes, errors, signals, and messages", () => {
   for (const result of [
    { ...missing, code: 2 },
    { ...missing, stderr: Buffer.from("permission denied\n") },
-   { ...missing, stderr: Buffer.from(`warning\n${logged}\n`) },
-   { ...missing, stderr: Buffer.from(`${logged}\npermission denied\n`) },
    { ...missing, stderr: Buffer.from(`${logged.replace(name, "another-sandbox")}\n`) },
+   { ...missing, stderr: Buffer.from(`prefix ${logged}\n`) },
+   { ...missing, stderr: Buffer.from(`resource not found: ${name}\n`) },
    { ...missing, stderr: Buffer.from("sandbox is not running\n") },
    { ...missing, signal: "SIGKILL" as const },
    { ...missing, error: new Error("launcher timed out") },

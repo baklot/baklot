@@ -1,5 +1,6 @@
 import type { CreativeStation } from "../../../../../core/src/studio/common.ts";
 import type { StudioStageModule } from "./generic.ts";
+import { genericStage } from "./generic.ts";
 import { stage as stage0 } from "./animatic.ts";
 import { stage as stage1 } from "./archive.ts";
 import { stage as stage2 } from "./audience.ts";
@@ -91,3 +92,15 @@ export const STUDIO_STAGE_MODULES: Readonly<Record<CreativeStation, StudioStageM
   "treatment": stage42,
   "voice": stage43,
 };
+
+/** A custom editorial stage cannot register without the rendered-input currency guard. */
+export function validateStudioStageModules(modules: Readonly<Partial<Record<CreativeStation, StudioStageModule>>>): void {
+  for (const id of ["cut", "qc", "mix", "titles-captions"] as const) {
+    const module = modules[id];
+    if (module !== undefined && module !== genericStage && module.requiresRenderedGateInputs !== true) {
+      throw new Error(`stage ${id} must set requiresRenderedGateInputs`);
+    }
+  }
+}
+
+validateStudioStageModules(STUDIO_STAGE_MODULES);

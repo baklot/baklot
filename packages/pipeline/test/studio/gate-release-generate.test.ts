@@ -139,6 +139,14 @@ describe("the committed release value (B5, L54)", () => {
   expect(Object.keys(INSTRUMENT_MODULES).sort()).toEqual(Object.keys(STUDIO_INSTRUMENTS).sort());
   expect(Object.keys(importClosure(BOARD_SOURCE, readRepo))).toContain("packages/pipeline/src/hosted/studio/graph.ts");
  });
+
+ test("the production port's type closure does not reach a view or the instrument registry", () => {
+  const closure = Object.keys(importClosure("packages/pipeline/src/hosted/studio/production-ports.ts", readRepo));
+  expect(closure.filter((path) =>
+   path === "packages/pipeline/src/hosted/studio/views.ts"
+   || path === "packages/pipeline/src/hosted/studio/stage-view.ts"
+   || path.startsWith("packages/pipeline/src/hosted/studio/instruments/"))).toEqual([]);
+ });
 });
 
 describe("regeneration and the drift check (B5)", () => {
@@ -274,5 +282,22 @@ describe("registry 8 re-binding", () => {
    for (const check of after.checks ?? []) observed.add(check.instrument);
   }
   expect([...observed].sort()).toEqual(IMPLEMENTED.filter((id) => STUDIO_INSTRUMENTS[id]?.requiredArtifacts === undefined).sort());
+ });
+});
+
+describe("registry 18 unimplemented instruments", () => {
+ test("unregistered checks are held on their gates until their implementations and G2 land", () => {
+  const state = starterState(STUDIO_GATE_RELEASE);
+  for (const [kind, gate, instrument] of [
+   ["intent", "animatic", "join-sound-timing"],
+   ["shot", "technical", "technique-starts-on-still"],
+   ["passage", "technical", "technique-starts-on-still"],
+   ["audio", "technical", "score-duration-continuity"],
+  ] as const) {
+   const outcome = instrumentOutcome(state, kind, gate, `unregistered-${instrument}`, STUDIO_GATE_RELEASE, BASE_INPUT.deps);
+   expect(outcome.result).toBe("env_blocked");
+   expect(outcome.instrumentAvailable).toBe(false);
+   expect(outcome.checks?.some((check) => check.instrument === instrument && check.result === "held")).toBe(true);
+  }
  });
 });

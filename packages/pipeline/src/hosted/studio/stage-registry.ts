@@ -4,6 +4,8 @@ import { fileURLToPath } from "node:url";
 import type { z } from "zod";
 import { studioAgentRolesSchema } from "../../../../core/src/studio/agent-roles.ts";
 import { creativeStationSchema, type CreativeStation } from "../../../../core/src/studio/common.ts";
+import type { StudioMedium } from "../../../../core/src/studio/common.ts";
+import type { Brief } from "../../../../core/src/studio/documents/brief.ts";
 import {
   studioStageFrameSchema,
   studioStageSchema,
@@ -11,6 +13,7 @@ import {
   type StudioStageFrame,
 } from "../../../../core/src/studio/stage.ts";
 import { STUDIO_INSTRUMENTS } from "./instruments/index.ts";
+import { STUDIO_DEPENDENCY_GRAPH } from "./dependency-graph.ts";
 
 export interface StudioStageRegistry {
   readonly byId: Readonly<Record<CreativeStation, StudioStageDefinition>>;
@@ -89,8 +92,88 @@ export function readStudioStageRegistry(directory: string): StudioStageRegistry 
   for (const id of creativeStationSchema.options) {
     if (!seen.has(id)) throw new Error(`${frameFile}: stage ${id} is missing from the phases`);
   }
+  for (const [id, override] of Object.entries(frame.media?.audio ?? {})) {
+    const base = byId[id as CreativeStation];
+    const effective = studioStageSchema.safeParse({ ...base, ...override });
+    if (!effective.success) throw new Error(`${frameFile}: invalid audio override for ${id}: ${JSON.stringify(effective.error.issues)}`);
+    for (const input of override.inputs ?? []) {
+      if (input !== "*" && frame.notApplicable.some((rule) => rule.stage === input && "medium" in rule.when && rule.when.medium === "audio")) {
+        throw new Error(`${frameFile}: audio input ${input} is not needed`);
+      }
+    }
+    if (override.decision === null && base.decision !== null && base.decision.gate !== "still") {
+      throw new Error(`${frameFile}: audio cannot remove decision ${base.decision.gate}`);
+    }
+    if (override.decision !== undefined && override.decision !== null) {
+      if (!STUDIO_DEPENDENCY_GRAPH.decisions.some((entry) =>
+        entry.stage === override.decision!.humanStage && entry.gate === override.decision!.gate)) {
+        throw new Error(`${frameFile}: audio decision does not name a graph decision`);
+      }
+      if (!Object.values(byId).some((stage) => stage.decision?.handler === override.decision?.handler)) {
+        throw new Error(`${frameFile}: unknown audio decision handler ${override.decision.handler}`);
+      }
+      for (const stage of Object.values(byId)) {
+        if (stage.id !== id && stage.decision?.gate === override.decision.gate
+          && !frame.notApplicable.some((rule) => rule.stage === stage.id && "medium" in rule.when && rule.when.medium === "audio")) {
+          throw new Error(`${frameFile}: audio decision ${override.decision.gate} remains on ${stage.id}`);
+        }
+      }
+    }
+  }
   return { byId, inPhaseOrder: orderedIds.map((id) => byId[id]), byForm: frame.forms, frame };
 }
+export interface StudioStageScope {
+  readonly medium: StudioMedium;
+  readonly form: Brief["form"] | null;
+  readonly story: Brief["story"] | null;
+}
+
+export function studioStageNotApplicable(registry: StudioStageRegistry, id: CreativeStation, scope: StudioStageScope): StudioStageFrame["notApplicable"][number] | null {
+  return registry.frame.notApplicable.find((rule) => {
+    if (rule.stage !== id) return false;
+    if ("medium" in rule.when) return rule.when.medium === scope.medium;
+    return "form" in rule.when ? rule.when.form === scope.form : rule.when.story === scope.story;
+  }) ?? null;
+}
+
+export function studioEvidenceStation(registry: StudioStageRegistry, station: string, scope: StudioStageScope): string | null {
+  const parsed = creativeStationSchema.safeParse(station);
+  if (!parsed.success) return station;
+  const rule = studioStageNotApplicable(registry, parsed.data, scope);
+  return rule === null ? station : rule.go;
+}
+
+export function effectiveStageDefinition(
+  registry: StudioStageRegistry,
+  stageId: CreativeStation,
+  scope: StudioStageScope,
+): { readonly definition: StudioStageDefinition; readonly notApplicable: StudioStageFrame["notApplicable"][number] | null } {
+  const base = registry.byId[stageId];
+  const words = scope.medium === "audio" ? registry.byForm.audio[stageId]
+    : scope.form === "commercial" ? registry.byForm.commercial[stageId] : undefined;
+  const override = scope.medium === "audio" ? registry.frame.media?.audio[stageId] : undefined;
+  const noun = scope.form === "commercial" ? "commercial" : scope.form === "podcast" ? "episode" : "film";
+  const definition: StudioStageDefinition = {
+    ...base,
+    kind: override?.kind ?? base.kind,
+    decision: override?.decision !== undefined ? override.decision : base.decision,
+    artifacts: override?.artifacts ?? base.artifacts,
+    maker: override?.maker ?? base.maker,
+    readers: override?.readers ?? base.readers,
+    inputs: override?.inputs ?? base.inputs,
+    change: override?.change !== undefined ? override.change : base.change,
+    label: words?.label ?? base.label,
+    craft: words?.craft !== undefined ? words.craft : base.craft,
+    purpose: words?.purpose ?? base.purpose.replace(/\bfilm\b/g, noun),
+    question: words?.question !== undefined ? words.question : base.question?.replace(/\bfilm\b/g, noun) ?? null,
+    accept: words?.accept ?? base.accept,
+  };
+  if (scope.medium === "audio" && definition.inputs[0] !== "*") {
+    definition.inputs = definition.inputs.filter((id): id is CreativeStation => id !== "*" && studioStageNotApplicable(registry, id, scope) === null);
+  }
+  return { definition, notApplicable: studioStageNotApplicable(registry, stageId, scope) };
+}
+
 
 let cachedRegistry: StudioStageRegistry | undefined;
 

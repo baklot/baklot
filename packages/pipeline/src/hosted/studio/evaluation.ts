@@ -2,14 +2,10 @@
  * The studio evaluation (Phase C3 and C4 slice S3). It joins the binding state, the persisted run and the human authority
  * and evidence into one workflow graph view, through the shared evaluator in `workflow-graph.ts`.
  *
- * Pure: it reads its inputs and calls no storage, clock or network. The qualifiers (`@approved`, `@accepted`, `@locked`)
- * resolve in strata (L20). Each stratum is judged over the qualifiers the strata before it filled, so no gate reads a
- * qualifier that is not yet resolved:
- *   1. approved: the candidate still of each shot, where its `still` gate is passed on the live binding and the still is
- *      current. The `still` gate reads no qualifier.
- *   2. accepted: the candidate take of each shot, where `still`, `technical` and `review` are passed and the take is
- *      current. `technical` and `review` read `@approved`, which stratum 1 filled, and a take's currency reads it too.
- *   3. locked: the current edit decision, where `cut_lock` is passed. `cut_lock` reads no qualifier.
+ * Pure: it reads its inputs and calls no storage, clock or network. Shot approvals and accepted takes resolve in bounded
+ * passes: a stitched segment's still reads the previous segment's accepted take, while a take reads its approved still.
+ * Each pass judges approvals, then accepted takes; at most one additional passage link settles per pass.
+ * The cut's locked qualifier is resolved after the shot qualifiers.
  * A gate whose binding is unavailable only because a qualified input is, or whose candidate is stale, is in its unit's
  * `waiting` map and is pending. It is never enqueued (L20).
  */
@@ -170,6 +166,7 @@ function resolveShot(
  stale: Map<string, string>,
 ): StudioQualifiedEntry {
  const candidate = studioCandidate(state, qualifier === "approved" ? "shot-still" : "take", unitId.slice("shot/".length));
+ stale.delete(`${qualifier}|${unitId}`);
  if (!candidate.ok) return unresolved(`@${qualifier} for ${unitId}: ${candidate.reasons.join("; ")}`);
  if (!candidate.current) {
   stale.set(`${qualifier}|${unitId}`, candidate.artifactId);
@@ -385,13 +382,18 @@ export function evaluateStudio(input: EvaluateStudioInput): StudioEvaluation {
  };
  const stateOver = (): StudioBindingState => ({ ...state, qualified: tableOf(approved, accepted, locked) });
 
- // Stratum 1, approved: the still gates are judged with no qualifier filled.
- const viewApproved = judge(tableOf(approved, accepted, locked));
+ // Seed approvals with no accepted takes, then propagate accepted predecessors through stitched passages.
+ let viewApproved = judge(tableOf(approved, accepted, locked));
  for (const unitId of shots) approved.set(unitId, resolveShot(stateOver(), unitId, "approved", viewApproved, stale));
-
- // Stratum 2, accepted: the gates are judged with approved filled, and a take's currency reads that approval.
- const viewAccepted = judge(tableOf(approved, accepted, locked));
- for (const unitId of shots) accepted.set(unitId, resolveShot(stateOver(), unitId, "accepted", viewAccepted, stale));
+ for (let pass = 0; pass <= shots.length; pass++) {
+  const beforeApproved = studioDigest([...approved]);
+  const beforeAccepted = studioDigest([...accepted]);
+  const viewAccepted = judge(tableOf(approved, accepted, locked));
+  for (const unitId of shots) accepted.set(unitId, resolveShot(stateOver(), unitId, "accepted", viewAccepted, stale));
+  viewApproved = judge(tableOf(approved, accepted, locked));
+  for (const unitId of shots) approved.set(unitId, resolveShot(stateOver(), unitId, "approved", viewApproved, stale));
+  if (studioDigest([...approved]) === beforeApproved && studioDigest([...accepted]) === beforeAccepted) break;
+ }
 
  // Stratum 3, locked: cut_lock reads no qualifier, so it is judged over the first two strata alone.
  const cutHold = cutHoldOf(run, judge(tableOf(approved, accepted, locked)));
