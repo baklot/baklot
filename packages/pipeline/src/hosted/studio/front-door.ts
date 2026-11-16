@@ -4,35 +4,37 @@
  */
 import { createHash } from "node:crypto";
 import type { IsProvenPredicate } from "../../../../core/src/measurability.ts";
+import { creativeStationSchema } from "../../../../core/src/studio/common.ts";
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
 import type { StageNoteAnchor } from "../../../../core/src/studio/stage-note.ts";
 import { hostedProductionPath, type Json, type Production, type StateDatabase } from "../production-state.ts";
 import { studioDigest, type StudioAssertionVerifier, type StudioChangeInterpreter, type StudioPerson } from "./contract.ts";
+import type { StudioHostedExecutor, StudioToolPort, StudioWorkDispatcher } from "./agent-ports.ts";
+import { readStudioArtifact } from "./artifact-store.ts";
+import { changeScopeOf } from "./change-scope.ts";
+import { afterStudioAct } from "./after-act.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { recompileStudioPlan } from "./controller.ts";
 import { isStudioState } from "./kind.ts";
 import { seedStudioStarter } from "./starter.ts";
 import { acceptStudioProposal, loadStudioProposal, rejectStudioProposal, requestStudioChange, studioProposalPreview, type DecideStudioProposalInput, type RequestStudioChangeInput, type RequestStudioChangeResult } from "./change.ts";
-import { advanceStudio } from "./loop.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { assertStageNotesCanAccept, assertStageNotesCanSendBack, noteStates, openNoteBodies, pinStageNote, readStageCalls, readStageCallsHead, readStageNoteSends, readStageNotes, readStageNotesHead, readStageSourceFence, recordStageCall, stageCallFence, StudioStageCallRefused, withdrawStageNote, type StudioNoteState, type StudioStageCallView, type StudioStageDecisionHandler } from "./stage-calls.ts";
 import { loadStudioStageRegistry } from "./stage-registry.ts";
 import { readStudioHomeView, readStudioProductionFrame, readStudioStageCallView, readStudioStageView, type StageId, type StudioHomeView, type StudioProductionFrameView, type StudioStageView, type StudioStageViewOptions } from "./stage-view.ts";
 import { STUDIO_STAGE_MODULES } from "./stages/index.ts";
 import type { PreparedStudioDecision } from "./review.ts";
+import { parseStudioTitle, STUDIO_TITLE_FORMAT, studioTitlePath } from "./title.ts";
 import {
  parseStudioIndex,
- parseStudioTitle,
  readStudioKeysView,
  readStudioLimitsView,
  studioAgentsViewOf,
  studioProductionOf,
  StudioViewRefused,
  STUDIO_PRODUCTION_INDEX_FORMAT,
- STUDIO_TITLE_FORMAT,
  studioIndexPath,
  studioProposalViewOf,
- studioTitlePath,
  type StudioAgentGrant,
  type StudioAgentsView,
  type StudioKeysView,
@@ -60,6 +62,9 @@ export interface StudioRuntime {
  readonly interpreter: StudioChangeInterpreter | null;
  /** The gate release the bindings read. Absent: the generated release (release-data.ts). */
  readonly release?: StudioGateRelease;
+ readonly agentExecutor?: StudioHostedExecutor;
+ readonly workDispatcher?: StudioWorkDispatcher;
+ readonly tools?: StudioToolPort;
 }
 
 
@@ -105,7 +110,7 @@ export async function createStudioProduction(rt: StudioRuntime, input: CreateStu
  if (compiled.failures.length > 0) throw new StudioViewRefused("conflict", "the starter does not compile");
  await ensureTitle(rt.db, address, title);
  await ensureIndexEntry(rt.db, input.accountId, productionId, new Date(clock()).toISOString());
- await advanceIntent(rt, address);
+ await afterStudioAct(rt, address, { kind: "commission" });
  return { productionId };
 }
 
@@ -142,10 +147,6 @@ export async function studioWithdrawStageNote(rt: StudioRuntime, address: Studio
  return withdrawStageNote(rt, address, input);
 }
 
-/** Advances the production's intent after a write (loop.ts): the plan and board instruments run, and the agent assessment is enqueued. */
-async function advanceIntent(rt: StudioRuntime, address: StudioAddress): Promise<void> {
- await advanceStudio(rt.db, address, { isProven: rt.isProven, clock: rt.clock, release: rt.release ?? STUDIO_GATE_RELEASE, leaseMs: rt.leaseMs, maxClockSkewMs: rt.maxClockSkewMs });
-}
 
 function boundedText(value: string): boolean {
  return value.length > 0 && Buffer.byteLength(value, "utf8") <= 200;
@@ -213,8 +214,16 @@ export async function studioProposalView(
 
 /** Accepts a proposal (L59). A replay returns the revision it wrote. */
 export async function studioAcceptProposal(rt: StudioRuntime, address: StudioAddress, input: DecideStudioProposalInput): Promise<{ readonly revision: number }> {
+ if (input.person.kind !== "person" || input.person.accountId !== address.accountId) return acceptStudioProposal(rt, address, input);
+ const record = await loadStudioProposal(rt.db, address, input.proposalId);
+ const target = record?.request.target;
+ const recordedStage = creativeStationSchema.safeParse(record?.context.items.find((item) => item.kind === "station-scope")?.id);
+ const base = recordedStage.success || target === undefined ? null : await readStudioArtifact(rt.db, { ...address, artifactId: target.artifactId, revision: target.baseRevision });
+ const stageId = recordedStage.success ? recordedStage.data : (base === null ? null : changeScopeOf(base.revision.type)?.stageId ?? null);
  const accepted = await acceptStudioProposal(rt, address, input);
- await advanceIntent(rt, address);
+ await afterStudioAct(rt, address, target !== undefined && stageId !== null
+  ? { kind: "version", stageId, artifactId: target.artifactId, revision: accepted.revision }
+  : { kind: "work_finished" });
  return accepted;
 }
 

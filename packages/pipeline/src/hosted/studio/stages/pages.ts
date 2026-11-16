@@ -1,10 +1,11 @@
 import { validateScript } from "../../../../../core/src/studio/documents/script.ts";
 import { StateValueIntegrityError } from "../../state-values.ts";
+import { studioNothingMade } from "../stage-view.ts";
 import type { StudioStageModule } from "./generic.ts";
 
 export const stage: StudioStageModule = {
  async made({ primary, madeBy }) {
-  if (primary === null || madeBy === null) return { kind: "nothing" };
+  if (primary === null || madeBy === null) return studioNothingMade();
   const script = validateScript(primary.content);
   if (!script.valid) throw new StateValueIntegrityError("the script does not match its document schema");
   return {

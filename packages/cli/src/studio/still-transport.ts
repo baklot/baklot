@@ -94,6 +94,9 @@ export function createStudioStillTransport(options: StudioStillTransportOptions)
     },
 
     async send(prepared: StudioPreparedTransport, context?: StudioSendContext): Promise<StudioSendResult> {
+      if (prepared.operationClass !== "shot-still" || (context !== undefined && context.operation.operationClass !== prepared.operationClass)) {
+        throw new StudioStillRefused(`operation class ${context?.operation.operationClass ?? prepared.operationClass} does not match the prepared still`);
+      }
       const handle = prepared.handle as StillHandle | null;
       if (handle?.provider === "fal") return sendFal(handle, context === undefined ? undefined : hostedFalContext(context));
       if (handle?.provider === "atlasCloud") return context === undefined ? sendAtlas(handle) : submitAtlas(handle, context);
@@ -101,6 +104,9 @@ export function createStudioStillTransport(options: StudioStillTransportOptions)
     },
 
     async poll(context: StudioSendContext & { readonly providerJobId: string }): Promise<StudioPollResult> {
+      if (context.operation.operationClass !== "shot-still") {
+        throw new StudioStillRefused(`operation class ${context.operation.operationClass} is not a still`);
+      }
       if (context.operation.provider !== "atlasCloud") {
         throw new StudioStillRefused(`provider ${context.operation.provider} has no still poll`);
       }
@@ -124,7 +130,7 @@ function prepareFal(request: StudioGenerationRequest, config: StudioStillProvide
     model: request.model,
   });
   const handle: FalStillHandle = { provider: "fal", shotId: request.shotId, prepared, apiKey: config.apiKey, fetch: config.fetch };
-  return { transport: transportOf(prepared), handle };
+  return { operationClass: request.operationClass, transport: transportOf(prepared), handle };
 }
 
 function prepareAtlas(request: StudioGenerationRequest, config: StudioStillProviderOptions & { readonly pollIntervalMs?: number | undefined }): StudioPreparedTransport {
@@ -142,7 +148,7 @@ function prepareAtlas(request: StudioGenerationRequest, config: StudioStillProvi
     fetch: config.fetch,
     pollIntervalMs: config.pollIntervalMs,
   };
-  return { transport: transportOf(prepared), handle };
+  return { operationClass: request.operationClass, transport: transportOf(prepared), handle };
 }
 
 function transportOf(prepared: { readonly endpointId: string; readonly url: string; readonly method: "POST"; readonly body: string }): OperationTransport {

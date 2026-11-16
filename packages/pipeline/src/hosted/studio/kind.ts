@@ -35,6 +35,12 @@ export const STUDIO_REVIEW_CHALLENGE_FORMAT = "studio-review-challenge-v1";
 export const STUDIO_REVIEW_CONSUMED_FORMAT = "studio-review-consumed-v1";
 /** `format` of a change proposal record at `<production>/proposals/<base64url(proposalId)>`. */
 export const STUDIO_PROPOSAL_FORMAT = "studio-proposal-v1";
+/** `format` of a commission at `<production>/commission`. */
+export const STUDIO_COMMISSION_FORMAT = "studio-commission-v1";
+/** `format` of a quoted change request at `<production>/changeRequests/<base64url(requestId)>`. */
+export const STUDIO_CHANGE_REQUEST_FORMAT = "studio-change-request-v1";
+/** `format` of the marker recording a change request's submission. */
+export const STUDIO_CHANGE_REQUEST_SENT_FORMAT = "studio-change-request-sent-v1";
 /** `format` of a proposal's decision at `<production>/proposals/<base64url(proposalId)>/decision/current`. */
 export const STUDIO_PROPOSAL_DECISION_FORMAT = "studio-proposal-decision-v1";
 /** `format` of the ordered stage call index at `<production>/stageCalls/<stageId>`. */

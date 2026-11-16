@@ -12,9 +12,8 @@ import { operationClassSettingsPath } from "../operation-class-settings.ts";
 import type { StudioProposalPreview } from "./change.ts";
 import { INTERPRETATION_CLASS, PAGES_STATION } from "./interpretation-availability.ts";
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
+import { parseStudioTitle, studioTitlePath } from "./title.ts";
 
-/** `format` of a production's title record at `<production>/title/current`. */
-export const STUDIO_TITLE_FORMAT = "studio-title-v1";
 /** `format` of an account's production index at `hostedAccounts/<acct>/studioProductions/index`, oldest first. */
 export const STUDIO_PRODUCTION_INDEX_FORMAT = "studio-production-index-v1";
 
@@ -134,21 +133,9 @@ export interface StudioIndexEntry {
  readonly createdAt: string;
 }
 
-/** The path of a production's title record. */
-export function studioTitlePath(accountId: string, productionId: string): string {
- return `${hostedProductionPath(accountId, productionId)}/title/current`;
-}
-
 /** The path of an account's production index. */
 export function studioIndexPath(accountId: string): string {
  return `hostedAccounts/${hostedAccountKey(accountId)}/studioProductions/index`;
-}
-
-/** Reads a title record, checking its format. Throws on any other value. */
-export function parseStudioTitle(value: unknown): string {
- const fields = objectOf(value, "title record");
- if (fields.format !== STUDIO_TITLE_FORMAT) throw new Error("title record has an unknown format");
- return textOf(fields.title, "title");
 }
 
 /** Reads an account's production index, checking its format, oldest first. Throws on any other value. */

@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "id": "inv_example",
+  "productionId": "studio-example",
+  "email": "reviewer@example.com",
+  "role": "owner",
+  "accountId": "acct_reviewer",
+  "invitedBy": { "kind": "person", "accountId": "acct_owner" },
+  "createdAt": "2026-11-15T12:00:00Z"
+}

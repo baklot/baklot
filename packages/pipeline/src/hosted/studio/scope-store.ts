@@ -13,7 +13,7 @@ import { matchStudioArtifactId } from "./graph.ts";
 import { STUDIO_ARTIFACT_INDEX_FORMAT } from "./kind.ts";
 import { studioClientName, studioPlacementOf, studioScopeUsers, studioScopesPath, StudioScopeUnplaced, type StudioSeriesKind } from "./scopes.ts";
 import { STUDIO_STARTER } from "./starter.ts";
-import { parseStudioTitle, studioTitlePath } from "./views.ts";
+import { parseStudioTitle, studioTitlePath } from "./title.ts";
 
 export type { StudioLayer } from "../../../../core/src/studio/shared-freeze.ts";
 export type StudioWriteLayer = StudioLayer | { readonly kind: "production"; readonly productionId: string };

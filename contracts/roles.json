@@ -215,7 +215,7 @@
         "delegate": "no",
         "director": "no",
         "editor": "no",
-        "agent": "yes"
+        "agent": "no"
       },
       "browserOnly": false,
       "passkey": false

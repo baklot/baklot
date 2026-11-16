@@ -249,7 +249,7 @@ async function harnessOf(state: StudioBindingState, clock: () => number, quoteFo
     db,
     accountId: ACCOUNT,
     transport: {
-      prepare: async (request) => ({ transport: { endpointId: "fake.generate", url: "https://fake.invalid/generate", method: "POST", bodyDigest: operationInputDigest(request as unknown as Json) }, handle: request.model }),
+      prepare: async (request) => ({ operationClass: request.operationClass, transport: { endpointId: "fake.generate", url: "https://fake.invalid/generate", method: "POST", bodyDigest: operationInputDigest(request as unknown as Json) }, handle: request.model }),
       send: async () => {
         throw new Error("admission never sends");
       },

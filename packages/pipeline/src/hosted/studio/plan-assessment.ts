@@ -23,7 +23,8 @@ import { outstandingStudioActions, productionPathOf, readStudioHead, readStudioP
 import { INTENT_UNIT, studioDigest, type StudioBindingState, type StudioGateActionPayload, type StudioGateBindingResult, type StudioGateOutcome } from "./contract.ts";
 import { studioGateBinding } from "./graph.ts";
 import { isStudioState, STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND } from "./kind.ts";
-import { advanceStudio, type StudioAdvanceRuntime } from "./loop.ts";
+import { afterStudioAct } from "./after-act.ts";
+import type { StudioAdvanceRuntime } from "./loop.ts";
 import { readStudioProduction } from "./production.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 
@@ -300,6 +301,9 @@ export async function completeStudioPlanAssessment(db: StateDatabase, address: S
   await releaseClaim(db, address, lease, clock, options.maxClockSkewMs).catch(() => undefined);
   throw error;
  }
- if (options.loop !== undefined) await advanceStudio(db, address, options.loop);
+ if (options.loop !== undefined) {
+  const { clock: loopClock, catalog, release: loopRelease, ...loop } = options.loop;
+  await afterStudioAct({ db, interpreter: null, ...loop, ...(loopClock === undefined ? {} : { clock: loopClock }), ...(catalog === undefined ? {} : { catalog }), ...(loopRelease === undefined ? {} : { release: loopRelease }) }, address, { kind: "work_finished" });
+ }
  return { actionId: action.id, result: result.result === "env_blocked" ? "held" : result.result };
 }

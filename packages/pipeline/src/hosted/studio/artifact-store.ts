@@ -8,9 +8,11 @@
  * Document content is published as a content-addressed value before the transaction: publication writes pages in bounded
  * transactions and cannot run inside one. The transaction then verifies the published manifest, checks the base, and writes.
  */
+import { planRequirementCapabilitySchema } from "../../../../core/src/production-plan-v3.ts";
 import { routingArtifactId, validateRoutingRecord } from "../../../../core/src/routing-record.ts";
 import { artifactTypeSchema, type ArtifactRef, type ArtifactType, type ChangeOrigin, type Principal } from "../../../../core/src/studio/common.ts";
 import { studioDocumentValidator } from "../../../../core/src/studio/documents/index.ts";
+import type { ShotContract } from "../../../../core/src/studio/documents/shot-contract.ts";
 import { validateStudioPointer, validateStudioRevision, type StudioPointer, type StudioRevision } from "../../../../core/src/studio/revision.ts";
 import { validateStudioScopes } from "../../../../core/src/studio/scopes.ts";
 import { hasArtifactProductionGrant, hostedArtifactPath } from "../artifact-grants.ts";
@@ -157,6 +159,18 @@ export async function prepareStudioArtifactWrite(db: StateDatabase, write: Studi
     if (validator === undefined) refuse(`no runtime schema for ${type}`);
     const checked = validator(content);
     if (!checked.valid) refuse(`${type} does not match its schema`, checked.failures);
+    if (type === "shot-contract") {
+      // L-PROV P4 removes this guard after widening the production plan schema and mirror.
+      const shot = checked.value as unknown as ShotContract;
+      const failures = shot.requirements.capabilities.flatMap((capability, index) => {
+        const result = planRequirementCapabilitySchema.safeParse(capability);
+        return result.success ? [] : result.error.issues.map((issue) => ({
+          field: `requirements.capabilities[${index}]`,
+          reason: issue.message,
+        }));
+      });
+      if (failures.length > 0) refuse(`${type} does not match its schema`, failures);
+    }
     digest = studioDigest(content);
     if (write.digest !== undefined && write.digest !== digest) refuse("digest does not match the content");
     schemaVersion = documentSchemaVersion(content);

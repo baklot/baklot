@@ -15,7 +15,7 @@
         "contracts/studio/stage-frame.json"
       ],
       "assumptions": [
-        "The interview story word is removed."
+        "The documentary/interview story word is removed."
       ],
       "dropped": [],
       "rejects": {

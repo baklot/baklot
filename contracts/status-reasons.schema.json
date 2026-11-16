@@ -15,7 +15,7 @@
     },
     "reasons": {
       "type": "object",
-      "description": "Keyed by reason code. Each code is a named property, required, and no other key is allowed, so the key set equals the statusReasonCode enum exactly.",
+      "description": "Keyed by reason code. Earlier records may omit codes added after their creation.",
       "propertyNames": {
         "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/statusReasonCode"
       },
@@ -121,6 +121,15 @@
           "$ref": "https://backlot.local/contracts/status-reasons.schema.json#/$defs/reason"
         },
         "rights_withdrawn": {
+          "$ref": "https://backlot.local/contracts/status-reasons.schema.json#/$defs/reason"
+        },
+        "work_unusable": {
+          "$ref": "https://backlot.local/contracts/status-reasons.schema.json#/$defs/reason"
+        },
+        "context_too_large": {
+          "$ref": "https://backlot.local/contracts/status-reasons.schema.json#/$defs/reason"
+        },
+        "no_technique": {
           "$ref": "https://backlot.local/contracts/status-reasons.schema.json#/$defs/reason"
         }
       }
