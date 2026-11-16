@@ -1,4 +1,5 @@
 import type { StateDatabase } from "../../../packages/pipeline/src/hosted/production-state.ts";
+import type { StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { isLoopbackHost, type StudioConfig, type StudioProofEnvironment } from "./config.ts";
 import type { StudioPlanAssessmentPort } from "./plan-assessment-port.ts";
 
@@ -35,6 +36,8 @@ export interface StudioServerDeps {
   readonly proof?: StudioProofEnvironment;
   /** The engine port a connected agent's plan assessment completes through (L87). Absent until the loop is wired: then /mcp is not mounted. */
   readonly planAssessment?: StudioPlanAssessmentPort;
+  readonly catalog?: StudioRuntime["catalog"];
+  readonly measure?: StudioRuntime["measure"];
 }
 
 export interface VendorFetchMount {

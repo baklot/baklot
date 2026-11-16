@@ -13,7 +13,7 @@
  * A gate whose binding is unavailable only because a qualified input is, or whose candidate is stale, is in its unit's
  * `waiting` map and is pending. It is never enqueued (L20).
  */
-import type { EngineGate } from "../../../../core/src/studio/common.ts";
+import type { ControlMedium, EngineGate } from "../../../../core/src/studio/common.ts";
 import type { StudioPolicySnapshot } from "../../../../core/src/studio/policy.ts";
 import type { BacklotRunState, UnitRunState } from "../../run.ts";
 import type { PipelineSpec } from "../../schema.ts";
@@ -31,6 +31,9 @@ import {
  type StudioUnitRef,
 } from "./contract.ts";
 import { studioArtifactCurrency, studioGateBinding } from "./graph.ts";
+import { STUDIO_DEPENDENCY_GRAPH, type StudioEvidenceNode } from "./dependency-graph.ts";
+import { studioAuthorityDecides, studioAuthorityUnarmed, studioInstrumentCost, type StudioConfirmedChecks, type StudioJudgeCatalogOffer } from "./control-standing.ts";
+import { STUDIO_INSTRUMENTS } from "./instruments/index.ts";
 import { HUMAN_CURRENCY_KEYS, type StudioHumanAuthority } from "./review.ts";
 import {
  evaluateWorkflowGraph,
@@ -52,6 +55,8 @@ export type StudioCandidate =
 export interface StudioUnitEvaluation {
  readonly unit: StudioUnitRef;
  readonly bindings: Readonly<Record<string, WorkflowBinding>>;
+ readonly authorityBindings: Readonly<Record<string, Partial<Record<"instrument" | "agent" | "human", WorkflowBinding>>>>;
+ readonly instrumentBindings: Readonly<Record<string, Partial<Record<"free" | "judged", WorkflowBinding>>>>;
  readonly unavailable: Readonly<Record<string, readonly string[]>>;
  readonly waiting: Readonly<Record<string, string>>;
 }
@@ -73,6 +78,9 @@ export interface EvaluateStudioInput {
  readonly policy: StudioPolicySnapshot;
  readonly pipeline: PipelineSpec;
  readonly productionId: string;
+ readonly confirmed: StudioConfirmedChecks;
+ readonly catalog?: readonly StudioJudgeCatalogOffer[];
+ readonly mediaOf?: (state: StudioBindingState, unit: StudioUnitRef, node: StudioEvidenceNode) => readonly ControlMedium[] | null;
 }
 
 /** A canonical number: decimal from 1, with no leading zero. Any other `n` makes a candidate unavailable (L19). */
@@ -291,7 +299,7 @@ function resolvedStatus(runUnit: UnitRunState | undefined, ref: StudioUnitRef, s
 /** The reason each gate of the cut unit is held on while a prerequisite has not passed (S8 decisions 3 and 5). */
 type CutHolds = Readonly<Record<string, string>>;
 
-function workflowUnits(run: BacklotRunState, state: StudioBindingState, stale: ReadonlyMap<string, string>, holds: CutHolds = {}): { units: WorkflowUnitInput[]; evaluations: StudioUnitEvaluation[] } {
+function workflowUnits(run: BacklotRunState, state: StudioBindingState, stale: ReadonlyMap<string, string>, holds: CutHolds, input: EvaluateStudioInput): { units: WorkflowUnitInput[]; evaluations: StudioUnitEvaluation[] } {
  const refs = unitRefsOf(run);
  const cutDependencies = refs.filter((ref) => ref.kind === "shot" || ref.id === AUDIO_UNIT.id).map((ref) => ref.id);
  const units: WorkflowUnitInput[] = [];
@@ -306,14 +314,60 @@ function workflowUnits(run: BacklotRunState, state: StudioBindingState, stale: R
   for (const [gate, reason] of Object.entries(heldGates)) unavailable[gate] = [reason];
   const waiting = waitsOf(ref, unavailable, stale);
   for (const [gate, reason] of Object.entries(heldGates)) waiting[gate] = reason;
-  evaluations.push({ unit: ref, bindings, unavailable, waiting });
+  const authorityBindings: Record<string, Partial<Record<"instrument" | "agent" | "human", WorkflowBinding>>> = {};
+  for (const gate of Object.keys(bindings)) {
+   const perAuthority: Partial<Record<"instrument" | "agent" | "human", WorkflowBinding>> = {};
+   for (const authority of ["instrument", "agent", "human"] as const) {
+    const result = studioGateBinding(graphStateOf(state), ref, gate as EngineGate, authority);
+    if (result.ok) perAuthority[authority] = result.binding;
+   }
+   authorityBindings[gate] = perAuthority;
+  }
+  const nonDecidingAuthorities: Record<string, ("instrument" | "agent")[]> = {};
+  const unarmedAuthorities: Record<string, ("instrument" | "agent")[]> = {};
+  const instrumentBindings: Record<string, Partial<Record<"free" | "judged", WorkflowBinding>>> = {};
+  const decidingInstrumentGroups: Record<string, ("free" | "judged")[]> = {};
+  const nodes = STUDIO_DEPENDENCY_GRAPH.evidence as unknown as readonly StudioEvidenceNode[];
+  const brief = state.artifacts.get("brief")?.content;
+  const form = brief !== null && brief !== undefined && typeof brief === "object" && !Array.isArray(brief) ? brief.form : null;
+  for (const gate of gates) {
+   for (const authority of ["instrument", "agent"] as const) {
+    const matching = nodes.filter((node) => node.unitKind === ref.kind && node.gate === gate && node.authority === authority
+     && (typeof form !== "string" || node.requiredFor === undefined || (node.requiredFor as readonly string[]).includes(form)));
+    const standing = {
+     nodes: matching, release: state.release, confirmed: input.confirmed,
+     catalog: input.catalog ?? [], mediaOf: (node: StudioEvidenceNode) => input.mediaOf?.(state, ref, node) ?? null
+    };
+    if (authority === "instrument") {
+     for (const cost of ["free", "judged"] as const) {
+      const all = nodes.filter((node) => node.unitKind === ref.kind && node.gate === gate && node.authority === "instrument"
+       && studioInstrumentCost({ node, state, unit: ref, release: state.release, registry: STUDIO_INSTRUMENTS }) === cost);
+      if (all.length === 0) continue;
+      const result = studioGateBinding(graphStateOf(state), ref, gate as EngineGate, "instrument", { cost, instruments: all.map((node) => node.instrument) });
+      if (result.ok) (instrumentBindings[gate] ??= {})[cost] = result.binding;
+      const applicable = matching.filter((node) => all.includes(node));
+      if (applicable.length > 0 && studioAuthorityDecides({ ...standing, nodes: applicable })) (decidingInstrumentGroups[gate] ??= []).push(cost);
+     }
+    }
+    if (studioAuthorityUnarmed(standing)) (unarmedAuthorities[gate] ??= []).push(authority);
+    if (!studioAuthorityDecides(standing)) {
+     (nonDecidingAuthorities[gate] ??= []).push(authority);
+    }
+   }
+  }
+  evaluations.push({ unit: ref, bindings, authorityBindings, instrumentBindings, unavailable, waiting });
   units.push({
    station: UNIT_KIND_STATION[ref.kind],
    unitId: ref.id,
    dependsOn: ref.kind === CUT_UNIT.kind ? cutDependencies : [],
    bindings,
+   authorityBindings,
+   instrumentBindings,
+   decidingInstrumentGroups,
    status: resolvedStatus(runUnit, ref, state),
    unitKind: ref.kind,
+   ...(Object.keys(nonDecidingAuthorities).length === 0 ? {} : { nonDecidingAuthorities }),
+   ...(Object.keys(unarmedAuthorities).length === 0 ? {} : { unarmedAuthorities }),
    ...(Object.keys(waiting).length > 0 ? { waiting } : {}),
   });
  }
@@ -371,7 +425,7 @@ export function evaluateStudio(input: EvaluateStudioInput): StudioEvaluation {
  const locked = new Map<string, StudioQualifiedEntry>();
 
  const judge = (table: StudioQualifiedTable, holds: CutHolds = {}): WorkflowGraphView => {
-  const { units } = workflowUnits(run, { ...state, qualified: table }, stale, holds);
+  const { units } = workflowUnits(run, { ...state, qualified: table }, stale, holds, input);
   const graphInput: WorkflowGraphInput = {
    productionId,
    pipeline,
@@ -409,7 +463,7 @@ export function evaluateStudio(input: EvaluateStudioInput): StudioEvaluation {
   const shotId = unitId.slice("shot/".length);
   candidates[unitId] = { still: studioCandidate(final, "shot-still", shotId), take: studioCandidate(final, "take", shotId) };
  }
- const { evaluations } = workflowUnits(run, final, stale, holds);
+ const { evaluations } = workflowUnits(run, final, stale, holds, input);
  return { qualified, candidates, units: evaluations, graph: judge(qualified, holds) };
 }
 

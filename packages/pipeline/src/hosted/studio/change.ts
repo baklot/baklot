@@ -30,7 +30,9 @@ import { PLAN_ARTIFACT, asJson, iso, loadStudioRun, nowOf, readStudioHead, studi
 import { loadStudioBindingState, recompileStudioPlan } from "./controller.ts";
 import { readStudioEffectiveDocument } from "./effective.ts";
 import { readStudioPlacement } from "./scopes.ts";
-import { STUDIO_DEPENDENCY_GRAPH } from "./dependency-graph.ts";
+import { STUDIO_DEPENDENCY_GRAPH, type StudioEvidenceNode } from "./dependency-graph.ts";
+import { studioInstrumentCost } from "./control-standing.ts";
+import { STUDIO_INSTRUMENTS } from "./instruments/index.ts";
 import { studioArtifactCurrency, studioArtifactInputDigest, studioDecisionBinding, studioGateBinding } from "./graph.ts";
 import { STUDIO_PROPOSAL_DECISION_FORMAT, STUDIO_PROPOSAL_FORMAT } from "./kind.ts";
 import { runPlanPreflight } from "./instruments/plan-preflight.ts";
@@ -793,11 +795,23 @@ export async function studioStaleOf(db: StateDatabase, address: StudioAddress, b
  const gates = before.policy.gates.filter((record) => record.station === "intent" && record.unitKind === "intent");
  gates.sort((a, b) => Number(b.gate === "plan") - Number(a.gate === "plan"));
  for (const record of gates) {
-  const was = studioGateBinding(before, INTENT_UNIT, record.gate);
-  if (!was.ok || !evidence.some((item) => item.unitId === INTENT_UNIT.id && item.station === record.station
-   && item.gate === record.gate && item.authority !== "human" && sameBinding(item.binding, was.binding))) continue;
-  const now = studioGateBinding(after, INTENT_UNIT, record.gate);
-  if (now.ok && sameBinding(was.binding, now.binding)) continue;
+  const moved = evidence.some((item) => {
+   if (item.unitId !== INTENT_UNIT.id || item.station !== record.station || item.gate !== record.gate || item.authority === "human") return false;
+   const legacyInstrument = item.authority === "instrument" && item.cost === undefined;
+   if (legacyInstrument && (STUDIO_DEPENDENCY_GRAPH.evidence as unknown as readonly StudioEvidenceNode[]).some((node) =>
+    node.unitKind === INTENT_UNIT.kind && node.gate === record.gate && node.authority === "instrument"
+    && studioInstrumentCost({ node, state: before, unit: INTENT_UNIT, release: before.release, registry: STUDIO_INSTRUMENTS }) === "judged")) return false;
+   const aggregate = legacyInstrument ? studioGateBinding(before, INTENT_UNIT, record.gate) : null;
+   const useAggregate = aggregate !== null && aggregate.ok && sameBinding(item.binding, aggregate.binding);
+   const groupOf = (state: StudioBindingState) => item.authority === "instrument" && item.cost !== undefined
+    ? { cost: item.cost, instruments: (STUDIO_DEPENDENCY_GRAPH.evidence as unknown as readonly StudioEvidenceNode[])
+     .filter((node) => node.unitKind === INTENT_UNIT.kind && node.gate === record.gate && node.authority === "instrument"
+      && studioInstrumentCost({ node, state, unit: INTENT_UNIT, release: state.release, registry: STUDIO_INSTRUMENTS }) === item.cost).map((node) => node.instrument) } : undefined;
+   const was = studioGateBinding(before, INTENT_UNIT, record.gate, useAggregate ? undefined : item.authority, groupOf(before));
+   const now = studioGateBinding(after, INTENT_UNIT, record.gate, useAggregate ? undefined : item.authority, groupOf(after));
+   return was.ok && sameBinding(item.binding, was.binding) && (!now.ok || !sameBinding(was.binding, now.binding));
+  });
+  if (!moved) continue;
   const name = readsPlan(record.gate) && planRevision !== null ? `${record.gate} gate evidence on plan revision ${planRevision}` : `${record.gate} gate evidence`;
   stale.push({ kind: "gate", name });
  }

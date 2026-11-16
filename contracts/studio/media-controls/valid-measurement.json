@@ -1,0 +1,173 @@
+{
+  "schemaVersion": 1,
+  "instrument": "still-decode-dimensions",
+  "medium": "image",
+  "kind": "measurement",
+  "controls": [
+    {
+      "id": "still-1",
+      "label": "An accepted still",
+      "check": "size",
+      "expect": "pass",
+      "subject": {
+        "kind": "still",
+        "media": [
+          {
+            "role": "still",
+            "sha256": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "mediaType": "image/png",
+            "bytes": 1234
+          }
+        ]
+      },
+      "input": {
+        "width": 1920,
+        "height": 1080
+      },
+      "where": null,
+      "provenance": {
+        "class": "recorded",
+        "decision": "accepted",
+        "decidedBy": "jason@waldrip.net",
+        "decidedAt": "2026-11-15T12:00:00Z",
+        "why": "The example was accepted.",
+        "source": {
+          "path": "synthetic/record.json",
+          "sha256": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "locator": "decision 1"
+        }
+      }
+    },
+    {
+      "id": "excerpt-1",
+      "label": "Rejected frame",
+      "check": "size",
+      "expect": "not_pass",
+      "subject": {
+        "kind": "still",
+        "media": [
+          {
+            "role": "still",
+            "sha256": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "mediaType": "image/png",
+            "bytes": 1234
+          }
+        ]
+      },
+      "input": {
+        "width": 1920,
+        "height": 1080
+      },
+      "where": {
+        "fromFrame": 2,
+        "toFrame": 7
+      },
+      "provenance": {
+        "class": "excerpt",
+        "decision": "rejected",
+        "decidedBy": "assistant",
+        "decidedAt": "2026-11-15T12:00:00Z",
+        "why": "The example was accepted.",
+        "source": {
+          "path": "synthetic/record.json",
+          "sha256": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "locator": "decision 1"
+        },
+        "from": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "tool": "ffmpeg",
+        "command": "ffmpeg -i source frame.png"
+      },
+      "reason": "wrong_size"
+    },
+    {
+      "id": "made-1",
+      "label": "A damaged copy",
+      "check": "size",
+      "expect": "not_pass",
+      "subject": {
+        "kind": "still",
+        "media": [
+          {
+            "role": "still",
+            "sha256": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "mediaType": "image/png",
+            "bytes": 1234
+          }
+        ]
+      },
+      "input": {
+        "width": 1920,
+        "height": 1080
+      },
+      "where": null,
+      "provenance": {
+        "class": "made",
+        "decision": "accepted",
+        "decidedBy": "jason@waldrip.net",
+        "decidedAt": "2026-11-15T12:00:00Z",
+        "why": "The example was accepted.",
+        "source": {
+          "path": "synthetic/record.json",
+          "sha256": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "locator": "decision 1"
+        },
+        "from": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "tool": "ffmpeg",
+        "command": "ffmpeg -i source damaged.png",
+        "what": "The source was damaged."
+      },
+      "reason": "does_not_decode"
+    },
+    {
+      "id": "converted-1",
+      "label": "Converted source",
+      "check": "size",
+      "expect": "pass",
+      "subject": {
+        "kind": "still",
+        "media": [
+          {
+            "role": "still",
+            "sha256": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "mediaType": "image/png",
+            "bytes": 1234
+          }
+        ]
+      },
+      "input": {
+        "width": 1920,
+        "height": 1080
+      },
+      "where": {
+        "fromSeconds": 0.25,
+        "toSeconds": 1.5
+      },
+      "provenance": {
+        "class": "converted",
+        "decision": "accepted",
+        "decidedBy": "jason@waldrip.net",
+        "decidedAt": "2026-11-15T12:00:00Z",
+        "why": "The example was accepted.",
+        "source": {
+          "path": "synthetic/record.json",
+          "sha256": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "locator": "decision 1"
+        },
+        "from": "synthetic/source.json",
+        "how": "Converted to the instrument input."
+      }
+    }
+  ],
+  "absent": [
+    {
+      "label": "Missing original",
+      "sha256": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "why": "The recorded bytes could not be found.",
+      "source": {
+        "path": "synthetic/record.json",
+        "sha256": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "locator": "decision 1"
+      }
+    }
+  ]
+}

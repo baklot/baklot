@@ -1,15 +1,19 @@
 import { describe, expect, test } from "bun:test";
 import { createIsProvenFromRegistry, loadControlsRegistry } from "../../../core/src/measurability.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
-import { ProductionRepository, hostedActionPath, type Action, type Json, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
+import { ProductionRepository, hostedActionPath, hostedProductionPath, type Action, type Json, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
 import { INTENT_UNIT, studioDigest } from "../../src/hosted/studio/contract.ts";
 import { loadStudioArtifacts, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
-import { gateStatusOf, enqueueStudioGateAction, readStudioWorkflow, recompileStudioPlan, startStudioIntent, StudioControllerRefused } from "../../src/hosted/studio/controller.ts";
+import { gateStatusOf, enqueueStudioGateAction, loadStudioBindingState, readStudioWorkflow, recompileStudioPlan, startStudioIntent, StudioControllerRefused } from "../../src/hosted/studio/controller.ts";
 import { loadStudioRun, outstandingStudioActions, readStudioHead } from "../../src/hosted/studio/controller-core.ts";
-import { advanceStudio, type StudioAdvance, type StudioAdvancedAction, type StudioAdvanceRuntime } from "../../src/hosted/studio/loop.ts";
+import { studioGateBinding } from "../../src/hosted/studio/graph.ts";
+import { advanceStudio, refreshStudioChecks, type StudioAdvance, type StudioAdvancedAction, type StudioAdvanceRuntime } from "../../src/hosted/studio/loop.ts";
 import { readStudioLayerArtifact, SERIES_BIBLE_ID, writeStudioLayerArtifacts } from "../../src/hosted/studio/scope-store.ts";
 import { STUDIO_STARTER, seedStudioStarter } from "../../src/hosted/studio/starter.ts";
 import { STUDIO_GATE_RELEASE } from "../../src/hosted/studio/release-data.ts";
+import { completeStudioPlanAssessment, readStudioPlanBound } from "../../src/hosted/studio/plan-assessment.ts";
+import { prepareStudioGreenlight, readStudioGreenlightView, recordStudioGreenlight } from "../../src/hosted/studio/greenlight.ts";
+import { loadStudioReviewState } from "../../src/hosted/studio/review.ts";
 
 /**
  * Phase D slice B6: the studio loop and its executor, on the starter (the production the create screen makes) in
@@ -115,7 +119,7 @@ function revisedBible(): Json {
 }
 
 describe("advanceStudio on a new production", () => {
-  test("on a new production after commission, plan and board instrument actions run first; the plan gate reads waiting_agent with one pending agent action bound to its live binding", async () => {
+  test("on a new production the plan and board instruments decide, while one agent action remains pending", async () => {
     const db = await seededStarter();
     const writes: string[] = [];
     const result = await advanceStudio(recording(db, writes), ADDRESS, RUNTIME);
@@ -140,7 +144,7 @@ describe("advanceStudio on a new production", () => {
     expect(agentCreate).toBeGreaterThan(planFinish);
 
     const view = await readStudioWorkflow(db, ADDRESS, { release: STUDIO_GATE_RELEASE });
-    expect(gateStatusOf(view.graph!, "intent", "plan")).toBe("waiting_agent");
+    expect(gateStatusOf(view.graph!, "intent", "plan")).toBe("passed");
     expect(gateStatusOf(view.graph!, "intent", "board")).toBe("passed");
 
     // One agent action, pending and unclaimed, bound to the plan gate's live binding (L87: the loop never claims it).
@@ -152,7 +156,10 @@ describe("advanceStudio on a new production", () => {
     const payload = agent.payload as unknown as { gate: string; authority: string; binding: unknown };
     expect(payload.gate).toBe("plan");
     expect(payload.authority).toBe("agent");
-    expect(studioDigest(payload.binding)).toBe(studioDigest(view.bindings.plan));
+    const bound = studioGateBinding(await loadStudioBindingState(db, ADDRESS, STUDIO_GATE_RELEASE), INTENT_UNIT, "plan", "agent");
+    expect(bound.ok).toBe(true);
+    if (!bound.ok) throw new Error(bound.reasons.join("; "));
+    expect(payload.binding).toEqual(bound.binding);
   });
 
   test("on the starter, the plan instrument action runs plan-preflight, plan-preflight-new-checks, canon-guard and series-inheritance-digest, stores their checks, lists claim-integrity not required for episodic, and never runs it", async () => {
@@ -216,7 +223,7 @@ describe("advanceStudio after a change", () => {
     expect(newAgents[0]!.actionId).not.toBe(oldAgent);
 
     const view = await readStudioWorkflow(db, ADDRESS, { release: STUDIO_GATE_RELEASE });
-    expect(gateStatusOf(view.graph!, "intent", "plan")).toBe("waiting_agent");
+    expect(gateStatusOf(view.graph!, "intent", "plan")).toBe("passed");
     // The board binding did not move, so its evidence is current and no board action runs again.
     expect(studioDigest(view.bindings.board)).toBe(studioDigest(boardBefore));
     expect(second.actions.some((item) => item.gate === "board")).toBe(false);
@@ -239,7 +246,7 @@ describe("advanceStudio after a change", () => {
     expect(rerun!.actionId).not.toBe(planRun);
     expect(stepOf(second, "plan", "instrument", "finished")?.result).toBe("pass");
     const view = await readStudioWorkflow(db, ADDRESS, { release: STUDIO_GATE_RELEASE });
-    expect(gateStatusOf(view.graph!, "intent", "plan")).toBe("waiting_agent");
+    expect(gateStatusOf(view.graph!, "intent", "plan")).toBe("passed");
   });
 
   test("an action whose binding moved finishes binding_moved, and the live binding runs next", async () => {
@@ -327,5 +334,40 @@ describe("advanceStudio's scope", () => {
     }
     const created = writes.filter((write) => write.startsWith("create ") && write.includes("/actions/"));
     expect(created.length).toBe(3);
+  });
+});
+
+describe("refreshStudioChecks", () => {
+  test("a release change reruns stale free instruments once and leaves the person's decision current", async () => {
+    const db = await seededStarter();
+    await advanceStudio(db, ADDRESS, RUNTIME);
+    const principal = { kind: "agent" as const, clientId: "refresh-reader", onBehalfOf: ACCOUNT };
+    const bound = await readStudioPlanBound(db, ADDRESS, { productionId: PRODUCTION, principal });
+    await completeStudioPlanAssessment(db, ADDRESS, { productionId: PRODUCTION, actionId: bound.actionId, challengeId: bound.challengeId,
+      outcome: "pass", summary: "The plan was read.", evidence: [{ id: "plan", digest: studioDigest(bound.binding) }], principal },
+      { clock, leaseMs: LEASE_MS, maxClockSkewMs: SKEW_MS });
+    const view = await readStudioGreenlightView(db, ADDRESS, STUDIO_GATE_RELEASE);
+    if (!view.ok) throw new Error(view.reasons.join("; "));
+    const prepared = await prepareStudioGreenlight(db, ADDRESS, { actor: PERSON, release: STUDIO_GATE_RELEASE, viewingDigest: view.digest }, { clock });
+    const decisions = await recordStudioGreenlight(db, ADDRESS, { challengeId: prepared.challengeId, actor: PERSON, response: null },
+      { verifier: { async verify() { return { credentialId: "refresh-credential" }; } }, release: STUDIO_GATE_RELEASE, clock });
+    const beforeReviews = await loadStudioReviewState(db, ADDRESS);
+    const board = STUDIO_GATE_RELEASE.instruments["board-index"]!;
+    const release = { ...STUDIO_GATE_RELEASE, instruments: { ...STUDIO_GATE_RELEASE.instruments, "board-index": {
+      ...board, implementationDigest: studioDigest("new implementation"), controls: { ...board.controls, document: studioDigest("new controls") },
+    } } };
+    const refreshed = await refreshStudioChecks(db, ADDRESS, { ...RUNTIME, release });
+    expect(refreshed.actions.map((item) => `${item.gate}:${item.authority}:${item.step}`)).toEqual(["board:instrument:enqueued", "board:instrument:finished"]);
+    expect(await loadStudioReviewState(db, ADDRESS)).toEqual(beforeReviews);
+    expect(decisions[0]?.decision).toBe("approve");
+    const afterView = await readStudioWorkflow(db, ADDRESS, { release });
+    expect(gateStatusOf(afterView.graph!, "intent", "greenlight")).toBe("passed");
+    const beforeHead = await readStudioHead(db, ADDRESS);
+    const beforeProduction = await db.get(hostedProductionPath(ACCOUNT, PRODUCTION));
+    const again = await refreshStudioChecks(db, ADDRESS, { ...RUNTIME, release });
+    expect(again.actions).toEqual([]);
+    expect(await readStudioHead(db, ADDRESS)).toEqual(beforeHead);
+    expect(await db.get(hostedProductionPath(ACCOUNT, PRODUCTION))).toEqual(beforeProduction);
+    expect(await outstanding(db)).toEqual([]);
   });
 });

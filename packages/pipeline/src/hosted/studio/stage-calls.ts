@@ -320,7 +320,12 @@ export async function stageBindingFrom(db: StateDatabase, address: StudioAddress
   const items = await Promise.allSettled([...(view.run?.evidence ?? []), ...view.human.evidence].map(async (item) => {
    const selectedEvidence: { id: string; inputDigest: string }[] = [];
    const unit = view.evaluation?.units.find((candidate) => candidate.unit.id === item.unitId);
-   const live = unit?.bindings[item.gate];
+   const groups = unit?.instrumentBindings[item.gate];
+   const live = item.authority === "human" ? unit?.bindings[item.gate] : item.authority === "instrument"
+    ? item.cost === undefined ? groups?.judged === undefined && unit?.bindings[item.gate] !== undefined && sameBinding(item.binding, unit.bindings[item.gate]!)
+     ? unit.bindings[item.gate] : groups?.judged === undefined ? unit?.authorityBindings[item.gate]?.instrument : undefined
+     : groups?.[item.cost]
+    : unit?.authorityBindings[item.gate]?.agent;
    if (unit === undefined || live === undefined || !(item.authority === "human" ? HUMAN_CURRENCY_KEYS.every((key) => item.binding[key] === live[key]) : sameBinding(item.binding, live))) return selectedEvidence;
    const possible = nodes.filter((node) => node.gate === item.gate && node.authority === item.authority && node.unitKind === unit.unit.kind && matchesUnit(item.unitId, node.unit));
    const selectors = stage.evidence.selectors.filter((selector) => selector.gate === item.gate && selector.authority === item.authority);

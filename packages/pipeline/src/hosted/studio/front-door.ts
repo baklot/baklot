@@ -10,6 +10,7 @@ import type { StageNoteAnchor } from "../../../../core/src/studio/stage-note.ts"
 import { hostedProductionPath, type Json, type Production, type StateDatabase } from "../production-state.ts";
 import { studioDigest, type StudioAssertionVerifier, type StudioChangeInterpreter, type StudioPerson } from "./contract.ts";
 import type { StudioHostedExecutor, StudioToolPort, StudioWorkDispatcher } from "./agent-ports.ts";
+import type { StudioAdvanceRuntime } from "./loop.ts";
 import { readStudioArtifact } from "./artifact-store.ts";
 import { changeScopeOf } from "./change-scope.ts";
 import { afterStudioAct } from "./after-act.ts";
@@ -62,6 +63,8 @@ export interface StudioRuntime {
  readonly interpreter: StudioChangeInterpreter | null;
  /** The gate release the bindings read. Absent: the generated release (release-data.ts). */
  readonly release?: StudioGateRelease;
+ readonly catalog?: NonNullable<StudioAdvanceRuntime["catalog"]>;
+ readonly measure?: NonNullable<StudioAdvanceRuntime["measure"]>;
  readonly agentExecutor?: StudioHostedExecutor;
  readonly workDispatcher?: StudioWorkDispatcher;
  readonly tools?: StudioToolPort;

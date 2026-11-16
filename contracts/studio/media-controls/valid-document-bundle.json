@@ -1,0 +1,46 @@
+{
+  "schemaVersion": 1,
+  "instrument": "package-inspection",
+  "medium": "document",
+  "kind": "measurement",
+  "controls": [
+    {
+      "id": "still-1",
+      "label": "An accepted still",
+      "check": "manifest",
+      "expect": "pass",
+      "subject": {
+        "kind": "bundle",
+        "media": [
+          {
+            "role": "manifest",
+            "sha256": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "mediaType": "application/json",
+            "bytes": 1
+          },
+          {
+            "role": "file",
+            "sha256": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "mediaType": "video/mp4",
+            "bytes": 2
+          }
+        ]
+      },
+      "input": null,
+      "where": null,
+      "provenance": {
+        "class": "recorded",
+        "decision": "accepted",
+        "decidedBy": "jason@waldrip.net",
+        "decidedAt": "2026-11-15T12:00:00Z",
+        "why": "The example was accepted.",
+        "source": {
+          "path": "synthetic/record.json",
+          "sha256": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "locator": "decision 1"
+        }
+      }
+    }
+  ],
+  "absent": []
+}

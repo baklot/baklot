@@ -14,9 +14,11 @@ import { canonicalStateJson, StateValueIntegrityError } from "../state-values.ts
 import type { WorkflowBinding, WorkflowEvidence } from "../workflow-graph.ts";
 import { readStudioArtifact, type StudioArtifactRead } from "./artifact-store.ts";
 import { studioArtifactPointerPath, studioArtifactRevisionPath, studioDigest, studioSubjectKey, type StudioArtifactSnapshot, type StudioBindingState, type StudioCheckRead, type StudioEffectiveSource, type StudioPerson, type StudioRuntime, type StudioSubject } from "./contract.ts";
-import type { StudioAddress } from "./controller-core.ts";
+import { outstandingStudioActions, type StudioAddress } from "./controller-core.ts";
 import { unitViewOf, type StudioProductionView } from "./controller.ts";
+import { STUDIO_UNCONFIRMED_READ, studioAuthorityDecides, studioAuthorityUnarmed, studioCheckArming, studioCheckStanding, studioInstrumentCost, studioSubjectMedia, type StudioConfirmedChecks, type StudioJudgeCatalogOffer } from "./control-standing.ts";
 import { STUDIO_DEPENDENCY_GRAPH, type StudioEvidenceNode } from "./dependency-graph.ts";
+import { STUDIO_GATE_ACTION_KIND } from "./kind.ts";
 import { studioArtifactCurrency, studioDecisionBinding } from "./graph.ts";
 import { studioInterpretationAvailability } from "./interpretation-availability.ts";
 import { readStudioLedger, type LedgerReadout } from "./provider-views.ts";
@@ -974,6 +976,8 @@ function measurementReason(reason: string, values: Readonly<Record<string, strin
     text_present: "There is text where the shot allows none.", abrupt_end: "The sound stops abruptly.",
     overlap: "Two lines overlap.", digest_mismatch: "A file does not match its recorded digest.",
     handle_deficit: "A clip needs more footage than its take has.", off_cue: "A caption is off its line.",
+    sound_missing: "The take has no sound, but the plan requires it.",
+    measurement_unavailable: "The measurement is not available.",
   };
   if (words[reason] !== undefined) return words[reason];
   if (reason === "wrong_size" && values.w !== undefined && values.h !== undefined && values.W !== undefined && values.H !== undefined) return `It is ${values.w} by ${values.h}; the plan asks for ${values.W} by ${values.H}.`;
@@ -985,33 +989,18 @@ function measurementReason(reason: string, values: Readonly<Record<string, strin
 }
 
 async function confirmedSets(db: StateDatabase, person: StudioPerson, node: StudioEvidenceNode, reads: StudioReads,
-  formatter: Intl.DateTimeFormat): Promise<StudioStageConfirmation[]> {
+  formatter: Intl.DateTimeFormat, confirmed: StudioConfirmedChecks, catalog: readonly StudioJudgeCatalogOffer[]): Promise<StudioStageConfirmation[]> {
   const entry = reads.release.instruments[node.instrument];
   if (entry?.armed === undefined) return [];
   const confirmations: StudioStageConfirmation[] = [];
   for (const medium of node.media) {
-    const armed = entry.armed[medium];
-    const manifestDigest = entry.controls[medium];
-    if (armed === undefined || manifestDigest === undefined) continue;
-    const path = `studioChecks/${node.instrument}~${medium}/calls/${Buffer.from(armed.confirmation.callId).toString("base64url")}`;
-    const value = await db.get<unknown>(path);
+    if (studioCheckArming({ node, medium, release: reads.release, confirmed, catalog }) === null) continue;
+    const value = confirmed.get(`${node.instrument}\u0000${medium}`);
     if (value === null || typeof value !== "object" || Array.isArray(value)) continue;
     const record = value as Record<string, unknown>;
-    if (record.format !== "studio-check-call-v1" || record.call !== "accept" || record.callId !== armed.confirmation.callId
-      || record.instrument !== node.instrument || record.medium !== medium || record.manifestDigest !== manifestDigest
-      || record.recordDigest !== armed.confirmation.recordDigest || typeof record.runId !== "string" || typeof record.runDigest !== "string"
-      || !Array.isArray(record.checks) || record.checks.some((check) => typeof check !== "string")
-      || record.checks.length !== armed.checks.length || record.checks.some((check, index) => check !== armed.checks[index])
-      || record.actor === null || typeof record.actor !== "object" || Array.isArray(record.actor)) continue;
+    if (record.actor === null || typeof record.actor !== "object" || Array.isArray(record.actor)) continue;
     const actor = record.actor as Record<string, unknown>;
     if (actor.kind !== "person" || typeof actor.accountId !== "string") continue;
-    let matches = false;
-    try {
-      matches = studioDigest(record.judge) === studioDigest(armed.judge)
-        && studioDigest({ schema: "studio-check-confirmation-v1", instrument: node.instrument, medium, manifestDigest,
-          runId: record.runId, runDigest: record.runDigest, checks: armed.checks, judge: armed.judge }) === armed.confirmation.recordDigest;
-    } catch { continue; }
-    if (!matches) continue;
     const at = typeof record.at === "number" ? record.at : typeof record.at === "string" ? Date.parse(record.at) : NaN;
     if (!Number.isFinite(at) || !Number.isFinite(new Date(at).getTime())) continue;
     const confirmedBy = await principalName(db, person, { kind: "person", accountId: actor.accountId }, reads.agentGrants);
@@ -1038,13 +1027,18 @@ async function evidenceOf(db: StateDatabase, address: StudioAddress, person: Stu
   const latest = new Map<string, WorkflowEvidence>();
   for (const evidence of projection.production.run.evidence) {
     const unit = evaluation.units.find((item) => item.unit.id === evidence.unitId);
-    const live = unit?.bindings[evidence.gate];
+    const groups = unit?.instrumentBindings[evidence.gate];
+    const live = evidence.authority === "human" ? unit?.bindings[evidence.gate] : evidence.authority === "instrument"
+      ? evidence.cost === undefined ? groups?.judged === undefined && unit?.bindings[evidence.gate] !== undefined && sameBinding(evidence.binding, unit.bindings[evidence.gate]!)
+        ? unit.bindings[evidence.gate] : groups?.judged === undefined ? unit?.authorityBindings[evidence.gate]?.instrument : undefined
+        : groups?.[evidence.cost]
+      : unit?.authorityBindings[evidence.gate]?.agent;
     if (unit === undefined || live === undefined || !sameBinding(evidence.binding, live)) continue;
     const nodes = STUDIO_DEPENDENCY_GRAPH.evidence.filter((node) => node.unitKind === unit.unit.kind
       && node.gate === evidence.gate && node.authority === evidence.authority && matches(unit.unit.id, node.unit));
     if (!nodes.some((node) => selectedNode(stage.definition, node))
       && !stage.definition.evidence.selectors.some((selector) => selector.gate === evidence.gate && selector.authority === evidence.authority)) continue;
-    latest.set(`${evidence.unitId}\u0000${evidence.gate}\u0000${evidence.authority}`, evidence);
+    latest.set(`${evidence.unitId}\u0000${evidence.gate}\u0000${evidence.authority}\u0000${evidence.cost ?? "legacy"}`, evidence);
   }
   const tools: StudioStageMeasurement[] = [];
   const agents: StudioStageRead[] = [];
@@ -1054,7 +1048,7 @@ async function evidenceOf(db: StateDatabase, address: StudioAddress, person: Stu
     const key = `${node.instrument}\u0000${node.media.join("\u0000")}`;
     let found = confirmationCache.get(key);
     if (found === undefined) {
-      found = confirmedSets(db, person, node, reads, formatter);
+      found = confirmedSets(db, person, node, reads, formatter, projection.production.checkCalls, projection.production.checkCatalog);
       confirmationCache.set(key, found);
     }
     return found;
@@ -1098,21 +1092,26 @@ async function evidenceOf(db: StateDatabase, address: StudioAddress, person: Stu
             && selector.gate === evidence.gate && selector.instrument === raw.instrument));
         if (!selected) continue;
         represented.add(`${evidence.unitId}\u0000${evidence.gate}\u0000${raw.instrument}`);
-        const node = owners.find((item) => item.station === stage.definition.id);
+        const node: StudioEvidenceNode | undefined = owners.find((item) => item.station === stage.definition.id);
         const measured = measurementOf(raw.measured);
         const instrument = STUDIO_INSTRUMENTS[raw.instrument] ?? (measured === null && raw.decides !== false ? undefined : CHECK_WORDS[raw.instrument]);
         const instrumentId = raw.instrument;
         const checkId = raw.check;
-        const confirmations = node === undefined || node.media.length !== 1 ? [] : (await confirmationsOf(node))
-          .filter((item) => reads.release.instruments[instrumentId]?.armed?.[item.medium]?.checks.includes(checkId));
-        const release = reads.release.instruments[raw.instrument];
-        const legacyDocument = node?.media.length === 1 && node.media[0] === "document" && STUDIO_INSTRUMENTS[raw.instrument] !== undefined
-          && release?.controls.document !== undefined && release.armed?.document === undefined;
-        const confirmed = node?.media.length === 1 && confirmations.some((item) => item.medium === node.media[0]);
-        const doesNotDecide = raw.decides === false || outcome.decides === false || evidence.decides === false
-          || node?.decides === "never" || (!legacyDocument && !confirmed);
-        const note = doesNotDecide ? (legacyDocument || confirmations.length > 0
-          ? "This check does not decide. A person is the check here." : UNCONFIRMED_CHECK) : null;
+        const medium = node === undefined ? null : raw.medium === undefined ? (node.media.length === 1 ? node.media[0]! : null)
+          : typeof raw.medium === "string" && node.media.includes(raw.medium as ControlMedium) ? raw.medium as ControlMedium : null;
+        const confirmations = node === undefined || medium === null ? [] : (await confirmationsOf(node))
+          .filter((item) => item.medium === medium && reads.release.instruments[instrumentId]?.armed?.[item.medium]?.checks.includes(checkId));
+        const standing = node === undefined || medium === null ? null : studioCheckStanding({ node, medium, release: reads.release,
+          confirmed: projection.production.checkCalls, catalog: projection.production.checkCatalog, judgeModel: null, check: checkId, judged: false });
+        const brief = projection.production.state.artifacts.get("brief")?.content;
+        const form = brief !== null && brief !== undefined && typeof brief === "object" && !Array.isArray(brief) ? brief.form : null;
+        const inapplicable = typeof form === "string" && node?.requiredFor !== undefined && !(node.requiredFor as readonly string[]).includes(form);
+        const doesNotDecide = raw.decides === false || outcome.decides === false || evidence.decides === false || inapplicable
+          || standing === null || ("decides" in standing && standing.decides === false);
+        const heldUnarmed = !doesNotDecide && standing !== null && "holds" in standing;
+        const note = heldUnarmed ? UNCONFIRMED_CHECK : doesNotDecide
+          ? (confirmations.length > 0 || (standing !== null && "decides" in standing && standing.decides === true)
+            ? "This check does not decide. A person is the check here." : UNCONFIRMED_CHECK) : null;
         const code = raw.reasons.length === 0 ? null : reasonCode(raw.reasons[0] as string);
         const reason = measured === null || raw.reasons.length === 0 ? null : measurementReason(raw.reasons[0] as string, measured.values);
         const finding = raw.result === "pass" ? "Passed." : reason ?? (code !== null ? STAGE_REASON_LINES[code]
@@ -1120,7 +1119,7 @@ async function evidenceOf(db: StateDatabase, address: StudioAddress, person: Stu
         tools.push({
           lead: instrument?.labels?.[raw.check] ?? label(raw.check), value: note === null ? finding : `${finding} ${note}`,
           tool: instrument?.name ?? label(raw.instrument),
-          status: doesNotDecide ? "pending" : raw.result === "pass" ? "passed" : raw.result === "fail" ? "failed" : "held",
+          status: heldUnarmed ? "held" : doesNotDecide ? "pending" : raw.result === "pass" ? "passed" : raw.result === "fail" ? "failed" : "held",
           detail: {
             ...detail,
             ...(measured === null ? {} : { command: measured.command, input: measured.input, sha256: measured.sha256, values: measured.values,
@@ -1150,13 +1149,20 @@ async function evidenceOf(db: StateDatabase, address: StudioAddress, person: Stu
       if (actor === null || typeof actor !== "object" || Array.isArray(actor) || actor.kind !== "agent" || typeof actor.clientId !== "string") continue;
       const client = reads.agentGrants.find((grant) => grant.clientId === actor.clientId)?.clientName ?? actor.clientId;
       const role = stage.definition.readers[0];
-      const nodes = STUDIO_DEPENDENCY_GRAPH.evidence.filter((node) => node.unitKind === evaluation.units.find((item) => item.unit.id === evidence.unitId)?.unit.kind
+      const unit = evaluation.units.find((item) => item.unit.id === evidence.unitId)?.unit;
+      const nodes = STUDIO_DEPENDENCY_GRAPH.evidence.filter((node) => node.unitKind === unit?.kind
         && node.gate === evidence.gate && node.authority === "agent" && matches(evidence.unitId, node.unit) && selectedNode(stage.definition, node));
-      const confirmations = (await Promise.all(nodes.filter((node) => node.media.length === 1).map((node) => confirmationsOf(node)))).flat();
+      const mediaOf = (node: StudioEvidenceNode) => unit === undefined ? null : studioSubjectMedia({ state: projection.production.state, unit, node });
+      const standing = studioAuthorityDecides({ nodes, release: reads.release, confirmed: projection.production.checkCalls,
+        catalog: projection.production.checkCatalog, mediaOf });
+      const confirmations = (await Promise.all(nodes.map(async (node) => {
+        const media = mediaOf(node);
+        return media === null ? [] : (await confirmationsOf(node)).filter((item) => media.includes(item.medium));
+      }))).flat();
       const words = evidence.result === "pass" ? "No concerns." : evidence.result === "fail" ? "Raised a concern." : "Could not give an answer.";
       agents.push({
         role: role === undefined ? client : STUDIO_AGENT_ROLES[role].label,
-        read: `${words} Its written read was not kept for this version. ${NEVER_READ}${confirmations.length === 0 ? "" : ` ${confirmations.map((item) => item.line).join(" ")}`}`,
+        read: `${words} Its written read was not kept for this version. ${nodes.length === 0 ? NEVER_READ : standing ? STUDIO_UNCONFIRMED_READ : UNCONFIRMED_CHECK}${confirmations.length === 0 ? "" : ` ${confirmations.map((item) => item.line).join(" ")}`}`,
         status: "pending", answered: null,
         detail: {
           watched: evidence.unitId, source: typeof outcome.detail === "string" ? outcome.detail : null,
@@ -1175,27 +1181,56 @@ async function evidenceOf(db: StateDatabase, address: StudioAddress, person: Stu
       if (binding === undefined) continue;
       const instrument = STUDIO_INSTRUMENTS[node.instrument] as { readonly name?: string } | undefined;
       const label = instrument?.name ?? node.instrument.replace(/[-_]/g, " ").replace(/^./, (letter) => letter.toUpperCase());
+      const judged = studioInstrumentCost({ node, state: projection.production.state, unit: unit.unit, release: reads.release, registry: STUDIO_INSTRUMENTS }) === "judged";
+      const staleJudged = judged && projection.production.run.evidence.some((item) => item.unitId === unit.unit.id
+        && item.gate === node.gate && item.authority === "instrument" && (item.cost === "judged" || item.cost === undefined));
       tools.push({
-        lead: label, value: "Waiting to run.", tool: label, status: "pending",
+        lead: label, value: staleJudged ? "Out of date. This check needs to run again." : "Waiting to run.", tool: label, status: "pending",
         detail: {
           command: null, input: (stage.binding?.artifacts ?? []).map((item) => `${item.artifactId} revision ${item.revision}`),
           sha256: binding.inputDigest, values: null, ran: null, ranWhen: null, note: null,
+          decides: false,
           record: { instrument: node.instrument, check: null, planRevision: null, notRequiredFor: null },
         }
       });
     }
   }
-  if (agents.length === 0 && stage.engine?.status === "waiting_agent" && stage.definition.readers.length > 0) {
-    const connected = reads.agentGrants.find((grant) => grant.revokedAt === null);
-    const text = connected === undefined ? "Connect an assistant to read it." : `Waiting for ${connected.clientName} to read it.`;
-    agents.push({
-      role: STUDIO_AGENT_ROLES[stage.definition.readers[0]!].label, read: text, status: "held", answered: null,
-      detail: { watched: stage.definition.label, source: null, executor: "connected", model: null, client: connected?.clientName ?? null },
-      waiting: {
-        state: connected === undefined ? "connect" : "waiting", text,
-        links: connected === undefined ? [{ text: "Connect an assistant", path: "/account/agents" }] : []
-      }
+  if (agents.length === 0 && stage.definition.readers.length > 0) {
+    const pending = (await outstandingStudioActions(db, address)).some((action) => {
+      if (action.kind !== STUDIO_GATE_ACTION_KIND || action.payload === null || typeof action.payload !== "object" || Array.isArray(action.payload)) return false;
+      const payload = action.payload;
+      if (payload.authority !== "agent" || typeof payload.gate !== "string" || typeof payload.unitId !== "string") return false;
+      const unit = evaluation.units.find((item) => item.unit.id === payload.unitId);
+      if (unit === undefined) return false;
+      const live = unit.authorityBindings[payload.gate]?.agent;
+      if (live === undefined || studioDigest(payload.binding) !== studioDigest(live)) return false;
+      return STUDIO_DEPENDENCY_GRAPH.evidence.some((node) => node.unitKind === unit.unit.kind && node.gate === payload.gate
+        && node.authority === "agent" && matches(payload.unitId as string, node.unit) && selectedNode(stage.definition, node))
+        || stage.definition.evidence.selectors.some((selector) => selector.gate === payload.gate && selector.authority === "agent");
     });
+    const nodes = (STUDIO_DEPENDENCY_GRAPH.evidence as unknown as readonly StudioEvidenceNode[]).filter((node) =>
+      node.authority === "agent" && selectedNode(stage.definition, node)
+      && evaluation.units.some((unit) => unit.unit.kind === node.unitKind && matches(unit.unit.id, node.unit)));
+    const standing = { nodes, release: reads.release, confirmed: projection.production.checkCalls, catalog: projection.production.checkCatalog,
+      mediaOf: (node: StudioEvidenceNode) => {
+        const unit = evaluation.units.find((item) => item.unit.kind === node.unitKind && matches(item.unit.id, node.unit))?.unit;
+        return unit === undefined ? null : studioSubjectMedia({ state: projection.production.state, unit, node });
+      } };
+    const unarmed = studioAuthorityUnarmed(standing);
+    if (pending || unarmed || stage.engine?.status === "waiting_agent") {
+      const connected = reads.agentGrants.find((grant) => grant.revokedAt === null);
+      const text = connected === undefined ? "Connect an assistant to read it." : `Waiting for ${connected.clientName} to read it.`;
+      const advisory = nodes.length > 0 && !studioAuthorityDecides(standing);
+      agents.push({
+        role: STUDIO_AGENT_ROLES[stage.definition.readers[0]!].label,
+        read: unarmed ? UNCONFIRMED_CHECK : advisory ? `${text} ${UNCONFIRMED_CHECK}` : text,
+        status: advisory ? "pending" : "held", answered: null,
+        detail: { watched: stage.definition.label, source: null, executor: "connected", model: null, client: connected?.clientName ?? null,
+          ...(advisory ? { decides: false } : {}) },
+        waiting: unarmed ? null : { state: connected === undefined ? "connect" : "waiting", text,
+          links: connected === undefined ? [{ text: "Connect an assistant", path: "/account/agents" }] : [] }
+      });
+    }
   }
   return { tools, agents };
 }

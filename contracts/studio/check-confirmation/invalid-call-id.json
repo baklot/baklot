@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "instrument": "still-decode-dimensions",
+  "medium": "image",
+  "callId": "call-1",
+  "recordDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "manifestDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "runId": "check-run-1",
+  "runDigest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+  "confirmedAt": "2026-11-15T12:00:00Z",
+  "confirmedBy": "jason@waldrip.net",
+  "checks": [
+    "blank",
+    "size"
+  ],
+  "judge": null,
+  "goodCount": 4,
+  "badCount": 2
+}
