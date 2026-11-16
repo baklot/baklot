@@ -23,7 +23,7 @@
           "serverValidation": 3
         }
       ],
-      "message": "This station cannot change that field. It is changed on the named station",
+      "message": "This stage cannot change that field. It is changed on the named stage",
       "pointsTo": "the named station"
     },
     "prohibited_content": {
