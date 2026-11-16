@@ -431,7 +431,23 @@ export async function consentView(deps: StudioServerDeps, requestId: string, acc
   const record = openRequest(await deps.db.get<AuthorizationRequestRecord>(requestPath(requestId)), accountId, deps.clock.now());
   const client = liveClient(await deps.db.get<AgentClientRecord>(clientPath(record.clientId)), deps.clock.now());
   if (client === null) throw new OAuthRefused("not_found");
-  const expiry = `This request ends ${studioDayMonth(new Date(record.expiresAt).toISOString(), timeZone)}.`;
+  const options: Intl.DateTimeFormatOptions = {
+    year: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZoneName: "short",
+  };
+  let formatter: Intl.DateTimeFormat;
+  try {
+    formatter = new Intl.DateTimeFormat("en-GB", { ...options, timeZone: timeZone || "UTC" });
+  } catch {
+    formatter = new Intl.DateTimeFormat("en-GB", { ...options, timeZone: "UTC" });
+  }
+  const when = new Date(record.expiresAt);
+  const parts = formatter.formatToParts(when);
+  const part = (name: "year" | "hour" | "minute" | "timeZoneName"): string => {
+    const value = parts.find((item) => item.type === name)?.value;
+    if (value === undefined) throw new Error(`missing date-time part: ${name}`);
+    return value;
+  };
+  const expiry = `This request ends ${studioDayMonth(when.toISOString(), timeZone)} ${part("year")}, ${part("hour")}:${part("minute")} ${part("timeZoneName")}.`;
   return { clientName: client.clientName, redirectOrigin: new URL(record.redirectUri).origin, scope: record.scope, expiresAt: record.expiresAt, expiry };
 }
 

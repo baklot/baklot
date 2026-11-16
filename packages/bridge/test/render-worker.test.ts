@@ -2,8 +2,8 @@ import { describe, expect, it } from "bun:test";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { connect, createServer } from "node:http2";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { connect, constants, createServer, type ClientHttp2Session, type ClientHttp2Stream } from "node:http2";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
@@ -92,6 +92,14 @@ async function rawPost(port: number, request: StudioRenderJob, body: Buffer): Pr
   stream.end(body);
   try { const status = await response.promise; await ended; return status; }
   finally { session.close(); }
+}
+
+async function bounded<T>(operation: Promise<T>): Promise<T> {
+  const guard = Promise.withResolvers<never>();
+  // A real watchdog bounds the regression where the operation never settles.
+  const timer = setTimeout(() => guard.reject(new Error("render test timed out")), 5_000);
+  try { return await Promise.race([operation, guard.promise]); }
+  finally { clearTimeout(timer); }
 }
 
 const registry = loadStudioToolRegistry();
@@ -185,6 +193,133 @@ describe("render worker boundary", () => {
       expect(shim.events).toContain("delete-complete");
     } finally { await close(server); await rm(directory, { recursive: true, force: true }); }
   }, 20_000);
+
+  it("rejects a clean HTTP2 reset after upload before response headers and releases its resources", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "render-closed-"));
+    const scratch = join(directory, "scratch");
+    await mkdir(scratch);
+    const previousTmp = process.env.TMPDIR;
+    process.env.TMPDIR = scratch;
+    const uploadReceived = Promise.withResolvers<void>();
+    const observed: { session?: ClientHttp2Session } = {};
+    let cancelled = 0;
+    const server = createServer();
+    server.on("stream", stream => {
+      if (!isRenderHttp2Stream(stream)) throw new Error("not a server stream");
+      stream.on("error", () => {});
+      stream.once("end", () => { uploadReceived.resolve(); stream.close(constants.NGHTTP2_NO_ERROR); });
+      stream.resume();
+    });
+    try {
+      const port = await listen(server), store = new Store(directory), image = png();
+      await store.put(image, "image/png");
+      const client = new RenderWorkerClient(store, {
+        serviceUrl: `http://127.0.0.1:${port}`,
+        getAuthToken: async () => "loopback",
+        dialSession: origin => { const session = connect(origin); observed.session = session; return session; },
+        scheduleTimeout: () => () => { cancelled++; },
+      });
+      const operation = client.render(job(image));
+      operation.catch(() => {});
+      await bounded(uploadReceived.promise);
+      await expect(bounded(operation)).rejects.toThrow(/render response closed/);
+      expect(cancelled).toBe(1);
+      expect(observed.session?.closed || observed.session?.destroyed).toBe(true);
+      expect(await readdir(scratch)).toEqual([]);
+    } finally {
+      observed.session?.destroy();
+      if (previousTmp === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = previousTmp;
+      await close(server);
+      await rm(directory, { recursive: true, force: true });
+    }
+  }, 15_000);
+
+  it("settles timed-out headers, response bodies and uploads and releases their resources", async () => {
+    for (const phase of ["headers", "body", "upload"] as const) {
+      const directory = await mkdtemp(join(tmpdir(), `render-timeout-${phase}-`));
+      const scratch = join(directory, "scratch");
+      await mkdir(scratch);
+      const previousTmp = process.env.TMPDIR;
+      process.env.TMPDIR = scratch;
+      const opened = Promise.withResolvers<void>();
+      const uploadReceived = Promise.withResolvers<void>();
+      const responseSeen = Promise.withResolvers<void>();
+      const responseBodySeen = Promise.withResolvers<void>();
+      const serverClosed = Promise.withResolvers<void>();
+      const scheduled = Promise.withResolvers<void>();
+      const observed: { session?: ClientHttp2Session; stream?: ClientHttp2Stream; timeout?: () => void } = {};
+      let cancelled = 0;
+      const server = createServer();
+      server.on("stream", (stream, headers) => {
+        if (!isRenderHttp2Stream(stream)) throw new Error("not a server stream");
+        stream.on("error", () => {});
+        stream.once("close", () => serverClosed.resolve());
+        opened.resolve();
+        if (phase === "upload") { stream.pause(); return; }
+        stream.once("end", () => {
+          uploadReceived.resolve();
+          if (phase === "body") {
+            const header = String(headers["x-backlot-render"]);
+            stream.respond({ ":status": 200, "content-type": "application/octet-stream", "x-backlot-render-request-digest": `sha256:${createHash("sha256").update(header).digest("hex")}` });
+            const partial = Buffer.alloc(5);
+            partial.writeUInt32BE(100);
+            partial[4] = 123;
+            stream.write(partial);
+          }
+        });
+        stream.resume();
+      });
+      try {
+        const port = await listen(server), store = new Store(directory);
+        const image = phase === "upload" ? Buffer.alloc(8 * 1024 * 1024) : png();
+        await store.put(image, "image/png");
+        const input = job(image);
+        const client = new RenderWorkerClient(store, {
+          serviceUrl: `http://127.0.0.1:${port}`,
+          getAuthToken: async () => "loopback",
+          dialSession: origin => {
+            const session = connect(origin);
+            const request = session.request.bind(session);
+            session.request = (headers, options) => {
+              const stream = request(headers, options);
+              observed.stream = stream;
+              stream.once("response", () => responseSeen.resolve());
+              if (phase === "body") stream.once("readable", () => responseBodySeen.resolve());
+              return stream;
+            };
+            observed.session = session;
+            return session;
+          },
+          scheduleTimeout: (callback, timeoutMs) => {
+            expect(timeoutMs).toBe(input.deadlineMs + 30_000);
+            observed.timeout = callback;
+            scheduled.resolve();
+            return () => { cancelled++; };
+          },
+        });
+        const operation = client.render(input);
+        operation.catch(() => {});
+        await bounded(scheduled.promise);
+        await bounded(opened.promise);
+        if (phase !== "upload") await bounded(uploadReceived.promise);
+        if (phase === "body") { await bounded(responseSeen.promise); await bounded(responseBodySeen.promise); }
+        if (phase === "upload") expect(observed.stream?.writableFinished).toBe(false);
+        expect((await readdir(scratch)).filter(name => name.startsWith("backlot-render-client-"))).toHaveLength(1);
+        observed.timeout!();
+        await expect(bounded(operation)).rejects.toThrow("render worker request timed out");
+        await bounded(serverClosed.promise);
+        expect(observed.stream?.destroyed).toBe(true);
+        expect(observed.session?.closed || observed.session?.destroyed).toBe(true);
+        expect(cancelled).toBe(1);
+        expect(await readdir(scratch)).toEqual([]);
+      } finally {
+        observed.session?.destroy();
+        if (previousTmp === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = previousTmp;
+        await close(server);
+        await rm(directory, { recursive: true, force: true });
+      }
+    }
+  }, 30_000);
 
   it("refuses an output whose frame bytes differ from its claimed digest", async () => {
     const directory = await mkdtemp(join(tmpdir(), "render-response-"));

@@ -143,28 +143,47 @@ describe("agent OAuth surface (L88)", () => {
     });
   });
 
-  test("the consent expiry sentence follows the requested zone, falling back to UTC without changing the expiry", async () => {
-    const now = Date.parse("2026-11-12T23:55:00.000Z");
+  test("consent shows distinct local expiry times and keeps UTC fallback and expiry enforcement", async () => {
+    const firstNow = Date.parse("2026-11-12T23:55:00.000Z");
+    let now = firstNow;
     const { deps } = countingDeps({ clock: { now: () => now } });
     await withServer(deps, [oauthRoutes], async (port) => {
       const session = await signIn(deps, ACCOUNT);
       const clientId = await registeredClient(port);
-      const authorize = await loopbackRequest(port, { method: "GET", path: authorizePath(clientId, verifierOf()), headers: { cookie: session.cookie } });
-      const path = `/oauth/consent/${requestIdOf(authorize.headers.location)}`;
-      const read = async (query: string) => {
+      const authorize = async () => {
+        const result = await loopbackRequest(port, { method: "GET", path: authorizePath(clientId, verifierOf()), headers: { cookie: session.cookie } });
+        expect(result.status).toBe(302);
+        return `/oauth/consent/${requestIdOf(result.headers.location)}`;
+      };
+      const read = async (path: string, query: string) => {
         const result = await loopbackRequest(port, { method: "GET", path: `${path}${query}`, headers: { cookie: session.cookie } });
         expect(result.status).toBe(200);
         return parse(result);
       };
-      const pacific = await read("?tz=America%2FLos_Angeles");
-      const tokyo = await read("?tz=Asia%2FTokyo");
-      const invalid = await read("?tz=Invalid%2FZone");
-      const absent = await read("");
-      expect(member(pacific, "expiry")).toBe("This request ends 12 November.");
-      expect(member(tokyo, "expiry")).toBe("This request ends 13 November.");
-      expect(member(invalid, "expiry")).toBe("This request ends 13 November.");
-      expect(member(absent, "expiry")).toBe("This request ends 13 November.");
-      expect([pacific, tokyo, invalid, absent].map((view) => member(view, "expiresAt"))).toEqual(Array(4).fill(now + 600_000));
+      const first = await authorize();
+      const pacific = await read(first, "?tz=America%2FLos_Angeles");
+      const tokyo = await read(first, "?tz=Asia%2FTokyo");
+      const invalid = await read(first, "?tz=Invalid%2FZone");
+      const absent = await read(first, "");
+      expect(member(pacific, "expiry")).toBe("This request ends 12 November 2026, 16:05 GMT-8.");
+      expect(member(tokyo, "expiry")).toBe("This request ends 13 November 2026, 09:05 GMT+9.");
+      expect(member(invalid, "expiry")).toBe("This request ends 13 November 2026, 00:05 UTC.");
+      expect(member(absent, "expiry")).toBe("This request ends 13 November 2026, 00:05 UTC.");
+      expect([pacific, tokyo, invalid, absent].map((view) => member(view, "expiresAt"))).toEqual(Array(4).fill(firstNow + 600_000));
+
+      now += 120_000;
+      const second = await authorize();
+      const secondPacific = await read(second, "?tz=America%2FLos_Angeles");
+      const secondTokyo = await read(second, "?tz=Asia%2FTokyo");
+      expect(member(secondPacific, "expiry")).toBe("This request ends 12 November 2026, 16:07 GMT-8.");
+      expect(member(secondTokyo, "expiry")).toBe("This request ends 13 November 2026, 09:07 GMT+9.");
+      expect(member(secondPacific, "expiresAt")).toBe(firstNow + 720_000);
+
+      now = firstNow + 600_000;
+      const expired = await loopbackRequest(port, { method: "GET", path: first, headers: { cookie: session.cookie } });
+      expect(expired.status).toBe(410);
+      expect(parse(expired)).toEqual({ error: "expired" });
+      expect(member(await read(second, ""), "expiresAt")).toBe(firstNow + 720_000);
     });
   });
 

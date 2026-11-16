@@ -265,7 +265,9 @@ async function currentRevisionMaker(reader: StudioReader, address: StudioAddress
     reader.get<StudioPointer>(studioArtifactPointerPath(address.accountId, address.productionId, subject.artifactId)),
     reader.get<unknown>(studioArtifactRevisionPath(address.accountId, address.productionId, subject.artifactId, subject.revision)),
   ]);
-  if (!pointer || !validateStudioPointer(pointer).valid || pointer.revision !== subject.revision || pointer.digest !== subject.digest) return { current: false, role: null };
+  if (pointer === null) return { current: false, role: null };
+  if (!validateStudioPointer(pointer).valid || pointer.artifactId !== subject.artifactId) throw new StateValueIntegrityError("invalid read pointer");
+  if (pointer.revision !== subject.revision || pointer.digest !== subject.digest) return { current: false, role: null };
   const revision = validateStudioRevision(raw);
   if (!revision.valid || revision.value.artifactId !== subject.artifactId || revision.value.revision !== subject.revision || revision.value.digest !== subject.digest) throw new StateValueIntegrityError("invalid read revision");
   return { current: true, role: (await revisionMaker(reader, address, revision.value))?.role ?? null };
@@ -615,26 +617,40 @@ export async function claimAgentWork(rt: StudioRuntime, address: StudioAddress, 
       return null;
     }
     if (!isStudioState(currentProduction.state)) throw new StateConflict("studio production not found");
+    if (work.state === "done" || work.state === "superseded") return null;
     const entry = index.open.find((item) => item.workId === work.workId);
     if (!entry || entry.stageId !== work.stageId || entry.kind !== work.kind || entry.state !== work.state || entry.executor !== work.executor) throw new StateValueIntegrityError("agent work index disagrees with its record");
     const assistant = input.owner.startsWith("assistant:") && input.owner.length > "assistant:".length;
     if (!assistant && input.owner !== "studio-work") throw new StateConflict("invalid work owner");
     const requested = assistant ? "assistant" : "studio";
     if (!workTaskEnabled(input.taskFor, work) || (work.state !== "queued" && work.state !== "running")) return null;
-    if (work.kind === "read" && work.subject?.kind === "candidate") {
-      const state = await readStageAgentState(tx, address, work.stageId);
-      if (state.candidate?.state !== "current" || state.candidate.candidateId !== work.subject.candidateId || state.candidate.role === work.role) return null;
-    }
-    if (work.kind === "read" && work.subject?.kind === "revision") {
-      const maker = await currentRevisionMaker(tx, address, work);
-      if (!maker.current || maker.role === work.role) return null;
-    }
     const renewing = work.state === "running" && work.lease?.owner === input.owner && work.lease.expiresAtMs > now + rt.maxClockSkewMs;
     const expired = work.state === "running" && work.lease !== null && work.lease.expiresAtMs + rt.maxClockSkewMs <= now;
     if (!renewing && !expired && work.state !== "queued") return null;
     if ((work.state === "queued" || expired) && choice.choice !== requested) return null;
     if (renewing && work.executor !== requested) throw new StateValueIntegrityError("work claim disagrees with its executor");
     if (!assistant) assertRunner(index, input.runner, now, rt.maxClockSkewMs);
+    let staleRead = false;
+    if (work.kind === "read" && work.subject?.kind === "candidate") {
+      const state = await readStageAgentState(tx, address, work.stageId);
+      staleRead = state.candidate?.state !== "current" || state.candidate.candidateId !== work.subject.candidateId;
+      if (!staleRead && state.candidate?.role === work.role) return null;
+    }
+    if (work.kind === "read" && work.subject?.kind === "revision") {
+      const maker = await currentRevisionMaker(tx, address, work);
+      staleRead = !maker.current;
+      if (!staleRead && maker.role === work.role) return null;
+    }
+    if (staleRead) {
+      // A live claimant keeps its lease until it finishes or expires.
+      if (renewing) return null;
+      const superseded = checkedWork({ ...work, state: "superseded", lease: null, hold: null, updatedAt: new Date(now).toISOString() });
+      const nextIndex = studioAgentWorkIndexSchema.parse({ ...index, open: index.open.filter((item) => item.workId !== work.workId) });
+      const nextOpen = studioAgentWorkOpenSchema.parse({ ...open, items: open.items.filter((item) => item.productionId !== address.productionId || item.workId !== work.workId) });
+      assertStateMutationBudget([superseded, nextIndex, nextOpen]);
+      tx.set(agentWorkPath(address, work.workId), superseded); tx.set(agentWorkIndexPath(address), nextIndex); tx.set(agentWorkOpenPath(address.accountId), nextOpen);
+      return null;
+    }
     if (env !== null) {
       await assertEnvironment(tx, address, env);
       const current = inputDigest(work.stageId, env, commission, address.productionId);

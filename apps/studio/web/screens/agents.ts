@@ -105,6 +105,7 @@ function executorPane(view: StudioAgentsView, session: SessionView, saved: strin
     const executor = CHOICES.find((choice) => choice.value === chosen?.value)?.value;
     if (executor === undefined) return;
     save.disabled = true;
+    for (const radio of radios) radio.disabled = true;
     status.textContent = "";
     api.saveAgentExecutor(session.csrfToken, executor, revision).then(
       (reply) => {
@@ -116,6 +117,12 @@ function executorPane(view: StudioAgentsView, session: SessionView, saved: strin
             drawn.querySelector<HTMLButtonElement>("[data-action='save-executor']")?.focus();
           },
           () => {
+            // The save was acknowledged even if the fresh view could not be read. Show the choice it saved.
+            for (const radio of radios) {
+              radio.checked = radio.value === executor;
+              radio.disabled = false;
+            }
+            selected();
             status.textContent = "Choice saved.";
             save.disabled = false;
           },
@@ -123,6 +130,7 @@ function executorPane(view: StudioAgentsView, session: SessionView, saved: strin
       },
       (error: unknown) => {
         status.textContent = executorRefusal(error);
+        for (const radio of radios) radio.disabled = false;
         save.disabled = false;
       },
     );

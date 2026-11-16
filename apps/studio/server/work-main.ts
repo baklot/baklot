@@ -135,6 +135,11 @@ async function executeClaim(
   }
 }
 
+function combinedFailure(primary: unknown, secondary: unknown, operation: string): AggregateError {
+  const message = primary instanceof Error ? primary.message : "agent work failed";
+  return new AggregateError([primary, secondary], `${message}; ${operation} failed`, { cause: primary });
+}
+
 /** Runs work from one person's already-dispatched production, never discovers or queues work. */
 export async function runProductionWork(rt: StudioRuntime, address: StudioAddress, options: RunProductionWorkOptions = {}): Promise<void> {
   if (rt.agentExecutor === undefined) return;
@@ -147,6 +152,7 @@ export async function runProductionWork(rt: StudioRuntime, address: StudioAddres
   const started = nowOf(rt);
   let failure: { readonly error: unknown } | undefined;
   const refused = new Set<string>();
+  let failedWorkId: string | undefined;
   try {
     while (nowOf(rt) - started < budget) {
       const candidates = await claimable(rt, address, taskFor);
@@ -157,8 +163,10 @@ export async function runProductionWork(rt: StudioRuntime, address: StudioAddres
         refused.add(candidate.workId);
       }
       if (claimed === null) break;
+      failedWorkId = claimed.workId;
       refused.clear();
       await executeClaim(rt, address, claimed, runner, taskFor, complete, options.scheduleRenewal);
+      failedWorkId = undefined;
     }
   } catch (error) {
     failure = { error };
@@ -166,14 +174,29 @@ export async function runProductionWork(rt: StudioRuntime, address: StudioAddres
   try {
     await releaseAgentRunner(rt, address, runner);
   } catch (error) {
-    if (failure === undefined) failure = { error };
+    if (failure !== undefined) throw combinedFailure(failure.error, error, "runner release");
+    throw error;
+  }
+  try {
+    // A competing dispatch may have exited while this runner still held the lease.
+    // After a failure, only a terminal claim can be excluded without risking an automatic retry.
+    const failed = failure !== undefined && failedWorkId !== undefined
+      ? await readAgentWork(rt.db, address, failedWorkId)
+      : null;
+    const terminalFailure = failed !== null && (failed.state === "superseded" || failed.state === "done" || failed.state === "held" || failed.state === "unusable");
+    if (failure === undefined || terminalFailure) {
+      const remaining = await claimable(rt, address, taskFor);
+      const needsSuccessor = remaining.some((work) => !refused.has(work.workId) && (failure === undefined || (work.state === "queued" && work.workId !== failedWorkId)));
+      if (needsSuccessor) {
+        if (rt.workDispatcher === undefined) throw new Error("agent work dispatcher is required for the successor");
+        await rt.workDispatcher.dispatch(address);
+      }
+    }
+  } catch (error) {
+    if (failure !== undefined) throw combinedFailure(failure.error, error, "successor dispatch");
+    throw error;
   }
   if (failure !== undefined) throw failure.error;
-  // Recheck after releasing: an act may have dispatched while this runner still held the lease.
-  if ((await claimable(rt, address, taskFor)).some((work) => !refused.has(work.workId))) {
-    if (rt.workDispatcher === undefined) throw new Error("agent work dispatcher is required for the successor");
-    await rt.workDispatcher.dispatch(address);
-  }
 }
 
 export function parseWorkAddress(args: readonly string[]): StudioAddress {

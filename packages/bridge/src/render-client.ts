@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { mkdtemp, rm, stat } from "node:fs/promises";
-import { connect, constants, type ClientHttp2Session } from "node:http2";
+import { connect, constants, type ClientHttp2Session, type ClientHttp2Stream } from "node:http2";
 import { tmpdir } from "node:os";
 import { basename, isAbsolute, join } from "node:path";
 import { GoogleAuth } from "google-auth-library";
@@ -16,6 +16,8 @@ export interface RenderWorkerClientOptions {
   readonly serviceUrl?: string;
   readonly getAuthToken?: (audience: string) => Promise<string>;
   readonly dialSession?: (origin: string) => ClientHttp2Session;
+  /** Inject a deadline scheduler for deterministic transport tests. */
+  readonly scheduleTimeout?: (callback: () => void, timeoutMs: number) => () => void;
 }
 
 /** Caller authorizes each input in its own scoped store before making this request. */
@@ -23,6 +25,7 @@ export class RenderWorkerClient {
   private readonly origin?: string;
   private readonly tokenProvider: (audience: string) => Promise<string>;
   private readonly dial: (origin: string) => ClientHttp2Session;
+  private readonly scheduleTimeout: NonNullable<RenderWorkerClientOptions["scheduleTimeout"]>;
 
   constructor(private readonly store: ArtifactStore, options: RenderWorkerClientOptions = {}) {
     if (options.serviceUrl) {
@@ -35,6 +38,10 @@ export class RenderWorkerClient {
       return client.idTokenProvider.fetchIdToken(audience);
     });
     this.dial = options.dialSession ?? (origin => connect(origin));
+    this.scheduleTimeout = options.scheduleTimeout ?? ((callback, timeoutMs) => {
+      const timer = setTimeout(callback, timeoutMs);
+      return () => clearTimeout(timer);
+    });
   }
 
   async render(request: StudioRenderJob, destination: ArtifactStore = this.store): Promise<StudioRenderOutcome> {
@@ -55,24 +62,51 @@ export class RenderWorkerClient {
     const expectedRequestDigest = `sha256:${createHash("sha256").update(header).digest("hex")}`;
     const token = await this.tokenProvider(this.origin);
     if (!token || /[\r\n]/.test(token)) throw new Error("render worker IAM token issuance failed");
-    const session = this.dial(this.origin);
-    session.on("error", () => { });
-    const stream = session.request({ ":method": "POST", ":path": "/render", authorization: `Bearer ${token}`, "content-type": "application/octet-stream", "x-backlot-render": header });
+    const directory = await mkdtemp(join(tmpdir(), "backlot-render-client-"));
+    let openSession: ClientHttp2Session | undefined;
+    let openStream: ClientHttp2Stream | undefined;
+    let cancelDeadline: (() => void) | undefined;
     const response = Promise.withResolvers<{ status: number; digest: string; contentType: string }>();
     const ended = Promise.withResolvers<void>();
-    ended.promise.catch(() => { });
-    let trailer = false;
-    stream.once("response", headers => response.resolve({ status: Number(headers[":status"]), digest: String(headers["x-backlot-render-request-digest"] ?? ""), contentType: String(headers["content-type"] ?? "") }));
-    stream.on("trailers", headers => { trailer = headers["x-backlot-status"] === "ok"; });
-    stream.on("end", () => ended.resolve());
-    stream.on("error", error => { response.reject(error); ended.reject(error); });
-    stream.on("aborted", () => { const error = new Error("render response aborted"); response.reject(error); ended.reject(error); });
-    stream.on("close", () => { if (!stream.readableEnded || stream.rstCode !== 0) ended.reject(new Error("render response closed prematurely")); });
-    const timer = setTimeout(() => { stream.close(constants.NGHTTP2_CANCEL); session.destroy(); }, job.deadlineMs + 30_000);
-    const directory = await mkdtemp(join(tmpdir(), "backlot-render-client-"));
+    response.promise.catch(() => {});
+    ended.promise.catch(() => {});
+    const fail = (error: Error) => { response.reject(error); ended.reject(error); };
     try {
-      const upload = writeFramedMediaStream(files, stream).then(() => stream.end());
-      upload.catch(() => { });
+      const session = this.dial(this.origin);
+      openSession = session;
+      session.on("error", fail);
+      const stream = session.request({ ":method": "POST", ":path": "/render", authorization: `Bearer ${token}`, "content-type": "application/octet-stream", "x-backlot-render": header });
+      openStream = stream;
+      let receivedHeaders = false;
+      let trailer = false;
+      stream.once("response", headers => {
+        receivedHeaders = true;
+        response.resolve({ status: Number(headers[":status"]), digest: String(headers["x-backlot-render-request-digest"] ?? ""), contentType: String(headers["content-type"] ?? "") });
+      });
+      stream.on("trailers", headers => { trailer = headers["x-backlot-status"] === "ok"; });
+      stream.on("end", () => {
+        ended.resolve();
+        if (!receivedHeaders) response.reject(new Error("render response closed before headers"));
+      });
+      stream.on("error", fail);
+      stream.on("aborted", () => fail(new Error("render response aborted")));
+      stream.on("close", () => {
+        if (!receivedHeaders || !stream.readableEnded || stream.rstCode !== 0) fail(new Error("render response closed prematurely"));
+      });
+      cancelDeadline = this.scheduleTimeout(() => {
+        const error = new Error("render worker request timed out");
+        fail(error);
+        if (!stream.destroyed) stream.destroy(error);
+        if (!session.destroyed) session.destroy(error);
+      }, job.deadlineMs + 30_000);
+      const upload = writeFramedMediaStream(files, stream).then(() => stream.end()).catch((cause: unknown) => {
+        const error = cause instanceof Error ? cause : new Error(String(cause));
+        fail(error);
+        if (!stream.destroyed) stream.destroy(error);
+        if (!session.destroyed) session.destroy(error);
+        throw error;
+      });
+      upload.catch(() => {});
       const headers = await response.promise;
       if (headers.status !== 200) {
         stream.resume();
@@ -111,10 +145,13 @@ export class RenderWorkerClient {
       }
       return outcome;
     } finally {
-      clearTimeout(timer);
-      stream.close();
-      session.close();
-      await rm(directory, { recursive: true, force: true });
+      cancelDeadline?.();
+      try {
+        if (openStream && !openStream.closed && !openStream.destroyed) openStream.close(openStream.readableEnded && openStream.writableFinished ? constants.NGHTTP2_NO_ERROR : constants.NGHTTP2_CANCEL);
+        if (openSession && !openSession.closed && !openSession.destroyed) openSession.close();
+      } finally {
+        await rm(directory, { recursive: true, force: true });
+      }
     }
   }
 }
