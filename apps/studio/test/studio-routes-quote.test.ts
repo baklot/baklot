@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
 import { writeStudioArtifact } from "../../../packages/pipeline/src/hosted/studio/artifact-store.ts";
+import { recompileStudioPlan, replanStudioProduction } from "../../../packages/pipeline/src/hosted/studio/controller.ts";
+import { outstandingStudioActions } from "../../../packages/pipeline/src/hosted/studio/controller-core.ts";
 import { requestStudioChange } from "../../../packages/pipeline/src/hosted/studio/change.ts";
 import { sendStudioChange } from "../../../packages/pipeline/src/hosted/studio/change-quote.ts";
 import { STUDIO_STARTER } from "../../../packages/pipeline/src/hosted/studio/starter.ts";
@@ -9,7 +11,7 @@ import type { StudioStageChangeScope } from "../../../packages/core/src/studio/s
 import { studioMoney, type StudioStageView } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
 import type { StudioChangeRequestView } from "../../../packages/pipeline/src/hosted/studio/change-quote.ts";
 import type { StudioChangeInterpreter } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
-import type { Json, StateDatabase, StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
+import { ProductionRepository, type Json, type StateDatabase, type StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { literalReplace, scriptedInterpreter } from "../../../packages/pipeline/test/studio/fixtures/scripted-interpreter.ts";
 import type { FetchHandler } from "../../../packages/providers/test/wire-fakes/kit.ts";
 import { fakesWith, requestCounts } from "../../../packages/pipeline/test/studio/fixtures/interpretation-harness.ts";
@@ -19,6 +21,7 @@ import { studioRuntimeOf } from "../server/app.ts";
 import { startStudioLocalStack, type StudioLocalStack } from "../server/local-stack.ts";
 import { testBundleDirectory } from "./bundle.ts";
 import { createProduction, enrollPasskey, jsonOf, LISTED, LITERAL_TEXT, pagesOf, readyProduction, send, signIn, textOf, type Session } from "./integration-change-support.ts";
+import { assessPlan } from "./greenlight-support.ts";
 
 const started: StudioLocalStack[] = [];
 afterEach(async () => { for (const stack of started.splice(0)) await stack.close(); });
@@ -28,6 +31,7 @@ function tracking(memory: MemoryStateDatabase) {
  let reservations = 0;
  let markers = 0;
  let completedMarkers = 0;
+ const hooks: { afterActionIndex?: () => Promise<void>; afterActionList?: () => Promise<void>; afterReservation?: () => Promise<void> } = {};
  const markerWrite = (path: string, value: unknown): void => {
   if (!path.endsWith("/sent/current") || typeof value !== "object" || value === null || !("result" in value)) return;
   if (failMarker) {
@@ -38,13 +42,21 @@ function tracking(memory: MemoryStateDatabase) {
  };
  const db: StateDatabase = {
   get: (path) => memory.get(path),
-  listActions: (accountKey, productionId) => memory.listActions(accountKey, productionId),
-  transaction: (body) => memory.transaction((tx) => {
+  listActions: async (accountKey, productionId) => {
+   const actions = await memory.listActions(accountKey, productionId);
+   await hooks.afterActionList?.();
+   return actions;
+  },
+  transaction: async (body) => {
+   let createdIndex = false;
+   let createdReservation = false;
+   const result = await memory.transaction((tx) => {
    const wrapped = {
     get: <T>(path: string) => tx.get<T>(path),
     create: <T>(path: string, value: T) => {
+     if (path.includes("/actionOperationIndexes/") && !path.includes("/members/")) createdIndex = true;
      markerWrite(path, value);
-     if (path.includes("/reservations/")) reservations += 1;
+     if (path.includes("/reservations/")) { reservations += 1; createdReservation = true; }
      if (path.endsWith("/sent/current")) markers += 1;
      count += 1;
      tx.create(path, value);
@@ -57,9 +69,13 @@ function tracking(memory: MemoryStateDatabase) {
     },
    };
    return body(wrapped);
-  }),
+   });
+   if (createdIndex) await hooks.afterActionIndex?.();
+   if (createdReservation) await hooks.afterReservation?.();
+   return result;
+  },
  };
- return { db, writes: () => count, reservations: () => reservations, markers: () => markers, completedMarkers: () => completedMarkers, failNextMarker: () => { failMarker = true; } };
+ return { db, hooks, writes: () => count, reservations: () => reservations, markers: () => markers, completedMarkers: () => completedMarkers, failNextMarker: () => { failMarker = true; } };
 }
 
 
@@ -209,6 +225,117 @@ describe("change quote routes", () => {
   expect(requestCounts(w.fakes).paid).toBe(1);
  });
 
+ test("takeover retires an enqueued unreserved action and leaves replanning unblocked", async () => {
+  const w = await world();
+  await assessPlan(w.stack, w.session, w.productionId);
+  const quoted = await quote(w.stack, w.session, w.productionId);
+  const person = { kind: "person" as const, accountId: w.session.accountId };
+  const address = { accountId: w.session.accountId, productionId: w.productionId };
+  expect(await outstandingStudioActions(w.counted.db, address)).toEqual([]);
+  const runtime = studioRuntimeOf(w.stack.deps);
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let pause = true;
+  w.counted.hooks.afterActionIndex = async () => {
+   if (!pause) return;
+   pause = false;
+   entered.resolve();
+   await release.promise;
+  };
+  let now = w.stack.deps.clock.now();
+  const clock = () => now;
+  const first = sendStudioChange({ ...runtime, clock }, address, { person, requestId: quoted.requestId })
+   .then((result) => ({ result }), (error: unknown) => ({ error }));
+  await entered.promise;
+  const before = await outstandingStudioActions(w.counted.db, address);
+  expect(before.filter((action) => action.kind === "studio.interpret")).toHaveLength(1);
+  expect(requestCounts(w.fakes).paid).toBe(0);
+  expect(w.counted.reservations()).toBe(0);
+  now += runtime.leaseMs + runtime.maxClockSkewMs + 1;
+  let second;
+  try {
+   second = await sendStudioChange({ ...runtime, clock }, address, { person, requestId: quoted.requestId });
+  } finally {
+   release.resolve();
+  }
+  const stale = await first;
+  expect(second.kind).toBe("proposal");
+  expect("error" in stale).toBe(true);
+  expect(requestCounts(w.fakes).paid).toBe(1);
+  expect(await outstandingStudioActions(w.counted.db, address)).toEqual([]);
+  await writeScript(w.memory, w.session, w.productionId, "script", 1);
+  const compiled = await recompileStudioPlan(w.counted.db, address, { clock });
+  expect(compiled.failures).toEqual([]);
+  expect((await replanStudioProduction(w.counted.db, address, { clock })).replanned).toBe(true);
+ });
+
+ test("takeover leaves a reserved operation and its running action intact", async () => {
+  const w = await world();
+  const quoted = await quote(w.stack, w.session, w.productionId);
+  const person = { kind: "person" as const, accountId: w.session.accountId };
+  const address = { accountId: w.session.accountId, productionId: w.productionId };
+  const runtime = studioRuntimeOf(w.stack.deps);
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  w.counted.hooks.afterReservation = async () => { entered.resolve(); await release.promise; };
+  let now = w.stack.deps.clock.now();
+  const clock = () => now;
+  const first = sendStudioChange({ ...runtime, clock }, address, { person, requestId: quoted.requestId });
+  await entered.promise;
+  now += runtime.leaseMs + runtime.maxClockSkewMs + 1;
+  let second;
+  let statuses: string[] = [];
+  let reserved = 0;
+  let paid = 0;
+  try {
+   second = await sendStudioChange({ ...runtime, clock }, address, { person, requestId: quoted.requestId });
+   const actions = await outstandingStudioActions(w.counted.db, address);
+   statuses = actions.filter((action) => action.kind === "studio.interpret").map((action) => action.status);
+   reserved = w.counted.reservations();
+   paid = requestCounts(w.fakes).paid;
+  } finally {
+   release.resolve();
+  }
+  const result = await first;
+  expect(second.kind).toBe("held");
+  expect(statuses).toEqual(["running"]);
+  expect(reserved).toBe(1);
+  expect(paid).toBe(0);
+  expect(result.kind).toBe("proposal");
+  expect(requestCounts(w.fakes).paid).toBe(1);
+  expect(jsonOf(await sendQuote(w.stack, w.session, w.productionId, quoted.requestId))).toEqual(result);
+ });
+
+ test("a production change during the action snapshot asks for a retry without claiming or sending", async () => {
+  const w = await world();
+  const quoted = await quote(w.stack, w.session, w.productionId);
+  const address = { accountId: w.session.accountId, productionId: w.productionId };
+  const repo = new ProductionRepository(w.memory, address.accountId, { maxClockSkewMs: 0 });
+  let listReads = 0;
+  let moved = false;
+  w.counted.hooks.afterActionList = async () => {
+   listReads += 1;
+   if (listReads < 2 || moved) return;
+   moved = true;
+   const production = await repo.getProduction(address.productionId);
+   if (production === null) throw new Error("missing production");
+   const enqueued = await repo.enqueue({ productionId: address.productionId, expectedRevision: production.revision,
+    nextStatus: "active", nextState: production.state, action: { id: "competing-test-action", kind: "test", paid: false, payload: {} } });
+   const lease = await repo.claim(address.productionId, enqueued.action.id, enqueued.production.revision, "test", "test-claim", 5000);
+   if (lease === null) throw new Error("missing test lease");
+   await repo.finish({ productionId: address.productionId, expectedRevision: enqueued.production.revision, lease,
+    outcome: "succeeded", result: {}, nextStatus: "active", nextState: enqueued.production.state });
+  };
+  const first = await sendQuote(w.stack, w.session, w.productionId, quoted.requestId);
+  expect(moved).toBe(true);
+  expect(jsonOf(first)).toEqual({ kind: "in_progress", line: "The production changed. Send again.", links: [] });
+  expect(w.counted.markers()).toBe(0);
+  expect(requestCounts(w.fakes).paid).toBe(0);
+  const second = await sendQuote(w.stack, w.session, w.productionId, quoted.requestId);
+  expect(Reflect.get(jsonOf(second) as object, "kind")).toBe("proposal");
+  expect(requestCounts(w.fakes).paid).toBe(1);
+ });
+
  test("an accepted proposal between target check and admission expires the request before reservation", async () => {
   const w = await world();
   const source = STUDIO_STARTER.documents.find((item) => item.artifactId === "script");
@@ -330,10 +457,16 @@ describe("change quote routes", () => {
   expect(first.status).toBe(409);
   expect(Reflect.get(jsonOf(first) as object, "error")).toBe("submission_unknown");
   expect(requestCounts(w.fakes).paid).toBe(1);
+  const reservations = w.counted.reservations();
+  expect(reservations).toBe(1);
+  const reservedMicros = (await pagesOf(w.stack, w.session, w.productionId)).spend.reservedMicros;
+  expect(reservedMicros).toBeGreaterThan(0);
   const second = await sendQuote(w.stack, w.session, w.productionId, quoted.requestId);
   expect(second.status).toBe(409);
   expect(Reflect.get(jsonOf(second) as object, "error")).toBe("submission_unknown");
   expect(requestCounts(w.fakes).paid).toBe(1);
+  expect(w.counted.reservations()).toBe(reservations);
+  expect((await pagesOf(w.stack, w.session, w.productionId)).spend.reservedMicros).toBe(reservedMicros);
  });
 
  test("a failed proposal marker after a paid result is not submitted a second time", async () => {

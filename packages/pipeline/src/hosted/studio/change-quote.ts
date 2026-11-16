@@ -2,14 +2,14 @@ import { randomBytes } from "node:crypto";
 import { creativeStationSchema, type CreativeStation } from "../../../../core/src/studio/common.ts";
 import { validateChangeRequest, type ChangeRefusal, type ChangeRequest } from "../../../../core/src/studio/change-proposal.ts";
 import { CHANGE_REFUSALS } from "../../../../core/src/studio/change-refusals-data.ts";
-import { hostedProductionPath, type Json, type StateDatabase, type StateTransaction } from "../production-state.ts";
-import { hostedOperationAdmissionPath, hostedOperationId, hostedOperationPath, type OperationAdmission, type ProviderOperation } from "../operation-state.ts";
-import { StateValueIntegrityError } from "../state-values.ts";
+import { hostedActionPath, hostedProductionPath, type Action, type Json, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
+import { hostedActionOperationIndexPath, hostedOperationAdmissionPath, hostedOperationId, hostedOperationPath, readActionOperationIndexInTransaction, type ActionOperationIndex, type OperationAdmission, type ProviderOperation } from "../operation-state.ts";
+import { assertStateMutationBudget, StateValueIntegrityError } from "../state-values.ts";
 import { assertPerson, assembleContext, currentOf, fillProposal, interpretOnce, loadStudioChangeReads, manifestOf, StudioChangeRefused, targetAt, unanswered, validateProposal } from "./change.ts";
 import { studioArtifactPointerPath, studioChangeSendPath, studioDigest, studioProposalPath, type StudioChangeSendMarker, type StudioChangeSentResult, type StudioInterpretationQuote, type StudioPerson, type StudioProposalRecord } from "./contract.ts";
-import type { StudioAddress } from "./controller-core.ts";
+import { outstandingStudioActions, studioProduction, type StudioAddress } from "./controller-core.ts";
 import type { StudioRuntime } from "./front-door.ts";
-import { STUDIO_CHANGE_REQUEST_FORMAT, STUDIO_CHANGE_REQUEST_SENT_FORMAT, STUDIO_PROPOSAL_FORMAT } from "./kind.ts";
+import { STUDIO_CHANGE_REQUEST_FORMAT, STUDIO_CHANGE_REQUEST_SENT_FORMAT, STUDIO_INTERPRET_ACTION_FORMAT, STUDIO_INTERPRET_ACTION_KIND, STUDIO_PROPOSAL_FORMAT } from "./kind.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { readStudioStageView, STAGE_REASON_LINES, studioMoney, type StudioLineLink, type StudioStageView } from "./stage-view.ts";
 
@@ -104,6 +104,7 @@ function presentHold(hold: Extract<StudioInterpretationQuote, { readonly kind: "
 }
 
 const IN_PROGRESS: StudioChangeInProgress = { kind: "in_progress", line: "This request is being interpreted.", links: [] };
+const RETRY_SEND: StudioChangeInProgress = { kind: "in_progress", line: "The production changed. Send again.", links: [] };
 
 async function previousOperation(tx: Pick<StateTransaction, "get">, address: StudioAddress, requestId: string): Promise<StudioChangeHeld | null> {
  const logicalStepId = `interpret/${requestId}`;
@@ -122,6 +123,13 @@ async function previousOperation(tx: Pick<StateTransaction, "get">, address: Stu
  return null;
 }
 
+function isRequestAction(action: Action, address: StudioAddress, requestId: string): boolean {
+ const payload = action.payload;
+ return action.productionId === address.productionId && action.kind === STUDIO_INTERPRET_ACTION_KIND
+  && payload !== null && typeof payload === "object" && !Array.isArray(payload)
+  && payload["format"] === STUDIO_INTERPRET_ACTION_FORMAT && payload["requestId"] === requestId;
+}
+
 /** One caller owns a request while it interprets. A stale claim may be replaced only before any submission. */
 async function claimSend(rt: StudioRuntime, address: StudioAddress, requestId: string): Promise<StudioChangeSendResult | { readonly kind: "claimed"; readonly claimId: string }> {
  const claimId = randomBytes(16).toString("hex");
@@ -129,6 +137,9 @@ async function claimSend(rt: StudioRuntime, address: StudioAddress, requestId: s
  const expiresAtMs = now + rt.leaseMs;
  if (!Number.isSafeInteger(now) || !Number.isSafeInteger(expiresAtMs) || rt.leaseMs <= 0) throw new StateValueIntegrityError("invalid change send claim lease");
  const path = sentPath(address, requestId);
+ // Enqueue advances the production revision. Fence the outside action query with that revision in the takeover transaction.
+ const production = await studioProduction(rt.db, address);
+ const actions = (await outstandingStudioActions(rt.db, address)).filter((action) => isRequestAction(action, address, requestId));
  return rt.db.transaction(async (tx) => {
   const marker = await tx.get<StudioChangeSendMarker>(path);
   if (marker !== null && marker.format !== STUDIO_CHANGE_REQUEST_SENT_FORMAT) throw new StateValueIntegrityError("invalid change send marker");
@@ -139,9 +150,31 @@ async function claimSend(rt: StudioRuntime, address: StudioAddress, requestId: s
   } else if (marker !== null && marker.state !== "idle") {
    throw new StateValueIntegrityError("invalid change send marker");
   }
+  const currentProduction = await tx.get<Production>(hostedProductionPath(address.accountId, address.productionId));
+  if (currentProduction === null) throw new StateValueIntegrityError("the change production is missing");
+  if (currentProduction.revision !== production.revision) return RETRY_SEND;
+  const currentActions = await Promise.all(actions.map((action) => tx.get<Action>(hostedActionPath(address.accountId, action.id))));
+  const retired: Action[] = [];
+  for (let index = 0; index < actions.length; index += 1) {
+   const action = currentActions[index];
+   if (action === null || action === undefined || !isRequestAction(action, address, requestId) || action.id !== actions[index]!.id || action.paid !== false || !Number.isSafeInteger(action.updatedAtMs)) {
+    throw new StateValueIntegrityError("invalid change interpretation action");
+   }
+   if (action.status !== "pending" && action.status !== "running") continue;
+   const storedIndex = await tx.get<ActionOperationIndex>(hostedActionOperationIndexPath(address.accountId, action.id));
+   if (storedIndex !== null) {
+    const operations = await readActionOperationIndexInTransaction(tx, address.accountId, address.productionId, action.id);
+    if (operations.stateCounts.reserved > 0) return presentHold({ kind: "held", reason: "spend_refused", detail: "the request already has a reserved operation" });
+    if (operations.count !== operations.stateCounts.not_submitted) throw new StudioChangeRefused("submission_unknown", "the request has an earlier submission without a recorded proposal");
+   }
+   retired.push({ ...action, status: "failed", owner: null, claimId: null, expiresAtMs: null,
+    updatedAtMs: Math.max(now, action.updatedAtMs), result: { outcome: "superseded", reason: "change_claim_replaced" } });
+  }
   const held = await previousOperation(tx, address, requestId);
   if (held !== null) return held;
   const next: StudioChangeSendMarker = { format: STUDIO_CHANGE_REQUEST_SENT_FORMAT, state: "sending", claimId, expiresAtMs };
+  assertStateMutationBudget([...retired, next]);
+  for (const action of retired) tx.set(hostedActionPath(address.accountId, action.id), action as unknown as Json);
   if (marker === null) tx.create(path, next as unknown as Json);
   else tx.set(path, next as unknown as Json);
   return { kind: "claimed", claimId };
