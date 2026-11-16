@@ -14,7 +14,7 @@ import { briefSchema, type Brief } from "./documents/brief.ts";
 import { validateWithZod, type StudioValidationResult } from "./validation.ts";
 
 export const STUDIO_STAGE_SCHEMA_SHA256 = "079542aec146f784d2fa9c9f220c0be358fa5a58f18d1d0d768bce5c0dbfefa8";
-export const STUDIO_STAGE_FRAME_SCHEMA_SHA256 = "32d27963c966b63cd570374ed44adeed8bf434415fc2deb0162f884e8c734ce0";
+export const STUDIO_STAGE_FRAME_SCHEMA_SHA256 = "10ab5978e12c3208ebc8ccdca1367fee6d1b5b182b94b6d4e124cde6de12d73f";
 
 function uniqueStrings<T extends z.ZodType<string>>(item: T) {
   return z.array(item).superRefine((values, ctx) => {
@@ -116,8 +116,7 @@ const formWordShape = {
 const storyWordShape = {
   "scripted fiction": nonEmptyStringSchema,
   "factual essay": nonEmptyStringSchema,
-  documentary: nonEmptyStringSchema,
-  interview: nonEmptyStringSchema,
+  "documentary/interview": nonEmptyStringSchema,
 } satisfies Record<Brief["story"], typeof nonEmptyStringSchema>;
 
 export const studioStageFrameSchema = z.object({

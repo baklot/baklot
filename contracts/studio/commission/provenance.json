@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "fixtures": {
+    "valid-film-brief.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/commission.schema.json"],
+      "assumptions": ["A person commissions a standalone picture film."],
+      "dropped": []
+    },
+    "invalid-podcast-picture.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/commission.schema.json"],
+      "assumptions": ["A podcast is assigned picture instead of audio."],
+      "dropped": [],
+      "rejects": { "layer": "mirror", "field": "medium" }
+    }
+  }
+}

@@ -6,6 +6,7 @@
 import { validateProductionPlanV3 } from "../../production-plan-v3.ts";
 import { validateRoutingRecord } from "../../routing-record.ts";
 import type { ArtifactType } from "../common.ts";
+import { validateAudience } from "./audience.ts";
 import { validateBeats } from "./beats.ts";
 import { validateBrand } from "./brand.ts";
 import { validateBrief } from "./brief.ts";
@@ -16,21 +17,26 @@ import { validateClaims } from "./claims.ts";
 import { validateConstraints } from "./constraints.ts";
 import { validateDeliverables } from "./deliverables.ts";
 import { validateDirectionBook } from "./direction-book.ts";
+import { validateDirections } from "./directions.ts";
 import { validateEditDecision } from "./edit-decision.ts";
+import { validateEpisodeArc } from "./episode-arc.ts";
 import { validateMasterSpec } from "./master-spec.ts";
 import { validateIdent } from "./ident.ts";
 import { validateMix } from "./mix.ts";
 import { validatePassage } from "./passage.ts";
 import { validatePictureTreatment } from "./picture-treatment.ts";
+import { validatePremise } from "./premise.ts";
 import { validateProduct } from "./product.ts";
 import { validateReferences } from "./references.ts";
 import { validateScript } from "./script.ts";
 import { validateSeriesState } from "./series-state.ts";
 import { validateShotContract } from "./shot-contract.ts";
 import { validateSoundEdit } from "./sound-edit.ts";
+import { validateSynopsis } from "./synopsis.ts";
 import { validateTimeline } from "./timeline.ts";
 import { validateTitles } from "./titles.ts";
 import { validateTransition } from "./transition.ts";
+import { validateTreatment } from "./treatment.ts";
 import { validateVoiceDirection } from "./voice-direction.ts";
 import type { StudioValidationResult } from "../validation.ts";
 
@@ -55,13 +61,19 @@ function registered(validate: (value: unknown) => MirrorResult): StudioDocumentV
 const VALIDATORS: Readonly<Partial<Record<ArtifactType, StudioDocumentValidator>>> = {
   brief: registered(validateBrief),
   brand: registered(validateBrand),
+  audience: registered(validateAudience),
   constraints: registered(validateConstraints),
   deliverables: registered(validateDeliverables),
+  premise: registered(validatePremise),
+  directions: registered(validateDirections),
   canon: registered(validateCanon),
   captions: registered(validateCaptions),
   cast: registered(validateCast),
   references: registered(validateReferences),
   "series-state": registered(validateSeriesState),
+  synopsis: registered(validateSynopsis),
+  treatment: registered(validateTreatment),
+  "episode-arc": registered(validateEpisodeArc),
   beats: registered(validateBeats),
   script: registered(validateScript),
   claims: registered(validateClaims),

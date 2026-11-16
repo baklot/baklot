@@ -43,7 +43,7 @@
     },
     "story": {
       "type": "string",
-      "enum": ["scripted fiction", "factual essay", "documentary", "interview"],
+      "enum": ["scripted fiction", "factual essay", "documentary/interview"],
       "description": "Profile fact: story (02 section 1)."
     },
     "container": {

@@ -194,8 +194,7 @@
                     "enum": [
                       "scripted fiction",
                       "factual essay",
-                      "documentary",
-                      "interview"
+                      "documentary/interview"
                     ]
                   }
                 }
@@ -248,8 +247,7 @@
       "required": [
         "scripted fiction",
         "factual essay",
-        "documentary",
-        "interview"
+        "documentary/interview"
       ],
       "properties": {
         "scripted fiction": {
@@ -258,10 +256,7 @@
         "factual essay": {
           "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
         },
-        "documentary": {
-          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
-        },
-        "interview": {
+        "documentary/interview": {
           "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
         }
       }

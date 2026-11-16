@@ -20,6 +20,20 @@ describe("the embedded studio dependency graph", () => {
   test("the parsed file deep-equals the typed constant", () => {
     expect(JSON.parse(readFileSync(GRAPH_FILE, "utf8"))).toEqual(STUDIO_DEPENDENCY_GRAPH);
   });
+
+  test("scratch narration and temp score identify production media", () => {
+    const narration = STUDIO_DEPENDENCY_GRAPH.artifactTypes["scratch-narration"];
+    const score = STUDIO_DEPENDENCY_GRAPH.artifactTypes["temp-score"];
+    expect({ idPatterns: narration.idPatterns, class: narration.class, form: narration.form, scopes: narration.scopes, schema: narration.schema }).toEqual({
+      idPatterns: ["scratch-narration/{lineId}"], class: "P", form: "media", scopes: ["production"], schema: null,
+    });
+    expect({ idPatterns: score.idPatterns, class: score.class, form: score.form, scopes: score.scopes, schema: score.schema }).toEqual({
+      idPatterns: ["temp-score"], class: "P", form: "media", scopes: ["production"], schema: null,
+    });
+    expect(matchStudioArtifactId("scratch-narration", "scratch-narration/line-1")).toEqual({ lineId: "line-1" });
+    expect(matchStudioArtifactId("temp-score", "temp-score")).toEqual({});
+    expect(matchStudioArtifactId("temp-score", "temp-score/line-1")).toBeNull();
+  });
 });
 
 describe("the series lock selector in the embedded graph", () => {

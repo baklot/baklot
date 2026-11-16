@@ -251,7 +251,6 @@
   "storyWords": {
     "scripted fiction": "fiction",
     "factual essay": "factual essay",
-    "documentary": "documentary",
-    "interview": "interview"
+    "documentary/interview": "documentary interview"
   }
 }

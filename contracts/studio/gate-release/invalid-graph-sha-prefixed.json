@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "graphSha256": "sha256:f5a0956a6a2a143ecf38ec43a09ac077da18558903d40447fd0b41dbf1d84c75",
+  "graphSha256": "sha256:509b25c5c89ed740f786500929f6ec93f540a811f92ac23cac78039978c5c9d6",
   "instruments": {
     "animatic-currency": {
       "implementationDigest": "sha256:3e721961a56fa69b7b1ebb08dce0c34f3c66a5bb27a5c9bea8ca487c73b9f55b",
