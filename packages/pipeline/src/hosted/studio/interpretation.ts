@@ -385,7 +385,14 @@ async function priceAttempt(resolved: Resolved, frame: Frame, steering: readonly
    }
   }
   const excluded = selection.considered.flatMap((row) => row.excluded === undefined ? [] : [{ ...row, excluded: row.excluded }]);
+  const pin = draft.input.rule.mode === "pinned" ? draft.input.rule.pin : undefined;
+  const modelPin = pin !== undefined && !("identity" in pin) ? pin : undefined;
   excluded.sort((a, b) => {
+   if (modelPin !== undefined) {
+    const aPinned = a.provider === modelPin.provider && a.model === modelPin.model;
+    const bPinned = b.provider === modelPin.provider && b.model === modelPin.model;
+    if (aPinned !== bPinned) return aPinned ? -1 : 1;
+   }
    const step = b.excluded.step - a.excluded.step;
    if (step !== 0) return step;
    const aKey = modelId(a);

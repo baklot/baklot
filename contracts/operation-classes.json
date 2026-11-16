@@ -60,7 +60,7 @@
       "spendClass": "still",
       "owningStation": { "kind": "requesting" },
       "routedByPrice": true,
-      "launchProviders": [],
+      "launchProviders": ["fal", "atlasCloud"],
       "job": "Changing a still by a note",
       "sharedLibrary": true,
       "requiredCapabilities": ["imageEdit"]
@@ -89,7 +89,7 @@
       "spendClass": "production",
       "owningStation": { "kind": "requesting" },
       "routedByPrice": true,
-      "launchProviders": [],
+      "launchProviders": ["kie", "atlasCloud"],
       "job": "Changing a shot by a note",
       "sharedLibrary": false,
       "requiredCapabilities": ["videoEdit"]
@@ -99,7 +99,7 @@
       "spendClass": "still",
       "owningStation": { "kind": "requesting" },
       "routedByPrice": true,
-      "launchProviders": [],
+      "launchProviders": ["fal", "atlasCloud"],
       "job": "3D models of products and characters",
       "sharedLibrary": true,
       "requiredCapabilities": ["imageTo3d"]

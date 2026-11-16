@@ -93,6 +93,21 @@ describe("change interpretation (IN3)", () => {
     expect(log.counts.map((count) => count.model)).toEqual([MODELS.openaiDear.model]);
   });
 
+  test("a pinned model hold leads with the pinned model's own exclusion", async () => {
+    const pin = { provider: "gemini", model: "gemini-2.0-flash" };
+    const db = await seed({ keys: ["openai", "gemini"], routing: { mode: "pinned", pin, permitted: [pin] } });
+    const fakes = fakesWith();
+    const result = await interpret(interpreterFor(db, fakes));
+    if (result.kind !== "held") throw new Error("expected the removed model to hold");
+    expect(result.reason).toBe("route_unavailable");
+    expect(result.detail.startsWith("change interpretation at stage pages: gemini/gemini-2.0-flash removal_date_passed")).toBe(true);
+    expect(requestCounts(fakes).paid).toBe(0);
+    expect(storedOperations(db)).toEqual([]);
+    expect(await storedActions(db)).toEqual([]);
+    const budgets = await budgetsOf(db);
+    for (const budget of [budgets.account, budgets.production, budgets.station]) expect(budget?.reservedMicros ?? 0).toBe(0);
+  });
+
   test("an identity pin is refused until the pinned judge widens routing and adds the interpretation case", () => {
     const record = {
       schemaVersion: 1,
