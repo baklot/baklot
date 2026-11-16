@@ -1,4 +1,5 @@
 import React from "react";
+import { TITLE_IDENT_DEFINITION } from "./title-ident/TitleIdent.tsx";
 import type { RemotionCompositionProps } from "./types.ts";
 
 export interface ComposedShotDefinition<Props extends RemotionCompositionProps = RemotionCompositionProps> {
@@ -71,3 +72,7 @@ export function validateComposedShot(
   }
   return props;
 }
+
+// Built in: any piece made for a client may open or close on its ident. Its module imports only
+// this file's types, so it registers here, after the registry exists, and no import cycle forms.
+registerComposedShotComposition(TITLE_IDENT_DEFINITION);
