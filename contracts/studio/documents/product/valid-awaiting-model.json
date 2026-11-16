@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 1,
+  "scope": "client",
+  "id": "desk-lamp",
+  "name": "Desk lamp",
+  "size": {
+    "widthMm": 120,
+    "heightMm": 400,
+    "depthMm": 160,
+    "tolerancePercent": 5,
+    "source": "Measured from supplied product"
+  },
+  "model": null,
+  "photos": [
+    {
+      "digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+      "view": "front"
+    }
+  ],
+  "finishes": [
+    {
+      "name": "Black",
+      "hex": "#000000"
+    }
+  ],
+  "mustShow": [
+    "Lamp shade"
+  ],
+  "neverShow": []
+}

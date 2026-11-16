@@ -60,6 +60,17 @@ export interface StudioProductionFrameView {
     readonly stages: readonly (StageLink & { readonly purpose: string; readonly stamp: StageStamp; readonly word: string })[];
   }[];
 }
+export interface StudioFrom {
+  readonly scope: "client" | "series" | "campaign";
+  readonly line: string;
+  readonly links: readonly StudioLineLink[];
+  readonly note: string | null;
+}
+export interface StudioShareOffer {
+  readonly question: string;
+  readonly button: string;
+  readonly names: readonly string[];
+}
 export interface StudioStageView {
   readonly productionId: string;
   readonly productionTitle: string;
@@ -73,6 +84,8 @@ export interface StudioStageView {
   readonly call: StudioStageCall;
   readonly made: StudioStageMade;
   readonly madeWhen: string | null;
+  readonly inherited: readonly StudioFrom[];
+  readonly share: StudioShareOffer | null;
   readonly change: StudioStageChange | null;
   readonly notes: readonly StudioStageNote[];
   readonly tools: readonly StudioStageMeasurement[];
@@ -134,6 +147,9 @@ export type StudioBlock =
   | { readonly type: "shots"; readonly rows: readonly { readonly shot: string; readonly scene: string; readonly line: string; readonly seconds: string; readonly shows: string }[] }
   | { readonly type: "beats"; readonly beats: readonly { readonly id: string; readonly order: number; readonly purpose: string; readonly line: string | null }[] }
   | { readonly type: "sketch"; readonly shotId: string; readonly media: StudioMediaRef; readonly caption: string }
+  // `media` is null while the mark has no picture yet; `caption` then carries the server's sentence.
+  | { readonly type: "mark"; readonly media: StudioMediaRef | null; readonly background: string; readonly caption: string }
+  | { readonly type: "swatches"; readonly items: readonly { readonly name: string; readonly hex: string; readonly use: string }[] }
   | { readonly type: "source"; readonly entries: readonly { readonly id: string; readonly claim: string; readonly supportingPassage: string; readonly useLimit: string; readonly published: string | null }[] }
   | { readonly type: "archive"; readonly rows: readonly { readonly what: string; readonly version: number; readonly date: string | null; readonly digest: string; readonly record: string }[] }
   | { readonly type: "release"; readonly gates: readonly (StageLink & { readonly stamp: StageStamp; readonly word: string })[] }
@@ -193,6 +209,7 @@ export const STAGE_REASON_LINES: Readonly<Record<StatusReasonCode, string>> = {
   clause_unmeasured: "A shot asks for something no check can confirm yet. A person is the check.",
   prohibition: "The contract forbids what was asked for.",
   rights_missing: "A likeness, voice or source licence is not on record for this use.",
+  rights_withdrawn: "A rights grant it relies on was withdrawn.",
   handle_deficit: "A transition needs more footage than the shots either side have.",
   spend_refused: "This would go over a spending limit.",
   budget_breached: "A spending limit was breached. Nothing more is spent until it is cleared.",
@@ -994,6 +1011,8 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
     : madeBy.then((maker) => STUDIO_STAGE_MODULES[stageId].made({
       rt, address, person, reads: options.reads,
       definition: selected.definition, artifacts, primary, madeBy: maker,
+      effective: primary === null || primary.content === null ? null
+        : { content: primary.content, digest: primary.revision.digest, revision: primary.revision.revision },
     }));
   const [notes, change, evidence, files, versions, ledger, madeResult, initialCall] = await Promise.all([
     noteViews(rt.db, person, options.reads, selected.notes, formatter), changeOf(rt, address, selected),
@@ -1037,7 +1056,7 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
       id: stageId, label: selected.definition.label, phase: { id: phase.id, name: phase.name, number: String(phaseIndex + 1).padStart(2, "0") },
       craft: selected.definition.craft, purpose: selected.definition.purpose, question: selected.definition.question, kind: selected.definition.kind
     },
-    status, version: selected.version, call, made: madeResult,
+    status, version: selected.version, call, made: madeResult, inherited: [], share: null,
     madeWhen: madeResult.kind === "nothing" || madeResult.kind === "not_applicable" ? null : dayMonth(madeResult.madeBy.at, formatter),
     change, notes, tools: evidence.tools, agents: evidence.agents,
     empty: { tools: selected.definition.empty.tools ?? "No tool measures this stage.", agents: selected.definition.empty.agents ?? "No agent has read this stage." },

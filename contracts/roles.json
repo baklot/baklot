@@ -258,6 +258,45 @@
       },
       "browserOnly": false,
       "passkey": false
+    },
+    "read_shared_assets": {
+      "grants": {
+        "owner": "yes",
+        "approver": "bound_material",
+        "screener": "bound_material",
+        "delegate": "bound_material",
+        "director": "bound_material",
+        "editor": "bound_material",
+        "agent": "bound_material"
+      },
+      "browserOnly": false,
+      "passkey": false
+    },
+    "edit_shared_assets": {
+      "grants": {
+        "owner": "yes",
+        "approver": "no",
+        "screener": "no",
+        "delegate": "no",
+        "director": "no",
+        "editor": "no",
+        "agent": "proposes"
+      },
+      "browserOnly": false,
+      "passkey": false
+    },
+    "withdraw_rights_grant": {
+      "grants": {
+        "owner": "yes",
+        "approver": "no",
+        "screener": "no",
+        "delegate": "no",
+        "director": "no",
+        "editor": "no",
+        "agent": "no"
+      },
+      "browserOnly": true,
+      "passkey": true
     }
   },
   "exclusions": [

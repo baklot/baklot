@@ -2,7 +2,7 @@ import { z } from "zod";
 import { validateWithZod, type StudioValidationResult } from "./validation.ts";
 
 /** The sha256 of contracts/studio/common.schema.json. The mirror agreement test checks this pin. */
-export const STUDIO_COMMON_SCHEMA_SHA256 = "e18d322d56e345fc81a4fd1af0f5f4704dbeaacf6da3d8f12edef166d0a7d171";
+export const STUDIO_COMMON_SCHEMA_SHA256 = "77c6fd423f91416b06e922b7b8807ba1826e1f52df9924bff9b83dfe4a7cc19d";
 
 /** Every JSON Schema maximum in this file is Number.MAX_SAFE_INTEGER. */
 const MAX_SAFE = Number.MAX_SAFE_INTEGER;
@@ -68,6 +68,9 @@ export const artifactTypeSchema = z.enum([
   "captions",
   "master-spec",
   "delivery-manifest",
+  "brand",
+  "product",
+  "ident",
 ]);
 export const artifactIdSchema = z.string().regex(/^[a-z][a-z0-9-]*(\/[A-Za-z0-9][A-Za-z0-9._~-]*)*$/);
 export const artifactRefSchema = z
@@ -263,6 +266,7 @@ export const statusReasonCodeSchema = z.enum([
   "decision_required",
   "binding_moved",
   "gate_failed",
+  "rights_withdrawn",
 ]);
 export const refusalCodeSchema = z.enum([
   "authority_request",
@@ -280,6 +284,7 @@ export const refusalCodeSchema = z.enum([
   "too_large",
   "expired",
   "unsupported",
+  "inherited",
 ]);
 export const changeOriginSchema = z.enum(["human_edit", "change_request", "agent_proposal", "generation", "transform"]);
 export const authoritySchema = z.enum(["instrument", "agent", "human"]);

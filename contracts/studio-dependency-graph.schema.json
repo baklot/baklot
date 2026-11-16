@@ -75,7 +75,9 @@
               "type": "string",
               "enum": [
                 "production",
-                "series"
+                "series",
+                "client",
+                "campaign"
               ]
             }
           },

@@ -1,4 +1,5 @@
 import type { StudioStageDefinition } from "../../../../../core/src/studio/stage.ts";
+import type { Json } from "../../production-state.ts";
 import type { StudioArtifactRead } from "../artifact-store.ts";
 import type { StudioPerson, StudioRuntime } from "../contract.ts";
 import type { StudioAddress } from "../controller-core.ts";
@@ -14,6 +15,7 @@ export interface StudioStageContext {
   readonly definition: StudioStageDefinition;
   readonly artifacts: readonly StudioArtifactRead[];
   readonly primary: StudioArtifactRead | null;
+  readonly effective: { readonly content: Json; readonly digest: string; readonly revision: number } | null;
   readonly madeBy: StudioMadeBy | null;
 }
 

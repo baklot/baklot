@@ -36,7 +36,8 @@
         "read_only",
         "too_large",
         "expired",
-        "unsupported"
+        "unsupported",
+        "inherited"
       ],
       "properties": {
         "authority_request": {
@@ -82,6 +83,9 @@
           "$ref": "https://backlot.local/contracts/change-refusals.schema.json#/$defs/refusal"
         },
         "unsupported": {
+          "$ref": "https://backlot.local/contracts/change-refusals.schema.json#/$defs/refusal"
+        },
+        "inherited": {
           "$ref": "https://backlot.local/contracts/change-refusals.schema.json#/$defs/refusal"
         }
       }
