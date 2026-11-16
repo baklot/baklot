@@ -46,7 +46,7 @@ export interface StudioSpendView {
 }
 export interface StudioHomeView {
   readonly items: readonly {
-    readonly productionId: string; readonly title: string; readonly form: string | null; readonly scope: string;
+    readonly productionId: string; readonly title: string; readonly form: string | null; readonly formWord: string; readonly scope: string;
     readonly waiting: StageLink & { readonly stamp: StageStamp; readonly word: string };
     readonly spend: StudioSpendView;
   }[];
@@ -72,6 +72,7 @@ export interface StudioStageView {
   readonly version: number | null;
   readonly call: StudioStageCall;
   readonly made: StudioStageMade;
+  readonly madeWhen: string | null;
   readonly change: StudioStageChange | null;
   readonly notes: readonly StudioStageNote[];
   readonly tools: readonly StudioStageMeasurement[];
@@ -103,7 +104,7 @@ export type StudioStageCall = (
     readonly accept: { readonly label: string; readonly enabled: boolean; readonly why: string | null; readonly whyLinks: readonly StudioLineLink[]; readonly passkey: boolean; readonly hasPasskey: boolean };
     readonly sendBack: { readonly enabled: boolean; readonly passkey: boolean }
   }
-  | { readonly kind: "made"; readonly outcome: "accepted" | "sent_back"; readonly by: string; readonly at: string; readonly passkey: boolean; readonly question: string | null; readonly next: StageLink | null }
+  | { readonly kind: "made"; readonly outcome: "accepted" | "sent_back"; readonly by: string; readonly at: string; readonly line: string; readonly passkey: boolean; readonly question: string | null; readonly next: StageLink | null }
   | { readonly kind: "running"; readonly line: string; readonly question: string | null; readonly target: StageLink | null }
   | { readonly kind: "waiting"; readonly line: string; readonly question: string | null; readonly target: StageLink | null }
 ) & { readonly links: readonly StudioLineLink[] };
@@ -153,10 +154,10 @@ export interface StudioStageChange {
   readonly link: { readonly href: string; readonly label: string } | null;
 }
 export interface StudioStageNote {
-  readonly id: string; readonly author: string; readonly createdAt: string; readonly body: string;
+  readonly id: string; readonly author: string; readonly createdAt: string; readonly when: string; readonly body: string;
   readonly madeOn: number | null; readonly anchor: StudioNoteAnchor | null;
   readonly state: "open" | "sent" | "answered" | "withdrawn";
-  readonly answer: { readonly author: string; readonly body: string; readonly createdAt: string; readonly version: number | null } | null;
+  readonly answer: { readonly author: string; readonly body: string; readonly createdAt: string; readonly when: string; readonly version: number | null } | null;
   readonly mayWithdraw: boolean;
 }
 export type StudioNoteAnchor = StageNoteAnchor;
@@ -167,7 +168,7 @@ export interface StudioStageMeasurement {
   readonly status: "passed" | "held" | "failed" | "pending";
   readonly detail: {
     readonly command: string | null; readonly input: readonly string[]; readonly sha256: string;
-    readonly values: Readonly<Record<string, string | number>> | null; readonly ran: string | null; readonly note: string | null;
+    readonly values: Readonly<Record<string, string | number>> | null; readonly ran: string | null; readonly ranWhen: string | null; readonly note: string | null;
   };
 }
 export interface StudioStageRead {
@@ -175,8 +176,8 @@ export interface StudioStageRead {
   readonly detail: { readonly watched: string; readonly source: string | null; readonly executor: "hosted" | "connected"; readonly model: string | null; readonly client: string | null };
   readonly waiting: { readonly state: "waiting" | "connect"; readonly text: string; readonly links: readonly StudioLineLink[] } | null;
 }
-export interface StudioStageVersion { readonly version: number; readonly date: string; readonly summary: string; readonly by: string }
-export interface StudioStageCost { readonly provider: string; readonly model: string; readonly quoted: number; readonly reserved: number; readonly spent: number | null; readonly provisional: boolean; readonly record: string }
+export interface StudioStageVersion { readonly version: number; readonly date: string; readonly when: string; readonly summary: string; readonly by: string }
+export interface StudioStageCost { readonly provider: string; readonly model: string; readonly quoted: string; readonly reserved: string; readonly hasReservation: boolean; readonly spent: string | null; readonly provisional: boolean; readonly record: string; readonly exact: { readonly quotedMicros: number; readonly reservedMicros: number; readonly spentMicros: number | null } }
 export interface StudioStageFile { readonly name: string; readonly bytes: number; readonly sha256: string }
 
 export const STAGE_STATUS_WORDS = ["Accepted", "Waiting for you", "Sent back", "Out of date", "Not started", "Not needed", "In progress", "Held", "Failed", "Waiting for picture lock", "Cancelled"] as const;
@@ -340,6 +341,10 @@ function stageEngine(stage: StudioStageDefinition, production: StudioProductionV
   return priority.flatMap((status) => candidates.filter((candidate) => candidate.status === status))[0] ?? candidates[0] ?? null;
 }
 
+function dayMonth(iso: string, formatter: Intl.DateTimeFormat): string {
+  return formatter.format(new Date(iso));
+}
+
 export function studioStageStatusOf(stage: StudioStageDefinition, notApplicable: NotApplicable | null, engine: EngineStatus | null,
   current: StageCall | StudioDecisionCall | null, binding: Pick<StudioStageBinding, "artifacts" | "evidence"> | null, version: number | null,
   production: StudioProductionView, person: StudioPerson, grants: StudioReads["agentGrants"], timeZone = "UTC"): StudioStageStatus {
@@ -362,7 +367,7 @@ export function studioStageStatusOf(stage: StudioStageDefinition, notApplicable:
     if (accepted) {
       const who = "actor" in current ? current.actor.accountId === person.accountId ? "you" : "a person" : current.by;
       const at = "createdAt" in current ? current.createdAt : current.at;
-      const date = new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "long", timeZone }).format(new Date(at));
+      const date = dayMonth(at, new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "long", timeZone }));
       return result("passed", "Accepted", `Accepted by ${who}, ${date}`);
     }
     return result("held", "Sent back", "Waiting for a new version");
@@ -453,7 +458,7 @@ async function projectOnce(rt: StudioRuntime, address: StudioAddress, person: St
 }
 
 async function withProjection<T>(rt: StudioRuntime, address: StudioAddress, person: StudioPerson, options: StudioStageViewOptions,
-  selected: StageId | null, includeSpend: boolean, build: (projection: StudioProjection) => Promise<T>): Promise<T> {
+  selected: StageId | null, includeSpend: boolean, build: (projection: StudioProjection, options: StudioStageViewOptions) => Promise<T>): Promise<T> {
   assertPerson(address, person);
   let timeZone = options.timeZone || "UTC";
   try { new Intl.DateTimeFormat("en-GB", { timeZone }); } catch { timeZone = "UTC"; }
@@ -461,7 +466,7 @@ async function withProjection<T>(rt: StudioRuntime, address: StudioAddress, pers
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
       const projection = await projectOnce(rt, address, person, normalizedOptions, selected, includeSpend);
-      const result = await build(projection);
+      const result = await build(projection, normalizedOptions);
       const watched = projection.registry.inPhaseOrder.map((stage) => projection.stages.get(stage.id)!)
         .filter((stage) => stage.watchCallsHead);
       const [heads, notes] = await Promise.all([
@@ -555,7 +560,8 @@ export async function readStudioHomeView(rt: StudioRuntime, accountId: string, p
       const spend = projection.spend;
       const frame = frameOf(projection, address, spend);
       return {
-        productionId, title: frame.title, form: projection.brief?.form ?? null, scope: frame.scope,
+        productionId, title: frame.title, form: projection.brief?.form ?? null,
+        formWord: projection.brief === null ? "" : projection.registry.frame.formWords[projection.brief.form], scope: frame.scope,
         waiting: statusLink(projection, frame.waiting), spend
       };
     });
@@ -652,17 +658,18 @@ async function madeByOf(db: StateDatabase, person: StudioPerson, stage: StudioSt
   return { maker: { kind: "system", label: latest.author.component }, at: latest.createdAt };
 }
 
-async function noteViews(db: StateDatabase, person: StudioPerson, reads: StudioReads, notes: readonly StudioNoteState[]): Promise<StudioStageNote[]> {
+async function noteViews(db: StateDatabase, person: StudioPerson, reads: StudioReads, notes: readonly StudioNoteState[],
+  formatter: Intl.DateTimeFormat): Promise<StudioStageNote[]> {
   return Promise.all(notes.map(async ({ note, answer, state }) => {
     const [author, answerAuthor] = await Promise.all([
       principalName(db, person, note.author, reads.agentGrants),
       answer === null ? Promise.resolve(null) : principalName(db, person, answer.author, reads.agentGrants),
     ]);
     return {
-      id: note.id, author, createdAt: note.createdAt, body: note.body, madeOn: note.madeOn.version,
+      id: note.id, author, createdAt: note.createdAt, when: dayMonth(note.createdAt, formatter), body: note.body, madeOn: note.madeOn.version,
       anchor: note.anchor, state,
       answer: answer === null || answerAuthor === null ? null : {
-        author: answerAuthor, body: answer.body, createdAt: answer.createdAt, version: answer.version
+        author: answerAuthor, body: answer.body, createdAt: answer.createdAt, when: dayMonth(answer.createdAt, formatter), version: answer.version
       },
       mayWithdraw: note.author.accountId === person.accountId && (state === "open" || state === "sent"),
     };
@@ -685,7 +692,8 @@ async function changeOf(rt: StudioRuntime, address: StudioAddress, stage: StageP
   };
 }
 
-function callOf(projection: StudioProjection, stage: StageProjection, options: StudioStageViewOptions): StudioStageCall {
+async function callOf(rt: StudioRuntime, person: StudioPerson, projection: StudioProjection, stage: StageProjection,
+  options: StudioStageViewOptions, formatter: Intl.DateTimeFormat): Promise<StudioStageCall> {
   const definition = stage.definition;
   const order = projection.registry.inPhaseOrder;
   const position = order.findIndex((item) => item.id === definition.id);
@@ -717,10 +725,16 @@ function callOf(projection: StudioProjection, stage: StageProjection, options: S
   }
   if (stage.current !== null && (stage.status.word === "Accepted" || stage.status.word === "Sent back")) {
     const current = stage.current;
+    const outcome = "call" in current ? current.call === "accept" ? "accepted" : "sent_back" : current.outcome;
+    const by = "actor" in current ? await principalName(rt.db, person, current.actor, options.reads.agentGrants) : current.by;
+    const at = "createdAt" in current ? current.createdAt : current.at;
+    const who = by === "you" ? "You" : by;
+    const action = outcome === "accepted" ? "accepted this" : "sent this back";
+    const passkey = stage.decisionStage;
+    const line = `${who} ${action}${passkey ? " with a passkey" : ""} on ${dayMonth(at, formatter)}.`;
     return {
-      kind: "made", outcome: "call" in current ? current.call === "accept" ? "accepted" : "sent_back" : current.outcome, links: [],
-      by: "actor" in current ? "you" : current.by, at: "createdAt" in current ? current.createdAt : current.at,
-      passkey: stage.decisionStage, question: definition.question, next
+      kind: "made", outcome, by, at, line, links: [],
+      passkey, question: definition.question, next
     };
   }
   const targetId = definition.flow.gateTarget ?? nextId;
@@ -757,7 +771,7 @@ function sameBinding(a: WorkflowBinding, b: WorkflowBinding): boolean {
 }
 
 async function evidenceOf(db: StateDatabase, address: StudioAddress, projection: StudioProjection, stage: StageProjection,
-  reads: StudioReads): Promise<{ tools: StudioStageMeasurement[]; agents: StudioStageRead[] }> {
+  reads: StudioReads, formatter: Intl.DateTimeFormat): Promise<{ tools: StudioStageMeasurement[]; agents: StudioStageRead[] }> {
   const evaluation = projection.production.evaluation;
   if (evaluation === null || projection.production.run === null) return { tools: [], agents: [] };
   const latest = new Map<string, WorkflowEvidence>();
@@ -802,13 +816,14 @@ async function evidenceOf(db: StateDatabase, address: StudioAddress, projection:
         const code = raw.reasons.length === 0 ? null : reasonCode(raw.reasons[0] as string);
         const value = raw.result === "pass" ? "Passed." : code !== null ? STAGE_REASON_LINES[code]
           : raw.result === "fail" ? "Did not pass." : "Could not run.";
+        const ran = new Date(action.updatedAtMs).toISOString();
         tools.push({
           lead: instrument?.labels?.[raw.check] ?? label(raw.check), value,
           tool: instrument?.name ?? label(raw.instrument),
           status: raw.result === "pass" ? "passed" : raw.result === "fail" ? "failed" : "held",
           detail: {
             command: null, input: (stage.binding?.artifacts ?? []).map((item) => `${item.artifactId} revision ${item.revision}`),
-            sha256: evidence.binding.inputDigest, values: null, ran: new Date(action.updatedAtMs).toISOString(),
+            sha256: evidence.binding.inputDigest, values: null, ran, ranWhen: dayMonth(ran, formatter),
             note: raw.reasons.length > 0 ? raw.reasons.join("; ") : null
           },
         });
@@ -843,7 +858,7 @@ async function evidenceOf(db: StateDatabase, address: StudioAddress, projection:
         lead: label, value: "Waiting to run.", tool: label, status: "pending",
         detail: {
           command: null, input: (stage.binding?.artifacts ?? []).map((item) => `${item.artifactId} revision ${item.revision}`),
-          sha256: binding.inputDigest, values: null, ran: null, note: null
+          sha256: binding.inputDigest, values: null, ran: null, ranWhen: null, note: null
         }
       });
     }
@@ -883,7 +898,7 @@ async function filesOf(db: StateDatabase, address: StudioAddress, artifacts: rea
 }
 
 async function versionsOf(db: StateDatabase, address: StudioAddress, person: StudioPerson, reads: StudioReads,
-  primary: StudioArtifactRead | null): Promise<StudioStageVersion[]> {
+  primary: StudioArtifactRead | null, formatter: Intl.DateTimeFormat): Promise<StudioStageVersion[]> {
   if (primary === null) return [];
   const revisions = await Promise.all(Array.from({ length: primary.revision.revision }, (_, index) =>
     index === 0 ? Promise.resolve(primary)
@@ -891,7 +906,7 @@ async function versionsOf(db: StateDatabase, address: StudioAddress, person: Stu
   return Promise.all(revisions.map(async (item) => {
     if (item === null) throw new StateValueIntegrityError("a stage revision is missing");
     return {
-      version: item.revision.revision, date: item.revision.createdAt, summary: item.revision.summary,
+      version: item.revision.revision, date: item.revision.createdAt, when: dayMonth(item.revision.createdAt, formatter), summary: item.revision.summary,
       by: await principalName(db, person, item.revision.author, reads.agentGrants)
     };
   }));
@@ -901,10 +916,13 @@ function stageCosts(ledger: LedgerReadout, stageId: StageId): StudioStageCost[] 
   return ledger.rows.filter((row) => row.stationId === stageId).map((row) => {
     const record = ledger.operations.get(row.operationId);
     if (record === undefined) throw new StateValueIntegrityError("an operation is missing from its ledger");
+    const reservedMicros = record.reservation?.status === "reserved" ? record.reservation.maximumMicros : 0;
     return {
-      provider: row.provider, model: row.model, quoted: row.maximumMicros,
-      reserved: record.reservation?.status === "reserved" ? record.reservation.maximumMicros : 0,
-      spent: row.settledMicros, provisional: row.basis === "metered_list_price", record: row.operationId
+      provider: row.provider, model: row.model, quoted: studioMoney(row.maximumMicros),
+      reserved: studioMoney(reservedMicros), hasReservation: reservedMicros > 0,
+      spent: row.settledMicros === null ? null : studioMoney(row.settledMicros),
+      provisional: row.basis === "metered_list_price", record: row.operationId,
+      exact: { quotedMicros: row.maximumMicros, reservedMicros, spentMicros: row.settledMicros },
     };
   });
 }
@@ -927,6 +945,7 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
   const artifacts = selected.artifacts;
   const primary = artifacts.find((item) => item.revision.artifactId === selected.definition.artifacts.primary) ?? null;
   if (projection.spend === null) throw new StateValueIntegrityError("stage spending was not read");
+  const formatter = new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "long", timeZone: options.timeZone });
   const madeBy = madeByOf(rt.db, person, selected.definition, artifacts, options.reads);
   const made = selected.notApplicable !== null
     ? Promise.resolve({ kind: "not_applicable" as const, text: selected.notApplicable.text })
@@ -934,13 +953,14 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
       rt, address, person, reads: options.reads,
       definition: selected.definition, artifacts, primary, madeBy: maker,
     }));
-  const [notes, change, evidence, files, versions, ledger, madeResult] = await Promise.all([
-    noteViews(rt.db, person, options.reads, selected.notes), changeOf(rt, address, selected),
-    evidenceOf(rt.db, address, projection, selected, options.reads), filesOf(rt.db, address, artifacts),
-    versionsOf(rt.db, address, person, options.reads, primary), readStudioLedger(rt.db, address), made, madeBy,
+  const [notes, change, evidence, files, versions, ledger, madeResult, initialCall] = await Promise.all([
+    noteViews(rt.db, person, options.reads, selected.notes, formatter), changeOf(rt, address, selected),
+    evidenceOf(rt.db, address, projection, selected, options.reads, formatter), filesOf(rt.db, address, artifacts),
+    versionsOf(rt.db, address, person, options.reads, primary, formatter), readStudioLedger(rt.db, address), made,
+    callOf(rt, person, projection, selected, options, formatter), madeBy,
   ]);
   const spend = projection.spend;
-  let call = callOf(projection, selected, options);
+  let call = initialCall;
   if (call.kind === "waiting" && call.line === "" && selected.status.word === "Not started") {
     const availability = await makerAvailability(rt, address, selected.definition);
     if (availability === "ready") call = { ...call, line: "This stage is being made." };
@@ -966,7 +986,7 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
     ? { ...selected.status, line: movedInputLine(projection, artifacts) } : selected.status;
   const callView = currentCallView(selected);
   const cost = stageCosts(ledger, stageId);
-  const listedSpent = cost.reduce((sum, row) => sum + (row.spent ?? 0), 0);
+  const listedSpent = cost.reduce((sum, row) => sum + (row.exact.spentMicros ?? 0), 0);
   const costNote = spend.spentMicros > listedSpent ? "Earlier work on this stage is counted in the total and is not listed here yet." : null;
   const costEmpty = cost.length === 0 && spend.spentMicros === 0 && spend.reservedMicros === 0 ? "No generation at this stage." : null;
   const result: StudioStageView = {
@@ -975,7 +995,9 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
       id: stageId, label: selected.definition.label, phase: { id: phase.id, name: phase.name, number: String(phaseIndex + 1).padStart(2, "0") },
       craft: selected.definition.craft, purpose: selected.definition.purpose, question: selected.definition.question, kind: selected.definition.kind
     },
-    status, version: selected.version, call, made: madeResult, change, notes, tools: evidence.tools, agents: evidence.agents,
+    status, version: selected.version, call, made: madeResult,
+    madeWhen: madeResult.kind === "nothing" || madeResult.kind === "not_applicable" ? null : dayMonth(madeResult.madeBy.at, formatter),
+    change, notes, tools: evidence.tools, agents: evidence.agents,
     empty: { tools: selected.definition.empty.tools ?? "No tool measures this stage.", agents: selected.definition.empty.agents ?? "No agent has read this stage." },
     versions, inputs, feeds, spend, cost, costEmpty, costNote, files, detailsNote: selected.definition.detailsNote ?? [],
     next: nextId === undefined ? null : link(projection, nextId), viewDigest: callView.viewDigest,
@@ -986,5 +1008,5 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
 export async function readStudioStageView(rt: StudioRuntime, address: StudioAddress, person: StudioPerson,
   stageId: StageId, options: StudioStageViewOptions): Promise<StudioStageView> {
   if (loadStudioStageRegistry().byId[stageId] === undefined) throw new StudioViewRefused("not_found", "stage not found");
-  return withProjection(rt, address, person, options, stageId, true, (projection) => viewOnce(rt, address, person, stageId, options, projection));
+  return withProjection(rt, address, person, options, stageId, true, (projection, normalizedOptions) => viewOnce(rt, address, person, stageId, normalizedOptions, projection));
 }

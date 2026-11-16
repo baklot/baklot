@@ -38,6 +38,8 @@ import {
  studioStageNoteWithdrawalPath,
  withdrawStageNote,
  type StudioStageCallView,
+ type StudioStageCallsHead,
+ type StudioStageNotesHead,
 } from "../../src/hosted/studio/stage-calls.ts";
 import { gateReleaseFor } from "./fixtures/synthetic-production.ts";
 import { ADDRESS, OWNER, STRANGER, clock, runtimeOver, startedProduction } from "./fixtures/change-harness.ts";
@@ -166,8 +168,8 @@ describe("ordinary stage calls and immutable notes", () => {
     return null;
    },
   };
-  const calls = { format: STUDIO_STAGE_CALL_HEAD_FORMAT, productionId: ADDRESS.productionId, stageId: "brief" as const, callIds: ["call_first", "call_second"] };
-  const notes = { format: STUDIO_STAGE_NOTE_HEAD_FORMAT, productionId: ADDRESS.productionId, stageId: "brief" as const, notes: [{ id: "note_first", answer: true, withdrawal: true }, { id: "note_second", answer: false, withdrawal: false }] };
+  const calls = { format: STUDIO_STAGE_CALL_HEAD_FORMAT, productionId: ADDRESS.productionId, stageId: "brief", callIds: ["call_first", "call_second"] } satisfies StudioStageCallsHead;
+  const notes = { format: STUDIO_STAGE_NOTE_HEAD_FORMAT, productionId: ADDRESS.productionId, stageId: "brief", notes: [{ id: "note_first", answer: true, withdrawal: true }, { id: "note_second", answer: false, withdrawal: false }] } satisfies StudioStageNotesHead;
   await expect(readStageCalls(reader, ADDRESS, "brief", calls)).rejects.toThrow("stage call call_first is missing or invalid");
   await expect(readStageNotes(reader, ADDRESS, "brief", notes)).rejects.toThrow("stage note note_first is missing or invalid");
  });
