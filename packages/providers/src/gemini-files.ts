@@ -66,7 +66,9 @@ export async function uploadGeminiFile(bytes: Uint8Array, mediaType: string, opt
     await options.authorize();
     return { name, uri: expectedUri, mediaType };
   } catch (error) {
-    try { await deleteGeminiFile(name, options); } catch (cleanup) { throw new AggregateError([error, cleanup], "Gemini file upload failed and its file could not be deleted"); }
+    try { await deleteGeminiFile(name, options); } catch {
+      try { console.warn(JSON.stringify({ event: "studio_model_file_cleanup_failed", count: 1 })); } catch { /* Preserve the original failure. */ }
+    }
     throw error;
   }
 }

@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { withHostedExecution } from "../../core/src/spend-authority.ts";
 import { deleteGeminiFile, uploadGeminiFile } from "../src/gemini-files.ts";
 import { lookupTextModelFacts } from "../src/text-model-facts.ts";
@@ -55,5 +55,19 @@ describe("language model media wires", () => {
   expect((await send({ type: "input_image", image_url: "data:image/png;base64,aGVsbG8=" })).status).toBe(200);
   expect((await send({ type: "input_video", video_url: "data:video/mp4;base64,aGVsbG8=" })).status).toBe(400);
   expect(fake.generations).toHaveLength(1);
+ });
+
+ test("an upload failure remains visible if deleting its file also fails", async () => {
+  const fake = createGeminiWireFake();
+  fake.inject("gemini.files.delete", { kind: "status", status: 500 });
+  let checks = 0;
+  const options = { apiKey: GEMINI_FAKE_API_KEY, fetchImpl: fake.fetch, authorize: async () => { if (++checks === 5) throw new Error("lease moved"); } };
+  const warning = spyOn(console, "warn").mockImplementation(() => {});
+  try {
+   await expect(withHostedExecution(() => uploadGeminiFile(new Uint8Array([1, 2, 3]), "video/mp4", options))).rejects.toThrow("lease moved");
+   expect(fake.files).toEqual(["files/fake-1"]);
+   expect(warning.mock.calls).toEqual([[JSON.stringify({ event: "studio_model_file_cleanup_failed", count: 1 })]]);
+   expect(JSON.stringify(warning.mock.calls)).not.toContain(GEMINI_FAKE_API_KEY);
+  } finally { warning.mockRestore(); }
  });
 });

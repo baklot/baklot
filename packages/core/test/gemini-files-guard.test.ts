@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { geminiFilesRequest, SpendRefused, withHostedExecution, type FetchImpl, type GeminiFilesOperation } from "../src/spend-authority.ts";
 
 const ORIGIN = "https://generativelanguage.googleapis.com";
@@ -57,5 +57,22 @@ describe("Gemini Files free-operation guard", () => {
   const moved = async () => { if (++checks === 2) throw new Error("lease moved"); };
   await expect(withHostedExecution(() => geminiFilesRequest({ kind: "upload", uploadUrl: `${ORIGIN}/upload/v1beta/files?upload_id=test`, bytes: new Uint8Array([1]) }, KEY, moved, fake))).rejects.toThrow("lease moved");
   expect(methods).toEqual(["POST", "DELETE"]);
+ });
+
+ test("a failed cleanup cannot replace an upload authorization failure", async () => {
+  const methods: string[] = [];
+  const fake: FetchImpl = async (_url, init) => {
+   methods.push(init?.method ?? "GET");
+   return init?.method === "DELETE" ? new Response(null, { status: 500 }) : new Response(JSON.stringify({ file: { name: "files/file-1" } }), { status: 200 });
+  };
+  let checks = 0;
+  const moved = async () => { if (++checks === 2) throw new Error("lease moved"); };
+  const warning = spyOn(console, "warn").mockImplementation(() => {});
+  try {
+   await expect(withHostedExecution(() => geminiFilesRequest({ kind: "upload", uploadUrl: `${ORIGIN}/upload/v1beta/files?upload_id=test`, bytes: new Uint8Array([1]) }, KEY, moved, fake))).rejects.toThrow("lease moved");
+   expect(methods).toEqual(["POST", "DELETE"]);
+   expect(warning.mock.calls).toEqual([[JSON.stringify({ event: "studio_model_file_cleanup_failed", count: 1 })]]);
+   expect(JSON.stringify(warning.mock.calls)).not.toContain(KEY);
+  } finally { warning.mockRestore(); }
  });
 });

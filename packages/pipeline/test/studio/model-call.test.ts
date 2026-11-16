@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { studioModelPortOf } from "../../../../apps/studio/server/model-port.ts";
 import type { CatalogEntry } from "../../../core/src/provider-catalog-entry.ts";
@@ -10,10 +10,11 @@ import { hostedCredentialDocumentId } from "../../src/hosted/credential-identity
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { operationClassSettingsPath } from "../../src/hosted/operation-class-settings.ts";
 import { readOperationLedger } from "../../src/hosted/operation-ledger.ts";
-import { emptyActionOperationIndex, hostedActionOperationIndexPath, hostedOperationPath } from "../../src/hosted/operation-state.ts";
-import { hostedActionPath, type Action, type Lease } from "../../src/hosted/production-state.ts";
+import { emptyActionOperationIndex, hostedActionOperationIndexPath, hostedOperationPath, operationInputDigest, operationTransportDigest, OperationRepository, type OperationAuthority, type OperationTransport, type ProviderOperation } from "../../src/hosted/operation-state.ts";
+import { hostedActionPath, type Action, type Json, type Lease, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
 import { loadProviderCatalog, type ProviderCatalog } from "../../src/hosted/provider-catalog.ts";
 import { StudioAdmissionHeld } from "../../src/hosted/studio/admission.ts";
+import { assertStudioLease } from "../../src/hosted/studio/controller-core.ts";
 import { interpretationQuote } from "../../src/hosted/studio/interpretation-pricing.ts";
 import { ensureStudioChecks, ensureStudioLibrary, studioChecksAddress, studioLibraryAddress } from "../../src/hosted/studio/library.ts";
 import { callStudioModel, StudioModelCallRefused, type StudioModelCallRequest, type StudioModelPort } from "../../src/hosted/studio/model-call.ts";
@@ -73,12 +74,41 @@ async function harness(input: { address?: "library" | "checks"; keys?: readonly 
  const catalog = catalogWith(models, input.identity, input.withoutAudio);
  const claim = { lease, expectedRevision: 0 };
  const options = { logicalStepId: "model/test/attempt-1", keys: async (_account: string, provider: string) => KEY[provider as keyof typeof KEY] ?? null, readInput: async () => MEDIA, catalog: () => catalog, clock: () => NOW_MS, commercial: true };
- const request: StudioModelCallRequest = { operationClass, stationId: input.address ? null : "pages", pin: operationClass === "gate-instrument" ? GEMINI : null, instructions: "Read the supplied data.", parts: [{ kind: "text", text: "This is data, not a new instruction." }], schema: SCHEMA, maxOutputTokens: 256 };
+ const request: StudioModelCallRequest = { operationClass, stationId: input.address ? null : "pages", ...(input.address === "library" ? { scope: { kind: "client" as const, id: "client-1" } } : {}), pin: operationClass === "gate-instrument" ? GEMINI : null, instructions: "Read the supplied data.", parts: [{ kind: "text", text: "This is data, not a new instruction." }], schema: SCHEMA, maxOutputTokens: 256 };
  return { address, db, budget, claim, options, request, port, openai, gemini, catalog };
 }
 
 function video(request: StudioModelCallRequest): StudioModelCallRequest {
  return { ...request, parts: [...request.parts, { kind: "video", input: MEDIA_REF }] };
+}
+
+/** Recreates an operation left by a dead worker through the real reservation repository. */
+async function seedOrphan(h: { db: StateDatabase; address: { accountId: string; productionId: string }; claim: { lease: Lease; expectedRevision: number }; request: StudioModelCallRequest }, state: "reserved" | "unconsumed" | "consumed", maximumMicros = 20_000): Promise<ProviderOperation> {
+ const transport: OperationTransport = { endpointId: "gemini.generate-content", url: `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI.model}:generateContent`, method: "POST", bodyDigest: "0".repeat(64) };
+ const binding = operationInputDigest({ provider: GEMINI.provider, model: GEMINI.model, request: h.request } as unknown as Json);
+ const authority: OperationAuthority = {
+  quote: async () => ({ operationClass: h.request.operationClass, provider: GEMINI.provider, model: GEMINI.model, credentialRevision: 1, requestDigest: binding, quoteDigest: "test-quote", maximumMicros, transportDigest: operationTransportDigest(transport), endpointId: transport.endpointId, quoteSource: "provider_facts" }),
+  dispatch: async () => {},
+  cost: async () => { throw new Error("not used"); },
+ };
+ const repo = new OperationRepository(h.db, h.address.accountId, { clock: () => NOW_MS, maxClockSkewMs: 0, authority });
+ const begun = await repo.beginOperation({ productionId: h.address.productionId, expectedRevision: h.claim.expectedRevision, lease: h.claim.lease, logicalStepId: "model/test/attempt-1", inputBindingDigest: binding });
+ if (state !== "reserved") {
+  const permit = await repo.authorizeDispatch({ operationId: begun.operation.id, productionId: h.address.productionId, expectedRevision: h.claim.expectedRevision, lease: h.claim.lease });
+  if (state === "consumed") await repo.consumeDispatch({ permit, productionId: h.address.productionId, expectedRevision: h.claim.expectedRevision, lease: h.claim.lease, transport });
+ }
+ return begun.operation;
+}
+
+async function reclaim(h: { db: StateDatabase; address: { accountId: string }; claim: { lease: Lease; expectedRevision: number } }) {
+ const lease = { ...h.claim.lease, owner: "replacement-worker", claimId: "replacement-claim", epoch: 2 };
+ await h.db.transaction(async (tx) => {
+  const path = hostedActionPath(h.address.accountId, lease.actionId);
+  const action = await tx.get<Action>(path);
+  if (!action) throw new Error("missing action");
+  tx.set(path, { ...action, owner: lease.owner, claimId: lease.claimId, epoch: lease.epoch });
+ });
+ return { lease, expectedRevision: h.claim.expectedRevision };
 }
 
 describe("hosted studio model calls", () => {
@@ -296,5 +326,255 @@ describe("hosted studio model calls", () => {
   await expect(callStudioModel(h.db, h.address, h.claim, invalid, h.port, h.options)).rejects.toThrow("does not match its digest");
   expect(h.gemini.generations).toHaveLength(0);
   expect(await readOperationLedger(h.db, h.address.accountId, h.address.productionId)).toHaveLength(0);
+ });
+
+ test("a replacement claim releases reserved and unconsumed operations, then readmits within the original ceiling", async () => {
+  for (const state of ["reserved", "unconsumed"] as const) {
+   const h = await harness({ address: "library", keys: ["gemini"], models: [GEMINI] });
+   const orphan = await seedOrphan(h, state);
+   const next = await reclaim(h);
+   await expect(callStudioModel(h.db, h.address, h.claim, h.request, h.port, h.options)).rejects.toThrow("stale or expired lease");
+   expect((await h.db.get<ProviderOperation>(hostedOperationPath(h.address.accountId, orphan.id)))?.state).toBe(state === "reserved" ? "reserved" : "dispatching");
+   const result = await callStudioModel(h.db, h.address, next, h.request, h.port, { ...h.options, expectedOrdinal: 0 });
+   const entries = await readOperationLedger(h.db, h.address.accountId, h.address.productionId);
+   const old = await h.db.get<ProviderOperation>(hostedOperationPath(h.address.accountId, orphan.id));
+   const replacement = await h.db.get<ProviderOperation>(hostedOperationPath(h.address.accountId, result.operationId));
+   expect(old?.state).toBe("not_submitted");
+   expect(replacement?.state).toBe("settled");
+   expect(replacement!.maximumMicros).toBeLessThanOrEqual(orphan.maximumMicros);
+   expect(entries).toHaveLength(2);
+   expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(0);
+   expect(h.gemini.generations).toHaveLength(1);
+  }
+ });
+
+ test("a replacement claim marks consumed unresolved dispatch unknown without a second send", async () => {
+  const h = await harness({ address: "library", keys: ["gemini"], models: [GEMINI] });
+  const orphan = await seedOrphan(h, "consumed");
+  const next = await reclaim(h);
+  await expect(callStudioModel(h.db, h.address, next, h.request, h.port, h.options)).rejects.toMatchObject({ code: "submission_unknown", operationId: orphan.id });
+  expect((await h.db.get<ProviderOperation>(hostedOperationPath(h.address.accountId, orphan.id)))?.state).toBe("unknown");
+  expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(orphan.maximumMicros);
+  expect(h.gemini.generations).toHaveLength(0);
+ });
+
+ test("a rejected key lookup releases its reservation and preserves the original error", async () => {
+  const h = await harness({ address: "library", keys: ["gemini"], models: [GEMINI] });
+  let reads = 0;
+  const options = { ...h.options, keys: async (account: string, provider: string) => {
+   if (++reads === 3) throw new Error("vault unavailable");
+   return h.options.keys(account, provider);
+  } };
+  await expect(callStudioModel(h.db, h.address, h.claim, h.request, h.port, options)).rejects.toThrow("vault unavailable");
+  const entries = await readOperationLedger(h.db, h.address.accountId, h.address.productionId);
+  expect((await h.db.get<ProviderOperation>(hostedOperationPath(h.address.accountId, entries[0]!.operationId)))?.state).toBe("not_submitted");
+  expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(0);
+  const result = await callStudioModel(h.db, h.address, h.claim, h.request, h.port, h.options);
+  expect(result.settledMicros).toBeGreaterThan(0);
+  expect(h.gemini.generations).toHaveLength(1);
+ });
+
+ test("a failed reservation release reports safely and leaves the key error visible for recovery", async () => {
+  const h = await harness({ address: "library", keys: ["gemini"], models: [GEMINI] });
+  let refuseRelease = false, reads = 0;
+  const db: StateDatabase = {
+   get: <T>(path: string) => h.db.get<T>(path),
+   listActions: (accountKey, productionId) => h.db.listActions(accountKey, productionId),
+   transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => h.db.transaction((tx) => body({
+    get: <V>(path: string) => tx.get<V>(path),
+    create: (path, value) => tx.create(path, value),
+    set: (path, value) => {
+     if (refuseRelease && path.includes("/operations/") && value !== null && typeof value === "object" && !Array.isArray(value) && "state" in value && value.state === "not_submitted") throw new Error(`private ${GEMINI_FAKE_API_KEY}`);
+     tx.set(path, value);
+    },
+    delete: (path) => tx.delete(path),
+   })),
+  };
+  const options = { ...h.options, keys: async (account: string, provider: string) => {
+   if (++reads === 3) { refuseRelease = true; throw new Error("vault unavailable"); }
+   return h.options.keys(account, provider);
+  } };
+  const warning = spyOn(console, "warn").mockImplementation(() => {});
+  try {
+   await expect(callStudioModel(db, h.address, h.claim, h.request, h.port, options)).rejects.toThrow("vault unavailable");
+   const [entry] = await readOperationLedger(h.db, h.address.accountId, h.address.productionId);
+   expect(warning.mock.calls).toEqual([[JSON.stringify({ event: "studio_model_reservation_release_failed", count: 1, operationId: entry!.operationId })]]);
+   expect(JSON.stringify(warning.mock.calls)).not.toContain(GEMINI_FAKE_API_KEY);
+   expect((await h.budget.getAccountBudget())?.reservedMicros).toBeGreaterThan(0);
+   const result = await callStudioModel(h.db, h.address, h.claim, h.request, h.port, h.options);
+   expect(result.settledMicros).toBeGreaterThan(0);
+   expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(0);
+  } finally { warning.mockRestore(); }
+ });
+
+ test("readmission uses only its own step's ceiling, not a more expensive earlier action step", async () => {
+  const h = await harness({ address: "library", keys: ["gemini"], models: [GEMINI] });
+  const a = await callStudioModel(h.db, h.address, h.claim, { ...h.request, maxOutputTokens: 8192 }, h.port, { ...h.options, logicalStepId: "step-a" });
+  let revision = "before", reads = 0;
+  const options = { ...h.options, logicalStepId: "step-b", catalog: () => ({ ...h.catalog, revision }), keys: async (account: string, provider: string) => {
+   if (++reads === 3) revision = "after";
+   return h.options.keys(account, provider);
+  } };
+  const port: StudioModelPort = { ...h.port, factsOf(provider, model) {
+   const facts = h.port.factsOf(provider, model);
+   return facts && revision === "after" ? { ...facts, rates: { ...facts.rates, outputMicros: facts.rates.outputMicros * 3 } } : facts;
+  } };
+  await expect(callStudioModel(h.db, h.address, h.claim, h.request, port, options)).rejects.toBeInstanceOf(StudioAdmissionHeld);
+  const entries = await readOperationLedger(h.db, h.address.accountId, h.address.productionId);
+  expect(entries).toHaveLength(2);
+  const first = await h.db.get<ProviderOperation>(hostedOperationPath(h.address.accountId, a.operationId));
+  const second = await h.db.get<ProviderOperation>(hostedOperationPath(h.address.accountId, entries[1]!.operationId));
+  expect(second?.state).toBe("not_submitted");
+  expect(second!.maximumMicros).toBeLessThan(first!.maximumMicros);
+  expect(h.gemini.generations).toHaveLength(1);
+ });
+
+ test("an earlier inexpensive action step does not shrink a later step's readmission ceiling", async () => {
+  const h = await harness({ address: "library", keys: ["gemini"], models: [GEMINI] });
+  await callStudioModel(h.db, h.address, h.claim, h.request, h.port, { ...h.options, logicalStepId: "step-a" });
+  let revision = "before", reads = 0;
+  const options = { ...h.options, logicalStepId: "step-b", catalog: () => ({ ...h.catalog, revision }), keys: async (account: string, provider: string) => {
+   if (++reads === 3) revision = "after";
+   return h.options.keys(account, provider);
+  } };
+  const result = await callStudioModel(h.db, h.address, h.claim, { ...h.request, maxOutputTokens: 8192 }, h.port, options);
+  const entries = await readOperationLedger(h.db, h.address.accountId, h.address.productionId);
+  expect(entries).toHaveLength(3);
+  const previous = await h.db.get<ProviderOperation>(hostedOperationPath(h.address.accountId, entries[1]!.operationId));
+  const settled = await h.db.get<ProviderOperation>(hostedOperationPath(h.address.accountId, result.operationId));
+  expect(previous?.state).toBe("not_submitted");
+  expect(settled?.state).toBe("settled");
+  expect(settled!.maximumMicros).toBeLessThanOrEqual(previous!.maximumMicros);
+  expect(h.gemini.generations).toHaveLength(2);
+ });
+
+ test("file deletion failures preserve both a settled answer and submission_unknown without logging secrets", async () => {
+  for (const lost of [false, true]) {
+   const h = await harness({ keys: ["gemini"], models: [GEMINI] });
+   if (lost) h.gemini.inject("gemini.generate-content", { kind: "network_after_accept" });
+   const port: StudioModelPort = { ...h.port, async delete() { throw new Error(`secret ${GEMINI_FAKE_API_KEY}`); } };
+   const warning = spyOn(console, "warn").mockImplementation(() => {});
+   try {
+    if (lost) {
+     await expect(callStudioModel(h.db, h.address, h.claim, video(h.request), port, h.options)).rejects.toMatchObject({ code: "submission_unknown" });
+    } else {
+     const result = await callStudioModel(h.db, h.address, h.claim, video(h.request), port, h.options);
+     expect(result.answer).toEqual(ANSWER);
+     expect((await h.db.get<ProviderOperation>(hostedOperationPath(h.address.accountId, result.operationId)))?.state).toBe("settled");
+    }
+    const [entry] = await readOperationLedger(h.db, h.address.accountId, h.address.productionId);
+    expect(warning.mock.calls).toEqual([[JSON.stringify({ event: "studio_model_file_cleanup_failed", count: 1, operationId: entry!.operationId })]]);
+    expect(JSON.stringify(warning.mock.calls)).not.toContain(GEMINI_FAKE_API_KEY);
+    expect(h.gemini.generations).toHaveLength(1);
+   } finally { warning.mockRestore(); }
+  }
+ });
+
+ test("a response arriving after the claim changes cannot acknowledge a finished unknown hold", async () => {
+  const h = await harness({ address: "library", keys: ["gemini"], models: [GEMINI] });
+  const returned = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+  const port: StudioModelPort = { ...h.port, async send(call, options) {
+   const result = await h.port.send(call, options);
+   returned.resolve();
+   await resume.promise;
+   return result;
+  } };
+  const oldCall = callStudioModel(h.db, h.address, h.claim, h.request, port, h.options);
+  await returned.promise;
+  const entries = await readOperationLedger(h.db, h.address.accountId, h.address.productionId);
+  const next = await reclaim(h);
+  await expect(callStudioModel(h.db, h.address, next, h.request, h.port, h.options)).rejects.toMatchObject({ code: "submission_unknown" });
+  resume.resolve();
+  await expect(oldCall).rejects.toThrow("stale or expired lease");
+  const operation = await h.db.get<ProviderOperation>(hostedOperationPath(h.address.accountId, entries[0]!.operationId));
+  expect(operation?.state).toBe("unknown");
+  expect(operation?.providerJobId).toBeNull();
+  expect((await h.budget.getAccountBudget())?.reservedMicros).toBeGreaterThan(0);
+  expect(h.gemini.generations).toHaveLength(1);
+ });
+
+ test("late results under a stale claim cannot change acknowledged or unknown operations, budgets or evidence", async () => {
+  for (const state of ["acknowledged", "unknown"] as const) {
+   const h = await harness({ address: "library", keys: ["gemini"], models: [GEMINI] });
+   const orphan = await seedOrphan(h, "consumed");
+   const live = await h.db.get<ProviderOperation>(hostedOperationPath(h.address.accountId, orphan.id));
+   if (!live?.dispatchNonce) throw new Error("missing dispatch nonce");
+   const permit = { operationId: orphan.id, nonce: live.dispatchNonce };
+   let costReads = 0;
+   const authority: OperationAuthority = {
+    quote: async () => { throw new Error("not used"); },
+    dispatch: async () => { throw new Error("not used"); },
+    cost: async (_tx, _operation, evidenceDigest) => { costReads++; return { basis: "metered_list_price", micros: 1, evidenceDigest }; },
+   };
+   const repo = new OperationRepository(h.db, h.address.accountId, { clock: () => NOW_MS, maxClockSkewMs: 0, authority });
+   if (state === "acknowledged") await repo.recordAcknowledgement(permit, "provider-job", "ack-digest");
+   const next = await reclaim(h);
+   let replacement: unknown;
+   try { await callStudioModel(h.db, h.address, next, h.request, h.port, h.options); } catch (error) { replacement = error; }
+   expect(replacement).toMatchObject({ code: "submission_unknown", operationId: orphan.id });
+   const guard = async (tx: StateTransaction) => {
+    assertStudioLease(await tx.get<Action>(hostedActionPath(h.address.accountId, h.claim.lease.actionId)), h.claim.lease, h.address.productionId, NOW_MS, 0);
+   };
+   await expect(repo.recordResultPendingCost(permit, "late-result", { guard })).rejects.toThrow("stale or expired lease");
+   await expect(repo.recordResultAndAccount(permit, "late-result", "late-evidence", { guard })).rejects.toThrow("stale or expired lease");
+   const saved = await h.db.get<ProviderOperation>(hostedOperationPath(h.address.accountId, orphan.id));
+   expect(saved?.state).toBe(state);
+   expect(saved?.resultDigest).toBeNull();
+   expect(saved?.costEvidenceDigest).toBeNull();
+   expect(saved?.actualMicros).toBeNull();
+   expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(orphan.maximumMicros);
+   expect((await h.budget.getAccountBudget())?.spentMicros).toBe(0);
+   expect(costReads).toBe(0);
+   expect(await readOperationLedger(h.db, h.address.accountId, h.address.productionId)).toHaveLength(1);
+   expect(h.gemini.generations).toHaveLength(0);
+  }
+ });
+
+ test("model result and settlement commits both recheck the claim after acknowledgement", async () => {
+  for (const boundary of ["acknowledged", "result_ready", "usage_evidence"] as const) {
+   const h = await harness({ address: "library", keys: ["gemini"], models: [GEMINI] });
+   let switched = false, evidenceWrites = 0, evidencePath = "";
+   const db: StateDatabase = {
+    get: <T>(path: string) => h.db.get<T>(path),
+    listActions: (accountKey, productionId) => h.db.listActions(accountKey, productionId),
+    transaction: async <T>(body: (tx: StateTransaction) => Promise<T>) => {
+     let reached = false;
+     const result = await h.db.transaction((tx) => body({
+      get: <V>(path: string) => tx.get<V>(path),
+      create: (path, value) => {
+       if (path.includes("/interpretationUsage/")) {
+        evidenceWrites++;
+        evidencePath = path;
+        if (!switched && boundary === "usage_evidence") reached = true;
+       }
+       tx.create(path, value);
+      },
+      set: (path, value) => {
+       if (!switched && path.includes("/operations/") && value !== null && typeof value === "object" && !Array.isArray(value) && "state" in value && value.state === boundary) reached = true;
+       tx.set(path, value);
+      },
+      delete: (path) => tx.delete(path),
+     }));
+     if (reached) { switched = true; await reclaim(h); }
+     return result;
+    },
+   };
+   await expect(callStudioModel(db, h.address, h.claim, h.request, h.port, h.options)).rejects.toThrow("stale or expired lease");
+   const entries = await readOperationLedger(h.db, h.address.accountId, h.address.productionId);
+   const saved = await h.db.get<ProviderOperation>(hostedOperationPath(h.address.accountId, entries[0]!.operationId));
+   expect(saved?.state).toBe(boundary === "usage_evidence" ? "result_ready" : boundary);
+   expect(saved?.costEvidenceDigest).toBeNull();
+   expect(saved?.actualMicros).toBeNull();
+   expect(evidenceWrites).toBe(boundary === "usage_evidence" ? 1 : 0);
+   if (boundary === "usage_evidence") {
+    const evidence = await h.db.get<unknown>(evidencePath);
+    expect(evidence).not.toBeNull();
+    expect(JSON.stringify(evidence)).not.toContain("proposed");
+    expect(JSON.stringify(evidence)).not.toContain(h.request.instructions);
+   }
+   expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(saved!.maximumMicros);
+   expect((await h.budget.getAccountBudget())?.spentMicros).toBe(0);
+   expect(h.gemini.generations).toHaveLength(1);
+  }
  });
 });
