@@ -14,7 +14,7 @@ import { briefSchema, type Brief } from "./documents/brief.ts";
 import { validateWithZod, type StudioValidationResult } from "./validation.ts";
 
 export const STUDIO_STAGE_SCHEMA_SHA256 = "6dd375f4e647c41d92f14a489829a3458c23860de4a509a93ac181bb352f1195";
-export const STUDIO_STAGE_FRAME_SCHEMA_SHA256 = "10ab5978e12c3208ebc8ccdca1367fee6d1b5b182b94b6d4e124cde6de12d73f";
+export const STUDIO_STAGE_FRAME_SCHEMA_SHA256 = "b6032df3060792e8d4590575f032ad0ac8b5e2110cab83eec93a67e660b2ae0c";
 
 function uniqueStrings<T extends z.ZodType<string>>(item: T) {
   return z.array(item).superRefine((values, ctx) => {
@@ -106,7 +106,7 @@ const overrideMapSchema = z.record(z.string(), overrideSchema);
 const phaseSchema = z.object({ id: nonEmptyStringSchema, name: nonEmptyStringSchema, stages: uniqueStrings(creativeStationSchema) }).strict();
 const whenSchema = z.union([
   z.object({ medium: z.enum(["audio", "picture"]) }).strict(),
-  z.object({ form: briefSchema.shape.form }).strict(),
+  z.object({ form: briefSchema.shape.form, placement: z.literal("standalone").optional() }).strict(),
   z.object({ story: briefSchema.shape.story }).strict(),
 ]);
 const notApplicableSchema = z.object({ stage: creativeStationSchema, when: whenSchema, text: nonEmptyStringSchema, go: creativeStationSchema.nullable() }).strict();

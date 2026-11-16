@@ -43,12 +43,12 @@ function inheritedLines(view: StudioStageView): HTMLElement | null {
 /** What was made: its head with the Made by line, then the stage module's content. */
 function madeSection(view: StudioStageView, session: SessionView, actions: StageScreenActions): HTMLElement {
   const made = view.made;
-  const by = made.kind === "not_applicable" || made.kind === "nothing" ? made.text : madeByText(made.madeBy);
+  const by = made.kind === "not_applicable" || made.kind === "nothing" ? made.text : made.madeBy === null ? null : madeByText(made.madeBy);
   const content = STUDIO_CLIENT_STAGE_MODULES[view.stage.id].made({ view, session, actions });
   return h(
     "section",
     { class: "stage-made", "aria-labelledby": "made-h" },
-    h("div", { class: "made-head glass-pane" }, h("h2", { id: "made-h" }, "What was made"), h("p", { class: "made-by" }, view.madeWhen === null || made.kind === "not_applicable" || made.kind === "nothing" ? by : `${by}, ${view.madeWhen}`)),
+    h("div", { class: "made-head glass-pane" }, h("h2", { id: "made-h" }, "What was made"), by === null ? null : h("p", { class: "made-by" }, view.madeWhen === null || made.kind === "not_applicable" || made.kind === "nothing" ? by : `${by}, ${view.madeWhen}`)),
     content,
   );
 }

@@ -9,6 +9,21 @@
       "assumptions": [],
       "dropped": []
     },
+    "invalid-placement.json": {
+      "class": "upgraded",
+      "sources": [
+        "contracts/studio/stage-frame/valid-frame.json"
+      ],
+      "assumptions": [
+        "A standalone-only rule cannot use series as its placement condition."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "schema",
+        "instancePath": "/notApplicable/0/when",
+        "keyword": "oneOf"
+      }
+    },
     "invalid-missing-story-word.json": {
       "class": "upgraded",
       "sources": [
