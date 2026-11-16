@@ -31,6 +31,55 @@ function freeze<T>(value: T): T {
   }
   return value;
 }
+/** Reject declarations whose dynamic positions have no reviewed tool grammar. */
+export function validateStudioCommandSafety(command: StudioToolCommand): void {
+  for (const [name, parameter] of Object.entries(command.params)) {
+    if (["text", "filter", "time"].includes(parameter.kind) && parameter.pattern === null) throw new Error(`${name}: parameter needs a pattern`);
+    if (parameter.kind === "number" && (parameter.min === null || parameter.max === null || !Number.isFinite(parameter.min) || !Number.isFinite(parameter.max))) {
+      throw new Error(`${name}: number needs finite minimum and maximum`);
+    }
+  }
+  const executable = command.argv[0];
+  for (let index = 1; index < command.argv.length; index++) {
+    const arg = command.argv[index]!;
+    if (typeof arg === "string") continue;
+    const parameter = command.params[arg.param];
+    if (!parameter) throw new Error(`${arg.param}: undeclared parameter`);
+    const previous = command.argv[index - 1];
+    const last = index === command.argv.length - 1;
+    let safe = false;
+    switch (parameter.kind) {
+      case "input":
+        safe = (executable === "ffmpeg" && previous === "-i") ||
+          (executable === "ffprobe" && last) ||
+          ((executable === "whisper-cli" || executable === "whisper-vad-speech-segments") && previous === "-f");
+        break;
+      case "output":
+        safe = (executable === "ffmpeg" && last) || (executable === "whisper-cli" && previous === "-of");
+        if (safe && executable === "whisper-cli") studioToolOutputSuffix(command, arg.param);
+        break;
+      case "text": safe = executable === "ffmpeg" && previous === "-f"; break;
+      case "filter": safe = executable === "ffmpeg" && (previous === "-vf" || previous === "-filter_complex"); break;
+      case "number": safe = executable === "ffmpeg" && (previous === "-framerate" || previous === "-frames:v"); break;
+      case "time": safe = executable === "ffmpeg" && (previous === "-ss" || previous === "-t" || previous === "-to"); break;
+    }
+    if (!safe) throw new Error(`${arg.param}: no safe argument grammar for this tool position`);
+  }
+}
+
+/** whisper's fixed -ojf mode writes JSON at the -of prefix plus .json. */
+export function studioToolOutputSuffix(command: StudioToolCommand, parameter: string): string {
+  if (command.argv[0] !== "whisper-cli") return "";
+  const outputFlags = command.argv.filter((arg): arg is string => typeof arg === "string" && /^--?o(?:utput)?/.test(arg));
+  if (outputFlags.length !== 2 || !outputFlags.includes("-ojf") || !outputFlags.includes("-of")) throw new Error(`${parameter}: unsupported whisper output mode`);
+  return ".json";
+}
+
+/** Text is accepted only as a known ffmpeg input-format value. */
+export function isSafeStudioCommandText(command: StudioToolCommand, value: string): boolean {
+  return command.argv[0] === "ffmpeg" && /^(?:wav|mp3|mov|flac)$/.test(value);
+}
+
 
 /** Validates the records themselves. Captured evidence and image versions are checked in CI. */
 export function readStudioToolRegistry(directory: string): StudioToolRegistry {
@@ -70,6 +119,8 @@ export function readStudioToolRegistry(directory: string): StudioToolRegistry {
     if (!parsed.valid) throw new Error(`${path}: ${JSON.stringify(parsed.failures)}`);
     if (file !== `${parsed.value.lane}.json`) throw new Error(`${path}: lane does not match its file`);
     for (const command of parsed.value.commands) {
+      try { validateStudioCommandSafety(command); }
+      catch (error) { throw new Error(`${path}: ${error instanceof Error ? error.message : String(error)}`); }
       const id = `${command.tool}/${command.id}`;
       if (Object.hasOwn(commandsById, id)) throw new Error(`${path}: duplicate command ${id}`);
       commands.push(command);

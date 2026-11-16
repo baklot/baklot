@@ -7,8 +7,8 @@ import type { StudioTechnique } from "../../../core/src/studio/technique.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { loadStudioToolRegistry, readStudioToolRegistry } from "../../src/hosted/studio/tools.ts";
 import { buildStudioTechniqueRegistry, loadStudioTechniqueRegistry, selectTechnique, studioGuaranteeStatus, type StudioTechniqueAvailability, type StudioTechniqueJob } from "../../src/hosted/studio/techniques.ts";
-import { readStudioTechniqueRun, runTechnique } from "../../src/hosted/studio/technique-runner.ts";
-import { ADDRESS, runtimeOver } from "./fixtures/change-harness.ts";
+import { readStudioTechniqueRun, runTechnique, type StudioTechniqueResult } from "../../src/hosted/studio/technique-runner.ts";
+import { ADDRESS, countingWrites, runtimeOver } from "./fixtures/change-harness.ts";
 
 const root = fileURLToPath(new URL("../../../../contracts/studio/", import.meta.url));
 const read = (path: string): unknown => JSON.parse(readFileSync(join(root, path), "utf8")) as unknown;
@@ -44,10 +44,13 @@ describe("tool and technique registries", () => {
     const unregistered = { isRegistered: () => false, isArmed: () => true };
     const unarmed = { isRegistered: () => true, isArmed: () => false };
     const armed = { isRegistered: () => true, isArmed: () => true };
-    expect(studioGuaranteeStatus("starts-on-still", { kind: "instrument", id: "technique-starts-on-still" }, unregistered)).toBe("pending");
-    expect(studioGuaranteeStatus("starts-on-still", { kind: "instrument", id: "technique-starts-on-still" }, unarmed)).toBe("pending");
-    expect(studioGuaranteeStatus("starts-on-still", { kind: "instrument", id: "technique-starts-on-still" }, armed)).toBe("guaranteed");
-    expect(studioGuaranteeStatus("still-approved-first", { kind: "admission" }, unregistered)).toBe("guaranteed");
+    const vocabulary = registry().guarantees;
+    expect(studioGuaranteeStatus("starts-on-still", { kind: "instrument", id: "technique-starts-on-still" }, unregistered, vocabulary)).toBe("pending");
+    expect(studioGuaranteeStatus("starts-on-still", { kind: "instrument", id: "technique-starts-on-still" }, unarmed, vocabulary)).toBe("pending");
+    expect(studioGuaranteeStatus("starts-on-still", { kind: "instrument", id: "technique-starts-on-still" }, armed, vocabulary)).toBe("guaranteed");
+    expect(studioGuaranteeStatus("still-approved-first", { kind: "admission" }, unregistered, vocabulary)).toBe("guaranteed");
+    expect(studioGuaranteeStatus("starts-on-still", { kind: "admission" }, armed, vocabulary)).toBe("pending");
+    expect(studioGuaranteeStatus("starts-on-still", { kind: "instrument", id: "another-check" }, armed, vocabulary)).toBe("pending");
   });
   test("refuses missing sources, unknown tools, another executable and duplicate commands at load", () => {
     const dir = mkdtempSync(join(tmpdir(), "studio-registry-"));
@@ -71,6 +74,46 @@ describe("tool and technique registries", () => {
       expect(() => readStudioToolRegistry(dir)).toThrow("duplicate command");
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
+  test("rejects unbounded parameter declarations during registry load", () => {
+    const dir = mkdtempSync(join(tmpdir(), "studio-command-bounds-"));
+    try {
+      mkdirSync(join(dir, "tools")); mkdirSync(join(dir, "tool-commands"));
+      writeFileSync(join(dir, "tools/ffmpeg.json"), JSON.stringify(tools.byId.ffmpeg));
+      const number = structuredClone(tools.commandsById["ffmpeg/image-to-video"]!);
+      const text = structuredClone(tools.commandsById["ffmpeg/transcribe-audio"]!);
+      const filter = structuredClone(number);
+      const time = structuredClone(number);
+      number.params.fps!.min = null; number.params.fps!.max = null;
+      text.params.format!.pattern = null;
+      filter.params.filter!.pattern = null;
+      time.params.seek = { kind: "time", pattern: null, min: null, max: null };
+      time.argv.splice(1, 0, "-ss", { param: "seek" });
+      const save = (command: typeof number) => writeFileSync(join(dir, "tool-commands/lane-one.json"), JSON.stringify({ schemaVersion: 1, lane: "lane-one", commands: [command] }));
+      save(structuredClone(tools.commandsById["ffmpeg/image-to-video"]!));
+      expect(readStudioToolRegistry(dir).commands).toHaveLength(1);
+      for (const command of [number, text, filter, time]) {
+        save(command);
+        expect(() => readStudioToolRegistry(dir)).toThrow(/needs a pattern|needs finite minimum and maximum/);
+      }
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+  test("rejects interpreter code and text-typed filters while loading", () => {
+    const dir = mkdtempSync(join(tmpdir(), "studio-command-grammar-"));
+    try {
+      mkdirSync(join(dir, "tools")); mkdirSync(join(dir, "tool-commands"));
+      writeFileSync(join(dir, "tools/ffmpeg.json"), JSON.stringify(tools.byId.ffmpeg));
+      writeFileSync(join(dir, "tools/opencv.json"), JSON.stringify(tools.byId.opencv));
+      const parameter = { kind: "text", pattern: ".+", min: null, max: null };
+      const commands = [
+        { tool: "opencv", id: "run-code", argv: ["python3", "-c", { param: "code" }], params: { code: parameter }, does: "Run code", timeoutMs: 1000 },
+        { tool: "ffmpeg", id: "text-filter", argv: ["ffmpeg", "-vf", { param: "filter" }], params: { filter: parameter }, does: "Filter", timeoutMs: 1000 },
+      ];
+      for (const command of commands) {
+        writeFileSync(join(dir, "tool-commands/lane-one.json"), JSON.stringify({ schemaVersion: 1, lane: "lane-one", commands: [command] }));
+        expect(() => readStudioToolRegistry(dir)).toThrow("no safe argument grammar");
+      }
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
   test("refuses unknown technique references but not unregistered instruments", () => {
     expect(registry().techniques).toHaveLength(2);
     expect(() => buildStudioTechniqueRegistry([{ ...toolTechnique, steps: [{ ...toolTechnique.steps[0]!, tool: "missing" }] }], guarantees, tools, roles)).toThrow("unknown tool");
@@ -80,6 +123,16 @@ describe("tool and technique registries", () => {
     expect(() => buildStudioTechniqueRegistry([{ ...toolTechnique, stages: ["missing"] }], guarantees, tools, roles)).toThrow("technique:");
     expect(() => buildStudioTechniqueRegistry([{ ...modelTechnique, steps: [{ ...modelTechnique.steps[0]!, operationClass: "missing" }] }], guarantees, tools, roles)).toThrow("technique:");
     expect(() => buildStudioTechniqueRegistry([{ ...toolTechnique, guarantees: [{ id: "missing", checkedBy: { kind: "admission" } }] }], guarantees, tools, roles)).toThrow("technique:");
+  });
+  test("rejects checker substitution and reserves admission for still approval", () => {
+    for (const checkedBy of [{ kind: "admission" }, { kind: "instrument", id: "another-check" }] as const) {
+      const changed = { ...toolTechnique, guarantees: [{ id: "starts-on-still", checkedBy }] };
+      expect(() => buildStudioTechniqueRegistry([changed], guarantees, tools, roles)).toThrow("checker disagrees with the vocabulary");
+    }
+    const wrongAdmission = { ...toolTechnique, guarantees: [{ id: "operation-exact", checkedBy: { kind: "admission" } }] };
+    expect(() => buildStudioTechniqueRegistry([wrongAdmission], guarantees, tools, roles)).toThrow("checker disagrees with the vocabulary");
+    const correct = { ...toolTechnique, guarantees: [{ id: "starts-on-still", checkedBy: { kind: "instrument", id: "technique-starts-on-still" } }] };
+    expect(buildStudioTechniqueRegistry([correct], guarantees, tools, roles).techniques).toHaveLength(1);
   });
   test("selects tools before a cheaper model and reruns when an agent adds a guarantee", async () => {
     const first = await selectTechnique(job, registry(), availability);
@@ -127,5 +180,53 @@ describe("tool and technique registries", () => {
       expect(await readStudioTechniqueRun(db, ADDRESS, result.run.runId)).toEqual(result.run);
       expect(await readStudioTechniqueRun(db, { ...ADDRESS, productionId: "other" }, result.run.runId)).toBeNull();
     }
+  });
+  test("requires command-backed measurement evidence before persisting", async () => {
+    const measured = { ...toolTechnique, guarantees: [{ id: "operation-exact", checkedBy: { kind: "measurement", tool: "ffprobe", command: "streams" } }] };
+    const measuredRegistry = buildStudioTechniqueRegistry([measured], guarantees, tools, roles);
+    const argv = ["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", "/workspace/audio.wav"];
+    const valid: StudioTechniqueResult = {
+      tools: [{ id: "ffprobe", version: tools.byId.ffprobe!.version, argv }], models: [],
+      measurements: [{ guarantee: "operation-exact", tool: "ffprobe", command: "streams", argv, values: { duration: 1 }, status: "passed" }],
+      outputs: [],
+    };
+    const invalid: StudioTechniqueResult[] = [
+      { ...valid, tools: [], measurements: [{ guarantee: "operation-exact", status: "passed" }] },
+      { ...valid, measurements: [{ ...valid.measurements[0]!, command: "audio-duration" }] },
+      { ...valid, measurements: [{ ...valid.measurements[0]!, values: {} }] },
+      { ...valid, tools: [] },
+      { ...valid, tools: [{ ...valid.tools[0]!, version: "wrong" }] },
+      { ...valid, tools: [{ ...valid.tools[0]!, argv: ["ffprobe", "-version"] }] },
+      { ...valid, tools: [{ ...valid.tools[0]!, argv: ["ffprobe", "-version"] }], measurements: [{ ...valid.measurements[0]!, argv: ["ffprobe", "-version"] }] },
+    ];
+    const observed = countingWrites(new MemoryStateDatabase());
+    const execute = (result: StudioTechniqueResult) => runTechnique(runtimeOver(observed.db, null), ADDRESS, {
+      ...job, registry: measuredRegistry, availability, controls: { isRegistered: () => true, isArmed: () => true },
+      implementations: { "z-tools": { module: "techniques/z-tools.ts", export: "run", run: async () => result } },
+    });
+    for (const candidate of invalid) {
+      await expect(execute(candidate)).rejects.toThrow(/measurement (evidence|execution) missing or mismatched/);
+      expect(observed.writes()).toBe(0);
+    }
+    const recorded = await execute(valid);
+    expect(recorded.kind).toBe("recorded");
+    if (recorded.kind === "recorded") expect(recorded.run.measurements[0]!.status).toBe("passed");
+    const failed = await execute({ ...valid, measurements: [{ ...valid.measurements[0]!, status: "failed", values: {} }] });
+    expect(failed.kind === "recorded" && failed.failed).toBe(true);
+    if (failed.kind === "recorded") expect(failed.run.measurements[0]!.status).toBe("failed");
+  });
+  test("keeps admission-backed results as status-only records", async () => {
+    const admitted = { ...toolTechnique, guarantees: [{ id: "still-approved-first", checkedBy: { kind: "admission" } }] };
+    const admittedRegistry = buildStudioTechniqueRegistry([admitted], guarantees, tools, roles);
+    const db = new MemoryStateDatabase();
+    const result = await runTechnique(runtimeOver(db, null), ADDRESS, {
+      stage: "cut", commercial: true, requirements: [{ guarantee: "still-approved-first", from: { kind: "stage" } }],
+      registry: admittedRegistry, availability, controls: { isRegistered: () => false, isArmed: () => false },
+      implementations: { "z-tools": { module: "techniques/z-tools.ts", export: "run", run: async () => ({
+        tools: [], models: [], measurements: [{ guarantee: "still-approved-first", status: "passed" }], outputs: [],
+      }) } },
+    });
+    expect(result.kind).toBe("recorded");
+    if (result.kind === "recorded") expect(result.run.measurements[0]!.status).toBe("passed");
   });
 });
