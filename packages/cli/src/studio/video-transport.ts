@@ -103,11 +103,17 @@ export function createStudioVideoTransport(options: StudioVideoTransportOptions)
     },
 
     async send(prepared: StudioPreparedTransport, context?: StudioSendContext): Promise<StudioSendResult> {
+      if (prepared.operationClass !== "shot-video" || (context !== undefined && context.operation.operationClass !== prepared.operationClass)) {
+        throw new StudioVideoRefused(`operation class ${context?.operation.operationClass ?? prepared.operationClass} does not match the prepared video`);
+      }
       if (context === undefined) throw new StudioVideoRefused("a video send needs its send context: the key and the download broker");
       return sendVideo(handleOf(prepared), context, options);
     },
 
     async poll(context: StudioSendContext & { readonly providerJobId: string }): Promise<StudioPollResult> {
+      if (context.operation.operationClass !== "shot-video") {
+        throw new StudioVideoRefused(`operation class ${context.operation.operationClass} is not a video`);
+      }
       return pollVideo(context, options);
     },
   };
@@ -179,7 +185,7 @@ function wrap(handle: VideoHandle): StudioPreparedTransport {
     bodyDigest: digestOf(handle.prepared.body),
   };
   // The quote source prices an Atlas video from the body on the handle's top level (E6); the send reads `prepared` (E7).
-  return { transport, handle: { ...handle, body: handle.prepared.body } };
+  return { operationClass: "shot-video", transport, handle: { ...handle, body: handle.prepared.body } };
 }
 
 /** The adapter's request, built from the typed take. The adapters read no shot field; the typed request carries only the id. */
