@@ -1,34 +1,22 @@
 /**
- * The change scope of the change pipeline (Phase D, slice B7; 06 sections 2 to 4, decision L57). It names the station that
- * owns a target type, the field paths a request may edit and the bounds of one proposal. No other type has editable paths
- * in Phase D. Paths are exact JSON Pointers, with `*` matching one array index.
+ * The registry defines which document fields a stage may change and the bounds of a proposal.
+ * Paths are exact JSON Pointers, with `*` matching one array index.
  */
-import type { ArtifactType } from "../../../../core/src/studio/common.ts";
+import type { ArtifactType, CreativeStation } from "../../../../core/src/studio/common.ts";
+import type { StudioStageChangeScope } from "../../../../core/src/studio/stage.ts";
+import { loadStudioStageRegistry } from "./stage-registry.ts";
 
-export type StudioChangeScope = {
- readonly artifactType: "script";
- /** The station that owns the type. A request names the station whose budget it draws on (`script` maps to `pages`). */
- readonly stationId: "pages";
- readonly editablePaths: readonly string[];
- readonly maxOperations: number;
- readonly maxChangedBytes: number;
+export type StudioChangeScope = StudioStageChangeScope & {
+ readonly stageId: CreativeStation;
 };
 
-/** L57's bounds: at most 8 operations and 2,000 changed UTF-8 bytes per proposal. These are lead numbers. */
+/** Default proposal bounds used by stage definitions. */
 export const STUDIO_CHANGE_BOUNDS = { maxOperations: 8, maxChangedBytes: 2_000 } as const;
 
-/** Station 16 field 4, with correction 10: beat ids and their order are never edited. */
-export const STUDIO_EDITABLE_PATHS = {
- script: ["/scenes/*/heading", "/scenes/*/argumentPurpose", "/lines/*/text", "/lines/*/beatId", "/lines/*/hold", "/lines/*/hold/frames", "/lines/*/hold/intent"],
-} as const satisfies Readonly<Record<"script", readonly string[]>>;
-
-const SCOPES: Readonly<Partial<Record<ArtifactType, StudioChangeScope>>> = {
- script: { artifactType: "script", stationId: "pages", editablePaths: STUDIO_EDITABLE_PATHS.script, ...STUDIO_CHANGE_BOUNDS },
-};
-
-/** The scope of a target type, or null when no request may change that type in this phase. */
+/** The scope of a target type, or null when no stage permits changes to it. */
 export function changeScopeOf(type: ArtifactType): StudioChangeScope | null {
- return Object.hasOwn(SCOPES, type) ? (SCOPES[type] ?? null) : null;
+ const stage = loadStudioStageRegistry().inPhaseOrder.find((entry) => entry.change?.artifactType === type);
+ return stage?.change === null || stage?.change === undefined ? null : { ...stage.change, stageId: stage.id };
 }
 
 const escapeRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");

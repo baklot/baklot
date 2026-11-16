@@ -84,7 +84,7 @@ export async function studioInterpretationAvailability(db: StateDatabase, addres
  const checks: readonly (readonly [string, Budget | null])[] = [
   ["account", await budgets.getAccountBudget()],
   ["production", await budgets.getProductionBudget(productionId)],
-  ["pages station", await budgets.getStationBudget(productionId, stationId)],
+  [stationId, await budgets.getStationBudget(productionId, stationId)],
  ];
  for (const [name, budget] of checks) {
   if (budget === null) {

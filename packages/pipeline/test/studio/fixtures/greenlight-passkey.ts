@@ -6,7 +6,7 @@
 import type { StudioReviewChallenge } from "../../../../core/src/studio/review.ts";
 import type { Json } from "../../../src/hosted/production-state.ts";
 import type { StudioAssertionVerifier } from "../../../src/hosted/studio/contract.ts";
-import { studioWebAuthnChallenge, type PreparedStudioGreenlight } from "../../../src/hosted/studio/greenlight.ts";
+import { studioWebAuthnChallenge } from "../../../src/hosted/studio/greenlight.ts";
 
 /** The credential the test passkey stands for. */
 export const TEST_CREDENTIAL = "credential-studio-test-passkey";
@@ -30,7 +30,7 @@ export const testPasskeyVerifier: StudioAssertionVerifier = {
 };
 
 /** The browser's response to a prepared challenge, with overrides for the refusal tests. */
-export function passkeyResponse(prepared: PreparedStudioGreenlight, overrides: Partial<PasskeyAssertion> = {}): Json {
-  const assertion: PasskeyAssertion = { challenge: prepared.webAuthnChallenge, credentialId: TEST_CREDENTIAL, userVerified: true, ...overrides };
+export function passkeyResponse(prepared: { readonly challenge: StudioReviewChallenge }, overrides: Partial<PasskeyAssertion> = {}): Json {
+  const assertion: PasskeyAssertion = { challenge: studioWebAuthnChallenge(prepared.challenge), credentialId: TEST_CREDENTIAL, userVerified: true, ...overrides };
   return assertion as unknown as Json;
 }

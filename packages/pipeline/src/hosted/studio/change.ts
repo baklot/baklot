@@ -12,12 +12,13 @@
  */
 import { CHANGE_REFUSALS } from "../../../../core/src/studio/change-refusals-data.ts";
 import { validateChangeRequest, validateChangeProposal, type ChangeOperation, type ChangeProposal, type ChangeRefusal, type ChangeRequest } from "../../../../core/src/studio/change-proposal.ts";
-import type { ArtifactRef, ArtifactType, RefusalCode } from "../../../../core/src/studio/common.ts";
+import { prohibitionSchema, type ArtifactRef, type ArtifactType, type RefusalCode } from "../../../../core/src/studio/common.ts";
 import type { SpendHoldReason } from "../../../../core/src/provider-vocabulary.ts";
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
 import type { StudioRevision } from "../../../../core/src/studio/revision.ts";
 import type { StudioReviewDecision } from "../../../../core/src/studio/review.ts";
 import { validateScript } from "../../../../core/src/studio/documents/script.ts";
+import { studioDocumentValidator } from "../../../../core/src/studio/documents/index.ts";
 import { hostedOperationPath, type ProviderOperation } from "../operation-state.ts";
 import type { Json, StateDatabase, StateTransaction } from "../production-state.ts";
 import { canonicalStateJson } from "../state-values.ts";
@@ -284,15 +285,18 @@ function beatIdsOf(content: Json | null): ReadonlySet<string> {
  * runs when the proposal is read, and validation 2 (the base) before any call. Validation 8 is vacuous for the script:
  * its mirror carries no canon references, so no operation can contradict a canon rule the script names.
  */
-function refuseOperations(scope: StudioChangeScope, operations: readonly ChangeOperation[], current: Json, beatIds: ReadonlySet<string>): ChangeRefusal | null {
+export function refuseOperations(scope: StudioChangeScope, operations: readonly ChangeOperation[], current: Json, beatIds: ReadonlySet<string>): ChangeRefusal | null {
  for (const op of operations) {
   for (const path of pathsOf(op)) {
-   if (touchesProhibition(path)) return refusal("prohibited_content", `${op.op} ${path} would change a typed prohibition`, path);
+   const append = path === op.path && op.op === "insert" && path === "/prohibitions/-"
+    && isRecord(current) && Array.isArray(current.prohibitions) && isEditablePath(scope, path)
+    && prohibitionSchema.safeParse(op.value).success;
+   if (touchesProhibition(path) && !append) return refusal("prohibited_content", `${op.op} ${path} would change a typed prohibition`, path);
   }
  }
  for (const op of operations) {
   for (const path of pathsOf(op)) {
-   if (!isEditablePath(scope, path)) return refusal("out_of_scope", `${path} is not editable at ${scope.stationId}`, path);
+   if (!isEditablePath(scope, path)) return refusal("out_of_scope", `${path} is not editable at ${scope.stageId}`, path);
   }
  }
  for (const op of operations) {
@@ -311,13 +315,23 @@ function refuseOperations(scope: StudioChangeScope, operations: readonly ChangeO
  } catch (error) {
   return refusal("unsupported", `the operations do not apply: ${error instanceof Error ? error.message : String(error)}`);
  }
- const checked = validateScript(next);
- if (!checked.valid) {
-  const first = checked.failures[0];
-  return refusal("unsupported", `the result does not validate: ${first === undefined ? "value" : `${first.field} ${first.reason}`}`);
- }
- for (const line of checked.value.lines) {
-  if (!beatIds.has(line.beatId)) return refusal("unsupported", `line ${line.id} names beat ${line.beatId}, which is not in the beat map`);
+ if (scope.artifactType === "script") {
+  const checked = validateScript(next);
+  if (!checked.valid) {
+   const first = checked.failures[0];
+   return refusal("unsupported", `the result does not validate: ${first === undefined ? "value" : `${first.field} ${first.reason}`}`);
+  }
+  for (const line of checked.value.lines) {
+   if (!beatIds.has(line.beatId)) return refusal("unsupported", `line ${line.id} names beat ${line.beatId}, which is not in the beat map`);
+  }
+ } else {
+  const validator = studioDocumentValidator(scope.artifactType);
+  if (validator === undefined) return refusal("unsupported", `no document validator for ${scope.artifactType}`);
+  const checked = validator(next);
+  if (!checked.valid) {
+   const first = checked.failures[0];
+   return refusal("unsupported", `the result does not validate: ${first === undefined ? "value" : `${first.field} ${first.reason}`}`);
+  }
  }
  return null;
 }
@@ -432,22 +446,33 @@ async function assembleContext(db: StateDatabase, address: StudioAddress, target
   items.push({ kind: "editable", id: leaf.pointer, digest: studioDigest(leaf.value), value: leaf.value });
  }
  const scopeValue: Json = {
-  station: target.scope.stationId,
+  station: target.scope.stageId,
   artifactType: target.scope.artifactType,
   editablePaths: [...target.scope.editablePaths],
   maxOperations: target.scope.maxOperations,
   maxChangedBytes: target.scope.maxChangedBytes,
  };
- items.push({ kind: "station-scope", id: target.scope.stationId, digest: studioDigest(scopeValue), value: scopeValue });
- const constraints = artifacts.find((artifact) => artifact.type === "constraints" && artifact.content !== null);
- if (constraints !== undefined) {
-  const fields = isRecord(constraints.content) ? constraints.content : {};
-  const governing: Json = { timebase: (fields.timebase ?? null) as Json, prohibitions: (fields.prohibitions ?? []) as Json };
-  items.push({ kind: "constraints", id: constraints.artifactId, digest: constraints.digest, value: governing });
+ items.push({ kind: "station-scope", id: target.scope.stageId, digest: studioDigest(scopeValue), value: scopeValue });
+ if (target.scope.context.includes("constraints")) {
+  const constraints = artifacts.find((artifact) => artifact.artifactId === "constraints" && artifact.content !== null);
+  if (constraints !== undefined) {
+   const fields = isRecord(constraints.content) ? constraints.content : {};
+   const governing: Json = { timebase: (fields.timebase ?? null) as Json, prohibitions: (fields.prohibitions ?? []) as Json };
+   items.push({ kind: "constraints", id: constraints.artifactId, digest: constraints.digest, value: governing });
+  }
  }
- const beats = artifacts.find((artifact) => artifact.type === "beats");
- const beatIds: Json = [...beatIdsOf(beats?.content ?? null)].sort();
- items.push({ kind: "beats", id: beats?.artifactId ?? "beats", digest: studioDigest(beatIds), value: beatIds });
+ if (target.scope.context.includes("beats")) {
+  const beats = artifacts.find((artifact) => artifact.artifactId === "beats");
+  const beatIds: Json = [...beatIdsOf(beats?.content ?? null)].sort();
+  items.push({ kind: "beats", id: beats?.artifactId ?? "beats", digest: studioDigest(beatIds), value: beatIds });
+ }
+ for (const id of target.scope.context) {
+  if (id === "constraints" || id === "beats") continue;
+  const artifact = artifacts.find((item) => item.artifactId === id && item.content !== null);
+  if (artifact !== undefined && artifact.content !== null) {
+   items.push({ kind: "document", id, digest: artifact.digest, value: artifact.content });
+  }
+ }
  const refusals: Json = Object.fromEntries(Object.entries(CHANGE_REFUSALS).map(([code, row]) => [code, { message: row.message, pointer: row.pointer }])) as Json;
  items.push({ kind: "refusals", id: "change-refusals", digest: studioDigest(refusals), value: refusals });
  const size = Buffer.byteLength(canonicalStateJson(items as unknown as Json), "utf8");
@@ -560,7 +585,7 @@ export async function requestStudioChange(rt: StudioRuntime, address: StudioAddr
  }
 
  const context = await assembleContext(rt.db, address, target, interpreter.contextLimitBytes);
- const ask = (): Promise<StudioInterpretation> => interpretOnce(interpreter, { address, stationId: target.scope.stationId, person: input.person, request, context });
+ const ask = (): Promise<StudioInterpretation> => interpretOnce(interpreter, { address, stationId: target.scope.stageId, person: input.person, request, context });
  const operationIds: string[] = [];
 
  const first = await ask();
