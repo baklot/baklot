@@ -12,5 +12,9 @@
     "kind": "person",
     "accountId": "acct_jw"
   },
-  "recordedAt": "2026-11-08T11:30:00Z"
+  "recordedAt": "2026-11-08T11:30:00Z",
+  "status": "active",
+  "withdrawnAt": null,
+  "withdrawnBy": null,
+  "cites": null
 }

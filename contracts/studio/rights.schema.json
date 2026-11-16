@@ -14,7 +14,11 @@
     "evidenceDigest",
     "terms",
     "recordedBy",
-    "recordedAt"
+    "recordedAt",
+    "status",
+    "withdrawnAt",
+    "withdrawnBy",
+    "cites"
   ],
   "properties": {
     "schemaVersion": {
@@ -46,7 +50,10 @@
       "enum": [
         "production",
         "shot",
-        "cue"
+        "cue",
+        "client",
+        "series",
+        "campaign"
       ]
     },
     "scopeId": {
@@ -54,7 +61,7 @@
       "x-finding": {
         "ref": "docs/plans/studio-application/02-contracts.md section 3.4",
         "status": "closed_by_schema",
-        "note": "A shot or cue scope names that shot or cue by its local id. The rule that requires it is in allOf."
+        "note": "A non-production scope names its client, series, campaign, shot or cue. The rule that requires it is in allOf."
       }
     },
     "evidenceDigest": {
@@ -97,6 +104,10 @@
         "note": "Whether an agent may record an entry is open, so the principal admits every kind."
       }
     },
+    "status": { "enum": ["active", "withdrawn"], "description": "Whether the rights record is active or withdrawn." },
+    "withdrawnAt": { "anyOf": [{ "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/timestamp" }, { "type": "null" }], "description": "Null while active; set on withdrawal." },
+    "withdrawnBy": { "anyOf": [{ "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/principal" }, { "type": "null" }], "description": "Null while active; set on withdrawal." },
+    "cites": { "anyOf": [{ "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/recordId" }, { "type": "null" }], "description": "Null for a grant; a use names the grant it relies on." },
     "recordedAt": {
       "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/timestamp"
     }
@@ -117,7 +128,7 @@
       },
       "then": {
         "additionalProperties": true,
-        "description": "Conditional rule on this same object: a shot or cue entry names its scope.",
+        "description": "Conditional rule on this same object: a non-production entry names its scope.",
         "required": [
           "scopeId"
         ],
@@ -127,13 +138,23 @@
           }
         }
       }
-    }
-  ],
-  "x-finding": [
+    },
     {
-      "ref": "docs/plans/studio-application/phase-b/DISPATCH.md section A2, undefined fields (station 03, P-5)",
-      "status": "open",
-      "note": "Revocation of an entry is not defined, so the schema has no revoked state and no revocation field."
+      "if": { "properties": { "status": { "const": "active" } }, "required": ["status"] },
+      "then": {
+        "additionalProperties": true,
+        "description": "Conditional rule on this same record: an active grant has no withdrawal.",
+        "properties": { "withdrawnAt": { "type": "null" }, "withdrawnBy": { "type": "null" } }
+      }
+    },
+    {
+      "if": { "properties": { "status": { "const": "withdrawn" } }, "required": ["status"] },
+      "then": {
+        "additionalProperties": true,
+        "description": "Conditional rule on this same record: a withdrawn grant names its time and principal.",
+        "required": ["withdrawnAt", "withdrawnBy"],
+        "properties": { "withdrawnAt": { "not": { "type": "null" } }, "withdrawnBy": { "not": { "type": "null" } } }
+      }
     }
   ]
 }

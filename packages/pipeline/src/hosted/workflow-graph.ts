@@ -49,6 +49,8 @@ export interface WorkflowEvidence {
  readonly instrumentAvailable: boolean;
  readonly result: RunGateStatus;
  readonly authority: Authority;
+ /** False when non-human evidence is recorded as advice rather than a deciding result. */
+ readonly decides?: false;
  /** Required for human decisions; never populated from an agent verdict. */
  readonly reviewerId?: string;
  readonly policyVersion?: string;

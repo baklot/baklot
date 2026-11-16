@@ -80,6 +80,7 @@ class RecordingTransport implements StudioMediaTransport {
   async prepare(request: StudioGenerationRequest): Promise<StudioPreparedTransport> {
     this.prepared.push(request);
     return {
+      operationClass: request.operationClass,
       transport: { endpointId: `${request.provider}.${request.model}`, url: `https://${request.provider}.test.invalid/generate`, method: "POST", bodyDigest: operationInputDigest(request as unknown as Json) },
       handle: request,
     };
@@ -537,7 +538,7 @@ class NoncedTransport extends RecordingTransport {
   override async prepare(request: StudioGenerationRequest): Promise<StudioPreparedTransport> {
     const prepared = await super.prepare(request);
     this.calls += 1;
-    return { transport: { ...prepared.transport, bodyDigest: operationInputDigest({ body: prepared.transport.bodyDigest, nonce: this.calls } as unknown as Json) }, handle: prepared.handle };
+    return { ...prepared, transport: { ...prepared.transport, bodyDigest: operationInputDigest({ body: prepared.transport.bodyDigest, nonce: this.calls } as unknown as Json) } };
   }
 }
 

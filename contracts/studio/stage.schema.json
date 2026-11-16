@@ -294,6 +294,7 @@
             },
             "context": {
               "type": "array",
+              "description": "A series: prefix names an artifact in the production series; older non-empty context values remain accepted.",
               "items": {
                 "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
               }
@@ -304,7 +305,7 @@
           "type": "null"
         }
       ],
-      "description": "The artifact type must match the primary artifact type; the mirror enforces this cross-field invariant."
+      "description": "The artifact type must match the primary artifact type, or, when the primary is null, every artifact pattern's type; the mirror enforces this cross-field invariant."
     },
     "flow": {
       "type": "object",

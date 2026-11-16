@@ -54,6 +54,7 @@ export interface StudioStateFence {
 
 /** The studio fields a quote carries beyond the outbox's (L42, L44): its endpoint, its source and the record that bounds it, the catalog it ran under, and its transport. */
 export interface StudioOperationExtras {
+ readonly operationClass: OperationClass;
  readonly endpointId: string;
  readonly quoteSource: StudioQuoteSourceKind;
  readonly quoteRef: string;
@@ -423,6 +424,7 @@ export async function prepareStudioAdmission(input: StudioAdmissionInput): Promi
   let ready: StudioPreparedTransport;
   try {
    ready = await input.transport.prepare(request);
+   if (ready.operationClass !== operationClass) throw new StateConflict(`the prepared class ${ready.operationClass} does not match ${operationClass}`);
   } catch (error) {
    holds.push(`${candidate.provider}/${candidate.model}: ${error instanceof Error ? error.message : String(error)}`);
    continue;
@@ -463,6 +465,7 @@ export async function prepareStudioAdmission(input: StudioAdmissionInput): Promi
  if (ordinal !== payload.expectedOrdinal) throw new StudioControllerRefused("the admission ordinal moved after the action was queued", [`expected ${payload.expectedOrdinal}, now ${ordinal}`]);
 
  const fields = {
+  operationClass,
   provider: chosen.provider,
   model: chosen.model,
   endpointId: bound.endpointId,
@@ -572,6 +575,7 @@ export function createStudioOperationAuthority(options: StudioOperationAuthority
   quote: async (tx, context) => {
    const prepared = context.preparedAuthority as PreparedStudioAdmission | undefined;
    if (prepared === undefined || prepared.actionId !== context.action.id) throw new StateConflict("studio admission was not prepared for this action");
+   if (prepared.quote.operationClass !== prepared.operationClass) throw new StateConflict("studio operation class does not match its action");
    if (context.logicalStepId !== prepared.payload.logicalStepId || context.inputBindingDigest !== prepared.requestDigest) {
     throw new StateConflict("the admitted step is not the one this action prepared");
    }
@@ -587,6 +591,7 @@ export function createStudioOperationAuthority(options: StudioOperationAuthority
    if (operationClass === null) throw new StateConflict("studio dispatch has no operation class");
    // A studio operation carries the fields of the quote it was admitted under, spread onto it by beginOperation.
    const operation = context.operation as ProviderOperation & StudioTrustedQuote;
+   if (operation.operationClass !== undefined && operation.operationClass !== operationClass) throw new StateConflict("studio operation class does not match its action");
    if (context.phase === "poll") {
     await verifyCredential(tx, operation.provider, operation.credentialRevision);
     return;

@@ -1,5 +1,6 @@
 import type { StudioProductionFrameView } from "../api.ts";
 import { h } from "../dom.ts";
+import { STUDIO_AUX_LINKS, type StudioAuxLink } from "./aux.ts";
 import { openAllStages } from "./dialogs.ts";
 
 /**
@@ -14,7 +15,7 @@ export function frameShell(frame: StudioProductionFrameView, stageId: string | n
  * The rail: Close phases (the drawer's, at narrow widths), All stages, then each phase as a disclosure of its stages, open
  * for the phase of the stage shown. Each stage link carries its status mark; the word is for assistive technology.
  */
-function rail(frame: StudioProductionFrameView, stageId: string | null): HTMLElement {
+export function rail(frame: StudioProductionFrameView, stageId: string | null, links: readonly StudioAuxLink[] = STUDIO_AUX_LINKS): HTMLElement {
   const close = h("button", { type: "button", class: "quiet close-rail" }, "Close phases");
   close.addEventListener("click", () => setRailOpen(false, true));
   const all = h("button", { type: "button", class: "all-stages" }, "All stages");
@@ -30,7 +31,28 @@ function rail(frame: StudioProductionFrameView, stageId: string | null): HTMLEle
       h("span", { class: "rail-label" }, stage.label),
     )),
   ));
-  return h("nav", { class: "rail glass-rail", id: "rail", "aria-label": "Phases" }, h("div", { class: "rail-scroll" }, close, all, h("div", { class: "phase-list" }, phases)));
+  const visible = links.filter((link) => link.for === "everyone" || frame.viewer.kind === "owner"
+    || (link.for === "owner-and-delegate" && frame.viewer.kind === "member" && frame.viewer.role === "delegate"));
+  const group = (name: StudioAuxLink["group"]) => visible.filter((link) => link.group === name)
+    .sort((a, b) => a.order - b.order)
+    .map((link) => {
+      const href = `/studio/${encodeURIComponent(frame.productionId)}/${link.path}`;
+      return h("a", { href, "aria-current": window.location.pathname === href ? "page" : undefined }, link.label);
+    });
+  const notes = group("notes");
+  const workspace = group("workspace");
+  const checkpoints = group("checkpoints");
+  const current = (link: HTMLElement) => link.getAttribute("aria-current") === "page";
+  const checkpointSection = checkpoints.length === 0 ? null : h("details",
+    { class: "rail-links", "aria-label": "Checkpoints", open: checkpoints.some(current) },
+    h("summary", null, "Checkpoints"), checkpoints);
+  const workspaceSection = workspace.length === 0 && checkpointSection === null ? null : h("details",
+    { class: "rail-links", "aria-label": "Workspace", open: workspace.some(current) || checkpoints.some(current) },
+    h("summary", null, "Workspace"), workspace, checkpointSection);
+  const aux = notes.length === 0 && workspaceSection === null ? null : h("div", { class: "aux" },
+    notes.length === 0 ? null : h("div", { class: "rail-links", "aria-label": "Library and notes" }, notes),
+    workspaceSection);
+  return h("nav", { class: "rail glass-rail", id: "rail", "aria-label": "Phases" }, h("div", { class: "rail-scroll" }, close, all, h("div", { class: "phase-list" }, phases), aux));
 }
 
 /** Wires the top bar's Phases toggle: at 700px and below the rail is a drawer it opens and closes. */

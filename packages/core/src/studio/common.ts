@@ -2,7 +2,7 @@ import { z } from "zod";
 import { validateWithZod, type StudioValidationResult } from "./validation.ts";
 
 /** The sha256 of contracts/studio/common.schema.json. The mirror agreement test checks this pin. */
-export const STUDIO_COMMON_SCHEMA_SHA256 = "dcc9ccb3bf3c91a9472f2817502e09aa09fe5db07718545342a5770d9b634572";
+export const STUDIO_COMMON_SCHEMA_SHA256 = "ca5acab779eb48ecac64b864f33434f158371b99a8d4ba9dae7a6e9539e0a74a";
 
 /** Every JSON Schema maximum in this file is Number.MAX_SAFE_INTEGER. */
 const MAX_SAFE = Number.MAX_SAFE_INTEGER;
@@ -49,6 +49,8 @@ export const artifactTypeSchema = z.enum([
   "production-plan",
   "board-study",
   "board",
+  "scratch-narration",
+  "temp-score",
   "animatic",
   "source",
   "shot-still",
@@ -57,7 +59,13 @@ export const artifactTypeSchema = z.enum([
   "voice-take",
   "score-take",
   "sound",
+  "takes-reel",
+  "voice-reel",
+  "score-reel",
+  "sound-reel",
   "cut-proxy",
+  "program-mix",
+  "finished-cut",
   "master",
   "timeline",
   "sound-edit",
@@ -68,6 +76,9 @@ export const artifactTypeSchema = z.enum([
   "captions",
   "master-spec",
   "delivery-manifest",
+  "brand",
+  "product",
+  "ident",
 ]);
 export const artifactIdSchema = z.string().regex(/^[a-z][a-z0-9-]*(\/[A-Za-z0-9][A-Za-z0-9._~-]*)*$/);
 export const artifactRefSchema = z
@@ -82,6 +93,8 @@ const agentPrincipalSchema = z
   .strict();
 const systemPrincipalSchema = z.object({ kind: z.literal("system"), component: nonEmptyStringSchema }).strict();
 export const principalSchema = z.discriminatedUnion("kind", [personPrincipalSchema, agentPrincipalSchema, systemPrincipalSchema]);
+const timelineLabelSchema = z.string().min(1).refine((label) => [...label].length <= 200, "must be at most 200 characters");
+
 export const anchorSchema = z.discriminatedUnion("kind", [
   z
     .object({
@@ -107,6 +120,7 @@ export const anchorSchema = z.discriminatedUnion("kind", [
       y: z.number().min(0).max(1),
       width: z.number().gt(0).max(1),
       height: z.number().gt(0).max(1),
+      artifact: artifactRefSchema.optional(),
     })
     .strict(),
   z
@@ -125,7 +139,30 @@ export const anchorSchema = z.discriminatedUnion("kind", [
       digest: digestSchema,
     })
     .strict(),
-]);
+  z
+    .object({
+      kind: z.literal("timeline"),
+      start: nonNegativeIntegerSchema,
+      duration: z.number().int().min(1).max(216000),
+      rate: z.number().int().min(1).max(120),
+      track: localIdSchema.nullable(),
+      trackLabel: timelineLabelSchema.nullable(),
+      item: localIdSchema.nullable(),
+      itemLabel: timelineLabelSchema.nullable(),
+    })
+    .strict(),
+]).superRefine((anchor, ctx) => {
+  if (anchor.kind !== "timeline") return;
+  if (anchor.item !== null && anchor.track === null) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["item"], message: "an item requires a track" });
+  }
+  if ((anchor.track === null) !== (anchor.trackLabel === null)) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["trackLabel"], message: "a track and its label must be present together" });
+  }
+  if ((anchor.item === null) !== (anchor.itemLabel === null)) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["itemLabel"], message: "an item and its label must be present together" });
+  }
+});
 
 export const canonKeySchema = nonEmptyStringSchema;
 export const canonRefSchema = z.object({ key: canonKeySchema, digest: digestSchema }).strict();
@@ -142,6 +179,27 @@ export const modelCapabilitySchema = z.enum([
   "deterministic",
   "textToVideo",
   "imageToVideo",
+  "imageEdit",
+  "videoEdit",
+  "imageTo3d",
+  "textTo3d",
+  "readsImages",
+  "readsVideo",
+  "readsAudio",
+  "structuredOutput",
+]);
+export const priceUnitSchema = z.enum([
+  "per_second_output",
+  "per_minute_output",
+  "per_image",
+  "per_megapixel",
+  "per_request",
+  "per_output",
+  "per_model",
+  "per_1k_characters",
+  "per_million_input_tokens",
+  "per_million_output_tokens",
+  "unstated",
 ]);
 /** The model capability set without startFrame, which a requirement cannot name (the schema's allOf with `not`). */
 export const requirementCapabilitySchema = z.enum([
@@ -154,6 +212,14 @@ export const requirementCapabilitySchema = z.enum([
   "deterministic",
   "textToVideo",
   "imageToVideo",
+  "imageEdit",
+  "videoEdit",
+  "imageTo3d",
+  "textTo3d",
+  "readsImages",
+  "readsVideo",
+  "readsAudio",
+  "structuredOutput",
 ]);
 export const stillSourceSchema = z.enum(["generated", "source_excerpt", "ui_capture", "composite"]);
 export const startFrameRequirementSchema = z.enum(["required", "none"]);
@@ -208,6 +274,10 @@ export const statusReasonCodeSchema = z.enum([
   "decision_required",
   "binding_moved",
   "gate_failed",
+  "rights_withdrawn",
+  "work_unusable",
+  "context_too_large",
+  "no_technique",
 ]);
 export const refusalCodeSchema = z.enum([
   "authority_request",
@@ -225,6 +295,7 @@ export const refusalCodeSchema = z.enum([
   "too_large",
   "expired",
   "unsupported",
+  "inherited",
 ]);
 export const changeOriginSchema = z.enum(["human_edit", "change_request", "agent_proposal", "generation", "transform"]);
 export const authoritySchema = z.enum(["instrument", "agent", "human"]);
@@ -242,7 +313,7 @@ export const engineGateSchema = z.enum([
   "assembly",
   "package",
 ]);
-export const humanStageSchema = z.enum(["board", "plan", "screening", "still", "escalation", "cut", "package"]);
+export const humanStageSchema = z.enum(["board", "plan", "screening", "still", "take", "escalation", "cut", "package"]);
 export const decisionValueSchema = z.enum(["approve", "reject"]);
 export const unitKindSchema = z.enum(["intent", "shot", "audio", "passage", "bridge", "cut", "deliver"]);
 export const creativeStationSchema = z.enum([
@@ -295,7 +366,10 @@ export const operationClassSchema = z.enum([
   "poc-study",
   "board-study",
   "shot-still",
+  "still-edit",
   "shot-video",
+  "shot-edit",
+  "model-3d",
   "scratch-narration",
   "final-voice",
   "temp-score",
@@ -305,6 +379,7 @@ export const operationClassSchema = z.enum([
   "model-review",
   "gate-instrument",
   "change-interpretation",
+  "agent-authoring",
 ]);
 export const spendClassSchema = z.enum(["analysis", "sketch", "animatic", "still", "production", "finishing"]);
 export const roleSchema = z.enum(["owner", "approver", "screener", "delegate", "director", "editor", "agent"]);
@@ -313,7 +388,7 @@ export const providerIdSchema = z.string().regex(/^[a-z][A-Za-z0-9]*$/);
 export const modelRefSchema = z.object({ provider: providerIdSchema, model: nonEmptyStringSchema }).strict();
 export const factSourceSchema = z
   .object({
-    kind: z.enum(["provider_document", "provider_api", "measurement"]),
+    kind: z.enum(["provider_document", "provider_api", "measurement", "price_index"]),
     url: z.string().regex(/^https:\/\//).optional(),
     sha256: digestSchema.optional(),
     observedAt: z.union([dateSchema, timestampSchema]),
@@ -381,6 +456,7 @@ export const STUDIO_COMMON_DEFS = {
   prohibitionKind: prohibitionKindSchema,
   prohibition: prohibitionSchema,
   modelCapability: modelCapabilitySchema,
+  priceUnit: priceUnitSchema,
   requirementCapability: requirementCapabilitySchema,
   stillSource: stillSourceSchema,
   startFrameRequirement: startFrameRequirementSchema,
@@ -431,6 +507,7 @@ export type CanonRef = z.infer<typeof canonRefSchema>;
 export type Prohibition = z.infer<typeof prohibitionSchema>;
 export type ProhibitionKind = z.infer<typeof prohibitionKindSchema>;
 export type ModelCapability = z.infer<typeof modelCapabilitySchema>;
+export type PriceUnit = z.infer<typeof priceUnitSchema>;
 export type RequirementCapability = z.infer<typeof requirementCapabilitySchema>;
 export type StillSource = z.infer<typeof stillSourceSchema>;
 export type StartFrameRequirement = z.infer<typeof startFrameRequirementSchema>;

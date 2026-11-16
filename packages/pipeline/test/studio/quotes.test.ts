@@ -283,7 +283,7 @@ function operationOf(quote: StudioTrustedQuote, overrides: Partial<ProviderOpera
 /** A provider quote the engine admitted: its evidence record written, and its fence read as admission reads it. */
 async function providerQuote(db: StateDatabase): Promise<StudioTrustedQuote> {
   const quoteRef = await recordStudioQuoteEvidence(db, evidenceOf());
-  const fields = { provider: "atlasCloud", model: MODEL, endpointId: ATLAS_ENDPOINT, quoteSource: "provider_quote" as const, quoteRef, maximumMicros: 530_000, catalogRevision: "sha256:catalog", requestDigest, transportDigest };
+  const fields = { operationClass: "shot-video" as const, provider: "atlasCloud", model: MODEL, endpointId: ATLAS_ENDPOINT, quoteSource: "provider_quote" as const, quoteRef, maximumMicros: 530_000, catalogRevision: "sha256:catalog", requestDigest, transportDigest };
   const studioFence = { artifacts: await studioArtifactFence(db, addressOf), reviewSequence: null };
   return { ...fields, quoteDigest: studioQuoteDigest(fields), credentialRevision: 1, quoteKind: "bounded", studioFence } as StudioTrustedQuote;
 }
