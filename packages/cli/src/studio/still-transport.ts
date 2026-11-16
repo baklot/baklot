@@ -17,6 +17,7 @@ import { createHash } from "node:crypto";
 import type { OperationTransport } from "../../../pipeline/src/hosted/operation-state.ts";
 import type {
   StudioGenerationRequest,
+  StudioMediaRequest,
   StudioMediaTransport,
   StudioPollResult,
   StudioPreparedTransport,
@@ -32,6 +33,7 @@ import {
 import { AtlasError } from "../../../providers/src/atlas-client.ts";
 import { FAL_FLUX_DESCRIPTOR, FalError, FalFluxImageGenerator, type PreparedFalImageRequest } from "../../../providers/src/fal.ts";
 import type { HostedProviderOperation } from "../../../providers/src/kie.ts";
+import { validateFalOutputUrl } from "./fal-queue-transport.ts";
 
 const ATLAS_ENDPOINT = "atlas.image";
 const FAL_ENDPOINT = "fal.flux";
@@ -85,16 +87,22 @@ type StillHandle = FalStillHandle | AtlasStillHandle;
 /** Atlas outcomes where the provider answered and produced no image: the prediction failed, or completed with no output. */
 const ATLAS_NO_OUTPUT_CODES: Readonly<Record<string, true>> = { GENERATION_FAILED: true, EMPTY_OUTPUTS: true, EMPTY_IMAGE: true };
 
+type StillRequest = StudioGenerationRequest | (StudioMediaRequest & { readonly kind: "image" });
+
+function isStillClass(value: string): boolean {
+  return value === "shot-still" || value === "poc-study" || value === "board-study";
+}
+
 export function createStudioStillTransport(options: StudioStillTransportOptions): StudioMediaTransport {
   return {
-    async prepare(request: StudioGenerationRequest): Promise<StudioPreparedTransport> {
+    async prepare(request: StudioGenerationRequest | StudioMediaRequest): Promise<StudioPreparedTransport> {
       refuseUnroutable(request);
       if (request.provider === "fal") return prepareFal(request, configured(options.fal, "fal"));
       return prepareAtlas(request, configured(options.atlas, "atlasCloud"));
     },
 
     async send(prepared: StudioPreparedTransport, context?: StudioSendContext): Promise<StudioSendResult> {
-      if (prepared.operationClass !== "shot-still" || (context !== undefined && context.operation.operationClass !== prepared.operationClass)) {
+      if (!isStillClass(prepared.operationClass) || (context !== undefined && context.operation.operationClass !== prepared.operationClass)) {
         throw new StudioStillRefused(`operation class ${context?.operation.operationClass ?? prepared.operationClass} does not match the prepared still`);
       }
       const handle = prepared.handle as StillHandle | null;
@@ -104,7 +112,7 @@ export function createStudioStillTransport(options: StudioStillTransportOptions)
     },
 
     async poll(context: StudioSendContext & { readonly providerJobId: string }): Promise<StudioPollResult> {
-      if (context.operation.operationClass !== "shot-still") {
+      if (!isStillClass(context.operation.operationClass)) {
         throw new StudioStillRefused(`operation class ${context.operation.operationClass} is not a still`);
       }
       if (context.operation.provider !== "atlasCloud") {
@@ -121,7 +129,7 @@ export function createStudioStillTransport(options: StudioStillTransportOptions)
   };
 }
 
-function prepareFal(request: StudioGenerationRequest, config: StudioStillProviderOptions): StudioPreparedTransport {
+function prepareFal(request: StillRequest, config: StudioStillProviderOptions): StudioPreparedTransport {
   const generator = new FalFluxImageGenerator({ apiKey: config.apiKey, defaultModel: request.model, fetchFn: config.fetch });
   const prepared = generator.prepare({
     prompt: promptFor(request),
@@ -129,11 +137,11 @@ function prepareFal(request: StudioGenerationRequest, config: StudioStillProvide
     height: request.height,
     model: request.model,
   });
-  const handle: FalStillHandle = { provider: "fal", shotId: request.shotId, prepared, apiKey: config.apiKey, fetch: config.fetch };
+  const handle: FalStillHandle = { provider: "fal", shotId: "shotId" in request ? request.shotId : request.operationClass, prepared, apiKey: config.apiKey, fetch: config.fetch };
   return { operationClass: request.operationClass, transport: transportOf(prepared), handle };
 }
 
-function prepareAtlas(request: StudioGenerationRequest, config: StudioStillProviderOptions & { readonly pollIntervalMs?: number | undefined }): StudioPreparedTransport {
+function prepareAtlas(request: StillRequest, config: StudioStillProviderOptions & { readonly pollIntervalMs?: number | undefined }): StudioPreparedTransport {
   const generator = new AtlasImageGenerator({ fetchFn: config.fetch });
   const prepared = generator.prepare({
     prompt: promptFor(request),
@@ -174,14 +182,19 @@ async function sendFal(handle: FalStillHandle, context: StillSendContext | undef
       return outcome.value;
     },
   };
+  const safeFetch: NonNullable<StudioStillProviderOptions["fetch"]> = (input, init) => {
+    const target = input instanceof Request ? input.url : String(input);
+    if (target !== handle.prepared.url || (init?.method ?? "GET").toUpperCase() !== "POST") validateFalOutputUrl(target);
+    return (handle.fetch ?? fetch)(input, init);
+  };
   const generator = context === undefined
-    ? new FalFluxImageGenerator({ apiKey: handle.apiKey, defaultModel: handle.prepared.model, fetchFn: handle.fetch, operation })
+    ? new FalFluxImageGenerator({ apiKey: handle.apiKey, defaultModel: handle.prepared.model, fetchFn: safeFetch, operation })
     : new FalFluxImageGenerator({
       credentialMode: "hosted",
       apiKey: context.apiKey,
       defaultModel: handle.prepared.model,
-      fetchFn: handle.fetch,
-      downloadMedia: (url) => context.downloadMedia(FAL_ENDPOINT, url),
+      fetchFn: safeFetch,
+      downloadMedia: (url) => context.downloadMedia(FAL_ENDPOINT, validateFalOutputUrl(url)),
       operation,
     });
   try {
@@ -194,7 +207,10 @@ async function sendFal(handle: FalStillHandle, context: StillSendContext | undef
     // The provider answered and refused, or answered with no image: the request was processed and produced nothing.
     // Network, download and parse failures leave the outcome unknown, so they propagate for reconciliation.
     if (error instanceof FalError && (error.code === "API_ERROR" || error.code === "EMPTY_OUTPUT")) {
-      return { providerJobId: acknowledged.providerJobId, failed: error.message };
+      return { providerJobId: acknowledged.providerJobId, failed: error.code === "EMPTY_OUTPUT" ? "fal returned no image" : `fal refused the image request (${error.status})` };
+    }
+    if (error instanceof FalError && (error.message.includes(context?.apiKey ?? handle.apiKey) || error.responseBody.includes(context?.apiKey ?? handle.apiKey))) {
+      throw new StudioStillRefused("fal image request failed");
     }
     throw error;
   }
@@ -225,7 +241,7 @@ async function sendAtlas(handle: AtlasStillHandle): Promise<StudioSendResult> {
  */
 async function submitAtlas(handle: AtlasStillHandle, context: StudioSendContext): Promise<StudioSendResult> {
   const generator = new AtlasImageGenerator({ fetchFn: handle.fetch });
-  const outcome = await generator.submitPrepared(handle.prepared, { apiKey: context.apiKey });
+  const outcome = await generator.submitPrepared(handle.prepared, { apiKey: context.apiKey }, context.operation.id);
   if (outcome.kind === "refused") return { providerJobId: null, failed: outcome.message };
   return { providerJobId: outcome.predictionId, pending: true };
 }
@@ -244,11 +260,16 @@ function hostedFalContext(context: StudioSendContext): StillSendContext {
   return context as StillSendContext;
 }
 
-function refuseUnroutable(request: StudioGenerationRequest): void {
-  if (request.operationClass !== "shot-still") {
+function refuseUnroutable(request: StudioGenerationRequest | StudioMediaRequest): asserts request is StillRequest {
+  if (!isStillClass(request.operationClass)) {
     throw new StudioStillRefused(`operation class ${request.operationClass} is not a still`);
   }
-  if (request.startFrame !== null) throw new StudioStillRefused("a still takes no start frame");
+  if ("kind" in request) {
+    if (request.kind !== "image" || request.operationClass === "shot-still") throw new StudioStillRefused("a study needs an image request");
+  } else {
+    if (request.operationClass !== "shot-still") throw new StudioStillRefused("a shot request must use shot-still");
+    if (request.startFrame !== null) throw new StudioStillRefused("a still takes no start frame");
+  }
   if (request.provider === "fal") {
     if (!FAL_FLUX_DESCRIPTOR.models.includes(request.model)) {
       throw new StudioStillRefused(`fal model ${request.model} is not a fal image model`);
@@ -272,7 +293,7 @@ function configured<T>(config: T | undefined, provider: string): T {
 }
 
 /** The prompt the adapter sends. Steering reasons follow the prompt, one line each, because the adapter has no field for them. */
-function promptFor(request: StudioGenerationRequest): string {
+function promptFor(request: StillRequest): string {
   if (request.steering.length === 0) return request.prompt;
-  return [request.prompt, ...request.steering.map((reason) => `Avoid: ${reason}`)].join("\n");
+  return [request.prompt, ...request.steering.map((reason) => `Change: ${reason}`)].join("\n");
 }
