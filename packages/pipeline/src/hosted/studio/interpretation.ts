@@ -25,10 +25,10 @@ import { withHostedExecution, withHostedSpendAuthority } from "../../../../core/
 import { capIn, loadStudioAdmissionFacts, selectionDraftOver, storedRoutingOf, type StudioAdmissionFacts, type StudioSelectionDraft } from "./admission.ts";
 import { readStudioArtifact } from "./artifact-store.ts";
 import { asJson, assertStudioLease, studioProduction, type StudioAddress } from "./controller-core.ts";
-import { studioDigest, type StudioChangeContext, type StudioChangeInterpreter, type StudioInterpretation, type StudioInterpretationQuote } from "./contract.ts";
+import { studioArtifactPointerPath, studioChangeSendPath, studioDigest, type StudioChangeContext, type StudioChangeInterpreter, type StudioChangeSendMarker, type StudioInterpretation, type StudioInterpretationQuote } from "./contract.ts";
 import { INTERPRETATION_CLASS } from "./interpretation-availability.ts";
 import { quoteInterpretationCandidates, rateGeminiInterpretationReceipt, rateOpenAIInterpretationReceipt, type InterpretationFacts, type InterpretationUsageEvidence } from "./interpretation-pricing.ts";
-import { STUDIO_INTERPRET_ACTION_FORMAT, STUDIO_INTERPRET_ACTION_KIND } from "./kind.ts";
+import { STUDIO_CHANGE_REQUEST_SENT_FORMAT, STUDIO_INTERPRET_ACTION_FORMAT, STUDIO_INTERPRET_ACTION_KIND } from "./kind.ts";
 
 /** The context limit the interpreter accepts (L77, D-L58): a context over it is refused before any count. */
 export const INTERPRETATION_CONTEXT_LIMIT_BYTES = 65_536;
@@ -181,6 +181,7 @@ interface InterpretInput {
  readonly request: ChangeRequest;
  readonly context: StudioChangeContext;
  readonly ceilingMicros?: number;
+ readonly sendClaimId?: string;
 }
 
 /** The target's current pointer, or null while the artifact has no revision. */
@@ -425,11 +426,31 @@ async function priceAttempt(resolved: Resolved, frame: Frame, steering: readonly
   },
  };
 }
+/** The per-request claim fences stale workers before they start or admit a paid operation. */
+async function verifySendClaim(tx: Pick<StateTransaction, "get">, input: InterpretInput): Promise<void> {
+ if (input.sendClaimId === undefined) return;
+ const { accountId, productionId } = input.address;
+ const marker = await tx.get<StudioChangeSendMarker>(studioChangeSendPath(accountId, productionId, input.request.requestId));
+ if (marker === null || marker.format !== STUDIO_CHANGE_REQUEST_SENT_FORMAT || "result" in marker
+  || marker.state !== "sending" || marker.claimId !== input.sendClaimId) throw new StateConflict("the change send claim moved");
+}
+
+/** Admission and dispatch bind to the revision and digest the person quoted, not a fresh baseline. */
+async function verifyQuotedTarget(tx: Pick<StateTransaction, "get">, input: InterpretInput): Promise<void> {
+ if (input.sendClaimId === undefined) return;
+ const { accountId, productionId } = input.address;
+ const target = input.request.target;
+ const pointer = await tx.get<{ readonly revision: number; readonly digest: string }>(studioArtifactPointerPath(accountId, productionId, target.artifactId));
+ if (pointer === null || pointer.revision !== target.baseRevision || pointer.digest !== target.baseDigest) throw new StateConflict("the quoted change target moved");
+}
+
 
 /** The operation authority of one priced request. It re-checks the credential, the cap and the catalog in each transaction. */
 function authorityOf(resolved: Resolved, ctx: Ctx, priced: Priced): OperationAuthority {
  const { accountId, productionId } = ctx.address;
  async function verify(tx: StateTransaction): Promise<void> {
+  await verifySendClaim(tx, ctx.frame.input);
+  await verifyQuotedTarget(tx, ctx.frame.input);
   const record = await tx.get<{ schema: number; state: string; revision: number }>(`providerCredentials/${hostedCredentialDocumentId(accountId, priced.model.provider)}`);
   if (record === null || record.schema !== 1 || record.state !== "active" || record.revision !== priced.credentialRevision) throw new StateConflict("provider credential unavailable or changed");
   const cap = await capIn(tx, accountId, INTERPRETATION_CLASS);
@@ -680,7 +701,7 @@ async function interpretChange(resolved: Resolved, input: InterpretInput, mode: 
   if (now.revision !== expectedRevision) throw new StateConflict("the production moved during the count");
  };
  const frame: Frame = {
-  input: { address, stationId, request, context },
+  input,
   facts,
   draft: planned.draft,
   eligible,
@@ -701,12 +722,14 @@ async function interpretChange(resolved: Resolved, input: InterpretInput, mode: 
  if (input.ceilingMicros !== undefined && firstMaximum > input.ceilingMicros) return { kind: "over_quote", maximumMicros: firstMaximum };
 
  // Nothing is written before a selection is made. The action is enqueued and claimed only now, and holds its operations.
- const requestDigest = operationInputDigest({ requestId: request.requestId, contextDigest: context.digest, target: request.target as unknown as Json });
+ const requestDigest = operationInputDigest({ requestId: request.requestId, contextDigest: context.digest, target: request.target as unknown as Json,
+  ...(input.sendClaimId === undefined ? {} : { sendClaimId: input.sendClaimId }) });
  const actionId = hostedActionId(productionId, logicalStepId, requestDigest);
  const repository = new ProductionRepository(db, accountId, { maxClockSkewMs: resolved.maxClockSkewMs, clock: resolved.clock });
  const enqueued = await repository.enqueue({
   productionId,
   expectedRevision,
+  guard: async (tx) => verifySendClaim(tx, input),
   nextStatus: "active",
   nextState: production.state,
   action: {

@@ -1,15 +1,21 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
 import { writeStudioArtifact } from "../../../packages/pipeline/src/hosted/studio/artifact-store.ts";
+import { requestStudioChange } from "../../../packages/pipeline/src/hosted/studio/change.ts";
+import { sendStudioChange } from "../../../packages/pipeline/src/hosted/studio/change-quote.ts";
 import { STUDIO_STARTER } from "../../../packages/pipeline/src/hosted/studio/starter.ts";
 import { loadStudioStageRegistry } from "../../../packages/pipeline/src/hosted/studio/stage-registry.ts";
 import type { StudioStageChangeScope } from "../../../packages/core/src/studio/stage.ts";
 import { studioMoney, type StudioStageView } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
 import type { StudioChangeRequestView } from "../../../packages/pipeline/src/hosted/studio/change-quote.ts";
+import type { StudioChangeInterpreter } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import type { Json, StateDatabase, StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
+import { literalReplace, scriptedInterpreter } from "../../../packages/pipeline/test/studio/fixtures/scripted-interpreter.ts";
+import type { FetchHandler } from "../../../packages/providers/test/wire-fakes/kit.ts";
 import { fakesWith, requestCounts } from "../../../packages/pipeline/test/studio/fixtures/interpretation-harness.ts";
 import { GEMINI_HOST } from "../../../packages/providers/test/wire-fakes/gemini.ts";
 import { OPENAI_HOST } from "../../../packages/providers/test/wire-fakes/openai.ts";
+import { studioRuntimeOf } from "../server/app.ts";
 import { startStudioLocalStack, type StudioLocalStack } from "../server/local-stack.ts";
 import { testBundleDirectory } from "./bundle.ts";
 import { createProduction, enrollPasskey, jsonOf, LISTED, LITERAL_TEXT, pagesOf, readyProduction, send, signIn, textOf, type Session } from "./integration-change-support.ts";
@@ -19,6 +25,17 @@ afterEach(async () => { for (const stack of started.splice(0)) await stack.close
 function tracking(memory: MemoryStateDatabase) {
  let count = 0;
  let failMarker = false;
+ let reservations = 0;
+ let markers = 0;
+ let completedMarkers = 0;
+ const markerWrite = (path: string, value: unknown): void => {
+  if (!path.endsWith("/sent/current") || typeof value !== "object" || value === null || !("result" in value)) return;
+  if (failMarker) {
+   failMarker = false;
+   throw new Error("injected marker write failure");
+  }
+  completedMarkers += 1;
+ };
  const db: StateDatabase = {
   get: (path) => memory.get(path),
   listActions: (accountKey, productionId) => memory.listActions(accountKey, productionId),
@@ -26,14 +43,13 @@ function tracking(memory: MemoryStateDatabase) {
    const wrapped = {
     get: <T>(path: string) => tx.get<T>(path),
     create: <T>(path: string, value: T) => {
-     if (failMarker && path.endsWith("/sent/current")) {
-      failMarker = false;
-      throw new Error("injected marker write failure");
-     }
+     markerWrite(path, value);
+     if (path.includes("/reservations/")) reservations += 1;
+     if (path.endsWith("/sent/current")) markers += 1;
      count += 1;
      tx.create(path, value);
     },
-    set: <T>(path: string, value: T) => { count += 1; tx.set(path, value); },
+    set: <T>(path: string, value: T) => { markerWrite(path, value); count += 1; tx.set(path, value); },
     delete: (path: string) => {
      count += 1;
      const remove = (tx as StateTransaction & { delete(path: string): void }).delete;
@@ -43,7 +59,7 @@ function tracking(memory: MemoryStateDatabase) {
    return body(wrapped);
   }),
  };
- return { db, writes: () => count, failNextMarker: () => { failMarker = true; } };
+ return { db, writes: () => count, reservations: () => reservations, markers: () => markers, completedMarkers: () => completedMarkers, failNextMarker: () => { failMarker = true; } };
 }
 
 
@@ -51,8 +67,14 @@ async function world(ready = true) {
  const memory = new MemoryStateDatabase();
  const counted = tracking(memory);
  const fakes = fakesWith();
+ const hooks: { beforeCount?: () => Promise<void> } = {};
+ const wrap = (fetch: FetchHandler): FetchHandler => async (input, init) => {
+  const url = input instanceof Request ? input.url : String(input);
+  if (url.endsWith("/input_tokens") || url.endsWith(":countTokens")) await hooks.beforeCount?.();
+  return fetch(input, init);
+ };
  const stack = await startStudioLocalStack({ db: counted.db, accounts: [LISTED], bundleDir: await testBundleDirectory(),
-  wireFakes: [{ host: OPENAI_HOST, fetch: fakes.openai.fetch }, { host: GEMINI_HOST, fetch: fakes.gemini.fetch }] });
+  wireFakes: [{ host: OPENAI_HOST, fetch: wrap(fakes.openai.fetch) }, { host: GEMINI_HOST, fetch: wrap(fakes.gemini.fetch) }] });
  started.push(stack);
  const session = await signIn(stack, LISTED);
  let productionId: string;
@@ -60,7 +82,7 @@ async function world(ready = true) {
   const auth = await enrollPasskey(stack, session);
   productionId = await readyProduction(stack, session, auth, `quote-${crypto.randomUUID()}`);
  } else productionId = await createProduction(stack, session, `quote-${crypto.randomUUID()}`);
- return { memory, counted, fakes, stack, session, productionId };
+ return { memory, counted, fakes, hooks, stack, session, productionId };
 }
 const changesPath = (id: string) => `/api/studio/productions/${id}/changes`;
 const requestPath = (id: string, requestId: string) => `/api/studio/productions/${id}/requests/${requestId}`;
@@ -115,12 +137,129 @@ describe("change quote routes", () => {
   expect(after.spend.spentMicros - before.spend.spentMicros + after.spend.reservedMicros - before.spend.reservedMicros).toBeLessThanOrEqual(quoted.view.quote.maximumMicros);
  });
 
+ test("concurrent sends share one claimed request and one paid proposal", async () => {
+  const w = await world();
+  const quoted = await quote(w.stack, w.session, w.productionId);
+  const entered = Promise.withResolvers<void>();
+  const secondCount = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let counts = 0;
+  w.hooks.beforeCount = async () => {
+   counts += 1;
+   if (counts === 1) entered.resolve();
+   if (counts === 2) secondCount.resolve();
+   await release.promise;
+  };
+  const first = sendQuote(w.stack, w.session, w.productionId, quoted.requestId);
+  await entered.promise;
+  const second = sendQuote(w.stack, w.session, w.productionId, quoted.requestId);
+  const winner = await Promise.race([second.then(() => "response" as const), secondCount.promise.then(() => "second_count" as const)]);
+  release.resolve();
+  const [firstReply, secondReply] = await Promise.all([first, second]);
+  expect(winner).toBe("response");
+  expect(secondReply.status).toBe(200);
+  expect(jsonOf(secondReply)).toEqual({ kind: "in_progress", line: "This request is being interpreted.", links: [] });
+  expect(firstReply.status).toBe(200);
+  const proposalId = textOf(firstReply, "proposalId");
+  expect(requestCounts(w.fakes).paid).toBe(1);
+  expect(w.counted.markers()).toBe(1);
+  expect(w.counted.completedMarkers()).toBe(1);
+  const reread = await send(w.stack, "GET", requestPath(w.productionId, quoted.requestId), { cookie: w.session.cookie });
+  expect((jsonOf(reread) as StudioChangeRequestView).sent).toEqual({ kind: "proposal", proposalId });
+  expect(jsonOf(await sendQuote(w.stack, w.session, w.productionId, quoted.requestId))).toEqual({ kind: "proposal", proposalId });
+  expect(requestCounts(w.fakes).paid).toBe(1);
+ });
+
+ test("an expired unsent claim is reclaimed and its old worker cannot make a paid call", async () => {
+  const w = await world();
+  const quoted = await quote(w.stack, w.session, w.productionId);
+  const person = { kind: "person" as const, accountId: w.session.accountId };
+  const address = { accountId: w.session.accountId, productionId: w.productionId };
+  const runtime = studioRuntimeOf(w.stack.deps);
+  const interpreter = runtime.interpreter;
+  if (interpreter === null) throw new Error("expected the hosted interpreter");
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const blocked: StudioChangeInterpreter = {
+   ...interpreter,
+   async interpret(input) {
+    entered.resolve();
+    await release.promise;
+    return interpreter.interpret(input);
+   },
+  };
+  let now = w.stack.deps.clock.now();
+  const clock = () => now;
+  const first = sendStudioChange({ ...runtime, clock, interpreter: blocked }, address, { person, requestId: quoted.requestId })
+   .then((result) => ({ result }), (error: unknown) => ({ error }));
+  await entered.promise;
+  now += runtime.leaseMs + runtime.maxClockSkewMs + 1;
+  let second;
+  try {
+   second = await sendStudioChange({ ...runtime, clock }, address, { person, requestId: quoted.requestId });
+  } finally {
+   release.resolve();
+  }
+  const stale = await first;
+  expect(second.kind).toBe("proposal");
+  expect("error" in stale).toBe(true);
+  expect(requestCounts(w.fakes).paid).toBe(1);
+  if (second.kind !== "proposal") throw new Error("expected a proposal");
+  expect(jsonOf(await sendQuote(w.stack, w.session, w.productionId, quoted.requestId))).toEqual(second);
+  expect(requestCounts(w.fakes).paid).toBe(1);
+ });
+
+ test("an accepted proposal between target check and admission expires the request before reservation", async () => {
+  const w = await world();
+  const source = STUDIO_STARTER.documents.find((item) => item.artifactId === "script");
+  if (source === undefined) throw new Error("starter has no script");
+  const person = { kind: "person" as const, accountId: w.session.accountId };
+  const address = { accountId: w.session.accountId, productionId: w.productionId };
+  const runtime = studioRuntimeOf(w.stack.deps);
+  const fake = scriptedInterpreter(() => literalReplace(LITERAL_TEXT, source.content));
+  const earlier = await requestStudioChange({ ...runtime, interpreter: fake }, address, { person, artifactId: "script", baseRevision: 1, text: LITERAL_TEXT });
+  if (earlier.kind !== "proposal") throw new Error("expected an earlier proposal");
+  const quoted = await quote(w.stack, w.session, w.productionId);
+  const interpreter = runtime.interpreter;
+  if (interpreter === null) throw new Error("expected the hosted interpreter");
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const blocked: StudioChangeInterpreter = {
+   ...interpreter,
+   async interpret(input) {
+    entered.resolve();
+    await release.promise;
+    return interpreter.interpret(input);
+   },
+  };
+  const reservations = w.counted.reservations();
+  const pending = sendStudioChange({ ...runtime, interpreter: blocked }, address, { person, requestId: quoted.requestId });
+  await entered.promise;
+  let accepted;
+  try {
+   accepted = await send(w.stack, "POST", `/api/studio/productions/${w.productionId}/proposals/${earlier.proposalId}/accept`, { ...w.session, json: {} });
+  } finally {
+   release.resolve();
+  }
+  const result = await pending;
+  expect(accepted.status).toBe(200);
+  expect((await pagesOf(w.stack, w.session, w.productionId)).change?.target.baseRevision).toBe(2);
+  expect(result.kind).toBe("proposal");
+  if (result.kind !== "proposal") throw new Error("expected an expired proposal");
+  const proposal = await send(w.stack, "GET", `/api/studio/productions/${w.productionId}/proposals/${result.proposalId}`, { cookie: w.session.cookie });
+  expect(Reflect.get(jsonOf(proposal) as object, "status")).toBe("expired");
+  expect(w.counted.reservations()).toBe(reservations);
+  expect(requestCounts(w.fakes).paid).toBe(0);
+ });
+
  test("a held quote writes nothing and never sends", async () => {
   const w = await world(false);
   const writes = w.counted.writes();
   const response = await send(w.stack, "POST", changesPath(w.productionId), { ...w.session, json: body });
   expect(response.status).toBe(200);
-  expect(Reflect.get(jsonOf(response) as object, "kind")).toBe("held");
+  const held = jsonOf(response) as { kind: string; reason: string; detail: string; line: string; links: unknown };
+  expect(held).toMatchObject({ kind: "held", reason: "spend_refused", line: "This would go over a spending limit.", links: [{ text: "spending limit", path: "/account/limits" }] });
+  expect(held.line).not.toContain(held.detail);
   expect(w.counted.writes()).toBe(writes);
   expect(requestCounts(w.fakes).paid).toBe(0);
  });
@@ -132,11 +271,15 @@ describe("change quote routes", () => {
    w.fakes.openai.inject("openai.input-tokens", { kind: "status", status: 401 });
    w.fakes.gemini.inject("gemini.count-tokens", { kind: "status", status: 401 });
   }
-  const writes = w.counted.writes();
+  const reservations = w.counted.reservations();
   const response = await sendQuote(w.stack, w.session, w.productionId, quoted.requestId);
   expect(response.status).toBe(200);
-  expect(Reflect.get(jsonOf(response) as object, "kind")).toBe("held");
-  expect(w.counted.writes()).toBe(writes);
+  const held = jsonOf(response) as { kind: string; reason: string; detail: string; line: string; links: unknown };
+  expect(held).toMatchObject({ kind: "held", reason: "credential_unavailable", line: "A key this needs is missing or was changed.", links: [{ text: "key", path: "/account/keys" }] });
+  expect(held.line).not.toContain(held.detail);
+  expect(w.counted.reservations()).toBe(reservations);
+  const view = await send(w.stack, "GET", requestPath(w.productionId, quoted.requestId), { cookie: w.session.cookie });
+  expect((jsonOf(view) as StudioChangeRequestView).sent).toBeNull();
   expect(requestCounts(w.fakes).paid).toBe(0);
  });
 

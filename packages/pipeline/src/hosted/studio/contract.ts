@@ -17,6 +17,7 @@ import type { ChangeProposal, ChangeRefusal, ChangeRequest } from "../../../../c
 import {
   STUDIO_ADMISSION,
   STUDIO_ARTIFACT_INDEX_FORMAT,
+  STUDIO_CHANGE_REQUEST_SENT_FORMAT,
   STUDIO_GATE_ACTION_FORMAT,
   STUDIO_GENERATE_ACTION_FORMAT,
   STUDIO_HEAD_FORMAT,
@@ -436,6 +437,19 @@ export function studioArtifactRevisionPath(accountId: AccountId, productionId: s
   return `${studioArtifactPointerPath(accountId, productionId, artifactId)}/revisions/${pad20(revision)}`;
 }
 
+/** The send marker is also the per-request claim fence. */
+export function studioChangeSendPath(accountId: AccountId, productionId: string, requestId: string): string {
+  return `${hostedProductionPath(accountId, productionId)}/changeRequests/${base64url(requestId)}/sent/current`;
+}
+
+export type StudioChangeSentResult =
+  | { readonly kind: "proposal"; readonly proposalId: string }
+  | { readonly kind: "requoted"; readonly requestId: string };
+export type StudioChangeSendMarker =
+  | { readonly format: typeof STUDIO_CHANGE_REQUEST_SENT_FORMAT; readonly state: "sending"; readonly claimId: string; readonly expiresAtMs: number }
+  | { readonly format: typeof STUDIO_CHANGE_REQUEST_SENT_FORMAT; readonly state: "idle" }
+  | { readonly format: typeof STUDIO_CHANGE_REQUEST_SENT_FORMAT; readonly result: StudioChangeSentResult };
+
 export function studioArtifactIndexPath(accountId: AccountId, productionId: string, type: ArtifactType): string {
   return `${hostedProductionPath(accountId, productionId)}/artifactIndex/${type}`;
 }
@@ -515,6 +529,8 @@ export interface StudioInterpretationInput {
   readonly person: StudioPerson;
   readonly request: ChangeRequest;
   readonly context: StudioChangeContext;
+  /** The claimed send that must still own the request when an operation is admitted and dispatched. */
+  readonly sendClaimId?: string;
 }
 
 
