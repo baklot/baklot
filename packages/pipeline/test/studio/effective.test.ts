@@ -5,7 +5,7 @@ import type { StudioPointer, StudioRevision } from "../../../core/src/studio/rev
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { StateConflict, type Json, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
 import { publishJsonValue, StateValueIntegrityError } from "../../src/hosted/state-values.ts";
-import { readStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
+import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { studioDigest, studioReviewDecisionPath, studioReviewHeadPath, studioReviewVersionPath, studioReviewVersionStatePath, studioSubjectKey, type StudioArtifactIndex, type StudioArtifactSnapshot } from "../../src/hosted/studio/contract.ts";
 import { effectiveStudioArtifacts, loadStudioLayers, readStudioEffectiveDocument, studioLayerConflicts, type StudioLayerOverride, type StudioLayerSnapshot, type StudioLayers } from "../../src/hosted/studio/effective.ts";
 import { studioLayerArtifactIndexPath as sharedLayerIndexPath, studioLayerArtifactPointerPath as sharedLayerPointerPath, studioLayerStateScope as sharedLayerScope } from "../../src/hosted/studio/scope-store.ts";
@@ -110,6 +110,52 @@ describe("shared effective documents", () => {
     const inherited = shared(series, "canon", "canon", canon("series", [entry("style:x")]));
     const local = snapshot("canon/local", "canon", canon("production", [entry("style:x")]));
     expect(() => effectiveStudioArtifacts([local], layers([inherited]))).toThrow(StateValueIntegrityError);
+  });
+
+  test("keyed documents merge by type across legacy artifact ids and retain their actual source ids", () => {
+    const cases: { type: ArtifactType; collection: string; inherited: Json; local: Json; expected: Json }[] = [
+      { type: "canon", collection: "entries", inherited: canon("series", [entry("style:a")]), local: canon("production", [entry("style:b")]), expected: canon("production", [entry("style:a"), entry("style:b")]) },
+      { type: "cast", collection: "members", inherited: { schemaVersion: 1, members: [{ id: "a", name: "A" }] }, local: { schemaVersion: 1, members: [{ id: "b", name: "B" }] }, expected: { schemaVersion: 1, members: [{ id: "a", name: "A" }, { id: "b", name: "B" }] } },
+      { type: "references", collection: "entries", inherited: { schemaVersion: 1, scope: "series", seriesId: "test-series", entries: [{ id: "a" }] }, local: { schemaVersion: 1, scope: "production", entries: [{ id: "b" }] }, expected: { schemaVersion: 1, scope: "production", entries: [{ id: "a" }, { id: "b" }] } },
+    ];
+    for (const row of cases) {
+      const result = effectiveStudioArtifacts([snapshot(`${row.type}/local`, row.type, row.local)], layers([shared(series, row.type, row.type, row.inherited)]));
+      expect(result.artifacts.map((item) => item.artifactId)).toEqual([row.type]);
+      expect(result.artifacts[0]?.content).toEqual(row.expected);
+      expect(result.sources.get(row.type)?.map((source) => source.artifactId)).toEqual([row.type, `${row.type}/local`]);
+      expect((result.artifacts[0]?.content as Record<string, Json>)[row.collection]).toHaveLength(2);
+    }
+  });
+
+  test("the stored effective reader detects duplicate keys in other production artifacts", async () => {
+    const db = new MemoryStateDatabase();
+    await seedStudioStarter(db, address, person, { clock });
+    const original = await readStudioArtifact(db, { ...address, artifactId: "canon" });
+    if (original?.content === null || original === null) throw new Error("missing starter canon");
+    await writeStudioArtifact(db, { ...address, artifactId: "canon/local", type: "canon", baseRevision: null, content: original.content, author: person, origin: "human_edit", summary: "Legacy canon" }, { clock });
+    await placed(db);
+    await expect(readStudioEffectiveDocument(db, address, "canon")).rejects.toBeInstanceOf(StateValueIntegrityError);
+  });
+
+  test("the stored effective reader merges legacy local ids with inherited canon", async () => {
+    const db = new MemoryStateDatabase();
+    await seedStudioStarter(db, address, person, { clock });
+    const original = await readStudioArtifact(db, { ...address, artifactId: "canon" });
+    if (original?.content === null || original === null || typeof original.content !== "object" || Array.isArray(original.content) || !Array.isArray(original.content.entries)) throw new Error("missing starter canon");
+    await writeStudioArtifact(db, { ...address, artifactId: "canon/local", type: "canon", baseRevision: null, content: canon("production", [entry("style:local")]), author: person, origin: "human_edit", summary: "Legacy canon" }, { clock });
+    const layer = await placed(db);
+    await putLayer(db, layer, "canon", "canon", canon("series", [entry("style:shared")]));
+    const expected = [...original.content.entries, entry("style:local"), entry("style:shared")].sort((a, b) => {
+      const left = (a as Record<string, Json>).key as string;
+      const right = (b as Record<string, Json>).key as string;
+      return left < right ? -1 : left > right ? 1 : 0;
+    });
+    const canonical = await readStudioEffectiveDocument(db, address, "canon");
+    const legacy = await readStudioEffectiveDocument(db, address, "canon/local");
+    expect(canonical?.content).toEqual(canon("production", expected));
+    expect(legacy?.content).toEqual(canonical?.content);
+    expect(await readStudioEffectiveDocument(db, address, "canon/not-present")).toBeNull();
+    expect(canonical?.sources.map((source) => source.artifactId)).toEqual(["canon", "canon", "canon/local"]);
   });
 
   test("singleton holders conflict across ids, but distinct products and idents stay independent", () => {
