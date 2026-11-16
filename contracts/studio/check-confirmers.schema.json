@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backlot.local/contracts/studio/check-confirmers.schema.json",
+  "title": "Studio check confirmers",
+  "description": "The normalized account emails allowed to confirm check examples. An absent or empty list grants no access.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "confirmers": {
+      "type": "array", "uniqueItems": true,
+      "items": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/normalizedEmail" }
+    }
+  }
+}

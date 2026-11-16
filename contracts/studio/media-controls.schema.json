@@ -1,0 +1,130 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backlot.local/contracts/studio/media-controls.schema.json",
+  "title": "Studio media controls",
+  "description": "The recorded examples and unavailable source items for one check and control medium. A candidate alone never arms a check.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "instrument", "medium", "kind", "controls", "absent"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "instrument": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$" },
+    "medium": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/controlMedium" },
+    "kind": { "type": "string", "enum": ["measurement", "read"] },
+    "controls": { "type": "array", "items": { "$ref": "https://backlot.local/contracts/studio/media-controls.schema.json#/$defs/control" } },
+    "absent": { "type": "array", "items": { "$ref": "https://backlot.local/contracts/studio/media-controls.schema.json#/$defs/absent" } }
+  },
+  "allOf": [{
+    "if": { "type": "object", "required": ["kind"], "properties": { "kind": { "const": "read" } } },
+    "then": {
+      "type": "object", "additionalProperties": true,
+      "description": "A read cannot be qualified on a made example.",
+      "properties": {
+        "controls": { "type": "array", "items": {
+          "type": "object", "additionalProperties": true, "description": "Restricts provenance on each read example.",
+          "properties": { "provenance": {
+            "type": "object", "additionalProperties": true, "description": "A read uses recorded, excerpted, or converted examples.",
+            "properties": { "class": { "type": "string", "enum": ["recorded", "excerpt", "converted"] } }
+          } }
+        } }
+      }
+    }
+  }],
+  "$defs": {
+    "source": {
+      "type": "object", "additionalProperties": false, "required": ["path", "sha256", "locator"],
+      "properties": {
+        "path": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" },
+        "sha256": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest" },
+        "locator": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" }
+      }
+    },
+    "media": {
+      "type": "object", "additionalProperties": false, "required": ["role", "sha256", "mediaType", "bytes"],
+      "properties": {
+        "role": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" },
+        "sha256": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest" },
+        "mediaType": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" },
+        "bytes": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonNegativeInteger" }
+      }
+    },
+    "subject": {
+      "type": "object", "additionalProperties": false, "required": ["kind", "media"],
+      "properties": {
+        "kind": { "type": "string", "enum": ["still", "take", "voice-take", "score-take", "sound", "mix", "bundle"] },
+        "media": { "type": "array", "items": { "$ref": "https://backlot.local/contracts/studio/media-controls.schema.json#/$defs/media" } }
+      }
+    },
+    "where": {
+      "oneOf": [
+        { "type": "null" },
+        { "type": "object", "additionalProperties": false, "required": ["fromFrame", "toFrame"], "properties": {
+          "fromFrame": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonNegativeInteger" },
+          "toFrame": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonNegativeInteger" }
+        } },
+        { "type": "object", "additionalProperties": false, "required": ["fromSeconds", "toSeconds"], "properties": {
+          "fromSeconds": { "type": "number", "minimum": 0 }, "toSeconds": { "type": "number", "minimum": 0 }
+        } }
+      ]
+    },
+    "provenance": {
+      "type": "object", "additionalProperties": false,
+      "required": ["class", "decision", "decidedBy", "decidedAt", "why", "source"],
+      "properties": {
+        "class": { "type": "string", "enum": ["recorded", "excerpt", "made", "converted"] },
+        "decision": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" },
+        "decidedBy": { "type": "string", "enum": ["jason@waldrip.net", "assistant"] },
+        "decidedAt": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/timestamp" },
+        "why": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" },
+        "source": { "$ref": "https://backlot.local/contracts/studio/media-controls.schema.json#/$defs/source" },
+        "from": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" },
+        "tool": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" },
+        "command": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" },
+        "what": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" },
+        "how": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" }
+      },
+      "allOf": [
+        { "if": { "type": "object", "required": ["class"], "properties": { "class": { "const": "excerpt" } } }, "then": {
+          "type": "object", "additionalProperties": true, "description": "An excerpt names its origin and the tool and command used.",
+          "required": ["from", "tool", "command"], "properties": { "from": {}, "tool": {}, "command": {} }
+        } },
+        { "if": { "type": "object", "required": ["class"], "properties": { "class": { "const": "made" } } }, "then": {
+          "type": "object", "additionalProperties": true, "description": "A made example names its origin, tool, command, and degradation.",
+          "required": ["from", "tool", "command", "what"], "properties": { "from": {}, "tool": {}, "command": {}, "what": {} }
+        } },
+        { "if": { "type": "object", "required": ["class"], "properties": { "class": { "const": "converted" } } }, "then": {
+          "type": "object", "additionalProperties": true, "description": "A converted example names its origin and conversion.",
+          "required": ["from", "how"], "properties": { "from": {}, "how": {} }
+        } }
+      ]
+    },
+    "control": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "label", "check", "expect", "subject", "input", "where", "provenance"],
+      "properties": {
+        "id": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/localId" },
+        "label": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" },
+        "check": { "$ref": "https://backlot.local/contracts/studio/gate-release.schema.json#/$defs/checkId" },
+        "expect": { "type": "string", "enum": ["pass", "not_pass"] },
+        "reason": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" },
+        "subject": { "$ref": "https://backlot.local/contracts/studio/media-controls.schema.json#/$defs/subject" },
+        "input": { "description": "The JSON expectation read by this instrument." },
+        "where": { "$ref": "https://backlot.local/contracts/studio/media-controls.schema.json#/$defs/where" },
+        "provenance": { "$ref": "https://backlot.local/contracts/studio/media-controls.schema.json#/$defs/provenance" }
+      },
+      "allOf": [{ "if": { "type": "object", "required": ["expect"], "properties": { "expect": { "const": "not_pass" } } }, "then": {
+        "type": "object", "additionalProperties": true, "description": "A failing example names the reason it must produce.",
+        "required": ["reason"], "properties": { "reason": {} }
+      } }]
+    },
+    "absent": {
+      "type": "object", "additionalProperties": false, "required": ["label", "sha256", "why", "source"],
+      "properties": {
+        "label": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" },
+        "sha256": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest" },
+        "why": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" },
+        "source": { "$ref": "https://backlot.local/contracts/studio/media-controls.schema.json#/$defs/source" }
+      }
+    }
+  }
+}
