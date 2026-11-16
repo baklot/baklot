@@ -1,0 +1,218 @@
+import { describe, expect, it } from "bun:test";
+import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { once } from "node:events";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { connect, createServer } from "node:http2";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Readable } from "node:stream";
+import { deflateSync } from "node:zlib";
+import type { ArtifactDigest } from "../../core/src/domain.ts";
+import type { ArtifactStore, StoredArtifact } from "../../core/src/ports.ts";
+import type { StudioRenderJob } from "../../core/src/studio/render-job.ts";
+import { loadStudioToolRegistry } from "../../pipeline/src/hosted/studio/tools.ts";
+import { executeRenderJob, RenderRefusal, RenderTimeout } from "../render-worker/execute.ts";
+import { createRenderServer, isRenderHttp2Stream } from "../render-worker/server.ts";
+import { writeRenderOutcome } from "../render-worker/framing.ts";
+import { SANDBOX_LAUNCHER, assertConfined } from "../src/sandbox-launch.ts";
+import { RenderWorkerClient } from "../src/render-client.ts";
+import { buildToolCommand, runToolCommand } from "../src/tool-command.ts";
+
+const digest = (bytes: Uint8Array) => `sha256:${createHash("sha256").update(bytes).digest("hex")}` as ArtifactDigest;
+function png(): Buffer {
+  const chunk = (type: string, body: Buffer) => {
+    const data = Buffer.concat([Buffer.from(type), body]);
+    let crc = 0xffffffff;
+    for (const byte of data) { crc ^= byte; for (let i = 0; i < 8; i++) crc = (crc >>> 1) ^ (-(crc & 1) & 0xedb88320); }
+    const size = Buffer.alloc(4), checksum = Buffer.alloc(4);
+    size.writeUInt32BE(body.length); checksum.writeUInt32BE((crc ^ 0xffffffff) >>> 0);
+    return Buffer.concat([size, data, checksum]);
+  };
+  const head = Buffer.alloc(13); head.writeUInt32BE(8); head.writeUInt32BE(8, 4); head[8] = 8; head[9] = 2;
+  return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk("IHDR", head), chunk("IDAT", deflateSync(Buffer.alloc(8 * (8 * 3 + 1)))), chunk("IEND", Buffer.alloc(0))]);
+}
+function frame(bytes: Buffer, declared = digest(bytes), size = bytes.length): Buffer {
+  const d = Buffer.from(declared), header = Buffer.alloc(4 + d.length + 8);
+  header.writeUInt32BE(d.length); d.copy(header, 4); header.writeBigUInt64BE(BigInt(size), 4 + d.length);
+  return Buffer.concat([header, bytes]);
+}
+function job(bytes: Buffer, overrides: Partial<StudioRenderJob> = {}): StudioRenderJob {
+  return { schemaVersion: 1, jobId: "job_render", command: "ffmpeg/image-to-video", params: { input: "source.png", output: "result.mp4", fps: 24, frames: 1, filter: "scale=16:16:force_original_aspect_ratio=decrease,pad=16:16:(ow-iw)/2:(oh-ih)/2" }, inputs: [{ name: "source.png", digest: digest(bytes), bytes: bytes.length, mediaType: "image/png" }], deadlineMs: 20_000, ...overrides };
+}
+class Store implements ArtifactStore {
+  private readonly items = new Map<string, StoredArtifact>();
+  constructor(private readonly directory: string) { }
+  async put(source: Uint8Array | string, mediaType: string): Promise<StoredArtifact> {
+    const bytes = typeof source === "string" ? await readFile(source) : Buffer.from(source);
+    const hash = digest(bytes), path = join(this.directory, hash.slice(7));
+    await writeFile(path, bytes);
+    const item = { digest: hash, path, bytes: bytes.length, mediaType };
+    this.items.set(hash, item);
+    return item;
+  }
+  async get(hash: ArtifactDigest): Promise<StoredArtifact | null> { return this.items.get(hash) ?? null; }
+  async verify(hash: ArtifactDigest): Promise<boolean> { const item = this.items.get(hash); return !!item && digest(await readFile(item.path)) === hash; }
+}
+
+const shim = `const [op, nonce] = process.argv.slice(1); if (op === 'ready') process.stdout.write(nonce); if (op === 'stall') { for await (const _ of process.stdin) {} await new Promise(() => {}); }`;
+function launcher(stall = false) {
+  const events: string[] = [];
+  const child = ((command: string, args: readonly string[]) => {
+    if (command !== SANDBOX_LAUNCHER) throw new Error("unexpected launcher");
+    const op = args[0] === "exec" ? (args.includes("/bin/sh") ? "ready" : "exec") : args[0]!;
+    events.push(op);
+    if (op === "run") assertConfined(args);
+    if (op === "exec" && !stall) return spawn(process.execPath, ["run", join(import.meta.dir, "../render-worker/worker.ts"), args.at(-1)!], { stdio: ["pipe", "pipe", "pipe"], env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: tmpdir(), TMPDIR: tmpdir() } });
+    const control = spawn(process.execPath, ["-e", shim, op === "exec" ? "stall" : op, args.at(-1)!], { stdio: ["pipe", "pipe", "pipe"] });
+    if (op === "delete") control.once("close", () => events.push("delete-complete"));
+    return control;
+  }) as typeof spawn;
+  return { child, events };
+}
+async function listen(server: ReturnType<typeof createServer>): Promise<number> {
+  server.listen(0, "127.0.0.1"); await once(server, "listening");
+  const address = server.address(); if (!address || typeof address === "string") throw new Error("missing address");
+  return address.port;
+}
+async function close(server: ReturnType<typeof createServer>): Promise<void> {
+  const { promise, resolve, reject } = Promise.withResolvers<void>();
+  server.close(error => error ? reject(error) : resolve());
+  await promise;
+}
+
+async function rawPost(port: number, request: StudioRenderJob, body: Buffer): Promise<number> {
+  const session = connect(`http://127.0.0.1:${port}`);
+  const stream = session.request({ ":method": "POST", ":path": "/render", "x-backlot-render": Buffer.from(JSON.stringify(request)).toString("base64url") });
+  const response = Promise.withResolvers<number>();
+  const ended = once(stream, "end");
+  stream.once("response", headers => response.resolve(Number(headers[":status"])));
+  stream.on("error", response.reject);
+  stream.resume();
+  stream.end(body);
+  try { const status = await response.promise; await ended; return status; }
+  finally { session.close(); }
+}
+
+const registry = loadStudioToolRegistry();
+describe("render worker boundary", () => {
+  it("uses closed, declared version commands for the image check", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "render-version-test-"));
+    const workspace = { directory, resolveInput: async () => null };
+    const commands = [
+      ["ffmpeg", ["ffmpeg", "-version"]],
+      ["ffprobe", ["ffprobe", "-version"]],
+      ["blender", ["blender", "--background", "--factory-startup", "--disable-autoexec", "-noaudio", "--version"]],
+      ["imagemagick", ["magick", "-version"]],
+      ["potrace", ["potrace", "--version"]],
+    ] as const;
+    try {
+      for (const [tool, argv] of commands) {
+        expect((await buildToolCommand(registry, tool, "version", {}, workspace)).argv).toEqual(argv);
+        await expect(buildToolCommand(registry, tool, "version", { option: "--help" }, workspace)).rejects.toThrow("undeclared");
+      }
+      for (const tool of ["ffmpeg", "ffprobe"]) expect((await runToolCommand(registry, tool, "version", {}, workspace)).exitCode).toBe(0);
+    } finally { await rm(directory, { recursive: true, force: true }); }
+  });
+
+  it("executes a verified framed job in its private directory", async () => {
+    const image = png(); let starts = 0;
+    const result = await executeRenderJob(job(image), Readable.from([frame(image)]), registry, () => { starts++; });
+    try { expect(starts).toBe(1); expect(result.outcome.outputs[0]?.name).toBe("result.mp4"); }
+    finally { await result.dispose(); }
+  });
+
+  it("runs a declared command through the loopback service and returns its verified output", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "render-test-"));
+    const shim = launcher();
+    const server = createRenderServer({ spawnChild: shim.child, onRemovalFailure: () => { throw new Error("sandbox removal failed"); } });
+    try {
+      const port = await listen(server), store = new Store(directory), image = png();
+      await store.put(image, "image/png");
+      const client = new RenderWorkerClient(store, { serviceUrl: `http://127.0.0.1:${port}`, getAuthToken: async () => "loopback" });
+      const result = await client.render(job(image));
+      expect(result.status).toBe("ok");
+      expect(result.tool.id).toBe("ffmpeg");
+      expect(result.outputs).toHaveLength(1);
+      const output = result.outputs[0]!;
+      expect(output.name).toBe("result.mp4");
+      expect(await store.verify(output.digest as ArtifactDigest)).toBe(true);
+      expect((await readFile((await store.get(output.digest as ArtifactDigest))!.path)).subarray(4, 8).toString()).toBe("ftyp");
+      expect(shim.events).toEqual(["run", "ready", "exec", "delete", "delete-complete"]);
+    } finally { await close(server); await rm(directory, { recursive: true, force: true }); }
+  }, 45_000);
+
+  it("refuses scene files, bad GLBs, changed digests and unbound names before a tool starts", async () => {
+    const input = Buffer.from("not a glb!  ");
+    const glbJob = job(input, { command: "ffprobe/streams", params: { input: "model.glb" }, inputs: [{ name: "model.glb", digest: digest(input), bytes: input.length, mediaType: "model/gltf-binary" }] });
+    const image = png(); let starts = 0;
+    const started = () => { starts++; };
+    const badDigest = job(image, { inputs: [{ name: "source.png", digest: digest(Buffer.alloc(image.length)), bytes: image.length, mediaType: "image/png" }] });
+    const wrongName = job(image, { inputs: [{ name: "different.png", digest: digest(image), bytes: image.length, mediaType: "image/png" }] });
+    const blend = job(image, { command: "ffprobe/streams", params: { input: "scene.blend" }, inputs: [{ name: "scene.blend", digest: digest(image), bytes: image.length, mediaType: "image/png" }] });
+    for (const [candidate, body] of [[glbJob, frame(input)], [badDigest, frame(image, badDigest.inputs[0]!.digest as ArtifactDigest)], [wrongName, frame(image)], [blend, frame(image)], [job(image), Buffer.concat([frame(image), Buffer.from("extra")])]] as const) {
+      await expect(executeRenderJob(candidate, Readable.from([body]), registry, started)).rejects.toBeInstanceOf(RenderRefusal);
+    }
+    expect(starts).toBe(0);
+  });
+
+  it("returns 400 on loopback for every unsafe input", async () => {
+    const shim = launcher(), server = createRenderServer({ spawnChild: shim.child, onRemovalFailure: () => { throw new Error("sandbox removal failed"); } });
+    try {
+      const port = await listen(server), image = png(), invalidGlb = Buffer.from("not a glb!  ");
+      const badGlb = job(invalidGlb, { command: "ffprobe/streams", params: { input: "model.glb" }, inputs: [{ name: "model.glb", digest: digest(invalidGlb), bytes: invalidGlb.length, mediaType: "model/gltf-binary" }] });
+      const badDigest = job(image, { inputs: [{ name: "source.png", digest: digest(Buffer.alloc(image.length)), bytes: image.length, mediaType: "image/png" }] });
+      const wrongName = job(image, { inputs: [{ name: "other.png", digest: digest(image), bytes: image.length, mediaType: "image/png" }] });
+      const blend = job(image, { command: "ffprobe/streams", params: { input: "scene.blend" }, inputs: [{ name: "scene.blend", digest: digest(image), bytes: image.length, mediaType: "image/png" }] });
+      for (const [candidate, body] of [[badGlb, frame(invalidGlb)], [badDigest, frame(image, badDigest.inputs[0]!.digest as ArtifactDigest)], [wrongName, frame(image)], [blend, frame(image)], [job(image), Buffer.concat([frame(image), Buffer.from("extra")])]] as const) expect(await rawPost(port, candidate, body)).toBe(400);
+    } finally { await close(server); }
+  }, 45_000);
+
+  it("kills a long command at its deadline", async () => {
+    const image = png(); let starts = 0;
+    const candidate = job(image, { params: { ...job(image).params, frames: 1_000_000 }, deadlineMs: 1000 });
+    await expect(executeRenderJob(candidate, Readable.from([frame(image)]), registry, () => { starts++; })).rejects.toBeInstanceOf(RenderTimeout);
+    expect(starts).toBe(1);
+  }, 20_000);
+
+  it("answers 504 and deletes the sandbox when the deadline expires", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "render-deadline-"));
+    const shim = launcher(true), server = createRenderServer({ spawnChild: shim.child, onRemovalFailure: () => { throw new Error("sandbox removal failed"); } });
+    try {
+      const port = await listen(server), store = new Store(directory), image = png(); await store.put(image, "image/png");
+      const client = new RenderWorkerClient(store, { serviceUrl: `http://127.0.0.1:${port}`, getAuthToken: async () => "loopback" });
+      await expect(client.render(job(image, { deadlineMs: 300 }))).rejects.toThrow("504");
+      expect(shim.events).toContain("delete-complete");
+    } finally { await close(server); await rm(directory, { recursive: true, force: true }); }
+  }, 20_000);
+
+  it("refuses an output whose frame bytes differ from its claimed digest", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "render-response-"));
+    const server = createServer();
+    server.on("stream", (stream, headers) => {
+      if (!isRenderHttp2Stream(stream)) throw new Error("not a server stream");
+      const header = String(headers["x-backlot-render"]), request = JSON.parse(Buffer.from(header, "base64url").toString()) as StudioRenderJob;
+      stream.resume();
+      stream.once("end", () => {
+        stream.respond({ ":status": 200, "content-type": "application/octet-stream", "x-backlot-render-request-digest": `sha256:${createHash("sha256").update(header).digest("hex")}` }, { waitForTrailers: true });
+        const expected = Buffer.from("expected");
+        const command = registry.commandsById[request.command]!;
+        const argv = command.argv.map(part => {
+          if (typeof part === "string") return part;
+          const kind = command.params[part.param]!.kind;
+          const value = String(request.params[part.param]);
+          return kind === "input" || kind === "output" ? join(tmpdir(), value) : value;
+        });
+        writeRenderOutcome({ schemaVersion: 1, jobId: request.jobId, status: "ok", reason: null, outputs: [{ name: "result.mp4", digest: digest(expected), bytes: expected.length, mediaType: "video/mp4" }], values: {}, tool: { id: "ffmpeg", version: registry.byId.ffmpeg!.version }, argv, wallMs: 1 }, stream);
+        stream.write(frame(Buffer.from("tampered"), digest(expected)));
+        stream.once("wantTrailers", () => stream.sendTrailers({ "x-backlot-status": "ok" }));
+        stream.end();
+      });
+    });
+    try {
+      const port = await listen(server), store = new Store(directory), image = png(); await store.put(image, "image/png");
+      const client = new RenderWorkerClient(store, { serviceUrl: `http://127.0.0.1:${port}`, getAuthToken: async () => "loopback" });
+      await expect(client.render(job(image))).rejects.toThrow("digest mismatch");
+    } finally { await close(server); await rm(directory, { recursive: true, force: true }); }
+  });
+});

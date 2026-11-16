@@ -312,6 +312,46 @@
       },
       "does": "Makes a timed picture from a still.",
       "timeoutMs": 600000
+    },
+    {
+      "tool": "ffmpeg",
+      "id": "version",
+      "argv": ["ffmpeg", "-version"],
+      "params": {},
+      "does": "Reads the installed ffmpeg version.",
+      "timeoutMs": 30000
+    },
+    {
+      "tool": "ffprobe",
+      "id": "version",
+      "argv": ["ffprobe", "-version"],
+      "params": {},
+      "does": "Reads the installed ffprobe version.",
+      "timeoutMs": 30000
+    },
+    {
+      "tool": "blender",
+      "id": "version",
+      "argv": ["blender", "--background", "--factory-startup", "--disable-autoexec", "-noaudio", "--version"],
+      "params": {},
+      "does": "Reads the installed Blender version.",
+      "timeoutMs": 30000
+    },
+    {
+      "tool": "imagemagick",
+      "id": "version",
+      "argv": ["magick", "-version"],
+      "params": {},
+      "does": "Reads the installed ImageMagick version.",
+      "timeoutMs": 30000
+    },
+    {
+      "tool": "potrace",
+      "id": "version",
+      "argv": ["potrace", "--version"],
+      "params": {},
+      "does": "Reads the installed potrace version.",
+      "timeoutMs": 30000
     }
   ]
 }
