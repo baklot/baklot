@@ -58,6 +58,11 @@ function decodedAudio(path: string): Float32Array {
  for (let index = 0; index < samples.length; index++) samples[index] = raw.readFloatLE(index * 4);
  return samples;
 }
+function audioPeak(samples: Float32Array, start: number, end: number): number {
+ let peak = 0;
+ for (let index = start; index < Math.min(end, samples.length); index++) peak = Math.max(peak, Math.abs(samples[index]!));
+ return peak;
+}
 function audioAlignment(source: Float32Array, copy: Float32Array, sourceStart: number, copyStart: number, count: number): { lag: number; correlation: number } {
  let bestLag = 0, best = -1;
  for (let lag = -96; lag <= 96; lag++) {
@@ -169,7 +174,7 @@ describe("review media decoder", () => {
     "-f", "lavfi", "-i", "aevalsrc='0.15*sin(2*PI*(300*t+40*t*t))+if(eq(n\\,144000)\\,0.8\\,0)':s=48000:d=6",
     "-c:v", "libx264", "-crf", "0", "-bf", "0", "-c:a", "pcm_s16le", "-shortest", "-f", "mov", source]);
    const beforeCopy = join(dir, "before-copy.mp4"), beforeWindow = join(dir, "before-window.mp4");
-   const beforeCopyArgs = reviewPictureArgs(source, beforeCopy, 30);
+   const beforeCopyArgs = reviewPictureArgs(source, beforeCopy, 30, 180);
    beforeCopyArgs[beforeCopyArgs.indexOf("-af") + 1] = "aresample=async=1:first_pts=0";
    command("ffmpeg", beforeCopyArgs);
    const beforeWindowArgs = reviewWindowArgs(beforeCopy, beforeWindow, 30, { start: 60, duration: 90 });
@@ -198,8 +203,8 @@ describe("review media decoder", () => {
     expect(Math.abs(alignment.lag)).toBeLessThanOrEqual(4);
     expect(alignment.correlation).toBeGreaterThan(0.8);
    }
-   for (let start = 1024; start + 1000 < windowAudio.length && start + 96000 < originalAudio.length; start += 12000) {
-    const count = Math.min(12000, windowAudio.length - start, originalAudio.length - start - 96000);
+   for (let start = 1024; start + 1000 < windowAudio.length && start < 144000 && start + 96000 < originalAudio.length; start += 12000) {
+    const count = Math.min(12000, 144000 - start, windowAudio.length - start, originalAudio.length - start - 96000);
     const alignment = audioAlignment(originalAudio, windowAudio, start + 96000, start, count);
     windowMaxLag = Math.max(windowMaxLag, Math.abs(alignment.lag));
     lowestCorrelation = Math.min(lowestCorrelation, alignment.correlation);
@@ -216,6 +221,71 @@ describe("review media decoder", () => {
     expect(difference).toBeLessThanOrEqual(1024 / 48000 + 0.000001);
    }
    console.log(`REVIEW_ALIGNMENT max_copy_lag_samples=${copyMaxLag} max_window_lag_samples=${windowMaxLag} min_correlation=${lowestCorrelation.toFixed(3)} duration_differences_ms=${durationDifferences.map(value => (value * 1000).toFixed(3)).join(",")}`);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+ }, 180_000);
+
+ it("excludes sound beyond picture and window ends and bounds priming at both ends", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "review-boundary-test-"));
+  try {
+   const source = join(dir, "boundaries.mov");
+   command("ffmpeg", ["-nostdin", "-y", "-v", "error", "-f", "lavfi", "-i", "color=black:s=320x180:r=30:d=6",
+    "-f", "lavfi", "-i",
+    "aevalsrc='if(lt(n\\,24000)\\,0.5*sin(2*PI*440*t)\\,0)+if(between(n\\,96000\\,119999)\\,0.5*sin(2*PI*550*t)\\,0)+if(between(n\\,192000\\,215999)\\,0.7*cos(2*PI*1200*t)\\,0)+if(gte(n\\,288000)\\,0.7*cos(2*PI*2000*t)\\,0)':s=48000:d=6.5",
+    "-c:v", "libx264", "-bf", "0", "-pix_fmt", "yuv420p", "-c:a", "pcm_s16le", "-f", "mov", source]);
+   const store = new FileSystemArtifactStore(dir), input = await store.put(source, "video/mp4");
+   const client = new IsolatedMediaClient(store, { localRunner: localInspectionRunner() });
+   const result = await client.reviewMedia({ sourceDigest: input.digest, programMediaType: "video/mp4", rate: 30, windows: [{ start: 60, duration: 60 }] }, store);
+   const copy = await store.get(result.copy.digest as ArtifactDigest), window = await store.get(result.windows[0]!.digest as ArtifactDigest);
+   if (!copy || !window) throw new Error("Review outputs missing");
+   const sourceSamples = decodedAudio(source), copySamples = decodedAudio(copy.path), windowSamples = decodedAudio(window.path);
+   const copyPictureSamples = 6 * 48000, windowPictureSamples = 2 * 48000;
+   expect(audioPeak(sourceSamples, 0, 1024)).toBeGreaterThan(0.4);
+   expect(audioPeak(sourceSamples, 96000, 97024)).toBeGreaterThan(0.4);
+   expect(Math.abs(sourceSamples[192000]!)).toBeGreaterThan(0.5);
+   expect(Math.abs(sourceSamples[288000]!)).toBeGreaterThan(0.5);
+   expect(audioPeak(sourceSamples, 192000, 192000 + 1024)).toBeGreaterThan(0.5);
+   expect(audioPeak(sourceSamples, 288000, 288000 + 1024)).toBeGreaterThan(0.5);
+   expect(audioPeak(copySamples, 192000, 192000 + 1024)).toBeGreaterThan(0.4);
+   const unboundedPath = join(dir, "unbounded-window.mp4");
+   const unboundedArgs = reviewWindowArgs(copy.path, unboundedPath, 30, { start: 60, duration: 60 });
+   const audioFilterIndex = unboundedArgs.indexOf("-af") + 1;
+   const boundedFilter = unboundedArgs[audioFilterIndex]!;
+   unboundedArgs[audioFilterIndex] = boundedFilter.replace(/atrim=end_sample=\d+,/, "");
+   expect(unboundedArgs[audioFilterIndex]).not.toBe(boundedFilter);
+   command("ffmpeg", unboundedArgs);
+   const unboundedSamples = decodedAudio(unboundedPath);
+   const unboundedTail = audioPeak(unboundedSamples, windowPictureSamples - 1024, unboundedSamples.length);
+   const unboundedAfterPicture = audioPeak(unboundedSamples, windowPictureSamples, unboundedSamples.length);
+   const markerPeak = audioPeak(sourceSamples, 192000, 193024);
+   const peaks = {
+    copyStart: audioPeak(copySamples, 0, 1024),
+    windowStart: audioPeak(windowSamples, 0, 1024),
+    copyBeforeWindowEnd: audioPeak(copySamples, 192000 - 1024, 192000),
+    copyAfterPicture: audioPeak(copySamples, copyPictureSamples, copySamples.length),
+    windowInPictureEnd: audioPeak(windowSamples, windowPictureSamples - 1024, windowPictureSamples),
+    windowAfterPicture: audioPeak(windowSamples, windowPictureSamples, windowSamples.length),
+   };
+   const extraSamples = { copy: copySamples.length - copyPictureSamples, window: windowSamples.length - windowPictureSamples };
+   console.log(`REVIEW_BOUNDARY_PEAKS ffmpeg=${result.tool.version} peaks=${JSON.stringify(peaks)} marker=${markerPeak} unbounded_tail=${unboundedTail} unbounded_after=${unboundedAfterPicture} extra_samples=${JSON.stringify(extraSamples)}`);
+   const declaredOverhangMs: number[] = [];
+   for (const path of [copy.path, window.path]) {
+    const info = JSON.parse(command("ffprobe", ["-v", "error", "-show_entries", "stream=codec_type,duration", "-of", "json", path]).toString("utf8"));
+    const videoDuration = Number(info.streams.find((stream: { codec_type: string }) => stream.codec_type === "video").duration);
+    const audioDuration = Number(info.streams.find((stream: { codec_type: string }) => stream.codec_type === "audio").duration);
+    declaredOverhangMs.push((audioDuration - videoDuration) * 1000);
+    expect(audioDuration).toBe(videoDuration);
+   }
+   console.log(`REVIEW_BOUNDARY_DECLARED_OVERHANG_MS ${declaredOverhangMs.map(value => value.toFixed(3)).join(",")}`);
+   expect(peaks.copyStart).toBeLessThan(0.1);
+   expect(peaks.windowStart).toBeLessThan(0.1);
+   expect(peaks.copyAfterPicture).toBe(0);
+   // 0.01 FS is the margin over the copy's peak; 10% of the marker is about twice the measured after-end residue.
+   expect(peaks.windowInPictureEnd).toBeLessThanOrEqual(peaks.copyBeforeWindowEnd + 0.01);
+   expect(peaks.windowAfterPicture).toBeLessThan(markerPeak * 0.1);
+   expect(unboundedTail).toBeGreaterThan(0.4);
+   expect(unboundedAfterPicture).toBeGreaterThan(markerPeak * 0.1);
+   expect(extraSamples.copy).toBeLessThanOrEqual(1024);
+   expect(extraSamples.window).toBeLessThanOrEqual(1024);
   } finally { await rm(dir, { recursive: true, force: true }); }
  }, 180_000);
 

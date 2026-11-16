@@ -19,23 +19,30 @@ export function reviewKeyframeInterval(rate: number): number {
  return Math.max(1, Math.round(rate / 2));
 }
 
-// The review copy and each window replace their first 1,024 sound samples
-// (21.33 ms at 48 kHz) with AAC priming silence, then preserve alignment with
-// the picture. The tail is padded by the same duration.
-function pictureEncodingOptions(rate: number): string[] {
+// Each picture copy or window drops its first 1,024 sound samples (21.33 ms
+// at 48 kHz). AAC priming may decode to nonzero residue, not silence. In the
+// FFmpeg 8.1.2 boundary fixture, the first 1,024 samples peaked at 0.053695 FS
+// for the copy and 0.087489 FS for the window. A 0.7 FS tone began at the
+// first sample after the window; its last 1,024 in-picture samples peaked at
+// 0.038121 FS; the 256 decoded samples past the declared end peaked at 0.036179 FS.
+// These are fixture measurements, not limits. The later source samples remain
+// aligned; input is bounded to the picture interval before trimming and padded
+// when short. The declared sound and picture durations matched in the fixture.
+function pictureEncodingOptions(rate: number, frames: number): string[] {
  const keyframeInterval = String(reviewKeyframeInterval(rate));
+ const audioSamples = Math.round(frames * 48000 / rate);
  return [
   "-vf", `fps=${rate},scale=w='min(1280,iw)':h=-2:flags=bicubic,format=yuv420p`,
   "-fps_mode", "cfr", "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-profile:v", "high",
   "-g", keyframeInterval, "-keyint_min", keyframeInterval, "-sc_threshold", "0", "-bf", "0", "-x264-params", "open-gop=0",
-  "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2", "-af", "aresample=async=1:first_pts=0,atrim=start_sample=1024,asetpts=PTS-STARTPTS,apad=pad_dur=0.021333333",
+  "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2", "-af", `aresample=async=1:first_pts=0,atrim=end_sample=${audioSamples},atrim=start_sample=1024,asetpts=PTS-STARTPTS,apad=whole_len=${Math.max(0, audioSamples - 1024)}`,
   "-avoid_negative_ts", "disabled", "-movflags", "+faststart", "-use_editlist", "0",
  ];
 }
 
-export function reviewPictureArgs(source: string, output: string, rate: number): string[] {
+export function reviewPictureArgs(source: string, output: string, rate: number, frames: number): string[] {
  return ["-nostdin", "-y", "-v", "error", "-xerror", ...reviewInputOptions("video/mp4"), "-i", source,
-  "-map", "0:v:0", "-map", "0:a:0?", ...pictureEncodingOptions(rate), "-f", "mp4", output];
+  "-map", "0:v:0", "-map", "0:a:0?", ...pictureEncodingOptions(rate, frames), "-f", "mp4", output];
 }
 
 export function reviewAudioArgs(source: string, output: string, mediaType: ReviewProgramMediaType): string[] {
@@ -48,5 +55,5 @@ export function reviewWindowArgs(source: string, output: string, rate: number, w
  return ["-nostdin", "-y", "-v", "error", "-xerror", "-ss", (window.start / rate).toFixed(6),
   ...reviewInputOptions("video/mp4"), "-i", source, "-t", (window.duration / rate).toFixed(6),
   "-map", "0:v:0", "-map", "0:a:0?", "-frames:v", String(window.duration),
-  ...pictureEncodingOptions(rate), "-f", "mp4", output];
+  ...pictureEncodingOptions(rate, window.duration), "-f", "mp4", output];
 }

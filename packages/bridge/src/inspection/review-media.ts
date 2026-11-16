@@ -250,7 +250,7 @@ export async function runReviewMedia(path: string, request: ReviewMediaRequest, 
    return file;
   }
   const dir = dirname(path), copyPath = join(dir, picture ? "review-copy.mp4" : "review-copy.m4a");
-  const copyFile = await encodeBounded(picture ? reviewPictureArgs(path, copyPath, rate) : reviewAudioArgs(path, copyPath, mediaType), copyPath);
+  const copyFile = await encodeBounded(picture ? reviewPictureArgs(path, copyPath, rate, frames) : reviewAudioArgs(path, copyPath, mediaType), copyPath);
   const checked = picture ? await checkPicture(copyPath, frames, rate) : null;
   if (!picture) {
    const audioCopy = await probe(copyPath, "audio/mp4");
