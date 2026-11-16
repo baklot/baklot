@@ -309,7 +309,7 @@ describe("studio media route", () => {
       const player = { stageId: "screening" as const, title: "Review", focus: "review" as const, emphasize: [],
         shotDetails: false, range: null, current: 1, timelines: [{ version: 1, label: "One", otio: timeline, media: {} }],
         pins: [], state: "missing" as const, line: "", records: [] };
-      w.showMade("screening", { kind: "player", madeBy: MADE_BY, player });
+      w.showMade("screening", { kind: "player", madeBy: MADE_BY, player, blocks: [] });
       const scoped = await readScopedStudioStageView(w.rt, member.access, "screening", OPTIONS);
       expect(scoped.made.kind).toBe("nothing");
       await withServer(w.deps, [studioMediaRoutes(w.rt)], async (port) => {
@@ -381,8 +381,8 @@ describe("studio media route", () => {
       .toEqual([sketch.digest, mark.digest, boardRef.digest].sort());
     expect([...studioViewMediaDigests({ made: { kind: "board", madeBy: MADE_BY, board } })]).toEqual([boardRef.digest]);
     const player: StudioStageMade = { kind: "player", madeBy: MADE_BY, player: { current: 1, focus: "review", range: null,
-      timelines: [{ version: 1, label: "One", otio: timeline, media: { video } }] } };
-    expect([...studioViewMediaDigests({ made: player })].sort()).toEqual([timeline.digest, video.digest].sort());
+      timelines: [{ version: 1, label: "One", otio: timeline, media: { video } }] }, blocks: [{ type: "sketch", shotId: "one", media: sketch, caption: "" }] };
+    expect([...studioViewMediaDigests({ made: player })].sort()).toEqual([timeline.digest, video.digest, sketch.digest].sort());
     expect(studioViewMediaDigests({ made: { kind: "nothing", text: "" } }).size).toBe(0);
   });
 });

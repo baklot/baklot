@@ -294,7 +294,7 @@ describe("review routes", () => {
         Object.defineProperty(STUDIO_STAGE_MODULES.brief, "made", {
           configurable: true, value: async () => ({
             kind: "player", madeBy: { maker: { kind: "system", label: "Studio" }, at: new Date(NOW).toISOString() },
-            player: { current: 2, focus: "review", range: null, timelines: [] },
+            player: { current: 2, focus: "review", range: null, timelines: [] }, blocks: [],
           }),
         });
         const playerView = await readStudioStageView(rt, w.address, PERSON, "brief", options);

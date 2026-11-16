@@ -394,7 +394,7 @@ function memberPlayer(made: Extract<StudioStageMade, { kind: "player" }>, input:
     shotDetails: player.shotDetails, range: player.range, current: player.current, timelines, pins,
     state: player.state, line: player.line, records: [...player.records],
   };
-  return { kind: "player", madeBy, player: rebuilt };
+  return { kind: "player", madeBy, player: rebuilt, blocks: [] };
 }
 
 function memberMade(made: StudioStageMade, input: StudioMemberProjectionInput, visible: ReadonlySet<StageId>): StudioStageMade {

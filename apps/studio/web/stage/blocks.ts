@@ -1,5 +1,6 @@
 import type { StudioBlock } from "../api.ts";
 import { h } from "../dom.ts";
+import { linkedLine } from "./head.ts";
 
 /** One row of a record: what it is on the left, the fact on the right (the mock's `.rule`). */
 export function ruleRow(label: string, value: Node | string): HTMLElement {
@@ -41,7 +42,7 @@ export function genericBlock(block: StudioBlock): HTMLElement | null {
     case "rows":
       return h("div", { class: "rules" }, block.rows.map(([label, value]) => ruleRow(label, value)));
     case "read":
-      return h("p", { class: "read" }, block.text);
+      return h("p", { class: "read" }, linkedLine(block.text, block.links ?? []));
     case "heading":
       return h("h3", { class: "made-heading" }, block.text);
     case "list":

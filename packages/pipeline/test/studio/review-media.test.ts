@@ -207,6 +207,7 @@ describe("studio review media engine", () => {
     const w = await world();
     const current = w.source, earlier = { ...current, version: 1, label: "Version 1" };
     const none = await studioPlayerMade(w.rt, ADDRESS, { stageId: "animatic", madeBy: MADE_BY, title: "The cut", focus: "review", versions: [1, 2] });
+    expect(none.blocks).toEqual([]);
     expect(none.player.state).toBe("missing");
     expect(none.player.line).toBe("Preparing this for review.");
     const [v1, v2, replay] = await Promise.all([

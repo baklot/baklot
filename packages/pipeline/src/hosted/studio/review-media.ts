@@ -423,7 +423,7 @@ export function studioViewingDigests(read: StudioReviewMediaRead): readonly stri
   return [...new Set([outputs.timeline.digest, ...outputs.proxies.map((proxy) => proxy.digest), ...outputs.windows.map((window) => window.digest)])].sort();
 }
 
-export async function studioPlayerMade(rt: StudioReviewRuntime, address: StudioAddress, input: StudioPlayerMadeInput): Promise<{ readonly kind: "player"; readonly madeBy: StudioMadeBy; readonly player: StudioPlayerSource }> {
+export async function studioPlayerMade(rt: StudioReviewRuntime, address: StudioAddress, input: StudioPlayerMadeInput): Promise<{ readonly kind: "player"; readonly madeBy: StudioMadeBy; readonly player: StudioPlayerSource; readonly blocks: readonly [] }> {
   if (input.versions.length < 1 || input.versions.length > 5 || new Set(input.versions).size !== input.versions.length) throw new StudioReviewMediaRefused("invalid_source", "A player needs one to five distinct versions");
   const reads = await Promise.all(input.versions.map((version) => studioReviewMediaFor(rt.db, address, input.stageId, version)));
   const timelines: StudioPlayerTimeline[] = [];
@@ -443,7 +443,7 @@ export async function studioPlayerMade(rt: StudioReviewRuntime, address: StudioA
   const currentRead = reads[reads.length - 1];
   const state: StudioPlayerSource["state"] = currentRead === null || currentRead === undefined ? "missing" : currentRead.state.state === "finished" ? "ready" : currentRead.state.state === "failed" ? "failed" : "preparing";
   const line = state === "ready" ? "" : state === "failed" && currentRead?.state.failure ? `The review copy could not be made. ${ERROR_LINES[currentRead.state.failure.code]}` : "Preparing this for review.";
-  return { kind: "player", madeBy: input.madeBy, player: { stageId: input.stageId, title: input.title, focus: input.focus, emphasize: input.emphasize ?? [], shotDetails: input.shotDetails ?? false, range: input.range ?? null, current, timelines, pins: (input.pins ?? []).filter((note) => note.anchor?.kind === "timeline"), state, line, records } };
+  return { kind: "player", madeBy: input.madeBy, player: { stageId: input.stageId, title: input.title, focus: input.focus, emphasize: input.emphasize ?? [], shotDetails: input.shotDetails ?? false, range: input.range ?? null, current, timelines, pins: (input.pins ?? []).filter((note) => note.anchor?.kind === "timeline"), state, line, records }, blocks: [] };
 }
 
 /** Only media actually present in this viewer's stage projection may be served. */
@@ -455,7 +455,7 @@ export function studioViewMediaDigests(view: Pick<StudioStageView, "made">): Rea
   if (made.kind === "player") {
     for (const timeline of made.player.timelines) { add(timeline.otio); for (const ref of Object.values(timeline.media)) add(ref); }
   } else if (made.kind === "board") board(made.board.cards);
-  else if (made.kind === "document" || made.kind === "table" || made.kind === "checks") {
+  if (made.kind === "player" || made.kind === "document" || made.kind === "table" || made.kind === "checks") {
     for (const block of made.blocks) {
       switch (block.type) {
         case "sketch":
