@@ -441,6 +441,32 @@ describe("provider selection", () => {
     }
   });
 
+  it("lets deterministic decide a tie before the bytewise fallback", () => {
+    const result = selectionOf(selectProvider(input({
+      catalog: catalog([
+        sameIdentityEntry(ALPHA),
+        sameIdentityEntry(BETA, { deterministic: measured(true) }),
+      ]),
+      quotes: [quote(ALPHA, 50), quote(BETA, 50)],
+    })));
+    expect(result.chosen.provider).toBe("beta");
+    expect(result.considered.map((row) => row.tieBrokenBy)).toEqual(["deterministic", "deterministic"]);
+  });
+
+  it("lets each capability decide a tie on its own", () => {
+    for (const capability of CAPABILITY_TIE_ORDER) {
+      const result = selectionOf(selectProvider(input({
+        catalog: catalog([
+          sameIdentityEntry(ALPHA),
+          sameIdentityEntry(BETA, { [capability]: measured(true) }),
+        ]),
+        quotes: [quote(ALPHA, 50), quote(BETA, 50)],
+      })));
+      expect(result.chosen.provider).toBe("beta");
+      expect(result.considered.map((row) => row.tieBrokenBy)).toEqual([capability, capability]);
+    }
+  });
+
   it("never lets a more capable offer outrank a cheaper quote", () => {
     const entries = [
       sameIdentityEntry(ALPHA, { startFrame: measured(true), endFrame: measured(true) }),

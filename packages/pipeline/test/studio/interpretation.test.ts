@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { validateRoutingRecord } from "../../../core/src/routing-record.ts";
 import { lookupTextModelFacts, type TextProvider } from "../../../providers/src/text-model-facts.ts";
 import { literalReplaceAnswer, type ScenarioAnswer } from "../../../providers/test/wire-fakes/text-scenarios.ts";
 import { hostedOperationPath, type ProviderOperation } from "../../src/hosted/operation-state.ts";
@@ -89,6 +90,20 @@ describe("change interpretation (IN3)", () => {
     const op = await operationOf(db, result.operationIds[0]!);
     expect(op.model).toBe(MODELS.openaiDear.model);
     expect(log.counts.map((count) => count.model)).toEqual([MODELS.openaiDear.model]);
+  });
+
+  test("an identity pin is refused until the pinned judge widens routing and adds the interpretation case", () => {
+    const record = {
+      schemaVersion: 1,
+      scope: { kind: "class", operationClass: "change-interpretation" },
+      rules: { mode: "pinned", permitted: ALL_MODELS, fallback: false, estimates: false },
+    };
+    const identity = validateRoutingRecord({ ...record, rules: { ...record.rules, pin: { identity: "shared-model" } } });
+    expect(identity.valid).toBe(false);
+    if (identity.valid) throw new Error("expected the routing record to refuse an identity pin");
+    expect(identity.failures.map((failure) => failure.field)).toContain("rules.pin.provider");
+    expect(identity.failures.map((failure) => failure.field)).toContain("rules.pin.model");
+    expect(validateRoutingRecord({ ...record, rules: { ...record.rules, pin: MODELS.openaiDear } }).valid).toBe(true);
   });
 
   test("each holds with nothing reserved and no paid request: no key, no cap, no routing record, no quote, a budget too small, a breached budget", async () => {
