@@ -411,6 +411,8 @@ describe("the take: admitted only under a current approval, from the approved st
     const still = await enqueueStudioGeneration(w.db, ADDRESS, { shotId: "SH02", artifact: "shot-still" }, { release: w.seeded.release, clock });
     await executeStudioGeneration(w.db, ADDRESS, await claim(w.db, still.actionId, still.production.revision), w.runtime);
     await judgeStill(w.db, w.seeded.release, "SH02", { decision: "approve" });
+    const approvedStill = await readStudioArtifact(w.db, { ...ADDRESS, artifactId: "shot-still/SH02/1" });
+    if (approvedStill === null) throw new Error("the approved still is missing");
     const take = await enqueueStudioGeneration(w.db, ADDRESS, { shotId: "SH02", artifact: "take" }, { release: w.seeded.release, clock });
     const path = hostedActionPath(ACCOUNT, take.actionId);
     await w.db.transaction(async (tx) => {
@@ -421,7 +423,7 @@ describe("the take: admitted only under a current approval, from the approved st
     });
     const finished = await executeStudioGeneration(w.db, ADDRESS, await claim(w.db, take.actionId, take.production.revision), w.runtime);
     expect(finished.outcome.outcome).toBe("result");
-    expect(w.transport.sent.at(-1)?.startFrame).toEqual({ artifactId: "shot-still/SH02/1", digest: take.payload.startFrame!.digest });
+    expect(w.transport.sent.at(-1)?.startFrame).toEqual({ artifactId: "shot-still/SH02/1", digest: approvedStill.pointer.digest });
   });
 });
 

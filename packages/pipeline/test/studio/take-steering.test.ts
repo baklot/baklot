@@ -112,4 +112,24 @@ describe("take steering", () => {
   test("a failed check without its measured wording is refused instead of inventing a repair", () => {
     expect(() => studioRepairSteering([{ ...sizeCheck, measured: { ...sizeCheck.measured!, values: { w: 1024 } } }])).toThrow("no repair wording");
   });
+
+  test("every mapped reason requires a measurement before it can steer a repair", () => {
+    const cases: readonly { readonly reason: string; readonly values: Readonly<Record<string, string | number>> }[] = [
+      { reason: "does_not_decode", values: {} }, { reason: "wrong_shape", values: {} }, { reason: "blank", values: {} },
+      { reason: "text_present", values: {} }, { reason: "abrupt_end", values: {} }, { reason: "overlap", values: {} },
+      { reason: "digest_mismatch", values: {} }, { reason: "handle_deficit", values: {} }, { reason: "off_cue", values: {} },
+      { reason: "wrong_size", values: { w: 1024, h: 576, W: 1920, H: 1080 } },
+      { reason: "wrong_rate", values: { f: 24, F: 30 } }, { reason: "too_few_frames", values: { n: 24, N: 48 } },
+      { reason: "words_missing", values: { words: "one word" } },
+      { reason: "too_loud", values: { x: -10, t: -16 } }, { reason: "too_quiet", values: { x: -20, t: -16 } },
+    ];
+    for (const { reason, values } of cases) {
+      const measured = { ...sizeCheck.measured!, values };
+      const check: StudioInstrumentCheck = { instrument: "still-decode-dimensions", check: "decodes", result: "fail", reasons: [reason], measured };
+      expect(studioRepairSteering([check])).toHaveLength(1);
+      const { measured: _measured, ...unmeasured } = check;
+      expect(() => studioRepairSteering([unmeasured])).toThrow("no repair wording");
+      expect(() => studioRepairSteering([{ ...unmeasured, measured: null } as unknown as StudioInstrumentCheck])).toThrow("no repair wording");
+    }
+  });
 });

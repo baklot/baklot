@@ -247,6 +247,11 @@ function payloadOf(action: Action | null, productionId: string): StudioGenerateA
  return payload;
 }
 
+/** Bridge work is owned by the transitions lane and cannot be rendered or admitted here. */
+function assertExecutablePayload(payload: StudioGenerateActionPayload): void {
+ if (payload.endFrame != null) refuse("a bridge take is unavailable until its continuity check is armed", ["unarmed"]);
+}
+
 /**
  * Enqueues one still or take of a shot. Refuses, writing nothing, when the controller head is behind the plan pointer, an
  * action is outstanding, intent has not passed, the unit is not in the run, the shot's still gate has passed (a still), a
@@ -387,6 +392,7 @@ function repositoryOf(db: StateDatabase, address: StudioAddress, runtime: Studio
 export async function beginStudioGeneration(db: StateDatabase, address: StudioAddress, claim: StudioGenerationClaim, runtime: StudioGenerationRuntime): Promise<StudioBegun> {
  const { accountId, productionId } = address;
  const payload = payloadOf(await db.get<Action>(hostedActionPath(accountId, claim.lease.actionId)), productionId);
+ assertExecutablePayload(payload);
  if (payload.mode !== "generation" || payload.operationClass === null) refuse("a transform makes no operation", [payload.logicalStepId]);
  await db.transaction(async (tx) => {
   const index = hostedActionOperationIndexPath(accountId, claim.lease.actionId);
@@ -966,6 +972,7 @@ async function executeTransform(db: StateDatabase, address: StudioAddress, claim
 export async function executeStudioGeneration(db: StateDatabase, address: StudioAddress, claim: StudioGenerationClaim, runtime: StudioGenerationRuntime): Promise<StudioGenerationFinished> {
  const clock = runtime.clock ?? Date.now;
  const payload = payloadOf(await db.get<Action>(hostedActionPath(address.accountId, claim.lease.actionId)), address.productionId);
+ assertExecutablePayload(payload);
  const context = await loadStudioGenerationContext(db, address, runtime.release);
  if (context.production.revision !== claim.expectedRevision) throw new StateConflict("production revision moved since the claim");
  if (payload.mode === "transform") return executeTransform(db, address, claim, runtime, context, payload);

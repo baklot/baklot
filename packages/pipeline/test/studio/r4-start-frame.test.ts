@@ -11,11 +11,11 @@ import { emptyActionOperationIndex, hostedActionOperationIndexPath, OperationRep
 import { hostedActionPath, ProductionRepository, type Action, type Json } from "../../src/hosted/production-state.ts";
 import { loadProviderCatalog } from "../../src/hosted/provider-catalog.ts";
 import { readStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
-import { createStudioOperationAuthority, prepareStudioAdmission, studioGenerationRequest, type PreparedStudioAdmission, type StudioAdmissionContext } from "../../src/hosted/studio/admission.ts";
+import { createStudioOperationAuthority, prepareStudioAdmission, studioGenerationRequest, studioStepInputs, type PreparedStudioAdmission, type StudioAdmissionContext } from "../../src/hosted/studio/admission.ts";
 import { loadStudioBindingState } from "../../src/hosted/studio/controller.ts";
 import { loadStudioRun, readStudioHead } from "../../src/hosted/studio/controller-core.ts";
-import { shotUnit, studioArtifactIndexPath, studioArtifactPointerPath, studioGenerationInputDigest, studioReviewHeadPath, type StudioArtifactSnapshot, type StudioBindingState, type StudioGenerateActionPayload, type StudioMediaTransport, type StudioQuoteSource, type StudioStillRenderer } from "../../src/hosted/studio/contract.ts";
-import { enqueueStudioGeneration, executeStudioGeneration } from "../../src/hosted/studio/generation.ts";
+import { shotUnit, studioArtifactIndexPath, studioArtifactPointerPath, studioDigest, studioReviewHeadPath, type StudioArtifactSnapshot, type StudioBindingState, type StudioGenerateActionPayload, type StudioMediaTransport, type StudioQuoteSource, type StudioStillRenderer } from "../../src/hosted/studio/contract.ts";
+import { beginStudioGeneration, enqueueStudioGeneration, executeStudioGeneration, loadStudioGenerationContext } from "../../src/hosted/studio/generation.ts";
 import { studioArtifactInputDigest } from "../../src/hosted/studio/graph.ts";
 import { STUDIO_ARTIFACT_INDEX_FORMAT, STUDIO_GENERATE_ACTION_FORMAT, STUDIO_GENERATE_ACTION_KIND } from "../../src/hosted/studio/kind.ts";
 import { enqueueStudioMediaJob } from "../../src/hosted/studio/media-jobs.ts";
@@ -101,25 +101,44 @@ describe("approved still guards", () => {
     expect(validateShotContract({ ...shotContract, requirements: { capabilities: [], startFrame: "none" } }).valid).toBe(false);
   });
 
-  test("a hand-built request needs this shot's approved still, even when the plan says no frame", async () => {
+  test("a hand-built request carries the approved still and refuses a missing one", async () => {
     const r = await rig();
     const model = { provider: "kie", model: "kling-3.0/video" };
     const request = { state: r.state, shotId: SHOT, operationClass: "shot-video" as const, model, steering: [] };
     expect(() => studioGenerationRequest({ ...request, startFrame: null })).toThrow("requires its approved still");
-    expect(() => studioGenerationRequest({ ...request, startFrame: { ...frame, digest: OTHER_DIGEST } })).toThrow("requires its approved still");
-    expect(() => studioGenerationRequest({ ...request, startFrame: { ...frame, artifactId: "shot-still/SH03/1" } })).toThrow("requires its approved still");
-    expect(() => studioGenerationRequest({ ...request, startFrame: { ...frame, revision: 2 } })).toThrow("requires its approved still");
     expect(studioGenerationRequest({ ...request, startFrame: frame }).startFrame).toEqual(frame);
+  });
+
+  for (const variant of [
+    { name: "digest", value: { ...frame, digest: OTHER_DIGEST } },
+    { name: "shot", value: { ...frame, artifactId: "shot-still/SH03/1" } },
+    { name: "revision", value: { ...frame, revision: 2 } },
+  ] as const) {
+    test(`a hand-built request refuses a mismatched still ${variant.name}`, async () => {
+      const r = await rig();
+      expect(() => studioGenerationRequest({ state: r.state, shotId: SHOT, operationClass: "shot-video", model: { provider: "kie", model: "kling-3.0/video" }, steering: [], startFrame: variant.value })).toThrow("requires its approved still");
+      expect(r.counts).toEqual({ preparations: 0, publications: 0, quotes: 0, sends: 0 });
+      expect(await r.reserved()).toBe(0);
+    });
+  }
+
+  test("a generated take refuses a plan that does not require a still", async () => {
+    const r = await rig();
     if (!r.state.plan.ok) throw new Error("no plan");
     const plan = { ...r.state.plan.plan, shots: r.state.plan.plan.shots.map((shot) => shot.id === SHOT ? { ...shot, requirements: { ...shot.requirements, startFrame: "none" as const } } : shot) };
     const changedState: StudioBindingState = { ...r.state, plan: { ok: true, digest: r.state.plan.digest, plan } };
-    expect(() => studioGenerationRequest({ ...request, state: changedState, startFrame: frame })).toThrow("requires its approved still");
-    expect(r.counts).toEqual({ preparations: 0, publications: 0, quotes: 0, sends: 0 });
+    expect(() => studioGenerationRequest({ state: changedState, shotId: SHOT, operationClass: "shot-video", model: { provider: "kie", model: "kling-3.0/video" }, steering: [], startFrame: frame })).toThrow("requires its approved still");
     expect(await r.reserved()).toBe(0);
   });
 
+  test("an approved take carries its explicit steering into the provider request", async () => {
+    const r = await rig();
+    const steering = ["Size: It is 1024 by 576; the plan asks for 1920 by 1080."];
+    expect(studioStepInputs(r.context, { ...r.base, steering }).steering).toEqual(steering);
+  });
+
   for (const path of ["hand request", "missing binding", "replay", "repair", "substitution", "bridge target"] as const) {
-    test(`${path} refuses before preparation, publication, quoting or reservation without its bound approval`, async () => {
+    test(`${path} constructed payload refuses before preparation, publication, quoting or reservation`, async () => {
       const r = await rig();
       const repair = ["Size: It is 1024 by 576; the plan asks for 1920 by 1080."];
       const { startFrame: _startFrame, ...unbound } = r.base;
@@ -127,11 +146,11 @@ describe("approved still guards", () => {
       const payload: StudioGenerateActionPayload = path === "hand request" ? { ...r.base, startFrame: null }
         : path === "missing binding" ? unbound
         : path === "replay" ? legacy
-        : path === "repair" ? { ...r.base, steering: repair, contextDigest: r.base.inputDigest, inputDigest: studioGenerationInputDigest(r.base.inputDigest, repair, null) }
+        : path === "repair" ? { ...r.base, steering: repair, contextDigest: r.base.inputDigest, inputDigest: studioDigest({ contextDigest: r.base.inputDigest, steering: repair, technique: null, endFrame: null }) }
         : path === "substitution" ? { ...r.base, startFrame: { ...frame, artifactId: "shot-still/SH03/1" } }
         : { ...r.base, endFrame: { ...frame, artifactId: "shot-still/SH03/1" } };
       const claim = await r.enqueue(payload);
-      const unavailable = path === "replay" || path === "repair" || path === "substitution" ? { ...r.context, state: { ...r.state, qualified: new Map() } } : r.context;
+      const unavailable = path === "replay" || path === "repair" ? { ...r.context, state: { ...r.state, qualified: new Map() } } : r.context;
       await expect(r.prepare(claim.lease.actionId, unavailable)).rejects.toThrow();
       expect(r.counts).toEqual({ preparations: 0, publications: 0, quotes: 0, sends: 0 });
       expect(await r.reserved()).toBe(0);
@@ -212,6 +231,22 @@ describe("approved still guards", () => {
     });
   }
 
+  test("reservation rechecks the bound still pointer inside the transaction", async () => {
+    const r = await rig();
+    const claim = await r.enqueue(r.base);
+    const prepared = await r.prepare(claim.lease.actionId);
+    const wrapped = interposed(r.db);
+    wrapped.arm(async () => r.db.transaction(async (tx) => {
+      // A stale pointer with an unchanged index isolates the direct pointer fence from the existing index fence.
+      tx.set(studioArtifactPointerPath(ACCOUNT, PRODUCTION, STILL), { schemaVersion: 1, ...frame, revision: 2, digest: OTHER_DIGEST, type: "shot-still" });
+    }));
+    const base = createStudioOperationAuthority({ db: wrapped.db, accountId: ACCOUNT, transport: r.transport, quotes: r.quotes, context: async () => r.context, clock });
+    const authority: OperationAuthority = { ...base, prepare: async () => prepared };
+    const operations = new OperationRepository(wrapped.db, ACCOUNT, { clock, maxClockSkewMs: 0, authority });
+    await expect(operations.beginOperation({ productionId: PRODUCTION, expectedRevision: claim.expectedRevision, lease: claim.lease, logicalStepId: r.base.logicalStepId, inputBindingDigest: prepared.requestDigest })).rejects.toThrow("bound approved still moved");
+    expect(await r.reserved()).toBe(0);
+  });
+
   test("an approval changed after permit issue is checked again before consuming it", async () => {
     const r = await rig();
     const claim = await r.enqueue(r.base);
@@ -232,25 +267,30 @@ describe("approved still guards", () => {
   });
 });
 
-async function mechanicalRig() {
+async function mechanicalRig(shotId: "SH01" | "SH02" = "SH01") {
   const { db, release } = await seedWorld();
   const spend: Spend = (run) => withSpendGrant(grantTestSpend(), run);
   await lockIntent(db, release);
   const runtime = runtimeOf(release, spend);
-  await generate(db, runtime, "SH01", "shot-still");
-  await judgeStillGate(db, runtime, release, "SH01");
-  await reviewStills(db, release, ["SH01"], { SH01: "approve" });
-  const enqueued = await enqueueStudioGeneration(db, ADDRESS, { shotId: "SH01", artifact: "take" }, { release, clock });
+  await generate(db, runtime, shotId, "shot-still");
+  await judgeStillGate(db, runtime, release, shotId);
+  await reviewStills(db, release, [shotId], { [shotId]: "approve" });
+  const still = await readStudioArtifact(db, { ...ADDRESS, artifactId: `shot-still/${shotId}/1` });
+  expect(still).not.toBeNull();
+  if (still === null) throw new Error("the independently read still is missing");
+  const current = await loadStudioGenerationContext(db, ADDRESS, release);
+  expect(current.state.qualified?.get("approved")?.get(shotUnit(shotId).id)).toEqual({ artifactId: still.pointer.artifactId, digest: still.pointer.digest });
+  const approved = { artifactId: still.pointer.artifactId, revision: still.pointer.revision, digest: still.pointer.digest };
+  const enqueued = await enqueueStudioGeneration(db, ADDRESS, { shotId, artifact: "take" }, { release, clock });
   const lease = await claimAction(db, enqueued.actionId, enqueued.production.revision);
-  return { db, release, runtime, enqueued, claim: { lease, expectedRevision: enqueued.production.revision } };
+  return { db, release, runtime, enqueued, approved, claim: { lease, expectedRevision: enqueued.production.revision } };
 }
 
 describe("mechanical takes", () => {
   for (const attestation of ["missing", "different"] as const) {
     test(`a renderer with ${attestation} frame attestation writes no take`, async () => {
       const w = await mechanicalRig();
-      const frame = w.enqueued.payload.startFrame;
-      if (frame == null) throw new Error("the take has no bound frame");
+      const frame = w.approved;
       const observed: Array<ArtifactRef | null> = [];
       const renderer: StudioStillRenderer = {
         render: async ({ startFrame }) => {
@@ -267,13 +307,114 @@ describe("mechanical takes", () => {
 
   test("an attested renderer receives the approved still and the output records its exact reference", async () => {
     const w = await mechanicalRig();
-    const frame = w.enqueued.payload.startFrame;
-    if (frame == null) throw new Error("the take has no bound frame");
-    const result = await executeStudioGeneration(w.db, ADDRESS, w.claim, w.runtime);
+    expect(w.enqueued.payload.startFrame).toBeDefined();
+    expect(w.enqueued.payload.startFrame).toEqual(w.approved);
+    const seen: Array<ArtifactRef | null> = [];
+    const renderer: StudioStillRenderer = { render: async (input) => { seen.push(input.startFrame); return w.runtime.renderer.render(input); } };
+    const result = await executeStudioGeneration(w.db, ADDRESS, w.claim, { ...w.runtime, renderer });
     expect(result.outcome.outcome).toBe("result");
+    expect(seen).toEqual([w.approved]);
     const take = await readStudioArtifact(w.db, { ...ADDRESS, artifactId: "take/SH01/1" });
-    expect(take?.revision.inputs?.find((item) => item.artifactId === "shot-still/SH01/1")).toEqual(frame);
+    expect(take?.revision.inputs?.find((item) => item.artifactId === w.approved.artifactId)).toEqual(w.approved);
   });
+
+  test("a mechanical renderer receives the independently approved still", async () => {
+    const w = await mechanicalRig();
+    const seen: Array<ArtifactRef | null> = [];
+    const renderer: StudioStillRenderer = { render: async (input) => { seen.push(input.startFrame); return w.runtime.renderer.render(input); } };
+    await executeStudioGeneration(w.db, ADDRESS, w.claim, { ...w.runtime, renderer });
+    expect(seen).toEqual([w.approved]);
+  });
+
+  test("a mechanical take records the independently approved still as provenance", async () => {
+    const w = await mechanicalRig();
+    await executeStudioGeneration(w.db, ADDRESS, w.claim, w.runtime);
+    const take = await readStudioArtifact(w.db, { ...ADDRESS, artifactId: "take/SH01/1" });
+    expect(take?.revision.inputs?.find((item) => item.artifactId === w.approved.artifactId)).toEqual(w.approved);
+  });
+
+  test("a hand-built mechanical bridge payload is refused before rendering or publication", async () => {
+    const w = await mechanicalRig();
+    await w.db.transaction(async (tx) => {
+      const path = hostedActionPath(ACCOUNT, w.enqueued.actionId);
+      const action = await tx.get<Action>(path);
+      if (action === null || action.payload === null || typeof action.payload !== "object" || Array.isArray(action.payload)) throw new Error("the action is missing");
+      tx.set(path, { ...action, payload: { ...action.payload, endFrame: { ...w.approved, artifactId: "shot-still/SH02/1" } } });
+    });
+    let renders = 0;
+    const renderer: StudioStillRenderer = {
+      render: async ({ startFrame }) => {
+        renders++;
+        return { bytes: new Uint8Array([1]), mediaType: "image/png", ...(startFrame == null ? {} : { usedStartFrame: startFrame }) };
+      },
+    };
+    await expect(executeStudioGeneration(w.db, ADDRESS, w.claim, { ...w.runtime, renderer })).rejects.toThrow("bridge take is unavailable");
+    expect(renders).toBe(0);
+    expect(await readStudioArtifact(w.db, { ...ADDRESS, artifactId: "take/SH01/1" })).toBeNull();
+  });
+
+  for (const variant of [
+    { name: "steering", target: { steering: ["Keep the camera still."] } },
+    { name: "technique", target: { technique: "still-before-video" } },
+  ] as const) {
+    test(`${variant.name} changes an actually enqueued take's input digest`, async () => {
+      const plain = await mechanicalRig("SH02");
+      const { db, release } = await seedWorld();
+      const spend: Spend = (run) => withSpendGrant(grantTestSpend(), run);
+      await lockIntent(db, release);
+      const runtime = runtimeOf(release, spend);
+      await generate(db, runtime, "SH02", "shot-still");
+      await judgeStillGate(db, runtime, release, "SH02");
+      await reviewStills(db, release, ["SH02"], { SH02: "approve" });
+      const varied = await enqueueStudioGeneration(db, ADDRESS, { shotId: "SH02", artifact: "take", ...variant.target }, { release, clock });
+      expect(varied.payload.inputDigest).not.toBe(plain.enqueued.payload.inputDigest);
+      expect(varied.payload.contextDigest).toBe(plain.enqueued.payload.inputDigest);
+    });
+  }
+
+  for (const state of ["fresh", "reserved", "dispatching", "acknowledged", "unknown", "result_ready"] as const) {
+    test(`a bridge payload is refused before paid ${state} execution reaches a transport`, async () => {
+      const w = await mechanicalRig("SH02");
+      if (state !== "fresh") {
+        const begun = await beginStudioGeneration(w.db, ADDRESS, w.claim, w.runtime);
+        if (state !== "reserved") {
+          const authority = createStudioOperationAuthority({
+            db: w.db, accountId: ACCOUNT, transport: w.runtime.transport, quotes: w.runtime.quotes, pricing: w.runtime.pricing, clock,
+            context: async () => {
+              const context = await loadStudioGenerationContext(w.db, ADDRESS, w.release);
+              return { state: context.state, run: context.run, review: context.review };
+            },
+          });
+          const operations = new OperationRepository(w.db, ACCOUNT, { clock, maxClockSkewMs: 0, authority });
+          const permit = await operations.authorizeDispatch({ operationId: begun.operation.id, productionId: PRODUCTION, ...w.claim });
+          if (state !== "dispatching") {
+            await operations.consumeDispatch({ permit, productionId: PRODUCTION, transport: begun.prepared.transport, ...w.claim });
+            if (state === "unknown") await operations.markUnknown(permit);
+            else {
+              await operations.recordAcknowledgement(permit, "bridge-test-job", operationInputDigest({ job: "bridge-test-job" }));
+              if (state === "result_ready") await operations.recordResultPendingCost(permit, OTHER_DIGEST);
+            }
+          }
+        }
+      }
+      await w.db.transaction(async (tx) => {
+        const path = hostedActionPath(ACCOUNT, w.enqueued.actionId);
+        const action = await tx.get<Action>(path);
+        if (action === null || action.payload === null || typeof action.payload !== "object" || Array.isArray(action.payload)) throw new Error("the action is missing");
+        tx.set(path, { ...action, payload: { ...action.payload, endFrame: { ...w.approved, artifactId: "shot-still/SH03/1" } } });
+      });
+      const calls = { prepare: 0, send: 0, poll: 0 };
+      const transport: StudioMediaTransport = {
+        prepare: async (request) => { calls.prepare++; return w.runtime.transport.prepare(request); },
+        send: async (prepared, context) => { calls.send++; return w.runtime.transport.send(prepared, context); },
+        poll: async () => { calls.poll++; throw new Error("poll must not run"); },
+      };
+      if (state === "fresh") await expect(beginStudioGeneration(w.db, ADDRESS, w.claim, { ...w.runtime, transport })).rejects.toThrow("bridge take is unavailable");
+      await expect(executeStudioGeneration(w.db, ADDRESS, w.claim, { ...w.runtime, transport })).rejects.toThrow("bridge take is unavailable");
+      expect(calls).toEqual({ prepare: 0, send: 0, poll: 0 });
+      expect(await readStudioArtifact(w.db, { ...ADDRESS, artifactId: "take/SH02/1" })).toBeNull();
+    });
+  }
 
   test("a still sent back after enqueue is refused before a mechanical renderer runs", async () => {
     const w = await mechanicalRig();
