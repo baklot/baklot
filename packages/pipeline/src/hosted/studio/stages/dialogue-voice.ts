@@ -19,9 +19,9 @@ export const stage: StudioStageModule = {
   if (script !== null && !script.valid) throw new StateValueIntegrityError("the script does not match its document schema");
   if (cast !== null && !cast.valid) throw new StateValueIntegrityError("the cast does not match its document schema");
   const positions = new Map(script?.valid ? script.value.lines.map((line, index) => [line.id, index + 1] as const) : []);
-  const speakerIds = new Set(direction.value.lines.map((line) => line.speakerId));
-  const speakers = cast?.valid ? cast.value.members.filter((member) => speakerIds.has(member.id)) : [];
-  const names = new Map(speakers.map((member) => [member.id, member.name] as const));
+  const members = cast?.valid ? cast.value.members : [];
+  const speakers = members.filter((member) => member.role !== "product");
+  const names = new Map(members.map((member) => [member.id, member.name] as const));
   const rows: [string, string][] = [];
   for (const line of [...direction.value.lines].sort((a, b) =>
    (positions.get(a.lineId) ?? Number.MAX_SAFE_INTEGER) - (positions.get(b.lineId) ?? Number.MAX_SAFE_INTEGER))) {
