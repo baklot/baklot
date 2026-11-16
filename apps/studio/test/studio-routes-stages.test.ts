@@ -304,7 +304,7 @@ describe("studio stage routes", () => {
     const base = stagePath(productionId, "storyboard");
     for (const body of ["First change.", "Second change."]) {
       const view = await greenlightOf(stack, session, productionId);
-      expect((await send(stack, "POST", `${base}/notes`, { ...session, json: { viewDigest: view.viewDigest, body } })).status).toBe(200);
+      expect((await send(stack, "POST", `${base}/notes`, { ...session, json: { viewDigest: view.viewDigest, body, anchor: { kind: "frame", frame: 0 } } })).status).toBe(200);
     }
     const shown = await greenlightOf(stack, session, productionId);
     const prepared = preparedOf(await prepareWith(stack, session, productionId, shown.viewDigest, "send_back"));

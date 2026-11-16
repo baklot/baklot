@@ -9,6 +9,7 @@ import { hostedActionPath, hostedProductionPath, type Action, type Json, type Pr
 import { hostedActionId } from "../controller.ts";
 import type { WorkflowBinding } from "../workflow-graph.ts";
 import { assertStateMutationBudget, StateValueIntegrityError } from "../state-values.ts";
+import { studioAnchorShot } from "./anchors.ts";
 import { readStudioArtifact, studioArtifactFence } from "./artifact-store.ts";
 import { studioDigest, type StudioArtifactSnapshot, type StudioAssertionVerifier, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import { iso, nowOf, readStudioHead, type StudioAddress, type StudioReader } from "./controller-core.ts";
@@ -71,7 +72,7 @@ export interface StudioStageNoteRecord {
 }
 export type StudioNoteSend =
  | { readonly kind: "stage_call"; readonly callId: string; readonly noteIds: readonly string[]; readonly at: string }
- | { readonly kind: "decision"; readonly decisionId: string; readonly at: string };
+ | { readonly kind: "decision"; readonly decisionId: string; readonly at: string; readonly shotId?: string | null };
 export type StudioNoteState = StudioStageNoteRecord & { readonly state: "open" | "sent" | "answered" | "withdrawn" };
 
 /** Source pointers read around a binding projection and rechecked in the write transaction. */
@@ -203,7 +204,11 @@ export function noteStates(records: readonly StudioStageNoteRecord[], sends: rea
  return records.map((record): StudioNoteState => {
   if (record.withdrawal !== null) return { ...record, state: "withdrawn" };
   if (record.answer !== null) return { ...record, state: "answered" };
-  const sent = sends.some((send) => send.kind === "stage_call" ? send.noteIds.includes(record.note.id) : Date.parse(send.at) >= Date.parse(record.note.createdAt));
+  const sent = sends.some((send) => {
+   if (send.kind === "stage_call") return send.noteIds.includes(record.note.id);
+   if (Date.parse(send.at) <= Date.parse(record.note.createdAt)) return false;
+   return send.shotId == null || (record.note.anchor !== null && studioAnchorShot(record.note.anchor) === send.shotId);
+  });
   return { ...record, state: sent ? "sent" : "open" };
  });
 }
@@ -214,7 +219,9 @@ export async function readStageNoteSends(reader: StudioReader, address: StudioAd
  if (stage.decision !== null) {
   const review = await loadStudioReviewState(reader, address);
   for (const record of review.versions) for (const decision of record.decisions) {
-   if (decision.stage === stage.decision.humanStage && decision.decision === "reject") sends.push({ kind: "decision", decisionId: decision.id, at: decision.createdAt });
+   if (decision.stage !== stage.decision.humanStage || decision.decision !== "reject") continue;
+   const shotId = record.version.round !== undefined && decision.subject.kind === "shot" ? decision.subject.shotId : null;
+   sends.push({ kind: "decision", decisionId: decision.id, at: decision.createdAt, ...(shotId === null ? {} : { shotId }) });
   }
  }
  return sends;
