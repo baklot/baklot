@@ -28,6 +28,12 @@ function createVideo(path: string, rate = "30"): void {
   "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=6", "-c:v", "libx264", "-g", "250", "-bf", "3",
   "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", "-f", "mp4", path]);
 }
+function createShortVideo(path: string, rate: number, frames: number): void {
+ const seconds = (frames / rate).toFixed(9);
+ command("ffmpeg", ["-nostdin", "-y", "-v", "error", "-f", "lavfi", "-i", `testsrc2=size=96x64:rate=${rate}:duration=${seconds}`,
+  "-f", "lavfi", "-i", `sine=frequency=440:sample_rate=48000:duration=${seconds}`, "-c:v", "libx264", "-bf", "0",
+  "-pix_fmt", "yuv420p", "-c:a", "pcm_s16le", "-t", seconds, "-f", "mov", path]);
+}
 function firstLuma(path: string): number {
  const frame = command("ffmpeg", ["-nostdin", "-v", "error", "-i", path, "-frames:v", "1", "-pix_fmt", "yuv420p", "-f", "rawvideo", "pipe:1"]);
  return frame[90 * 320 + 160]!;
@@ -62,6 +68,13 @@ function audioPeak(samples: Float32Array, start: number, end: number): number {
  let peak = 0;
  for (let index = start; index < Math.min(end, samples.length); index++) peak = Math.max(peak, Math.abs(samples[index]!));
  return peak;
+}
+function expectShortTrackDurations(audioValue: unknown, videoValue: unknown, rate: number): void {
+ const audio = Number(audioValue), video = Number(videoValue);
+ const nearestSample = Math.round(48000 / rate) / 48000;
+ expect(Math.abs(audio - nearestSample)).toBeLessThan(0.000001);
+ if (48000 % rate === 0) expect(audio).toBe(video);
+ else expect(Math.abs(audio - video)).toBeLessThanOrEqual(1 / 48000);
 }
 function audioAlignment(source: Float32Array, copy: Float32Array, sourceStart: number, copyStart: number, count: number): { lag: number; correlation: number } {
  let bestLag = 0, best = -1;
@@ -305,6 +318,58 @@ describe("review media decoder", () => {
    expect(result.probe.audio).toBe(false);
   } finally { await rm(dir, { recursive: true, force: true }); }
  }, 120_000);
+
+ for (const rate of [47, 60, 119, 120]) {
+  it(`keeps silent sound on first, middle and last one-frame windows at ${rate} fps`, async () => {
+   const dir = await mkdtemp(join(tmpdir(), "review-short-windows-"));
+   try {
+    const source = join(dir, "source.mov"); createShortVideo(source, rate, 30);
+    expect(audioPeak(decodedAudio(source), 0, 4800)).toBeGreaterThan(0.05);
+    const store = new FileSystemArtifactStore(dir), input = await store.put(source, "video/mp4");
+    const client = new IsolatedMediaClient(store, { localRunner: localInspectionRunner() });
+    const result = await client.reviewMedia({ sourceDigest: input.digest, programMediaType: "video/mp4", rate,
+     windows: [{ start: 0, duration: 1 }, { start: 15, duration: 1 }, { start: 29, duration: 1 }] }, store);
+    expect(result.windows.length).toBe(3);
+    for (const window of result.windows) {
+     const stored = await store.get(window.digest as ArtifactDigest);
+     if (!stored) throw new Error("Short window missing");
+     const info = JSON.parse(command("ffprobe", ["-v", "error", "-show_entries", "stream=codec_type,duration", "-of", "json", stored.path]).toString("utf8"));
+     const video = info.streams.find((stream: { codec_type: string }) => stream.codec_type === "video");
+     const audio = info.streams.find((stream: { codec_type: string }) => stream.codec_type === "audio");
+     const samples = audio ? decodedAudio(stored.path) : new Float32Array();
+     const peak = audioPeak(samples, 0, samples.length);
+     console.log(`REVIEW_SHORT_WINDOW rate=${rate} start=${window.start} video=${video?.duration} audio=${audio?.duration} samples=${samples.length} peak=${peak}`);
+     expect(audio).toBeDefined();
+     expectShortTrackDurations(audio?.duration, video?.duration, rate);
+     expect(samples.length).toBeGreaterThan(0);
+     expect(peak).toBe(0);
+    }
+   } finally { await rm(dir, { recursive: true, force: true }); }
+  }, 120_000);
+
+  it(`keeps silent sound on a one-frame whole copy at ${rate} fps`, async () => {
+   const dir = await mkdtemp(join(tmpdir(), "review-short-copy-"));
+   try {
+    const source = join(dir, "source.mov"); createShortVideo(source, rate, 1);
+    expect(audioPeak(decodedAudio(source), 0, 1024)).toBeGreaterThan(0.05);
+    const store = new FileSystemArtifactStore(dir), input = await store.put(source, "video/mp4");
+    const client = new IsolatedMediaClient(store, { localRunner: localInspectionRunner() });
+    const result = await client.reviewMedia({ sourceDigest: input.digest, programMediaType: "video/mp4", rate, windows: [] }, store);
+    const copy = await store.get(result.copy.digest as ArtifactDigest);
+    if (!copy) throw new Error("Short review copy missing");
+    const info = JSON.parse(command("ffprobe", ["-v", "error", "-show_entries", "stream=codec_type,duration", "-of", "json", copy.path]).toString("utf8"));
+    const video = info.streams.find((stream: { codec_type: string }) => stream.codec_type === "video");
+    const audio = info.streams.find((stream: { codec_type: string }) => stream.codec_type === "audio");
+    const samples = audio ? decodedAudio(copy.path) : new Float32Array();
+    const peak = audioPeak(samples, 0, samples.length);
+    console.log(`REVIEW_SHORT_COPY rate=${rate} video=${video?.duration} audio=${audio?.duration} samples=${samples.length} peak=${peak}`);
+    expect(audio).toBeDefined();
+    expectShortTrackDurations(audio?.duration, video?.duration, rate);
+    expect(samples.length).toBeGreaterThan(0);
+    expect(peak).toBe(0);
+   } finally { await rm(dir, { recursive: true, force: true }); }
+  }, 120_000);
+ }
 
  it("bounds the long side of a portrait preview and records its real dimensions", async () => {
   const dir = await mkdtemp(join(tmpdir(), "review-portrait-test-"));

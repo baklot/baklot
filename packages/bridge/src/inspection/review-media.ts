@@ -252,6 +252,7 @@ export async function runReviewMedia(path: string, request: ReviewMediaRequest, 
   const dir = dirname(path), copyPath = join(dir, picture ? "review-copy.mp4" : "review-copy.m4a");
   const copyFile = await encodeBounded(picture ? reviewPictureArgs(path, copyPath, rate, frames) : reviewAudioArgs(path, copyPath, mediaType), copyPath);
   const checked = picture ? await checkPicture(copyPath, frames, rate) : null;
+  if (checked && source.streams!.some(item => item.codec_type === "audio") && !checked.audio) throw new ReviewMediaError("source_unreadable", "The review copy lost its sound track");
   if (!picture) {
    const audioCopy = await probe(copyPath, "audio/mp4");
    const audioStream = audioCopy.streams!.find(item => item.codec_type === "audio");
@@ -266,7 +267,8 @@ export async function runReviewMedia(path: string, request: ReviewMediaRequest, 
    const bounded = { start: window.start, duration: Math.min(window.duration, frames - window.start) };
    const windowPath = join(dir, `review-window-${index}.mp4`);
    const file = await encodeBounded(reviewWindowArgs(copyPath, windowPath, rate, bounded), windowPath);
-   await checkPicture(windowPath, bounded.duration, rate);
+   const windowFacts = await checkPicture(windowPath, bounded.duration, rate);
+   if (checked?.audio && !windowFacts.audio) throw new ReviewMediaError("source_unreadable", "The review window lost its sound track");
    files.push(file);
    windows.push({ digest: file.digest, bytes: file.size, ...bounded });
   }
