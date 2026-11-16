@@ -251,7 +251,7 @@
       "routedByPrice": true,
       "launchProviders": ["gemini", "openai"],
       "job": "Reading change requests",
-      "sharedLibrary": false,
+      "sharedLibrary": true,
       "requiredCapabilities": ["structuredOutput"]
     }
   },

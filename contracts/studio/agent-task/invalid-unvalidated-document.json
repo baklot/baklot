@@ -1,13 +1,13 @@
 {
   "schemaVersion": 1,
-  "stage": "audience",
+  "stage": "animatic",
   "make": {
-    "role": "producer",
+    "role": "editor",
     "returns": "document",
     "targets": [
-      "audience"
+      "animatic"
     ],
-    "task": "Write the script.",
+    "task": "Draft the animatic.",
     "maxOutputTokens": 4096,
     "enabled": true,
     "gate": false
@@ -15,9 +15,9 @@
   "revise": null,
   "reads": [
     {
-      "role": "story-editor",
+      "role": "editor",
       "medium": "text",
-      "task": "Read the script.",
+      "task": "Read the animatic.",
       "maxOutputTokens": 1024,
       "enabled": true,
       "gate": false

@@ -46,6 +46,14 @@ describe("agent contract context", () => {
     if (!result.valid) expect(result.failures.some((failure) => failure.field === "stage")).toBe(true);
   });
 
+  test("an enabled audience document task is accepted once its validator is registered", () => {
+    const source = readJson("contracts/studio/agent-task/invalid-unvalidated-document.json") as { make: Record<string, unknown> };
+    const task = { ...source, stage: "audience", make: { ...source.make, role: "producer", targets: ["audience"] }, reads: [] };
+    const stage = validateStudioStageDefinition(readJson("contracts/studio/stages/audience.json"));
+    if (!stage.valid) throw new Error("invalid audience stage");
+    expect(validateStudioAgentTaskForStage(task, stage.value).valid).toBe(true);
+  });
+
   test("a routed revision validates the destination task's targets, not every stage artifact", () => {
     const parsed = validateStudioAgentTask(readJson("contracts/studio/agent-task/valid-pages.json"));
     const pages = validateStudioStageDefinition(readJson("contracts/studio/stages/pages.json"));

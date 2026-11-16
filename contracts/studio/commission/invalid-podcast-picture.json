@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 1,
+  "productionId": "podcast-example",
+  "title": "A podcast episode",
+  "form": "podcast",
+  "medium": "picture",
+  "story": "documentary/interview",
+  "container": "episode",
+  "ask": "Make an interview about a place and the people who care for it.",
+  "createdAt": "2026-11-16T12:00:00Z",
+  "createdBy": { "kind": "person", "accountId": "account" }
+}

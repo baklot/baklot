@@ -278,6 +278,8 @@ export interface StudioAgentWorkPorts {
   readonly reviewSource?: StudioAgentReviewSourcePort;
 }
 
+type StudioAgentAct = Exclude<StudioAct, { readonly kind: "proposal_accepted" | "plan_assessed" }>;
+
 export interface StudioAgentAdvanceResult {
   readonly workIds: readonly string[];
   readonly dispatch: boolean;
@@ -285,7 +287,7 @@ export interface StudioAgentAdvanceResult {
 }
 
 /** Records only work caused by a recorded act. Dispatch is the caller's responsibility. */
-async function advanceAgentWorkOnce(rt: StudioRuntime, address: StudioAddress, act: StudioAct, taskFor: StudioAgentTaskLookup, ports: StudioAgentWorkPorts): Promise<StudioAgentAdvanceResult> {
+async function advanceAgentWorkOnce(rt: StudioRuntime, address: StudioAddress, act: StudioAgentAct, taskFor: StudioAgentTaskLookup, ports: StudioAgentWorkPorts): Promise<StudioAgentAdvanceResult> {
   if (act.kind === "media_ready" && ports.reviewSource === undefined) return { workIds: [], dispatch: false };
   if (act.kind === "work_finished" && !studioAgentWorkIdSchema.safeParse(act.workId).success) return { workIds: [], dispatch: false };
   const env = await prepareEnvironment(rt, address);
@@ -499,7 +501,8 @@ async function advanceAgentWorkOnce(rt: StudioRuntime, address: StudioAddress, a
   });
 }
 
-export async function advanceAgentWork(rt: StudioRuntime, address: StudioAddress, act: StudioAct, taskFor: StudioAgentTaskLookup, ports: StudioAgentWorkPorts = {}): Promise<StudioAgentAdvanceResult> {
+export async function advanceAgentWork(rt: StudioRuntime, address: StudioAddress, act: StudioAgentAct, taskFor: StudioAgentTaskLookup, ports: StudioAgentWorkPorts = {}): Promise<StudioAgentAdvanceResult> {
+  if ((act as StudioAct).kind === "proposal_accepted" || (act as StudioAct).kind === "plan_assessed") return { workIds: [], dispatch: false };
   let result = await advanceAgentWorkOnce(rt, address, act, taskFor, ports);
   if (result.capacity !== undefined && await pruneTerminalAgentWork(rt, address.accountId) > 0) result = await advanceAgentWorkOnce(rt, address, act, taskFor, ports);
   return result;

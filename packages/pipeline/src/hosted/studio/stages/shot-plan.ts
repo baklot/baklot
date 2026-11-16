@@ -3,11 +3,12 @@ import { validateScript } from "../../../../../core/src/studio/documents/script.
 import { validateShotContract } from "../../../../../core/src/studio/documents/shot-contract.ts";
 import { StateValueIntegrityError } from "../../state-values.ts";
 import { readStudioArtifact } from "../artifact-store.ts";
+import { studioNothingMade } from "../stage-view.ts";
 import type { StudioStageModule } from "./generic.ts";
 
 export const stage: StudioStageModule = {
  async made({ rt, address, artifacts, madeBy }) {
-  if (artifacts.length === 0 || madeBy === null) return { kind: "nothing" };
+  if (artifacts.length === 0 || madeBy === null) return studioNothingMade();
   const [scriptArtifact, constraintsArtifact] = await Promise.all([
    readStudioArtifact(rt.db, { ...address, artifactId: "script" }),
    readStudioArtifact(rt.db, { ...address, artifactId: "constraints" }),

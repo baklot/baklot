@@ -9,6 +9,7 @@ import { loadStudioRun, outstandingStudioActions, readStudioHead } from "../../s
 import { prepareStudioDecision, studioEligibility } from "../../src/hosted/studio/review.ts";
 import { advanceStudio, type StudioAdvanceRuntime } from "../../src/hosted/studio/loop.ts";
 import { completeStudioPlanAssessment, readStudioPlanBound, StudioPlanRefusal, type StudioAgentPrincipal, type StudioPlanCompleteRequest } from "../../src/hosted/studio/plan-assessment.ts";
+import { STUDIO_AFTER_ACT_STEPS, type StudioAct } from "../../src/hosted/studio/after-act.ts";
 import { readStudioPolicy } from "../../src/hosted/studio/production.ts";
 import { STUDIO_GATE_RELEASE } from "../../src/hosted/studio/release-data.ts";
 import { STUDIO_GATE_ACTION_KIND } from "../../src/hosted/studio/kind.ts";
@@ -349,9 +350,21 @@ describe("completeStudioPlanAssessment: the recorded verdict (L87)", () => {
         },
       })),
     };
-    await completeStudioPlanAssessment(traced, ADDRESS, completion(action.id, bound.challengeId), { ...COMPLETE_OPTIONS, loop: RUNTIME });
-    expect(readsAfterFinish).toContain(hostedProductionPath(ACCOUNT, PRODUCTION));
-    expect(await planGateStatus(db)).toBe("passed");
+    const acts: StudioAct[] = [];
+    const agentActs: StudioAct[] = [];
+    const steps = STUDIO_AFTER_ACT_STEPS as unknown as Array<(typeof STUDIO_AFTER_ACT_STEPS)[number]>;
+    steps.push({ name: "agent", run: async (_rt, _address, act) => { agentActs.push(act); } });
+    steps.push({ name: "production", run: async (_rt, _address, act) => { acts.push(act); } });
+    try {
+      await completeStudioPlanAssessment(traced, ADDRESS, completion(action.id, bound.challengeId), { ...COMPLETE_OPTIONS, loop: RUNTIME });
+      expect(readsAfterFinish).toContain(hostedProductionPath(ACCOUNT, PRODUCTION));
+      expect(await planGateStatus(db)).toBe("passed");
+      expect(acts).toEqual([{ kind: "plan_assessed", actionId: action.id }]);
+      expect(agentActs).toEqual([]);
+    } finally {
+      steps.pop();
+      steps.pop();
+    }
   });
 });
 

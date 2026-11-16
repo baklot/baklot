@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { OPERATION_CLASSES, type OperationClass } from "../src/operation-classes.ts";
+import { OPERATION_CLASSES, OPERATION_CLASS_IDS } from "../src/operation-classes.ts";
 import { PAID_ENDPOINTS } from "../src/spend-authority.ts";
 import { STUDIO_KEY_PROVIDERS, STUDIO_QUOTE_READS, STUDIO_ROUTES, studioRouteFor, type StudioRoute } from "../src/provider-endpoints.ts";
 
@@ -47,10 +47,9 @@ describe("studio route table", () => {
     expect(endpointProblems(STUDIO_ROUTES)).toEqual([]);
   });
 
-  test("every launch provider of a routed class has a row", () => {
-    const routedClasses = new Set<OperationClass>(STUDIO_ROUTES.map((row) => row.operationClass));
+  test("every launch provider of every class has a row", () => {
     const missing: string[] = [];
-    for (const operationClass of routedClasses) {
+    for (const operationClass of OPERATION_CLASS_IDS) {
       for (const provider of OPERATION_CLASSES[operationClass].launchProviders) {
         if (studioRouteFor(provider, operationClass) === null) missing.push(`${provider} ${operationClass}`);
       }

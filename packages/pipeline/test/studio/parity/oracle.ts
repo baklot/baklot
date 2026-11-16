@@ -259,8 +259,8 @@ function unitGatesOf(input: OracleInput, unitKind: string): string[] {
  * The cut prerequisite (03 section 1.2 and section 10a; DISPATCH section 8, S8 decision 3). The cut waits for every shot unit
  * and for audio: a unit reads passed only with its gates passed and its outputs at the live resolve. A produce unit exists
  * only once intent has locked (the stations are ordered), so the intent unit is read the same way. This is a wait on the
- * lock, not an input of the cut_lock binding: the graph binds cut_lock to edit-decision, timeline and sound-edit alone, and
- * voids its decision on edit-decision alone. So the prerequisite is declared under the qualifier the wait gates, `locked`,
+ * lock, not an input of the cut_lock binding: the graph binds cut_lock to edit-decision, timeline, sound-edit, cut-proxy
+ * and cast, and voids its decision on edit-decision alone. So the prerequisite is declared under the qualifier the wait gates, `locked`,
  * which every master and the assembly gate read. For each shot: its gates with their approval fields, and its accepted
  * digest (its output). For audio: its gates with their approval fields, and the audio media digests (its output). For
  * intent: its gates with their approval fields, and the production plan, board and animatic digests (its outputs).

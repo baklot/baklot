@@ -89,6 +89,9 @@
               "type": "number",
               "exclusiveMinimum": 0,
               "maximum": 1
+            },
+            "artifact": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/artifactRef"
             }
           }
         },
@@ -153,6 +156,61 @@
               "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
             }
           }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "start",
+            "duration",
+            "rate",
+            "track",
+            "trackLabel",
+            "item",
+            "itemLabel"
+          ],
+          "properties": {
+            "kind": {
+              "const": "timeline"
+            },
+            "start": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonNegativeInteger"
+            },
+            "duration": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 216000
+            },
+            "rate": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 120
+            },
+            "track": {
+              "anyOf": [
+                { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/localId" },
+                { "type": "null" }
+              ]
+            },
+            "trackLabel": {
+              "type": ["string", "null"],
+              "minLength": 1,
+              "maxLength": 200
+            },
+            "item": {
+              "anyOf": [
+                { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/localId" },
+                { "type": "null" }
+              ]
+            },
+            "itemLabel": {
+              "type": ["string", "null"],
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "description": "A frame range on the review timeline. An item requires a track, and each label is non-null exactly when its corresponding id is non-null."
         }
       ]
     },
@@ -244,6 +302,8 @@
         "production-plan",
         "board-study",
         "board",
+        "scratch-narration",
+        "temp-score",
         "animatic",
         "source",
         "shot-still",
@@ -252,7 +312,13 @@
         "voice-take",
         "score-take",
         "sound",
+        "takes-reel",
+        "voice-reel",
+        "score-reel",
+        "sound-reel",
         "cut-proxy",
+        "program-mix",
+        "finished-cut",
         "master",
         "timeline",
         "sound-edit",
@@ -262,12 +328,15 @@
         "titles",
         "captions",
         "master-spec",
-        "delivery-manifest"
+        "delivery-manifest",
+        "brand",
+        "product",
+        "ident"
       ],
       "x-finding": {
         "ref": "docs/plans/studio-application/stations (station 09, open item O2)",
         "status": "open",
-        "note": "Ids for the graded render, graphics-free render, rendered mix, title renders and caption files are undefined, so they are not in this enum."
+        "note": "Separate ids for a graphics-free render, title renders and caption files are undefined. The rendered program mix and finished cut have artifact types."
       }
     },
     "artifactId": {
@@ -633,6 +702,7 @@
         "decision_required",
         "binding_moved",
         "gate_failed",
+        "rights_withdrawn",
         "work_unusable",
         "context_too_large",
         "no_technique"
@@ -655,7 +725,8 @@
         "read_only",
         "too_large",
         "expired",
-        "unsupported"
+        "unsupported",
+        "inherited"
       ]
     },
     "changeOrigin": {
@@ -707,6 +778,7 @@
         "plan",
         "screening",
         "still",
+        "take",
         "escalation",
         "cut",
         "package"

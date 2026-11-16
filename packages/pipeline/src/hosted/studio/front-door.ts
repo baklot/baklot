@@ -4,15 +4,17 @@
  */
 import { createHash } from "node:crypto";
 import type { IsProvenPredicate } from "../../../../core/src/measurability.ts";
+import { creativeStationSchema } from "../../../../core/src/studio/common.ts";
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
 import type { StageNoteAnchor } from "../../../../core/src/studio/stage-note.ts";
 import { hostedProductionPath, type Json, type Production, type StateDatabase } from "../production-state.ts";
 import { studioDigest, type StudioAssertionVerifier, type StudioChangeInterpreter, type StudioPerson } from "./contract.ts";
 import type { StudioHostedExecutor, StudioToolPort, StudioWorkDispatcher } from "./agent-ports.ts";
+import { readStudioArtifact } from "./artifact-store.ts";
+import { changeScopeOf } from "./change-scope.ts";
 import { afterStudioAct } from "./after-act.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { recompileStudioPlan } from "./controller.ts";
-import { matchStudioArtifactId } from "./graph.ts";
 import { isStudioState } from "./kind.ts";
 import { seedStudioStarter } from "./starter.ts";
 import { acceptStudioProposal, loadStudioProposal, rejectStudioProposal, requestStudioChange, studioProposalPreview, type DecideStudioProposalInput, type RequestStudioChangeInput, type RequestStudioChangeResult } from "./change.ts";
@@ -214,14 +216,16 @@ export async function studioProposalView(
 
 /** Accepts a proposal (L59). A replay returns the revision it wrote. */
 export async function studioAcceptProposal(rt: StudioRuntime, address: StudioAddress, input: DecideStudioProposalInput): Promise<{ readonly revision: number }> {
- const accepted = await acceptStudioProposal(rt, address, input);
+ if (input.person.kind !== "person" || input.person.accountId !== address.accountId) return acceptStudioProposal(rt, address, input);
  const record = await loadStudioProposal(rt.db, address, input.proposalId);
- if (record === null) throw new Error("accepted proposal is missing");
- const artifactId = record.request.target.artifactId;
- const stage = loadStudioStageRegistry().inPhaseOrder.find((entry) =>
-  entry.change !== null && matchStudioArtifactId(entry.change.artifactType, artifactId) !== null);
- if (stage === undefined) throw new Error("accepted proposal has no change stage");
- await afterStudioAct(rt, address, { kind: "version", stageId: stage.id, artifactId, revision: accepted.revision });
+ const target = record?.request.target;
+ const recordedStage = creativeStationSchema.safeParse(record?.context.items.find((item) => item.kind === "station-scope")?.id);
+ const base = recordedStage.success || target === undefined ? null : await readStudioArtifact(rt.db, { ...address, artifactId: target.artifactId, revision: target.baseRevision });
+ const stageId = recordedStage.success ? recordedStage.data : (base === null ? null : changeScopeOf(base.revision.type)?.stageId ?? null);
+ const accepted = await acceptStudioProposal(rt, address, input);
+ await afterStudioAct(rt, address, target !== undefined && stageId !== null
+  ? { kind: "version", stageId, artifactId: target.artifactId, revision: accepted.revision }
+  : { kind: "proposal_accepted", proposalId: input.proposalId });
  return accepted;
 }
 

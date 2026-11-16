@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { describe, expect, test } from "bun:test";
-import { OPERATION_CLASSES, OPERATION_CLASSES_DATA_SHA256, OPERATION_CLASS_IDS, owningStation } from "../src/operation-classes.ts";
+import { OPERATION_CLASSES, OPERATION_CLASSES_DATA_SHA256, OPERATION_CLASS_IDS, owningStation, type OperationClass, type OperationClassDefinition } from "../src/operation-classes.ts";
+import type { CatalogEntry } from "../src/provider-catalog-entry.ts";
+import { loadProviderCatalog } from "../../pipeline/src/hosted/provider-catalog.ts";
 import { readJson, repoPath } from "./contracts/harness.ts";
 
 /** Phase E contract A: the operation class mirror, pinned to contracts/operation-classes.json. */
@@ -13,6 +15,46 @@ type Obj = Record<string, unknown>;
 function asObject(value: unknown): Obj {
   if (typeof value !== "object" || value === null || Array.isArray(value)) throw new Error(`expected an object, got ${JSON.stringify(value)}`);
   return value as Obj;
+}
+
+const EXPECTED_CLASSES: Readonly<Record<OperationClass, OperationClassDefinition>> = {
+  "poc-study": { serviceCapabilities: ["image"], spendClass: "sketch", owningStation: { kind: "fixed", station: "proof-of-concept" }, routedByPrice: true, launchProviders: ["fal", "atlasCloud"], job: "Proof-of-concept sketches", sharedLibrary: false, requiredCapabilities: [] },
+  "board-study": { serviceCapabilities: ["image"], spendClass: "sketch", owningStation: { kind: "fixed", station: "storyboard" }, routedByPrice: true, launchProviders: ["fal", "atlasCloud"], job: "Storyboard sketches", sharedLibrary: false, requiredCapabilities: [] },
+  "shot-still": { serviceCapabilities: ["image"], spendClass: "still", owningStation: { kind: "fixed", station: "sources" }, routedByPrice: true, launchProviders: ["fal", "atlasCloud"], job: "Shot stills", sharedLibrary: true, requiredCapabilities: [] },
+  "still-edit": { serviceCapabilities: ["image_edit"], spendClass: "still", owningStation: { kind: "requesting" }, routedByPrice: true, launchProviders: [], job: "Changing a still by a note", sharedLibrary: true, requiredCapabilities: ["imageEdit"] },
+  "shot-video": { serviceCapabilities: ["video"], spendClass: "production", owningStation: { kind: "fixed", station: "takes" }, routedByPrice: true, launchProviders: ["kie", "atlasCloud", "oxen"], job: "Shot video from an approved still", sharedLibrary: false, requiredCapabilities: ["startFrame", "imageToVideo"] },
+  "shot-edit": { serviceCapabilities: ["video_edit"], spendClass: "production", owningStation: { kind: "requesting" }, routedByPrice: true, launchProviders: [], job: "Changing a shot by a note", sharedLibrary: false, requiredCapabilities: ["videoEdit"] },
+  "model-3d": { serviceCapabilities: ["mesh"], spendClass: "still", owningStation: { kind: "requesting" }, routedByPrice: true, launchProviders: [], job: "3D models of products and characters", sharedLibrary: true, requiredCapabilities: ["imageTo3d"] },
+  "scratch-narration": { serviceCapabilities: ["speech"], spendClass: "animatic", owningStation: { kind: "fixed", station: "animatic" }, routedByPrice: true, launchProviders: ["elevenLabs", "atlasCloud"], job: "Scratch narration for the animatic", sharedLibrary: true, requiredCapabilities: [] },
+  "final-voice": { serviceCapabilities: ["speech"], spendClass: "production", owningStation: { kind: "fixed", station: "voice" }, routedByPrice: true, launchProviders: ["elevenLabs", "atlasCloud"], job: "Final voice", sharedLibrary: false, requiredCapabilities: [] },
+  "temp-score": { serviceCapabilities: ["music"], spendClass: "animatic", owningStation: { kind: "fixed", station: "animatic" }, routedByPrice: true, launchProviders: ["kie", "atlasCloud"], job: "Temporary music for the animatic", sharedLibrary: true, requiredCapabilities: [] },
+  score: { serviceCapabilities: ["music"], spendClass: "production", owningStation: { kind: "fixed", station: "score" }, routedByPrice: true, launchProviders: ["kie", "atlasCloud"], job: "The score", sharedLibrary: false, requiredCapabilities: [] },
+  "sound-effect": { serviceCapabilities: ["sound_effect"], spendClass: "production", owningStation: { kind: "fixed", station: "sound" }, routedByPrice: true, launchProviders: ["elevenLabs"], job: "Sound effects", sharedLibrary: false, requiredCapabilities: [] },
+  "lip-sync": { serviceCapabilities: ["lip_sync"], spendClass: "production", owningStation: { kind: "fixed", station: "takes" }, routedByPrice: true, launchProviders: ["kie"], job: "Lip sync", sharedLibrary: false, requiredCapabilities: ["lipSync"] },
+  "model-review": { serviceCapabilities: ["review"], spendClass: "analysis", owningStation: { kind: "requesting" }, routedByPrice: true, launchProviders: ["gemini", "openai"], job: "Reviewing the work", sharedLibrary: true, requiredCapabilities: ["structuredOutput"] },
+  "gate-instrument": { serviceCapabilities: ["vision", "video_understanding", "speech_recognition"], spendClass: "analysis", owningStation: { kind: "requesting" }, routedByPrice: false, launchProviders: ["gemini", "openai"], job: "Checks that hold a decision", sharedLibrary: false, requiredCapabilities: ["structuredOutput"] },
+  "change-interpretation": { serviceCapabilities: ["text"], spendClass: "analysis", owningStation: { kind: "requesting" }, routedByPrice: true, launchProviders: ["gemini", "openai"], job: "Reading change requests", sharedLibrary: true, requiredCapabilities: ["structuredOutput"] },
+  "agent-authoring": { serviceCapabilities: ["text"], spendClass: "analysis", owningStation: { kind: "requesting" }, routedByPrice: true, launchProviders: ["gemini", "openai"], job: "Making the work", sharedLibrary: true, requiredCapabilities: ["structuredOutput"] },
+};
+
+/** Unknown facts remain unknown; only a sourced false on every offer proves a listed provider cannot perform the class. */
+function classProblems(classes: Readonly<Record<OperationClass, OperationClassDefinition>>, entries: readonly CatalogEntry[]): string[] {
+  const problems: string[] = [];
+  for (const id of OPERATION_CLASS_IDS) {
+    const row = classes[id];
+    const expected = EXPECTED_CLASSES[id];
+    for (const field of Object.keys(expected) as (keyof OperationClassDefinition)[]) {
+      if (JSON.stringify(row[field]) !== JSON.stringify(expected[field])) problems.push(`${id}.${field}`);
+    }
+    for (const provider of row.launchProviders) {
+      const offers = entries.filter((entry) => entry.provider === provider && entry.operationClasses.includes(id));
+      if (offers.length === 0 || offers.every((entry) => row.requiredCapabilities.some((capability) => {
+        const fact = entry.capabilities[capability];
+        return "value" in fact && fact.value === false;
+      }))) problems.push(`${id}.launchProviders.${provider}`);
+    }
+  }
+  return problems;
 }
 
 describe("operation classes mirror", () => {
@@ -44,26 +86,21 @@ describe("operation classes mirror", () => {
     expect(OPERATION_CLASSES["change-interpretation"].launchProviders).toEqual(["gemini", "openai"]);
     expect(asObject(readJson(DATA)).findings).toEqual([]);
   });
-  test("new classes carry their job and capability requirements without unsourced launch providers", () => {
-    expect(OPERATION_CLASSES["still-edit"]).toEqual({
-      serviceCapabilities: ["image_edit"], spendClass: "still", owningStation: { kind: "requesting" },
-      routedByPrice: true, launchProviders: [], job: "Changing a still by a note",
-      sharedLibrary: true, requiredCapabilities: ["imageEdit"],
-    });
-    expect(OPERATION_CLASSES["shot-edit"]).toEqual({
-      serviceCapabilities: ["video_edit"], spendClass: "production", owningStation: { kind: "requesting" },
-      routedByPrice: true, launchProviders: [], job: "Changing a shot by a note",
-      sharedLibrary: false, requiredCapabilities: ["videoEdit"],
-    });
-    expect(OPERATION_CLASSES["model-3d"]).toEqual({
-      serviceCapabilities: ["mesh"], spendClass: "still", owningStation: { kind: "requesting" },
-      routedByPrice: true, launchProviders: [], job: "3D models of products and characters",
-      sharedLibrary: true, requiredCapabilities: ["imageTo3d"],
-    });
-    expect(OPERATION_CLASSES["model-review"].job).toBe("Reviewing the work");
-    expect(OPERATION_CLASSES["model-review"].launchProviders).toEqual(["gemini", "openai"]);
-    expect(OPERATION_CLASSES["gate-instrument"].launchProviders).toEqual(["gemini", "openai"]);
-    expect(OPERATION_CLASSES["gate-instrument"].routedByPrice).toBe(false);
+  test("every class row matches the specification and no listed provider is excluded by sourced facts", () => {
+    expect(classProblems(OPERATION_CLASSES, loadProviderCatalog().entries)).toEqual([]);
+  });
+
+  test("class controls detect a missing requirement and a provider whose offers all fail it", () => {
+    const entries = loadProviderCatalog().entries;
+    const missingRequirement = {
+      ...OPERATION_CLASSES,
+      "shot-video": { ...OPERATION_CLASSES["shot-video"], requiredCapabilities: ["imageToVideo"] },
+    } satisfies Readonly<Record<OperationClass, OperationClassDefinition>>;
+    expect(classProblems(missingRequirement, entries)).toContain("shot-video.requiredCapabilities");
+    const excluded = entries.map((entry): CatalogEntry => entry.provider === "kie" && entry.operationClasses.includes("shot-video")
+      ? { ...entry, capabilities: { ...entry.capabilities, startFrame: { value: false, source: { kind: "measurement", observedAt: "2026-11-11" } } } }
+      : entry);
+    expect(classProblems(OPERATION_CLASSES, excluded)).toContain("shot-video.launchProviders.kie");
   });
 
 

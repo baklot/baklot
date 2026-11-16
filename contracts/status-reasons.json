@@ -170,6 +170,11 @@
       "meaning": "An armed instrument or a human rejected",
       "engineSource": "Persisted gate failed, Human review rejected"
     },
+    "rights_withdrawn": {
+      "statuses": ["held"],
+      "meaning": "A rights grant this production relies on was withdrawn",
+      "engineSource": "rights ledger"
+    },
     "work_unusable": {
       "statuses": ["held"],
       "meaning": "The work returned an unusable result after its permitted attempts",

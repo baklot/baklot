@@ -9,6 +9,8 @@ export type StudioAct =
   | { readonly kind: "stage_call"; readonly stageId: CreativeStation; readonly callId: string }
   | { readonly kind: "decision"; readonly stageId: CreativeStation; readonly decisionIds: readonly string[] }
   | { readonly kind: "version"; readonly stageId: CreativeStation; readonly artifactId: string; readonly revision: number }
+  | { readonly kind: "proposal_accepted"; readonly proposalId: string }
+  | { readonly kind: "plan_assessed"; readonly actionId: string }
   | { readonly kind: "make_again"; readonly stageId: CreativeStation; readonly workId: string }
   | { readonly kind: "work_finished"; readonly workId: string }
   | { readonly kind: "media_ready"; readonly stageId: CreativeStation; readonly version: number };
@@ -27,5 +29,8 @@ export const STUDIO_AFTER_ACT_STEPS: readonly { readonly name: (typeof STUDIO_AF
 
 /** Advance each installed owner in order after the act's record has been written. */
 export async function afterStudioAct(rt: StudioRuntime, address: StudioAddress, act: StudioAct): Promise<void> {
-  for (const step of STUDIO_AFTER_ACT_STEPS) await step.run(rt, address, act);
+  for (const step of STUDIO_AFTER_ACT_STEPS) {
+    if (step.name === "agent" && (act.kind === "proposal_accepted" || act.kind === "plan_assessed")) continue;
+    await step.run(rt, address, act);
+  }
 }

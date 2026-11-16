@@ -189,7 +189,7 @@
         ],
         "properties": {
           "stage": {
-            "const": "still"
+            "enum": ["still", "take"]
           },
           "subject": {
             "type": "object",
@@ -206,7 +206,7 @@
           }
         },
         "additionalProperties": true,
-        "description": "A round of shot stills is a still-stage version for the production (0015 D3; phase C3 decision L24)."
+        "description": "A round of shot stills or takes is a version for the production."
       }
     },
     {
@@ -256,6 +256,60 @@
         },
         "additionalProperties": true,
         "description": "A still version without a round is for one shot."
+      }
+    }
+    ,
+    {
+      "if": {
+        "type": "object",
+        "required": ["stage"],
+        "properties": { "stage": { "const": "take" } }
+      },
+      "then": {
+        "type": "object",
+        "required": ["round"],
+        "properties": {
+          "round": {
+            "type": "object",
+            "required": ["items"],
+            "properties": {
+              "items": {
+                "type": "array",
+                "items": { "$ref": "https://backlot.local/contracts/studio/review.schema.json#/$defs/takeRoundItem" }
+              }
+            },
+            "additionalProperties": true,
+            "description": "A take round contains take items."
+          }
+        },
+        "additionalProperties": true,
+        "description": "A take version is a round."
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "required": ["stage"],
+        "properties": { "stage": { "const": "still" } }
+      },
+      "then": {
+        "type": "object",
+        "properties": {
+          "round": {
+            "type": "object",
+            "required": ["items"],
+            "properties": {
+              "items": {
+                "type": "array",
+                "items": { "$ref": "https://backlot.local/contracts/studio/review.schema.json#/$defs/roundItem" }
+              }
+            },
+            "additionalProperties": true,
+            "description": "A still round contains still items."
+          }
+        },
+        "additionalProperties": true,
+        "description": "A still version retains the existing still item shape."
       }
     }
   ],
@@ -353,14 +407,17 @@
       "required": [
         "items"
       ],
-      "description": "A batch of still decisions. The version's binding.artifactDigest is the digest of this sorted set of (shotId, stillDigest, contractDigest, canonRefsDigest).",
+      "description": "A batch of still or take decisions. The version binds the sorted set of shot items.",
       "properties": {
         "items": {
           "type": "array",
           "minItems": 1,
-          "description": "One item per shot whose still is decided in this round. Items are sorted by shotId and unique by shotId, a cross-item invariant the zod mirror enforces.",
+          "description": "One item per shot, sorted and unique by shotId; the mirror enforces that invariant.",
           "items": {
-            "$ref": "https://backlot.local/contracts/studio/review.schema.json#/$defs/roundItem"
+            "oneOf": [
+              { "$ref": "https://backlot.local/contracts/studio/review.schema.json#/$defs/roundItem" },
+              { "$ref": "https://backlot.local/contracts/studio/review.schema.json#/$defs/takeRoundItem" }
+            ]
           }
         }
       }
@@ -392,6 +449,18 @@
         "canonRefsDigest": {
           "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
         }
+      }
+    },
+    "takeRoundItem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["shotId", "takeDigest", "contractDigest", "stillDigest", "binding"],
+      "properties": {
+        "shotId": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/localId" },
+        "takeDigest": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest" },
+        "contractDigest": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest" },
+        "stillDigest": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest" },
+        "binding": { "$ref": "https://backlot.local/contracts/studio/review.schema.json#/$defs/binding" }
       }
     },
     "decision": {
@@ -599,7 +668,21 @@
                 "status": "open",
                 "note": "Section 4.6 lists same_family and alternate_model as substitutions, while plan v3 limits permittedSubstitutions to still_frame, stock and human_escalation. This set follows section 4.6 until the conflict is decided."
               }
+            },
+            "model": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/modelRef"
             }
+          },
+          "if": {
+            "type": "object",
+            "required": ["substitution"],
+            "properties": { "substitution": { "enum": ["still_frame", "stock"] } }
+          },
+          "then": {
+            "type": "object",
+            "properties": { "model": { "not": {} } },
+            "additionalProperties": true,
+            "description": "Only a model substitution can name a model; older model substitutions may omit it."
           }
         },
         {

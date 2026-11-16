@@ -27,7 +27,7 @@ export const OPERATION_CLASS_IDS = [
 ] as const;
 export type OperationClass = (typeof OPERATION_CLASS_IDS)[number];
 
-export const OPERATION_CLASSES_DATA_SHA256 = "c89b924d4a35aeca8ae206d1143fe7b091e53efb99027681a3d7d580db17479f";
+export const OPERATION_CLASSES_DATA_SHA256 = "67cb706267098ad22a232dfd9c45df4829fa8a2d3175e8d987392e5914b6abd8";
 
 export type ServiceCapability =
   | "image"
@@ -218,7 +218,7 @@ export const OPERATION_CLASSES: Readonly<Record<OperationClass, OperationClassDe
     routedByPrice: true,
     launchProviders: ["gemini", "openai"],
     job: "Reading change requests",
-    sharedLibrary: false,
+    sharedLibrary: true,
     requiredCapabilities: ["structuredOutput"],
   },
   "agent-authoring": {

@@ -1,0 +1,89 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backlot.local/contracts/studio/documents/ident.schema.json",
+  "title": "Client or campaign ident",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "scope",
+    "id",
+    "name",
+    "compositionId",
+    "durationFrames",
+    "fps",
+    "placement",
+    "props"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "scope": {
+      "enum": [
+        "client",
+        "campaign"
+      ]
+    },
+    "id": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/localId"
+    },
+    "name": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+    },
+    "compositionId": {
+      "const": "title-ident"
+    },
+    "durationFrames": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 900
+    },
+    "fps": {
+      "enum": [
+        24,
+        25,
+        30
+      ]
+    },
+    "placement": {
+      "enum": [
+        "open",
+        "close"
+      ]
+    },
+    "props": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "markId",
+        "background"
+      ],
+      "properties": {
+        "markId": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/localId"
+        },
+        "line": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "background": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+        }
+      }
+    },
+    "music": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "canonKey"
+      ],
+      "properties": {
+        "canonKey": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+        }
+      }
+    }
+  }
+}
