@@ -30,7 +30,7 @@ function madeByText(madeBy: StudioMadeBy): string {
 /** What was made: its head with the Made by line, then the stage module's content. */
 function madeSection(view: StudioStageView, session: SessionView, actions: StageScreenActions): HTMLElement {
   const made = view.made;
-  const by = made.kind === "not_applicable" ? made.text : made.kind === "nothing" ? "Nothing here yet." : madeByText(made.madeBy);
+  const by = made.kind === "not_applicable" || made.kind === "nothing" ? made.text : madeByText(made.madeBy);
   const content = STUDIO_CLIENT_STAGE_MODULES[view.stage.id].made({ view, session, actions });
   return h(
     "section",
