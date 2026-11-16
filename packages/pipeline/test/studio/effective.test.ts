@@ -3,11 +3,12 @@ import type { ArtifactType } from "../../../core/src/studio/common.ts";
 import type { StudioLayer } from "../../../core/src/studio/shared-freeze.ts";
 import type { StudioPointer, StudioRevision } from "../../../core/src/studio/revision.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
-import { StateConflict, type Json, type StateDatabase } from "../../src/hosted/production-state.ts";
+import { StateConflict, type Json, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
 import { publishJsonValue, StateValueIntegrityError } from "../../src/hosted/state-values.ts";
 import { readStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { studioDigest, studioReviewDecisionPath, studioReviewHeadPath, studioReviewVersionPath, studioReviewVersionStatePath, studioSubjectKey, type StudioArtifactIndex, type StudioArtifactSnapshot } from "../../src/hosted/studio/contract.ts";
-import { effectiveStudioArtifacts, loadStudioLayers, readStudioEffectiveDocument, sharedLayerIndexPath, sharedLayerPointerPath, sharedLayerScope, studioLayerConflicts, type StudioLayerOverride, type StudioLayerSnapshot, type StudioLayers } from "../../src/hosted/studio/effective.ts";
+import { effectiveStudioArtifacts, loadStudioLayers, readStudioEffectiveDocument, studioLayerConflicts, type StudioLayerOverride, type StudioLayerSnapshot, type StudioLayers } from "../../src/hosted/studio/effective.ts";
+import { studioLayerArtifactIndexPath as sharedLayerIndexPath, studioLayerArtifactPointerPath as sharedLayerPointerPath, studioLayerStateScope as sharedLayerScope } from "../../src/hosted/studio/scope-store.ts";
 import { STUDIO_ARTIFACT_INDEX_FORMAT, STUDIO_REVIEW_HEAD_FORMAT, STUDIO_REVIEW_VERSION_STATE_FORMAT } from "../../src/hosted/studio/kind.ts";
 import { placeStudioProduction } from "../../src/hosted/studio/scopes.ts";
 import { prepareStudioSharedFreeze, readCurrentStudioSharedFreeze, studioSharedFreezePath, writeStudioSharedFreeze } from "../../src/hosted/studio/shared-freeze.ts";
@@ -103,6 +104,25 @@ describe("shared effective documents", () => {
     for (const row of cases) {
       expect(() => effectiveStudioArtifacts([snapshot(row.id, row.type, row.ownContent)], layers([shared(client, row.id, row.type, row.clientContent)]))).toThrow(StateValueIntegrityError);
     }
+  });
+
+  test("duplicate inherited keys are refused even when artifact ids differ", () => {
+    const inherited = shared(series, "canon", "canon", canon("series", [entry("style:x")]));
+    const local = snapshot("canon/local", "canon", canon("production", [entry("style:x")]));
+    expect(() => effectiveStudioArtifacts([local], layers([inherited]))).toThrow(StateValueIntegrityError);
+  });
+
+  test("singleton holders conflict across ids, but distinct products and idents stay independent", () => {
+    const inherited = shared(client, "direction-book", "direction-book", { schemaVersion: 1, scope: "client" });
+    const local = snapshot("direction-book/local", "direction-book", { schemaVersion: 1, scope: "production" });
+    expect(() => effectiveStudioArtifacts([local], layers([inherited]))).toThrow(StateValueIntegrityError);
+    const products = [
+      shared(client, "product/one", "product", { schemaVersion: 1, scope: "client", id: "one", name: "One" }),
+      shared(series, "product/two", "product", { schemaVersion: 1, scope: "campaign", id: "two", name: "Two" }),
+      shared(client, "ident/one", "ident", { schemaVersion: 1, scope: "client", id: "one", name: "One" }),
+      shared(series, "ident/two", "ident", { schemaVersion: 1, scope: "campaign", id: "two", name: "Two" }),
+    ];
+    expect(effectiveStudioArtifacts([], layers(products)).artifacts.map((item) => item.artifactId).sort()).toEqual(["ident/one", "ident/two", "product/one", "product/two"]);
   });
 
   test("sorts inherited entries, records each source and uses the production revision and input digest", () => {
@@ -215,6 +235,59 @@ describe("shared release freeze", () => {
     expect((await readStudioEffectiveDocument(db, address, "canon"))?.content).toEqual(canon("production", [entry("style:one", "revised")]));
     expect((await readStudioEffectiveDocument(db, address, "cast"))?.content).toEqual({ schemaVersion: 1, members: [{ id: "late" }] });
     expect((await loadStudioLayers(db, address)).seriesState[0]?.content).toEqual(newBible);
+  });
+
+  test("a release committed during a freeze read cannot make the active freeze disappear", async () => {
+    const db = new MemoryStateDatabase();
+    const layer = await placed(db);
+    await putLayer(db, layer, "canon", "canon", canon("series", [entry("style:one")]));
+    await approveAndFreeze(db);
+    const freezePath = studioSharedFreezePath(address);
+    const first = await db.get<Record<string, unknown>>(freezePath);
+    expect(first).not.toBeNull();
+    const paused = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    let intercepted = false;
+    async function readWithPause<T>(get: (path: string) => Promise<T | null>, path: string): Promise<T | null> {
+      const value = await get(path);
+      if (path === freezePath && !intercepted) {
+        intercepted = true;
+        paused.resolve();
+        await resume.promise;
+      }
+      return value;
+    }
+    const interleaved: StateDatabase = {
+      get: <T>(path: string) => readWithPause<T>(db.get.bind(db), path),
+      listActions: db.listActions.bind(db),
+      transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => db.transaction((tx) => {
+        const wrapped = {
+          get: <V>(path: string) => readWithPause<V>(tx.get.bind(tx), path),
+          create: tx.create.bind(tx),
+          set: tx.set.bind(tx),
+          delete: (path: string) => {
+            const remove = (tx as StateTransaction & { delete?: (path: string) => void }).delete;
+            if (remove === undefined) throw new Error("transaction does not support delete");
+            remove.call(tx, path);
+          },
+        };
+        return body(wrapped);
+      }),
+    };
+    const reading = readCurrentStudioSharedFreeze(interleaved, address);
+    await paused.promise;
+    const release = db.transaction(async (tx) => {
+      tx.set(freezePath, { ...first!, decisionId: "release_2" });
+      tx.set(studioReviewHeadPath(accountId, address.productionId), reviewHead(2));
+      tx.set(studioReviewVersionPath(accountId, address.productionId, 2), reviewVersion(2));
+      tx.set(studioReviewVersionStatePath(accountId, address.productionId, 2), versionState(2, ["release_2"]));
+      tx.set(studioReviewDecisionPath(accountId, address.productionId, "release_2"), reviewDecision("release_2", 2, "approve", 2));
+    });
+    resume.resolve();
+    const result = await reading;
+    await release;
+    expect(result === null ? null : result.decisionId === "release_1" || result.decisionId === "release_2").toBe(true);
+    expect((await readCurrentStudioSharedFreeze(db, address))?.decisionId).toBe("release_2");
   });
 
   test("a later rejection on the same review supersedes the frozen approval", async () => {

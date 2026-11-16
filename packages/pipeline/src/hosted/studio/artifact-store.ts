@@ -32,6 +32,7 @@ import {
   type StudioArtifactSnapshot,
 } from "./contract.ts";
 import { STUDIO_ARTIFACT_INDEX_FORMAT, isStudioState } from "./kind.ts";
+import { assertStudioLayerRefusalsCurrent, prepareStudioLayerRefusals } from "./scope-store.ts";
 
 export type StudioGenerator = NonNullable<StudioRevision["generator"]>;
 
@@ -118,16 +119,28 @@ function checkRoutingScope(artifactId: string, content: Json): void {
   if (expected !== artifactId) refuse(`routing record belongs at ${expected}, not ${artifactId}`);
 }
 
-/**
- * Writes one revision of an artifact. The base must be the artifact's current revision, or null for a new artifact.
- * Returns the revision record written.
- */
-export async function writeStudioArtifact(db: StateDatabase, write: StudioArtifactWrite, options: StudioStoreOptions = {}): Promise<StudioRevision> {
+export interface StudioPreparedArtifactWrite {
+  readonly write: StudioArtifactWrite;
+  readonly digest: string;
+  readonly schemaVersion: number | null;
+}
+
+export interface StudioPreparedArtifactRevision {
+  readonly record: StudioRevision;
+  readonly revisionPath: string;
+  readonly pointerPath: string;
+  readonly pointer: StudioPointer;
+  readonly previousPointer: StudioPointer | null;
+  readonly indexPath: string;
+  readonly previousIndex: StudioArtifactIndex | null;
+}
+
+/** Validate and publish outside the transaction; publication alone never advances an artifact. */
+export async function prepareStudioArtifactWrite(db: StateDatabase, write: StudioArtifactWrite): Promise<StudioPreparedArtifactWrite> {
   const { accountId, productionId, artifactId, type, content } = write;
   if (!artifactTypeSchema.safeParse(type).success) refuse(`unknown artifact type ${String(type)}`);
   const scope = studioProductionScope(accountId, productionId);
   const validator = studioDocumentValidator(type);
-
   let digest: string;
   let schemaVersion: number | null;
   if (content !== null) {
@@ -138,87 +151,124 @@ export async function writeStudioArtifact(db: StateDatabase, write: StudioArtifa
     if (write.digest !== undefined && write.digest !== digest) refuse("digest does not match the content");
     schemaVersion = documentSchemaVersion(content);
     if (type === "routing") checkRoutingScope(artifactId, content);
+    const published = await publishJsonValue(db, scope, "studio-document", content);
+    if (published.digest !== digest) throw new StateValueIntegrityError("published digest differs from the content digest");
   } else {
     if (validator !== undefined) refuse(`${type} is a document and needs content`);
     if (write.digest === undefined || !DIGEST.test(write.digest)) refuse("a media revision needs a sha256 digest");
     digest = write.digest;
     schemaVersion = null;
   }
+  return { write, digest, schemaVersion };
+}
 
-  if (content !== null) {
-    const published = await publishJsonValue(db, scope, "studio-document", content);
-    if (published.digest !== digest) throw new StateValueIntegrityError("published digest differs from the content digest");
-  }
-
-  const createdAt = new Date((options.clock ?? Date.now)()).toISOString();
-  const productionPath = hostedProductionPath(accountId, productionId);
+/** Read and validate a revision without writing, so several revisions can share one transaction. */
+export async function prepareStudioArtifactRevision(tx: StateTransaction, prepared: StudioPreparedArtifactWrite, createdAt: string): Promise<StudioPreparedArtifactRevision> {
+  const { write, digest, schemaVersion } = prepared;
+  const { accountId, productionId, artifactId, type, content } = write;
+  const scope = studioProductionScope(accountId, productionId);
+  const production = await tx.get<Production>(hostedProductionPath(accountId, productionId));
+  assertWritable(production);
   const pointerPath = studioArtifactPointerPath(accountId, productionId, artifactId);
   const indexPath = studioArtifactIndexPath(accountId, productionId, type);
-  return db.transaction(async (tx: StateTransaction) => {
-    const production = await tx.get<Production>(productionPath);
-    assertWritable(production);
-    const pointer = await tx.get<StudioPointer>(pointerPath);
-    const index = await tx.get<StudioArtifactIndex>(indexPath);
-    if (pointer !== null) {
-      if (!validateStudioPointer(pointer).valid) throw new StateValueIntegrityError("invalid artifact pointer");
-      if (pointer.type !== type) refuse(`${artifactId} is a ${pointer.type}, not a ${type}`);
-    }
-    const currentRevision = pointer === null ? null : pointer.revision;
-    if (write.baseRevision !== currentRevision) {
-      throw new StudioArtifactConflict(`base revision ${write.baseRevision ?? "none"} is not current (${currentRevision ?? "none"})`, pointer);
-    }
-    const entry = index?.entries[artifactId];
-    if (pointer === null) {
-      if (entry !== undefined) throw new StateValueIntegrityError("artifact index names an artifact without a pointer");
-    } else if (entry === undefined || entry.revision !== pointer.revision || entry.digest !== pointer.digest) {
-      throw new StateValueIntegrityError("artifact index is out of step with its pointer");
-    }
+  const pointer = await tx.get<StudioPointer>(pointerPath);
+  const index = await tx.get<StudioArtifactIndex>(indexPath);
+  if (index !== null && (index.format !== STUDIO_ARTIFACT_INDEX_FORMAT || index.type !== type || typeof index.entries !== "object" || index.entries === null || Array.isArray(index.entries))) throw new StateValueIntegrityError("invalid artifact index");
+  if (pointer !== null) {
+    if (!validateStudioPointer(pointer).valid || pointer.artifactId !== artifactId) throw new StateValueIntegrityError("invalid artifact pointer");
+    if (pointer.type !== type) refuse(`${artifactId} is a ${pointer.type}, not a ${type}`);
+  }
+  const currentRevision = pointer === null ? null : pointer.revision;
+  if (write.baseRevision !== currentRevision) {
+    throw new StudioArtifactConflict(`base revision ${write.baseRevision ?? "none"} is not current (${currentRevision ?? "none"})`, pointer);
+  }
+  const entry = index?.entries[artifactId];
+  if (pointer === null) {
+    if (entry !== undefined) throw new StateValueIntegrityError("artifact index names an artifact without a pointer");
+  } else if (entry === undefined || entry.revision !== pointer.revision || entry.digest !== pointer.digest) {
+    throw new StateValueIntegrityError("artifact index is out of step with its pointer");
+  }
+  if (content !== null) {
+    await verifyPublishedJsonValueByDigest(tx, scope, "studio-document", digest);
+  } else {
+    const owned = await tx.get<OwnedArtifact>(hostedArtifactPath(accountId, digest));
+    const granted = await hasArtifactProductionGrant(tx, accountId, digest, productionId);
+    if (owned === null || owned.digest !== digest || !granted) refuse("a media revision needs its owned-artifact record and this production's grant");
+  }
+  const revision = pointer === null ? 1 : pointer.revision + 1;
+  const candidate: Record<string, unknown> = {
+    artifactId, type, revision, digest, parentRevision: currentRevision,
+    baseDigest: pointer === null ? null : pointer.digest, schemaVersion, createdAt,
+    author: write.author, origin: write.origin, summary: write.summary,
+  };
+  if (write.operationId !== undefined) candidate.operationId = write.operationId;
+  if (write.proposalId !== undefined) candidate.proposalId = write.proposalId;
+  if (write.generator !== undefined) candidate.generator = write.generator;
+  if (write.inputs !== undefined) candidate.inputs = [...write.inputs];
+  if (write.inputDigest !== undefined) candidate.inputDigest = write.inputDigest;
+  const checked = validateStudioRevision(candidate);
+  if (!checked.valid) refuse("revision record is not valid", checked.failures);
+  return {
+    record: checked.value,
+    revisionPath: studioArtifactRevisionPath(accountId, productionId, artifactId, revision),
+    pointerPath,
+    pointer: { schemaVersion: 1, artifactId, type, revision, digest },
+    previousPointer: pointer,
+    indexPath,
+    previousIndex: index,
+  };
+}
 
-    if (content !== null) {
-      await verifyPublishedJsonValueByDigest(tx, scope, "studio-document", digest);
-    } else {
-      const owned = await tx.get<OwnedArtifact>(hostedArtifactPath(accountId, digest));
-      const granted = await hasArtifactProductionGrant(tx, accountId, digest, productionId);
-      if (owned === null || owned.digest !== digest || !granted) refuse("a media revision needs its owned-artifact record and this production's grant");
+/** Merge same-type index updates before applying the complete, bounded transaction. */
+export function writePreparedStudioArtifactRevisions(tx: StateTransaction, revisions: readonly StudioPreparedArtifactRevision[], extra: readonly { readonly path: string; readonly value: unknown; readonly create: boolean }[] = []): void {
+  const indexes = new Map<string, { previous: StudioArtifactIndex | null; next: StudioArtifactIndex }>();
+  const paths = new Set<string>();
+  for (const item of revisions) {
+    if (paths.has(item.pointerPath) || paths.has(item.revisionPath)) throw new StateValueIntegrityError("duplicate artifact write");
+    paths.add(item.pointerPath);
+    paths.add(item.revisionPath);
+    let index = indexes.get(item.indexPath);
+    if (index === undefined) {
+      index = { previous: item.previousIndex, next: { format: STUDIO_ARTIFACT_INDEX_FORMAT, type: item.record.type, entries: { ...(item.previousIndex?.entries ?? {}) } } };
+      indexes.set(item.indexPath, index);
     }
+    if (index.next.type !== item.record.type) throw new StateValueIntegrityError("artifact index type mismatch");
+    index.next = { ...index.next, entries: { ...index.next.entries, [item.record.artifactId]: { revision: item.record.revision, digest: item.record.digest } } };
+  }
+  for (const path of indexes.keys()) {
+    if (paths.has(path)) throw new StateValueIntegrityError("duplicate artifact mutation");
+    paths.add(path);
+  }
+  for (const item of extra) {
+    if (paths.has(item.path)) throw new StateValueIntegrityError("duplicate artifact mutation");
+    paths.add(item.path);
+  }
+  assertStateMutationBudget([...revisions.flatMap((item) => [item.record, item.pointer]), ...[...indexes.values()].map((item) => item.next), ...extra.map((item) => item.value)]);
+  for (const item of revisions) {
+    tx.create(item.revisionPath, item.record);
+    if (item.previousPointer === null) tx.create(item.pointerPath, item.pointer); else tx.set(item.pointerPath, item.pointer);
+  }
+  for (const [path, item] of indexes) {
+    if (item.previous === null) tx.create(path, item.next); else tx.set(path, item.next);
+  }
+  for (const item of extra) {
+    if (item.create) tx.create(item.path, item.value); else tx.set(item.path, item.value);
+  }
+}
 
-    const revision = pointer === null ? 1 : pointer.revision + 1;
-    const candidate: Record<string, unknown> = {
-      artifactId,
-      type,
-      revision,
-      digest,
-      parentRevision: pointer === null ? null : pointer.revision,
-      baseDigest: pointer === null ? null : pointer.digest,
-      schemaVersion,
-      createdAt,
-      author: write.author,
-      origin: write.origin,
-      summary: write.summary,
-    };
-    if (write.operationId !== undefined) candidate.operationId = write.operationId;
-    if (write.proposalId !== undefined) candidate.proposalId = write.proposalId;
-    if (write.generator !== undefined) candidate.generator = write.generator;
-    if (write.inputs !== undefined) candidate.inputs = [...write.inputs];
-    if (write.inputDigest !== undefined) candidate.inputDigest = write.inputDigest;
-    const checkedRevision = validateStudioRevision(candidate);
-    if (!checkedRevision.valid) refuse("revision record is not valid", checkedRevision.failures);
-    const record = checkedRevision.value;
-
-    const nextPointer: StudioPointer = { schemaVersion: 1, artifactId, type, revision, digest };
-    const nextIndex: StudioArtifactIndex = {
-      format: STUDIO_ARTIFACT_INDEX_FORMAT,
-      type,
-      entries: { ...(index?.entries ?? {}), [artifactId]: { revision, digest } },
-    };
-    assertStateMutationBudget([record, nextPointer, nextIndex]);
-
-    tx.create(studioArtifactRevisionPath(accountId, productionId, artifactId, revision), record);
-    if (pointer === null) tx.create(pointerPath, nextPointer);
-    else tx.set(pointerPath, nextPointer);
-    if (index === null) tx.create(indexPath, nextIndex);
-    else tx.set(indexPath, nextIndex);
-    return record;
+/** Writes one revision after fencing the higher layers and the production's own records. */
+export async function writeStudioArtifact(db: StateDatabase, write: StudioArtifactWrite, options: StudioStoreOptions = {}): Promise<StudioRevision> {
+  const prepared = await prepareStudioArtifactWrite(db, write);
+  const fences = await prepareStudioLayerRefusals(db, write.accountId, write.content === null ? [] : [{
+    layer: { kind: "production", productionId: write.productionId }, artifactId: write.artifactId, type: write.type,
+    baseRevision: write.baseRevision, content: write.content, author: write.author, origin: write.origin, summary: write.summary,
+  }]);
+  const createdAt = new Date((options.clock ?? Date.now)()).toISOString();
+  return db.transaction(async (tx) => {
+    const revision = await prepareStudioArtifactRevision(tx, prepared, createdAt);
+    await assertStudioLayerRefusalsCurrent(tx, fences);
+    writePreparedStudioArtifactRevisions(tx, [revision]);
+    return revision.record;
   });
 }
 

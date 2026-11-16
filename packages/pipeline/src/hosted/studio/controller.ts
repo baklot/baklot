@@ -29,7 +29,7 @@ import { prepareHistoryAppend, type HistoryHead } from "../state-history.ts";
 import { loadJsonValueByDigest, publishJsonValue, verifyPublishedJsonValueByDigest } from "../state-values.ts";
 import type { GatePolicy, UnitView, WorkflowBinding, WorkflowEvidence, WorkflowGraphView, WorkflowStatus } from "../workflow-graph.ts";
 import { loadStudioArtifacts, writeStudioArtifact } from "./artifact-store.ts";
-import { loadStudioSeriesLink } from "./series-store.ts";
+import { loadStudioSeriesLink } from "./scope-store.ts";
 import { studioShotAttempts, type StudioShotAttempts } from "./attempts.ts";
 import { buildStudioBindingState } from "./binding-state.ts";
 import {

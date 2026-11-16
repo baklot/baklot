@@ -1,18 +1,18 @@
 import type { ArtifactType } from "../../../../core/src/studio/common.ts";
-import { sharedAssetDefinitionOf, STUDIO_SHARED_ASSETS } from "../../../../core/src/studio/shared-assets.ts";
-import type { StudioLayer, StudioSharedFreeze } from "../../../../core/src/studio/shared-freeze.ts";
+import { sharedAssetDefinitionOf } from "../../../../core/src/studio/shared-assets.ts";
+import type { StudioSharedFreeze } from "../../../../core/src/studio/shared-freeze.ts";
 import { validateStudioPointer, validateStudioRevision, type StudioPointer, type StudioRevision } from "../../../../core/src/studio/revision.ts";
 import type { Json, StateDatabase } from "../production-state.ts";
-import { loadJsonValueByDigest, stateScopePath, StateValueIntegrityError, type StateScope } from "../state-values.ts";
+import { loadJsonValueByDigest, StateValueIntegrityError } from "../state-values.ts";
 import { readStudioArtifact, type StudioFailure } from "./artifact-store.ts";
 import { studioDigest, type StudioArtifactIndex, type StudioArtifactSnapshot } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { STUDIO_ARTIFACT_INDEX_FORMAT } from "./kind.ts";
 import { readStudioScopes, studioClientName, studioPlacementOf, type StudioPlacementEntry, type StudioSeriesKind } from "./scopes.ts";
+import { sharedLayerTypes, studioLayerArtifactIndexPath as sharedLayerIndexPath, studioLayerArtifactPointerPath as sharedLayerPointerPath, studioLayerArtifactRevisionPath, studioLayerStateScope as sharedLayerScope, type StudioLayer, type StudioWriteLayer } from "./scope-store.ts";
 import { readCurrentStudioSharedFreeze } from "./shared-freeze.ts";
 
-export type { StudioLayer } from "../../../../core/src/studio/shared-freeze.ts";
-export type StudioWriteLayer = StudioLayer | { readonly kind: "production"; readonly productionId: string };
+export type { StudioLayer, StudioWriteLayer } from "./scope-store.ts";
 export interface StudioLayerSnapshot extends StudioArtifactSnapshot { readonly layer: StudioLayer }
 export interface StudioLayers {
   readonly placement: StudioPlacementEntry | null;
@@ -32,16 +32,6 @@ export interface StudioEffectiveSource {
 export type StudioLayerOverride = { readonly writes: readonly { readonly layer: StudioWriteLayer; readonly artifactId: string; readonly type: ArtifactType; readonly content: Json }[] };
 export type StudioLayerTitles = { readonly client: string; readonly series: string | null };
 
-/** These paths are the existing series-store layout, also used by the client layer. */
-export function sharedLayerScope(accountId: string, layer: StudioLayer): StateScope {
-  return layer.kind === "client" ? { kind: "client", accountId, clientId: layer.clientId } : { kind: "series", accountId, seriesId: layer.seriesId };
-}
-export function sharedLayerPointerPath(accountId: string, layer: StudioLayer, artifactId: string): string {
-  return `${stateScopePath(sharedLayerScope(accountId, layer))}/studioArtifacts/${Buffer.from(artifactId, "utf8").toString("base64url")}`;
-}
-export function sharedLayerIndexPath(accountId: string, layer: StudioLayer, type: ArtifactType): string {
-  return `${stateScopePath(sharedLayerScope(accountId, layer))}/studioArtifactIndex/${type}`;
-}
 function sameLayer(a: StudioWriteLayer, b: StudioWriteLayer): boolean {
   if (a.kind === "client" && b.kind === "client") return a.clientId === b.clientId;
   if (a.kind === "series" && b.kind === "series") return a.seriesId === b.seriesId;
@@ -49,14 +39,6 @@ function sameLayer(a: StudioWriteLayer, b: StudioWriteLayer): boolean {
 }
 function object(value: Json | null): value is { [key: string]: Json } {
   return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-function layerTypes(kind: "client" | StudioSeriesKind): ArtifactType[] {
-  const types = Object.keys(STUDIO_SHARED_ASSETS.types) as ArtifactType[];
-  return types.filter((type) => sharedAssetDefinitionOf(type)?.layers.includes(kind));
-}
-export function sharedLayerTypes(kind: "client" | StudioSeriesKind): ArtifactType[] {
-  const types = layerTypes(kind);
-  return kind === "series" ? [...types, "series-state"] : types;
 }
 
 async function loadLayer(db: StateDatabase, accountId: string, layer: StudioLayer, kind: "client" | StudioSeriesKind, freeze: StudioSharedFreeze | null): Promise<StudioLayerSnapshot[]> {
@@ -79,7 +61,7 @@ async function loadLayer(db: StateDatabase, accountId: string, layer: StudioLaye
       }
       const revision = fixed?.revision ?? entry.revision;
       if (revision > pointer.revision) throw new StateValueIntegrityError("frozen revision is newer than its pointer");
-      const record = await db.get<StudioRevision>(`${pointerPath}/revisions/${String(revision).padStart(20, "0")}`);
+      const record = await db.get<StudioRevision>(studioLayerArtifactRevisionPath(accountId, layer, artifactId, revision));
       if (record === null || !validateStudioRevision(record).valid || record.artifactId !== artifactId || record.type !== type || record.revision !== revision || record.digest !== (fixed?.digest ?? entry.digest)) {
         throw new StateValueIntegrityError("shared artifact revision is missing or mismatched");
       }
@@ -173,6 +155,25 @@ export function effectiveStudioArtifacts(own: readonly StudioArtifactSnapshot[],
   if (layers.placement === null) return { artifacts: ownArtifacts, sources };
   const sharedOverride = override === undefined ? undefined : { writes: override.writes.filter((write) => write.type !== "series-state") };
   const shared = overrideShared(layers.shared, layers, sharedOverride);
+  const keysByType = new Map<ArtifactType, Set<string>>();
+  const singletons = new Set<string>();
+  for (const snapshot of [...shared, ...ownArtifacts]) {
+    const definition = sharedAssetDefinitionOf(snapshot.type);
+    if (definition === undefined) continue;
+    if (definition.merge === "keyed_union") {
+      if (definition.collection === undefined || definition.key === undefined) throw new StateValueIntegrityError("shared registry has no collection or key");
+      const seen = keysByType.get(snapshot.type) ?? new Set<string>();
+      for (const entry of entriesOf(snapshot.content, definition.collection, definition.key)) {
+        if (seen.has(entry.key)) throw new StateValueIntegrityError(`shared key ${entry.key} is held at more than one layer`);
+        seen.add(entry.key);
+      }
+      keysByType.set(snapshot.type, seen);
+    } else {
+      const key = snapshot.type === "product" || snapshot.type === "ident" ? `${snapshot.type}/${snapshot.artifactId}` : snapshot.type;
+      if (singletons.has(key)) throw new StateValueIntegrityError("shared artifact is held at more than one layer");
+      singletons.add(key);
+    }
+  }
   const groups = new Map<string, { snapshot: StudioArtifactSnapshot; layer: StudioWriteLayer }[]>();
   for (const snapshot of shared) {
     const list = groups.get(snapshot.artifactId) ?? [];

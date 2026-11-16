@@ -17,7 +17,7 @@ import { STUDIO_DEPENDENCY_GRAPH } from "./dependency-graph.ts";
 import { isStudioState, STUDIO_STAGE_CALL_HEAD_FORMAT, STUDIO_STAGE_NOTE_HEAD_FORMAT } from "./kind.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { HUMAN_CURRENCY_KEYS, loadStudioReviewState, studioReviewSequence, type PreparedStudioDecision } from "./review.ts";
-import { studioSeriesArtifactIndexPath } from "./series-store.ts";
+import { studioLayerArtifactIndexPath } from "./scope-store.ts";
 import { loadStudioStageRegistry } from "./stage-registry.ts";
 import type { StudioReads } from "./views.ts";
 
@@ -250,7 +250,7 @@ export async function readStageSourceFence(reader: StudioReader, address: Studio
  const [productionResult, controllerResult, seriesResult, artifactsResult, reviewResult] = await Promise.allSettled([
   Promise.resolve().then(() => reader.get<Production>(hostedProductionPath(address.accountId, address.productionId))),
   Promise.resolve().then(() => readStudioHead(reader, address)),
-  Promise.resolve().then(() => seriesId === null ? null : reader.get<unknown>(studioSeriesArtifactIndexPath({ accountId: address.accountId, seriesId }))),
+  Promise.resolve().then(() => seriesId === null ? null : reader.get<unknown>(studioLayerArtifactIndexPath(address.accountId, { kind: "series", seriesId }, "series-state"))),
   Promise.resolve().then(() => studioArtifactFence(reader, address)),
   Promise.resolve().then(() => studioReviewSequence(reader, address)),
  ] as const);

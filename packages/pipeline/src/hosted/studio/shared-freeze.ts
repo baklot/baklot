@@ -6,7 +6,8 @@ import { canonicalStateJson, StateValueIntegrityError } from "../state-values.ts
 import { loadStudioArtifacts } from "./artifact-store.ts";
 import { studioReviewDecisionPath, studioReviewHeadPath, studioSubjectKey, type StudioArtifactIndex } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
-import { effectiveStudioArtifacts, loadStudioLayers, sharedLayerIndexPath, sharedLayerPointerPath, sharedLayerTypes, type StudioLayer, type StudioLayerSnapshot } from "./effective.ts";
+import { effectiveStudioArtifacts, loadStudioLayers, type StudioLayerSnapshot } from "./effective.ts";
+import { sharedLayerTypes, studioLayerArtifactIndexPath as sharedLayerIndexPath, studioLayerArtifactPointerPath as sharedLayerPointerPath, type StudioLayer } from "./scope-store.ts";
 import { STUDIO_REVIEW_HEAD_FORMAT } from "./kind.ts";
 import { readStudioReviewVersion, type StudioReviewHead } from "./review.ts";
 import { studioScopesPath } from "./scopes.ts";
@@ -82,25 +83,27 @@ export async function writeStudioSharedFreeze(tx: StateTransaction, prepared: St
 
 /** A freeze is current only while its approval remains the latest decision of the current package review. */
 export async function readCurrentStudioSharedFreeze(db: StateDatabase, address: StudioAddress): Promise<StudioSharedFreeze | null> {
-  const stored = await db.get<unknown>(studioSharedFreezePath(address));
-  if (stored === null) return null;
-  const checked = validateSharedFreeze(stored);
-  if (!checked.valid || checked.value.productionId !== address.productionId) throw new StateValueIntegrityError("invalid shared freeze");
-  const head = await db.get<StudioReviewHead>(studioReviewHeadPath(address.accountId, address.productionId));
-  if (head === null) return null;
-  if (head.format !== STUDIO_REVIEW_HEAD_FORMAT || head.productionId !== address.productionId) throw new StateValueIntegrityError("invalid studio review head");
-  const versionNumber = head.current[studioSubjectKey("package", { kind: "production" })];
-  if (versionNumber === undefined) return null;
-  const version = await readStudioReviewVersion(db, address, versionNumber);
-  if (version === null) return null;
-  if (version.version.version !== versionNumber || version.version.productionId !== address.productionId || version.version.stage !== "package" || version.version.subject.kind !== "production" || version.state.version !== versionNumber) throw new StateValueIntegrityError("invalid current package review");
-  let latest: StudioReviewDecision | null = null;
-  for (const id of version.state.decisionIds) {
-    const raw = await db.get<unknown>(studioReviewDecisionPath(address.accountId, address.productionId, id));
-    if (raw === null) throw new StateValueIntegrityError("package review decision is missing");
-    const decision = validateReviewDecision(raw);
-    if (!decision.valid || decision.value.id !== id || decision.value.version !== versionNumber || decision.value.stage !== "package" || decision.value.subject.kind !== "production") throw new StateValueIntegrityError("invalid package review decision");
-    if (latest === null || decision.value.committedSequence > latest.committedSequence) latest = decision.value;
-  }
-  return latest?.id === checked.value.decisionId && latest.decision === "approve" ? checked.value : null;
+  return db.transaction(async (reader) => {
+    const stored = await reader.get<unknown>(studioSharedFreezePath(address));
+    if (stored === null) return null;
+    const checked = validateSharedFreeze(stored);
+    if (!checked.valid || checked.value.productionId !== address.productionId) throw new StateValueIntegrityError("invalid shared freeze");
+    const head = await reader.get<StudioReviewHead>(studioReviewHeadPath(address.accountId, address.productionId));
+    if (head === null) return null;
+    if (head.format !== STUDIO_REVIEW_HEAD_FORMAT || head.productionId !== address.productionId) throw new StateValueIntegrityError("invalid studio review head");
+    const versionNumber = head.current[studioSubjectKey("package", { kind: "production" })];
+    if (versionNumber === undefined) return null;
+    const version = await readStudioReviewVersion(reader, address, versionNumber);
+    if (version === null) return null;
+    if (version.version.version !== versionNumber || version.version.productionId !== address.productionId || version.version.stage !== "package" || version.version.subject.kind !== "production" || version.state.version !== versionNumber) throw new StateValueIntegrityError("invalid current package review");
+    let latest: StudioReviewDecision | null = null;
+    for (const id of version.state.decisionIds) {
+      const raw = await reader.get<unknown>(studioReviewDecisionPath(address.accountId, address.productionId, id));
+      if (raw === null) throw new StateValueIntegrityError("package review decision is missing");
+      const decision = validateReviewDecision(raw);
+      if (!decision.valid || decision.value.id !== id || decision.value.version !== versionNumber || decision.value.stage !== "package" || decision.value.subject.kind !== "production") throw new StateValueIntegrityError("invalid package review decision");
+      if (latest === null || decision.value.committedSequence > latest.committedSequence) latest = decision.value;
+    }
+    return latest?.id === checked.value.decisionId && latest.decision === "approve" ? checked.value : null;
+  });
 }
