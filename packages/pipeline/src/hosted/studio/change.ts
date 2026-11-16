@@ -17,14 +17,14 @@ import type { SpendHoldReason } from "../../../../core/src/provider-vocabulary.t
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
 import type { StudioRevision } from "../../../../core/src/studio/revision.ts";
 import type { StudioReviewDecision } from "../../../../core/src/studio/review.ts";
-import { validateScript } from "../../../../core/src/studio/documents/script.ts";
 import { studioDocumentValidator } from "../../../../core/src/studio/documents/index.ts";
 import { hostedOperationPath, type ProviderOperation } from "../operation-state.ts";
 import type { Json, StateDatabase, StateTransaction } from "../production-state.ts";
 import { canonicalStateJson } from "../state-values.ts";
 import { loadStudioArtifacts, readStudioArtifact, StudioArtifactConflict, writeStudioArtifact } from "./artifact-store.ts";
 import { buildStudioBindingState } from "./binding-state.ts";
-import { changeScopeOf, isEditablePath, touchesProhibition, type StudioChangeScope } from "./change-scope.ts";
+import { changeScopeOf, isEditablePath, readStudioCommission, touchesProhibition, type StudioChangeScope } from "./change-scope.ts";
+import { studioChangeRules, type StudioChangeReads, type StudioChangeRuleInput } from "./change-rules/index.ts";
 import { PLAN_ARTIFACT, asJson, iso, loadStudioRun, nowOf, readStudioHead, studioProduction, type StudioAddress, type StudioClockOptions } from "./controller-core.ts";
 import { loadStudioBindingState, recompileStudioPlan } from "./controller.ts";
 import { STUDIO_DEPENDENCY_GRAPH } from "./dependency-graph.ts";
@@ -205,7 +205,7 @@ function assignAt(parent: Json, key: string, value: Json, insert: boolean): void
  }
  if (insert) throw new Error("insert needs an array");
  if (parent !== null && typeof parent === "object") {
-  parent[key] = value;
+  Object.defineProperty(parent, key, { value, enumerable: true, writable: true, configurable: true });
   return;
  }
  throw new Error("the parent is not a container");
@@ -272,31 +272,120 @@ function bytesOf(value: unknown): number {
  return Buffer.byteLength(canonicalStateJson(value as Json), "utf8");
 }
 
-function beatIdsOf(content: Json | null): ReadonlySet<string> {
+function idsOf(content: Json | null, array: string, field: string): ReadonlySet<string> {
  const ids = new Set<string>();
- if (isRecord(content) && Array.isArray(content.beats)) {
-  for (const beat of content.beats) if (isRecord(beat) && typeof beat.id === "string") ids.add(beat.id);
+ if (isRecord(content) && Array.isArray(content[array])) {
+  for (const item of content[array]) if (isRecord(item) && typeof item[field] === "string") ids.add(item[field]);
  }
  return ids;
 }
 
-/**
- * The server validations of 06 section 2.4 on a set of operations, in L57's order: 7, 3, 4, 5, 6. Validation 1 (the schema)
- * runs when the proposal is read, and validation 2 (the base) before any call. Validation 8 is vacuous for the script:
- * its mirror carries no canon references, so no operation can contradict a canon rule the script names.
- */
-export function refuseOperations(scope: StudioChangeScope, operations: readonly ChangeOperation[], current: Json, beatIds: ReadonlySet<string>): ChangeRefusal | null {
+function beatIdsOf(content: Json | null): ReadonlySet<string> {
+ return idsOf(content, "beats", "id");
+}
+
+function emptyReads(beatIds: ReadonlySet<string>): StudioChangeReads {
+ return { commission: null, brief: null, medium: null, beatIds, scriptLineIds: new Set(), referenceIds: new Set(), shotCanonKeys: new Set() };
+}
+
+/** Reads current production documents for the rules, not the interpreter's claims. */
+export async function loadStudioChangeReads(db: StateDatabase, address: StudioAddress): Promise<StudioChangeReads> {
+ const [artifacts, commission] = await Promise.all([
+  loadStudioArtifacts(db, address),
+  readStudioCommission(db, address),
+ ]);
+ const document = (type: ArtifactType): Json | null => artifacts.find((artifact) => artifact.type === type)?.content ?? null;
+ const shotCanonKeys = new Set<string>();
+ for (const artifact of artifacts) {
+  if (artifact.type !== "shot-contract" || !isRecord(artifact.content) || !Array.isArray(artifact.content.canonKeys)) continue;
+  for (const key of artifact.content.canonKeys) if (typeof key === "string") shotCanonKeys.add(key);
+ }
+ const brief = document("brief");
+ const constraints = document("constraints");
+ const timebase = isRecord(constraints) && isRecord(constraints.timebase) ? constraints.timebase : null;
+ return {
+  commission,
+  brief: isRecord(brief) && typeof brief.form === "string" && typeof brief.story === "string" && typeof brief.container === "string"
+   ? { form: brief.form, story: brief.story, container: brief.container } : null,
+  medium: commission?.medium ?? (timebase?.kind === "picture" || timebase?.kind === "audio" ? timebase.kind : null),
+  beatIds: beatIdsOf(document("beats")),
+  scriptLineIds: idsOf(document("script"), "lines", "id"),
+  referenceIds: idsOf(document("references"), "entries", "id"),
+  shotCanonKeys,
+ };
+}
+
+function neverEditable(type: ArtifactType, path: string): boolean {
+ const parts = segmentsOf(path);
+ if (type === "routing") return true;
+ for (const identity of studioChangeRules(type)?.identities ?? []) {
+  const array = segmentsOf(identity.array);
+  if (array.every((part, index) => parts[index] === part) && /^(0|[1-9][0-9]*)$/.test(parts[array.length] ?? "") && parts[array.length + 1] === identity.key) return true;
+ }
+ if (parts[0] === "schemaVersion") return true;
+ if (type === "brief" && ["form", "story", "container"].includes(parts[0] ?? "")) return true;
+ if (type === "constraints" && parts[0] === "timebase" && parts[1] === "kind") return true;
+ if (type === "episode-arc" && parts[0] === "episodeNumber") return true;
+ if (type === "shot-contract" && ["id", "ordinal", "sceneId", "canonKeys", "permittedSubstitutions", "requirements"].includes(parts[0] ?? "")) return true;
+ const field = parts[2];
+ if (parts.length < 3) return false;
+ if (type === "beats" && parts[0] === "beats") return field === "id" || field === "order";
+ if (type === "canon" && parts[0] === "entries") return field === "key";
+ if (type === "cast" && parts[0] === "members") return field === "id" || field === "personId";
+ if (type === "references" && parts[0] === "entries") return ["id", "revisionOrDigest", "sourceAccess", "classification"].includes(field ?? "");
+ if (type === "claims" && parts[0] === "claims") return ["id", "sourceIds", "lineIds"].includes(field ?? "");
+ if (type === "voice-direction" && parts[0] === "lines") return field === "lineId" || field === "speakerId";
+ return type === "script" && (parts[0] === "lines" || parts[0] === "scenes") && (field === "id" || (field === "hold" && parts[3] === "id"));
+}
+
+/** Refuse replacing a keyed member with a different identity, even when its whole object is editable. */
+function changedIdentity(type: ArtifactType, before: Json, after: Json, op: ChangeOperation): ChangeRefusal | null {
+ for (const identity of studioChangeRules(type)?.identities ?? []) {
+  const prefix = `${identity.array}/`;
+  if (!op.path.startsWith(prefix) || op.op === "insert" || op.op === "remove") continue;
+  const suffix = op.path.slice(prefix.length).split("/");
+  const index = suffix[0];
+  if (index === undefined || !/^(0|[1-9][0-9]*)$/.test(index)) continue;
+  if (suffix.length > 1 && suffix[1] !== identity.key) continue;
+  const pointer = `${prefix}${index}/${identity.key}`;
+  const oldValue = valueAt(before, pointer);
+  const newValue = valueAt(after, pointer);
+  if (oldValue.found && (!newValue.found || canonicalStateJson(oldValue.value) !== canonicalStateJson(newValue.value))) {
+   return refusal(type === "cast" ? "likeness_or_identity" : "out_of_scope", `${pointer} is an identity and cannot be changed`, pointer);
+  }
+ }
+ return null;
+}
+
+/** Validates the mirror and semantic rules for a proposed document. */
+export function validateStudioChangeDocument(type: ArtifactType, input: StudioChangeRuleInput, identity: ChangeRefusal | null = null): ChangeRefusal | null {
+ const validator = studioDocumentValidator(type);
+ if (validator === undefined) return refusal("unsupported", `no document validator for ${type}`);
+ const checked = validator(input.after);
+ if (!checked.valid) {
+  const first = checked.failures[0];
+  return refusal("unsupported", `the result does not validate: ${first === undefined ? "value" : `${first.field} ${first.reason}`}`);
+ }
+ if (identity !== null) return identity;
+ const rules = studioChangeRules(type);
+ return rules?.check?.(input) ?? null;
+}
+
+/** Applies the ordered change checks to one document. */
+export function refuseOperations(scope: StudioChangeScope, operations: readonly ChangeOperation[], current: Json, facts: StudioChangeReads | ReadonlySet<string>, origin: "change_request" | "agent_proposal" = "change_request"): ChangeRefusal | null {
+ const reads = facts instanceof Set ? emptyReads(facts) : facts as StudioChangeReads;
  for (const op of operations) {
   for (const path of pathsOf(op)) {
    const append = path === op.path && op.op === "insert" && path === "/prohibitions/-"
-    && isRecord(current) && Array.isArray(current.prohibitions) && isEditablePath(scope, path)
+    && isRecord(current) && Array.isArray(current.prohibitions) && isEditablePath(scope, path, op.op)
     && prohibitionSchema.safeParse(op.value).success;
    if (touchesProhibition(path) && !append) return refusal("prohibited_content", `${op.op} ${path} would change a typed prohibition`, path);
   }
  }
  for (const op of operations) {
   for (const path of pathsOf(op)) {
-   if (!isEditablePath(scope, path)) return refusal("out_of_scope", `${path} is not editable at ${scope.stageId}`, path);
+   const action = path === op.path ? op.op : undefined;
+   if (neverEditable(scope.artifactType, path) || !isEditablePath(scope, path, action)) return refusal("out_of_scope", `${path} is not editable at ${scope.stageId}`, path);
   }
  }
  for (const op of operations) {
@@ -309,35 +398,23 @@ export function refuseOperations(scope: StudioChangeScope, operations: readonly 
  if (operations.length > scope.maxOperations) return refusal("too_large", `${operations.length} operations; a proposal holds at most ${scope.maxOperations}`);
  const changed = operations.reduce((sum, op) => sum + bytesOf(op.before) + bytesOf(op.value), 0);
  if (changed > scope.maxChangedBytes) return refusal("too_large", `${changed} changed bytes; a proposal holds at most ${scope.maxChangedBytes}`);
- let next: Json;
+ let next: Json = structuredClone(current);
+ let identity: ChangeRefusal | null = null;
  try {
-  next = applyOperations(current, operations);
+  for (const op of operations) {
+   const prior = structuredClone(next);
+   applyOne(next, op);
+   identity ??= changedIdentity(scope.artifactType, prior, next, op);
+  }
  } catch (error) {
   return refusal("unsupported", `the operations do not apply: ${error instanceof Error ? error.message : String(error)}`);
  }
- if (scope.artifactType === "script") {
-  const checked = validateScript(next);
-  if (!checked.valid) {
-   const first = checked.failures[0];
-   return refusal("unsupported", `the result does not validate: ${first === undefined ? "value" : `${first.field} ${first.reason}`}`);
-  }
-  for (const line of checked.value.lines) {
-   if (!beatIds.has(line.beatId)) return refusal("unsupported", `line ${line.id} names beat ${line.beatId}, which is not in the beat map`);
-  }
- } else {
-  const validator = studioDocumentValidator(scope.artifactType);
-  if (validator === undefined) return refusal("unsupported", `no document validator for ${scope.artifactType}`);
-  const checked = validator(next);
-  if (!checked.valid) {
-   const first = checked.failures[0];
-   return refusal("unsupported", `the result does not validate: ${first === undefined ? "value" : `${first.field} ${first.reason}`}`);
-  }
- }
- return null;
+ return validateStudioChangeDocument(scope.artifactType, { before: current, after: next, operations, origin, reads }, identity);
 }
 
+
 /** Validations 1 to 8 on a proposal, from its status: refusals the interpreter gave are the proposal's own, not a refusal of the change. */
-function validateProposal(proposal: ChangeProposal, scope: StudioChangeScope, current: Json, beatIds: ReadonlySet<string>): Validation {
+function validateProposal(proposal: ChangeProposal, scope: StudioChangeScope, current: Json, reads: StudioChangeReads): Validation {
  if (proposal.status === "refused") return { ok: true };
  if (proposal.status === "expired") return { ok: false, refusal: refusal("unsupported", "an interpreter cannot return an expired proposal") };
  if (proposal.generation !== undefined) {
@@ -345,13 +422,13 @@ function validateProposal(proposal: ChangeProposal, scope: StudioChangeScope, cu
  }
  if (proposal.status === "needs_clarification") {
   for (const reading of proposal.clarification?.readings ?? []) {
-   const found = refuseOperations(scope, reading.operations, current, beatIds);
+   const found = refuseOperations(scope, reading.operations, current, reads);
    if (found !== null) return { ok: false, refusal: found };
   }
   return { ok: true };
  }
  if (proposal.operations.length === 0) return { ok: false, refusal: refusal("unsupported", "the proposal names no operation") };
- const found = refuseOperations(scope, proposal.operations, current, beatIds);
+ const found = refuseOperations(scope, proposal.operations, current, reads);
  return found === null ? { ok: true } : { ok: false, refusal: found };
 }
 
@@ -392,10 +469,6 @@ async function currentOf(db: StateDatabase, address: StudioAddress, artifactId: 
  return { type: read.revision.type, revision: read.pointer.revision, content: read.content };
 }
 
-async function beatIdsFor(db: StateDatabase, address: StudioAddress): Promise<ReadonlySet<string>> {
- const artifacts = await loadStudioArtifacts(db, address);
- return beatIdsOf(artifacts.find((artifact) => artifact.type === "beats")?.content ?? null);
-}
 
 export async function loadStudioProposal(db: StateDatabase, address: StudioAddress, proposalId: string): Promise<StudioProposalRecord | null> {
  return db.get<StudioProposalRecord>(studioProposalPath(address.accountId, address.productionId, proposalId));
@@ -598,7 +671,7 @@ export async function requestStudioChange(rt: StudioRuntime, address: StudioAddr
   operationIds.push(...second.operationIds);
   proposal = fillProposal(second.proposal, { requestId, target: requestTarget, contextDigest: context.digest });
  }
- const beatIds = await beatIdsFor(rt.db, address);
+ const reads = await loadStudioChangeReads(rt.db, address);
  const current = await currentOf(rt.db, address, target.artifactId);
  if (proposal === null) {
   const cause = refusal("unsupported", "the interpreter's answer is not a typed proposal, after one retry");
@@ -613,7 +686,7 @@ export async function requestStudioChange(rt: StudioRuntime, address: StudioAddr
   });
   return { kind: "proposal", proposalId };
  }
- const validation = validateProposal(proposal, target.scope, current?.content ?? target.content, beatIds);
+ const validation = validateProposal(proposal, target.scope, current?.content ?? target.content, reads);
  const proposalId = await writeProposal(rt.db, address, {
   request,
   proposal,
@@ -792,8 +865,8 @@ export async function studioProposalPreview(
  let compileFailures: StudioProposalPreview["compileFailures"] = [];
  if (operations !== null && baseContent !== null && !expired) {
   const scope = base === null ? null : changeScopeOf(base.revision.type);
-  const beatIds = await beatIdsFor(rt.db, address);
-  const check = scope === null ? null : refuseOperations(scope, operations, baseContent, beatIds);
+  const reads = await loadStudioChangeReads(rt.db, address);
+  const check = scope === null ? null : refuseOperations(scope, operations, baseContent, reads);
   if (check === null) {
    const before = await loadStudioBindingState(rt.db, address, input.release ?? null);
    const after = afterChange(before, target.artifactId, applyOperations(baseContent, operations));
@@ -874,7 +947,7 @@ export async function acceptStudioProposal(rt: StudioRuntime, address: StudioAdd
  }
  const scope = changeScopeOf(current.type);
  if (scope === null) throw new StudioChangeRefused("out_of_scope", `${target.artifactId} is a ${current.type}, which no change request may edit in this phase`);
- const refused = refuseOperations(scope, operations, current.content, await beatIdsFor(rt.db, address));
+ const refused = refuseOperations(scope, operations, current.content, await loadStudioChangeReads(rt.db, address));
  if (refused !== null) throw new StudioChangeRefused(refused.code, refused.detail);
  const content = applyOperations(current.content, operations);
  let written: StudioRevision;
