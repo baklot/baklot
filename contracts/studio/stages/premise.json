@@ -26,7 +26,13 @@
   "readers": [
     "story-editor"
   ],
-  "change": null,
+  "change": {
+    "artifactType": "premise",
+    "editablePaths": ["/statement"],
+    "maxOperations": 8,
+    "maxChangedBytes": 2000,
+    "context": ["brief", "audience"]
+  },
   "flow": {
     "waitsForLock": false,
     "gate": null,
