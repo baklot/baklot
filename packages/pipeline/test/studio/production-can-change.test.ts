@@ -381,6 +381,10 @@ function bumpingStore(store: StateDatabase): StateDatabase {
             bump(path);
             tx.set(path, value);
           },
+          delete: (path: string): void => {
+            bump(path);
+            tx.delete(path);
+          },
         });
       }),
   };

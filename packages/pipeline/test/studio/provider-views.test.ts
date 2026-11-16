@@ -102,6 +102,10 @@ class CountingDb implements StateDatabase {
      this.writes += 1;
      tx.set(path, value);
     },
+    delete: (path) => {
+     this.writes += 1;
+     tx.delete(path);
+    },
    }),
   );
  }

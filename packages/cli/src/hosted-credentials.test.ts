@@ -56,6 +56,14 @@ describe("hosted worker credential reader", () => {
  });
  test.each([
   ["atlas.video", "atlasCloud"],
+  ["atlas.image", "atlasCloud"],
+  ["atlas.audio", "atlasCloud"],
+  ["atlas.3d", "atlasCloud"],
+  ["elevenlabs.sfx", "elevenLabs"],
+  ["fal.queue", "fal"],
+  ["oxen.video", "oxen"],
+  ["oxen.video.poll", "oxen"],
+  ["oxen", "oxen"],
   ["openai.chat", "openai"],
   ["openai.vision", "openai"],
   ["kie", "kie"],

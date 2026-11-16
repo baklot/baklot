@@ -9,10 +9,10 @@ import { deriveHostedWorkUnit } from "../../pipeline/src/hosted/controller.ts";
 import { hostedCredentialDocumentId } from "../../pipeline/src/hosted/credential-identity.ts";
 import { FalPricingRepository, type FalPriceEvidence } from "../../pipeline/src/hosted/fal-pricing.ts";
 
-/** Exact source snapshot: CLD services/backlot-mcp/src/credential-vault.ts.
- * The pinned file is tested byte-for-byte; update the hash with any upstream change. */
-export const CLD_CREDENTIAL_VAULT_SHA256 = "75a3a4ee74b1527d928e6742ae257bf96ccfa9ea2ad82b5c7799edc814159eb7";
-const providers: Readonly<Record<string, CredentialProvider>> = { "kie.video": "kie", "kie.music": "kie", "elevenlabs.tts": "elevenLabs", "fal.flux": "fal", "fal.video": "fal", "fal.vision": "fal", "twelvelabs": "twelveLabs", "gemini": "gemini", "gemini.generate-content": "gemini", "openai.vision": "openai", "openai.chat": "openai", "openai.responses": "openai", "atlas.video": "atlasCloud", "atlascloud": "atlasCloud", "pexels": "pexels", kie: "kie", fal: "fal", atlasCloud: "atlasCloud", elevenLabs: "elevenLabs", openai: "openai" };
+/** Source snapshot: CLD services/backlot-mcp/src/credential-vault.ts.
+ * The studio's copy adds Oxen and diverges from the earlier engine, which A4 retires. */
+export const CLD_CREDENTIAL_VAULT_SHA256 = "6d8d6b5c28e066856e4ecb615bc95771b3ce6f1947aa5a7369a06e0d8415bf8a";
+const providers: Readonly<Record<string, CredentialProvider>> = { "kie.video": "kie", "kie.music": "kie", "elevenlabs.tts": "elevenLabs", "elevenlabs.sfx": "elevenLabs", "fal.flux": "fal", "fal.video": "fal", "fal.queue": "fal", "fal.vision": "fal", "twelvelabs": "twelveLabs", "gemini": "gemini", "gemini.generate-content": "gemini", "openai.vision": "openai", "openai.chat": "openai", "openai.responses": "openai", "atlas.video": "atlasCloud", "atlas.image": "atlasCloud", "atlas.audio": "atlasCloud", "atlas.3d": "atlasCloud", "atlascloud": "atlasCloud", "oxen.video": "oxen", "oxen.video.poll": "oxen", "oxen": "oxen", "pexels": "pexels", kie: "kie", fal: "fal", atlasCloud: "atlasCloud", elevenLabs: "elevenLabs", openai: "openai" };
 
 export interface HostedMasterSecretOptions {
  projectId: string;

@@ -26,6 +26,7 @@ export class MemoryStateDatabase implements StateDatabase {
           documents.set(path, structuredClone(value));
         },
         set: <V>(path: string, value: V): void => { wrote = true; documents.set(path, structuredClone(value)); },
+        delete: (path: string): void => { wrote = true; documents.delete(path); },
       }));
       this.documents = documents;
       return structuredClone(result);

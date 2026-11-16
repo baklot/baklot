@@ -11,6 +11,43 @@ const reservePaid: PaidReservation = async (tx, { accountKey, action }) => {
 
 function behavior(name: string, database: () => StateDatabase): void {
   describe(name, () => {
+    test("deletes commit atomically, roll back on failure, and accept missing documents", async () => {
+      const db = database();
+      await db.transaction(async (tx) => { tx.create("delete-tests/existing", { revision: 1 }); });
+      await expect(db.transaction(async (tx) => {
+        tx.delete("delete-tests/existing");
+        throw new Error("abort delete");
+      })).rejects.toThrow("abort delete");
+      expect(await db.get("delete-tests/existing")).toEqual({ revision: 1 });
+      await db.transaction(async (tx) => {
+        expect(await tx.get("delete-tests/existing")).toEqual({ revision: 1 });
+        tx.delete("delete-tests/existing");
+        tx.delete("delete-tests/missing");
+      });
+      expect(await db.get("delete-tests/existing")).toBeNull();
+      expect(await db.get("delete-tests/missing")).toBeNull();
+    });
+
+    test("a concurrent replacement is not lost to a delete of the version read earlier", async () => {
+      const db = database();
+      const path = "delete-tests/race";
+      await db.transaction(async (tx) => { tx.set(path, { revision: 1 }); });
+      const read = Promise.withResolvers<void>();
+      const resume = Promise.withResolvers<void>();
+      const deletion = db.transaction(async (tx) => {
+        const value = await tx.get<{ revision: number }>(path);
+        if (value?.revision !== 1) return;
+        read.resolve();
+        await resume.promise;
+        tx.delete(path);
+      });
+      await read.promise;
+      const replacement = db.transaction(async (tx) => { tx.set(path, { revision: 2 }); });
+      resume.resolve();
+      await Promise.all([deletion, replacement]);
+      expect(await db.get(path)).toEqual({ revision: 2 });
+    });
+
     test("duplicate dispatch and concurrent claims have one owner", async () => {
       const db = database(); let now = 10_000;
       const a = new ProductionRepository(db, "account", { maxClockSkewMs: 10, clock: () => now });

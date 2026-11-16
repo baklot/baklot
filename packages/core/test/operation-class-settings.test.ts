@@ -28,6 +28,9 @@ function transactionOver(documents: Record<string, unknown>): StateTransaction {
     set: () => {
       throw new Error("the reader does not write");
     },
+    delete: () => {
+      throw new Error("the reader does not write");
+    },
   };
 }
 

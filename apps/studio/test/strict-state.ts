@@ -12,7 +12,7 @@ export function assertDocumentPath(path: string): void {
   }
 }
 
-/** A StateDatabase that applies assertDocumentPath to every get, create and set, inside a transaction or outside one. */
+/** A StateDatabase that applies assertDocumentPath to every operation, inside a transaction or outside one. */
 export function strictStateDatabase(inner: StateDatabase): StateDatabase {
   return {
     transaction: <T>(body: (tx: StateTransaction) => Promise<T>) =>
@@ -29,6 +29,10 @@ export function strictStateDatabase(inner: StateDatabase): StateDatabase {
           set: <V>(path: string, value: V) => {
             assertDocumentPath(path);
             tx.set<V>(path, value);
+          },
+          delete: (path: string) => {
+            assertDocumentPath(path);
+            tx.delete(path);
           },
         }),
       ),
