@@ -13,6 +13,7 @@ export function parseStudioTitle(value: unknown): string {
  if (typeof value !== "object" || value === null || Array.isArray(value)) throw new Error("title record is not an object");
  const fields = value as Record<string, unknown>;
  if (fields.format !== STUDIO_TITLE_FORMAT) throw new Error("title record has an unknown format");
- if (typeof fields.title !== "string") throw new Error("title is not a string");
- return fields.title;
+ const title = fields.title;
+ if (typeof title !== "string") throw new Error("title is not a string");
+ return title;
 }
