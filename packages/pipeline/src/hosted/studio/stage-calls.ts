@@ -9,10 +9,10 @@ import { hostedActionPath, hostedProductionPath, type Action, type Json, type Pr
 import { hostedActionId } from "../controller.ts";
 import type { WorkflowBinding } from "../workflow-graph.ts";
 import { assertStateMutationBudget, StateValueIntegrityError } from "../state-values.ts";
-import { loadStudioArtifacts, studioArtifactFence } from "./artifact-store.ts";
-import { studioDigest, type StudioAssertionVerifier, type StudioPerson, type StudioRuntime } from "./contract.ts";
+import { readStudioArtifact, studioArtifactFence } from "./artifact-store.ts";
+import { studioDigest, type StudioArtifactSnapshot, type StudioAssertionVerifier, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import { iso, nowOf, readStudioHead, type StudioAddress, type StudioReader } from "./controller-core.ts";
-import { readStudioProductionView } from "./controller.ts";
+import { readStudioProductionView, type StudioProductionView } from "./controller.ts";
 import { STUDIO_DEPENDENCY_GRAPH } from "./dependency-graph.ts";
 import { isStudioState, STUDIO_STAGE_CALL_HEAD_FORMAT, STUDIO_STAGE_NOTE_HEAD_FORMAT } from "./kind.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
@@ -91,6 +91,28 @@ export interface StudioStageCallView {
  readonly fence: StudioStageCallFence;
 }
 export interface StudioStageBindingRead { readonly binding: StudioStageBinding; readonly source: StudioStageSourceFence }
+
+/** One fenced source shared by the stage bindings of a production. */
+export interface StudioStageBindingSource {
+ readonly source: StudioStageSourceFence;
+ readonly snapshots: readonly StudioArtifactSnapshot[];
+ productionView(): Promise<StudioProductionView>;
+}
+interface BindingSourceState {
+ readonly db: StateDatabase;
+ readonly accountId: string;
+ readonly productionId: string;
+ readonly actions: Map<string, Promise<Action | null>>;
+}
+const bindingSources = new WeakMap<StudioStageBindingSource, BindingSourceState>();
+
+function bindingSourceState(db: StateDatabase, address: StudioAddress, loaded: StudioStageBindingSource): BindingSourceState {
+ const state = bindingSources.get(loaded);
+ if (state === undefined || state.db !== db || state.accountId !== address.accountId || state.productionId !== address.productionId) {
+  throw new StateValueIntegrityError("stage binding source belongs to another database or production");
+ }
+ return state;
+}
 
 function validStage(stageId: StageId): void {
  if (!creativeStationSchema.safeParse(stageId).success) refuse("not_found", "stage not found");
@@ -238,13 +260,11 @@ function bindingOf(artifacts: readonly ArtifactRef[], evidence: readonly { reado
  if (new Set(refs.map((item) => item.artifactId)).size !== refs.length || new Set(items.map((item) => item.id)).size !== items.length) throw new StateValueIntegrityError("duplicate stage binding id");
  return { artifacts: refs, evidence: items, digest: studioDigest({ artifacts: refs, evidence: items }) };
 }
-/** Hydrates immutable content outside a transaction, fencing the reads on both sides. */
-export async function readStageBinding(db: StateDatabase, address: StudioAddress, stage: StudioStageDefinition, release: StudioGateRelease = STUDIO_GATE_RELEASE): Promise<StudioStageBindingRead> {
- validStage(stage.id);
+/** Loads one production view and shares its artifact snapshots and gate outcomes. */
+export async function loadStageBindingSource(db: StateDatabase, address: StudioAddress, release: StudioGateRelease = STUDIO_GATE_RELEASE): Promise<StudioStageBindingSource> {
  const before = await readStageSourceFence(db, address);
- const snapshots = await loadStudioArtifacts(db, address);
+ const series = await readStudioArtifact(db, { ...address, artifactId: "series-state" });
  let seriesId: string | null = null;
- const series = snapshots.find((item) => item.artifactId === "series-state");
  if (series?.content !== null && series?.content !== undefined) {
   const checked = validateSeriesState(series.content);
   if (!checked.valid) throw new StateValueIntegrityError("invalid production series-state");
@@ -252,10 +272,27 @@ export async function readStageBinding(db: StateDatabase, address: StudioAddress
  }
  const source = await readStageSourceFence(db, address, seriesId);
  if (studioDigest({ ...before, series: null }) !== studioDigest({ ...source, series: null })) refuse("view_changed", "stage changed while its binding was read");
+ const productionView = readStudioProductionView(db, address, release);
+ const view = await productionView;
+ const snapshots = [...view.state.artifacts.values()];
+ const loaded: StudioStageBindingSource = {
+  source,
+  snapshots,
+  productionView: () => productionView,
+ };
+ bindingSources.set(loaded, { db, accountId: address.accountId, productionId: address.productionId, actions: new Map() });
+ return loaded;
+}
+
+/** Computes one stage binding from the shared source. The caller checks the source after its last projection. */
+export async function stageBindingFrom(db: StateDatabase, address: StudioAddress, loaded: StudioStageBindingSource, stage: StudioStageDefinition): Promise<StudioStageBinding> {
+ validStage(stage.id);
+ const state = bindingSourceState(db, address, loaded);
+ const snapshots = loaded.snapshots;
  const artifacts = snapshots.filter((item) => stage.artifacts.patterns.some((pattern) => matchesPattern(item.artifactId, pattern))).map((item) => ({ artifactId: item.artifactId, revision: item.revision, digest: item.digest }));
  const evidence: { id: string; inputDigest: string }[] = [];
  if (artifacts.length === 0) {
-  const view = await readStudioProductionView(db, address, release);
+  const view = await loaded.productionView();
   const nodes = STUDIO_DEPENDENCY_GRAPH.evidence;
   for (const item of [...(view.run?.evidence ?? []), ...view.human.evidence]) {
    const unit = view.evaluation?.units.find((candidate) => candidate.unit.id === item.unitId);
@@ -269,7 +306,12 @@ export async function readStageBinding(db: StateDatabase, address: StudioAddress
     continue;
    }
    const actionId = hostedActionId(address.productionId, `gate/${item.unitId}/${item.gate}/${item.authority}`, studioDigest(item.binding));
-   const action = await db.get<Action>(hostedActionPath(address.accountId, actionId));
+   let pending = state.actions.get(actionId);
+   if (pending === undefined) {
+    pending = db.get<Action>(hostedActionPath(address.accountId, actionId));
+    state.actions.set(actionId, pending);
+   }
+   const action = await pending;
    const outcome = action?.result;
    if (action === null || action.productionId !== address.productionId || action.status !== "succeeded" || outcome === null || typeof outcome !== "object" || Array.isArray(outcome) || outcome["evidenceId"] !== item.evidenceId || outcome["result"] !== item.result) throw new StateValueIntegrityError(`missing or invalid gate outcome for ${item.evidenceId}`);
    const checks = outcome["checks"];
@@ -290,9 +332,23 @@ export async function readStageBinding(db: StateDatabase, address: StudioAddress
    }
   }
  }
- const after = await readStageSourceFence(db, address, seriesId);
- if (studioDigest(source) !== studioDigest(after)) refuse("view_changed", "stage changed while its binding was read");
- return { binding: bindingOf(artifacts, evidence), source };
+ return bindingOf(artifacts, evidence);
+}
+
+/** Refuses a shared source whose artifact, controller, review, production or series pointers moved. */
+export async function assertStageBindingSourceCurrent(db: StateDatabase, address: StudioAddress, loaded: StudioStageBindingSource): Promise<void> {
+ bindingSourceState(db, address, loaded);
+ const after = await readStageSourceFence(db, address, loaded.source.series?.id ?? null);
+ if (studioDigest(loaded.source) !== studioDigest(after)) refuse("view_changed", "stage changed while its binding was read");
+}
+
+/** Reads one binding with the same source and final fence used for a shared projection. */
+export async function readStageBinding(db: StateDatabase, address: StudioAddress, stage: StudioStageDefinition, release: StudioGateRelease = STUDIO_GATE_RELEASE): Promise<StudioStageBindingRead> {
+ validStage(stage.id);
+ const loaded = await loadStageBindingSource(db, address, release);
+ const binding = await stageBindingFrom(db, address, loaded, stage);
+ await assertStageBindingSourceCurrent(db, address, loaded);
+ return { binding, source: loaded.source };
 }
 
 async function stageContext(reader: StudioReader, address: StudioAddress, view: StudioStageCallView): Promise<{ callsHead: StudioStageCallsHead | null; notesHead: StudioStageNotesHead | null; calls: readonly StageCall[]; notes: readonly StudioNoteState[] }> {

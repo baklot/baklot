@@ -1,15 +1,20 @@
 import { describe, expect, test } from "bun:test";
-import type { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
-import { hostedProductionPath, ProductionRepository, type Json, type Production } from "../../src/hosted/production-state.ts";
-import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
-import { INTENT_UNIT, studioDigest } from "../../src/hosted/studio/contract.ts";
+import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
+import { hostedActionPath, hostedProductionPath, ProductionRepository, type Json, type Production, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
+import { publishJsonValue } from "../../src/hosted/state-values.ts";
+import { loadStudioArtifacts, readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
+import { INTENT_UNIT, studioArtifactIndexPath, studioArtifactPointerPath, studioArtifactRevisionPath, studioDigest, studioProductionScope, type StudioArtifactIndex } from "../../src/hosted/studio/contract.ts";
 import { enqueueStudioGateAction, finishStudioGateAction, readStudioProductionView, startStudioIntent } from "../../src/hosted/studio/controller.ts";
+import { commissionStudioProduction } from "../../src/hosted/studio/production.ts";
+import { studioStarterPolicy } from "../../src/hosted/studio/starter.ts";
 import { STUDIO_GATE_RELEASE } from "../../src/hosted/studio/release-data.ts";
 import { loadStudioReviewState, openStudioReviewVersion, prepareStudioDecision, recordStudioDecision } from "../../src/hosted/studio/review.ts";
 import { loadStudioStageRegistry } from "../../src/hosted/studio/stage-registry.ts";
 import {
  answerStageNote,
  assertStageNotesCanAccept,
+ assertStageBindingSourceCurrent,
+ loadStageBindingSource,
  noteStates,
  openNoteBodies,
  pinStageNote,
@@ -20,6 +25,7 @@ import {
  readStageNotesHead,
  readStageNoteSends,
  recordStageCall,
+ stageBindingFrom,
  stageCallFence,
  stageCallState,
  stageViewDigest,
@@ -161,6 +167,47 @@ describe("ordinary stage calls and immutable notes", () => {
   expect(await readStageCalls(db, ADDRESS, "brief")).toHaveLength(0);
  });
 
+ test("a shared source is rejected after an artifact revision moves", async () => {
+  const db = await startedProduction();
+  const loaded = await loadStageBindingSource(db, ADDRESS);
+  const brief = await readStudioArtifact(db, { ...ADDRESS, artifactId: "brief" });
+  if (brief === null) throw new Error("starter brief missing");
+  await writeStudioArtifact(db, { ...ADDRESS, artifactId: "brief", type: "brief", baseRevision: brief.pointer.revision, content: { ...validDocument(brief.content), title: "A newer source" }, author: OWNER, origin: "human_edit", summary: "Revise the brief" }, { clock });
+  await expect(assertStageBindingSourceCurrent(db, ADDRESS, loaded)).rejects.toMatchObject({ code: "view_changed" });
+ });
+
+ test("a mismatched release refuses an artifact-stage binding", async () => {
+  const db = await startedProduction();
+  const release = { ...STUDIO_GATE_RELEASE, graphSha256: studioDigest("another graph") };
+  await expect(readStageBinding(db, ADDRESS, loadStudioStageRegistry().byId.brief, release)).rejects.toThrow("release names graph");
+ });
+
+ test("a production without series-state still has an empty stage binding", async () => {
+  const db = new MemoryStateDatabase();
+  const policy = studioStarterPolicy(ADDRESS.productionId, OWNER, new Date(clock()).toISOString());
+  await commissionStudioProduction(db, { ...ADDRESS, budgetLimitMicros: 5_000_000, policy }, { clock });
+  const result = await readStageBinding(db, ADDRESS, loadStudioStageRegistry().byId.brief);
+  expect(result.binding.artifacts).toEqual([]);
+  expect(result.binding.evidence).toEqual([]);
+  expect(result.source.series).toBeNull();
+ });
+
+ test("an invalid stored series-state still refuses a stage binding", async () => {
+  const db = await startedProduction();
+  const series = await readStudioArtifact(db, { ...ADDRESS, artifactId: "series-state" });
+  if (series === null) throw new Error("starter series-state missing");
+  const invalid = await publishJsonValue(db, studioProductionScope(ADDRESS.accountId, ADDRESS.productionId), "studio-document", { schemaVersion: 1, scope: "episode", seriesId: 42 });
+  const indexPath = studioArtifactIndexPath(ADDRESS.accountId, ADDRESS.productionId, "series-state");
+  await db.transaction(async (tx) => {
+   const index = await tx.get<StudioArtifactIndex>(indexPath);
+   if (index === null) throw new Error("starter series-state index missing");
+   tx.set(studioArtifactPointerPath(ADDRESS.accountId, ADDRESS.productionId, "series-state"), { ...series.pointer, digest: invalid.digest });
+   tx.set(studioArtifactRevisionPath(ADDRESS.accountId, ADDRESS.productionId, "series-state", series.pointer.revision), { ...series.revision, digest: invalid.digest });
+   tx.set(indexPath, { ...index, entries: { ...index.entries, "series-state": { revision: series.pointer.revision, digest: invalid.digest } } });
+  });
+  await expect(readStageBinding(db, ADDRESS, loadStudioStageRegistry().byId.brief)).rejects.toThrow("invalid production series-state");
+ });
+
  test("an evidence-only stage binds live gate evidence and changes when new evidence arrives", async () => {
   const db = await startedProduction();
   const release = gateReleaseFor(ADDRESS.productionId);
@@ -194,6 +241,37 @@ describe("ordinary stage calls and immutable notes", () => {
   expect(after.binding.evidence.some((item) => item.id.startsWith(`${evidenceId}/board-index/`))).toBe(true);
   expect(after.binding.digest).not.toBe(before.binding.digest);
   expect(after.source.controller).not.toBe(before.source.controller);
+  let agentActionReads = 0;
+  let briefIndexReads = 0;
+  const briefIndexPath = studioArtifactIndexPath(ADDRESS.accountId, ADDRESS.productionId, "brief");
+  const agentActionPath = hostedActionPath(ADDRESS.accountId, agentEvidenceId.slice(3));
+  const counted: StateDatabase = {
+   get<T>(path: string): Promise<T | null> {
+    if (path === agentActionPath) agentActionReads += 1;
+    if (path === briefIndexPath) briefIndexReads += 1;
+    return db.get<T>(path);
+   },
+   transaction<T>(body: (tx: StateTransaction) => Promise<T>): Promise<T> {
+    return db.transaction(body);
+   },
+   listActions: (accountId, productionId) => db.listActions(accountId, productionId),
+  };
+  const loaded = await loadStageBindingSource(counted, ADDRESS, release);
+  expect(briefIndexReads).toBe(3);
+  expect(loaded.snapshots).toEqual(await loadStudioArtifacts(db, ADDRESS));
+  const briefBinding = await stageBindingFrom(counted, ADDRESS, loaded, registry.byId.brief);
+  const scriptBinding = await stageBindingFrom(counted, ADDRESS, loaded, registry.byId["script-review"]);
+  const boardBinding = await stageBindingFrom(counted, ADDRESS, loaded, stage);
+  expect(await stageBindingFrom(counted, ADDRESS, loaded, registry.byId["script-review"])).toEqual(scriptBinding);
+  expect(briefBinding).toEqual((await readStageBinding(db, ADDRESS, registry.byId.brief, release)).binding);
+  expect(scriptBinding).toEqual((await readStageBinding(db, ADDRESS, registry.byId["script-review"], release)).binding);
+  expect(boardBinding).toEqual((await readStageBinding(db, ADDRESS, stage, release)).binding);
+  expect(scriptBinding.evidence.some((item) => item.id.startsWith(`${agentEvidenceId}/agent/`))).toBe(true);
+  expect(boardBinding.evidence.some((item) => item.id.startsWith(`${evidenceId}/board-index/`))).toBe(true);
+  expect(agentActionReads).toBe(1);
+  expect(loaded.productionView()).toBe(loaded.productionView());
+  await assertStageBindingSourceCurrent(counted, ADDRESS, loaded);
+  await expect(stageBindingFrom(counted, { ...ADDRESS, accountId: "another-account" }, loaded, stage)).rejects.toThrow("another database or production");
  });
 
  test("a claimed named agent outcome cannot be taken by another stage's selector", async () => {
