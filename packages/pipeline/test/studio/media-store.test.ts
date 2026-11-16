@@ -4,7 +4,9 @@ import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MemoryGcsStorageDriver } from "../../../core/src/gcs-driver.ts";
+import { GcsArtifactStore } from "../../../core/src/gcs-store.ts";
 import { hostedArtifactPath, hostedArtifactProductionGrantPath, hostedArtifactSourceGrantPath } from "../../src/hosted/artifact-grants.ts";
+import { createOwnedArtifactStore } from "../../src/hosted/artifact-registry-v2.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { createStudioMediaStore, STUDIO_MEDIA_PREFIX, StudioMediaRefused, studioMediaRef, studioMediaUrl, type StudioMediaOwner, type StudioMediaProbe } from "../../src/hosted/studio/media-store.ts";
 
@@ -15,24 +17,42 @@ const digestOf = (value: Uint8Array | string) => `sha256:${createHash("sha256").
 const objectOf = (digest: string) => `${STUDIO_MEDIA_PREFIX}/sha256/${digest.slice(7, 9)}/${digest.slice(7)}`;
 const text = (value: Uint8Array | null) => value === null ? null : Buffer.from(value).toString("utf8");
 
+async function expectStorageFailure(promise: Promise<unknown>): Promise<void> {
+  let caught: unknown;
+  try {
+    await promise;
+  } catch (error) {
+    caught = error;
+  }
+  expect(caught).toBeInstanceOf(StudioMediaRefused);
+  expect((caught as StudioMediaRefused).code).toBe("storage_unavailable");
+  expect((caught as StudioMediaRefused).message).toBe("storage_unavailable");
+}
+
 class ObservedDriver extends MemoryGcsStorageDriver {
   readonly ranges: { start: number; end: number; generation: number }[] = [];
   uploads = 0;
   replaceOnNextRead: string | null = null;
   sizeOverride: number | null = null;
+  failStat = false;
+  failUpload = false;
+  failReadAt: number | null = null;
 
   override async upload(bucket: string, objectPath: string, bytes: Uint8Array | string, options?: Parameters<MemoryGcsStorageDriver["upload"]>[3]) {
+    if (this.failUpload) throw new Error(`upload failed for ${bucket}/${objectPath}`);
     this.uploads++;
     return super.upload(bucket, objectPath, bytes, options);
   }
 
   override async stat(bucket: string, objectPath: string) {
+    if (this.failStat) throw new Error(`stat failed for ${bucket}/${objectPath}`);
     const object = await super.stat(bucket, objectPath);
     return object && this.sizeOverride !== null ? { ...object, size: this.sizeOverride } : object;
   }
 
   override async downloadRange(bucket: string, objectPath: string, range: { readonly start: number; readonly end: number }, generation: number) {
     this.ranges.push({ ...range, generation });
+    if (this.ranges.length === this.failReadAt) throw new Error(`read failed for ${bucket}/${objectPath}`);
     if (this.replaceOnNextRead !== null) {
       const replacement = this.replaceOnNextRead;
       this.replaceOnNextRead = null;
@@ -96,6 +116,55 @@ describe("studio media store", () => {
     });
     expect(await store.stat(OWNER, media.digest)).toBeNull();
     expect(await store.readRange(OWNER, media.digest, { start: 0, end: 1 })).toBeNull();
+  });
+
+  test("legacy granted media remains readable without a duration and reads do not rewrite its record", async () => {
+    const { db, driver, store, dir } = await setup(async () => ({ durationSeconds: 1.25 }));
+    const rawStore = new GcsArtifactStore({ bucket: BUCKET, storageDriver: driver, localCacheDir: dir, prefix: STUDIO_MEDIA_PREFIX, immutableWrites: true });
+    const legacy = createOwnedArtifactStore({ accountId: OWNER.accountId, source: { productionId: OWNER.productionId, unitId: OWNER.unitId, operation: OWNER.operation }, state: db, store: rawStore });
+    for (const mediaType of ["video/mp4", "image/png"]) {
+      const bytes = Buffer.from(`legacy ${mediaType}`);
+      const item = await legacy.put(bytes, mediaType);
+      const recordPath = hostedArtifactPath(OWNER.accountId, item.digest);
+      const before = await db.get<Record<string, unknown>>(recordPath);
+      expect(before?.durationSeconds).toBeUndefined();
+      expect(await store.stat(OWNER, item.digest)).toEqual({ digest: item.digest, bytes: bytes.length, mediaType, durationSeconds: null });
+      expect(text(await store.readRange(OWNER, item.digest, { start: 0, end: bytes.length - 1 }))).toBe(bytes.toString());
+      expect(await db.get(recordPath)).toEqual(before);
+    }
+  });
+
+  test("driver stat failures are typed and hide object identifiers", async () => {
+    const { driver, store } = await setup();
+    const artifact = await store.artifactStore(OWNER).put(Buffer.from("stat source"), "image/png");
+    driver.failStat = true;
+    await expectStorageFailure(store.readRange(OWNER, artifact.digest, { start: 0, end: 1 }));
+    await expectStorageFailure(store.artifactStore(OWNER).get(artifact.digest));
+    await expectStorageFailure(store.artifactStore(OWNER).verify(artifact.digest));
+  });
+
+  test("generation verification failures are typed and hide object identifiers", async () => {
+    const { driver, store } = await setup();
+    const media = await store.put(OWNER, Buffer.from("verify source"), "image/png");
+    driver.failReadAt = 1;
+    await expectStorageFailure(store.readRange(OWNER, media.digest, { start: 0, end: 1 }));
+  });
+
+  test("range download failures are typed and hide object identifiers", async () => {
+    const { driver, store } = await setup();
+    const media = await store.put(OWNER, Buffer.from("range source"), "image/png");
+    driver.failReadAt = 2;
+    await expectStorageFailure(store.readRange(OWNER, media.digest, { start: 0, end: 1 }));
+  });
+
+  test("both write paths type storage failures without publishing grants", async () => {
+    const { db, driver, store } = await setup();
+    const source = Buffer.from("failed source");
+    driver.failUpload = true;
+    await expectStorageFailure(store.put(OWNER, source, "image/png"));
+    await expectStorageFailure(store.artifactStore(OWNER).put(source, "image/png"));
+    expect(await db.get(hostedArtifactPath(OWNER.accountId, digestOf(source)))).toBeNull();
+    expect(await db.get(hostedArtifactProductionGrantPath(OWNER.accountId, digestOf(source), OWNER.productionId))).toBeNull();
   });
 
   test("verifies each generation once, clamps in the store, and refuses tampered bytes", async () => {

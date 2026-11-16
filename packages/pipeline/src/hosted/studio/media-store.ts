@@ -26,6 +26,8 @@ export interface StudioStoredMedia {
   readonly digest: string;
   readonly bytes: number;
   readonly mediaType: string;
+  /** Null for untimed media or a timed record made before duration measurement.
+   * The review media engine measures a legacy timed record when it makes the review copy. */
   readonly durationSeconds: number | null;
 }
 export interface StudioArtifactSigner {
@@ -42,20 +44,40 @@ export interface StudioMediaStore {
 export type StudioMediaProbe = (source: { path: string }, mediaType: string) => Promise<{ durationSeconds: number }>;
 
 export class StudioMediaRefused extends Error {
-  readonly code = "duration_unavailable";
-  constructor() {
-    super("duration_unavailable");
+  readonly code: "duration_unavailable" | "storage_unavailable";
+  constructor(code: "duration_unavailable" | "storage_unavailable" = "duration_unavailable") {
+    super(code);
+    this.code = code;
     this.name = "StudioMediaRefused";
   }
 }
 
-type OwnedMedia = OwnedArtifact & { readonly durationSeconds: number | null; readonly productionId?: unknown };
+class StudioMediaInputError extends Error {}
+type OwnedMedia = OwnedArtifact & { readonly durationSeconds?: number | null; readonly productionId?: unknown };
 const DIGEST = /^sha256:[a-f0-9]{64}$/;
 const VERIFIED_LIMIT = 64;
 const VERIFY_CHUNK_BYTES = 1024 * 1024;
 const driverIds = new WeakMap<GcsStorageDriver, number>();
 const verified = new Map<string, true>();
 let nextDriverId = 0;
+
+async function storageCall<T>(run: () => Promise<T>): Promise<T> {
+  try {
+    return await run();
+  } catch (error) {
+    if (error instanceof StudioMediaRefused) throw error;
+    throw new StudioMediaRefused("storage_unavailable");
+  }
+}
+
+async function ownedCall<T>(run: () => Promise<T>): Promise<T> {
+  try {
+    return await run();
+  } catch (error) {
+    if (error instanceof StudioMediaRefused || error instanceof StudioMediaInputError || error instanceof StateConflict) throw error;
+    throw new StudioMediaRefused("storage_unavailable");
+  }
+}
 
 function objectPath(digest: string): string {
   const hex = digest.slice(7);
@@ -83,6 +105,7 @@ function validOwnedMedia(record: OwnedMedia | null, digest: string): record is O
     Buffer.byteLength(record.mediaType, "utf8") > 500 || !Number.isSafeInteger(record.bytes) ||
     record.bytes < 1 || record.bytes > STUDIO_MEDIA_MAX_BYTES ||
     !Number.isSafeInteger(record.verifiedAtMs) || record.verifiedAtMs < 1) return false;
+  if (record.durationSeconds === undefined) return true;
   return /^(audio|video)\//i.test(record.mediaType)
     ? typeof record.durationSeconds === "number" && Number.isFinite(record.durationSeconds) && record.durationSeconds > 0
     : record.durationSeconds === null;
@@ -133,7 +156,7 @@ export function createStudioMediaStore(input: {
         const sourceIsFile = typeof source === "string" && existsSync(source);
         const size = sourceIsFile ? (await statFile(source as string)).size
           : typeof source === "string" ? Buffer.byteLength(source) : source.byteLength;
-        if (size < 1 || size > STUDIO_MEDIA_MAX_BYTES) throw new Error("Media size is outside the allowed bounds");
+        if (size < 1 || size > STUDIO_MEDIA_MAX_BYTES) throw new StudioMediaInputError("Media size is outside the allowed bounds");
         let durationSeconds: number | null = null;
         let artifact: StoredArtifact;
         if (timed) {
@@ -143,22 +166,22 @@ export function createStudioMediaStore(input: {
           try {
             if (sourceIsFile) await copyFile(source as string, staged, constants.COPYFILE_EXCL);
             else await writeFile(staged, source, { flag: "wx" });
-            if ((await statFile(staged)).size !== size) throw new Error("Media size changed during staging");
+            if ((await statFile(staged)).size !== size) throw new StudioMediaInputError("Media size changed during staging");
             try {
               durationSeconds = (await input.probe({ path: staged }, mediaType)).durationSeconds;
             } catch {
               throw new StudioMediaRefused();
             }
             if (typeof durationSeconds !== "number" || !Number.isFinite(durationSeconds) || durationSeconds <= 0) throw new StudioMediaRefused();
-            artifact = await base.put(staged, mediaType);
+            artifact = await storageCall(() => base.put(staged, mediaType));
           } finally {
             await rm(staged, { force: true });
           }
         } else {
-          artifact = await base.put(source, mediaType);
+          artifact = await storageCall(() => base.put(source, mediaType));
         }
-        if (artifact.bytes !== size || artifact.bytes > STUDIO_MEDIA_MAX_BYTES) throw new Error("Media size changed during storage");
-        if (!(await base.verify(artifact.digest))) throw new Error("Artifact persistence verification failed");
+        if (artifact.bytes !== size || artifact.bytes > STUDIO_MEDIA_MAX_BYTES) throw new StudioMediaInputError("Media size changed during storage");
+        if (!(await storageCall(() => base.verify(artifact.digest)))) throw new StudioMediaRefused("storage_unavailable");
         const recordPath = hostedArtifactPath(owner.accountId, artifact.digest);
         await db.transaction(async (tx) => {
           const current = await tx.get<OwnedMedia>(recordPath);
@@ -173,21 +196,26 @@ export function createStudioMediaStore(input: {
         });
         return artifact;
       },
-      get: (digest: ArtifactDigest) => base.get(digest),
-      verify: (digest: ArtifactDigest) => base.verify(digest),
+      get: (digest: ArtifactDigest) => storageCall(() => base.get(digest)),
+      verify: (digest: ArtifactDigest) => storageCall(() => base.verify(digest)),
     };
-    return createOwnedArtifactStore({ accountId: owner.accountId, source: { productionId: owner.productionId, unitId: owner.unitId, operation: owner.operation }, state: db, store: checked });
+    const owned = createOwnedArtifactStore({ accountId: owner.accountId, source: { productionId: owner.productionId, unitId: owner.unitId, operation: owner.operation }, state: db, store: checked });
+    return {
+      put: (source, mediaType) => ownedCall(() => owned.put(source, mediaType)),
+      get: (digest) => ownedCall(() => owned.get(digest)),
+      verify: (digest) => ownedCall(() => owned.verify(digest)),
+    };
   }
 
   async function stat(address: StudioAddress, digest: string): Promise<StudioStoredMedia | null> {
     if (!DIGEST.test(digest)) return null;
     const path = hostedArtifactPath(address.accountId, digest);
-    return db.transaction(async (tx) => {
+    return storageCall(() => db.transaction(async (tx) => {
       const record = await tx.get<OwnedMedia>(path);
       const granted = await hasArtifactProductionGrant(tx, address.accountId, digest, address.productionId);
       if (!validOwnedMedia(record, digest) || (record.productionId !== undefined && record.productionId !== address.productionId) || !granted) return null;
-      return { digest, bytes: record.bytes, mediaType: record.mediaType, durationSeconds: record.durationSeconds };
-    });
+      return { digest, bytes: record.bytes, mediaType: record.mediaType, durationSeconds: record.durationSeconds ?? null };
+    }));
   }
 
   return {
@@ -195,7 +223,7 @@ export function createStudioMediaStore(input: {
     async put(owner, bytes, mediaType) {
       const stored = await artifactStore(owner).put(bytes, mediaType);
       const media = await stat(owner, stored.digest);
-      if (!media) throw new Error("Stored media is not registered");
+      if (!media) throw new StudioMediaRefused("storage_unavailable");
       return media;
     },
     stat,
@@ -204,15 +232,15 @@ export function createStudioMediaStore(input: {
       const record = await stat(address, digest);
       if (!record || range.start >= record.bytes) return null;
       const path = objectPath(digest);
-      const object = await driver.stat(bucket, path);
+      const object = await storageCall(() => driver.stat(bucket, path));
       if (!object || object.size !== record.bytes || !Number.isSafeInteger(object.generation) || object.generation < 1) {
         forgetVerifiedObject(driver, bucket, digest);
         return null;
       }
       const key = verificationKey(driver, bucket, digest, object.generation);
-      if (!await verifyGeneration(driver, bucket, digest, record.bytes, object.generation)) return null;
+      if (!await storageCall(() => verifyGeneration(driver, bucket, digest, record.bytes, object.generation))) return null;
       const end = Math.min(range.end, record.bytes - 1);
-      const bytes = await driver.downloadRange(bucket, path, { start: range.start, end }, object.generation);
+      const bytes = await storageCall(() => driver.downloadRange(bucket, path, { start: range.start, end }, object.generation));
       if (bytes === null || bytes.byteLength !== end - range.start + 1) {
         verified.delete(key);
         return null;
