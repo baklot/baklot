@@ -27,7 +27,7 @@ describe("studio agent roles mirror", () => {
   test("the sixteen role ids are in data-file order", () => {
     const data = readJson(DATA) as { roles: Record<string, unknown> };
     expect(STUDIO_AGENT_ROLE_IDS).toHaveLength(16);
-    expect([...STUDIO_AGENT_ROLE_IDS]).toEqual(Object.keys(data.roles));
+    expect<readonly string[]>([...STUDIO_AGENT_ROLE_IDS]).toEqual(Object.keys(data.roles));
   });
 
   test("the data sha256 equals the mirror pin", () => {
