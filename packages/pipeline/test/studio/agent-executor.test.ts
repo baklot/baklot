@@ -7,7 +7,7 @@ import { hostedProductionPath, type Production, type StateDatabase, type StateTr
 import type { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import type { StudioPerson } from "../../src/hosted/studio/contract.ts";
 import { listAgentWorkForExecutor, readAgentExecutor, setAgentExecutor } from "../../src/hosted/studio/agent-executor.ts";
-import { agentWorkIndexPath, agentWorkOpenPath, agentWorkPath, closeProductionAgentWork, emptyAgentWorkIndex, readAgentWork, readAgentWorkIndex, readAgentWorkOpen } from "../../src/hosted/studio/agent-records.ts";
+import { agentExecutorPath, agentWorkIndexPath, agentWorkOpenPath, agentWorkPath, closeProductionAgentWork, emptyAgentWorkIndex, readAgentWork, readAgentWorkIndex, readAgentWorkOpen } from "../../src/hosted/studio/agent-records.ts";
 import { claimAgentRunner, claimAgentWork, finishAgentWork, type AgentRunnerLease } from "../../src/hosted/studio/agent-work.ts";
 import { ADDRESS, CLOCK_MS, OWNER, countingWrites, runtimeOver, startedProduction } from "./fixtures/change-harness.ts";
 
@@ -43,20 +43,56 @@ async function seed(db: MemoryStateDatabase, count: number, productions: number)
   return works;
 }
 
-function pauseTransaction(db: StateDatabase): { readonly db: StateDatabase; readonly entered: Promise<void>; readonly release: () => void } {
-  const entered = Promise.withResolvers<void>();
-  const release = Promise.withResolvers<void>();
-  return {
-    entered: entered.promise,
-    release: () => release.resolve(),
-    db: {
-      get: <T>(path: string) => db.get<T>(path),
-      listActions: (accountKey, productionId) => db.listActions(accountKey, productionId),
-      transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => db.transaction(async (tx) => {
-        entered.resolve(); await release.promise; return body(tx);
-      }),
+function conflictingSnapshots(db: StateDatabase, winner: "claim" | "switch") {
+  let generation = 0;
+  const attempts = { claim: 0, switch: 0 };
+  const seen: { name: "claim" | "switch"; value: unknown }[] = [];
+  const bothRead = Promise.withResolvers<void>();
+  const committed = Promise.withResolvers<void>();
+  const wrap = (name: "claim" | "switch"): StateDatabase => ({
+    get: <T>(path: string) => {
+      if (path === agentExecutorPath(ADDRESS.accountId)) throw new Error("executor choice must be read inside the transaction");
+      return db.get<T>(path);
     },
-  };
+    listActions: (accountKey, productionId) => db.listActions(accountKey, productionId),
+    async transaction<T>(body: (tx: StateTransaction) => Promise<T>): Promise<T> {
+      for (;;) {
+        const attempt = ++attempts[name]; const start = generation;
+        const writes: { path: string; value: unknown; create: boolean }[] = [];
+        const reads = new Map<string, unknown>();
+        const tx: StateTransaction & { delete(path: string): void } = {
+          async get<V>(path: string): Promise<V | null> {
+            if (!reads.has(path)) reads.set(path, await db.get(path));
+            const value = reads.get(path) as V | null;
+            if (attempt === 1 && path === agentExecutorPath(ADDRESS.accountId)) {
+              seen.push({ name, value });
+              if (seen.length === 2) bothRead.resolve();
+              await bothRead.promise;
+              if (name !== winner) await committed.promise;
+            }
+            return value;
+          },
+          create: (path, value) => { writes.push({ path, value, create: true }); },
+          set: (path, value) => { writes.push({ path, value, create: false }); },
+          delete: () => { throw new Error("unexpected delete"); },
+        };
+        const result = await body(tx);
+        if (attempt === 1 && name !== winner) await committed.promise;
+        const applied = await db.transaction(async (real) => {
+          if (generation !== start) return false;
+          for (const write of writes) {
+            if (write.create) real.create(write.path, write.value);
+            else real.set(write.path, write.value);
+          }
+          if (writes.length) generation++;
+          return true;
+        });
+        if (attempt === 1 && name === winner) committed.resolve();
+        if (applied) return result;
+      }
+    },
+  });
+  return { claimDb: wrap("claim"), switchDb: wrap("switch"), attempts, seen };
 }
 
 describe("account executor choice", () => {
@@ -91,29 +127,21 @@ describe("account executor choice", () => {
     await setAgentExecutor(rt, address, { person: OWNER, executor: "assistant", expectedRevision: 1 });
     expect(await listAgentWorkForExecutor(rt, ADDRESS.accountId, "assistant")).toHaveLength(1);
   });
-  test("a switch and claim interleave in either transaction order", async () => {
-    for (const claimFirst of [true, false]) {
+  test("claim and switch read the same snapshot and the losing transaction retries", async () => {
+    for (const winner of ["claim", "switch"] as const) {
       const db = await startedProduction(); const [work] = await seed(db, 1, 1);
       const address = { accountId: ADDRESS.accountId, productionId: work!.productionId };
-      const gate = pauseTransaction(db); const gated = runtimeOver(gate.db, null); const rt = runtimeOver(db, null);
-      if (claimFirst) {
-        const claimPromise = claimAgentWork(gated, address, { workId: work!.workId, owner: "assistant:client", taskFor });
-        await gate.entered;
-        const switchPromise = setAgentExecutor(rt, address, { person: OWNER, executor: "studio", expectedRevision: 0 });
-        gate.release();
-        expect((await claimPromise)?.executor).toBe("assistant");
-        await switchPromise;
-        expect((await readAgentWork(db, address, work!.workId))?.executor).toBe("assistant");
-      } else {
-        const switchPromise = setAgentExecutor(gated, address, { person: OWNER, executor: "studio", expectedRevision: 0 });
-        await gate.entered;
-        const claimPromise = claimAgentWork(rt, address, { workId: work!.workId, owner: "assistant:client", taskFor });
-        gate.release();
-        await switchPromise;
-        expect(await claimPromise).toBeNull();
-        const runner = await claimAgentRunner(rt, address);
-        expect((await claimAgentWork(rt, address, { workId: work!.workId, owner: "studio-work", runner: runner!, taskFor }))?.executor).toBe("studio");
-      }
+      const race = conflictingSnapshots(db, winner);
+      const claim = claimAgentWork(runtimeOver(race.claimDb, null), address, { workId: work!.workId, owner: "assistant:client", taskFor });
+      const change = setAgentExecutor(runtimeOver(race.switchDb, null), address, { person: OWNER, executor: "studio", expectedRevision: 0 });
+      const [claimed] = await Promise.all([claim, change]);
+      expect(race.seen).toHaveLength(2);
+      expect(race.seen.map((item) => item.value)).toEqual([null, null]);
+      expect(race.attempts[winner]).toBe(1);
+      expect(race.attempts[winner === "claim" ? "switch" : "claim"]).toBe(2);
+      expect(claimed?.executor ?? null).toBe(winner === "claim" ? "assistant" : null);
+      expect((await readAgentWork(db, address, work!.workId))?.executor).toBe(winner === "claim" ? "assistant" : null);
+      expect((await readAgentExecutor(db, ADDRESS.accountId)).choice).toBe("studio");
     }
   });
   test("terminal work is filtered by a read-only list and closed by a claim", async () => {
