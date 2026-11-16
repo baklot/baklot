@@ -76,7 +76,34 @@ describe("the probe key", () => {
 
   test("a provider outside the vault is never read", async () => {
     const db = new MemoryStateDatabase();
-    expect(await credentialsOf(db).forRead("oxen", 1, { kind: "probe" })).toBeNull();
+    const repository = repositoryOf(db);
+    const accessed: string[] = [];
+    const credentials = createStudioProcessCredentials({
+      accountId: ACCOUNT,
+      repository: {
+        read: async (id) => {
+          accessed.push(`read ${id}`);
+          return repository.read(id);
+        },
+        compareAndSet: async (id, revision, record) => {
+          accessed.push(`write ${id}`);
+          return repository.compareAndSet(id, revision, record);
+        },
+      },
+      master: MASTER,
+      operation: SETTINGS,
+      createOperationReader: () => async () => null,
+    });
+    expect(await credentials.forRead("not-a-provider", 1, { kind: "probe" })).toBeNull();
+    expect(accessed).toEqual([]);
+  });
+
+  test("an Oxen key is read at its saved revision", async () => {
+    const db = new MemoryStateDatabase();
+    await vaultOf(db).save(ACCOUNT, "oxen", "oxen-test-key");
+    const credentials = credentialsOf(db);
+    expect(await credentials.forRead("oxen", 1, { kind: "probe" })).toBe("oxen-test-key");
+    expect(await credentials.forRead("oxen", 2, { kind: "probe" })).toBeNull();
   });
 });
 

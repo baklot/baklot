@@ -27,6 +27,17 @@ function behavior(name: string, database: () => StateDatabase): void {
       expect(await db.get("delete-tests/existing")).toBeNull();
       expect(await db.get("delete-tests/missing")).toBeNull();
     });
+    test("a read after delete is refused and the transaction rolls back", async () => {
+      const db = database();
+      const path = "delete-tests/read-after-delete";
+      await db.transaction(async (tx) => { tx.set(path, { revision: 1 }); });
+      await expect(db.transaction(async (tx) => {
+        tx.delete(path);
+        await tx.get(path);
+      })).rejects.toThrow("read");
+      expect(await db.get(path)).toEqual({ revision: 1 });
+    });
+
 
     test("a concurrent replacement is not lost to a delete of the version read earlier", async () => {
       const db = database();

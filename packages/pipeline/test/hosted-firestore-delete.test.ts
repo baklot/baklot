@@ -27,6 +27,7 @@ class FakeFirestore {
    const writes: (() => void)[] = [];
    const tx = {
     get: async (ref: FakeRef) => {
+     if (writes.length > 0) throw new Error("Firestore transactions require all reads before writes");
      const snapshot = await ref.get();
      reads.set(ref.path, JSON.stringify(snapshot.data()));
      return snapshot;
@@ -61,6 +62,16 @@ describe("Firestore state transaction deletes", () => {
   await db.transaction(async (tx) => { tx.delete("test/doc"); tx.delete("test/missing"); });
   expect(await db.get("test/doc")).toBeNull();
   expect(await db.get("test/missing")).toBeNull();
+ });
+
+ test("a read after delete is refused and the Firestore transaction rolls back", async () => {
+  const db = new FirestoreStateDatabase(new FakeFirestore() as unknown as Firestore);
+  await db.transaction(async (tx) => { tx.set("test/doc", { revision: 1 }); });
+  await expect(db.transaction(async (tx) => {
+   tx.delete("test/doc");
+   await tx.get("test/doc");
+  })).rejects.toThrow("reads before writes");
+  expect(await db.get("test/doc")).toEqual({ revision: 1 });
  });
 
  test("a replacement after the read retries the delete instead of deleting the replacement", async () => {
