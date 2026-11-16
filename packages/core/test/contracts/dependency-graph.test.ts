@@ -537,6 +537,8 @@ describe("the committed graph and its contract checks", () => {
       ["score-take", "score-take/{n}", "P", "production", null],
       ["sound", "sound/{id}/{n}", "P", "production", null],
       ["cut-proxy", "cut-proxy", "D", "production", null],
+      ["program-mix", "program-mix", "D", "production", null],
+      ["finished-cut", "finished-cut", "D", "production", null],
       ["master", "master/{deliverable}", "D", "production", null],
       ["timeline", "timeline", "P", "production", "studio/documents/timeline"],
       ["sound-edit", "sound-edit", "P", "production", "studio/documents/sound-edit"],
@@ -561,6 +563,36 @@ describe("the committed graph and its contract checks", () => {
       expect(node.schema).toBe(schema === null ? null : `contracts/${schema}.schema.json`);
     }
     expect(spec.length).toBe(Object.keys(types).length);
+  });
+
+  test("editorial artifacts and checks bind the cut and finished media", () => {
+    const graph = loadGraph();
+    const selectors = (type: string) => graph.artifactTypes[type]?.inputs.map((input) => [input.selector, input.edge]);
+    expect(selectors("program-mix")).toStrictEqual([["edit-decision@locked", "derives"], ["mix", "derives"]]);
+    expect(selectors("finished-cut")).toStrictEqual([
+      ["edit-decision@locked", "derives"], ["picture-treatment", "derives"], ["titles", "derives"], ["program-mix", "derives"],
+    ]);
+    expect(selectors("picture-treatment")).toStrictEqual([["direction-book", "derives"]]);
+    expect(selectors("mix")).toStrictEqual([["edit-decision@locked", "derives"], ["sound-edit", "derives"]]);
+    expect(selectors("titles")).toStrictEqual([["edit-decision@locked", "derives"], ["brief", "derives"], ["cast", "derives"]]);
+    expect(selectors("captions")).toStrictEqual([["sound-edit", "derives"], ["script", "derives"], ["edit-decision@locked", "derives"]]);
+
+    const evidence = (instrument: string) => {
+      const node = graph.evidence.find((entry) => entry.instrument === instrument);
+      check(node !== undefined, `no ${instrument} evidence`);
+      return { station: node.station, gate: node.gate, inputs: node.inputs.map((input) => [input.selector, input.edge]) };
+    };
+    expect(evidence("inspect-cut-windows")).toStrictEqual({
+      station: "continuity", gate: "cut_lock", inputs: [["cut-proxy", "binds"], ["timeline", "binds"]],
+    });
+    expect(evidence("audio-cohesion-rendered-mix")).toStrictEqual({
+      station: "mix", gate: "assembly", inputs: [["program-mix", "binds"], ["sound-edit", "binds"]],
+    });
+    expect(evidence("loudness-measured").inputs).toStrictEqual([["program-mix", "binds"], ["mix", "binds"]]);
+    expect(evidence("text-integrity-titled-windows").inputs).toStrictEqual([["titles", "binds"], ["finished-cut", "binds"]]);
+    expect(evidence("conformance-to-locked-edit").inputs).toStrictEqual([["finished-cut", "binds"], ["edit-decision", "binds"]]);
+    expect(evidence("archive-matches-request").inputs).toStrictEqual([["finished-cut", "binds"]]);
+    expect(graph.evidence.some((entry) => entry.instrument === "final-evaluation-report")).toBe(false);
   });
 
   test("still first: every video output takes an approved still, and every shot technical or review node reaches it through the take", () => {

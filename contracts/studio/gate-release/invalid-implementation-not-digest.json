@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "graphSha256": "a6432b5abd95c97f16b5ea3f57104dd1d416ba0775a16aea8bdb38fc3d384214",
+  "graphSha256": "278841d3056056dc6560352588ca9b532c1bc4c0f6d986ecd13e57a4e6b8b071",
   "instruments": {
     "animatic-currency": {
       "implementationDigest": "not-a-digest",
@@ -140,16 +140,6 @@
         "image": "sha256:9cf67a4fb4d8d8a617cec4603fb757302c106c63884c94019616a3ab0f3b3952",
         "audio": "sha256:ce7fe80e714d550c2412852abb4ca3d04bf04cd379777b20de261e28c5dc8481",
         "document": "sha256:9b3b7db1f0c501e5f5581eb3d20fbce0df24d789a843d9a004765cb20f7ed9b6"
-      }
-    },
-    "final-evaluation-report": {
-      "implementationDigest": "sha256:fe1792c894b5693d05657dd6e813482e7e04e63f7003b20e0ae45b02166364fd",
-      "controls": {
-        "cel_animation": "sha256:4acf103d88c3f1c630aa7d96e054f842d668a582c03a741b6fb7f26bf0704924",
-        "photoreal": "sha256:86428527ca420e57c7edf559005943f7241c426a315604444f091b5c281a5e22",
-        "image": "sha256:8920111f9f041e641056c92a9f58a6927dc739d51483b85dffec32a9ccf4c0b3",
-        "audio": "sha256:61a65d65ea4d2b87b02535630a38ac46088bd7cdc7b59b385b54f03275a92b00",
-        "document": "sha256:0710580ffd48f76cf88965245aa302410998045593ed5619cf9e49ba19892817"
       }
     },
     "identity-garment-continuity": {
