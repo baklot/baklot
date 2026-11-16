@@ -1,5 +1,6 @@
 import type { SessionView, StudioMadeBy, StudioStageView } from "../api.ts";
 import { h } from "../dom.ts";
+import { changeWork } from "../stage/change.ts";
 import { detailsPanel } from "../stage/details.ts";
 import { stageEvidence } from "../stage/evidence.ts";
 import { stageHead } from "../stage/head.ts";
@@ -31,7 +32,7 @@ function madeByText(madeBy: StudioMadeBy): string {
 function madeSection(view: StudioStageView, session: SessionView, actions: StageScreenActions): HTMLElement {
   const made = view.made;
   const by = made.kind === "not_applicable" ? made.text : made.kind === "nothing" ? "Nothing here yet." : madeByText(made.madeBy);
-  const content = STUDIO_CLIENT_STAGE_MODULES[view.stage.id].made({ view, session, actions });
+  const content = changeWork(view, session, actions, STUDIO_CLIENT_STAGE_MODULES[view.stage.id].made({ view, session, actions }));
   return h(
     "section",
     { class: "stage-made", "aria-labelledby": "made-h" },
