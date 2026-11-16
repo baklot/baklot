@@ -453,7 +453,7 @@ function isSlot(selector: string): boolean {
  * instrument then medium; a judged medium the release holds no digest for contributes null. An instrument the release
  * does not name makes the slots unavailable, and the reason names it.
  */
-function releaseSlots(release: StudioGateRelease, nodes: readonly StudioEvidenceNode[]): ReleaseSlots | { readonly unavailable: string[] } {
+function releaseSlots(release: StudioGateRelease, nodes: readonly StudioEvidenceNode[], authority?: "instrument" | "agent" | "human", cost?: "free" | "judged"): ReleaseSlots | { readonly unavailable: string[] } {
  const judging = nodes.filter((node) => node.authority !== "human");
  const entries = new Map<string, InstrumentRelease>();
  const missing: string[] = [];
@@ -479,7 +479,9 @@ function releaseSlots(release: StudioGateRelease, nodes: readonly StudioEvidence
   }
  }
  const controlSlot = [...controls.values()].sort((a, b) => byText(a.instrument, b.instrument) || byText(a.medium, b.medium));
- return { implementationDigest: studioDigest(implementation), controlDigest: studioDigest(controlSlot) };
+ return authority === undefined || authority === "human"
+  ? { implementationDigest: studioDigest(implementation), controlDigest: studioDigest(controlSlot) }
+  : { implementationDigest: studioDigest({ authority, ...(cost === undefined ? {} : { cost }), entries: implementation }), controlDigest: studioDigest({ authority, ...(cost === undefined ? {} : { cost }), entries: controlSlot }) };
 }
 
 /**
@@ -488,7 +490,7 @@ function releaseSlots(release: StudioGateRelease, nodes: readonly StudioEvidence
  * gate). The implementation and control slots come from the release the process runs. Slots are not inputs: a membership
  * moves no binding, and a release moves only the slots it names.
  */
-export function studioGateBinding(state: StudioBindingState, unit: StudioUnitRef, gate: EngineGate): StudioGateBindingResult {
+export function studioGateBinding(state: StudioBindingState, unit: StudioUnitRef, gate: EngineGate, authority?: "instrument" | "agent" | "human", group?: { readonly cost: "free" | "judged"; readonly instruments: readonly string[] }): StudioGateBindingResult {
  const nodes = GRAPH.evidence.filter((node) => node.unitKind === unit.kind && node.gate === gate);
  if (nodes.length === 0) return { ok: false, reasons: [`no evidence node for ${unit.kind} gate ${gate}`] };
  const station = UNIT_KIND_STATION[unit.kind];
@@ -516,7 +518,8 @@ export function studioGateBinding(state: StudioBindingState, unit: StudioUnitRef
   else firstResolutions.push(judged);
  }
 
- const slots: ReleaseSlots | { readonly unavailable: string[] } = state.release === null ? { unavailable: [NO_RELEASE] } : releaseSlots(state.release, nodes);
+ const slotNodes = authority === undefined ? nodes : nodes.filter((node) => node.authority === authority && (group === undefined || group.instruments.includes(node.instrument)));
+ const slots: ReleaseSlots | { readonly unavailable: string[] } = state.release === null ? { unavailable: [NO_RELEASE] } : releaseSlots(state.release, slotNodes, authority, group?.cost);
  if ("unavailable" in slots) for (const reason of slots.unavailable) reasons.add(reason);
  if (reasons.size > 0 || "unavailable" in slots) return { ok: false, reasons: [...reasons] };
 

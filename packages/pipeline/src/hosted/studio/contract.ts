@@ -72,6 +72,8 @@ export type StudioGateActionPayload = {
   readonly unitKind: UnitKind;
   readonly gate: EngineGate;
   readonly authority: "instrument" | "agent";
+  /** Instrument actions bind and run one cost group; absent denotes a stored legacy action. */
+  readonly cost?: "free" | "judged";
   readonly binding: WorkflowBinding;
   readonly planRevision: number;
   readonly planDigest: string;

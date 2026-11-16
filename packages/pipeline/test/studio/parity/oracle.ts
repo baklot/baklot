@@ -33,6 +33,7 @@ export type OracleEvidence = {
   readonly gate: string;
   readonly instrument: string;
   readonly authority: string;
+  readonly decides?: "required" | "when_armed" | "never";
   readonly media: readonly string[];
   readonly inputs: readonly GraphInput[];
 };
@@ -186,20 +187,28 @@ function covers(declaredPointer: string, leafPointer: string): boolean {
 }
 
 function declareGateInto(ctx: Ctx, unitKind: string, gate: string, params: Readonly<Record<string, string>>): void {
+  const nested = ctx.stack.length > 0;
   const key = `gate|${unitKind}|${gate}|${JSON.stringify(params)}`;
   if (ctx.stack.includes(key)) return;
   ctx.stack.push(key);
+  // A deciding authority carries all of its release nodes; an advisory-only authority carries none into a waiter.
+  const authorityDecides = (authority: string): boolean => {
+    const nodes = ctx.input.graph.evidence.filter((node) => node.unitKind === unitKind && node.gate === gate && node.authority === authority);
+    return nodes.length === 0 || nodes.some((node) => node.decides === "required" || (node.decides === "when_armed"
+      && node.media.some((medium) => field(field(field(field(ctx.input.release, "instruments"), node.instrument), "armed"), medium) !== undefined)));
+  };
   const judging: OracleEvidence[] = [];
   for (const node of ctx.input.graph.evidence) {
     if (node.unitKind !== unitKind || node.gate !== gate) continue;
     for (const edge of node.inputs) {
       if (edge.edge === "binds") declareSelectorInto(ctx, edge.selector, params, false);
     }
-    if (node.authority !== "human") judging.push(node);
+    if (node.authority !== "human" && (!nested || authorityDecides(node.authority))) judging.push(node);
   }
   declareReleaseInto(ctx, judging);
-  for (const { index } of gateRecordsOf(ctx.input, unitKind, gate)) {
-    for (const slot of POLICY_SLOTS) put(ctx.acc, slot.name, slot.pointers.map((pointer) => ({ artifact: "policy", pointer: `/gates/${index}${pointer}` })));
+  for (const { index, human, authorities } of gateRecordsOf(ctx.input, unitKind, gate)) {
+    const slots = nested && !human && authorities.every((authority) => !authorityDecides(authority)) ? POLICY_SLOTS.filter((slot) => slot.name === "policy:identity") : POLICY_SLOTS;
+    for (const slot of slots) put(ctx.acc, slot.name, slot.pointers.map((pointer) => ({ artifact: "policy", pointer: `/gates/${index}${pointer}` })));
   }
   // The assembly gate waits on cut_lock having passed (02 section 5.2, 03 section 1.2): it declares the cut_lock gate, its
   // record's approval fields and, where a human approves, the owner membership the review reads.
@@ -210,10 +219,11 @@ function declareGateInto(ctx: Ctx, unitKind: string, gate: string, params: Reado
   ctx.stack.pop();
 }
 
-function gateRecordsOf(input: OracleInput, unitKind: string, gate: string): { index: number; human: boolean }[] {
+function gateRecordsOf(input: OracleInput, unitKind: string, gate: string): { index: number; human: boolean; authorities: string[] }[] {
   return arrayOf(field(input.policy, "gates")).flatMap((record, index) => {
     if (field(record, "unitKind") !== unitKind || field(record, "gate") !== gate) return [];
-    return [{ index, human: arrayOf(field(record, "authorities")).includes("human") }];
+    const authorities = arrayOf(field(record, "authorities")).filter((item): item is string => typeof item === "string");
+    return [{ index, human: authorities.includes("human"), authorities }];
   });
 }
 

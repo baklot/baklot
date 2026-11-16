@@ -23,7 +23,7 @@ import type { BacklotRunState, StationRunState } from "../../run.ts";
 import type { PipelineSpec, StationSlug } from "../../schema.ts";
 import { hostedActionId } from "../controller.ts";
 import { studioArtifactFence } from "./artifact-store.ts";
-import { sameStudioCommitFence, studioCommitFence } from "./controller-core.ts";
+import { sameStudioCommitFence, studioCommitFence, type StudioCommitFence } from "./controller-core.ts";
 import { ProductionRepository, StateConflict, hostedActionPath, type Action, type Json, type Lease, type Production, type StateDatabase } from "../production-state.ts";
 import { loadProviderCatalog } from "../provider-catalog.ts";
 import { prepareHistoryAppend, type HistoryHead } from "../state-history.ts";
@@ -56,9 +56,9 @@ import {
  type StudioRunValue,
  type StudioUnitRef,
 } from "./contract.ts";
-import { STUDIO_DEPENDENCY_GRAPH } from "./dependency-graph.ts";
+import { STUDIO_DEPENDENCY_GRAPH, type StudioEvidenceNode } from "./dependency-graph.ts";
 import { evaluateStudio, graphStateOf, studioCandidate, studioUnitPolicies, type StudioEvaluation, type StudioUnitEvaluation } from "./evaluation.ts";
-import { loadStudioCheckCalls, studioSubjectMedia, type StudioConfirmedChecks, type StudioJudgeCatalogOffer } from "./control-standing.ts";
+import { loadStudioCheckCalls, studioInstrumentCost, studioSubjectMedia, type StudioConfirmedChecks, type StudioJudgeCatalogOffer } from "./control-standing.ts";
 import { STUDIO_INSTRUMENTS } from "./instruments/index.ts";
 import { resolveStudioSelector, studioArtifactCurrency, studioArtifactInputDigest, studioDecisionBinding, studioGateBinding } from "./graph.ts";
 import { STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND, STUDIO_HEAD_FORMAT, STUDIO_RUN_FORMAT, isStudioState } from "./kind.ts";
@@ -118,6 +118,7 @@ export interface StudioGateRequest {
  readonly gate: EngineGate;
  /** A human gate is never enqueued: its decision is a native review record, not an outbox action. */
  readonly authority: "instrument" | "agent";
+ readonly cost?: "free" | "judged";
 }
 
 export interface StudioGateEnqueued {
@@ -507,7 +508,13 @@ export async function enqueueStudioGateAction(db: StateDatabase, address: Studio
  const head = await readHead(db, address);
  if (plan === null || head === null) throw new StateConflict("re-plan required: no plan pointer or controller head");
  if (head.planRevision !== plan.revision || head.planDigest !== plan.digest) throw new StateConflict("re-plan required: the head binds an earlier plan revision");
- if ((await outstandingActions(db, address)).length > 0) throw new StateConflict("an action is outstanding for this production");
+ const outstanding = await outstandingActions(db, address);
+ const canCoexist = (action: Action) => {
+  if (request.authority !== "instrument" || (request.cost ?? "free") !== "free" || action.status !== "pending" || action.kind !== STUDIO_GATE_ACTION_KIND || action.paid) return false;
+  const payload = action.payload as unknown as StudioGateActionPayload;
+  return payload.format === STUDIO_GATE_ACTION_FORMAT && payload.authority === "agent";
+ };
+ if (outstanding.some((action) => !canCoexist(action))) throw new StateConflict("an action is outstanding for this production");
 
  const view = await viewOf(db, address, state, production);
  const { unit, gate, authority } = request;
@@ -517,7 +524,14 @@ export async function enqueueStudioGateAction(db: StateDatabase, address: Studio
  const record = state.policy.gates.find((item) => item.station === UNIT_KIND_STATION[unit.kind] && item.unitKind === unit.kind && item.gate === gate);
  if (record === undefined) reasons.push(`no policy record for ${unit.kind} gate ${gate}`);
  else if (!record.authorities.includes(authority)) reasons.push(`${authority} is not an authority of ${gate}`);
- const bound: StudioGateBindingResult = studioGateBinding(view.state, unit, gate);
+ const hasInstrumentNodes = (STUDIO_DEPENDENCY_GRAPH.evidence as unknown as readonly StudioEvidenceNode[])
+  .some((node) => node.unitKind === unit.kind && node.gate === gate && node.authority === "instrument");
+ const cost = authority === "instrument" && (hasInstrumentNodes || request.cost !== undefined) ? request.cost ?? "free" : undefined;
+ const group = cost === undefined ? undefined : { cost, instruments: (STUDIO_DEPENDENCY_GRAPH.evidence as unknown as readonly StudioEvidenceNode[])
+  .filter((node) => node.unitKind === unit.kind && node.gate === gate && node.authority === "instrument"
+   && studioInstrumentCost({ node, state: view.state, unit, release: options.release, registry: STUDIO_INSTRUMENTS }) === cost).map((node) => node.instrument) };
+ if (group !== undefined && group.instruments.length === 0) reasons.push(`${cost} instrument group is empty`);
+ const bound: StudioGateBindingResult = studioGateBinding(view.state, unit, gate, authority, group);
  if (!bound.ok) reasons.push(...bound.reasons);
  if (inRun && view.evaluation !== null) reasons.push(...gateRunReasons(view, view.evaluation, unit, gate));
  if (!bound.ok || reasons.length > 0) throw new StudioControllerRefused(`gate ${gate} on ${unit.kind} ${unit.id} is not admitted`, reasons);
@@ -528,6 +542,7 @@ export async function enqueueStudioGateAction(db: StateDatabase, address: Studio
   unitKind: unit.kind,
   gate,
   authority,
+  ...(cost === undefined ? {} : { cost }),
   binding: bound.binding,
   planRevision: plan.revision,
   planDigest: plan.digest,
@@ -545,6 +560,10 @@ export async function enqueueStudioGateAction(db: StateDatabase, address: Studio
   action: { id: actionId, kind: STUDIO_GATE_ACTION_KIND, paid: false, payload: asJson(payload) },
   guard: async (tx) => {
    if (!sameStudioCommitFence(await studioCommitFence(tx, address), fence)) throw new StateConflict("the artifacts or the reviews moved since the gate was admitted");
+   for (const prior of outstanding) {
+    const current = await tx.get<Action>(hostedActionPath(address.accountId, prior.id));
+    if (current === null || !canCoexist(current)) throw new StateConflict("an outstanding action began while the gate was admitted");
+   }
   },
  });
  return { production: enqueued.production, action: enqueued.action, binding: bound.binding };
@@ -564,7 +583,7 @@ function gatePayloadOf(action: Action, productionId: string): StudioGateActionPa
  * before anything is published, so it writes nothing. The transaction re-checks the production revision, the lease and the
  * head's run, and re-plans when the pointer moved.
  */
-export async function finishStudioGateAction(db: StateDatabase, address: StudioAddress, finish: StudioGateFinish, options: StudioLeaseOptions): Promise<StudioGateFinished> {
+export async function finishStudioGateAction(db: StateDatabase, address: StudioAddress, finish: StudioGateFinish, options: StudioLeaseOptions & { readonly fence?: StudioCommitFence }): Promise<StudioGateFinished> {
  const { lease, expectedRevision, outcome } = finish;
  const { productionId } = address;
  const scope = scopeOf(address);
@@ -594,6 +613,7 @@ export async function finishStudioGateAction(db: StateDatabase, address: StudioA
   instrumentAvailable: outcome.instrumentAvailable,
   result: outcome.result,
   authority: payload.authority,
+  ...(payload.cost === undefined ? {} : { cost: payload.cost }),
   ...(outcome.decides === false ? { decides: false as const } : {}),
   recordedAt: iso(at),
  };
@@ -619,6 +639,7 @@ export async function finishStudioGateAction(db: StateDatabase, address: StudioA
   assertActive(production);
   const action = await tx.get<Action>(actionPath);
   assertLease(action, lease, productionId, nowOf(options), options.maxClockSkewMs);
+  if (options.fence !== undefined && !sameStudioCommitFence(await studioCommitFence(tx, address), options.fence)) throw new StateConflict("the artifacts or reviews moved during gate execution");
   const current = await readHead(tx, address);
   if (current === null) throw new StateConflict("controller head is missing");
   if (current.runRef.digest !== head.runRef.digest) throw new StateConflict("controller run changed; the action is not finished");

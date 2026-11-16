@@ -33,7 +33,7 @@ import {
  type StudioGateFinished,
  type StudioProductionView,
 } from "./controller.ts";
-import { outstandingStudioActions, readStudioHead, readStudioPlanPointer, studioProduction, type StudioAddress } from "./controller-core.ts";
+import { outstandingStudioActions, readStudioHead, readStudioPlanPointer, studioCommitFence, studioProduction, type StudioAddress } from "./controller-core.ts";
 import {
  INTENT_UNIT,
  studioDigest,
@@ -52,7 +52,7 @@ import { isStudioState, STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND } fro
 import { studioGateBinding } from "./graph.ts";
 import { STUDIO_INSTRUMENTS, type StudioInstrumentDeps, type StudioInstrumentRegistry } from "./instruments/index.ts";
 import type { StudioMediaSubjects, StudioMeasurePort } from "./instruments/media/port.ts";
-import { loadStudioCheckCalls, studioAuthorityUnarmed, studioCheckArming, studioCheckStanding, type StudioConfirmedChecks } from "./control-standing.ts";
+import { loadStudioCheckCalls, studioAuthorityUnarmed, studioCheckArming, studioCheckStanding, studioInstrumentCost, type StudioConfirmedChecks } from "./control-standing.ts";
 import { readStudioProduction } from "./production.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 
@@ -175,33 +175,40 @@ async function currentView(loop: Loop): Promise<StudioProductionView> {
  return readStudioProductionView(loop.db, loop.address, loop.rt.release);
 }
 
+function nodesOfCost(state: StudioBindingState, unit: StudioUnitRef, gate: string, cost: "free" | "judged"): StudioEvidenceNode[] {
+ return EVIDENCE.filter((node) => node.unitKind === unit.kind && node.gate === gate && node.authority === "instrument"
+  && studioInstrumentCost({ node, state, unit, release: state.release, registry: STUDIO_INSTRUMENTS }) === cost);
+}
+
 /** The digest of a gate's binding as the state reads it now, or null when that binding is unavailable. */
 async function liveDigest(loop: Loop, payload: StudioGateActionPayload): Promise<string | null> {
  const unit = studioUnitOf(payload.unitId);
  if (unit === null) return null;
  const state = await loadStudioBindingState(loop.db, loop.address, loop.rt.release);
- const bound = studioGateBinding(state, unit, payload.gate);
+ const group = payload.authority === "instrument" && payload.cost !== undefined
+  ? { cost: payload.cost, instruments: nodesOfCost(state, unit, payload.gate, payload.cost).map((node) => node.instrument) } : undefined;
+ const bound = studioGateBinding(state, unit, payload.gate, payload.authority, group);
  return bound.ok ? digestOf(bound.binding) : null;
 }
 
 /** The run's evidence for one intent gate, authority and binding. */
-function evidenceOn(run: StudioRunValue | null, gate: string, authority: "instrument" | "agent", binding: WorkflowBinding, unitId = INTENT_UNIT.id): WorkflowEvidence[] {
+function evidenceOn(run: StudioRunValue | null, gate: string, authority: "instrument" | "agent", binding: WorkflowBinding, unitId = INTENT_UNIT.id, cost?: "free" | "judged"): WorkflowEvidence[] {
  if (run === null) return [];
  const key = digestOf(binding);
- return run.evidence.filter((item) => item.unitId === unitId && item.gate === gate && item.authority === authority && digestOf(item.binding) === key);
+ return run.evidence.filter((item) => item.unitId === unitId && item.gate === gate && item.authority === authority
+  && (cost === undefined || item.cost === cost) && digestOf(item.binding) === key);
 }
 
-function gateHasPaidChecks(unit: StudioUnitRef, gate: string, rt: Resolved, confirmed: StudioConfirmedChecks): boolean {
- return EVIDENCE.some((node) => {
-  if (node.unitKind !== unit.kind || node.gate !== gate || node.authority !== "instrument" || node.decides === "never") return false;
-  const entry = STUDIO_INSTRUMENTS[node.instrument];
-  if (entry === undefined || entry.kind !== "media" || entry.judged.length === 0) return false;
-  return node.media.some((medium) => {
-   const arming = studioCheckArming({ node, medium, release: rt.release, confirmed, catalog: rt.deps.catalog ?? [] });
-   return arming?.judge != null && arming.checks.some((check) => entry.judged.includes(check));
-  });
- });
+function instrumentEvidenceOn(view: StudioProductionView, unit: StudioUnitRef, gate: string, cost: "free" | "judged", binding: WorkflowBinding): WorkflowEvidence[] {
+ const current = evidenceOn(view.run, gate, "instrument", binding, unit.id, cost);
+ if (cost !== "free" || nodesOfCost(view.state, unit, gate, "judged").length > 0 || view.run === null) return current;
+ const aggregate = studioGateBinding(view.state, unit, gate as EngineGate);
+ const previous = studioGateBinding(view.state, unit, gate as EngineGate, "instrument");
+ return [...current, ...view.run.evidence.filter((item) => item.unitId === unit.id && item.gate === gate
+  && item.authority === "instrument" && item.cost === undefined && ((aggregate.ok && digestOf(item.binding) === digestOf(aggregate.binding))
+   || (previous.ok && digestOf(item.binding) === digestOf(previous.binding))))];
 }
+
 
 function reasonsOf(error: unknown): string[] {
  if (error instanceof StudioControllerRefused) return error.reasons.length > 0 ? [...error.reasons] : [error.message];
@@ -214,14 +221,24 @@ async function claimAndRun(loop: Loop, action: Action, gate: string, authority: 
  const payload = payloadOf(action, loop.address.productionId);
  const unit = payload === null ? null : studioUnitOf(payload.unitId);
  const confirmed = freeOnly ? await loadStudioCheckCalls(loop.db, loop.rt.release, loop.rt.deps.catalog ?? []) : undefined;
- if (freeOnly && (unit === null || gateHasPaidChecks(unit, gate, loop.rt, confirmed!))) return false;
+ if (freeOnly && (unit === null || payload?.cost !== "free")) return false;
+ if (freeOnly && (await outstandingStudioActions(loop.db, loop.address)).some((other) => other.id !== action.id
+  && (other.status !== "pending" || payloadOf(other, loop.address.productionId)?.authority !== "agent"))) return false;
  const repository = new ProductionRepository(loop.db, loop.address.accountId, { maxClockSkewMs: loop.rt.maxClockSkewMs, clock: loop.rt.clock });
  const claimId = `${STUDIO_LOOP_OWNER}:${action.id}:${action.epoch + 1}:${production.revision}`;
  const lease = await repository.claim(loop.address.productionId, action.id, production.revision, STUDIO_LOOP_OWNER, claimId, loop.rt.leaseMs);
  if (lease === null) return false;
- const finished = await runGate(loop.db, loop.address, lease, production.revision, loop.rt, confirmed);
- loop.actions.push({ actionId: action.id, gate, authority, step: "finished", result: finished.evidence.result });
- return true;
+ try {
+  const finished = await runGate(loop.db, loop.address, lease, production.revision, loop.rt, confirmed);
+  loop.actions.push({ actionId: action.id, gate, authority, step: "finished", result: finished.evidence.result });
+  return true;
+ } catch (error) {
+  if (payload?.authority === "instrument" && payload.cost === "free") {
+   const current = await repository.getProduction(loop.address.productionId);
+   if (current !== null) await repository.release(loop.address.productionId, current.revision, lease).catch(() => undefined);
+  }
+  throw error;
+ }
 }
 
 /** Step: finish every outstanding agent action whose binding is no longer live (L87). A live one is left to its agent. */
@@ -261,12 +278,12 @@ async function replanIfBehind(loop: Loop): Promise<boolean> {
 }
 
 /** Enqueues one intent gate action. A refusal is recorded as a wait, and the step returns null. */
-async function enqueueGate(loop: Loop, gate: string, authority: "instrument" | "agent", unit: StudioUnitRef = INTENT_UNIT): Promise<Action | null> {
+async function enqueueGate(loop: Loop, gate: string, authority: "instrument" | "agent", unit: StudioUnitRef = INTENT_UNIT, cost?: "free" | "judged"): Promise<Action | null> {
  try {
   const enqueued = await enqueueStudioGateAction(
    loop.db,
    loop.address,
-   { unit, gate: gate as EngineGate, authority },
+   { unit, gate: gate as EngineGate, authority, ...(cost === undefined ? {} : { cost }) },
    { release: loop.rt.release, clock: loop.rt.clock, maxClockSkewMs: loop.rt.maxClockSkewMs },
   );
   loop.actions.push({ actionId: enqueued.action.id, gate, authority, step: "enqueued", result: null });
@@ -284,18 +301,22 @@ async function enqueueGate(loop: Loop, gate: string, authority: "instrument" | "
 async function enqueueInstrumentGates(loop: Loop): Promise<boolean> {
  let changed = false;
  for (const gate of studioInstrumentGates()) {
-  const view = await currentView(loop);
-  if (!view.state.policy.gates.some((record) => record.station === INTENT_STATION && record.unitKind === INTENT_UNIT.kind && record.gate === gate && record.authorities.includes("instrument"))) continue;
-  const bound = studioGateBinding(view.state, INTENT_UNIT, gate as EngineGate);
-  if (!bound.ok) {
-   loop.waiting.push({ step: `${gate} instrument`, reasons: bound.reasons });
-   continue;
+  for (const cost of ["free", "judged"] as const) {
+   const view = await currentView(loop);
+   if (!view.state.policy.gates.some((record) => record.station === INTENT_STATION && record.unitKind === INTENT_UNIT.kind && record.gate === gate && record.authorities.includes("instrument"))) continue;
+   const nodes = nodesOfCost(view.state, INTENT_UNIT, gate, cost);
+   if (nodes.length === 0) continue;
+   const bound = studioGateBinding(view.state, INTENT_UNIT, gate as EngineGate, "instrument", { cost, instruments: nodes.map((node) => node.instrument) });
+   if (!bound.ok) {
+    loop.waiting.push({ step: `${gate} instrument`, reasons: bound.reasons });
+    continue;
+   }
+   if (instrumentEvidenceOn(view, INTENT_UNIT, gate, cost, bound.binding).length > 0) continue;
+   const action = await enqueueGate(loop, gate, "instrument", INTENT_UNIT, cost);
+   if (action === null) continue;
+   if (await claimAndRun(loop, action, gate, "instrument")) changed = true;
+   else loop.waiting.push({ step: `${gate} instrument`, reasons: ["the action could not be claimed"] });
   }
-  if (evidenceOn(view.run, gate, "instrument", bound.binding).length > 0) continue;
-  const action = await enqueueGate(loop, gate, "instrument");
-  if (action === null) continue;
-  if (await claimAndRun(loop, action, gate, "instrument")) changed = true;
-  else loop.waiting.push({ step: `${gate} instrument`, reasons: ["the action could not be claimed"] });
  }
  return changed;
 }
@@ -306,12 +327,13 @@ async function enqueueAgentGates(loop: Loop): Promise<boolean> {
  for (const gate of studioAgentGates()) {
   const view = await currentView(loop);
   if (!view.state.policy.gates.some((record) => record.station === INTENT_STATION && record.unitKind === INTENT_UNIT.kind && record.gate === gate && record.authorities.includes("agent"))) continue;
-  const bound = studioGateBinding(view.state, INTENT_UNIT, gate as EngineGate);
+  const bound = studioGateBinding(view.state, INTENT_UNIT, gate as EngineGate, "agent");
   if (!bound.ok) {
    loop.waiting.push({ step: `${gate} agent`, reasons: bound.reasons });
    continue;
   }
-  if (!evidenceOn(view.run, gate, "instrument", bound.binding).some((item) => item.result === "pass" && item.instrumentAvailable && item.decides !== false)) continue;
+  const groups = view.evaluation?.units.find((item) => item.unit.id === INTENT_UNIT.id)?.instrumentBindings[gate];
+  if (groups === undefined || !Object.entries(groups).every(([cost, binding]) => instrumentEvidenceOn(view, INTENT_UNIT, gate, cost as "free" | "judged", binding).some((item) => item.result === "pass" && item.instrumentAvailable && item.decides !== false))) continue;
   if (evidenceOn(view.run, gate, "agent", bound.binding).length > 0) continue;
   const confirmed = await loadStudioCheckCalls(loop.db, loop.rt.release, loop.rt.deps.catalog ?? []);
   const nodes = EVIDENCE.filter((node) => node.unitKind === INTENT_UNIT.kind && node.gate === gate && node.authority === "agent");
@@ -377,7 +399,6 @@ export async function advanceStudio(db: StateDatabase, address: StudioAddress, r
 
 /**
  * Refreshes only stale free instrument evidence. It never starts an agent read, paid model step, replan or decision.
- * A gate with an armed paid model step waits for the normal engine rather than recording a partial result as current.
  */
 export async function refreshStudioChecks(db: StateDatabase, address: StudioAddress, runtime: StudioAdvanceRuntime): Promise<StudioAdvance> {
  await requireStudio(db, address);
@@ -389,22 +410,20 @@ export async function refreshStudioChecks(db: StateDatabase, address: StudioAddr
    const gates = [...new Set(EVIDENCE.filter((node) => node.unitKind === unit.kind && node.authority === "instrument"
     && Object.hasOwn(STUDIO_INSTRUMENTS, node.instrument)).map((node) => node.gate))];
    for (const gate of gates) {
-    const confirmed = await loadStudioCheckCalls(db, loop.rt.release, loop.rt.deps.catalog ?? []);
-    if (gateHasPaidChecks(unit, gate, loop.rt, confirmed)) continue;
     const view = await currentView(loop);
     if (!view.state.policy.gates.some((record) => record.unitKind === unit.kind && record.gate === gate && record.authorities.includes("instrument"))) continue;
-    const bound = view.evaluation?.units.find((item) => item.unit.id === unit.id)?.bindings[gate];
-    if (bound === undefined || evidenceOn(view.run, gate, "instrument", bound, unit.id).length > 0) continue;
+    const bound = view.evaluation?.units.find((item) => item.unit.id === unit.id)?.instrumentBindings[gate]?.free;
+    if (bound === undefined || instrumentEvidenceOn(view, unit, gate, "free", bound).length > 0) continue;
     const outstanding = await outstandingGateActions(loop);
     const pending = outstanding.find((action) => {
      const payload = payloadOf(action, address.productionId);
      return payload !== null && payload.authority === "instrument" && payload.unitId === unit.id
-      && payload.gate === gate && digestOf(payload.binding) === digestOf(bound);
+      && payload.gate === gate && payload.cost === "free" && digestOf(payload.binding) === digestOf(bound);
     });
     if (pending !== undefined) {
      await claimAndRun(loop, pending, gate, "instrument", true);
-    } else if (outstanding.length === 0) {
-     const action = await enqueueGate(loop, gate, "instrument", unit);
+    } else {
+     const action = await enqueueGate(loop, gate, "instrument", unit, "free");
      if (action !== null) await claimAndRun(loop, action, gate, "instrument", true);
     }
    }
@@ -517,7 +536,7 @@ export function instrumentOutcome(state: StudioBindingState, unitInput: UnitKind
    const checks = Object.keys(entry.labels).filter((check) => !entry.judged.includes(check)
     || (node.decides !== "never" && arming?.judge != null && arming.checks.includes(check)));
    const judge = checks.some((check) => entry.judged.includes(check)) ? arming?.judge ?? null : null;
-   parts.push(entry.operation(subject, { measure, checks, judge }).then((measured): StudioInstrumentCheck[] => {
+   parts.push(Promise.resolve().then(() => entry.operation(subject, { measure, checks, judge })).then((measured): StudioInstrumentCheck[] => {
     if ("unavailable" in measured) return [{ instrument: node.instrument, check: "measure", medium, result: "held", reasons: [measured.unavailable],
      ...(standing.decides === false ? { decides: false as const } : {}) }];
     const reported: StudioInstrumentCheck[] = measured.checks.map((check) => {
@@ -565,8 +584,14 @@ async function runGate(db: StateDatabase, address: StudioAddress, lease: Lease, 
  if (payload === null) throw new StudioControllerRefused("not a studio gate action", [`action ${lease.actionId} is not a studio gate action`]);
  const unit = studioUnitOf(payload.unitId);
  if (unit === null) throw new StudioControllerRefused("unknown unit", [`action ${lease.actionId} names no studio unit`]);
+ const fence = await studioCommitFence(db, address);
  const state = await loadStudioBindingState(db, address, rt.release);
- const live = studioGateBinding(state, unit, payload.gate);
+ const selected = payload.authority === "instrument" && payload.cost !== undefined ? nodesOfCost(state, unit, payload.gate, payload.cost) : undefined;
+ const group = selected === undefined ? undefined : { cost: payload.cost!, instruments: selected.map((node) => node.instrument) };
+ const aggregate = payload.authority === "instrument" && payload.cost === undefined && nodesOfCost(state, unit, payload.gate, "judged").length === 0
+  ? studioGateBinding(state, unit, payload.gate) : null;
+ const live = aggregate !== null && aggregate.ok && digestOf(aggregate.binding) === digestOf(payload.binding)
+  ? aggregate : studioGateBinding(state, unit, payload.gate, payload.authority, group);
  const moved = !live.ok || digestOf(live.binding) !== digestOf(payload.binding);
  let outcome: StudioGateOutcome;
  if (moved) {
@@ -576,7 +601,7 @@ async function runGate(db: StateDatabase, address: StudioAddress, lease: Lease, 
  } else {
   const confirmed = knownCalls ?? await loadStudioCheckCalls(db, rt.release, rt.deps.catalog ?? []);
   outcome = await instrumentOutcome(state, unit, payload.gate, lease.actionId, rt.release, rt.deps,
-   { confirmed, ...(rt.measure === undefined ? {} : { measure: rt.measure }) });
+   { confirmed, ...(selected === undefined ? {} : { nodes: selected }), ...(rt.measure === undefined ? {} : { measure: rt.measure }) });
  }
- return finishStudioGateAction(db, address, { lease, expectedRevision, outcome }, { clock: rt.clock, maxClockSkewMs: rt.maxClockSkewMs });
+ return finishStudioGateAction(db, address, { lease, expectedRevision, outcome }, { clock: rt.clock, maxClockSkewMs: rt.maxClockSkewMs, fence });
 }

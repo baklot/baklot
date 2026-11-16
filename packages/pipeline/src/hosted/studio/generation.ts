@@ -16,12 +16,11 @@ import type { ArtifactRef, ChangeOrigin, Principal } from "../../../../core/src/
 import type { ProductionPlanShotV3 } from "../../../../core/src/production-plan-v3.ts";
 import type { ArtifactStore } from "../../../../core/src/ports.ts";
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
-import { getDefaultPipelineSpec } from "../../gates.ts";
 import { withHostedExecution, withHostedSpendAuthority } from "../../../../core/src/spend-authority.ts";
 import { captureProviderPollEvidence } from "../provider-poll-evidence.ts";
 import { createOwnedArtifactStore } from "../artifact-registry-v2.ts";
 import { hostedAccountKey, hostedActionPath, ProductionRepository, StateConflict, type Action, type Json, type Lease, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
-import { loadStudioBindingState } from "./controller.ts";
+import { readStudioProductionView } from "./controller.ts";
 import { loadProviderCatalog } from "../provider-catalog.ts";
 import { hostedActionId } from "../controller.ts";
 import { currentHostedOperationId, emptyActionOperationIndex, hostedActionOperationIndexPath, hostedOperationPath, nextStudioAdmissionOrdinal, operationInputDigest, operationTransportDigest, OperationRepository, type DispatchPermit, type OperationAuthority, type OperationTransport, type ProviderOperation } from "../operation-state.ts";
@@ -34,11 +33,9 @@ import {
  assertStudioLease,
  commitStudioTransition,
  iso,
- loadStudioRun,
  outstandingStudioActions,
  PLAN_ARTIFACT,
  productionPathOf,
- readStudioHead,
  readStudioPlanPointer,
  studioProduction,
  StudioControllerRefused,
@@ -60,10 +57,10 @@ import {
  type StudioStillRenderer,
  type StudioCredentials, type StudioPollResult, type StudioPricing, type StudioProviderResponse, type StudioSendContext,
 } from "./contract.ts";
-import { evaluateStudio, graphStateOf, studioCandidate, type StudioEvaluation } from "./evaluation.ts";
+import { graphStateOf, studioCandidate, type StudioEvaluation } from "./evaluation.ts";
 import { studioArtifactInputDigest } from "./graph.ts";
 import { STUDIO_GENERATE_ACTION_FORMAT, STUDIO_GENERATE_ACTION_KIND } from "./kind.ts";
-import { loadStudioReviewState, studioHumanAuthority, type StudioReviewState } from "./review.ts";
+import type { StudioReviewState } from "./review.ts";
 
 export interface StudioGenerationTarget {
  readonly shotId: string;
@@ -145,15 +142,9 @@ function refuse(message: string, reasons: readonly string[] = []): never {
  * the review records and the evaluation itself. Pure over the reads it makes.
  */
 export async function loadStudioGenerationContext(db: StateDatabase, address: StudioAddress, release: StudioGateRelease): Promise<StudioGenerationContext> {
- const production = await studioProduction(db, address);
- const head = await readStudioHead(db, address);
- if (head === null) refuse("the production has no controller head");
- const loaded = await loadStudioBindingState(db, address, release);
- const run = await loadStudioRun(db, address, head);
- const review = await loadStudioReviewState(db, address);
- const human = studioHumanAuthority(review, loaded.policy, production, address.accountId);
- const evaluation = evaluateStudio({ state: loaded, run, human, policy: loaded.policy, pipeline: getDefaultPipelineSpec(), productionId: address.productionId });
- return { production, head, state: { ...loaded, qualified: evaluation.qualified }, run, review, evaluation };
+ const view = await readStudioProductionView(db, address, release);
+ if (view.head === null || view.run === null || view.evaluation === null) refuse("the production has no controller head");
+ return { production: view.production, head: view.head, state: view.state, run: view.run, review: view.review, evaluation: view.evaluation };
 }
 
 function planShotOf(state: StudioBindingState, shotId: string): ProductionPlanShotV3 {

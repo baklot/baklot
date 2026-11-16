@@ -1,10 +1,14 @@
 import type { ControlMedium } from "../../../../core/src/studio/common.ts";
+import { validateTimeline } from "../../../../core/src/studio/documents/timeline.ts";
+import { validatePassage } from "../../../../core/src/studio/documents/passage.ts";
 import type { StudioCheckArming, StudioCheckJudge, StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
 import type { ModelRef } from "../../../../core/src/provider-vocabulary.ts";
 import type { StateDatabase } from "../production-state.ts";
 import { studioDigest, type StudioBindingState, type StudioCheckRead, type StudioUnitRef } from "./contract.ts";
 import { STUDIO_DEPENDENCY_GRAPH, STUDIO_DEPENDENCY_GRAPH_SHA256, type StudioEvidenceNode } from "./dependency-graph.ts";
+import { studioArtifactCurrency } from "./graph.ts";
 import type { StudioMediaSubjects } from "./instruments/media/port.ts";
+import type { StudioInstrumentRegistry } from "./instruments/index.ts";
 
 /** The five document checks released before confirmation records existed. */
 const RELEASED_DOCUMENT_CHECKS: Readonly<Record<string, true>> = {
@@ -129,10 +133,33 @@ export function studioCheckStanding(input: {
  return { decides: true };
 }
 
-/** Uses the instrument's actual subjects or a shot's declared measurement medium; unknown stays unknown. */
+/** Uses actual subjects or declared shot media; a cut needs its current timeline and every named shot. */
 export function studioSubjectMedia(input: { readonly state: StudioBindingState; readonly unit: StudioUnitRef;
  readonly node: StudioEvidenceNode; readonly subjects?: StudioMediaSubjects }): readonly ControlMedium[] | null {
  const { state, unit, node, subjects } = input;
+ if (unit.kind === "cut" && node.media.length > 1) {
+  if (!state.plan.ok || !studioArtifactCurrency(state, "cut-proxy").current
+   || !studioArtifactCurrency(state, "edit-decision").current) return null;
+  const timeline = validateTimeline(state.artifacts.get("timeline")?.content);
+  if (!timeline.valid) return null;
+  const ids: string[] = [];
+  for (const item of timeline.value.items) {
+   if (item.kind !== "passage") {
+    ids.push(item.shotId);
+    continue;
+   }
+   const passage = validatePassage(state.artifacts.get(`passage/${item.passageId}`)?.content);
+   if (!passage.valid || passage.value.id !== item.passageId) return null;
+   ids.push(...passage.value.segments);
+  }
+  const media = new Set<ControlMedium>();
+  for (const id of ids) {
+   const medium = state.plan.plan.shots.find((shot) => shot.id === id)?.measures?.medium;
+   if (medium === undefined || !node.media.includes(medium)) return null;
+   media.add(medium);
+  }
+  return media.size === 0 ? null : [...media];
+ }
  if (subjects !== undefined && "subjects" in subjects) return subjects.subjects.map((subject) => subject.medium);
  if (node.media.length === 1) return node.media;
  if (unit.kind === "shot" && state.plan.ok) {
@@ -140,6 +167,21 @@ export function studioSubjectMedia(input: { readonly state: StudioBindingState; 
   if (medium !== undefined && node.media.includes(medium)) return [medium];
  }
  return null;
+}
+
+/** Classifies the whole node, keeping its free and model checks together. Unknown media are conservatively judged. */
+export function studioInstrumentCost(input: { readonly node: StudioEvidenceNode; readonly state: StudioBindingState; readonly unit: StudioUnitRef;
+ readonly release: StudioGateRelease | null; readonly registry: StudioInstrumentRegistry }): "free" | "judged" {
+ const { node, state, unit, release, registry } = input;
+ const entry = registry[node.instrument];
+ if (node.decides === "never" || entry?.kind !== "media" || entry.judged.length === 0 || release === null) return "free";
+ let subjects: StudioMediaSubjects | undefined;
+ try { subjects = entry.subject(state, unit); } catch { /* Unknown media must not cause a paid call during refresh. */ }
+ const media = studioSubjectMedia({ state, unit, node, ...(subjects === undefined ? {} : { subjects }) }) ?? node.media;
+ return media.some((medium) => {
+  const armed = release.instruments[node.instrument]?.armed?.[medium];
+  return armed?.judge != null && armed.checks.some((check) => entry.judged.includes(check));
+ }) ? "judged" : "free";
 }
 
 /** An authority remains required when it has a required node or any confirmed when-armed node. */
@@ -152,8 +194,13 @@ export function studioAuthorityDecides(input: {
 }): boolean {
  const { nodes, release, confirmed, catalog, mediaOf } = input;
  if (nodes.length === 0) return true;
- return nodes.some((node) => node.decides === "required" || (node.decides === "when_armed" && release !== null
-  && (mediaOf?.(node) ?? node.media).some((medium) => studioCheckArming({ node, medium, release, confirmed, catalog }) !== null)));
+ return nodes.some((node) => {
+  if (node.decides === "required") return true;
+  if (node.decides !== "when_armed" || release === null) return false;
+  const media = mediaOf?.(node) ?? (node.media.length === 1 ? node.media : []);
+  return media.length > 0 && media.every((medium) => node.media.includes(medium)
+   && studioCheckArming({ node, medium, release, confirmed, catalog }) !== null);
+ });
 }
 
 /** A required agent node holds until its actual medium has an accepted confirmation. */

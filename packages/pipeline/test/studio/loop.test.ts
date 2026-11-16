@@ -4,8 +4,9 @@ import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { ProductionRepository, hostedActionPath, hostedProductionPath, type Action, type Json, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
 import { INTENT_UNIT, studioDigest } from "../../src/hosted/studio/contract.ts";
 import { loadStudioArtifacts, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
-import { gateStatusOf, enqueueStudioGateAction, readStudioWorkflow, recompileStudioPlan, startStudioIntent, StudioControllerRefused } from "../../src/hosted/studio/controller.ts";
+import { gateStatusOf, enqueueStudioGateAction, loadStudioBindingState, readStudioWorkflow, recompileStudioPlan, startStudioIntent, StudioControllerRefused } from "../../src/hosted/studio/controller.ts";
 import { loadStudioRun, outstandingStudioActions, readStudioHead } from "../../src/hosted/studio/controller-core.ts";
+import { studioGateBinding } from "../../src/hosted/studio/graph.ts";
 import { advanceStudio, refreshStudioChecks, type StudioAdvance, type StudioAdvancedAction, type StudioAdvanceRuntime } from "../../src/hosted/studio/loop.ts";
 import { readStudioSeriesArtifact, SERIES_BIBLE_ID, writeStudioSeriesArtifact } from "../../src/hosted/studio/series-store.ts";
 import { STUDIO_STARTER, seedStudioStarter } from "../../src/hosted/studio/starter.ts";
@@ -155,7 +156,10 @@ describe("advanceStudio on a new production", () => {
     const payload = agent.payload as unknown as { gate: string; authority: string; binding: unknown };
     expect(payload.gate).toBe("plan");
     expect(payload.authority).toBe("agent");
-    expect(studioDigest(payload.binding)).toBe(studioDigest(view.bindings.plan));
+    const bound = studioGateBinding(await loadStudioBindingState(db, ADDRESS, STUDIO_GATE_RELEASE), INTENT_UNIT, "plan", "agent");
+    expect(bound.ok).toBe(true);
+    if (!bound.ok) throw new Error(bound.reasons.join("; "));
+    expect(payload.binding).toEqual(bound.binding);
   });
 
   test("on the starter, the plan instrument action runs plan-preflight, plan-preflight-new-checks, canon-guard and series-inheritance-digest, stores their checks, lists claim-integrity not required for episodic, and never runs it", async () => {

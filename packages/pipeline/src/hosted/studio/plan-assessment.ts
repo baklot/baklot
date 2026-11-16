@@ -190,7 +190,7 @@ async function pendingPlanAction(db: StateDatabase, address: StudioAddress): Pro
 
 async function liveBinding(db: StateDatabase, address: StudioAddress, release: StudioGateRelease): Promise<{ readonly state: StudioBindingState; readonly bound: StudioGateBindingResult }> {
  const state = await loadStudioBindingState(db, address, release);
- return { state, bound: studioGateBinding(state, INTENT_UNIT, PLAN_GATE) };
+ return { state, bound: studioGateBinding(state, INTENT_UNIT, PLAN_GATE, "agent") };
 }
 
 /**
@@ -303,7 +303,7 @@ export async function completeStudioPlanAssessment(db: StateDatabase, address: S
  });
 
  try {
-  await finishStudioGateAction(db, address, { lease, expectedRevision: production.revision, outcome: result }, { clock, maxClockSkewMs: options.maxClockSkewMs });
+  await finishStudioGateAction(db, address, { lease, expectedRevision: production.revision, outcome: result }, { clock, maxClockSkewMs: options.maxClockSkewMs, fence });
  } catch (error) {
   // The original error is the one reported. A claim that cannot be released expires and is claimable again.
   await releaseClaim(db, address, lease, clock, options.maxClockSkewMs).catch(() => undefined);
