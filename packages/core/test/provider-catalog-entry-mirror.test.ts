@@ -56,6 +56,28 @@ describe("provider catalog entry mirror", () => {
     }
   });
 
+  test("each new capability requires a sourced boolean or an unknown fact", () => {
+    const validate = validatorFor(schemaIdOf(SCHEMA));
+    for (const capability of ["imageEdit", "videoEdit", "imageTo3d", "textTo3d", "readsImages", "readsVideo", "readsAudio", "structuredOutput"]) {
+      const entry = clone(fixture(KIE));
+      expect(validate(entry)).toBe(true);
+      expect(validateCatalogEntry(entry).valid).toBe(true);
+      asObject(entry.capabilities)[capability] = true;
+      expect(validate(entry)).toBe(false);
+      expect(validateCatalogEntry(entry).valid).toBe(false);
+    }
+  });
+
+  test("price-index sources are rejected on non-identity facts", () => {
+    const entry = clone(fixture(KIE));
+    asObject(entry.capabilities).startFrame = {
+      value: true,
+      source: { kind: "price_index", observedAt: "2026-11-11" },
+    };
+    expect(validatorFor(schemaIdOf(SCHEMA))(entry)).toBe(false);
+    expect(validateCatalogEntry(entry).valid).toBe(false);
+  });
+
   test("a start-frame fact with a value and no source is rejected at capabilities.startFrame", () => {
     const result = validateCatalogEntry(fixture("invalid-fact-value-without-source.json"));
     expect(result.valid).toBe(false);

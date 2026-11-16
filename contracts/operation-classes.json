@@ -14,7 +14,10 @@
       "launchProviders": [
         "fal",
         "atlasCloud"
-      ]
+      ],
+      "job": "Proof-of-concept sketches",
+      "sharedLibrary": false,
+      "requiredCapabilities": []
     },
     "board-study": {
       "serviceCapabilities": [
@@ -29,7 +32,10 @@
       "launchProviders": [
         "fal",
         "atlasCloud"
-      ]
+      ],
+      "job": "Storyboard sketches",
+      "sharedLibrary": false,
+      "requiredCapabilities": []
     },
     "shot-still": {
       "serviceCapabilities": [
@@ -44,7 +50,20 @@
       "launchProviders": [
         "fal",
         "atlasCloud"
-      ]
+      ],
+      "job": "Shot stills",
+      "sharedLibrary": true,
+      "requiredCapabilities": []
+    },
+    "still-edit": {
+      "serviceCapabilities": ["image_edit"],
+      "spendClass": "still",
+      "owningStation": { "kind": "requesting" },
+      "routedByPrice": true,
+      "launchProviders": [],
+      "job": "Changing a still by a note",
+      "sharedLibrary": true,
+      "requiredCapabilities": ["imageEdit"]
     },
     "shot-video": {
       "serviceCapabilities": [
@@ -60,7 +79,30 @@
         "kie",
         "atlasCloud",
         "oxen"
-      ]
+      ],
+      "job": "Shot video from an approved still",
+      "sharedLibrary": false,
+      "requiredCapabilities": ["startFrame", "imageToVideo"]
+    },
+    "shot-edit": {
+      "serviceCapabilities": ["video_edit"],
+      "spendClass": "production",
+      "owningStation": { "kind": "requesting" },
+      "routedByPrice": true,
+      "launchProviders": [],
+      "job": "Changing a shot by a note",
+      "sharedLibrary": false,
+      "requiredCapabilities": ["videoEdit"]
+    },
+    "model-3d": {
+      "serviceCapabilities": ["mesh"],
+      "spendClass": "still",
+      "owningStation": { "kind": "requesting" },
+      "routedByPrice": true,
+      "launchProviders": [],
+      "job": "3D models of products and characters",
+      "sharedLibrary": true,
+      "requiredCapabilities": ["imageTo3d"]
     },
     "scratch-narration": {
       "serviceCapabilities": [
@@ -75,7 +117,10 @@
       "launchProviders": [
         "elevenLabs",
         "atlasCloud"
-      ]
+      ],
+      "job": "Scratch narration for the animatic",
+      "sharedLibrary": true,
+      "requiredCapabilities": []
     },
     "final-voice": {
       "serviceCapabilities": [
@@ -90,7 +135,10 @@
       "launchProviders": [
         "elevenLabs",
         "atlasCloud"
-      ]
+      ],
+      "job": "Final voice",
+      "sharedLibrary": false,
+      "requiredCapabilities": []
     },
     "temp-score": {
       "serviceCapabilities": [
@@ -105,7 +153,10 @@
       "launchProviders": [
         "kie",
         "atlasCloud"
-      ]
+      ],
+      "job": "Temporary music for the animatic",
+      "sharedLibrary": true,
+      "requiredCapabilities": []
     },
     "score": {
       "serviceCapabilities": [
@@ -120,7 +171,10 @@
       "launchProviders": [
         "kie",
         "atlasCloud"
-      ]
+      ],
+      "job": "The score",
+      "sharedLibrary": false,
+      "requiredCapabilities": []
     },
     "sound-effect": {
       "serviceCapabilities": [
@@ -134,7 +188,10 @@
       "routedByPrice": true,
       "launchProviders": [
         "elevenLabs"
-      ]
+      ],
+      "job": "Sound effects",
+      "sharedLibrary": false,
+      "requiredCapabilities": []
     },
     "lip-sync": {
       "serviceCapabilities": [
@@ -148,7 +205,10 @@
       "routedByPrice": true,
       "launchProviders": [
         "kie"
-      ]
+      ],
+      "job": "Lip sync",
+      "sharedLibrary": false,
+      "requiredCapabilities": ["lipSync"]
     },
     "model-review": {
       "serviceCapabilities": [
@@ -160,8 +220,12 @@
       },
       "routedByPrice": true,
       "launchProviders": [
+        "gemini",
         "openai"
-      ]
+      ],
+      "job": "Reviewing the work",
+      "sharedLibrary": true,
+      "requiredCapabilities": ["structuredOutput"]
     },
     "gate-instrument": {
       "serviceCapabilities": [
@@ -175,9 +239,12 @@
       },
       "routedByPrice": false,
       "launchProviders": [
-        "fal",
-        "twelveLabs"
-      ]
+        "gemini",
+        "openai"
+      ],
+      "job": "Checks that hold a decision",
+      "sharedLibrary": false,
+      "requiredCapabilities": ["structuredOutput"]
     },
     "change-interpretation": {
       "serviceCapabilities": [
@@ -191,7 +258,10 @@
       "launchProviders": [
         "gemini",
         "openai"
-      ]
+      ],
+      "job": "Reading change requests",
+      "sharedLibrary": true,
+      "requiredCapabilities": ["structuredOutput"]
     }
   },
   "findings": []
