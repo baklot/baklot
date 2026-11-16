@@ -1,6 +1,13 @@
 {
   "schemaVersion": 1,
   "fixtures": {
+    "valid-artifact-type-destinations.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/common.schema.json#/$defs/artifactType"],
+      "assumptions": [],
+      "dropped": [],
+      "target": "#/$defs/artifactType"
+    },
     "valid-human-stage-take.json": {
       "class": "synthetic",
       "sources": ["contracts/studio/common.schema.json#/$defs/humanStage"],

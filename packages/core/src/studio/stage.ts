@@ -13,7 +13,7 @@ import {
 import { briefSchema, type Brief } from "./documents/brief.ts";
 import { validateWithZod, type StudioValidationResult } from "./validation.ts";
 
-export const STUDIO_STAGE_SCHEMA_SHA256 = "6dd375f4e647c41d92f14a489829a3458c23860de4a509a93ac181bb352f1195";
+export const STUDIO_STAGE_SCHEMA_SHA256 = "56abc02b25f1df6d725608690298115efbfbf479aa76458077c4b1a3370fddf5";
 export const STUDIO_STAGE_FRAME_SCHEMA_SHA256 = "10ab5978e12c3208ebc8ccdca1367fee6d1b5b182b94b6d4e124cde6de12d73f";
 
 function uniqueStrings<T extends z.ZodType<string>>(item: T) {
@@ -31,7 +31,7 @@ const agentRoleIdSchema = studioAgentRolesSchema.shape.roles.keyof();
 const makerSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("agent"), role: agentRoleIdSchema }).strict(),
   z.object({ kind: z.literal("generation"), operationClass: operationClassSchema }).strict(),
-  z.object({ kind: z.literal("tool"), tool: z.enum(["source-ledger", "final-checks", "archive"]) }).strict(),
+  z.object({ kind: z.literal("tool"), tool: z.enum(["source-ledger", "final-checks", "master", "archive"]) }).strict(),
   z.object({ kind: z.literal("none") }).strict(),
 ]);
 const changeScopeSchema = z.object({

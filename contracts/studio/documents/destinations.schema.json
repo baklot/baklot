@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backlot.local/contracts/studio/documents/destinations.schema.json",
+  "title": "Destinations",
+  "description": "The places where the production will go and the deliverables intended for each place.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "destinations"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "destinations": {
+      "type": "object",
+      "minProperties": 1,
+      "maxProperties": 32,
+      "additionalProperties": false,
+      "description": "Keyed by local id; each deliverable id names an accepted intended output.",
+      "patternProperties": {
+        "^[A-Za-z0-9][A-Za-z0-9._-]*$": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name", "deliverables"],
+          "properties": {
+            "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+            "deliverables": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 16,
+              "uniqueItems": true,
+              "items": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/localId" }
+            }
+          }
+        }
+      }
+    }
+  }
+}

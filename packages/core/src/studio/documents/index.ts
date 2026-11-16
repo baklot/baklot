@@ -16,6 +16,8 @@ import { validateCast } from "./cast.ts";
 import { validateClaims } from "./claims.ts";
 import { validateConstraints } from "./constraints.ts";
 import { validateDeliverables } from "./deliverables.ts";
+import { validateCurrentDeliveryManifest } from "./delivery-manifest.ts";
+import { validateDestinations } from "./destinations.ts";
 import { validateDirectionBook } from "./direction-book.ts";
 import { validateDirections } from "./directions.ts";
 import { validateEditDecision } from "./edit-decision.ts";
@@ -64,6 +66,8 @@ const VALIDATORS: Readonly<Partial<Record<ArtifactType, StudioDocumentValidator>
   audience: registered(validateAudience),
   constraints: registered(validateConstraints),
   deliverables: registered(validateDeliverables),
+  "delivery-manifest": registered(validateCurrentDeliveryManifest),
+  destinations: registered(validateDestinations),
   premise: registered(validatePremise),
   directions: registered(validateDirections),
   canon: registered(validateCanon),
