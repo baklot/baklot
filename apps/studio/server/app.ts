@@ -96,11 +96,13 @@ export function createStudioRequestListener(deps: StudioServerDeps, extraModules
     res.setHeader("x-content-type-options", "nosniff");
     res.setHeader("referrer-policy", "no-referrer");
     res.setHeader("x-studio-revision", deps.config.sourceRevision);
-    const url = new URL(req.url ?? "/", "http://localhost");
-    const task = shell !== undefined && isMissingShellNavigation(req, url.pathname, compiled, shells)
-      ? Promise.resolve().then(() => shell.notFound(createContext({ req, res, url, params: {}, body: Buffer.alloc(0), deps })))
-      : dispatchRequest(req, res, deps, isShellNavigation(req, shells) ? shells : compiled);
-    task.catch((error: unknown) => {
+    Promise.resolve().then(() => {
+      const url = new URL(req.url ?? "/", "http://localhost");
+      if (shell !== undefined && isMissingShellNavigation(req, url.pathname, compiled, shells)) {
+        return shell.notFound(createContext({ req, res, url, params: {}, body: Buffer.alloc(0), deps }));
+      }
+      return dispatchRequest(req, res, deps, isShellNavigation(req, shells) ? shells : compiled);
+    }).catch((error: unknown) => {
       logRequestFailure(req.method ?? "GET", "(outside a route)", error);
       if (res.headersSent) {
         res.end();

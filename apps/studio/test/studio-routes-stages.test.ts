@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { createConnection } from "node:net";
 import type { StageNote } from "../../../packages/core/src/studio/stage-note.ts";
 import { productionBudgetPath } from "../../../packages/pipeline/src/hosted/budget-state.ts";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
@@ -29,6 +30,23 @@ async function world(token: string) {
   return { db, stack, session, productionId };
 }
 
+function rawMalformedRequest(port: number, accept: string): Promise<string> {
+  const { promise, resolve, reject } = Promise.withResolvers<string>();
+  const socket = createConnection({ host: "127.0.0.1", port });
+  let response = "";
+  let ended = false;
+  socket.setEncoding("utf8");
+  socket.setTimeout(5_000, () => socket.destroy(new Error("raw HTTP request timed out")));
+  socket.once("connect", () => socket.write(`GET // HTTP/1.1\r\nHost: localhost\r\nAccept: ${accept}\r\nConnection: close\r\n\r\n`));
+  socket.on("data", (chunk: string) => { response += chunk; });
+  socket.once("end", () => { ended = true; resolve(response); });
+  socket.once("error", reject);
+  socket.once("close", (hadError) => {
+    if (!ended && !hadError) reject(new Error("socket closed before a complete response"));
+  });
+  return promise;
+}
+
 function stagePath(productionId: string, stage: string): string {
   return `/api/studio/productions/${productionId}/stages/${stage}`;
 }
@@ -45,6 +63,44 @@ function refused(reply: LoopbackResponse, status: number, code: string): void {
 }
 
 describe("studio stage routes", () => {
+  test("an unparseable raw request target gets a controlled response and leaves the server running", async () => {
+    const stack = await startChangeStack({ accounts: [LISTED] });
+    started.push(stack);
+    const log = spyOn(console, "log").mockImplementation(() => { });
+    try {
+      for (const accept of ["application/json", "text/html"]) {
+        const raw = await rawMalformedRequest(stack.port, accept);
+        const separator = raw.indexOf("\r\n\r\n");
+        expect(separator).toBeGreaterThanOrEqual(0);
+        if (separator < 0) throw new Error("the response has no header terminator");
+        const headers = raw.slice(0, separator);
+        const body = raw.slice(separator + 4);
+        const expected = JSON.stringify({ error: "internal_error" });
+        expect(headers).toMatch(/^HTTP\/1\.1 500 /);
+        expect(headers.toLowerCase()).toContain("content-type: application/json; charset=utf-8");
+        expect(headers.toLowerCase()).toContain("content-security-policy: default-src 'self'; frame-ancestors 'none'; base-uri 'none'");
+        expect(headers.toLowerCase()).toContain("x-content-type-options: nosniff");
+        expect(headers.toLowerCase()).toContain("referrer-policy: no-referrer");
+        if (/^transfer-encoding:\s*chunked\s*$/im.test(headers)) {
+          expect(body).toBe(`${Buffer.byteLength(expected).toString(16)}\r\n${expected}\r\n0\r\n\r\n`);
+        } else {
+          expect(body).toBe(expected);
+          const length = /^content-length:\s*(\d+)\s*$/im.exec(headers);
+          if (length !== null) expect(Number(length[1])).toBe(Buffer.byteLength(expected));
+        }
+        const health = await send(stack, "GET", "/health");
+        expect(health.status).toBe(200);
+        expect(jsonOf(health)).toEqual({ status: "ok" });
+      }
+      expect(log).toHaveBeenCalledTimes(2);
+      for (const [line] of log.mock.calls) {
+        expect(JSON.parse(String(line))).toMatchObject({ severity: "ERROR", event: "request_failed", method: "GET", route: "(outside a route)" });
+      }
+    } finally {
+      log.mockRestore();
+    }
+  });
+
   test("home, frame and stages read real records with the same budget lines", async () => {
     const { db, stack, session, productionId } = await world("stage-routes-home");
     const noLimitId = await createProduction(stack, session, "stage-routes-no-limit");
