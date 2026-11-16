@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backlot.local/contracts/studio/shared-proposal.schema.json",
+  "title": "Shared asset proposal",
+  "type": "object", "additionalProperties": false,
+  "required": ["schemaVersion", "proposalId", "asset", "maker", "summary", "writes", "request", "createdAt"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "proposalId": { "$ref": "https://backlot.local/contracts/studio/shared-proposal.schema.json#/$defs/proposalId" },
+    "asset": { "$ref": "https://backlot.local/contracts/studio/shared-proposal.schema.json#/$defs/asset" },
+    "maker": { "oneOf": [
+      { "type": "object", "additionalProperties": false, "required": ["kind", "component"], "properties": { "kind": { "const": "system" }, "component": { "const": "studio.share" } } },
+      { "type": "object", "additionalProperties": false, "required": ["kind"], "properties": { "kind": { "const": "person" } } },
+      { "type": "object", "additionalProperties": false, "required": ["kind", "role", "executor", "model", "clientId"], "properties": { "kind": { "const": "agent" }, "role": { "type": "string", "minLength": 1 }, "executor": { "enum": ["hosted", "connected"] }, "model": { "type": ["string", "null"] }, "clientId": { "type": ["string", "null"] } } }
+    ] },
+    "summary": { "type": "string", "minLength": 1, "maxLength": 2000 },
+    "writes": { "type": "array", "minItems": 1, "maxItems": 20, "items": { "$ref": "https://backlot.local/contracts/studio/shared-proposal.schema.json#/$defs/write" } },
+    "request": { "anyOf": [ { "type": "null" }, { "type": "object", "additionalProperties": false, "required": ["words", "operations"], "properties": { "words": { "type": "string", "minLength": 1, "maxLength": 2000 }, "operations": { "type": "array", "items": { "$ref": "https://backlot.local/contracts/studio/change-proposal.schema.json#/$defs/operation" } } } } ] },
+    "createdAt": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/timestamp" }
+  },
+  "$defs": {
+    "proposalId": { "type": "string", "pattern": "^prop_[a-f0-9]{32}$" },
+    "asset": { "type": "object", "additionalProperties": false, "required": ["clientId", "where", "type", "key"], "properties": {
+      "clientId": { "type": "string", "pattern": "^(?:own|c_[a-z2-7]{26})$" },
+      "where": { "type": "string", "pattern": "^(?:client|s_[a-z2-7]{26}|[a-z][a-z0-9-]{0,63})$" },
+      "type": { "enum": ["cast", "canon", "references", "direction-book", "brand", "product", "ident", "series-state", "rights"] },
+      "key": { "type": "string", "minLength": 1, "maxLength": 500 }
+    } },
+    "layer": { "oneOf": [
+      { "type": "object", "additionalProperties": false, "required": ["kind", "clientId"], "properties": { "kind": { "const": "client" }, "clientId": { "type": "string", "pattern": "^(?:own|c_[a-z2-7]{26})$" } } },
+      { "type": "object", "additionalProperties": false, "required": ["kind", "seriesId"], "properties": { "kind": { "const": "series" }, "seriesId": { "type": "string", "pattern": "^(?:s_[a-z2-7]{26}|[a-z][a-z0-9-]{0,63})$" } } },
+      { "type": "object", "additionalProperties": false, "required": ["kind", "productionId"], "properties": { "kind": { "const": "production" }, "productionId": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/productionId" } } }
+    ] },
+    "write": { "oneOf": [
+      { "type": "object", "additionalProperties": false, "required": ["layer", "artifactId", "type", "baseRevision", "baseDigest", "after"], "properties": {
+        "layer": { "$ref": "https://backlot.local/contracts/studio/shared-proposal.schema.json#/$defs/layer" },
+        "artifactId": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/artifactId" },
+        "type": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/artifactType" },
+        "baseRevision": { "anyOf": [ { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger" }, { "type": "null" } ] },
+        "baseDigest": { "anyOf": [ { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest" }, { "type": "null" } ] },
+        "after": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest" }
+      } },
+      { "type": "object", "additionalProperties": false, "required": ["layer", "artifactId", "type", "baseRevision", "baseDigest", "remove"], "properties": {
+        "layer": { "type": "object", "additionalProperties": false, "required": ["kind", "productionId"], "properties": { "kind": { "const": "production" }, "productionId": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/productionId" } } },
+        "artifactId": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/artifactId" },
+        "type": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/artifactType" },
+        "baseRevision": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger" },
+        "baseDigest": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest" },
+        "remove": { "const": true }
+      } }
+    ] }
+  }
+}

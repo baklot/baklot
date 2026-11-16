@@ -362,6 +362,7 @@ export interface StudioProposalView {
  readonly interpreter?: StudioProposalInterpreterView | null;
  /** The refusal's code and message, or null. */
  readonly refusal: { readonly code: string; readonly message: string } | null;
+ readonly inherited?: { readonly title: string; readonly href: string };
  /** The clarification question and its readings, or null when none is needed. */
  readonly clarification: { readonly question: string; readonly readings: readonly { readonly id: string; readonly summary: string; readonly operations: readonly StudioDiffRow[] }[] } | null;
  /** The operations the proposal would apply, with the value before and after. */
@@ -491,6 +492,7 @@ export function studioProposalViewOf(preview: StudioProposalPreview, record: Stu
   interpreterLine: interpreterLineOf(preview.interpreter),
   interpreter: interpreterViewOf(preview, record),
   refusal: refusal === null ? null : { code: refusal.code, message: refusal.detail },
+  ...(preview.inherited === undefined ? {} : { inherited: { title: preview.inherited.title, href: preview.inherited.href } }),
   clarification: preview.clarification === null ? null : {
    question: preview.clarification.question,
    readings: preview.clarification.readings.map((reading) => ({ ...reading, operations: readings[reading.id]!.diff })),

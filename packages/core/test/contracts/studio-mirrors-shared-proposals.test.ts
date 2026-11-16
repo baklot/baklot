@@ -1,0 +1,7 @@
+import { STUDIO_ASSET_NOTE_SCHEMA_SHA256, studioAssetNoteDefValidators, validateAssetNote } from "../../src/studio/asset-note.ts";
+import { STUDIO_SHARED_PROPOSAL_DECISION_SCHEMA_SHA256, STUDIO_SHARED_PROPOSAL_SCHEMA_SHA256, validateSharedProposal, validateSharedProposalDecision } from "../../src/studio/shared-proposal.ts";
+import { runMirrorAgreement, zodMirror } from "./mirror-agreement";
+
+runMirrorAgreement("contracts/studio/shared-proposal.schema.json", zodMirror(validateSharedProposal), STUDIO_SHARED_PROPOSAL_SCHEMA_SHA256);
+runMirrorAgreement("contracts/studio/shared-proposal-decision.schema.json", zodMirror(validateSharedProposalDecision), STUDIO_SHARED_PROPOSAL_DECISION_SCHEMA_SHA256);
+runMirrorAgreement("contracts/studio/asset-note.schema.json", zodMirror(validateAssetNote, studioAssetNoteDefValidators), STUDIO_ASSET_NOTE_SCHEMA_SHA256);

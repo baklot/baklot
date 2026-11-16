@@ -1,0 +1,8 @@
+{
+  "schemaVersion": 1,
+  "fixtures": {
+    "valid-accepted.json": { "class": "synthetic", "sources": ["contracts/studio/shared-proposal-decision.schema.json"], "assumptions": ["An accepted decision names its revision."], "dropped": [] },
+    "valid-sent-back.json": { "class": "synthetic", "sources": ["contracts/studio/shared-proposal-decision.schema.json"], "assumptions": ["A send back names a note."], "dropped": [] },
+    "invalid-accepted-without-revisions.json": { "class": "synthetic", "sources": ["contracts/studio/shared-proposal-decision/valid-accepted.json"], "assumptions": ["An accepted decision names at least one revision."], "dropped": [], "rejects": { "layer": "schema", "instancePath": "/revisions", "keyword": "minItems" } }
+  }
+}
