@@ -1,10 +1,7 @@
-import frame from "../../../../contracts/studio/stage-frame.json";
 import type { StudioHomeView, StudioSpendView } from "../api.ts";
 import { h } from "../dom.ts";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
-/** The word for each form, from the registry's frame (the same map the server's scope words use). */
-const FORM_WORDS: Readonly<Record<string, string>> = frame.formWords;
 
 /** Productions: each production as one row to the stage that waits, with its form, its scope words and its spend. */
 export function studioScreen(view: StudioHomeView): HTMLElement {
@@ -33,7 +30,7 @@ export function studioScreen(view: StudioHomeView): HTMLElement {
         const row = h(
           "a",
           { class: "project-row", href: `/studio/${encodeURIComponent(item.productionId)}/${encodeURIComponent(item.waiting.id)}` },
-          h("div", { class: "project-thumb viewer form-tile" }, h("span", null, item.form === null ? "" : (FORM_WORDS[item.form] ?? item.form))),
+          h("div", { class: "project-thumb viewer form-tile" }, h("span", null, item.formWord)),
           h("div", null, h("h2", null, item.title), h("p", { class: "project-form" }, item.scope), spendBlock(item.spend)),
           h("p", { class: "project-stage" }, h("span", null, item.waiting.label), h("span", { class: "stamp", "data-status": item.waiting.stamp }, item.waiting.word)),
         );

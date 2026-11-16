@@ -1,21 +1,11 @@
 import type { StudioStageCost, StudioStageView } from "../api.ts";
 import { type Child, h, replaceChildren } from "../dom.ts";
-import { dayMonth, stagePath } from "./head.ts";
+import { stagePath } from "./head.ts";
 
 export const DETAILS_TABS = ["Evidence", "Versions", "Depends on", "Cost", "Files"] as const;
 export type DetailsTab = (typeof DETAILS_TABS)[number];
 
 const tabId = (tab: DetailsTab): string => `details-tab-${tab.toLowerCase().replace(/\s+/g, "-")}`;
-
-/**
- * A cost row's micro-dollars in dollars and cents, rounded half up, `under $0.01` above zero and below a cent. The same
- * rule as the server's `studioMoney`; the server sends cost rows as figures, not lines.
- */
-function money(micros: number): string {
-  if (micros > 0 && micros < 10_000) return "under $0.01";
-  const cents = Math.floor(micros / 10_000) + (micros % 10_000 >= 5_000 ? 1 : 0);
-  return `$${Math.floor(cents / 100)}.${String(cents % 100).padStart(2, "0")}`;
-}
 
 /** A record: each label with its fact. A pair with no fact is left out. */
 function record(pairs: readonly (readonly [string, Child])[]): HTMLElement {
@@ -32,9 +22,9 @@ function costRecord(cost: StudioStageCost): HTMLElement {
     { class: "detail-item" },
     record([
       ["Provider key", `${cost.provider} · ${cost.model}`],
-      ["Quoted", money(cost.quoted)],
-      ["Reserved", cost.reserved === 0 ? null : money(cost.reserved)],
-      ["Spent", cost.spent === null ? null : money(cost.spent)],
+      ["Quoted", cost.quoted],
+      ["Reserved", cost.hasReservation ? cost.reserved : null],
+      ["Spent", cost.spent],
       ["Record", h("code", null, cost.record)],
     ]),
   );
@@ -55,7 +45,7 @@ function body(view: StudioStageView, tab: DetailsTab): Child {
             ["Input", tool.detail.input.length === 0 ? null : tool.detail.input.join(", ")],
             ["sha256", h("code", null, tool.detail.sha256)],
             ["Raw values", tool.detail.values === null ? null : h("pre", null, JSON.stringify(tool.detail.values, null, 1))],
-            ["Ran", tool.detail.ran === null ? null : dayMonth(tool.detail.ran)],
+            ["Ran", tool.detail.ranWhen],
             ["Note", tool.detail.note],
           ]),
         ));
@@ -83,7 +73,7 @@ function body(view: StudioStageView, tab: DetailsTab): Child {
     case "Versions":
       return view.versions.length === 0
         ? h("p", null, "Nothing has been made at this stage yet.")
-        : h("ol", { class: "version-list" }, view.versions.map((version) => h("li", null, h("p", null, h("strong", null, `Version ${version.version}`), `, ${dayMonth(version.date)}`), h("p", null, version.summary), h("p", { class: "meta" }, `Made by ${version.by}`))));
+        : h("ol", { class: "version-list" }, view.versions.map((version) => h("li", null, h("p", null, h("strong", null, `Version ${version.version}`), `, ${version.when}`), h("p", null, version.summary), h("p", { class: "meta" }, `Made by ${version.by}`))));
     case "Depends on":
       return [
         h("h3", { class: "details-sub" }, "Made from"),

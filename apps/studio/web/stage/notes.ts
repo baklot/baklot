@@ -1,7 +1,7 @@
 import { api, type StudioNoteAnchor, type StudioStageNote, type StudioStageView } from "../api.ts";
 import { h } from "../dom.ts";
 import type { StageScreenActions } from "../screens/stage.ts";
-import { dayMonth, NOTE_REQUIRED, stageRefusal } from "./head.ts";
+import { NOTE_REQUIRED, stageRefusal } from "./head.ts";
 
 /** The composer's state, kept by the stage page across a redraw of the notes. */
 export interface ComposerState {
@@ -58,10 +58,10 @@ function noteCard(view: StudioStageView, note: StudioStageNote, actions: StageSc
   return h(
     "li",
     { class: "note", "data-note": note.id, "data-note-state": note.state },
-    h("div", { class: "note-head" }, h("p", { class: "note-meta" }, h("span", { class: "note-author" }, note.author), `, ${dayMonth(note.createdAt)}`), noteStamp(note)),
+    h("div", { class: "note-head" }, h("p", { class: "note-meta" }, h("span", { class: "note-author" }, note.author), `, ${note.when}`), noteStamp(note)),
     h("p", { class: "note-anchor" }, anchorWords(note.anchor)),
     h("p", { class: "read note-body" }, note.body),
-    note.answer === null ? null : h("div", { class: "note-reply" }, h("p", { class: "note-meta" }, h("span", { class: "note-author" }, note.answer.author), `, ${dayMonth(note.answer.createdAt)}`), h("p", { class: "read" }, note.answer.body)),
+    note.answer === null ? null : h("div", { class: "note-reply" }, h("p", { class: "note-meta" }, h("span", { class: "note-author" }, note.answer.author), `, ${note.answer.when}`), h("p", { class: "read" }, note.answer.body)),
     withdraw === null ? null : h("div", { class: "toolbar" }, withdraw),
     alert,
   );

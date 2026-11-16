@@ -28,13 +28,6 @@ export function linkedLine(line: string, links: readonly StudioLineLink[]): Chil
   return parts;
 }
 
-/** `15 November`: the day and month of an ISO time in the zone of this browser, which is the zone the page sent as `tz`. */
-export function dayMonth(iso: string): string {
-  const when = new Date(iso);
-  if (Number.isNaN(when.getTime())) return iso;
-  return new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "long" }).format(when);
-}
-
 /** The client path of a stage of this production. */
 export function stagePath(productionId: string, stageId: string): string {
   return `/studio/${encodeURIComponent(productionId)}/${encodeURIComponent(stageId)}`;
@@ -66,6 +59,10 @@ export interface CallHooks {
 /** The stage's head: phase, label, craft term, purpose, status, the call, and the Details toggle. */
 export function stageHead(view: StudioStageView, actions: StageScreenActions, hooks: CallHooks, detailsToggle: HTMLButtonElement): HTMLElement {
   const status = view.status;
+  const call = view.call;
+  const callLine = call.kind === "not_applicable" ? call.text : call.kind === "decide" ? null : call.line;
+  // The call region carries the line when it is the same sentence as the status line, so it is printed once.
+  const statusLine = status.line === "" || status.line === callLine ? null : status.line;
   return h(
     "header",
     { class: "stage-head glass-pane has-edge", "data-status": status.stamp, "data-version": view.version ?? "" },
@@ -73,7 +70,7 @@ export function stageHead(view: StudioStageView, actions: StageScreenActions, ho
     h("h1", { tabindex: "-1" }, view.stage.label),
     view.stage.craft === null ? null : h("p", { class: "stage-craft" }, view.stage.craft),
     h("p", { class: "stage-purpose" }, view.stage.purpose),
-    h("p", { class: "stage-status" }, h("span", { class: "stamp", "data-status": status.stamp }, status.word), status.line === "" ? null : h("span", { class: "stage-line" }, linkedLine(status.line, status.links))),
+    h("p", { class: "stage-status" }, h("span", { class: "stamp", "data-status": status.stamp }, status.word), statusLine === null ? null : h("span", { class: "stage-line" }, linkedLine(statusLine, status.links))),
     callRegion(view, actions, hooks),
     detailsToggle,
   );
@@ -96,13 +93,8 @@ function callRegion(view: StudioStageView, actions: StageScreenActions, hooks: C
     case "decide":
       return decideRegion(view, call, actions, hooks);
     case "made": {
-      const mine = call.by === "you";
-      const verb = call.outcome === "accepted" ? "accepted" : "sent";
-      const rest = call.outcome === "accepted" ? "this" : "this back";
-      const how = call.passkey ? " with a passkey" : "";
-      const line = `${mine ? "You" : call.by} ${verb} ${rest}${how} on ${dayMonth(call.at)}.`;
       const next = call.next === null ? lit({ path: stagePath(view.productionId, "release") }, "Go to Release") : lit({ path: stagePath(view.productionId, call.next.id) }, `Next: ${call.next.label}`);
-      return h("div", { class: "stage-call" }, h("p", { class: "call-question" }, line), then("You were asked: ", call.question), toolbar(next));
+      return h("div", { class: "stage-call" }, h("p", { class: "call-question" }, linkedLine(call.line, call.links)), then("You were asked: ", call.question), toolbar(next));
     }
     case "running":
     case "waiting":

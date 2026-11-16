@@ -35,7 +35,7 @@ function madeSection(view: StudioStageView, session: SessionView, actions: Stage
   return h(
     "section",
     { class: "stage-made", "aria-labelledby": "made-h" },
-    h("div", { class: "made-head glass-pane" }, h("h2", { id: "made-h" }, "What was made"), h("p", { class: "made-by" }, by)),
+    h("div", { class: "made-head glass-pane" }, h("h2", { id: "made-h" }, "What was made"), h("p", { class: "made-by" }, view.madeWhen === null || made.kind === "not_applicable" || made.kind === "nothing" ? by : `${by}, ${view.madeWhen}`)),
     content,
   );
 }

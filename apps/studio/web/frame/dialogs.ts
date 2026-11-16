@@ -45,24 +45,20 @@ export function openAbout(): void {
 
 /** All stages: the ten phases, each stage with its status and what it is for, and a search over label and purpose. */
 export function openAllStages(frame: StudioProductionFrameView): void {
-  const rows: { readonly row: HTMLElement; readonly text: string }[] = [];
+  const rows: { readonly row: HTMLElement; readonly section: HTMLElement; readonly text: string }[] = [];
   const phases = frame.phases.map((phase) => {
-    const section = h(
-      "section",
-      { class: "map-phase", "aria-label": phase.name },
-      h("h3", null, `${phase.number} · ${phase.name}`),
-      phase.stages.map((stage) => {
-        const row = h(
-          "a",
-          { class: "map-row", href: `/studio/${encodeURIComponent(frame.productionId)}/${encodeURIComponent(stage.id)}` },
-          h("span", { class: "map-label" }, stage.label),
-          h("span", { class: "stamp", "data-status": stage.stamp }, stage.word),
-          h("span", { class: "map-purpose" }, stage.purpose),
-        );
-        rows.push({ row, text: `${stage.label} ${stage.purpose}`.toLowerCase() });
-        return row;
-      }),
-    );
+    const section = h("section", { class: "map-phase", "aria-label": phase.name }, h("h3", null, `${phase.number} · ${phase.name}`));
+    for (const stage of phase.stages) {
+      const row = h(
+        "a",
+        { class: "map-row", href: `/studio/${encodeURIComponent(frame.productionId)}/${encodeURIComponent(stage.id)}` },
+        h("span", { class: "map-label" }, stage.label),
+        h("span", { class: "stamp", "data-status": stage.stamp }, stage.word),
+        h("span", { class: "map-purpose" }, stage.purpose),
+      );
+      section.append(row);
+      rows.push({ row, section, text: `${stage.label} ${stage.purpose}`.toLowerCase() });
+    }
     return section;
   });
   const total = frame.phases.reduce((count, phase) => count + phase.stages.length, 0);
@@ -71,7 +67,7 @@ export function openAllStages(frame: StudioProductionFrameView): void {
   search.addEventListener("input", () => {
     const query = search.value.trim().toLowerCase();
     for (const { row, text } of rows) row.hidden = query !== "" && !text.includes(query);
-    for (const section of phases) section.hidden = [...section.querySelectorAll(".map-row")].every((row) => (row as HTMLElement).hidden);
+    for (const section of phases) section.hidden = rows.every((entry) => entry.section !== section || entry.row.hidden);
     empty.hidden = rows.some(({ row }) => !row.hidden);
   });
   showDialog(`All ${total} stages`, true, h("label", { for: "stage-search" }, "Find a stage"), search, h("div", { class: "stage-map" }, phases), empty);

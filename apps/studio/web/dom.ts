@@ -61,16 +61,6 @@ export function formatTime(iso: string): string {
   return `${when.getUTCDate()} ${MONTHS[when.getUTCMonth()]} ${when.getUTCFullYear()}, ${pad(when.getUTCHours())}:${pad(when.getUTCMinutes())} UTC`;
 }
 
-/** "15 November": the day and month in the person's own time zone. An unreadable value is shown as it arrived. */
-export function shortDate(iso: string): string {
-  const when = new Date(iso);
-  if (Number.isNaN(when.getTime())) return iso;
-  const parts = new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "numeric" }).formatToParts(when);
-  const day = parts.find((part) => part.type === "day")?.value ?? "";
-  const month = Number(parts.find((part) => part.type === "month")?.value ?? "1");
-  return `${day} ${MONTHS[month - 1]}`;
-}
-
 function setAttributes(element: Element, attributes: Attributes | null | undefined): void {
   if (attributes === null || attributes === undefined) return;
   for (const [name, value] of Object.entries(attributes)) {
