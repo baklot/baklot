@@ -66,7 +66,72 @@ function validDocument(content: Json | null): Record<string, Json> {
  if (content === null || typeof content !== "object" || Array.isArray(content)) throw new Error("brief content missing");
  return content;
 }
+
+function recordingWrites(db: StateDatabase): { readonly db: StateDatabase; readonly writes: { readonly op: "create" | "set"; readonly path: string }[] } {
+ const writes: { op: "create" | "set"; path: string }[] = [];
+ const recorded: StateDatabase = {
+  get: <T>(path: string) => db.get<T>(path),
+  listActions: (accountId, productionId) => db.listActions(accountId, productionId),
+  transaction<T>(body: (tx: StateTransaction) => Promise<T>): Promise<T> {
+   return db.transaction((tx) => body({
+    get: <V>(path: string) => tx.get<V>(path),
+    create: <V>(path: string, value: V) => { writes.push({ op: "create", path }); tx.create(path, value); },
+    set: <V>(path: string, value: V) => { writes.push({ op: "set", path }); tx.set(path, value); },
+   }));
+  },
+ };
+ return { db: recorded, writes };
+}
 describe("ordinary stage calls and immutable notes", () => {
+ test("another account cannot accept or send back or create a call record", async () => {
+  for (const call of ["accept", "send_back"] as const) {
+   const db = await startedProduction();
+   let view = await briefView(db);
+   if (call === "send_back") {
+    await pinStageNote(runtimeOver(db, null), ADDRESS, { person: OWNER, clientViewDigest: view.viewDigest, view, body: "Clarify the audience." });
+    view = await briefView(db);
+   }
+   const observed = recordingWrites(db);
+   await expect(recordStageCall(runtimeOver(observed.db, null), ADDRESS, { person: STRANGER, call, clientViewDigest: view.viewDigest, view })).rejects.toMatchObject({ code: "not_found" });
+   expect(await db.get(studioStageCallsHeadPath(ADDRESS, "brief"))).toBeNull();
+   expect(await readStageCalls(db, ADDRESS, "brief")).toEqual([]);
+   expect(observed.writes).toEqual([]);
+  }
+ });
+
+ test("another account cannot pin a note or create any note record", async () => {
+  const db = await startedProduction(); const view = await briefView(db);
+  const observed = recordingWrites(db);
+  await expect(pinStageNote(runtimeOver(observed.db, null), ADDRESS, { person: STRANGER, clientViewDigest: view.viewDigest, view, body: "Clarify the audience." })).rejects.toMatchObject({ code: "not_found" });
+  expect(await db.get(studioStageNotesHeadPath(ADDRESS, "brief"))).toBeNull();
+  expect(await readStageNotes(db, ADDRESS, "brief")).toEqual([]);
+  expect(observed.writes).toEqual([]);
+ });
+
+ test("an agent answer cannot create an acceptance or send-back record", async () => {
+  for (const call of ["accept", "send_back"] as const) {
+   const db = await startedProduction(); const view = await briefView(db);
+   const { noteId } = await pinStageNote(runtimeOver(db, null), ADDRESS, { person: OWNER, clientViewDigest: view.viewDigest, view, body: "Clarify the audience." });
+   const notePath = studioStageNotePath(ADDRESS, "brief", noteId);
+   const originalNote = await db.get(notePath);
+   const reviews = await loadStudioReviewState(db, ADDRESS);
+   const observed = recordingWrites(db);
+   const author = { kind: "agent" as const, clientId: "story-editor", onBehalfOf: ADDRESS.accountId };
+   const input = { stageId: "brief" as const, noteId, author, body: "The audience is clearer.", version: null, call };
+   await answerStageNote(runtimeOver(observed.db, null), ADDRESS, input);
+   const answerPath = studioStageNoteAnswerPath(ADDRESS, "brief", noteId);
+   expect(observed.writes).toEqual([
+    { op: "create", path: answerPath },
+    { op: "set", path: studioStageNotesHeadPath(ADDRESS, "brief") },
+   ]);
+   expect(await db.get(answerPath)).toEqual({ author, body: input.body, version: null, createdAt: new Date(clock()).toISOString() });
+   expect(await db.get(notePath)).toEqual(originalNote);
+   expect(await db.get(studioStageCallsHeadPath(ADDRESS, "brief"))).toBeNull();
+   expect(await readStageCalls(db, ADDRESS, "brief")).toEqual([]);
+   expect(await loadStudioReviewState(db, ADDRESS)).toEqual(reviews);
+  }
+ });
+
  test("an open note holds acceptance until its author withdraws it, and no gate or review decision changes", async () => {
   const db = await startedProduction(); const rt = runtimeOver(db, null);
   const reviewBefore = await loadStudioReviewState(db, ADDRESS);

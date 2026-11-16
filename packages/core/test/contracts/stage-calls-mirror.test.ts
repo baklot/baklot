@@ -33,7 +33,7 @@ describe("stage calls and notes", () => {
     expect(validateStageCall({ ...call.value, binding: { ...call.value.binding, artifacts: [...artifacts, { ...artifacts[0]!, revision: 2 }] } }).valid).toBe(false);
   });
 
-  test("an agent cannot make a stage call or pin a note", () => {
+  test("the contracts refuse an agent as the author of a stage call or note", () => {
     const actor = { kind: "agent", clientId: "assistant", onBehalfOf: "account_example" };
     const call = readJson("contracts/studio/stage-call/valid-accept.json") as Record<string, unknown>;
     const note = readJson("contracts/studio/stage-note/valid-note.json") as Record<string, unknown>;
