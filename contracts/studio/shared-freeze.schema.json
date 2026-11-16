@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backlot.local/contracts/studio/shared-freeze.schema.json",
+  "title": "Shared artifacts frozen by a release decision",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "productionId", "decisionId", "frozenAt", "layers"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "productionId": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/productionId" },
+    "decisionId": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/recordId" },
+    "frozenAt": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/timestamp" },
+    "layers": {
+      "type": "array",
+      "description": "Sorted by layer and artifact id; each layer and artifact id occurs once.",
+      "items": {
+        "type": "object", "additionalProperties": false,
+        "required": ["layer", "artifactId", "type", "revision", "digest"],
+        "properties": {
+          "layer": { "oneOf": [
+            { "type": "object", "additionalProperties": false, "required": ["kind", "clientId"], "properties": { "kind": { "const": "client" }, "clientId": { "type": "string", "pattern": "^(?:own|c_[a-z2-7]{26})$" } } },
+            { "type": "object", "additionalProperties": false, "required": ["kind", "seriesId"], "properties": { "kind": { "const": "series" }, "seriesId": { "type": "string", "pattern": "^(?:s_[a-z2-7]{26}|[a-z][a-z0-9-]{0,63})$" } } }
+          ] },
+          "artifactId": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/artifactId" },
+          "type": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/artifactType" },
+          "revision": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger" },
+          "digest": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest" }
+        }
+      }
+    }
+  }
+}

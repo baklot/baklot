@@ -1,0 +1,7 @@
+{
+  "schemaVersion": 1,
+  "fixtures": {
+    "invalid-unknown-type.json": { "class": "synthetic", "sources": ["contracts/studio/shared-assets.json"], "assumptions": ["Registry keys must be artifact types."], "dropped": [], "rejects": { "layer": "schema", "instancePath": "/types", "keyword": "enum" } },
+    "invalid-keyed-without-key.json": { "class": "synthetic", "sources": ["contracts/studio/shared-assets.json"], "assumptions": ["A keyed union names its member key."], "dropped": [], "rejects": { "layer": "schema", "instancePath": "/types/cast", "keyword": "required" } }
+  }
+}

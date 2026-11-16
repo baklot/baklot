@@ -1,0 +1,8 @@
+{
+  "schemaVersion": 1,
+  "fixtures": {
+    "valid-release.json": { "class": "synthetic", "sources": ["contracts/studio/shared-freeze.schema.json"], "assumptions": ["A release binds one client artifact and one series artifact."], "dropped": [] },
+    "invalid-zero-revision.json": { "class": "synthetic", "sources": ["contracts/studio/shared-freeze/valid-release.json"], "assumptions": ["Revision numbers are positive."], "dropped": [], "rejects": { "layer": "schema", "instancePath": "/layers/0/revision", "keyword": "minimum" } },
+    "invalid-duplicate-layer-artifact.json": { "class": "synthetic", "sources": ["contracts/studio/shared-freeze/valid-release.json"], "assumptions": ["A layer artifact occurs once in a freeze."], "dropped": [], "rejects": { "layer": "mirror", "field": "layers[1].artifactId" } }
+  }
+}

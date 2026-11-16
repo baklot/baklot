@@ -1,0 +1,7 @@
+{
+  "schemaVersion": 1,
+  "kinds": [{ "id": "characters-voices", "label": "Characters & voices" }, { "id": "intros-idents", "label": "Intros & idents" }, { "id": "sources-rights", "label": "Sources & rights" }],
+  "types": { "cast": { "layers": ["production"], "merge": "keyed_union", "collection": "/members", "assets": "entry", "kind": "characters-voices", "stages": ["people"] } },
+  "intro": { "name": "Intro", "kind": "intros-idents", "stages": ["cut"] },
+  "rights": { "kind": "sources-rights", "stages": ["sources"] }
+}
