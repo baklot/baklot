@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, open, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
@@ -10,6 +10,8 @@ import { validateContainer } from "./container.ts";
 export const TRANSCRIBE_MAX_SOURCE_BYTES = 2 * 1024 * 1024 * 1024;
 export const TRANSCRIBE_MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
 const MAX_WAV_BYTES = 512 * 1024 * 1024;
+// whisper.cpp's full JSON offsets are centiseconds, multiplied by 10 for milliseconds.
+const WORD_TIME_RESOLUTION_MS = 10;
 const MAX_NATIVE_JSON_BYTES = 32 * 1024 * 1024;
 const MAX_TOOL_OUTPUT_BYTES = 4 * 1024 * 1024;
 const MAX_WORDS = 200_000;
@@ -39,6 +41,7 @@ export interface Transcription {
 export interface TranscribeOutcome {
  readonly kind: "transcription";
  readonly sourceDigest: string;
+ readonly durationMs: number;
  readonly transcript: { readonly digest: string; readonly bytes: number; readonly mediaType: "application/json" };
  readonly tool: { readonly name: "whisper.cpp"; readonly version: string };
 }
@@ -63,11 +66,17 @@ export async function runTranscribeTool(command: string, args: readonly string[]
   throw new TranscribeError("worker_unavailable", "Unsupported transcription tool");
  }
  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new TranscribeError("worker_unavailable", "Transcription timed out");
- const child = spawn(command, [...args], { stdio: ["ignore", "pipe", "pipe"] });
+ const child = spawn(command, [...args], { stdio: ["ignore", "pipe", "pipe"], detached: process.platform !== "win32" });
  const stdout: Buffer[] = [], stderr: Buffer[] = [];
  let size = 0;
  let failure: TranscribeError | undefined;
- const fail = (error: TranscribeError) => { if (!failure) failure = error; child.kill("SIGKILL"); };
+ const fail = (error: TranscribeError) => {
+  if (!failure) failure = error;
+  if (process.platform !== "win32" && child.pid !== undefined) {
+   try { process.kill(-child.pid, "SIGKILL"); return; } catch { /* The group may already have exited. */ }
+  }
+  child.kill("SIGKILL");
+ };
  const timer = setTimeout(() => fail(new TranscribeError("worker_unavailable", `${command} timed out`)), timeoutMs);
  const collect = (target: Buffer[]) => (chunk: Buffer) => {
   size += chunk.length;
@@ -100,7 +109,54 @@ function speechSegments(output: string): Array<{ start: number; end: number }> {
  return found;
 }
 
-function wordsFromWhisper(value: unknown, voiced: readonly { start: number; end: number }[]): Transcription {
+/** Measures the PCM data produced by ffmpeg, without loading the audio into memory. */
+async function decodedDurationMs(path: string, size: number): Promise<number> {
+ const file = await open(path, "r");
+ try {
+  const exact = async (position: number, length: number) => {
+   const bytes = Buffer.alloc(length);
+   if ((await file.read(bytes, 0, length, position)).bytesRead !== length) throw new Error("Truncated decoded WAV");
+   return bytes;
+  };
+  const header = await exact(0, 12);
+  if (header.toString("ascii", 0, 4) !== "RIFF" || header.toString("ascii", 8, 12) !== "WAVE" || header.readUInt32LE(4) + 8 !== size) throw new Error("Invalid decoded WAV header");
+  let position = 12, chunks = 0, format = false, dataBytes: number | undefined;
+  while (position < size) {
+   if (++chunks > 1000 || position + 8 > size) throw new Error("Invalid decoded WAV chunks");
+   const chunk = await exact(position, 8);
+   const name = chunk.toString("ascii", 0, 4), length = chunk.readUInt32LE(4);
+   const content = position + 8, next = content + length + (length % 2);
+   if (next > size) throw new Error("Truncated decoded WAV chunk");
+   if (name === "fmt ") {
+    if (format || length < 16) throw new Error("Invalid decoded WAV format");
+    const fmt = await exact(content, 16);
+    if (fmt.readUInt16LE(0) !== 1 || fmt.readUInt16LE(2) !== 1 || fmt.readUInt32LE(4) !== 16000 ||
+     fmt.readUInt32LE(8) !== 32000 || fmt.readUInt16LE(12) !== 2 || fmt.readUInt16LE(14) !== 16) throw new Error("Unexpected decoded WAV format");
+    format = true;
+   } else if (name === "data") {
+    if (!format || dataBytes !== undefined || length === 0 || length % 2 !== 0) throw new Error("Invalid decoded WAV data");
+    dataBytes = length;
+   }
+   position = next;
+  }
+  if (!format || dataBytes === undefined) throw new Error("Decoded WAV has no audio");
+  return dataBytes / 32;
+ } finally {
+  await file.close();
+ }
+}
+
+function wordTimesValid(words: readonly { readonly startMs: number; readonly endMs: number }[], durationMs: number): boolean {
+ let previousStart = 0, previousEnd = 0;
+ for (const word of words) {
+  if (word.startMs < previousStart || word.endMs < previousEnd || word.endMs > durationMs + WORD_TIME_RESOLUTION_MS) return false;
+  previousStart = word.startMs;
+  previousEnd = word.endMs;
+ }
+ return true;
+}
+
+function wordsFromWhisper(value: unknown, voiced: readonly { start: number; end: number }[], durationMs: number): Transcription {
  if (!record(value) || !Array.isArray(value.transcription)) throw new TranscribeError("source_unreadable", "Speech recognition returned invalid JSON");
  const words: TranscribedWord[] = [];
  let current: { text: string; startMs: number; endMs: number; probabilitySum: number; probabilityCount: number } | undefined;
@@ -139,6 +195,7 @@ function wordsFromWhisper(value: unknown, voiced: readonly { start: number; end:
   }
  }
  finish();
+ if (!wordTimesValid(words, durationMs)) throw new TranscribeError("source_unreadable", "Speech recognition returned word times outside the audio or out of order");
  const text = words.map(word => word.text).join(" ");
  if (text.length > MAX_TEXT) throw new TranscribeError("too_long", "Transcript text exceeds its limit");
  return { words, text };
@@ -165,6 +222,7 @@ export async function runTranscription(path: string, request: TranscribeRequest,
   const wavSize = (await stat(wav)).size;
   if (wavSize < 45) throw new TranscribeError("source_unreadable", "Decoded audio is empty");
   if (wavSize >= MAX_WAV_BYTES) throw new TranscribeError("too_long", "Decoded audio exceeds its limit");
+  const durationMs = await decodedDurationMs(wav, wavSize);
   const versionOutput = await runTranscribeTool("whisper-cli", ["--version"], remaining());
   const version = `${versionOutput.stdout}\n${versionOutput.stderr}`.match(/whisper\.cpp version:\s*([^\s]+)/)?.[1];
   if (!version || version.length > 100) throw new TranscribeError("worker_unavailable", "Speech recognition version is unavailable");
@@ -174,13 +232,13 @@ export async function runTranscription(path: string, request: TranscribeRequest,
   if (!nativeInfo?.isFile() || nativeInfo.size < 1 || nativeInfo.size > MAX_NATIVE_JSON_BYTES) throw new TranscribeError("source_unreadable", "Speech recognition output has an invalid size");
   let parsed: unknown;
   try { parsed = JSON.parse(await readFile(nativePath, "utf8")); } catch { throw new TranscribeError("source_unreadable", "Speech recognition returned invalid JSON"); }
-  const transcription = wordsFromWhisper(parsed, speechSegments(`${vad.stdout}\n${vad.stderr}`));
+  const transcription = wordsFromWhisper(parsed, speechSegments(`${vad.stdout}\n${vad.stderr}`), durationMs);
   const bytes = Buffer.from(JSON.stringify(transcription), "utf8");
   if (bytes.length > TRANSCRIBE_MAX_RESPONSE_BYTES - 4096) throw new TranscribeError("too_long", "Transcript exceeds its output limit");
   await writeFile(transcriptPath, bytes, { mode: 0o600, flag: "wx" });
   const digest = `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
   const file = { path: transcriptPath, digest, size: bytes.length };
-  const outcome: TranscribeOutcome = { kind: "transcription", sourceDigest: request.sourceDigest,
+  const outcome: TranscribeOutcome = { kind: "transcription", sourceDigest: request.sourceDigest, durationMs,
    transcript: { digest, bytes: bytes.length, mediaType: "application/json" }, tool: { name: "whisper.cpp", version } };
   complete = true;
   return { outcome, file, cleanup: () => rm(dir, { recursive: true, force: true }) };
@@ -206,6 +264,7 @@ export async function readTranscriptionResponse(source: Readable, sourceDigest: 
   throw new TranscribeError(value.code as TranscribeFailureCode, "The isolated transcription failed", value.detail as string | undefined);
  }
  if (!record(value) || value.kind !== "transcription" || value.sourceDigest !== sourceDigest || !record(value.transcript) || !record(value.tool) ||
+  typeof value.durationMs !== "number" || !Number.isSafeInteger(value.durationMs * 16) || value.durationMs <= 0 || value.durationMs > MAX_WAV_BYTES / 32 ||
   typeof value.transcript.digest !== "string" || !DIGEST.test(value.transcript.digest) || !Number.isSafeInteger(value.transcript.bytes) ||
   Number(value.transcript.bytes) < 1 || Number(value.transcript.bytes) > TRANSCRIBE_MAX_RESPONSE_BYTES - 4096 || value.transcript.mediaType !== "application/json" ||
   value.tool.name !== "whisper.cpp" || typeof value.tool.version !== "string" || !value.tool.version || value.tool.version.length > 100) throw new Error("Invalid transcription outcome");
@@ -223,6 +282,6 @@ export async function readTranscriptionResponse(source: Readable, sourceDigest: 
   data.words.some((word: unknown) => !record(word) || typeof word.text !== "string" || word.text.length < 1 || word.text.length > 100 ||
    !Number.isSafeInteger(word.startMs) || !Number.isSafeInteger(word.endMs) || Number(word.startMs) < 0 || Number(word.endMs) < Number(word.startMs) ||
    (word.probability !== null && (typeof word.probability !== "number" || !Number.isFinite(word.probability) || word.probability < 0 || word.probability > 1)) || typeof word.voiced !== "boolean") ||
-  data.text !== data.words.map((word: { text: string }) => word.text).join(" ")) throw new Error("Invalid transcription contents");
+  !wordTimesValid(data.words, value.durationMs) || data.text !== data.words.map((word: { text: string }) => word.text).join(" ")) throw new Error("Invalid transcription contents");
  return { outcome: value as unknown as TranscribeOutcome, transcription: data as unknown as Transcription, bytes };
 }

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
-import { createReadStream, existsSync } from "node:fs";
+import { createReadStream, existsSync, readFileSync } from "node:fs";
 import { chmod, mkdtemp, readFile, rm, truncate, writeFile } from "node:fs/promises";
 import { createServer, type Http2Server } from "node:http2";
 import { once } from "node:events";
@@ -39,16 +39,17 @@ async function executable(path: string, source: string): Promise<void> {
  await writeFile(path, `#!${process.execPath}\n${source}`, { mode: 0o755 });
  await chmod(path, 0o755);
 }
-async function fakeTools(dir: string): Promise<void> {
+const normalTokens = [
+ { text: " Hello", offsets: { from: 100, to: 400 }, p: 0.9 }, { text: ",", offsets: { from: 400, to: 410 }, p: 0.8 },
+ { text: " world", offsets: { from: 450, to: 900 }, p: 0.7 }, { text: "!", offsets: { from: 900, to: 910 }, p: 0.8 },
+];
+async function fakeTools(dir: string, tokens = normalTokens): Promise<void> {
  await executable(join(dir, "whisper-cli"), `
 import { writeFileSync } from "node:fs";
 const args = process.argv.slice(2);
 if (args.includes("--version")) { console.log("whisper.cpp version: 1.9.5"); process.exit(0); }
 if (args[args.indexOf("-m") + 1] !== "/opt/whisper/ggml-large-v3-turbo-q5_0.bin") process.exit(2);
-writeFileSync(args[args.indexOf("-of") + 1] + ".json", JSON.stringify({ transcription: [{ tokens: [
- {text:" Hello", offsets:{from:100,to:400}, p:0.9}, {text:",", offsets:{from:400,to:410}, p:0.8},
- {text:" world", offsets:{from:450,to:900}, p:0.7}, {text:"!", offsets:{from:900,to:910}, p:0.8}
-] }] }));
+writeFileSync(args[args.indexOf("-of") + 1] + ".json", ${JSON.stringify(JSON.stringify({ transcription: [{ tokens }] }))});
 `);
  await executable(join(dir, "whisper-vad-speech-segments"), `
 const args = process.argv.slice(2);
@@ -98,9 +99,9 @@ async function decoderServer(path: string): Promise<DecoderServer> {
  if (!address || typeof address === "string") throw new Error("Loopback server has no port");
  return { server, url: `http://127.0.0.1:${address.port}`, metadata: () => metadata, received: () => received };
 }
-function frame(sourceDigest: string, payload: Buffer): Buffer {
+function frame(sourceDigest: string, payload: Buffer, durationMs = 1000): Buffer {
  const outputDigest = digest(payload);
- const outcome = Buffer.from(JSON.stringify({ kind: "transcription", sourceDigest, transcript: { digest: outputDigest, bytes: payload.length, mediaType: "application/json" }, tool: { name: "whisper.cpp", version: "1.9.5" } }));
+ const outcome = Buffer.from(JSON.stringify({ kind: "transcription", sourceDigest, durationMs, transcript: { digest: outputDigest, bytes: payload.length, mediaType: "application/json" }, tool: { name: "whisper.cpp", version: "1.9.5" } }));
  const name = Buffer.from(outputDigest), header = Buffer.alloc(4 + name.length + 8), prefix = Buffer.alloc(4);
  prefix.writeUInt32BE(outcome.length); header.writeUInt32BE(name.length); name.copy(header, 4); header.writeBigUInt64BE(BigInt(payload.length), 4 + name.length);
  return Buffer.concat([prefix, outcome, header, payload]);
@@ -123,10 +124,50 @@ describe("inspection transcription", () => {
     { text: "world!", startMs: 450, endMs: 910, probability: 0.75, voiced: true },
    ] });
    expect(result.outcome.sourceDigest).toBe(source.digest);
+   expect(result.outcome.durationMs).toBe(1000);
    expect(server.metadata()).toEqual({ operation: "transcribe", sourceDigest: source.digest, mediaType: "audio/wav" });
    expect(server.received()).toEqual(wav);
    expect(await output.verify(result.outcome.transcript.digest as ArtifactDigest)).toBe(true);
   } finally { server?.server.close(); await rm(dir, { recursive: true, force: true }); }
+ }, 60_000);
+
+ it("measures fractional milliseconds from decoded PCM samples", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "transcribe-duration-"));
+  let server: DecoderServer | undefined;
+  try {
+   await fakeTools(dir);
+   const wav = command("ffmpeg", ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono", "-af", "atrim=end_sample=16001", "-c:a", "pcm_s16le", "-f", "wav", "pipe:1"]);
+   const input = new FileSystemArtifactStore(join(dir, "input")), output = new FileSystemArtifactStore(join(dir, "output"));
+   const source = await input.put(wav, "audio/wav");
+   server = await decoderServer(dir);
+   const client = new IsolatedMediaClient(input, { decoderServiceUrl: server.url, getAuthToken: async () => "test" });
+   const result = await client.transcribe({ sourceDigest: source.digest, mediaType: "audio/wav" }, output);
+   expect(result.outcome.durationMs).toBe(1000.0625);
+  } finally { server?.server.close(); await rm(dir, { recursive: true, force: true }); }
+ }, 60_000);
+
+ it("rejects recognizer word times out of order or beyond the decoded sound", async () => {
+  const invalid = [
+   [{ text: " late", offsets: { from: 500, to: 600 }, p: 0.9 }, { text: " early", offsets: { from: 100, to: 200 }, p: 0.9 }],
+   [{ text: " first", offsets: { from: 100, to: 700 }, p: 0.9 }, { text: " second", offsets: { from: 200, to: 600 }, p: 0.9 }],
+   [{ text: " late", offsets: { from: 1000, to: 1020 }, p: 0.9 }],
+  ];
+  const wav = command("ffmpeg", ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "sine=duration=1", "-f", "wav", "pipe:1"]);
+  for (const tokens of invalid) {
+   const dir = await mkdtemp(join(tmpdir(), "transcribe-invalid-time-"));
+   let server: DecoderServer | undefined;
+   try {
+    await fakeTools(dir, tokens);
+    const input = new FileSystemArtifactStore(join(dir, "input")), output = new FileSystemArtifactStore(join(dir, "output"));
+    const source = await input.put(wav, "audio/wav");
+    server = await decoderServer(dir);
+    const client = new IsolatedMediaClient(input, { decoderServiceUrl: server.url, getAuthToken: async () => "test" });
+    await expect(client.transcribe({ sourceDigest: source.digest, mediaType: "audio/wav" }, output)).rejects.toMatchObject({
+     code: "source_unreadable", detail: "Speech recognition returned word times outside the audio or out of order",
+    });
+    expect(existsSync(join(dir, "output"))).toBe(false);
+   } finally { server?.server.close(); await rm(dir, { recursive: true, force: true }); }
+  }
  }, 60_000);
 
  it("serves framed transcription through the inspection server with its own deadline", async () => {
@@ -204,6 +245,35 @@ if (op === "exec") { for await (const _ of process.stdin) {} process.stdout.writ
   await expect(runTranscribeTool("ffmpeg", ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "anullsrc", "-f", "null", "-"], 30)).rejects.toThrow("timed out");
  }, 10_000);
 
+ it.skipIf(process.platform === "win32")("kills a tool's subprocess group at the deadline", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "transcribe-process-group-"));
+  const marker = join(dir, "processes");
+  const savedPath = process.env.PATH;
+  const watchdog = Promise.withResolvers<never>();
+  let timer: NodeJS.Timeout | undefined;
+  try {
+   await executable(join(dir, "ffmpeg"), `
+import { spawn } from "node:child_process";
+import { writeFileSync } from "node:fs";
+const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 60000)"], { stdio: ["ignore", "inherit", "inherit"] });
+writeFileSync(${JSON.stringify(marker)}, JSON.stringify({ parent: process.pid, child: child.pid }));
+setInterval(() => {}, 60000);
+`);
+   process.env.PATH = `${dir}:${savedPath ?? ""}`;
+   // This is an operating-system deadline test; the watchdog bounds a failed group kill.
+   timer = setTimeout(() => {
+    watchdog.reject(new Error("Tool subprocess group survived its deadline"));
+    try { const ids = JSON.parse(readFileSync(marker, "utf8")) as { parent: number }; process.kill(-ids.parent, "SIGKILL"); } catch { }
+   }, 6000);
+   await expect(Promise.race([runTranscribeTool("ffmpeg", [], 1500), watchdog.promise])).rejects.toThrow("timed out");
+   expect(existsSync(marker)).toBe(true);
+  } finally {
+   clearTimeout(timer);
+   if (savedPath === undefined) delete process.env.PATH; else process.env.PATH = savedPath;
+   await rm(dir, { recursive: true, force: true });
+  }
+ }, 15_000);
+
  it("refuses an undeclared binary", async () => {
   await expect(runTranscribeTool("sh", ["-c", "exit 0"], 1000)).rejects.toThrow("Unsupported transcription tool");
  });
@@ -237,7 +307,7 @@ if (op === "exec") { for await (const _ of process.stdin) {} process.stdout.writ
 
  it("refuses a response whose declared size exceeds the bound", async () => {
   const source = digest(Buffer.from("audio"));
-  const outcome = Buffer.from(JSON.stringify({ kind: "transcription", sourceDigest: source, transcript: { digest: source, bytes: TRANSCRIBE_MAX_RESPONSE_BYTES, mediaType: "application/json" }, tool: { name: "whisper.cpp", version: "1.9.5" } }));
+  const outcome = Buffer.from(JSON.stringify({ kind: "transcription", sourceDigest: source, durationMs: 1000, transcript: { digest: source, bytes: TRANSCRIBE_MAX_RESPONSE_BYTES, mediaType: "application/json" }, tool: { name: "whisper.cpp", version: "1.9.5" } }));
   const prefix = Buffer.alloc(4); prefix.writeUInt32BE(outcome.length);
   await expect(readTranscriptionResponse(Readable.from([Buffer.concat([prefix, outcome])]), source)).rejects.toThrow("Invalid transcription outcome");
  });
@@ -256,6 +326,31 @@ if (op === "exec") { for await (const _ of process.stdin) {} process.stdout.writ
    const bad = Buffer.from(JSON.stringify({ text: "hello", words: [{ text: "hello", startMs: 100, endMs: 99, probability: 0.9, voiced: true }] }));
    await expect(readTranscriptionResponse(Readable.from([frame(source.digest, bad)]), source.digest)).rejects.toThrow("Invalid transcription contents");
    await expect(readTranscriptionResponse(Readable.from([Buffer.concat([frame(source.digest, good), Buffer.from("extra")])]), source.digest)).rejects.toThrow("trailing");
+  } finally { await rm(dir, { recursive: true, force: true }); }
+ });
+
+ it("validates the returned word sequence and its 10 ms sound boundary before storing", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "transcribe-validate-time-"));
+  try {
+   const input = new FileSystemArtifactStore(join(dir, "input")), output = new FileSystemArtifactStore(join(dir, "output"));
+   const source = await input.put(Buffer.from("audio"), "audio/wav");
+   const makePayload = (words: Array<{ text: string; startMs: number; endMs: number }>) => Buffer.from(JSON.stringify({
+    text: words.map(word => word.text).join(" "), words: words.map(word => ({ ...word, probability: 0.9, voiced: true })),
+   }));
+   for (const words of [
+    [{ text: "late", startMs: 500, endMs: 600 }, { text: "early", startMs: 100, endMs: 200 }],
+    [{ text: "first", startMs: 100, endMs: 700 }, { text: "second", startMs: 200, endMs: 600 }],
+    [{ text: "late", startMs: 1000, endMs: 1011 }],
+   ]) {
+    const payload = makePayload(words);
+    const client = new IsolatedMediaClient(input, { localRunner: async () => frame(source.digest, payload) });
+    await expect(client.transcribe({ sourceDigest: source.digest, mediaType: "audio/wav" }, output)).rejects.toThrow("Invalid transcription contents");
+    expect(await output.get(digest(payload))).toBeNull();
+   }
+   const within = makePayload([{ text: "edge", startMs: 1000, endMs: 1010 }]);
+   expect((await readTranscriptionResponse(Readable.from([frame(source.digest, within)]), source.digest)).transcription.text).toBe("edge");
+   const badDuration = frame(source.digest, within, 1000.01);
+   await expect(readTranscriptionResponse(Readable.from([badDuration]), source.digest)).rejects.toThrow("Invalid transcription outcome");
   } finally { await rm(dir, { recursive: true, force: true }); }
  });
 
