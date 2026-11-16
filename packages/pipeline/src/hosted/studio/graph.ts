@@ -241,6 +241,17 @@ function narrationCues(state: StudioBindingState, parsed: StudioSelector, params
  return { selector: text, entries: sortEntries(entries) };
 }
 
+/** A single line from the source document, selected by its line id rather than by the document's digest. */
+function documentLine(state: StudioBindingState, parsed: StudioSelector, params: Params, text: string, idField: string): Outcome {
+ if (parsed.args === undefined) return unavailable(`${parsed.projectionKey} needs a line id`);
+ const lineId = substitute(parsed.args, params);
+ if (lineId.includes("{")) return unavailable(`${parsed.projectionKey}(${parsed.args}) names no single line until its placeholders are bound`);
+ if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(lineId)) return unavailable(`${parsed.projectionKey} needs a valid line id`);
+ const lines = items(field(state.artifacts.get(parsed.type)?.content, "lines"));
+ const line = lines.find((candidate) => field(candidate, idField) === lineId);
+ return { selector: text, entries: line === undefined ? [] : [{ id: lineId, digest: studioDigest(line) }] };
+}
+
 /** constraints#picture: the digest of the picture format, aspect, resolution and fps. */
 function pictureFormat(state: StudioBindingState, _parsed: StudioSelector, _params: Params, text: string): Outcome {
  const constraints = state.artifacts.get("constraints");
@@ -266,6 +277,8 @@ const PROJECTION_HANDLERS: Readonly<Record<string, (state: StudioBindingState, p
  "cast#present": castPresent,
  "canon#refs": canonRefs,
  "voice-direction#cues": narrationCues,
+ "script#line": (state, parsed, params, text) => documentLine(state, parsed, params, text, "id"),
+ "voice-direction#line": (state, parsed, params, text) => documentLine(state, parsed, params, text, "lineId"),
  "constraints#picture": pictureFormat,
  "constraints#prohibitions": (state, _parsed, _params, text) => documentField(state, "constraints", "prohibitions", text),
  "direction-book#shot-defaults": (state, _parsed, _params, text) => documentField(state, "direction-book", "shotDefaults", text),

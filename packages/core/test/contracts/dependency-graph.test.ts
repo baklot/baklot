@@ -362,8 +362,12 @@ const graphMirror: Mirror = (value, target): MirrorResult => {
           failures.push({ field, reason: `${key} takes a list of names` });
         }
         if (projection.args === "selector" && parsed.args !== undefined) {
-          const inner = parseSelector(parsed.args);
-          if (inner === undefined || !types.has(inner.type)) failures.push({ field, reason: `${key} takes an artifact selector` });
+          if (key === "script#line" || key === "voice-direction#line") {
+            if (!/^(?:\{[A-Za-z]+\}|[A-Za-z0-9][A-Za-z0-9._-]*)$/.test(parsed.args)) failures.push({ field, reason: `${key} takes a line id` });
+          } else {
+            const inner = parseSelector(parsed.args);
+            if (inner === undefined || !types.has(inner.type)) failures.push({ field, reason: `${key} takes an artifact selector` });
+          }
         }
       }
     }
@@ -673,6 +677,17 @@ describe("schema rejections (inline mutations of the committed graph)", () => {
 });
 
 describe("mirror rejections over mutated copies of the committed graph", () => {
+  test("line projections reject an argument that is not a line id", () => {
+    for (const [index, type] of [[0, "script"], [1, "voice-direction"]] as const) {
+      const graph = mutated((g) => {
+        const input = g.artifactTypes["scratch-narration"]?.inputs[index];
+        check(input !== undefined, "no narration line input");
+        input.selector = `${type}#line(shot-contract/SH01)`;
+      });
+      expectFailureAt(graph, `/artifactTypes/scratch-narration/inputs/${index}`);
+    }
+  });
+
   test("an undeclared projection is rejected at the input that names it", () => {
     const index = evidenceIndex("shot-inspection");
     const graph = mutated((g) => {

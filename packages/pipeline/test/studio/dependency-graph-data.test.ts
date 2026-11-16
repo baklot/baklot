@@ -29,6 +29,32 @@ describe("the embedded studio dependency graph", () => {
     expect(matchStudioArtifactId("temp-score", "temp-score")).toEqual({});
     expect(matchStudioArtifactId("temp-score", "temp-score/line-1")).toBeNull();
   });
+
+  test("narration, score and animatic declare every authoring input and line projection", () => {
+    expect(STUDIO_DEPENDENCY_GRAPH.artifactTypes["scratch-narration"].inputs).toEqual([
+      { selector: "script#line({lineId})", edge: "generated_from" },
+      { selector: "voice-direction#line({lineId})", edge: "generated_from" },
+      { selector: "cast", edge: "generated_from" },
+    ]);
+    expect(STUDIO_DEPENDENCY_GRAPH.artifactTypes["temp-score"].inputs).toEqual([
+      { selector: "production-plan", edge: "generated_from" },
+      { selector: "directions", edge: "generated_from" },
+    ]);
+    expect(STUDIO_DEPENDENCY_GRAPH.artifactTypes.animatic.inputs).toEqual([
+      { selector: "production-plan", edge: "derives" },
+      { selector: "voice-direction", edge: "derives" },
+      { selector: "board", edge: "derives" },
+      { selector: "scratch-narration", edge: "derives" },
+      { selector: "temp-score", edge: "derives" },
+      { selector: "transition-intent", edge: "derives" },
+    ]);
+    expect(STUDIO_DEPENDENCY_GRAPH.projections["script#line"]).toEqual({
+      source: "artifact", args: "selector", description: "The script line with the id named by the argument.",
+    });
+    expect(STUDIO_DEPENDENCY_GRAPH.projections["voice-direction#line"]).toEqual({
+      source: "artifact", args: "selector", description: "The voice direction for the line with the id named by the argument.",
+    });
+  });
 });
 
 describe("the series lock selector in the embedded graph", () => {
