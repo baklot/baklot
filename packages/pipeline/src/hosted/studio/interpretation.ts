@@ -415,6 +415,7 @@ async function priceAttempt(resolved: Resolved, frame: Frame, steering: readonly
  const requestDigest = operationInputDigest({ wire: wire as unknown as Json, provider: model.provider, model: model.model, transport: operationTransportDigest(count.call.transport) });
  const transportDigest = operationTransportDigest(count.call.transport);
  const quote: TrustedQuote & { readonly quoteRef: string; readonly quotedCandidates: number } = {
+  operationClass: INTERPRETATION_CLASS,
   provider: model.provider,
   model: model.model,
   credentialRevision: credential.revision,
@@ -465,6 +466,11 @@ function authorityOf(resolved: Resolved, ctx: Ctx, priced: Priced): OperationAut
   dispatch: async (tx, context) => {
    await verify(tx);
    const op = context.operation;
+   const action = context.action.payload;
+   if (typeof action !== "object" || action === null || Array.isArray(action) || action.operationClass !== INTERPRETATION_CLASS ||
+       (op.operationClass !== undefined && op.operationClass !== action.operationClass)) {
+    throw new StateConflict("studio operation class does not match its action");
+   }
    if (op.requestDigest !== priced.requestDigest || op.transportDigest !== priced.transportDigest || op.quoteDigest !== priced.quote.quoteDigest) throw new StateConflict("interpretation dispatch binding changed");
   },
   cost: async (tx, operation, evidenceDigest, kind) => {

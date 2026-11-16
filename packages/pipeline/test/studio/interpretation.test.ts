@@ -178,6 +178,7 @@ describe("change interpretation (IN3)", () => {
     expect(repaired.operationIds).toHaveLength(2);
     const ops = await Promise.all(repaired.operationIds.map((id) => operationOf(repairDb, id)));
     expect(ops.map((op) => op.admissionOrdinal)).toEqual([0, 1]);
+    expect(ops.map((op) => op.operationClass)).toEqual(["change-interpretation", "change-interpretation"]);
     expect(ops[0]!.quoteDigest).not.toBe(ops[1]!.quoteDigest);
     expect(requestCounts(repairFakes).paid).toBe(2);
 

@@ -414,7 +414,7 @@ async function rig(state: StudioBindingState, options: RigOptions = {}): Promise
       prepare: async (request) => {
         requests.push(request);
         await options.onPrepare?.(db);
-        return { transport: { endpointId: "fake.generate", url: "https://fake.invalid/generate", method: "POST", bodyDigest: operationInputDigest(request as unknown as Json) }, handle: request.model };
+        return { operationClass: request.operationClass, transport: { endpointId: "fake.generate", url: "https://fake.invalid/generate", method: "POST", bodyDigest: operationInputDigest(request as unknown as Json) }, handle: request.model };
       },
       send: async () => {
         throw new Error("admission never sends");
