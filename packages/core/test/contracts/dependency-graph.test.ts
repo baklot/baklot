@@ -31,6 +31,7 @@ interface EvidenceNode {
   gate: string;
   instrument: string;
   authority: string;
+  decides: string;
   media: string[];
   inputs: InputRef[];
   requiredFor?: string[];
@@ -579,6 +580,22 @@ describe("the committed graph and its contract checks", () => {
 describe("schema rejections (inline mutations of the committed graph)", () => {
   const schemaId = schemaIdOf(SCHEMA);
 
+  test("evidence must say when it decides", () => {
+    const missing = mutated((graph) => {
+      const node = graph.evidence[0];
+      check(node !== undefined, "no evidence");
+      Reflect.deleteProperty(node, "decides");
+    });
+    expectRejected(schemaId, missing, { instancePath: "/evidence/0", keyword: "required" });
+
+    const unknown = mutated((graph) => {
+      const node = graph.evidence[0];
+      check(node !== undefined, "no evidence");
+      node.decides = "always";
+    });
+    expectRejected(schemaId, unknown, { instancePath: "/evidence/0/decides", keyword: "enum" });
+  });
+
   test("a generated_from edge on a decision is rejected at the edge", () => {
     const graph = mutated((g) => {
       const first = g.decisions[0]?.inputs[0];
@@ -1014,5 +1031,37 @@ describe("PG0: applicability (L84) and series inputs (L95) in the committed grap
 
   test("series-state's idPatterns are series-state and series-state/{episodeNumber}", () => {
     expect(loadGraph().artifactTypes["series-state"]?.idPatterns).toStrictEqual(["series-state", "series-state/{episodeNumber}"]);
+  });
+});
+
+describe("evidence decision policy", () => {
+  test("every evidence node has its specified decision policy", () => {
+    const whenArmed: Record<string, true> = {
+      "source-capture-citation-assessment": true, "still-forbidden-text": true, "still-plate-state": true, "shot-inspection": true,
+      "audio-review": true, "inspect-cut-windows": true, "text-integrity-titled-windows": true, "final-evaluation-report": true,
+      "passage-join-instruments": true, "join-review-agent": true, "identity-garment-continuity": true,
+    };
+    for (const node of loadGraph().evidence) {
+      expect(node.decides).toBe(node.instrument === "shot-semantic-review" ? "never" : whenArmed[node.instrument] ? "when_armed" : "required");
+    }
+  });
+
+  test("identity continuity binds the unlocked cut, timeline and cast at cut lock", () => {
+    const nodes = loadGraph().evidence.filter((node) => node.instrument === "identity-garment-continuity");
+    expect(nodes).toStrictEqual([{
+      station: "continuity",
+      unitKind: "cut",
+      unit: "cut",
+      gate: "cut_lock",
+      instrument: "identity-garment-continuity",
+      authority: "agent",
+      decides: "when_armed",
+      media: ["cel_animation", "photoreal"],
+      inputs: [
+        { selector: "cut-proxy", edge: "binds" },
+        { selector: "timeline", edge: "binds" },
+        { selector: "cast", edge: "binds" },
+      ],
+    }]);
   });
 });

@@ -1,15 +1,20 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { describe, expect, test } from "bun:test";
-import { STUDIO_DEPENDENCY_GRAPH, STUDIO_DEPENDENCY_GRAPH_SHA256 } from "../../src/hosted/studio/dependency-graph.ts";
+import { STUDIO_DEPENDENCY_GRAPH, STUDIO_DEPENDENCY_GRAPH_SCHEMA_SHA256, STUDIO_DEPENDENCY_GRAPH_SHA256 } from "../../src/hosted/studio/dependency-graph.ts";
 import { matchStudioArtifactId, parseStudioSelector } from "../../src/hosted/studio/graph.ts";
 
 /** Phase C1 slice P0: the embedded graph is the committed JSON file, byte for byte in content. */
 const GRAPH_FILE = new URL("../../../../contracts/studio-dependency-graph.json", import.meta.url);
+const GRAPH_SCHEMA_FILE = new URL("../../../../contracts/studio-dependency-graph.schema.json", import.meta.url);
 
 describe("the embedded studio dependency graph", () => {
   test("the sha256 of the JSON file is the pinned constant", () => {
     expect(createHash("sha256").update(readFileSync(GRAPH_FILE)).digest("hex")).toBe(STUDIO_DEPENDENCY_GRAPH_SHA256);
+  });
+
+  test("the sha256 of the schema file is the pinned constant", () => {
+    expect(createHash("sha256").update(readFileSync(GRAPH_SCHEMA_FILE)).digest("hex")).toBe(STUDIO_DEPENDENCY_GRAPH_SCHEMA_SHA256);
   });
 
   test("the parsed file deep-equals the typed constant", () => {

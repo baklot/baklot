@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "graphSha256": "sha256:eff5436611f93bfea41b46b9308f9bf32c884c808df014086ecd3840883c02df",
+  "graphSha256": "sha256:4f646023812998454cce8eeb77a681c0f77de013fb7cc044b719100108ebd809",
   "instruments": {
     "animatic-currency": {
       "implementationDigest": "sha256:3e721961a56fa69b7b1ebb08dce0c34f3c66a5bb27a5c9bea8ca487c73b9f55b",
@@ -150,6 +150,16 @@
         "image": "sha256:8920111f9f041e641056c92a9f58a6927dc739d51483b85dffec32a9ccf4c0b3",
         "audio": "sha256:61a65d65ea4d2b87b02535630a38ac46088bd7cdc7b59b385b54f03275a92b00",
         "document": "sha256:0710580ffd48f76cf88965245aa302410998045593ed5619cf9e49ba19892817"
+      }
+    },
+    "identity-garment-continuity": {
+      "implementationDigest": "sha256:3f1f79bf5eacc474c58b82b5f2f5e9f8798d0d2fbc5938a02eca5b266ea4f3c8",
+      "controls": {
+        "cel_animation": "sha256:c136eff22b86f91e1837b7fd6a7675ab8a659b82bed206ca0d6df1198a06088f",
+        "photoreal": "sha256:db7e37dec45f65e0170d831f492512fa91884702dbafd1af53ed2579be15bd4d",
+        "image": "sha256:7d87d101f3b30d9e33cf9bfd34ff7156b95bb6bf4f9cdb746ef9e194431abebf",
+        "audio": "sha256:936a5ad7511fff61dd07d95bf49d3893ec0814f93db35949c74a2838888e293d",
+        "document": "sha256:035b3f7c646af3bc693e2365c6a480fc348b3b07015b85f71b10612fcf084dc7"
       }
     },
     "inspect-cut-windows": {
