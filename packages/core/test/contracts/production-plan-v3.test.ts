@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { describe, expect, test } from "bun:test";
 import { BACKLOT_PRODUCTION_PLAN_V2_SCHEMA_SHA256, validateProductionPlanV2 } from "../../src/production-plan-v2.ts";
 import { BACKLOT_PRODUCTION_PLAN_V3_SCHEMA_SHA256, validateProductionPlanV3 } from "../../src/production-plan-v3.ts";
+import { requirementCapabilitySchema } from "../../src/studio/common.ts";
 import { COMMON_ID, type Mirror, readJson, repoPath, runFixtureDirectory, schemaIdOf, validatorFor } from "./harness";
 
 /** Slice D (DISPATCH.md section 4): plan v3, its zod mirror and the compile map. */
@@ -255,6 +256,25 @@ describe("plan v3: the mirror and the schema agree on every fixture", () => {
       expect({ schema: schemaAccepts, mirror: mirrorAccepts }).toStrictEqual(expected);
     });
   }
+  test("every shared requirement capability passes both plan validators, while startFrame and unknown capabilities do not", () => {
+    const fixture = readJson(`${PLAN_V3_FIXTURES}/valid-requirement-capabilities.json`) as {
+      shots: { requirements: { capabilities: string[] } }[];
+    };
+    const requirements = fixture.shots[0]?.requirements;
+    check(requirements !== undefined, "the capability fixture has no shot");
+    const schema = validatorFor(schemaId);
+    for (const capability of requirementCapabilitySchema.options) {
+      requirements.capabilities = [capability];
+      expect(schema(fixture)).toBe(true);
+      expect(validateProductionPlanV3(fixture).valid).toBe(true);
+    }
+    for (const capability of ["startFrame", "not_a_capability"]) {
+      requirements.capabilities = [capability];
+      expect(schema(fixture)).toBe(false);
+      expect(validateProductionPlanV3(fixture).valid).toBe(false);
+    }
+  });
+
 
   test("the upgraded fixture parses to a plan with one still-first generated shot", () => {
     const result = validateProductionPlanV3(readJson(`${PLAN_V3_FIXTURES}/valid-upgraded-native-joint.json`));

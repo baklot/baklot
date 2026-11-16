@@ -33,6 +33,32 @@
       ],
       "dropped": []
     },
+    "valid-requirement-capabilities.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/production-plan-v3/valid-upgraded-native-joint.json"
+      ],
+      "assumptions": [
+        "The shot requires every value in the shared requirement capability vocabulary. The fixture tests the plan contract, not whether a real model offers that combination.",
+        "The scene intent uses a straight apostrophe."
+      ],
+      "dropped": []
+    },
+    "invalid-unknown-requirement-capability.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/production-plan-v3/valid-requirement-capabilities.json"
+      ],
+      "assumptions": [
+        "The shot also names a capability outside the shared vocabulary."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "schema",
+        "instancePath": "/shots/0/requirements/capabilities/17",
+        "keyword": "enum"
+      }
+    },
     "invalid-generator-present.json": {
       "class": "synthetic",
       "sources": [
