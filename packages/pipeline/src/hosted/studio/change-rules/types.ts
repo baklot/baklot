@@ -23,6 +23,7 @@ export interface StudioChangeRuleInput {
 
 export interface StudioChangeRules {
  readonly identities: readonly { readonly array: string; readonly key: string }[];
+ readonly operationRestrictions?: Readonly<Record<string, readonly ChangeOperation["op"][]>>;
  check?(input: StudioChangeRuleInput): ChangeRefusal | null;
 }
 
