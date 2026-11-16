@@ -93,6 +93,15 @@ export function genericBlock(block: StudioBlock): HTMLElement | null {
           h("tbody", null, block.rows.map((row) => h("tr", null, row.map((cell, index) => h("td", { "data-label": block.head[index] ?? "" }, cell))))),
         ),
       );
+    case "source":
+      return h("div", { class: "rules" }, block.entries.map((entry) => [
+        entry.id === null ? null : ruleRow("Source", entry.id),
+        ruleRow("Claim", entry.claim),
+        entry.supportingPassage === null ? null : ruleRow("Supporting passage", h("p", { class: "read" }, entry.supportingPassage)),
+        entry.useLimit === null ? null : ruleRow("Use limit", entry.useLimit),
+        entry.published === null ? null : ruleRow("Published", entry.published),
+        entry.note === null ? null : h("p", { class: "read" }, entry.note),
+      ]));
     case "mark":
       // The mark on its own ground in the grading surround, as a still is, its caption beneath. With no picture yet, the
       // caption alone: no empty frame.

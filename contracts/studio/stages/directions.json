@@ -26,7 +26,13 @@
   "readers": [
     "art-director"
   ],
-  "change": null,
+  "change": {
+    "artifactType": "directions",
+    "editablePaths": ["/chosen", "/alternatives/{key}", "/alternatives/{key}/text"],
+    "maxOperations": 8,
+    "maxChangedBytes": 2000,
+    "context": ["premise", "constraints"]
+  },
   "flow": {
     "waitsForLock": false,
     "gate": null,

@@ -26,7 +26,28 @@
   "readers": [
     "continuity"
   ],
-  "change": null,
+  "change": {
+    "artifactType": "shot-contract",
+    "editablePaths": [
+      "/narrativePurpose",
+      "/subjectAction",
+      "/cameraMotion",
+      "/requiredVisible/*",
+      "/requiredVisible/-",
+      "/sound",
+      "/performance",
+      "/targetFrames",
+      "/prohibitions/-"
+    ],
+    "maxOperations": 8,
+    "maxChangedBytes": 2000,
+    "context": [
+      "script",
+      "direction-book",
+      "canon",
+      "constraints"
+    ]
+  },
   "flow": {
     "waitsForLock": false,
     "gate": null,
