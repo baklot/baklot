@@ -3,6 +3,7 @@ import { accountBudgetPath, BudgetRepository, productionBudgetPath, reservationP
 import type { OperationAccounting, VerifiedAccountingObservation } from "./operation-accounting.ts";
 export type { OperationAccounting, VerifiedAccountingObservation };
 import { hostedAccountKey, hostedActionPath, hostedProductionPath, StateConflict } from "./production-state.ts";
+import type { OperationClass } from "../../../core/src/operation-classes.ts";
 import type { Action, Json, Lease, Production, StateDatabase, StateTransaction } from "./production-state.ts";
 import { prepareOperationIndexAppend, prepareOperationIndexTransition, readActionOperationIndexInTransaction } from "./operation-index.ts";
 import { parseOpenAIReviewReceipt } from "./review-receipt.ts";
@@ -100,6 +101,8 @@ export function mediaEstimateConsentDigest(consent: MediaEstimateConsent): strin
 export type EstimateConsent = ReviewEstimateConsent | MediaEstimateConsent;
 
 export interface TrustedQuote {
+ /** Studio generation records its class so a resumed poll routes the same work. Older operations do not carry it. */
+ operationClass?: OperationClass;
  provider: string; model: string; credentialRevision: number;
  requestDigest: string; quoteDigest: string; maximumMicros: number;
  /** Estimate is a reservation amount, not a guarantee of the final charge. */

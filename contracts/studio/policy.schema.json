@@ -112,6 +112,9 @@
         "note": "The animatic sound plan is today's account sound block carried as open JSON; the music, effect and bed shapes are not typed here."
       }
     },
+    "programLoudness": {
+      "$ref": "https://backlot.local/contracts/studio/policy.schema.json#/$defs/programLoudness"
+    },
     "nonCommercial": {
       "const": true,
       "description": "The owner's non-commercial mark (phase C3 decision L38). Absent means commercial, so the only value admitted is true. The mark moves no binding and changes no gate."
@@ -120,9 +123,48 @@
   "x-finding": {
     "ref": "docs/plans/studio-application/stations/09-finishing.md (open items O5 and O9)",
     "status": "open",
-    "note": "The caption timing tolerance and the default program loudness are open policy values, so this schema carries neither until the production policy sets them."
+    "note": "The caption timing tolerance remains an open policy value. Program loudness is optional and is chosen by the owner; it has no default."
   },
   "$defs": {
+    "programLoudness": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The chosen named standard and its exact values. The mirror requires a person to choose it and every value to match the named standard.",
+      "required": [
+        "standard",
+        "targetLufs",
+        "toleranceLu",
+        "maxTruePeakDbfs",
+        "maxLoudnessRangeLu",
+        "chosenBy",
+        "chosenAt"
+      ],
+      "properties": {
+        "standard": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/localId"
+        },
+        "targetLufs": {
+          "type": "number"
+        },
+        "toleranceLu": {
+          "type": "number",
+          "minimum": 0
+        },
+        "maxTruePeakDbfs": {
+          "type": "number"
+        },
+        "maxLoudnessRangeLu": {
+          "type": ["number", "null"],
+          "minimum": 0
+        },
+        "chosenBy": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/principal"
+        },
+        "chosenAt": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/timestamp"
+        }
+      }
+    },
     "membership": {
       "type": "object",
       "additionalProperties": false,

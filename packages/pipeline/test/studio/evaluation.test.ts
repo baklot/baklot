@@ -419,6 +419,18 @@ describe("statuses of the produce gates before and after a still (02 section 5)"
 });
 
 describe("@locked and the cut lock (L20, L32)", () => {
+  test("the cut-lock binding changes when the cut proxy, timeline or cast changes", () => {
+    const base = passState([...DOCUMENTS, mediaSnapshot("cut-proxy", "cut-proxy"), mediaSnapshot("timeline", "timeline")]);
+    const original = bindingOf(base, "cut", "cut_lock");
+    for (const artifactId of ["cut-proxy", "timeline", "cast"]) {
+      const artifact = base.artifacts.get(artifactId);
+      if (artifact === undefined) throw new Error(`missing ${artifactId}`);
+      const artifacts = new Map(base.artifacts);
+      artifacts.set(artifactId, { ...artifact, digest: studioDigest({ changed: artifactId }) });
+      expect(bindingOf({ ...base, artifacts }, "cut", "cut_lock").inputDigest).not.toBe(original.inputDigest);
+    }
+  });
+
   test("@locked is unavailable before the cut decision, and a master's input is unavailable until the lock", () => {
     const before = stateOf(DOCUMENTS, [], {});
     const unlocked = evaluate(before, runOf({ cut: { cut_lock: "pass" } }), NO_HUMAN);

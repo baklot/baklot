@@ -1,4 +1,4 @@
-import { api, type StudioNoteAnchor, type StudioStageNote, type StudioStageView } from "../api.ts";
+import { api, type StudioStageNote, type StudioStageView } from "../api.ts";
 import { h } from "../dom.ts";
 import { NOTE_REQUIRED, stageRefusal } from "../refusals.ts";
 import type { StageScreenActions } from "../screens/stage.ts";
@@ -10,24 +10,6 @@ export interface ComposerState {
   readonly why: string | null;
 }
 
-/** Where a note is pinned, in words. */
-function anchorWords(anchor: StudioNoteAnchor | null): string {
-  if (anchor === null) return "Not pinned";
-  switch (anchor.kind) {
-    case "frame":
-      return `Frame ${anchor.frame}`;
-    case "time": {
-      const seconds = Math.floor(anchor.ms / 1000);
-      return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
-    }
-    case "region":
-      return `Frame ${anchor.frame}, a region`;
-    case "line":
-      return anchor.range.from === anchor.range.to ? `Line ${anchor.range.from}` : `Lines ${anchor.range.from} to ${anchor.range.to}`;
-    case "object":
-      return anchor.objectId;
-  }
-}
 
 function noteStamp(note: StudioStageNote): HTMLElement {
   const [status, word] =
@@ -59,7 +41,7 @@ function noteCard(view: StudioStageView, note: StudioStageNote, actions: StageSc
     "li",
     { class: "note", "data-note": note.id, "data-note-state": note.state },
     h("div", { class: "note-head" }, h("p", { class: "note-meta" }, h("span", { class: "note-author" }, note.author), `, ${note.when}`), noteStamp(note)),
-    h("p", { class: "note-anchor" }, anchorWords(note.anchor)),
+    h("p", { class: "note-anchor" }, note.anchorWords),
     h("p", { class: "read note-body" }, note.body),
     note.answer === null ? null : h("div", { class: "note-reply" }, h("p", { class: "note-meta" }, h("span", { class: "note-author" }, note.answer.author), `, ${note.answer.when}`), h("p", { class: "read" }, note.answer.body)),
     withdraw === null ? null : h("div", { class: "toolbar" }, withdraw),

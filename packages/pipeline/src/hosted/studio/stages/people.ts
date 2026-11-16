@@ -1,15 +1,12 @@
 import { validateCast } from "../../../../../core/src/studio/documents/cast.ts";
 import { StateValueIntegrityError } from "../../state-values.ts";
-import type { StudioStageContext, StudioStageModule } from "./generic.ts";
-
-function contentOf(ctx: StudioStageContext) {
- return ctx.primary?.content ?? null;
-}
+import { studioNothingMade } from "../stage-view.ts";
+import type { StudioStageModule } from "./generic.ts";
 
 export const stage: StudioStageModule = {
  async made(ctx) {
-  const content = contentOf(ctx);
-  if (content == null || ctx.madeBy === null) return { kind: "nothing" };
+  const content = ctx.effective?.content ?? ctx.primary?.content ?? null;
+  if (content == null || ctx.madeBy === null) return studioNothingMade();
   const cast = validateCast(content);
   if (!cast.valid) throw new StateValueIntegrityError("the cast does not match its document schema");
   return { kind: "document", madeBy: ctx.madeBy, blocks: [{

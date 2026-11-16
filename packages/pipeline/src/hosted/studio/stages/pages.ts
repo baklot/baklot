@@ -2,6 +2,7 @@ import { validateConstraints } from "../../../../../core/src/studio/documents/co
 import { validateScript } from "../../../../../core/src/studio/documents/script.ts";
 import { StateValueIntegrityError } from "../../state-values.ts";
 import { readStudioArtifact } from "../artifact-store.ts";
+import { studioNothingMade } from "../stage-view.ts";
 import type { StudioStageModule } from "./generic.ts";
 
 function pauseLine(number: number, frames: number, fps: number | null): string {
@@ -13,9 +14,11 @@ function pauseLine(number: number, frames: number, fps: number | null): string {
 }
 
 export const stage: StudioStageModule = {
- async made({ rt, address, primary, madeBy }) {
-  if (primary === null || madeBy === null) return { kind: "nothing" };
-  const script = validateScript(primary.content);
+ async made(ctx) {
+  const { rt, address, primary, madeBy } = ctx;
+  const content = ctx.effective?.content ?? ctx.primary?.content;
+  if (content === undefined || madeBy === null) return studioNothingMade();
+  const script = validateScript(content);
   if (!script.valid) throw new StateValueIntegrityError("the script does not match its document schema");
   const artifact = script.value.lines.some((line) => line.hold !== undefined)
    ? await readStudioArtifact(rt.db, { ...address, artifactId: "constraints" }) : null;
@@ -28,7 +31,7 @@ export const stage: StudioStageModule = {
    madeBy,
    blocks: [{
     type: "page",
-    note: primary.revision.proposalId === undefined ? primary.revision.summary : `Proposal ${primary.revision.proposalId}`,
+    note: primary === null ? "" : primary.revision.proposalId === undefined ? primary.revision.summary : `Proposal ${primary.revision.proposalId}`,
     scenes: script.value.scenes.map((scene) => ({
      id: scene.id,
      heading: scene.heading,

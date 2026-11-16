@@ -1,0 +1,160 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backlot.local/contracts/studio/documents/brand.schema.json",
+  "title": "Client brand",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "scope",
+    "marks",
+    "palette",
+    "type",
+    "rules"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "scope": {
+      "const": "client"
+    },
+    "marks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "name",
+          "vector",
+          "backgrounds",
+          "minWidthPx",
+          "clearSpace"
+        ],
+        "properties": {
+          "id": {
+            "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/localId"
+          },
+          "name": {
+            "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+          },
+          "vector": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "digest",
+              "mediaType"
+            ],
+            "properties": {
+              "digest": {
+                "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+              },
+              "mediaType": {
+                "const": "image/svg+xml"
+              }
+            }
+          },
+          "raster": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "digest",
+              "mediaType"
+            ],
+            "properties": {
+              "digest": {
+                "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+              },
+              "mediaType": {
+                "const": "image/png"
+              }
+            }
+          },
+          "backgrounds": {
+            "type": "array",
+            "items": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+            },
+            "minItems": 1
+          },
+          "minWidthPx": {
+            "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger"
+          },
+          "clearSpace": {
+            "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+          }
+        }
+      },
+      "minItems": 1,
+      "description": "Mark ids must be unique, and each background must name an entry in the palette."
+    },
+    "palette": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "hex",
+          "use"
+        ],
+        "properties": {
+          "name": {
+            "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+          },
+          "hex": {
+            "type": "string",
+            "pattern": "^#[0-9A-F]{6}$"
+          },
+          "use": {
+            "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+          }
+        }
+      },
+      "minItems": 1,
+      "description": "Palette names must be unique."
+    },
+    "type": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "role",
+          "licenceEvidence"
+        ],
+        "properties": {
+          "name": {
+            "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+          },
+          "role": {
+            "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+          },
+          "licenceEvidence": {
+            "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+          }
+        }
+      }
+    },
+    "rules": {
+      "type": "array",
+      "items": {
+        "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+      }
+    },
+    "guide": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "digest"
+      ],
+      "properties": {
+        "digest": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+        }
+      }
+    }
+  }
+}

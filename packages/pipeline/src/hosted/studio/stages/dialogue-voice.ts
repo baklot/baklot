@@ -3,12 +3,15 @@ import { validateScript } from "../../../../../core/src/studio/documents/script.
 import { validateVoiceDirection } from "../../../../../core/src/studio/documents/voice-direction.ts";
 import { StateValueIntegrityError } from "../../state-values.ts";
 import { readStudioArtifact } from "../artifact-store.ts";
+import { studioNothingMade } from "../stage-view.ts";
 import type { StudioStageModule } from "./generic.ts";
 
 export const stage: StudioStageModule = {
- async made({ rt, address, primary, madeBy }) {
-  if (primary === null || madeBy === null) return { kind: "nothing" };
-  const direction = validateVoiceDirection(primary.content);
+ async made(ctx) {
+  const { rt, address, madeBy } = ctx;
+  const content = ctx.effective?.content ?? ctx.primary?.content;
+  if (content === undefined || madeBy === null) return studioNothingMade();
+  const direction = validateVoiceDirection(content);
   if (!direction.valid) throw new StateValueIntegrityError("the voice direction does not match its document schema");
   const [scriptArtifact, castArtifact] = await Promise.all([
    readStudioArtifact(rt.db, { ...address, artifactId: "script" }),

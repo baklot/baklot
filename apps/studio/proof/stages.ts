@@ -73,9 +73,9 @@ export function acceptedRevision(stage: ProofStage, proposalId: string): { reado
   return { revision: stage.version, origin: current.origin };
 }
 
-/** The connected proof agent's current, passing read is visible on Script review. */
+/** The connected proof agent's recorded, nondeciding read is visible on Script review. */
 export function assertPassingPlanReview(plan: PlanProof): void {
-  if (!plan.review.agents.some((read) => read.status === "passed" && read.waiting === null && read.read.startsWith("No concerns.") && read.detail.client === "backlot-studio-path-proof-agent")) {
-    throw new Error("Script review does not show the proof agent's passing read");
+  if (!plan.review.agents.some((read) => read.status === "pending" && read.detail.decides === false && read.waiting === null && read.read.startsWith("No concerns.") && read.detail.client === "backlot-studio-path-proof-agent")) {
+    throw new Error("Script review does not show the proof agent's recorded nondeciding read");
   }
 }

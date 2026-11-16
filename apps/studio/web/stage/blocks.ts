@@ -6,9 +6,35 @@ export function ruleRow(label: string, value: Node | string): HTMLElement {
   return h("div", { class: "rule" }, h("strong", null, label), h("div", null, value));
 }
 
+/** The only colour a block carries into a style: `#RRGGBB`, as the server sends it. */
+const HEX_COLOUR = /^#[0-9A-Fa-f]{6}$/;
+
 /**
- * The generic blocks every stage can show: `rows`, `read`, `heading`, `list`, `quote`, `points` and `table`. A block of any
- * other type belongs to the module of the stage that makes it and is drawn there; here it is null.
+ * Sets a colour the server sent as a custom property, through the CSSOM because the page's policy refuses style
+ * attributes. A value that is not `#RRGGBB` is not set, so nothing but a colour reaches a style.
+ */
+function withColour<T extends HTMLElement>(element: T, property: string, hex: string): T {
+  if (HEX_COLOUR.test(hex)) element.style.setProperty(property, hex);
+  return element;
+}
+
+/**
+ * The ink for text on a colour: black or white, whichever has the higher contrast with it by the WCAG formula. One of
+ * the two always holds at least 4.58 to 1, so a swatch's name and value read at both ends of any palette.
+ */
+function inkOn(hex: string): "dark" | "light" {
+  const linear = (offset: number): number => {
+    const value = Number.parseInt(hex.slice(offset, offset + 2), 16) / 255;
+    return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+  };
+  const luminance = 0.2126 * linear(1) + 0.7152 * linear(3) + 0.0722 * linear(5);
+  return (luminance + 0.05) / 0.05 >= 1.05 / (luminance + 0.05) ? "dark" : "light";
+}
+
+/**
+ * The generic blocks every stage can show: `rows`, `read`, `heading`, `list`, `quote`, `points` and `table`, and a client's
+ * `mark` and `swatches`. A block of any other type belongs to the module of the stage that makes it and is drawn there;
+ * here it is null.
  */
 export function genericBlock(block: StudioBlock): HTMLElement | null {
   switch (block.type) {
@@ -44,6 +70,36 @@ export function genericBlock(block: StudioBlock): HTMLElement | null {
         entry.published === null ? null : ruleRow("Published", entry.published),
         entry.note === null ? null : h("p", { class: "read" }, entry.note),
       ]));
+    case "mark":
+      // The mark on its own ground in the grading surround, as a still is, its caption beneath. With no picture yet, the
+      // caption alone: no empty frame.
+      return block.media === null
+        ? h("p", { class: "mark-absent" }, block.caption)
+        : h(
+          "figure",
+          { class: "viewer mark-figure" },
+          withColour(h("div", { class: "mark-plate" }, h("img", { class: "mark-picture", src: block.media.url, alt: block.caption })), "--mark-ground", block.background),
+          h("figcaption", { class: "viewer-caption" }, block.caption),
+        );
+    case "swatches":
+      // Each colour as a swatch in the surround, its name and value printed on it in the ink that reads there, its use
+      // beneath.
+      return h(
+        "ul",
+        { class: "viewer swatches" },
+        block.items.map((item) =>
+          h(
+            "li",
+            { class: "swatch-item" },
+            withColour(
+              h("div", { class: "swatch", "data-ink": HEX_COLOUR.test(item.hex) ? inkOn(item.hex) : null }, h("span", { class: "swatch-name" }, item.name), h("span", { class: "swatch-hex" }, item.hex)),
+              "--swatch-colour",
+              item.hex,
+            ),
+            h("p", { class: "swatch-use" }, item.use),
+          ),
+        ),
+      );
     default:
       return null;
   }

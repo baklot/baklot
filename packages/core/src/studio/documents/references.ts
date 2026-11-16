@@ -3,7 +3,7 @@ import { localIdSchema, nonEmptyStringSchema } from "../common.ts";
 import { validateWithZod, type StudioValidationResult } from "../validation.ts";
 
 /** The sha256 of contracts/studio/documents/references.schema.json. The mirror agreement test checks this pin. */
-export const STUDIO_REFERENCES_SCHEMA_SHA256 = "07ab2c35155335034f057803f585c526c4ba68297ceebf8702a73fb101807ccc";
+export const STUDIO_REFERENCES_SCHEMA_SHA256 = "a62acce7f52fdf3a2055396824f0dfe01ecad533726a0ec9cea063e1acc66d36";
 
 const sourceEntrySchema = z
   .object({
@@ -22,7 +22,8 @@ const sourceEntrySchema = z
 export const referencesSchema = z
   .object({
     schemaVersion: z.literal(1),
-    seriesId: nonEmptyStringSchema,
+    scope: z.enum(["production", "series", "campaign"]).default("production"),
+    seriesId: nonEmptyStringSchema.optional(),
     entries: z.array(sourceEntrySchema).superRefine((entries, ctx) => {
       // Cross-item invariant: ledger entry ids are unique across entries.
       const seen = new Set<string>();

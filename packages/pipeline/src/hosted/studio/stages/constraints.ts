@@ -1,10 +1,7 @@
 import { validateConstraints } from "../../../../../core/src/studio/documents/constraints.ts";
 import { StateValueIntegrityError } from "../../state-values.ts";
-import type { StudioStageContext, StudioStageModule } from "./generic.ts";
-
-function contentOf(ctx: StudioStageContext) {
- return ctx.primary?.content;
-}
+import { studioNothingMade } from "../stage-view.ts";
+import type { StudioStageModule } from "./generic.ts";
 
 const RIGHTS_WORDS = {
  likeness: "Likeness",
@@ -20,8 +17,8 @@ function seconds(value: number, rate: number): string {
 
 export const stage: StudioStageModule = {
  async made(ctx) {
-  const content = contentOf(ctx);
-  if (content === undefined || ctx.madeBy === null) return { kind: "nothing" };
+  const content = ctx.effective?.content ?? ctx.primary?.content;
+  if (content === undefined || ctx.madeBy === null) return studioNothingMade();
   const constraints = validateConstraints(content);
   if (!constraints.valid) throw new StateValueIntegrityError("the constraints do not match their document schema");
   const { timebase, prohibitions, rightsRequirements } = constraints.value;

@@ -38,6 +38,9 @@ const requirementCapability = z.enum([
   "textToVideo",
   "imageToVideo",
 ]);
+
+/** The shot requirement capabilities the current plan format can consume. */
+export { requirementCapability as planRequirementCapabilitySchema };
 const prohibitionKind = z.enum(["generated_imagery", "likeness", "text", "logo", "camera_move", "other"]);
 const visualStatus = z.enum(["illustrative reconstruction", "hypothetical future", "deterministic diagram", "archival record"]);
 const contractTransitionMethod = z.enum(["match", "generated_bridge"]);

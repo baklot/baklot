@@ -1,15 +1,12 @@
 import { validateDirections } from "../../../../../core/src/studio/documents/directions.ts";
 import { StateValueIntegrityError } from "../../state-values.ts";
-import type { StudioStageContext, StudioStageModule } from "./generic.ts";
-
-function contentOf(ctx: StudioStageContext) {
- return ctx.primary?.content ?? null;
-}
+import { studioNothingMade } from "../stage-view.ts";
+import type { StudioStageModule } from "./generic.ts";
 
 export const stage: StudioStageModule = {
  async made(ctx) {
-  const content = contentOf(ctx);
-  if (content == null || ctx.madeBy === null) return { kind: "nothing" };
+  const content = ctx.effective?.content ?? ctx.primary?.content ?? null;
+  if (content == null || ctx.madeBy === null) return studioNothingMade();
   const directions = validateDirections(content);
   if (!directions.valid) throw new StateValueIntegrityError("the directions do not match their document schema");
   const { alternatives, chosen } = directions.value;
