@@ -181,6 +181,27 @@ describe("studio stage routes", () => {
     expect((await stageOf(stack, session, productionId, "brief")).notes).toEqual([]);
   });
 
+  test("new note anchor shapes are refused without writing until media validation exists", async () => {
+    const { db, stack, session, productionId } = await world("stage-routes-new-anchors");
+    const view = await stageOf(stack, session, productionId, "brief");
+    const before = storedText(db);
+    const anchors = [
+      { kind: "timeline", start: 154, duration: 64, rate: 30, track: "V1", trackLabel: "Picture", item: "SH072", itemLabel: "SH072" },
+      {
+        kind: "region", frame: 0, x: 0.1, y: 0.2, width: 0.3, height: 0.4,
+        artifact: { artifactId: "shot-still/SH072", revision: 1, digest: `sha256:${"a".repeat(64)}` },
+      },
+    ];
+    for (const anchor of anchors) {
+      const reply = await send(stack, "POST", `${stagePath(productionId, "brief")}/notes`, {
+        ...session,
+        json: { viewDigest: view.viewDigest, body: "Change this.", anchor },
+      });
+      refused(reply, 400, "invalid_body");
+      expect(storedText(db)).toBe(before);
+    }
+  });
+
   test("ordinary calls and notes enforce their binding, note requirement, withdrawal and waiting state", async () => {
     const { stack, session, productionId } = await world("stage-routes-notes");
     const base = stagePath(productionId, "brief");

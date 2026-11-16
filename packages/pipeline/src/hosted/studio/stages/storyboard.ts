@@ -12,7 +12,7 @@ import { readStudioPolicy } from "../production.ts";
 import { STUDIO_GATE_RELEASE } from "../release-data.ts";
 import { HUMAN_CURRENCY_KEYS, loadStudioReviewState, readStudioReviewChallenge, studioCurrentVersion, studioEligibility } from "../review.ts";
 import type { StudioStageDecisionHandler } from "../stage-calls.ts";
-import type { StudioMadeBy } from "../stage-view.ts";
+import { studioNothingMade, type StudioMadeBy } from "../stage-view.ts";
 import type { StudioStageModule } from "./generic.ts";
 
 export const decision: StudioStageDecisionHandler = {
@@ -68,7 +68,7 @@ export const stage: StudioStageModule = {
  async made(ctx) {
   const snapshots = await loadStudioArtifacts(ctx.rt.db, ctx.address);
   const shotIds = snapshots.filter((item) => item.type === "shot-contract" && item.content !== null).map((item) => item.artifactId);
-  if (shotIds.length === 0) return { kind: "nothing" };
+  if (shotIds.length === 0) return studioNothingMade();
   const [scriptArtifact, constraintsArtifact, ...shots] = await Promise.all([
    readStudioArtifact(ctx.rt.db, { ...ctx.address, artifactId: "script" }),
    readStudioArtifact(ctx.rt.db, { ...ctx.address, artifactId: "constraints" }),
