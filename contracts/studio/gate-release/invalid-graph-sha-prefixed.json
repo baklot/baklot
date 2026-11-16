@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "graphSha256": "sha256:278841d3056056dc6560352588ca9b532c1bc4c0f6d986ecd13e57a4e6b8b071",
+  "graphSha256": "sha256:ecb5d22095df9b0eff5f8cc283d755c760a22f6b0e6467324352788a03aa0703",
   "instruments": {
     "animatic-currency": {
       "implementationDigest": "sha256:3e721961a56fa69b7b1ebb08dce0c34f3c66a5bb27a5c9bea8ca487c73b9f55b",
@@ -278,6 +278,16 @@
         "document": "sha256:3197de3efbe13dfbd74eb62a67a65d492b327cfbecf74b7c9c993f2d60669c0d"
       }
     },
+    "score-duration-continuity": {
+      "implementationDigest": "sha256:41806587debd37b9845b07d160f3fa99b61aa6f6abdd433f3886db300c315316",
+      "controls": {
+        "cel_animation": "sha256:9ae6e91c9bf367eeec15387ea594ca2acd05e037a494bce0b5198733daee43e2",
+        "photoreal": "sha256:4918419affd279a1d6509ea2f946bf0772dc02f4c1aaf9ce534e3fe22be1b8b3",
+        "image": "sha256:483571df505d55d13969d7a31b3c5d95b1beb5f0b7ac1f88e8d7927111f62623",
+        "audio": "sha256:577117abdeb7f117c11a23b1fb187097aca19973984da9da18e2fc4675bc3ef7",
+        "document": "sha256:cf36b43294e2f1be66ae5a91c32f0a64ccc69a29959ef693bdd99b90824d3ba5"
+      }
+    },
     "shot-inspection": {
       "implementationDigest": "sha256:ebc8c6171df84abb1604bf1536faf86e425807af3a663d253f777be67421371d",
       "controls": {
@@ -310,6 +320,16 @@
         "image": "sha256:60d55d3935c47d538fba2acc58ad06586b030c85efe49b49dbddcb2373debe00",
         "audio": "sha256:6024de12cc2be1e1205f1c64deb5c51a43db9b5f176060c9d4cc701a89d82bbe",
         "document": "sha256:1f3d004079628ab41c14e8b7bea6b86d052b88c4a630e5c81d1b273a9b92ef89"
+      }
+    },
+    "sound-duration-continuity": {
+      "implementationDigest": "sha256:3b2bceefa7299711f1cdb5d21a4136736c4eaebb5a2f34758ae778adb1d2c4ea",
+      "controls": {
+        "cel_animation": "sha256:bb7e6fe69f01e1e4acdf0106623b9db2a6bb7c2db3991b2e30b61a31eab44704",
+        "photoreal": "sha256:c178a337df80544911042d0013246e579f5091760cf7a2532364cb695a88c9de",
+        "image": "sha256:e8cc6ec834e50edcf1effb59ccc27ba86674caa70009a7240e5380fadff8c6f1",
+        "audio": "sha256:61f000d07df210d610f2eb4cc0526b06d54beebbcca4e4d4e8c2ddb5b8cc3a6a",
+        "document": "sha256:bcd51b66fe0dc1729ac19ea4a1119f53c8e929676c9b4b9385f77d0a4fab81b4"
       }
     },
     "source-capture-citation-assessment": {
@@ -370,6 +390,16 @@
         "image": "sha256:9dbbd668f5fa9ae86d65fbce92874e108eb4dcc1a0a9b6d5cd085977e4d61ec5",
         "audio": "sha256:78a6595f74c0b2bd5419dfc4fa06cdf7f907739118101d37b7ae32f5f37d1e16",
         "document": "sha256:74476caef558dcca271d9681fd03f895d311edfa69b7125ea3bde853ad337216"
+      }
+    },
+    "voice-continuity": {
+      "implementationDigest": "sha256:4b04e440c30f5ccc58949cc53d4a82b52079c30c82b8914a1a20d659f8f292f6",
+      "controls": {
+        "cel_animation": "sha256:e1a0ca8bb3966b435f583dafc735c4ea574e4e0ca3917eebe5f2b4210c4ab95f",
+        "photoreal": "sha256:70efa38e351b659d8e83aa19407dc7114bb1693bc4d64c6e7c05cf918bbdf516",
+        "image": "sha256:74b366c0eb91613ac01bcbdb467837ae5bb341d0d67d6f4eab72b0f104864d3d",
+        "audio": "sha256:b5542f640d6d722c0e0fe8187bc1007f580512c79028b4f137b74b09a9a8e50c",
+        "document": "sha256:30b835dd9cdf69680d1a637123eb88715bae4b5fc772c0893d3a1ab8e1f92f3d"
       }
     }
   }
