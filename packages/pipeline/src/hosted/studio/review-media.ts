@@ -5,7 +5,7 @@ import { ReviewMediaError, type ReviewMediaOutcome } from "../../../../bridge/sr
 import { REVIEW_MAX_FRAMES, REVIEW_MAX_WINDOWS, REVIEW_PROFILE_ID } from "../../../../bridge/src/review-profile.ts";
 import { reviewMediaOutputsSchema, validateReviewMediaRecord, validateReviewMediaState, validateReviewSource, type ReviewMediaFailure, type ReviewMediaOutputs, type ReviewMediaRecord, type ReviewMediaState, type StudioReviewSource } from "../../../../core/src/studio/review-media.ts";
 import type { StudioReviewVersion } from "../../../../core/src/studio/review.ts";
-import { hostedProductionPath, StateConflict, type Production, type StateDatabase } from "../production-state.ts";
+import { hostedProductionPath, StateConflict, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { canonicalStateJson } from "../state-values.ts";
 import type { StudioPerson, StudioRuntime } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
@@ -16,7 +16,7 @@ import type { StageId, StudioMadeBy, StudioMediaRef, StudioStageNote, StudioStag
 export type StudioReviewMediaState = ReviewMediaState;
 export type StudioDerivedReviewMedia = ReviewMediaOutcome;
 export interface StudioReviewMediaTool {
-  derive(input: { readonly owner: StudioMediaOwner; readonly program: StudioStoredMedia; readonly rate: number | null; readonly windows: readonly { readonly start: number; readonly duration: number }[] }): Promise<StudioDerivedReviewMedia>;
+  derive(input: { readonly owner: StudioMediaOwner; readonly program: StudioStoredMedia; readonly rate: number | null; readonly windows: readonly { readonly start: number; readonly duration: number }[]; readonly guard: (tx: StateTransaction) => Promise<void> }): Promise<StudioDerivedReviewMedia>;
 }
 export interface StudioMediaJobs {
   start(target: { readonly accountId: string; readonly productionId: string; readonly id: string }): Promise<boolean>;
@@ -35,6 +35,14 @@ export interface StudioMediaRuntime {
 }
 /** The wiring slice adds this field to the shared runtime. */
 export type StudioReviewRuntime = StudioRuntime & { readonly media: StudioMediaRuntime };
+export type StudioReviewJobRuntime = Pick<StudioRuntime, "db" | "clock"> & {
+  readonly media: Pick<StudioMediaRuntime, "store" | "tool">;
+};
+export type StudioReviewJobDisposition = "claimed" | "settled" | "busy" | "exhausted" | "lost";
+export interface StudioReviewJobOptions {
+  readonly runner: string;
+  readonly onDisposition?: (status: StudioReviewJobDisposition) => void;
+}
 export interface StudioReviewMediaRead { readonly record: ReviewMediaRecord; readonly state: StudioReviewMediaState }
 export type StudioPlayerFocus = "picture" | "sound" | "screening" | "review" | "captions" | "takes" | "handoff" | "grade";
 export interface StudioPlayerTimeline {
@@ -128,7 +136,7 @@ function requireWritableProduction(production: Production | null, address: Studi
   if (production === null || production.id !== address.productionId) throw new StudioReviewMediaRefused("not_found", "Production not found");
   if (imported(production)) throw new StudioReviewMediaRefused("read_only", "Imported productions are read only");
 }
-function clock(rt: StudioReviewRuntime): number {
+function clock(rt: Pick<StudioRuntime, "clock">): number {
   return (rt.clock ?? Date.now)();
 }
 function ownerOf(address: StudioAddress, stageId: StageId, id: string): StudioMediaOwner {
@@ -159,15 +167,22 @@ function failureOf(error: unknown): ReviewMediaFailure {
   return { code, detail };
 }
 
-export async function requestStudioReviewMedia(rt: StudioReviewRuntime, address: StudioAddress, source: StudioReviewSource, by: StudioPerson | null): Promise<{ readonly id: string; readonly state: StudioReviewMediaState }> {
+export type StudioReviewRequestAuthorization = (tx: StateTransaction) => Promise<void>;
+export interface StudioReviewMediaRequestResult {
+  readonly id: string;
+  readonly state: StudioReviewMediaState;
+  readonly started: boolean;
+}
+export function requestStudioReviewMedia(rt: StudioReviewRuntime, address: StudioAddress, source: StudioReviewSource, by: null): Promise<StudioReviewMediaRequestResult>;
+export function requestStudioReviewMedia(rt: StudioReviewRuntime, address: StudioAddress, source: StudioReviewSource, by: StudioPerson, authorize: StudioReviewRequestAuthorization): Promise<StudioReviewMediaRequestResult>;
+export async function requestStudioReviewMedia(rt: StudioReviewRuntime, address: StudioAddress, source: StudioReviewSource, by: StudioPerson | null, authorize?: StudioReviewRequestAuthorization): Promise<StudioReviewMediaRequestResult> {
+  if (by !== null && typeof authorize !== "function") throw new StudioReviewMediaRefused("not_found", "Production not found");
   const checked = validateReviewSource(source);
   if (!checked.valid || checked.value.productionId !== address.productionId) throw new StudioReviewMediaRefused("invalid_source", "Invalid review source");
   requireWritableProduction(await rt.db.get<Production>(hostedProductionPath(address.accountId, address.productionId)), address);
   const content = Buffer.from(canonicalStateJson(checked.value), "utf8");
   const digest = `sha256:${createHash("sha256").update(content).digest("hex")}`;
   const id = `rm_${createHash("sha256").update(`${REVIEW_PROFILE_ID}\n${digest}`).digest("hex").slice(0, 40)}`;
-  const stored = await rt.media.store.put(ownerOf(address, checked.value.stageId, id), content, "application/json");
-  if (stored.digest !== digest || stored.bytes !== content.byteLength || stored.mediaType !== "application/json") throw new StateConflict("review source storage mismatch");
   const at = clock(rt);
   const path = recordPath(address, id), stateDoc = statePath(address, id), claimDoc = claimPath(address, id), index = indexPath(address, checked.value.stageId, checked.value.version);
   const result = await rt.db.transaction(async (tx) => {
@@ -175,6 +190,7 @@ export async function requestStudioReviewMedia(rt: StudioReviewRuntime, address:
       tx.get<Production>(hostedProductionPath(address.accountId, address.productionId)), tx.get<unknown>(path), tx.get<unknown>(stateDoc), tx.get<unknown>(index), tx.get<unknown>(claimDoc),
     ]);
     requireWritableProduction(production, address);
+    if (by !== null) await authorize!(tx);
     let state: StudioReviewMediaState;
     let start = false;
     if (existingRecord === null) {
@@ -192,16 +208,21 @@ export async function requestStudioReviewMedia(rt: StudioReviewRuntime, address:
         state = { schemaVersion: 1, state: "queued", attempt: 0, runner: null, leaseUntil: null, updatedAt: new Date(at).toISOString(), outputs: null, failure: null };
         tx.set(stateDoc, state);
         start = true;
-      } else if ((state.state === "queued" && Date.parse(state.updatedAt) + RESTART_MS < at) ||
-        (state.state === "running" && (state.leaseUntil === null || !(Date.parse(state.leaseUntil) > at)))) {
+      } else if (state.state === "queued" && Date.parse(state.updatedAt) + RESTART_MS < at) {
+        state = { ...state, updatedAt: new Date(at).toISOString() };
+        tx.set(stateDoc, state);
+        start = true;
+      } else if (state.state === "running" && (state.leaseUntil === null || !(Date.parse(state.leaseUntil) > at))) {
         start = true;
       }
     }
     if (existingIndex === null || typeof existingIndex !== "object" || !("schemaVersion" in existingIndex) || existingIndex.schemaVersion !== 1 || !("id" in existingIndex) || existingIndex.id !== id) tx.set(index, { schemaVersion: 1, id });
     return { state, start, generation: start ? claimGeneration(existingClaim) : null };
   });
+  const stored = await rt.media.store.put(ownerOf(address, checked.value.stageId, id), content, "application/json");
+  if (stored.digest !== digest || stored.bytes !== content.byteLength || stored.mediaType !== "application/json") throw new StateConflict("review source storage mismatch");
+  let started = false;
   if (result.start) {
-    let started = false;
     try { started = await rt.media.jobs.start({ ...address, id }); } catch { /* A later request restarts a queued record. */ }
     if (!started && rt.media.tool === null) {
       const state = await rt.db.transaction(async (tx) => {
@@ -216,10 +237,10 @@ export async function requestStudioReviewMedia(rt: StudioReviewRuntime, address:
         tx.set(stateDoc, failed);
         return failed;
       });
-      return { id, state };
+      return { id, state, started };
     }
   }
-  return { id, state: result.state };
+  return { id, state: result.state, started };
 }
 
 export async function studioReviewMediaFor(db: StateDatabase, address: StudioAddress, stageId: StageId, version: number): Promise<StudioReviewMediaRead | null> {
@@ -235,13 +256,17 @@ export async function studioReviewMediaFor(db: StateDatabase, address: StudioAdd
 }
 
 type Claim = { readonly runner: string; readonly attempt: number; readonly generation: number };
-async function updateClaim(rt: StudioReviewRuntime, address: StudioAddress, id: string, claim: Claim, change: "renew" | { readonly outputs: ReviewMediaOutputs } | { readonly failure: ReviewMediaFailure }): Promise<{ readonly held: boolean; readonly state: StudioReviewMediaState }> {
+async function readClaim(tx: StateTransaction, rt: StudioReviewJobRuntime, address: StudioAddress, id: string, claim: Claim): Promise<{ readonly state: StudioReviewMediaState; readonly now: number; readonly held: boolean }> {
+  const [rawState, rawGeneration] = await Promise.all([tx.get<unknown>(statePath(address, id)), tx.get<unknown>(claimPath(address, id))]);
+  const state = checkedState(rawState), now = clock(rt);
+  const held = state.state === "running" && state.runner === claim.runner && state.attempt === claim.attempt &&
+    state.leaseUntil !== null && Date.parse(state.leaseUntil) > now && claimGeneration(rawGeneration) === claim.generation;
+  return { state, now, held };
+}
+async function updateClaim(rt: StudioReviewJobRuntime, address: StudioAddress, id: string, claim: Claim, change: "renew" | { readonly outputs: ReviewMediaOutputs } | { readonly failure: ReviewMediaFailure }): Promise<{ readonly held: boolean; readonly state: StudioReviewMediaState }> {
   return rt.db.transaction(async (tx) => {
     const path = statePath(address, id);
-    const [rawState, rawGeneration] = await Promise.all([tx.get<unknown>(path), tx.get<unknown>(claimPath(address, id))]);
-    const state = checkedState(rawState), now = clock(rt);
-    const held = state.state === "running" && state.runner === claim.runner && state.attempt === claim.attempt &&
-      state.leaseUntil !== null && Date.parse(state.leaseUntil) > now && claimGeneration(rawGeneration) === claim.generation;
+    const { state, now, held } = await readClaim(tx, rt, address, id, claim);
     if (!held) return { held: false, state };
     const updated: StudioReviewMediaState = change === "renew"
       ? { ...state, leaseUntil: new Date(now + LEASE_MS).toISOString(), updatedAt: new Date(now).toISOString() }
@@ -268,7 +293,7 @@ function joinsOf(source: StudioReviewSource): Join[] {
   return joins.sort((a, b) => a.at - b.at);
 }
 
-async function deriveWithHeartbeat(rt: StudioReviewRuntime, address: StudioAddress, id: string, claim: Claim, input: Parameters<StudioReviewMediaTool["derive"]>[0]): Promise<ReviewMediaOutcome> {
+async function deriveWithHeartbeat(rt: StudioReviewJobRuntime, address: StudioAddress, id: string, claim: Claim, input: Parameters<StudioReviewMediaTool["derive"]>[0]): Promise<ReviewMediaOutcome> {
   if (rt.media.tool === null) throw new MediaFailure("worker_unavailable", "Media tool unavailable");
   let held = true;
   let renewal: Promise<void> = Promise.resolve();
@@ -291,16 +316,17 @@ async function verifyFile(store: StudioMediaStore, address: StudioAddress, file:
   if (stored === null || stored.bytes !== file.bytes || stored.mediaType !== mediaType) throw new MediaFailure("source_unreadable", "Review output was not stored");
 }
 
-export async function runStudioReviewMedia(rt: StudioReviewRuntime, address: StudioAddress, id: string, options: { readonly runner: string }): Promise<StudioReviewMediaState> {
+export async function runStudioReviewMedia(rt: StudioReviewJobRuntime, address: StudioAddress, id: string, options: StudioReviewJobOptions): Promise<StudioReviewMediaState> {
   if (!options.runner || [...options.runner].length > 500) throw new StudioReviewMediaRefused("invalid_source", "Invalid review runner");
   const claimed = await rt.db.transaction(async (tx) => {
     const [rawRecord, rawState] = await Promise.all([tx.get<unknown>(recordPath(address, id)), tx.get<unknown>(statePath(address, id))]);
     const record = checkedRecord(rawRecord, address, id), state = checkedState(rawState), now = clock(rt);
-    if (state.state === "finished" || state.state === "failed" || (state.state === "running" && state.leaseUntil !== null && Date.parse(state.leaseUntil) > now)) return { record, state, claim: null };
+    if (state.state === "finished" || state.state === "failed") return { record, state, claim: null, disposition: "settled" as const };
+    if (state.state === "running" && state.leaseUntil !== null && Date.parse(state.leaseUntil) > now) return { record, state, claim: null, disposition: "busy" as const };
     if (state.attempt >= 3) {
       const failed: StudioReviewMediaState = { ...state, state: "failed", leaseUntil: null, updatedAt: new Date(now).toISOString(), outputs: null, failure: { code: "worker_unavailable", detail: "Review media attempts were exhausted" } };
       tx.set(statePath(address, id), failed);
-      return { record, state: failed, claim: null };
+      return { record, state: failed, claim: null, disposition: "exhausted" as const };
     }
     const generation = claimGeneration(await tx.get<unknown>(claimPath(address, id)));
     if (generation === Number.MAX_SAFE_INTEGER) throw new StateConflict("review claim generation exhausted");
@@ -308,10 +334,18 @@ export async function runStudioReviewMedia(rt: StudioReviewRuntime, address: Stu
     const running: StudioReviewMediaState = { ...state, state: "running", attempt: claim.attempt, runner: claim.runner, leaseUntil: new Date(now + LEASE_MS).toISOString(), updatedAt: new Date(now).toISOString(), outputs: null, failure: null };
     tx.set(claimPath(address, id), { schemaVersion: 1, generation: claim.generation });
     tx.set(statePath(address, id), running);
-    return { record, state: running, claim };
+    return { record, state: running, claim, disposition: "claimed" as const };
   });
+  options.onDisposition?.(claimed.disposition);
   if (claimed.claim === null) return claimed.state;
   const claim = claimed.claim, owner = ownerOf(address, claimed.record.stageId, id);
+  const guard = async (tx: StateTransaction): Promise<void> => {
+    if (!(await readClaim(tx, rt, address, id, claim)).held) throw new StateConflict("review media lease lost");
+  };
+  const lost = (state: StudioReviewMediaState): StudioReviewMediaState => {
+    options.onDisposition?.("lost");
+    return state;
+  };
   try {
     const source = await readSource(rt.media.store, address, claimed.record);
     const joins = joinsOf(source);
@@ -332,7 +366,7 @@ export async function runStudioReviewMedia(rt: StudioReviewRuntime, address: Stu
       const media = await rt.media.store.stat(address, program.digest);
       if (media === null) throw new MediaFailure("source_missing", "Program media is missing");
       if (media.mediaType !== program.mediaType) throw new MediaFailure("invalid_source", "Program media type does not match its source");
-      const outcome = await deriveWithHeartbeat(rt, address, id, claim, { owner, program: media, rate: source.rate, windows: program === active ? requestedWindows : [] });
+      const outcome = await deriveWithHeartbeat(rt, address, id, claim, { owner, program: media, rate: source.rate, windows: program === active ? requestedWindows : [], guard });
       if (outcome.sourceDigest !== program.digest || outcome.copy.frames !== outcome.probe.frames || !Number.isFinite(outcome.probe.durationSeconds) || outcome.probe.durationSeconds <= 0 ||
         (source.rate !== null && source.rate !== outcome.probe.rate) || (source.frames !== null && source.frames !== outcome.probe.frames) ||
         (first !== null && (outcome.probe.rate !== first.probe.rate || outcome.probe.frames !== first.probe.frames || outcome.tool.version !== first.tool.version))) {
@@ -353,7 +387,7 @@ export async function runStudioReviewMedia(rt: StudioReviewRuntime, address: Stu
       }
       proxies.push({ key: program.key, ...outcome.copy, width: outcome.probe.width, height: outcome.probe.height, audio: outcome.probe.audio });
       const renewed = await updateClaim(rt, address, id, claim, "renew");
-      if (!renewed.held) return renewed.state;
+      if (!renewed.held) return lost(renewed.state);
     }
     if (first === null) throw new MediaFailure("invalid_source", "Review source has no program");
     for (const proxy of proxies) await verifyFile(rt.media.store, address, proxy, proxy.mediaType);
@@ -370,14 +404,16 @@ export async function runStudioReviewMedia(rt: StudioReviewRuntime, address: Stu
     // The serializer only inspects the OTIO discriminator; review metadata differs from assembly metadata.
     const encoded = Buffer.from(serializeOtio(timeline as unknown as OtioTimeline), "utf8");
     const beforeTimeline = await updateClaim(rt, address, id, claim, "renew");
-    if (!beforeTimeline.held) return beforeTimeline.state;
-    const timelineFile = await rt.media.store.put(owner, encoded, "application/json");
+    if (!beforeTimeline.held) return lost(beforeTimeline.state);
+    const timelineFile = await rt.media.store.put(owner, encoded, "application/json", guard);
     const outputs = { rate: first.probe.rate, frames: first.probe.frames, timeline: { digest: timelineFile.digest, bytes: timelineFile.bytes }, proxies, windows, tool: first.tool, preview: first.preview, strip: first.strip };
     const checked = reviewMediaOutputsSchema.safeParse(outputs);
     if (!checked.success) throw new MediaFailure("source_unreadable", "Review output facts are invalid");
-    return (await updateClaim(rt, address, id, claim, { outputs: checked.data })).state;
+    const finished = await updateClaim(rt, address, id, claim, { outputs: checked.data });
+    return finished.held ? finished.state : lost(finished.state);
   } catch (error) {
-    return (await updateClaim(rt, address, id, claim, { failure: failureOf(error) })).state;
+    const failed = await updateClaim(rt, address, id, claim, { failure: failureOf(error) });
+    return failed.held ? failed.state : lost(failed.state);
   }
 }
 
