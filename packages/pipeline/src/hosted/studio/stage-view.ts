@@ -13,6 +13,7 @@ import { hostedActionPath, type Action, type StateDatabase } from "../production
 import { canonicalStateJson, StateValueIntegrityError } from "../state-values.ts";
 import type { WorkflowBinding, WorkflowEvidence } from "../workflow-graph.ts";
 import { readStudioArtifact, type StudioArtifactRead } from "./artifact-store.ts";
+import { CHECK_WORDS, measurementReason } from "./check-words.ts";
 import { studioArtifactPointerPath, studioArtifactRevisionPath, studioDigest, studioSubjectKey, type StudioArtifactSnapshot, type StudioCheckRead, type StudioPerson, type StudioRuntime, type StudioSubject } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { unitViewOf, type StudioProductionView } from "./controller.ts";
@@ -897,27 +898,6 @@ function sameBinding(a: WorkflowBinding, b: WorkflowBinding): boolean {
 
 const NEVER_READ = "This read is advice and never decides. A person is the check here.";
 
-// These are presentation words for checks not registered until their lane's instrument ships.
-const CHECK_WORDS: Readonly<Record<string, { readonly name: string; readonly labels: Readonly<Record<string, string>> }>> = {
-  "still-decode-dimensions": { name: "Checked with ffprobe", labels: { decodes: "Opens", size: "Size", shape: "Shape", blank: "Not blank" } },
-  "still-forbidden-text": { name: "Read with Tesseract, then a vision model", labels: { text: "Text in the picture" } },
-  "container-facts-ffprobe": { name: "Checked with ffprobe on the take", labels: { frames: "Length", rate: "Frame rate", size: "Size", sound: "Sound" } },
-  "shot-inspection": { name: "Measured with ffmpeg", labels: { motion: "Movement", continuity: "No jumps", camera: "Steady camera", text: "Text in the picture", state: "What happens", eyes: "Eyes", orbit: "Circling", dissolve: "No melting" } },
-  "audio-duration-transcript-continuity": { name: "Measured with ffmpeg and speech recognition", labels: { duration: "Length", words: "Heard back", continuity: "No clicks or cuts" } },
-  "narration-overlap": { name: "Checked against the cue sheet", labels: { overlap: "Talk-over", truncation: "Cut off", crowding: "Room to breathe", order: "Order" } },
-  "audio-cohesion-rendered-mix": { name: "The studio's audio check, with speech recognition", labels: { talk_over: "Talk-over", lines: "Lines heard back", bed: "Bed check", seams: "Joins", ending: "Ending" } },
-  "loudness-measured": { name: "Measured with ffmpeg ebur128", labels: { integrated: "How loud it plays", true_peak: "Loudest peak" } },
-  "animatic-render-otio": { name: "Checked with ffprobe and the timeline file", labels: { frames: "Frame timing", bundle: "Timeline file" } },
-  "animatic-currency": { name: "Checked against the plan", labels: { current: "Made from the current plan" } },
-  "edit-validity-buildtimeline": { name: "Built from the edit", labels: { builds: "Builds", handles: "Footage to spare", placed: "Every shot accepted" } },
-  "conformance-to-locked-edit": { name: "Compared with the locked edit", labels: { order: "Order", timing: "Timing" } },
-  "archive-matches-request": { name: "Checked with SHA-256 over each file", labels: { files: "Every file", request: "As asked" } },
-  "caption-timing-vs-narration-cues": { name: "Checked against the narration cues", labels: { timing: "Captions on cue" } },
-  "technique-starts-on-still": { name: "Frame match", labels: { start: "Starts on its still" } },
-  "package-inspection": { name: "Checked the package", labels: { manifest: "Manifest", files: "Every file", sizes: "Sizes", spec: "As specified" } },
-  "claim-integrity": { name: "Checked for banned claims", labels: { claims: "Banned claims" } },
-  "text-integrity-titled-windows": { name: "Read with Tesseract, then a vision model", labels: { text: "Titles read cleanly" } },
-};
 
 function measurementOf(value: unknown): { command: string; input: readonly string[]; sha256: string; values: Readonly<Record<string, string | number>>; ran: string; tool: string; toolVersion: string; read: StudioCheckRead | null } | null {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
@@ -941,21 +921,6 @@ function measurementOf(value: unknown): { command: string; input: readonly strin
     values: item.values as Record<string, string | number>, ran: item.ran, tool: item.tool, toolVersion: item.toolVersion, read };
 }
 
-function measurementReason(reason: string, values: Readonly<Record<string, string | number>>): string | null {
-  const words: Readonly<Record<string, string>> = {
-    does_not_decode: "It does not open.", wrong_shape: "Its shape does not match the plan.", blank: "It is blank.",
-    text_present: "There is text where the shot allows none.", abrupt_end: "The sound stops abruptly.",
-    overlap: "Two lines overlap.", digest_mismatch: "A file does not match its recorded digest.",
-    handle_deficit: "A clip needs more footage than its take has.", off_cue: "A caption is off its line.",
-  };
-  if (words[reason] !== undefined) return words[reason];
-  if (reason === "wrong_size" && values.w !== undefined && values.h !== undefined && values.W !== undefined && values.H !== undefined) return `It is ${values.w} by ${values.h}; the plan asks for ${values.W} by ${values.H}.`;
-  if (reason === "wrong_rate" && values.f !== undefined && values.F !== undefined) return `It runs at ${values.f} frames a second; the plan asks for ${values.F}.`;
-  if (reason === "too_few_frames" && values.n !== undefined && values.N !== undefined) return `It has ${values.n} frames; the shot needs ${values.N}.`;
-  if (reason === "words_missing" && values.words !== undefined) return `Speech recognition did not hear: ${values.words}.`;
-  if ((reason === "too_loud" || reason === "too_quiet") && values.x !== undefined && values.t !== undefined) return `It plays at ${values.x} LUFS; the target is ${values.t}.`;
-  return null;
-}
 
 async function confirmedSets(db: StateDatabase, person: StudioPerson, node: StudioEvidenceNode, reads: StudioReads,
   formatter: Intl.DateTimeFormat): Promise<StudioStageConfirmation[]> {

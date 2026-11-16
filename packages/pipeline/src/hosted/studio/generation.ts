@@ -26,8 +26,8 @@ import { loadStudioBindingState } from "./controller.ts";
 import { loadProviderCatalog, type ProviderCatalog } from "../provider-catalog.ts";
 import { hostedActionId } from "../controller.ts";
 import { currentHostedOperationId, emptyActionOperationIndex, hostedActionOperationIndexPath, hostedOperationPath, nextStudioAdmissionOrdinal, operationInputDigest, operationTransportDigest, OperationRepository, type DispatchPermit, type OperationAuthority, type OperationTransport, type ProviderOperation } from "../operation-state.ts";
-import { readStudioArtifact, writeStudioArtifact, type StudioGenerator } from "./artifact-store.ts";
-import { createStudioOperationAuthority, StudioAdmissionHeld, StudioCatalogChanged, studioGenerationRequest, studioStepInputs, type PreparedStudioAdmission, type StudioAdmissionContext } from "./admission.ts";
+import { readStudioArtifact, studioArtifactFence, writeStudioArtifact, type StudioGenerator } from "./artifact-store.ts";
+import { approvedStartFrame, createStudioOperationAuthority, StudioAdmissionHeld, StudioCatalogChanged, studioGenerationRequest, studioStepInputs, type PreparedStudioAdmission, type StudioAdmissionContext } from "./admission.ts";
 import { studioShotAttempts } from "./attempts.ts";
 import {
  assertActive,
@@ -49,6 +49,9 @@ import {
  INTENT_UNIT,
  shotUnit,
  studioDigest,
+ studioArtifactPointerPath,
+ studioGenerationInputDigest,
+ studioReviewHeadPath,
  type StudioAttempt,
  type StudioBindingState,
  type StudioControllerHead,
@@ -70,6 +73,10 @@ import { markStudioOpenWork } from "./work-index.ts";
 export interface StudioGenerationTarget {
  readonly shotId: string;
  readonly artifact: "shot-still" | "take";
+ readonly steering?: readonly string[];
+ readonly technique?: string;
+ /** Bridge requests remain held until the transitions lane installs its continuity gate and transport. */
+ readonly endFrame?: ArtifactRef;
 }
 
 export interface StudioGenerationEnqueueOptions {
@@ -185,6 +192,14 @@ function gatePassed(evaluation: StudioEvaluation, unitId: string, gate: string):
  return false;
 }
 
+function gateFailed(evaluation: StudioEvaluation, unitId: string, gate: string): boolean {
+ for (const station of evaluation.graph.stations) {
+  const unit = station.units.find((item) => item.id === unitId);
+  if (unit !== undefined) return unit.gates.find((item) => item.id === gate)?.status === "failed";
+ }
+ return false;
+}
+
 function runHasUnit(run: StudioRunValue, unitId: string): boolean {
  return run.run.stations.some((station) => station.units.some((unit) => unit.id === unitId));
 }
@@ -257,18 +272,34 @@ export async function enqueueStudioGeneration(db: StateDatabase, address: Studio
  if (unknown !== null) refuse(`submission_unknown: ${unit.id} holds operation ${unknown}, whose submission is unknown`, ["submission_unknown", unknown]);
  const shot = planShotOf(state, target.shotId);
  const kind: "still" | "take" = target.artifact === "take" ? "take" : "still";
+ if (target.endFrame !== undefined) refuse("a bridge take is unavailable until its continuity check is armed", ["unarmed"]);
+ const steering = target.steering ?? [];
+ if (!Array.isArray(steering) || steering.some((line) => typeof line !== "string" || line.trim().length === 0)) refuse("invalid generation steering", []);
+ if (target.technique !== undefined && (typeof target.technique !== "string" || target.technique.trim().length === 0)) refuse("invalid generation technique", []);
+ const technique = target.technique ?? null;
  const generated = shot.stillSource === "generated";
  if (kind === "still" && gatePassed(evaluation, unit.id, "still")) refuse(`the still gate of ${unit.id} has passed`, [unit.id]);
 
  const attempts = studioShotAttempts({ state, run, review, policy: state.policy, shotId: target.shotId });
  const counted = kind === "still" ? attempts.still : attempts.take;
  if (counted.inputDigest === null) refuse(`the ${target.artifact} input digest is unavailable`, counted.reasons);
- const inputDigest = counted.inputDigest;
+ const contextDigest = counted.inputDigest;
+ const inputDigest = studioGenerationInputDigest(contextDigest, steering, technique);
+ let startFrame: ArtifactRef | null = null;
+ if (kind === "take") {
+  const approved = approvedStartFrame(state, target.shotId);
+  if ("unavailable" in approved) refuse(`a take of ${target.shotId} needs its approved still`, [approved.unavailable]);
+  const still = state.artifacts.get(approved.artifactId);
+  if (still === undefined || still.type !== "shot-still" || still.digest !== approved.digest) refuse(`a take of ${target.shotId} needs its approved still`, ["the approved still is not current"]);
+  startFrame = { artifactId: still.artifactId, revision: still.revision, digest: still.digest };
+ }
  if (generated) {
   if (attempts.escalation.required && attempts.escalation.stage === kind) refuse(`an escalation is required before the ${target.artifact} of ${target.shotId}`, []);
   if (counted.exhausted) refuse(`the ${target.artifact} attempt budget is used`, [`${counted.used} of ${counted.budget} used`]);
   const candidate = studioCandidate(state, kind === "still" ? "shot-still" : "take", target.shotId);
-  const due = !candidate.ok || !candidate.current || (kind === "still" && stillRejected(review, target.shotId, stillJudgedDigest(state, target.shotId)));
+  const due = !candidate.ok || !candidate.current
+   || (kind === "still" && stillRejected(review, target.shotId, stillJudgedDigest(state, target.shotId)))
+   || (kind === "take" && (gateFailed(evaluation, unit.id, "technical") || steering.length > 0));
   if (!due) refuse(`no new ${target.artifact} attempt is due for ${target.shotId}`, [unit.id]);
  }
 
@@ -287,6 +318,10 @@ export async function enqueueStudioGeneration(db: StateDatabase, address: Studio
   logicalStepId,
   expectedOrdinal,
   inputDigest,
+  ...(inputDigest === contextDigest ? {} : { contextDigest }),
+  startFrame,
+  steering: [...steering],
+  technique,
   planRevision: head.planRevision,
   planDigest: head.planDigest,
  };
@@ -300,7 +335,16 @@ export async function enqueueStudioGeneration(db: StateDatabase, address: Studio
   nextStatus: "active",
   nextState: production.state,
   action: { id: actionId, kind: STUDIO_GENERATE_ACTION_KIND, paid: false, payload: asJson(payload) },
-  guard: (tx) => markStudioOpenWork(tx, address, clock()),
+  guard: async (tx) => {
+   if (startFrame !== null) {
+    const current = await tx.get<{ artifactId: string; type: string; revision: number; digest: string }>(studioArtifactPointerPath(accountId, productionId, startFrame.artifactId));
+    const reviewHead = await tx.get<{ sequence: number }>(studioReviewHeadPath(accountId, productionId));
+    if (current === null || current.artifactId !== startFrame.artifactId || current.type !== "shot-still" || current.revision !== startFrame.revision || current.digest !== startFrame.digest || (reviewHead?.sequence ?? null) !== (review.head?.sequence ?? null)) {
+     throw new StateConflict("the approved still moved before the take was queued");
+    }
+   }
+   await markStudioOpenWork(tx, address, clock());
+  },
  });
  return { actionId, payload, production: enqueued.production };
 }
@@ -369,7 +413,7 @@ async function writeRevision(
  db: StateDatabase,
  address: StudioAddress,
  runtime: StudioGenerationRuntime,
- input: { readonly artifactId: string; readonly type: "shot-still" | "take"; readonly origin: ChangeOrigin; readonly digest: string; readonly summary: string; readonly inputDigest: string; readonly operationId?: string; readonly generator?: StudioGenerator; readonly inputs?: readonly ArtifactRef[] },
+ input: { readonly artifactId: string; readonly type: "shot-still" | "take"; readonly origin: ChangeOrigin; readonly digest: string; readonly summary: string; readonly inputDigest: string; readonly operationId?: string; readonly generator?: StudioGenerator; readonly inputs?: readonly ArtifactRef[]; readonly guard?: (tx: StateTransaction) => Promise<void> },
 ) {
  const clock = runtime.clock ?? Date.now;
  const existing = await readStudioArtifact(db, { accountId: address.accountId, productionId: address.productionId, artifactId: input.artifactId });
@@ -378,8 +422,16 @@ async function writeRevision(
   if (existing.pointer.digest === input.digest && existing.revision.inputDigest === input.inputDigest && sameOperation) return existing.revision;
   refuse(`${input.artifactId} is already published under another input or operation`, [input.artifactId]);
  }
+ const guarded: StateDatabase = input.guard === undefined ? db : {
+  get: (path) => db.get(path),
+  listActions: (accountKey, productionId) => db.listActions(accountKey, productionId),
+  transaction: (body) => db.transaction(async (tx) => {
+   await input.guard!(tx);
+   return body(tx);
+  }),
+ };
  return writeStudioArtifact(
-  db,
+  guarded,
   {
    accountId: address.accountId,
    productionId: address.productionId,
@@ -435,7 +487,7 @@ async function finish(
 }
 
 function attemptOf(payload: StudioGenerateActionPayload, fields: Pick<StudioAttempt, "mode" | "operationId" | "artifactId" | "outcome">, at: number): StudioAttempt {
- return { unitId: payload.unitId, kind: payload.artifact === "take" ? "take" : "still", n: payload.attempt, inputDigest: payload.inputDigest, at: iso(at), ...fields };
+ return { unitId: payload.unitId, kind: payload.artifact === "take" ? "take" : "still", n: payload.attempt, inputDigest: payload.contextDigest ?? payload.inputDigest, at: iso(at), ...fields };
 }
 
 function messageOf(error: unknown): string {
@@ -603,7 +655,8 @@ async function dispatchAdmitted(db: StateDatabase, address: StudioAddress, claim
   origin: "generation",
   digest: stored.digest,
   summary: `${artifactId} generated by ${operation.provider}/${operation.model}`,
-  inputDigest: payload.inputDigest,
+  inputDigest: payload.contextDigest ?? payload.inputDigest,
+  ...(payload.startFrame == null ? {} : { inputs: [payload.startFrame] }),
   operationId: operation.id,
   generator: {
    provider: operation.provider,
@@ -763,7 +816,8 @@ async function pollResult(db: StateDatabase, address: StudioAddress, claim: Stud
   origin: "generation",
   digest: stored.digest,
   summary: `${artifactId} generated by ${operation.provider}/${operation.model}`,
-  inputDigest: payload.inputDigest,
+  inputDigest: payload.contextDigest ?? payload.inputDigest,
+  ...(payload.startFrame == null ? {} : { inputs: [payload.startFrame] }),
   operationId: operation.id,
   generator: { provider: operation.provider, model: operation.model, ...generatorDigests(rebuilt.request, operation) },
  });
@@ -820,18 +874,56 @@ async function resumeOperation(db: StateDatabase, address: StudioAddress, claim:
  */
 async function executeTransform(db: StateDatabase, address: StudioAddress, claim: StudioGenerationClaim, runtime: StudioGenerationRuntime, context: StudioGenerationContext, payload: StudioGenerateActionPayload): Promise<StudioGenerationFinished> {
  const clock = runtime.clock ?? Date.now;
+ let startFrame: ArtifactRef | null = null;
+ let guard: ((tx: StateTransaction) => Promise<void>) | undefined;
+ if (payload.artifact === "take") {
+  const fence = await studioArtifactFence(db, address);
+  const latest = await loadStudioGenerationContext(db, address, runtime.release);
+  if (latest.production.revision !== claim.expectedRevision || await studioArtifactFence(db, address) !== fence) {
+   throw new StateConflict("the take's inputs moved before the transform");
+  }
+  const approved = approvedStartFrame(latest.state, payload.shotId);
+  if ("unavailable" in approved) refuse(`a take of ${payload.shotId} needs its approved still`, [approved.unavailable]);
+  const still = latest.state.artifacts.get(approved.artifactId);
+  if (still === undefined || still.type !== "shot-still" || still.digest !== approved.digest || !still.artifactId.startsWith(`shot-still/${payload.shotId}/`)) {
+   refuse(`a take of ${payload.shotId} needs its approved still`, ["the approved still is not current"]);
+  }
+  startFrame = { artifactId: still.artifactId, revision: still.revision, digest: still.digest };
+  if (payload.startFrame === null || (payload.startFrame !== undefined && (payload.startFrame.artifactId !== startFrame.artifactId || payload.startFrame.revision !== startFrame.revision || payload.startFrame.digest !== startFrame.digest))) {
+   refuse(`a take of ${payload.shotId} needs its approved still`, ["the bound still is no longer approved and current"]);
+  }
+  const bound = startFrame;
+  const sequence = latest.review.head?.sequence ?? null;
+  guard = async (tx) => {
+   const production = await tx.get<Production>(productionPathOf(address));
+   const action = await tx.get<Action>(hostedActionPath(address.accountId, claim.lease.actionId));
+   const pointer = await tx.get<{ artifactId: string; type: string; revision: number; digest: string }>(studioArtifactPointerPath(address.accountId, address.productionId, bound.artifactId));
+   const reviewHead = await tx.get<{ sequence: number }>(studioReviewHeadPath(address.accountId, address.productionId));
+   const currentFence = await studioArtifactFence(tx, address);
+   if (production === null || production.revision !== claim.expectedRevision) throw new StateConflict("production revision moved since the claim");
+   assertStudioLease(action, claim.lease, address.productionId, clock(), runtime.maxClockSkewMs);
+   if (pointer === null || pointer.artifactId !== bound.artifactId || pointer.type !== "shot-still" || pointer.revision !== bound.revision || pointer.digest !== bound.digest || (reviewHead?.sequence ?? null) !== sequence || currentFence !== fence) {
+    throw new StateConflict("the approved still or take inputs moved before the transform");
+   }
+  };
+  await db.transaction(guard);
+  context = latest;
+ }
  const shot = planShotOf(context.state, payload.shotId);
  if (!context.state.plan.ok) refuse("the production plan does not compile", []);
  const plan = context.state.plan.plan;
  const artifactId = `${payload.artifact}/${payload.shotId}/${payload.attempt}`;
  const current = studioArtifactInputDigest(graphStateOf(context.state), artifactId);
- if (!current.ok || current.digest !== payload.inputDigest) refuse("the input of this transform moved after it was queued", [payload.logicalStepId]);
+ if (!current.ok || current.digest !== (payload.contextDigest ?? payload.inputDigest)) refuse("the input of this transform moved after it was queued", [payload.logicalStepId]);
  const planRef = context.state.artifacts.get(PLAN_ARTIFACT);
  if (planRef === undefined) refuse("the production has no plan revision", []);
  const existing = await readStudioArtifact(db, { accountId: address.accountId, productionId: address.productionId, artifactId });
  let published: { readonly revision: number; readonly digest: string };
  if (existing !== null) {
-  if (existing.revision.inputDigest !== payload.inputDigest) refuse(`${artifactId} is published under another input`, [payload.logicalStepId]);
+  if (existing.revision.inputDigest !== (payload.contextDigest ?? payload.inputDigest)) refuse(`${artifactId} is published under another input`, [payload.logicalStepId]);
+  if (startFrame !== null && payload.startFrame !== undefined && !existing.revision.inputs?.some((item) => item.artifactId === startFrame!.artifactId && item.revision === startFrame!.revision && item.digest === startFrame!.digest)) {
+   refuse(`${artifactId} is not bound to its approved still`, [payload.logicalStepId]);
+  }
   published = { revision: existing.pointer.revision, digest: existing.pointer.digest };
  } else {
   const rendered = await runtime.renderer.render({
@@ -841,7 +933,12 @@ async function executeTransform(db: StateDatabase, address: StudioAddress, claim
    width: plan.resolution.width,
    height: plan.resolution.height,
    frames: payload.artifact === "take" ? shot.targetFrames + 2 * shot.handleFrames : null,
+   startFrame,
   });
+  if (startFrame !== null && (rendered.usedStartFrame === undefined || rendered.usedStartFrame.artifactId !== startFrame.artifactId || rendered.usedStartFrame.revision !== startFrame.revision || rendered.usedStartFrame.digest !== startFrame.digest)) {
+   refuse("the renderer did not attest to the take's approved still", [payload.logicalStepId]);
+  }
+  if (guard !== undefined) await db.transaction(guard);
   const stored = await ownedStoreOf(db, address, runtime, payload.logicalStepId, "studio.transform").put(rendered.bytes, rendered.mediaType);
   await assertClaimHeld(db, address, claim, runtime);
   const written = await writeRevision(db, address, runtime, {
@@ -850,8 +947,9 @@ async function executeTransform(db: StateDatabase, address: StudioAddress, claim
    origin: "transform",
    digest: stored.digest,
    summary: `${artifactId} composed from the plan`,
-   inputDigest: payload.inputDigest,
-   inputs: [{ artifactId: PLAN_ARTIFACT, revision: planRef.revision, digest: planRef.digest }],
+   inputDigest: payload.contextDigest ?? payload.inputDigest,
+   inputs: [{ artifactId: PLAN_ARTIFACT, revision: planRef.revision, digest: planRef.digest }, ...(startFrame === null ? [] : [startFrame])],
+   ...(guard === undefined ? {} : { guard }),
   });
   published = { revision: written.revision, digest: stored.digest };
  }

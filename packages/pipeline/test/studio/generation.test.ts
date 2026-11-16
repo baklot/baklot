@@ -136,7 +136,7 @@ const quotes: StudioQuoteSource = {
 };
 
 const renderer: StudioStillRenderer = {
-  render: async ({ width, height }) => ({ bytes: syntheticPng(width, height, "gradient"), mediaType: "image/png" }),
+  render: async ({ width, height, startFrame }) => ({ bytes: syntheticPng(width, height, "gradient"), mediaType: "image/png", ...(startFrame === null ? {} : { usedStartFrame: startFrame }) }),
 };
 
 /** Accepts only a response that names the challenge and the known credential. */
@@ -398,12 +398,30 @@ describe("the take: admitted only under a current approval, from the approved st
 
     const request = w.transport.sent.at(-1)!;
     expect(request.operationClass).toBe("shot-video");
-    expect(request.startFrame).toEqual({ artifactId: "shot-still/SH02/1", digest: approved.digest });
+    expect(request.startFrame).toEqual({ artifactId: "shot-still/SH02/1", revision: 1, digest: approved.digest });
     const operation = await operationOf(w.db, "shot/SH02/take/1");
     expect(operation!.requestDigest).toBe(operationInputDigest(request as unknown as Json));
     expect(operation!.state).toBe("result_ready");
     const takeArtifact = await readStudioArtifact(w.db, { accountId: ACCOUNT, productionId: PRODUCTION, artifactId: "take/SH02/1" });
     expect(takeArtifact!.revision.origin).toBe("generation");
+  });
+
+  test("a stored take action without the new payload fields keeps its original request shape", async () => {
+    const w = await world();
+    const still = await enqueueStudioGeneration(w.db, ADDRESS, { shotId: "SH02", artifact: "shot-still" }, { release: w.seeded.release, clock });
+    await executeStudioGeneration(w.db, ADDRESS, await claim(w.db, still.actionId, still.production.revision), w.runtime);
+    await judgeStill(w.db, w.seeded.release, "SH02", { decision: "approve" });
+    const take = await enqueueStudioGeneration(w.db, ADDRESS, { shotId: "SH02", artifact: "take" }, { release: w.seeded.release, clock });
+    const path = hostedActionPath(ACCOUNT, take.actionId);
+    await w.db.transaction(async (tx) => {
+      const action = await tx.get<Action>(path);
+      if (action === null || typeof action.payload !== "object" || action.payload === null || Array.isArray(action.payload)) throw new Error("the take action is missing");
+      const { startFrame: _startFrame, endFrame: _endFrame, steering: _steering, technique: _technique, contextDigest: _contextDigest, ...legacy } = action.payload;
+      tx.set(path, { ...action, payload: legacy });
+    });
+    const finished = await executeStudioGeneration(w.db, ADDRESS, await claim(w.db, take.actionId, take.production.revision), w.runtime);
+    expect(finished.outcome.outcome).toBe("result");
+    expect(w.transport.sent.at(-1)?.startFrame).toEqual({ artifactId: "shot-still/SH02/1", digest: take.payload.startFrame!.digest });
   });
 });
 
@@ -701,9 +719,9 @@ describe("recovery, retries and fences: a provider answer is never lost or resen
     const lease = await claim(w.db, enqueued.actionId, enqueued.production.revision);
     const { promise: gate, resolve: open } = Promise.withResolvers<void>();
     const slowRenderer: StudioStillRenderer = {
-      render: async ({ width, height }) => {
+      render: async ({ width, height, startFrame }) => {
         await gate;
-        return { bytes: syntheticPng(width, height, "blank"), mediaType: "image/png" };
+        return { bytes: syntheticPng(width, height, "blank"), mediaType: "image/png", ...(startFrame === null ? {} : { usedStartFrame: startFrame }) };
       },
     };
     const slow = executeStudioGeneration(w.db, ADDRESS, lease, { ...w.runtime, renderer: slowRenderer });

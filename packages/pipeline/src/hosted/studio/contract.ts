@@ -274,12 +274,20 @@ export type StudioGenerateActionPayload = {
   readonly logicalStepId: string;
   readonly expectedOrdinal: number;
   readonly inputDigest: string;
+  /** The graph context retained for attempt accounting and artifact currency when request steering changes. */
+  readonly contextDigest?: string;
+  /** New takes bind the exact approved still; older stored actions have no such field. */
+  readonly startFrame?: ArtifactRef | null;
+  /** Reserved for a bridge request, which its owning lane gates before admission. */
+  readonly endFrame?: ArtifactRef | null;
+  readonly steering?: readonly string[];
+  readonly technique?: string | null;
   readonly planRevision: number;
   readonly planDigest: string;
 };
 
 /** The approved still a take starts from. */
-export type StudioStartFrame = { readonly artifactId: string; readonly digest: string };
+export type StudioStartFrame = { readonly artifactId: string; readonly digest: string; readonly revision?: number };
 
 /** The typed studio generation request. The transport prepares the exact wire request from it. */
 export type StudioGenerationRequest = {
@@ -298,6 +306,7 @@ export type StudioGenerationRequest = {
   readonly durationSeconds: number | null;
   readonly audioMode: AudioMode | null;
   readonly startFrame: StudioStartFrame | null;
+  readonly endFrame?: StudioStartFrame;
   readonly seed: null;
 };
 
@@ -464,7 +473,9 @@ export interface StudioStillRenderer {
     readonly width: number;
     readonly height: number;
     readonly frames: number | null;
-  }): Promise<{ readonly bytes: Uint8Array; readonly mediaType: string }>;
+    /** A take's current approved still; null while making a still. */
+    readonly startFrame: ArtifactRef | null;
+  }): Promise<{ readonly bytes: Uint8Array; readonly mediaType: string; readonly usedStartFrame?: ArtifactRef }>;
 }
 
 /** Verifies a person's passkey response to a review challenge and names the credential it used. The process injects it. */
@@ -517,6 +528,13 @@ export const SHOT_CONTRACT_INHERITS: Readonly<Partial<Record<ArtifactType, reado
  */
 export function studioDigest(value: unknown): string {
   return `sha256:${createHash("sha256").update(canonicalStateJson(value), "utf8").digest("hex")}`;
+}
+
+/** Preserve the graph context while distinguishing requests that carry different changes. */
+export function studioGenerationInputDigest(contextDigest: string, steering: readonly string[], technique: string | null, endFrame: StudioStartFrame | null = null): string {
+  return steering.length === 0 && technique === null && endFrame === null
+    ? contextDigest
+    : studioDigest({ contextDigest, steering, technique, endFrame });
 }
 
 const pad20 = (value: number): string => String(value).padStart(20, "0");
