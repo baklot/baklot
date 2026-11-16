@@ -1,11 +1,20 @@
 import type { StudioStageCost, StudioStageView } from "../api.ts";
 import { type Child, h, replaceChildren } from "../dom.ts";
+import { STUDIO_CLIENT_PATHS } from "../paths.ts";
 import { stagePath } from "./head.ts";
 
 export const DETAILS_TABS = ["Evidence", "Versions", "Depends on", "Cost", "Files"] as const;
 export type DetailsTab = (typeof DETAILS_TABS)[number];
 
 const tabId = (tab: DetailsTab): string => `details-tab-${tab.toLowerCase().replace(/\s+/g, "-")}`;
+
+/** The proposal screen's route in `paths.ts`. Typed against that list, so a changed route fails the type check here. */
+const PROPOSAL_ROUTE: (typeof STUDIO_CLIENT_PATHS)[number] = "/studio/:productionId/pages/proposals/:proposalId";
+
+/** The client address of a proposal: the proposal screen's route with its two segments filled. */
+function proposalPath(productionId: string, proposalId: string): string {
+  return PROPOSAL_ROUTE.replace(":productionId", encodeURIComponent(productionId)).replace(":proposalId", encodeURIComponent(proposalId));
+}
 
 /** A record: each label with its fact. A pair with no fact is left out. */
 function record(pairs: readonly (readonly [string, Child])[]): HTMLElement {
@@ -41,6 +50,9 @@ function body(view: StudioStageView, tab: DetailsTab): Child {
           record([
             ["Result", tool.value],
             ["Tool", tool.tool],
+            ["Instrument", h("code", null, tool.detail.record.instrument)],
+            ["Check", tool.detail.record.check === null ? null : h("code", null, tool.detail.record.check)],
+            ["Plan revision", tool.detail.record.planRevision === null ? null : String(tool.detail.record.planRevision)],
             ["Command", tool.detail.command === null ? null : h("code", null, tool.detail.command)],
             ["Input", tool.detail.input.length === 0 ? null : tool.detail.input.join(", ")],
             ["sha256", h("code", null, tool.detail.sha256)],
@@ -73,7 +85,21 @@ function body(view: StudioStageView, tab: DetailsTab): Child {
     case "Versions":
       return view.versions.length === 0
         ? h("p", null, "Nothing has been made at this stage yet.")
-        : h("ol", { class: "version-list" }, view.versions.map((version) => h("li", null, h("p", null, h("strong", null, `Version ${version.version}`), `, ${version.when}`), h("p", null, version.summary), h("p", { class: "meta" }, `Made by ${version.by}`))));
+        : h("ol", { class: "version-list" }, view.versions.map((version) =>
+          h(
+            "li",
+            null,
+            h("p", null, h("strong", null, `Version ${version.version}`), `, ${version.when}`),
+            h("p", null, version.summary),
+            h("p", { class: "meta" }, `Made by ${version.by}`),
+            h(
+              "p",
+              { class: "meta" },
+              "Origin ",
+              h("code", null, version.origin),
+              version.proposalId === null ? null : [" · ", h("a", { href: proposalPath(view.productionId, version.proposalId) }, "Proposal ", h("code", null, version.proposalId))],
+            ),
+          )));
     case "Depends on":
       return [
         h("h3", { class: "details-sub" }, "Made from"),

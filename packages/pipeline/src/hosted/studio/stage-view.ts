@@ -169,6 +169,7 @@ export interface StudioStageMeasurement {
   readonly detail: {
     readonly command: string | null; readonly input: readonly string[]; readonly sha256: string;
     readonly values: Readonly<Record<string, string | number>> | null; readonly ran: string | null; readonly ranWhen: string | null; readonly note: string | null;
+    readonly record: { readonly instrument: string; readonly check: string | null; readonly planRevision: number | null; readonly notRequiredFor: string | null };
   };
 }
 export interface StudioStageRead {
@@ -176,7 +177,7 @@ export interface StudioStageRead {
   readonly detail: { readonly watched: string; readonly source: string | null; readonly executor: "hosted" | "connected"; readonly model: string | null; readonly client: string | null };
   readonly waiting: { readonly state: "waiting" | "connect"; readonly text: string; readonly links: readonly StudioLineLink[] } | null;
 }
-export interface StudioStageVersion { readonly version: number; readonly date: string; readonly when: string; readonly summary: string; readonly by: string }
+export interface StudioStageVersion { readonly version: number; readonly date: string; readonly when: string; readonly summary: string; readonly by: string; readonly origin: string; readonly proposalId: string | null }
 export interface StudioStageCost { readonly provider: string; readonly model: string; readonly quoted: string; readonly reserved: string; readonly hasReservation: boolean; readonly spent: string | null; readonly provisional: boolean; readonly record: string; readonly exact: { readonly quotedMicros: number; readonly reservedMicros: number; readonly spentMicros: number | null } }
 export interface StudioStageFile { readonly name: string; readonly bytes: number; readonly sha256: string }
 
@@ -812,11 +813,25 @@ async function evidenceOf(db: StateDatabase, address: StudioAddress, projection:
       throw new StateValueIntegrityError(`gate evidence ${evidence.evidenceId} has no action outcome`);
     }
     const outcome = action.result;
-    if (evidence.authority === "instrument" && Array.isArray(outcome.checks)) {
+    if (evidence.authority === "instrument") {
       const unit = evaluation.units.find((item) => item.unit.id === evidence.unitId)!;
       const possible = STUDIO_DEPENDENCY_GRAPH.evidence.filter((node) => node.unitKind === unit.unit.kind
         && node.gate === evidence.gate && node.authority === "instrument" && matches(unit.unit.id, node.unit));
-      for (const raw of outcome.checks) {
+      const checks = outcome.checks;
+      const notRequired = outcome.notRequired;
+      if (checks !== undefined && !Array.isArray(checks)) throw new StateValueIntegrityError(`gate evidence ${evidence.evidenceId} has invalid checks`);
+      if (notRequired !== undefined && !Array.isArray(notRequired)) throw new StateValueIntegrityError(`gate evidence ${evidence.evidenceId} has invalid not-required entries`);
+      const payload = action.payload;
+      const planRevision = payload !== null && typeof payload === "object" && !Array.isArray(payload)
+        && typeof payload.planRevision === "number" && Number.isSafeInteger(payload.planRevision) && payload.planRevision > 0
+        ? payload.planRevision : null;
+      const label = (value: string) => value.replace(/[-_]/g, " ").replace(/^./, (letter) => letter.toUpperCase());
+      const ran = new Date(action.updatedAtMs).toISOString();
+      const detail = {
+        command: null, input: (stage.binding?.artifacts ?? []).map((item) => `${item.artifactId} revision ${item.revision}`),
+        sha256: evidence.binding.inputDigest, values: null, ran, ranWhen: dayMonth(ran, formatter)
+      };
+      for (const raw of checks ?? []) {
         if (raw === null || typeof raw !== "object" || Array.isArray(raw) || typeof raw.instrument !== "string"
           || typeof raw.check !== "string" || (raw.result !== "pass" && raw.result !== "fail" && raw.result !== "held")
           || !Array.isArray(raw.reasons) || raw.reasons.some((reason) => typeof reason !== "string")) {
@@ -828,20 +843,29 @@ async function evidenceOf(db: StateDatabase, address: StudioAddress, projection:
             && selector.gate === evidence.gate && selector.instrument === raw.instrument));
         if (!selected) continue;
         const instrument = STUDIO_INSTRUMENTS[raw.instrument] as { readonly name?: string; readonly labels?: Readonly<Record<string, string>> } | undefined;
-        const label = (value: string) => value.replace(/[-_]/g, " ").replace(/^./, (letter) => letter.toUpperCase());
         const code = raw.reasons.length === 0 ? null : reasonCode(raw.reasons[0] as string);
         const value = raw.result === "pass" ? "Passed." : code !== null ? STAGE_REASON_LINES[code]
           : raw.result === "fail" ? "Did not pass." : "Could not run.";
-        const ran = new Date(action.updatedAtMs).toISOString();
         tools.push({
           lead: instrument?.labels?.[raw.check] ?? label(raw.check), value,
           tool: instrument?.name ?? label(raw.instrument),
           status: raw.result === "pass" ? "passed" : raw.result === "fail" ? "failed" : "held",
           detail: {
-            command: null, input: (stage.binding?.artifacts ?? []).map((item) => `${item.artifactId} revision ${item.revision}`),
-            sha256: evidence.binding.inputDigest, values: null, ran, ranWhen: dayMonth(ran, formatter),
-            note: raw.reasons.length > 0 ? raw.reasons.join("; ") : null
+            ...detail, note: raw.reasons.length > 0 ? raw.reasons.join("; ") : null,
+            record: { instrument: raw.instrument, check: raw.check, planRevision, notRequiredFor: null },
           },
+        });
+      }
+      for (const raw of notRequired ?? []) {
+        if (raw === null || typeof raw !== "object" || Array.isArray(raw) || typeof raw.instrument !== "string" || typeof raw.form !== "string") {
+          throw new StateValueIntegrityError(`gate evidence ${evidence.evidenceId} has an invalid not-required entry`);
+        }
+        if (!possible.some((node) => node.station === stage.definition.id && node.instrument === raw.instrument)) continue;
+        const instrument = STUDIO_INSTRUMENTS[raw.instrument] as { readonly name?: string } | undefined;
+        const name = instrument?.name ?? label(raw.instrument);
+        tools.push({
+          lead: name, tool: name, status: "pending", value: "Not required for this form. Not counted as passed.",
+          detail: { ...detail, note: null, record: { instrument: raw.instrument, check: null, planRevision, notRequiredFor: raw.form } },
         });
       }
     } else if (evidence.authority === "agent") {
@@ -874,7 +898,8 @@ async function evidenceOf(db: StateDatabase, address: StudioAddress, projection:
         lead: label, value: "Waiting to run.", tool: label, status: "pending",
         detail: {
           command: null, input: (stage.binding?.artifacts ?? []).map((item) => `${item.artifactId} revision ${item.revision}`),
-          sha256: binding.inputDigest, values: null, ran: null, ranWhen: null, note: null
+          sha256: binding.inputDigest, values: null, ran: null, ranWhen: null, note: null,
+          record: { instrument: node.instrument, check: null, planRevision: null, notRequiredFor: null },
         }
       });
     }
@@ -923,7 +948,8 @@ async function versionsOf(db: StateDatabase, address: StudioAddress, person: Stu
     if (item === null) throw new StateValueIntegrityError("a stage revision is missing");
     return {
       version: item.revision.revision, date: item.revision.createdAt, when: dayMonth(item.revision.createdAt, formatter), summary: item.revision.summary,
-      by: await principalName(db, person, item.revision.author, reads.agentGrants)
+      by: await principalName(db, person, item.revision.author, reads.agentGrants),
+      origin: item.revision.origin, proposalId: item.revision.proposalId ?? null,
     };
   }));
 }

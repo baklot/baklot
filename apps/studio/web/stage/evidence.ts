@@ -11,7 +11,7 @@ function toolFinding(tool: StudioStageMeasurement): HTMLElement {
     { class: "finding" },
     h("div", { class: "finding-head" }, h("p", { class: "finding-lead" }, tool.lead), h("span", { class: "stamp", "data-status": tool.status }, TOOL_WORD[tool.status])),
     h("p", { class: "finding-value" }, tool.value),
-    h("p", { class: "finding-tool" }, tool.tool),
+    tool.tool === tool.lead ? null : h("p", { class: "finding-tool" }, tool.tool),
   );
 }
 
