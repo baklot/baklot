@@ -85,7 +85,7 @@ export const api = {
     postJson<{ noteId: string }>(`${stagePath(productionId, stageId)}/notes/${encodeURIComponent(noteId)}/withdraw`, {}, sessionToken),
   stageCall: (productionId: string, stageId: string, input: { viewDigest: string; call: "accept" | "send_back" }) =>
     postJson<{ callId: string }>(`${stagePath(productionId, stageId)}/calls`, { ...input, tz: timeZone() }, sessionToken),
-  prepareStageDecision: (productionId: string, stageId: string, input: { viewDigest: string; call: "accept" | "send_back" }) =>
+  prepareStageDecision: (productionId: string, stageId: string, input: { viewDigest: string } & ({ call: "accept" | "send_back" } | { call: "choose"; choice: string })) =>
     postJson<{ challengeId: string; webAuthnChallenge: string }>(`${stagePath(productionId, stageId)}/calls/prepare`, { ...input, tz: timeZone() }, sessionToken),
   recordStageDecision: (productionId: string, stageId: string, input: { challengeId: string; response: unknown }) =>
     postJson<{ callId: null; decisionIds: readonly string[] }>(`${stagePath(productionId, stageId)}/calls/record`, input, sessionToken),

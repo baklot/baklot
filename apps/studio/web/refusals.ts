@@ -102,6 +102,10 @@ export const NOTE_REQUIRED = "Add a note first: say what should change.";
 export function stageRefusal(error: unknown): string {
   if (error instanceof ApiError) {
     switch (error.code) {
+      case "choice_unavailable":
+        return "That choice is not open for this shot any more. Reload and choose again.";
+      case "model_not_eligible":
+        return "That model cannot make this shot on your keys.";
       case "view_changed":
       case "binding_moved":
       case "version_superseded":
