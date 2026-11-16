@@ -1,5 +1,7 @@
+import type { ModelCapability } from "./studio/common.ts";
+
 /**
- * The thirteen operation classes (studio-application phase E, DISPATCH.md section 4.3, contract A; 02 section 9.4).
+ * The operation classes (studio-application phase E, DISPATCH.md section 4.3, contract A; 02 section 9.4).
  * OPERATION_CLASSES is a hand-written mirror of contracts/operation-classes.json `classes`, pinned by
  * OPERATION_CLASSES_DATA_SHA256 and checked by the mirror test. Runtime code reads this module, never the JSON.
  */
@@ -8,7 +10,10 @@ export const OPERATION_CLASS_IDS = [
   "poc-study",
   "board-study",
   "shot-still",
+  "still-edit",
   "shot-video",
+  "shot-edit",
+  "model-3d",
   "scratch-narration",
   "final-voice",
   "temp-score",
@@ -21,11 +26,14 @@ export const OPERATION_CLASS_IDS = [
 ] as const;
 export type OperationClass = (typeof OPERATION_CLASS_IDS)[number];
 
-export const OPERATION_CLASSES_DATA_SHA256 = "0e3ce029d7f573e7f55ee7e2129b45ebae81831a41c54a36ec504aafe9bf42e6";
+export const OPERATION_CLASSES_DATA_SHA256 = "780e137f7454ac652915d506dee35b5b395cac20dfabbee2ef531a4254a4cdb2";
 
 export type ServiceCapability =
   | "image"
   | "video"
+  | "image_edit"
+  | "video_edit"
+  | "mesh"
   | "speech"
   | "music"
   | "sound_effect"
@@ -46,6 +54,9 @@ export interface OperationClassDefinition {
   readonly owningStation: OwningStation;
   readonly routedByPrice: boolean;
   readonly launchProviders: readonly string[];
+  readonly job: string;
+  readonly sharedLibrary: boolean;
+  readonly requiredCapabilities: readonly Exclude<ModelCapability, "textToVideo" | "textTo3d">[];
 }
 
 export const OPERATION_CLASSES: Readonly<Record<OperationClass, OperationClassDefinition>> = {
@@ -55,6 +66,9 @@ export const OPERATION_CLASSES: Readonly<Record<OperationClass, OperationClassDe
     owningStation: { kind: "fixed", station: "proof-of-concept" },
     routedByPrice: true,
     launchProviders: ["fal", "atlasCloud"],
+    job: "Proof-of-concept sketches",
+    sharedLibrary: false,
+    requiredCapabilities: [],
   },
   "board-study": {
     serviceCapabilities: ["image"],
@@ -62,6 +76,9 @@ export const OPERATION_CLASSES: Readonly<Record<OperationClass, OperationClassDe
     owningStation: { kind: "fixed", station: "storyboard" },
     routedByPrice: true,
     launchProviders: ["fal", "atlasCloud"],
+    job: "Storyboard sketches",
+    sharedLibrary: false,
+    requiredCapabilities: [],
   },
   "shot-still": {
     serviceCapabilities: ["image"],
@@ -69,6 +86,19 @@ export const OPERATION_CLASSES: Readonly<Record<OperationClass, OperationClassDe
     owningStation: { kind: "fixed", station: "sources" },
     routedByPrice: true,
     launchProviders: ["fal", "atlasCloud"],
+    job: "Shot stills",
+    sharedLibrary: true,
+    requiredCapabilities: [],
+  },
+  "still-edit": {
+    serviceCapabilities: ["image_edit"],
+    spendClass: "still",
+    owningStation: { kind: "requesting" },
+    routedByPrice: true,
+    launchProviders: [],
+    job: "Changing a still by a note",
+    sharedLibrary: true,
+    requiredCapabilities: ["imageEdit"],
   },
   "shot-video": {
     serviceCapabilities: ["video"],
@@ -76,6 +106,29 @@ export const OPERATION_CLASSES: Readonly<Record<OperationClass, OperationClassDe
     owningStation: { kind: "fixed", station: "takes" },
     routedByPrice: true,
     launchProviders: ["kie", "atlasCloud", "oxen"],
+    job: "Shot video from an approved still",
+    sharedLibrary: false,
+    requiredCapabilities: ["startFrame", "imageToVideo"],
+  },
+  "shot-edit": {
+    serviceCapabilities: ["video_edit"],
+    spendClass: "production",
+    owningStation: { kind: "requesting" },
+    routedByPrice: true,
+    launchProviders: [],
+    job: "Changing a shot by a note",
+    sharedLibrary: false,
+    requiredCapabilities: ["videoEdit"],
+  },
+  "model-3d": {
+    serviceCapabilities: ["mesh"],
+    spendClass: "still",
+    owningStation: { kind: "requesting" },
+    routedByPrice: true,
+    launchProviders: [],
+    job: "3D models of products and characters",
+    sharedLibrary: true,
+    requiredCapabilities: ["imageTo3d"],
   },
   "scratch-narration": {
     serviceCapabilities: ["speech"],
@@ -83,6 +136,9 @@ export const OPERATION_CLASSES: Readonly<Record<OperationClass, OperationClassDe
     owningStation: { kind: "fixed", station: "animatic" },
     routedByPrice: true,
     launchProviders: ["elevenLabs", "atlasCloud"],
+    job: "Scratch narration for the animatic",
+    sharedLibrary: true,
+    requiredCapabilities: [],
   },
   "final-voice": {
     serviceCapabilities: ["speech"],
@@ -90,6 +146,9 @@ export const OPERATION_CLASSES: Readonly<Record<OperationClass, OperationClassDe
     owningStation: { kind: "fixed", station: "voice" },
     routedByPrice: true,
     launchProviders: ["elevenLabs", "atlasCloud"],
+    job: "Final voice",
+    sharedLibrary: false,
+    requiredCapabilities: [],
   },
   "temp-score": {
     serviceCapabilities: ["music"],
@@ -97,6 +156,9 @@ export const OPERATION_CLASSES: Readonly<Record<OperationClass, OperationClassDe
     owningStation: { kind: "fixed", station: "animatic" },
     routedByPrice: true,
     launchProviders: ["kie", "atlasCloud"],
+    job: "Temporary music for the animatic",
+    sharedLibrary: true,
+    requiredCapabilities: [],
   },
   score: {
     serviceCapabilities: ["music"],
@@ -104,6 +166,9 @@ export const OPERATION_CLASSES: Readonly<Record<OperationClass, OperationClassDe
     owningStation: { kind: "fixed", station: "score" },
     routedByPrice: true,
     launchProviders: ["kie", "atlasCloud"],
+    job: "The score",
+    sharedLibrary: false,
+    requiredCapabilities: [],
   },
   "sound-effect": {
     serviceCapabilities: ["sound_effect"],
@@ -111,6 +176,9 @@ export const OPERATION_CLASSES: Readonly<Record<OperationClass, OperationClassDe
     owningStation: { kind: "fixed", station: "sound" },
     routedByPrice: true,
     launchProviders: ["elevenLabs"],
+    job: "Sound effects",
+    sharedLibrary: false,
+    requiredCapabilities: [],
   },
   "lip-sync": {
     serviceCapabilities: ["lip_sync"],
@@ -118,20 +186,29 @@ export const OPERATION_CLASSES: Readonly<Record<OperationClass, OperationClassDe
     owningStation: { kind: "fixed", station: "takes" },
     routedByPrice: true,
     launchProviders: ["kie"],
+    job: "Lip sync",
+    sharedLibrary: false,
+    requiredCapabilities: ["lipSync"],
   },
   "model-review": {
     serviceCapabilities: ["review"],
     spendClass: "analysis",
     owningStation: { kind: "requesting" },
     routedByPrice: true,
-    launchProviders: ["openai"],
+    launchProviders: ["gemini", "openai"],
+    job: "Reviewing the work",
+    sharedLibrary: true,
+    requiredCapabilities: ["structuredOutput"],
   },
   "gate-instrument": {
     serviceCapabilities: ["vision", "video_understanding", "speech_recognition"],
     spendClass: "analysis",
     owningStation: { kind: "requesting" },
     routedByPrice: false,
-    launchProviders: ["fal", "twelveLabs"],
+    launchProviders: ["gemini", "openai"],
+    job: "Checks that hold a decision",
+    sharedLibrary: false,
+    requiredCapabilities: ["structuredOutput"],
   },
   "change-interpretation": {
     serviceCapabilities: ["text"],
@@ -139,12 +216,15 @@ export const OPERATION_CLASSES: Readonly<Record<OperationClass, OperationClassDe
     owningStation: { kind: "requesting" },
     routedByPrice: true,
     launchProviders: ["gemini", "openai"],
+    job: "Reading change requests",
+    sharedLibrary: false,
+    requiredCapabilities: ["structuredOutput"],
   },
 };
 
 /**
- * The station that owns an operation. A fixed class has one station. A requesting class (model-review,
- * gate-instrument, change-interpretation) is owned by whichever station asked for it, so it requires one.
+ * The station that owns an operation. A fixed class has one station. A requesting class is owned by
+ * whichever station asked for it, so it requires one.
  */
 export function owningStation(operationClass: OperationClass, requestingStation?: string): string {
   const { owningStation: owner } = OPERATION_CLASSES[operationClass];

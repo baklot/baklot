@@ -422,13 +422,37 @@
         "seedControl",
         "deterministic",
         "textToVideo",
-        "imageToVideo"
+        "imageToVideo",
+        "imageEdit",
+        "videoEdit",
+        "imageTo3d",
+        "textTo3d",
+        "readsImages",
+        "readsVideo",
+        "readsAudio",
+        "structuredOutput"
       ],
       "x-finding": {
         "ref": "docs/plans/studio-application/09-providers-cost.md \u00a72.1",
         "status": "closed_by_schema",
         "note": "09 \u00a72.1 ends with an ellipsis; any further capability is a contract change."
       }
+    },
+    "priceUnit": {
+      "type": "string",
+      "enum": [
+        "per_second_output",
+        "per_minute_output",
+        "per_image",
+        "per_megapixel",
+        "per_request",
+        "per_output",
+        "per_model",
+        "per_1k_characters",
+        "per_million_input_tokens",
+        "per_million_output_tokens",
+        "unstated"
+      ]
     },
     "requirementCapability": {
       "allOf": [
@@ -759,7 +783,10 @@
         "poc-study",
         "board-study",
         "shot-still",
+        "still-edit",
         "shot-video",
+        "shot-edit",
+        "model-3d",
         "scratch-narration",
         "final-voice",
         "temp-score",
@@ -837,7 +864,8 @@
           "enum": [
             "provider_document",
             "provider_api",
-            "measurement"
+            "measurement",
+            "price_index"
           ]
         },
         "url": {

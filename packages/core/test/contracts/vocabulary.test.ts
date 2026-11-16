@@ -52,6 +52,7 @@ interface ClassData {
       owningStation: { kind: string; station?: string };
       routedByPrice: boolean;
       launchProviders: string[];
+      requiredCapabilities: string[];
     }
   >;
   findings: unknown[];
@@ -104,9 +105,9 @@ describe("A1 key sets equal the common enums exactly", () => {
     expect(sorted(Object.keys(data.refusals))).toEqual(sorted(commonEnum("refusalCode")));
   });
 
-  test("13 operation classes", () => {
+  test("16 operation classes", () => {
     const data = readJson(CLASSES_DATA) as ClassData;
-    expect(commonEnum("operationClass")).toHaveLength(13);
+    expect(commonEnum("operationClass")).toHaveLength(16);
     expect(sorted(Object.keys(data.classes))).toEqual(sorted(commonEnum("operationClass")));
   });
 
@@ -138,12 +139,12 @@ describe("A1 facts the spec states", () => {
     expect(need(data.classes["change-interpretation"], "change-interpretation").launchProviders).toEqual(["gemini", "openai"]);
   });
 
-  test("the requesting classes are model-review, gate-instrument and change-interpretation", () => {
+  test("editing, 3D and reading classes are owned by the requesting station", () => {
     const data = readJson(CLASSES_DATA) as ClassData;
     const requesting = Object.entries(data.classes)
       .filter(([, record]) => record.owningStation.kind === "requesting")
       .map(([name]) => name);
-    expect(sorted(requesting)).toEqual(["change-interpretation", "gate-instrument", "model-review"]);
+    expect(sorted(requesting)).toEqual(["change-interpretation", "gate-instrument", "model-3d", "model-review", "shot-edit", "still-edit"]);
   });
 
   test("the screener exclusion names the owner and the approver", () => {
@@ -207,6 +208,14 @@ describe("A1 inline mutations, each one a single rule", () => {
     const value = clone(readJson(CLASSES_DATA) as ClassData);
     need(value.classes["poc-study"], "poc-study").serviceCapabilities = ["picture"];
     expectRejected(schemaIdOf(CLASSES_SCHEMA), value, { instancePath: "/classes/poc-study/serviceCapabilities/0", keyword: "enum" });
+  });
+
+  test("classes cannot require text-only video or 3D generation", () => {
+    for (const capability of ["textToVideo", "textTo3d"]) {
+      const value = clone(readJson(CLASSES_DATA) as ClassData);
+      need(value.classes["shot-video"], "shot-video").requiredCapabilities = [capability];
+      expectRejected(schemaIdOf(CLASSES_SCHEMA), value, { instancePath: "/classes/shot-video/requiredCapabilities/0", keyword: "not" });
+    }
   });
 
   test("a fixed owning station that is not a creative station is rejected by enum", () => {
