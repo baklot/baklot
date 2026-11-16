@@ -6,6 +6,12 @@ const OBJECT = "backlot_object_v1";
 // Firestore's 1 MiB limit includes protobuf and field-name overhead. Keep a
 // conservative half-limit budget and charge each encoded node separately.
 export const FIRESTORE_SAFE_DOCUMENT_BUDGET = 524_288;
+export class FirestoreDocumentBudgetExceeded extends Error {
+ constructor(estimate: number) {
+  super(`Firestore safe document budget exceeded (${estimate} bytes; limit ${FIRESTORE_SAFE_DOCUMENT_BUDGET})`);
+  this.name = "FirestoreDocumentBudgetExceeded";
+ }
+}
 type Value = null | boolean | number | string | Value[] | { [key: string]: Value };
 
 function encode(value: unknown, inArray: boolean, ancestors: Set<object>): Value {
@@ -69,7 +75,7 @@ export function encodeFirestoreDocument(value: unknown): Record<string, Value> {
  for (const key of Object.keys(source)) result[key] = encode(source[key], false, new Set());
  const bytes = Buffer.byteLength(JSON.stringify(result), "utf8");
  const estimate = bytes + nodeOverhead(result);
- if (estimate > FIRESTORE_SAFE_DOCUMENT_BUDGET) throw new Error(`Firestore safe document budget exceeded (${estimate} bytes; limit ${FIRESTORE_SAFE_DOCUMENT_BUDGET})`);
+ if (estimate > FIRESTORE_SAFE_DOCUMENT_BUDGET) throw new FirestoreDocumentBudgetExceeded(estimate);
  return result;
 }
 export function decodeFirestoreDocument(value: unknown): unknown {

@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import type { Principal } from "../../../../core/src/studio/common.ts";
 import { STUDIO_OWN_CLIENT_ID, validateStudioScopes, type StudioScopes } from "../../../../core/src/studio/scopes.ts";
+import { encodeFirestoreDocument, FirestoreDocumentBudgetExceeded } from "../firestore-codec.ts";
 import { hostedAccountKey, type StateDatabase } from "../production-state.ts";
 import { StateValueIntegrityError } from "../state-values.ts";
 import { iso, nowOf, type StudioAddress, type StudioClockOptions } from "./controller-core.ts";
@@ -46,6 +47,15 @@ function checkedScopes(value: unknown): StudioScopes {
  const result = validateStudioScopes(value);
  if (!result.valid) throw new StateValueIntegrityError(`invalid studio scopes: ${JSON.stringify(result.failures)}`);
  return result.value;
+}
+
+function assertScopesFit(scopes: StudioScopes, message: string): void {
+ try {
+  encodeFirestoreDocument(scopes);
+ } catch (error) {
+  if (error instanceof FirestoreDocumentBudgetExceeded) throw new StudioScopeRefused("too_many", message);
+  throw error;
+ }
 }
 
 export async function readStudioScopes(db: StateDatabase, accountId: string): Promise<StudioScopes> {
@@ -143,7 +153,9 @@ export function studioAddSeries(scopes: StudioScopes, series: StudioScopes["seri
  if (scopes.series.some((item) => item.clientId === series.clientId && item.title.toLowerCase() === title.toLowerCase())) throw new StudioScopeRefused("title_taken", "This client already has a series or campaign with this name.");
  if (scopes.series.length >= 500) throw new StudioScopeRefused("too_many", "This studio holds as many series and campaigns as it can.");
  if (scopes.series.some((item) => item.seriesId === series.seriesId)) throw new StudioScopeRefused("invalid_choice", "Choose a different series id.");
- return checkedScopes({ ...scopes, series: [...scopes.series, { ...series, title }] });
+ const result = checkedScopes({ ...scopes, series: [...scopes.series, { ...series, title }] });
+ assertScopesFit(result, "This studio holds as many series and campaigns as it can.");
+ return result;
 }
 
 /** Places once. A transaction retry checks the current placement again before creating anything. */
@@ -179,6 +191,7 @@ export async function placeStudioProduction(db: StateDatabase, address: StudioAd
    if (scopes.clients.length >= 200) throw new StudioScopeRefused("too_many", "This studio holds as many clients as it can.");
    do { clientId = mintScopeId("c_"); } while (scopes.clients.some((client) => client.clientId === clientId));
    scopes = { ...scopes, clients: [...scopes.clients, { clientId, name, createdAt: at, createdBy: by }] };
+   assertScopesFit(scopes, "This studio holds as many clients as it can.");
   }
   let seriesId: string | null = null;
   let kind: StudioSeriesKind | null = null;
@@ -203,6 +216,9 @@ export async function placeStudioProduction(db: StateDatabase, address: StudioAd
   const placement: StudioPlacementEntry = { productionId: address.productionId, clientId, seriesId, placedAt: at, placedBy: by };
   const placements = [...scopes.placements, placement].sort((a, b) => a.productionId < b.productionId ? -1 : a.productionId > b.productionId ? 1 : 0);
   const result = checkedScopes({ ...scopes, placements });
+  // With short principal metadata and no clients or series, the codec fits 754 nine-character ids, 442
+  // 500-character ASCII ids, or 142 fully escaped 500-character ids. Other content reduces these limits.
+  assertScopesFit(result, "This studio holds as many productions as it can place.");
   if (stored === null) tx.create(path, result); else tx.set(path, result);
   return placement;
  });
