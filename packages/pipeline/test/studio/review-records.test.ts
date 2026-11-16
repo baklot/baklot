@@ -153,6 +153,18 @@ async function refusalOf(attempt: Promise<unknown>): Promise<string> {
 }
 
 describe("review records: versions, currency and the round digest (S1, L23 to L25)", () => {
+ test("the existing opening API refuses take rounds until the production writer is installed", async () => {
+  const db = await commissioned();
+  const items = [roundItem("SH01")];
+  const before = await snapshot(db);
+  await expect(openStudioReviewVersion(db, ADDRESS, {
+   stage: "take", round: items, binding: roundBinding(items), eligibleReviewersByRole: REVIEWERS,
+   viewingDigests: [], workingDocumentsShown: [], openedAtProductionRevision: (await productionOf(db)).revision,
+  }, { clock })).rejects.toMatchObject({ code: "invalid_payload", message: "take rounds are not available yet" });
+  expect(await snapshot(db)).toBe(before);
+  expect((await loadStudioReviewState(db, ADDRESS)).head).toBeNull();
+ });
+
  test("a round of three shots is one version whose artifact digest is the digest of the sorted four-tuples; the production document, controller head and actions are byte-identical before and after", async () => {
   const db = await commissioned();
   await plantControllerState(db);

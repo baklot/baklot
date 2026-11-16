@@ -224,14 +224,14 @@ describe("binding parity self-tests: the produce layer (S9)", () => {
     expect(keyed(actual)).toEqual(keyed(expected));
   }, TIMEOUT_MS);
 
-  test("under-reach: the audio review gate bound to nothing leaves the narration, score and sound media digests unread", async () => {
+  test("under-reach: the audio review gate bound to nothing leaves the narration media digest unread", async () => {
     const f3 = await produce();
     const run: ParityRun = runParity(f3, audioReviewBoundToNothing, undefined, { groups: ["media"] });
-    const media = new Set(["voice-take/l1/1", "score-take/1", "sound/bed-room/1"]);
+    const media = new Set(["voice-take/l1/1"]);
     const expected: DisagreementRow[] = planMutations(f3, ["media"]).mutations
       .filter((mutation) => media.has(mutation.artifact))
       .map((mutation) => ({ fixture: "F3", target: "audio/review", input: `${mutation.artifact}:${mutation.pointer}`, declared: "yes", moved: "no", changed: "-" }));
-    expect(expected.length).toBe(3);
+    expect(expected.length).toBe(1);
     const actual = run.rows.filter((row) => row.target === "audio/review");
     expect(keyed(actual)).toEqual(keyed(expected));
   }, TIMEOUT_MS);

@@ -5,6 +5,7 @@ import {
   digestSchema,
   humanStageSchema,
   localIdSchema,
+  modelRefSchema,
   nonEmptyStringSchema,
   positiveIntegerSchema,
   principalSchema,
@@ -16,7 +17,7 @@ import {
 import { validateWithZod, type StudioValidationResult } from "./validation.ts";
 
 /** The sha256 of contracts/studio/review.schema.json. The mirror agreement test checks this pin. */
-export const STUDIO_REVIEW_SCHEMA_SHA256 = "f72d3c7df64c221774fd80bd138ffd8f63d5f70ed9ecd4a338f12a62f98740a9";
+export const STUDIO_REVIEW_SCHEMA_SHA256 = "81db461ee145014064e36ed7eece9631a945273d9494bf38adf8cb50fd025218";
 
 const PRODUCTION_STAGES: readonly string[] = ["board", "plan", "screening", "cut", "package"];
 
@@ -68,13 +69,15 @@ const subjectSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("shot"), shotId: localIdSchema }).strict(),
 ]);
 
-const outcomeSchema = z.discriminatedUnion("kind", [
+const outcomeSchema = z.union([
   z
     .object({
       kind: z.literal("execute_substitution"),
-      substitution: z.enum(["same_family", "alternate_model", "still_frame", "stock"]),
+      substitution: z.enum(["same_family", "alternate_model"]),
+      model: modelRefSchema.optional(),
     })
     .strict(),
+  z.object({ kind: z.literal("execute_substitution"), substitution: z.enum(["still_frame", "stock"]) }).strict(),
   z.object({ kind: z.literal("amend_contract") }).strict(),
   z.object({ kind: z.literal("stop_shot") }).strict(),
 ]);
@@ -94,8 +97,28 @@ const roundItemSchema = z
   })
   .strict();
 
+const takeRoundItemSchema = z
+  .object({
+    shotId: localIdSchema,
+    takeDigest: digestSchema,
+    contractDigest: digestSchema,
+    stillDigest: digestSchema,
+    binding: bindingSchema,
+  })
+  .strict();
+
+const roundEntrySchema = z.unknown().transform((value, ctx) => {
+  const isTake = typeof value === "object" && value !== null && "takeDigest" in value;
+  const result = (isTake ? takeRoundItemSchema : roundItemSchema).safeParse(value);
+  if (!result.success) {
+    for (const issue of result.error.issues) ctx.addIssue(issue);
+    return z.NEVER;
+  }
+  return result.data;
+});
+
 const roundSchema = z
-  .object({ items: z.array(roundItemSchema).min(1) })
+  .object({ items: z.array(roundEntrySchema).min(1) })
   .strict()
   .superRefine((round, ctx) => refineSortedShotIds(round.items, ctx, ["items"]));
 
@@ -233,14 +256,22 @@ export const reviewVersionSchema = z
   .superRefine((version, ctx) => {
     const production = version.subject.kind === "production";
     if (version.round !== undefined) {
-      if (version.stage !== "still") {
-        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["stage"], message: "a round of shot stills is a still-stage version" });
+      if (version.stage !== "still" && version.stage !== "take") {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["stage"], message: "a round is a still-stage or take-stage version" });
       }
       if (!production) {
         ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["subject", "kind"], message: "a round's subject is the production (L24)" });
       }
+      version.round.items.forEach((item, index) => {
+        if ((version.stage === "take") !== ("takeDigest" in item)) {
+          ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["round", "items", index], message: "round item must match its stage" });
+        }
+      });
     } else if (version.stage === "still" && production) {
       ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["subject", "kind"], message: "a still version without a round is for one shot" });
+    }
+    if (version.stage === "take" && version.round === undefined) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["round"], message: "a take version is a round" });
     }
     if (PRODUCTION_STAGES.includes(version.stage) && !production) {
       ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["subject", "kind"], message: "a production-level stage is bound to the production" });
@@ -256,6 +287,7 @@ export const studioReviewDefSchemas = {
   challenge: challengeSchema,
   round: roundSchema,
   roundItem: roundItemSchema,
+  takeRoundItem: takeRoundItemSchema,
   outcome: outcomeSchema,
   vectorItem: vectorItemSchema,
 } as const;
@@ -264,6 +296,8 @@ export type StudioReviewVersion = z.infer<typeof reviewVersionSchema>;
 export type StudioReviewDecision = z.infer<typeof decisionSchema>;
 export type StudioReviewChallenge = z.infer<typeof challengeSchema>;
 export type StudioReviewRound = z.infer<typeof roundSchema>;
+export type StudioStillRoundItem = z.infer<typeof roundItemSchema>;
+export type StudioTakeRoundItem = z.infer<typeof takeRoundItemSchema>;
 export type StudioReviewOutcome = z.infer<typeof outcomeSchema>;
 
 export function validateReviewVersion(value: unknown): StudioValidationResult<StudioReviewVersion> {

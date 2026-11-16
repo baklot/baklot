@@ -25,6 +25,7 @@ import {
  type StudioReviewChallenge,
  type StudioReviewDecision,
  type StudioReviewOutcome,
+ type StudioStillRoundItem,
  type StudioReviewVersion,
 } from "../../../../core/src/studio/review.ts";
 import { hostedProductionPath, StateConflict, type Json, type Production, type StateDatabase } from "../production-state.ts";
@@ -57,7 +58,7 @@ export const STUDIO_CHALLENGE_LIFETIME_MS = 300_000;
 
 export type StudioReviewBinding = StudioReviewVersion["binding"];
 /** One shot of a round of stills. `stillDigest` is the candidate still's media digest; `binding` is the still gate's binding (L25). */
-export type StudioRoundItem = NonNullable<StudioReviewVersion["round"]>["items"][number];
+export type StudioRoundItem = StudioStillRoundItem;
 /** One item of a decision vector: a decision for one shot of the round, and its reason when it is a reject. */
 export type StudioVectorItem = NonNullable<StudioReviewChallenge["vector"]>[number];
 type MembershipPrincipal = StudioPolicySnapshot["memberships"][number]["principal"];
@@ -320,6 +321,7 @@ function checkRoundBinding(items: readonly StudioRoundItem[], binding: StudioRev
  */
 export async function openStudioReviewVersion(db: StateDatabase, address: StudioAddress, input: OpenStudioReviewInput, options: StudioClockOptions = {}): Promise<StudioReviewVersion> {
  const createdAt = iso(nowOf(options));
+ if (input.stage === "take") refuse("invalid_payload", "take rounds are not available yet");
  if ((input.round === undefined) === (input.subject === undefined)) refuse("invalid_payload", "a version is a round or names one subject, not both and not neither");
  if (input.round !== undefined) checkRoundBinding(input.round, input.binding);
  if (input.candidates !== undefined && input.round === undefined) refuse("invalid_payload", "candidates name the still of each shot of a round");
@@ -402,7 +404,7 @@ export function studioEligibility(policy: StudioPolicySnapshot, actor: Principal
  const owner = grantOf("owner");
  const approver = grantOf("approver");
  if (stage === "screening") return owner !== null || approver !== null ? null : grantOf("screener");
- if (stage === "still" || stage === "board" || stage === "plan" || stage === "escalation" || stage === "cut" || stage === "package") return owner ?? approver;
+ if (stage === "still" || stage === "take" || stage === "board" || stage === "plan" || stage === "escalation" || stage === "cut" || stage === "package") return owner ?? approver;
  return null;
 }
 
@@ -427,7 +429,7 @@ function targetsOf(version: StudioReviewVersion, parts: DecisionParts, currentSh
    if (found === undefined) refuse("invalid_payload", `${item.shotId} is not an item of the round`);
    return {
     subject: { kind: "shot", shotId: item.shotId },
-    subjectKey: studioSubjectKey("still", { kind: "shot", shotId: item.shotId }),
+    subjectKey: studioSubjectKey(version.stage, { kind: "shot", shotId: item.shotId }),
     binding: found.binding,
     decision: item.decision,
     ...(item.reason === undefined ? {} : { reason: item.reason }),
@@ -452,6 +454,9 @@ function targetsOf(version: StudioReviewVersion, parts: DecisionParts, currentSh
  */
 export async function prepareStudioDecision(db: StateDatabase, address: StudioAddress, input: StudioDecisionInput, options: StudioClockOptions = {}): Promise<PreparedStudioDecision> {
  const now = nowOf(options);
+ if (input.outcome?.kind === "execute_substitution" && "model" in input.outcome && input.outcome.model !== undefined) {
+  refuse("invalid_payload", "model substitutions are not available yet");
+ }
  const parts: DecisionParts = { decision: input.decision?.value, reason: input.decision?.reason, vector: input.vector, outcome: input.outcome };
  return db.transaction(async (tx) => {
   const production = await productionOf(tx, address);
@@ -465,12 +470,12 @@ export async function prepareStudioDecision(db: StateDatabase, address: StudioAd
   // A named item of a round that is no longer current refuses the whole vector (L24, L25).
   if (round !== undefined && input.vector !== undefined) {
    for (const item of input.vector) {
-    if (round.items.some((entry) => entry.shotId === item.shotId) && !(head.current[studioSubjectKey("still", { kind: "shot", shotId: item.shotId })] === number)) {
+    if (round.items.some((entry) => entry.shotId === item.shotId) && !(head.current[studioSubjectKey(record.version.stage, { kind: "shot", shotId: item.shotId })] === number)) {
      refuse("version_superseded", `version ${number} is not current for shot ${item.shotId}`);
     }
    }
   }
-  const currentShotIds = round === undefined ? [] : round.items.map((item) => item.shotId).filter((shotId) => head.current[studioSubjectKey("still", { kind: "shot", shotId })] === number);
+  const currentShotIds = round === undefined ? [] : round.items.map((item) => item.shotId).filter((shotId) => head.current[studioSubjectKey(record.version.stage, { kind: "shot", shotId })] === number);
   const targets = targetsOf(record.version, parts, currentShotIds);
   for (const target of targets) {
    if (head.current[target.subjectKey] !== number) refuse("version_superseded", `version ${number} is not current for ${target.subjectKey}`);
@@ -692,10 +697,10 @@ export function studioStillRejects(state: StudioReviewState): StudioStillReject[
 export function reviewTargetsOf(version: StudioReviewVersion): StudioReviewTarget[] {
  if (version.round !== undefined) {
   return version.round.items.map((item): StudioReviewTarget => ({
-   subjectKey: studioSubjectKey("still", { kind: "shot", shotId: item.shotId }),
+   subjectKey: studioSubjectKey(version.stage, { kind: "shot", shotId: item.shotId }),
    station: "produce",
    unitId: shotUnit(item.shotId).id,
-   gate: "still",
+   gate: version.stage === "take" ? "review" : "still",
    binding: item.binding,
   }));
  }
@@ -710,6 +715,8 @@ export function reviewTargetsOf(version: StudioReviewVersion): StudioReviewTarge
   case "still":
    if (version.subject.kind !== "shot") return [];
    return [{ subjectKey, station: "produce", unitId: shotUnit(version.subject.shotId).id, gate: "still", binding }];
+  case "take":
+   return [];
   case "cut":
    return [{ subjectKey, station: "produce", unitId: CUT_UNIT.id, gate: "cut_lock", binding }];
   case "package":
