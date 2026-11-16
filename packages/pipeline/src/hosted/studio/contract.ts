@@ -509,7 +509,7 @@ export type StudioChangeContext = { readonly items: readonly StudioChangeContext
 /** What an interpretation returns: a typed proposal that has cost the operations it names, or a hold with nothing reserved and nothing sent (L80, L82). `proposal` is validated by the front door, never trusted. */
 export type StudioInterpretation =
   | { readonly kind: "proposal"; readonly proposal: unknown; readonly operationIds: readonly string[] }
-  | { readonly kind: "held"; readonly reason: SpendHoldReason; readonly detail: string };
+  | { readonly kind: "held"; readonly reason: SpendHoldReason | "catalog_changed"; readonly detail: string };
 
 /** Interprets one change request into a typed proposal. The process injects it. A hosted interpreter admits an operation under a `studio.interpret` action (L78); a connected agent proposes through MCP and never reaches this port. */
 export interface StudioChangeInterpreter {

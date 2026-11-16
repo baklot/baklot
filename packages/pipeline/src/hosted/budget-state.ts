@@ -29,6 +29,8 @@ export interface Reservation {
  actualMicros: number | null;
  settlementEvidence: string | null;
  accounting?: OperationAccounting;
+ /** Checks are account-scoped and have no production budget. Absent on all older reservations. */
+ accountOnly?: true;
  stationId?: string;
 }
 /** The resolver must use trusted pricing/configuration and must not trust a
@@ -112,30 +114,41 @@ export class BudgetRepository {
 
  /** Reserve against both caps in the caller's transaction. Call only after all
   * other transaction reads, including trusted price and authority reads. */
- async reserveInTransaction(tx: StateTransaction, productionId: string, reservationId: string, maximumMicros: number, scope?: { stationId: string }): Promise<Reservation> {
+ async reserveInTransaction(tx: StateTransaction, productionId: string, reservationId: string, maximumMicros: number, scope?: { stationId: string; optional?: true }): Promise<Reservation> {
+  return this.reserve(tx, productionId, reservationId, maximumMicros, scope, false);
+ }
+
+ /** Checks work has no production or stage budget. */
+ async reserveAccountInTransaction(tx: StateTransaction, productionId: string, reservationId: string, maximumMicros: number): Promise<Reservation> {
+  return this.reserve(tx, productionId, reservationId, maximumMicros, undefined, true);
+ }
+
+ private async reserve(tx: StateTransaction, productionId: string, reservationId: string, maximumMicros: number, scope: { stationId: string; optional?: true } | undefined, accountOnly: boolean): Promise<Reservation> {
   const stationPath = scope === undefined ? null : stationBudgetPath(this.accountId, productionId, scope.stationId);
   const accountPath = accountBudgetPath(this.accountId);
   const productionPath = productionBudgetPath(this.accountId, productionId);
   const path = reservationPath(this.accountId, reservationId);
   const account = await tx.get<Budget>(accountPath);
-  const film = await tx.get<Budget>(productionPath);
+  const film = accountOnly ? null : await tx.get<Budget>(productionPath);
   const existing = await tx.get<Reservation>(path);
   const stationRead = stationPath === null ? null : await tx.get<Budget>(stationPath);
-  validBudget(account); validBudget(film);
-  const station = stationPath === null ? null : { path: stationPath, budget: checkedBudget(stationRead) };
+  validBudget(account);
+  if (!accountOnly) validBudget(film);
+  const station = stationPath === null || (stationRead === null && scope?.optional === true) ? null : { path: stationPath, budget: checkedBudget(stationRead) };
   if (!money(maximumMicros) || maximumMicros === 0) throw new StateConflict("invalid maximum cost");
   if (existing) throw new StateConflict("reservation already exists");
-  if (account.breached || film.breached) throw new StateConflict("budget breached");
+  if (account.breached || film?.breached) throw new StateConflict("budget breached");
   if (station !== null && station.budget.breached) throw new StateConflict("station budget breached");
   const accountReserved = add(account.reservedMicros, maximumMicros);
-  const productionReserved = add(film.reservedMicros, maximumMicros);
+  const productionReserved = film === null ? 0 : add(film.reservedMicros, maximumMicros);
   const stationReserved = station === null ? 0 : add(station.budget.reservedMicros, maximumMicros);
-  if (add(account.spentMicros, accountReserved) > account.limitMicros || add(film.spentMicros, productionReserved) > film.limitMicros) throw new StateConflict("budget cap exceeded");
+  if (add(account.spentMicros, accountReserved) > account.limitMicros || (film !== null && add(film.spentMicros, productionReserved) > film.limitMicros)) throw new StateConflict("budget cap exceeded");
   if (station !== null && add(station.budget.spentMicros, stationReserved) > station.budget.limitMicros) throw new StateConflict("station budget cap exceeded");
   const reservation: Reservation = { actionId: reservationId, productionId, maximumMicros, status: "reserved", actualMicros: null, settlementEvidence: null, accounting: { schema: 1, basis: "pending" } };
-  if (scope !== undefined) reservation.stationId = scope.stationId;
+  if (station !== null && scope !== undefined) reservation.stationId = scope.stationId;
+  if (accountOnly) reservation.accountOnly = true;
   tx.set(accountPath, { ...account, reservedMicros: accountReserved, revision: add(account.revision ?? 0, 1) });
-  tx.set(productionPath, { ...film, reservedMicros: productionReserved, revision: add(film.revision ?? 0, 1) });
+  if (film !== null) tx.set(productionPath, { ...film, reservedMicros: productionReserved, revision: add(film.revision ?? 0, 1) });
   if (station !== null) tx.set(station.path, { ...station.budget, reservedMicros: stationReserved, revision: add(station.budget.revision ?? 0, 1) });
   tx.create(path, reservation);
   return reservation;
@@ -175,10 +188,12 @@ export class BudgetRepository {
   }
   const filmPath = productionBudgetPath(this.accountId, reservation.productionId);
   const stationPath = reservation.stationId === undefined ? null : stationBudgetPath(this.accountId, reservation.productionId, reservation.stationId);
+  if (reservation.accountOnly && stationPath !== null) throw new StateConflict("invalid account-only reservation");
   const account = await tx.get<Budget>(accountPath);
-  const film = await tx.get<Budget>(filmPath);
+  const film = reservation.accountOnly ? null : await tx.get<Budget>(filmPath);
   const stationRead = stationPath === null ? null : await tx.get<Budget>(stationPath);
-  validBudget(account); validBudget(film);
+  validBudget(account);
+  if (!reservation.accountOnly) validBudget(film);
   const station = stationPath === null ? null : { path: stationPath, budget: checkedBudget(stationRead) };
   if (!money(reservation.maximumMicros) || reservation.maximumMicros === 0) throw new StateConflict("invalid reservation");
   if (expectedOperation) {
@@ -215,7 +230,7 @@ export class BudgetRepository {
 
   const deltaReserved = transition.releaseReservation ? -reservation.maximumMicros : 0;
   if (transition.releaseReservation) {
-   if (reservation.status !== "reserved" || account.reservedMicros < reservation.maximumMicros || film.reservedMicros < reservation.maximumMicros || (station !== null && station.budget.reservedMicros < reservation.maximumMicros)) {
+   if (reservation.status !== "reserved" || account.reservedMicros < reservation.maximumMicros || (film !== null && film.reservedMicros < reservation.maximumMicros) || (station !== null && station.budget.reservedMicros < reservation.maximumMicros)) {
     throw new StateConflict("invalid reservation");
    }
   }
@@ -228,7 +243,7 @@ export class BudgetRepository {
    reservation.maximumMicros,
    transition.provisionalDebitToCover,
   );
-  const nextFilm = applyAccountingBudgetChange(
+  const nextFilm = film === null ? null : applyAccountingBudgetChange(
    film,
    transition.deltaUsed,
    deltaReserved,
@@ -249,7 +264,7 @@ export class BudgetRepository {
   };
 
   tx.set(accountPath, nextAccount);
-  tx.set(filmPath, nextFilm);
+  if (nextFilm !== null) tx.set(filmPath, nextFilm);
   if (stationNext !== null) tx.set(stationNext.path, stationNext.budget);
   tx.set(path, updated);
   return updated;

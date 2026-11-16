@@ -3,11 +3,13 @@ import { accountBudgetPath, BudgetRepository, productionBudgetPath, reservationP
 import type { OperationAccounting, VerifiedAccountingObservation } from "./operation-accounting.ts";
 export type { OperationAccounting, VerifiedAccountingObservation };
 import { hostedAccountKey, hostedActionPath, hostedProductionPath, StateConflict } from "./production-state.ts";
-import type { OperationClass } from "../../../core/src/operation-classes.ts";
 import type { Action, Json, Lease, Production, StateDatabase, StateTransaction } from "./production-state.ts";
 import { prepareOperationIndexAppend, prepareOperationIndexTransition, readActionOperationIndexInTransaction } from "./operation-index.ts";
 import { parseOpenAIReviewReceipt } from "./review-receipt.ts";
 import { STUDIO_ADMISSION } from "./studio/kind.ts";
+import { OPERATION_CLASSES, OPERATION_CLASS_IDS, type OperationClass } from "../../../core/src/operation-classes.ts";
+import { appendOperationLedgerEntry } from "./operation-ledger.ts";
+import { isStudioChecks, isStudioLibrary } from "./studio/library.ts";
 export { emptyActionOperationIndex, hostedActionOperationIndexPath, prepareActionOperationMembership, readActionOperationIndexInTransaction, verifyPreparedActionOperationMembershipInTransaction } from "./operation-index.ts";
 export type { ActionOperationIndex, PreparedActionOperationMembership } from "./operation-index.ts";
 
@@ -38,7 +40,7 @@ export function hostedOperationAdmissionPath(accountId: string, productionId: st
 }
 function studioProduction(production: Production | null): boolean {
  const state = production?.state;
- return typeof state === "object" && state !== null && !Array.isArray(state) && state.hostedAdmission === STUDIO_ADMISSION;
+ return isStudioLibrary(production) || isStudioChecks(production) || (typeof state === "object" && state !== null && !Array.isArray(state) && state.hostedAdmission === STUDIO_ADMISSION);
 }
 function admissionRecord(value: OperationAdmission | null, request: Pick<BeginOperationRequest, "productionId" | "logicalStepId">): OperationAdmission | null {
  if (value === null) return null;
@@ -126,6 +128,7 @@ export interface ProviderOperation extends TrustedQuote {
  dispatchConsumed?: boolean;
  createdAtMs?: number;
  accounting?: OperationAccounting;
+ notSubmittedReason?: "catalog_changed";
 }
 export interface OperationContext { production: Production; action: Omit<Action, "payload" | "result"> & Partial<Pick<Action, "payload" | "result">>; lease: Lease; preparedAuthority?: unknown }
 export interface OperationAuthority {
@@ -152,6 +155,8 @@ export interface CancelReservedOptions {
  readonly guard?: (tx: StateTransaction, operation: ProviderOperation) => Promise<void>;
  /** Also cancels a dispatching operation whose permit was issued but not consumed, so no request was sent. */
  readonly unconsumedDispatch?: boolean;
+ /** Records the reason when a catalog change requires a fresh admission. */
+ readonly reason?: "catalog_changed";
 }
 export interface OperationTransport { endpointId: string; url: string; method: string; bodyDigest: string }
 export function operationTransportDigest(transport: OperationTransport): string {
@@ -314,8 +319,15 @@ export class OperationRepository {
    }
    const append = await prepareOperationIndexAppend(tx, this.accountId, index, id);
    const quote = await this.options.authority.quote(tx, { ...context, logicalStepId: request.logicalStepId, inputBindingDigest: request.inputBindingDigest });
+   const payload = context.action.payload;
+   const namedClass = typeof payload === "object" && payload !== null && !Array.isArray(payload) ? payload["operationClass"] : undefined;
+   const actionClass = typeof namedClass === "string" && (OPERATION_CLASS_IDS as readonly string[]).includes(namedClass) ? namedClass as OperationClass : undefined;
+   if (quote.operationClass !== undefined && namedClass !== undefined && quote.operationClass !== actionClass) throw new StateConflict("operation class does not match its action");
+   const operationClass = quote.operationClass ?? actionClass;
+   if (isStudioLibrary(context.production) && (operationClass === undefined || !OPERATION_CLASSES[operationClass].sharedLibrary || quote.stationId !== undefined)) throw new StateConflict("operation is not permitted at the shared library");
+   if (isStudioChecks(context.production) && (operationClass !== "gate-instrument" || quote.stationId !== undefined)) throw new StateConflict("operation is not permitted at the checks address");
    quoteValid(quote);
-   const operation: ProviderOperation = { ...quote, id, productionId: request.productionId, parentActionId: context.action.id, logicalStepId: request.logicalStepId, inputBindingDigest: request.inputBindingDigest, indexOrdinal: append.ordinal, state: "reserved", dispatchNonce: null, providerJobId: null, acknowledgementDigest: null, resultDigest: null, costEvidenceDigest: null, actualMicros: null, createdAtMs: this.now(), accounting: { schema: 1, basis: "pending" }, ...(studio ? { admissionOrdinal: ordinal } : {}) };
+   const operation: ProviderOperation = { ...quote, ...(operationClass === undefined ? {} : { operationClass }), id, productionId: request.productionId, parentActionId: context.action.id, logicalStepId: request.logicalStepId, inputBindingDigest: request.inputBindingDigest, indexOrdinal: append.ordinal, state: "reserved", dispatchNonce: null, providerJobId: null, acknowledgementDigest: null, resultDigest: null, costEvidenceDigest: null, actualMicros: null, createdAtMs: this.now(), accounting: { schema: 1, basis: "pending" }, ...(studio ? { admissionOrdinal: ordinal } : {}) };
    if (operation.estimateConsent) {
     if (operation.quoteKind !== "estimate") throw new StateConflict("estimate consent requires estimate quoteKind");
     const valid = isReviewEstimateConsent(operation.estimateConsent)
@@ -323,13 +335,20 @@ export class OperationRepository {
      : validMediaEstimateConsent(this.accountId, operation, operation.estimateConsent.operation);
     if (!valid) throw new StateConflict("estimate consent invalid");
    }
-   await this.budget.reserveInTransaction(tx, request.productionId, id, quote.maximumMicros, quote.stationId === undefined ? undefined : { stationId: quote.stationId });
+   const ledger = await appendOperationLedgerEntry(tx, this.accountId, request.productionId, {
+    operationId: id, actionId: context.action.id, operationClass: operationClass ?? context.action.kind,
+    stationId: quote.stationId ?? null, createdAtMs: operation.createdAtMs!,
+   });
+   if (!ledger.appended) throw new StateConflict("operation already exists in ledger");
+   if (isStudioChecks(context.production)) await this.budget.reserveAccountInTransaction(tx, request.productionId, id, quote.maximumMicros);
+   else await this.budget.reserveInTransaction(tx, request.productionId, id, quote.maximumMicros, quote.stationId === undefined ? undefined : { stationId: quote.stationId, ...(studio ? { optional: true as const } : {}) });
    tx.create(path, operation);
    if (admissionPath) {
     const record: OperationAdmission = { format: "operation-admission-v1", productionId: request.productionId, logicalStepId: request.logicalStepId, ordinal, operationId: id };
     if (current) tx.set(admissionPath, record); else tx.create(admissionPath, record);
    }
    append.commit();
+   ledger.commit();
    return { disposition: "send", operation };
   });
  }
@@ -491,6 +510,7 @@ export class OperationRepository {
     state: "not_submitted",
     actualMicros: reservation.actualMicros,
     costEvidenceDigest: reservation.settlementEvidence,
+    ...(options.reason === undefined ? {} : { notSubmittedReason: options.reason }),
     ...(reservation.accounting ? { accounting: reservation.accounting } : {}),
    } satisfies ProviderOperation);
    transition();

@@ -151,7 +151,7 @@ export type StudioAdmissionPreview =
   readonly candidates: readonly PreviewCandidate[];
   readonly excluded: readonly PreviewExclusion[];
   readonly selection: PreviewSelection;
-  readonly budgets: { readonly account: PreviewBudget; readonly production: PreviewBudget; readonly station: PreviewBudget };
+  readonly budgets: { readonly account: PreviewBudget; readonly production: PreviewBudget; readonly station: PreviewBudget | null };
  };
 
 export interface StudioHold {
@@ -436,7 +436,7 @@ export async function studioAdmissionPreview(db: StateDatabase, address: StudioA
   budgets: {
    account: { availableMicroUsd: facts.budgets.account.availableMicroUsd, breached: facts.budgets.account.breached },
    production: { availableMicroUsd: facts.budgets.production.availableMicroUsd, breached: facts.budgets.production.breached },
-   station: { availableMicroUsd: facts.budgets.station.availableMicroUsd, breached: facts.budgets.station.breached },
+   station: facts.budgets.station === undefined ? null : { availableMicroUsd: facts.budgets.station.availableMicroUsd, breached: facts.budgets.station.breached },
   },
  };
 }

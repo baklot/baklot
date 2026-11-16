@@ -80,7 +80,7 @@ export type RequestStudioChangeInput = {
 };
 
 /** A proposal is recorded, even when a server validation refused it; a held interpretation writes nothing (L80). */
-export type RequestStudioChangeResult = { readonly kind: "proposal"; readonly proposalId: string } | { readonly kind: "held"; readonly reason: SpendHoldReason; readonly detail: string };
+export type RequestStudioChangeResult = { readonly kind: "proposal"; readonly proposalId: string } | { readonly kind: "held"; readonly reason: SpendHoldReason | "catalog_changed"; readonly detail: string };
 
 export type DecideStudioProposalInput = {
  readonly person: StudioPerson;

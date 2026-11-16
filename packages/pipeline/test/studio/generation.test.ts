@@ -8,6 +8,7 @@ import { syntheticPng } from "../../../providers/test/wire-fakes/png.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { hostedAccountKey, hostedActionPath, ProductionRepository, StateConflict, type Action, type Json, type Lease, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
 import { currentHostedOperationId, hostedOperationId, hostedOperationPath, OperationRepository, operationInputDigest, type ProviderOperation } from "../../src/hosted/operation-state.ts";
+import { readOperationLedger } from "../../src/hosted/operation-ledger.ts";
 import { operationClassSettingsPath } from "../../src/hosted/operation-class-settings.ts";
 import { BudgetRepository } from "../../src/hosted/budget-state.ts";
 import { loadProviderCatalog } from "../../src/hosted/provider-catalog.ts";
@@ -1038,5 +1039,89 @@ describe("S7 review corrections: a permit issued to a claim that then ended, nev
     expect(finished.outcome).toMatchObject({ outcome: "result", artifactId: "shot-still/SH02/1" });
     expect(w.transport.sent).toHaveLength(1);
     expect((await operationOf(w.db, "shot/SH02/still/1"))!.dispatchConsumed).toBe(true);
+  });
+});
+
+describe("catalog changes before generation dispatch", () => {
+  test("a reserved request is requoted under the current catalog and sent once within its original bound", async () => {
+    const w = await world();
+    const original = loadProviderCatalog();
+    let current = original;
+    const runtime: StudioGenerationRuntime = { ...w.runtime, catalog: () => current };
+    const queued = await enqueueStudioGeneration(w.db, ADDRESS, { shotId: "SH02", artifact: "shot-still" }, { release: w.seeded.release, clock });
+    const lease = await claim(w.db, queued.actionId, queued.production.revision);
+    const first = await beginStudioGeneration(w.db, ADDRESS, lease, runtime);
+    current = { ...original, revision: `sha256:${"1".repeat(64)}` };
+    const finished = await executeStudioGeneration(w.db, ADDRESS, lease, runtime);
+    expect(finished.outcome.outcome).toBe("result");
+    const old = await w.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, first.operation.id));
+    expect(old).toMatchObject({ state: "not_submitted", notSubmittedReason: "catalog_changed" });
+    const latest = await operationOf(w.db, queued.payload.logicalStepId);
+    expect(latest).toMatchObject({ state: "result_ready", admissionOrdinal: 1, maximumMicros: first.operation.maximumMicros, catalogRevision: current.revision });
+    expect(latest?.id).not.toBe(first.operation.id);
+    expect(w.transport.sent).toHaveLength(1);
+  });
+
+  test("a catalog change after permit issue but before consumption requotes without a duplicate send", async () => {
+    const w = await world();
+    const original = loadProviderCatalog();
+    const changed = { ...original, revision: `sha256:${"4".repeat(64)}` };
+    let reads = 0;
+    const runtime: StudioGenerationRuntime = { ...w.runtime, catalog: () => ++reads <= 3 ? original : changed };
+    const queued = await enqueueStudioGeneration(w.db, ADDRESS, { shotId: "SH02", artifact: "shot-still" }, { release: w.seeded.release, clock });
+    const lease = await claim(w.db, queued.actionId, queued.production.revision);
+    const finished = await executeStudioGeneration(w.db, ADDRESS, lease, runtime);
+    expect(finished.outcome.outcome).toBe("result");
+    const entries = await readOperationLedger(w.db, ACCOUNT, PRODUCTION);
+    expect(entries).toHaveLength(2);
+    const old = await w.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, entries[0]!.operationId));
+    const latest = await w.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, entries[1]!.operationId));
+    expect(old).toMatchObject({ state: "not_submitted", notSubmittedReason: "catalog_changed" });
+    expect(latest).toMatchObject({ state: "result_ready", catalogRevision: changed.revision });
+    expect(w.transport.sent).toHaveLength(1);
+  });
+
+  test("a new quote above the original bound is not submitted and reports the cap refusal", async () => {
+    const w = await world();
+    const original = loadProviderCatalog();
+    let current = original;
+    const runtime: StudioGenerationRuntime = {
+      ...w.runtime,
+      catalog: () => current,
+      quotes: { quote: async (input) => {
+        const result = await quotes.quote(input);
+        return result === null ? null : { ...result, maximumMicroUsd: current === original ? result.maximumMicroUsd : result.maximumMicroUsd + 1 };
+      } },
+    };
+    const queued = await enqueueStudioGeneration(w.db, ADDRESS, { shotId: "SH02", artifact: "shot-still" }, { release: w.seeded.release, clock });
+    const lease = await claim(w.db, queued.actionId, queued.production.revision);
+    const first = await beginStudioGeneration(w.db, ADDRESS, lease, runtime);
+    current = { ...original, revision: `sha256:${"1".repeat(64)}` };
+    const finished = await executeStudioGeneration(w.db, ADDRESS, lease, runtime);
+    expect(finished.outcome).toMatchObject({ outcome: "not_submitted", reason: "spend_refused" });
+    expect((await w.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, first.operation.id)))?.state).toBe("not_submitted");
+    expect(w.transport.sent).toHaveLength(0);
+    expect((await new BudgetRepository(w.db, ACCOUNT).getAccountBudget())?.reservedMicros).toBe(0);
+  });
+
+  test("a result arriving after a catalog change keeps the revision it was admitted under", async () => {
+    const w = await world();
+    const original = loadProviderCatalog();
+    let current = { ...original, revision: `sha256:${"2".repeat(64)}` };
+    const admittedRevision = current.revision;
+    const transport: StudioMediaTransport = {
+      prepare: (request) => w.transport.prepare(request),
+      send: async (prepared) => {
+        current = { ...original, revision: `sha256:${"3".repeat(64)}` };
+        return w.transport.send(prepared);
+      },
+    };
+    const runtime: StudioGenerationRuntime = { ...w.runtime, transport, catalog: () => current };
+    const queued = await enqueueStudioGeneration(w.db, ADDRESS, { shotId: "SH02", artifact: "shot-still" }, { release: w.seeded.release, clock });
+    const lease = await claim(w.db, queued.actionId, queued.production.revision);
+    const finished = await executeStudioGeneration(w.db, ADDRESS, lease, runtime);
+    expect(finished.outcome.outcome).toBe("result");
+    expect((await readStudioArtifact(w.db, { ...ADDRESS, artifactId: "shot-still/SH02/1" }))?.revision.generator?.catalogRevision).toBe(admittedRevision);
+    expect(current.revision).not.toBe(admittedRevision);
   });
 });

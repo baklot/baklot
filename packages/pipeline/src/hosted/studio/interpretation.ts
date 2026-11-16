@@ -22,7 +22,7 @@ import type { ModelRef, SpendHoldReason } from "../../../../core/src/provider-vo
 import { routingArtifactId } from "../../../../core/src/routing-record.ts";
 import { validateChangeProposal, type ChangeRequest } from "../../../../core/src/studio/change-proposal.ts";
 import { withHostedExecution, withHostedSpendAuthority } from "../../../../core/src/spend-authority.ts";
-import { capIn, loadStudioAdmissionFacts, selectionDraftOver, storedRoutingOf, type StudioAdmissionFacts, type StudioSelectionDraft } from "./admission.ts";
+import { capIn, loadStudioAdmissionFacts, selectionDraftOver, storedRoutingOf, StudioCatalogChanged, type StudioAdmissionFacts, type StudioSelectionDraft } from "./admission.ts";
 import { readStudioArtifact } from "./artifact-store.ts";
 import { asJson, assertStudioLease, studioProduction, type StudioAddress } from "./controller-core.ts";
 import { studioDigest, type StudioChangeContext, type StudioChangeInterpreter, type StudioInterpretation } from "./contract.ts";
@@ -230,7 +230,7 @@ interface Identity {
 type AnswerCheck = { readonly ok: true; readonly proposal: Record<string, unknown> } | { readonly ok: false; readonly detail: string };
 
 type AttemptRun =
- | { readonly kind: "held"; readonly reason: SpendHoldReason; readonly detail: string }
+ | { readonly kind: "held"; readonly reason: SpendHoldReason | "catalog_changed"; readonly detail: string }
  | { readonly kind: "refused"; readonly operationId: string; readonly detail: string }
  | { readonly kind: "answered"; readonly operationId: string; readonly settled: boolean; readonly answer: AnswerCheck };
 
@@ -454,7 +454,7 @@ function authorityOf(resolved: Resolved, ctx: Ctx, priced: Priced): OperationAut
   if (record === null || record.schema !== 1 || record.state !== "active" || record.revision !== priced.credentialRevision) throw new StateConflict("provider credential unavailable or changed");
   const cap = await capIn(tx, accountId, INTERPRETATION_CLASS);
   if (cap.kind !== "set" || cap.maxOperationMicroUsd < priced.quote.maximumMicros) throw new StateConflict("operation cap unavailable or changed");
-  if (resolved.catalog().revision !== ctx.frame.facts.catalog.revision) throw new StateConflict("provider catalog changed after the admission");
+  if (resolved.catalog().revision !== ctx.frame.facts.catalog.revision) throw new StudioCatalogChanged();
  }
  return {
   prepare: async () => priced,
@@ -592,6 +592,7 @@ async function runAttempt(resolved: Resolved, ctx: Ctx, priced: Priced): Promise
   if (begun.disposition !== "send") return { kind: "held", reason: "spend_refused", detail: `the step already holds an operation in state ${begun.operation.state}` };
   operation = begun.operation;
  } catch (error) {
+  if (error instanceof StudioCatalogChanged) return { kind: "held", reason: "catalog_changed", detail: "The price list changed before this was sent. Nothing was sent or spent. Ask again to see the new price." };
   if (error instanceof StateConflict) return { kind: "held", reason: "spend_refused", detail: `the reservation was refused: ${error.message}` };
   throw error;
  }
@@ -615,13 +616,15 @@ async function runAttempt(resolved: Resolved, ctx: Ctx, priced: Priced): Promise
  } catch (error) {
   const current = await operations.getOperation(operation.id);
   if (current === null || current.state !== "reserved") throw error;
-  await operations.cancelReservedOperation(operation.id);
+  await operations.cancelReservedOperation(operation.id, error instanceof StudioCatalogChanged ? { reason: "catalog_changed" } : {});
+  if (error instanceof StudioCatalogChanged) return { kind: "held", reason: "catalog_changed", detail: "The price list changed before this was sent. Nothing was sent or spent. Ask again to see the new price." };
   return { kind: "held", reason: "spend_refused", detail: `the dispatch was not issued: ${messageOf(error)}` };
  }
  try {
   await operations.consumeDispatch({ permit, productionId, expectedRevision, lease, transport: priced.call.transport });
  } catch (error) {
-  await operations.cancelReservedOperation(operation.id, { unconsumedDispatch: true });
+  await operations.cancelReservedOperation(operation.id, { unconsumedDispatch: true, ...(error instanceof StudioCatalogChanged ? { reason: "catalog_changed" as const } : {}) });
+  if (error instanceof StudioCatalogChanged) return { kind: "held", reason: "catalog_changed", detail: "The price list changed before this was sent. Nothing was sent or spent. Ask again to see the new price." };
   return { kind: "held", reason: "spend_refused", detail: `the dispatch permit was not consumed: ${messageOf(error)}` };
  }
 

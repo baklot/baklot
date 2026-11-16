@@ -416,6 +416,24 @@ describe("E12: the read models behind the provider surfaces", () => {
   expect(preview.budgets.account.breached).toBe(false);
  });
 
+ test("an unset stage budget is null in both the admission preview and shot routing", async () => {
+  const w = await world();
+  const options = { clock, release: w.seeded.release, pricing: PRICING };
+  const withLimit = await views.studioAdmissionPreview(w.db, ADDRESS, "SH02", "shot-video", options);
+  if (withLimit.status !== "previewed") throw new Error("preview held");
+  expect(withLimit.budgets.station).not.toBeNull();
+  await w.db.transaction(async (tx) => { tx.delete(stationBudgetPath(ACCOUNT, PRODUCTION, TAKES)); });
+  const withoutLimit = await views.studioAdmissionPreview(w.db, ADDRESS, "SH02", "shot-video", options);
+  if (withoutLimit.status !== "previewed") throw new Error("preview held");
+  expect(withoutLimit.budgets.station).toBeNull();
+  expect(withoutLimit.budgets.account).toEqual(withLimit.budgets.account);
+  expect(withoutLimit.budgets.production).toEqual(withLimit.budgets.production);
+  const routing = await views.studioShotRouting(w.db, ADDRESS, "SH02", options);
+  const take = routing.previews?.["shot-video"];
+  if (take?.status !== "previewed") throw new Error("routing preview held");
+  expect(take.budgets.station).toBeNull();
+ });
+
  test("the surface table maps every mock surface to an exported view, and Evidence and Comparison wait", () => {
   expect(Object.keys(views.PROVIDER_SURFACE_VIEWS).sort()).toEqual(["Admission preview (stills and takes)", "Budgets", "Holds", "Model catalog", "Operations", "Providers", "Shot contracts: routing"]);
   for (const name of Object.values(views.PROVIDER_SURFACE_VIEWS)) expect(typeof Reflect.get(views, name)).toBe("function");

@@ -70,7 +70,8 @@ function changeForm(view: StudioStageView, change: StudioStageChange, session: S
           actions.go(`/studio/${encodeURIComponent(view.productionId)}/pages/proposals/${encodeURIComponent(reply.proposalId)}`);
           return;
         }
-        replaceChildren(off, h("span", { class: "code" }, reply.reason), " ", reply.detail);
+        if (reply.reason === "catalog_changed") off.textContent = reply.detail;
+        else replaceChildren(off, h("span", { class: "code" }, reply.reason), " ", reply.detail);
         submit.disabled = false;
       })
       .catch((error: unknown) => {
