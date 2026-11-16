@@ -26,10 +26,12 @@ import { studioArtifactFence } from "./artifact-store.ts";
 import { sameStudioCommitFence, studioCommitFence } from "./controller-core.ts";
 import { ProductionRepository, StateConflict, hostedActionPath, type Action, type Json, type Lease, type Production, type StateDatabase } from "../production-state.ts";
 import { prepareHistoryAppend, type HistoryHead } from "../state-history.ts";
-import { loadJsonValueByDigest, publishJsonValue, verifyPublishedJsonValueByDigest } from "../state-values.ts";
+import { canonicalStateJson, loadJsonValueByDigest, publishJsonValue, verifyPublishedJsonValueByDigest } from "../state-values.ts";
 import type { GatePolicy, UnitView, WorkflowBinding, WorkflowEvidence, WorkflowGraphView, WorkflowStatus } from "../workflow-graph.ts";
 import { loadStudioArtifacts, writeStudioArtifact } from "./artifact-store.ts";
 import { loadStudioSeriesLink } from "./scope-store.ts";
+import { effectiveStudioArtifacts, loadStudioLayers } from "./effective.ts";
+import { readStudioScopes, studioPlacementOf } from "./scopes.ts";
 import { studioShotAttempts, type StudioShotAttempts } from "./attempts.ts";
 import { buildStudioBindingState } from "./binding-state.ts";
 import {
@@ -227,14 +229,67 @@ function hasGraphInputs(type: string): boolean {
 }
 
 /**
- * The binding state of a studio production, read against the current revisions of every artifact and the production's
- * policy snapshot and the gate release the caller runs (L20; null when none is supplied). The reads are not one snapshot; the fence re-checks whatever a transition writes.
+ * A placed production's binding reads one consistent state. Documents hydrate outside transactions, so retain the mutable
+ * records observed while loading and compare them together in a read transaction before returning the binding. Until the
+ * migration places it, a legacy production retains its original transaction-free read.
  */
 export async function loadStudioBindingState(db: StateDatabase, address: StudioAddress, release: StudioGateRelease | null = null): Promise<StudioBindingState> {
- const policy = await readStudioPolicy(db, address);
- const artifacts = await loadStudioArtifacts(db, address);
- const series = await loadStudioSeriesLink(db, address.accountId, artifacts);
- return buildStudioBindingState({ productionId: address.productionId, artifacts, policy, release, series });
+ for (let attempt = 0; attempt < 5; attempt++) {
+  const placement = studioPlacementOf(await readStudioScopes(db, address.accountId), address.productionId);
+  if (placement === null) {
+   const policy = await readStudioPolicy(db, address);
+   const artifacts = await loadStudioArtifacts(db, address);
+   const series = await loadStudioSeriesLink(db, address.accountId, artifacts);
+   if (studioPlacementOf(await readStudioScopes(db, address.accountId), address.productionId) !== null) continue;
+   return buildStudioBindingState({ productionId: address.productionId, artifacts, policy, release, series });
+  }
+  const observed = new Map<string, string>();
+  let moved = false;
+  const remember = <T>(path: string, value: T | null): T | null => {
+   // Content-addressed pages and revision records are immutable once published.
+   if (path.includes("/stateValues/") || path.includes("/revisions/")) return value;
+   const canonical = canonicalStateJson(value);
+   const previous = observed.get(path);
+   if (previous !== undefined && previous !== canonical) moved = true;
+   else observed.set(path, canonical);
+   return value;
+  };
+  const reader: StateDatabase = {
+   get: async <T>(path: string) => remember(path, await db.get<T>(path)),
+   transaction: <T>(body: Parameters<StateDatabase["transaction"]>[0]) => db.transaction((tx) => body({
+    ...tx,
+    get: async <V>(path: string) => remember(path, await tx.get<V>(path)),
+   })) as Promise<T>,
+   listActions: db.listActions.bind(db),
+  };
+  let result: StudioBindingState | undefined;
+  let failure: unknown;
+  let failed = false;
+  try {
+   const policy = await readStudioPolicy(reader, address);
+   const own = await loadStudioArtifacts(reader, address);
+   const layers = await loadStudioLayers(reader, address);
+   const { artifacts, sources } = effectiveStudioArtifacts(own, layers);
+   const series = layers.placement === null
+    ? await loadStudioSeriesLink(reader, address.accountId, own)
+    : layers.series?.kind === "series" ? { seriesId: layers.series.seriesId, artifacts: layers.seriesState } : null;
+   result = buildStudioBindingState({
+    productionId: address.productionId, artifacts, policy, release, series,
+    ...(layers.placement === null ? {} : { layers: { placement: layers.placement, sources, freeze: layers.freeze } }),
+   });
+  } catch (error) {
+   failed = true;
+   failure = error;
+  }
+  const current = !moved && await db.transaction(async (tx) => {
+   const matches = await Promise.all([...observed].map(async ([path, value]) => canonicalStateJson(await tx.get(path)) === value));
+   return matches.every(Boolean);
+  });
+  if (!current) continue;
+  if (failed) throw failure;
+  return result!;
+ }
+ throw new StateConflict("the binding inputs moved while they were read");
 }
 
 function pointerOf(state: StudioBindingState): StudioPlanPointer | null {
@@ -257,6 +312,7 @@ function emptyQualified(): StudioQualifiedTable {
  * writes a new production-plan revision (origin transform, authored by the system). Never touches the production document.
  */
 export async function recompileStudioPlan(db: StateDatabase, address: StudioAddress, options: StudioClockOptions = {}): Promise<StudioRecompile> {
+ const fence = await studioArtifactFence(db, address);
  const state = await loadStudioBindingState(db, address);
  const pointer = pointerOf(state);
  const documents: StudioCompileDocument[] = [];
@@ -286,7 +342,12 @@ export async function recompileStudioPlan(db: StateDatabase, address: StudioAddr
    inputs: compiled.inputs,
    inputDigest: inputs.digest,
   },
-  options.clock ? { clock: options.clock } : {},
+  {
+   ...(options.clock ? { clock: options.clock } : {}),
+   guard: async (tx) => {
+    if (await studioArtifactFence(tx, address) !== fence) throw new StateConflict("the artifacts moved since the plan was compiled");
+   },
+  },
  );
  return { changed: true, pointer: { revision: written.revision, digest: written.digest }, failures: [] };
 }

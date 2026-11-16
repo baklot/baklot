@@ -116,6 +116,33 @@ export type StudioArtifactSnapshot = {
   readonly inputDigest: string | null;
 };
 
+type StudioBindingLayer =
+  | { readonly kind: "client"; readonly clientId: string }
+  | { readonly kind: "series"; readonly seriesId: string };
+
+type StudioBindingFreeze = {
+  readonly schemaVersion: 1;
+  readonly productionId: string;
+  readonly decisionId: string;
+  readonly frozenAt: string;
+  readonly layers: readonly {
+    readonly layer: StudioBindingLayer;
+    readonly artifactId: string;
+    readonly type: ArtifactType;
+    readonly revision: number;
+    readonly digest: string;
+  }[];
+};
+
+/** The layer and keys that supplied an effective artifact, kept outside its content digest. */
+export interface StudioEffectiveSource {
+  readonly layer: StudioBindingLayer | { readonly kind: "production"; readonly productionId: string };
+  readonly artifactId: string;
+  readonly revision: number;
+  readonly digest: string;
+  readonly keys: readonly string[] | "whole";
+}
+
 /** One shot's compiled contract: the authored contract plus its inherited pointers (L5). */
 export type StudioCompiledShotContract = {
   readonly shotId: string;
@@ -151,6 +178,18 @@ export interface StudioBindingState {
   readonly qualified?: StudioQualifiedTable;
   /** The series the production's own `series-state` names, with its artifacts, or null when the production has no episode state (L95). Absent: no series resolves. */
   readonly series?: { readonly seriesId: string; readonly artifacts: ReadonlyMap<string, StudioArtifactSnapshot> } | null;
+  /** Provenance for effective documents is kept separately from their content digests. */
+  readonly layers?: {
+    readonly placement: {
+      readonly productionId: string;
+      readonly clientId: string;
+      readonly seriesId: string | null;
+      readonly placedAt: string;
+      readonly placedBy: Principal;
+    };
+    readonly sources: ReadonlyMap<string, readonly StudioEffectiveSource[]>;
+    readonly freeze: StudioBindingFreeze | null;
+  };
 }
 
 /** A unit the studio runs: its kind, id and the parameters its selectors substitute. */

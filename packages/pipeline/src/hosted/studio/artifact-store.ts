@@ -12,6 +12,7 @@ import { routingArtifactId, validateRoutingRecord } from "../../../../core/src/r
 import { artifactTypeSchema, type ArtifactRef, type ArtifactType, type ChangeOrigin, type Principal } from "../../../../core/src/studio/common.ts";
 import { studioDocumentValidator } from "../../../../core/src/studio/documents/index.ts";
 import { validateStudioPointer, validateStudioRevision, type StudioPointer, type StudioRevision } from "../../../../core/src/studio/revision.ts";
+import { validateStudioScopes } from "../../../../core/src/studio/scopes.ts";
 import { hasArtifactProductionGrant, hostedArtifactPath } from "../artifact-grants.ts";
 import type { OwnedArtifact } from "../artifact-registry-v2.ts";
 import { hostedProductionPath, StateConflict, type Json, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
@@ -28,11 +29,19 @@ import {
   studioArtifactRevisionPath,
   studioDigest,
   studioProductionScope,
+  studioReviewDecisionPath,
+  studioReviewHeadPath,
+  studioReviewVersionPath,
+  studioReviewVersionStatePath,
+  studioSubjectKey,
   type StudioArtifactIndex,
   type StudioArtifactSnapshot,
 } from "./contract.ts";
 import { STUDIO_ARTIFACT_INDEX_FORMAT, isStudioState } from "./kind.ts";
-import { assertStudioLayerRefusalsCurrent, prepareStudioLayerRefusals } from "./scope-store.ts";
+import { assertStudioLayerRefusalsCurrent, prepareStudioLayerRefusals, sharedLayerTypes, studioLayerArtifactIndexPath } from "./scope-store.ts";
+import { studioScopesPath } from "./scopes.ts";
+import { studioSharedFreezePath } from "./shared-freeze.ts";
+import type { StudioReviewHead, StudioReviewVersionState } from "./review.ts";
 
 export type StudioGenerator = NonNullable<StudioRevision["generator"]>;
 
@@ -77,6 +86,7 @@ export interface StudioArtifactWrite {
 
 export interface StudioStoreOptions {
   readonly clock?: () => number;
+  readonly guard?: (tx: StateTransaction) => Promise<void>;
 }
 
 export interface StudioArtifactAddress {
@@ -267,6 +277,7 @@ export async function writeStudioArtifact(db: StateDatabase, write: StudioArtifa
   return db.transaction(async (tx) => {
     const revision = await prepareStudioArtifactRevision(tx, prepared, createdAt);
     await assertStudioLayerRefusalsCurrent(tx, fences);
+    if (options.guard !== undefined) await options.guard(tx);
     writePreparedStudioArtifactRevisions(tx, [revision]);
     return revision.record;
   });
@@ -330,10 +341,8 @@ export async function loadStudioArtifacts(db: StateDatabase, address: { readonly
 }
 
 /**
- * The fence of a production's artifacts: one digest over every type index. Any artifact write changes its type index in
- * the transaction that creates the revision, so the fence moves with every write. A caller computes it beside the state
- * it reads, and reads it again through its own transaction before it commits anything that depends on that state; a
- * different fence means the state is no longer the live one. Reads only `get`, so a transaction can run it.
+ * Fences the production's artifact indexes and, when placed, the shared inputs and release approval it inherits.
+ * A caller reads it beside its binding and again inside the transaction that commits work from that binding.
  */
 export async function studioArtifactFence(reader: Pick<StateTransaction, "get">, address: { readonly accountId: string; readonly productionId: string }): Promise<string> {
   const entries: Record<string, StudioArtifactIndex["entries"]> = {};
@@ -346,5 +355,37 @@ export async function studioArtifactFence(reader: Pick<StateTransaction, "get">,
     if (result.status === "rejected") throw result.reason;
     if (result.value !== null) entries[types[i]!] = result.value.entries;
   }
-  return studioDigest(entries);
+  const storedScopes = await reader.get<unknown>(studioScopesPath(address.accountId));
+  if (storedScopes === null) return studioDigest(entries);
+  const checked = validateStudioScopes(storedScopes);
+  if (!checked.valid) throw new StateValueIntegrityError("invalid studio scopes");
+  const scopes = checked.value;
+  const placement = scopes.placements.find((item) => item.productionId === address.productionId);
+  if (placement === undefined) return studioDigest(entries);
+  const client = scopes.clients.find((item) => item.clientId === placement.clientId) ?? null;
+  const series = scopes.series.find((item) => item.seriesId === placement.seriesId) ?? null;
+  if (placement.seriesId !== null && series === null) throw new StateValueIntegrityError("placement names an unknown series");
+  const layers = [
+    { layer: { kind: "client" as const, clientId: placement.clientId }, kind: "client" as const },
+    ...(series === null ? [] : [{ layer: { kind: "series" as const, seriesId: series.seriesId }, kind: series.kind }]),
+  ];
+  const shared = await Promise.all(layers.flatMap(({ layer, kind }) => sharedLayerTypes(kind).map(async (type) => ({
+    layer, type, index: await reader.get<StudioArtifactIndex>(studioLayerArtifactIndexPath(address.accountId, layer, type)),
+  }))));
+  const freeze = await reader.get<unknown>(studioSharedFreezePath(address));
+  let approval: unknown = null;
+  if (freeze !== null) {
+    const head = await reader.get<StudioReviewHead>(studioReviewHeadPath(address.accountId, address.productionId));
+    const current = head?.current?.[studioSubjectKey("package", { kind: "production" })];
+    if (current !== undefined) {
+      const version = await reader.get<unknown>(studioReviewVersionPath(address.accountId, address.productionId, current));
+      const state = await reader.get<StudioReviewVersionState>(studioReviewVersionStatePath(address.accountId, address.productionId, current));
+      const decisions = [];
+      for (const id of state?.decisionIds ?? []) {
+        decisions.push(await reader.get<unknown>(studioReviewDecisionPath(address.accountId, address.productionId, id)));
+      }
+      approval = { current, version, state, decisions };
+    }
+  }
+  return studioDigest({ entries, placement, client, series, shared, freeze, approval });
 }

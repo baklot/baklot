@@ -26,6 +26,7 @@ export function buildStudioBindingState(input: {
   readonly release?: StudioGateRelease | null;
   /** The series the production's series-state names (L95), with its artifacts. Null when the production holds no episode state. */
   readonly series?: { readonly seriesId: string; readonly artifacts: readonly StudioArtifactSnapshot[] } | null;
+  readonly layers?: StudioBindingState["layers"];
 }): StudioBindingState {
   const release = input.release ?? null;
   if (release !== null && release.graphSha256 !== STUDIO_DEPENDENCY_GRAPH_SHA256) {
@@ -80,7 +81,7 @@ export function buildStudioBindingState(input: {
   }
 
   const series = seriesOf(input.series);
-  return { productionId: input.productionId, artifacts, policy: input.policy, release, plan, shotContracts, ...(series === undefined ? {} : { series }) };
+  return { productionId: input.productionId, artifacts, policy: input.policy, release, plan, shotContracts, ...(series === undefined ? {} : { series }), ...(input.layers === undefined ? {} : { layers: input.layers }) };
 }
 
 function findContent(artifacts: readonly StudioArtifactSnapshot[], type: StudioArtifactSnapshot["type"]): Json | null {

@@ -5,7 +5,7 @@ import { validateStudioPointer, validateStudioRevision, type StudioPointer, type
 import type { Json, StateDatabase } from "../production-state.ts";
 import { loadJsonValueByDigest, StateValueIntegrityError } from "../state-values.ts";
 import { readStudioArtifact, type StudioFailure } from "./artifact-store.ts";
-import { studioDigest, type StudioArtifactIndex, type StudioArtifactSnapshot } from "./contract.ts";
+import { studioDigest, type StudioArtifactIndex, type StudioArtifactSnapshot, type StudioEffectiveSource } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { STUDIO_ARTIFACT_INDEX_FORMAT } from "./kind.ts";
 import { readStudioScopes, studioClientName, studioPlacementOf, type StudioPlacementEntry, type StudioSeriesKind } from "./scopes.ts";
@@ -13,6 +13,7 @@ import { sharedLayerTypes, studioLayerArtifactIndexPath as sharedLayerIndexPath,
 import { readCurrentStudioSharedFreeze } from "./shared-freeze.ts";
 
 export type { StudioLayer, StudioWriteLayer } from "./scope-store.ts";
+export type { StudioEffectiveSource } from "./contract.ts";
 export interface StudioLayerSnapshot extends StudioArtifactSnapshot { readonly layer: StudioLayer }
 export interface StudioLayers {
   readonly placement: StudioPlacementEntry | null;
@@ -21,13 +22,6 @@ export interface StudioLayers {
   readonly freeze: StudioSharedFreeze | null;
   readonly shared: readonly StudioLayerSnapshot[];
   readonly seriesState: readonly StudioArtifactSnapshot[];
-}
-export interface StudioEffectiveSource {
-  readonly layer: StudioWriteLayer;
-  readonly artifactId: string;
-  readonly revision: number;
-  readonly digest: string;
-  readonly keys: readonly string[] | "whole";
 }
 export type StudioLayerOverride = { readonly writes: readonly { readonly layer: StudioWriteLayer; readonly artifactId: string; readonly type: ArtifactType; readonly content: Json }[] };
 export type StudioLayerTitles = { readonly client: string; readonly series: string | null };
