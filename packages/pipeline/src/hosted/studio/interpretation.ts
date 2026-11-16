@@ -12,6 +12,8 @@
  */
 import { createHash } from "node:crypto";
 import { hostedCredentialDocumentId } from "../credential-identity.ts";
+import { reservationPath, type Reservation } from "../budget-state.ts";
+import { ledgerAmounts } from "../operation-ledger.ts";
 import { hostedActionId } from "../controller.ts";
 import { hostedAccountKey, hostedActionPath, ProductionRepository, StateConflict, type Action, type Json, type Lease, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { currentHostedOperationId, emptyActionOperationIndex, hostedActionOperationIndexPath, hostedOperationPath, OperationRepository, operationInputDigest, operationTransportDigest, type DispatchPermit, type OperationAuthority, type OperationTransport, type ProviderOperation, type TrustedQuote } from "../operation-state.ts";
@@ -29,6 +31,7 @@ import { studioDigest, type StudioChangeContext, type StudioChangeInterpreter, t
 import { INTERPRETATION_CLASS } from "./interpretation-availability.ts";
 import { quoteInterpretationCandidates, rateGeminiInterpretationReceipt, rateOpenAIInterpretationReceipt, type InterpretationFacts, type InterpretationUsageEvidence } from "./interpretation-pricing.ts";
 import { STUDIO_INTERPRET_ACTION_FORMAT, STUDIO_INTERPRET_ACTION_KIND } from "./kind.ts";
+import { studioMoney } from "./stage-view.ts";
 
 /** The context limit the interpreter accepts (L77, D-L58): a context over it is refused before any count. */
 export const INTERPRETATION_CONTEXT_LIMIT_BYTES = 65_536;
@@ -758,8 +761,24 @@ async function interpretChange(resolved: Resolved, input: InterpretInput): Promi
   for (let attempt = 1; ; attempt += 1) {
    const run = await runAttempt(resolved, ctx, priced);
    if (run.kind === "held") {
-    await finishAction(resolved, ctx, "succeeded", asJson({ outcome: "held", reason: run.reason }));
-    return { kind: "held", reason: run.reason, detail: run.detail };
+    let detail = run.detail;
+    if (run.reason === "catalog_changed" && operationIds.length > 0) {
+     let spent = 0;
+     let provisional = false;
+     for (const id of operationIds) {
+      const reservation = await db.get<Reservation>(reservationPath(accountId, id));
+      if (reservation === null) throw new StateConflict("the earlier interpretation's accounting is unavailable");
+      const amounts = ledgerAmounts(reservation);
+      if (amounts.reservedMicros !== 0) throw new StateConflict("the earlier interpretation's cost is unsettled");
+      spent += amounts.spentMicros;
+      if (!Number.isSafeInteger(spent)) throw new StateConflict("interpretation cost overflow");
+      provisional ||= reservation.accounting?.basis === "metered_list_price";
+     }
+     detail = `The price list changed before this was sent. Earlier work cost ${studioMoney(spent)}${provisional ? ", from the listed rate" : ""}. Ask again to see the new price.`;
+    }
+    const earlier = operationIds.length === 0 ? {} : { operationIds: [...operationIds] };
+    await finishAction(resolved, ctx, "succeeded", asJson({ outcome: "held", reason: run.reason, ...earlier }));
+    return { kind: "held", reason: run.reason, detail, ...earlier };
    }
    operationIds.push(run.operationId);
    if (run.kind === "refused") {

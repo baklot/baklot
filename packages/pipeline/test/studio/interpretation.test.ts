@@ -2,12 +2,13 @@ import { describe, expect, test } from "bun:test";
 import { validateRoutingRecord } from "../../../core/src/routing-record.ts";
 import { lookupTextModelFacts, type TextProvider } from "../../../providers/src/text-model-facts.ts";
 import { literalReplaceAnswer, type ScenarioAnswer } from "../../../providers/test/wire-fakes/text-scenarios.ts";
-import { hostedOperationPath, type ProviderOperation } from "../../src/hosted/operation-state.ts";
+import { hostedOperationPath, OperationRepository, type ProviderOperation } from "../../src/hosted/operation-state.ts";
 import { loadProviderCatalog, type ProviderCatalog } from "../../src/hosted/provider-catalog.ts";
 import { ProductionRepository } from "../../src/hosted/production-state.ts";
 import { studioProduction } from "../../src/hosted/studio/controller-core.ts";
 import { createHostedChangeInterpreter, StudioInterpretationRefused } from "../../src/hosted/studio/interpretation.ts";
 import { interpretationQuote, type InterpretationFacts } from "../../src/hosted/studio/interpretation-pricing.ts";
+import { studioMoney } from "../../src/hosted/studio/stage-view.ts";
 import { PAGES_STATION } from "../../src/hosted/studio/interpretation-availability.ts";
 import { ADDRESS, ALL_MODELS, MODELS, NOW_MS, PERSON, ROUTING_TARGET, TODAY, budgetsOf, changeContext, changeRequest, fakesWith, interpreterFor, meteredMicrosOf, moveTarget, newLog, providerPort, requestCounts, seed, storedActions, storedOperations, storedText, testKeys, type CountLog, type Fakes, type RoutingRule } from "./fixtures/interpretation-harness.ts";
 
@@ -189,6 +190,70 @@ describe("change interpretation (IN3)", () => {
     expect(unsupported.proposal).toMatchObject({ status: "refused", refusal: { code: "unsupported" } });
     expect(unsupported.operationIds).toHaveLength(2);
     expect(requestCounts(invalidFakes).paid).toBe(2);
+  });
+
+  test("a catalog change after a settled invalid answer reports its cost and keeps the earlier operation", async () => {
+    const db = await seed({ keys: ["openai", "gemini"] });
+    const fakes = fakesWith(() => ({ status: "unknown" }) as unknown as ScenarioAnswer);
+    const port = providerPort(fakes, newLog());
+    const original = loadProviderCatalog();
+    const changed = { ...original, revision: `sha256:${"7".repeat(64)}` };
+    let catalogChanged = false;
+    const interpreter = createHostedChangeInterpreter({
+      db, keys: testKeys, clock: () => NOW_MS, catalog: () => catalogChanged ? changed : original,
+      text: { ...port, send: async (call, options) => { const result = await port.send(call, options); catalogChanged = true; return result; } },
+    });
+    const result = await interpret(interpreter, "req-catalog-after-paid-attempt");
+    expect(result.kind).toBe("held");
+    if (result.kind !== "held") throw new Error("expected a catalog hold");
+    const paid = storedOperations(db).find((operation) => operation.state === "settled");
+    if (paid === undefined) throw new Error("no settled first operation");
+    const amount = meteredMicrosOf(paid);
+    expect(amount).toBeGreaterThan(0);
+    expect(result.reason).toBe("catalog_changed");
+    expect(result.operationIds).toEqual([paid.id]);
+    expect(result.detail).toBe(`The price list changed before this was sent. Earlier work cost ${studioMoney(amount)}, from the listed rate. Ask again to see the new price.`);
+    expect(requestCounts(fakes).paid).toBe(1);
+    const action = (await storedActions(db))[0];
+    expect(action?.result).toMatchObject({ outcome: "held", reason: "catalog_changed", operationIds: [paid.id] });
+  });
+
+  test("a catalog hold states the settled earlier charge without a listed-rate qualifier", async () => {
+    const db = await seed({ keys: ["openai", "gemini"], routing: { mode: "pinned", pin: MODELS.openaiCheap } });
+    const fakes = fakesWith(() => ({ status: "unknown" }) as unknown as ScenarioAnswer);
+    const port = providerPort(fakes, newLog());
+    const original = loadProviderCatalog();
+    const changed = { ...original, revision: `sha256:${"8".repeat(64)}` };
+    let sent = false;
+    let billed = false;
+    const interpreter = createHostedChangeInterpreter({
+      db, keys: testKeys, clock: () => NOW_MS, catalog: () => sent ? changed : original,
+      text: {
+        ...port,
+        send: async (call, options) => { const result = await port.send(call, options); sent = true; return result; },
+        count: async (call, options) => {
+          if (sent && !billed) {
+            const operation = storedOperations(db).find((item) => item.state === "settled");
+            if (!operation?.dispatchNonce || !operation.resultDigest) throw new Error("first operation was not settled");
+            const repository = new OperationRepository(db, ADDRESS.accountId, { maxClockSkewMs: 0, clock: () => NOW_MS, authority: {
+              quote: async () => { throw new Error("unexpected quote"); },
+              dispatch: async () => {},
+              cost: async (_tx, _operation, evidenceDigest) => ({ basis: "provider_billed", micros: 400, evidenceDigest }),
+            } });
+            await repository.recordResultAndAccount({ operationId: operation.id, nonce: operation.dispatchNonce }, operation.resultDigest, "final-bill");
+            billed = true;
+          }
+          return port.count(call, options);
+        },
+      },
+    });
+    const result = await interpret(interpreter, "req-catalog-after-bill");
+    expect(result.kind).toBe("held");
+    if (result.kind !== "held") throw new Error("expected a catalog hold");
+    expect(result.reason).toBe("catalog_changed");
+    expect(result.detail).toBe("The price list changed before this was sent. Earlier work cost $0.0004. Ask again to see the new price.");
+    expect(result.operationIds).toHaveLength(1);
+    expect(requestCounts(fakes).paid).toBe(1);
   });
 
   test("network_after_accept leaves the operation unknown and the action failed, resends nothing, and refuses the request submission_unknown naming the operation", async () => {
