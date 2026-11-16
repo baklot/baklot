@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "fixtures": {
+    "valid-approver.json": { "class": "synthetic", "sources": ["contracts/studio/invitation.schema.json"], "assumptions": ["The production and accounts are synthetic."], "dropped": [] },
+    "valid-withdrawal.json": { "class": "synthetic", "sources": ["contracts/studio/invitation.schema.json"], "assumptions": ["The withdrawing person is synthetic."], "dropped": [], "target": "#/$defs/withdrawal" },
+    "invalid-role-owner.json": { "class": "synthetic", "sources": ["contracts/studio/invitation.schema.json"], "assumptions": ["An invitation cannot grant the owner role."], "dropped": [], "rejects": { "layer": "schema", "instancePath": "/role", "keyword": "enum" } },
+    "invalid-email-upper.json": { "class": "synthetic", "sources": ["contracts/studio/common.schema.json#/$defs/normalizedEmail"], "assumptions": ["The email is not normalized."], "dropped": [], "rejects": { "layer": "schema", "instancePath": "/email", "keyword": "pattern" } },
+    "invalid-withdrawal-agent.json": { "class": "synthetic", "sources": ["contracts/studio/invitation.schema.json"], "assumptions": ["An agent cannot withdraw an invitation."], "dropped": [], "target": "#/$defs/withdrawal", "rejects": { "layer": "schema", "instancePath": "/by/kind", "keyword": "const" } }
+  }
+}

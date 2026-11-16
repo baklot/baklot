@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1, "state": "failed", "attempt": 1, "runner": "studio-media-x7k2p", "leaseUntil": null, "updatedAt": "2026-11-15T12:00:00Z",
+  "outputs": {
+    "rate": 30, "frames": 180,
+    "timeline": { "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "bytes": 100 },
+    "proxies": [{ "key": "DEFAULT_MEDIA", "digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "mediaType": "video/mp4", "bytes": 100, "frames": 180, "width": 320, "height": 180, "audio": true, "keyframeInterval": 15, "bFrames": 0, "moovFirst": true }],
+    "windows": [], "tool": { "name": "ffmpeg", "version": "7.1.1" }, "preview": null, "strip": null
+  },
+  "failure": { "code": "source_unreadable", "detail": "The source could not be decoded." }
+}

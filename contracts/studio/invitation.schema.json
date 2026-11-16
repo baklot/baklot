@@ -1,0 +1,34 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backlot.local/contracts/studio/invitation.schema.json",
+  "title": "Production invitation",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "id", "productionId", "email", "role", "accountId", "invitedBy", "createdAt"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "id": { "type": "string", "pattern": "^inv_[A-Za-z0-9_-]{1,128}$" },
+    "productionId": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/productionId" },
+    "email": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/normalizedEmail" },
+    "role": { "enum": ["approver", "screener", "delegate"] },
+    "accountId": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/opaqueAccountId" },
+    "invitedBy": { "$ref": "https://backlot.local/contracts/studio/invitation.schema.json#/$defs/person" },
+    "createdAt": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/timestamp" }
+  },
+  "$defs": {
+    "person": {
+      "type": "object", "additionalProperties": false, "required": ["kind", "accountId"],
+      "properties": {
+        "kind": { "const": "person" },
+        "accountId": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/opaqueAccountId" }
+      }
+    },
+    "withdrawal": {
+      "type": "object", "additionalProperties": false, "required": ["by", "at"],
+      "properties": {
+        "by": { "$ref": "https://backlot.local/contracts/studio/invitation.schema.json#/$defs/person" },
+        "at": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/timestamp" }
+      }
+    }
+  }
+}
