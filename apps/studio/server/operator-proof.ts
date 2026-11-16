@@ -7,10 +7,11 @@
  */
 import { createHash, createPublicKey, randomBytes, verify, type KeyObject } from "node:crypto";
 import { cose, decodeCredentialPublicKey } from "@simplewebauthn/server/helpers";
+import { StateValueIntegrityError } from "../../../packages/pipeline/src/hosted/state-values.ts";
 import type { StudioProofEnvironment } from "./config.ts";
 import { HttpError, type StudioContext, type StudioRoute, type StudioRouteModule } from "./http.ts";
 import { digestOf, mintAccountId, normalizeEmail, readIdentity, writeIdentity } from "./identity.ts";
-import { passkeyCredentialPath, type StoredPasskeyCredential } from "./passkeys.ts";
+import { passkeyCredentialPath, passkeySummaryPath, readPasskeySummary, type StoredPasskeyCredential, type StoredPasskeySummary } from "./passkeys.ts";
 import { sessionCookieName, sessionPath, type StudioSessionRecord } from "./session.ts";
 
 export const OPERATOR_PROOF_PATH = "/__operator/proof-session";
@@ -186,18 +187,23 @@ async function issue(ctx: StudioContext, armed: ArmedProof, now: number): Promis
 
     const existing = await readIdentity(tx, armed.email);
     const accountId = existing ?? mintAccountId();
+    const summary = existing === null ? null : await readPasskeySummary(tx, accountId);
     const index = existing === null ? null : await tx.get<OperatorPasskeyIndex>(operatorIndexPath(accountId));
     const priorSessions = existing === null ? null : await tx.get<OperatorSessionsIndex>(operatorSessionsPath(accountId));
     const previous: { readonly path: string; readonly record: StoredPasskeyCredential }[] = [];
-    for (const credentialId of index?.credentialIds ?? []) {
+    for (const credentialId of new Set(index?.credentialIds ?? [])) {
       const path = passkeyCredentialPath(accountId, credentialId);
       const record = await tx.get<StoredPasskeyCredential>(path);
       if (record !== null && record.revokedAt === undefined) previous.push({ path, record });
     }
     const credentialPath = passkeyCredentialPath(accountId, passkey.credentialId);
     if ((await tx.get(credentialPath)) !== null) throw new HttpError(409, "credential_exists");
+    if (summary?.complete === true && summary.active < previous.length) throw new StateValueIntegrityError("studio passkey summary count is inconsistent");
+    // A legacy summary may not have counted the earlier operator keys. Keep only a certain lower bound.
+    const active = Math.max(0, (summary?.active ?? 0) - previous.length) + 1;
+    if (!Number.isSafeInteger(active)) throw new StateValueIntegrityError("studio passkey summary count overflow");
 
-    if (existing === null) writeIdentity(tx, armed.email, accountId, now);
+    if (existing === null) writeIdentity(tx, armed.email, accountId, now, 1);
     const revokedAt = new Date(now).toISOString();
     for (const { path, record } of previous) tx.set<StoredPasskeyCredential>(path, { ...record, revokedAt });
     // A new proof session replaces every operator session the account holds (SR1-SERVER-003). The digest is session.ts's
@@ -215,6 +221,7 @@ async function issue(ctx: StudioContext, armed: ArmedProof, now: number): Promis
       createdAt: revokedAt,
     };
     tx.create<StoredPasskeyCredential>(credentialPath, stored);
+    if (existing !== null) tx.set<StoredPasskeySummary>(passkeySummaryPath(accountId), { format: "studio-passkey-summary-v1", active, complete: summary?.complete ?? false });
     tx.set<OperatorPasskeyIndex>(operatorIndexPath(accountId), { format: INDEX_FORMAT, credentialIds: [passkey.credentialId] });
     const session: StudioSessionRecord = { format: "studio-session-v1", accountId, email: armed.email, origin: "operator", createdAt: now, expiresAt };
     tx.create<StudioSessionRecord>(sessionPath(sessionToken), session);

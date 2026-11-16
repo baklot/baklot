@@ -1,15 +1,19 @@
 import { describe, expect, test } from "bun:test";
 import type { Json, StateDatabase, StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
+import { StateValueIntegrityError } from "../../../packages/pipeline/src/hosted/state-values.ts";
 import type { StudioReviewChallenge } from "../../../packages/core/src/studio/review.ts";
 import type { StudioPerson } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { studioWebAuthnChallenge } from "../../../packages/pipeline/src/hosted/studio/greenlight.ts";
 import { createStudioServer } from "../server/app.ts";
+import { accountPath, identityPath } from "../server/identity.ts";
 import {
   PASSKEY_CHALLENGE_LIFETIME_MS,
   beginPasskeyEnrollment,
   completePasskeyEnrollment,
   createStudioAssertionVerifier,
+  hasStudioPasskey,
   passkeyCredentialPath,
+  passkeySummaryPath,
   prepareStudioPasskeyStep,
   recordStudioPasskeyStep,
   relyingPartyOf,
@@ -19,6 +23,7 @@ import {
 } from "../server/passkeys.ts";
 import { passkeyRoutes, type PasskeyBrowserSession } from "../server/routes/passkeys.ts";
 import type { StudioClock } from "../server/deps.ts";
+import { recordingDb } from "./sign-in-harness.ts";
 import { SoftwareAuthenticator } from "./software-authenticator.ts";
 import { closeServer, listenLoopback, loopbackRequest, testDeps } from "./support.ts";
 
@@ -143,6 +148,102 @@ async function world() {
   };
 }
 
+describe("passkey summaries", () => {
+  test("an older account is unknown until it enrolls a counted passkey", async () => {
+    const deps = testDeps();
+    const email = "legacy@example.test";
+    await deps.db.transaction(async (tx) => {
+      tx.create(identityPath(email), { format: "studio-identity-v1", accountId: ACCOUNT, email, createdAt: START });
+      tx.create(accountPath(ACCOUNT), { format: "studio-account-v1", email, createdAt: START });
+    });
+    const path = passkeySummaryPath(ACCOUNT);
+    expect(await deps.db.get(path)).toBeNull();
+    expect(await hasStudioPasskey(deps.db, ACCOUNT)).toBeNull();
+
+    const rp = relyingPartyOf(deps.config);
+    const clock = manualClock(START);
+    await enrollDirect(deps.db, rp, new SoftwareAuthenticator(), browserSession(), clock);
+    expect(await deps.db.get(path)).toEqual({ format: "studio-passkey-summary-v1", active: 1, complete: false });
+    expect(await hasStudioPasskey(deps.db, ACCOUNT)).toBe(true);
+  });
+
+  test("an incomplete summary with no counted passkeys remains unknown", async () => {
+    const deps = testDeps();
+    const summary = { format: "studio-passkey-summary-v1", active: 0, complete: false };
+    await deps.db.transaction(async (tx) => tx.create(passkeySummaryPath(ACCOUNT), summary));
+    expect(await deps.db.get(passkeySummaryPath(ACCOUNT))).toEqual(summary);
+    expect(await hasStudioPasskey(deps.db, ACCOUNT)).toBeNull();
+  });
+
+  test("malformed summaries raise an integrity error", async () => {
+    const deps = testDeps();
+    const invalid = [
+      { format: "wrong", active: 0, complete: true },
+      { format: "studio-passkey-summary-v1", active: "0", complete: true },
+      { format: "studio-passkey-summary-v1", active: -1, complete: true },
+      { format: "studio-passkey-summary-v1", active: 0.5, complete: true },
+      { format: "studio-passkey-summary-v1", active: 0, complete: "true" },
+      { format: "studio-passkey-summary-v1", active: 0 },
+    ];
+    for (const summary of invalid) {
+      await deps.db.transaction(async (tx) => tx.set(passkeySummaryPath(ACCOUNT), summary));
+      expect(await deps.db.get(passkeySummaryPath(ACCOUNT))).toEqual(summary);
+      await expect(hasStudioPasskey(deps.db, ACCOUNT)).rejects.toBeInstanceOf(StateValueIntegrityError);
+    }
+  });
+
+  test("enrollment refuses a malformed summary without consuming its challenge or storing its credential", async () => {
+    const deps = testDeps();
+    const summary = { format: "wrong", active: 0, complete: true };
+    await deps.db.transaction(async (tx) => tx.create(passkeySummaryPath(ACCOUNT), summary));
+    const rp = relyingPartyOf(deps.config);
+    const session = browserSession();
+    const clock = manualClock(START);
+    const auth = new SoftwareAuthenticator();
+    const begun = await beginPasskeyEnrollment(deps.db, rp, session, clock);
+    const response = auth.register({ challenge: begun.options.challenge, rpId: rp.id, origin: rp.origin });
+    const input = { challengeId: begun.challengeId, response };
+    await expect(completePasskeyEnrollment(deps.db, rp, session, input, clock)).rejects.toBeInstanceOf(StateValueIntegrityError);
+    expect(await deps.db.get(passkeySummaryPath(ACCOUNT))).toEqual(summary);
+    expect(await deps.db.get(passkeyCredentialPath(ACCOUNT, auth.credentialId))).toBeNull();
+    await expect(hasStudioPasskey(deps.db, ACCOUNT)).rejects.toBeInstanceOf(StateValueIntegrityError);
+
+    await deps.db.transaction(async (tx) => tx.set(passkeySummaryPath(ACCOUNT), { format: "studio-passkey-summary-v1", active: 0, complete: false }));
+    await completePasskeyEnrollment(deps.db, rp, session, input, clock);
+    expect(await deps.db.get(passkeySummaryPath(ACCOUNT))).toEqual({ format: "studio-passkey-summary-v1", active: 1, complete: false });
+    expect(await hasStudioPasskey(deps.db, ACCOUNT)).toBe(true);
+  });
+
+  test("a refused duplicate enrollment leaves the summary unchanged", async () => {
+    const w = await world();
+    const session = browserSession();
+    const before = await w.db.get(passkeySummaryPath(ACCOUNT));
+    expect(before).toEqual({ format: "studio-passkey-summary-v1", active: 1, complete: false });
+    const begun = await beginPasskeyEnrollment(w.db, w.rp, session, w.clock);
+    const response = w.auth.register({ challenge: begun.options.challenge, rpId: w.rp.id, origin: w.rp.origin });
+    await expect(completePasskeyEnrollment(w.db, w.rp, session, { challengeId: begun.challengeId, response }, w.clock)).rejects.toMatchObject({ code: "credential_exists" });
+    expect(await w.db.get(passkeySummaryPath(ACCOUNT))).toEqual(before);
+    expect(await hasStudioPasskey(w.db, ACCOUNT)).toBe(true);
+  });
+
+  test("concurrent enrollments both increment the summary", async () => {
+    const w = await world();
+    const session = browserSession();
+    const authenticate = async () => {
+      const auth = new SoftwareAuthenticator();
+      const begun = await beginPasskeyEnrollment(w.db, w.rp, session, w.clock);
+      return { challengeId: begun.challengeId, response: auth.register({ challenge: begun.options.challenge, rpId: w.rp.id, origin: w.rp.origin }) };
+    };
+    const [first, second] = await Promise.all([authenticate(), authenticate()]);
+    await Promise.all([
+      completePasskeyEnrollment(w.db, w.rp, session, first, w.clock),
+      completePasskeyEnrollment(w.db, w.rp, session, second, w.clock),
+    ]);
+    expect(await w.db.get(passkeySummaryPath(ACCOUNT))).toEqual({ format: "studio-passkey-summary-v1", active: 3, complete: false });
+    expect(await hasStudioPasskey(w.db, ACCOUNT)).toBe(true);
+  });
+});
+
 describe("passkey enrollment and assertion (L71)", () => {
   test("on a fresh session, enrollment stores the credential, and an assertion over a greenlight challenge returns its id and advances the counter", async () => {
     const deps = testDeps();
@@ -168,9 +269,13 @@ describe("passkey enrollment and assertion (L71)", () => {
 
       const challenge = greenlight("chal_greenlight_1");
       const assertion = auth.assert({ challenge: expectedFor(challenge), rpId: rp.id, origin: rp.origin });
-      const verifier = createStudioAssertionVerifier({ db: deps.db, rp, person: PERSON });
+      const recorded = recordingDb(deps.db);
+      const verifier = createStudioAssertionVerifier({ db: recorded.db, rp, person: PERSON });
       expect(await verifier.verify({ challenge, response: wire(assertion) })).toEqual({ credentialId: auth.credentialId });
+      expect(recorded.writes().map((write) => write.path)).toEqual([path]);
       expect((await deps.db.get<StoredPasskeyCredential>(path))?.counter).toBe(1);
+      expect(await deps.db.get(passkeySummaryPath(ACCOUNT))).toEqual({ format: "studio-passkey-summary-v1", active: 1, complete: false });
+      expect(await hasStudioPasskey(deps.db, ACCOUNT)).toBe(true);
     } finally {
       await closeServer(server);
     }
