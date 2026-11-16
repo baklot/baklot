@@ -37,6 +37,28 @@ export async function readStudioTechniqueRun(db: StateDatabase, address: StudioA
   if (format !== STUDIO_TECHNIQUE_RUN_FORMAT || !parsed.valid || parsed.value.runId !== runId) throw new Error("invalid technique run record");
   return parsed.value;
 }
+/** A measured guarantee names its declared command and the matching recorded execution. */
+function requireMeasurementEvidence(
+  measurement: StudioTechniqueRun["measurements"][number],
+  checker: { readonly tool: string; readonly command: string },
+  registry: StudioTechniqueRegistry,
+  tools: StudioTechniqueResult["tools"],
+): void {
+  if (measurement.tool !== checker.tool || measurement.command !== checker.command || !measurement.argv ||
+      !measurement.values || (measurement.status === "passed" && Object.keys(measurement.values).length === 0)) {
+    throw new Error(`measurement evidence missing or mismatched: ${measurement.guarantee}`);
+  }
+  const command = registry.tools.commandsById[`${checker.tool}/${checker.command}`];
+  const tool = registry.tools.byId[checker.tool];
+  const argv = measurement.argv;
+  if (!command || !tool || argv.length !== command.argv.length ||
+      !command.argv.every((part, index) => typeof part === "string" ? part === argv[index] : typeof argv[index] === "string" && argv[index]!.length > 0) ||
+      !tools.some((record) => record.id === checker.tool && record.version === tool.version &&
+        record.argv.length === argv.length && record.argv.every((arg, index) => arg === argv[index]))) {
+    throw new Error(`measurement execution missing or mismatched: ${measurement.guarantee}`);
+  }
+}
+
 
 /** Selects again for this request; no person or agent chooses the implementation. */
 export async function runTechnique(rt: StudioRuntime, address: StudioAddress, job: StudioTechniqueRunJob): Promise<StudioTechniqueRunResult> {
@@ -54,7 +76,8 @@ export async function runTechnique(rt: StudioRuntime, address: StudioAddress, jo
   const measurements = result.measurements.map((measurement) => {
     const guarantee = choice.technique.guarantees.find((entry) => entry.id === measurement.guarantee);
     if (!guarantee) throw new Error(`measurement is not a technique guarantee: ${measurement.guarantee}`);
-    return measurement.status === "passed" && studioGuaranteeStatus(guarantee.id, guarantee.checkedBy, job.controls) === "pending" ? { ...measurement, status: "pending" as const } : measurement;
+    if (guarantee.checkedBy.kind === "measurement") requireMeasurementEvidence(measurement, guarantee.checkedBy, job.registry, result.tools);
+    return measurement.status === "passed" && studioGuaranteeStatus(guarantee.id, guarantee.checkedBy, job.controls, job.registry.guarantees) === "pending" ? { ...measurement, status: "pending" as const } : measurement;
   });
   for (const guarantee of choice.technique.guarantees) {
     if (!measurements.some((measurement) => measurement.guarantee === guarantee.id)) throw new Error(`technique did not record guarantee ${guarantee.id}`);

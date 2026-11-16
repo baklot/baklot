@@ -1,8 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { StudioToolCommand } from "../../core/src/studio/tool-command.ts";
 import { loadStudioToolRegistry } from "../../pipeline/src/hosted/studio/tools.ts";
 import { buildToolCommand, runToolCommand } from "../src/tool-command.ts";
 
@@ -89,6 +90,62 @@ describe("declared tool command boundary", () => {
       const bad = { ...original, argv: ["ffmpeg", ...original.argv.slice(1)] };
       const forged = { ...registry, commandsById: { ...registry.commandsById, "ffprobe/streams": bad } };
       await expect(buildToolCommand(forged, "ffprobe", "streams", { input: "audio.wav" }, job)).rejects.toThrow("invalid tool command");
+    } finally { await rm(job.directory, { recursive: true, force: true }); }
+  });
+  test("refuses expanded output patterns before an image muxer can follow a symlink", async () => {
+    const job = await workspace(), other = await workspace();
+    try {
+      const before = await readFile(other.path);
+      await symlink(other.path, join(job.directory, "sheet_1.png"));
+      await expect(buildToolCommand(registry, "ffmpeg", "contact-sheet", {
+        input: "audio.wav", output: "sheet_%d.png", filter: "scale=320:180:force_original_aspect_ratio=decrease,pad=320:180:(ow-iw)/2:(oh-ih)/2,tile=1x1",
+      }, job)).rejects.toThrow("invalid output name");
+      expect(await readFile(other.path)).toEqual(before);
+    } finally { await rm(job.directory, { recursive: true, force: true }); await rm(other.directory, { recursive: true, force: true }); }
+  });
+  test("binds whisper's actual JSON output and refuses a preexisting suffix symlink", async () => {
+    const job = await workspace(), other = await workspace();
+    try {
+      const params = { input: "audio.wav", output: "native" };
+      const built = await buildToolCommand(registry, "whisper", "transcribe", params, job);
+      const directory = await realpath(job.directory);
+      expect(built.argv[built.argv.indexOf("-of") + 1]).toBe(join(directory, "native"));
+      expect(built.outputs.output).toBe(join(directory, "native.json"));
+      const extra = structuredClone(registry.commandsById["whisper/transcribe"]!);
+      extra.argv.push("-osrt");
+      const forged = { ...registry, commandsById: { ...registry.commandsById, "whisper/transcribe": extra } };
+      await expect(buildToolCommand(forged, "whisper", "transcribe", params, job)).rejects.toThrow("unsupported whisper output mode");
+      const before = await readFile(other.path);
+      await symlink(other.path, join(job.directory, "native.json"));
+      await expect(runToolCommand(registry, "whisper", "transcribe", params, job)).rejects.toThrow("output already exists");
+      expect(await readFile(other.path)).toEqual(before);
+    } finally { await rm(job.directory, { recursive: true, force: true }); await rm(other.directory, { recursive: true, force: true }); }
+  });
+  test("rejects interpreter programs and filter expressions disguised as patterned text", async () => {
+    const job = await workspace();
+    try {
+      const parameter = { kind: "text" as const, pattern: ".+", min: null, max: null };
+      const python: StudioToolCommand = { tool: "opencv", id: "run-code", argv: ["python3", "-c", { param: "code" }], params: { code: parameter }, does: "Run code", timeoutMs: 1000 };
+      const textFilter: StudioToolCommand = { tool: "ffmpeg", id: "text-filter", argv: ["ffmpeg", "-vf", { param: "filter" }], params: { filter: parameter }, does: "Filter", timeoutMs: 1000 };
+      for (const [command, params] of [
+        [python, { code: "__import__('os').system('id')" }],
+        [textFilter, { filter: "movie=hidden.mp4" }],
+      ] as const) {
+        const key = `${command.tool}/${command.id}`;
+        const forged = { ...registry, commandsById: { ...registry.commandsById, [key]: command } };
+        await expect(buildToolCommand(forged, command.tool, command.id, params, job)).rejects.toThrow("no safe argument grammar");
+      }
+    } finally { await rm(job.directory, { recursive: true, force: true }); }
+  });
+  test("rejects an unsafe filter even when its declared pattern would accept it", async () => {
+    const job = await workspace();
+    try {
+      const command = structuredClone(registry.commandsById["ffmpeg/image-to-video"]!);
+      command.params.filter!.pattern = ".+";
+      const forged = { ...registry, commandsById: { ...registry.commandsById, "ffmpeg/image-to-video": command } };
+      await expect(buildToolCommand(forged, "ffmpeg", "image-to-video", {
+        fps: 24, frames: 30, input: "audio.wav", output: "render.mp4", filter: "movie=hidden.mp4",
+      }, job)).rejects.toThrow("unsafe filter");
     } finally { await rm(job.directory, { recursive: true, force: true }); }
   });
 });

@@ -5,7 +5,7 @@ import { lstat, readdir, realpath } from "node:fs/promises";
 import { basename, isAbsolute, join, relative, sep } from "node:path";
 import { isSafeStudioToolFileName } from "../../core/src/studio/render-job.ts";
 import { validateStudioToolCommandReferences, type StudioToolCommand } from "../../core/src/studio/tool-command.ts";
-import type { StudioToolRegistry } from "../../pipeline/src/hosted/studio/tools.ts";
+import { isSafeStudioCommandText, studioToolOutputSuffix, validateStudioCommandSafety, type StudioToolRegistry } from "../../pipeline/src/hosted/studio/tools.ts";
 
 export interface StudioCommandWorkspace {
   /** Private per-job directory created by the worker, not supplied by a request. */
@@ -69,10 +69,12 @@ async function verifiedInput(name: string, directory: string, workspace: StudioC
 /** Expands only registered positions; paths come from authorized digests or the private job directory. */
 export async function buildToolCommand(registry: StudioToolRegistry, toolId: string, commandId: string, params: Readonly<Record<string, string | number>>, workspace: StudioCommandWorkspace): Promise<{ readonly command: StudioToolCommand; readonly argv: readonly string[]; readonly outputs: Readonly<Record<string, string>> }> {
   const tool = registry.byId[toolId];
-  const command = registry.commandsById[`${toolId}/${commandId}`];
-  if (!tool || !command || command.tool !== toolId || command.id !== commandId) throw new Error("unknown tool command");
-  const references = validateStudioToolCommandReferences({ schemaVersion: 1, lane: "job", commands: [command] }, [tool]);
+  const declared = registry.commandsById[`${toolId}/${commandId}`];
+  if (!tool || !declared || declared.tool !== toolId || declared.id !== commandId) throw new Error("unknown tool command");
+  const references = validateStudioToolCommandReferences({ schemaVersion: 1, lane: "job", commands: [declared] }, [tool]);
   if (!references.valid) throw new Error(`invalid tool command: ${JSON.stringify(references.failures)}`);
+  const command = references.value.commands[0]!;
+  validateStudioCommandSafety(command);
   if (!params || typeof params !== "object" || Array.isArray(params)) throw new Error("invalid command parameters");
   for (const key of Object.keys(params)) if (!Object.hasOwn(command.params, key)) throw new Error(`undeclared command parameter: ${key}`);
   const dirInfo = await lstat(workspace.directory);
@@ -91,15 +93,19 @@ export async function buildToolCommand(registry: StudioToolRegistry, toolId: str
     if (rule.pattern !== null && !new RegExp(`^(?:${rule.pattern})$`).test(text)) throw new Error(`parameter does not match its pattern: ${name}`);
     if (rule.kind === "input") values[name] = await verifiedInput(text, directory, workspace);
     else if (rule.kind === "output") {
-      if (!isSafeStudioToolFileName(text) || Buffer.byteLength(text) > 255 || outputNames.has(text)) throw new Error(`invalid output name: ${name}`);
-      outputNames.add(text);
-      const target = join(directory, text);
-      try { await lstat(target); throw new Error(`output already exists: ${name}`); }
-      catch (error) { if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error; }
+      const suffix = studioToolOutputSuffix(command, name);
+      const actualName = text + suffix;
+      if (!isSafeStudioToolFileName(text) || text.includes("%") || Buffer.byteLength(actualName) > 255 || outputNames.has(text) || outputNames.has(actualName)) throw new Error(`invalid output name: ${name}`);
+      outputNames.add(text); outputNames.add(actualName);
+      const target = join(directory, text), actual = join(directory, actualName);
+      for (const path of new Set([target, actual])) {
+        try { await lstat(path); throw new Error(`output already exists: ${name}`); }
+        catch (error) { if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error; }
+      }
       values[name] = target;
-      outputs[name] = target;
+      outputs[name] = actual;
     } else {
-      if (rule.kind === "text" && (rule.pattern === null || text.startsWith("-") || /[/\\]/.test(text))) throw new Error(`unsafe text parameter: ${name}`);
+      if (rule.kind === "text" && !isSafeStudioCommandText(command, text)) throw new Error(`unsafe text parameter: ${name}`);
       if (rule.kind === "filter" && (rule.pattern === null || !SAFE_FILTER.test(text))) throw new Error(`unsafe filter parameter: ${name}`);
       if (rule.kind === "time" && !/^\d+(?::[0-5]\d){0,2}(?:\.\d+)?$/.test(text)) throw new Error(`invalid time parameter: ${name}`);
       values[name] = text;

@@ -13,8 +13,8 @@ const WORKER_ROOTS = ["packages/bridge/inspection-worker", "packages/bridge/asse
 // bundle-entry.ts is executed by the assembler's Bun child rather than imported directly.
 const WORKER_ENTRIES = ["packages/assembly/src/bundle-entry.ts"];
 const ROOTS = [...WORKER_ROOTS, "packages/bridge/src/inspection", "packages/bridge/src/tool-command.ts", "packages/assembly/src/program", "apps/studio/server", "packages/pipeline/src/hosted/studio"];
-const SOURCE_EXTENSIONS = new Set([".ts", ".tsx", ".js", ".mjs", ".cjs"]);
-type Site = { file: string; functionName: string; node: ts.CallExpression; source: ts.SourceFile };
+const SOURCE_EXTENSIONS = new Set([".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"]);
+type Site = { file: string; functionName: string; node: ts.CallExpression | ts.TaggedTemplateExpression; source: ts.SourceFile };
 
 function files(path: string): string[] {
   if (!existsSync(path)) return [];
@@ -22,12 +22,13 @@ function files(path: string): string[] {
   return entries.flatMap((entry) => entry.isDirectory() ? files(join(path, entry.name)) : SOURCE_EXTENSIONS.has(extname(entry.name)) ? [join(path, entry.name)] : []);
 }
 function sourceFile(path: string): ts.SourceFile {
-  return ts.createSourceFile(path, readFileSync(path, "utf8"), ts.ScriptTarget.Latest, true, path.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS);
+  return ts.createSourceFile(path, readFileSync(path, "utf8"), ts.ScriptTarget.Latest, true, /\.(?:tsx|jsx)$/.test(path) ? ts.ScriptKind.TSX : ts.ScriptKind.TS);
 }
 function resolveImport(origin: string, specifier: string): string | null {
   if (!specifier.startsWith(".")) return null;
   const target = resolve(dirname(origin), specifier);
-  for (const candidate of [target, ...[".ts", ".tsx", ".js", ".mjs"].map((extension) => target + extension), ...["index.ts", "index.tsx", "index.js"].map((name) => join(target, name))]) {
+  const sourceStem = /\.(?:mjs|cjs|js)$/.test(target) ? target.slice(0, -extname(target).length) : target;
+  for (const candidate of [target, ...[".ts", ".tsx", ".mts", ".cts", ".js", ".mjs", ".cjs"].map((extension) => sourceStem + extension), ...["index.ts", "index.tsx", "index.js"].map((name) => join(target, name))]) {
     if (SOURCE_EXTENSIONS.has(extname(candidate)) && existsSync(candidate)) return candidate;
   }
   return null;
@@ -47,7 +48,8 @@ function workerClosure(initial: readonly string[]): string[] {
       } else if (ts.isExportDeclaration(node) && !node.isTypeOnly && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
         const target = resolveImport(path, node.moduleSpecifier.text);
         if (target) queue.push(target);
-      } else if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword && node.arguments[0] && ts.isStringLiteral(node.arguments[0])) {
+      } else if (ts.isCallExpression(node) && (node.expression.kind === ts.SyntaxKind.ImportKeyword || (ts.isIdentifier(node.expression) && node.expression.text === "require"))) {
+        if (!node.arguments[0] || !ts.isStringLiteral(node.arguments[0])) throw new Error(`${path}: dynamic import or require cannot be inventoried`);
         const target = resolveImport(path, node.arguments[0].text);
         if (target) queue.push(target);
       }
@@ -68,24 +70,64 @@ function containingFunction(node: ts.Node): string {
 }
 function starts(path: string, root = ROOT): Site[] {
   const source = sourceFile(path);
-  const aliases = new Set(["spawn", "spawnSync", "exec", "execSync", "execFile", "execFileSync", "spawnChild"]);
+  const aliases = new Set(["spawn", "spawnSync", "exec", "execSync", "execFile", "execFileSync", "spawnChild", "fork"]);
+  const shellAliases = new Set<string>();
   const namespaces = new Set(["Bun"]);
   for (const statement of source.statements) {
-    if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier) || !/^(?:node:)?child_process$/.test(statement.moduleSpecifier.text)) continue;
-    const bindings = statement.importClause?.namedBindings;
-    if (bindings && ts.isNamespaceImport(bindings)) namespaces.add(bindings.name.text);
-    if (bindings && ts.isNamedImports(bindings)) for (const binding of bindings.elements) {
-      if (aliases.has(binding.propertyName?.text ?? binding.name.text)) aliases.add(binding.name.text);
+    if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier)) continue;
+    const module = statement.moduleSpecifier.text;
+    if (/^(?:node:)?child_process$/.test(module)) {
+      if (statement.importClause?.name) namespaces.add(statement.importClause.name.text);
+      const bindings = statement.importClause?.namedBindings;
+      if (bindings && ts.isNamespaceImport(bindings)) namespaces.add(bindings.name.text);
+      if (bindings && ts.isNamedImports(bindings)) for (const binding of bindings.elements) {
+        const imported = binding.propertyName?.text ?? binding.name.text;
+        if (aliases.has(imported)) aliases.add(binding.name.text);
+        if (imported === "default") namespaces.add(binding.name.text);
+      }
+    } else if (module === "bun") {
+      if (statement.importClause?.name) namespaces.add(statement.importClause.name.text);
+      const bindings = statement.importClause?.namedBindings;
+      if (bindings && ts.isNamespaceImport(bindings)) namespaces.add(bindings.name.text);
+      if (bindings && ts.isNamedImports(bindings)) for (const binding of bindings.elements) {
+        if ((binding.propertyName?.text ?? binding.name.text) === "$") shellAliases.add(binding.name.text);
+      }
     }
   }
-  const childModule = (node: ts.Node): boolean => ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "require" &&
-    !!node.arguments[0] && ts.isStringLiteral(node.arguments[0]) && /^(?:node:)?child_process$/.test(node.arguments[0].text);
+  const unwrap = (node: ts.Expression): ts.Expression => {
+    while (ts.isAwaitExpression(node) || ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isNonNullExpression(node)) node = node.expression;
+    return node;
+  };
+  const childModule = (node: ts.Node): boolean => {
+    if (!ts.isExpression(node)) return false;
+    const expression = unwrap(node);
+    return ts.isCallExpression(expression) &&
+      (expression.expression.kind === ts.SyntaxKind.ImportKeyword || (ts.isIdentifier(expression.expression) && expression.expression.text === "require")) &&
+      !!expression.arguments[0] && ts.isStringLiteral(expression.arguments[0]) && /^(?:node:)?child_process$/.test(expression.arguments[0].text);
+  };
+  const runtimeModule = (node: ts.Expression): boolean => {
+    const expression = unwrap(node);
+    return childModule(expression) || (ts.isCallExpression(expression) &&
+      (expression.expression.kind === ts.SyntaxKind.ImportKeyword || (ts.isIdentifier(expression.expression) && expression.expression.text === "require")) &&
+      !!expression.arguments[0] && ts.isStringLiteral(expression.arguments[0]) && expression.arguments[0].text === "bun");
+  };
+  const namespaceReference = (node: ts.Expression): boolean => {
+    const expression = unwrap(node);
+    return runtimeModule(expression) || (ts.isIdentifier(expression) && namespaces.has(expression.text)) ||
+      (ts.isPropertyAccessExpression(expression) && expression.name.text === "default" && runtimeModule(expression.expression)) ||
+      expression.getText(source) === "globalThis.Bun";
+  };
+  const shellReference = (node: ts.Expression): boolean => {
+    const expression = unwrap(node);
+    if (ts.isIdentifier(expression)) return shellAliases.has(expression.text);
+    if (ts.isPropertyAccessExpression(expression)) return expression.name.text === "$" && namespaceReference(expression.expression);
+    return ts.isElementAccessExpression(expression) && !!expression.argumentExpression && ts.isStringLiteral(expression.argumentExpression) && expression.argumentExpression.text === "$" && namespaceReference(expression.expression);
+  };
   const processReference = (node: ts.Expression): boolean => {
-    if (ts.isIdentifier(node)) return aliases.has(node.text);
-    if (ts.isPropertyAccessExpression(node)) return aliases.has(node.name.text) &&
-      ((ts.isIdentifier(node.expression) && namespaces.has(node.expression.text)) || node.expression.getText(source) === "globalThis.Bun" || childModule(node.expression));
-    if (ts.isElementAccessExpression(node)) return !!node.argumentExpression && ts.isStringLiteral(node.argumentExpression) && aliases.has(node.argumentExpression.text) &&
-      ((ts.isIdentifier(node.expression) && namespaces.has(node.expression.text)) || childModule(node.expression));
+    const expression = unwrap(node);
+    if (ts.isIdentifier(expression)) return aliases.has(expression.text);
+    if (ts.isPropertyAccessExpression(expression)) return aliases.has(expression.name.text) && namespaceReference(expression.expression);
+    if (ts.isElementAccessExpression(expression)) return !!expression.argumentExpression && ts.isStringLiteral(expression.argumentExpression) && aliases.has(expression.argumentExpression.text) && namespaceReference(expression.expression);
     return false;
   };
   let changed = true;
@@ -94,9 +136,24 @@ function starts(path: string, root = ROOT): Site[] {
     const collectAliases = (node: ts.Node) => {
       if (ts.isVariableDeclaration(node) && node.initializer) {
         if (ts.isIdentifier(node.name) && processReference(node.initializer) && !aliases.has(node.name.text)) { aliases.add(node.name.text); changed = true; }
-        if (ts.isIdentifier(node.name) && childModule(node.initializer) && !namespaces.has(node.name.text)) { namespaces.add(node.name.text); changed = true; }
-        if (ts.isObjectBindingPattern(node.name) && childModule(node.initializer)) for (const item of node.name.elements) {
-          if (ts.isIdentifier(item.name) && aliases.has(item.propertyName?.getText(source) ?? item.name.text) && !aliases.has(item.name.text)) { aliases.add(item.name.text); changed = true; }
+        if (ts.isIdentifier(node.name) && shellReference(node.initializer) && !shellAliases.has(node.name.text)) { shellAliases.add(node.name.text); changed = true; }
+        if (ts.isIdentifier(node.name) && namespaceReference(node.initializer) && !namespaces.has(node.name.text)) { namespaces.add(node.name.text); changed = true; }
+        if (ts.isObjectBindingPattern(node.name) && namespaceReference(node.initializer)) for (const item of node.name.elements) {
+          const property = item.propertyName?.getText(source) ?? item.name.getText(source);
+          if (ts.isIdentifier(item.name) && aliases.has(property) && !aliases.has(item.name.text)) { aliases.add(item.name.text); changed = true; }
+          if (ts.isIdentifier(item.name) && property === "$" && !shellAliases.has(item.name.text)) { shellAliases.add(item.name.text); changed = true; }
+          if (ts.isIdentifier(item.name) && property === "default" && !namespaces.has(item.name.text)) { namespaces.add(item.name.text); changed = true; }
+        }
+      }
+      if (ts.isParameter(node) && ts.isArrowFunction(node.parent) && ts.isCallExpression(node.parent.parent) &&
+          ts.isPropertyAccessExpression(node.parent.parent.expression) && node.parent.parent.expression.name.text === "then" &&
+          runtimeModule(node.parent.parent.expression.expression)) {
+        if (ts.isIdentifier(node.name) && !namespaces.has(node.name.text)) { namespaces.add(node.name.text); changed = true; }
+        if (ts.isObjectBindingPattern(node.name)) for (const item of node.name.elements) {
+          const property = item.propertyName?.getText(source) ?? item.name.getText(source);
+          if (ts.isIdentifier(item.name) && aliases.has(property) && !aliases.has(item.name.text)) { aliases.add(item.name.text); changed = true; }
+          if (ts.isIdentifier(item.name) && property === "$" && !shellAliases.has(item.name.text)) { shellAliases.add(item.name.text); changed = true; }
+          if (ts.isIdentifier(item.name) && property === "default" && !namespaces.has(item.name.text)) { namespaces.add(item.name.text); changed = true; }
         }
       }
       ts.forEachChild(node, collectAliases);
@@ -107,9 +164,11 @@ function starts(path: string, root = ROOT): Site[] {
   const visit = (node: ts.Node) => {
     if (ts.isCallExpression(node)) {
       const fn = node.expression;
-      const direct = processReference(fn);
+      const direct = processReference(fn) || shellReference(fn);
       const member = ts.isPropertyAccessExpression(fn) && fn.expression.kind === ts.SyntaxKind.ThisKeyword && fn.name.text === "spawnChild";
       if (direct || member) result.push({ file: relative(root, path).split(sep).join("/"), functionName: containingFunction(node), node, source });
+    } else if (ts.isTaggedTemplateExpression(node) && shellReference(node.tag)) {
+      result.push({ file: relative(root, path).split(sep).join("/"), functionName: containingFunction(node), node, source });
     }
     ts.forEachChild(node, visit);
   };
@@ -171,6 +230,10 @@ function counts(sites: readonly Site[]): Record<string, number> {
     counts[key] = (counts[key] ?? 0) + 1;
   }
   return counts;
+}
+function siteArguments(site: Site): readonly ts.Expression[] {
+  if (!ts.isCallExpression(site.node)) throw new Error(`unexpected tagged shell at ${site.file}`);
+  return site.node.arguments;
 }
 function moduleSource(path: string): ts.SourceFile { return sourceFile(join(ROOT, path)); }
 function calls(source: ts.SourceFile, predicate: (call: ts.CallExpression) => boolean): ts.CallExpression[] {
@@ -252,6 +315,46 @@ describe("worker process source boundary", () => {
       expect(Object.keys(counts(starts(path, dir))).every((key) => Object.hasOwn(ALLOWED, key))).toBe(false);
       writeFileSync(path, 'const launch = Bun.spawn; export function planted() { launch(["echo", "unexpected"]); }');
       expect(counts(starts(path, dir))).toEqual({ "planted.ts#planted": 1 });
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+  test("detects tagged shells, child-process imports and aliases", () => {
+    const dir = mkdtempSync(join(tmpdir(), "studio-spawn-forms-"));
+    try {
+      const path = join(dir, "planted.ts");
+      const forms = [
+        'export async function planted() { await Bun.$`echo unexpected`; }',
+        'const launch = Bun.$; export async function planted() { await launch`echo unexpected`; }',
+        'import { $ as shell } from "bun"; export async function planted() { await shell`echo unexpected`; }',
+        'export async function planted() { const { $: shell } = await import("bun"); await shell`echo unexpected`; }',
+        'export async function planted() { await import("bun").then(({ $: shell }) => shell`echo unexpected`); }',
+        'export async function planted() { await import("bun").then((bun) => bun.$`echo unexpected`); }',
+        'export async function planted() { const cp = await import("node:child_process"); cp.spawn("echo"); }',
+        'export async function planted() { (await import("node:child_process")).fork("script"); }',
+        'export async function planted() { const { default: cp } = await import("node:child_process"); cp.spawn("echo"); }',
+        'export async function planted() { await import("node:child_process").then(({ fork: launch }) => launch("script")); }',
+        'import child from "node:child_process"; export function planted() { child.spawn("echo"); }',
+        'const cp = require("node:child_process"); const alias = cp; const { spawn: launch } = alias; export function planted() { launch("echo"); }',
+        'const { spawn: launch } = Bun; export function planted() { launch(["echo"]); }',
+      ];
+      for (const form of forms) {
+        writeFileSync(path, form);
+        expect(counts(starts(path, dir))).toEqual({ "planted.ts#planted": 1 });
+      }
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+  test("follows relative require into a worker helper and refuses dynamic requires", () => {
+    const dir = mkdtempSync(join(tmpdir(), "studio-require-scan-"));
+    try {
+      const entry = join(dir, "entry.ts"), helper = join(dir, "helper.ts");
+      writeFileSync(entry, 'require("./helper");');
+      writeFileSync(helper, 'export function planted() { Bun.spawn(["echo", "unexpected"]); }');
+      const closure = workerClosure([entry]);
+      expect(closure).toContain(helper);
+      expect(counts(closure.flatMap((path) => starts(path, dir)))).toEqual({ "helper.ts#planted": 1 });
+      writeFileSync(entry, 'require("./helper.js");');
+      expect(workerClosure([entry])).toContain(helper);
+      writeFileSync(entry, "require(process.env.MODULE);");
+      expect(() => workerClosure([entry])).toThrow("cannot be inventoried");
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
   test("legacy inspection starts check their executable before spawning", () => {
@@ -350,7 +453,7 @@ describe("worker process source boundary", () => {
     const canary = moduleSource("packages/bridge/src/sandbox-canary.ts");
     expect(functionDeclaration(canary, "runHost").body!.getText(canary)).toContain('env: { PATH: "/usr/bin:/bin:/usr/local/bin" }');
     const direct = starts(join(ROOT, "packages/bridge/src/sandbox-canary.ts")).filter((site) => site.functionName === "proveSandboxConfinement");
-    expect(direct.map((site) => site.node.arguments[0]?.getText(canary))).toEqual(["SANDBOX_LAUNCHER", "SANDBOX_LAUNCHER", "SANDBOX_LAUNCHER"]);
+    expect(direct.map((site) => siteArguments(site)[0]?.getText(canary))).toEqual(["SANDBOX_LAUNCHER", "SANDBOX_LAUNCHER", "SANDBOX_LAUNCHER"]);
     const launcher = moduleSource("packages/bridge/src/sandbox-launch.ts");
     const env = functionDeclaration(launcher, "sandboxChildEnv");
     const names: string[] = [];
@@ -409,7 +512,7 @@ describe("worker process source boundary", () => {
     const sites = starts(join(ROOT, "packages/assembly/src/assemble.ts"));
     expect(sites).toHaveLength(9);
     for (const site of sites) {
-      const first = site.node.arguments[0];
+      const first = siteArguments(site)[0];
       if (site.functionName === "stitchChunkRenders") {
         expect(first?.getText(assembly)).toBe("args");
         const body = functionDeclaration(assembly, "stitchChunkRenders").body!.getText(assembly);
@@ -425,12 +528,12 @@ describe("worker process source boundary", () => {
       }
     }
     const film = starts(join(ROOT, "packages/assembly/src/film-look.ts"))[0]!;
-    const argv = film.node.arguments[0];
+    const argv = siteArguments(film)[0];
     expect(argv && ts.isArrayLiteralExpression(argv) && argv.elements[0]?.getText(film.source)).toBe('"ffmpeg"');
     const bundle = moduleSource("packages/assembly/src/bundle-subprocess.ts");
     expect(functionDeclaration(bundle, "bundleInSubprocess").body!.getText(bundle)).toContain('path.resolve(__dirname, "bundle-entry.ts")');
     const start = starts(join(ROOT, "packages/assembly/src/bundle-subprocess.ts"))[0]!;
-    expect(start.node.arguments[0]?.getText(bundle)).toBe("[process.execPath, entryScript]");
+    expect(siteArguments(start)[0]?.getText(bundle)).toBe("[process.execPath, entryScript]");
   });
   test("transcription declarations match the four worker invocations", () => {
     const source = moduleSource("packages/bridge/src/inspection/transcribe.ts");

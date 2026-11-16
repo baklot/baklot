@@ -54,6 +54,20 @@ function freeze<T>(value: T): T {
   }
   return value;
 }
+/** A vocabulary binding, when present, is authoritative; only admission enforces still approval. */
+function checkerMatches(id: StudioGuaranteeId, checkedBy: StudioGuaranteeCheckedBy, guarantees: StudioGuarantees): boolean {
+  if ((checkedBy.kind === "admission") !== (id === "still-approved-first")) return false;
+  const expected = guarantees.guarantees[id].checkedBy;
+  if (!expected) return true;
+  if (expected.kind !== checkedBy.kind) return false;
+  switch (expected.kind) {
+    case "admission": return true;
+    case "instrument": return checkedBy.kind === "instrument" && checkedBy.id === expected.id;
+    case "agent": return checkedBy.kind === "agent" && checkedBy.role === expected.role;
+    case "measurement": return checkedBy.kind === "measurement" && checkedBy.tool === expected.tool && checkedBy.command === expected.command;
+  }
+}
+
 
 /** Validates references even for techniques whose implementation has not shipped. */
 export function buildStudioTechniqueRegistry(values: readonly unknown[], guaranteeValue: unknown, tools: StudioToolRegistry, roles: ReadonlySet<string>): StudioTechniqueRegistry {
@@ -69,7 +83,10 @@ export function buildStudioTechniqueRegistry(values: readonly unknown[], guarant
     // An instrument may be added and armed by its owning lane after this registry.
   };
   for (const [id, guarantee] of Object.entries(parsedGuarantees.value.guarantees)) {
-    if (guarantee.checkedBy) checkReference(guarantee.checkedBy, `guarantee ${id}`);
+    if (guarantee.checkedBy) {
+      checkReference(guarantee.checkedBy, `guarantee ${id}`);
+      if (!checkerMatches(id as StudioGuaranteeId, guarantee.checkedBy, parsedGuarantees.value)) throw new Error(`guarantee ${id}: invalid admission checker`);
+    }
   }
   for (const value of values) {
     const parsed = validateStudioTechnique(value);
@@ -87,6 +104,7 @@ export function buildStudioTechniqueRegistry(values: readonly unknown[], guarant
       if (seen.has(guarantee.id)) throw new Error(`${technique.id}: duplicate guarantee ${guarantee.id}`);
       seen.add(guarantee.id);
       checkReference(guarantee.checkedBy, `${technique.id}: ${guarantee.id}`);
+      if (!checkerMatches(guarantee.id, guarantee.checkedBy, parsedGuarantees.value)) throw new Error(`${technique.id}: ${guarantee.id} checker disagrees with the vocabulary`);
     }
     byId[technique.id] = technique;
     techniques.push(technique);
@@ -115,7 +133,8 @@ export function loadStudioTechniqueRegistry(): StudioTechniqueRegistry {
 }
 
 /** Admission enforces its guarantee; every other guarantee needs its own armed check. */
-export function studioGuaranteeStatus(id: StudioGuaranteeId, checkedBy: StudioGuaranteeCheckedBy, controls: StudioTechniqueControls): "guaranteed" | "pending" {
+export function studioGuaranteeStatus(id: StudioGuaranteeId, checkedBy: StudioGuaranteeCheckedBy, controls: StudioTechniqueControls, guarantees: StudioGuarantees): "guaranteed" | "pending" {
+  if (!checkerMatches(id, checkedBy, guarantees)) return "pending";
   if (checkedBy.kind === "admission") return "guaranteed";
   const instrument = checkedBy.kind === "instrument" ? checkedBy.id : `technique-${id}`;
   return controls.isRegistered(instrument) && controls.isArmed(instrument) ? "guaranteed" : "pending";
