@@ -323,6 +323,41 @@ function isMembershipImport(state: Json): boolean {
   return state.hostedAdmission === "imported-v1" && state.stateFormat === "imported-state-v1";
 }
 
+/** Membership amendments cannot alter account grants or create another owner. */
+function assertMembershipAuthority(
+  current: StudioPolicySnapshot,
+  next: StudioPolicySnapshot,
+  actor: Principal,
+  accountId: string,
+): void {
+  const accountGrants = (policy: StudioPolicySnapshot) => policy.memberships
+    .filter((membership) => membership.scope === "account")
+    .map(canonicalStateJson)
+    .sort();
+  const ownerGrants = (policy: StudioPolicySnapshot) => policy.memberships
+    .filter((membership) => membership.role === "owner")
+    .map(canonicalStateJson)
+    .sort();
+  const owners = current.memberships.filter((membership) =>
+    membership.scope === "account"
+    && membership.scopeId === accountId
+    && membership.role === "owner"
+    && membership.principal.kind === "person"
+    && membership.revokedAt === undefined,
+  );
+  const activeOwners = current.memberships.filter((membership) => membership.role === "owner" && membership.revokedAt === undefined);
+  if (owners.length !== 1
+    || activeOwners.length !== 1
+    || canonicalStateJson(accountGrants(current)) !== canonicalStateJson(accountGrants(next))
+    || canonicalStateJson(ownerGrants(current)) !== canonicalStateJson(ownerGrants(next))) {
+    throw new StudioPolicyRefused("owner_membership_required", [{ field: "memberships", reason: "owner_membership_required" }]);
+  }
+  const owner = owners[0]!;
+  if (actor.kind !== "person" || owner.principal.kind !== "person" || actor.accountId !== owner.principal.accountId) {
+    throw new StudioPolicyRefused("not_allowed", [{ field: "actor", reason: "not_allowed" }]);
+  }
+}
+
 /**
  * Changes only memberships while pending work remains claimable. Running work must finish before the production revision
  * moves. Re-reading every listed action inside the transaction fences a claim racing the amendment.
@@ -373,6 +408,7 @@ export async function amendStudioMemberships(
 
   if (currentVersion === nextVersion) {
     if (canonicalStateJson(stored) !== canonicalStateJson(policy.value)) throw new StateConflict("policy version already exists with different content");
+    assertMembershipAuthority(base.value, policy.value, input.actor, accountId);
     return { production: current, policy: policy.value, replayed: true };
   }
   const imported = isMembershipImport(current.state);
@@ -387,6 +423,7 @@ export async function amendStudioMemberships(
   const committed = await db.transaction(async (tx) => {
     const production = await tx.get<Production>(productionPath);
     const existing = await tx.get<Json>(nextPath);
+    const currentPolicyValue = await tx.get<Json>(basePath);
     if (production === null || production.revision !== current.revision) throw new StateConflict("production revision changed before the amendment");
     if (policyVersionOf(production.state) !== input.expectedVersion) throw new StateConflict("policy version is not the expected version");
     if (!isStudioState(production.state) && !isMembershipImport(production.state)) throw new StateConflict("studio production not found");
@@ -395,6 +432,12 @@ export async function amendStudioMemberships(
       throw new StateConflict("production is terminal");
     }
     if (existing !== null) throw new StateConflict("policy version already exists");
+    const currentPolicy = currentPolicyValue === null ? null : validateStudioPolicySnapshot(currentPolicyValue);
+    if (currentPolicy === null || !currentPolicy.valid || currentPolicy.value.productionId !== productionId || currentPolicy.value.version !== input.expectedVersion) {
+      throw new StateValueIntegrityError("missing or invalid studio policy snapshot");
+    }
+    if (canonicalStateJson(currentPolicyValue) !== canonicalStateJson(baseValue)) throw new StateConflict("policy changed before the amendment");
+    assertMembershipAuthority(currentPolicy.value, policy.value, input.actor, accountId);
     for (const action of outstanding) {
       const again = await tx.get<Action>(hostedActionPath(accountId, action.id));
       if (again === null || again.id !== action.id || again.productionId !== productionId || again.status !== "pending") {
