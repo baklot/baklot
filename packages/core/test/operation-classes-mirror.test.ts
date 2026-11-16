@@ -20,10 +20,14 @@ describe("operation classes mirror", () => {
     expect<unknown>(OPERATION_CLASSES).toStrictEqual(asObject(readJson(DATA)).classes);
   });
 
-  test("OPERATION_CLASS_IDS lists the thirteen classes in file order", () => {
+  test("OPERATION_CLASS_IDS lists seventeen classes in file order", () => {
     const classes = asObject(asObject(readJson(DATA)).classes);
     expect<string[]>([...OPERATION_CLASS_IDS]).toEqual(Object.keys(classes));
-    expect(OPERATION_CLASS_IDS).toHaveLength(13);
+    expect(OPERATION_CLASS_IDS).toEqual([
+      "poc-study", "board-study", "shot-still", "still-edit", "shot-video", "shot-edit", "model-3d",
+      "scratch-narration", "final-voice", "temp-score", "score", "sound-effect", "lip-sync",
+      "model-review", "gate-instrument", "change-interpretation", "agent-authoring",
+    ]);
   });
 
   test("the data sha256 equals OPERATION_CLASSES_DATA_SHA256", () => {
@@ -40,8 +44,30 @@ describe("operation classes mirror", () => {
     expect(OPERATION_CLASSES["change-interpretation"].launchProviders).toEqual(["gemini", "openai"]);
     expect(asObject(readJson(DATA)).findings).toEqual([]);
   });
+  test("new classes carry their job and capability requirements without unsourced launch providers", () => {
+    expect(OPERATION_CLASSES["still-edit"]).toEqual({
+      serviceCapabilities: ["image_edit"], spendClass: "still", owningStation: { kind: "requesting" },
+      routedByPrice: true, launchProviders: [], job: "Changing a still by a note",
+      sharedLibrary: true, requiredCapabilities: ["imageEdit"],
+    });
+    expect(OPERATION_CLASSES["shot-edit"]).toEqual({
+      serviceCapabilities: ["video_edit"], spendClass: "production", owningStation: { kind: "requesting" },
+      routedByPrice: true, launchProviders: [], job: "Changing a shot by a note",
+      sharedLibrary: false, requiredCapabilities: ["videoEdit"],
+    });
+    expect(OPERATION_CLASSES["model-3d"]).toEqual({
+      serviceCapabilities: ["mesh"], spendClass: "still", owningStation: { kind: "requesting" },
+      routedByPrice: true, launchProviders: [], job: "3D models of products and characters",
+      sharedLibrary: true, requiredCapabilities: ["imageTo3d"],
+    });
+    expect(OPERATION_CLASSES["model-review"].job).toBe("Reviewing the work");
+    expect(OPERATION_CLASSES["model-review"].launchProviders).toEqual(["gemini", "openai"]);
+    expect(OPERATION_CLASSES["gate-instrument"].launchProviders).toEqual(["gemini", "openai"]);
+    expect(OPERATION_CLASSES["gate-instrument"].routedByPrice).toBe(false);
+  });
 
-  test("owningStation returns the fixed station of each fixed class and requires a station for model-review, gate-instrument and change-interpretation", () => {
+
+  test("owningStation returns a fixed station and requires one for every requesting class", () => {
     for (const operationClass of OPERATION_CLASS_IDS) {
       const { owningStation: owner } = OPERATION_CLASSES[operationClass];
       if (owner.kind === "fixed") {
@@ -49,7 +75,7 @@ describe("operation classes mirror", () => {
         expect(owningStation(operationClass, "elsewhere")).toBe(owner.station);
       }
     }
-    for (const operationClass of ["model-review", "gate-instrument", "change-interpretation"] as const) {
+    for (const operationClass of ["still-edit", "shot-edit", "model-3d", "model-review", "gate-instrument", "change-interpretation", "agent-authoring"] as const) {
       expect(OPERATION_CLASSES[operationClass].owningStation).toEqual({ kind: "requesting" });
       expect(() => owningStation(operationClass)).toThrow("must be given");
       expect(() => owningStation(operationClass, "  ")).toThrow("must be given");

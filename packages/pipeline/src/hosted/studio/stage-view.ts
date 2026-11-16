@@ -207,6 +207,9 @@ export const STAGE_REASON_LINES: Readonly<Record<StatusReasonCode, string>> = {
   decision_required: "",
   binding_moved: "It changed after it was checked or decided. The call is made again.",
   gate_failed: "A check did not pass.",
+  work_unusable: "What came back could not be used, so nothing was made.",
+  context_too_large: "What this stage reads is more than any allowed model can take at once.",
+  no_technique: "Nothing the studio can use can do this yet.",
 };
 
 export interface StudioStageViewOptions { readonly reads: StudioReads; readonly hasPasskey: boolean; readonly timeZone: string }

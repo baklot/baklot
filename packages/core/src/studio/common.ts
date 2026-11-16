@@ -2,7 +2,7 @@ import { z } from "zod";
 import { validateWithZod, type StudioValidationResult } from "./validation.ts";
 
 /** The sha256 of contracts/studio/common.schema.json. The mirror agreement test checks this pin. */
-export const STUDIO_COMMON_SCHEMA_SHA256 = "dcc9ccb3bf3c91a9472f2817502e09aa09fe5db07718545342a5770d9b634572";
+export const STUDIO_COMMON_SCHEMA_SHA256 = "13215275b1a77c57958d45e4c4a1813d1d0f6efcdeaf2f5cf5c611134b2548b0";
 
 /** Every JSON Schema maximum in this file is Number.MAX_SAFE_INTEGER. */
 const MAX_SAFE = Number.MAX_SAFE_INTEGER;
@@ -142,6 +142,27 @@ export const modelCapabilitySchema = z.enum([
   "deterministic",
   "textToVideo",
   "imageToVideo",
+  "imageEdit",
+  "videoEdit",
+  "imageTo3d",
+  "textTo3d",
+  "readsImages",
+  "readsVideo",
+  "readsAudio",
+  "structuredOutput",
+]);
+export const priceUnitSchema = z.enum([
+  "per_second_output",
+  "per_minute_output",
+  "per_image",
+  "per_megapixel",
+  "per_request",
+  "per_output",
+  "per_model",
+  "per_1k_characters",
+  "per_million_input_tokens",
+  "per_million_output_tokens",
+  "unstated",
 ]);
 /** The model capability set without startFrame, which a requirement cannot name (the schema's allOf with `not`). */
 export const requirementCapabilitySchema = z.enum([
@@ -154,6 +175,14 @@ export const requirementCapabilitySchema = z.enum([
   "deterministic",
   "textToVideo",
   "imageToVideo",
+  "imageEdit",
+  "videoEdit",
+  "imageTo3d",
+  "textTo3d",
+  "readsImages",
+  "readsVideo",
+  "readsAudio",
+  "structuredOutput",
 ]);
 export const stillSourceSchema = z.enum(["generated", "source_excerpt", "ui_capture", "composite"]);
 export const startFrameRequirementSchema = z.enum(["required", "none"]);
@@ -208,6 +237,9 @@ export const statusReasonCodeSchema = z.enum([
   "decision_required",
   "binding_moved",
   "gate_failed",
+  "work_unusable",
+  "context_too_large",
+  "no_technique",
 ]);
 export const refusalCodeSchema = z.enum([
   "authority_request",
@@ -295,7 +327,10 @@ export const operationClassSchema = z.enum([
   "poc-study",
   "board-study",
   "shot-still",
+  "still-edit",
   "shot-video",
+  "shot-edit",
+  "model-3d",
   "scratch-narration",
   "final-voice",
   "temp-score",
@@ -305,6 +340,7 @@ export const operationClassSchema = z.enum([
   "model-review",
   "gate-instrument",
   "change-interpretation",
+  "agent-authoring",
 ]);
 export const spendClassSchema = z.enum(["analysis", "sketch", "animatic", "still", "production", "finishing"]);
 export const roleSchema = z.enum(["owner", "approver", "screener", "delegate", "director", "editor", "agent"]);
@@ -313,7 +349,7 @@ export const providerIdSchema = z.string().regex(/^[a-z][A-Za-z0-9]*$/);
 export const modelRefSchema = z.object({ provider: providerIdSchema, model: nonEmptyStringSchema }).strict();
 export const factSourceSchema = z
   .object({
-    kind: z.enum(["provider_document", "provider_api", "measurement"]),
+    kind: z.enum(["provider_document", "provider_api", "measurement", "price_index"]),
     url: z.string().regex(/^https:\/\//).optional(),
     sha256: digestSchema.optional(),
     observedAt: z.union([dateSchema, timestampSchema]),
@@ -381,6 +417,7 @@ export const STUDIO_COMMON_DEFS = {
   prohibitionKind: prohibitionKindSchema,
   prohibition: prohibitionSchema,
   modelCapability: modelCapabilitySchema,
+  priceUnit: priceUnitSchema,
   requirementCapability: requirementCapabilitySchema,
   stillSource: stillSourceSchema,
   startFrameRequirement: startFrameRequirementSchema,
@@ -431,6 +468,7 @@ export type CanonRef = z.infer<typeof canonRefSchema>;
 export type Prohibition = z.infer<typeof prohibitionSchema>;
 export type ProhibitionKind = z.infer<typeof prohibitionKindSchema>;
 export type ModelCapability = z.infer<typeof modelCapabilitySchema>;
+export type PriceUnit = z.infer<typeof priceUnitSchema>;
 export type RequirementCapability = z.infer<typeof requirementCapabilitySchema>;
 export type StillSource = z.infer<typeof stillSourceSchema>;
 export type StartFrameRequirement = z.infer<typeof startFrameRequirementSchema>;
