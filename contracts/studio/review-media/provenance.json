@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "fixtures": {
+    "valid-record.json": { "class": "synthetic", "sources": ["contracts/studio/review-media.schema.json"], "assumptions": ["The production, principal and source digest are synthetic."], "dropped": [] },
+    "valid-state-finished.json": { "class": "synthetic", "target": "#/$defs/state", "sources": ["contracts/studio/review-media.schema.json"], "assumptions": ["The media and tool facts are synthetic."], "dropped": [] },
+    "valid-state-failed.json": { "class": "synthetic", "target": "#/$defs/state", "sources": ["contracts/studio/review-media.schema.json"], "assumptions": ["The failure is synthetic."], "dropped": [] },
+    "valid-source-cut.json": { "class": "synthetic", "target": "#/$defs/source", "sources": ["contracts/studio/review-media.schema.json"], "assumptions": ["The tracks, markers and digest are synthetic."], "dropped": [] },
+    "valid-source-grade.json": { "class": "synthetic", "target": "#/$defs/source", "sources": ["contracts/studio/review-media.schema.json"], "assumptions": ["The grade and digest are synthetic."], "dropped": [] },
+    "invalid-source-overlap.json": { "class": "synthetic", "target": "#/$defs/source", "sources": ["contracts/studio/review-media.schema.json"], "assumptions": ["Two picture items overlap."], "dropped": [], "rejects": { "layer": "mirror", "field": "tracks[0].items" } },
+    "invalid-source-unknown-key.json": { "class": "synthetic", "target": "#/$defs/source", "sources": ["contracts/studio/review-media.schema.json"], "assumptions": ["The program key is unknown."], "dropped": [], "rejects": { "layer": "schema", "instancePath": "/programs/0/key", "keyword": "enum" } },
+    "invalid-state-outputs-on-failed.json": { "class": "synthetic", "target": "#/$defs/state", "sources": ["contracts/studio/review-media.schema.json"], "assumptions": ["A failed state carries finished outputs."], "dropped": [], "rejects": { "layer": "schema", "instancePath": "/outputs", "keyword": "type" } }
+  }
+}
