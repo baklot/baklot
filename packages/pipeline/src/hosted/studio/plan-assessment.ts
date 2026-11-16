@@ -303,7 +303,7 @@ export async function completeStudioPlanAssessment(db: StateDatabase, address: S
  }
  if (options.loop !== undefined) {
   const { clock: loopClock, catalog, release: loopRelease, ...loop } = options.loop;
-  await afterStudioAct({ db, interpreter: null, ...loop, ...(loopClock === undefined ? {} : { clock: loopClock }), ...(catalog === undefined ? {} : { catalog }), ...(loopRelease === undefined ? {} : { release: loopRelease }) }, address, { kind: "work_finished" });
+  await afterStudioAct({ db, interpreter: null, ...loop, ...(loopClock === undefined ? {} : { clock: loopClock }), ...(catalog === undefined ? {} : { catalog }), ...(loopRelease === undefined ? {} : { release: loopRelease }) }, address, { kind: "work_finished", workId: action.id });
  }
  return { actionId: action.id, result: result.result === "env_blocked" ? "held" : result.result };
 }

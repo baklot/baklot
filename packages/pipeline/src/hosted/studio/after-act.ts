@@ -10,7 +10,7 @@ export type StudioAct =
   | { readonly kind: "decision"; readonly stageId: CreativeStation; readonly decisionIds: readonly string[] }
   | { readonly kind: "version"; readonly stageId: CreativeStation; readonly artifactId: string; readonly revision: number }
   | { readonly kind: "make_again"; readonly stageId: CreativeStation; readonly workId: string }
-  | { readonly kind: "work_finished" }
+  | { readonly kind: "work_finished"; readonly workId: string }
   | { readonly kind: "media_ready"; readonly stageId: CreativeStation; readonly version: number };
 
 export const STUDIO_AFTER_ACT_ORDER = ["intent", "agent", "production", "editorial", "delivery"] as const;

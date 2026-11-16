@@ -21,6 +21,58 @@
       ],
       "dropped": []
     },
+    "valid-notes.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/agent-work.schema.json"],
+      "assumptions": ["A routed revision keeps the source stage for its notes."],
+      "dropped": []
+    },
+    "valid-running.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/agent-work.schema.json"],
+      "assumptions": ["A claim binds the executor and lease."],
+      "dropped": []
+    },
+    "invalid-running-executor.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/agent-work.schema.json"],
+      "assumptions": ["A claimed work record names its executor."],
+      "dropped": [],
+      "rejects": { "layer": "schema", "instancePath": "/executor", "keyword": "enum" }
+    },
+    "invalid-notes-stage-missing.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/agent-work.schema.json"],
+      "assumptions": ["Named notes need their source stage."],
+      "dropped": [],
+      "rejects": { "layer": "schema", "instancePath": "/notesStageId", "keyword": "enum" }
+    },
+    "invalid-queued-executor.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/agent-work.schema.json"],
+      "assumptions": ["An unclaimed work record cannot name an executor."],
+      "dropped": [],
+      "rejects": {
+        "layer": "schema",
+        "instancePath": "/executor",
+        "keyword": "type"
+      }
+    },
+    "invalid-start-stage-missing.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/agent-work.schema.json"
+      ],
+      "assumptions": [
+        "The stage on which the person acted is missing."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "schema",
+        "instancePath": "/startedBy",
+        "keyword": "required"
+      }
+    },
     "invalid-done-no-result.json": {
       "class": "synthetic",
       "sources": [
@@ -72,6 +124,21 @@
         "Record and identifiers are synthetic."
       ],
       "dropped": [],
+      "target": "#/$defs/index"
+    },
+    "valid-running-index.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/agent-work.schema.json"],
+      "assumptions": ["A claimed index entry names its executor."],
+      "dropped": [],
+      "target": "#/$defs/index"
+    },
+    "invalid-queued-index-executor.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/agent-work.schema.json"],
+      "assumptions": ["An unclaimed index entry cannot name an executor."],
+      "dropped": [],
+      "rejects": { "layer": "schema", "instancePath": "/open/0/executor", "keyword": "type" },
       "target": "#/$defs/index"
     },
     "valid-open-index.json": {

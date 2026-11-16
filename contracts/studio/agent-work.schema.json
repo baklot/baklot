@@ -19,6 +19,7 @@
     "from",
     "subject",
     "noteIds",
+    "notesStageId",
     "inputBindingDigest",
     "instructionsDigest",
     "contextDigest",
@@ -61,7 +62,8 @@
     "executor": {
       "enum": [
         "assistant",
-        "studio"
+        "studio",
+        null
       ]
     },
     "startedBy": {
@@ -69,6 +71,7 @@
       "additionalProperties": false,
       "required": [
         "kind",
+        "stageId",
         "id",
         "at",
         "person"
@@ -82,6 +85,9 @@
             "version",
             "make_again"
           ]
+        },
+        "stageId": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/creativeStation"
         },
         "id": {
           "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
@@ -196,6 +202,12 @@
       "items": {
         "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
       }
+    },
+    "notesStageId": {
+      "anyOf": [
+        { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/creativeStation" },
+        { "type": "null" }
+      ]
     },
     "inputBindingDigest": {
       "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
@@ -350,6 +362,24 @@
       "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/timestamp"
     }
   },
+  "allOf": [
+    {
+      "if": { "properties": { "state": { "const": "queued" } } },
+      "then": { "type": "object", "additionalProperties": true, "description": "The root schema governs the other fields.", "properties": { "executor": { "type": "null" }, "lease": { "type": "null" } } }
+    },
+    {
+      "if": { "properties": { "state": { "const": "running" } } },
+      "then": { "type": "object", "additionalProperties": true, "description": "The root schema governs the other fields.", "properties": { "executor": { "enum": ["assistant", "studio"] }, "lease": { "type": "object", "additionalProperties": true, "description": "The root lease schema governs its fields." } } }
+    },
+    {
+      "if": { "properties": { "noteIds": { "type": "array", "minItems": 1 } } },
+      "then": { "type": "object", "additionalProperties": true, "description": "The root schema governs the other fields.", "properties": { "notesStageId": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/creativeStation" } } }
+    },
+    {
+      "if": { "properties": { "noteIds": { "type": "array", "maxItems": 0 } } },
+      "then": { "type": "object", "additionalProperties": true, "description": "The root schema governs the other fields.", "properties": { "notesStageId": { "type": "null" } } }
+    }
+  ],
   "$defs": {
     "index": {
       "type": "object",
@@ -397,7 +427,8 @@
               "executor": {
                 "enum": [
                   "assistant",
-                  "studio"
+                  "studio",
+                  null
                 ]
               },
               "state": {
@@ -410,7 +441,17 @@
                   "superseded"
                 ]
               }
-            }
+            },
+            "allOf": [
+              {
+                "if": { "properties": { "state": { "const": "queued" } } },
+                "then": { "type": "object", "additionalProperties": true, "description": "The index item schema governs the other fields.", "properties": { "executor": { "type": "null" } } }
+              },
+              {
+                "if": { "properties": { "state": { "const": "running" } } },
+                "then": { "type": "object", "additionalProperties": true, "description": "The index item schema governs the other fields.", "properties": { "executor": { "enum": ["assistant", "studio"] } } }
+              }
+            ]
           }
         },
         "runner": {

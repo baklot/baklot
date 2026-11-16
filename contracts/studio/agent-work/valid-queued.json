@@ -6,9 +6,10 @@
   "stageId": "pages",
   "role": "story-editor",
   "kind": "make",
-  "executor": "assistant",
+  "executor": null,
   "startedBy": {
     "kind": "commission",
+    "stageId": "brief",
     "id": "production-example",
     "at": "2026-11-15T12:00:00Z",
     "person": {
@@ -21,6 +22,7 @@
   "from": null,
   "subject": null,
   "noteIds": [],
+  "notesStageId": null,
   "inputBindingDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
   "instructionsDigest": null,
   "contextDigest": null,

@@ -6,7 +6,7 @@
       "workId": "work_1111111111111111111111111111111111111111111111111111111111111111",
       "stageId": "pages",
       "kind": "make",
-      "executor": "assistant",
+      "executor": null,
       "state": "queued"
     }
   ],

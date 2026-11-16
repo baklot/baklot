@@ -10,7 +10,7 @@ import {
 import { validateWithZod, type StudioValidationResult } from "./validation.ts";
 
 /** SHA-256 pins for the three persisted record schemas. */
-export const AGENT_WORK_SCHEMA_SHA256 = "b55fd84cb53ce4378a52728f4fdecd5e8e30a8a93a26f725d5d3a037096f867b";
+export const AGENT_WORK_SCHEMA_SHA256 = "a4046d053513eeea1db960a4c6e9a4f1efd3ba139e74505e3f06bf78bc2bccdc";
 export const AGENT_CANDIDATE_SCHEMA_SHA256 = "b51b8b02438f3be9e5d2f0e50044a70f1e0ed27b98c2d6f9187c3c85c6192d37";
 export const AGENT_READ_SCHEMA_SHA256 = "80bd5eae3420274e96e7414b1571bfaf69363f9e6e01c5512b2ea394c48675df";
 
@@ -43,9 +43,10 @@ export const studioAgentWorkRecordSchema = z.object({
   stageId: creativeStationSchema,
   role: studioAgentRoleIdSchema,
   kind: studioAgentWorkKindSchema,
-  executor: studioAgentExecutorChoiceSchema,
+  executor: studioAgentExecutorChoiceSchema.nullable(),
   startedBy: z.object({
     kind: z.enum(["commission", "stage_call", "decision", "version", "make_again"]),
+    stageId: creativeStationSchema,
     id: nonEmptyStringSchema,
     at: timestampSchema,
     person: principalSchema,
@@ -55,6 +56,7 @@ export const studioAgentWorkRecordSchema = z.object({
   from: z.object({ candidateId: studioAgentCandidateIdSchema }).strict().nullable(),
   subject: z.discriminatedUnion("kind", [candidateSubjectSchema, revisionSubjectSchema, workGateSubjectSchema]).nullable(),
   noteIds: z.array(nonEmptyStringSchema),
+  notesStageId: creativeStationSchema.nullable(),
   inputBindingDigest: digestSchema,
   instructionsDigest: digestSchema.nullable(),
   contextDigest: digestSchema.nullable(),
@@ -67,15 +69,21 @@ export const studioAgentWorkRecordSchema = z.object({
   createdAt: timestampSchema,
   updatedAt: timestampSchema,
 }).strict().superRefine((work, ctx) => {
+  if (work.state === "queued" && (work.executor !== null || work.lease !== null)) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["executor"], message: "queued work is unclaimed" });
+  if (work.state === "running" && (work.executor === null || work.lease === null)) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["lease"], message: "running work names its claimant" });
   if (work.state === "done" && work.resultId === null) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["resultId"], message: "done work names its result" });
   if (work.state === "held" && work.hold === null) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["hold"], message: "held work names its reason" });
   if (work.context !== null && work.context.digest !== work.contextDigest) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["contextDigest"], message: "must match the context manifest" });
+  if ((work.noteIds.length === 0) !== (work.notesStageId === null)) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["notesStageId"], message: "the notes' stage is present exactly when notes are named" });
 });
 
 export const studioAgentWorkIndexSchema = z.object({
   schemaVersion: z.literal(1),
   format: z.literal(STUDIO_AGENT_WORK_INDEX_FORMAT),
-  open: z.array(z.object({ workId: studioAgentWorkIdSchema, stageId: creativeStationSchema, kind: studioAgentWorkKindSchema, executor: studioAgentExecutorChoiceSchema, state: studioAgentWorkStateSchema }).strict()),
+  open: z.array(z.object({ workId: studioAgentWorkIdSchema, stageId: creativeStationSchema, kind: studioAgentWorkKindSchema, executor: studioAgentExecutorChoiceSchema.nullable(), state: studioAgentWorkStateSchema }).strict().superRefine((entry, ctx) => {
+    if (entry.state === "queued" && entry.executor !== null) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["executor"], message: "queued work is unclaimed" });
+    if (entry.state === "running" && entry.executor === null) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["executor"], message: "running work names its executor" });
+  })),
   runner: z.object({ executionNonce: nonEmptyStringSchema, expiresAtMs: nonNegativeIntegerSchema }).strict().nullable(),
 }).strict();
 export const studioAgentWorkOpenSchema = z.object({
