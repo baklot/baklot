@@ -253,6 +253,8 @@
         "score-take",
         "sound",
         "cut-proxy",
+        "program-mix",
+        "finished-cut",
         "master",
         "timeline",
         "sound-edit",
@@ -267,7 +269,7 @@
       "x-finding": {
         "ref": "docs/plans/studio-application/stations (station 09, open item O2)",
         "status": "open",
-        "note": "Ids for the graded render, graphics-free render, rendered mix, title renders and caption files are undefined, so they are not in this enum."
+        "note": "Separate ids for a graphics-free render, title renders and caption files are undefined. The rendered program mix and finished cut have artifact types."
       }
     },
     "artifactId": {
