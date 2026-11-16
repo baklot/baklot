@@ -35,14 +35,21 @@ export interface StudioStageDecisionHandler {
  readonly id: "greenlight" | "screening" | "still" | "escalation" | "cut-lock" | "release";
  view(rt: StudioRuntime, address: StudioAddress, person: StudioPerson, reads: StudioReads): Promise<{ readonly ready: boolean; readonly why: string | null; readonly viewDigest: string; readonly current: StudioDecisionCall | null }>;
  prepare(rt: StudioRuntime, address: StudioAddress, input: { person: StudioPerson; viewDigest: string; call: "accept" | "send_back"; reason: string | null }): Promise<PreparedStudioDecision>;
+ /** The call a prepared challenge was made for, or null when the challenge is unknown, expired or consumed. Reads only. */
+ prepared(rt: StudioRuntime, address: StudioAddress, challengeId: string): Promise<{ readonly call: "accept" | "send_back" } | null>;
  record(rt: StudioRuntime, address: StudioAddress, input: { person: StudioPerson; challengeId: string; response: Json }, options: { verifier: StudioAssertionVerifier }): Promise<{ readonly decisionIds: readonly string[] }>;
 }
 
-export type StudioStageCallRefusalCode = "not_found" | "view_changed" | "notes_open" | "note_required" | "not_waiting" | "passkey_required" | "invalid_body" | "not_author" | "not_open";
+export type StudioStageCallRefusalCode = "not_found" | "view_changed" | "notes_open" | "note_required" | "not_waiting" | "passkey_required" | "invalid_body" | "not_author" | "not_open" | "not_a_decision" | "not_eligible" | "challenge_expired";
 export class StudioStageCallRefused extends Error {
  constructor(readonly code: StudioStageCallRefusalCode, message: string) { super(message); this.name = "StudioStageCallRefused"; }
 }
 function refuse(code: StudioStageCallRefusalCode, message: string): never { throw new StudioStageCallRefused(code, message); }
+
+function settledValue<T>(result: PromiseSettledResult<T>): T {
+ if (result.status === "rejected") throw result.reason;
+ return result.value;
+}
 
 export interface StudioStageCallsHead {
  readonly format: typeof STUDIO_STAGE_CALL_HEAD_FORMAT;
@@ -153,37 +160,41 @@ export async function readStageNotesHead(reader: StudioReader, address: StudioAd
 }
 export async function readStageCalls(reader: StudioReader, address: StudioAddress, stageId: StageId, head?: StudioStageCallsHead | null): Promise<readonly StageCall[]> {
  const index = head === undefined ? await readStageCallsHead(reader, address, stageId) : head;
- const calls: StageCall[] = [];
- for (const id of index?.callIds ?? []) {
-  const value = await reader.get<unknown>(studioStageCallPath(address, stageId, id));
-  const checked = validateStageCall(value);
+ const ids = index?.callIds ?? [];
+ const values = await Promise.allSettled(ids.map((id) =>
+  Promise.resolve().then(() => reader.get<unknown>(studioStageCallPath(address, stageId, id))),
+ ));
+ return ids.map((id, position) => {
+  const checked = validateStageCall(settledValue(values[position]!));
   if (!checked.valid || checked.value.id !== id || checked.value.stageId !== stageId || checked.value.productionId !== address.productionId || checked.value.binding.digest !== studioDigest({ artifacts: checked.value.binding.artifacts, evidence: checked.value.binding.evidence })) throw new StateValueIntegrityError(`stage call ${id} is missing or invalid`);
-  calls.push(checked.value);
- }
- return calls;
+  return checked.value;
+ });
 }
 export async function readStageNotes(reader: StudioReader, address: StudioAddress, stageId: StageId, head?: StudioStageNotesHead | null): Promise<readonly StudioStageNoteRecord[]> {
  const index = head === undefined ? await readStageNotesHead(reader, address, stageId) : head;
- const notes: StudioStageNoteRecord[] = [];
- for (const entry of index?.notes ?? []) {
-  const raw = await reader.get<unknown>(studioStageNotePath(address, stageId, entry.id));
-  const checked = validateStageNote(raw);
+ const records = await Promise.allSettled((index?.notes ?? []).map(async (entry): Promise<StudioStageNoteRecord> => {
+  const [rawResult, answerResult, withdrawalResult] = await Promise.allSettled([
+   Promise.resolve().then(() => reader.get<unknown>(studioStageNotePath(address, stageId, entry.id))),
+   Promise.resolve().then(() => entry.answer ? reader.get<unknown>(studioStageNoteAnswerPath(address, stageId, entry.id)) : null),
+   Promise.resolve().then(() => entry.withdrawal ? reader.get<unknown>(studioStageNoteWithdrawalPath(address, stageId, entry.id)) : null),
+  ] as const);
+  const checked = validateStageNote(settledValue(rawResult));
   if (!checked.valid || checked.value.id !== entry.id || checked.value.stageId !== stageId || checked.value.productionId !== address.productionId) throw new StateValueIntegrityError(`stage note ${entry.id} is missing or invalid`);
   let answer: StageNoteAnswer | null = null;
   let withdrawal: StageNoteWithdrawal | null = null;
   if (entry.answer) {
-   const parsed = validateStageNoteAnswer(await reader.get<unknown>(studioStageNoteAnswerPath(address, stageId, entry.id)));
+   const parsed = validateStageNoteAnswer(settledValue(answerResult));
    if (!parsed.valid) throw new StateValueIntegrityError(`stage note ${entry.id} answer is missing or invalid`);
    answer = parsed.value;
   }
   if (entry.withdrawal) {
-   const parsed = validateStageNoteWithdrawal(await reader.get<unknown>(studioStageNoteWithdrawalPath(address, stageId, entry.id)));
+   const parsed = validateStageNoteWithdrawal(settledValue(withdrawalResult));
    if (!parsed.valid || parsed.value.by.accountId !== checked.value.author.accountId) throw new StateValueIntegrityError(`stage note ${entry.id} withdrawal is missing or invalid`);
    withdrawal = parsed.value;
   }
-  notes.push({ note: checked.value, answer, withdrawal });
- }
- return notes;
+  return { note: checked.value, answer, withdrawal };
+ }));
+ return records.map((result) => settledValue(result));
 }
 
 /** Later records derive state; neither a send nor a withdrawal edits the note. */
@@ -236,11 +247,22 @@ export function stageCallFence(binding: StudioStageBinding, calls: StudioStageCa
 
 /** Read before and after the view projection; changed pointers mean the view must be rebuilt. */
 export async function readStageSourceFence(reader: StudioReader, address: StudioAddress, seriesId: string | null = null): Promise<StudioStageSourceFence> {
- const production = await reader.get<Production>(hostedProductionPath(address.accountId, address.productionId));
+ const [productionResult, controllerResult, seriesResult, artifactsResult, reviewResult] = await Promise.allSettled([
+  Promise.resolve().then(() => reader.get<Production>(hostedProductionPath(address.accountId, address.productionId))),
+  Promise.resolve().then(() => readStudioHead(reader, address)),
+  Promise.resolve().then(() => seriesId === null ? null : reader.get<unknown>(studioSeriesArtifactIndexPath({ accountId: address.accountId, seriesId }))),
+  Promise.resolve().then(() => studioArtifactFence(reader, address)),
+  Promise.resolve().then(() => studioReviewSequence(reader, address)),
+ ] as const);
+ const production = settledValue(productionResult);
  if (production === null || !isStudioState(production.state)) refuse("not_found", "studio production not found");
- const controller = await readStudioHead(reader, address);
- const seriesIndex = seriesId === null ? null : await reader.get<unknown>(studioSeriesArtifactIndexPath({ accountId: address.accountId, seriesId }));
- return { artifacts: await studioArtifactFence(reader, address), production: studioDigest(production), controller: studioDigest(controller), reviewSequence: await studioReviewSequence(reader, address), series: seriesId === null ? null : { id: seriesId, index: studioDigest(seriesIndex) } };
+ const controller = settledValue(controllerResult);
+ const seriesIndex = settledValue(seriesResult);
+ const artifacts = settledValue(artifactsResult);
+ const productionDigest = studioDigest(production);
+ const controllerDigest = studioDigest(controller);
+ const reviewSequence = settledValue(reviewResult);
+ return { artifacts, production: productionDigest, controller: controllerDigest, reviewSequence, series: seriesId === null ? null : { id: seriesId, index: studioDigest(seriesIndex) } };
 }
 function matchesPattern(id: string, pattern: string): boolean {
  const actual = id.split("/"); const expected = pattern.split("/");
@@ -294,16 +316,17 @@ export async function stageBindingFrom(db: StateDatabase, address: StudioAddress
  if (artifacts.length === 0) {
   const view = await loaded.productionView();
   const nodes = STUDIO_DEPENDENCY_GRAPH.evidence;
-  for (const item of [...(view.run?.evidence ?? []), ...view.human.evidence]) {
+  const items = await Promise.allSettled([...(view.run?.evidence ?? []), ...view.human.evidence].map(async (item) => {
+   const selectedEvidence: { id: string; inputDigest: string }[] = [];
    const unit = view.evaluation?.units.find((candidate) => candidate.unit.id === item.unitId);
    const live = unit?.bindings[item.gate];
-   if (unit === undefined || live === undefined || !(item.authority === "human" ? HUMAN_CURRENCY_KEYS.every((key) => item.binding[key] === live[key]) : sameBinding(item.binding, live))) continue;
+   if (unit === undefined || live === undefined || !(item.authority === "human" ? HUMAN_CURRENCY_KEYS.every((key) => item.binding[key] === live[key]) : sameBinding(item.binding, live))) return selectedEvidence;
    const possible = nodes.filter((node) => node.gate === item.gate && node.authority === item.authority && node.unitKind === unit.unit.kind && matchesUnit(item.unitId, node.unit));
    const selectors = stage.evidence.selectors.filter((selector) => selector.gate === item.gate && selector.authority === item.authority);
-   if (!possible.some((node) => node.station === stage.id) && selectors.length === 0) continue;
+   if (!possible.some((node) => node.station === stage.id) && selectors.length === 0) return selectedEvidence;
    if (item.authority === "human") {
-    if (possible.some((node) => node.station === stage.id)) evidence.push({ id: item.evidenceId, inputDigest: item.binding.inputDigest });
-    continue;
+    if (possible.some((node) => node.station === stage.id)) selectedEvidence.push({ id: item.evidenceId, inputDigest: item.binding.inputDigest });
+    return selectedEvidence;
    }
    const actionId = hostedActionId(address.productionId, `gate/${item.unitId}/${item.gate}/${item.authority}`, studioDigest(item.binding));
    let pending = state.actions.get(actionId);
@@ -324,13 +347,15 @@ export async function stageBindingFrom(db: StateDatabase, address: StudioAddress
     const owners = possible.filter((node) => node.instrument === instrument);
     if (owners.length > 0) claimed = true;
     const selected = owners.some((node) => node.station === stage.id) || (owners.length === 0 && selectors.some((selector) => selector.authority === "instrument" && (selector.instrument === undefined || selector.instrument === instrument)));
-    if (selected) evidence.push({ id: `${item.evidenceId}/${instrument}/${check["check"]}/${studioDigest({ check, result: outcome["result"], available: outcome["instrumentAvailable"] ?? null })}`, inputDigest: item.binding.inputDigest });
+    if (selected) selectedEvidence.push({ id: `${item.evidenceId}/${instrument}/${check["check"]}/${studioDigest({ check, result: outcome["result"], available: outcome["instrumentAvailable"] ?? null })}`, inputDigest: item.binding.inputDigest });
    }
    if (item.authority === "agent" && !claimed && selectors.some((selector) => selector.authority === "agent")) {
     const actor = principalSchema.safeParse(outcome["actor"]);
-    if (actor.success && actor.data.kind === "agent") evidence.push({ id: `${item.evidenceId}/agent/${studioDigest({ actor: actor.data, result: outcome["result"], detail: outcome["detail"] ?? null, checks: recordedChecks })}`, inputDigest: item.binding.inputDigest });
+    if (actor.success && actor.data.kind === "agent") selectedEvidence.push({ id: `${item.evidenceId}/agent/${studioDigest({ actor: actor.data, result: outcome["result"], detail: outcome["detail"] ?? null, checks: recordedChecks })}`, inputDigest: item.binding.inputDigest });
    }
-  }
+   return selectedEvidence;
+  }));
+  evidence.push(...items.flatMap((result) => settledValue(result)));
  }
  return bindingOf(artifacts, evidence);
 }
@@ -352,12 +377,21 @@ export async function readStageBinding(db: StateDatabase, address: StudioAddress
 }
 
 async function stageContext(reader: StudioReader, address: StudioAddress, view: StudioStageCallView): Promise<{ callsHead: StudioStageCallsHead | null; notesHead: StudioStageNotesHead | null; calls: readonly StageCall[]; notes: readonly StudioNoteState[] }> {
- const callsHead = await readStageCallsHead(reader, address, view.stageId);
- const notesHead = await readStageNotesHead(reader, address, view.stageId);
- const source = await readStageSourceFence(reader, address, view.fence.source.series?.id ?? null);
+ const [callsHeadResult, notesHeadResult, sourceResult] = await Promise.allSettled([
+  readStageCallsHead(reader, address, view.stageId),
+  readStageNotesHead(reader, address, view.stageId),
+  readStageSourceFence(reader, address, view.fence.source.series?.id ?? null),
+ ] as const);
+ const callsHead = settledValue(callsHeadResult);
+ const notesHead = settledValue(notesHeadResult);
+ const source = settledValue(sourceResult);
  if (view.binding.digest !== studioDigest({ artifacts: view.binding.artifacts, evidence: view.binding.evidence }) || studioDigest(stageCallFence(view.binding, callsHead, notesHead, source)) !== studioDigest(view.fence)) refuse("view_changed", "the stage changed while it was being read");
- const calls = await readStageCalls(reader, address, view.stageId, callsHead);
- const records = await readStageNotes(reader, address, view.stageId, notesHead);
+ const [callsResult, recordsResult] = await Promise.allSettled([
+  readStageCalls(reader, address, view.stageId, callsHead),
+  readStageNotes(reader, address, view.stageId, notesHead),
+ ] as const);
+ const calls = settledValue(callsResult);
+ const records = settledValue(recordsResult);
  const sends = await readStageNoteSends(reader, address, view.stageId, calls);
  return { callsHead, notesHead, calls, notes: noteStates(records, sends) };
 }

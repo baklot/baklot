@@ -2,9 +2,10 @@ import { describe, expect, test } from "bun:test";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { hostedActionPath, hostedProductionPath, ProductionRepository, type Json, type Production, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
 import { publishJsonValue } from "../../src/hosted/state-values.ts";
-import { loadStudioArtifacts, readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
+import { loadStudioArtifacts, readStudioArtifact, studioArtifactFence, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { INTENT_UNIT, studioArtifactIndexPath, studioArtifactPointerPath, studioArtifactRevisionPath, studioDigest, studioProductionScope, type StudioArtifactIndex } from "../../src/hosted/studio/contract.ts";
 import { enqueueStudioGateAction, finishStudioGateAction, readStudioProductionView, startStudioIntent } from "../../src/hosted/studio/controller.ts";
+import { STUDIO_STAGE_CALL_HEAD_FORMAT, STUDIO_STAGE_NOTE_HEAD_FORMAT } from "../../src/hosted/studio/kind.ts";
 import { commissionStudioProduction } from "../../src/hosted/studio/production.ts";
 import { studioStarterPolicy } from "../../src/hosted/studio/starter.ts";
 import { STUDIO_GATE_RELEASE } from "../../src/hosted/studio/release-data.ts";
@@ -131,6 +132,46 @@ describe("ordinary stage calls and immutable notes", () => {
    expect(await loadStudioReviewState(db, ADDRESS)).toEqual(reviews);
   }
  });
+ test("artifact fence reads overlap and preserve the digest", async () => {
+  const db = await startedProduction();
+  const expected = await studioArtifactFence(db, ADDRESS);
+  let active = 0; let peak = 0;
+  const reader = {
+   async get<T>(path: string): Promise<T | null> {
+    active += 1; peak = Math.max(peak, active);
+    try { await Promise.resolve(); return await db.get<T>(path); } finally { active -= 1; }
+   },
+  };
+  expect(await studioArtifactFence(reader, ADDRESS)).toBe(expected);
+  expect(peak).toBeGreaterThan(1);
+ });
+
+ test("concurrent artifact reads report the first integrity error in schema order", async () => {
+  const db = await startedProduction();
+  const brief = await readStudioArtifact(db, { ...ADDRESS, artifactId: "brief" });
+  const constraintsPath = studioArtifactIndexPath(ADDRESS.accountId, ADDRESS.productionId, "constraints");
+  const constraints = await db.get<StudioArtifactIndex>(constraintsPath);
+  if (brief === null || constraints === null) throw new Error("starter artifact missing");
+  await db.transaction(async (tx) => {
+   tx.set(studioArtifactPointerPath(ADDRESS.accountId, ADDRESS.productionId, "brief"), { ...brief.pointer, digest: studioDigest("wrong brief") });
+   tx.set(constraintsPath, { ...constraints, format: "invalid-index" });
+  });
+  await expect(loadStudioArtifacts(db, ADDRESS)).rejects.toThrow("artifact index is out of step with its pointer");
+ });
+
+ test("concurrent stage record reads preserve the first missing-record error", async () => {
+  const reader = {
+   async get<T>(path: string): Promise<T | null> {
+    if (path.includes("second")) throw new Error("later record read failed");
+    return null;
+   },
+  };
+  const calls = { format: STUDIO_STAGE_CALL_HEAD_FORMAT, productionId: ADDRESS.productionId, stageId: "brief" as const, callIds: ["call_first", "call_second"] };
+  const notes = { format: STUDIO_STAGE_NOTE_HEAD_FORMAT, productionId: ADDRESS.productionId, stageId: "brief" as const, notes: [{ id: "note_first", answer: true, withdrawal: true }, { id: "note_second", answer: false, withdrawal: false }] };
+  await expect(readStageCalls(reader, ADDRESS, "brief", calls)).rejects.toThrow("stage call call_first is missing or invalid");
+  await expect(readStageNotes(reader, ADDRESS, "brief", notes)).rejects.toThrow("stage note note_first is missing or invalid");
+ });
+
 
  test("an open note holds acceptance until its author withdraws it, and no gate or review decision changes", async () => {
   const db = await startedProduction(); const rt = runtimeOver(db, null);
