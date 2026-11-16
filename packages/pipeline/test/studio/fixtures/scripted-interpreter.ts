@@ -26,6 +26,7 @@ export function scriptedInterpreter(respond: ScriptedResponder, options: { reado
  return {
   id: options.id ?? "scripted",
   contextLimitBytes: options.contextLimitBytes ?? 65_536,
+  quote: async () => ({ kind: "held", reason: "quote_unavailable", detail: "not priced by this fixture" }),
   calls,
   async interpret(input) {
    calls.push(input);

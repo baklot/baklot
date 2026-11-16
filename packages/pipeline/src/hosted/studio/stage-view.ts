@@ -1,9 +1,10 @@
 import { STUDIO_AGENT_ROLES } from "../../../../core/src/studio/agent-roles.ts";
 import { statusReasonCodeSchema, type ControlMedium, type CreativeStation, type Principal, type StatusReasonCode, type WorkflowStatus } from "../../../../core/src/studio/common.ts";
 import { validateBrief, type Brief } from "../../../../core/src/studio/documents/brief.ts";
+import { validateShotContract } from "../../../../core/src/studio/documents/shot-contract.ts";
 import type { StudioStageDefinition } from "../../../../core/src/studio/stage.ts";
 import { validateStudioPointer, validateStudioRevision, type StudioPointer, type StudioRevision } from "../../../../core/src/studio/revision.ts";
-import { STUDIO_INSTRUMENTS } from "./instruments/index.ts";
+import { STUDIO_INSTRUMENTS, studioCheckOnStage, studioInstrumentOnStage } from "./instruments/index.ts";
 import type { StageNoteAnchor } from "../../../../core/src/studio/stage-note.ts";
 import type { StageCall } from "../../../../core/src/studio/stage-call.ts";
 import { hostedArtifactProductionGrantPath, type ArtifactProductionGrant } from "../artifact-grants.ts";
@@ -559,7 +560,10 @@ async function projectOnce(rt: StudioRuntime, address: StudioAddress, person: St
     const notes = noteStates(records, sends);
     const version = definition.artifacts.primary === null ? null
       : binding.artifacts.find((item) => item.artifactId === definition.artifacts.primary)?.revision ?? null;
-    const status = studioStageStatusOf(definition, notApplicable, engine, current, binding, version, production, person, options.reads.agentGrants, options.timeZone, [], [], scope.medium);
+    // Placed checks bind existing work but are not, by themselves, a stage's work to accept.
+    const readinessBinding = binding.artifacts.length === 0 && binding.evidence.length > 0
+      ? await stageBindingFrom(db, address, source, definition, relocationScope, false) : binding;
+    const status = studioStageStatusOf(definition, notApplicable, engine, current, readinessBinding, version, production, person, options.reads.agentGrants, options.timeZone, [], [], scope.medium);
     return {
       definition, notApplicable, binding, artifacts, source: source.source, callsHead, watchCallsHead, calls,
       notesHead: selected === definition.id ? notesHead : null, notes, decisionStage, decisionView, current, engine, version, status
@@ -832,11 +836,24 @@ async function noteViews(db: StateDatabase, person: StudioPerson, reads: StudioR
 }
 
 async function changeOf(rt: StudioRuntime, address: StudioAddress, stage: StageProjection): Promise<StudioStageChange | null> {
-  const primary = stage.definition.artifacts.primary;
-  const revision = stage.binding?.artifacts.find((item) => item.artifactId === primary);
-  if (stage.definition.change === null || primary === null || revision === undefined) return null;
-  const target = { artifactId: primary, baseRevision: revision.revision, label: stage.definition.label };
-  const targets = [target];
+  if (stage.definition.change === null) return null;
+  let targets: StudioStageChange["targets"];
+  if (stage.definition.id === "shot-plan") {
+    targets = (stage.artifacts ?? []).filter((item) => item.revision.type === "shot-contract").map((item) => {
+      const shot = validateShotContract(item.content);
+      if (!shot.valid) throw new StateValueIntegrityError("invalid shot contract");
+      return {
+        artifactId: item.revision.artifactId, baseRevision: item.revision.revision,
+        label: `${shot.value.id}: ${shot.value.subjectAction ?? shot.value.narrativePurpose}`
+      };
+    });
+  } else {
+    const primary = stage.definition.artifacts.primary;
+    const revision = stage.binding?.artifacts.find((item) => item.artifactId === primary);
+    targets = primary === null || revision === undefined ? [] : [{ artifactId: primary, baseRevision: revision.revision, label: stage.definition.label }];
+  }
+  const target = targets[0];
+  if (target === undefined) return null;
   if (rt.interpreter === null) return { target, targets, available: false, hold: STUDIO_COPY.changeUnavailable, holdLinks: [], link: null };
   const availability = await studioInterpretationAvailability(rt.db, address, stage.definition.id);
   if (availability.status === "available") return { target, targets, available: true, hold: null, holdLinks: [], link: null };
@@ -1045,6 +1062,7 @@ async function confirmedSets(db: StateDatabase, person: StudioPerson, node: Stud
 async function evidenceOf(db: StateDatabase, address: StudioAddress, person: StudioPerson, projection: StudioProjection, stage: StageProjection,
   reads: StudioReads, formatter: Intl.DateTimeFormat, scope?: StudioStageScope): Promise<{ tools: StudioStageMeasurement[]; agents: StudioStageRead[] }> {
   const evaluation = projection.production.evaluation;
+  const stationOf = (station: string) => scope === undefined ? station : studioEvidenceStation(projection.registry, station, scope);
   if (evaluation === null || projection.production.run === null) return { tools: [], agents: [] };
   const latest = new Map<string, WorkflowEvidence>();
   for (const evidence of projection.production.run.evidence) {
@@ -1053,7 +1071,7 @@ async function evidenceOf(db: StateDatabase, address: StudioAddress, person: Stu
     if (unit === undefined || live === undefined || !sameBinding(evidence.binding, live)) continue;
     const nodes = studioEvidenceNodes(projection.production.state, scope?.medium).filter((node) => node.unitKind === unit.unit.kind
       && node.gate === evidence.gate && node.authority === evidence.authority && matches(unit.unit.id, node.unit));
-    if (!nodes.some((node) => selectedNode(stage.definition, node, scope))
+    if (!nodes.some((node) => selectedNode(stage.definition, node, scope) || (node.authority === "instrument" && studioInstrumentOnStage(stage.definition, node, stationOf)))
       && !stage.definition.evidence.selectors.some((selector) => selector.gate === evidence.gate && selector.authority === evidence.authority)) continue;
     latest.set(`${evidence.unitId}\u0000${evidence.gate}\u0000${evidence.authority}`, evidence);
   }
@@ -1104,12 +1122,9 @@ async function evidenceOf(db: StateDatabase, address: StudioAddress, person: Stu
           throw new StateValueIntegrityError(`gate evidence ${evidence.evidenceId} has an invalid check`);
         }
         const owners = possible.filter((node) => node.instrument === raw.instrument);
-        const selected = owners.some((node) => (scope === undefined ? node.station : studioEvidenceStation(projection.registry, node.station, scope)) === stage.definition.id)
-          || (owners.length === 0 && stage.definition.evidence.selectors.some((selector) => selector.authority === "instrument"
-            && selector.gate === evidence.gate && selector.instrument === raw.instrument));
-        if (!selected) continue;
+        if (!studioCheckOnStage(stage.definition, possible, evidence.gate, raw.instrument, raw.check, stationOf)) continue;
         represented.add(`${evidence.unitId}\u0000${evidence.gate}\u0000${raw.instrument}`);
-        const node = owners.find((item) => (scope === undefined ? item.station : studioEvidenceStation(projection.registry, item.station, scope)) === stage.definition.id);
+        const node = owners.find((item) => (scope === undefined ? item.station : studioEvidenceStation(projection.registry, item.station, scope)) === stage.definition.id) ?? (owners.length === 1 ? owners[0] : undefined);
         const measured = measurementOf(raw.measured);
         const instrument = STUDIO_INSTRUMENTS[raw.instrument] ?? (measured === null && raw.decides !== false ? undefined : CHECK_WORDS[raw.instrument]);
         const instrumentId = raw.instrument;
@@ -1126,7 +1141,7 @@ async function evidenceOf(db: StateDatabase, address: StudioAddress, person: Stu
           ? "This check does not decide. A person is the check here." : UNCONFIRMED_CHECK) : null;
         const code = raw.reasons.length === 0 ? null : reasonCode(raw.reasons[0] as string);
         const reason = measured === null || raw.reasons.length === 0 ? null : measurementReason(raw.reasons[0] as string, measured.values);
-        const finding = raw.result === "pass" ? "Passed." : reason ?? (code !== null ? STAGE_REASON_LINES[code]
+        const finding = typeof raw.value === "string" ? raw.value : raw.result === "pass" ? "Passed." : reason ?? (code !== null ? STAGE_REASON_LINES[code]
           : raw.result === "fail" ? "Did not pass." : "Could not run.");
         tools.push({
           lead: instrument?.labels?.[raw.check] ?? label(raw.check), value: note === null ? finding : `${finding} ${note}`,
@@ -1149,7 +1164,7 @@ async function evidenceOf(db: StateDatabase, address: StudioAddress, person: Stu
         if (raw === null || typeof raw !== "object" || Array.isArray(raw) || typeof raw.instrument !== "string" || typeof raw.form !== "string") {
           throw new StateValueIntegrityError(`gate evidence ${evidence.evidenceId} has an invalid not-required entry`);
         }
-        if (!possible.some((node) => (scope === undefined ? node.station : studioEvidenceStation(projection.registry, node.station, scope)) === stage.definition.id && node.instrument === raw.instrument)) continue;
+        if (!possible.some((node) => node.instrument === raw.instrument && (selectedNode(stage.definition, node, scope) || studioInstrumentOnStage(stage.definition, node, stationOf)))) continue;
         represented.add(`${evidence.unitId}\u0000${evidence.gate}\u0000${raw.instrument}`);
         const instrument = STUDIO_INSTRUMENTS[raw.instrument] as { readonly name?: string } | undefined;
         const name = instrument?.name ?? label(raw.instrument);
@@ -1183,13 +1198,30 @@ async function evidenceOf(db: StateDatabase, address: StudioAddress, person: Stu
   for (const unit of evaluation.units) {
     for (const node of studioEvidenceNodes(projection.production.state, scope?.medium)) {
       if (node.authority !== "instrument" || node.unitKind !== unit.unit.kind || !matches(unit.unit.id, node.unit)
-        || !selectedNode(stage.definition, node, scope) || represented.has(`${unit.unit.id}\u0000${node.gate}\u0000${node.instrument}`)) continue;
+        || !(selectedNode(stage.definition, node, scope) || studioInstrumentOnStage(stage.definition, node, stationOf)) || represented.has(`${unit.unit.id}\u0000${node.gate}\u0000${node.instrument}`)) continue;
       const binding = unit.bindings[node.gate];
       if (binding === undefined) continue;
       const instrument = STUDIO_INSTRUMENTS[node.instrument] as { readonly name?: string } | undefined;
       const label = instrument?.name ?? node.instrument.replace(/[-_]/g, " ").replace(/^./, (letter) => letter.toUpperCase());
+      const unconfirmed = instrument !== undefined && node.media.length === 1
+        && reads.release.instruments[node.instrument]?.controls[node.media[0]!] === undefined;
+      const waiting = unconfirmed ? `Waiting to run. ${UNCONFIRMED_CHECK}` : "Waiting to run.";
+      if (stationOf(node.station) !== stage.definition.id && !selectedNode(stage.definition, node, scope) && instrument !== undefined) {
+        for (const [check, stages] of Object.entries(STUDIO_INSTRUMENTS[node.instrument]?.stages ?? {})) {
+          if (!stages.some((id) => stationOf(id) === stage.definition.id)) continue;
+          tools.push({
+            lead: STUDIO_INSTRUMENTS[node.instrument]?.labels[check] ?? check, value: waiting, tool: label, status: "pending",
+            detail: {
+              command: null, input: (stage.binding?.artifacts ?? []).map((item) => `${item.artifactId} revision ${item.revision}`),
+              sha256: binding.inputDigest, values: null, ran: null, ranWhen: null, note: null,
+              record: { instrument: node.instrument, check, planRevision: null, notRequiredFor: null }
+            },
+          });
+        }
+        continue;
+      }
       tools.push({
-        lead: label, value: "Waiting to run.", tool: label, status: "pending",
+        lead: label, value: waiting, tool: label, status: "pending",
         detail: {
           command: null, input: (stage.binding?.artifacts ?? []).map((item) => `${item.artifactId} revision ${item.revision}`),
           sha256: binding.inputDigest, values: null, ran: null, ranWhen: null, note: null,

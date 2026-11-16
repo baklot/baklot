@@ -20,6 +20,7 @@ import type { StudioProductionPort } from "./production-ports.ts";
 import {
   STUDIO_ADMISSION,
   STUDIO_ARTIFACT_INDEX_FORMAT,
+  STUDIO_CHANGE_REQUEST_SENT_FORMAT,
   STUDIO_GATE_ACTION_FORMAT,
   STUDIO_GENERATE_ACTION_FORMAT,
   STUDIO_HEAD_FORMAT,
@@ -469,6 +470,19 @@ export function studioArtifactRevisionPath(accountId: AccountId, productionId: s
   return `${studioArtifactPointerPath(accountId, productionId, artifactId)}/revisions/${pad20(revision)}`;
 }
 
+/** The send marker is also the per-request claim fence. */
+export function studioChangeSendPath(accountId: AccountId, productionId: string, requestId: string): string {
+  return `${hostedProductionPath(accountId, productionId)}/changeRequests/${base64url(requestId)}/sent/current`;
+}
+
+export type StudioChangeSentResult =
+  | { readonly kind: "proposal"; readonly proposalId: string }
+  | { readonly kind: "requoted"; readonly requestId: string };
+export type StudioChangeSendMarker =
+  | { readonly format: typeof STUDIO_CHANGE_REQUEST_SENT_FORMAT; readonly state: "sending"; readonly claimId: string; readonly expiresAtMs: number }
+  | { readonly format: typeof STUDIO_CHANGE_REQUEST_SENT_FORMAT; readonly state: "idle" }
+  | { readonly format: typeof STUDIO_CHANGE_REQUEST_SENT_FORMAT; readonly result: StudioChangeSentResult };
+
 export function studioArtifactIndexPath(accountId: AccountId, productionId: string, type: ArtifactType): string {
   return `${hostedProductionPath(accountId, productionId)}/artifactIndex/${type}`;
 }
@@ -537,23 +551,34 @@ export type StudioChangeContextItem = { readonly kind: string; readonly id: stri
 
 /** The context an interpreter saw. Its manifest and digest are kept; its content is not (L59). */
 export type StudioChangeContext = { readonly items: readonly StudioChangeContextItem[]; readonly digest: string };
+/** A read-only price for one interpretation. Amounts are in micro-USD. */
+export type StudioInterpretationQuote =
+  | { readonly kind: "held"; readonly reason: SpendHoldReason; readonly detail: string }
+  | { readonly kind: "quoted"; readonly provider: string; readonly model: string; readonly maximumMicros: number; readonly capMicros: number; readonly quotedCandidates: number; readonly quoteDigest: string };
+
+export interface StudioInterpretationInput {
+  readonly address: { readonly accountId: string; readonly productionId: string };
+  readonly stationId: string;
+  readonly person: StudioPerson;
+  readonly request: ChangeRequest;
+  readonly context: StudioChangeContext;
+  /** The claimed send that must still own the request when an operation is admitted and dispatched. */
+  readonly sendClaimId?: string;
+}
+
 
 /** What an interpretation returns: a typed proposal that has cost the operations it names, or a hold with nothing reserved and nothing sent (L80, L82). `proposal` is validated by the front door, never trusted. */
 export type StudioInterpretation =
   | { readonly kind: "proposal"; readonly proposal: unknown; readonly operationIds: readonly string[] }
-  | { readonly kind: "held"; readonly reason: SpendHoldReason; readonly detail: string };
+  | { readonly kind: "held"; readonly reason: SpendHoldReason; readonly detail: string }
+  | { readonly kind: "over_quote"; readonly maximumMicros: number; readonly reason?: never; readonly detail?: never };
 
 /** Interprets one change request into a typed proposal. The process injects it. A hosted interpreter admits an operation under a `studio.interpret` action (L78); a connected agent proposes through MCP and never reaches this port. */
 export interface StudioChangeInterpreter {
   id: string;
   contextLimitBytes: number;
-  interpret(input: {
-    readonly address: { readonly accountId: string; readonly productionId: string };
-    readonly stationId: string;
-    readonly person: StudioPerson;
-    readonly request: ChangeRequest;
-    readonly context: StudioChangeContext;
-  }): Promise<StudioInterpretation>;
+  quote(input: StudioInterpretationInput): Promise<StudioInterpretationQuote>;
+  interpret(input: StudioInterpretationInput & { readonly ceilingMicros?: number }): Promise<StudioInterpretation>;
 }
 
 /** What the front door is built over. `interpreter` null means Change is unavailable for the account. */

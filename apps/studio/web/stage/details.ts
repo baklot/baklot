@@ -9,11 +9,11 @@ export type DetailsTab = (typeof DETAILS_TABS)[number];
 const tabId = (tab: DetailsTab): string => `details-tab-${tab.toLowerCase().replace(/\s+/g, "-")}`;
 
 /** The proposal screen's route in `paths.ts`. Typed against that list, so a changed route fails the type check here. */
-const PROPOSAL_ROUTE: (typeof STUDIO_CLIENT_PATHS)[number] = "/studio/:productionId/pages/proposals/:proposalId";
+const PROPOSAL_ROUTE: (typeof STUDIO_CLIENT_PATHS)[number] = "/studio/:productionId/:stageId/proposals/:proposalId";
 
 /** The client address of a proposal: the proposal screen's route with its two segments filled. */
-function proposalPath(productionId: string, proposalId: string): string {
-  return PROPOSAL_ROUTE.replace(":productionId", encodeURIComponent(productionId)).replace(":proposalId", encodeURIComponent(proposalId));
+function proposalPath(productionId: string, stageId: string, proposalId: string): string {
+  return PROPOSAL_ROUTE.replace(":productionId", encodeURIComponent(productionId)).replace(":stageId", encodeURIComponent(stageId)).replace(":proposalId", encodeURIComponent(proposalId));
 }
 
 /** A record: each label with its fact. A pair with no fact is left out. */
@@ -33,7 +33,7 @@ function costRecord(cost: StudioStageCost): HTMLElement {
       ["Provider key", `${cost.provider} · ${cost.model}`],
       ["Quoted", cost.quoted],
       ["Reserved", cost.hasReservation ? cost.reserved : null],
-      ["Spent", cost.spent],
+      ["Spent", cost.spent !== null && cost.provisional ? `${cost.spent} (provisional, from the listed rate)` : cost.spent],
       ["Record", h("code", null, cost.record)],
     ]),
   );
@@ -97,7 +97,7 @@ function body(view: StudioStageView, tab: DetailsTab): Child {
               { class: "meta" },
               "Origin ",
               h("code", null, version.origin),
-              version.proposalId === null ? null : [" · ", h("a", { href: proposalPath(view.productionId, version.proposalId) }, "Proposal ", h("code", null, version.proposalId))],
+              version.proposalId === null ? null : [" · ", h("a", { href: proposalPath(view.productionId, view.stage.id, version.proposalId) }, "Proposal ", h("code", null, version.proposalId))],
             ),
           )));
     case "Depends on":

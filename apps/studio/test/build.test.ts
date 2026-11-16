@@ -1,12 +1,13 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtemp, readFile, readdir, rm, stat } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { buildStudioBundle, SHELL_HTML, STUDIO_APP_ROOT, STUDIO_ENTRY, STUDIO_PROVENANCE_FILE, type StudioProvenance } from "../build.ts";
+import { buildStudioBundle, SHELL_HTML, sourceTreeDigest, STUDIO_APP_ROOT, STUDIO_ENTRY, STUDIO_PROVENANCE_FILE, type StudioProvenance } from "../build.ts";
 
 const BUILD_TIMEOUT_MS = 120_000;
 const WEB_ROOT = path.join(STUDIO_APP_ROOT, "web");
 const IDENTITY_ROOT = path.resolve(STUDIO_APP_ROOT, "../../packages/identity");
+const REPO_ROOT = path.resolve(STUDIO_APP_ROOT, "../..");
 
 let work = "";
 let first = "";
@@ -93,14 +94,52 @@ describe("studio client build", () => {
     }
   }, BUILD_TIMEOUT_MS);
 
-  test("the source digest includes every web file and each copied identity file under its prefixed path", async () => {
-    const sources = [
-      ...(await identityInputs()).map((name) => ({ name: `identity/${name}`, file: path.join(IDENTITY_ROOT, name) })),
-      ...(await outputsOf(WEB_ROOT)).map((name) => ({ name: `web/${name}`, file: path.join(WEB_ROOT, name) })),
-    ].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  test("the source digest includes the bundler inputs, copied identity files, styles and shell", async () => {
+    const built = await Bun.build({ entrypoints: [path.join(STUDIO_APP_ROOT, STUDIO_ENTRY)], target: "browser", format: "esm", minify: true, sourcemap: "none", metafile: true });
+    expect(built.success).toBe(true);
+    expect(built.metafile).toBeDefined();
+    const inputs = Object.keys(built.metafile!.inputs).map((file) => path.resolve(file));
+    expect(inputs).toContain(path.join(REPO_ROOT, "packages/core/src/studio/change-refusals-data.ts"));
+    const files = new Set([
+      ...inputs,
+      path.join(STUDIO_APP_ROOT, "build.ts"),
+      ...(await identityInputs()).map((name) => path.join(IDENTITY_ROOT, name)),
+      ...(await outputsOf(WEB_ROOT)).filter((name) => /^styles\/[^/]+\.css$/.test(name)).map((name) => path.join(WEB_ROOT, name)),
+    ]);
+    const sources = [...files].map((file) => ({ name: path.relative(REPO_ROOT, file).split(path.sep).join("/"), file }))
+      .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
     const lines: string[] = [];
     for (const source of sources) lines.push(`${source.name}\t${sha256(await readFile(source.file))}`);
     expect(firstProvenance.sourceTreeDigest).toBe(sha256(`${lines.join("\n")}\n`));
+  }, BUILD_TIMEOUT_MS);
+
+  test("the digest follows imported external files but ignores files outside the bundle", async () => {
+    const fixture = path.join(work, "digest-fixture");
+    const web = path.join(fixture, "web");
+    const external = path.join(fixture, "packages");
+    await mkdir(web, { recursive: true });
+    await mkdir(external, { recursive: true });
+    const entry = path.join(web, "main.ts");
+    const imported = path.join(external, "refusals.ts");
+    const unused = path.join(external, "unused.ts");
+    const unusedWeb = path.join(web, "unused.ts");
+    await writeFile(entry, 'import { message } from "../packages/refusals.ts"; console.log(message);\n');
+    await writeFile(imported, 'export const message = "original";\n');
+    await writeFile(unused, 'export const ignored = "original";\n');
+    await writeFile(unusedWeb, 'export const ignored = "original";\n');
+    const readDigest = async (): Promise<string> => {
+      const built = await Bun.build({ entrypoints: [entry], target: "browser", metafile: true });
+      expect(built.success).toBe(true);
+      expect(built.metafile).toBeDefined();
+      return sourceTreeDigest(Object.keys(built.metafile!.inputs).map((file) => path.resolve(file)), fixture);
+    };
+    const original = await readDigest();
+    await writeFile(imported, 'export const message = "changed";\n');
+    const changed = await readDigest();
+    expect(changed).not.toBe(original);
+    await writeFile(unused, 'export const ignored = "changed";\n');
+    await writeFile(unusedWeb, 'export const ignored = "changed";\n');
+    expect(await readDigest()).toBe(changed);
   }, BUILD_TIMEOUT_MS);
 
   test("app.css concatenates top-level stylesheets in filename order, each followed by a newline", async () => {

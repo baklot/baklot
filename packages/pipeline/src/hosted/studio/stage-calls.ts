@@ -15,6 +15,7 @@ import { studioDigest, type StudioArtifactSnapshot, type StudioAssertionVerifier
 import { iso, nowOf, readStudioHead, type StudioAddress, type StudioReader } from "./controller-core.ts";
 import { readStudioProductionView, type StudioProductionView } from "./controller.ts";
 import { studioEvidenceNodes } from "./graph.ts";
+import { STUDIO_INSTRUMENTS, studioCheckOnStage, studioInstrumentOnStage } from "./instruments/index.ts";
 import { isStudioState, STUDIO_STAGE_CALL_HEAD_FORMAT, STUDIO_STAGE_NOTE_HEAD_FORMAT } from "./kind.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { HUMAN_CURRENCY_KEYS, loadStudioReviewState, studioReviewSequence, type PreparedStudioDecision } from "./review.ts";
@@ -312,15 +313,16 @@ export async function loadStageBindingSource(db: StateDatabase, address: StudioA
 }
 
 /** Computes one stage binding from the shared source. The caller checks the source after its last projection. */
-export async function stageBindingFrom(db: StateDatabase, address: StudioAddress, loaded: StudioStageBindingSource, stage: StudioStageDefinition, scope?: StudioStageScope): Promise<StudioStageBinding> {
+export async function stageBindingFrom(db: StateDatabase, address: StudioAddress, loaded: StudioStageBindingSource, stage: StudioStageDefinition, scope?: StudioStageScope, includePlacedChecks = true): Promise<StudioStageBinding> {
  validStage(stage.id);
  const state = bindingSourceState(db, address, loaded);
  const snapshots = loaded.snapshots;
- const stationOf = (node: { readonly station: string }) => scope === undefined
-  ? node.station : studioEvidenceStation(loadStudioStageRegistry(), node.station, scope);
+ const stationOf = (station: string) => scope === undefined
+  ? station : studioEvidenceStation(loadStudioStageRegistry(), station, scope);
  const artifacts = snapshots.filter((item) => stage.artifacts.patterns.some((pattern) => matchesPattern(item.artifactId, pattern))).map((item) => ({ artifactId: item.artifactId, revision: item.revision, digest: item.digest }));
  const evidence: { id: string; inputDigest: string }[] = [];
- if (artifacts.length === 0) {
+ const hasPlacedChecks = includePlacedChecks && Object.values(STUDIO_INSTRUMENTS).some((entry) => Object.values(entry.stages ?? {}).some((stages) => stages.includes(stage.id)));
+ if (artifacts.length === 0 || hasPlacedChecks) {
   const view = await loaded.productionView();
   const nodes = studioEvidenceNodes(view.state, scope?.medium);
   const items = await Promise.allSettled([...(view.run?.evidence ?? []), ...view.human.evidence].map(async (item) => {
@@ -330,9 +332,10 @@ export async function stageBindingFrom(db: StateDatabase, address: StudioAddress
    if (unit === undefined || live === undefined || !(item.authority === "human" ? HUMAN_CURRENCY_KEYS.every((key) => item.binding[key] === live[key]) : sameBinding(item.binding, live))) return selectedEvidence;
    const possible = nodes.filter((node) => node.gate === item.gate && node.authority === item.authority && node.unitKind === unit.unit.kind && matchesUnit(item.unitId, node.unit));
    const selectors = stage.evidence.selectors.filter((selector) => selector.gate === item.gate && selector.authority === item.authority);
-   if (!possible.some((node) => stationOf(node) === stage.id) && selectors.length === 0) return selectedEvidence;
+   if (artifacts.length > 0 && (item.authority !== "instrument" || !possible.some((node) => studioInstrumentOnStage(stage, node, stationOf)))) return selectedEvidence;
+   if (!possible.some((node) => stationOf(node.station) === stage.id || (includePlacedChecks && node.authority === "instrument" && studioInstrumentOnStage(stage, node, stationOf))) && selectors.length === 0) return selectedEvidence;
    if (item.authority === "human") {
-    if (possible.some((node) => stationOf(node) === stage.id)) selectedEvidence.push({ id: item.evidenceId, inputDigest: item.binding.inputDigest });
+    if (possible.some((node) => stationOf(node.station) === stage.id)) selectedEvidence.push({ id: item.evidenceId, inputDigest: item.binding.inputDigest });
     return selectedEvidence;
    }
    const actionId = hostedActionId(address.productionId, `gate/${item.unitId}/${item.gate}/${item.authority}`, studioDigest(item.binding));
@@ -353,8 +356,13 @@ export async function stageBindingFrom(db: StateDatabase, address: StudioAddress
     const instrument = check["instrument"];
     const owners = possible.filter((node) => node.instrument === instrument);
     if (owners.length > 0) claimed = true;
-    const selected = owners.some((node) => stationOf(node) === stage.id) || (owners.length === 0 && selectors.some((selector) => selector.authority === "instrument" && (selector.instrument === undefined || selector.instrument === instrument)));
-    if (selected) selectedEvidence.push({ id: `${item.evidenceId}/${instrument}/${check["check"]}/${studioDigest({ check, result: outcome["result"], available: outcome["instrumentAvailable"] ?? null })}`, inputDigest: item.binding.inputDigest });
+    const selected = includePlacedChecks ? studioCheckOnStage(stage, possible, item.gate, instrument, check["check"], stationOf)
+     : owners.some((node) => stationOf(node.station) === stage.id) || (owners.length === 0 && selectors.some((selector) => selector.authority === "instrument" && (selector.instrument === undefined || selector.instrument === instrument)));
+    if (selected) {
+     const placed = STUDIO_INSTRUMENTS[instrument]?.stages?.[check["check"]]?.some((id) => stationOf(id) === stage.id) === true;
+     const fact = placed ? { check } : { check, result: outcome["result"], available: outcome["instrumentAvailable"] ?? null };
+     selectedEvidence.push({ id: `${item.evidenceId}/${instrument}/${check["check"]}/${studioDigest(fact)}`, inputDigest: item.binding.inputDigest });
+    }
    }
    if (item.authority === "agent" && !claimed && selectors.some((selector) => selector.authority === "agent")) {
     const actor = principalSchema.safeParse(outcome["actor"]);

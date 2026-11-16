@@ -1,5 +1,6 @@
-import type { StudioAgentsView, StudioKeysView, StudioLimitsView, StudioNewView, StudioProposalView } from "../../../packages/pipeline/src/hosted/studio/views.ts";
-import type { StudioHomeView, StudioNoteAnchor, StudioProductionFrameView, StudioStageView } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
+import type { StudioAgentsView, StudioKeysView, StudioLimitsView, StudioNewView, StudioProposalPageView } from "../../../packages/pipeline/src/hosted/studio/views.ts";
+import type { StudioChangeQuoteResult, StudioChangeRequestView, StudioChangeSendResult } from "../../../packages/pipeline/src/hosted/studio/change-quote.ts";
+import type { StageId, StudioHomeView, StudioNoteAnchor, StudioProductionFrameView, StudioStageView } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
 
 /** The stage views, as the server's types (type-only: no server code reaches the client). */
 export type {
@@ -7,6 +8,9 @@ export type {
   StudioPlayerSource, StudioProductionFrameView, StudioSpendView, StudioStageCall, StudioStageChange, StudioStageCost, StudioStageFile,
   StudioStageMade, StudioStageMeasurement, StudioStageNote, StudioStageRead, StudioStageStatus, StudioStageVersion, StudioStageView,
 } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
+
+/** The change request answers, as the server's types: a quote or a hold, the quote screen's view, and what Send answers. */
+export type { StudioChangeQuoteResult, StudioChangeRequestView, StudioChangeSendResult } from "../../../packages/pipeline/src/hosted/studio/change-quote.ts";
 
 /** The session the server reports to the page. `csrfToken` is the value of the x-csrf-token header on every write (L69). */
 export interface SessionView {
@@ -45,9 +49,6 @@ export interface LimitsForm {
   readonly pagesBudgetMicros: number;
   readonly changeInterpretationCapMicroUsd: number;
 }
-
-/** The answer to a change request: a proposal to read, or a hold with its reason and detail (writes no proposal). */
-export type ChangeReply = { readonly kind: "proposal"; readonly proposalId: string } | { readonly kind: "held"; readonly reason: string; readonly detail: string };
 
 /** The consent screen's view of a connection request (the server's ConsentView, routes/oauth.ts). `expiresAt` is epoch milliseconds. */
 export interface ConsentView {
@@ -102,9 +103,11 @@ export const api = {
   limits: () => getJson<StudioLimitsView>(LIMITS_PATH),
   limitsOptions: (csrfToken: string, form: LimitsForm) => postJson<{ challengeId: string; webAuthnChallenge: string }>("/account/limits/options", form, csrfToken),
   limitsSave: (csrfToken: string, challengeId: string, response: unknown) => postJson<unknown>("/account/limits", { challengeId, response }, csrfToken),
-  requestChange: (csrfToken: string, productionId: string, change: { readonly artifactId: string; readonly baseRevision: number; readonly text: string }) =>
-    postJson<ChangeReply>(`/api/studio/productions/${encodeURIComponent(productionId)}/changes`, change, csrfToken),
-  proposal: (productionId: string, proposalId: string) => getJson<StudioProposalView>(proposalPath(productionId, proposalId)),
+  quoteChange: (csrfToken: string, productionId: string, change: { readonly stageId: StageId; readonly artifactId: string; readonly baseRevision: number; readonly text: string }) =>
+    postJson<StudioChangeQuoteResult>(`${productionPath(productionId)}/changes`, change, csrfToken),
+  changeRequest: (productionId: string, requestId: string) => getJson<StudioChangeRequestView>(changeRequestPath(productionId, requestId)),
+  sendChange: (csrfToken: string, productionId: string, requestId: string) => postJson<StudioChangeSendResult>(`${changeRequestPath(productionId, requestId)}/send`, {}, csrfToken),
+  proposal: (productionId: string, proposalId: string) => getJson<StudioProposalPageView>(proposalPath(productionId, proposalId)),
   acceptProposal: (csrfToken: string, productionId: string, proposalId: string, readingId: string | undefined) =>
     postJson<unknown>(`${proposalPath(productionId, proposalId)}/accept`, readingId === undefined ? {} : { readingId }, csrfToken),
   rejectProposal: (csrfToken: string, productionId: string, proposalId: string, reason: string | undefined) =>
@@ -153,6 +156,10 @@ function stagePath(productionId: string, stageId: string): string {
 
 function proposalPath(productionId: string, proposalId: string): string {
   return `${productionPath(productionId)}/proposals/${encodeURIComponent(proposalId)}`;
+}
+
+function changeRequestPath(productionId: string, requestId: string): string {
+  return `${productionPath(productionId)}/requests/${encodeURIComponent(requestId)}`;
 }
 
 function consentPath(requestId: string): string {

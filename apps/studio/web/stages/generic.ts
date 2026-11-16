@@ -13,8 +13,8 @@ export interface StudioStageModuleContext {
 /** One stage's client module. A lane replaces the generic entry of a stage it owns with its own (section 10.1). */
 export interface StudioClientStageModule {
   /**
-   * The content of What was made, as the one element that carries `data-artifact`, or null when nothing was made. A stage
-   * with a change scope puts its Change form (with `data-change-control`) after the content, in the same element list.
+   * The content of What was made, as the one element that carries `data-artifact`, or null when nothing was made. The stage
+   * page draws the stage's Change form beside it (`stage/change.ts`).
    */
   readonly made: (ctx: StudioStageModuleContext) => readonly HTMLElement[] | null;
 }
