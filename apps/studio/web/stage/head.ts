@@ -60,6 +60,11 @@ function lit(link: { readonly path: string }, text: string): HTMLElement {
   return h("a", { class: "button lit", href: link.path, "data-primary": true }, text);
 }
 
+/** The server's link to the owner's invite page (`Invite a screener`, `Invite an approver`), as it sent it. */
+function inviteLink(invite: StudioLineLink): HTMLElement {
+  return h("a", { class: "button", href: invite.path, "data-action": "invite" }, invite.text);
+}
+
 function callRegion(view: StudioStageView, actions: StageScreenActions, hooks: CallHooks): HTMLElement {
   const call = view.call;
   const then = (prefix: string, text: string | null): HTMLElement | null => (text === null ? null : h("p", { class: "call-then" }, `${prefix}${text}`));
@@ -77,14 +82,16 @@ function callRegion(view: StudioStageView, actions: StageScreenActions, hooks: C
       return h("div", { class: "stage-call" }, h("p", { class: "call-question" }, linkedLine(call.line, call.links)), then("You were asked: ", call.question), toolbar(next));
     }
     case "running":
-    case "waiting":
+    case "waiting": {
+      const invite = call.kind === "waiting" && call.invite !== null ? inviteLink(call.invite) : null;
       return h(
         "div",
         { class: "stage-call" },
         h("p", { class: "call-question" }, linkedLine(call.line, call.links)),
         then("When it is ready, you will be asked: ", call.question),
-        call.target === null ? null : toolbar(lit({ path: stagePath(view.productionId, call.target.id) }, `Go to ${call.target.label}`)),
+        call.target === null && invite === null ? null : toolbar(call.target === null ? null : lit({ path: stagePath(view.productionId, call.target.id) }, `Go to ${call.target.label}`), invite),
       );
+    }
   }
 }
 
@@ -140,6 +147,8 @@ function decideRegion(view: StudioStageView, call: DecideCall, actions: StageScr
     call.question === null ? null : h("p", { class: "call-question" }, call.question),
     h("div", { class: "toolbar" }, accept, addPasskey, sendBack),
     call.accept.why === null ? null : h("p", { class: "call-then" }, linkedLine(call.accept.why, call.accept.whyLinks)),
+    // The person who makes this call may not be on the production yet: the server says whom to invite.
+    call.invite === null ? null : h("div", { class: "toolbar" }, inviteLink(call.invite)),
     alert,
   );
 }

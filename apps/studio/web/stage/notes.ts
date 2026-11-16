@@ -19,7 +19,7 @@ export interface ComposerState {
 }
 
 
-function noteStamp(note: StudioStageNote): HTMLElement {
+export function noteStamp(note: StudioStageNote): HTMLElement {
   const [status, word] =
     note.state === "open" ? ["waiting_human", "Open"]
       : note.state === "sent" ? ["pending", "Sent"]

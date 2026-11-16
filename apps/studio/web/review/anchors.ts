@@ -27,12 +27,6 @@ export function stillChoice(label: string): string {
 export function partOfTheStill(label: string): string {
   return `Part of the still for ${label}`;
 }
-export function stillPointsAt(current: number): string {
-  return `Version ${current} still shows what this points at.`;
-}
-export function pointsAtChanged(current: number): string {
-  return `What this points at changed in version ${current}.`;
-}
 
 type RegionAnchor = Extract<StudioNoteAnchor, { readonly kind: "region" }>;
 type LineAnchor = Extract<StudioNoteAnchor, { readonly kind: "line" }>;
@@ -161,9 +155,8 @@ export function pinChoices(page: ParentNode, pending: PendingRegion | null): { r
  * Whether what a note points at still holds, shown only when the stage's current version is not the one the note was
  * made on (7.3). Null when the server says nothing about it.
  */
-export function bindingLine(view: StudioStageView, note: StudioStageNote): HTMLElement | null {
-  if (note.pointsAt === null || view.version === null || view.version === note.madeOn) return null;
-  return h("p", { class: "note-binding" }, note.pointsAt === "same" ? stillPointsAt(view.version) : pointsAtChanged(view.version));
+export function bindingLine(_view: StudioStageView, note: StudioStageNote): HTMLElement | null {
+  return note.pointsAtLine === null ? null : h("p", { class: "note-binding" }, note.pointsAtLine);
 }
 
 /** Keeps what was typed in the composer while the stage is read again after it changed. */

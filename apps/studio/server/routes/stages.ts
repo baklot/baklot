@@ -140,7 +140,6 @@ function noteBodyOf(body: Record<string, unknown>): { viewDigest: string; body: 
   if (anchor === undefined) return { viewDigest, body: text };
   const parsed = anchorSchema.safeParse(anchor);
   if (!parsed.success) throw new HttpError(400, "invalid_body");
-  if (parsed.data.kind === "timeline" || (parsed.data.kind === "region" && parsed.data.artifact !== undefined)) throw new HttpError(400, "invalid_body");
   return { viewDigest, body: text, anchor: parsed.data };
 }
 
@@ -188,13 +187,16 @@ export function stageRoutes(rt: StudioRuntime): StudioRouteModule {
       method: "POST", path: "/api/studio/productions/:id/stages/:stageId/notes",
       handle: async (ctx) => {
         const stageId = stageOf(ctx);
-        const session = await requireSignedInWrite(ctx);
+        const session = await requireSignedInWrite(ctx, { members: true });
         await guarded(async () => {
-          const address = await addressOf(rt, ctx, session.accountId);
+          const access = await accessOf(rt, ctx, session);
           const body = objectBody(ctx, ["viewDigest", "body", "anchor", "tz"]);
           const input = noteBodyOf(body);
-          const options = await optionsOf(rt, session.accountId, timeZoneOf(body["tz"]));
-          ctx.json(200, await studioPinStageNote(rt, address, { person: personOf(session.accountId), stageId, ...input }, options));
+          const options = await optionsOf(rt, access.address.accountId, timeZoneOf(body["tz"]), session.accountId);
+          ctx.json(200, await studioPinStageNote(rt, access.address, {
+            person: access.person, access, stageId, ...input,
+            ownerAgentGrants: (accountId) => listAgentGrants({ db: rt.db }, accountId)
+          }, options));
         });
       },
     },
@@ -235,8 +237,10 @@ export function stageRoutes(rt: StudioRuntime): StudioRouteModule {
           const access = await accessOf(rt, ctx, session);
           const address = access.address;
           const body = objectBody(ctx, ["viewDigest", "call", "tz"]);
-          const input = { person: access.person, stageId, viewDigest: viewDigestOf(body), call: callOf(body), access,
-            ownerAgentGrants: (accountId: string) => listAgentGrants({ db: rt.db }, accountId) };
+          const input = {
+            person: access.person, stageId, viewDigest: viewDigestOf(body), call: callOf(body), access,
+            ownerAgentGrants: (accountId: string) => listAgentGrants({ db: rt.db }, accountId)
+          };
           const options = await optionsOf(rt, address.accountId, timeZoneOf(body["tz"]), session.accountId);
           if (access.viewer.kind === "owner" && STUDIO_STAGE_MODULES[stageId].callReadiness !== undefined) {
             const view = await readStudioStageCallView(rt, address, input.person, stageId, options);

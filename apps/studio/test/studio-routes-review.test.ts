@@ -40,11 +40,13 @@ const options: StudioStageViewOptions = { reads: { release: STUDIO_GATE_RELEASE,
 async function request(port: number, method: "GET" | "POST", path: string, session?: SignedIn, body?: unknown,
   headers: Record<string, string> = {}): Promise<LoopbackResponse> {
   const bytes = body === undefined ? undefined : Buffer.from(JSON.stringify(body));
-  return loopbackRequest(port, { method, path, headers: {
-    ...(session === undefined ? {} : { cookie: session.cookie, "x-csrf-token": session.csrf }),
-    ...(method === "POST" ? { origin: "http://localhost:4317" } : {}),
-    ...(bytes === undefined ? {} : { "content-type": "application/json", "content-length": String(bytes.length) }), ...headers,
-  }, body: bytes });
+  return loopbackRequest(port, {
+    method, path, headers: {
+      ...(session === undefined ? {} : { cookie: session.cookie, "x-csrf-token": session.csrf }),
+      ...(method === "POST" ? { origin: "http://localhost:4317" } : {}),
+      ...(bytes === undefined ? {} : { "content-type": "application/json", "content-length": String(bytes.length) }), ...headers,
+    }, body: bytes
+  });
 }
 
 function expectError(result: LoopbackResponse, status: number, error: string): void {
@@ -67,25 +69,35 @@ async function world() {
     if (typeof version !== "number") throw new Error("policy version is missing");
     const policy = await db.get<StudioPolicySnapshot>(studioPolicyPath(OWNER, productionId, version));
     if (policy === null) throw new Error("policy is missing");
-    const plan = planStudioInvitation({ address, owner: PERSON, ownerEmail: EMAIL(OWNER), email: EMAIL(accountId), role,
-      accountId, policy, invitationId: `inv_${accountId}`, invitations: [], createdAt: new Date(NOW).toISOString() });
+    const plan = planStudioInvitation({
+      address, owner: PERSON, ownerEmail: EMAIL(OWNER), email: EMAIL(accountId), role,
+      accountId, policy, invitationId: `inv_${accountId}`, invitations: [], createdAt: new Date(NOW).toISOString()
+    });
     await db.transaction(async (tx) => {
       tx.set(studioPolicyPath(OWNER, productionId, version), { ...policy, memberships: plan.memberships });
       tx.create(studioInvitationPath(address, plan.invitation.id), plan.invitation);
-      tx.create(studioMemberIndexPath(accountId), { format: "studio-member-v1", productions: [{ ownerAccountId: OWNER,
-        productionId, invitationId: plan.invitation.id, role }] });
+      tx.create(studioMemberIndexPath(accountId), {
+        format: "studio-member-v1", productions: [{
+          ownerAccountId: OWNER,
+          productionId, invitationId: plan.invitation.id, role
+        }]
+      });
     });
     return { session, invitation: plan.invitation, access: await studioAccessOf(db, { accountId, email: EMAIL(accountId) }, productionId) };
   }
   async function addNote(stageId: StageId, id: string, author = OWNER, body = "Review this.") {
     const head = await readStageNotesHead(db, address, stageId);
-    const note: StageNote = { schemaVersion: 1, id, productionId, stageId,
+    const note: StageNote = {
+      schemaVersion: 1, id, productionId, stageId,
       madeOn: { version: 1, bindingDigest: studioDigest({ artifacts: [], evidence: [] }) }, anchor: null,
-      author: { kind: "person", accountId: author }, body, createdAt: new Date(NOW).toISOString() };
+      author: { kind: "person", accountId: author }, body, createdAt: new Date(NOW).toISOString()
+    };
     await db.transaction(async (tx) => {
       tx.create(studioStageNotePath(address, stageId, id), note);
-      tx.set(studioStageNotesHeadPath(address, stageId), { format: STUDIO_STAGE_NOTE_HEAD_FORMAT, productionId, stageId,
-        notes: [...(head?.notes ?? []), { id, answer: false, withdrawal: false }] });
+      tx.set(studioStageNotesHeadPath(address, stageId), {
+        format: STUDIO_STAGE_NOTE_HEAD_FORMAT, productionId, stageId,
+        notes: [...(head?.notes ?? []), { id, answer: false, withdrawal: false }]
+      });
     });
   }
   return { db, deps, rt, owner, productionId, address, member, addNote };
@@ -104,7 +116,7 @@ describe("review routes", () => {
         expectError(await request(port, "GET", path, w.owner, undefined, { authorization: "Bearer fake" }), 401, "bearer_refused");
       }
       for (const [path, body] of [[`${base}/notes/note_missing/answer`, { viewDigest: "sha256:test", body: "Answer" }],
-        [`${base}/review-media`, { viewDigest: "sha256:test" }]] as const) {
+      [`${base}/review-media`, { viewDigest: "sha256:test" }]] as const) {
         expectError(await request(port, "POST", path, undefined, body), 401, "unauthenticated");
         expectError(await request(port, "POST", path, w.owner, body, { authorization: "Bearer fake" }), 401, "bearer_refused");
         expectError(await request(port, "POST", path, w.owner, body, { origin: "https://elsewhere.example" }), 403, "origin_refused");
@@ -116,11 +128,11 @@ describe("review routes", () => {
   test("an open pinned note holds a call until an answer, and every answer refusal is distinct", async () => {
     const w = await world();
     await withServer(w.deps, [studioReviewRoutes(w.rt)], async (port) => {
-      const base = baseOf(w.productionId);
+      const base = baseOf(w.productionId, "pages");
       const stage = async () => JSON.parse((await request(port, "GET", base, w.owner)).body) as { viewDigest: string; notes: readonly { id: string; state: string }[] };
       const initial = await stage();
       const created = await request(port, "POST", `${base}/notes`, w.owner,
-        { viewDigest: initial.viewDigest, body: "Change the timing.", anchor: { kind: "time", ms: 1000 } });
+        { viewDigest: initial.viewDigest, body: "Change the timing.", anchor: { kind: "line", artifactId: "script", revision: 1, path: "/lines/0/text", range: { from: 0, to: 6 } } });
       expect(created.status).toBe(200);
       const { noteId } = JSON.parse(created.body) as { noteId: string };
       const current = await stage();
@@ -129,7 +141,7 @@ describe("review routes", () => {
       for (const body of ["", "x".repeat(2001), 3]) expectError(await request(port, "POST", `${base}/notes/${noteId}/answer`, w.owner,
         { viewDigest: current.viewDigest, body }), 400, "invalid_body");
       expectError(await request(port, "POST", `${base}/notes/note_missing/answer`, w.owner, { viewDigest: current.viewDigest, body: "Done." }), 404, "not_found");
-      expectError(await request(port, "POST", `${baseOf(w.productionId, "pages")}/notes/${noteId}/answer`, w.owner,
+      expectError(await request(port, "POST", `${baseOf(w.productionId, "brief")}/notes/${noteId}/answer`, w.owner,
         { viewDigest: current.viewDigest, body: "Done." }), 409, "view_changed");
       const answer = await request(port, "POST", `${base}/notes/${noteId}/answer`, w.owner, { viewDigest: current.viewDigest, body: "The timing is fixed." });
       expect(answer.status).toBe(200);
@@ -143,7 +155,7 @@ describe("review routes", () => {
       expect(notes.status).toBe(200);
       const items = (JSON.parse(notes.body) as { items: { kind: string; text?: string; note?: { id: string } }[] }).items;
       expect(items.find((item) => item.note?.id === noteId)?.kind).toBe("note");
-      expect(items.find((item) => item.kind === "call")?.text).toBe("Brief: accepted, 16 November");
+      expect(items.find((item) => item.kind === "call")?.text).toBe("Script: accepted, 16 November");
       const history = await request(port, "GET", `/api/studio/productions/${w.productionId}/history?tz=UTC`, w.owner);
       expect(history.status).toBe(200);
       expect((JSON.parse(history.body) as { groups: { stage: { id: string }; versions: { version: number; date: string }[] }[] }).groups.find((item) => item.stage.id === "brief")?.versions[0]).toMatchObject({ version: 1, date: "16 November" });
@@ -215,8 +227,10 @@ describe("review routes", () => {
       for (const [accountId, clientId] of [[OWNER, "owner-client"], [APPROVER, "member-client"], [DELEGATE, "delegate-client"]] as const) {
         const grantId = `grant-${clientId}`;
         tx.create(`studioAccountAgentGrants/${accountId}`, { format: "studio-agent-grant-index-v1", grantIds: [grantId] });
-        tx.create(`studioAgentGrants/${grantId}`, { format: "studio-agent-grant-v1", grantId, clientId, clientName: clientId,
-          accountId, scope: "studio:work", createdAt: NOW, revokedAt: null });
+        tx.create(`studioAgentGrants/${grantId}`, {
+          format: "studio-agent-grant-v1", grantId, clientId, clientName: clientId,
+          accountId, scope: "studio:work", createdAt: NOW, revokedAt: null
+        });
       }
     });
     const modules = STUDIO_STAGE_MODULES as { "shot-review": (typeof STUDIO_STAGE_MODULES)["shot-review"] };
@@ -224,15 +238,20 @@ describe("review routes", () => {
     const decision = STUDIO_STAGE_MODULES.storyboard.decision;
     if (decision === undefined) throw new Error("missing decision fixture");
     const seen: string[][] = [];
-    modules["shot-review"] = { ...previous, decision: { ...decision, id: "escalation",
-      async view(_rt, _address, _person, reads) {
-        const clients = reads.agentGrants.map((grant) => grant.clientId);
-        seen.push(clients);
-        const ownerConnected = clients.includes("owner-client");
-        return { ready: true, why: null, viewDigest: studioDigest({ ownerConnected }),
-          current: ownerConnected ? { outcome: "accepted", by: "Owner", at: new Date(NOW).toISOString() } : null };
-      },
-    } };
+    modules["shot-review"] = {
+      ...previous, decision: {
+        ...decision, id: "escalation",
+        async view(_rt, _address, _person, reads) {
+          const clients = reads.agentGrants.map((grant) => grant.clientId);
+          seen.push(clients);
+          const ownerConnected = clients.includes("owner-client");
+          return {
+            ready: true, why: null, viewDigest: studioDigest({ ownerConnected }),
+            current: ownerConnected ? { outcome: "accepted", by: "Owner", at: new Date(NOW).toISOString() } : null
+          };
+        },
+      }
+    };
     try {
       const wrongOwner = await readScopedStudioStageView(w.rt, approver.access, "shot-review", options,
         () => listAgentGrants({ db: w.db }, APPROVER));
@@ -333,10 +352,12 @@ describe("review routes", () => {
       });
       const starts: string[] = [];
       const media = {
-        store: createStudioMediaStore({ db: w.db, bucket: "route-fixture", driver: new MemoryGcsStorageDriver(), cacheDir: dir,
-          probe: async () => ({ durationSeconds: 6 }) }),
+        store: createStudioMediaStore({
+          db: w.db, bucket: "route-fixture", driver: new MemoryGcsStorageDriver(), cacheDir: dir,
+          probe: async () => ({ durationSeconds: 6 })
+        }),
         tool: null, jobs: { async start(target: { readonly id: string }) { starts.push(target.id); return true; } },
-        async notify() {},
+        async notify() { },
       };
       const rt = { ...w.rt, media };
       await withServer(w.deps, [studioReviewRoutes(rt)], async (port) => {

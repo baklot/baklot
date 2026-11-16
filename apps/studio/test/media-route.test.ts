@@ -39,8 +39,10 @@ const BUCKET = "media-route-fixture";
 type Response = { readonly status: number; readonly headers: IncomingHttpHeaders; readonly body: Buffer };
 function request(port: number, path: string, session?: SignedIn, headers: Record<string, string> = {}): Promise<Response> {
   const { promise, resolve, reject } = Promise.withResolvers<Response>();
-  const req = httpRequest({ host: "127.0.0.1", port, method: "GET", path, agent: false,
-    headers: { ...(session === undefined ? {} : { cookie: session.cookie }), ...headers } }, (res) => {
+  const req = httpRequest({
+    host: "127.0.0.1", port, method: "GET", path, agent: false,
+    headers: { ...(session === undefined ? {} : { cookie: session.cookie }), ...headers }
+  }, (res) => {
     const chunks: Buffer[] = [];
     res.on("data", (chunk: Buffer) => chunks.push(chunk));
     res.on("error", reject);
@@ -146,7 +148,7 @@ async function makeWorld(): Promise<MediaWorld> {
       return result;
     },
   };
-  const rt = { ...baseRuntime, media: { store, tool: null, jobs: { async start() { return true; } }, async notify() {} } };
+  const rt = { ...baseRuntime, media: { store, tool: null, jobs: { async start() { return true; } }, async notify() { } } };
   const ownerOf = (operation: string) => ({ ...address, unitId: "fixture", operation });
   const shown = new Map<string, StudioStageMade>();
   let probeHidden = false;
@@ -154,16 +156,21 @@ async function makeWorld(): Promise<MediaWorld> {
   const originals = stages.map((stage) => [stage, Object.getOwnPropertyDescriptor(STUDIO_STAGE_MODULES, stage)!] as const);
   for (const stage of stages) {
     const original = STUDIO_STAGE_MODULES[stage];
-    Object.defineProperty(STUDIO_STAGE_MODULES, stage, { configurable: true, enumerable: true, writable: true,
-      value: { ...original, async made(ctx: { address: { productionId: string } }) {
-        if (stage === "brief" && probeHidden) await store.stat(address, `sha256:${"0".repeat(64)}`);
-        return shown.get(`${ctx.address.productionId}:${stage}`) ?? { kind: "nothing", text: "Nothing here yet." };
-      } },
+    Object.defineProperty(STUDIO_STAGE_MODULES, stage, {
+      configurable: true, enumerable: true, writable: true,
+      value: {
+        ...original, async made(ctx: { address: { productionId: string } }) {
+          if (stage === "brief" && probeHidden) await store.stat(address, `sha256:${"0".repeat(64)}`);
+          return shown.get(`${ctx.address.productionId}:${stage}`) ?? { kind: "nothing", text: "Nothing here yet." };
+        }
+      },
     });
   }
   function show(stage: typeof stages[number], refs: readonly StudioMediaRef[]): void {
-    shown.set(`${productionId}:${stage}`, { kind: "document", madeBy: MADE_BY, blocks: refs.map((media, index) =>
-      ({ type: "sketch" as const, shotId: `shot_${index}`, media, caption: "Still" })) });
+    shown.set(`${productionId}:${stage}`, {
+      kind: "document", madeBy: MADE_BY, blocks: refs.map((media, index) =>
+        ({ type: "sketch" as const, shotId: `shot_${index}`, media, caption: "Still" }))
+    });
   }
   function showMade(stage: typeof stages[number], made: StudioStageMade): void {
     shown.set(`${productionId}:${stage}`, made);
@@ -182,18 +189,25 @@ async function makeWorld(): Promise<MediaWorld> {
     if (typeof version !== "number") throw new Error("policy missing");
     const policy = await db.get<StudioPolicySnapshot>(studioPolicyPath(OWNER, productionId, version));
     if (policy === null) throw new Error("policy missing");
-    const plan = planStudioInvitation({ address, owner: PERSON, ownerEmail: `${OWNER}@example.test`, email: `${SCREENER}@example.test`,
-      role: "screener", accountId: SCREENER, policy, invitationId: `inv_${SCREENER}`, invitations: [], createdAt: new Date(NOW).toISOString() });
+    const plan = planStudioInvitation({
+      address, owner: PERSON, ownerEmail: `${OWNER}@example.test`, email: `${SCREENER}@example.test`,
+      role: "screener", accountId: SCREENER, policy, invitationId: `inv_${SCREENER}`, invitations: [], createdAt: new Date(NOW).toISOString()
+    });
     await db.transaction(async (tx) => {
       tx.set(studioPolicyPath(OWNER, productionId, version), { ...policy, memberships: plan.memberships });
       tx.create(studioInvitationPath(address, plan.invitation.id), plan.invitation);
-      tx.create(studioMemberIndexPath(SCREENER), { format: "studio-member-v1", productions: [{ ownerAccountId: OWNER,
-        productionId, invitationId: plan.invitation.id, role: "screener" }] });
+      tx.create(studioMemberIndexPath(SCREENER), {
+        format: "studio-member-v1", productions: [{
+          ownerAccountId: OWNER,
+          productionId, invitationId: plan.invitation.id, role: "screener"
+        }]
+      });
     });
     const access = await studioAccessOf(db, { accountId: SCREENER, email: `${SCREENER}@example.test` }, productionId);
     return { session, access, invitation: plan.invitation };
   }
-  return { db, deps, rt, address, owner, productionId, driver, store, ownerOf, show, showMade, ref, path, screener,
+  return {
+    db, deps, rt, address, owner, productionId, driver, store, ownerOf, show, showMade, ref, path, screener,
     reads: () => storeReads, setHiddenProbe: (value: boolean) => { probeHidden = value; },
     afterRead: (action: () => Promise<void>) => { afterRead = action; },
     async close() { for (const [stage, descriptor] of originals) Object.defineProperty(STUDIO_STAGE_MODULES, stage, descriptor); await rm(dir, { recursive: true, force: true }); },
@@ -333,9 +347,11 @@ describe("studio media route", () => {
       const member = await w.screener();
       const media = await w.store.put(w.ownerOf("unshown-review"), Buffer.from("owner only timeline"), "application/json");
       const timeline = w.ref("screening", media.digest, "timeline");
-      const player = { stageId: "screening" as const, title: "Review", focus: "review" as const, emphasize: [],
+      const player = {
+        stageId: "screening" as const, title: "Review", focus: "review" as const, emphasize: [],
         shotDetails: false, range: null, current: 1, timelines: [{ version: 1, label: "One", otio: timeline, media: {} }],
-        pins: [], state: "missing" as const, line: "", records: [] };
+        pins: [], state: "missing" as const, line: "", records: []
+      };
       w.showMade("screening", { kind: "player", madeBy: MADE_BY, player, blocks: [] });
       const scoped = await readScopedStudioStageView(w.rt, member.access, "screening", OPTIONS, ownerAgentGrants);
       expect(scoped.made.kind).toBe("nothing");
@@ -359,34 +375,42 @@ describe("studio media route", () => {
       const ended = Promise.withResolvers<void>();
       const events: string[] = [];
       const route = studioMediaRoutes(w.rt)[0]!;
-      const listener = createStudioRequestListener(w.deps, [[{ ...route, async handle(ctx) {
-        ctx.signal?.addEventListener("abort", () => events.push("signal"));
-        try { await route.handle(ctx); } finally { ended.resolve(); }
-      } }]]);
+      const listener = createStudioRequestListener(w.deps, [[{
+        ...route, async handle(ctx) {
+          ctx.signal?.addEventListener("abort", () => events.push("signal"));
+          try { await route.handle(ctx); } finally { ended.resolve(); }
+        }
+      }]]);
       const responses: ServerResponse[] = [];
       const writes: string[] = [];
       const server = createServer((req, res) => {
         responses.push(res);
-        res.writeHead = new Proxy(res.writeHead, { apply(target, receiver, args) {
-          writes.push("writeHead");
-          return Reflect.apply(target, receiver, args);
-        } });
-        res.end = new Proxy(res.end, { apply(target, receiver, args) {
-          writes.push("end");
-          return Reflect.apply(target, receiver, args);
-        } });
+        res.writeHead = new Proxy(res.writeHead, {
+          apply(target, receiver, args) {
+            writes.push("writeHead");
+            return Reflect.apply(target, receiver, args);
+          }
+        });
+        res.end = new Proxy(res.end, {
+          apply(target, receiver, args) {
+            writes.push("end");
+            return Reflect.apply(target, receiver, args);
+          }
+        });
         req.on("aborted", () => events.push("request aborted"));
         req.on("close", () => events.push("request close"));
         req.socket.on("close", () => events.push("socket close"));
         res.on("close", () => events.push("response close"));
         listener(req, res);
       });
-      const logged = spyOn(console, "log").mockImplementation(() => {});
+      const logged = spyOn(console, "log").mockImplementation(() => { });
       const port = await listenLoopback(server);
       try {
-        const outgoing = httpRequest({ host: "127.0.0.1", port, path: w.path("brief", media.digest),
-          method: "GET", headers: { cookie: w.owner.cookie, range: "bytes=0-1" }, agent: false });
-        outgoing.on("error", () => {});
+        const outgoing = httpRequest({
+          host: "127.0.0.1", port, path: w.path("brief", media.digest),
+          method: "GET", headers: { cookie: w.owner.cookie, range: "bytes=0-1" }, agent: false
+        });
+        outgoing.on("error", () => { });
         outgoing.end();
         await w.driver.entered.promise;
         outgoing.destroy();
@@ -425,19 +449,25 @@ describe("studio media route", () => {
       const media = await w.store.put(w.ownerOf("stat-disconnect"), Buffer.from("metadata"), "image/png");
       w.show("brief", [w.ref("brief", media.digest)]);
       const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>(), ended = Promise.withResolvers<void>();
-      const store: StudioMediaStore = { ...w.store, async stat(...args) {
-        entered.resolve();
-        await release.promise;
-        return w.store.stat(...args);
-      } };
+      const store: StudioMediaStore = {
+        ...w.store, async stat(...args) {
+          entered.resolve();
+          await release.promise;
+          return w.store.stat(...args);
+        }
+      };
       const rt = { ...w.rt, media: { ...w.rt.media, store } };
       const route = studioMediaRoutes(rt)[0]!;
-      await withServer(w.deps, [[{ ...route, async handle(ctx) {
-        try { await route.handle(ctx); } finally { ended.resolve(); }
-      } }]], async (port) => {
-        const outgoing = httpRequest({ host: "127.0.0.1", port, path: w.path("brief", media.digest),
-          method: "GET", headers: { cookie: w.owner.cookie }, agent: false });
-        outgoing.on("error", () => {});
+      await withServer(w.deps, [[{
+        ...route, async handle(ctx) {
+          try { await route.handle(ctx); } finally { ended.resolve(); }
+        }
+      }]], async (port) => {
+        const outgoing = httpRequest({
+          host: "127.0.0.1", port, path: w.path("brief", media.digest),
+          method: "GET", headers: { cookie: w.owner.cookie }, agent: false
+        });
+        outgoing.on("error", () => { });
         outgoing.end();
         await entered.promise;
         outgoing.destroy();
@@ -453,9 +483,9 @@ describe("studio media route", () => {
 
   test("a live route returning without a response retains its 500 and error log", async () => {
     await withWorld(async (w) => {
-      const logged = spyOn(console, "log").mockImplementation(() => {});
+      const logged = spyOn(console, "log").mockImplementation(() => { });
       try {
-        await withServer(w.deps, [[{ method: "GET", path: "/api/no-response", handle() {} }]], async (port) => {
+        await withServer(w.deps, [[{ method: "GET", path: "/api/no-response", handle() { } }]], async (port) => {
           expectError(await request(port, "/api/no-response"), 500, "no_response");
           expect(logged.mock.calls.some((args) => String(args[0]).includes("the route returned without a response"))).toBe(true);
         });
@@ -472,12 +502,16 @@ describe("studio media route", () => {
       w.driver.watchStats = true;
       const ended = Promise.withResolvers<void>();
       const route = studioMediaRoutes(w.rt)[0]!;
-      await withServer(w.deps, [[{ ...route, async handle(ctx) {
-        try { await route.handle(ctx); } finally { if (ctx.headers.cookie === w.owner.cookie) ended.resolve(); }
-      } }]], async (port) => {
-        const first = httpRequest({ host: "127.0.0.1", port, path: w.path("screening", media.digest),
-          method: "GET", headers: { cookie: w.owner.cookie, range: "bytes=0-1" }, agent: false });
-        first.on("error", () => {});
+      await withServer(w.deps, [[{
+        ...route, async handle(ctx) {
+          try { await route.handle(ctx); } finally { if (ctx.headers.cookie === w.owner.cookie) ended.resolve(); }
+        }
+      }]], async (port) => {
+        const first = httpRequest({
+          host: "127.0.0.1", port, path: w.path("screening", media.digest),
+          method: "GET", headers: { cookie: w.owner.cookie, range: "bytes=0-1" }, agent: false
+        });
+        first.on("error", () => { });
         first.end();
         await w.driver.entered.promise;
         const second = request(port, w.path("screening", media.digest), member.session, { range: "bytes=2-3" });
@@ -553,15 +587,19 @@ describe("studio media route", () => {
       { type: "mark", media: null, background: "", caption: "" },
       { type: "board", board }, { type: "rows", rows: [] }, { type: "read", text: "" },
       { type: "heading", text: "" }, { type: "list", items: [] }, { type: "quote", text: "" },
-      { type: "points", items: [] }, { type: "table", head: [], rows: [] }, { type: "page", note: "", scenes: [] },
+      { type: "points", items: [] }, { type: "table", head: [], rows: [] }, { type: "page", artifactId: "script", revision: 1, note: "", scenes: [] },
       { type: "shots", rows: [] }, { type: "beats", beats: [] }, { type: "swatches", items: [] },
       { type: "source", entries: [] }, { type: "archive", rows: [] }, { type: "release", gates: [] },
     ];
     expect([...studioViewMediaDigests({ made: { kind: "document", madeBy: MADE_BY, blocks } })].sort())
       .toEqual([sketch.digest, mark.digest, boardRef.digest].sort());
     expect([...studioViewMediaDigests({ made: { kind: "board", madeBy: MADE_BY, board } })]).toEqual([boardRef.digest]);
-    const player: StudioStageMade = { kind: "player", madeBy: MADE_BY, player: { stageId: "brief", title: "Review", emphasize: [], shotDetails: false, pins: [], state: "ready", line: "", records: [], current: 1, focus: "review", range: null,
-      timelines: [{ version: 1, label: "One", otio: timeline, media: { video } }] }, blocks: [{ type: "sketch", shotId: "one", media: sketch, caption: "" }] };
+    const player: StudioStageMade = {
+      kind: "player", madeBy: MADE_BY, player: {
+        stageId: "brief", title: "Review", emphasize: [], shotDetails: false, pins: [], state: "ready", line: "", records: [], current: 1, focus: "review", range: null,
+        timelines: [{ version: 1, label: "One", otio: timeline, media: { video } }]
+      }, blocks: [{ type: "sketch", shotId: "one", media: sketch, caption: "" }]
+    };
     expect([...studioViewMediaDigests({ made: player })].sort()).toEqual([timeline.digest, video.digest, sketch.digest].sort());
     expect(studioViewMediaDigests({ made: { kind: "nothing", text: "" } }).size).toBe(0);
   });

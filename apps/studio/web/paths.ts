@@ -9,6 +9,9 @@ export const STUDIO_CLIENT_PATHS = [
   "/studio",
   "/studio/new",
   "/studio/:productionId",
+  "/studio/:productionId/notes",
+  "/studio/:productionId/history",
+  "/studio/:productionId/invite",
   "/studio/:productionId/:stageId",
   "/studio/:productionId/pages/proposals/:proposalId",
 ] as const;

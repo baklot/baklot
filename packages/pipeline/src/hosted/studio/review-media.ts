@@ -73,7 +73,6 @@ export interface StudioPlayerMadeInput {
   readonly emphasize?: readonly string[];
   readonly shotDetails?: boolean;
   readonly range?: readonly [number, number] | null;
-  readonly pins?: readonly StudioStageNote[];
 }
 
 export class StudioReviewMediaRefused extends Error {
@@ -242,16 +241,19 @@ export async function requestStudioReviewMedia(rt: StudioReviewRuntime, address:
   return { id, state: result.state, started };
 }
 
+/** Reads a version's media through the caller's transaction or another consistent reader. */
+export async function studioReviewMediaFrom(reader: Pick<StateTransaction, "get">, address: StudioAddress, stageId: StageId, version: number): Promise<StudioReviewMediaRead | null> {
+  const index = await reader.get<{ readonly schemaVersion: number; readonly id: string }>(indexPath(address, stageId, version));
+  if (index === null) return null;
+  if (index.schemaVersion !== 1 || typeof index.id !== "string" || !ID.test(index.id)) throw new StateConflict("invalid review media index");
+  const [rawRecord, rawState] = await Promise.all([reader.get<unknown>(recordPath(address, index.id)), reader.get<unknown>(statePath(address, index.id))]);
+  const record = checkedRecord(rawRecord, address, index.id), state = checkedState(rawState);
+  if (record.stageId !== stageId || record.version !== version) throw new StateConflict("review media index mismatch");
+  return { record, state };
+}
+
 export async function studioReviewMediaFor(db: StateDatabase, address: StudioAddress, stageId: StageId, version: number): Promise<StudioReviewMediaRead | null> {
-  return db.transaction(async (tx) => {
-    const index = await tx.get<{ readonly schemaVersion: number; readonly id: string }>(indexPath(address, stageId, version));
-    if (index === null) return null;
-    if (index.schemaVersion !== 1 || typeof index.id !== "string" || !ID.test(index.id)) throw new StateConflict("invalid review media index");
-    const [rawRecord, rawState] = await Promise.all([tx.get<unknown>(recordPath(address, index.id)), tx.get<unknown>(statePath(address, index.id))]);
-    const record = checkedRecord(rawRecord, address, index.id), state = checkedState(rawState);
-    if (record.stageId !== stageId || record.version !== version) throw new StateConflict("review media index mismatch");
-    return { record, state };
-  });
+  return db.transaction((tx) => studioReviewMediaFrom(tx, address, stageId, version));
 }
 
 type Claim = { readonly runner: string; readonly attempt: number; readonly generation: number };
@@ -442,7 +444,7 @@ export async function studioPlayerMade(rt: StudioReviewRuntime, address: StudioA
   const currentRead = reads[reads.length - 1];
   const state: StudioPlayerSource["state"] = currentRead === null || currentRead === undefined ? "missing" : currentRead.state.state === "finished" ? "ready" : currentRead.state.state === "failed" ? "failed" : "preparing";
   const line = state === "ready" ? "" : state === "failed" && currentRead?.state.failure ? `The review copy could not be made. ${ERROR_LINES[currentRead.state.failure.code]}` : "Preparing this for review.";
-  return { kind: "player", madeBy: input.madeBy, player: { stageId: input.stageId, title: input.title, focus: input.focus, emphasize: input.emphasize ?? [], shotDetails: input.shotDetails ?? false, range: input.range ?? null, current, timelines, pins: (input.pins ?? []).filter((note) => note.anchor?.kind === "timeline"), state, line, records }, blocks: [] };
+  return { kind: "player", madeBy: input.madeBy, player: { stageId: input.stageId, title: input.title, focus: input.focus, emphasize: input.emphasize ?? [], shotDetails: input.shotDetails ?? false, range: input.range ?? null, current, timelines, pins: [], state, line, records }, blocks: [] };
 }
 
 /** Only media actually present in this viewer's stage projection may be served. */

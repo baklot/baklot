@@ -56,7 +56,7 @@ function lineNumber(path: string): string {
   return match === null ? path : String(Number(match[1]) + 1);
 }
 
-function textAt(content: Json, pointer: string): string | null {
+export function textAt(content: Json, pointer: string): string | null {
   if (!pointer.startsWith("/")) return null;
   let value: Json = content;
   for (const segment of pointer.slice(1).split("/")) {

@@ -12,7 +12,7 @@ import type { StudioPerson, StudioRuntime } from "../contract.ts";
 import type { StudioAddress } from "../controller-core.ts";
 import type { StudioStageDecisionHandler } from "../stage-calls.ts";
 import type { StudioMakerAvailability } from "../stage-executor.ts";
-import { studioNothingMade, type StudioLineLink, type StudioMadeBy, type StudioStageMade, type StudioStageMeasurement } from "../stage-view.ts";
+import { studioNothingMade, type StudioBlock, type StudioLineLink, type StudioMadeBy, type StudioStageMade, type StudioStageMeasurement } from "../stage-view.ts";
 import type { StudioReads } from "../views.ts";
 
 export interface StudioStageContext {
@@ -68,21 +68,39 @@ export const genericStage: StudioStageModule = {
   },
   async made(ctx) {
     if (ctx.artifacts.length === 0 || ctx.madeBy === null) return studioNothingMade();
-    if ("media" in ctx.rt && ctx.rt.media && ctx.primary !== null && ctx.primary.revision.artifactId === ctx.definition.artifacts.primary) {
-      const revision = ctx.primary.revision;
-      const owned = await (ctx.rt as StudioReviewRuntime).media.store.stat(ctx.address, revision.digest);
-      if (owned?.mediaType.startsWith("video/") || owned?.mediaType.startsWith("audio/")) {
+    if ("media" in ctx.rt && ctx.rt.media) {
+      const store = (ctx.rt as StudioReviewRuntime).media.store;
+      const owned = await Promise.all(ctx.artifacts.map((artifact) =>
+        artifact.content === null ? store.stat(ctx.address, artifact.revision.digest) : Promise.resolve(null)));
+      const primaryIndex = ctx.primary === null ? -1 : ctx.artifacts.findIndex((artifact) =>
+        artifact.revision.artifactId === ctx.primary!.revision.artifactId && artifact.revision.revision === ctx.primary!.revision.revision
+        && artifact.revision.digest === ctx.primary!.revision.digest);
+      const primaryMedia = primaryIndex < 0 ? null : owned[primaryIndex] ?? null;
+      if (ctx.primary !== null && ctx.primary.revision.artifactId === ctx.definition.artifacts.primary
+        && (primaryMedia?.mediaType.startsWith("video/") || primaryMedia?.mediaType.startsWith("audio/"))) {
+        const revision = ctx.primary.revision;
         return studioPlayerMade(ctx.rt as StudioReviewRuntime, ctx.address, {
           stageId: ctx.definition.id, madeBy: ctx.madeBy, title: ctx.definition.label,
-          focus: owned.mediaType.startsWith("video/") ? "picture" : "sound",
+          focus: primaryMedia.mediaType.startsWith("video/") ? "picture" : "sound",
           versions: revision.revision > 1 ? [revision.revision - 1, revision.revision] : [revision.revision],
         });
       }
-      if (owned?.mediaType.startsWith("image/")) {
+      const sketches: Extract<StudioBlock, { readonly type: "sketch" }>[] = [];
+      const other: string[] = [];
+      for (const [index, { revision }] of ctx.artifacts.entries()) {
+        const label = revision.artifactId === ctx.definition.artifacts.primary ? ctx.definition.label : revision.artifactId;
+        if (!owned[index]?.mediaType.startsWith("image/")) {
+          other.push(`${label}, version ${revision.revision}`);
+          continue;
+        }
+        const shot = /^shot-still\/([A-Za-z0-9][A-Za-z0-9._~-]*)\/[1-9][0-9]*$/.exec(revision.artifactId)?.[1];
         const media = studioMediaRef({ productionId: ctx.address.productionId, stageId: ctx.definition.id,
           artifactId: revision.artifactId, revision: revision.revision, digest: revision.digest, kind: "image" });
-        return { kind: "document", madeBy: ctx.madeBy, blocks: [{ type: "sketch", shotId: revision.artifactId, media, caption: ctx.definition.label }] };
+        sketches.push({ type: "sketch", shotId: shot ?? revision.artifactId, media,
+          caption: revision.artifactId === ctx.definition.artifacts.primary ? label : `${label}, version ${revision.revision}` });
       }
+      if (sketches.length > 0) return { kind: "document", madeBy: ctx.madeBy,
+        blocks: [...(other.length === 0 ? [] : [{ type: "list" as const, items: other }]), ...sketches] };
     }
     return {
       kind: "document",

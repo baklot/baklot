@@ -95,6 +95,9 @@ export function revokeRefusal(error: unknown): string {
 /** The words a note needs before a send back (A2, the mock's sentence). */
 export const NOTE_REQUIRED = "Add a note first: say what should change.";
 
+/** What an invited member reads where a page or an action is the production owner's alone (`not_an_owner`). */
+export const NOT_AN_OWNER = "This is for the production's owner.";
+
 /**
  * What a refused stage call or note says (section 7.5): the front door's refusals, and a decision handler's own refusals
  * passed through (the greenlight's prepare and record). Anything else is the passkey ceremony's own refusal.
@@ -141,7 +144,39 @@ export function stageRefusal(error: unknown): string {
         return "That call was already recorded.";
       case "not_found":
         return "This stage is not in your studio.";
+      case "not_an_owner":
+        return NOT_AN_OWNER;
     }
   }
   return passkeyRefusal(error);
+}
+
+/**
+ * What a refused invitation says (section 12). The codes are the invitation route's (routes/invitations.ts) and the
+ * session's owner-only refusal; `email` is the address as it was entered. Any other answer gets the general line.
+ */
+export function invitationRefusal(error: unknown, email: string): string {
+  if (error instanceof ApiError) {
+    switch (error.code) {
+      case "not_an_owner":
+        return NOT_AN_OWNER;
+      case "already_member":
+        return `${email} is already on this production.`;
+      case "own_address":
+        return "That is your own address.";
+      case "screener_conflict":
+        return "This person approves on this production, so they cannot also screen it.";
+      case "policy_busy":
+        return "The studio is finishing a step on this production. Try again in a moment.";
+      case "too_many_invitations":
+        return "This production has reached its limit of 20 invitations.";
+      case "invalid_email":
+        return "Enter an email address.";
+      case "invalid_role":
+        return "Choose what they do.";
+      case "not_found":
+        return "This production is not in your studio.";
+    }
+  }
+  return UNREACHABLE;
 }

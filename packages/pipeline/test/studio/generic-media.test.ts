@@ -12,6 +12,7 @@ import { createStudioProduction, type StudioRuntime } from "../../src/hosted/stu
 import { createStudioMediaStore } from "../../src/hosted/studio/media-store.ts";
 import { STUDIO_GATE_RELEASE } from "../../src/hosted/studio/release-data.ts";
 import { loadStudioStageRegistry } from "../../src/hosted/studio/stage-registry.ts";
+import { readStudioStageCallView, readStudioStageView } from "../../src/hosted/studio/stage-view.ts";
 import { genericStage, type StudioStageContext } from "../../src/hosted/studio/stages/generic.ts";
 import { STUDIO_STAGE_MODULES } from "../../src/hosted/studio/stages/index.ts";
 
@@ -29,7 +30,7 @@ async function world() {
   const address = { accountId, productionId };
   const store = createStudioMediaStore({ db, bucket: "generic-media", driver: new MemoryGcsStorageDriver(), cacheDir: dir, probe: async () => ({ durationSeconds: 6 }) });
   const rt: StudioRuntime = { ...plain, media: { store, tool: null, jobs: { async start() { return true; } }, async notify() {} } };
-  async function put(artifactId: "animatic" | "source/second", type: "animatic" | "source", mediaType: string, revision: number) {
+  async function put(artifactId: "animatic" | "source/second" | "shot-still/SH001/1" | "shot-still/SH002/1", type: "animatic" | "source" | "shot-still", mediaType: string, revision: number) {
     const media = await store.put({ ...address, unitId: "fixture", operation: `${artifactId}-${revision}` }, Buffer.from(`${artifactId}-${revision}`), mediaType);
     await writeStudioArtifact(db, { ...address, artifactId, type, baseRevision: revision === 1 ? null : revision - 1, content: null, digest: media.digest, author: person, origin: "human_edit", summary: "Made." });
     const artifact = await readStudioArtifact(db, { ...address, artifactId });
@@ -68,6 +69,37 @@ test("generic picture, sound, image and document projections retain their actual
   expect(list.blocks[0]?.type).toBe("list");
 });
 
+test("primary-less stages list non-images and show every owned bound still", async () => {
+  const w = await world();
+  const first = await w.put("shot-still/SH001/1", "shot-still", "image/png", 1);
+  const second = await w.put("shot-still/SH002/1", "shot-still", "image/png", 1);
+  const document = await readStudioArtifact(w.db, { ...w.address, artifactId: "brief" });
+  if (document === null) throw new Error("starter document missing");
+  const sources = loadStudioStageRegistry().byId.sources;
+  const definition = { ...sources, artifacts: { ...sources.artifacts, patterns: [...sources.artifacts.patterns, "brief"] } };
+  const context = { ...w.context(definition, document), primary: null, artifacts: [first, document, second] };
+  const made = await genericStage.made(context);
+  if (made.kind !== "document") throw new Error("missing document");
+  expect(made.blocks).toEqual([
+    { type: "list", items: ["brief, version 1"] },
+    { type: "sketch", shotId: "SH001", caption: "shot-still/SH001/1, version 1",
+      media: { artifactId: first.revision.artifactId, revision: 1, digest: first.revision.digest,
+        kind: "image", url: `/api/studio/productions/${w.address.productionId}/stages/sources/media/${first.revision.digest.slice(7)}` } },
+    { type: "sketch", shotId: "SH002", caption: "shot-still/SH002/1, version 1",
+      media: { artifactId: second.revision.artifactId, revision: 1, digest: second.revision.digest,
+        kind: "image", url: `/api/studio/productions/${w.address.productionId}/stages/sources/media/${second.revision.digest.slice(7)}` } },
+  ]);
+  const noMedia = await genericStage.made({ ...context, rt: w.plain });
+  expect(noMedia).toEqual({ kind: "document", madeBy, blocks: [{ type: "list", items: [
+    "shot-still/SH001/1, version 1", "brief, version 1", "shot-still/SH002/1, version 1",
+  ] }] });
+  const unowned = { ...first, revision: { ...first.revision, artifactId: "source/unowned", digest: `sha256:${"f".repeat(64)}` } };
+  const denied = await genericStage.made({ ...context, artifacts: [first, document, second, unowned] });
+  if (denied.kind !== "document") throw new Error("missing document");
+  expect(denied.blocks[0]).toEqual({ type: "list", items: ["brief, version 1", "source/unowned, version 1"] });
+  expect(denied.blocks.filter((block) => block.type === "sketch")).toHaveLength(2);
+});
+
 test("the shared hook resolves the requested stage's own primary and validates both sources", async () => {
   const w = await world();
   const picture = await w.put("animatic", "animatic", "video/mp4", 1);
@@ -94,3 +126,15 @@ test("the shared hook resolves the requested stage's own primary and validates b
     expect(await specialized(w.rt, w.address, 1)).toBe(1);
   } finally { mutable.sources = old; }
 });
+
+test("all stage and call view digests agree with and without media", async () => {
+  const w = await world();
+  const registry = loadStudioStageRegistry();
+  expect(registry.inPhaseOrder).toHaveLength(44);
+  const options = { reads: { release: STUDIO_GATE_RELEASE, agentGrants: [] }, hasPasskey: true, timeZone: "UTC" };
+  for (const rt of [w.plain, w.rt]) for (const stage of registry.inPhaseOrder) {
+    const page = await readStudioStageView(rt, w.address, person, stage.id, options);
+    const call = await readStudioStageCallView(rt, w.address, person, stage.id, options);
+    expect({ stage: stage.id, digest: call.viewDigest }).toEqual({ stage: stage.id, digest: page.viewDigest });
+  }
+}, 300_000);

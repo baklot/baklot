@@ -229,7 +229,7 @@ describe("stage note anchors", () => {
     await expect(validateStudioAnchor(db, production, view.binding, pin, validation)).resolves.toEqual(pin);
     await expect(validateStudioAnchor(db, production, view.binding, { ...pin, item: "shot/2" }, validation)).rejects.toMatchObject({ code: "invalid_body" });
     await expect(validateStudioAnchor(db, production, view.binding, { ...pin, track: "Picture 2" }, validation)).rejects.toMatchObject({ code: "invalid_body" });
-    const created = await pinStageNote(rt, production, { person, view, clientViewDigest: view.viewDigest, body: "Change this shot.", anchor: pin });
+    const created = await pinStageNote(rt, production, { person, view, clientViewDigest: view.viewDigest, body: "Change this shot.", anchor: pin, targets: validation });
     expect((await readStageNotes(db, production, "brief")).find((entry) => entry.note.id === created.noteId)?.note.anchor).toEqual(pin);
   });
 

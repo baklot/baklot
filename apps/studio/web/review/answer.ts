@@ -15,16 +15,13 @@ export const ANSWER = "Answer";
 export const YOUR_ANSWER = "Your answer";
 export const ANSWER_HINT = "Answering closes the note. If something still needs to change, pin a new note.";
 export const SEND_ANSWER = "Send answer";
-export function notAnsweredIn(version: number): string {
-  return `Not answered in version ${version}`;
-}
 
 /** What was typed in an answer, kept while the stage is read again after it changed. */
 const drafts = new Map<string, string>();
 
 /** `Not answered in version <n>`: a note sent back whose stage now shows a newer version that did not answer it. */
 export function unansweredLine(note: StudioStageNote): HTMLElement | null {
-  return note.unansweredIn === null ? null : h("p", { class: "note-unanswered" }, notAnsweredIn(note.unansweredIn));
+  return note.unansweredLine === null ? null : h("p", { class: "note-unanswered" }, note.unansweredLine);
 }
 
 /** `Answer` for the note's toolbar and the answer form under it, or null when the person may not answer the note. */

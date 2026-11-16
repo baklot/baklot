@@ -1,17 +1,33 @@
+import type { StudioInvitedRole } from "../../../packages/core/src/studio/invitation.ts";
+import type { StudioHistoryView, StudioNotesCallsView } from "../../../packages/pipeline/src/hosted/studio/review-pages.ts";
+import type { StudioMemberFrameView, StudioMemberStageView, StudioScopedHomeView } from "../../../packages/pipeline/src/hosted/studio/scope.ts";
 import type { StudioAgentsView, StudioKeysView, StudioLimitsView, StudioNewView, StudioProposalView } from "../../../packages/pipeline/src/hosted/studio/views.ts";
-import type { StudioHomeView, StudioNoteAnchor, StudioProductionFrameView, StudioStageView } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
+import type { StudioNoteAnchor, StudioProductionFrameView as StudioOwnerFrameView, StudioStageView as StudioOwnerStageView } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
 
 /** The stage views, as the server's types (type-only: no server code reaches the client). */
 export type {
-  StageId, StageLink, StageStamp, StudioBlock, StudioBoard, StudioHomeView, StudioLineLink, StudioMadeBy, StudioMediaRef, StudioNoteAnchor,
-  StudioPlayerSource, StudioProductionFrameView, StudioSpendView, StudioStageCall, StudioStageChange, StudioStageCost, StudioStageFile,
-  StudioStageMade, StudioStageMeasurement, StudioStageNote, StudioStageRead, StudioStageStatus, StudioStageVersion, StudioStageView,
+  StageId, StageLink, StageStamp, StudioBlock, StudioBoard, StudioLineLink, StudioMadeBy, StudioMediaRef, StudioNoteAnchor,
+  StudioPlayerSource, StudioSpendView, StudioStageCall, StudioStageChange, StudioStageCost, StudioStageFile,
+  StudioStageMade, StudioStageMeasurement, StudioStageNote, StudioStageRead, StudioStageStatus, StudioStageVersion,
 } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
+/** The review pages' views and the roles an owner invites, as the server's types. */
+export type { StudioHistoryView, StudioInvitedRole, StudioNotesCallsView };
+
+/**
+ * What the home, frame and stage routes send (scope.ts): the owner's view, or an invited member's view rebuilt by
+ * allowlist, which carries no spend, cost or files (`viewer.kind` is `member`). A home row shared with the person has
+ * no spend either.
+ */
+export type StudioHomeView = StudioScopedHomeView;
+export type StudioProductionFrameView = StudioOwnerFrameView | StudioMemberFrameView;
+export type StudioStageView = StudioOwnerStageView | StudioMemberStageView;
 
 /** The session the server reports to the page. `csrfToken` is the value of the x-csrf-token header on every write (L69). */
 export interface SessionView {
   readonly accountId: string;
   readonly email: string;
+  /** `member` for an invited person whose address is not a studio account: they reach only what is shared with them. */
+  readonly standing: "owner" | "member";
   readonly fresh: boolean;
   readonly csrfToken: string;
 }
@@ -92,6 +108,11 @@ export const api = {
     postJson<{ challengeId: string; webAuthnChallenge: string }>(`${stagePath(productionId, stageId)}/calls/prepare`, { ...input, tz: timeZone() }, sessionToken),
   recordStageDecision: (productionId: string, stageId: string, input: { challengeId: string; response: unknown }) =>
     postJson<{ callId: null; decisionIds: readonly string[] }>(`${stagePath(productionId, stageId)}/calls/record`, input, sessionToken),
+  notesCalls: (productionId: string) => getJson<StudioNotesCallsView>(withZone(`${productionPath(productionId)}/notes-calls`)),
+  history: (productionId: string) => getJson<StudioHistoryView>(withZone(`${productionPath(productionId)}/history`)),
+  /** A role left unchosen is not sent, so the server answers `invalid_role`. */
+  invite: (productionId: string, input: { readonly email: string; readonly role: StudioInvitedRole | null }) =>
+    postJson<{ invitationId: string }>(`${productionPath(productionId)}/invitations`, input.role === null ? { email: input.email } : input, sessionToken),
   passkeyOptions: (csrfToken: string) => postJson<{ challengeId: string; options: Readonly<Record<string, unknown>> }>("/account/passkeys/options", {}, csrfToken),
   passkeyVerify: (csrfToken: string, challengeId: string, response: unknown) => postJson<{ credentialId: string; createdAt: string }>("/account/passkeys/verify", { challengeId, response }, csrfToken),
   newView: () => getJson<StudioNewView>("/api/studio/new"),

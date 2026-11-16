@@ -10,9 +10,11 @@ import { studioMediaUrl } from "./media-store.ts";
 import { studioReviewMediaFor, studioViewingDigests, type StudioReviewMediaRead } from "./review-media.ts";
 import { studioReviewTargetUrl } from "./review-timeline.ts";
 import { loadStudioReviewState, type StudioReviewState } from "./review.ts";
-import { loadStageBindingSource, noteStates, readStageCalls, readStageCallsHead, readStageNotes, readStageNotesHead, readStageNoteSends,
+import {
+  loadStageBindingSource, noteStates, readStageCalls, readStageCallsHead, readStageNotes, readStageNotesHead, readStageNoteSends,
   readStageSourceFence, stageBindingFrom, StudioStageCallRefused,
-  type StudioNoteState, type StudioStageBinding, type StudioStageSourceFence } from "./stage-calls.ts";
+  type StudioNoteState, type StudioStageBinding, type StudioStageSourceFence
+} from "./stage-calls.ts";
 import { loadStudioStageRegistry, type StudioStageRegistry } from "./stage-registry.ts";
 import { STUDIO_STAGE_MODULES } from "./stages/index.ts";
 import {
@@ -226,8 +228,10 @@ function memberAgentReads(input: StudioMemberProjectionInput): StudioStageView["
     if (agent.waiting === null) return { ...agent, role: memberAgentLabel(agent.role), detail };
     const line = agent.waiting.state === "connect"
       ? "Waiting for the owner to connect an assistant." : "Waiting for an agent to read it.";
-    return { role: memberAgentLabel(agent.role), read: line, status: agent.status, answered: agent.answered, detail,
-      waiting: { state: "waiting", text: line, links: [] } };
+    return {
+      role: memberAgentLabel(agent.role), read: line, status: agent.status, answered: agent.answered, detail,
+      waiting: { state: "waiting", text: line, links: [] }
+    };
   });
 }
 
@@ -248,7 +252,7 @@ function memberNotes(input: StudioMemberProjectionInput, items: readonly StudioS
     return {
       id: item.id, author: personName(record.note.author, input, stageId), createdAt: item.createdAt, when: item.when,
       body: item.body, madeOn: item.madeOn, anchor: item.anchor, anchorWords: item.anchorWords,
-      pointsAt: item.pointsAt, unansweredIn: item.unansweredIn,
+      pointsAt: item.pointsAt, pointsAtLine: item.pointsAtLine, unansweredIn: item.unansweredIn, unansweredLine: item.unansweredLine,
       mayAnswer: open && (own || input.access.viewer.role === "delegate"), state: record.state,
       answer: item.answer === null || record.answer === null ? null : {
         author: personName(record.answer.author, input, stageId), body: item.answer.body, createdAt: item.answer.createdAt,
@@ -286,9 +290,11 @@ function memberCall(input: StudioMemberProjectionInput, visible: ReadonlySet<Sta
     const next = `/studio/${encodeURIComponent(access.address.productionId)}/${stageId}`;
     return {
       kind: "decide", question: stage.stage.question, starts: null,
-      accept: { label: registry.byId[stageId].accept, enabled: why === null, why,
+      accept: {
+        label: registry.byId[stageId].accept, enabled: why === null, why,
         whyLinks: why === "Add a passkey" ? [{ text: "Add a passkey", path: `/account/passkey?next=${encodeURIComponent(next)}` }] : [],
-        passkey: true, hasPasskey: input.hasPasskey },
+        passkey: true, hasPasskey: input.hasPasskey
+      },
       sendBack: { enabled: input.hasPasskey, passkey: true }, invite: null, links: [],
     };
   }
@@ -322,22 +328,34 @@ export function studioMemberViewDigest(view: Omit<StudioMemberStageView, "viewDi
     ? { ...view.made, player: { ...view.made.player, pins: (view.made.player.pins as StudioStageNote[]).map(noteOf) } } : view.made;
   const tools = view.tools.map((tool) => {
     const confirmations = tool.detail.confirmations ?? [];
-    return { ...tool, detail: { ...tool.detail, ranWhen: null, note: withoutConfirmationLines(tool.detail.note, confirmations),
-      ...(tool.detail.confirmations === undefined ? {} : {
-        confirmations: confirmations.map((confirmation) => ({ ...confirmation, line: "" })),
-      }) } };
+    return {
+      ...tool, detail: {
+        ...tool.detail, ranWhen: null, note: withoutConfirmationLines(tool.detail.note, confirmations),
+        ...(tool.detail.confirmations === undefined ? {} : {
+          confirmations: confirmations.map((confirmation) => ({ ...confirmation, line: "" })),
+        })
+      }
+    };
   });
   const agents = view.agents.map((agent) => {
     const confirmations = agent.detail.confirmations ?? [];
-    return { ...agent, read: withoutConfirmationLines(agent.read, confirmations),
-      detail: { ...agent.detail, ...(agent.detail.confirmations === undefined ? {} : {
-        confirmations: confirmations.map((confirmation) => ({ ...confirmation, line: "" })),
-      }) } };
+    return {
+      ...agent, read: withoutConfirmationLines(agent.read, confirmations),
+      detail: {
+        ...agent.detail, ...(agent.detail.confirmations === undefined ? {} : {
+          confirmations: confirmations.map((confirmation) => ({ ...confirmation, line: "" })),
+        })
+      }
+    };
   });
-  return studioDigest({ view: { ...view, made, madeWhen: null, notes: view.notes.map(noteOf),
-    versions: view.versions.map((version) => ({ ...version, when: "" })), tools, agents,
-    status: view.status.word === "Accepted" ? { ...view.status, line: "" } : view.status,
-    call: view.call.kind === "made" ? { ...view.call, line: "" } : view.call }, fence });
+  return studioDigest({
+    view: {
+      ...view, made, madeWhen: null, notes: view.notes.map(noteOf),
+      versions: view.versions.map((version) => ({ ...version, when: "" })), tools, agents,
+      status: view.status.word === "Accepted" ? { ...view.status, line: "" } : view.status,
+      call: view.call.kind === "made" ? { ...view.call, line: "" } : view.call
+    }, fence
+  });
 }
 
 function memberPlayer(made: Extract<StudioStageMade, { kind: "player" }>, input: StudioMemberProjectionInput,
@@ -382,7 +400,9 @@ function memberPlayer(made: Extract<StudioStageMade, { kind: "player" }>, input:
     timelines.push({ version: timeline.version, label: timeline.label, otio: copyRef(timeline.otio), media });
   }
   const sourceNotes = memberNotes(input, source.notes, source.noteRecords, parsedStage.data);
-  const notesById = new Map(sourceNotes.map((note) => [note.id, note]));
+  const pageNotes = parsedStage.data === input.stage.stage.id ? [] : memberNotes(input);
+  const notesById = new Map([...sourceNotes, ...pageNotes].map((note) => [note.id, note]));
+  if (notesById.size !== sourceNotes.length + pageNotes.length) return studioNothingMade();
   const pins: StudioStageNote[] = [];
   const pinIds = new Set<string>();
   for (const raw of player.pins) {
@@ -416,7 +436,7 @@ function memberMade(made: StudioStageMade, input: StudioMemberProjectionInput, v
       const note = current === undefined ? "Script." : current.origin === "change_request"
         ? "Changed as requested." : current.proposalId !== null ? "Updated." : null;
       const blocks = input.stage.stage.id === "pages" && note !== null
-        ? made.blocks.map((block) => block.type === "page" ? { type: "page" as const, note, scenes: block.scenes } : block)
+        ? made.blocks.map((block) => block.type === "page" ? { ...block, note } : block)
         : made.blocks;
       return { kind: made.kind, madeBy, blocks };
     }
@@ -448,8 +468,10 @@ function memberPatternMade(input: StudioMemberProjectionInput, visible: Readonly
     const documents = [...selected.values()];
     const first = documents[0];
     if (first === undefined || documents.some((document) => document.made.kind !== first.made.kind)) return studioNothingMade();
-    return memberMade({ kind: first.made.kind, madeBy: first.made.madeBy,
-      blocks: documents.flatMap((document) => document.made.blocks) }, input, visible);
+    return memberMade({
+      kind: first.made.kind, madeBy: first.made.madeBy,
+      blocks: documents.flatMap((document) => document.made.blocks)
+    }, input, visible);
   }
   const made = memberMade(input.stage.made, input, visible);
   if (made.kind !== "document" && made.kind !== "table" && made.kind !== "checks") return studioNothingMade();
@@ -484,9 +506,11 @@ export function scopeStudioStageView(input: StudioMemberProjectionInput): Studio
     .map((item) => ({ id: item.id, label: item.label, stamp: item.stamp, word: item.word }));
   const revisions = new Set(documentRefs.map((ref) => ref.revision));
   const versions = stage.versions.filter((version) => access.viewer.role === "delegate" || decision || revisions.has(version.version))
-    .map((version) => ({ version: version.version, date: version.date, when: version.when,
+    .map((version) => ({
+      version: version.version, date: version.date, when: version.when,
       summary: version.origin === "change_request" ? "Changed as requested." : version.proposalId !== null ? "Updated." : version.summary,
-      by: personName(input.versionAuthors.get(version.version) ?? null, input), origin: version.origin, proposalId: null }));
+      by: personName(input.versionAuthors.get(version.version) ?? null, input), origin: version.origin, proposalId: null
+    }));
   const result: Omit<StudioMemberStageView, "viewDigest"> = {
     viewer: { kind: "member", role: access.viewer.role }, productionId: stage.productionId, productionTitle: stage.productionTitle,
     stage: stage.stage, status: memberStatus(input, visible), version: stage.version, call: memberCall(input, visible), made,
@@ -500,9 +524,11 @@ export function scopeStudioStageView(input: StudioMemberProjectionInput): Studio
     tools: stage.tools, agents: memberAgentReads(input), empty: stage.empty, detailsNote: stage.detailsNote,
     versions, inputs, feeds: [], cost: [], files: [], next: nextVisible(registry, id, visible),
   };
-  return { ...result, viewDigest: studioMemberViewDigest(result, {
-    accountId: access.person.accountId, sourceViewDigest: stage.viewDigest, decisionViewDigest: input.memberDecision?.viewDigest ?? null,
-  }) };
+  return {
+    ...result, viewDigest: studioMemberViewDigest(result, {
+      accountId: access.person.accountId, sourceViewDigest: stage.viewDigest, decisionViewDigest: input.memberDecision?.viewDigest ?? null,
+    })
+  };
 }
 
 /** Only current reviews of a stage this role can decide can expose their working documents. */
@@ -606,9 +632,13 @@ export async function readScopedStudioHome(rt: StudioRuntime,
       const waiting = frame.phases.flatMap((phase) => phase.stages).find((stage) => stage.id === frame.waiting);
       if (waiting === undefined) continue;
       await finishScopedRead(rt, access, source.source, new Map());
-      shared.push({ access, item: { productionId: frame.productionId, title: frame.title, form: brief?.value.form ?? null,
-        formWord: brief === null ? "" : loadStudioStageRegistry().frame.formWords[brief.value.form],
-        scope: frame.scope, waiting: { id: waiting.id, label: waiting.label, stamp: waiting.stamp, word: waiting.word } } });
+      shared.push({
+        access, item: {
+          productionId: frame.productionId, title: frame.title, form: brief?.value.form ?? null,
+          formWord: brief === null ? "" : loadStudioStageRegistry().frame.formWords[brief.value.form],
+          scope: frame.scope, waiting: { id: waiting.id, label: waiting.label, stamp: waiting.stamp, word: waiting.word }
+        }
+      });
     } catch (error) {
       if (!(error instanceof StudioAccessRefused)) throw error;
     }
@@ -698,10 +728,12 @@ async function memberStage(rt: StudioRuntime, access: StudioAccess & { readonly 
           : currentMedia.state.state === "failed" ? "failed" : "preparing";
         if (player.state !== currentState) throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
       }
-      playerSource = { address, stageId: sourceStage, notes: sourceView.notes, noteRecords: sourceNotes,
+      playerSource = {
+        address, stageId: sourceStage, notes: sourceView.notes, noteRecords: sourceNotes,
         versions: media.flatMap((item) => item === null ? [] : [{
           version: item.record.version, recordId: item.record.id, digests: studioViewingDigests(item),
-        }]) };
+        }])
+      };
     }
   }
   const patternDocuments: StudioMemberPatternDocument[] = [];
@@ -712,17 +744,21 @@ async function memberStage(rt: StudioRuntime, access: StudioAccess & { readonly 
       if (artifact === null || artifact.revision.digest !== ref.digest || artifact.pointer.revision !== ref.revision) {
         throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
       }
-      const made = await STUDIO_STAGE_MODULES[stageId].made({ rt, address, person: owner, reads: options.reads,
+      const made = await STUDIO_STAGE_MODULES[stageId].made({
+        rt, address, person: owner, reads: options.reads,
         definition, artifacts: [artifact], primary: null, effective: null,
-        madeBy: stage.made.kind === "nothing" || stage.made.kind === "not_applicable" ? null : stage.made.madeBy });
+        madeBy: stage.made.kind === "nothing" || stage.made.kind === "not_applicable" ? null : stage.made.madeBy
+      });
       try { patternDocuments.push(studioPatternDocument(ref, made)); } catch (error) {
         if (!(error instanceof StudioAccessRefused)) throw error;
       }
     }
   }
-  const view = scopeStudioStageView({ access, registry, stage, frame, binding, notes, playerSource, shown, patternDocuments,
+  const view = scopeStudioStageView({
+    access, registry, stage, frame, binding, notes, playerSource, shown, patternDocuments,
     versionAuthors, callActor, memberDecision, hasPasskey: options.hasPasskey,
-    madeAuthor: current?.revision.author ?? null, timeZone: options.timeZone });
+    madeAuthor: current?.revision.author ?? null, timeZone: options.timeZone
+  });
   await finishScopedRead(rt, access, source.source, heads, callHeads, mediaFences);
   return { view, handlerDigest: memberDecision?.viewDigest ?? null };
 }
