@@ -24,6 +24,8 @@ import { loadPipeline } from "../../src/load.ts";
 import type { BacklotRunState, RunGateStatus } from "../../src/run.ts";
 import type { WorkflowBinding, WorkflowEvidence, WorkflowGraphView, WorkflowHumanReview } from "../../src/hosted/workflow-graph.ts";
 import { F1_PRODUCTION_ID, f1Artifacts, f1Policy, f1Release, mediaSnapshot } from "./fixtures/synthetic-production.ts";
+import { declareArtifact, selectorsDeclaring } from "./parity/oracle.ts";
+import { ORACLE_COMPILE_MAP, ORACLE_GRAPH } from "./parity/harness.ts";
 
 /**
  * Phase C3 and C4 slice S3: the evaluation and the qualifiers, proven on fixture F1 with hand-built revisions, recorded
@@ -394,6 +396,98 @@ describe("@accepted and the candidate take (L19, L20)", () => {
   test("a take whose n is not canonical is not a candidate, and the reason names it", () => {
     const { state, approved } = takeState([take("f1-s2", 2), take("f1-s2", "02")]);
     expect(studioCandidate({ ...state, qualified: tableOf(approved) }, "take", "f1-s2")).toEqual({ ok: false, reasons: ["take/f1-s2/02 has a non-canonical n"] });
+  });
+});
+
+describe("stitched passage qualifiers", () => {
+  test("accepted predecessor takes unlock later stills in passage order even when run units are reversed", () => {
+    const documents = edited(DOCUMENTS, "passage/p1", (content) => ({
+      ...content, construction: "stitched", segments: ["f1-s1", "f1-s2", "f1-s3"],
+    }));
+    const media = SHOTS.flatMap((shot) => [still(shot, 1), take(shot, 1)]);
+    const raw = passState([...documents, ...media]);
+    expect(raw.plan.ok).toBe(true);
+    const approved = Object.fromEntries(SHOTS.map((shot) => [`shot/${shot}`, approvedOf(raw, `shot-still/${shot}/1`)]));
+    const accepted = new Map(SHOTS.map((shot) => [`shot/${shot}`, approvedOf(raw, `take/${shot}/1`)]));
+    const qualified = new Map(tableOf(approved));
+    qualified.set("accepted", accepted);
+    const withQualified = { ...raw, qualified };
+    const recordedMedia = media.map((item) => {
+      const input = studioArtifactInputDigest(withQualified, item.artifactId);
+      if (!input.ok) throw new Error(`${item.artifactId}: ${input.reasons.join("; ")}`);
+      return { ...item, inputDigest: input.digest };
+    });
+    const state = passState([...documents, ...recordedMedia]);
+    const approvals = SHOTS.map((shot) => approval(state, `shot/${shot}`, "still", "still"));
+    const evidence = SHOTS.flatMap((shot) => [
+      passed(state, `shot/${shot}`, "still", "instrument"),
+      passed(state, `shot/${shot}`, "technical", "instrument", approved),
+      passed(state, `shot/${shot}`, "review", "agent", approved),
+    ]);
+    const original = runOf(Object.fromEntries(SHOTS.map((shot) => [`shot/${shot}`, { still: "pass", technical: "pass", review: "pass" }])));
+    const run = { ...original, stations: original.stations.map((station) =>
+      station.slug === "produce" ? { ...station, units: [...station.units].reverse() } : station) };
+    const result = evaluate(state, run, humanOf(approvals, evidence));
+    for (const shot of SHOTS) {
+      expect(entryOf(result, "approved", `shot/${shot}`)).toEqual(approvedOf(state, `shot-still/${shot}/1`));
+      expect(entryOf(result, "accepted", `shot/${shot}`)).toEqual(approvedOf(state, `take/${shot}/1`));
+    }
+    const withoutFirstTake = evaluate(state, run, humanOf(approvals, evidence.filter((item) => item.evidenceId !== "shot/f1-s1:technical:instrument")));
+    expect(entryOf(withoutFirstTake, "accepted", "shot/f1-s1")).toHaveProperty("unavailable");
+    expect(entryOf(withoutFirstTake, "approved", "shot/f1-s2")).toHaveProperty("unavailable");
+    expect(entryOf(withoutFirstTake, "accepted", "shot/f1-s3")).toHaveProperty("unavailable");
+  });
+
+  test("stitched predecessor parity declares construction and segment changes and detects an order-blind resolver", () => {
+    const documents = edited(DOCUMENTS, "passage/p1", (content) => ({
+      ...content, construction: "stitched", segments: ["f1-s1", "f1-s2"],
+    }));
+    const media = [still("f1-s2", 1), take("f1-s1", 1), take("f1-s3", 1)];
+    const raw = passState([...documents, ...media]);
+    expect(raw.plan.ok).toBe(true);
+    const qualified = new Map(tableOf({}));
+    qualified.set("accepted", new Map([
+      ["shot/f1-s1", approvedOf(raw, "take/f1-s1/1")],
+      ["shot/f1-s3", approvedOf(raw, "take/f1-s3/1")],
+    ]));
+    const state = { ...raw, qualified };
+    const oracle = declareArtifact({
+      graph: ORACLE_GRAPH, compileMap: ORACLE_COMPILE_MAP,
+      artifacts: [...state.artifacts.values()].map(({ artifactId, type, content }) => ({ artifactId, type, content })),
+      policy: POLICY, release: f1Release(),
+    }, "shot-still/f1-s2/1");
+    const cases = [
+      { pointer: "/construction", documents: edited(documents, "passage/p1", (content) => ({ ...content, construction: "bridged" })) },
+      { pointer: "/segments/0", documents: edited(documents, "passage/p1", (content) => ({ ...content, segments: ["f1-s3", "f1-s2"] })) },
+    ];
+    const read = (value: StudioBindingState) => {
+      const result = studioArtifactInputDigest(value, "shot-still/f1-s2/1");
+      if (!result.ok) throw new Error(result.reasons.join("; "));
+      return result.digest;
+    };
+    const baseline = read(state);
+    const mismatches = (measure: (value: StudioBindingState) => string) => cases.flatMap(({ pointer, documents: changed }) => {
+      const next = { ...passState([...changed, ...media]), qualified };
+      const declared = selectorsDeclaring(oracle, "passage/p1", pointer).length > 0;
+      return declared === (measure(next) !== measure(state)) ? [] : [pointer];
+    });
+    expect(cases.map(({ pointer }) => selectorsDeclaring(oracle, "passage/p1", pointer).length > 0)).toEqual([true, true]);
+    expect(mismatches(read)).toEqual([]);
+    expect(mismatches(() => baseline)).toEqual(["/construction", "/segments/0"]);
+  });
+
+  test("a cyclic stitched dependency remains unavailable instead of inventing accepted takes", () => {
+    const first = edited(DOCUMENTS, "passage/p1", (content) => ({ ...content, construction: "stitched", segments: ["f1-s1", "f1-s2"] }));
+    const source = first.find((item) => item.artifactId === "passage/p1")!;
+    const content = { ...(source.content as Content), id: "p2", segments: ["f1-s2", "f1-s1"] };
+    const documents = [...first, { ...source, artifactId: "passage/p2", content, digest: studioDigest(content) }];
+    const state = passState([...documents, still("f1-s1", 1), still("f1-s2", 1), take("f1-s1", 1), take("f1-s2", 1)]);
+    expect(state.plan.ok).toBe(true);
+    const result = evaluate(state, runOf(), NO_HUMAN);
+    for (const shot of ["f1-s1", "f1-s2"]) {
+      expect(entryOf(result, "approved", `shot/${shot}`)).toHaveProperty("unavailable");
+      expect(entryOf(result, "accepted", `shot/${shot}`)).toHaveProperty("unavailable");
+    }
   });
 });
 
