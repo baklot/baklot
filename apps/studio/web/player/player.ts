@@ -46,6 +46,18 @@ export interface PlayerTimeline {
   readonly label: string;
   readonly model: PlayerTimelineModel;
   readonly media: Readonly<Record<string, string>>;
+  /** The whole programme the page names from its media table, played only when no clip names a file; null when it names none. */
+  readonly programme: PlayerWholeProgramme | null;
+}
+
+/**
+ * The review copy of a version's whole programme, which the page names from the server's media table: its `target_url`
+ * and whether it is sound only. It plays only when no clip of the timeline names a file (a review source with no items),
+ * from the timeline's first frame to its last.
+ */
+export interface PlayerWholeProgramme {
+  readonly url: string;
+  readonly audioOnly: boolean;
 }
 
 export interface PlayerOptions {
@@ -314,6 +326,8 @@ export function createPlayer(host: HTMLElement, options: PlayerOptions): Player 
   let stillTimer: number | null = null;
   let gradeKey: string | null = null;
   let program: PlayerProgram | null = null;
+  /** The whole programme playing because no clip names a file; null whenever `program` is set. */
+  let whole: PlayerWholeProgramme | null = null;
   let looping: number | null = null;
   let side: { readonly version: number; readonly window: PlayerWindow } | null = null;
   let selection: Selection = { type: "point" };
@@ -497,7 +511,7 @@ export function createPlayer(host: HTMLElement, options: PlayerOptions): Player 
   }
   /** The `target_url` of the file the main picture plays. */
   function currentFile(): string | null {
-    return loopWindow()?.targetUrl ?? program?.url ?? null;
+    return loopWindow()?.targetUrl ?? program?.url ?? whole?.url ?? null;
   }
 
   function captionParts(): readonly CaptionPart[] {
@@ -510,7 +524,7 @@ export function createPlayer(host: HTMLElement, options: PlayerOptions): Player 
     if (notice !== null) return [["player-wait", notice]];
     const joined = loopWindow();
     if (joined !== null) return [["player-line", words.loopingJoin(itemWords(joined.before), itemWords(joined.after))]];
-    const parts: CaptionPart[] = program?.audioOnly === true ? [["", words.NO_PICTURE_FILE]] : [];
+    const parts: CaptionPart[] = (program ?? whole)?.audioOnly === true ? [["", words.NO_PICTURE_FILE]] : [];
     const shot = shotAt(frame);
     const line = lineAt(frame);
     if (shot !== null) parts.push(["player-shot", shot.short]);
@@ -595,13 +609,15 @@ export function createPlayer(host: HTMLElement, options: PlayerOptions): Player 
     }
     drawCaption();
   }
-  /** Loads the program of the version shown, at a frame. */
+  /** Loads the program of the version shown, at a frame: the file its clips name or, when they name none, the whole programme. */
   function load(at: number): void {
     program = programOf(model(), gradeKey);
-    if (program?.audioOnly === true) section.setAttribute("data-picture", "none");
+    whole = program === null ? entryOf(shown).programme : null;
+    const file = program ?? whole;
+    if (file?.audioOnly === true) section.setAttribute("data-picture", "none");
     else section.removeAttribute("data-picture");
     const r = rangeOf();
-    useSource(program === null ? null : mediaAddress(program.url, shown), clamp(at, r.start, r.end - 1));
+    useSource(file === null ? null : mediaAddress(file.url, shown), clamp(at, r.start, r.end - 1));
   }
   /** The media has the frame asked for: a load is done, and a play waiting for it goes on. */
   function settle(): void {
@@ -677,7 +693,7 @@ export function createPlayer(host: HTMLElement, options: PlayerOptions): Player 
   // ---- Playback: the frame clock runs only between `playing` and the next stop or wait ----------------------------------
   function startClock(): void {
     stopClock();
-    viaFrames = frameCallbacks && program?.audioOnly !== true;
+    viaFrames = frameCallbacks && (program ?? whole)?.audioOnly !== true;
     if (viaFrames) rvfc = video.requestVideoFrameCallback(onVideoFrame);
     raf = requestAnimationFrame(tick);
   }
@@ -1706,7 +1722,7 @@ export function createPlayer(host: HTMLElement, options: PlayerOptions): Player 
         h("p", { class: "player-marker-meta" }, code(marker.schema), ` ${marker.name !== "" ? `${marker.name}, ` : ""}${words.colourWords(marker.color)}`),
       ))));
     } else if (program === null) {
-      panel.append(h("p", null, words.NO_PICTURE_NAMED));
+      panel.append(whole === null ? h("p", null, words.NO_PICTURE_NAMED) : rows([[words.PLAYS, code(whole.url)]]));
     } else {
       const p = program;
       const pairs: (readonly [string, string | Node] | null)[] = [

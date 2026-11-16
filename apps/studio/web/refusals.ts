@@ -123,6 +123,10 @@ export function stageRefusal(error: unknown): string {
         return "This call cannot be made yet. The checks it rests on must have evidence first.";
       case "not_author":
         return "Only the person who pinned this note can withdraw it.";
+      case "already_answered":
+        return "This note already has an answer.";
+      case "not_allowed":
+        return "Only the owner, a delegate or the note's author can answer it.";
       case "invalid_body":
       case "invalid_payload":
         return "The note could not be read. Write it again and pin it.";

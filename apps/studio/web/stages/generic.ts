@@ -1,5 +1,6 @@
 import type { SessionView, StudioStageView } from "../api.ts";
 import { h } from "../dom.ts";
+import { mountStagePlayer } from "../player/mount.ts";
 import type { StageScreenActions } from "../screens/stage.ts";
 import { genericBlock } from "../stage/blocks.ts";
 
@@ -20,11 +21,11 @@ export interface StudioClientStageModule {
 }
 
 /**
- * The generic entry: the generic blocks of a document, table or checks; each card's line of a board; each version of a
- * picture. It draws only what the server sent.
+ * The generic entry: the generic blocks of a document, table or checks; each card's line of a board; the player for
+ * picture and sound (`mountStagePlayer`). It draws only what the server sent.
  */
 export const genericStage: StudioClientStageModule = {
-  made({ view }) {
+  made({ view, actions }) {
     const made = view.made;
     switch (made.kind) {
       case "not_applicable":
@@ -37,7 +38,7 @@ export const genericStage: StudioClientStageModule = {
       case "board":
         return [h("div", { class: "made-doc glass-page", "data-artifact": true }, h("ul", { class: "made-list" }, made.board.cards.map((card) => h("li", null, h("strong", null, card.shotId), ` ${card.label}`, h("p", { class: "read" }, card.line)))))];
       case "player":
-        return [h("div", { class: "made-doc glass-page", "data-artifact": true }, h("ul", { class: "made-list" }, made.player.timelines.map((timeline) => h("li", null, timeline.label))))];
+        return [mountStagePlayer(view, actions)];
     }
   },
 };

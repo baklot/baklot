@@ -7,6 +7,8 @@ export type {
   StudioPlayerSource, StudioProductionFrameView, StudioSpendView, StudioStageCall, StudioStageChange, StudioStageCost, StudioStageFile,
   StudioStageMade, StudioStageMeasurement, StudioStageNote, StudioStageRead, StudioStageStatus, StudioStageVersion, StudioStageView,
 } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
+/** L-F's player source (review-media.ts). Wiring replaces: stage-view.ts then re-exports this type as StudioPlayerSource and this alias goes. */
+export type { StudioPlayerSource as StudioReviewPlayerSource } from "../../../packages/pipeline/src/hosted/studio/review-media.ts";
 
 /** The session the server reports to the page. `csrfToken` is the value of the x-csrf-token header on every write (L69). */
 export interface SessionView {
@@ -83,6 +85,9 @@ export const api = {
     postJson<{ noteId: string }>(`${stagePath(productionId, stageId)}/notes`, { ...input, tz: timeZone() }, sessionToken),
   withdrawStageNote: (productionId: string, stageId: string, noteId: string) =>
     postJson<{ noteId: string }>(`${stagePath(productionId, stageId)}/notes/${encodeURIComponent(noteId)}/withdraw`, {}, sessionToken),
+  answerStageNote: (productionId: string, stageId: string, noteId: string, input: { viewDigest: string; body: string }) => postJson<{ noteId: string }>(withZone(`${stagePath(productionId, stageId)}/notes/${encodeURIComponent(noteId)}/answer`), input, sessionToken),
+  requestReviewMedia: (productionId: string, stageId: string, input: { viewDigest: string }) => postJson<{ ids: readonly string[]; started: boolean }>(withZone(`${stagePath(productionId, stageId)}/review-media`), input, sessionToken),
+  reviewMedia: (productionId: string, stageId: string, recordId: string) => getJson<{ state: "queued" | "running" | "finished" | "failed"; line: string }>(`${stagePath(productionId, stageId)}/review-media/${encodeURIComponent(recordId)}`),
   stageCall: (productionId: string, stageId: string, input: { viewDigest: string; call: "accept" | "send_back" }) =>
     postJson<{ callId: string }>(`${stagePath(productionId, stageId)}/calls`, { ...input, tz: timeZone() }, sessionToken),
   prepareStageDecision: (productionId: string, stageId: string, input: { viewDigest: string; call: "accept" | "send_back" }) =>
