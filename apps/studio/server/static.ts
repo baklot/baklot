@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { STUDIO_PROVENANCE_FILE, STUDIO_PROVENANCE_FORMAT, type StudioProvenance } from "../build.ts";
+import { STUDIO_CLIENT_PATHS } from "../web/paths.ts";
 import type { StudioContext, StudioRoute, StudioRouteModule } from "./http.ts";
 
 /** A file the server serves: its bytes, its content type and its verified digest. */
@@ -28,27 +29,14 @@ export class StudioBundleError extends Error {
   }
 }
 
-/** The screen paths of the client. Each answers with the shell; the client routes within it. */
-export const STUDIO_CLIENT_PATHS: readonly string[] = [
-  "/",
-  "/signin",
-  "/account/passkey",
-  "/account/keys",
-  "/account/limits",
-  "/connect-agent",
-  "/account/agents",
-  "/studio",
-  "/studio/new",
-  "/studio/:productionId/pages",
-  "/studio/:productionId/pages/proposals/:proposalId",
-  "/studio/:productionId/greenlight",
-];
-
 const CONTENT_TYPES: Readonly<Record<string, string>> = {
   ".js": "text/javascript; charset=utf-8",
   ".css": "text/css; charset=utf-8",
   ".html": "text/html; charset=utf-8",
   ".woff2": "font/woff2",
+  ".svg": "image/svg+xml",
+  ".webp": "image/webp",
+  ".txt": "text/plain; charset=utf-8",
 };
 
 const SAFE_PATH = /^[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*$/;
