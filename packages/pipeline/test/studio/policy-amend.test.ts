@@ -1,14 +1,22 @@
 import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { createIsProvenFromRegistry, loadControlsRegistry } from "../../../core/src/measurability.ts";
+import type { StudioPolicySnapshot } from "../../../core/src/studio/policy.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
-import { ProductionRepository, StateConflict, type Json, type Production, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
+import { hostedActionPath, hostedProductionPath, ProductionRepository, StateConflict, type Action, type Json, type Production, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
 import { studioPolicyPath } from "../../src/hosted/studio/contract.ts";
 import {
   StudioPolicyRefused,
   amendStudioPolicy,
+  amendStudioMemberships,
   commissionStudioProduction,
   readStudioPolicy,
   readStudioProduction,
 } from "../../src/hosted/studio/production.ts";
+import { advanceStudio } from "../../src/hosted/studio/loop.ts";
+import { readStudioPlanBound } from "../../src/hosted/studio/plan-assessment.ts";
+import { seedStudioStarter } from "../../src/hosted/studio/starter.ts";
+import { completePlanAssessment } from "./fixtures/plan-agent.ts";
 import { F1_PRODUCTION_ID, f1Policy } from "./fixtures/synthetic-production.ts";
 
 /**
@@ -275,5 +283,285 @@ describe("the owner amends the policy snapshot (L22)", () => {
     expect(accepted.production.revision).toBe(3);
     expect(accepted.production.state).toMatchObject({ policyVersion: 2 });
     expect((await readStudioPolicy(db, ADDRESS)).version).toBe(2);
+  });
+});
+
+const ACTOR = { kind: "person", accountId: ACCOUNT } as const;
+
+function approverMemberships(): StudioPolicySnapshot["memberships"] {
+  return policyAt(1, addApprover).memberships as StudioPolicySnapshot["memberships"];
+}
+
+describe("membership amendments", () => {
+  test("a pending plan assessment remains claimable and can finish after an invitation", async () => {
+    const db = new MemoryStateDatabase();
+    await seedStudioStarter(db, ADDRESS, ACTOR, OPTIONS);
+    await advanceStudio(db, ADDRESS, {
+      isProven: createIsProvenFromRegistry(loadControlsRegistry()),
+      clock,
+      leaseMs: LEASE_MS,
+      maxClockSkewMs: SKEW_MS,
+    });
+    const agent = { kind: "agent", clientId: "client-plan-owner", onBehalfOf: ACCOUNT } as const;
+    const before = await readStudioPlanBound(db, ADDRESS, { productionId: PRODUCTION, principal: agent });
+    const current = await readStudioPolicy(db, ADDRESS);
+    const membership = approverMemberships().at(-1)!;
+    const original = await production(db);
+
+    const amended = await amendStudioMemberships(db, {
+      address: ADDRESS,
+      expectedVersion: current.version,
+      actor: ACTOR,
+      memberships: [...current.memberships, membership],
+    }, OPTIONS);
+
+    expect(amended.replayed).toBe(false);
+    expect(amended.production.revision).toBe(original.revision + 1);
+    expect(amended.policy).toEqual({
+      ...current,
+      version: 2,
+      createdAt: new Date(CLOCK_MS).toISOString(),
+      createdBy: ACTOR,
+      memberships: [...current.memberships, membership],
+    });
+    const after = await readStudioPlanBound(db, ADDRESS, { productionId: PRODUCTION, principal: agent });
+    expect(after.actionId).toBe(before.actionId);
+    expect(after.challengeId).toBe(before.challengeId);
+    await completePlanAssessment(db, ADDRESS, agent.clientId, CLOCK_MS);
+    expect((await db.get<Action>(hostedActionPath(ACCOUNT, before.actionId)))?.status).toBe("succeeded");
+  });
+
+  test("a claim after the action list refuses the amendment and the running lease can finish", async () => {
+    const db = await commissioned();
+    const repo = repository(db);
+    await enqueueNoop(db, "claim-race", 0);
+    const before = await production(db);
+    const racing: StateDatabase = {
+      get: db.get.bind(db),
+      listActions: async (accountKey, productionId) => {
+        const listed = await db.listActions(accountKey, productionId);
+        const lease = await repo.claim(PRODUCTION, "claim-race", before.revision, "worker-1", "claim-1", LEASE_MS);
+        if (lease === null) throw new Error("claim refused");
+        return listed;
+      },
+      transaction: db.transaction.bind(db),
+    };
+
+    const error = await thrown(amendStudioMemberships(racing, {
+      address: ADDRESS, expectedVersion: 1, actor: ACTOR, memberships: approverMemberships(),
+    }, OPTIONS));
+
+    expect(error).toBeInstanceOf(StateConflict);
+    expect((error as Error).message).toBe("work_running");
+    expect(await production(db)).toEqual(before);
+    expect(await db.get(V2_PATH)).toBeNull();
+    const lease = await repo.claim(PRODUCTION, "claim-race", before.revision, "worker-1", "claim-1", LEASE_MS);
+    if (lease === null) throw new Error("claim disappeared");
+    const renewed = await repo.renew(PRODUCTION, before.revision, lease, LEASE_MS);
+    const finished = await repo.finish({
+      productionId: PRODUCTION,
+      expectedRevision: before.revision,
+      lease: renewed,
+      outcome: "succeeded",
+      result: {},
+      nextStatus: "active",
+      nextState: before.state,
+    });
+    expect(finished.action.status).toBe("succeeded");
+  });
+
+  test("running work, including an expired lease, refuses with work_running", async () => {
+    const db = await commissioned();
+    await enqueueNoop(db, "expired-running", 0);
+    const lease = await repository(db).claim(PRODUCTION, "expired-running", 1, "worker-1", "claim-1", LEASE_MS);
+    if (lease === null) throw new Error("claim refused");
+    const before = await production(db);
+    const counter = { transactions: 0 };
+
+    const error = await thrown(amendStudioMemberships(countingDb(db, counter), {
+      address: ADDRESS, expectedVersion: 1, actor: ACTOR, memberships: approverMemberships(),
+    }, { clock: () => CLOCK_MS + LEASE_MS + SKEW_MS + 1 }));
+
+    expect(error).toBeInstanceOf(StateConflict);
+    expect((error as Error).message).toBe("work_running");
+    expect(counter.transactions).toBe(0);
+    expect(await production(db)).toEqual(before);
+    expect(await db.get(V2_PATH)).toBeNull();
+  });
+
+  test("an enqueue after the action list is fenced by the production revision", async () => {
+    const db = await commissioned();
+    const racing: StateDatabase = {
+      get: db.get.bind(db),
+      listActions: async (accountKey, productionId) => {
+        const listed = await db.listActions(accountKey, productionId);
+        await enqueueNoop(db, "late-enqueue", 0);
+        return listed;
+      },
+      transaction: db.transaction.bind(db),
+    };
+    const error = await thrown(amendStudioMemberships(racing, {
+      address: ADDRESS, expectedVersion: 1, actor: ACTOR, memberships: approverMemberships(),
+    }, OPTIONS));
+
+    expect(error).toBeInstanceOf(StateConflict);
+    expect((error as Error).message).toBe("production revision changed before the amendment");
+    expect((await production(db)).revision).toBe(1);
+    expect(await db.get(V2_PATH)).toBeNull();
+  });
+
+  test("an identical replay at a later clock writes nothing and a different actor or membership conflicts", async () => {
+    const db = await commissioned();
+    const extraPath = `${hostedProductionPath(ACCOUNT, PRODUCTION)}/teamChanges/first`;
+    let callbacks = 0;
+    const input = {
+      address: ADDRESS,
+      expectedVersion: 1,
+      actor: ACTOR,
+      memberships: approverMemberships(),
+      writes: (tx: StateTransaction) => {
+        callbacks += 1;
+        tx.create(extraPath, { recorded: true });
+      },
+    };
+    const first = await amendStudioMemberships(db, input, OPTIONS);
+    const counter = { transactions: 0 };
+    const guarded = countingDb(db, counter);
+    const replay = await amendStudioMemberships(guarded, input, { clock: () => CLOCK_MS + 2_000 });
+    const changedActor = await thrown(amendStudioMemberships(guarded, {
+      ...input, actor: { kind: "person", accountId: "another_owner" },
+    }, OPTIONS));
+    const changedMembers = await thrown(amendStudioMemberships(guarded, {
+      ...input, memberships: f1Policy().memberships,
+    }, OPTIONS));
+
+    expect(replay.replayed).toBe(true);
+    expect(replay.policy).toEqual(first.policy);
+    expect(replay.production).toEqual(first.production);
+    expect(changedActor).toBeInstanceOf(StateConflict);
+    expect(changedMembers).toBeInstanceOf(StateConflict);
+    expect(counter.transactions).toBe(0);
+    expect(callbacks).toBe(1);
+    expect(await db.get(extraPath)).toEqual({ recorded: true });
+    expect(await db.get(V2_PATH)).toEqual(first.policy);
+  });
+
+  test("transaction reads are passed to writes and callback failures roll back every write", async () => {
+    const db = await commissioned();
+    const root = hostedProductionPath(ACCOUNT, PRODUCTION);
+    const sourcePath = `${root}/teamChanges/source`;
+    const absentPath = `${root}/teamChanges/absent`;
+    const targetPath = `${root}/teamChanges/target`;
+    await db.transaction(async (tx) => { tx.create(sourcePath, { invitation: "invite-1" }); });
+    const input = {
+      address: ADDRESS,
+      expectedVersion: 1,
+      actor: ACTOR,
+      memberships: approverMemberships(),
+      reads: [sourcePath, absentPath],
+    };
+
+    const error = await thrown(amendStudioMemberships(db, {
+      ...input,
+      writes: (tx, read) => {
+        tx.create(targetPath, { source: read.get(sourcePath) ?? null, absent: read.get(absentPath) ?? null });
+        throw new Error("refuse related write");
+      },
+    }, OPTIONS));
+    expect((error as Error).message).toBe("refuse related write");
+    expect((await production(db)).revision).toBe(0);
+    expect(await db.get(V2_PATH)).toBeNull();
+    expect(await db.get(targetPath)).toBeNull();
+
+    await amendStudioMemberships(db, {
+      ...input,
+      writes: (tx, read) => {
+        tx.create(targetPath, { source: read.get(sourcePath) ?? null, absent: read.get(absentPath) ?? null });
+      },
+    }, OPTIONS);
+    expect(await db.get(targetPath)).toEqual({ source: { invitation: "invite-1" }, absent: null });
+  });
+
+  test("completed imports can change membership while completed or cancelled studio productions cannot", async () => {
+    const imported = await commissioned();
+    const path = hostedProductionPath(ACCOUNT, PRODUCTION);
+    await imported.transaction(async (tx) => {
+      const current = await tx.get<Production>(path);
+      if (current === null) throw new Error("production missing");
+      tx.set(path, {
+        ...current,
+        status: "completed",
+        state: {
+          hostedAdmission: "imported-v1",
+          stateFormat: "imported-state-v1",
+          policyVersion: 1,
+          import: {
+            source: { kind: "repository", path: "fixtures/production", revision: "a".repeat(40) },
+            sourceDigest: `sha256:${"b".repeat(64)}`,
+            importedAt: GRANTED_AT,
+            importedBy: { kind: "system", component: "import" },
+            importId: "imp-fixture",
+            costMicros: null,
+            costs: [],
+          },
+          form: "film",
+          story: null,
+          medium: "picture",
+          recordedAs: null,
+        },
+      });
+    });
+    const input = { address: ADDRESS, expectedVersion: 1, actor: ACTOR, memberships: approverMemberships() };
+    const changed = await amendStudioMemberships(imported, input, OPTIONS);
+    expect(changed.production.status).toBe("completed");
+    expect(changed.production.revision).toBe(1);
+    expect((changed.production.state as Record<string, Json>).policyVersion).toBe(2);
+    expect(changed.policy.memberships).toEqual(input.memberships);
+
+    for (const status of ["completed", "cancelled"] as const) {
+      const db = await commissioned();
+      await db.transaction(async (tx) => {
+        const current = await tx.get<Production>(path);
+        if (current === null) throw new Error("production missing");
+        tx.set(path, { ...current, status });
+      });
+      const error = await thrown(amendStudioMemberships(db, input, OPTIONS));
+      expect(error).toBeInstanceOf(StateConflict);
+      expect(await db.get(V2_PATH)).toBeNull();
+    }
+  });
+
+  test("invalid memberships, wrong versions and unknown production kinds write nothing", async () => {
+    const db = await commissioned();
+    const base = f1Policy().memberships;
+    const counter = { transactions: 0 };
+    const guarded = countingDb(db, counter);
+    const duplicate = await thrown(amendStudioMemberships(guarded, {
+      address: ADDRESS, expectedVersion: 1, actor: ACTOR, memberships: [...base, base[0]!],
+    }, OPTIONS));
+    const wrongVersion = await thrown(amendStudioMemberships(guarded, {
+      address: ADDRESS, expectedVersion: 0, actor: ACTOR, memberships: approverMemberships(),
+    }, OPTIONS));
+    await repository(db).create("legacy", { stateFormat: "immutable-pages-v1" });
+    const unknown = await thrown(amendStudioMemberships(guarded, {
+      address: { accountId: ACCOUNT, productionId: "legacy" },
+      expectedVersion: 1,
+      actor: ACTOR,
+      memberships: approverMemberships(),
+    }, OPTIONS));
+
+    expect(duplicate).toBeInstanceOf(StudioPolicyRefused);
+    expect(wrongVersion).toBeInstanceOf(StateConflict);
+    expect(unknown).toBeInstanceOf(StateConflict);
+    expect(counter.transactions).toBe(0);
+    expect((await production(db)).revision).toBe(0);
+    expect(await db.get(V2_PATH)).toBeNull();
+  });
+
+  test("agents cannot revoke provider keys in the role contract", () => {
+    const roles = JSON.parse(readFileSync(new URL("../../../../contracts/roles.json", import.meta.url), "utf8")) as {
+      actions: { revoke_provider_key: { grants: { agent: string } } };
+    };
+    expect(roles.actions.revoke_provider_key.grants.agent).toBe("no");
   });
 });

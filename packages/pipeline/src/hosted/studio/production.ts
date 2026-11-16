@@ -10,7 +10,7 @@ import type { Principal } from "../../../../core/src/studio/common.ts";
 import { validateStudioPolicySnapshot, type StudioPolicySnapshot } from "../../../../core/src/studio/policy.ts";
 import { routingArtifactId, validateRoutingRecord, type ClassRoutingRecord } from "../../../../core/src/routing-record.ts";
 import { productionBudgetPath, type Budget } from "../budget-state.ts";
-import { hostedAccountKey, hostedProductionPath, StateConflict, type Json, type Production, type StateDatabase } from "../production-state.ts";
+import { hostedAccountKey, hostedActionPath, hostedProductionPath, StateConflict, type Action, type Json, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { canonicalStateJson, StateValueIntegrityError } from "../state-values.ts";
 import { loadStudioArtifacts, readStudioArtifact, StudioArtifactConflict, writeStudioArtifact } from "./artifact-store.ts";
 import { studioDigest, studioPolicyPath } from "./contract.ts";
@@ -301,6 +301,113 @@ export async function amendStudioPolicy(db: StateDatabase, input: AmendPolicyInp
     const next: Production = { ...production, revision: production.revision + 1, state: { ...state, policyVersion: nextVersion }, updatedAtMs: nowMs };
     tx.create(nextPath, input.policy as Json);
     tx.set(productionPath, next);
+    return next;
+  });
+  return { production: committed, policy: policy.value, replayed: false };
+}
+
+export interface AmendMembershipsInput {
+  readonly address: StudioProductionAddress;
+  readonly expectedVersion: number;
+  readonly actor: Principal;
+  /** The next membership list. Every other policy field is copied from the current version. */
+  readonly memberships: StudioPolicySnapshot["memberships"];
+  /** Paths read in the transaction before any write; their values are passed to writes. */
+  readonly reads?: readonly string[];
+  readonly writes?: (tx: StateTransaction, read: ReadonlyMap<string, Json | null>) => void;
+}
+
+/** Imported productions have a separate state format but retain a policy for their memberships. */
+function isMembershipImport(state: Json): boolean {
+  if (typeof state !== "object" || state === null || Array.isArray(state)) return false;
+  return state.hostedAdmission === "imported-v1" && state.stateFormat === "imported-state-v1";
+}
+
+/**
+ * Changes only memberships while pending work remains claimable. Running work must finish before the production revision
+ * moves. Re-reading every listed action inside the transaction fences a claim racing the amendment.
+ */
+export async function amendStudioMemberships(
+  db: StateDatabase,
+  input: AmendMembershipsInput,
+  options: StudioProductionOptions = {},
+): Promise<AmendPolicyResult> {
+  const { accountId, productionId } = input.address;
+  const accountKey = hostedAccountKey(accountId);
+  if (typeof productionId !== "string" || productionId.length === 0) throw new Error("invalid production id");
+  if (!Number.isSafeInteger(input.expectedVersion) || input.expectedVersion < 0) throw new Error("invalid expected policy version");
+  const nextVersion = input.expectedVersion + 1;
+  const nowMs = (options.clock ?? Date.now)();
+  if (!Number.isSafeInteger(nowMs) || nowMs < 0 || !Number.isFinite(new Date(nowMs).getTime())) throw new Error("invalid server clock");
+
+  const current = await readStudioProduction(db, input.address);
+  if (current === null || (!isStudioState(current.state) && !isMembershipImport(current.state))) {
+    throw new StateConflict("studio production not found");
+  }
+  const currentVersion = policyVersionOf(current.state);
+  if (currentVersion !== input.expectedVersion && !(input.expectedVersion >= 1 && currentVersion === nextVersion)) {
+    throw new StateConflict("policy version is not the expected version");
+  }
+
+  const basePath = studioPolicyPath(accountId, productionId, input.expectedVersion);
+  const baseValue = await db.get<Json>(basePath);
+  const base = baseValue === null ? null : validateStudioPolicySnapshot(baseValue);
+  if (base === null || !base.valid || base.value.productionId !== productionId || base.value.version !== input.expectedVersion) {
+    throw new StateValueIntegrityError("missing or invalid studio policy snapshot");
+  }
+  const nextPath = studioPolicyPath(accountId, productionId, nextVersion);
+  const stored = currentVersion === nextVersion ? await db.get<Json>(nextPath) : null;
+  const storedPolicy = stored === null ? null : validateStudioPolicySnapshot(stored);
+  if (currentVersion === nextVersion && (storedPolicy === null || !storedPolicy.valid || storedPolicy.value.productionId !== productionId || storedPolicy.value.version !== nextVersion)) {
+    throw new StateValueIntegrityError("missing or invalid studio policy snapshot");
+  }
+  const createdAt = storedPolicy !== null && storedPolicy.valid ? storedPolicy.value.createdAt : new Date(nowMs).toISOString();
+  const policy = validateStudioPolicySnapshot({
+    ...base.value,
+    memberships: input.memberships,
+    version: nextVersion,
+    createdAt,
+    createdBy: input.actor,
+  });
+  if (!policy.valid) throw new StudioPolicyRefused("policy is not valid", policy.failures);
+
+  if (currentVersion === nextVersion) {
+    if (canonicalStateJson(stored) !== canonicalStateJson(policy.value)) throw new StateConflict("policy version already exists with different content");
+    return { production: current, policy: policy.value, replayed: true };
+  }
+  const imported = isMembershipImport(current.state);
+  if (current.status === "cancelled" || (imported ? current.status !== "completed" : current.status === "completed")) {
+    throw new StateConflict("production is terminal");
+  }
+
+  // Enqueues move the production revision; claims do not, so each listed action is also read in the transaction.
+  const outstanding = await db.listActions(accountKey, productionId);
+  if (outstanding.some((action) => action.status === "running")) throw new StateConflict("work_running");
+  const productionPath = hostedProductionPath(accountId, productionId);
+  const committed = await db.transaction(async (tx) => {
+    const production = await tx.get<Production>(productionPath);
+    const existing = await tx.get<Json>(nextPath);
+    if (production === null || production.revision !== current.revision) throw new StateConflict("production revision changed before the amendment");
+    if (policyVersionOf(production.state) !== input.expectedVersion) throw new StateConflict("policy version is not the expected version");
+    if (!isStudioState(production.state) && !isMembershipImport(production.state)) throw new StateConflict("studio production not found");
+    const isImported = isMembershipImport(production.state);
+    if (production.status === "cancelled" || (isImported ? production.status !== "completed" : production.status === "completed")) {
+      throw new StateConflict("production is terminal");
+    }
+    if (existing !== null) throw new StateConflict("policy version already exists");
+    for (const action of outstanding) {
+      const again = await tx.get<Action>(hostedActionPath(accountId, action.id));
+      if (again === null || again.id !== action.id || again.productionId !== productionId || again.status !== "pending") {
+        throw new StateConflict("work_running");
+      }
+    }
+    const read = new Map<string, Json | null>();
+    for (const path of input.reads ?? []) read.set(path, await tx.get<Json>(path));
+    const state = production.state as { [key: string]: Json };
+    const next: Production = { ...production, revision: production.revision + 1, state: { ...state, policyVersion: nextVersion }, updatedAtMs: nowMs };
+    tx.create(nextPath, policy.value as unknown as Json);
+    tx.set(productionPath, next);
+    input.writes?.(tx, read);
     return next;
   });
   return { production: committed, policy: policy.value, replayed: false };
