@@ -1,0 +1,1312 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backlot.local/contracts/studio/guarantees.schema.json",
+  "title": "Studio technique guarantees",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "guarantees"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "guarantees": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "still-approved-first",
+        "starts-on-still",
+        "product-shape-exact",
+        "product-pixels-unchanged",
+        "mark-exact",
+        "loop-seamless",
+        "lines-land-on-shots",
+        "music-fits-picture",
+        "edit-stays-in-place",
+        "same-every-episode",
+        "one-filter-every-shot",
+        "speech-matches-line",
+        "model-size-measured",
+        "operation-exact"
+      ],
+      "properties": {
+        "still-approved-first": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "says",
+            "check"
+          ],
+          "properties": {
+            "says": {
+              "type": "string",
+              "minLength": 1
+            },
+            "check": {
+              "type": "string",
+              "minLength": 1
+            },
+            "checkedBy": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind",
+                    "tool",
+                    "command"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "measurement"
+                    },
+                    "tool": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9-]*$"
+                    },
+                    "command": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9-]*$"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind",
+                    "role"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "agent"
+                    },
+                    "role": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "admission"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind",
+                    "id"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "instrument"
+                    },
+                    "id": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9-]*$"
+                    }
+                  }
+                }
+              ],
+              "description": "An unregistered or unarmed instrument is pending, never guaranteed and never a load failure. Admission is guaranteed without arming. A measurement with an unknown tool or command is refused."
+            }
+          }
+        },
+        "starts-on-still": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "says",
+            "check"
+          ],
+          "properties": {
+            "says": {
+              "type": "string",
+              "minLength": 1
+            },
+            "check": {
+              "type": "string",
+              "minLength": 1
+            },
+            "checkedBy": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind",
+                    "tool",
+                    "command"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "measurement"
+                    },
+                    "tool": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9-]*$"
+                    },
+                    "command": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9-]*$"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind",
+                    "role"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "agent"
+                    },
+                    "role": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "admission"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind",
+                    "id"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "instrument"
+                    },
+                    "id": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9-]*$"
+                    }
+                  }
+                }
+              ],
+              "description": "An unregistered or unarmed instrument is pending, never guaranteed and never a load failure. Admission is guaranteed without arming. A measurement with an unknown tool or command is refused."
+            }
+          }
+        },
+        "product-shape-exact": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "says",
+            "check"
+          ],
+          "properties": {
+            "says": {
+              "type": "string",
+              "minLength": 1
+            },
+            "check": {
+              "type": "string",
+              "minLength": 1
+            },
+            "checkedBy": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind",
+                    "tool",
+                    "command"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "measurement"
+                    },
+                    "tool": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9-]*$"
+                    },
+                    "command": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9-]*$"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind",
+                    "role"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "agent"
+                    },
+                    "role": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "admission"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind",
+                    "id"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "instrument"
+                    },
+                    "id": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9-]*$"
+                    }
+                  }
+                }
+              ],
+              "description": "An unregistered or unarmed instrument is pending, never guaranteed and never a load failure. Admission is guaranteed without arming. A measurement with an unknown tool or command is refused."
+            }
+          }
+        },
+        "product-pixels-unchanged": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "says",
+            "check"
+          ],
+          "properties": {
+            "says": {
+              "type": "string",
+              "minLength": 1
+            },
+            "check": {
+              "type": "string",
+              "minLength": 1
+            },
+            "checkedBy": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind",
+                    "tool",
+                    "command"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "measurement"
+                    },
+                    "tool": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9-]*$"
+                    },
+                    "command": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9-]*$"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind",
+                    "role"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "agent"
+                    },
+                    "role": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "admission"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind",
+                    "id"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "instrument"
+                    },
+                    "id": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9-]*$"
+                    }
+                  }
+                }
+              ],
+              "description": "An unregistered or unarmed instrument is pending, never guaranteed and never a load failure. Admission is guaranteed without arming. A measurement with an unknown tool or command is refused."
+            }
+          }
+        },
+        "mark-exact": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "says",
+            "check"
+          ],
+          "properties": {
+            "says": {
+              "type": "string",
+              "minLength": 1
+            },
+            "check": {
+              "type": "string",
+              "minLength": 1
+            },
+            "checkedBy": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind",
+                    "tool",
+                    "command"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "measurement"
+                    },
+                    "tool": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9-]*$"
+                    },
+                    "command": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9-]*$"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind",
+                    "role"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "agent"
+                    },
+                    "role": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "admission"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind",
+                    "id"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "instrument"
+                    },
+                    "id": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9-]*$"
+                    }
+                  }
+                }
+              ],
+              "description": "An unregistered or unarmed instrument is pending, never guaranteed and never a load failure. Admission is guaranteed without arming. A measurement with an unknown tool or command is refused."
+            }
+          }
+        },
+        "loop-seamless": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "says",
+            "check"
+          ],
+          "properties": {
+            "says": {
+              "type": "string",
+              "minLength": 1
+            },
+            "check": {
+              "type": "string",
+              "minLength": 1
+            },
+            "checkedBy": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind",
+                    "tool",
+                    "command"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "measurement"
+                    },
+                    "tool": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9-]*$"
+                    },
+                    "command": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9-]*$"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind",
+                    "role"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "agent"
+                    },
+                    "role": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "admission"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind",
+                    "id"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "instrument"
+                    },
+                    "id": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9-]*$"
+                    }
+                  }
+                }
+              ],
+              "description": "An unregistered or unarmed instrument is pending, never guaranteed and never a load failure. Admission is guaranteed without arming. A measurement with an unknown tool or command is refused."
+            }
+          }
+        },
+        "lines-land-on-shots": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "says",
+            "check"
+          ],
+          "properties": {
+            "says": {
+              "type": "string",
+              "minLength": 1
+            },
+            "check": {
+              "type": "string",
+              "minLength": 1
+            },
+            "checkedBy": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind",
+                    "tool",
+                    "command"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "measurement"
+                    },
+                    "tool": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9-]*$"
+                    },
+                    "command": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9-]*$"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind",
+                    "role"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "agent"
+                    },
+                    "role": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "admission"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind",
+                    "id"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "instrument"
+                    },
+                    "id": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9-]*$"
+                    }
+                  }
+                }
+              ],
+              "description": "An unregistered or unarmed instrument is pending, never guaranteed and never a load failure. Admission is guaranteed without arming. A measurement with an unknown tool or command is refused."
+            }
+          }
+        },
+        "music-fits-picture": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "says",
+            "check"
+          ],
+          "properties": {
+            "says": {
+              "type": "string",
+              "minLength": 1
+            },
+            "check": {
+              "type": "string",
+              "minLength": 1
+            },
+            "checkedBy": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind",
+                    "tool",
+                    "command"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "measurement"
+                    },
+                    "tool": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9-]*$"
+                    },
+                    "command": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9-]*$"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind",
+                    "role"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "agent"
+                    },
+                    "role": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "admission"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind",
+                    "id"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "instrument"
+                    },
+                    "id": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9-]*$"
+                    }
+                  }
+                }
+              ],
+              "description": "An unregistered or unarmed instrument is pending, never guaranteed and never a load failure. Admission is guaranteed without arming. A measurement with an unknown tool or command is refused."
+            }
+          }
+        },
+        "edit-stays-in-place": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "says",
+            "check"
+          ],
+          "properties": {
+            "says": {
+              "type": "string",
+              "minLength": 1
+            },
+            "check": {
+              "type": "string",
+              "minLength": 1
+            },
+            "checkedBy": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind",
+                    "tool",
+                    "command"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "measurement"
+                    },
+                    "tool": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9-]*$"
+                    },
+                    "command": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9-]*$"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind",
+                    "role"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "agent"
+                    },
+                    "role": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "admission"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind",
+                    "id"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "instrument"
+                    },
+                    "id": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9-]*$"
+                    }
+                  }
+                }
+              ],
+              "description": "An unregistered or unarmed instrument is pending, never guaranteed and never a load failure. Admission is guaranteed without arming. A measurement with an unknown tool or command is refused."
+            }
+          }
+        },
+        "same-every-episode": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "says",
+            "check"
+          ],
+          "properties": {
+            "says": {
+              "type": "string",
+              "minLength": 1
+            },
+            "check": {
+              "type": "string",
+              "minLength": 1
+            },
+            "checkedBy": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind",
+                    "tool",
+                    "command"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "measurement"
+                    },
+                    "tool": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9-]*$"
+                    },
+                    "command": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9-]*$"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind",
+                    "role"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "agent"
+                    },
+                    "role": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "admission"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind",
+                    "id"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "instrument"
+                    },
+                    "id": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9-]*$"
+                    }
+                  }
+                }
+              ],
+              "description": "An unregistered or unarmed instrument is pending, never guaranteed and never a load failure. Admission is guaranteed without arming. A measurement with an unknown tool or command is refused."
+            }
+          }
+        },
+        "one-filter-every-shot": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "says",
+            "check"
+          ],
+          "properties": {
+            "says": {
+              "type": "string",
+              "minLength": 1
+            },
+            "check": {
+              "type": "string",
+              "minLength": 1
+            },
+            "checkedBy": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind",
+                    "tool",
+                    "command"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "measurement"
+                    },
+                    "tool": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9-]*$"
+                    },
+                    "command": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9-]*$"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind",
+                    "role"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "agent"
+                    },
+                    "role": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "admission"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind",
+                    "id"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "instrument"
+                    },
+                    "id": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9-]*$"
+                    }
+                  }
+                }
+              ],
+              "description": "An unregistered or unarmed instrument is pending, never guaranteed and never a load failure. Admission is guaranteed without arming. A measurement with an unknown tool or command is refused."
+            }
+          }
+        },
+        "speech-matches-line": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "says",
+            "check"
+          ],
+          "properties": {
+            "says": {
+              "type": "string",
+              "minLength": 1
+            },
+            "check": {
+              "type": "string",
+              "minLength": 1
+            },
+            "checkedBy": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind",
+                    "tool",
+                    "command"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "measurement"
+                    },
+                    "tool": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9-]*$"
+                    },
+                    "command": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9-]*$"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind",
+                    "role"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "agent"
+                    },
+                    "role": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "admission"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind",
+                    "id"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "instrument"
+                    },
+                    "id": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9-]*$"
+                    }
+                  }
+                }
+              ],
+              "description": "An unregistered or unarmed instrument is pending, never guaranteed and never a load failure. Admission is guaranteed without arming. A measurement with an unknown tool or command is refused."
+            }
+          }
+        },
+        "model-size-measured": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "says",
+            "check"
+          ],
+          "properties": {
+            "says": {
+              "type": "string",
+              "minLength": 1
+            },
+            "check": {
+              "type": "string",
+              "minLength": 1
+            },
+            "checkedBy": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind",
+                    "tool",
+                    "command"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "measurement"
+                    },
+                    "tool": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9-]*$"
+                    },
+                    "command": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9-]*$"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind",
+                    "role"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "agent"
+                    },
+                    "role": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "admission"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind",
+                    "id"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "instrument"
+                    },
+                    "id": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9-]*$"
+                    }
+                  }
+                }
+              ],
+              "description": "An unregistered or unarmed instrument is pending, never guaranteed and never a load failure. Admission is guaranteed without arming. A measurement with an unknown tool or command is refused."
+            }
+          }
+        },
+        "operation-exact": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "says",
+            "check"
+          ],
+          "properties": {
+            "says": {
+              "type": "string",
+              "minLength": 1
+            },
+            "check": {
+              "type": "string",
+              "minLength": 1
+            },
+            "checkedBy": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind",
+                    "tool",
+                    "command"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "measurement"
+                    },
+                    "tool": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9-]*$"
+                    },
+                    "command": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9-]*$"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind",
+                    "role"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "agent"
+                    },
+                    "role": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "admission"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind",
+                    "id"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "instrument"
+                    },
+                    "id": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9-]*$"
+                    }
+                  }
+                }
+              ],
+              "description": "An unregistered or unarmed instrument is pending, never guaranteed and never a load failure. Admission is guaranteed without arming. A measurement with an unknown tool or command is refused."
+            }
+          }
+        }
+      }
+    }
+  }
+}

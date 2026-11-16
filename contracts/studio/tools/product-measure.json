@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "id": "product-measure",
+  "name": "Product measure",
+  "does": "Measures a product's shape in a picture against its 3D model.",
+  "kind": "own",
+  "executables": ["python3"],
+  "runsOn": [
+    "render"
+  ],
+  "runsOnWords": "On the studio's servers",
+  "version": "built in",
+  "versionWords": "Built in",
+  "versionCheck": null,
+  "versionSource": null,
+  "artifacts": [],
+  "licence": null,
+  "commercialUse": {
+    "value": "allowed",
+    "condition": null,
+    "met": null,
+    "source": "docs/plans/studio-application/research/tools/product-measure.md"
+  },
+  "dependencies": [],
+  "usedFor": [
+    "Measures a product's shape in a picture against its 3D model."
+  ],
+  "neverFor": [],
+  "howItRuns": null,
+  "stages": [
+    "sources",
+    "takes"
+  ],
+  "sharedLibrary": false
+}

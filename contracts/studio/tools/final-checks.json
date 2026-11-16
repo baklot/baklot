@@ -1,0 +1,34 @@
+{
+  "schemaVersion": 1,
+  "id": "final-checks",
+  "name": "The final checks",
+  "does": "Runs every check the release depends on.",
+  "kind": "built_in",
+  "executables": [],
+  "runsOn": [
+    "studio"
+  ],
+  "runsOnWords": "Inside the studio",
+  "version": "built in",
+  "versionWords": "Built in",
+  "versionCheck": null,
+  "versionSource": null,
+  "artifacts": [],
+  "licence": null,
+  "commercialUse": {
+    "value": "allowed",
+    "condition": null,
+    "met": null,
+    "source": "docs/plans/studio-application/research/tools/final-checks.md"
+  },
+  "dependencies": [],
+  "usedFor": [
+    "Runs every check the release depends on."
+  ],
+  "neverFor": [],
+  "howItRuns": null,
+  "stages": [
+    "qc"
+  ],
+  "sharedLibrary": false
+}

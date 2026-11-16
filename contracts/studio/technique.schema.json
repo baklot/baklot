@@ -1,0 +1,267 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backlot.local/contracts/studio/technique.schema.json",
+  "title": "Studio technique",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "id",
+    "name",
+    "sentence",
+    "kind",
+    "steps",
+    "guarantees",
+    "inputs",
+    "stages",
+    "neverFor",
+    "owner",
+    "implementation"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]*$"
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1
+    },
+    "sentence": {
+      "type": "string",
+      "minLength": 1
+    },
+    "kind": {
+      "enum": [
+        "tools_only",
+        "with_model"
+      ]
+    },
+    "steps": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "does",
+          "tool",
+          "command",
+          "operationClass",
+          "person"
+        ],
+        "properties": {
+          "does": {
+            "type": "string",
+            "minLength": 1
+          },
+          "tool": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^[a-z][a-z0-9-]*$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "command": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^[a-z][a-z0-9-]*$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "operationClass": {
+            "anyOf": [
+              {
+                "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/operationClass"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "person": {
+            "type": "boolean"
+          }
+        }
+      },
+      "minItems": 1
+    },
+    "guarantees": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "checkedBy"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "enum": [
+              "still-approved-first",
+              "starts-on-still",
+              "product-shape-exact",
+              "product-pixels-unchanged",
+              "mark-exact",
+              "loop-seamless",
+              "lines-land-on-shots",
+              "music-fits-picture",
+              "edit-stays-in-place",
+              "same-every-episode",
+              "one-filter-every-shot",
+              "speech-matches-line",
+              "model-size-measured",
+              "operation-exact"
+            ]
+          },
+          "checkedBy": {
+            "anyOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "kind",
+                  "tool",
+                  "command"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "measurement"
+                  },
+                  "tool": {
+                    "type": "string",
+                    "pattern": "^[a-z][a-z0-9-]*$"
+                  },
+                  "command": {
+                    "type": "string",
+                    "pattern": "^[a-z][a-z0-9-]*$"
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "kind",
+                  "role"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "agent"
+                  },
+                  "role": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "admission"
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "kind",
+                  "id"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "instrument"
+                  },
+                  "id": {
+                    "type": "string",
+                    "pattern": "^[a-z][a-z0-9-]*$"
+                  }
+                }
+              }
+            ],
+            "description": "An unregistered or unarmed instrument is pending, never guaranteed and never a load failure. Admission is guaranteed without arming. A measurement with an unknown tool or command is refused."
+          }
+        }
+      }
+    },
+    "inputs": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "stages": {
+      "type": "array",
+      "items": {
+        "anyOf": [
+          {
+            "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/creativeStation"
+          },
+          {
+            "const": "shared-library"
+          }
+        ]
+      },
+      "uniqueItems": true
+    },
+    "neverFor": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "owner": {
+      "enum": [
+        "l-agents",
+        "l-prod",
+        "l-edit",
+        "l-auth",
+        "l-assets"
+      ]
+    },
+    "implementation": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "module",
+            "export"
+          ],
+          "properties": {
+            "module": {
+              "type": "string",
+              "minLength": 1
+            },
+            "export": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  }
+}

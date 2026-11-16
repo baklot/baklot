@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "jobId": "job_one",
+  "status": "ok",
+  "reason": null,
+  "outputs": [
+    {
+      "name": "image",
+      "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "bytes": 10,
+      "mediaType": "image/png"
+    }
+  ],
+  "values": {
+    "frames": 24
+  },
+  "tool": {
+    "id": "blender",
+    "version": "5.2.4"
+  },
+  "argv": [
+    "blender",
+    "--version"
+  ],
+  "wallMs": 1
+}

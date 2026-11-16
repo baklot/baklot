@@ -1,0 +1,127 @@
+{
+  "schemaVersion": 1,
+  "fixtures": {
+    "valid-job.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/render-job.schema.json"
+      ],
+      "assumptions": [
+        "The fixture tests the contract shape."
+      ],
+      "dropped": []
+    },
+    "invalid-blend.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/render-job.schema.json"
+      ],
+      "assumptions": [
+        "The fixture tests the contract shape."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "schema",
+        "instancePath": "/inputs/0/mediaType",
+        "keyword": "enum"
+      }
+    },
+    "invalid-deadline.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/render-job.schema.json"
+      ],
+      "assumptions": [
+        "The fixture tests the contract shape."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "schema",
+        "instancePath": "/deadlineMs",
+        "keyword": "maximum"
+      }
+    },
+    "invalid-extra-param.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/render-job.schema.json"
+      ],
+      "assumptions": [
+        "The fixture tests the contract shape."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "mirror",
+        "field": "params.extra"
+      }
+    },
+    "invalid-missing-param.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/render-job.schema.json"
+      ],
+      "assumptions": [
+        "The fixture tests the contract shape."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "mirror",
+        "field": "params.input"
+      }
+    },
+    "invalid-unknown-command.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/render-job.schema.json"
+      ],
+      "assumptions": [
+        "The fixture tests the contract shape."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "mirror",
+        "field": "command"
+      }
+    },
+    "valid-outcome.json": {
+      "class": "synthetic",
+      "target": "#/$defs/outcome",
+      "sources": [
+        "contracts/studio/render-job.schema.json"
+      ],
+      "assumptions": [
+        "The fixture tests the contract shape."
+      ],
+      "dropped": []
+    },
+    "invalid-input-too-large.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/render-job.schema.json"
+      ],
+      "assumptions": [
+        "The fixture tests the contract shape."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "schema",
+        "instancePath": "/inputs/0/bytes",
+        "keyword": "maximum"
+      }
+    },
+    "invalid-total-too-large.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/render-job.schema.json"
+      ],
+      "assumptions": [
+        "The fixture tests the contract shape."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "mirror",
+        "field": "inputs"
+      }
+    }
+  }
+}

@@ -1,0 +1,214 @@
+{
+  "schemaVersion": 1,
+  "id": "blender",
+  "name": "Blender",
+  "does": "Renders 3D models into stills and turntables, and measures them.",
+  "kind": "installed",
+  "executables": ["blender"],
+  "runsOn": [
+    "render"
+  ],
+  "runsOnWords": "The render worker, with no screen and no graphics card",
+  "version": "5.2.4",
+  "versionWords": "5.2.4 LTS",
+  "versionCheck": {
+    "argv": [
+      "blender",
+      "--version"
+    ],
+    "expect": "5.2.4"
+  },
+  "versionSource": {
+    "url": "https://mirror.blender.org/release/Blender5.2/",
+    "read": "2026-11-16",
+    "quote": "5.2.4",
+    "record": "docs/plans/studio-application/research/tools/blender.md",
+    "digest": "sha256:08031034e6ba4c97a422e463ba3a0d4829de274b043a06e5aa7271dc61b496f1"
+  },
+  "artifacts": [
+    {
+      "name": "blender-5.2.4-linux-x64.tar.xz",
+      "url": "https://mirror.blender.org/release/Blender5.2/blender-5.2.4-linux-x64.tar.xz",
+      "digest": "sha256:2fd14c50987426897ba60237ee996edf2b4151f4b1a72a460ca20be58c1d2d86"
+    }
+  ],
+  "licence": {
+    "spdx": "GPL-3.0-or-later",
+    "words": "GPL-3.0-or-later; distributed components have additional licenses",
+    "source": {
+      "url": "https://github.com/blender/blender/blob/v5.2.4/release/license/license.md",
+      "read": "2026-11-16",
+      "quote": "GNU General Public License v3.0 or later",
+      "record": "docs/plans/studio-application/research/tools/blender.md",
+      "digest": "sha256:f73b4cfed4a862c2b8ca4fb6907271f68977688c5d5a91d777c00c40218ef507"
+    }
+  },
+  "commercialUse": {
+    "value": "allowed",
+    "condition": null,
+    "met": null,
+    "source": "docs/plans/studio-application/research/tools/blender.md"
+  },
+  "dependencies": [
+    {
+      "name": "libxi6",
+      "version": "2:1.8.2-1",
+      "spdx": "LicenseRef-Debian-libxi6",
+      "source": {
+        "url": "https://metadata.ftp-master.debian.org/changelogs//main/libx/libxi/libxi_1.8.2-1_copyright",
+        "read": "2026-11-16",
+        "quote": "Permission to use, copy, modify, distribute, and sell this software and its",
+        "record": "docs/plans/studio-application/research/tools/libxi6.md",
+        "digest": "sha256:c812f9c54513ae593aab9580b54a4b18219648df7068d49ca1daa47f522ba3fa"
+      },
+      "versionSource": {
+        "url": "https://packages.debian.org/trixie/libxi6",
+        "read": "2026-11-16",
+        "quote": "2:1.8.2-1",
+        "record": "docs/plans/studio-application/research/tools/libxi6.md",
+        "digest": "sha256:b253e69c59808b7e72365ea357f778ad1ba9bf9bcb3c2e4231491c580a04572f"
+      },
+      "artifacts": []
+    },
+    {
+      "name": "libxxf86vm1",
+      "version": "1:1.1.4-1+b4",
+      "spdx": "LicenseRef-Debian-libxxf86vm1",
+      "source": {
+        "url": "https://metadata.ftp-master.debian.org/changelogs//main/libx/libxxf86vm/libxxf86vm_1.1.4-1_copyright",
+        "read": "2026-11-16",
+        "quote": "Permission is hereby granted, free of charge, to any person obtaining",
+        "record": "docs/plans/studio-application/research/tools/libxxf86vm1.md",
+        "digest": "sha256:8a18884e1be08a37bf1b8fc9a14eba800e65a98d6ea19bb5d8b0ccf35f9bbcc4"
+      },
+      "versionSource": {
+        "url": "https://packages.debian.org/trixie/libxxf86vm1",
+        "read": "2026-11-16",
+        "quote": "1:1.1.4-1+b4",
+        "record": "docs/plans/studio-application/research/tools/libxxf86vm1.md",
+        "digest": "sha256:ac4a8b41841a3595565819b5f877c3766e7400f6e0803acbe773dbf76edf6bf1"
+      },
+      "artifacts": []
+    },
+    {
+      "name": "libxfixes3",
+      "version": "1:6.0.0-2+b4",
+      "spdx": "LicenseRef-Debian-libxfixes3",
+      "source": {
+        "url": "https://metadata.ftp-master.debian.org/changelogs//main/libx/libxfixes/libxfixes_6.0.0-2_copyright",
+        "read": "2026-11-16",
+        "quote": "Permission to use, copy, modify, distribute, and sell this software and its",
+        "record": "docs/plans/studio-application/research/tools/libxfixes3.md",
+        "digest": "sha256:051ffe073ab38244c504bb379903b4ecda6081fb3d97d0d3dce44bc11712eef2"
+      },
+      "versionSource": {
+        "url": "https://packages.debian.org/trixie/libxfixes3",
+        "read": "2026-11-16",
+        "quote": "1:6.0.0-2+b4",
+        "record": "docs/plans/studio-application/research/tools/libxfixes3.md",
+        "digest": "sha256:a2d74ccf8e6334e4db894161c4894c1ebe05815838b7981b73e79df444d5ccf2"
+      },
+      "artifacts": []
+    },
+    {
+      "name": "libxrender1",
+      "version": "1:0.9.12-1",
+      "spdx": "LicenseRef-Debian-libxrender1",
+      "source": {
+        "url": "https://metadata.ftp-master.debian.org/changelogs//main/libx/libxrender/libxrender_0.9.12-1_copyright",
+        "read": "2026-11-16",
+        "quote": "Permission to use, copy, modify, distribute, and sell this software and its",
+        "record": "docs/plans/studio-application/research/tools/libxrender1.md",
+        "digest": "sha256:ed2a78123a5076b4f11da38cb1ffb85b5cb9fdc26b5746c517b1d7e7a9029704"
+      },
+      "versionSource": {
+        "url": "https://packages.debian.org/trixie/libxrender1",
+        "read": "2026-11-16",
+        "quote": "1:0.9.12-1",
+        "record": "docs/plans/studio-application/research/tools/libxrender1.md",
+        "digest": "sha256:1089c773bfb97ba5a6ebc8a54111c3f6976895798dc434e43ba779847b4de3df"
+      },
+      "artifacts": []
+    },
+    {
+      "name": "libxkbcommon0",
+      "version": "1.7.0-2",
+      "spdx": "LicenseRef-Debian-libxkbcommon0",
+      "source": {
+        "url": "https://metadata.ftp-master.debian.org/changelogs//main/libx/libxkbcommon/libxkbcommon_1.7.0-2_copyright",
+        "read": "2026-11-16",
+        "quote": "Permission is hereby granted, free of charge, to any person obtaining a",
+        "record": "docs/plans/studio-application/research/tools/libxkbcommon0.md",
+        "digest": "sha256:5eeaeb1b6e029a0274e1573765bb0bae2926ef96a3679203faa4fd00fdaeaa88"
+      },
+      "versionSource": {
+        "url": "https://packages.debian.org/trixie/libxkbcommon0",
+        "read": "2026-11-16",
+        "quote": "1.7.0-2",
+        "record": "docs/plans/studio-application/research/tools/libxkbcommon0.md",
+        "digest": "sha256:20caf4a7d67100e05b09151f04af90f02e29baad1dffb411ff05b84d770729fc"
+      },
+      "artifacts": []
+    },
+    {
+      "name": "libsm6",
+      "version": "2:1.2.6-1",
+      "spdx": "LicenseRef-Debian-libsm6",
+      "source": {
+        "url": "https://metadata.ftp-master.debian.org/changelogs//main/libs/libsm/libsm_1.2.6-1_copyright",
+        "read": "2026-11-16",
+        "quote": "Permission to use, copy, modify, distribute, and sell this software and its",
+        "record": "docs/plans/studio-application/research/tools/libsm6.md",
+        "digest": "sha256:333d829128c80619625f7e43a0ff0e79f36812b2b7ba12696eec9b4b42ce729b"
+      },
+      "versionSource": {
+        "url": "https://packages.debian.org/trixie/libsm6",
+        "read": "2026-11-16",
+        "quote": "2:1.2.6-1",
+        "record": "docs/plans/studio-application/research/tools/libsm6.md",
+        "digest": "sha256:7b68c252037d440b7cf9be10efe3862cec92225f9b6b1db9695055533e5a6853"
+      },
+      "artifacts": []
+    },
+    {
+      "name": "libgl1",
+      "version": "1.7.0-1+b2",
+      "spdx": "LicenseRef-Debian-libgl1",
+      "source": {
+        "url": "https://metadata.ftp-master.debian.org/changelogs//main/libg/libglvnd/libglvnd_1.7.0-1_copyright",
+        "read": "2026-11-16",
+        "quote": "License:\tMIT",
+        "record": "docs/plans/studio-application/research/tools/libgl1.md",
+        "digest": "sha256:37920f219f60efa2fde5d003c51be0608b2159cc74c5eb6d70d630907db2d9a3"
+      },
+      "versionSource": {
+        "url": "https://packages.debian.org/trixie/libgl1",
+        "read": "2026-11-16",
+        "quote": "1.7.0-1+b2",
+        "record": "docs/plans/studio-application/research/tools/libgl1.md",
+        "digest": "sha256:164c0ed5a532fadf73f64bf1ff6d725f76413eb3a923416383b9f6861c68571a"
+      },
+      "artifacts": []
+    }
+  ],
+  "usedFor": [
+    "Staging a product or a character from its 3D model into the still a shot starts from.",
+    "Turning a 3D model so you can judge it.",
+    "Putting a real product into a generated picture with matched light and shadow.",
+    "Measuring a generated 3D model against the product's real size.",
+    "Raising a client's mark as a sign in a picture, when the brief calls for one."
+  ],
+  "neverFor": [
+    "Inventing how a product looks: its shape, colours and finish come from its record.",
+    "Making a moving shot before you approve its first frame.",
+    "Rendering a real person's face.",
+    "Opening a scene file from outside the studio."
+  ],
+  "howItRuns": "Cycles on the processor, at a fixed number of passes, with scripts the studio holds. A scene's own scripts never run.",
+  "stages": [
+    "people",
+    "sources",
+    "takes"
+  ],
+  "sharedLibrary": true
+}

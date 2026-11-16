@@ -1,0 +1,119 @@
+{
+  "schemaVersion": 1,
+  "id": "whisper",
+  "name": "Speech recognition",
+  "does": "Writes down what was said, with the time of every word.",
+  "kind": "installed",
+  "executables": ["whisper-cli","whisper-vad-speech-segments"],
+  "runsOn": [
+    "inspection"
+  ],
+  "runsOnWords": "On the studio's servers",
+  "version": "v1.9.5",
+  "versionWords": "v1.9.5",
+  "versionCheck": {
+    "argv": [
+      "whisper-cli",
+      "--version"
+    ],
+    "expect": "1.9.5"
+  },
+  "versionSource": {
+    "url": "https://api.github.com/repos/ggml-org/whisper.cpp/releases/tags/v1.9.5",
+    "read": "2026-11-16",
+    "quote": "v1.9.5",
+    "record": "docs/plans/studio-application/research/tools/whisper.md",
+    "digest": "sha256:eea144fa1635b0cb0ed4d7ba81f4cbd27cba83313debcf4756c0da23f65d9d4b"
+  },
+  "artifacts": [
+    {
+      "name": "v1.9.5.tar.gz",
+      "url": "https://github.com/ggml-org/whisper.cpp/archive/refs/tags/v1.9.5.tar.gz",
+      "digest": "sha256:ff1a9053feb509ff9d7729703355541ae9690073a6b1c40eb692c962e0dc1720"
+    }
+  ],
+  "licence": {
+    "spdx": "MIT",
+    "words": "MIT",
+    "source": {
+      "url": "https://github.com/ggml-org/whisper.cpp/blob/v1.9.5/LICENSE",
+      "read": "2026-11-16",
+      "quote": "to use, copy, modify, merge, publish, distribute, sublicense, and/or sell",
+      "record": "docs/plans/studio-application/research/tools/whisper.md",
+      "digest": "sha256:94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d"
+    }
+  },
+  "commercialUse": {
+    "value": "allowed",
+    "condition": null,
+    "met": null,
+    "source": "docs/plans/studio-application/research/tools/whisper.md"
+  },
+  "dependencies": [
+    {
+      "name": "whisper-large-v3-turbo-q5_0",
+      "version": "5359861c739e955e79d9a303bcbc70fb988958b1",
+      "spdx": "MIT",
+      "source": {
+        "url": "https://huggingface.co/ggerganov/whisper.cpp/raw/main/README.md",
+        "read": "2026-11-16",
+        "quote": "license: mit",
+        "record": "docs/plans/studio-application/research/tools/whisper-large-v3-turbo-q5_0.md",
+        "digest": "sha256:21fd967098804f33fc84e803fb0e5ab7666d71801f4027cf28a65e7af09c1758"
+      },
+      "versionSource": {
+        "url": "https://huggingface.co/api/models/ggerganov/whisper.cpp?blobs=true",
+        "read": "2026-11-16",
+        "quote": "5359861c739e955e79d9a303bcbc70fb988958b1",
+        "record": "docs/plans/studio-application/research/tools/whisper-large-v3-turbo-q5_0.md",
+        "digest": "sha256:589f78679d32123e4c4f18e6ab078ed03f82d014c13f243cbf9e208cfcce272b"
+      },
+      "artifacts": [
+        {
+          "name": "ggml-large-v3-turbo-q5_0.bin",
+          "url": "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-large-v3-turbo-q5_0.bin",
+          "digest": "sha256:394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2"
+        }
+      ]
+    },
+    {
+      "name": "whisper-silero-v5.1.2",
+      "version": "9ffd54a1e1ee413ddf265af9913beaf518d1639b",
+      "spdx": "MIT",
+      "source": {
+        "url": "https://huggingface.co/ggml-org/whisper-vad/raw/main/README.md",
+        "read": "2026-11-16",
+        "quote": "license: mit",
+        "record": "docs/plans/studio-application/research/tools/whisper-silero-v5.1.2.md",
+        "digest": "sha256:6c1077880c654e84e103c34d2f7560e058ee62fecd2bc868db0249641c5d247e"
+      },
+      "versionSource": {
+        "url": "https://huggingface.co/api/models/ggml-org/whisper-vad?blobs=true",
+        "read": "2026-11-16",
+        "quote": "9ffd54a1e1ee413ddf265af9913beaf518d1639b",
+        "record": "docs/plans/studio-application/research/tools/whisper-silero-v5.1.2.md",
+        "digest": "sha256:781b0863b0be7c8de12883a47b114564ad9adaf6b837f72f702853879bc88c38"
+      },
+      "artifacts": [
+        {
+          "name": "ggml-silero-v5.1.2.bin",
+          "url": "https://huggingface.co/ggml-org/whisper-vad/resolve/9ffd54a1e1ee413ddf265af9913beaf518d1639b/ggml-silero-v5.1.2.bin",
+          "digest": "sha256:29940d98d42b91fbd05ce489f3ecf7c72f0a42f027e4875919a28fb4c04ea2cf"
+        }
+      ]
+    }
+  ],
+  "usedFor": [
+    "Writes down what was said, with the time of every word."
+  ],
+  "neverFor": [],
+  "howItRuns": null,
+  "stages": [
+    "voice",
+    "takes",
+    "sound-edit",
+    "mix",
+    "qc"
+  ],
+  "sharedLibrary": false
+}

@@ -1,0 +1,113 @@
+{
+  "schemaVersion": 1,
+  "id": "opencv",
+  "name": "OpenCV",
+  "does": "Lines up frames and measures how much changed.",
+  "kind": "installed",
+  "executables": ["python3"],
+  "runsOn": [
+    "render"
+  ],
+  "runsOnWords": "On the studio's servers",
+  "version": "4.10.0+dfsg-5",
+  "versionWords": "4.10.0+dfsg-5",
+  "versionCheck": null,
+  "versionSource": {
+    "url": "https://packages.debian.org/trixie/python3-opencv",
+    "read": "2026-11-16",
+    "quote": "4.10.0+dfsg-5",
+    "record": "docs/plans/studio-application/research/tools/opencv.md",
+    "digest": "sha256:d17647180c9f8bf81aa6a407a7be55b4393602f92460b8904fe86da96e1abc23"
+  },
+  "artifacts": [],
+  "licence": {
+    "spdx": "Apache-2.0 AND BSD-3-Clause",
+    "words": "Apache-2.0 AND BSD-3-Clause",
+    "source": {
+      "url": "https://metadata.ftp-master.debian.org/changelogs//main/o/opencv/opencv_4.10.0+dfsg-5_copyright",
+      "read": "2026-11-16",
+      "quote": "License: Apache-2.0 AND BSD-3-Clause",
+      "record": "docs/plans/studio-application/research/tools/opencv.md",
+      "digest": "sha256:30663fd618fd5682ba70756a685858e789c2adac32ea2adeee5f0f2584ef378c"
+    }
+  },
+  "commercialUse": {
+    "value": "allowed",
+    "condition": null,
+    "met": null,
+    "source": "docs/plans/studio-application/research/tools/opencv.md"
+  },
+  "dependencies": [
+    {
+      "name": "python",
+      "version": "3.13.5-1",
+      "spdx": "PSF-2.0",
+      "source": {
+        "url": "https://metadata.ftp-master.debian.org/changelogs//main/p/python3.13/python3.13_3.13.5-2+deb13u5_copyright",
+        "read": "2026-11-16",
+        "quote": "2. Subject to the terms and conditions of this License Agreement, PSF\nhereby grants Licensee a nonexclusive, royalty-free, world-wide\nlicense to reproduce, analyze, test, perform and/or display publicly,\nprepare derivative works, distribute, and otherwise use Python alone",
+        "record": "docs/plans/studio-application/research/tools/python.md",
+        "digest": "sha256:f1cbf908e1daa8789b389fdcf17811ed36b675d736b39a103591399861350382"
+      },
+      "versionSource": {
+        "url": "https://packages.debian.org/trixie/python3",
+        "read": "2026-11-16",
+        "quote": "3.13.5-1",
+        "record": "docs/plans/studio-application/research/tools/python.md",
+        "digest": "sha256:7a820a492f44818e9cf8a3dfd101763053e54d169022b391fb8ca49c45959308"
+      },
+      "artifacts": []
+    },
+    {
+      "name": "numpy",
+      "version": "1:2.2.4+ds-1",
+      "spdx": "BSD-3-Clause",
+      "source": {
+        "url": "https://metadata.ftp-master.debian.org/changelogs//main/n/numpy/numpy_2.2.4+ds-1_copyright",
+        "read": "2026-11-16",
+        "quote": "License: BSD-3-Clause",
+        "record": "docs/plans/studio-application/research/tools/numpy.md",
+        "digest": "sha256:e8178e87d916f7d9741d744616df78af635eb420a65588233ff10a157e7d5304"
+      },
+      "versionSource": {
+        "url": "https://packages.debian.org/trixie/python3-numpy",
+        "read": "2026-11-16",
+        "quote": "1:2.2.4+ds-1",
+        "record": "docs/plans/studio-application/research/tools/numpy.md",
+        "digest": "sha256:899e3cd856b9f461d11a86878053f188bba12b7eeee6c9509a27e9497049e3e5"
+      },
+      "artifacts": []
+    },
+    {
+      "name": "pillow",
+      "version": "11.1.0-5+deb13u4",
+      "spdx": "HPND",
+      "source": {
+        "url": "https://metadata.ftp-master.debian.org/changelogs//main/p/pillow/pillow_11.1.0-5+deb13u4_copyright",
+        "read": "2026-11-16",
+        "quote": "Permission to use, copy, modify, and distribute this software and its\nassociated documentation for any purpose and without fee is hereby\ngranted",
+        "record": "docs/plans/studio-application/research/tools/pillow.md",
+        "digest": "sha256:4cb4800c9da6fd4fa8bed9002c486d2b67cfb3d65a38dac0bdc90b7dd3826115"
+      },
+      "versionSource": {
+        "url": "https://packages.debian.org/trixie/python3-pil",
+        "read": "2026-11-16",
+        "quote": "11.1.0-5+deb13u4",
+        "record": "docs/plans/studio-application/research/tools/pillow.md",
+        "digest": "sha256:593465e2c0417affe358ee6f99adcd277db63897b002a2f2336b2456f08719d9"
+      },
+      "artifacts": []
+    }
+  ],
+  "usedFor": [
+    "Lines up frames and measures how much changed."
+  ],
+  "neverFor": [],
+  "howItRuns": null,
+  "stages": [
+    "sources",
+    "takes",
+    "shot-review"
+  ],
+  "sharedLibrary": false
+}

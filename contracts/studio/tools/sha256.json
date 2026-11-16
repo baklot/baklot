@@ -1,0 +1,37 @@
+{
+  "schemaVersion": 1,
+  "id": "sha256",
+  "name": "SHA-256",
+  "does": "Checks a file is exactly the one recorded.",
+  "kind": "built_in",
+  "executables": [],
+  "runsOn": [
+    "studio"
+  ],
+  "runsOnWords": "Inside the studio",
+  "version": "built in",
+  "versionWords": "Built in",
+  "versionCheck": null,
+  "versionSource": null,
+  "artifacts": [],
+  "licence": null,
+  "commercialUse": {
+    "value": "allowed",
+    "condition": null,
+    "met": null,
+    "source": "docs/plans/studio-application/research/tools/sha256.md"
+  },
+  "dependencies": [],
+  "usedFor": [
+    "Checks a file is exactly the one recorded."
+  ],
+  "neverFor": [],
+  "howItRuns": null,
+  "stages": [
+    "storyboard",
+    "sources",
+    "package",
+    "archive"
+  ],
+  "sharedLibrary": false
+}
