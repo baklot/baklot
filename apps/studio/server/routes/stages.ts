@@ -1,0 +1,247 @@
+import { anchorSchema, creativeStationSchema } from "../../../../packages/core/src/studio/common.ts";
+import type { StageNoteAnchor } from "../../../../packages/core/src/studio/stage-note.ts";
+import type { Json } from "../../../../packages/pipeline/src/hosted/production-state.ts";
+import type { StudioPerson } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
+import type { StudioAddress } from "../../../../packages/pipeline/src/hosted/studio/controller-core.ts";
+import {
+  studioHomeView,
+  studioPinStageNote,
+  studioPrepareStageDecision,
+  studioProductionFrame,
+  studioRecordStageDecision,
+  studioStageCall,
+  studioStageView,
+  studioWithdrawStageNote,
+  type StudioRuntime,
+} from "../../../../packages/pipeline/src/hosted/studio/front-door.ts";
+import { StudioGreenlightRefused, studioWebAuthnChallenge } from "../../../../packages/pipeline/src/hosted/studio/greenlight.ts";
+import { STUDIO_GATE_RELEASE } from "../../../../packages/pipeline/src/hosted/studio/release-data.ts";
+import { StudioDecisionRefused } from "../../../../packages/pipeline/src/hosted/studio/review.ts";
+import { StudioStageCallRefused, type StageId } from "../../../../packages/pipeline/src/hosted/studio/stage-calls.ts";
+import type { StudioStageViewOptions } from "../../../../packages/pipeline/src/hosted/studio/stage-view.ts";
+import { studioProductionOf, StudioViewRefused } from "../../../../packages/pipeline/src/hosted/studio/views.ts";
+import { HttpError, type StudioContext, type StudioRoute, type StudioRouteModule } from "../http.ts";
+import { listAgentGrants } from "../oauth.ts";
+import { createStudioAssertionVerifier, hasStudioPasskey, relyingPartyOf } from "../passkeys.ts";
+import { requireBrowserSession, requireSignedInWrite } from "../session.ts";
+
+const PRODUCTION_ID = /^[A-Za-z0-9_-]{1,100}$/;
+const TIME_ZONE = /^[A-Za-z0-9_+\-/]{1,64}$/;
+const NOTE_ID = /^note_[A-Za-z0-9_-]{1,123}$/;
+const CHALLENGE_ID = /^[A-Za-z0-9_-]{1,200}$/;
+const DIGEST_MAX_LENGTH = 2000;
+
+/** Status and code only: engine messages and record contents never reach a refusal body. */
+const REFUSAL_STATUS: Readonly<Record<string, number>> = {
+  invalid_body: 400,
+  invalid_input: 400,
+  invalid_payload: 400,
+  note_required: 400,
+  forbidden: 403,
+  invalid_assertion: 403,
+  not_author: 403,
+  not_eligible: 403,
+  not_found: 404,
+  not_studio: 404,
+  binding_moved: 409,
+  challenge_consumed: 409,
+  conflict: 409,
+  not_a_decision: 409,
+  not_open: 409,
+  not_ready: 409,
+  not_waiting: 409,
+  notes_open: 409,
+  passkey_required: 409,
+  unsupported_in_m1: 409,
+  version_superseded: 409,
+  view_changed: 409,
+  challenge_expired: 410,
+};
+
+async function guarded<T>(action: () => Promise<T>): Promise<T> {
+  try {
+    return await action();
+  } catch (error) {
+    if (error instanceof StudioStageCallRefused || error instanceof StudioViewRefused || error instanceof StudioGreenlightRefused || error instanceof StudioDecisionRefused) {
+      const status = REFUSAL_STATUS[error.code];
+      if (status !== undefined) throw new HttpError(status, error.code === "not_studio" ? "not_found" : error.code);
+    }
+    throw error;
+  }
+}
+
+function stageOf(ctx: StudioContext): StageId {
+  const result = creativeStationSchema.safeParse(ctx.params["stageId"]);
+  if (!result.success) throw new HttpError(404, "not_found");
+  return result.data;
+}
+
+async function addressOf(rt: StudioRuntime, ctx: StudioContext, accountId: string): Promise<StudioAddress> {
+  const productionId = ctx.params["id"] ?? "";
+  if (!PRODUCTION_ID.test(productionId)) throw new HttpError(404, "not_found");
+  const address = { accountId, productionId };
+  await studioProductionOf(rt.db, address);
+  return address;
+}
+
+function timeZoneOf(value: unknown): string {
+  return typeof value === "string" && TIME_ZONE.test(value) ? value : "";
+}
+
+async function optionsOf(rt: StudioRuntime, accountId: string, timeZone: string): Promise<StudioStageViewOptions> {
+  const [agentGrants, passkey] = await Promise.all([
+    listAgentGrants({ db: rt.db }, accountId),
+    hasStudioPasskey(rt.db, accountId),
+  ]);
+  // An older account may have an unknown passkey state. Keep Accept enabled; the passkey step tells the person when the browser has none.
+  return { reads: { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants }, hasPasskey: passkey !== false, timeZone };
+}
+
+function objectBody(ctx: StudioContext, allowed: readonly string[]): Record<string, unknown> {
+  const value = ctx.readJson();
+  if (typeof value !== "object" || value === null || Array.isArray(value)) throw new HttpError(400, "invalid_body");
+  const body = value as Record<string, unknown>;
+  if (Object.keys(body).some((key) => !allowed.includes(key))) throw new HttpError(400, "invalid_body");
+  return body;
+}
+
+function viewDigestOf(body: Record<string, unknown>): string {
+  const value = body["viewDigest"];
+  if (typeof value !== "string" || value.length === 0 || value.length > DIGEST_MAX_LENGTH) throw new HttpError(400, "invalid_body");
+  return value;
+}
+
+function callOf(body: Record<string, unknown>): "accept" | "send_back" {
+  const call = body["call"];
+  if (call !== "accept" && call !== "send_back") throw new HttpError(400, "invalid_body");
+  return call;
+}
+
+function noteBodyOf(body: Record<string, unknown>): { viewDigest: string; body: string; anchor?: StageNoteAnchor } {
+  const viewDigest = viewDigestOf(body);
+  const text = body["body"];
+  if (typeof text !== "string" || text.length === 0 || [...text].length > 2000) throw new HttpError(400, "invalid_body");
+  const anchor = body["anchor"];
+  if (anchor === undefined) return { viewDigest, body: text };
+  const parsed = anchorSchema.safeParse(anchor);
+  if (!parsed.success) throw new HttpError(400, "invalid_body");
+  return { viewDigest, body: text, anchor: parsed.data };
+}
+
+function personOf(accountId: string): StudioPerson {
+  return { kind: "person", accountId };
+}
+
+/** Account identity and write authority come only from the browser session. */
+export function stageRoutes(rt: StudioRuntime): StudioRouteModule {
+  const routes: readonly StudioRoute[] = [
+    {
+      method: "GET", path: "/api/studio/home",
+      handle: async (ctx) => {
+        const session = await requireBrowserSession(ctx);
+        await guarded(async () => {
+          const options = await optionsOf(rt, session.accountId, timeZoneOf(ctx.url.searchParams.get("tz")));
+          ctx.json(200, await studioHomeView(rt, session.accountId, personOf(session.accountId), options));
+        });
+      },
+    },
+    {
+      method: "GET", path: "/api/studio/productions/:id",
+      handle: async (ctx) => {
+        const session = await requireBrowserSession(ctx);
+        await guarded(async () => {
+          const address = await addressOf(rt, ctx, session.accountId);
+          const options = await optionsOf(rt, session.accountId, timeZoneOf(ctx.url.searchParams.get("tz")));
+          ctx.json(200, await studioProductionFrame(rt, address, personOf(session.accountId), options));
+        });
+      },
+    },
+    {
+      method: "GET", path: "/api/studio/productions/:id/stages/:stageId",
+      handle: async (ctx) => {
+        const stageId = stageOf(ctx);
+        const session = await requireBrowserSession(ctx);
+        await guarded(async () => {
+          const address = await addressOf(rt, ctx, session.accountId);
+          const options = await optionsOf(rt, session.accountId, timeZoneOf(ctx.url.searchParams.get("tz")));
+          ctx.json(200, await studioStageView(rt, address, personOf(session.accountId), stageId, options));
+        });
+      },
+    },
+    {
+      method: "POST", path: "/api/studio/productions/:id/stages/:stageId/notes",
+      handle: async (ctx) => {
+        const stageId = stageOf(ctx);
+        const session = await requireSignedInWrite(ctx);
+        await guarded(async () => {
+          const address = await addressOf(rt, ctx, session.accountId);
+          const body = objectBody(ctx, ["viewDigest", "body", "anchor", "tz"]);
+          const input = noteBodyOf(body);
+          const options = await optionsOf(rt, session.accountId, timeZoneOf(body["tz"]));
+          ctx.json(200, await studioPinStageNote(rt, address, { person: personOf(session.accountId), stageId, ...input }, options));
+        });
+      },
+    },
+    {
+      method: "POST", path: "/api/studio/productions/:id/stages/:stageId/notes/:noteId/withdraw",
+      handle: async (ctx) => {
+        const stageId = stageOf(ctx);
+        const session = await requireSignedInWrite(ctx);
+        const noteId = ctx.params["noteId"] ?? "";
+        if (!NOTE_ID.test(noteId)) throw new HttpError(404, "not_found");
+        await guarded(async () => {
+          const address = await addressOf(rt, ctx, session.accountId);
+          objectBody(ctx, []);
+          ctx.json(200, await studioWithdrawStageNote(rt, address, { person: personOf(session.accountId), stageId, noteId }));
+        });
+      },
+    },
+    {
+      method: "POST", path: "/api/studio/productions/:id/stages/:stageId/calls",
+      handle: async (ctx) => {
+        const stageId = stageOf(ctx);
+        const session = await requireSignedInWrite(ctx);
+        await guarded(async () => {
+          const address = await addressOf(rt, ctx, session.accountId);
+          const body = objectBody(ctx, ["viewDigest", "call", "tz"]);
+          const input = { person: personOf(session.accountId), stageId, viewDigest: viewDigestOf(body), call: callOf(body) };
+          const options = await optionsOf(rt, session.accountId, timeZoneOf(body["tz"]));
+          ctx.json(200, await studioStageCall(rt, address, input, options));
+        });
+      },
+    },
+    {
+      method: "POST", path: "/api/studio/productions/:id/stages/:stageId/calls/prepare",
+      handle: async (ctx) => {
+        const stageId = stageOf(ctx);
+        const session = await requireSignedInWrite(ctx);
+        await guarded(async () => {
+          const address = await addressOf(rt, ctx, session.accountId);
+          const body = objectBody(ctx, ["viewDigest", "call", "tz"]);
+          const input = { person: personOf(session.accountId), stageId, viewDigest: viewDigestOf(body), call: callOf(body) };
+          const options = await optionsOf(rt, session.accountId, timeZoneOf(body["tz"]));
+          const prepared = await studioPrepareStageDecision(rt, address, input, options);
+          ctx.json(200, { challengeId: prepared.challengeId, webAuthnChallenge: studioWebAuthnChallenge(prepared.challenge) });
+        });
+      },
+    },
+    {
+      method: "POST", path: "/api/studio/productions/:id/stages/:stageId/calls/record",
+      handle: async (ctx) => {
+        const stageId = stageOf(ctx);
+        const session = await requireSignedInWrite(ctx);
+        await guarded(async () => {
+          const address = await addressOf(rt, ctx, session.accountId);
+          const body = objectBody(ctx, ["challengeId", "response"]);
+          const challengeId = body["challengeId"];
+          if (typeof challengeId !== "string" || !CHALLENGE_ID.test(challengeId) || body["response"] === undefined) throw new HttpError(400, "invalid_body");
+          const person = personOf(session.accountId);
+          const verifier = createStudioAssertionVerifier({ db: rt.db, rp: relyingPartyOf(ctx.deps.config), person });
+          const recorded = await studioRecordStageDecision(rt, address, { person, stageId, challengeId, response: body["response"] as Json }, { verifier });
+          ctx.json(200, { callId: null, decisionIds: recorded.decisionIds });
+        });
+      },
+    },
+  ];
+  return routes.map((route) => ({ ...route, bearerRefusalStatus: 401 as const }));
+}

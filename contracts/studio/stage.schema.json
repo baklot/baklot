@@ -1,0 +1,402 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backlot.local/contracts/studio/stage.schema.json",
+  "title": "Studio stage definition",
+  "description": "Product words, dependencies, artifacts and participants for one studio stage.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "id",
+    "label",
+    "craft",
+    "purpose",
+    "question",
+    "accept",
+    "inputs",
+    "kind",
+    "decision",
+    "artifacts",
+    "evidence",
+    "maker",
+    "readers",
+    "change",
+    "flow",
+    "empty",
+    "detailsNote"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "id": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/creativeStation"
+    },
+    "label": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+    },
+    "craft": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "purpose": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+    },
+    "question": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "accept": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+    },
+    "inputs": {
+      "description": "Unique stage ids, or exactly [\"*\"].",
+      "oneOf": [
+        {
+          "type": "array",
+          "items": {
+            "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/creativeStation"
+          },
+          "uniqueItems": true
+        },
+        {
+          "type": "array",
+          "prefixItems": [
+            {
+              "const": "*"
+            }
+          ],
+          "minItems": 1,
+          "maxItems": 1
+        }
+      ]
+    },
+    "kind": {
+      "enum": [
+        "authoring",
+        "gate",
+        "decision",
+        "projection"
+      ]
+    },
+    "decision": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "humanStage",
+            "gate",
+            "handler",
+            "applies"
+          ],
+          "properties": {
+            "humanStage": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/humanStage"
+            },
+            "gate": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/engineGate"
+            },
+            "handler": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+            },
+            "applies": {
+              "type": "string",
+              "enum": ["always", "when_open"],
+              "description": "always uses the human decision for the stage; when_open uses it only while an escalation is open, otherwise the stage takes ordinary calls."
+            }
+          }
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "evidence": {
+      "type": "object",
+      "description": "A gate outcome claimed by a graph evidence node with the same gate, authority and instrument belongs only to that node's station. A selector matches only outcomes that no graph node claims.",
+      "additionalProperties": false,
+      "required": ["selectors"],
+      "properties": {
+        "selectors": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["gate", "authority"],
+                "properties": {
+                  "gate": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/engineGate" },
+                  "authority": { "const": "instrument" },
+                  "instrument": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["gate", "authority"],
+                "properties": {
+                  "gate": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/engineGate" },
+                  "authority": { "const": "agent" }
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    "artifacts": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "patterns",
+        "primary"
+      ],
+      "properties": {
+        "patterns": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9-]*(/(\\*|[A-Za-z0-9][A-Za-z0-9._~-]*))*$"
+          },
+          "uniqueItems": true
+        },
+        "primary": {
+          "anyOf": [
+            {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/artifactId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "maker": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "role"
+          ],
+          "properties": {
+            "kind": {
+              "const": "agent"
+            },
+            "role": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString",
+              "description": "The role must exist in the agent roles registry; the mirror and registry loader enforce this."
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "operationClass"
+          ],
+          "properties": {
+            "kind": {
+              "const": "generation"
+            },
+            "operationClass": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/operationClass"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "tool"
+          ],
+          "properties": {
+            "kind": {
+              "const": "tool"
+            },
+            "tool": {
+              "enum": [
+                "source-ledger",
+                "final-checks",
+                "archive"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "const": "none"
+            }
+          }
+        }
+      ]
+    },
+    "readers": {
+      "type": "array",
+      "description": "Each role must exist in the agent roles registry; the mirror and registry loader enforce this.",
+      "items": {
+        "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+      },
+      "uniqueItems": true
+    },
+    "change": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "artifactType",
+            "editablePaths",
+            "maxOperations",
+            "maxChangedBytes",
+            "context"
+          ],
+          "properties": {
+            "artifactType": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/artifactType"
+            },
+            "editablePaths": {
+              "type": "array",
+              "items": {
+                "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+              }
+            },
+            "maxOperations": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger"
+            },
+            "maxChangedBytes": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger"
+            },
+            "context": {
+              "type": "array",
+              "items": {
+                "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+              }
+            }
+          }
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The artifact type must match the primary artifact type; the mirror enforces this cross-field invariant."
+    },
+    "flow": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "waitsForLock",
+        "gate",
+        "gateTarget",
+        "runningLine"
+      ],
+      "properties": {
+        "waitsForLock": {
+          "type": "boolean"
+        },
+        "gate": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/creativeStation"
+              },
+              "uniqueItems": true
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "gateTarget": {
+          "anyOf": [
+            {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/creativeStation"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "runningLine": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "empty": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "tools",
+        "agents"
+      ],
+      "properties": {
+        "tools": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "agents": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "detailsNote": {
+      "anyOf": [
+        {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  }
+}

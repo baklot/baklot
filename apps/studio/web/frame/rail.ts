@@ -1,0 +1,53 @@
+import type { StudioProductionFrameView } from "../api.ts";
+import { h } from "../dom.ts";
+import { openAllStages } from "./dialogs.ts";
+
+/**
+ * The production's frame: the ten phases down the left and the work to their right. `content` is what the page shows in
+ * the work column (a stage, a proposal, or the list of stages when the address names none).
+ */
+export function frameShell(frame: StudioProductionFrameView, stageId: string | null, content: HTMLElement): HTMLElement {
+  return h("div", { class: "shell" }, rail(frame, stageId), h("div", { class: "work", id: "work" }, content));
+}
+
+/**
+ * The rail: Close phases (the drawer's, at narrow widths), All stages, then each phase as a disclosure of its stages, open
+ * for the phase of the stage shown. Each stage link carries its status mark; the word is for assistive technology.
+ */
+function rail(frame: StudioProductionFrameView, stageId: string | null): HTMLElement {
+  const close = h("button", { type: "button", class: "quiet close-rail" }, "Close phases");
+  close.addEventListener("click", () => setRailOpen(false, true));
+  const all = h("button", { type: "button", class: "all-stages" }, "All stages");
+  all.addEventListener("click", () => openAllStages(frame));
+  const phases = frame.phases.map((phase) => h(
+    "details",
+    { class: "rail-links", "aria-label": phase.name, open: phase.stages.some((stage) => stage.id === stageId) },
+    h("summary", null, h("span", { class: "rail-number" }, phase.number), phase.name),
+    phase.stages.map((stage) => h(
+      "a",
+      { href: `/studio/${encodeURIComponent(frame.productionId)}/${encodeURIComponent(stage.id)}`, "aria-current": stage.id === stageId ? "page" : undefined },
+      h("span", { class: "stamp rail-stamp", "data-status": stage.stamp }, h("span", { class: "visually-hidden" }, stage.word)),
+      h("span", { class: "rail-label" }, stage.label),
+    )),
+  ));
+  return h("nav", { class: "rail glass-rail", id: "rail", "aria-label": "Phases" }, h("div", { class: "rail-scroll" }, close, all, h("div", { class: "phase-list" }, phases)));
+}
+
+/** Wires the top bar's Phases toggle: at 700px and below the rail is a drawer it opens and closes. */
+export function bindPhasesToggle(toggle: HTMLButtonElement): void {
+  toggle.addEventListener("click", () => setRailOpen(toggle.getAttribute("aria-expanded") !== "true", false));
+}
+
+/** Escape closes an open drawer and returns focus to the toggle. A dialog's own Escape is the dialog's. */
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape" || document.querySelector("dialog[open]") !== null) return;
+  if (document.querySelector(".rail.open") !== null) setRailOpen(false, true);
+});
+
+function setRailOpen(open: boolean, focusToggle: boolean): void {
+  const toggle = document.querySelector<HTMLButtonElement>(".phase-toggle");
+  document.getElementById("rail")?.classList.toggle("open", open);
+  toggle?.setAttribute("aria-expanded", String(open));
+  if (open) document.querySelector<HTMLElement>("#rail .close-rail")?.focus({ preventScroll: true });
+  else if (focusToggle) toggle?.focus({ preventScroll: true });
+}

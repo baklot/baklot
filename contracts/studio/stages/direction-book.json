@@ -1,0 +1,41 @@
+{
+  "schemaVersion": 1,
+  "id": "direction-book",
+  "evidence": { "selectors": [] },
+  "label": "Look & direction",
+  "craft": "Also called the direction book",
+  "purpose": "How the film is drawn and shot: the style, the light and the camera rules.",
+  "question": "Is this how the film should look?",
+  "accept": "Accept",
+  "inputs": [
+    "directions",
+    "constitution"
+  ],
+  "kind": "authoring",
+  "decision": null,
+  "artifacts": {
+    "patterns": [
+      "direction-book"
+    ],
+    "primary": "direction-book"
+  },
+  "maker": {
+    "kind": "agent",
+    "role": "art-director"
+  },
+  "readers": [
+    "art-director"
+  ],
+  "change": null,
+  "flow": {
+    "waitsForLock": false,
+    "gate": null,
+    "gateTarget": null,
+    "runningLine": null
+  },
+  "empty": {
+    "tools": null,
+    "agents": null
+  },
+  "detailsNote": null
+}

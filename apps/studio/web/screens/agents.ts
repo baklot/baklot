@@ -4,31 +4,35 @@ import { h, timeElement } from "../dom.ts";
 import { revokeRefusal } from "../refusals.ts";
 
 /**
- * Screen 10, Connected agents. Each grant shows its client, when it was granted, and whether it is still connected. Revoke
- * is offered on a connected grant only. It is a CSRF-protected write; `refresh` reads the list again so the screen shows
- * the server's state with a line of notice.
+ * Screen 10, Connected agents. Each grant shows its client, when it was granted and its grant id, and whether it is still
+ * connected. Revoke is offered on a connected grant only. It is a CSRF-protected write; `refresh` reads the list again so
+ * the screen shows the server's state with a line of notice.
  */
 export function agentsScreen(view: StudioAgentsView, session: SessionView, refresh: (notice: string) => void, notice = ""): HTMLElement {
   return h(
-    "section",
-    { class: "agents", "aria-labelledby": "agents-title" },
-    h("div", { class: "board-head" }, h("h1", { id: "agents-title" }, "Connected agents"), h("a", { class: "button primary", href: "/studio", "data-primary": true }, "Back to the studio")),
-    h("p", { class: "lead" }, "A connected agent reads the bound plan of your productions and records an assessment. It cannot accept changes, decide, change keys or limits."),
-    h("p", { class: "status", role: "status" }, notice),
+    "div",
+    { class: "account agents" },
+    h(
+      "header",
+      { class: "screen-head glass-rail stacked" },
+      h("div", { class: "head-line" }, h("h1", { id: "agents-title" }, "Connected agents"), h("a", { class: "button lit", href: "/studio", "data-primary": true }, "Back to the studio")),
+      h("p", { class: "lead" }, "A connected agent reads the bound plan of your productions and records an assessment. It cannot accept changes, decide, change keys or limits."),
+      h("p", { class: "status-line", role: "status" }, notice),
+    ),
     view.agents.length === 0
-      ? h("p", { class: "empty" }, "No agent is connected to your account.")
+      ? h("section", { class: "glass-pane note-pane" }, h("p", { class: "empty" }, "No agent is connected to your account."))
       : h("ol", { class: "agent-list" }, view.agents.map((agent) => agentItem(agent, session, refresh))),
   );
 }
 
 function agentItem(agent: StudioAgentView, session: SessionView, refresh: (notice: string) => void): HTMLElement {
   const connected = agent.status === "connected";
-  const status = h("p", { class: "status", role: "status" });
+  const status = h("p", { class: "status-line", role: "status" });
   return h(
     "li",
-    { class: "agent-item", "data-status": connected ? "passed" : "pending", "data-grant": agent.grantId },
-    h("div", { class: "agent-head" }, h("h2", null, agent.client), h("span", { class: "stamp", "data-status": connected ? "passed" : "pending" }, connected ? "Connected" : "Revoked")),
-    h("p", { class: "meta" }, "Granted ", timeElement(agent.grantedAt)),
+    { class: "agent-item glass-pane has-edge", "data-status": connected ? "passed" : "pending", "data-grant": agent.grantId },
+    h("div", { class: "agent-head" }, h("h2", { class: "code" }, agent.client), h("span", { class: "stamp", "data-status": connected ? "passed" : "pending" }, connected ? "Connected" : "Revoked")),
+    h("p", { class: "meta" }, "Granted ", timeElement(agent.grantedAt), " · ", h("span", { class: "code" }, agent.grantId)),
     agent.revoke === null ? null : h("div", { class: "agent-actions" }, revokeButton(agent, agent.revoke.path, session, refresh, status)),
     status,
   );

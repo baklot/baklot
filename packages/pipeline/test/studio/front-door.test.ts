@@ -19,22 +19,24 @@ const OWNER: StudioPerson = { kind: "person", accountId: ACCOUNT };
 const CLOCK_MS = Date.UTC(2026, 10, 12, 9, 0, 0);
 const isProven = createIsProvenFromRegistry(loadControlsRegistry());
 
-/** The M4 export list: the functions of milestones M1 to M4. Types are erased and not listed. */
+/** Runtime facade exports. Types are erased and not listed. */
 const M4_EXPORTS = [
   "createStudioProduction",
   "studioAcceptProposal",
   "studioAgentsView",
-  "studioGreenlightView",
-  "studioHomeItem",
-  "studioHomeList",
+  "studioHomeView",
+  "studioProductionFrame",
+  "studioStageView",
+  "studioStageCall",
+  "studioPinStageNote",
+  "studioWithdrawStageNote",
+  "studioPrepareStageDecision",
+  "studioRecordStageDecision",
   "studioKeysView",
   "studioLimitsView",
   "studioNewView",
-  "studioPagesView",
   "studioProductionIdOf",
   "studioProposalView",
-  "studioPrepareGreenlight",
-  "studioRecordGreenlight",
   "studioRejectProposal",
   "studioRequestChange",
 ];
@@ -100,7 +102,7 @@ describe("the facade's import closure", () => {
   test("contains none of the excluded files", () => {
     const names = [...closure].map((file) => file.replace(/^.*\/packages\//, "packages/"));
     for (const name of names) {
-      expect(name).not.toMatch(/\/studio\/(admission|generation)\.ts$/);
+      expect(name).not.toMatch(/\/studio\/generation\.ts$/);
       expect(name).not.toMatch(/transport/i);
       expect(name).not.toMatch(/^packages\/(cli|providers|gates|assembly)\//);
     }

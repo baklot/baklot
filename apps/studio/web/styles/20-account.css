@@ -1,0 +1,103 @@
+/* The account screens: sign in, passkey, keys, spending limits, connected agents and connect an agent. Page layout only:
+   material, type, controls, statuses and focus come from identity.css. The rules are the approved mock's studio.css. */
+
+/* ---- The door's room ------------------------------------------------------------------------------------------------- */
+/* Sign in, passkey and connect an agent stand in front of a lens instead of the room. */
+body[data-room="lens"] {
+  --room: #020307;
+  --room-image: url("assets/images/lens-coating-1024.webp");
+  --room-image-tall: url("assets/images/lens-coating-1024.webp");
+  --room-size: auto 118%;
+  --room-x: 108%;
+  --room-y: 46%;
+}
+@media (max-aspect-ratio: 4 / 5) {
+  body[data-room="lens"] { --room-size: 150% auto; --room-x: 50%; --room-y: 0%; }
+}
+/* The lens outside the glass. Behind every pane the lens stays graded under the ceiling. Beside the door's panel and below
+   the bar no glass can ever sit: the panel and the About under it never leave their 560px column, the bar only moves up as
+   the page scrolls (the door, screens/sign-in.ts, sets --door-top where it ends), and this layer steps aside while a
+   dialog is open. There the lens shows ungraded. */
+@media (min-width: 900px) and (min-aspect-ratio: 801 / 1000) {
+  body[data-room="lens"]::after {
+    --door-reach: calc(max(0px, (100% - 1400px) / 2) + var(--gutter) + 560px + 48px);
+    content: "";
+    position: fixed;
+    inset: 0;
+    z-index: -1;
+    pointer-events: none;
+    background: url("assets/images/lens-coating-vivid-1024.webp") var(--room-x) var(--room-y) / var(--room-size) no-repeat;
+    -webkit-mask-image: linear-gradient(to right, transparent var(--door-reach), #000 calc(var(--door-reach) + 96px)), linear-gradient(to bottom, transparent calc(var(--door-top, 100vh) + 8px), #000 calc(var(--door-top, 100vh) + 72px));
+    mask-image: linear-gradient(to right, transparent var(--door-reach), #000 calc(var(--door-reach) + 96px)), linear-gradient(to bottom, transparent calc(var(--door-top, 100vh) + 8px), #000 calc(var(--door-top, 100vh) + 72px));
+    -webkit-mask-composite: source-in;
+    mask-composite: intersect;
+  }
+  body[data-room="lens"]:has(dialog[open])::after { visibility: hidden; }
+}
+
+/* About on the sign-in door, where the top rail carries none: a drop of rail glass at the window's foot (or the page's,
+   when the page is longer), in the panel's column, clear of the panel and of the ungraded lens beside it. */
+body:has(.corner) { position: relative; }
+main:has(> .corner) { padding-bottom: 96px; }
+.corner { position: absolute; left: calc(max(0px, (100% - 1400px) / 2) + var(--gutter)); bottom: 16px; padding: 6px; }
+.corner .quiet { font-size: 15px; padding: 8px 16px; }
+
+/* ---- Shared screen parts --------------------------------------------------------------------------------------------- */
+.screen-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px 24px; padding: 18px 24px; margin-bottom: 20px; }
+.screen-head.stacked { display: grid; justify-content: stretch; gap: 10px; }
+.screen-head .head-line { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px 24px; }
+.empty { font-size: 18px; line-height: 1.55; }
+.note-pane { padding: 28px 28px 30px; }
+.meta { margin-top: 6px; }
+
+/* ---- The door: sign in, passkey, connect an agent -------------------------------------------------------------------- */
+.door { display: grid; align-content: center; min-height: calc(100vh - 230px); }
+.panel { width: 100%; max-width: 560px; padding: 28px 32px 32px; }
+.panel > * + * { margin-top: 16px; }
+.panel-form { display: flex; flex-direction: column; gap: 8px; }
+.panel-form label + input { margin-top: 0; }
+.panel-form button { align-self: flex-start; margin-top: 8px; }
+.consent-actions { display: flex; flex-wrap: wrap; gap: 12px; }
+
+/* ---- Account: keys, limits, connected agents ------------------------------------------------------------------------- */
+.account.keys { max-width: 1040px; }
+.account.limits { max-width: 1080px; }
+.account.agents { max-width: 900px; }
+.agent-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 16px; }
+.agent-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; }
+/* Keys: a pane for each kind of work a key does, a ruled row for each provider in it. From 900px a row reads across: what
+   the key is for and whether one is saved, then the field that saves it. */
+.key-group { padding: 0 24px 2px; }
+.key-group + .key-group { margin-top: 20px; }
+.key-group-head { padding: 18px 0 16px; border-bottom: 1px solid var(--hair); }
+.key-group-head .meta { margin-top: 4px; }
+.key-row { padding: 18px 0 20px; }
+.key-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
+.key-use { margin-top: 6px; }
+.key-about .meta { margin-top: 4px; }
+.key-form { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px; margin-top: 14px; }
+.key-form > div { flex: 1 1 170px; min-width: 0; }
+.key-actions { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 12px; }
+.key-row .status-line { margin-top: 10px; }
+@media (min-width: 900px) {
+  .key-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr); column-gap: 32px; align-items: start; }
+  .key-act .key-form { margin-top: 0; }
+  .key-row > .status-line { grid-column: 1 / -1; }
+}
+.ledger-pane { margin-bottom: 20px; padding: 6px 8px; }
+.limits-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 16px 20px; padding: 20px 22px 22px; }
+.limits-form .actions { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: 12px 20px; }
+.limits-form .actions .meta { margin-top: 0; }
+.limits-form > .status-line { grid-column: 1 / -1; }
+.agent-item { display: grid; gap: 8px; padding: 16px 22px 18px 26px; }
+.agent-head h2 { font-size: 20px; }
+
+/* ---- Narrow widths --------------------------------------------------------------------------------------------------- */
+@media (max-width: 760px) {
+  :is(.door, .account) h1 { font-size: 26px; }
+  .screen-head { padding: 16px 18px; }
+  .panel { padding: 22px 20px 24px; }
+  .door { min-height: 0; padding-top: 24vh; }
+  .ledger-pane { padding: 4px 0; }
+  .key-group { padding: 0 18px 2px; }
+}

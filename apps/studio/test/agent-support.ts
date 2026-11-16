@@ -4,6 +4,7 @@ import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memor
 import { createStudioServer } from "../server/app.ts";
 import type { StudioServerDeps } from "../server/deps.ts";
 import type { StudioRouteModule } from "../server/http.ts";
+import { accountPath, writeIdentity, type StudioAccountRecord } from "../server/identity.ts";
 import { pkceChallengeOf } from "../server/oauth.ts";
 import { openSession, csrfTokenFor, sessionCookieName } from "../server/session.ts";
 import type { StudioPlanAssessmentPort, StudioPlanCompleteInput, StudioPlanBoundRead, StudioAgentPrincipal } from "../server/plan-assessment-port.ts";
@@ -39,9 +40,11 @@ export interface SignedIn {
 
 /** A live browser session for an account, opened in the store the way a sign-in opens it. */
 export async function signIn(deps: StudioServerDeps, accountId: string): Promise<SignedIn> {
-  const token = await deps.db.transaction(async (tx) =>
-    openSession(tx, { accountId, email: `${accountId}@example.test`, origin: "email_code", now: deps.clock.now(), fresh: true }),
-  );
+  const token = await deps.db.transaction(async (tx) => {
+    const email = `${accountId}@example.test`;
+    if ((await tx.get<StudioAccountRecord>(accountPath(accountId))) === null) writeIdentity(tx, email, accountId, deps.clock.now());
+    return openSession(tx, { accountId, email, origin: "email_code", now: deps.clock.now(), fresh: true });
+  });
   return { token, cookie: `${sessionCookieName(deps.config)}=${token}`, csrf: csrfTokenFor(token) };
 }
 

@@ -1,0 +1,102 @@
+import type { SessionView, StudioMadeBy, StudioStageView } from "../api.ts";
+import { h } from "../dom.ts";
+import { detailsPanel } from "../stage/details.ts";
+import { stageEvidence } from "../stage/evidence.ts";
+import { stageHead } from "../stage/head.ts";
+import { type ComposerState, stageNotes } from "../stage/notes.ts";
+import { STUDIO_CLIENT_STAGE_MODULES } from "../stages/index.ts";
+
+export interface StageScreenActions {
+  /** Fetch the stage again and draw it, with an optional notice line at the top of the stage. */
+  reload(notice?: string): Promise<void>;
+  /** Go to a client path from `paths.ts`. */
+  go(path: string): void;
+}
+
+function madeByText(madeBy: StudioMadeBy): string {
+  const maker = madeBy.maker;
+  switch (maker.kind) {
+    case "person":
+      return `Made by ${maker.name}`;
+    case "generation":
+      return `Made by ${maker.model}`;
+    case "agent":
+    case "tool":
+    case "system":
+      return `Made by ${maker.label}`;
+  }
+}
+
+/** What was made: its head with the Made by line, then the stage module's content. */
+function madeSection(view: StudioStageView, session: SessionView, actions: StageScreenActions): HTMLElement {
+  const made = view.made;
+  const by = made.kind === "not_applicable" ? made.text : made.kind === "nothing" ? "Nothing here yet." : madeByText(made.madeBy);
+  const content = STUDIO_CLIENT_STAGE_MODULES[view.stage.id].made({ view, session, actions });
+  return h(
+    "section",
+    { class: "stage-made", "aria-labelledby": "made-h" },
+    h("div", { class: "made-head glass-pane" }, h("h2", { id: "made-h" }, "What was made"), h("p", { class: "made-by" }, view.madeWhen === null || made.kind === "not_applicable" || made.kind === "nothing" ? by : `${by}, ${view.madeWhen}`)),
+    content,
+  );
+}
+
+/**
+ * The stage page: the head with the call, What was made, Notes, How it was checked, and Details beside them (closed by
+ * default), with the Stage and Details tabs on a small window. Every call goes to the server and then `actions.reload`.
+ */
+export function stageScreen(view: StudioStageView, session: SessionView, actions: StageScreenActions): HTMLElement {
+  let composer: ComposerState = { open: false, why: null };
+  let detailsOpen = false;
+
+  const toggle = h("button", { type: "button", class: "quiet details-toggle", "data-action": "details", "aria-expanded": "false", "aria-controls": "details-panel" }, "Details");
+  const stageTab = h("button", { type: "button", "data-action": "panel:stage", "aria-pressed": "true" }, "Stage");
+  const detailsTab = h("button", { type: "button", "data-action": "panel:details", "aria-pressed": "false" }, "Details");
+  const aside = h("aside", { id: "details-panel", class: "context-panel glass-pane", "aria-label": "Details" });
+  const workgrid = h("div", { class: "workgrid" });
+
+  const setDetails = (open: boolean): void => {
+    detailsOpen = open;
+    workgrid.classList.toggle("context-open", open);
+    aside.classList.toggle("is-open", open);
+    toggle.setAttribute("aria-expanded", String(open));
+    stageTab.setAttribute("aria-pressed", String(!open));
+    detailsTab.setAttribute("aria-pressed", String(open));
+  };
+  aside.append(...detailsPanel(view, () => {
+    setDetails(false);
+    toggle.focus();
+  }));
+  toggle.addEventListener("click", () => setDetails(!detailsOpen));
+  stageTab.addEventListener("click", () => setDetails(false));
+  detailsTab.addEventListener("click", () => setDetails(true));
+
+  let notesNode: Node = document.createComment("notes");
+  const drawNotes = (): void => {
+    const next = stageNotes(view, actions, composer, () => {
+      composer = { open: false, why: null };
+      drawNotes();
+    }) ?? document.createComment("notes");
+    notesNode.parentNode?.replaceChild(next, notesNode);
+    notesNode = next;
+  };
+  const openComposer = (why: string): void => {
+    composer = { open: true, why };
+    drawNotes();
+    if (notesNode instanceof HTMLElement) {
+      notesNode.scrollIntoView({ block: "nearest" });
+      notesNode.querySelector("textarea")?.focus();
+    }
+  };
+
+  const canvas = h("div", { class: view.made.kind === "player" ? "canvas has-player" : "canvas" }, madeSection(view, session, actions), notesNode, stageEvidence(view));
+  drawNotes();
+  workgrid.append(canvas, aside);
+
+  return h(
+    "div",
+    { class: "stage-page", "data-screen": "stage", "data-stage": view.stage.id },
+    stageHead(view, actions, { openComposer }, toggle),
+    workgrid,
+    h("div", { class: "mobile-tabs glass-rail is-bar", role: "group", "aria-label": "Show" }, stageTab, detailsTab),
+  );
+}

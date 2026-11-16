@@ -5,6 +5,7 @@ import type { StudioLocalStack } from "../server/local-stack.ts";
 import { loopbackFetch, sessionChannel } from "./agent-support.ts";
 import { LITERAL_TEXT, readyProduction, requestChange, send, textOf, type Session } from "./integration-change-support.ts";
 import type { SoftwareAuthenticator } from "./software-authenticator.ts";
+import type { StudioStageView } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
 import type { LoopbackResponse } from "./support.ts";
 
 /**
@@ -12,23 +13,6 @@ import type { LoopbackResponse } from "./support.ts";
  * scripted proof agent has assessed, so the greenlight is ready for a decision. Every step goes through the real routes.
  */
 
-/** The greenlight screen's JSON (views.ts StudioGreenlightScreen), as the tests read it. */
-export interface GreenlightShown {
-  readonly productionId: string;
-  readonly state: "waiting" | "decided" | "voided";
-  readonly reason: string;
-  readonly ready: boolean;
-  readonly notReady: readonly string[];
-  readonly viewDigest: string | null;
-  readonly decider: { readonly mayDecide: boolean; readonly role: string | null };
-  readonly decision: {
-    readonly decision: "approve" | "reject";
-    readonly reason: string | null;
-    readonly decidedBy: "you" | "a person";
-    readonly credentialId: string;
-    readonly challengeId: string;
-  } | null;
-}
 
 /** The prepare reply: the id to post back, the challenge, and the WebAuthn challenge the browser signs. */
 export interface PreparedShown {
@@ -64,23 +48,21 @@ export async function assessPlan(stack: StudioLocalStack, session: Session, prod
   expect(result.result).toBe("pass");
 }
 
-/** The greenlight screen as the signed-in person reads it. Expects a 200. */
-export async function greenlightOf(stack: StudioLocalStack, session: Session, productionId: string): Promise<GreenlightShown> {
-  const reply = await send(stack, "GET", `/api/studio/productions/${productionId}/greenlight`, { cookie: session.cookie });
+/** The Storyboard stage as the signed-in person reads it. Expects a 200. */
+export async function greenlightOf(stack: StudioLocalStack, session: Session, productionId: string): Promise<StudioStageView> {
+  const reply = await send(stack, "GET", `/api/studio/productions/${productionId}/stages/storyboard`, { cookie: session.cookie });
   expect(reply.status).toBe(200);
-  const shown: GreenlightShown = JSON.parse(reply.body);
-  return shown;
+  return JSON.parse(reply.body) as StudioStageView;
 }
 
-/** A prepare for the given viewing digest, sent with the session's CSRF token. The reply is returned whatever its status. */
-export function prepareWith(stack: StudioLocalStack, session: Session, productionId: string, viewDigest: string, decision?: { readonly value: "approve" | "reject"; readonly reason?: string }): Promise<LoopbackResponse> {
-  const json = decision === undefined ? { viewDigest } : { viewDigest, decision };
-  return send(stack, "POST", `/api/studio/productions/${productionId}/greenlight/prepare`, { ...session, json });
+/** A prepare for the given viewing digest, sent with the session's CSRF token. */
+export function prepareWith(stack: StudioLocalStack, session: Session, productionId: string, viewDigest: string, call: "accept" | "send_back" = "accept"): Promise<LoopbackResponse> {
+  return send(stack, "POST", `/api/studio/productions/${productionId}/stages/storyboard/calls/prepare`, { ...session, json: { viewDigest, call } });
 }
 
 /** A record of one assertion over a prepared challenge. The reply is returned whatever its status. */
 export function recordWith(stack: StudioLocalStack, session: Session, productionId: string, challengeId: string, response: unknown): Promise<LoopbackResponse> {
-  return send(stack, "POST", `/api/studio/productions/${productionId}/greenlight/record`, { ...session, json: { challengeId, response } });
+  return send(stack, "POST", `/api/studio/productions/${productionId}/stages/storyboard/calls/record`, { ...session, json: { challengeId, response } });
 }
 
 /** The passkey assertion the browser would return for a prepared WebAuthn challenge. */

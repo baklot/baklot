@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
+import { readStudioArtifact } from "../../../packages/pipeline/src/hosted/studio/artifact-store.ts";
 import { storedText } from "./browser-acts.ts";
 import type { StudioLocalStack } from "../server/local-stack.ts";
 import {
@@ -49,7 +50,8 @@ describe("a hosted change over a real loopback server (M2)", () => {
   const productionId = await readyProduction(first, session, auth, "change-flow-1");
 
   const before = await pagesOf(first, session, productionId);
-  expect(before.artifact).toMatchObject({ artifactId: "script", revision: 1 });
+  expect(before).toMatchObject({ version: 1, change: { target: { artifactId: "script", baseRevision: 1 } }, made: { kind: "document", blocks: [{ type: "page" }] } });
+  expect(before.versions).toEqual(expect.arrayContaining([expect.objectContaining({ version: 1, summary: expect.any(String), by: "you" })]));
 
   const requested = await requestChange(first, session, productionId, "script", 1, LITERAL_TEXT);
   expect(requested.status).toBe(200);
@@ -69,7 +71,11 @@ describe("a hosted change over a real loopback server (M2)", () => {
   expect(jsonOf(accepted)).toEqual({ revision: 2 });
 
   const after = await pagesOf(first, session, productionId);
-  expect(after.artifact).toMatchObject({ artifactId: "script", revision: 2, origin: "change_request" });
+  expect(after).toMatchObject({ version: 2, change: { target: { artifactId: "script", baseRevision: 2 } }, made: { kind: "document", blocks: [{ type: "page" }] } });
+  expect(JSON.stringify(after.made)).toContain("95 percent");
+  const script = await readStudioArtifact(db, { accountId: session.accountId, productionId, artifactId: "script", revision: 2 });
+  expect(script?.revision).toMatchObject({ artifactId: "script", revision: 2, origin: "change_request", proposalId });
+  expect(after.versions).toEqual(expect.arrayContaining([expect.objectContaining({ version: 2, summary: script?.revision.summary, by: "you" })]));
 
   // Every vendor request the process made was answered by a wire fake on loopback.
   expect(first.vendor.refused()).toBe(0);
@@ -86,7 +92,8 @@ describe("a hosted change over a real loopback server (M2)", () => {
   const second = await start({ db, accounts: [LISTED], vaultMaster: first.deps.vaultMaster });
   const again: Session = await signIn(second, LISTED);
   const reread = await pagesOf(second, again, productionId);
-  expect(reread.artifact).toMatchObject({ artifactId: "script", revision: 2 });
+  expect(reread).toMatchObject({ version: 2, change: { target: { artifactId: "script", baseRevision: 2 } } });
+  expect(reread.versions).toEqual(expect.arrayContaining([expect.objectContaining({ version: 2, summary: script?.revision.summary, by: "you" })]));
   const decided = await proposalOf(second, again, productionId, proposalId);
   expect(decided.status).toBe("accepted");
  });

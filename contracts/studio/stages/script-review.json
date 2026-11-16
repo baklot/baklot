@@ -1,0 +1,39 @@
+{
+  "schemaVersion": 1,
+  "id": "script-review",
+  "evidence": { "selectors": [{ "gate": "plan", "authority": "agent" }] },
+  "label": "Script review",
+  "craft": null,
+  "purpose": "An editor's read of the whole script before it is recorded.",
+  "question": "Do you agree with this read?",
+  "accept": "Accept",
+  "inputs": [
+    "pages",
+    "claims"
+  ],
+  "kind": "gate",
+  "decision": null,
+  "artifacts": {
+    "patterns": [],
+    "primary": null
+  },
+  "maker": {
+    "kind": "agent",
+    "role": "story-editor"
+  },
+  "readers": [
+    "story-editor"
+  ],
+  "change": null,
+  "flow": {
+    "waitsForLock": false,
+    "gate": null,
+    "gateTarget": null,
+    "runningLine": null
+  },
+  "empty": {
+    "tools": null,
+    "agents": null
+  },
+  "detailsNote": null
+}

@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { readdir, readFile } from "node:fs/promises";
 import { join, relative } from "node:path";
+import { readStudioPlanPointer } from "../../../packages/pipeline/src/hosted/studio/controller-core.ts";
+import type { StudioStageView } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
 import {
   connectProofAgent,
   digestOf,
@@ -52,11 +54,11 @@ async function start(accounts: readonly string[]): Promise<StudioLocalStack> {
   return stack;
 }
 
-/** The plan gate of a production as the pages screen reads it. Read as JSON, so every field is checked where it is used. */
-async function planGateOf(stack: StudioLocalStack, session: Session, productionId: string): Promise<unknown> {
-  const reply = await send(stack, "GET", `/api/studio/productions/${productionId}/pages`, { cookie: session.cookie });
+/** The plan agent's current read on the Script review stage. */
+async function planGateOf(stack: StudioLocalStack, session: Session, productionId: string): Promise<StudioStageView> {
+  const reply = await send(stack, "GET", `/api/studio/productions/${productionId}/stages/script-review`, { cookie: session.cookie });
   expect(reply.status).toBe(200);
-  return member(member(jsonOf(reply), "intent"), "planGate");
+  return JSON.parse(reply.body) as StudioStageView;
 }
 
 /** The consent of one signed-in person, over the same JSON route the Connect an agent screen calls. */
@@ -107,8 +109,8 @@ describe("the proof agent against the local stack (AG2)", () => {
     expect(grants.status).toBe(200);
     expect(member(jsonOf(grants), "agents")).toEqual([expect.objectContaining({ clientId: result.clientId, status: "connected" })]);
     const gate = await planGateOf(stack, session, productionId);
-    expect(member(gate, "agent")).toMatchObject({ state: "assessed", passed: true });
-    expect(member(gate, "status")).toBe("passed");
+    expect(gate.agents).toEqual(expect.arrayContaining([expect.objectContaining({ status: "passed", read: expect.stringContaining("No concerns."), waiting: null })]));
+    expect(gate.status.engine?.status).toBe("passed");
   });
 
   test("on a plan with an unmeasured clause it submits reject, and the server records a failed assessment", async () => {
@@ -184,7 +186,7 @@ describe("the proof agent against the local stack (AG2)", () => {
     } finally {
       await client.close();
     }
-    expect(member(await planGateOf(stack, session, productionId), "agent")).toMatchObject({ state: "waiting" });
+    expect((await planGateOf(stack, session, productionId)).agents).toEqual(expect.arrayContaining([expect.objectContaining({ waiting: expect.objectContaining({ state: "waiting" }) })]));
   });
 
   test("a wrong challenge, another account's token and a stale plan revision are each refused by the server, and write nothing", async () => {
@@ -202,7 +204,7 @@ describe("the proof agent against the local stack (AG2)", () => {
     await expect(submitPlanVerdict(client, { productionId, actionId: first.actionId, challengeId: `sha256:${"0".repeat(64)}`, outcome: "pass", summary: "wrong challenge", evidence: [] })).rejects.toMatchObject({
       code: "stale_challenge",
     });
-    expect(member(await planGateOf(stack, session, productionId), "agent")).toMatchObject({ state: "waiting" });
+    expect((await planGateOf(stack, session, productionId)).agents).toEqual(expect.arrayContaining([expect.objectContaining({ waiting: expect.objectContaining({ state: "waiting" }) })]));
 
     // Another account's token: its grant does not own the production, so the production is not found under its account.
     const otherAgent = await connectProofAgent({ origin: stack.origin, consent: consentOf(stack, other), fetch: loopbackFetch(stack.port) });
@@ -213,7 +215,7 @@ describe("the proof agent against the local stack (AG2)", () => {
         (error: unknown) => error,
       );
       expect(refusal).toBeInstanceOf(ProofAgentRefused);
-      expect(refusal).toMatchObject({ code: expect.stringMatching(/^(not_found|not_owner)$/) });
+      expect(member(refusal, "code")).toMatch(/^(not_found|not_owner)$/);
     } finally {
       await otherClient.close();
     }
@@ -221,7 +223,7 @@ describe("the proof agent against the local stack (AG2)", () => {
     // A stale plan revision: the change moves the plan on, so the first assessment's challenge names an earlier binding.
     await acceptChange(stack, session, productionId, 1);
     await expect(submitPlanVerdict(client, { productionId, actionId: first.actionId, challengeId: first.challengeId, outcome: "pass", summary: "stale revision", evidence: [] })).rejects.toBeInstanceOf(ProofAgentRefused);
-    expect(member(await planGateOf(stack, session, productionId), "planRevision")).toBe(2);
+    expect((await readStudioPlanPointer(stack.deps.db, { accountId: session.accountId, productionId }))?.revision).toBe(2);
 
     // The current revision is judged and passes, and the gate reads it on revision 2.
     const second = await readBoundPlan(client, productionId);

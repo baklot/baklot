@@ -1,0 +1,36 @@
+{
+  "schemaVersion": 1,
+  "id": "destinations",
+  "evidence": { "selectors": [] },
+  "label": "Destinations",
+  "craft": null,
+  "purpose": "Where the film goes when it is released, and in what form.",
+  "question": "Are these the right places?",
+  "accept": "Accept",
+  "inputs": [
+    "deliverable-intent"
+  ],
+  "kind": "projection",
+  "decision": null,
+  "artifacts": {
+    "patterns": [],
+    "primary": null
+  },
+  "maker": {
+    "kind": "agent",
+    "role": "producer"
+  },
+  "readers": [],
+  "change": null,
+  "flow": {
+    "waitsForLock": false,
+    "gate": null,
+    "gateTarget": null,
+    "runningLine": null
+  },
+  "empty": {
+    "tools": null,
+    "agents": null
+  },
+  "detailsNote": null
+}

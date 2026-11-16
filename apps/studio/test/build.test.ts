@@ -1,10 +1,12 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { buildStudioBundle, STUDIO_ENTRY, STUDIO_PROVENANCE_FILE, type StudioProvenance } from "../build.ts";
+import { buildStudioBundle, SHELL_HTML, STUDIO_APP_ROOT, STUDIO_ENTRY, STUDIO_PROVENANCE_FILE, type StudioProvenance } from "../build.ts";
 
 const BUILD_TIMEOUT_MS = 120_000;
+const WEB_ROOT = path.join(STUDIO_APP_ROOT, "web");
+const IDENTITY_ROOT = path.resolve(STUDIO_APP_ROOT, "../../packages/identity");
 
 let work = "";
 let first = "";
@@ -32,6 +34,26 @@ async function outputsOf(directory: string): Promise<string[]> {
     .sort();
 }
 
+async function identityInputs(): Promise<string[]> {
+  const files = ["identity.css", "identity.js", "assets/gate.svg", "assets/wordmark.svg"];
+  const groups: readonly [string, (name: string) => boolean][] = [
+    ["assets/fonts", (name) => name.endsWith(".woff2") || (name.startsWith("OFL-") && name.endsWith(".txt"))],
+    ["assets/images", (name) => name.endsWith(".webp")],
+    ["assets/marks", (name) => name.endsWith(".svg")],
+  ];
+  for (const [directory, include] of groups) {
+    const entries = await readdir(path.join(IDENTITY_ROOT, directory), { withFileTypes: true });
+    for (const entry of entries) {
+      if (entry.isFile() && include(entry.name)) files.push(`${directory}/${entry.name}`);
+    }
+  }
+  return files.sort();
+}
+
+function sha256(bytes: Uint8Array | string): string {
+  return `sha256:${new Bun.CryptoHasher("sha256").update(bytes).digest("hex")}`;
+}
+
 describe("studio client build", () => {
   test("two builds of the same sources are byte-identical, with the same provenance", async () => {
     const names = await outputsOf(first);
@@ -46,7 +68,7 @@ describe("studio client build", () => {
 
   test("provenance names every output file's sha256, the source tree digest, the Bun version and the entry", async () => {
     const recorded = JSON.parse(await readFile(path.join(first, STUDIO_PROVENANCE_FILE), "utf8")) as StudioProvenance;
-    expect(recorded.format).toBe("studio-bundle-provenance-v1");
+    expect(recorded.format).toBe("studio-bundle-provenance-v2");
     expect(recorded.entry).toBe(STUDIO_ENTRY);
     expect(recorded.bunVersion).toBe(Bun.version);
     expect(recorded.sourceTreeDigest).toMatch(/^sha256:[0-9a-f]{64}$/);
@@ -58,12 +80,78 @@ describe("studio client build", () => {
     }
   }, BUILD_TIMEOUT_MS);
 
-  test("no output file has an inline script or a remote URL", async () => {
+  test("the identity bundle contains exactly the selected unchanged files", async () => {
+    const identity = await identityInputs();
+    expect(identity).toContain("assets/fonts/atkinson-hyperlegible-next-latin-wght-normal.woff2");
+    expect(identity.some((name) => name.startsWith("assets/marks/"))).toBe(true);
+    expect(identity.some((name) => name.startsWith("assets/images/"))).toBe(true);
+    expect(await outputsOf(first)).toEqual([...identity, "app.css", "app.js", "index.html", STUDIO_PROVENANCE_FILE].sort());
+    for (const name of identity) {
+      const source = await readFile(path.join(IDENTITY_ROOT, name));
+      const output = await readFile(path.join(first, name));
+      expect({ name, same: source.equals(output) }).toEqual({ name, same: true });
+    }
+  }, BUILD_TIMEOUT_MS);
+
+  test("the source digest includes every web file and each copied identity file under its prefixed path", async () => {
+    const sources = [
+      ...(await identityInputs()).map((name) => ({ name: `identity/${name}`, file: path.join(IDENTITY_ROOT, name) })),
+      ...(await outputsOf(WEB_ROOT)).map((name) => ({ name: `web/${name}`, file: path.join(WEB_ROOT, name) })),
+    ].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    const lines: string[] = [];
+    for (const source of sources) lines.push(`${source.name}\t${sha256(await readFile(source.file))}`);
+    expect(firstProvenance.sourceTreeDigest).toBe(sha256(`${lines.join("\n")}\n`));
+  }, BUILD_TIMEOUT_MS);
+
+  test("app.css concatenates top-level stylesheets in filename order, each followed by a newline", async () => {
+    const styles = (await outputsOf(WEB_ROOT)).filter((name) => /^styles\/[^/]+\.css$/.test(name));
+    const parts: Buffer[] = [];
+    for (const name of styles) parts.push(await readFile(path.join(WEB_ROOT, name)), Buffer.from("\n"));
+    expect(await readFile(path.join(first, "app.css"))).toEqual(Buffer.concat(parts));
+  }, BUILD_TIMEOUT_MS);
+
+  test("every CSS URL resolves to a file in the bundle", async () => {
+    const outputs = new Set(await outputsOf(first));
+    for (const stylesheet of ["identity.css", "app.css"]) {
+      const css = await readFile(path.join(first, stylesheet), "utf8");
+      const references = [...css.matchAll(/\burl\(\s*(?:(["'])(.*?)\1|([^)]*?))\s*\)/gi)];
+      if (stylesheet === "identity.css") expect(references.length).toBeGreaterThan(0);
+      for (const reference of references) {
+        const value = (reference[2] ?? reference[3] ?? "").trim();
+        expect(value).not.toBe("");
+        const url = new URL(value, `http://127.0.0.1/${stylesheet}`);
+        expect(url.origin).toBe("http://127.0.0.1");
+        const exists = outputs.has(decodeURIComponent(url.pathname.slice(1)));
+        expect({ stylesheet, value, exists }).toEqual({ stylesheet, value, exists: true });
+      }
+    }
+  }, BUILD_TIMEOUT_MS);
+
+  test("the fresh bundle stays within the byte budgets", async () => {
+    let total = 0;
+    for (const name of await outputsOf(first)) {
+      const size = (await stat(path.join(first, name))).size;
+      expect({ name, withinBudget: size <= 200_000 }).toEqual({ name, withinBudget: true });
+      total += size;
+    }
+    expect((await stat(path.join(first, "app.js"))).size).toBeLessThanOrEqual(250_000);
+    expect((await stat(path.join(first, "app.css"))).size).toBeLessThanOrEqual(80_000);
+    expect(total).toBeLessThanOrEqual(1_000_000);
+  }, BUILD_TIMEOUT_MS);
+
+  test("the shell has the identity and no inline code or remote resource URLs", async () => {
     const shell = await readFile(path.join(first, "index.html"), "utf8");
+    expect(shell).toBe(SHELL_HTML);
+    expect(shell).toContain('<link rel="icon" href="/assets/gate.svg" type="image/svg+xml">');
+    expect(shell).toContain('<link rel="stylesheet" href="/identity.css">');
+    expect(shell).toContain('<script src="/identity.js" defer></script>');
+    expect(shell).toContain('<header id="topbar" class="topbar glass-rail is-bar"></header>');
+    expect(shell).toContain('<dialog id="dialog" aria-labelledby="dialog-title"></dialog>');
     expect(/<script(?![^>]*\bsrc=)[^>]*>/i.test(shell)).toBe(false);
     expect(/<style[\s>]/i.test(shell)).toBe(false);
+    expect(/\sstyle\s*=/i.test(shell)).toBe(false);
     for (const name of await outputsOf(first)) {
-      if (name === STUDIO_PROVENANCE_FILE || name.endsWith(".woff2")) continue;
+      if (!/\.(?:html|css|js|svg)$/.test(name)) continue;
       const text = await readFile(path.join(first, name), "utf8");
       // The SVG namespace identifier names a namespace; it loads nothing. Any other address is a remote reference.
       const loads = text.replaceAll("http://www.w3.org/2000/svg", "");

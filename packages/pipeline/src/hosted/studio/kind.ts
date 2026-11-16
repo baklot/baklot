@@ -37,6 +37,10 @@ export const STUDIO_REVIEW_CONSUMED_FORMAT = "studio-review-consumed-v1";
 export const STUDIO_PROPOSAL_FORMAT = "studio-proposal-v1";
 /** `format` of a proposal's decision at `<production>/proposals/<base64url(proposalId)>/decision/current`. */
 export const STUDIO_PROPOSAL_DECISION_FORMAT = "studio-proposal-decision-v1";
+/** `format` of the ordered stage call index at `<production>/stageCalls/<stageId>`. */
+export const STUDIO_STAGE_CALL_HEAD_FORMAT = "studio-stage-call-head-v1";
+/** `format` of the ordered stage note index at `<production>/stageNotes/<stageId>`. */
+export const STUDIO_STAGE_NOTE_HEAD_FORMAT = "studio-stage-note-head-v1";
 
 /** True when a production state is studio-v1. Every outbox-v2 reader checks the same fields and refuses a studio production. */
 export function isStudioState(state: unknown): boolean {

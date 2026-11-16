@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 1,
+  "id": "call_accepted",
+  "productionId": "studio-example",
+  "stageId": "brief",
+  "call": "accept",
+  "binding": { "artifacts": [], "evidence": [], "digest": "sha256:ed488c9e539637aed10d0bf3d8e5d6b5a7d2476cc464939866af0f1e6818bc88" },
+  "version": 1,
+  "noteIds": ["note_example"],
+  "actor": { "kind": "person", "accountId": "account_example" },
+  "createdAt": "2026-11-15T12:01:00Z"
+}

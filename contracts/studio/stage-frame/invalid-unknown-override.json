@@ -1,0 +1,260 @@
+{
+  "schemaVersion": 1,
+  "phases": [
+    {
+      "id": "commission",
+      "name": "Commission & brief",
+      "stages": [
+        "brief",
+        "audience",
+        "constraints",
+        "deliverable-intent"
+      ]
+    },
+    {
+      "id": "concept",
+      "name": "Concept & premise",
+      "stages": [
+        "premise",
+        "directions",
+        "proof-of-concept"
+      ]
+    },
+    {
+      "id": "world",
+      "name": "World, people & rules",
+      "stages": [
+        "constitution",
+        "people",
+        "references",
+        "series-memory"
+      ]
+    },
+    {
+      "id": "structure",
+      "name": "Story structure",
+      "stages": [
+        "synopsis",
+        "beat-map",
+        "treatment",
+        "episode-arc"
+      ]
+    },
+    {
+      "id": "script",
+      "name": "Script",
+      "stages": [
+        "pages",
+        "dialogue-voice",
+        "claims",
+        "script-review"
+      ]
+    },
+    {
+      "id": "direction",
+      "name": "Direction & preproduction",
+      "stages": [
+        "direction-book",
+        "shot-plan",
+        "storyboard",
+        "bridges",
+        "animatic",
+        "screening"
+      ]
+    },
+    {
+      "id": "production",
+      "name": "Production",
+      "stages": [
+        "sources",
+        "takes",
+        "voice",
+        "score",
+        "sound",
+        "shot-review"
+      ]
+    },
+    {
+      "id": "editorial",
+      "name": "Editorial",
+      "stages": [
+        "cut",
+        "continuity",
+        "sound-edit",
+        "cut-review"
+      ]
+    },
+    {
+      "id": "finishing",
+      "name": "Finishing",
+      "stages": [
+        "picture",
+        "mix",
+        "titles-captions",
+        "qc"
+      ]
+    },
+    {
+      "id": "delivery",
+      "name": "Mastering & delivery",
+      "stages": [
+        "master-spec",
+        "package",
+        "release",
+        "destinations",
+        "archive"
+      ]
+    }
+  ],
+  "forms": {
+    "audio": {
+      "premise": {
+        "label": "Central question",
+        "purpose": "The one question the episode asks.",
+        "question": "Is this the question the episode should ask?"
+      },
+      "pages": {
+        "label": "Transcript & interview plan",
+        "purpose": "The questions to ask, and every word as it was spoken.",
+        "question": "Is this the plan for the interview?"
+      },
+      "beat-map": {
+        "label": "Rundown",
+        "craft": null,
+        "purpose": "The episode's segments in order, each with what it has to do."
+      },
+      "shot-plan": {
+        "label": "Recording plan",
+        "purpose": "Every recording in order, with where and how it is made.",
+        "question": "Is this the recording plan?"
+      },
+      "screening": {
+        "label": "Listening review",
+        "purpose": "The episode heard straight through, the way a listener will hear it.",
+        "accept": "Approve for production"
+      },
+      "people": {
+        "label": "Guests & consent",
+        "purpose": "Who is heard, and their consent to be recorded.",
+        "question": "Are these the right guests, with consent?"
+      },
+      "cut": {
+        "label": "Audio cut",
+        "craft": null,
+        "purpose": "The recordings cut together: the episode's first full shape."
+      },
+      "titles-captions": {
+        "label": "Chapters & transcript",
+        "purpose": "The chapter marks and the transcript, timed to the recording.",
+        "question": "Are the chapters and the transcript right?"
+      },
+      "voice": {
+        "label": "Recording",
+        "craft": null,
+        "purpose": "The interview, recorded.",
+        "question": "Does the recording sound right?"
+      },
+      "dialogue-voice": {
+        "label": "Question delivery",
+        "craft": null,
+        "purpose": "How each question should be asked: pace, weight and where to pause.",
+        "question": "Is this how the questions should sound?"
+      },
+      "unregistered-stage": {
+        "label": "Unknown stage"
+      }
+    },
+    "commercial": {
+      "premise": {
+        "label": "Campaign proposition",
+        "purpose": "The one idea the commercial sells.",
+        "question": "Is this the idea the commercial should sell?"
+      },
+      "pages": {
+        "label": "AV script",
+        "purpose": "Every word and every picture, side by side, with the timing that matters.",
+        "question": "Is this the script to make?"
+      },
+      "people": {
+        "label": "Product & brand",
+        "purpose": "The product and the brand, exactly as they must appear.",
+        "question": "Is this how the product and the brand should appear?"
+      },
+      "deliverable-intent": {
+        "label": "Campaign variants",
+        "purpose": "Each version of the commercial to be delivered, and its shape.",
+        "question": "Are these the versions to deliver?"
+      }
+    }
+  },
+  "notApplicable": [
+    {
+      "stage": "storyboard",
+      "when": {
+        "medium": "audio"
+      },
+      "text": "Audio productions have no storyboard. The recording plan takes its place.",
+      "go": "shot-plan"
+    },
+    {
+      "stage": "animatic",
+      "when": {
+        "medium": "audio"
+      },
+      "text": "Audio productions have no animatic. The listening review takes its place.",
+      "go": "screening"
+    },
+    {
+      "stage": "picture",
+      "when": {
+        "medium": "audio"
+      },
+      "text": "Audio productions have no picture to color.",
+      "go": null
+    },
+    {
+      "stage": "episode-arc",
+      "when": {
+        "form": "film"
+      },
+      "text": "Standalone films have no episode arc.",
+      "go": null
+    },
+    {
+      "stage": "episode-arc",
+      "when": {
+        "form": "commercial"
+      },
+      "text": "Commercials have no episode arc.",
+      "go": null
+    },
+    {
+      "stage": "series-memory",
+      "when": {
+        "form": "film"
+      },
+      "text": "Standalone films have no series continuity.",
+      "go": null
+    },
+    {
+      "stage": "claims",
+      "when": {
+        "story": "scripted fiction"
+      },
+      "text": "Fiction has no fact check until a factual claim is introduced.",
+      "go": null
+    }
+  ],
+  "formWords": {
+    "film": "Film",
+    "commercial": "Commercial",
+    "episodic": "Episode",
+    "podcast": "Podcast"
+  },
+  "storyWords": {
+    "scripted fiction": "fiction",
+    "factual essay": "factual essay",
+    "documentary": "documentary",
+    "interview": "interview"
+  }
+}

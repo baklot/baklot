@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "id": "note_region",
+  "productionId": "studio-example",
+  "stageId": "shot-review",
+  "madeOn": { "version": null, "bindingDigest": "sha256:1111111111111111111111111111111111111111111111111111111111111111" },
+  "anchor": { "kind": "region", "frame": 0, "x": 0.42, "y": 0.18, "width": 0.2, "height": 0.25 },
+  "author": { "kind": "person", "accountId": "account_example" },
+  "body": "The hand should be open.",
+  "createdAt": "2026-11-15T12:00:00Z"
+}

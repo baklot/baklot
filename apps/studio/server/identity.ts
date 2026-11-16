@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { StateDatabase, StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
+import { passkeySummaryPath, type StoredPasskeySummary } from "./passkeys.ts";
 
 const BASE32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 const ACCOUNT_SUFFIX_LENGTH = 26;
@@ -61,10 +62,11 @@ export async function readIdentity(tx: StateTransaction, email: string): Promise
 }
 
 /** Writes both identity records. Call it after every read in the transaction (the store refuses a read after a write). */
-export function writeIdentity(tx: StateTransaction, email: string, accountId: string, now: number): void {
+export function writeIdentity(tx: StateTransaction, email: string, accountId: string, now: number, enrolledPasskeys: number = 0): void {
   const normalized = normalizeEmail(email);
   tx.create<StudioIdentityRecord>(identityPath(normalized), { format: "studio-identity-v1", accountId, email: normalized, createdAt: now });
   tx.create<StudioAccountRecord>(accountPath(accountId), { format: "studio-account-v1", email: normalized, createdAt: now });
+  tx.create<StoredPasskeySummary>(passkeySummaryPath(accountId), { format: "studio-passkey-summary-v1", active: enrolledPasskeys, complete: true });
 }
 
 /**

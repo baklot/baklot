@@ -55,12 +55,13 @@ describe("the greenlight routes need a session, the Origin and the CSRF token", 
   test("no session answers 401 on every greenlight route, and nothing is written", async () => {
     const { stack, db, session, productionId } = await owner("greenlight-401");
     const before = await productionSnapshot(db, session.accountId, productionId);
-    const base = `/api/studio/productions/${productionId}/greenlight`;
+    const stage = `/api/studio/productions/${productionId}/stages/storyboard`;
+    const base = `${stage}/calls`;
 
-    const read = await send(stack, "GET", base);
+    const read = await send(stack, "GET", stage);
     expect(read.status).toBe(401);
     expect(jsonOf(read)).toEqual({ error: "unauthenticated" });
-    const prepared = await send(stack, "POST", `${base}/prepare`, { json: { viewDigest: STALE_VIEW_DIGEST } });
+    const prepared = await send(stack, "POST", `${base}/prepare`, { json: { viewDigest: STALE_VIEW_DIGEST, call: "accept" } });
     expect(prepared.status).toBe(401);
     expect(jsonOf(prepared)).toEqual({ error: "unauthenticated" });
     const recorded = await send(stack, "POST", `${base}/record`, { json: { challengeId: "challenge-none", response: {} } });
@@ -72,7 +73,7 @@ describe("the greenlight routes need a session, the Origin and the CSRF token", 
   test("a wrong Origin or CSRF token is refused before anything is written", async () => {
     const { stack, db, session, productionId } = await owner("greenlight-origin");
     const before = await productionSnapshot(db, session.accountId, productionId);
-    const base = `/api/studio/productions/${productionId}/greenlight`;
+    const base = `/api/studio/productions/${productionId}/stages/storyboard/calls`;
 
     const prepared = await send(stack, "POST", `${base}/prepare`, { ...session, origin: "https://evil.example", json: { viewDigest: STALE_VIEW_DIGEST } });
     expect(prepared.status).toBe(403);
@@ -93,16 +94,16 @@ describe("the greenlight routes need a session, the Origin and the CSRF token", 
   test("a body that is not a greenlight request answers 400 and writes nothing", async () => {
     const { stack, db, session, productionId } = await owner("greenlight-body");
     const before = await productionSnapshot(db, session.accountId, productionId);
-    const base = `/api/studio/productions/${productionId}/greenlight`;
+    const base = `/api/studio/productions/${productionId}/stages/storyboard/calls`;
 
     const missingDigest = await prepareWith(stack, session, productionId, "");
     expect(missingDigest.status).toBe(400);
-    expect(jsonOf(missingDigest)).toEqual({ error: "invalid_payload" });
-    const badDecision = await send(stack, "POST", `${base}/prepare`, { ...session, json: { viewDigest: STALE_VIEW_DIGEST, decision: { value: "maybe" } } });
+    expect(jsonOf(missingDigest)).toEqual({ error: "invalid_body" });
+    const badDecision = await send(stack, "POST", `${base}/prepare`, { ...session, json: { viewDigest: STALE_VIEW_DIGEST, call: "maybe" } });
     expect(badDecision.status).toBe(400);
     const notAnObject = await send(stack, "POST", `${base}/record`, { ...session, json: ["challenge-none"] });
     expect(notAnObject.status).toBe(400);
-    expect(jsonOf(notAnObject)).toEqual({ error: "invalid_payload" });
+    expect(jsonOf(notAnObject)).toEqual({ error: "invalid_body" });
 
     expect(await productionSnapshot(db, session.accountId, productionId)).toBe(before);
   });
@@ -114,7 +115,7 @@ describe("another account's production answers 404", () => {
     const stranger = await signIn(stack, OTHER_LISTED);
     const before = await productionSnapshot(db, session.accountId, productionId);
 
-    const read = await send(stack, "GET", `/api/studio/productions/${productionId}/greenlight`, { cookie: stranger.cookie });
+    const read = await send(stack, "GET", `/api/studio/productions/${productionId}/stages/storyboard`, { cookie: stranger.cookie });
     expect(read.status).toBe(404);
     expect(jsonOf(read)).toEqual({ error: "not_found" });
     const prepared = await prepareWith(stack, stranger, productionId, STALE_VIEW_DIGEST);
@@ -125,14 +126,14 @@ describe("another account's production answers 404", () => {
     expect(jsonOf(recorded)).toEqual({ error: "not_found" });
 
     // The owner still reads the same screen, and the stranger's refusals wrote nothing.
-    expect((await greenlightOf(stack, session, productionId)).state).toBe("waiting");
+    expect((await greenlightOf(stack, session, productionId)).call).toMatchObject({ kind: "decide" });
     expect(await productionSnapshot(db, session.accountId, productionId)).toBe(before);
   });
 
   test("a production id that is not an id answers 404 on each route", async () => {
     const { stack, session } = await owner("greenlight-bad-id");
     for (const id of ["studio-missing", "bad.id"]) {
-      const read = await send(stack, "GET", `/api/studio/productions/${id}/greenlight`, { cookie: session.cookie });
+      const read = await send(stack, "GET", `/api/studio/productions/${id}/stages/storyboard`, { cookie: session.cookie });
       expect(read.status).toBe(404);
       const prepared = await prepareWith(stack, session, id, STALE_VIEW_DIGEST);
       expect(prepared.status).toBe(404);
@@ -152,8 +153,7 @@ describe("a refused greenlight writes nothing to the production", () => {
 
     // The snapshot would see a prepare: a correct viewing digest writes the version and the challenge.
     const shown = await greenlightOf(stack, session, productionId);
-    expect(shown.ready).toBe(true);
-    if (shown.viewDigest === null) throw new Error("the greenlight is not ready");
+    expect(shown.call).toMatchObject({ kind: "decide", accept: { enabled: true, passkey: true, hasPasskey: true } });
     preparedOf(await prepareWith(stack, session, productionId, shown.viewDigest));
     expect(await productionSnapshot(db, session.accountId, productionId)).not.toBe(before);
   });
@@ -161,7 +161,7 @@ describe("a refused greenlight writes nothing to the production", () => {
   test("an owner whose grant is revoked answers not_eligible on prepare, and nothing is written", async () => {
     const { stack, db, session, productionId } = await owner("greenlight-eligible");
     const shown = await greenlightOf(stack, session, productionId);
-    if (shown.viewDigest === null) throw new Error("the greenlight is not ready");
+    expect(shown.call).toMatchObject({ kind: "decide", accept: { enabled: true } });
     const address = { accountId: session.accountId, productionId };
     const policy = await readStudioPolicy(db, address);
     const revokedAt = new Date(Date.now()).toISOString();
@@ -169,9 +169,10 @@ describe("a refused greenlight writes nothing to the production", () => {
     await db.transaction(async (tx) => {
       tx.set(studioPolicyPath(session.accountId, productionId, policy.version), revoked as unknown as Json);
     });
+    const current = await greenlightOf(stack, session, productionId);
     const before = await productionSnapshot(db, session.accountId, productionId);
 
-    const refused = await prepareWith(stack, session, productionId, shown.viewDigest);
+    const refused = await prepareWith(stack, session, productionId, current.viewDigest);
     expect(refused.status).toBe(403);
     expect(jsonOf(refused)).toEqual({ error: "not_eligible" });
     expect(await productionSnapshot(db, session.accountId, productionId)).toBe(before);
@@ -180,7 +181,6 @@ describe("a refused greenlight writes nothing to the production", () => {
   test("a record after the script moved answers binding_moved and writes no production record", async () => {
     const { stack, db, session, auth, productionId } = await owner("greenlight-moved");
     const shown = await greenlightOf(stack, session, productionId);
-    if (shown.viewDigest === null) throw new Error("the greenlight is not ready");
     const prepared = preparedOf(await prepareWith(stack, session, productionId, shown.viewDigest));
 
     // A second change accepted after the prepare moves the plan, so the live greenlight binding no longer matches.
@@ -197,10 +197,10 @@ describe("a refused greenlight writes nothing to the production", () => {
     expect(recorded.status).toBe(409);
     expect(jsonOf(recorded)).toEqual({ error: "binding_moved" });
     expect(await productionSnapshot(db, session.accountId, productionId)).toBe(before);
-    expect((await greenlightOf(stack, session, productionId)).decision).toBeNull();
+    expect((await greenlightOf(stack, session, productionId)).call.kind).not.toBe("made");
   });
 
-  test("a record of a challenge that does not exist answers 404 and writes nothing", async () => {
+  test("a record of a challenge that does not exist answers not_found and writes nothing", async () => {
     const { stack, db, session, auth, productionId } = await owner("greenlight-no-challenge");
     const before = await productionSnapshot(db, session.accountId, productionId);
     const assertion = assertionFor(stack, auth, "not-a-challenge");
@@ -212,11 +212,11 @@ describe("a refused greenlight writes nothing to the production", () => {
 
   test("the greenlight screen reads ready for the owner with the account's own names in it and no secret", async () => {
     const { stack, session, productionId } = await owner("greenlight-screen");
-    const reply = await send(stack, "GET", `/api/studio/productions/${productionId}/greenlight`, { cookie: session.cookie });
+    const reply = await send(stack, "GET", `/api/studio/productions/${productionId}/stages/storyboard`, { cookie: session.cookie });
     expect(reply.status).toBe(200);
     expect(reply.body).not.toContain("@");
     expect(reply.body).not.toContain(session.csrf);
-    const textOfTitle = textOf(reply, "title");
+    const textOfTitle = textOf(reply, "productionTitle");
     expect(textOfTitle.length).toBeGreaterThan(0);
   });
 });

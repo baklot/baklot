@@ -1,0 +1,38 @@
+{
+  "schemaVersion": 1,
+  "id": "deliverable-intent",
+  "evidence": { "selectors": [] },
+  "label": "Deliverables",
+  "craft": null,
+  "purpose": "What will be delivered at the end, and in what shapes.",
+  "question": "Are these the versions to deliver?",
+  "accept": "Accept",
+  "inputs": [
+    "brief"
+  ],
+  "kind": "authoring",
+  "decision": null,
+  "artifacts": {
+    "patterns": [
+      "deliverables"
+    ],
+    "primary": "deliverables"
+  },
+  "maker": {
+    "kind": "agent",
+    "role": "producer"
+  },
+  "readers": [],
+  "change": null,
+  "flow": {
+    "waitsForLock": false,
+    "gate": null,
+    "gateTarget": null,
+    "runningLine": null
+  },
+  "empty": {
+    "tools": null,
+    "agents": null
+  },
+  "detailsNote": null
+}

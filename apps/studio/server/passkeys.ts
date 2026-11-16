@@ -10,6 +10,7 @@ import {
   type WebAuthnCredential,
 } from "@simplewebauthn/server";
 import type { StateDatabase, StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
+import { StateValueIntegrityError } from "../../../packages/pipeline/src/hosted/state-values.ts";
 import type { StudioReviewChallenge } from "../../../packages/core/src/studio/review.ts";
 import { studioDigest, type StudioAssertionVerifier, type StudioPerson } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { studioWebAuthnChallenge } from "../../../packages/pipeline/src/hosted/studio/greenlight.ts";
@@ -80,7 +81,14 @@ export interface StoredPasskeyCredential {
   readonly transports: readonly string[];
   readonly origin: "enrolled" | "operator";
   readonly createdAt: string;
+  /** Any code that revokes a credential must lower the summary's active count in the same transaction. */
   readonly revokedAt?: string;
+}
+
+export interface StoredPasskeySummary {
+  readonly format: "studio-passkey-summary-v1";
+  readonly active: number;
+  readonly complete: boolean;
 }
 
 interface StoredRegistration {
@@ -129,6 +137,30 @@ export interface EnrolledPasskey {
 export function passkeyCredentialPath(accountId: string, credentialId: string): string {
   const digest = createHash("sha256").update(credentialId, "utf8").digest("hex");
   return `studioPasskeys/${safeId(accountId)}/credentials/${digest}`;
+}
+
+export function passkeySummaryPath(accountId: string): string {
+  return `studioPasskeys/${safeId(accountId)}/summary/current`;
+}
+
+/** Reads and validates the summary before any write when called inside a transaction. */
+export async function readPasskeySummary(reader: Pick<StateDatabase, "get">, accountId: string): Promise<StoredPasskeySummary | null> {
+  const value = await reader.get<unknown>(passkeySummaryPath(accountId));
+  if (value === null) return null;
+  if (typeof value !== "object" || Array.isArray(value)) throw new StateValueIntegrityError("invalid studio passkey summary");
+  const record = value as Partial<StoredPasskeySummary>;
+  if (record.format !== "studio-passkey-summary-v1" || typeof record.active !== "number" || !Number.isSafeInteger(record.active) || record.active < 0 || typeof record.complete !== "boolean") {
+    throw new StateValueIntegrityError("invalid studio passkey summary");
+  }
+  return record as StoredPasskeySummary;
+}
+
+/** true: the account has a passkey. false: it has none. null: not known (an account older than this record that has not added a passkey since). */
+export async function hasStudioPasskey(db: StateDatabase, accountId: string): Promise<boolean | null> {
+  const summary = await readPasskeySummary(db, accountId);
+  if (summary === null) return null;
+  if (summary.active > 0) return true;
+  return summary.complete ? false : null;
 }
 
 function registrationPath(challengeId: string): string {
@@ -197,6 +229,9 @@ export async function completePasskeyEnrollment(
     const credential = await registeredCredential(input.response, registration.challenge, rp);
     const credentialPath = passkeyCredentialPath(accountId, credential.id);
     if ((await tx.get(credentialPath)) !== null) throw new PasskeyRefused("credential_exists", "that credential is already enrolled");
+    const summary = await readPasskeySummary(tx, accountId);
+    const active = (summary?.active ?? 0) + 1;
+    if (!Number.isSafeInteger(active)) throw new StateValueIntegrityError("studio passkey summary count overflow");
     const createdAt = new Date(now).toISOString();
     const stored: StoredPasskeyCredential = {
       format: CREDENTIAL_FORMAT,
@@ -208,6 +243,9 @@ export async function completePasskeyEnrollment(
       createdAt,
     };
     tx.create(credentialPath, stored);
+    const nextSummary: StoredPasskeySummary = { format: "studio-passkey-summary-v1", active, complete: summary?.complete ?? false };
+    if (summary === null) tx.create(passkeySummaryPath(accountId), nextSummary);
+    else tx.set(passkeySummaryPath(accountId), nextSummary);
     tx.set(path, { ...registration, consumedAt: now });
     return { credentialId: credential.id, createdAt };
   });

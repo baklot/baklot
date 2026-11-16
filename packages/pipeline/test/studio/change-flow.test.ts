@@ -1,10 +1,14 @@
 import { describe, expect, test } from "bun:test";
-import { StudioChangeRefused, requestStudioChange } from "../../src/hosted/studio/change.ts";
-import { studioProposalView } from "../../src/hosted/studio/front-door.ts";
+import { StudioChangeRefused, requestStudioChange, studioProposalPreview } from "../../src/hosted/studio/change.ts";
+import { createStudioProduction, studioProposalView } from "../../src/hosted/studio/front-door.ts";
 import type { StudioChangeInterpreter, StudioInterpretation } from "../../src/hosted/studio/contract.ts";
 import { StudioInterpretationRefused } from "../../src/hosted/studio/interpretation.ts";
 import { hostedOperationPath } from "../../src/hosted/operation-state.ts";
 import type { Json, StateDatabase } from "../../src/hosted/production-state.ts";
+import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
+import { loadStudioRun, readStudioHead } from "../../src/hosted/studio/controller-core.ts";
+import { STUDIO_GATE_RELEASE } from "../../src/hosted/studio/release-data.ts";
+import { createIsProvenFromRegistry, loadControlsRegistry } from "../../../core/src/measurability.ts";
 import { ACCOUNT, ADDRESS, OWNER, PRODUCTION, releaseForTests, runtimeOver, STARTER_SCRIPT, countingWrites, startedProduction } from "./fixtures/change-harness.ts";
 import { literalReplace, prose, scriptedInterpreter } from "./fixtures/scripted-interpreter.ts";
 
@@ -66,7 +70,7 @@ describe("the proposal view (screen 8) reads its interpreter line from the propo
   const result = await requestStudioChange(runtimeOver(db, answered), ADDRESS, REQUEST);
   if (result.kind !== "proposal") throw new Error("expected a proposal");
   const view = await studioProposalView(runtimeOver(db, answered), ADDRESS, { person: OWNER, proposalId: result.proposalId, release: releaseForTests() });
-  expect(Object.keys(view).sort()).toEqual(["clarification", "diff", "interpreter", "interpreterLine", "preflight", "proposalId", "refusal", "request", "status"]);
+  expect(Object.keys(view).sort()).toEqual(["clarification", "decision", "diff", "goesOutOfDate", "interpreter", "interpreterLine", "paidRegeneration", "preflight", "proposalId", "refusal", "request", "status"]);
   expect(view.interpreterLine).toBe("Hosted · openai gpt-5.4-mini · reserved up to $0.0040 · cost $0.0037 (provisional, from the provider's reported usage)");
   expect(view.interpreter).toEqual({
    operationId: "change-op-1",
@@ -80,6 +84,66 @@ describe("the proposal view (screen 8) reads its interpreter line from the propo
   expect(view.request).toEqual({ text: TEXT, baseRevision: 1 });
   expect(view.refusal).toBeNull();
   expect(view.clarification).toBeNull();
+  const preview = await studioProposalPreview(runtimeOver(db, answered), ADDRESS, { person: OWNER, proposalId: result.proposalId, release: releaseForTests() });
+  expect(preview.stale).toEqual([]);
+  expect(view.goesOutOfDate).toEqual(["Nothing goes out of date."]);
+  expect(view.paidRegeneration).toBe("none");
+  expect(view.decision).toBeNull();
+ });
+
+ test("clarification readings show each operation's before and after values", async () => {
+  const db = await startedProduction();
+  const text = 'Replace "storage" with "capacity"';
+  const answered = scriptedInterpreter(() => literalReplace(text, STARTER_SCRIPT));
+  const result = await requestStudioChange(runtimeOver(db, answered), ADDRESS, { ...REQUEST, text });
+  if (result.kind !== "proposal") throw new Error("expected a proposal");
+  const view = await studioProposalView(runtimeOver(db, answered), ADDRESS, { person: OWNER, proposalId: result.proposalId, release: releaseForTests() });
+  const script = STARTER_SCRIPT as unknown as { scenes: { argumentPurpose: string }[]; lines: { text: string }[] };
+  const purpose = script.scenes[0]!.argumentPurpose;
+  const line = script.lines[0]!.text;
+  const last = line.lastIndexOf("storage");
+  expect(view.status).toBe("needs_clarification");
+  expect(view.clarification).toEqual({
+   question: 'Which occurrence of "storage" should change?',
+   readings: [
+    { id: "r1", summary: "/scenes/0/argumentPurpose", operations: [{ op: "set", path: "/scenes/0/argumentPurpose", before: purpose, after: purpose.replace("storage", "capacity") }] },
+    { id: "r2", summary: "/lines/0/text", operations: [{ op: "set", path: "/lines/0/text", before: line, after: line.replace("storage", "capacity") }] },
+    { id: "r3", summary: "/lines/0/text", operations: [{ op: "set", path: "/lines/0/text", before: line, after: `${line.slice(0, last)}capacity${line.slice(last + "storage".length)}` }] },
+   ],
+  });
+  expect(view.diff).toEqual([]);
+  expect(view.goesOutOfDate).toEqual(["Nothing goes out of date."]);
+  expect(view.paidRegeneration).toBe("none");
+  expect(view.decision).toBeNull();
+ });
+
+ test("a starter proposal without gate evidence says nothing goes out of date", async () => {
+  const db = await startedProduction();
+  const answered = scriptedInterpreter(() => literalReplace(TEXT, STARTER_SCRIPT));
+  expect(await readStudioHead(db, ADDRESS)).toBeNull();
+  const result = await requestStudioChange(runtimeOver(db, answered), ADDRESS, REQUEST);
+  if (result.kind !== "proposal") throw new Error("expected a proposal");
+  const view = await studioProposalView(runtimeOver(db, answered), ADDRESS, { person: OWNER, proposalId: result.proposalId, release: releaseForTests() });
+  expect(view.goesOutOfDate).toEqual(["Nothing goes out of date."]);
+ });
+
+ test("a starter proposal after plan checks passed lists current plan evidence first", async () => {
+  const db = new MemoryStateDatabase();
+  const answered = scriptedInterpreter(() => literalReplace(TEXT, STARTER_SCRIPT));
+  const rt = { ...runtimeOver(db, answered), isProven: createIsProvenFromRegistry(loadControlsRegistry()) };
+  const created = await createStudioProduction(rt, { accountId: ACCOUNT, person: OWNER, title: "Starter", createToken: "preview-evidence" });
+  const address = { accountId: ACCOUNT, productionId: created.productionId };
+  const head = await readStudioHead(db, address);
+  if (head === null) throw new Error("expected an intent run");
+  const run = await loadStudioRun(db, address, head);
+  expect(run.evidence.some((item) => item.unitId === "intent" && item.gate === "plan" && item.authority === "instrument" && item.result === "pass")).toBe(true);
+  const result = await requestStudioChange(rt, address, REQUEST);
+  if (result.kind !== "proposal") throw new Error("expected a proposal");
+  const view = await studioProposalView(rt, address, { person: OWNER, proposalId: result.proposalId, release: null });
+  expect(view.goesOutOfDate[0]).toBe(`plan gate evidence on plan revision ${head.planRevision}`);
+  expect(view.goesOutOfDate).not.toContain("Nothing goes out of date.");
+  const preview = await studioProposalPreview(rt, address, { person: OWNER, proposalId: result.proposalId, release: STUDIO_GATE_RELEASE });
+  expect(view.goesOutOfDate).toEqual(preview.stale.map((item) => item.name));
  });
 
  test("a proposal with no recorded operation has no interpreter line", async () => {

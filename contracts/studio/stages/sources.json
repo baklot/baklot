@@ -1,0 +1,47 @@
+{
+  "schemaVersion": 1,
+  "id": "sources",
+  "evidence": { "selectors": [] },
+  "label": "Sources",
+  "craft": null,
+  "purpose": "Every file the film is made from, where it came from, and its digest.",
+  "question": "Is everything accounted for?",
+  "accept": "Accept",
+  "inputs": [
+    "references",
+    "screening"
+  ],
+  "kind": "decision",
+  "decision": {
+    "humanStage": "still",
+    "gate": "still",
+    "handler": "still",
+    "applies": "always"
+  },
+  "artifacts": {
+    "patterns": [
+      "source/*",
+      "shot-still/*/*"
+    ],
+    "primary": null
+  },
+  "maker": {
+    "kind": "tool",
+    "tool": "source-ledger"
+  },
+  "readers": [
+    "rights"
+  ],
+  "change": null,
+  "flow": {
+    "waitsForLock": false,
+    "gate": null,
+    "gateTarget": null,
+    "runningLine": null
+  },
+  "empty": {
+    "tools": null,
+    "agents": null
+  },
+  "detailsNote": null
+}
