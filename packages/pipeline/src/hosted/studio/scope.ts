@@ -1,5 +1,5 @@
 import { STUDIO_AGENT_ROLES } from "../../../../core/src/studio/agent-roles.ts";
-import { creativeStationSchema, type ArtifactRef, type Principal } from "../../../../core/src/studio/common.ts";
+import { artifactRefSchema, creativeStationSchema, type ArtifactRef, type Principal } from "../../../../core/src/studio/common.ts";
 import { StudioAccessRefused, type StudioAccess, type StudioViewer } from "./access.ts";
 import { studioDigest } from "./contract.ts";
 import { studioMediaUrl } from "./media-store.ts";
@@ -9,7 +9,7 @@ import type { StudioStageRegistry } from "./stage-registry.ts";
 import {
   studioDayMonth, studioNothingMade, type StageId, type StageLink, type StudioHomeView,
   type StudioMediaRef, type StudioProductionFrameView, type StudioStageCall, type StudioStageMade, type StudioStageNote,
-  type StudioStageView,
+  type StudioBlock, type StudioStageView,
 } from "./stage-view.ts";
 
 const APPROVER_STAGES: readonly StageId[] = ["storyboard", "sources", "shot-review", "cut-review", "release"];
@@ -108,6 +108,30 @@ export interface StudioMemberPlayerSource {
   readonly noteRecords: readonly StudioNoteState[];
 }
 
+export type StudioMemberPatternMade = Extract<StudioStageMade, { readonly kind: "document" | "table" | "checks" }>;
+export interface StudioMemberPatternDocument {
+  readonly ref: ArtifactRef;
+  readonly made: StudioMemberPatternMade;
+}
+
+// Every new block shape needs an explicit security decision before a producer can include it here.
+const PATTERN_DOCUMENT_BLOCKS = {
+  rows: true, read: true, heading: true, list: true, quote: true, points: true, table: true,
+  page: true, shots: true, beats: true, source: true, archive: true,
+  sketch: false, release: false, board: false,
+} as const satisfies Record<StudioBlock["type"], boolean>;
+
+/** A producer calls this with output made from this one stored artifact, never the combined owner view. */
+export function studioPatternDocument(ref: ArtifactRef, made: StudioStageMade): StudioMemberPatternDocument {
+  const parsed = artifactRefSchema.safeParse(ref);
+  if (!parsed.success || (made.kind !== "document" && made.kind !== "table" && made.kind !== "checks")
+    || made.blocks.length === 0 || made.blocks.some((block) => block === null || typeof block !== "object"
+      || !Object.hasOwn(PATTERN_DOCUMENT_BLOCKS, block.type) || PATTERN_DOCUMENT_BLOCKS[block.type] !== true)) {
+    throw new StudioAccessRefused();
+  }
+  return { ref: parsed.data, made };
+}
+
 export interface StudioMemberProjectionInput {
   /** Obtained on this request from studioAccessOf, not from request data. */
   readonly access: StudioAccess & { readonly viewer: Extract<StudioViewer, { kind: "member" }> };
@@ -121,6 +145,8 @@ export interface StudioMemberProjectionInput {
   readonly playerSource?: StudioMemberPlayerSource | null;
   /** Review documents supplied by the review engine, including their exact revisions and digests. */
   readonly shown: readonly ArtifactRef[];
+  /** Producer-built per-artifact results, never request data or a combined owner projection. */
+  readonly patternDocuments?: readonly StudioMemberPatternDocument[];
   readonly versionAuthors: ReadonlyMap<number, Principal>;
   readonly callActor: Principal | null;
   /** The handler's view of this call for the authenticated member, or null when no handler exists. */
@@ -324,14 +350,38 @@ function memberMade(made: StudioStageMade, input: StudioMemberProjectionInput, v
 function memberPatternMade(input: StudioMemberProjectionInput, visible: ReadonlySet<StageId>,
   currentShown: readonly ArtifactRef[]): StudioStageMade {
   if (currentShown.length === 0) return studioNothingMade();
+  if (input.patternDocuments !== undefined) {
+    const key = (ref: ArtifactRef): string => JSON.stringify([ref.artifactId, ref.revision, ref.digest]);
+    const needed = new Set(currentShown.map(key));
+    const selected = new Map<string, StudioMemberPatternDocument>();
+    for (const document of input.patternDocuments) {
+      const id = key(document.ref);
+      if (!needed.has(id)) continue;
+      if (selected.has(id)) return studioNothingMade();
+      try {
+        selected.set(id, studioPatternDocument(document.ref, document.made));
+      } catch (error) {
+        if (error instanceof StudioAccessRefused) return studioNothingMade();
+        throw error;
+      }
+    }
+    if (selected.size !== needed.size) return studioNothingMade();
+    const documents = [...selected.values()];
+    const first = documents[0];
+    if (first === undefined || documents.some((document) => document.made.kind !== first.made.kind)) return studioNothingMade();
+    return memberMade({ kind: first.made.kind, madeBy: first.made.madeBy,
+      blocks: documents.flatMap((document) => document.made.blocks) }, input, visible);
+  }
   const made = memberMade(input.stage.made, input, visible);
   if (made.kind !== "document" && made.kind !== "table" && made.kind !== "checks") return studioNothingMade();
   if (input.stage.stage.id === "shot-plan") {
+    if (made.blocks.some((block) => block.type !== "shots")) return studioNothingMade();
     const allowed = new Set(currentShown.map((ref) => ref.artifactId));
     const rows = made.blocks.flatMap((block) => block.type === "shots"
       ? block.rows.filter((row) => allowed.has(`shot-contract/${row.shot}`)) : []);
     return rows.length === 0 ? studioNothingMade() : { kind: made.kind, madeBy: made.madeBy, blocks: [{ type: "shots", rows }] };
   }
+  if (made.blocks.some((block) => block.type !== "list")) return studioNothingMade();
   const allowed = new Set(currentShown.map((ref) => `${ref.artifactId}, version ${ref.revision}`));
   const items = made.blocks.flatMap((block) => block.type === "list" ? block.items.filter((item) => allowed.has(item)) : []);
   return items.length === 0 ? studioNothingMade() : { kind: made.kind, madeBy: made.madeBy, blocks: [{ type: "list", items }] };
