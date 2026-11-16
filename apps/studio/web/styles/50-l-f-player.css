@@ -1,0 +1,276 @@
+/* The player (docs/plans/identity/otio-player.css, unchanged in its class names): one OpenTimelineIO timeline, its
+   picture and its sound, drawn in the identity. Material, type, controls, status and focus come from identity.css; this
+   file lays them out and styles nothing outside .player. The picture sits in the grading surround (.viewer), never under
+   glass; the bar, the transport, the timeline, the note form and the Inspector are panes. Selection and the playhead are
+   xenon, focus is peaking yellow, and a status is always a stamp: its patch, its mark and its word. Lane geometry is
+   written by the player through the CSSOM. */
+
+.player { display: grid; gap: 12px; min-width: 0; color: var(--ink); }
+.player > * { min-width: 0; }
+.player .visually-hidden,
+.player .pin.is-compact :is(.pin-word, .pin-body),
+.player .pin.is-brief .pin-body,
+.player[data-layout="list"] .player-word { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
+
+/* ---- The bar: the title, the versions, the Inspector -------------------------------------------------------------- */
+.player .player-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 12px; padding: 12px 14px 12px 22px; }
+.player .player-bar h3 { flex: 1 1 auto; margin: 0; font-size: var(--size-h3); line-height: 1.3; }
+.player .player-versions, .player .player-grade { display: flex; flex-wrap: wrap; gap: 8px; }
+.player :is([data-player="inspector"], [data-player="note"])[aria-expanded="true"] { color: var(--ink); background-color: rgb(8 9 12 / 0.5); border-color: var(--xenon); box-shadow: inset 0 0 0 1px var(--xenon), inset 0 1px 0 rgb(255 255 255 / 0.4); }
+.player .player-comparing { flex: 1 1 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; margin: 2px 0 0; padding-top: 12px; border-top: 1px solid var(--hair); font-weight: 650; }
+
+/* ---- The picture, in the grading surround -------------------------------------------------------------------------- */
+.player .player-viewer { padding: 12px; }
+.player .player-viewer video.frame {
+  display: block;
+  width: min(100%, calc(min(46vh, 56vh - 64px) * 16 / 9));
+  height: auto;
+  aspect-ratio: 16 / 9;
+  margin: 0 auto;
+  object-fit: contain;
+  background: #000;
+  box-shadow: 0 0 0 1px var(--surround-edge);
+}
+.player[data-focus="screening"] .player-viewer video.frame { width: min(100%, calc((72vh - 64px) * 16 / 9)); }
+.player .player-viewer .viewer-caption { margin: 10px 2px 0; min-height: 24px; font-size: var(--size-meta); line-height: 1.5; color: var(--surround-ink-2); }
+.player .viewer-caption .player-shot { font-family: var(--face-code); font-weight: 600; color: var(--surround-ink); }
+.player .viewer-caption .player-shot-desc { color: var(--surround-ink); }
+.player .viewer-caption :is(.player-line, .player-wait) { font-weight: 650; color: var(--surround-ink); }
+.player .viewer-caption .player-file { font-family: var(--face-code); color: var(--surround-ink); overflow-wrap: anywhere; }
+.player .viewer-caption .player-still { display: block; margin-top: 2px; }
+.player[data-state="error"] .viewer-caption { color: var(--surround-ink); font-weight: 650; }
+/* Captions are the one thing drawn over the picture: white on 80 percent black, in the identity's face. */
+.player video::cue { color: #fff; background-color: rgb(0 0 0 / 0.8); font-family: "Atkinson Hyperlegible Next", "Atkinson Hyperlegible", system-ui, sans-serif; font-weight: 600; line-height: 1.35; }
+/* One picture, or two side by side at a join, each named by its version. */
+.player .player-screens { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+.player[data-side][data-layout="lanes"] .player-screens { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.player .player-screen { min-width: 0; }
+.player .player-screen-label { margin: 0 2px 8px; font-size: var(--size-meta); font-weight: 650; color: var(--surround-ink); }
+/* Sound with no picture: the sound plays, and the caption says there is no picture file. */
+.player[data-picture="none"] .player-screens { display: none; }
+.player[data-picture="none"] .player-viewer .viewer-caption { margin-top: 0; }
+
+/* ---- The transport ------------------------------------------------------------------------------------------------- */
+.player .player-transport { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 12px 16px; }
+.player .player-transport > button { flex: none; padding-inline: 16px; }
+.player .player-transport [data-player="play"] { min-width: 92px; }
+.player .player-tc { flex: none; min-width: 11ch; margin: 0 6px; font: 600 22px/1.2 var(--face-code); font-variant-numeric: tabular-nums; letter-spacing: 0.02em; color: var(--ink); }
+.player .player-scrub {
+  flex: 1 1 200px;
+  display: block;
+  min-width: 0;
+  height: 44px;
+  font-size: var(--size-body);
+  margin: 0;
+  padding: 0 14px;
+  accent-color: var(--xenon);
+  cursor: pointer;
+  background: rgb(0 0 0 / 0.4);
+  border: 1.5px solid var(--edge);
+  border-radius: var(--r-control);
+  box-shadow: inset 0 2px 8px rgb(0 0 0 / 0.45), 0 1px 0 rgb(255 255 255 / 0.08);
+}
+.player .player-scrub:hover { border-color: var(--ink-2); }
+.player .player-transport [data-player="note"] { margin-left: auto; }
+/* The join selected or looping: its label, the loop and side by side, and why side by side is not there. */
+.player .player-join { flex: 1 1 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin: 2px 0 0; padding-top: 12px; border-top: 1px solid var(--hair); }
+.player .player-join-name { margin-right: 4px; font-weight: 600; overflow-wrap: anywhere; }
+.player .player-join-why { font-size: var(--size-small); font-weight: 500; color: var(--ink-2); }
+
+/* ---- The timeline: a pane, scrolling inside itself when the clips need more room --------------------------------- */
+.player .player-timeline.glass-pane, .player .player-fold { padding: 16px 16px 14px; }
+.player .player-fold > summary { margin: 0 0 4px; font-size: var(--size-body); }
+.player .player-fold > summary::after { content: ""; flex: none; width: 16px; height: 16px; margin-left: auto; background: url("assets/marks/select.svg") center / 14px 14px no-repeat; transform: rotate(-90deg); }
+.player .player-fold[open] > summary::after { transform: none; }
+.player .player-fold:not([open]) { padding-bottom: 8px; }
+.player .player-scroll { overflow-x: auto; overflow-y: hidden; margin: -6px; padding: 6px; scrollbar-width: thin; scrollbar-color: rgb(238 234 227 / 0.35) transparent; }
+.player .player-content { position: relative; display: grid; gap: 6px; min-width: 100%; }
+.player[data-layout="lanes"] .player-content { width: max-content; }
+
+.player .player-row-head { display: flex; align-items: center; font-size: var(--size-small); font-weight: 650; line-height: 1.25; color: var(--ink-2); }
+.player[data-layout="lanes"] .player-row, .player[data-layout="lanes"] .player-track { position: relative; display: flex; align-items: stretch; }
+.player[data-layout="lanes"] .player-row-head, .player[data-layout="lanes"] .track-head { flex: none; width: var(--player-head, 140px); }
+.player[data-layout="lanes"] .player-row-head { padding: 0 10px 0 4px; }
+.player[data-layout="lanes"] .player-row > .player-lane, .player[data-layout="lanes"] .player-track > .track-lane { position: relative; flex: none; }
+
+/* The ruler: a tick every second, timecode every few. */
+.player .player-ruler { position: relative; height: 30px; margin-left: var(--player-head, 140px); border-bottom: 1px solid var(--hair); }
+.player .player-tick { position: absolute; bottom: 0; width: 1px; height: 7px; background: rgb(238 234 227 / 0.3); }
+.player .player-tick.is-major { height: 14px; background: var(--ink-2); }
+.player .player-tick-label { position: absolute; top: 1px; padding-left: 6px; font: 500 13px/1.2 var(--face-code); font-variant-numeric: tabular-nums; color: var(--ink-2); white-space: nowrap; }
+
+/* A track's head selects the whole track. */
+.player .track-head { justify-content: flex-start; gap: 6px; padding: 6px 12px; font-size: var(--size-small); text-align: left; }
+.player[data-layout="lanes"] .track-head { margin-right: 6px; width: calc(var(--player-head, 140px) - 6px); }
+.player .track-head .track-id { font-family: var(--face-code); font-weight: 600; color: var(--ink-2); }
+.player .track-head .track-label { font-weight: 650; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.player .track-head[aria-pressed="true"] .track-id { color: var(--ink); }
+
+/* Clips, lines, cues and notes: drops of the pane's glass, named in words, never pictures. */
+.player .clip, .player .marker, .player .pin {
+  flex-direction: column;
+  justify-content: flex-start;
+  align-items: flex-start;
+  gap: 2px;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 7px 10px;
+  font-size: var(--size-small);
+  line-height: 1.25;
+  text-align: left;
+  border-color: var(--edge);
+  border-radius: 9px;
+  overflow: hidden;
+}
+.player :is(.clip, .marker, .pin, .join):is(:hover, .is-hover) { border-color: var(--ink); }
+.player :is(.clip, .track-head, .join)[aria-pressed="true"] {
+  background-color: rgb(8 9 12 / 0.5);
+  border-width: 2px;
+  border-color: var(--xenon);
+  box-shadow: inset 0 0 0 1px var(--xenon), inset 0 4px 0 var(--xenon), 0 0 0 1px rgb(241 236 226 / 0.3), 0 0 22px -4px rgb(241 236 226 / 0.7);
+}
+.player .clip-name { display: block; max-width: 100%; font-weight: 700; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.player .clip-desc { display: block; max-width: 100%; font-weight: 500; color: var(--ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.player .clip-time { display: block; font-family: var(--face-code); font-weight: 500; font-variant-numeric: tabular-nums; color: var(--ink-2); }
+.player .clip.is-unsupported { border-style: dashed; }
+.player .clip-wave { display: block; width: 100%; height: 100%; min-height: 20px; fill: var(--ink-2); }
+
+.player[data-layout="lanes"] .track-lane > .clip { position: absolute; top: 0; bottom: 0; }
+.player[data-layout="lanes"] .player-track[data-lane="picture"] .track-lane { height: 60px; }
+.player[data-layout="lanes"] .player-track[data-lane="names"] .track-lane { height: 44px; }
+.player[data-layout="lanes"] .player-track[data-lane="tall"] .track-lane { height: 108px; }
+.player[data-layout="lanes"] .player-track[data-lane="names"] .clip-desc { display: none; }
+.player[data-layout="lanes"] .player-track[data-lane="tall"] .clip { padding-bottom: 6px; }
+.player[data-layout="lanes"] .player-track[data-lane="tall"] .clip-wave { flex: 1 1 auto; margin-top: 4px; }
+.player[data-layout="lanes"] .player-lane > button { position: absolute; }
+.player[data-layout="lanes"] .player-markers .clip-name { font-weight: 650; }
+.player[data-layout="lanes"] .player-cues .clip-name { font-weight: 500; }
+/* A join is a mark at its cut on the picture lane, below the clips' names; the lane grows to hold it. Like a pin it is
+   solid, so the playhead passes behind it. */
+.player[data-layout="lanes"] .player-track[data-joins][data-lane="picture"] .track-lane { height: 108px; }
+.player[data-layout="lanes"] .player-track[data-joins][data-lane="names"] .track-lane { height: 92px; }
+.player[data-layout="lanes"] .track-lane > .join { position: absolute; bottom: 0; z-index: 4; width: 44px; height: 44px; padding: 0; border-radius: 9px; background-color: var(--pane-solid); -webkit-backdrop-filter: none; backdrop-filter: none; }
+/* A pin is its stamp, then the note's own words while there is room for them. */
+/* A pin sits over the playhead and is solid, so the line passes behind it and never crosses the note's words. */
+.player .pin { flex-direction: row; align-items: center; gap: 10px; }
+.player[data-layout="lanes"] .pin { z-index: 4; background-color: var(--pane-solid); -webkit-backdrop-filter: none; backdrop-filter: none; }
+.player .pin .stamp { flex: none; font-size: var(--size-small); }
+.player[data-layout="lanes"] .pin-body { min-width: 0; font-weight: 500; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* The playhead and a selected moment: xenon, over the lanes, never in the way of a press. It starts under the
+   ruler's timecode labels (in the tick band) and its glow is cut off at its top, so neither the line, the head
+   nor the glow reaches a label's digits. */
+.player .playhead { position: absolute; top: 19px; bottom: 0; left: 0; z-index: 3; width: 2px; margin-left: -1px; background: var(--xenon); box-shadow: 0 0 0 1px rgb(0 0 0 / 0.55), 0 0 12px rgb(241 236 226 / 0.45); clip-path: inset(0 -16px 0 -16px); pointer-events: none; }
+.player .playhead::before { content: ""; position: absolute; top: 0; left: -6px; width: 14px; height: 10px; background: var(--xenon); clip-path: polygon(0 0, 100% 0, 50% 100%); }
+.player .player-moment { position: absolute; top: 30px; bottom: 0; left: 0; z-index: 2; background: rgb(241 236 226 / 0.1); box-shadow: inset 2px 0 0 var(--xenon), inset -2px 0 0 var(--xenon); pointer-events: none; }
+
+/* While the lanes scroll, the heads stay put over them. */
+.player .player-scroll.is-scrolling .player-row-head, .player .player-scroll.is-scrolling .track-head { position: sticky; left: 0; z-index: 5; }
+.player .player-scroll.is-scrolling .player-row-head { background: var(--pane-solid); }
+.player .player-scroll.is-scrolling .track-head { background-color: var(--pane-solid); -webkit-backdrop-filter: none; backdrop-filter: none; }
+
+/* ---- Narrow: each track is a list of rows, the notes, lines and joins are lists ------------------------------------ */
+.player[data-layout="list"] .player-content { gap: 18px; }
+.player[data-layout="list"] :is(.player-track, .player-pins, .player-markers, .player-joins, .player-cues) { display: grid; gap: 8px; }
+.player[data-layout="list"] .player-row-head { min-height: 24px; }
+.player[data-layout="list"] .track-head { justify-self: start; }
+.player[data-layout="list"] .track-lane { display: grid; gap: 6px; }
+.player[data-layout="list"] :is(.clip, .marker, .pin) { display: grid; grid-template-columns: minmax(0, 1fr); justify-items: start; width: 100%; padding: 9px 14px; }
+.player[data-layout="list"] .clip-wave { justify-self: stretch; }
+.player[data-layout="list"] :is(.clip-name, .clip-desc, .pin-body) { white-space: normal; }
+.player[data-layout="list"] .pin { gap: 4px; }
+.player[data-layout="list"] .pin-body { font-weight: 500; color: var(--ink); }
+/* A lane drawn as names is a row of name and time on one line. */
+.player[data-layout="list"] .player-track[data-lane="names"] .clip { display: flex; flex-direction: row; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 2px 14px; padding-block: 8px; }
+.player[data-layout="list"] .player-track[data-lane="names"] .clip-desc { display: none; }
+.player[data-layout="list"] .clip[aria-current="true"] { border-color: var(--ink); box-shadow: inset 4px 0 0 var(--xenon), inset 0 1px 0 rgb(255 255 255 / 0.32); }
+.player[data-layout="list"] .clip[aria-current="true"][aria-pressed="true"] { border-color: var(--xenon); box-shadow: inset 4px 0 0 var(--xenon), inset 0 0 0 1px var(--xenon), 0 0 22px -4px rgb(241 236 226 / 0.7); }
+.player[data-layout="list"] .clip-wave { height: 28px; margin-top: 4px; }
+
+/* ---- The note form ------------------------------------------------------------------------------------------------- */
+.player .player-note-form { display: grid; gap: 16px 28px; padding: 20px 22px 22px; }
+.player .player-note-title { font-size: var(--size-h3); font-weight: 700; line-height: 1.3; }
+.player .player-note-form fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
+.player .player-note-form legend { padding: 0; margin-bottom: 8px; font-weight: 650; }
+.player .player-choices { display: grid; gap: 6px; }
+.player .pin-choice { display: flex; align-items: center; gap: 12px; min-height: 44px; font-weight: 600; cursor: pointer; }
+.player .pin-choice-text { display: grid; gap: 2px; min-width: 0; }
+.player .pin-choice-detail { font-size: var(--size-small); font-weight: 500; color: var(--ink-2); overflow-wrap: anywhere; }
+.player .pin-choice input[type="radio"] {
+  -webkit-appearance: none;
+  appearance: none;
+  flex: none;
+  width: 44px;
+  height: 44px;
+  margin: 0;
+  color: var(--ink);
+  cursor: pointer;
+  background: rgb(0 0 0 / 0.4);
+  border: 1.5px solid var(--edge);
+  border-radius: 50%;
+  box-shadow: inset 0 2px 8px rgb(0 0 0 / 0.45), 0 1px 0 rgb(255 255 255 / 0.08);
+}
+.player .pin-choice input[type="radio"]:hover { border-color: var(--ink-2); }
+/* The checked dot is drawn with inset shadows, not a background, so the field behind its words stays dark. */
+.player .pin-choice input[type="radio"]:checked { border-color: var(--xenon); box-shadow: inset 0 0 0 12px rgb(0 0 0 / 0.6), inset 0 0 0 22px var(--xenon), 0 0 14px -4px rgb(241 236 226 / 0.6); }
+.player .player-note-field { min-width: 0; }
+.player .player-note-field > label + .hint { margin-top: 4px; }
+.player .player-note-field > .hint + textarea { margin-top: 10px; }
+.player .player-refusal { font-weight: 700; color: var(--ink); }
+.player .player-refusal:empty { display: none; }
+.player .player-note-actions { display: flex; flex-wrap: wrap; gap: 10px; }
+.player [data-player="pin"] { border-color: var(--xenon); box-shadow: inset 0 0 0 1px rgb(241 236 226 / 0.55), inset 0 1px 0 rgb(255 255 255 / 0.4), 0 6px 18px -10px rgb(241 236 226 / 0.45); font-weight: 700; }
+/* Wide: where it pins on the left, what should change on the right. */
+.player[data-layout="lanes"] .player-note-form { grid-template-columns: minmax(250px, 0.85fr) minmax(0, 1.15fr); align-items: start; }
+.player[data-layout="lanes"] .player-note-title { grid-column: 1 / -1; }
+.player[data-layout="lanes"] .player-note-form fieldset { grid-column: 1; grid-row: 2 / span 3; }
+.player[data-layout="lanes"] :is(.player-note-field, .player-refusal, .player-note-actions) { grid-column: 2; }
+
+/* ---- The Inspector: the depth, one press away ---------------------------------------------------------------------- */
+.player .player-inspector { padding: 14px 18px 20px; }
+.player .player-tabs { display: grid; grid-template-columns: repeat(auto-fit, minmax(112px, 1fr)); gap: 8px; padding-bottom: 14px; border-bottom: 1px solid var(--hair); }
+.player .player-tabs [aria-selected="true"] { background-color: rgb(8 9 12 / 0.5); border-color: var(--xenon); box-shadow: inset 0 0 0 1px var(--xenon), inset 0 1px 0 rgb(255 255 255 / 0.4); }
+.player .player-panel { padding-top: 16px; }
+.player .player-panel > * + * { margin-top: 14px; }
+.player .player-record { display: grid; gap: 0; }
+.player .player-record > div { display: grid; grid-template-columns: minmax(8rem, 11rem) minmax(0, 1fr); gap: 4px 20px; padding: 10px 0; border-top: 1px solid var(--hair); }
+.player .player-record > div:first-child { border-top: 0; padding-top: 0; }
+.player .player-record dt { font-size: var(--size-small); font-weight: 650; color: var(--ink-2); }
+.player .player-record dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.player .player-panel-label { font-size: var(--size-small); font-weight: 650; color: var(--ink-2); }
+.player .player-json { margin: 0; padding: 12px 14px; overflow-x: auto; white-space: pre-wrap; overflow-wrap: anywhere; font: 500 var(--size-small)/1.55 var(--face-code); color: var(--ink); background: rgb(0 0 0 / 0.4); border-radius: var(--r-control); box-shadow: inset 0 2px 8px rgb(0 0 0 / 0.45); }
+.player .player-json code { font-size: inherit; }
+.player .player-marker-list { display: grid; gap: 0; margin: 0; padding: 0; list-style: none; }
+.player .player-marker-list > li { display: grid; gap: 4px; padding: 10px 0; border-top: 1px solid var(--hair); }
+.player .player-marker-list > li:first-child { border-top: 0; padding-top: 0; }
+.player .player-marker-time { font-family: var(--face-code); font-size: var(--size-small); color: var(--ink-2); }
+.player .player-marker-meta { font-size: var(--size-small); color: var(--ink-2); }
+
+/* ---- The shot, on Shot review: what the selected shot has to show ------------------------------------------------- */
+.player .player-shot-details { padding: 20px 24px 22px; }
+.player .player-shot-details h3 { font-size: var(--size-h3); }
+.player .player-shot-details h3 + p { margin-top: 8px; }
+
+/* ---- Narrow widths ------------------------------------------------------------------------------------------------- */
+.player[data-layout="list"] .player-bar { padding: 12px 12px 12px 18px; }
+.player[data-layout="list"] .player-bar:has(.player-versions:not([hidden]), .player-grade:not([hidden])) h3 { flex-basis: 100%; }
+.player[data-layout="list"] .player-bar button { padding-inline: 13px; }
+.player[data-layout="list"] .player-viewer { padding: 8px; }
+.player[data-layout="list"] .player-transport { display: grid; grid-template-columns: repeat(3, auto) minmax(0, 1fr); gap: 10px 8px; padding: 12px 14px; }
+.player[data-layout="list"] .player-transport > button { padding-inline: 12px; }
+.player[data-layout="list"] .player-transport [data-player="play"] { min-width: 76px; }
+.player[data-layout="list"] .player-tc { grid-column: 1 / 3; grid-row: 2; margin: 0 2px; font-size: 20px; }
+.player[data-layout="list"] .player-transport [data-player="note"] { grid-column: 3 / 5; grid-row: 2; justify-self: end; }
+.player[data-layout="list"] .player-scrub { grid-column: 1 / -1; grid-row: 3; width: 100%; }
+.player[data-layout="list"] .player-join { grid-column: 1 / -1; grid-row: 4; }
+.player[data-layout="list"] .player-timeline.glass-pane, .player[data-layout="list"] .player-fold { padding: 16px; }
+.player[data-layout="list"] .player-note-form { padding: 18px 16px 20px; }
+.player[data-layout="list"] .player-inspector { padding: 14px 16px 18px; }
+.player[data-layout="list"] .player-record > div { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+.player[data-layout="list"] .player-shot-details { padding: 18px 16px 20px; }
+
+/* ---- Reduced motion: nothing in the player moves except the picture when asked to play ---------------------------- */
+@media (prefers-reduced-motion: reduce) {
+  .player, .player *, .player *::before, .player *::after { transition: none !important; animation: none !important; scroll-behavior: auto !important; }
+  .player button:is(:hover, :active) { transform: none !important; }
+}
