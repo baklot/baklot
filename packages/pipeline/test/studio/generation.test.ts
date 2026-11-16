@@ -1081,6 +1081,84 @@ describe("catalog changes before generation dispatch", () => {
     expect(w.transport.sent).toHaveLength(1);
   });
 
+  test("an obsolete execution cannot finish while its replacement holds the admission", async () => {
+    const w = await world();
+    const original = loadProviderCatalog();
+    let catalog = original;
+    const queued = await enqueueStudioGeneration(w.db, ADDRESS, { shotId: "SH02", artifact: "shot-still" }, { release: w.seeded.release, clock });
+    const lease = await claim(w.db, queued.actionId, queued.production.revision);
+    const base: StudioGenerationRuntime = { ...w.runtime, catalog: () => catalog };
+    const first = await beginStudioGeneration(w.db, ADDRESS, lease, base);
+    const operations = new OperationRepository(w.db, ACCOUNT, {
+      maxClockSkewMs: 0, clock,
+      authority: createStudioOperationAuthority({
+        db: w.db, accountId: ACCOUNT, transport: w.transport, quotes, clock, catalog: () => catalog,
+        context: async (productionId) => {
+          const loaded = await loadStudioGenerationContext(w.db, { accountId: ACCOUNT, productionId }, w.seeded.release);
+          return { state: loaded.state, run: loaded.run, review: loaded.review };
+        },
+      }),
+    });
+    await operations.authorizeDispatch({ operationId: first.operation.id, productionId: PRODUCTION, expectedRevision: lease.expectedRevision, lease: lease.lease });
+    catalog = { ...original, revision: `sha256:${"5".repeat(64)}` };
+    const oldReached = Promise.withResolvers<void>();
+    const releaseOld = Promise.withResolvers<void>();
+    const replacementReached = Promise.withResolvers<string>();
+    const releaseReplacement = Promise.withResolvers<void>();
+    const staleRuntime: StudioGenerationRuntime = { ...base, credentials: { ...base.credentials, forOperation: async () => { oldReached.resolve(); await releaseOld.promise; return "test-key"; } } };
+    const activeRuntime: StudioGenerationRuntime = { ...base, credentials: { ...base.credentials, forOperation: async (operation) => {
+      if (operation.id !== first.operation.id) { replacementReached.resolve(operation.id); await releaseReplacement.promise; }
+      return "test-key";
+    } } };
+    const stale = executeStudioGeneration(w.db, ADDRESS, lease, staleRuntime).then((value) => ({ value }), (error: unknown) => ({ error }));
+    await oldReached.promise;
+    const active = executeStudioGeneration(w.db, ADDRESS, lease, activeRuntime).then((value) => ({ value }), (error: unknown) => ({ error }));
+    const replacementId = await replacementReached.promise;
+    releaseOld.resolve();
+    const staleResult = await stale;
+    const actionBeforeRelease = await w.db.get<Action>(hostedActionPath(ACCOUNT, queued.actionId));
+    const replacementBeforeRelease = await w.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, replacementId));
+    releaseReplacement.resolve();
+    const activeResult = await active;
+    expect("error" in staleResult && staleResult.error).toBeInstanceOf(StateConflict);
+    expect(actionBeforeRelease?.status).toBe("running");
+    expect(replacementBeforeRelease?.state).toBe("reserved");
+    expect("value" in activeResult && activeResult.value.outcome.outcome).toBe("result");
+    expect(w.transport.sent).toHaveLength(1);
+    const replacement = await w.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, replacementId));
+    if (!replacement?.dispatchNonce || !replacement.resultDigest) throw new Error("replacement did not finish");
+    const settlement = new OperationRepository(w.db, ACCOUNT, { maxClockSkewMs: 0, clock, authority: {
+      quote: async () => { throw new Error("unexpected quote"); },
+      dispatch: async () => {},
+      cost: async (_tx, operation, evidenceDigest) => ({ basis: "provider_billed", micros: operation.maximumMicros, evidenceDigest }),
+    } });
+    await settlement.recordResultAndAccount({ operationId: replacementId, nonce: replacement.dispatchNonce }, replacement.resultDigest, "replacement-cost");
+    expect((await new BudgetRepository(w.db, ACCOUNT).getAccountBudget())?.reservedMicros).toBe(0);
+    expect((await w.db.get<Action>(hostedActionPath(ACCOUNT, queued.actionId)))?.status).toBe("succeeded");
+  });
+
+  test("a catalog cancellation interrupted before readmission resumes under a new claim", async () => {
+    const w = await world();
+    const original = loadProviderCatalog();
+    let catalog = original;
+    const runtime: StudioGenerationRuntime = { ...w.runtime, catalog: () => catalog };
+    const queued = await enqueueStudioGeneration(w.db, ADDRESS, { shotId: "SH02", artifact: "shot-still" }, { release: w.seeded.release, clock });
+    const firstClaim = await claim(w.db, queued.actionId, queued.production.revision);
+    const first = await beginStudioGeneration(w.db, ADDRESS, firstClaim, runtime);
+    catalog = { ...original, revision: `sha256:${"6".repeat(64)}` };
+    crashOnce(w.db, "after", stateIs("not_submitted"));
+    await expect(executeStudioGeneration(w.db, ADDRESS, firstClaim, runtime)).rejects.toThrow("crashed after commit");
+    expect((await w.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, first.operation.id)))?.notSubmittedReason).toBe("catalog_changed");
+    const later = () => CLOCK_MS + LEASE_MS + 1_000;
+    const nextLease = await new ProductionRepository(w.db, ACCOUNT, { maxClockSkewMs: 0, clock: later }).claim(PRODUCTION, queued.actionId, firstClaim.expectedRevision, "worker", "catalog-recovery", LEASE_MS);
+    if (nextLease === null) throw new Error("new claim unavailable");
+    const finished = await executeStudioGeneration(w.db, ADDRESS, { lease: nextLease, expectedRevision: firstClaim.expectedRevision }, { ...runtime, clock: later });
+    expect(finished.outcome.outcome).toBe("result");
+    const replacement = await operationOf(w.db, queued.payload.logicalStepId);
+    expect(replacement).toMatchObject({ admissionOrdinal: 1, maximumMicros: first.operation.maximumMicros, catalogRevision: catalog.revision });
+    expect(w.transport.sent).toHaveLength(1);
+  });
+
   test("a new quote above the original bound is not submitted and reports the cap refusal", async () => {
     const w = await world();
     const original = loadProviderCatalog();
@@ -1098,7 +1176,7 @@ describe("catalog changes before generation dispatch", () => {
     const first = await beginStudioGeneration(w.db, ADDRESS, lease, runtime);
     current = { ...original, revision: `sha256:${"1".repeat(64)}` };
     const finished = await executeStudioGeneration(w.db, ADDRESS, lease, runtime);
-    expect(finished.outcome).toMatchObject({ outcome: "not_submitted", reason: "spend_refused" });
+    expect(finished.outcome).toMatchObject({ outcome: "not_submitted", reason: "spend_refused", notSubmittedReason: "catalog_changed" });
     expect((await w.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, first.operation.id)))?.state).toBe("not_submitted");
     expect(w.transport.sent).toHaveLength(0);
     expect((await new BudgetRepository(w.db, ACCOUNT).getAccountBudget())?.reservedMicros).toBe(0);
@@ -1110,7 +1188,10 @@ describe("catalog changes before generation dispatch", () => {
     let current = { ...original, revision: `sha256:${"2".repeat(64)}` };
     const admittedRevision = current.revision;
     const transport: StudioMediaTransport = {
-      prepare: (request) => w.transport.prepare(request),
+      prepare: (request) => {
+        if (!("shotId" in request)) throw new Error("shot fixture cannot prepare a media job");
+        return w.transport.prepare(request);
+      },
       send: async (prepared) => {
         current = { ...original, revision: `sha256:${"3".repeat(64)}` };
         return w.transport.send(prepared);

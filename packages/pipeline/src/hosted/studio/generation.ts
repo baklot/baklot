@@ -65,6 +65,7 @@ import { evaluateStudio, graphStateOf, studioCandidate, type StudioEvaluation } 
 import { studioArtifactInputDigest } from "./graph.ts";
 import { STUDIO_GENERATE_ACTION_FORMAT, STUDIO_GENERATE_ACTION_KIND } from "./kind.ts";
 import { loadStudioReviewState, studioHumanAuthority, type StudioReviewState } from "./review.ts";
+import { markStudioOpenWork } from "./work-index.ts";
 
 export interface StudioGenerationTarget {
  readonly shotId: string;
@@ -111,7 +112,7 @@ export interface StudioGenerationClaim {
 export type StudioGenerationOutcome =
  | { readonly outcome: "result"; readonly artifactId: string; readonly revision: number; readonly digest: string; readonly operationId: string | null }
  | { readonly outcome: "failed"; readonly reason: string; readonly operationId: string | null }
- | { readonly outcome: "not_submitted"; readonly operationId: string | null; readonly reason?: SpendHoldReason | "catalog_changed" | "request_changed" | "dispatch_refused" | "admission_refused"; readonly detail?: string }
+ | { readonly outcome: "not_submitted"; readonly operationId: string | null; readonly reason?: SpendHoldReason | "catalog_changed" | "request_changed" | "dispatch_refused" | "admission_refused"; readonly detail?: string; readonly notSubmittedReason?: "catalog_changed" }
  | { readonly outcome: "held"; readonly reason: string; readonly detail: string }
  | { readonly outcome: "waiting_provider"; readonly operationId: string };
 
@@ -299,6 +300,7 @@ export async function enqueueStudioGeneration(db: StateDatabase, address: Studio
   nextStatus: "active",
   nextState: production.state,
   action: { id: actionId, kind: STUDIO_GENERATE_ACTION_KIND, paid: false, payload: asJson(payload) },
+  guard: (tx) => markStudioOpenWork(tx, address, clock()),
  });
  return { actionId, payload, production: enqueued.production };
 }
@@ -500,11 +502,20 @@ interface StudioDispatchable {
 }
 
 /** Cancels an operation whose request was never sent, under the lease, and finishes the action not submitted (no budget). */
-async function cancelUnsent(db: StateDatabase, address: StudioAddress, claim: StudioGenerationClaim, runtime: StudioGenerationRuntime, context: StudioGenerationContext, payload: StudioGenerateActionPayload, operation: ProviderOperation, reason: SpendHoldReason | "catalog_changed" | "request_changed" | "dispatch_refused" | "admission_refused" = "request_changed", detail?: string): Promise<StudioGenerationFinished> {
+async function cancelUnsent(db: StateDatabase, address: StudioAddress, claim: StudioGenerationClaim, runtime: StudioGenerationRuntime, context: StudioGenerationContext, payload: StudioGenerateActionPayload, operation: ProviderOperation, reason: SpendHoldReason | "catalog_changed" | "request_changed" | "dispatch_refused" | "admission_refused" = "request_changed", detail?: string, catalogRefusal = false): Promise<StudioGenerationFinished> {
  const clock = runtime.clock ?? Date.now;
- await repositoryOf(db, address, runtime).cancelReservedOperation(operation.id, { guard: leaseGuard(address, claim, runtime), unconsumedDispatch: true });
- const outcome: StudioGenerationOutcome = { outcome: "not_submitted", operationId: operation.id, reason, ...(detail === undefined ? {} : { detail }) };
- return finish(db, address, claim, runtime, context, payload, attemptOf(payload, { mode: "generation", operationId: operation.id, artifactId: null, outcome: "not_submitted" }, clock()), outcome);
+ const operations = repositoryOf(db, address, runtime);
+ await operations.cancelReservedOperation(operation.id, { guard: leaseGuard(address, claim, runtime), unconsumedDispatch: true });
+ const cancelled = await operations.getOperation(operation.id);
+ const outcome: StudioGenerationOutcome = { outcome: "not_submitted", operationId: operation.id, reason, ...(detail === undefined ? {} : { detail }), ...(cancelled?.notSubmittedReason === "catalog_changed" ? { notSubmittedReason: "catalog_changed" as const } : {}) };
+ const guard = async (tx: StateTransaction): Promise<void> => {
+  const currentId = await currentHostedOperationId(tx, address.accountId, address.productionId, payload.logicalStepId);
+  if (currentId !== operation.id) throw new StateConflict("a replacement operation owns this admission");
+  const current = await tx.get<ProviderOperation>(hostedOperationPath(address.accountId, operation.id));
+  if (current === null || current.state !== "not_submitted" || current.parentActionId !== claim.lease.actionId) throw new StateConflict("the cancelled operation moved");
+  if (current.notSubmittedReason === "catalog_changed" && !catalogRefusal) throw new StateConflict("catalog readmission is in progress");
+ };
+ return finish(db, address, claim, runtime, context, payload, attemptOf(payload, { mode: "generation", operationId: operation.id, artifactId: null, outcome: "not_submitted" }, clock()), outcome, "succeeded", guard);
 }
 
 /** Release only an unsent reservation, then quote the same action under the current catalog and original ceiling. */
@@ -514,10 +525,10 @@ async function readmitAfterCatalogChange(db: StateDatabase, address: StudioAddre
  try {
   next = await beginStudioGeneration(db, address, claim, runtime);
  } catch (error) {
-  if (error instanceof StudioCatalogChanged) return cancelUnsent(db, address, claim, runtime, context, payload, operation, "catalog_changed", error.message);
-  if (error instanceof StateConflict && error.message === "the original request ceiling is exceeded") return cancelUnsent(db, address, claim, runtime, context, payload, operation, "spend_refused", error.message);
-  if (error instanceof StudioAdmissionHeld) return cancelUnsent(db, address, claim, runtime, context, payload, operation, error.reason, error.detail);
-  if (error instanceof StudioControllerRefused) return cancelUnsent(db, address, claim, runtime, context, payload, operation, "admission_refused", error.message);
+  if (error instanceof StudioCatalogChanged) return cancelUnsent(db, address, claim, runtime, context, payload, operation, "catalog_changed", error.message, true);
+  if (error instanceof StateConflict && error.message === "the original request ceiling is exceeded") return cancelUnsent(db, address, claim, runtime, context, payload, operation, "spend_refused", error.message, true);
+  if (error instanceof StudioAdmissionHeld) return cancelUnsent(db, address, claim, runtime, context, payload, operation, error.reason, error.detail, true);
+  if (error instanceof StudioControllerRefused) return cancelUnsent(db, address, claim, runtime, context, payload, operation, "admission_refused", error.message, true);
   throw error;
  }
  return dispatchAdmitted(db, address, claim, runtime, context, payload, next.operation, next.prepared, false);
@@ -795,6 +806,7 @@ async function resumeOperation(db: StateDatabase, address: StudioAddress, claim:
   case "settled":
    return resultRecorded(db, address, claim, runtime, context, payload, operation);
   case "not_submitted":
+   if (operation.notSubmittedReason === "catalog_changed") return readmitAfterCatalogChange(db, address, claim, runtime, context, payload, operation);
    return finish(db, address, claim, runtime, context, payload, attemptOf(payload, { mode: "generation", operationId: operation.id, artifactId: null, outcome: "not_submitted" }, (runtime.clock ?? Date.now)()), { outcome: "not_submitted", operationId: operation.id });
   default:
    return refuse("the operation is in an unknown state", [operation.state]);

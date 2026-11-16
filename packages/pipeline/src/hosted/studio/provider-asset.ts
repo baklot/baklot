@@ -4,13 +4,14 @@ import type { ArtifactStore, StoredArtifact } from "../../../../core/src/ports.t
 import { hasArtifactProductionGrant } from "../artifact-grants.ts";
 import { hostedArtifactPath, type OwnedArtifact } from "../artifact-registry-v2.ts";
 import { assertProviderAssetUrl } from "../provider-asset.ts";
-import { type Action, hostedProductionPath, StateConflict, type StateDatabase } from "../production-state.ts";
+import { type Action, hostedActionPath, hostedProductionPath, StateConflict, type Production, type StateDatabase } from "../production-state.ts";
 import { approvedStartFrame } from "./admission.ts";
-import type { StudioBindingState, StudioStartFrame } from "./contract.ts";
+import { readStudioArtifact } from "./artifact-store.ts";
+import type { StudioBindingState, StudioInputRef, StudioMediaActionPayload, StudioStartFrame } from "./contract.ts";
 import { studioDigest } from "./contract.ts";
 import { assertStudioLease, outstandingStudioActions, type StudioAddress, type StudioClockOptions } from "./controller-core.ts";
 import type { StudioGenerationClaim } from "./generation.ts";
-import { STUDIO_GENERATE_ACTION_FORMAT, STUDIO_GENERATE_ACTION_KIND } from "./kind.ts";
+import { STUDIO_GENERATE_ACTION_FORMAT, STUDIO_GENERATE_ACTION_KIND, STUDIO_MEDIA_ACTION_FORMAT, STUDIO_MEDIA_ACTION_KIND } from "./kind.ts";
 
 /**
  * A signed start-frame URL, bound to one take action and one digest (L49). A signed URL is a credential: it is stored here
@@ -25,10 +26,13 @@ export interface StudioStartFrameBinding {
  readonly expiresAtMs: number;
 }
 
-export interface StudioStartFrameOptions extends StudioClockOptions {
+export interface StudioProviderInputOptions extends StudioClockOptions {
  readonly maxClockSkewMs: number;
  readonly minValidityMs: number;
  readonly allowedHosts: readonly string[];
+}
+
+export interface StudioStartFrameOptions extends StudioProviderInputOptions {
  /** The production's state, read as the take reads it. Its approved stills are the only start frames. */
  readonly readState: () => Promise<{ readonly state: StudioBindingState }>;
 }
@@ -59,27 +63,55 @@ export async function publishStudioStartFrame(
  if ("unavailable" in approved || approved.artifactId !== startFrame.artifactId || approved.digest !== startFrame.digest) {
   throw new StateConflict("start frame is not the take's approved still");
  }
- const digest = startFrame.digest;
- const owned = await db.transaction(async (tx) => {
-  const metadata = await tx.get<OwnedArtifact>(hostedArtifactPath(address.accountId, digest));
-  return metadata !== null && metadata.digest === digest && metadata.bytes >= 1 && (await hasArtifactProductionGrant(tx, address.accountId, digest, address.productionId));
+ return publishOwnedInput(db, address, claim, action.id, startFrame.digest, null, store, sign, options);
+}
+
+/** Publish only an input named by the claimed media action and still current at its address. */
+export async function publishStudioProviderInput(
+ db: StateDatabase,
+ address: StudioAddress,
+ claim: StudioGenerationClaim,
+ input: StudioInputRef,
+ store: ArtifactStore,
+ sign: StudioArtifactSigner,
+ options: StudioProviderInputOptions,
+): Promise<StudioStartFrameBinding> {
+ const action = (await outstandingStudioActions(db, address)).find((candidate) => candidate.id === claim.lease.actionId) ?? null;
+ assertStudioLease(action, claim.lease, address.productionId, (options.clock ?? Date.now)(), options.maxClockSkewMs);
+ const payload = action.payload as unknown as StudioMediaActionPayload;
+ if (action.kind !== STUDIO_MEDIA_ACTION_KIND || !payload || payload.format !== STUDIO_MEDIA_ACTION_FORMAT) throw new StateConflict("provider input belongs to a media action");
+ const draft = payload.draft;
+ const refs = draft.kind === "image_edit" || draft.kind === "video_edit" ? [draft.base] : draft.kind === "mesh" ? draft.images : draft.kind === "lip_sync" ? [draft.video, draft.audio] : [];
+ if (!refs.some((ref) => ref.artifactId === input.artifactId && ref.revision === input.revision && ref.digest === input.digest && ref.mediaType === input.mediaType)) throw new StateConflict("provider input is not named by this action");
+ const current = await readStudioArtifact(db, { ...address, artifactId: input.artifactId });
+ if (current === null || current.pointer.revision !== input.revision || current.pointer.digest !== input.digest || current.content !== null) throw new StateConflict("provider input is not the current media revision");
+ return publishOwnedInput(db, address, claim, action.id, input.digest, input.mediaType, store, sign, options);
+}
+
+async function publishOwnedInput(db: StateDatabase, address: StudioAddress, claim: StudioGenerationClaim, actionId: string, digest: string, mediaType: string | null, store: ArtifactStore, sign: StudioArtifactSigner, options: StudioProviderInputOptions): Promise<StudioStartFrameBinding> {
+ const metadata = await db.transaction(async (tx) => {
+  const record = await tx.get<OwnedArtifact>(hostedArtifactPath(address.accountId, digest));
+  return record !== null && record.digest === digest && record.bytes >= 1 && (mediaType === null || record.mediaType === mediaType) && (await hasArtifactProductionGrant(tx, address.accountId, digest, address.productionId)) ? record : null;
  });
- if (!owned) throw new StateConflict("start frame is not owned by this production");
- const current = await currentBinding(db, address, action.id, digest, options);
+ if (metadata === null) throw new StateConflict("provider input is not owned by this production");
+ const production = await db.get<Production>(hostedProductionPath(address.accountId, address.productionId));
+ if (production === null || production.revision !== claim.expectedRevision) throw new StateConflict("production revision moved since the claim");
+ assertStudioLease(await db.get<Action>(hostedActionPath(address.accountId, actionId)), claim.lease, address.productionId, (options.clock ?? Date.now)(), options.maxClockSkewMs);
+ const current = await currentBinding(db, address, actionId, digest, options);
  if (current !== null) return current;
  const artifact = await store.get(digest as ArtifactDigest);
- if (!artifact || !(await store.verify(digest as ArtifactDigest))) throw new StateConflict("start frame bytes are unavailable");
+ if (!artifact || artifact.digest !== digest || artifact.mediaType !== metadata.mediaType || artifact.bytes !== metadata.bytes || !(await store.verify(digest as ArtifactDigest))) throw new StateConflict("provider input bytes are unavailable");
  const signed = await sign(artifact);
  const binding: StudioStartFrameBinding = {
   accountId: address.accountId,
   productionId: address.productionId,
-  actionId: action.id,
+  actionId,
   artifactDigest: digest,
   url: signed.url,
   expiresAtMs: signed.expiresAtMs,
  };
  assertProviderAssetUrl(binding, policyOf(options));
- return writeBinding(db, address, binding, options);
+ return writeBinding(db, address, claim, binding, options);
 }
 
 /** The binding this action holds for one digest, when it is still usable. An expired or foreign binding reads as absent. */
@@ -105,11 +137,11 @@ function takeShotOf(action: Action): string {
  return payload.shotId;
 }
 
-function policyOf(options: StudioStartFrameOptions) {
+function policyOf(options: StudioProviderInputOptions) {
  return { allowedHosts: options.allowedHosts, minValidityMs: options.minValidityMs, maxClockSkewMs: options.maxClockSkewMs, now: (options.clock ?? Date.now)() };
 }
 
-async function currentBinding(db: StateDatabase, address: StudioAddress, actionId: string, digest: string, options: StudioStartFrameOptions): Promise<StudioStartFrameBinding | null> {
+async function currentBinding(db: StateDatabase, address: StudioAddress, actionId: string, digest: string, options: StudioProviderInputOptions): Promise<StudioStartFrameBinding | null> {
  const head = await db.get<BindingHead>(headPath(address, actionId, digest));
  if (head === null) return null;
  const binding = await db.get<StudioStartFrameBinding>(versionPath(address, head.bindingId));
@@ -118,7 +150,7 @@ async function currentBinding(db: StateDatabase, address: StudioAddress, actionI
 }
 
 /** Whether a stored binding is this action's, for this digest, content-addressed as its head names it, and still valid. */
-function usable(binding: StudioStartFrameBinding | null, address: StudioAddress, actionId: string, digest: string, bindingId: string, options: StudioStartFrameOptions): binding is StudioStartFrameBinding {
+function usable(binding: StudioStartFrameBinding | null, address: StudioAddress, actionId: string, digest: string, bindingId: string, options: StudioProviderInputOptions): binding is StudioStartFrameBinding {
  if (binding === null || studioDigest(binding).slice(7) !== bindingId) return false;
  if (binding.accountId !== address.accountId || binding.productionId !== address.productionId || binding.actionId !== actionId || binding.artifactDigest !== digest) return false;
  try {
@@ -130,11 +162,15 @@ function usable(binding: StudioStartFrameBinding | null, address: StudioAddress,
 }
 
 /** Writes the binding once. A binding another signer wrote first and that is still usable wins, so one action holds one URL. */
-async function writeBinding(db: StateDatabase, address: StudioAddress, binding: StudioStartFrameBinding, options: StudioStartFrameOptions): Promise<StudioStartFrameBinding> {
+async function writeBinding(db: StateDatabase, address: StudioAddress, claim: StudioGenerationClaim, binding: StudioStartFrameBinding, options: StudioProviderInputOptions): Promise<StudioStartFrameBinding> {
  const id = studioDigest(binding).slice(7);
  const headKey = headPath(address, binding.actionId, binding.artifactDigest);
  const versionKey = versionPath(address, id);
  return db.transaction(async (tx) => {
+  const production = await tx.get<Production>(hostedProductionPath(address.accountId, address.productionId));
+  const action = await tx.get<Action>(hostedActionPath(address.accountId, claim.lease.actionId));
+  if (production === null || production.revision !== claim.expectedRevision) throw new StateConflict("production revision moved since the claim");
+  assertStudioLease(action, claim.lease, address.productionId, (options.clock ?? Date.now)(), options.maxClockSkewMs);
   const head = await tx.get<BindingHead>(headKey);
   if (head !== null) {
    const existing = await tx.get<StudioStartFrameBinding>(versionPath(address, head.bindingId));

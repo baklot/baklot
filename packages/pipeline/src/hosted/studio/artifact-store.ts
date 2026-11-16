@@ -34,6 +34,7 @@ import {
   type StudioArtifactSnapshot,
 } from "./contract.ts";
 import { STUDIO_ARTIFACT_INDEX_FORMAT, isStudioState } from "./kind.ts";
+import { isStudioLibrary, STUDIO_LIBRARY_PRODUCTION_ID } from "./library.ts";
 
 export type StudioGenerator = NonNullable<StudioRevision["generator"]>;
 
@@ -100,9 +101,9 @@ function refuse(message: string, failures: readonly StudioFailure[] = [{ field: 
   throw new StudioArtifactRefused(message, failures);
 }
 
-function assertWritable(production: Production | null): asserts production is Production {
+function assertWritable(production: Production | null, media: boolean): asserts production is Production {
   if (production === null) throw new StateConflict("production not found");
-  if (!isStudioState(production.state)) throw new StateConflict("production is not studio-v1");
+  if (!isStudioState(production.state) && !(media && isStudioLibrary(production))) throw new StateConflict("production is not studio-v1");
   if (production.status === "cancelled" || production.status === "completed") throw new StateConflict("production is terminal");
 }
 
@@ -127,6 +128,7 @@ function checkRoutingScope(artifactId: string, content: Json): void {
 export async function writeStudioArtifact(db: StateDatabase, write: StudioArtifactWrite, options: StudioStoreOptions = {}): Promise<StudioRevision> {
   const { accountId, productionId, artifactId, type, content } = write;
   if (!artifactTypeSchema.safeParse(type).success) refuse(`unknown artifact type ${String(type)}`);
+  if (content !== null && productionId === STUDIO_LIBRARY_PRODUCTION_ID && isStudioLibrary(await db.get<Production>(hostedProductionPath(accountId, productionId)))) throw new StateConflict("documents cannot be written to the shared library");
   const scope = studioProductionScope(accountId, productionId);
   const validator = studioDocumentValidator(type);
 
@@ -170,7 +172,7 @@ export async function writeStudioArtifact(db: StateDatabase, write: StudioArtifa
   const indexPath = studioArtifactIndexPath(accountId, productionId, type);
   return db.transaction(async (tx: StateTransaction) => {
     const production = await tx.get<Production>(productionPath);
-    assertWritable(production);
+    assertWritable(production, content === null);
     const pointer = await tx.get<StudioPointer>(pointerPath);
     const index = await tx.get<StudioArtifactIndex>(indexPath);
     if (pointer !== null) {
