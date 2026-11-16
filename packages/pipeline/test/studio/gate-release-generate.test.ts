@@ -135,6 +135,14 @@ describe("the committed release value (B5, L54)", () => {
   expect(Object.keys(INSTRUMENT_MODULES).sort()).toEqual(Object.keys(STUDIO_INSTRUMENTS).sort());
   expect(Object.keys(importClosure(BOARD_SOURCE, readRepo))).toContain("packages/pipeline/src/hosted/studio/graph.ts");
  });
+
+ test("the production port's type closure does not reach a view or the instrument registry", () => {
+  const closure = Object.keys(importClosure("packages/pipeline/src/hosted/studio/production-ports.ts", readRepo));
+  expect(closure.filter((path) =>
+   path === "packages/pipeline/src/hosted/studio/views.ts"
+   || path === "packages/pipeline/src/hosted/studio/stage-view.ts"
+   || path.startsWith("packages/pipeline/src/hosted/studio/instruments/"))).toEqual([]);
+ });
 });
 
 describe("regeneration and the drift check (B5)", () => {

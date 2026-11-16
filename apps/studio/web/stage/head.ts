@@ -90,7 +90,7 @@ function callRegion(view: StudioStageView, actions: StageScreenActions, hooks: C
 
 type DecideCall = Extract<StudioStageView["call"], { readonly kind: "decide" }>;
 
-/** Accept and Send back. On a decision stage both go through the passkey: prepare, the browser's assertion, then record. */
+/** Decision calls go through prepare and the passkey before they are recorded. */
 function decideRegion(view: StudioStageView, call: DecideCall, actions: StageScreenActions, hooks: CallHooks): HTMLElement {
   const alert = h("p", { class: "call-alert", role: "alert", hidden: true });
   const accept = h(
@@ -99,46 +99,67 @@ function decideRegion(view: StudioStageView, call: DecideCall, actions: StageScr
     call.accept.label,
   );
   const sendBack = h("button", { type: "button", "data-action": "send-back", disabled: !call.sendBack.enabled }, "Send back");
-  const needsPasskey = call.accept.passkey && !call.accept.hasPasskey;
+  const needsPasskey = (call.choices != null || call.accept.passkey) && !call.accept.hasPasskey;
   const addPasskey = needsPasskey ? h("a", { class: "button", href: `/account/passkey?next=${encodeURIComponent(stagePath(view.productionId, view.stage.id))}` }, "Add a passkey") : null;
   if (needsPasskey) accept.disabled = true;
-  const buttons = [accept, sendBack];
+  const choices = (call.choices ?? []).map((choice) => ({
+    choice,
+    button: h("button", {
+      type: "button", "data-choice": choice.id, "data-primary": choice.enabled,
+      disabled: !choice.enabled || !call.accept.enabled || !call.accept.passkey || !call.accept.hasPasskey,
+    }, choice.label),
+  }));
+  const buttons = call.choices == null ? [accept, sendBack] : choices.map((item) => item.button);
   const show = (text: string): void => {
     alert.textContent = text;
     alert.hidden = false;
   };
-  const run = async (kind: "accept" | "send_back", passkey: boolean): Promise<void> => {
+  type Action = { readonly call: "accept" | "send_back"; readonly passkey: boolean } | { readonly call: "choose"; readonly choice: string; readonly passkey: true };
+  const run = async (action: Action): Promise<void> => {
+    const disabled = buttons.map((button) => button.disabled);
     for (const button of buttons) button.disabled = true;
     alert.hidden = true;
     try {
-      if (passkey) {
-        const prepared = await api.prepareStageDecision(view.productionId, view.stage.id, { viewDigest: view.viewDigest, call: kind });
+      if (action.passkey) {
+        const input = action.call === "choose"
+          ? { viewDigest: view.viewDigest, call: action.call, choice: action.choice }
+          : { viewDigest: view.viewDigest, call: action.call };
+        const prepared = await api.prepareStageDecision(view.productionId, view.stage.id, input);
         const response = await signWithPasskey(prepared.webAuthnChallenge);
         await api.recordStageDecision(view.productionId, view.stage.id, { challengeId: prepared.challengeId, response });
       } else {
-        await api.stageCall(view.productionId, view.stage.id, { viewDigest: view.viewDigest, call: kind });
+        await api.stageCall(view.productionId, view.stage.id, { viewDigest: view.viewDigest, call: action.call });
       }
       await actions.reload();
     } catch (error) {
       if (error instanceof ApiError && error.code === "note_required") hooks.openComposer(NOTE_REQUIRED);
       else show(stageRefusal(error));
-      accept.disabled = !call.accept.enabled || needsPasskey;
-      sendBack.disabled = !call.sendBack.enabled;
+      buttons.forEach((button, index) => { button.disabled = disabled[index] ?? true; });
     }
   };
-  accept.addEventListener("click", () => void run("accept", call.accept.passkey));
+  accept.addEventListener("click", () => void run({ call: "accept", passkey: call.accept.passkey }));
   sendBack.addEventListener("click", () => {
     if (!view.notes.some((note) => note.state === "open")) {
       hooks.openComposer(NOTE_REQUIRED);
       return;
     }
-    void run("send_back", call.sendBack.passkey);
+    void run({ call: "send_back", passkey: call.sendBack.passkey });
   });
+  for (const { choice, button } of choices) {
+    button.addEventListener("click", () => void run({ call: "choose", choice: choice.id, passkey: true }));
+  }
+  const controls = call.choices == null
+    ? h("div", { class: "toolbar" }, accept, addPasskey, sendBack)
+    : h("div", { class: "choices" }, choices.map(({ choice, button }) =>
+      h("div", null, button, h("p", null, choice.line), choice.why === null ? null : h("p", null, choice.why),
+        choice.link === null ? null : h("a", { href: choice.link.href }, choice.link.label))), addPasskey);
   return h(
     "div",
     { class: "stage-call" },
+    call.heading == null ? null : h("h3", { class: "call-heading" }, call.heading),
     call.question === null ? null : h("p", { class: "call-question" }, call.question),
-    h("div", { class: "toolbar" }, accept, addPasskey, sendBack),
+    call.note == null ? null : h("p", { class: "call-note" }, call.note),
+    controls,
     call.accept.why === null ? null : h("p", { class: "call-then" }, linkedLine(call.accept.why, call.accept.whyLinks)),
     alert,
   );

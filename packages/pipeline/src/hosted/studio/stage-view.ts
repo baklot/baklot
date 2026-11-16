@@ -125,6 +125,9 @@ export type StudioStageCall = (
   | { readonly kind: "not_applicable"; readonly text: string; readonly go: StageLink | null; readonly next: StageLink | null }
   | {
     readonly kind: "decide"; readonly question: string | null;
+    readonly heading?: string | null;
+    readonly note?: string | null;
+    readonly choices?: readonly StudioEscalationChoice[] | null;
     readonly starts: StudioStageStarts | null;
     readonly accept: { readonly label: string; readonly enabled: boolean; readonly why: string | null; readonly whyLinks: readonly StudioLineLink[]; readonly passkey: boolean; readonly hasPasskey: boolean };
     readonly sendBack: { readonly enabled: boolean; readonly passkey: boolean };
@@ -139,7 +142,7 @@ export type StudioStageMade =
   | { readonly kind: "nothing"; readonly text: string }
   | { readonly kind: "document" | "table" | "checks"; readonly madeBy: StudioMadeBy; readonly blocks: readonly StudioBlock[] }
   | { readonly kind: "board"; readonly madeBy: StudioMadeBy; readonly board: StudioBoard }
-  | { readonly kind: "player"; readonly madeBy: StudioMadeBy; readonly player: StudioPlayerSource };
+  | { readonly kind: "player"; readonly madeBy: StudioMadeBy; readonly player: StudioPlayerSource; readonly blocks?: readonly StudioBlock[] };
 
 export function studioNothingMade(): Extract<StudioStageMade, { readonly kind: "nothing" }> {
   return { kind: "nothing", text: "Nothing here yet." };
@@ -167,10 +170,29 @@ export type StudioBlock =
   // `media` is null while the mark has no picture yet; `caption` then carries the server's sentence.
   | { readonly type: "mark"; readonly media: StudioMediaRef | null; readonly background: string; readonly caption: string }
   | { readonly type: "swatches"; readonly items: readonly { readonly name: string; readonly hex: string; readonly use: string }[] }
+  | { readonly type: "stills"; readonly round: { readonly version: number; readonly line: string } | null; readonly line: string; readonly cards: readonly StudioStillCard[] }
+  | { readonly type: "shot-details"; readonly shots: readonly StudioShotDetail[] }
   | { readonly type: "source"; readonly entries: readonly { readonly id: string; readonly claim: string; readonly supportingPassage: string; readonly useLimit: string; readonly published: string | null }[] }
   | { readonly type: "archive"; readonly rows: readonly { readonly what: string; readonly version: number; readonly date: string | null; readonly digest: string; readonly record: string }[] }
   | { readonly type: "release"; readonly gates: readonly (StageLink & { readonly stamp: StageStamp; readonly word: string })[] }
   | { readonly type: "board"; readonly board: StudioBoard };
+export interface StudioEscalationChoice {
+  readonly id: string; readonly label: string; readonly line: string; readonly enabled: boolean;
+  readonly why: string | null; readonly link: { readonly href: string; readonly label: string } | null;
+}
+export interface StudioStillCard {
+  readonly shotId: string; readonly says: string;
+  readonly still: StudioMediaRef | null; readonly sketch: StudioMediaRef | null;
+  readonly contract: readonly (readonly [string, string])[];
+  readonly source: string; readonly stamp: StageStamp; readonly word: string; readonly line: string; readonly tries: string;
+  readonly earlier: readonly { readonly still: StudioMediaRef; readonly reason: string; readonly date: string }[];
+}
+export interface StudioShotDetail {
+  readonly shotId: string; readonly still: StudioMediaRef | null;
+  readonly contract: readonly (readonly [string, string])[];
+  readonly checks: readonly string[]; readonly read: string | null;
+  readonly stamp: StageStamp; readonly word: string; readonly line: string; readonly tries: string;
+}
 export interface StudioBoard {
   readonly cards: readonly { readonly shotId: string; readonly label: string; readonly frames: number; readonly textOnly: boolean; readonly clauses: readonly string[]; readonly line: string; readonly sketch: StudioMediaRef | null }[];
 }
@@ -276,6 +298,9 @@ interface DecisionView {
   readonly viewDigest: string;
   readonly current: StudioDecisionCall | null;
   readonly invite?: StudioLineLink | null;
+  readonly heading?: string | null;
+  readonly note?: string | null;
+  readonly choices?: readonly StudioEscalationChoice[] | null;
 }
 interface RecordedStageDecision { readonly call: StudioDecisionCall; readonly subjectKey: string }
 type NotApplicable = StudioStageRegistry["frame"]["notApplicable"][number];
@@ -836,6 +861,9 @@ async function callOf(rt: StudioRuntime, person: StudioPerson, projection: Studi
           : stage.decisionStage && stage.decisionView?.ready === false ? stage.decisionView.why : null;
     return {
       kind: "decide", question: definition.question, starts: null, links: [], invite: stage.decisionView?.invite ?? null,
+      ...(stage.decisionView?.heading === undefined ? {} : { heading: stage.decisionView.heading }),
+      ...(stage.decisionView?.note === undefined ? {} : { note: stage.decisionView.note }),
+      ...(stage.decisionView?.choices === undefined ? {} : { choices: stage.decisionView.choices }),
       accept: {
         label: definition.accept, enabled: why === null, why,
         whyLinks: needsPasskey ? [{ text: "Add a passkey", path: `/account/passkey?next=${encodeURIComponent(`/studio/${projection.production.production.id}/${definition.id}`)}` }] : [],
