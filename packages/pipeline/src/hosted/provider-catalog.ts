@@ -13,6 +13,8 @@ import { PROVIDER_CATALOG_FILES, PROVIDER_CATALOG_REVISION } from "./provider-ca
 
 /** Every fact a catalog entry carries, as a JSON pointer inside the entry. Equal to FACT_POINTERS in scripts/provider-catalog/generate.ts. */
 export const KNOWN_FACT_POINTERS: readonly string[] = [
+  "/identity",
+  "/quoteRate",
   ...MODEL_CAPABILITIES.map((capability) => `/capabilities/${capability}`),
   "/limits/durationSeconds",
   "/limits/aspectRatios",
@@ -24,6 +26,7 @@ export const KNOWN_FACT_POINTERS: readonly string[] = [
   "/rate/concurrentJobs",
   "/region",
   "/licence/commercialUse",
+  "/licence/inputTraining",
   "/deprecation",
   "/listPrice",
 ];
@@ -96,6 +99,8 @@ function fail(message: string): never {
 /** Each fact of an entry, keyed by its pointer. */
 function factsOf(entry: CatalogEntry): Record<string, unknown> {
   const facts: Record<string, unknown> = {};
+  facts["/identity"] = entry.identity;
+  facts["/quoteRate"] = entry.quoteRate;
   for (const capability of MODEL_CAPABILITIES) facts[`/capabilities/${capability}`] = entry.capabilities[capability];
   facts["/limits/durationSeconds"] = entry.limits.durationSeconds;
   facts["/limits/aspectRatios"] = entry.limits.aspectRatios;
@@ -107,6 +112,7 @@ function factsOf(entry: CatalogEntry): Record<string, unknown> {
   facts["/rate/concurrentJobs"] = entry.rate.concurrentJobs;
   facts["/region"] = entry.region;
   facts["/licence/commercialUse"] = entry.licence.commercialUse;
+  facts["/licence/inputTraining"] = entry.licence.inputTraining;
   facts["/deprecation"] = entry.deprecation;
   facts["/listPrice"] = entry.listPrice;
   return facts;
@@ -166,6 +172,7 @@ export function verifyProviderCatalog(files: Readonly<Record<string, unknown>>):
       if (!models.has(model)) fail(`${path} derivations name ${model}, which has no entry`);
     }
     for (const finding of file.findings) {
+      if (!KNOWN_FACT_POINTERS.includes(finding.fact)) fail(`${path} finding names unknown fact ${finding.fact}`);
       if (!models.has(finding.model)) fail(`${path} finding names ${finding.model}, which has no entry`);
       const entry = entries.find((candidate) => candidate.provider === file.provider && candidate.model === finding.model);
       if (entry === undefined || hasValue(factsOf(entry)[finding.fact])) fail(`${path} finding ${finding.fact} on ${finding.model} names a fact with a value`);
