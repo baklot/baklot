@@ -335,6 +335,7 @@
         "captions",
         "master-spec",
         "delivery-manifest",
+        "destinations",
         "brand",
         "product",
         "ident"
