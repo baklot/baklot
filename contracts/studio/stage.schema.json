@@ -305,7 +305,7 @@
           "type": "null"
         }
       ],
-      "description": "The artifact type must match the primary artifact type; the mirror enforces this cross-field invariant."
+      "description": "The artifact type must match the primary artifact type, or, when the primary is null, every artifact pattern's type; the mirror enforces this cross-field invariant."
     },
     "flow": {
       "type": "object",

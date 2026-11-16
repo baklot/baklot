@@ -110,10 +110,16 @@ export interface StudioStageStatus {
   readonly links: readonly StudioLineLink[];
   readonly engine: { readonly status: WorkflowStatus; readonly reason: StatusReasonCode | null; readonly missing: string | null } | null;
 }
+/** Each line is a complete server-printed sentence, with amounts from studioMoney. */
+export interface StudioStageStarts {
+  readonly accept: { readonly line: string; readonly links: readonly StudioLineLink[] } | null;
+  readonly sendBack: { readonly line: string; readonly links: readonly StudioLineLink[] } | null;
+}
 export type StudioStageCall = (
   | { readonly kind: "not_applicable"; readonly text: string; readonly go: StageLink | null; readonly next: StageLink | null }
   | {
     readonly kind: "decide"; readonly question: string | null;
+    readonly starts: StudioStageStarts | null;
     readonly accept: { readonly label: string; readonly enabled: boolean; readonly why: string | null; readonly whyLinks: readonly StudioLineLink[]; readonly passkey: boolean; readonly hasPasskey: boolean };
     readonly sendBack: { readonly enabled: boolean; readonly passkey: boolean }
   }
@@ -163,7 +169,8 @@ export interface StudioPlayerSource {
   readonly current: number; readonly focus: "picture" | "sound" | "screening"; readonly range: readonly [number, number] | null;
 }
 export interface StudioStageChange {
-  readonly target: { readonly artifactId: string; readonly baseRevision: number };
+  readonly target: { readonly artifactId: string; readonly baseRevision: number; readonly label: string };
+  readonly targets: readonly { readonly artifactId: string; readonly baseRevision: number; readonly label: string }[];
   readonly available: boolean;
   readonly hold: string | null;
   readonly holdLinks: readonly StudioLineLink[];
@@ -714,13 +721,14 @@ async function changeOf(rt: StudioRuntime, address: StudioAddress, stage: StageP
   const primary = stage.definition.artifacts.primary;
   const revision = stage.binding?.artifacts.find((item) => item.artifactId === primary);
   if (stage.definition.change === null || primary === null || revision === undefined) return null;
-  const target = { artifactId: primary, baseRevision: revision.revision };
-  if (rt.interpreter === null) return { target, available: false, hold: STUDIO_COPY.changeUnavailable, holdLinks: [], link: null };
+  const target = { artifactId: primary, baseRevision: revision.revision, label: stage.definition.label };
+  const targets = [target];
+  if (rt.interpreter === null) return { target, targets, available: false, hold: STUDIO_COPY.changeUnavailable, holdLinks: [], link: null };
   const availability = await studioInterpretationAvailability(rt.db, address, stage.definition.id);
-  if (availability.status === "available") return { target, available: true, hold: null, holdLinks: [], link: null };
+  if (availability.status === "available") return { target, targets, available: true, hold: null, holdLinks: [], link: null };
   const { hold } = availability;
   return {
-    target, available: false, hold: hold.reason === "credential_unavailable" ? STUDIO_NO_KEY_TEXT : `${hold.why} ${hold.clears}`,
+    target, targets, available: false, hold: hold.reason === "credential_unavailable" ? STUDIO_NO_KEY_TEXT : `${hold.why} ${hold.clears}`,
     holdLinks: hold.link === null ? [] : [{ text: hold.link === "keys" ? "Save an OpenAI or Gemini key" : "Limits", path: `/account/${hold.link}` }],
     link: hold.link === null ? null : { href: `/account/${hold.link}`, label: hold.link === "keys" ? "Keys" : "Limits" }
   };
@@ -748,7 +756,7 @@ async function callOf(rt: StudioRuntime, person: StudioPerson, projection: Studi
         : needsPasskey ? "Add a passkey"
           : stage.decisionStage && stage.decisionView?.ready === false ? stage.decisionView.why : null;
     return {
-      kind: "decide", question: definition.question, links: [],
+      kind: "decide", question: definition.question, starts: null, links: [],
       accept: {
         label: definition.accept, enabled: why === null, why,
         whyLinks: needsPasskey ? [{ text: "Add a passkey", path: `/account/passkey?next=${encodeURIComponent(`/studio/${projection.production.production.id}/${definition.id}`)}` }] : [],
