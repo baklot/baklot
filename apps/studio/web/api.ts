@@ -49,12 +49,16 @@ export interface LimitsForm {
 /** The answer to a change request: a proposal to read, or a hold with its reason and detail (writes no proposal). */
 export type ChangeReply = { readonly kind: "proposal"; readonly proposalId: string } | { readonly kind: "held"; readonly reason: string; readonly detail: string };
 
-/** The consent screen's view of a connection request (the server's ConsentView, routes/oauth.ts). `expiresAt` is epoch milliseconds. */
+/**
+ * The consent screen's view of a connection request (the server's ConsentView, routes/oauth.ts). `expiresAt` is epoch
+ * milliseconds; `expiry` is the server's sentence for when the request ends, printed as sent.
+ */
 export interface ConsentView {
   readonly clientName: string;
   readonly redirectOrigin: string;
   readonly scope: string;
   readonly expiresAt: number;
+  readonly expiry: string;
 }
 
 /** The answer to a consent decision: the location the browser follows next, the agent's registered redirect URI. */
@@ -109,9 +113,11 @@ export const api = {
     postJson<unknown>(`${proposalPath(productionId, proposalId)}/accept`, readingId === undefined ? {} : { readingId }, csrfToken),
   rejectProposal: (csrfToken: string, productionId: string, proposalId: string, reason: string | undefined) =>
     postJson<unknown>(`${proposalPath(productionId, proposalId)}/reject`, reason === undefined ? {} : { reason }, csrfToken),
-  consent: (requestId: string) => getJson<ConsentView>(consentPath(requestId)),
+  consent: (requestId: string) => getJson<ConsentView>(withZone(consentPath(requestId))),
   decideConsent: (csrfToken: string, requestId: string, decision: "allow" | "deny") => postJson<ConsentReply>(consentPath(requestId), { decision }, csrfToken),
-  agents: () => getJson<StudioAgentsView>(AGENTS_PATH),
+  agents: () => getJson<StudioAgentsView>(withZone(AGENTS_PATH)),
+  saveAgentExecutor: (csrfToken: string, executor: StudioAgentsView["executor"]["choice"], expectedRevision: number) =>
+    postJson<{ readonly revision: number }>("/account/agents/executor", { executor, expectedRevision }, csrfToken),
   revokeAgent: (csrfToken: string, path: string) => postJson<{ status: string }>(path, {}, csrfToken),
 };
 

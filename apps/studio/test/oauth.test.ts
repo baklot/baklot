@@ -143,6 +143,31 @@ describe("agent OAuth surface (L88)", () => {
     });
   });
 
+  test("the consent expiry sentence follows the requested zone, falling back to UTC without changing the expiry", async () => {
+    const now = Date.parse("2026-11-12T23:55:00.000Z");
+    const { deps } = countingDeps({ clock: { now: () => now } });
+    await withServer(deps, [oauthRoutes], async (port) => {
+      const session = await signIn(deps, ACCOUNT);
+      const clientId = await registeredClient(port);
+      const authorize = await loopbackRequest(port, { method: "GET", path: authorizePath(clientId, verifierOf()), headers: { cookie: session.cookie } });
+      const path = `/oauth/consent/${requestIdOf(authorize.headers.location)}`;
+      const read = async (query: string) => {
+        const result = await loopbackRequest(port, { method: "GET", path: `${path}${query}`, headers: { cookie: session.cookie } });
+        expect(result.status).toBe(200);
+        return parse(result);
+      };
+      const pacific = await read("?tz=America%2FLos_Angeles");
+      const tokyo = await read("?tz=Asia%2FTokyo");
+      const invalid = await read("?tz=Invalid%2FZone");
+      const absent = await read("");
+      expect(member(pacific, "expiry")).toBe("This request ends 12 November.");
+      expect(member(tokyo, "expiry")).toBe("This request ends 13 November.");
+      expect(member(invalid, "expiry")).toBe("This request ends 13 November.");
+      expect(member(absent, "expiry")).toBe("This request ends 13 November.");
+      expect([pacific, tokyo, invalid, absent].map((view) => member(view, "expiresAt"))).toEqual(Array(4).fill(now + 600_000));
+    });
+  });
+
   test("a consent is only the signed-in account's: another account's request is not found", async () => {
     const { deps } = countingDeps();
     await withServer(deps, [oauthRoutes], async (port) => {

@@ -12,6 +12,8 @@ import { operationClassSettingsPath } from "../operation-class-settings.ts";
 import type { StudioProposalPreview } from "./change.ts";
 import { INTERPRETATION_CLASS, PAGES_STATION } from "./interpretation-availability.ts";
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
+import type { AgentExecutorChoice } from "./agent-executor.ts";
+import { studioDayMonth, type StudioLineLink } from "./stage-view.ts";
 
 /** `format` of a production's title record at `<production>/title/current`. */
 export const STUDIO_TITLE_FORMAT = "studio-title-v1";
@@ -60,6 +62,8 @@ export interface StudioAgentGrant {
  readonly clientId: string;
  /** The client's registered name. */
  readonly clientName: string;
+ /** The scope recorded when the person granted access. */
+ readonly scope: string;
  /** When the grant was made, as epoch milliseconds. */
  readonly createdAt: number;
  /** When the grant was revoked, as epoch milliseconds, or null while it is connected. */
@@ -80,6 +84,9 @@ export interface StudioAgentView {
  readonly client: string;
  /** When the grant was made, as an ISO timestamp. */
  readonly grantedAt: string;
+ /** The grant date in the reader's time zone. */
+ readonly granted: string;
+ readonly scope: "studio:work" | "studio:assess";
  readonly status: "connected" | "revoked";
  /** The revoke control's request, or null when the grant is already revoked. */
  readonly revoke: { readonly method: "POST"; readonly path: string } | null;
@@ -88,6 +95,17 @@ export interface StudioAgentView {
 /** The Connected agents screen (screen 10): every grant of the account, in the order the server supplies them. */
 export interface StudioAgentsView {
  readonly agents: readonly StudioAgentView[];
+ readonly executor: AgentExecutorChoice;
+ readonly openWork: { readonly count: number; readonly line: string };
+ readonly keyNotice: { readonly line: string; readonly links: readonly StudioLineLink[] } | null;
+}
+
+/** Inputs read by the server for the Connected agents screen. */
+export interface StudioAgentsViewInput {
+ readonly executor: AgentExecutorChoice;
+ readonly openWorkCount: number;
+ readonly hasModelKey: boolean;
+ readonly timeZone: string;
 }
 
 
@@ -519,16 +537,29 @@ export function studioProposalViewOf(preview: StudioProposalPreview, record: Stu
  };
 }
 
-/** The Connected agents screen (screen 10), built from the account's grants. Pure: the server reads the grants. */
-export function studioAgentsViewOf(grants: readonly StudioAgentGrant[]): StudioAgentsView {
+/** The Connected agents screen, built from records the server has read. */
+export function studioAgentsViewOf(grants: readonly StudioAgentGrant[], input: StudioAgentsViewInput): StudioAgentsView {
+ const count = input.openWorkCount;
+ const line = count === 0 ? "No agent work is open."
+  : count === 1 ? "1 piece of agent work is open."
+   : `${count.toLocaleString("en-US")} pieces of agent work are open.`;
  return {
+  executor: input.executor,
+  openWork: { count, line },
+  keyNotice: input.executor.choice === "studio" && !input.hasModelKey
+   ? { line: STUDIO_NO_KEY_TEXT, links: [{ text: "Keys", path: "/account/keys" }] }
+   : null,
   agents: grants.map((grant): StudioAgentView => {
    const connected = grant.revokedAt === null;
+   if (grant.scope !== "studio:work" && grant.scope !== "studio:assess") throw new Error("invalid agent grant scope");
+   const grantedAt = new Date(grant.createdAt).toISOString();
    return {
     grantId: grant.grantId,
     clientId: grant.clientId,
     client: grant.clientName,
-    grantedAt: new Date(grant.createdAt).toISOString(),
+    grantedAt,
+    granted: studioDayMonth(grantedAt, input.timeZone),
+    scope: grant.scope,
     status: connected ? "connected" : "revoked",
     revoke: connected ? { method: "POST", path: `/account/agents/${encodeURIComponent(grant.grantId)}/revoke` } : null,
    };

@@ -112,7 +112,7 @@ export const oauthRoutes: StudioRouteModule = [
     path: "/oauth/consent/:requestId",
     handle: async (ctx) => {
       const session = await browserRead(ctx);
-      await oauthGuard(ctx, async () => ctx.json(200, await consentView(ctx.deps, ctx.params["requestId"] ?? "", session.accountId)));
+      await oauthGuard(ctx, async () => ctx.json(200, await consentView(ctx.deps, ctx.params["requestId"] ?? "", session.accountId, ctx.url.searchParams.get("tz") ?? "")));
     },
   },
   {

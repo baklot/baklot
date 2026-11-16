@@ -1,5 +1,8 @@
 import type { StudioPerson } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
 import type { StudioAddress } from "../../../../packages/pipeline/src/hosted/studio/controller-core.ts";
+import { hostedProductionPath, type Production } from "../../../../packages/pipeline/src/hosted/production-state.ts";
+import { readAgentExecutor } from "../../../../packages/pipeline/src/hosted/studio/agent-executor.ts";
+import { readAgentWorkOpen } from "../../../../packages/pipeline/src/hosted/studio/agent-records.ts";
 import { loadStudioProposal, StudioChangeRefused } from "../../../../packages/pipeline/src/hosted/studio/change.ts";
 import {
  createStudioProduction,
@@ -62,7 +65,22 @@ export function studioRoutes(rt: StudioRuntime): StudioRouteModule {
    handle: async (ctx) => {
     const session = await requireBrowserSession(ctx);
     const person: StudioPerson = { kind: "person", accountId: session.accountId };
-    ctx.json(200, studioAgentsView(person, await grantsOf(rt, session.accountId)));
+    const [grants, keys, work] = await Promise.all([
+     grantsOf(rt, session.accountId),
+     studioKeysView(rt, person),
+     rt.db.transaction(async (tx) => {
+      const [executor, open] = await Promise.all([readAgentExecutor(tx, session.accountId), readAgentWorkOpen(tx, session.accountId)]);
+      const ids = [...new Set(open.items.map((item) => item.productionId))];
+      const productions = await Promise.all(ids.map((id) => tx.get<Production>(hostedProductionPath(session.accountId, id))));
+      const active = new Set(ids.filter((_, i) => productions[i] !== null && productions[i]?.status !== "completed" && productions[i]?.status !== "cancelled"));
+      return { executor, openWorkCount: open.items.filter((item) => active.has(item.productionId)).length };
+     }),
+    ]);
+    ctx.json(200, studioAgentsView(person, grants, {
+     ...work,
+     hasModelKey: keys.rows.some((row) => row.status === "saved"),
+     timeZone: ctx.url.searchParams.get("tz") ?? "",
+    }));
    },
   },
   {

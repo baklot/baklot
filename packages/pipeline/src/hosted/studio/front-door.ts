@@ -39,6 +39,7 @@ import {
  studioTitlePath,
  type StudioAgentGrant,
  type StudioAgentsView,
+ type StudioAgentsViewInput,
  type StudioKeysView,
  type StudioLimitsView,
  type StudioProposalView,
@@ -244,10 +245,10 @@ export async function studioLimitsView(rt: StudioRuntime, person: StudioPerson):
  return readStudioLimitsView(rt.db, accountOf(person));
 }
 
-/** The Connected agents screen (screen 10) of a signed-in person's account. Reads nothing: the server passes the account's grants. */
-export function studioAgentsView(person: StudioPerson, grants: readonly StudioAgentGrant[]): StudioAgentsView {
+/** The Connected agents screen of a signed-in person's account, built from records the server has read. */
+export function studioAgentsView(person: StudioPerson, grants: readonly StudioAgentGrant[], input: StudioAgentsViewInput): StudioAgentsView {
  accountOf(person);
- return studioAgentsViewOf(grants);
+ return studioAgentsViewOf(grants, input);
 }
 
 function accountOf(person: StudioPerson): string {

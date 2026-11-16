@@ -1,6 +1,7 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { isIPv6 } from "node:net";
 import type { StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
+import { studioDayMonth } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
 import type { StudioServerDeps } from "./deps.ts";
 import { HttpError } from "./http.ts";
 import { digestOf } from "./identity.ts";
@@ -423,13 +424,15 @@ export interface ConsentView {
   readonly redirectOrigin: string;
   readonly scope: string;
   readonly expiresAt: number;
+  readonly expiry: string;
 }
 
-export async function consentView(deps: StudioServerDeps, requestId: string, accountId: string): Promise<ConsentView> {
+export async function consentView(deps: StudioServerDeps, requestId: string, accountId: string, timeZone = ""): Promise<ConsentView> {
   const record = openRequest(await deps.db.get<AuthorizationRequestRecord>(requestPath(requestId)), accountId, deps.clock.now());
   const client = liveClient(await deps.db.get<AgentClientRecord>(clientPath(record.clientId)), deps.clock.now());
   if (client === null) throw new OAuthRefused("not_found");
-  return { clientName: client.clientName, redirectOrigin: new URL(record.redirectUri).origin, scope: record.scope, expiresAt: record.expiresAt };
+  const expiry = `This request ends ${studioDayMonth(new Date(record.expiresAt).toISOString(), timeZone)}.`;
+  return { clientName: client.clientName, redirectOrigin: new URL(record.redirectUri).origin, scope: record.scope, expiresAt: record.expiresAt, expiry };
 }
 
 /**
