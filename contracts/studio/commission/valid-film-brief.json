@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 1,
+  "productionId": "film-example",
+  "title": "A short film",
+  "form": "film",
+  "medium": "picture",
+  "story": "scripted fiction",
+  "container": "standalone",
+  "ask": "Make a short film about a place and the people who care for it.",
+  "createdAt": "2026-11-16T12:00:00Z",
+  "createdBy": { "kind": "person", "accountId": "account" }
+}

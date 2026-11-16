@@ -521,6 +521,8 @@ describe("the committed graph and its contract checks", () => {
       ["production-plan", "production-plan", "D", "production", "production-plan-v3"],
       ["board-study", "board-study/{shotId}", "P", "production", null],
       ["board", "board", "D", "production", null],
+      ["scratch-narration", "scratch-narration/{lineId}", "P", "production", null],
+      ["temp-score", "temp-score", "P", "production", null],
       ["animatic", "animatic", "D", "production", null],
       ["source", "source/{id}", "P", "production", null],
       ["shot-still", "shot-still/{shotId}/{n}", "P", "production", null],
