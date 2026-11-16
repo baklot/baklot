@@ -63,6 +63,7 @@ const OPERATION_SCHEMA = {
   value: { type: VALUE_TYPES },
  },
 };
+export { OPERATION_SCHEMA as CHANGE_OPERATION_ANSWER_SCHEMA };
 
 /** The strict schema the answer must match (the model part of ChangeProposal; the server fills the ids, target and interpreter). */
 export const MODEL_ANSWER_SCHEMA: Record<string, unknown> = {
@@ -447,7 +448,7 @@ function authorityOf(resolved: Resolved, ctx: Ctx, priced: Priced): OperationAut
    const op = context.operation;
    const action = context.action.payload;
    if (typeof action !== "object" || action === null || Array.isArray(action) || action.operationClass !== INTERPRETATION_CLASS ||
-       (op.operationClass !== undefined && op.operationClass !== action.operationClass)) {
+    (op.operationClass !== undefined && op.operationClass !== action.operationClass)) {
     throw new StateConflict("studio operation class does not match its action");
    }
    if (op.requestDigest !== priced.requestDigest || op.transportDigest !== priced.transportDigest || op.quoteDigest !== priced.quote.quoteDigest) throw new StateConflict("interpretation dispatch binding changed");
