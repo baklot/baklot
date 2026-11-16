@@ -26,7 +26,13 @@
   "readers": [
     "story-editor"
   ],
-  "change": null,
+  "change": {
+    "artifactType": "synopsis",
+    "editablePaths": ["/text"],
+    "maxOperations": 8,
+    "maxChangedBytes": 4000,
+    "context": ["premise", "references"]
+  },
   "flow": {
     "waitsForLock": false,
     "gate": null,
