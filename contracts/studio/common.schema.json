@@ -312,6 +312,10 @@
         "voice-take",
         "score-take",
         "sound",
+        "takes-reel",
+        "voice-reel",
+        "score-reel",
+        "sound-reel",
         "cut-proxy",
         "program-mix",
         "finished-cut",
@@ -771,6 +775,7 @@
         "plan",
         "screening",
         "still",
+        "take",
         "escalation",
         "cut",
         "package"

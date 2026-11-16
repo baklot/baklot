@@ -2,7 +2,7 @@ import { z } from "zod";
 import { validateWithZod, type StudioValidationResult } from "./validation.ts";
 
 /** The sha256 of contracts/studio/common.schema.json. The mirror agreement test checks this pin. */
-export const STUDIO_COMMON_SCHEMA_SHA256 = "096f7868bf523fa6185c51802468e3e827c7dc98b7d9ff6a879ef1221b750dc1";
+export const STUDIO_COMMON_SCHEMA_SHA256 = "be153b1f59abeb3dce03b6e110f6454dce301442fc9bbd59eeee91e67fc780b3";
 
 /** Every JSON Schema maximum in this file is Number.MAX_SAFE_INTEGER. */
 const MAX_SAFE = Number.MAX_SAFE_INTEGER;
@@ -59,6 +59,10 @@ export const artifactTypeSchema = z.enum([
   "voice-take",
   "score-take",
   "sound",
+  "takes-reel",
+  "voice-reel",
+  "score-reel",
+  "sound-reel",
   "cut-proxy",
   "program-mix",
   "finished-cut",
@@ -306,7 +310,7 @@ export const engineGateSchema = z.enum([
   "assembly",
   "package",
 ]);
-export const humanStageSchema = z.enum(["board", "plan", "screening", "still", "escalation", "cut", "package"]);
+export const humanStageSchema = z.enum(["board", "plan", "screening", "still", "take", "escalation", "cut", "package"]);
 export const decisionValueSchema = z.enum(["approve", "reject"]);
 export const unitKindSchema = z.enum(["intent", "shot", "audio", "passage", "bridge", "cut", "deliver"]);
 export const creativeStationSchema = z.enum([
