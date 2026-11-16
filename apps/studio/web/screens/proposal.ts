@@ -1,141 +1,175 @@
-import type { StudioProposalView } from "../../../../packages/pipeline/src/hosted/studio/views.ts";
+import type { StudioDiffRow, StudioProposalView } from "../../../../packages/pipeline/src/hosted/studio/views.ts";
 import { api, type SessionView } from "../api.ts";
-import { h } from "../dom.ts";
+import { type Child, h, replaceChildren, timeElement } from "../dom.ts";
 import { proposalRefusal } from "../refusals.ts";
 import { checkRow, stamp } from "./parts.ts";
 
 type Outcome = "accepted" | "rejected";
 
+/** The mock's line under Goes out of date: a change never pays for regeneration by itself. */
+const PAID = "Paid regeneration: none";
+
 /**
- * Screen 8, the proposal. The memo states the request, its script revision and the change it would make, with a refusal
- * shown as a refusal. The aside holds the quote (the interpreter line, from the provider's reported usage), the decision and
- * the preflight checks. A decision is only offered while the proposal can be decided. `onDecided` moves the person on: an
- * acceptance goes to the pages, a rejection redraws this proposal.
+ * The proposal, inside the production's frame. The memo states the request, the script revision it names and the
+ * interpreter line, then what the change would do as a redline (or, for a clarification, its readings to choose from), or
+ * the refusal, expiry or decision. While it can be decided, the consequences stand beside it: what goes out of date, the
+ * plan preflight on the proposed plan, Accept and Reject. `onDecided` moves the person on: an acceptance goes to the Script
+ * stage, a rejection redraws this proposal.
  */
 export function proposalScreen(view: StudioProposalView, productionId: string, session: SessionView, onDecided: (outcome: Outcome) => void): HTMLElement {
-  const decidable = view.status === "proposed" || view.status === "needs_clarification";
+  const root = h("div", { class: "proposal", "data-proposal": true });
+  let chosen: string | null = null;
+  const draw = (): void => {
+    const decidable = view.status === "proposed" || view.status === "needs_clarification";
+    root.className = decidable ? "proposal" : "proposal single";
+    replaceChildren(
+      root,
+      h("article", { class: "memo glass-page", "aria-labelledby": "proposal-title" }, memoHead(view), memoBody(view, productionId, chosen, (id) => {
+        chosen = id;
+        draw();
+      })),
+      decidable ? consequences(view, productionId, session, chosen, onDecided) : null,
+    );
+  };
+  draw();
+  return root;
+}
+
+function memoHead(view: StudioProposalView): Child[] {
+  return [
+    h("header", { class: "memo-head" }, h("h1", { id: "proposal-title" }, "Proposal"), h("p", { class: "verdict" }, stamp(view.status))),
+    h("p", { class: "memo-meta" }, h("span", { class: "pid code" }, view.proposalId), ` · script revision ${view.request.baseRevision}`),
+    h("p", { class: "request read" }, view.request.text),
+    view.interpreterLine === null ? h("p", { class: "interp" }, "No model was used for this proposal.") : h("p", { class: "interp" }, view.interpreterLine),
+  ];
+}
+
+function scriptLink(view: StudioProposalView, productionId: string): HTMLElement {
+  const revision = view.decision?.revision ?? view.request.baseRevision;
+  return h("p", null, h("a", { class: "button", href: `/studio/${encodeURIComponent(productionId)}/pages` }, `Script revision ${revision}`));
+}
+
+function memoBody(view: StudioProposalView, productionId: string, chosen: string | null, choose: (id: string) => void): Child {
+  switch (view.status) {
+    case "refused":
+      return h(
+        "div",
+        { class: "refusal", "data-status": "failed", role: "alert" },
+        view.refusal === null ? null : [h("p", null, h("span", { class: "code" }, view.refusal.code)), h("p", { class: "refusal-message read" }, view.refusal.message)],
+        scriptLink(view, productionId),
+      );
+    case "expired":
+      return h("div", { class: "refusal", "data-status": "stale" }, h("p", null, h("span", { class: "code" }, "expired")), h("p", { class: "refusal-message read" }, "The target changed. Ask again against the current revision"), scriptLink(view, productionId));
+    case "accepted":
+    case "rejected": {
+      const decision = view.decision;
+      return h(
+        "div",
+        { class: "refusal", "data-status": view.status === "accepted" ? "passed" : "failed" },
+        decision === null ? null : h("p", { class: "meta" }, `${view.status === "accepted" ? "Accepted" : "Rejected"} by ${decision.by} · `, timeElement(decision.at)),
+        decision?.reason === null || decision?.reason === undefined ? null : h("p", { class: "read" }, decision.reason),
+        scriptLink(view, productionId),
+      );
+    }
+    case "needs_clarification": {
+      const readings = view.clarification?.readings ?? [];
+      const picked = readings.find((reading) => reading.id === chosen) ?? null;
+      return [
+        h(
+          "section",
+          { class: "readings", "aria-labelledby": "readings-title" },
+          h("h2", { id: "readings-title" }, "Readings"),
+          view.clarification === null ? null : h("p", { class: "read" }, view.clarification.question),
+          h(
+            "ol",
+            null,
+            readings.map((reading) => {
+              const use = h("button", { type: "button", "data-action": "reading", "data-reading": reading.id, "aria-pressed": String(reading.id === chosen) }, "Use this reading");
+              use.addEventListener("click", () => choose(reading.id));
+              return h("li", { class: reading.id === chosen ? "reading chosen" : "reading" }, h("p", { class: "read" }, reading.summary), reading.operations.map(operation), use);
+            }),
+          ),
+        ),
+        picked === null ? null : diffSection(picked.operations),
+      ];
+    }
+    default:
+      return diffSection(view.diff);
+  }
+}
+
+function diffSection(rows: readonly StudioDiffRow[]): HTMLElement | null {
+  if (rows.length === 0) return null;
+  return h("section", { class: "diff", "aria-labelledby": "diff-title" }, h("h2", { id: "diff-title" }, "Diff"), rows.map(operation));
+}
+
+/** One operation as a redline: its path, then the value before (the replaced span struck) and after (the new span marked). */
+function operation(row: StudioDiffRow): HTMLElement {
+  const before = valueText(row.before);
+  const after = valueText(row.after);
+  const [head, gone, added, tail] = spans(before, after);
   return h(
     "div",
-    { class: "proposal", "data-proposal": true },
-    h("article", { class: "sheet memo", "aria-labelledby": "proposal-title" }, memoHead(view), memoMeta(view), refusal(view), diff(view)),
-    h("aside", { class: "proposal-aside", "aria-label": "Decision" }, quote(view), decidable ? decision(view, productionId, session, onDecided) : backToPages(productionId), preflight(view)),
-  );
-}
-
-function memoHead(view: StudioProposalView): HTMLElement {
-  return h(
-    "header",
-    { class: "memo-head" },
-    h("h1", { id: "proposal-title" }, "Proposal"),
-    h("p", { class: "verdict" }, stamp(view.status)),
-  );
-}
-
-function memoMeta(view: StudioProposalView): HTMLElement {
-  return h(
-    "section",
-    { class: "memo-meta", "aria-label": "Request" },
-    h("p", null, h("span", { class: "pid" }, view.proposalId), ` · script revision ${view.request.baseRevision}`),
-    h("p", { class: "request read" }, view.request.text),
-  );
-}
-
-function refusal(view: StudioProposalView): HTMLElement | null {
-  if (view.refusal === null) return null;
-  return h(
-    "section",
-    { class: "refusal", role: "alert", "aria-labelledby": "refusal-title" },
-    h("h2", { id: "refusal-title" }, "Refused"),
-    h("p", null, h("span", { class: "code" }, view.refusal.code)),
-    h("p", null, view.refusal.message),
-  );
-}
-
-function diff(view: StudioProposalView): HTMLElement | null {
-  if (view.diff.length === 0) return null;
-  return h(
-    "section",
-    { class: "diff", "aria-labelledby": "diff-title" },
-    h("h2", { id: "diff-title" }, "Change"),
+    { class: "operation" },
+    h("p", { class: "path code" }, `${row.op} ${row.path}`),
     h(
-      "table",
-      { class: "diff-table" },
-      h("caption", { class: "sr-only" }, "The operations this change applies"),
-      h("thead", null, h("tr", null, h("th", { scope: "col" }, "Path"), h("th", { scope: "col" }, "Before"), h("th", { scope: "col" }, "After"))),
-      h(
-        "tbody",
-        null,
-        view.diff.map((row) => h("tr", null, h("td", null, `${row.op} ${row.path}`), h("td", null, valueText(row.before)), h("td", null, valueText(row.after)))),
-      ),
+      "div",
+      { class: "redline" },
+      h("div", { class: "side" }, h("p", { class: "side-label" }, "Before"), h("p", { class: "read" }, row.before === null ? h("span", { class: "meta" }, "Nothing") : [head, gone === "" ? null : h("del", null, gone), tail])),
+      h("div", { class: "side" }, h("p", { class: "side-label" }, "After"), h("p", { class: "read" }, row.after === null ? h("span", { class: "meta" }, "Removed") : [head, added === "" ? null : h("ins", null, added), tail])),
     ),
   );
 }
 
 /** A diff value as text. A string is shown as it is; anything else as its JSON, so no value is read as markup. */
 function valueText(value: unknown): string {
-  if (value === null || value === undefined) return "none";
+  if (value === null || value === undefined) return "";
   return typeof value === "string" ? value : JSON.stringify(value);
 }
 
-function quote(view: StudioProposalView): HTMLElement {
-  return h(
-    "section",
-    { class: "slip price", "aria-labelledby": "quote-title" },
-    h("h2", { id: "quote-title" }, "Quote"),
-    view.interpreterLine === null ? h("p", { class: "meta" }, "No model is used for this proposal.") : h("p", { class: "interp" }, view.interpreterLine),
-  );
+/** The shared head and tail of two values, and the span each has between them. */
+function spans(before: string, after: string): readonly [string, string, string, string] {
+  let start = 0;
+  while (start < before.length && start < after.length && before[start] === after[start]) start += 1;
+  let end = 0;
+  while (end < before.length - start && end < after.length - start && before[before.length - 1 - end] === after[after.length - 1 - end]) end += 1;
+  return [before.slice(0, start), before.slice(start, before.length - end), after.slice(start, after.length - end), before.slice(before.length - end)];
 }
 
-/** The readings and the decision. Accepting a clarification needs one reading chosen; rejecting takes an optional reason. */
-function decision(view: StudioProposalView, productionId: string, session: SessionView, onDecided: (outcome: Outcome) => void): HTMLElement {
-  const status = h("p", { class: "status", role: "status", id: "decision-status" });
-  const readings = view.clarification === null ? null : readingChoices(view);
-  const accept = h(
-    "form",
-    { class: "decide", "data-action": "accept", novalidate: true, "aria-labelledby": "decide-title" },
-    h("h2", { id: "decide-title" }, "Decision"),
-    readings,
-    h("button", { type: "submit", class: "primary", "data-primary": true }, "Accept"),
-  );
+/** What deciding would mean, then the decision: Goes out of date, the plan preflight, Accept and Reject. */
+function consequences(view: StudioProposalView, productionId: string, session: SessionView, chosen: string | null, onDecided: (outcome: Outcome) => void): HTMLElement {
+  const status = h("p", { class: "status-line", role: "status", id: "decision-status" });
+  const needsReading = view.clarification !== null;
+  const accept = h("form", { "data-action": "accept", "data-reading": chosen, novalidate: true }, h("button", { class: "lit", type: "submit", "data-primary": true, disabled: needsReading && chosen === null }, "Accept"));
   accept.addEventListener("submit", (event) => {
     event.preventDefault();
-    const chosen = accept.querySelector<HTMLSelectElement>("select[name='reading']")?.value ?? "";
-    if (view.clarification !== null && chosen === "") {
-      status.textContent = "Choose a reading first.";
-      return;
-    }
-    void run(() => api.acceptProposal(session.csrfToken, productionId, view.proposalId, view.clarification === null ? undefined : chosen), "accepted", status, onDecided);
+    if (needsReading && chosen === null) return;
+    void run(() => api.acceptProposal(session.csrfToken, productionId, view.proposalId, needsReading && chosen !== null ? chosen : undefined), "accepted", status, onDecided);
   });
   const reason = h("textarea", { id: "reject-reason", name: "reason", rows: 2 });
-  const rejectForm = h(
-    "form",
-    { class: "reject", "data-action": "reject", novalidate: true },
-    h("label", { for: "reject-reason" }, "Reason (optional)"),
-    reason,
-    h("button", { type: "submit" }, "Reject"),
-  );
-  rejectForm.addEventListener("submit", (event) => {
+  const reject = h("form", { class: "reject", "data-action": "reject", novalidate: true }, h("label", { for: "reject-reason" }, "Reason (optional)"), reason, h("button", { type: "submit" }, "Reject"));
+  reject.addEventListener("submit", (event) => {
     event.preventDefault();
     const text = reason.value.trim();
     void run(() => api.rejectProposal(session.csrfToken, productionId, view.proposalId, text === "" ? undefined : text), "rejected", status, onDecided);
   });
-  return h("div", { class: "decision-panel" }, accept, rejectForm, status);
-}
-
-/** The clarification's readings as one choice: a select, so one tab stop reaches the whole choice. */
-function readingChoices(view: StudioProposalView): HTMLElement {
-  const clarification = view.clarification;
-  const readings = clarification?.readings ?? [];
   return h(
     "div",
-    { class: "readings" },
-    h("label", { for: "reading" }, clarification?.question ?? "Which reading do you mean?"),
+    { class: "consequences" },
     h(
-      "select",
-      { id: "reading", name: "reading" },
-      h("option", { value: "" }, "Choose a reading"),
-      readings.map((reading) => h("option", { value: reading.id }, reading.summary)),
+      "section",
+      { class: "slip glass-pane", "aria-labelledby": "stale-title" },
+      h("h2", { id: "stale-title" }, "Goes out of date"),
+      h("ul", { class: "stale-list" }, view.goesOutOfDate.map((item) => h("li", null, item))),
+      h("p", { class: "paid" }, PAID),
     ),
+    h(
+      "section",
+      { class: "slip glass-pane", "aria-labelledby": "preflight-title" },
+      h("h2", { id: "preflight-title" }, "Plan preflight on the proposed plan"),
+      view.preflight === null ? h("p", { class: "meta" }, "The proposed plan does not compile, so its checks cannot run.") : h("ol", { class: "checks" }, view.preflight.map(checkRow)),
+    ),
+    h("div", { class: "slip decide glass-pane", "aria-label": "Decision" }, accept, reject, status),
   );
 }
 
@@ -147,19 +181,4 @@ async function run(action: () => Promise<unknown>, outcome: Outcome, status: HTM
   } catch (error) {
     status.textContent = proposalRefusal(error);
   }
-}
-
-function backToPages(productionId: string): HTMLElement {
-  return h("p", null, h("a", { class: "button primary", href: `/studio/${encodeURIComponent(productionId)}/pages`, "data-primary": true }, "Back to pages"));
-}
-
-function preflight(view: StudioProposalView): HTMLElement {
-  return h(
-    "section",
-    { class: "slip preflight", "aria-labelledby": "preflight-title" },
-    h("h2", { id: "preflight-title" }, "Preflight"),
-    view.preflight === null
-      ? h("p", { class: "meta" }, "The proposed plan does not compile, so its checks cannot run.")
-      : h("ol", { class: "checks" }, view.preflight.map(checkRow)),
-  );
 }

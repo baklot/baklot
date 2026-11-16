@@ -1,11 +1,11 @@
 import { api, ApiError, type StudioLineLink, type StudioStageView } from "../api.ts";
 import { type Child, h } from "../dom.ts";
-import { passkeyRefusal } from "../refusals.ts";
+import { NOTE_REQUIRED, stageRefusal } from "../refusals.ts";
 import type { StageScreenActions } from "../screens/stage.ts";
 import { signWithPasskey } from "../webauthn.ts";
 
-/** The words a note needs before a send back (A2, the mock's sentence). */
-export const NOTE_REQUIRED = "Add a note first: say what should change.";
+/** The refusal words live in `refusals.ts`; the notes take them from here with the rest of the call region. */
+export { NOTE_REQUIRED, stageRefusal };
 
 /**
  * A line the server sent, drawn as text with exactly the words of each link's `text` made an anchor to its `path`. The
@@ -31,23 +31,6 @@ export function linkedLine(line: string, links: readonly StudioLineLink[]): Chil
 /** The client path of a stage of this production. */
 export function stagePath(productionId: string, stageId: string): string {
   return `/studio/${encodeURIComponent(productionId)}/${encodeURIComponent(stageId)}`;
-}
-
-/** What a refused stage call or note says (section 7.5). Passkey ceremony and passkey codes keep `passkeyRefusal`. */
-export function stageRefusal(error: unknown): string {
-  if (error instanceof ApiError) {
-    switch (error.code) {
-      case "view_changed":
-        return "This stage changed while you were reading it. Reload and make the call again.";
-      case "notes_open":
-        return "Each open note needs an answer, or withdraw it, before you accept.";
-      case "note_required":
-        return NOTE_REQUIRED;
-      case "not_waiting":
-        return "There is nothing to make a call on yet.";
-    }
-  }
-  return passkeyRefusal(error);
 }
 
 /** What the call region needs from the page around it. */
