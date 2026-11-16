@@ -9,6 +9,8 @@ import { withHostedExecution, withHostedSpendAuthority } from "../../../../core/
 import { hostedCredentialDocumentId } from "../credential-identity.ts";
 import { hostedAccountKey, hostedActionPath, hostedProductionPath, StateConflict, type Action, type Json, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { currentHostedOperationId, hostedOperationPath, operationInputDigest, operationTransportDigest, OperationRepository, prepareActionOperationMembership, type OperationAuthority, type OperationTransport, type ProviderOperation } from "../operation-state.ts";
+import { prepareOperationIndexTransition, verifyPreparedActionOperationMembershipInTransaction, type PreparedActionOperationMembership } from "../operation-index.ts";
+import type { OperationLedgerLayer } from "../operation-ledger.ts";
 import { loadProviderCatalog, type ProviderCatalog } from "../provider-catalog.ts";
 import { admitStudioRequest, capIn, loadStudioAdmissionFacts, selectionDraftOver, storedRoutingOf, studioReadmissionRemaining, StudioAdmissionHeld, StudioCatalogChanged, type StudioReadmissionBound, type StudioSelectionPlan, type StudioStateFence } from "./admission.ts";
 import { studioArtifactFence } from "./artifact-store.ts";
@@ -26,6 +28,8 @@ export type StudioModelPart =
 export interface StudioModelCallRequest {
  readonly operationClass: OperationClass;
  readonly stationId: CreativeStation | null;
+ /** Required at the shared-library address, absent or null elsewhere. */
+ readonly scope?: OperationLedgerLayer | null;
  /** A judge names a catalog identity; a specific provider/model pin is also supported. */
  readonly pin: null | ModelRef | { readonly identity: string };
  readonly instructions: string;
@@ -84,6 +88,15 @@ const modelKey = (model: ModelRef): string => `${model.provider}\u0000${model.mo
 const messageOf = (error: unknown): string => error instanceof Error ? error.message : String(error);
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 
+/** Recovery may release an unsent reservation, but has no authority to admit or dispatch. */
+const recoveryRefused = async (): Promise<never> => { throw new StateConflict("recovery cannot admit or dispatch an operation"); };
+const recoveryAuthority: OperationAuthority = { quote: recoveryRefused, dispatch: recoveryRefused, cost: recoveryRefused };
+
+/** Diagnostics contain no provider response, file URL, credential or caller-supplied text. */
+function reportCleanup(event: string, count: number, operationId?: string): void {
+ try { console.warn(JSON.stringify({ event, count, ...(operationId && /^operation-[a-f0-9]{64}$/.test(operationId) ? { operationId } : {}) })); } catch { /* A diagnostic must not replace the call outcome. */ }
+}
+
 async function fenceOf(reader: Pick<StateTransaction, "get">, address: StudioAddress): Promise<StudioStateFence> {
  const artifacts = await studioArtifactFence(reader, address);
  const head = await reader.get<StudioReviewHead>(studioReviewHeadPath(address.accountId, address.productionId));
@@ -117,6 +130,10 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
  if (!Number.isSafeInteger(request.maxOutputTokens) || request.maxOutputTokens < 1 || request.maxOutputTokens > 8192) throw new StateConflict("the output cap must be from 1 to 8192");
  if (typeof request.instructions !== "string" || !request.instructions || !Array.isArray(request.parts) || request.parts.length === 0) throw new StateConflict("the model request is incomplete");
  if (!request.stationId ? request.stationId !== null : !creativeStationSchema.safeParse(request.stationId).success) throw new StateConflict("invalid stage");
+ const scope = request.scope ?? null;
+ if (address.productionId === STUDIO_LIBRARY_PRODUCTION_ID) {
+  if (request.stationId !== null || scope === null || (scope.kind !== "client" && scope.kind !== "series") || typeof scope.id !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._~-]{0,199}$/.test(scope.id)) throw new StateConflict("a shared library model call requires a valid layer scope");
+ } else if (scope !== null) throw new StateConflict("a production model call cannot name a library layer");
  if (!definition.routedByPrice && request.pin === null) throw new StateConflict("this class requires a model pin");
  if (!options.logicalStepId || Buffer.byteLength(options.logicalStepId) > 500) throw new StateConflict("invalid logical step");
  if (!isRecord(request.schema)) throw new StateConflict("the answer schema must be an object");
@@ -130,19 +147,74 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
   if (!production || production.status !== "active" || production.revision !== claim.expectedRevision) throw new StateConflict("production revision or status conflict");
  };
  await authorize();
- const previousId = await currentHostedOperationId(db, address.accountId, address.productionId, options.logicalStepId);
- const previous = await db.get<ProviderOperation>(hostedOperationPath(address.accountId, previousId));
- if (previous !== null && previous.parentActionId === actionId && previous.state !== "not_submitted") throw new StateConflict("this model step already has an operation and is not sent again");
+ const operationPath = hostedOperationPath(address.accountId, await currentHostedOperationId(db, address.accountId, address.productionId, options.logicalStepId));
+ const recovery = new OperationRepository(db, address.accountId, { maxClockSkewMs: skew, clock, authority: recoveryAuthority });
+ const guard = async (tx: StateTransaction, operation: ProviderOperation): Promise<void> => {
+  assertStudioLease(await tx.get<Action>(hostedActionPath(address.accountId, actionId)), claim.lease, address.productionId, clock(), skew);
+  const production = await tx.get<Production>(hostedProductionPath(address.accountId, address.productionId));
+  if (!production || production.status !== "active" || production.revision !== claim.expectedRevision) throw new StateConflict("production revision or status conflict");
+  if (operation.productionId !== address.productionId || operation.parentActionId !== actionId || operation.logicalStepId !== options.logicalStepId ||
+      operation.inputBindingDigest !== operationInputDigest({ provider: operation.provider, model: operation.model, request } as unknown as Json)) {
+   throw new StateConflict("the model step request changed after its first admission");
+  }
+ };
+ const markUnresolved = async (operationId: string, nonce: string | null): Promise<void> => {
+  const path = hostedOperationPath(address.accountId, operationId);
+  await db.transaction(async (tx) => {
+   const current = await tx.get<ProviderOperation>(path);
+   if (!current || current.id !== operationId || (nonce !== null && current.dispatchNonce !== nonce)) throw new StateConflict("the recovered operation moved");
+   await guard(tx, current);
+   if (current.state === "dispatching" && current.dispatchConsumed !== false) {
+    const transition = await prepareOperationIndexTransition(tx, address.accountId, current, "unknown");
+    tx.set(path, { ...current, state: "unknown" });
+    transition();
+   } else if (current.state !== "unknown" && current.state !== "acknowledged" && current.state !== "result_ready" && current.state !== "settled") {
+    throw new StateConflict("the recovered operation moved");
+   }
+  });
+ };
+ let previous = await db.get<ProviderOperation>(operationPath);
+ if (previous !== null) {
+  if (previous.productionId !== address.productionId || previous.parentActionId !== actionId || previous.logicalStepId !== options.logicalStepId ||
+      previous.inputBindingDigest !== operationInputDigest({ provider: previous.provider, model: previous.model, request } as unknown as Json)) {
+   throw new StateConflict("the model step request changed after its first admission");
+  }
+  if (previous.state === "reserved" || (previous.state === "dispatching" && previous.dispatchConsumed === false)) {
+   try {
+    await recovery.cancelReservedOperation(previous.id, { unconsumedDispatch: true, guard });
+   } catch (error) {
+    const current = await db.get<ProviderOperation>(operationPath);
+    if (!current || (current.state !== "not_submitted" && current.state !== "unknown" &&
+        !(current.state === "dispatching" && current.dispatchConsumed !== false) &&
+        current.state !== "acknowledged" && current.state !== "result_ready" && current.state !== "settled")) throw error;
+   }
+   previous = await db.get<ProviderOperation>(operationPath);
+   if (previous === null) throw new StateConflict("the recovered operation is missing");
+  }
+  if (previous.state === "dispatching" || previous.state === "unknown" || previous.state === "acknowledged" || previous.state === "result_ready") {
+   const id = previous.id;
+   await markUnresolved(id, previous.dispatchNonce);
+   throw new StudioModelCallRefused("submission_unknown", id, "the operation may have been submitted and is not sent again");
+  }
+  if (previous.state !== "not_submitted") throw new StateConflict("this model step already has an operation and is not sent again");
+ }
  let readmissionBound: StudioReadmissionBound | undefined;
+ let preparedMembership: PreparedActionOperationMembership | undefined;
  let expectedOrdinal = options.expectedOrdinal ?? 0;
- if (previous !== null && previous.parentActionId === actionId && previous.state === "not_submitted") {
-  if (previous.inputBindingDigest !== operationInputDigest({ provider: previous.provider, model: previous.model, request } as unknown as Json)) throw new StateConflict("the model step request changed after its first admission");
-  const membership = await prepareActionOperationMembership(db, address.accountId, address.productionId, actionId);
-  const firstId = membership.operationIds[0];
-  const first = firstId === undefined ? null : await db.get<ProviderOperation>(hostedOperationPath(address.accountId, firstId));
-  if (!first || !membership.operationIds.includes(previous.id)) throw new StateConflict("original request ceiling unavailable");
-  readmissionBound = { ceilingMicros: first.maximumMicros, operationIds: membership.operationIds };
-  expectedOrdinal = options.expectedOrdinal ?? (previous.admissionOrdinal ?? 0) + 1;
+ if (previous !== null) {
+  preparedMembership = await prepareActionOperationMembership(db, address.accountId, address.productionId, actionId);
+  const stepOperations: ProviderOperation[] = [];
+  for (const id of preparedMembership.operationIds) {
+   const operation = await db.get<ProviderOperation>(hostedOperationPath(address.accountId, id));
+   if (!operation || operation.id !== id || operation.productionId !== address.productionId || operation.parentActionId !== actionId) throw new StateConflict("original request ceiling unavailable");
+   if (operation.logicalStepId !== options.logicalStepId) continue;
+   if (operation.inputBindingDigest !== operationInputDigest({ provider: operation.provider, model: operation.model, request } as unknown as Json)) throw new StateConflict("the model step request changed after its first admission");
+   stepOperations.push(operation);
+  }
+  const first = stepOperations[0];
+  if (!first || !stepOperations.some((operation) => operation.id === previous!.id)) throw new StateConflict("original request ceiling unavailable");
+  readmissionBound = { ceilingMicros: first.maximumMicros, operationIds: stepOperations.map((operation) => operation.id) };
+  expectedOrdinal = (previous.admissionOrdinal ?? 0) + 1;
  }
  const media = request.parts.filter((part): part is Extract<StudioModelPart, { input: StudioInputRef }> => part.kind !== "text");
  for (const part of request.parts) {
@@ -181,7 +253,7 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
  const currentFence = await fenceOf(db, address);
  if (currentFence.artifacts !== fence.artifacts || currentFence.reviewSequence !== fence.reviewSequence) throw new StateConflict("studio artifacts or reviews moved during admission");
  const uploaded: { readonly name: string; readonly key: string }[] = [];
- let failure: unknown;
+ let cleanupOperationId: string | undefined;
  try {
   const bytes = new Map<StudioInputRef, Uint8Array>();
   if (eligible.length > 0) for (const part of media) {
@@ -216,7 +288,7 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
   }
   const pricedFacts = new Map<string, InterpretationFacts>();
   const prepared = await admitStudioRequest({
-   db, address, actionId, operationClass: request.operationClass, payload: { logicalStepId: options.logicalStepId }, facts, plan, fence,
+   db, address, actionId, operationClass: request.operationClass, scope, payload: { logicalStepId: options.logicalStepId }, facts, plan, fence,
    logicalStepId: options.logicalStepId, expectedOrdinal, readmissionBound, clock, lease: claim.lease, maxClockSkewMs: skew,
    requestFor: (model) => ({ provider: model.provider, model: model.model, request }),
    prepare: async (candidate) => {
@@ -259,6 +331,7 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
   };
   const authority: OperationAuthority = {
    quote: async (tx, context) => {
+    if (preparedMembership) await verifyPreparedActionOperationMembershipInTransaction(tx, address.accountId, preparedMembership);
     await verify(tx);
     if (context.logicalStepId !== options.logicalStepId || context.inputBindingDigest !== prepared.requestDigest) throw new StateConflict("model admission binding changed");
     return prepared.quote;
@@ -277,12 +350,19 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
   };
   const operations = new OperationRepository(db, address.accountId, { maxClockSkewMs: skew, clock, authority });
   const begun = await operations.beginOperation({ productionId: address.productionId, expectedRevision: claim.expectedRevision, lease: claim.lease, logicalStepId: options.logicalStepId, inputBindingDigest: prepared.requestDigest });
+  cleanupOperationId = begun.operation.id;
   if (begun.disposition !== "send") throw new StateConflict(`the model step already holds an operation in state ${begun.operation.state}`);
   const operation = begun.operation;
   if (operation.transportDigest !== prepared.transportDigest) throw new StateConflict("the model step is already reserved under another transport");
-  const key = await options.keys(address.accountId, operation.provider, operation.credentialRevision);
+  let key: string | null;
+  try {
+   key = await options.keys(address.accountId, operation.provider, operation.credentialRevision);
+  } catch (error) {
+   try { await operations.cancelReservedOperation(operation.id, { guard }); } catch { reportCleanup("studio_model_reservation_release_failed", 1, operation.id); }
+   throw error;
+  }
   if (!key) {
-   await operations.cancelReservedOperation(operation.id);
+   try { await operations.cancelReservedOperation(operation.id, { guard }); } catch { reportCleanup("studio_model_reservation_release_failed", 1, operation.id); }
    throw new StudioAdmissionHeld("credential_unavailable", `no saved key for ${operation.provider}`);
   }
   let permit;
@@ -290,8 +370,10 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
    permit = await operations.authorizeDispatch({ operationId: operation.id, productionId: address.productionId, expectedRevision: claim.expectedRevision, lease: claim.lease });
    await operations.consumeDispatch({ permit, productionId: address.productionId, expectedRevision: claim.expectedRevision, lease: claim.lease, transport: prepared.transport });
   } catch (error) {
-   const current = await operations.getOperation(operation.id);
-   if (current?.state === "reserved" || (current?.state === "dispatching" && current.dispatchConsumed === false && permit?.nonce === current.dispatchNonce)) await operations.cancelReservedOperation(operation.id, { unconsumedDispatch: true, ...(error instanceof StudioCatalogChanged ? { reason: "catalog_changed" as const } : {}) });
+   try {
+    const current = await operations.getOperation(operation.id);
+    if (current?.state === "reserved" || (current?.state === "dispatching" && current.dispatchConsumed === false && permit?.nonce === current.dispatchNonce)) await operations.cancelReservedOperation(operation.id, { guard, unconsumedDispatch: true, ...(error instanceof StudioCatalogChanged ? { reason: "catalog_changed" as const } : {}) });
+   } catch { reportCleanup("studio_model_reservation_release_failed", 1, operation.id); }
    throw error;
   }
   let outcome: Awaited<ReturnType<StudioModelPort["send"]>>;
@@ -302,38 +384,38 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
    }, () => port.send({ operationClass: request.operationClass, transport: prepared.transport, handle: prepared.handle }, { apiKey: key })));
    if (outcome.ok && (outcome.model !== prepared.chosen.model || (prepared.chosen.provider === "gemini" && (() => { try { const root: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(outcome.receipt)); return isRecord(root) && typeof root["modelVersion"] === "string" && root["modelVersion"] !== prepared.chosen.model; } catch { return true; } })()))) throw new Error("provider model mismatch");
   } catch (error) {
-   await operations.markUnknown(permit);
+   try { await markUnresolved(operation.id, permit.nonce); } catch { reportCleanup("studio_model_unknown_record_failed", 1, operation.id); }
    throw new StudioModelCallRefused("submission_unknown", operation.id, `the result was not recorded and the request will not be sent again (${messageOf(error)})`);
   }
   if (!outcome.ok) {
-   await operations.markUnknown(permit);
+   try { await markUnresolved(operation.id, permit.nonce); } catch { reportCleanup("studio_model_unknown_record_failed", 1, operation.id); }
    throw new StudioModelCallRefused("submission_unknown", operation.id, `the provider answered HTTP ${outcome.status}; its cost is unknown`);
   }
   const digest = `sha256:${createHash("sha256").update(outcome.receipt).digest("hex")}`;
   const jobId = outcome.providerResponseId ?? `receipt-${digest.slice(7, 39)}`;
-  await operations.recordAcknowledgement(permit, jobId, operationInputDigest({ providerJobId: jobId, transportDigest: prepared.transportDigest }));
-  await operations.recordResultPendingCost(permit, digest);
+  await operations.recordAcknowledgement(permit, jobId, operationInputDigest({ providerJobId: jobId, transportDigest: prepared.transportDigest }), { guard });
+  await operations.recordResultPendingCost(permit, digest, { guard });
   const evidence = priced.provider === "openai"
    ? rateOpenAIInterpretationReceipt(outcome.receipt, priced, { model: prepared.chosen.model, responseId: outcome.providerResponseId ?? "" })
    : rateGeminiInterpretationReceipt(outcome.receipt, priced, { model: prepared.chosen.model, ...(outcome.providerResponseId === null ? {} : { responseId: outcome.providerResponseId }), modalities });
   if (!evidence) throw new StudioModelCallRefused("cost_unknown", operation.id, "the usage receipt cannot be rated; the reservation remains in place");
   await db.transaction(async (tx) => {
+   const current = await tx.get<ProviderOperation>(hostedOperationPath(address.accountId, operation.id));
+   if (!current || current.dispatchNonce !== permit.nonce || current.state !== "result_ready" || current.resultDigest !== digest) throw new StateConflict("the model result is no longer current");
+   await guard(tx, current);
    const path = usagePath(address.accountId, evidence.evidenceDigest);
    const existing = await tx.get<InterpretationUsageEvidence>(path);
    if (existing !== null && operationInputDigest(existing as unknown as Json) !== operationInputDigest(evidence as unknown as Json)) throw new StateConflict("usage evidence conflict");
    if (existing === null) tx.create(path, evidence as unknown as Json);
   });
-  await operations.recordResultAndAccount(permit, digest, evidence.evidenceDigest);
+  await operations.recordResultAndAccount(permit, digest, evidence.evidenceDigest, { guard });
   let answer: unknown;
   try { answer = outcome.answer === null ? undefined : JSON.parse(outcome.answer); } catch { answer = undefined; }
   if (answer === undefined || !validate(answer)) throw new StudioModelCallRefused("invalid_answer", operation.id, "the answer did not match the requested schema");
   return { answer: answer as Json, operationId: operation.id, provider: prepared.chosen.provider, model: prepared.chosen.model, settledMicros: evidence.ledgerMicros, provisional: true };
- } catch (error) {
-  failure = error;
-  throw error;
  } finally {
-  const cleanup = await Promise.allSettled(uploaded.map((file) => withHostedExecution(() => port.delete(file.name, file.key))));
-  const failed = cleanup.filter((item): item is PromiseRejectedResult => item.status === "rejected");
-  if (failed.length > 0) throw new AggregateError([...(failure === undefined ? [] : [failure]), ...failed.map((item) => item.reason)], "Gemini input files could not be deleted");
+  const cleanup = await Promise.allSettled(uploaded.map(async (file) => withHostedExecution(() => port.delete(file.name, file.key))));
+  const failed = cleanup.filter((item) => item.status === "rejected");
+  if (failed.length > 0) reportCleanup("studio_model_file_cleanup_failed", failed.length, cleanupOperationId);
  }
 }

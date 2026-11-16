@@ -378,10 +378,16 @@ export interface StudioMediaJobView {
 /** A transport prepared for one class: the wire request the adapter will send, and the handle its send needs. */
 export type StudioPreparedTransport = { readonly operationClass: OperationClass; readonly transport: OperationTransport; readonly handle: unknown };
 
+/** A synchronous HTTP response's cost evidence. Header values are copied verbatim from the provider. */
+export interface StudioSynchronousReceipt {
+  readonly httpStatus: number;
+  readonly headers: { readonly "character-cost"?: string };
+}
+
 /** The outcome of sending one prepared transport. A synchronous route returns bytes or a failure, and its job id is null until the provider accepts the request. An asynchronous submit returns its job id as `pending` and is polled by it (L46). */
 export type StudioSendResult =
-  | { readonly providerJobId: string | null; readonly result: { readonly bytes: Uint8Array; readonly mediaType: string } }
-  | { readonly providerJobId: string | null; readonly failed: string }
+  | { readonly providerJobId: string | null; readonly result: { readonly bytes: Uint8Array; readonly mediaType: string }; readonly receipt?: StudioSynchronousReceipt }
+  | { readonly providerJobId: string | null; readonly failed: string; readonly receipt?: StudioSynchronousReceipt }
   | { readonly providerJobId: string; readonly pending: true };
 
 /** A provider's HTTP response, kept as poll or completion evidence for settlement (L46, L51). */
@@ -392,7 +398,7 @@ export interface StudioProviderResponse {
 
 /** One read of an acknowledged job: still running, finished with its media, or failed by the vendor with the response that said so. */
 export type StudioPollResult =
-  | { readonly state: "pending" }
+  | { readonly state: "pending"; readonly nextPhase?: Json }
   | { readonly state: "result"; readonly bytes: Uint8Array; readonly mediaType: string; readonly evidence: StudioProviderResponse | null }
   | { readonly state: "failed"; readonly reason: string; readonly evidence: StudioProviderResponse | null };
 
@@ -412,11 +418,19 @@ export interface StudioSendContext {
   downloadMedia(endpointId: string, url: string): Promise<{ readonly bytes: Uint8Array; readonly mediaType: string }>;
 }
 
+/** Per-action publisher: an input is authorized under the preparing action's current lease. */
+export interface StudioPrepareContext {
+  publishInput(input: StudioInputRef): Promise<{ readonly url: string }>;
+}
+
+/** Omitted phase is the initial status read; a returned nextPhase is persisted for the next sweep. */
+export type StudioPollContext = StudioSendContext & { readonly providerJobId: string; readonly phase?: Json | null };
+
 /** Prepares and sends one generation through a provider. The process injects it; the engine never imports a provider. `send` makes one paid request (the submit); `poll` makes one read of an acknowledged job. */
 export interface StudioMediaTransport {
-  prepare(request: StudioGenerationRequest | StudioMediaRequest): Promise<StudioPreparedTransport>;
+  prepare(request: StudioGenerationRequest | StudioMediaRequest, context?: StudioPrepareContext): Promise<StudioPreparedTransport>;
   send(prepared: StudioPreparedTransport, context?: StudioSendContext): Promise<StudioSendResult>;
-  poll?(context: StudioSendContext & { readonly providerJobId: string }): Promise<StudioPollResult>;
+  poll?(context: StudioPollContext): Promise<StudioPollResult>;
 }
 
 /** Prices one candidate model for one request. The process injects it. A studio admission prepares the request first (L45) and passes `prepared` and `authorize`; `productionId` and `actionId` bind a provider quote's evidence (L44). The returned `ref` is the source's record: a tariff digest or a quote-evidence id. */

@@ -4,11 +4,11 @@ import type { OperationAccounting, VerifiedAccountingObservation } from "./opera
 export type { OperationAccounting, VerifiedAccountingObservation };
 import { hostedAccountKey, hostedActionPath, hostedProductionPath, StateConflict } from "./production-state.ts";
 import type { Action, Json, Lease, Production, StateDatabase, StateTransaction } from "./production-state.ts";
-import { prepareOperationIndexAppend, prepareOperationIndexTransition, readActionOperationIndexInTransaction } from "./operation-index.ts";
+import { hostedActionOperationIndexPath, prepareOperationIndexAppend, prepareOperationIndexTransition, readActionOperationIndexInTransaction, type ActionOperationIndex } from "./operation-index.ts";
 import { parseOpenAIReviewReceipt } from "./review-receipt.ts";
 import { STUDIO_ADMISSION } from "./studio/kind.ts";
 import { OPERATION_CLASSES, OPERATION_CLASS_IDS, type OperationClass } from "../../../core/src/operation-classes.ts";
-import { appendOperationLedgerEntry } from "./operation-ledger.ts";
+import { appendOperationLedgerEntry, type OperationLedgerLayer } from "./operation-ledger.ts";
 import { isStudioChecks, isStudioLibrary } from "./studio/library.ts";
 export { emptyActionOperationIndex, hostedActionOperationIndexPath, prepareActionOperationMembership, readActionOperationIndexInTransaction, verifyPreparedActionOperationMembershipInTransaction } from "./operation-index.ts";
 export type { ActionOperationIndex, PreparedActionOperationMembership } from "./operation-index.ts";
@@ -335,9 +335,11 @@ export class OperationRepository {
      : validMediaEstimateConsent(this.accountId, operation, operation.estimateConsent.operation);
     if (!valid) throw new StateConflict("estimate consent invalid");
    }
+   const scope = (quote as TrustedQuote & { readonly scope?: OperationLedgerLayer | null }).scope;
    const ledger = await appendOperationLedgerEntry(tx, this.accountId, request.productionId, {
     operationId: id, actionId: context.action.id, operationClass: operationClass ?? context.action.kind,
     stationId: quote.stationId ?? null, createdAtMs: operation.createdAtMs!,
+    ...(scope === undefined ? {} : { scope }),
    });
    if (!ledger.appended) throw new StateConflict("operation already exists in ledger");
    if (isStudioChecks(context.production)) await this.budget.reserveAccountInTransaction(tx, request.productionId, id, quote.maximumMicros);
@@ -400,8 +402,8 @@ export class OperationRepository {
    const kie = (endpoint === "kie.video" || endpoint === "kie.music") && url.host === "api.kie.ai" && url.pathname === "/api/v1/jobs/recordInfo" && [...url.searchParams.keys()].length === 1 && url.searchParams.get("taskId") === operation.providerJobId;
    const parts = operation.model.split("/");
    const falRoot = parts.length >= 2 && parts.slice(0, 2).every((part) => /^[a-zA-Z0-9_-]+$/.test(part)) ? `/${parts[0]}/${parts[1]}/requests/${operation.providerJobId}` : "";
-   const fal = operation.provider === "fal.video" && url.host === "queue.fal.run" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(operation.providerJobId) && !url.search && (url.pathname === falRoot || url.pathname === `${falRoot}/status`);
-   const atlas = (endpoint === "atlas.video" || endpoint === "atlas.image" || endpoint === "atlas.audio") && url.host === "api.atlascloud.ai" && /^[a-zA-Z0-9_-]{1,500}$/.test(operation.providerJobId) && !url.search && url.pathname === `/api/v1/model/prediction/${operation.providerJobId}`;
+   const fal = (operation.provider === "fal.video" || (operation.provider === "fal" && endpoint === "fal.queue" && (operation.operationClass === "still-edit" || operation.operationClass === "model-3d"))) && falRoot !== "" && url.host === "queue.fal.run" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(operation.providerJobId) && !url.search && (url.pathname === falRoot || url.pathname === `${falRoot}/status`);
+   const atlas = (endpoint === "atlas.video" || endpoint === "atlas.image" || endpoint === "atlas.audio" || endpoint === "atlas.3d") && url.host === "api.atlascloud.ai" && /^[a-zA-Z0-9_-]{1,500}$/.test(operation.providerJobId) && !url.search && url.pathname === `/api/v1/model/prediction/${operation.providerJobId}`;
    const oxen = endpoint === "oxen.video" && url.host === "hub.oxen.ai" && /^[A-Za-z0-9_-]+$/.test(operation.providerJobId) && !url.search && url.pathname === `/api/ai/queue/${operation.providerJobId}`;
    const expectedTransport = endpoint === "oxen.video" ? "oxen.video.poll" : endpoint;
    if ((!kie && !fal && !atlas && !oxen) || transport.endpointId !== expectedTransport || transport.method !== "GET" || transport.bodyDigest !== emptyBody || url.protocol !== "https:" || url.username || url.password || url.hash) throw new StateConflict("poll transport binding conflict");
@@ -414,10 +416,11 @@ export class OperationRepository {
   if (!operation || operation.dispatchNonce !== permit.nonce) throw new StateConflict("operation nonce conflict");
   return operation;
  }
- async recordAcknowledgement(permit: DispatchPermit, providerJobId: string, acknowledgementDigest: string): Promise<void> {
+ async recordAcknowledgement(permit: DispatchPermit, providerJobId: string, acknowledgementDigest: string, options: { readonly guard?: (tx: StateTransaction, operation: ProviderOperation) => Promise<void> } = {}): Promise<void> {
   required(providerJobId, "provider job id"); required(acknowledgementDigest, "acknowledgement digest");
   await this.db.transaction(async (tx) => {
    const operation = await this.observation(tx, permit);
+   if (options.guard) await options.guard(tx, operation);
    if (operation.providerJobId !== null) {
     if (operation.providerJobId !== providerJobId || operation.acknowledgementDigest !== acknowledgementDigest) throw new StateConflict("acknowledgement conflict");
     return;
@@ -439,10 +442,11 @@ export class OperationRepository {
   });
  }
  /** Store a result whose cost remains unknown without releasing its reservation. */
- async recordResultPendingCost(permit: DispatchPermit, resultDigest: string): Promise<void> {
+ async recordResultPendingCost(permit: DispatchPermit, resultDigest: string, options: { readonly guard?: (tx: StateTransaction, operation: ProviderOperation) => Promise<void> } = {}): Promise<void> {
   required(resultDigest, "result digest");
   await this.db.transaction(async (tx) => {
    const operation = await this.observation(tx, permit);
+   if (options.guard) await options.guard(tx, operation);
    if (operation.resultDigest !== null && operation.resultDigest !== resultDigest) throw new StateConflict("result conflict");
    if (operation.state === "result_ready" || operation.state === "settled") return;
    if (!["dispatching", "acknowledged", "unknown"].includes(operation.state)) throw new StateConflict("operation cannot record result");
@@ -451,10 +455,11 @@ export class OperationRepository {
    transition();
   });
  }
- async recordResultAndAccount(permit: DispatchPermit, resultDigest: string, costEvidenceDigest: string): Promise<void> {
+ async recordResultAndAccount(permit: DispatchPermit, resultDigest: string, costEvidenceDigest: string, options: { readonly guard?: (tx: StateTransaction, operation: ProviderOperation) => Promise<void> } = {}): Promise<void> {
   required(resultDigest, "result digest"); required(costEvidenceDigest, "cost evidence digest");
   await this.db.transaction(async (tx) => {
    const operation = await this.observation(tx, permit);
+   if (options.guard) await options.guard(tx, operation);
    if (operation.resultDigest !== null && operation.resultDigest !== resultDigest) throw new StateConflict("operation result conflict");
    if (operation.state !== "settled" && !["dispatching", "acknowledged", "unknown", "result_ready"].includes(operation.state)) {
     throw new StateConflict("operation cannot record result");
@@ -565,6 +570,37 @@ export class OperationRepository {
    } satisfies ProviderOperation);
    transition();
    if (request.finish) await request.finish(tx, operation);
+  });
+ }
+ /** Write off several operations with one read phase and one atomic write phase. */
+ async writeOffManyOperations(request: { readonly items: readonly { readonly operationId: string; readonly evidenceDigest: string }[]; readonly states: readonly ProviderOperation["state"][]; readonly guard?: (tx: StateTransaction) => Promise<void>; readonly finish?: (tx: StateTransaction, operations: readonly ProviderOperation[]) => Promise<void> }): Promise<void> {
+  if (request.items.length < 1 || request.items.length > 50 || new Set(request.items.map((item) => item.operationId)).size !== request.items.length) throw new StateConflict("invalid write-off operations");
+  for (const item of request.items) { required(item.operationId, "operation id"); required(item.evidenceDigest, "owner write-off evidence digest"); }
+  await this.db.transaction(async (tx) => {
+   if (request.guard) await request.guard(tx);
+   const operations: ProviderOperation[] = [];
+   const indexes = new Map<string, ActionOperationIndex>();
+   for (const item of request.items) {
+    const operation = await tx.get<ProviderOperation>(hostedOperationPath(this.accountId, item.operationId));
+    if (!operation) throw new StateConflict("operation not found");
+    if (!request.states.includes(operation.state)) throw new StateConflict("operation cannot be written off from its state");
+    await prepareOperationIndexTransition(tx, this.accountId, operation, "settled");
+    const path = hostedActionOperationIndexPath(this.accountId, operation.parentActionId);
+    const head = indexes.get(path) ?? await readActionOperationIndexInTransaction(tx, this.accountId, operation.productionId, operation.parentActionId);
+    if (head.productionId !== operation.productionId || head.stateCounts[operation.state] < 1) throw new StateConflict("operation index state count conflict");
+    const counts = { ...head.stateCounts, [operation.state]: head.stateCounts[operation.state] - 1, settled: head.stateCounts.settled + 1 };
+    if (!Number.isSafeInteger(head.revision + 1)) throw new StateConflict("operation index overflow");
+    indexes.set(path, { ...head, revision: head.revision + 1, stateCounts: counts });
+    operations.push(operation);
+   }
+   const accounting = await this.budget.prepareOwnerWriteOffManyInTransaction(tx, operations.map((operation, index) => ({ operation, evidenceDigest: request.items[index]!.evidenceDigest })));
+   accounting.commit();
+   for (const [index, operation] of operations.entries()) {
+    const reservation = accounting.reservations[index]!;
+    tx.set(hostedOperationPath(this.accountId, operation.id), { ...operation, state: "settled", costEvidenceDigest: reservation.settlementEvidence, actualMicros: reservation.actualMicros, ...(reservation.accounting ? { accounting: reservation.accounting } : {}) } satisfies ProviderOperation);
+   }
+   for (const [path, head] of indexes) tx.set(path, head);
+   if (request.finish) await request.finish(tx, operations);
   });
  }
 }

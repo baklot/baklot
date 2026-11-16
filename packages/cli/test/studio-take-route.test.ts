@@ -322,6 +322,7 @@ function transportFor(w: World, wires: Wires, claim: StudioGenerationClaim | nul
       clock,
       maxClockSkewMs: 0,
       minValidityMs: 60_000,
+      maxValidityMs: 600_000,
       allowedHosts: ["storage.googleapis.com"],
       readState: async () => ({ state: (await loadStudioGenerationContext(w.db, ADDRESS, w.seeded.release)).state }),
     };
@@ -495,9 +496,9 @@ describe("T1: one generated take end to end through the real studio transports",
     expect(run.outcomes).toEqual(["waiting_provider", "result"]);
 
     const operation = await operationOf(w.db, TAKE_STEP);
-    expect(operation).toMatchObject({ provider: "kie", model: "kling-3.0/video", endpointId: "kie.video", quoteSource: "attested", maximumMicros: 800_000, state: "result_ready" });
+    expect(operation).toMatchObject({ provider: "kie", model: "kling-3.0/video", endpointId: "kie.video", quoteSource: "provider_facts", maximumMicros: 1_887_500, state: "result_ready" });
     const reservation = await w.db.get<Reservation>(reservationPath(ACCOUNT, operation.id));
-    expect(reservation).toMatchObject({ status: "reserved", maximumMicros: 800_000 });
+    expect(reservation).toMatchObject({ status: "reserved", maximumMicros: 1_887_500 });
 
     const submits = postsTo(wires.kie.requests, "/api/v1/jobs/createTask");
     expect(submits).toHaveLength(1);
@@ -525,7 +526,7 @@ describe("T1: one generated take end to end through the real studio transports",
     expect(wires.oxen.generations).toHaveLength(1);
   });
 
-  test("the three candidates quote on F4's tariffs and the Atlas calculate: Atlas 530 000 under KIE 800 000 and Oxen 900 000", async () => {
+  test("the candidates quote KIE's sourced rate, Oxen's tariff and Atlas calculate: Atlas is cheapest", async () => {
     const wires = newWires();
     const w = await seedWorld(null);
     const quotes = quotesFor(w, wires);
@@ -558,6 +559,6 @@ describe("T1: one generated take end to end through the real studio transports",
       );
       maxima[candidate.provider] = quote?.maximumMicroUsd;
     }
-    expect(maxima).toEqual({ kie: 800_000, oxen: 900_000, atlasCloud: 530_000 });
+    expect(maxima).toEqual({ kie: 1_887_500, oxen: 900_000, atlasCloud: 530_000 });
   });
 });
