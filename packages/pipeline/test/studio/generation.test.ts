@@ -1,8 +1,14 @@
 import type { ArtifactDigest } from "../../../core/src/domain.ts";
 import { createHash } from "node:crypto";
+import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, spyOn, test } from "bun:test";
 import type { EngineGate, Principal } from "../../../core/src/studio/common.ts";
 import type { SelectionQuote } from "../../../core/src/provider-selection.ts";
+import { createIsProvenFromRegistry, loadControlsRegistry } from "../../../core/src/measurability.ts";
+import { MemoryGcsStorageDriver } from "../../../core/src/gcs-driver.ts";
+import { GcsArtifactStore, withArtifactScope } from "../../../core/src/gcs-store.ts";
 import type { ArtifactStore, StoredArtifact } from "../../../core/src/ports.ts";
 import { syntheticPng } from "../../../providers/test/wire-fakes/png.ts";
 import { createAtlasWireFake } from "../../../providers/test/wire-fakes/atlas.ts";
@@ -12,7 +18,7 @@ import { createStudioVideoTransport } from "../../../cli/src/studio/video-transp
 import { createOxenWireFake, OXEN_FAKE_KEY } from "../../../providers/test/wire-fakes/oxen.ts";
 import { oxenOperationFolder } from "../../../providers/src/oxen-video.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
-import { hostedAccountKey, hostedActionPath, ProductionRepository, StateConflict, type Action, type Json, type Lease, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
+import { hostedAccountKey, hostedActionPath, hostedProductionPath, ProductionRepository, StateConflict, type Action, type Json, type Lease, type Production, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
 import { currentHostedOperationId, hostedOperationId, hostedOperationPath, OperationRepository, operationInputDigest, type ProviderOperation } from "../../src/hosted/operation-state.ts";
 import { readOperationLedger } from "../../src/hosted/operation-ledger.ts";
 import { operationClassSettingsPath } from "../../src/hosted/operation-class-settings.ts";
@@ -22,13 +28,14 @@ import { loadStudioBindingState, openStudioIntentReview, openStudioStillRound } 
 import * as requestShapes from "../../src/hosted/studio/request-shape.ts";
 import { commitStudioTransition, loadStudioRun, readStudioHead, studioProduction, StudioControllerRefused, type StudioAddress } from "../../src/hosted/studio/controller-core.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
-import { createOwnedArtifactStore } from "../../src/hosted/artifact-registry-v2.ts";
+import { createOwnedArtifactStore, hostedArtifactPath, hostedArtifactProductionGrantPath } from "../../src/hosted/artifact-registry-v2.ts";
 import {
   AUDIO_UNIT,
   CUT_UNIT,
   INTENT_UNIT,
   shotUnit,
   STUDIO_UNIT_GATES,
+  studioArtifactRevisionPath,
   studioDigest,
   type StudioAttempt,
   type StudioBindingState,
@@ -41,6 +48,9 @@ import {
   type StudioStillRenderer,
 } from "../../src/hosted/studio/contract.ts";
 import { studioArtifactInputDigest, studioGateBinding } from "../../src/hosted/studio/graph.ts";
+import { afterStudioAct } from "../../src/hosted/studio/after-act.ts";
+import { StudioMediaFetchRefused, type StudioMediaFetchBinding } from "../../src/hosted/studio/media-fetch.ts";
+import { readStudioRendererWait, studioRendererWaitPath, STUDIO_RENDERER_WAIT_FORMAT } from "../../src/hosted/studio/renderer-wait.ts";
 import { loadStudioReviewState, openStudioReviewVersion, prepareStudioDecision, recordStudioDecision } from "../../src/hosted/studio/review.ts";
 import {
   beginStudioGeneration,
@@ -48,7 +58,10 @@ import {
   enqueueStudioGeneration,
   executeStudioGeneration,
   loadStudioGenerationContext,
+  resumeStudioRendererWait,
+  StudioRendererWaiting,
   type StudioGenerationClaim,
+  type StudioGenerationContext,
   type StudioGenerationRuntime,
 } from "../../src/hosted/studio/generation.ts";
 import { createStudioOperationAuthority } from "../../src/hosted/studio/admission.ts";
@@ -616,6 +629,31 @@ class FailingArtifacts extends MemoryArtifacts {
 describe("recovery, retries and fences: a provider answer is never lost or resent, a hold or a cancel is retried (L29, L37)", () => {
   const STILL = { shotId: "SH02", artifact: "shot-still" } as const;
 
+  test("the running release invalidates old plan evidence, blocks generation, and after-act reruns the free check", async () => {
+    const w = await world();
+    const releaseA = w.seeded.release;
+    const instrument = releaseA.instruments["plan-preflight"];
+    if (instrument === undefined || instrument.implementationDigest === null) throw new Error("fixture plan instrument is not armed");
+    const releaseB = { ...releaseA, instruments: { ...releaseA.instruments, "plan-preflight": { ...instrument, implementationDigest: studioDigest({ release: "new-plan-implementation" }) } } };
+    const planStatus = (context: StudioGenerationContext) => context.evaluation.graph.stations.flatMap((station) => station.units).find((unit) => unit.id === INTENT_UNIT.id)?.gates.find((gate) => gate.id === "plan")?.status;
+    const before = await loadStudioGenerationContext(w.db, ADDRESS, releaseA);
+    const oldPlan = before.run.evidence.filter((item) => item.unitId === INTENT_UNIT.id && item.gate === "plan" && item.authority === "instrument");
+    expect(oldPlan).toHaveLength(1);
+    expect(planStatus(before)).toBe("passed");
+    const decisions = await loadStudioReviewState(w.db, ADDRESS);
+    const moved = await loadStudioGenerationContext(w.db, ADDRESS, releaseB);
+    expect(planStatus(moved)).not.toBe("passed");
+    await expect(enqueueStudioGeneration(w.db, ADDRESS, STILL, { release: releaseB, clock })).rejects.toThrow(/intent has not passed/);
+    expect(await readOperationLedger(w.db, ACCOUNT, PRODUCTION)).toEqual([]);
+    await afterStudioAct({ db: w.db, release: releaseB, clock, leaseMs: LEASE_MS, maxClockSkewMs: 0, interpreter: null, isProven: createIsProvenFromRegistry(loadControlsRegistry()) }, ADDRESS, { kind: "commission" });
+    const after = await loadStudioGenerationContext(w.db, ADDRESS, releaseB);
+    const binding = studioGateBinding(after.state, INTENT_UNIT, "plan");
+    if (!binding.ok) throw new Error("new plan binding unavailable");
+    expect(after.run.evidence.filter((item) => item.unitId === INTENT_UNIT.id && item.gate === "plan" && item.authority === "instrument" && studioDigest(item.binding) === studioDigest(binding.binding)).length).toBeGreaterThan(0);
+    expect(await loadStudioReviewState(w.db, ADDRESS)).toEqual(decisions);
+    expect(await readOperationLedger(w.db, ACCOUNT, PRODUCTION)).toEqual([]);
+  });
+
   test("an acknowledged Atlas still with legacy steering completes and publishes without another submit", async () => {
     const w = await world();
     const first = await enqueueStudioGeneration(w.db, ADDRESS, STILL, { release: w.seeded.release, clock });
@@ -810,6 +848,374 @@ describe("recovery, retries and fences: a provider answer is never lost or resen
     // L45: admission prepares each eligible candidate; the one bound is the one sent.
     expect(nonced.prepared.length).toBeGreaterThanOrEqual(1);
     expect(nonced.sent).toHaveLength(1);
+  });
+
+  test("a synchronous still download refusal is held without a revision or a second send", async () => {
+    const w = await world();
+    let sends = 0;
+    const bindings: StudioMediaFetchBinding[] = [];
+    const transport: StudioMediaTransport = {
+      ...w.runtime.transport, prepare: (request, context) => w.runtime.transport.prepare(request, context), async send(_prepared, context) {
+        sends++;
+        if (context === undefined) throw new Error("missing send context");
+        try { await context.downloadMedia(context.operation.endpointId, "https://files.test.invalid/still.png"); }
+        catch { return { providerJobId: null, failed: "wrapped download refusal" }; }
+        throw new Error("the download should have been refused");
+      }
+    };
+    const runtime: StudioGenerationRuntime = {
+      ...w.runtime, transport, downloadMedia: async (_endpoint, _url, binding) => {
+        bindings.push(binding);
+        throw new StudioMediaFetchRefused("This result host is unavailable.");
+      }
+    };
+    const enqueued = await enqueueStudioGeneration(w.db, ADDRESS, STILL, { release: w.seeded.release, clock });
+    const result = await executeStudioGeneration(w.db, ADDRESS, await claim(w.db, enqueued.actionId, enqueued.production.revision), runtime);
+    const operation = await operationOf(w.db, "shot/SH02/still/1");
+    expect(result.outcome).toMatchObject({ outcome: "held", reason: "route_unavailable" });
+    expect(await readStudioArtifact(w.db, { ...ADDRESS, artifactId: "shot-still/SH02/1" })).toBeNull();
+    expect(operation?.state).toBe("unknown");
+    expect(operation?.resultDigest).toBeNull();
+    expect(bindings).toEqual([{ operationId: operation!.id, operationClass: "shot-still", provider: operation!.provider, model: operation!.model, leaseExpiresAtMs: CLOCK_MS + LEASE_MS }]);
+    expect((await new BudgetRepository(w.db, ACCOUNT).getProductionBudget(PRODUCTION))?.reservedMicros).toBe(100_000);
+    await expect(enqueueStudioGeneration(w.db, ADDRESS, STILL, { release: w.seeded.release, clock })).rejects.toThrow(/submission_unknown/);
+    expect(sends).toBe(1);
+  });
+
+  for (const branch of ["ack", "fetch", "put", "revision", "size", "success"] as const) {
+    test(`a spooled generation result is disposed after ${branch}`, async () => {
+      const w = await world();
+      const enqueued = await enqueueStudioGeneration(w.db, ADDRESS, STILL, { release: w.seeded.release, clock });
+      const claimValue = await claim(w.db, enqueued.actionId, enqueued.production.revision);
+      const dir = await mkdtemp(join(tmpdir(), "studio-generation-spool-"));
+      const path = join(dir, "result");
+      const bytes = new TextEncoder().encode("private generation result");
+      await writeFile(path, bytes, { flag: "wx", mode: 0o600 });
+      let disposed = 0, puts = 0;
+      const file = { path, bytes: bytes.length + (branch === "size" ? 1 : 0), async dispose() { disposed++; await rm(dir, { recursive: true, force: true }); } };
+      const transport: StudioMediaTransport = {
+        prepare: (request, context) => w.runtime.transport.prepare(request, context), async send(_prepared, context) {
+          if (branch === "fetch") {
+            if (!context) throw new Error("missing context");
+            try { await context.downloadMedia(context.operation.endpointId, "https://files.test.invalid/result"); } catch { /* transport returns a result despite refusal */ }
+          }
+          return { providerJobId: branch === "fetch" ? null : "job-1", result: { file, mediaType: "image/png" } };
+        }
+      };
+      const raw: ArtifactStore = {
+        async put(source, type) { puts++; if (branch === "put") throw new Error("put interrupted"); return w.runtime.artifacts.put(typeof source === "string" ? new Uint8Array(await readFile(source)) : source, type); },
+        get: (digest) => w.runtime.artifacts.get(digest), verify: (digest) => w.runtime.artifacts.verify(digest),
+      };
+      const revisionPath = studioArtifactRevisionPath(ACCOUNT, PRODUCTION, "shot-still/SH02/1", 1);
+      const db: StateDatabase = {
+        get: (key) => w.db.get(key), listActions: (key, id) => w.db.listActions(key, id),
+        transaction: (body) => w.db.transaction((tx) => body({
+          ...tx,
+          create<T>(key: string, value: T) { if (branch === "revision" && key === revisionPath) throw new Error("revision interrupted"); tx.create(key, value); },
+          set<T>(key: string, value: T) { if (branch === "ack" && typeof value === "object" && value !== null && "state" in value && value.state === "acknowledged") throw new Error("ack interrupted"); tx.set(key, value); },
+        })),
+      };
+      const runtime: StudioGenerationRuntime = { ...w.runtime, transport, artifacts: raw, downloadMedia: async () => { throw new StudioMediaFetchRefused("Result unavailable."); } };
+      try {
+        const result = branch === "success" || branch === "fetch" ? await executeStudioGeneration(db, ADDRESS, claimValue, runtime) : null;
+        if (result === null) await expect(executeStudioGeneration(db, ADDRESS, claimValue, runtime)).rejects.toThrow();
+        expect(disposed).toBe(1);
+        await expect(access(dir)).rejects.toThrow();
+        const operation = await operationOf(w.db, "shot/SH02/still/1");
+        const action = await w.db.get<Action>(hostedActionPath(ACCOUNT, enqueued.actionId));
+        expect(JSON.stringify(action)).not.toContain(path);
+        expect(JSON.stringify(operation)).not.toContain(path);
+        expect((await new BudgetRepository(w.db, ACCOUNT).getProductionBudget(PRODUCTION))?.reservedMicros).toBe(100_000);
+        if (branch === "success") {
+          expect(result!.outcome.outcome).toBe("result");
+          expect(operation?.state).toBe("result_ready");
+          expect(action?.status).toBe("succeeded");
+        } else if (branch === "fetch") {
+          expect(result!.outcome).toMatchObject({ outcome: "held", reason: "route_unavailable" });
+          expect(operation?.state).toBe("unknown");
+          expect(action?.status).toBe("succeeded");
+        } else {
+          expect(operation?.state).toBe(branch === "ack" ? "dispatching" : "acknowledged");
+          expect(action?.status).toBe("running");
+        }
+        if (branch === "size") expect(puts).toBe(0);
+      } finally { await rm(dir, { recursive: true, force: true }); }
+    });
+  }
+
+  test("a 2 MiB spooled generation result persists with a 1 MiB cache", async () => {
+    const w = await world();
+    const root = await mkdtemp(join(tmpdir(), "studio-capped-generation-"));
+    const spool = join(root, "spool"), path = join(spool, "result"), cache = join(root, "cache");
+    const bytes = new Uint8Array(2 * 1024 * 1024).fill(0x5a);
+    const driver = new MemoryGcsStorageDriver();
+    const store = new GcsArtifactStore({ bucket: "test-bucket", storageDriver: driver, localCacheDir: cache, prefix: "store-v2", immutableWrites: true, cache: { maxBytes: 1024 * 1024, requireScope: true } });
+    try {
+      await mkdir(spool);
+      await writeFile(path, bytes, { flag: "wx", mode: 0o600 });
+      const transport: StudioMediaTransport = { prepare: (request, context) => w.runtime.transport.prepare(request, context), async send() { return { providerJobId: "job-1", result: { file: { path, bytes: bytes.length, async dispose() { await rm(spool, { recursive: true, force: true }); } }, mediaType: "image/png" } }; } };
+      const enqueued = await enqueueStudioGeneration(w.db, ADDRESS, STILL, { release: w.seeded.release, clock });
+      const lease = await claim(w.db, enqueued.actionId, enqueued.production.revision);
+      const result = await withArtifactScope({ untilMs: 0 }, () => executeStudioGeneration(w.db, ADDRESS, lease, { ...w.runtime, artifacts: store, transport }));
+      if (result.outcome.outcome !== "result") throw new Error("missing result");
+      const hex = result.outcome.digest.slice(7);
+      const remote = await driver.download("test-bucket", `store-v2/sha256/${hex.slice(0, 2)}/${hex}`);
+      expect(remote?.bytes.byteLength).toBe(bytes.byteLength);
+      expect(`sha256:${createHash("sha256").update(remote!.bytes).digest("hex")}`).toBe(result.outcome.digest);
+      await expect(access(spool)).rejects.toThrow();
+      await expect(access(cache)).rejects.toThrow();
+    } finally { await store.dispose(); await rm(root, { recursive: true, force: true }); }
+  });
+
+  for (const customStore of [false, true]) {
+    test(`a stolen generation claim publishes no grant or revision with ${customStore ? "the injected" : "the default"} result store`, async () => {
+      const w = await world();
+      let now = CLOCK_MS;
+      let digest = "";
+      let selectedStore = false;
+      const entered = Promise.withResolvers<void>();
+      const resume = Promise.withResolvers<void>();
+      const raw: ArtifactStore = {
+        async put(source, mediaType) {
+          const bytes = typeof source === "string" ? new TextEncoder().encode(source) : source;
+          digest = `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
+          entered.resolve();
+          await resume.promise;
+          return w.runtime.artifacts.put(source, mediaType);
+        },
+        get: (value) => w.runtime.artifacts.get(value),
+        verify: (value) => w.runtime.artifacts.verify(value),
+      };
+      const resultStore: NonNullable<StudioGenerationRuntime["resultStore"]> = (owner, guard) => {
+        selectedStore = true;
+        return createOwnedArtifactStore({ accountId: owner.accountId, source: { productionId: owner.productionId, unitId: owner.unitId, operation: owner.operation }, state: w.db, store: raw, guard });
+      };
+      const runtime: StudioGenerationRuntime = { ...w.runtime, artifacts: raw, clock: () => now, ...(customStore ? { resultStore } : {}) };
+      const enqueued = await enqueueStudioGeneration(w.db, ADDRESS, STILL, { release: w.seeded.release, clock });
+      const oldClaim = await claim(w.db, enqueued.actionId, enqueued.production.revision);
+      const stale = executeStudioGeneration(w.db, ADDRESS, oldClaim, runtime);
+      await entered.promise;
+      now += LEASE_MS + 1;
+      const replacement = await new ProductionRepository(w.db, ACCOUNT, { maxClockSkewMs: 0, clock: () => now }).claim(PRODUCTION, enqueued.actionId, enqueued.production.revision, "replacement", "replacement-claim", LEASE_MS);
+      expect(replacement).not.toBeNull();
+      resume.resolve();
+      await expect(stale).rejects.toThrow(/lease/);
+      expect(selectedStore).toBe(customStore);
+      expect(digest).not.toBe("");
+      expect(await w.db.get(hostedArtifactPath(ACCOUNT, digest))).toBeNull();
+      expect(await w.db.get(hostedArtifactProductionGrantPath(ACCOUNT, digest, PRODUCTION))).toBeNull();
+      expect(await readStudioArtifact(w.db, { ...ADDRESS, artifactId: "shot-still/SH02/1" })).toBeNull();
+      const operation = await operationOf(w.db, "shot/SH02/still/1");
+      expect(operation).toMatchObject({ state: "acknowledged", resultDigest: null });
+      expect((await new BudgetRepository(w.db, ACCOUNT).getProductionBudget(PRODUCTION))?.reservedMicros).toBe(100_000);
+    });
+  }
+
+  test("a generation lease expiring inside the revision transaction writes no revision or accounted result", async () => {
+    const w = await world();
+    let now = CLOCK_MS;
+    let arm = false;
+    let operationReads = 0;
+    const db: StateDatabase = {
+      get: (path) => w.db.get(path),
+      listActions: (key, id) => w.db.listActions(key, id),
+      transaction: (body) => w.db.transaction((tx) => body({
+        ...tx,
+        async get<T>(path: string) {
+          const value = await tx.get<T>(path);
+          if (arm && path.startsWith(`hostedAccounts/${hostedAccountKey(ACCOUNT)}/operations/`) && ++operationReads === 2) now += LEASE_MS + 1;
+          return value;
+        },
+      })),
+    };
+    const runtime: StudioGenerationRuntime = {
+      ...w.runtime, clock: () => now,
+      resultStore: (owner, guard) => {
+        const owned = createOwnedArtifactStore({ accountId: owner.accountId, source: { productionId: owner.productionId, unitId: owner.unitId, operation: owner.operation }, state: db, store: w.runtime.artifacts, guard });
+        return { ...owned, async put(bytes, mediaType) { const result = await owned.put(bytes, mediaType); arm = true; return result; } };
+      },
+    };
+    const enqueued = await enqueueStudioGeneration(db, ADDRESS, STILL, { release: w.seeded.release, clock });
+    await expect(executeStudioGeneration(db, ADDRESS, await claim(w.db, enqueued.actionId, enqueued.production.revision), runtime)).rejects.toThrow(/lease/);
+    expect(operationReads).toBe(2);
+    expect(await readStudioArtifact(w.db, { ...ADDRESS, artifactId: "shot-still/SH02/1" })).toBeNull();
+    const operation = await operationOf(w.db, "shot/SH02/still/1");
+    expect(operation).toMatchObject({ state: "acknowledged", resultDigest: null });
+    expect((await new BudgetRepository(w.db, ACCOUNT).getProductionBudget(PRODUCTION))?.reservedMicros).toBe(100_000);
+  });
+
+  test("a renderer wait holds once, blocks duplicate enqueue, and resumes the same attempt", async () => {
+    const w = await world();
+    const target = { shotId: "SH01", artifact: "shot-still" } as const;
+    const enqueued = await enqueueStudioGeneration(w.db, ADDRESS, target, { release: w.seeded.release, clock });
+    const result = await executeStudioGeneration(w.db, ADDRESS, await claim(w.db, enqueued.actionId, enqueued.production.revision), { ...w.runtime, renderer: undefined });
+    expect(result.outcome).toMatchObject({ outcome: "held", reason: "renderer_unavailable" });
+    expect((await w.db.get<Action>(hostedActionPath(ACCOUNT, enqueued.actionId)))?.status).toBe("succeeded");
+    expect(await readStudioArtifact(w.db, { ...ADDRESS, artifactId: "shot-still/SH01/1" })).toBeNull();
+    expect(await attemptsOf(w.db)).toMatchObject([{ mode: "transform", n: 1, outcome: "held", operationId: null }]);
+    expect(await operationOf(w.db, "shot/SH01/still/1")).toBeNull();
+    const waits = await readStudioRendererWait(w.db, ADDRESS);
+    expect(waits).toHaveLength(1);
+    expect(waits[0]).toMatchObject({ logicalStepId: "shot/SH01/still/1", attempt: 1, actionId: enqueued.actionId, nextAtMs: 0 });
+    const refused = await refusalOf(enqueueStudioGeneration(w.db, ADDRESS, target, { release: w.seeded.release, clock }));
+    expect(refused).toBeInstanceOf(StudioRendererWaiting);
+    expect(refused).toMatchObject({ kind: "renderer_wait", logicalStepId: "shot/SH01/still/1" });
+    expect(refused.reasons).toContain("renderer_wait");
+    expect(await readStudioRendererWait(w.db, ADDRESS)).toEqual(waits);
+    expect(await attemptsOf(w.db)).toHaveLength(1);
+    expect(await w.db.listActions(hostedAccountKey(ACCOUNT), PRODUCTION)).toEqual([]);
+    expect(await resumeStudioRendererWait(w.db, ADDRESS, waits[0]!, { release: w.seeded.release, clock })).toBe("resumed");
+    expect(await readStudioRendererWait(w.db, ADDRESS)).toEqual([]);
+    const pending = await w.db.listActions(hostedAccountKey(ACCOUNT), PRODUCTION);
+    expect(pending).toHaveLength(1);
+    expect(pending[0]!.id).not.toBe(enqueued.actionId);
+    const revision = await productionRevision(w.db);
+    const completed = await executeStudioGeneration(w.db, ADDRESS, await claim(w.db, pending[0]!.id, revision), w.runtime);
+    expect(completed.outcome).toMatchObject({ outcome: "result", artifactId: "shot-still/SH01/1" });
+    expect(await attemptsOf(w.db)).toMatchObject([{ mode: "transform", n: 1, outcome: "held" }, { mode: "transform", n: 1, outcome: "result" }]);
+    expect(await operationOf(w.db, "shot/SH01/still/1")).toBeNull();
+  });
+
+  test("overlapping renderer resumes enqueue only one action", async () => {
+    const w = await world();
+    const enqueued = await enqueueStudioGeneration(w.db, ADDRESS, { shotId: "SH01", artifact: "shot-still" }, { release: w.seeded.release, clock });
+    await executeStudioGeneration(w.db, ADDRESS, await claim(w.db, enqueued.actionId, enqueued.production.revision), { ...w.runtime, renderer: undefined });
+    const wait = (await readStudioRendererWait(w.db, ADDRESS))[0]!;
+    const options = { release: w.seeded.release, clock };
+    const results = await Promise.all([resumeStudioRendererWait(w.db, ADDRESS, wait, options), resumeStudioRendererWait(w.db, ADDRESS, wait, options)]);
+    expect(results).toContain("resumed");
+    expect(results.every((result) => result === "resumed" || result === "busy")).toBe(true);
+    expect(await w.db.listActions(hostedAccountKey(ACCOUNT), PRODUCTION)).toHaveLength(1);
+    expect(await readStudioRendererWait(w.db, ADDRESS)).toEqual([]);
+    expect(await attemptsOf(w.db)).toHaveLength(1);
+  });
+
+  test("a changed wait entry refuses resume without enqueueing or deleting work", async () => {
+    const w = await world();
+    const enqueued = await enqueueStudioGeneration(w.db, ADDRESS, { shotId: "SH01", artifact: "shot-still" }, { release: w.seeded.release, clock });
+    await executeStudioGeneration(w.db, ADDRESS, await claim(w.db, enqueued.actionId, enqueued.production.revision), { ...w.runtime, renderer: undefined });
+    const wait = (await readStudioRendererWait(w.db, ADDRESS))[0]!;
+    const racing: StateDatabase = {
+      get: (path) => w.db.get(path), listActions: (key, id) => w.db.listActions(key, id),
+      transaction: (body) => w.db.transaction((tx) => body({
+        ...tx,
+        async get<T>(path: string) {
+          const value = await tx.get<T>(path);
+          if (path === studioRendererWaitPath(ADDRESS)) return { format: STUDIO_RENDERER_WAIT_FORMAT, steps: { [wait.logicalStepId]: { ...wait, nextAtMs: 1 } } } as unknown as T;
+          return value;
+        },
+      })),
+    };
+    expect(await resumeStudioRendererWait(racing, ADDRESS, wait, { release: w.seeded.release, clock })).toBe("busy");
+    expect(await readStudioRendererWait(w.db, ADDRESS)).toEqual([wait]);
+    expect(await w.db.listActions(hostedAccountKey(ACCOUNT), PRODUCTION)).toEqual([]);
+    expect(await attemptsOf(w.db)).toHaveLength(1);
+  });
+
+  test("a renderer output above its declared bound fails without any artifact put", async () => {
+    const w = await world();
+    const put = spyOn(w.runtime.artifacts, "put");
+    const bounded: StudioStillRenderer = { maxOutputBytes: 4, async render() { return { bytes: new Uint8Array(5), mediaType: "image/png" }; } };
+    try {
+      const enqueued = await enqueueStudioGeneration(w.db, ADDRESS, { shotId: "SH01", artifact: "shot-still" }, { release: w.seeded.release, clock });
+      const result = await executeStudioGeneration(w.db, ADDRESS, await claim(w.db, enqueued.actionId, enqueued.production.revision), { ...w.runtime, renderer: bounded });
+      expect(result.outcome).toEqual({ outcome: "failed", reason: "renderer_output_exceeds_bound", operationId: null });
+      expect((await w.db.get<Action>(hostedActionPath(ACCOUNT, enqueued.actionId)))?.status).toBe("failed");
+      expect(put).not.toHaveBeenCalled();
+      expect(await readStudioArtifact(w.db, { ...ADDRESS, artifactId: "shot-still/SH01/1" })).toBeNull();
+      expect(await operationOf(w.db, "shot/SH01/still/1")).toBeNull();
+    } finally { put.mockRestore(); }
+  });
+
+  test("a renderer wait survives a crash before the held action commits", async () => {
+    const w = await world();
+    const target = { shotId: "SH01", artifact: "shot-still" } as const;
+    const enqueued = await enqueueStudioGeneration(w.db, ADDRESS, target, { release: w.seeded.release, clock });
+    const oldClaim = await claim(w.db, enqueued.actionId, enqueued.production.revision);
+    const actionPath = hostedActionPath(ACCOUNT, enqueued.actionId);
+    const crashing: StateDatabase = {
+      get: (path) => w.db.get(path), listActions: (key, id) => w.db.listActions(key, id),
+      transaction: (body) => w.db.transaction((tx) => body({
+        ...tx,
+        set<T>(path: string, value: T) {
+          if (path === actionPath && typeof value === "object" && value !== null && "status" in value && value.status === "succeeded") throw new Error("finish interrupted");
+          tx.set(path, value);
+        },
+      })),
+    };
+    await expect(executeStudioGeneration(crashing, ADDRESS, oldClaim, { ...w.runtime, renderer: undefined })).rejects.toThrow("finish interrupted");
+    const waits = await readStudioRendererWait(w.db, ADDRESS);
+    expect(waits).toHaveLength(1);
+    expect((await w.db.get<Action>(actionPath))?.status).toBe("running");
+    expect(await attemptsOf(w.db)).toHaveLength(0);
+    expect(await resumeStudioRendererWait(w.db, ADDRESS, waits[0]!, { release: w.seeded.release, clock })).toBe("busy");
+    expect(await readStudioRendererWait(w.db, ADDRESS)).toEqual(waits);
+  });
+
+  test("renderer waits stay recorded while a production is busy or deferred", async () => {
+    const w = await world();
+    const enqueued = await enqueueStudioGeneration(w.db, ADDRESS, { shotId: "SH01", artifact: "shot-still" }, { release: w.seeded.release, clock });
+    await executeStudioGeneration(w.db, ADDRESS, await claim(w.db, enqueued.actionId, enqueued.production.revision), { ...w.runtime, renderer: undefined });
+    const waits = await readStudioRendererWait(w.db, ADDRESS);
+    const production = await studioProduction(w.db, ADDRESS);
+    await new ProductionRepository(w.db, ACCOUNT, { clock, maxClockSkewMs: 0 }).enqueue({ productionId: PRODUCTION, expectedRevision: production.revision, nextStatus: "active", nextState: production.state, action: { id: "other-work", kind: "other", paid: false, payload: null } });
+    expect(await resumeStudioRendererWait(w.db, ADDRESS, waits[0]!, { release: w.seeded.release, clock })).toBe("busy");
+    await w.db.transaction(async (tx) => {
+      const path = hostedProductionPath(ACCOUNT, PRODUCTION);
+      const current = await tx.get<Production>(path);
+      if (current === null) throw new Error("production missing");
+      tx.set(path, { ...current, status: "awaiting_review" });
+    });
+    expect(await resumeStudioRendererWait(w.db, ADDRESS, waits[0]!, { release: w.seeded.release, clock })).toBe("deferred");
+    expect(await readStudioRendererWait(w.db, ADDRESS)).toEqual(waits);
+  });
+
+  test("a wait for an older input is stale and a new-input enqueue removes it", async () => {
+    const w = await world();
+    const target = { shotId: "SH01", artifact: "shot-still" } as const;
+    const enqueued = await enqueueStudioGeneration(w.db, ADDRESS, target, { release: w.seeded.release, clock });
+    await executeStudioGeneration(w.db, ADDRESS, await claim(w.db, enqueued.actionId, enqueued.production.revision), { ...w.runtime, renderer: undefined });
+    const wait = (await readStudioRendererWait(w.db, ADDRESS))[0]!;
+    const old = { ...wait, inputDigest: `sha256:${"f".repeat(64)}` };
+    await w.db.transaction(async (tx) => {
+      const path = hostedActionPath(ACCOUNT, enqueued.actionId);
+      const action = await tx.get<Action>(path);
+      if (action === null || action.payload === null || typeof action.payload !== "object" || Array.isArray(action.payload)) throw new Error("action missing");
+      tx.set(path, { ...action, payload: { ...action.payload, inputDigest: old.inputDigest } });
+      tx.set(studioRendererWaitPath(ADDRESS), { format: STUDIO_RENDERER_WAIT_FORMAT, steps: { [old.logicalStepId]: old } });
+    });
+    expect(await resumeStudioRendererWait(w.db, ADDRESS, old, { release: w.seeded.release, clock })).toBe("stale");
+    const next = await enqueueStudioGeneration(w.db, ADDRESS, target, { release: w.seeded.release, clock });
+    expect(next.actionId).not.toBe(enqueued.actionId);
+    expect(await readStudioRendererWait(w.db, ADDRESS)).toEqual([]);
+    expect((await w.db.get<Action>(hostedActionPath(ACCOUNT, next.actionId)))?.status).toBe("pending");
+  });
+
+  test("a transform whose lease is stolen during render publishes no owned artifact or revision", async () => {
+    const w = await world();
+    const entered = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    let now = CLOCK_MS;
+    const bytes = syntheticPng(320, 180, "blank");
+    const digest = `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
+    const runtime: StudioGenerationRuntime = {
+      ...w.runtime, clock: () => now, renderer: {
+        async render() { entered.resolve(); await resume.promise; return { bytes, mediaType: "image/png" }; },
+      }
+    };
+    const enqueued = await enqueueStudioGeneration(w.db, ADDRESS, { shotId: "SH01", artifact: "shot-still" }, { release: w.seeded.release, clock });
+    const oldClaim = await claim(w.db, enqueued.actionId, enqueued.production.revision);
+    const stale = executeStudioGeneration(w.db, ADDRESS, oldClaim, runtime);
+    await entered.promise;
+    now += LEASE_MS + 1;
+    const replacement = await new ProductionRepository(w.db, ACCOUNT, { maxClockSkewMs: 0, clock: () => now }).claim(PRODUCTION, enqueued.actionId, enqueued.production.revision, "replacement", "replacement-render", LEASE_MS);
+    expect(replacement).not.toBeNull();
+    resume.resolve();
+    await expect(stale).rejects.toThrow(/lease/);
+    expect(await w.db.get(hostedArtifactPath(ACCOUNT, digest))).toBeNull();
+    expect(await w.db.get(hostedArtifactProductionGrantPath(ACCOUNT, digest, PRODUCTION))).toBeNull();
+    expect(await readStudioArtifact(w.db, { ...ADDRESS, artifactId: "shot-still/SH01/1" })).toBeNull();
+    expect(await attemptsOf(w.db)).toHaveLength(0);
   });
 
   test("two executions of the same transform claim leave one revision and one attempt: the slower one is refused when it would publish", async () => {
@@ -1071,18 +1477,24 @@ describe("S7 review corrections: one execution per claim, a hold that yields to 
     const lease = await claim(w.db, enqueued.actionId, enqueued.production.revision);
     const fake = createFalWireFake({ apiKey: "test-key", imageBytes: (_path, width, height) => syntheticPng(width, height) });
     const transport = createStudioStillTransport({ fal: { apiKey: "test-key", fetch: fake.fetch }, atlas: { apiKey: "test-key" } });
-    const legacy: StudioMediaTransport = { ...transport, async prepare(request, context) {
-      if (!("steering" in request)) throw new Error("expected still request");
-      return transport.prepare({ ...request, prompt: [request.prompt, ...request.steering.map((reason) => `Avoid: ${reason}`)].join("\n"), steering: [] }, context);
-    } };
-    const falQuotes: StudioQuoteSource = { async quote({ candidate }) {
-      return candidate.provider === "fal" && candidate.model === "fal-ai/flux/dev"
-        ? { ...candidate, ref: "legacy-fal", accountId: ACCOUNT, maximumMicroUsd: 100_000, source: "provider_facts", current: true } : null;
-    } };
-    const runtime: StudioGenerationRuntime = { ...w.runtime, transport: legacy, quotes: falQuotes, downloadMedia: async (_endpoint, url) => {
-      const response = await fake.fetch(url);
-      return { bytes: new Uint8Array(await response.arrayBuffer()), mediaType: response.headers.get("content-type") ?? "image/png" };
-    } };
+    const legacy: StudioMediaTransport = {
+      ...transport, async prepare(request, context) {
+        if (!("steering" in request)) throw new Error("expected still request");
+        return transport.prepare({ ...request, prompt: [request.prompt, ...request.steering.map((reason) => `Avoid: ${reason}`)].join("\n"), steering: [] }, context);
+      }
+    };
+    const falQuotes: StudioQuoteSource = {
+      async quote({ candidate }) {
+        return candidate.provider === "fal" && candidate.model === "fal-ai/flux/dev"
+          ? { ...candidate, ref: "legacy-fal", accountId: ACCOUNT, maximumMicroUsd: 100_000, source: "provider_facts", current: true } : null;
+      }
+    };
+    const runtime: StudioGenerationRuntime = {
+      ...w.runtime, transport: legacy, quotes: falQuotes, downloadMedia: async (_endpoint, url) => {
+        const response = await fake.fetch(url);
+        return { bytes: new Uint8Array(await response.arrayBuffer()), mediaType: response.headers.get("content-type") ?? "image/png" };
+      }
+    };
     const begun = await beginStudioGeneration(w.db, ADDRESS, lease, runtime);
     const readiness = spyOn(requestShapes, "studioRequestShape").mockReturnValue({ usable: false, reason: "changed-shape" });
     try {

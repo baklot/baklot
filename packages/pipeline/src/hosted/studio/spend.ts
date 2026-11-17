@@ -6,7 +6,7 @@ import { hostedProductionPath, StateConflict, type Production, type StateDatabas
 import type { StudioAddress } from "./controller-core.ts";
 import { STUDIO_CHECKS_PRODUCTION_ID, STUDIO_LIBRARY_PRODUCTION_ID, studioLibraryAddress } from "./library.ts";
 import { readStudioLedger, type LedgerReadout, type LedgerRow } from "./provider-views.ts";
-import { readStudioSettlementHold, STUDIO_SETTLEMENT_HOLD_LINES } from "./settlement.ts";
+import { readStudioSettlementHold, STUDIO_SETTLEMENT_HOLD_LINES, verifyStudioProviderFailureInTransaction, type StudioProviderFailureSnapshot } from "./settlement.ts";
 import { loadStudioStageRegistry } from "./stage-registry.ts";
 import { readStudioProductionSpend, studioMoney, type StageId, type StageLink, type StudioSpendView } from "./stage-view.ts";
 import { readStudioIndexNewestFirst } from "./views.ts";
@@ -54,7 +54,7 @@ export interface StudioSpendPage {
  readonly byStageRoundingNote: string | null;
  readonly byCategory: readonly StudioCategorySpendRow[];
  readonly byCategoryRoundingNote: string | null;
- readonly toSettle: readonly { readonly operationId: string; readonly what: string; readonly providerName: string; readonly reservedMicros: number; readonly reserved: string; readonly why: "submission_unknown" | "unreported" | "billing_pending" | "unrated"; readonly whyLine: string }[];
+ readonly toSettle: readonly { readonly operationId: string; readonly what: string; readonly providerName: string; readonly reservedMicros: number; readonly reserved: string; readonly why: "submission_unknown" | "provider_failed" | "unreported" | "billing_pending" | "unrated"; readonly whyLine: string }[];
  readonly note: string | null;
  readonly empty: string | null;
 }
@@ -198,7 +198,7 @@ function categoryRows(rows: readonly LedgerRow[], headline: Figures): { rows: St
  return { rows: result, missing: nonzero(earlier) };
 }
 
-async function pageFrom(db: StateDatabase, address: StudioAddress): Promise<StudioSpendPage> {
+async function pageFrom(db: StateDatabase, address: StudioAddress, failures: ReadonlyMap<string, StudioProviderFailureSnapshot>): Promise<StudioSpendPage> {
  const [headline, ledger, account] = await Promise.all([
   readStudioProductionSpend(db, address), readStudioLedger(db, address), db.get<Budget>(accountBudgetPath(address.accountId)),
  ]);
@@ -226,15 +226,22 @@ async function pageFrom(db: StateDatabase, address: StudioAddress): Promise<Stud
   return `${providerName}: ${joined}`;
  }).join("; ");
  const accountBudgetMicros = accountBudget !== null && accountBudget.limitMicros > 0 ? accountBudget.limitMicros : null;
- const eligible = ledger.rows.filter((row) => row.reservedMicros > 0 && (row.actionStatus === "succeeded" || row.actionStatus === "failed"));
+ const eligible = ledger.rows.filter((row) => row.reservedMicros > 0 && (row.actionStatus === "succeeded" || row.actionStatus === "failed" || (row.state === "acknowledged" && failures.has(row.operationId))));
  const toSettle: StudioSpendPage["toSettle"][number][] = [];
  for (const row of eligible) {
   const hold = row.state === "unknown" ? null : await readStudioSettlementHold(db, address.accountId, row.operationId);
-  const why: StudioSpendPage["toSettle"][number]["why"] | null = row.state === "unknown" ? "submission_unknown" : hold?.reason ?? null;
+  let why: StudioSpendPage["toSettle"][number]["why"] | null = row.state === "unknown" ? "submission_unknown" : hold?.reason ?? null;
+  const failure = row.state === "acknowledged" ? failures.get(row.operationId) : undefined;
+  if (failure !== undefined && failure.accountId === address.accountId && failure.productionId === address.productionId && failure.operationId === row.operationId) {
+   try { await verifyStudioProviderFailureInTransaction(db, failure); why = "provider_failed"; }
+   catch (error) { if (!(error instanceof StateConflict)) throw error; }
+  }
   if (why === null) continue;
   toSettle.push({ operationId: row.operationId, what: studioRunWhat(row), providerName: studioProviderName(row.provider),
    reservedMicros: row.reservedMicros, reserved: studioMoney(row.reservedMicros), why,
-   whyLine: why === "submission_unknown" ? "It may have reached the provider; nothing came back." : STUDIO_SETTLEMENT_HOLD_LINES[why] });
+   whyLine: why === "submission_unknown" ? "It may have reached the provider; nothing came back." :
+    why === "provider_failed" ? `The provider reported this job ${failure?.status === "cancelled" ? "was cancelled" : "failed"}. Settling it records the reserved amount as spent.` : STUDIO_SETTLEMENT_HOLD_LINES[why]
+  });
  }
  return {
   productionId: address.productionId, headline, accountBudgetMicros,
@@ -250,9 +257,22 @@ async function pageFrom(db: StateDatabase, address: StudioAddress): Promise<Stud
 }
 
 /** The headline, stage budgets and lasting ledger are one transaction's view. */
-export async function studioSpendPage(db: StateDatabase, address: StudioAddress): Promise<StudioSpendPage> {
+export async function studioSpendPage(db: StateDatabase, address: StudioAddress, options: { readonly providerFailure?: (address: StudioAddress, operationId: string) => Promise<StudioProviderFailureSnapshot | null> } = {}): Promise<StudioSpendPage> {
  productionAddress(address);
- return withStudioSpendRead(db, (snapshot) => pageFrom(snapshot, address));
+ const failures = new Map<string, StudioProviderFailureSnapshot>();
+ if (options.providerFailure !== undefined) {
+  const ledger = await readStudioLedger(db, address);
+  for (const row of ledger.rows) {
+   if (row.state !== "acknowledged" || row.reservedMicros <= 0) continue;
+   try {
+    const failure = await options.providerFailure(address, row.operationId);
+    if (failure !== null) failures.set(row.operationId, failure);
+   } catch (error) {
+    if (!(error instanceof StateConflict)) throw error;
+   }
+  }
+ }
+ return withStudioSpendRead(db, (snapshot) => pageFrom(snapshot, address, failures));
 }
 
 async function libraryRowsFrom(db: StateDatabase, accountId: string, layers: readonly OperationLedgerLayer[]): Promise<readonly LedgerRow[]> {
@@ -318,10 +338,14 @@ export function studioAccountSpend(db: StateDatabase, accountId: string, now: nu
   const headline = budget ?? { spentMicros: 0, reservedMicros: 0, limitMicros: 0 };
   const missing = difference(headline, sum(rows));
   const accountBudgetMicros = budget !== null && budget.limitMicros > 0 ? budget.limitMicros : null;
-  return { monthMicros, reservedMicros: headline.reservedMicros, spentMicros: headline.spentMicros, accountBudgetMicros,
-   amounts: { month: studioMoney(monthMicros), reserved: studioMoney(headline.reservedMicros), spent: studioMoney(headline.spentMicros),
-    budget: accountBudgetMicros === null ? "Not set" : studioMoney(accountBudgetMicros) },
-   note: nonzero(missing) ? EARLIER_WORK : null, byProvider: [...providers.values()].map((row) => ({ ...row, month: studioMoney(row.monthMicros), reserved: studioMoney(row.reservedMicros) })) };
+  return {
+   monthMicros, reservedMicros: headline.reservedMicros, spentMicros: headline.spentMicros, accountBudgetMicros,
+   amounts: {
+    month: studioMoney(monthMicros), reserved: studioMoney(headline.reservedMicros), spent: studioMoney(headline.spentMicros),
+    budget: accountBudgetMicros === null ? "Not set" : studioMoney(accountBudgetMicros)
+   },
+   note: nonzero(missing) ? EARLIER_WORK : null, byProvider: [...providers.values()].map((row) => ({ ...row, month: studioMoney(row.monthMicros), reserved: studioMoney(row.reservedMicros) }))
+  };
  });
 }
 

@@ -3,19 +3,17 @@
  * request through a provider's image adapter. The digest the engine binds at admission is the digest of the body the adapter
  * sends: `prepare` takes the body from the adapter's own prepare, and `send` posts that same prepared request.
  *
- * Two modes. Without a send context (local) the transport holds the configured keys and makes the adapter's own calls: fal
- * generates and downloads inside the send, and Atlas runs generatePrepared, which quotes, submits, polls and downloads inside
- * the send. With a send context (hosted, E11c) the runtime supplies the account key and the media broker, and runs the send
- * inside its hosted authorization. A hosted send makes one paid request: fal's generation, or Atlas's submit. An Atlas submit
- * returns its job id as pending, and `poll` makes one read of that job by id. A finished Atlas image is fetched through the
- * broker. A hosted call never calls Atlas's calculate: the quote was taken at admission.
+ * Local provider configuration supplies a key. Hosted configuration has no key: preparation is credentialless, and the
+ * runtime supplies the operation's account key and media broker at send. A hosted send makes one paid request: fal's
+ * generation, or Atlas's submit. An Atlas submit returns its job id as pending, and `poll` makes one read of that job by id.
+ * A finished Atlas image is fetched through the broker. A hosted call never calls Atlas's calculate: the quote was taken at admission.
  *
  * A provider with no configuration is refused by name. A send or poll that throws is an outcome the transport could not
  * determine. The runtime reconciles it and never resends.
  */
 import { createHash } from "node:crypto";
 import { atlasRequestShape } from "../../../core/src/atlas-request-shape.ts";
-import { falRequestShape } from "../../../core/src/fal-request-shape.ts";
+import { FAL_STILL_MODELS, falRequestShape } from "../../../core/src/fal-request-shape.ts";
 import { operationTransportDigest, type OperationTransport } from "../../../pipeline/src/hosted/operation-state.ts";
 import type {
   StudioGenerationRequest,
@@ -41,10 +39,12 @@ import { validateFalOutputUrl } from "./fal-queue-transport.ts";
 const ATLAS_ENDPOINT = "atlas.image";
 const FAL_ENDPOINT = "fal.flux";
 
-export interface StudioStillProviderOptions {
-  readonly apiKey: string;
+export type StudioStillProviderOptions = {
   readonly fetch?: ((input: string | URL | Request, init?: RequestInit) => Promise<Response>) | undefined;
-}
+} & (
+    | { readonly credentialMode: "hosted"; readonly apiKey?: never }
+    | { readonly credentialMode?: never; readonly apiKey: string }
+  );
 
 export interface StudioStillTransportOptions {
   /** fal is routed only when it is configured. */
@@ -68,22 +68,24 @@ export class StudioStillRefused extends Error {
  */
 type StillSendContext = StudioSendContext & { readonly accountId: string };
 
-/** What prepare hands to send. The body and URL are the adapter's own; the key and fetch are the local configuration. */
-interface FalStillHandle {
+type StillCredential =
+  | { readonly credentialMode: "hosted"; readonly apiKey?: never }
+  | { readonly credentialMode: "local"; readonly apiKey: string };
+
+/** What prepare hands to send. Hosted handles never carry a credential. */
+type FalStillHandle = StillCredential & {
   readonly provider: "fal";
   readonly shotId: string;
   readonly prepared: PreparedFalImageRequest;
-  readonly apiKey: string;
   readonly fetch: StudioStillProviderOptions["fetch"];
-}
+};
 
-interface AtlasStillHandle {
+type AtlasStillHandle = StillCredential & {
   readonly provider: "atlasCloud";
   readonly prepared: PreparedAtlasImageRequest;
-  readonly apiKey: string;
   readonly fetch: StudioStillProviderOptions["fetch"];
   readonly pollIntervalMs: number | undefined;
-}
+};
 
 type StillHandle = FalStillHandle | AtlasStillHandle;
 
@@ -119,8 +121,20 @@ export function createStudioStillTransport(options: StudioStillTransportOptions)
         throw new StudioStillRefused(`operation class ${context?.operation.operationClass ?? prepared.operationClass} does not match the prepared still`);
       }
       const handle = prepared.handle as StillHandle | null;
-      if (handle?.provider === "fal") return sendFal(handle, context === undefined ? undefined : hostedFalContext(context));
-      if (handle?.provider === "atlasCloud") return context === undefined ? sendAtlas(handle) : submitAtlas(handle, context);
+      if (handle?.provider === "fal") {
+        const credential = stillCredential(configured(options.fal, "fal"), "fal");
+        if (context === undefined && credential.credentialMode === "hosted") {
+          throw new StudioStillRefused("a hosted fal still needs a send context");
+        }
+        return sendFal(handle, context === undefined ? undefined : hostedFalContext(context));
+      }
+      if (handle?.provider === "atlasCloud") {
+        const credential = stillCredential(configured(options.atlas, "atlasCloud"), "atlasCloud");
+        if (context === undefined && credential.credentialMode === "hosted") {
+          throw new StudioStillRefused("a hosted atlasCloud still needs a send context");
+        }
+        return context === undefined ? sendAtlas(handle) : submitAtlas(handle, context);
+      }
       throw new StudioStillRefused("the prepared transport is not a still this transport prepared");
     },
 
@@ -132,6 +146,7 @@ export function createStudioStillTransport(options: StudioStillTransportOptions)
         throw new StudioStillRefused(`provider ${context.operation.provider} has no still poll`);
       }
       const atlas = configured(options.atlas, "atlasCloud");
+      stillCredential(atlas, "atlasCloud");
       const generator = new AtlasImageGenerator({ fetchFn: atlas.fetch });
       const outcome = await generator.pollPrediction(context.providerJobId, {
         apiKey: context.apiKey,
@@ -143,18 +158,27 @@ export function createStudioStillTransport(options: StudioStillTransportOptions)
 }
 
 function prepareFal(request: StillRequest, config: StudioStillProviderOptions): StudioPreparedTransport {
-  const generator = new FalFluxImageGenerator({ apiKey: config.apiKey, defaultModel: request.model, fetchFn: config.fetch });
+  const credential = stillCredential(config, "fal");
+  // The adapter's prepare mode binds the canonical model. Stored aliases resolve to the same model as local preparation.
+  const generator = credential.credentialMode === "hosted"
+    ? new FalFluxImageGenerator({
+      credentialMode: "prepare",
+      defaultModel: FAL_STILL_MODELS[request.model as keyof typeof FAL_STILL_MODELS],
+      fetchFn: config.fetch,
+    })
+    : new FalFluxImageGenerator({ apiKey: credential.apiKey, defaultModel: request.model, fetchFn: config.fetch });
   const prepared = generator.prepare({
     prompt: promptFor(request),
     width: request.width,
     height: request.height,
     model: request.model,
   });
-  const handle: FalStillHandle = { provider: "fal", shotId: "shotId" in request ? request.shotId : request.operationClass, prepared, apiKey: config.apiKey, fetch: config.fetch };
+  const handle: FalStillHandle = { ...credential, provider: "fal", shotId: "shotId" in request ? request.shotId : request.operationClass, prepared, fetch: config.fetch };
   return { operationClass: request.operationClass, transport: transportOf(prepared), handle };
 }
 
 function prepareAtlas(request: StillRequest, config: StudioStillProviderOptions & { readonly pollIntervalMs?: number | undefined }): StudioPreparedTransport {
+  const credential = stillCredential(config, "atlasCloud");
   const generator = new AtlasImageGenerator({ fetchFn: config.fetch });
   const prepared = generator.prepare({
     prompt: promptFor(request),
@@ -163,9 +187,9 @@ function prepareAtlas(request: StillRequest, config: StudioStillProviderOptions 
     model: request.model,
   });
   const handle: AtlasStillHandle = {
+    ...credential,
     provider: "atlasCloud",
     prepared,
-    apiKey: config.apiKey,
     fetch: config.fetch,
     pollIntervalMs: config.pollIntervalMs,
   };
@@ -183,6 +207,14 @@ function transportOf(prepared: { readonly endpointId: string; readonly url: stri
 
 /** fal sends synchronously: one generation request, then one download of the output, which a hosted send takes through the broker. */
 async function sendFal(handle: FalStillHandle, context: StillSendContext | undefined): Promise<StudioSendResult> {
+  let apiKey: string;
+  if (context !== undefined) apiKey = context.apiKey;
+  else if (handle.credentialMode === "local") {
+    if (typeof handle.apiKey !== "string" || handle.apiKey.trim() === "") {
+      throw new StudioStillRefused("fal local configuration requires an API key");
+    }
+    apiKey = handle.apiKey;
+  } else throw new StudioStillRefused("a hosted fal still needs a send context");
   const acknowledged: { providerJobId: string | null } = { providerJobId: null };
   // The adapter reports the job id only through its operation hook, which keeps the acknowledgement and passes the value on.
   const operation: HostedProviderOperation = {
@@ -201,10 +233,10 @@ async function sendFal(handle: FalStillHandle, context: StillSendContext | undef
     return (handle.fetch ?? fetch)(input, init);
   };
   const generator = context === undefined
-    ? new FalFluxImageGenerator({ apiKey: handle.apiKey, defaultModel: handle.prepared.model, fetchFn: safeFetch, operation })
+    ? new FalFluxImageGenerator({ apiKey, defaultModel: handle.prepared.model, fetchFn: safeFetch, operation })
     : new FalFluxImageGenerator({
       credentialMode: "hosted",
-      apiKey: context.apiKey,
+      apiKey,
       defaultModel: handle.prepared.model,
       fetchFn: safeFetch,
       downloadMedia: (url) => context.downloadMedia(FAL_ENDPOINT, validateFalOutputUrl(url)),
@@ -223,9 +255,8 @@ async function sendFal(handle: FalStillHandle, context: StillSendContext | undef
         (error.code === "SECRET_IN_RESPONSE" && error.status >= 400))) {
       return { providerJobId: acknowledged.providerJobId, failed: error.code === "EMPTY_OUTPUT" ? "fal returned no image" : `fal refused the image request (${error.status})` };
     }
-    const key = context?.apiKey ?? handle.apiKey;
     const message = error instanceof Error ? error.message : String(error);
-    if (responseContainsCredential(message, key) || (error instanceof FalError && responseContainsCredential(error.responseBody, key))) {
+    if (responseContainsCredential(message, apiKey) || (error instanceof FalError && responseContainsCredential(error.responseBody, apiKey))) {
       throw new StudioStillRefused("fal image request failed");
     }
     throw error;
@@ -234,6 +265,10 @@ async function sendFal(handle: FalStillHandle, context: StillSendContext | undef
 
 /** Local Atlas: generatePrepared quotes, submits, polls and downloads inside the send, and answers with the finished image. */
 async function sendAtlas(handle: AtlasStillHandle): Promise<StudioSendResult> {
+  if (handle.credentialMode !== "local") throw new StudioStillRefused("a hosted atlasCloud still needs a send context");
+  if (typeof handle.apiKey !== "string" || handle.apiKey.trim() === "") {
+    throw new StudioStillRefused("atlasCloud local configuration requires an API key");
+  }
   const generator = new AtlasImageGenerator({ apiKey: handle.apiKey, fetchFn: handle.fetch, pollIntervalMs: handle.pollIntervalMs });
   try {
     const { image, predictionId } = await generator.generatePrepared(handle.prepared);
@@ -312,6 +347,17 @@ function refuseUnroutable(request: StudioGenerationRequest | StudioMediaRequest,
   } else {
     throw new StudioStillRefused(`provider ${request.provider} has no still transport`);
   }
+}
+
+function stillCredential(config: StudioStillProviderOptions, provider: string): StillCredential {
+  if (config.credentialMode === "hosted") {
+    if ("apiKey" in config) throw new StudioStillRefused(`${provider} hosted configuration cannot contain a local key`);
+    return { credentialMode: "hosted" };
+  }
+  if (config.credentialMode !== undefined || typeof config.apiKey !== "string" || config.apiKey.trim() === "") {
+    throw new StudioStillRefused(`${provider} local configuration requires an API key`);
+  }
+  return { credentialMode: "local", apiKey: config.apiKey };
 }
 
 /** The provider's configuration, or a refusal that names the provider when none was given. */

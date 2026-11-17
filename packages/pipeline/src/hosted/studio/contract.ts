@@ -437,9 +437,38 @@ export interface StudioSynchronousReceipt {
   readonly headers: { readonly "character-cost"?: string };
 }
 
+/** Capacity for one direct-send result, reserved before the paid send. */
+export interface StudioSpoolReservation {
+  /** The most bytes this spool may hold. Production: STUDIO_MEDIA_MAX_BYTES. */
+  readonly bytes: number;
+  /** Absolute path of a private directory (0o700) created for this reservation; the transport writes only inside it. */
+  readonly directory: string;
+  /** True once removal of `directory` was verified and the bytes returned to the ledger. */
+  readonly released: boolean;
+  /** Removes `directory` and verifies it is gone (lstat ENOENT) before returning the bytes. Never rejects.
+   *  Resolves true when the bytes were returned; false when removal failed, in which case the bytes stay reserved
+   *  and the ledger retries removal later. Repeat calls after success resolve true. */
+  release(): Promise<boolean>;
+}
+
+/** A synchronous result streamed to a file by the transport that received it. */
+export interface StudioSpooledFile {
+  /** Absolute path of a regular file this process created with exclusive create (`wx`, mode 0o600) inside a directory it created with mkdtemp.
+   *  Fully written and closed before `send` returns. No other process can write it, and nothing reopens it for writing. */
+  readonly path: string;
+  /** Exact size in bytes: 1 <= bytes <= STUDIO_MEDIA_MAX_BYTES. */
+  readonly bytes: number;
+  /** Attempts to remove the file and its directory. Idempotent; never rejects.
+   *  For direct-send results, this delegates to `StudioSpoolReservation.release()`; failed removal keeps the bytes accounted. */
+  dispose(): Promise<void>;
+}
+export type StudioSendSource =
+  | { readonly bytes: Uint8Array; readonly mediaType: string }
+  | { readonly file: StudioSpooledFile; readonly mediaType: string };
+
 /** The outcome of sending one prepared transport. A synchronous route returns bytes or a failure, and its job id is null until the provider accepts the request. An asynchronous submit returns its job id as `pending` and is polled by it (L46). */
 export type StudioSendResult =
-  | { readonly providerJobId: string | null; readonly result: { readonly bytes: Uint8Array; readonly mediaType: string }; readonly receipt?: StudioSynchronousReceipt }
+  | { readonly providerJobId: string | null; readonly result: StudioSendSource; readonly receipt?: StudioSynchronousReceipt }
   | { readonly providerJobId: string | null; readonly failed: string; readonly receipt?: StudioSynchronousReceipt }
   | { readonly providerJobId: string; readonly pending: true };
 
@@ -526,6 +555,8 @@ export interface StudioAccountAuthority {
 
 /** Renders a composite still or a transform from the plan's shot. The process injects it. */
 export interface StudioStillRenderer {
+  /** Maximum bytes returned by render, when the process supplies a bound. */
+  readonly maxOutputBytes?: number;
   render(input: {
     readonly shotId: string;
     readonly artifact: "shot-still" | "take";

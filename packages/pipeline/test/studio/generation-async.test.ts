@@ -31,6 +31,7 @@ import {
 } from "../../src/hosted/studio/contract.ts";
 import { studioGateBinding } from "../../src/hosted/studio/graph.ts";
 import { loadStudioReviewState, openStudioReviewVersion, prepareStudioDecision, recordStudioDecision } from "../../src/hosted/studio/review.ts";
+import { StudioMediaFetchRefused, type StudioMediaFetchBinding } from "../../src/hosted/studio/media-fetch.ts";
 import { enqueueStudioGeneration, executeStudioGeneration, type StudioGenerationClaim, type StudioGenerationRuntime } from "../../src/hosted/studio/generation.ts";
 import type { WorkflowBinding, WorkflowEvidence } from "../../src/hosted/workflow-graph.ts";
 import { F3_ACCOUNT_ID, F3_OWNER_ID, F3_PRODUCTION_ID, F3_SHOT_IDS, type F3Seeded } from "./fixtures/produce-production.ts";
@@ -496,6 +497,39 @@ describe("the asynchronous take: submit, acknowledgement, poll and finish (E11a,
     expect(vendor.creates).toBe(1);
     expect(vendor.polls).toBe(1);
   });
+
+  for (const wrongEndpoint of [false, true]) {
+    test(`a ${wrongEndpoint ? "mismatched endpoint" : "broker refusal"} holds a take when the transport wraps the error`, async () => {
+      const w = await approvedWorld();
+      const vendor = new VendorFake();
+      const bindings: StudioMediaFetchBinding[] = [];
+      class WrappedDownload extends AsyncTransport {
+        override async poll(context: StudioSendContext & { readonly providerJobId: string }): Promise<StudioPollResult> {
+          await paidFetch(KIE.endpoint, KIE.poll(context.providerJobId), { method: "GET" }, this.vendor.fetch);
+          try {
+            await context.downloadMedia(wrongEndpoint ? "atlas.video" : KIE.endpoint, "https://files.test.invalid/take.mp4");
+          } catch {
+            return { state: "failed", reason: "transport wrapped the download error", evidence: null };
+          }
+          throw new Error("the download should have been refused");
+        }
+      }
+      const take = await enqueueTake(w);
+      const runtime: StudioGenerationRuntime = {
+        ...runtimeFor(w, new WrappedDownload(KIE, vendor), "kie"),
+        downloadMedia: async (_endpoint, _url, binding) => { bindings.push(binding); throw new StudioMediaFetchRefused("This result host is unavailable."); },
+      };
+      const finished = await executeStudioGeneration(w.db, ADDRESS, await claim(w.db, take.actionId, take.production.revision), runtime);
+      const operation = await operationOf(w.db, "shot/SH02/take/1");
+      expect(finished.outcome).toMatchObject({ outcome: "held", reason: "route_unavailable" });
+      expect(operation).toMatchObject({ state: "acknowledged", resultDigest: null });
+      expect((await actionOf(w.db, take.actionId))?.status).toBe("succeeded");
+      if (wrongEndpoint) expect(bindings).toEqual([]);
+      else expect(bindings).toEqual([{ operationId: operation!.id, operationClass: "shot-video", provider: "kie", model: "kling-3.0/video", leaseExpiresAtMs: CLOCK_MS + LEASE_MS }]);
+      expect(vendor.creates).toBe(1);
+      expect(vendor.polls).toBe(1);
+    });
+  }
 
   test("the send and the poll of an operation both carry the production's account id in their context", async () => {
     const w = await approvedWorld();

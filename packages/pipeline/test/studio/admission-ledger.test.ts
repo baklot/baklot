@@ -10,7 +10,7 @@ import { appendOperationLedgerEntry, ledgerAmounts, operationLedgerHeadPath, ope
 import { emptyActionOperationIndex, hostedActionOperationIndexPath, hostedOperationId, hostedOperationPath, operationTransportDigest, OperationRepository, type OperationAuthority, type OperationTransport } from "../../src/hosted/operation-state.ts";
 import { hostedAccountKey, hostedActionPath, ProductionRepository, type Action, type Json, type Lease, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
 import { loadProviderCatalog, type ProviderCatalog } from "../../src/hosted/provider-catalog.ts";
-import { admitStudioRequest, loadStudioAdmissionFacts, selectionDraftOver, studioReadmissionRemaining, type StudioAdmissionFacts } from "../../src/hosted/studio/admission.ts";
+import { admitStudioRequest, loadStudioAdmissionFacts, selectionDraftOver, studioReadmissionRemaining, StudioAdmissionHeld, type StudioAdmissionFacts } from "../../src/hosted/studio/admission.ts";
 import { studioInterpretationAvailability, PAGES_STATION } from "../../src/hosted/studio/interpretation-availability.ts";
 import { createHostedChangeInterpreter } from "../../src/hosted/studio/interpretation.ts";
 import { readStudioHomeView, type StudioStageViewOptions } from "../../src/hosted/studio/stage-view.ts";
@@ -215,6 +215,50 @@ describe("studio admission and lasting operation ledger", () => {
   const nextId = hostedOperationId(FILM, step, 1);
   expect(readmitted.operation.id).toBe(nextId);
   expect(JSON.parse(String(preparedAgain.handle))).toEqual({ target_directory: `studio-op/${nextId}` });
+ });
+
+ test("all unavailable preparations stop beginOperation before quoting, reservation or dispatch", async () => {
+  const h = await harness({ operationClass: "model-review" });
+  const models: ModelRef[] = [{ provider: "gemini", model: "first" }, { provider: "gemini", model: "second" }];
+  const catalog = catalogOf(models.map((model) => entryFor(model, { structuredOutput: measured(true) })));
+  const facts: StudioAdmissionFacts = { accountId: ACCOUNT, productionId: FILM, operationClass: "model-review", stationId: STAGE, catalog, nowDate: "2026-11-12", cap: { kind: "set", maxOperationMicroUsd: 100 }, credentials: new Map([["gemini", { revision: 1, state: "active" }]]), budgets: { account: FULL, production: FULL } };
+  const record = { schemaVersion: 1 as const, scope: { kind: "class" as const, operationClass: "model-review" as const }, rules: { permitted: models, mode: "cheapest_eligible" as const, fallback: false, estimates: false } };
+  const plan = selectionDraftOver({ accountId: ACCOUNT, operationClass: "model-review", facts, requirements: { generatorProhibited: false, capabilities: [], limits: {}, commercialUse: false }, routing: () => ({ classRecord: { record, revision: 1, digest: "routing" }, shotRecord: null }) });
+  const attempted: string[] = [];
+  let quotes = 0;
+  let dispatches = 0;
+  const authority: OperationAuthority = {
+   prepare: async () => admitStudioRequest({
+    db: h.db, address: { accountId: ACCOUNT, productionId: FILM }, actionId: "action-0", operationClass: "model-review",
+    payload: {}, facts, plan, fence: { artifacts: "fence", reviewSequence: null }, logicalStepId: "step", expectedOrdinal: 0, clock: () => NOW,
+    requestShape: null, requestFor: (candidate: ModelRef) => candidate,
+    prepare: async (candidate) => {
+     attempted.push(candidate.model);
+     throw new StudioAdmissionHeld("route_unavailable", `result route unavailable for ${candidate.model}`);
+    },
+    quote: async () => { quotes++; throw new Error("unavailable routes cannot be quoted"); },
+   }),
+   quote: async () => { throw new Error("a held admission cannot reserve"); },
+   dispatch: async () => { dispatches++; },
+   cost: async () => { throw new Error("a held admission cannot settle"); },
+  };
+  const operations = new OperationRepository(h.db, ACCOUNT, { clock: () => NOW, maxClockSkewMs: 0, authority });
+  let held: unknown;
+  try {
+   await operations.beginOperation({ productionId: FILM, expectedRevision: 0, lease: h.leases[0]!, logicalStepId: "step", inputBindingDigest: "binding" });
+  } catch (error) { held = error; }
+  expect(held).toBeInstanceOf(StudioAdmissionHeld);
+  expect(held).toMatchObject({ reason: "route_unavailable", detail: expect.stringContaining("gemini/first: route_unavailable: result route unavailable for first") });
+  expect((held as StudioAdmissionHeld).detail).toContain("gemini/second: route_unavailable: result route unavailable for second");
+  expect(attempted).toEqual(["first", "second"]);
+  expect(quotes).toBe(0);
+  expect(dispatches).toBe(0);
+  const id = hostedOperationId(FILM, "step", 0);
+  expect(await h.db.get(hostedOperationPath(ACCOUNT, id))).toBeNull();
+  expect(await h.db.get(reservationPath(ACCOUNT, id))).toBeNull();
+  expect(await readOperationLedger(h.db, ACCOUNT, FILM)).toEqual([]);
+  expect(await h.budget.getAccountBudget()).toMatchObject({ spentMicros: 0, reservedMicros: 0 });
+  expect(await h.budget.getProductionBudget(FILM)).toMatchObject({ spentMicros: 0, reservedMicros: 0 });
  });
 
  test("class capabilities are merged before unpriced and priced selection; stage limits only tighten it", () => {

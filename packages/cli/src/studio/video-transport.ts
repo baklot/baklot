@@ -144,6 +144,8 @@ export interface OxenReconcileContext {
   readonly targetRepo: string;
   readonly targetNamespace?: string;
   readonly fetch?: FetchFn;
+  /** Runs each filtered listing inside its own hosted one-request authority scope. */
+  readonly withRead?: <T>(read: () => Promise<T>) => Promise<T>;
   authorize(transport: OperationTransport): Promise<void>;
 }
 
@@ -188,7 +190,7 @@ export async function reconcileOxenOperation(context: OxenReconcileContext): Pro
     ...(context.targetNamespace === undefined ? {} : { targetNamespace: context.targetNamespace }), fetchFn,
   });
   try {
-    const found = await generator.findOperationGenerations(context.targetRepo, folder);
+    const found = await generator.findOperationGenerations(context.targetRepo, folder, context.withRead);
     if (found.length === 0) return { kind: "held", reason: "none_found" };
     if (found.length > 1) return { kind: "held", reason: "multiple_found" };
     return { kind: "adopted", providerJobId: found[0]!.generationId };

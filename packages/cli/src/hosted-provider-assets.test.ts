@@ -5,19 +5,20 @@ import type { ArtifactDigest } from "../../core/src/domain.ts";
 import type { StoredArtifact } from "../../core/src/ports.ts";
 import { signHostedProviderArtifact } from "./hosted-provider-assets.ts";
 
-function fixture() {
- const bytes = Buffer.from("provider reference pixels");
+function fixture(bytes = Buffer.from("provider reference pixels")) {
  const hex = createHash("sha256").update(bytes).digest("hex");
- const artifact: StoredArtifact = { digest: `sha256:${hex}` as ArtifactDigest, bytes: bytes.length, mediaType: "image/png", path: "/test/reference.png" };
+ const artifact: Pick<StoredArtifact, "digest" | "bytes" | "mediaType"> = { digest: `sha256:${hex}` as ArtifactDigest, bytes: bytes.length, mediaType: "image/png" };
  const seen: { bucket: string; path: string; generation: string | undefined; signed: unknown }[] = [];
  let source: Buffer = bytes; let generation = "42", size = bytes.length, calls = 0;
+ let contentType = artifact.mediaType;
+ let metadata: Record<string, string> = { digest: artifact.digest, mediaType: artifact.mediaType, bytes: String(artifact.bytes) };
  const storage = {
   bucket(bucket: string) {
    return {
     file(path: string, options?: { generation?: string }) {
      const entry = { bucket, path, generation: options?.generation, signed: undefined as unknown }; seen.push(entry);
      return {
-      getMetadata: async () => [{ generation, size: String(size) }],
+      getMetadata: async () => [{ generation, size: String(size), contentType, metadata }],
       createReadStream: async function*() { yield source.subarray(0, 3); yield source.subarray(3); },
       getSignedUrl: async (options: unknown) => { entry.signed = options; calls++; return ["https://storage.googleapis.com/private-signed"]; },
      };
@@ -25,7 +26,7 @@ function fixture() {
    };
   }
  } as unknown as Storage;
- return { artifact, hex, storage, seen, signedCalls: () => calls, setSource: (value: Buffer) => { source = value; }, setSize: (value: number) => { size = value; }, setGeneration: (value: string) => { generation = value; } };
+ return { artifact, hex, storage, seen, signedCalls: () => calls, setSource: (value: Buffer) => { source = value; }, setSize: (value: number) => { size = value; }, setGeneration: (value: string) => { generation = value; }, setContentType: (value: string) => { contentType = value; }, setMetadata: (value: Record<string, string>) => { metadata = value; } };
 }
 describe("hosted provider artifact signing", () => {
  test("signs only the verified v2 content address with the exact GCS generation", async () => {
@@ -39,7 +40,7 @@ describe("hosted provider artifact signing", () => {
  });
  test("wrong bytes, metadata and expired lease never sign", async () => {
   const badBytes = fixture(); badBytes.setSource(Buffer.alloc(badBytes.artifact.bytes, 1));
-  const args = (f: { artifact: StoredArtifact; storage: Storage }) => ({ artifact: f.artifact, bucket: "bucket", storage: f.storage, clock: () => 1, ttlMs: 100, assertLeaseActive: () => { } });
+  const args = (f: { artifact: Pick<StoredArtifact, "digest" | "bytes" | "mediaType">; storage: Storage }) => ({ artifact: f.artifact, bucket: "bucket", storage: f.storage, clock: () => 1, ttlMs: 100, assertLeaseActive: () => { } });
   await expect(signHostedProviderArtifact(args(badBytes))).rejects.toThrow("digest mismatch"); expect(badBytes.signedCalls()).toBe(0);
   const oversized = fixture(); oversized.setSource(Buffer.alloc(oversized.artifact.bytes + 1));
   await expect(signHostedProviderArtifact(args(oversized))).rejects.toThrow("size mismatch"); expect(oversized.signedCalls()).toBe(0);
@@ -47,8 +48,24 @@ describe("hosted provider artifact signing", () => {
   await expect(signHostedProviderArtifact(args(badSize))).rejects.toThrow("metadata mismatch"); expect(badSize.signedCalls()).toBe(0);
   const badGeneration = fixture(); badGeneration.setGeneration("invalid");
   await expect(signHostedProviderArtifact(args(badGeneration))).rejects.toThrow("metadata mismatch"); expect(badGeneration.signedCalls()).toBe(0);
+  const badType = fixture(); badType.setContentType("application/octet-stream");
+  await expect(signHostedProviderArtifact(args(badType))).rejects.toThrow("content type mismatch"); expect(badType.signedCalls()).toBe(0);
+  for (const change of ["extra", "digest", "mediaType", "bytes"] as const) {
+   const bad = fixture();
+   const metadata = { digest: bad.artifact.digest, mediaType: bad.artifact.mediaType, bytes: String(bad.artifact.bytes) };
+   bad.setMetadata(change === "extra" ? { ...metadata, extra: "x" } : { ...metadata, [change]: "wrong" });
+   await expect(signHostedProviderArtifact(args(bad))).rejects.toThrow("metadata mismatch");
+   expect(bad.signedCalls()).toBe(0);
+  }
   const stale = fixture();
   await expect(signHostedProviderArtifact({ ...args(stale), assertLeaseActive: () => { throw new Error("lease expired"); } })).rejects.toThrow("lease expired");
   expect(stale.seen).toHaveLength(0); expect(stale.signedCalls()).toBe(0);
+ });
+ test("signs a 2 MiB input from metadata without a local artifact path", async () => {
+  const f = fixture(Buffer.alloc(2 * 1024 * 1024, 0x5a));
+  const result = await signHostedProviderArtifact({ artifact: f.artifact, bucket: "bucket", storage: f.storage, clock: () => 1000, ttlMs: 500, assertLeaseActive: () => { } });
+  expect(result.expiresAtMs).toBe(1500);
+  expect(f.signedCalls()).toBe(1);
+  expect(f.artifact).not.toHaveProperty("path");
  });
 });

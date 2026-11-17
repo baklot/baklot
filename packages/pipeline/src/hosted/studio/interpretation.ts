@@ -32,6 +32,7 @@ import { INTERPRETATION_CLASS } from "./interpretation-availability.ts";
 import { quoteInterpretationCandidates, rateGeminiInterpretationReceipt, rateOpenAIInterpretationReceipt, type InterpretationFacts, type InterpretationUsageEvidence } from "./interpretation-pricing.ts";
 import { STUDIO_CHANGE_REQUEST_SENT_FORMAT, STUDIO_INTERPRET_ACTION_FORMAT, STUDIO_INTERPRET_ACTION_KIND } from "./kind.ts";
 import { studioMoney } from "./stage-view.ts";
+import { markStudioOpenWork } from "./work-index.ts";
 
 /** The context limit the interpreter accepts (L77, D-L58): a context over it is refused before any count. */
 export const INTERPRETATION_CONTEXT_LIMIT_BYTES = 65_536;
@@ -788,7 +789,10 @@ async function interpretChange(resolved: Resolved, input: InterpretInput, mode: 
  const enqueued = await repository.enqueue({
   productionId,
   expectedRevision,
-  guard: async (tx) => verifySendClaim(tx, input),
+  guard: async (tx) => {
+   await verifySendClaim(tx, input);
+   await markStudioOpenWork(tx, address, resolved.clock());
+  },
   nextStatus: "active",
   nextState: production.state,
   action: {

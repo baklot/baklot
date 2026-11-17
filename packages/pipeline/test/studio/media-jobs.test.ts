@@ -1,6 +1,13 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
+import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { Storage } from "@google-cloud/storage";
 import { defaultClassRoutingRecords } from "../../../core/src/default-class-routing.ts";
+import { MemoryGcsStorageDriver } from "../../../core/src/gcs-driver.ts";
+import { GcsArtifactStore, withArtifactScope } from "../../../core/src/gcs-store.ts";
+import type { ArtifactStore } from "../../../core/src/ports.ts";
 import { MODEL_CAPABILITIES, type CatalogEntry, type Fact } from "../../../core/src/provider-catalog-entry.ts";
 import { OPERATION_CLASSES, type OperationClass } from "../../../core/src/operation-classes.ts";
 import { STUDIO_QUOTE_READS, STUDIO_ROUTES, studioRouteFor } from "../../../core/src/provider-endpoints.ts";
@@ -12,6 +19,7 @@ import { mountStudioWireFakes } from "../../../providers/test/wire-fakes/mounts.
 import { createStudioFalQueueTransport } from "../../../cli/src/studio/fal-queue-transport.ts";
 import { createStudioStillTransport } from "../../../cli/src/studio/still-transport.ts";
 import { createStudioTransport } from "../../../cli/src/studio/transport.ts";
+import { signHostedProviderArtifact } from "../../../cli/src/hosted-provider-assets.ts";
 import { BudgetRepository, reservationPath, type Reservation } from "../../src/hosted/budget-state.ts";
 import { createOwnedArtifactStore, hostedArtifactPath, hostedArtifactProductionGrantPath } from "../../src/hosted/artifact-registry-v2.ts";
 import { hostedCredentialDocumentId } from "../../src/hosted/credential-identity.ts";
@@ -31,8 +39,9 @@ import { readStageBinding } from "../../src/hosted/studio/stage-calls.ts";
 import { loadStudioStageRegistry } from "../../src/hosted/studio/stage-registry.ts";
 import { AUDIO_UNIT, CUT_UNIT, INTENT_UNIT, shotUnit, STUDIO_UNIT_GATES, studioArtifactPointerPath, studioArtifactRevisionPath, studioDigest, type StudioInputRef, type StudioMediaRequest, type StudioMediaRequestDraft, type StudioMediaTransport, type StudioQuoteSource, type StudioRunValue } from "../../src/hosted/studio/contract.ts";
 import { studioLibraryAddress, ensureStudioLibrary } from "../../src/hosted/studio/library.ts";
+import { StudioMediaFetchRefused, type StudioMediaFetchBinding } from "../../src/hosted/studio/media-fetch.ts";
 import { advanceStudioMediaJob, cancelStudioMediaJob, enqueueStudioMediaJob, readStudioMediaJob, type StudioMediaJobInput, type StudioMediaRuntime } from "../../src/hosted/studio/media-jobs.ts";
-import { publishStudioProviderInput } from "../../src/hosted/studio/provider-asset.ts";
+import { publishStudioProviderInput, type StudioArtifactSigner } from "../../src/hosted/studio/provider-asset.ts";
 import { commissionStudioProduction } from "../../src/hosted/studio/production.ts";
 import { authorizeStudioQuoteRead, recordStudioQuoteEvidence, STUDIO_QUOTE_EVIDENCE_FORMAT } from "../../src/hosted/studio/quotes.ts";
 import { clearStudioOpenWork, markStudioOpenWork, readStudioOpenWork } from "../../src/hosted/studio/work-index.ts";
@@ -124,11 +133,13 @@ async function world(operationClass: OperationClass, providers: readonly string[
    return { providerJobId: null, result: { bytes: new TextEncoder().encode(`result:${request.operationClass}:${request.model}`), mediaType } };
   },
  };
- const quotes: StudioQuoteSource = { async quote({ candidate, request }) {
-  if (!("kind" in request)) throw new Error("media fake received a shot quote");
-  quoted.push(request);
-  return { ...candidate, accountId: ACCOUNT, ref: `${candidate.provider}/${candidate.model}`, maximumMicroUsd: options.prices?.[candidate.provider] ?? 100, source: "provider_facts", current: true };
- } };
+ const quotes: StudioQuoteSource = {
+  async quote({ candidate, request }) {
+   if (!("kind" in request)) throw new Error("media fake received a shot quote");
+   quoted.push(request);
+   return { ...candidate, accountId: ACCOUNT, ref: `${candidate.provider}/${candidate.model}`, maximumMicroUsd: options.prices?.[candidate.provider] ?? 100, source: "provider_facts", current: true };
+  }
+ };
  const runtime: StudioMediaRuntime = {
   release: f3Release(), transport, quotes, artifacts: store, credentials: { forOperation: async () => "test-key", forRead: async () => "test-key" }, pricing: { trustedTariffKeys: {}, quoteMaxAgeMs: null }, catalog: () => catalog,
   maxClockSkewMs: 0, workerId: "media-test", leaseMs: 1000, clock: () => now, measuredDuration: async () => duration,
@@ -297,7 +308,7 @@ describe("studio media jobs", () => {
   const transport = createStudioTransport({ still: w.runtime.transport, video: w.runtime.transport, falQueue: createStudioFalQueueTransport({ fetch: fetcher }) });
   const runtime: StudioMediaRuntime = {
    ...w.runtime, transport, credentials: { forOperation: async () => key, forRead: async () => key },
-   providerInput: { sign: async () => ({ url: "https://storage.googleapis.com/signed", expiresAtMs: NOW + 100_000 }), minValidityMs: 10, maxValidityMs: 100_000, allowedHosts: ["storage.googleapis.com"] },
+   providerInput: () => ({ sign: async () => ({ url: "https://storage.googleapis.com/signed", expiresAtMs: NOW + 100_000 }), minValidityMs: 10, maxValidityMs: 100_000, allowedHosts: ["storage.googleapis.com"] }),
   };
   const input = { ...await inputFor(w, "still-edit"), technique: "stage-real-product" };
   const queued = await enqueueStudioMediaJob(w.db, ADDRESS, input);
@@ -528,21 +539,220 @@ describe("studio media jobs", () => {
   expect(w.sent).toEqual([]);
  });
 
+ test("a claim whose transaction reads cross the deadline writes and sends nothing", async () => {
+  const w = await world("poc-study", ["fal"]);
+  const queued = await enqueueStudioMediaJob(w.db, ADDRESS, await inputFor(w, "poc-study"));
+  const actionPath = hostedActionPath(ACCOUNT, queued.actionId);
+  const delayed: StateDatabase = {
+   get: (path) => w.db.get(path), listActions: (key, id) => w.db.listActions(key, id),
+   transaction: (body) => w.db.transaction((tx) => body({
+    ...tx,
+    async get<T>(path: string) {
+     const value = await tx.get<T>(path);
+     if (path === actionPath) w.setNow(NOW + 10);
+     return value;
+    },
+   })),
+  };
+  expect((await advanceStudioMediaJob(delayed, ADDRESS, queued.actionId, { ...w.runtime, claimDeadlineMs: NOW + 10 })).kind).toBe("nothing");
+  expect((await w.db.get<Action>(actionPath))?.status).toBe("pending");
+  expect((await w.db.get<Action>(actionPath))?.epoch).toBe(0);
+  expect(await readOperationLedger(w.db, ACCOUNT, ADDRESS.productionId)).toEqual([]);
+  expect((await w.budget.getAccountBudget())?.reservedMicros).toBe(0);
+  expect(w.sent).toEqual([]);
+ });
+
+ test("a deadline crossed after claim does not interrupt result publication or accounting", async () => {
+  const w = await world("poc-study", ["fal"]);
+  const transport: StudioMediaTransport = {
+   ...w.runtime.transport, async send(prepared, context) {
+    w.setNow(NOW + 11);
+    return w.runtime.transport.send(prepared, context);
+   }
+  };
+  const queued = await enqueueStudioMediaJob(w.db, ADDRESS, await inputFor(w, "poc-study"));
+  expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, { ...w.runtime, transport, claimDeadlineMs: NOW + 10 })).kind).toBe("finished");
+  const view = await readStudioMediaJob(w.db, ADDRESS, queued.actionId);
+  expect(view.outcome?.outcome).toBe("result");
+  expect((await w.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, view.operationId!)))?.state).toBe("result_ready");
+  expect(w.sent).toHaveLength(1);
+ });
+
+ test("claim scope wraps admission, send, result publication and accounting, but not a refused claim", async () => {
+  const w = await world("poc-study", ["fal"]);
+  const queued = await enqueueStudioMediaJob(w.db, ADDRESS, await inputFor(w, "poc-study"));
+  const production = await w.db.get<Production>(hostedProductionPath(ACCOUNT, ADDRESS.productionId));
+  if (production === null) throw new Error("missing production");
+  const blocker = await new ProductionRepository(w.db, ACCOUNT, { clock: () => NOW, maxClockSkewMs: 0 }).claim(ADDRESS.productionId, queued.actionId, production.revision, "other", "other", 1000);
+  if (blocker === null) throw new Error("missing blocker");
+  let active = false;
+  let scopes = 0;
+  const transport: StudioMediaTransport = {
+   ...w.runtime.transport,
+   async prepare(request, context) { expect(active).toBe(true); return w.runtime.transport.prepare(request, context); },
+   async send(prepared, context) { expect(active).toBe(true); return w.runtime.transport.send(prepared, context); },
+  };
+  const runtime: StudioMediaRuntime = {
+   ...w.runtime, transport,
+   async withClaimScope(lease, fn) {
+    expect(lease.actionId).toBe(queued.actionId);
+    scopes++;
+    active = true;
+    try { return await fn(); } finally { active = false; }
+   },
+   resultStore: (owner, guard) => {
+    expect(active).toBe(true);
+    return createOwnedArtifactStore({ accountId: owner.accountId, source: { productionId: owner.productionId, unitId: owner.unitId, operation: owner.operation }, state: w.db, store: w.store, guard });
+   },
+  };
+  expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, runtime)).kind).toBe("nothing");
+  expect(scopes).toBe(0);
+  await new ProductionRepository(w.db, ACCOUNT, { clock: () => NOW, maxClockSkewMs: 0 }).release(ADDRESS.productionId, production.revision, blocker);
+  expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, runtime)).kind).toBe("finished");
+  expect(scopes).toBe(1);
+  expect(active).toBe(false);
+  expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, runtime)).kind).toBe("nothing");
+  expect(scopes).toBe(1);
+ });
+
+ test("claim scope remains active while a failing job releases its claim", async () => {
+  const w = await world("poc-study", ["fal"]);
+  const queued = await enqueueStudioMediaJob(w.db, ADDRESS, await inputFor(w, "poc-study"));
+  const actionPath = hostedActionPath(ACCOUNT, queued.actionId);
+  let active = false;
+  let releases = 0;
+  const wrapped: StateDatabase = {
+   get: (path) => w.db.get(path), listActions: (key, id) => w.db.listActions(key, id),
+   transaction: (body) => w.db.transaction((tx) => body({
+    ...tx,
+    set<T>(path: string, value: T) {
+     if (path === actionPath && typeof value === "object" && value !== null && "status" in value && value.status === "pending") {
+      expect(active).toBe(true);
+      releases++;
+     }
+     tx.set(path, value);
+    },
+   })),
+  };
+  const transport: StudioMediaTransport = { ...w.runtime.transport, async prepare() { expect(active).toBe(true); throw new Error("prepare failed"); } };
+  const runtime: StudioMediaRuntime = {
+   ...w.runtime, transport, async withClaimScope(_lease, fn) {
+    active = true;
+    try { return await fn(); } finally { active = false; }
+   }
+  };
+  await expect(advanceStudioMediaJob(wrapped, ADDRESS, queued.actionId, runtime)).rejects.toThrow("prepare failed");
+  expect(releases).toBe(1);
+  expect(active).toBe(false);
+  expect((await w.db.get<Action>(actionPath))?.status).toBe("pending");
+ });
+
+ test("a prepared endpoint outside the selected route holds before a quote or reservation", async () => {
+  const w = await world("poc-study", ["fal"]);
+  const transport: StudioMediaTransport = {
+   ...w.runtime.transport, async prepare(request, context) {
+    const ready = await w.runtime.transport.prepare(request, context);
+    return { ...ready, transport: { ...ready.transport, endpointId: "atlas.image" } };
+   }
+  };
+  const queued = await enqueueStudioMediaJob(w.db, ADDRESS, await inputFor(w, "poc-study"));
+  expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, { ...w.runtime, transport })).kind).toBe("held");
+  expect((await readStudioMediaJob(w.db, ADDRESS, queued.actionId)).outcome).toMatchObject({ outcome: "held", reason: "route_unavailable" });
+  expect(w.quoted).toEqual([]);
+  expect(w.sent).toEqual([]);
+  expect(await readOperationLedger(w.db, ACCOUNT, ADDRESS.productionId)).toEqual([]);
+  expect((await w.budget.getAccountBudget())?.reservedMicros).toBe(0);
+ });
+
+ test("input signing uses the candidate's exact route and an unavailable policy reserves and sends nothing", async () => {
+  for (const available of [false, true]) {
+   const w = await world("still-edit", ["fal"]);
+   const input = await inputFor(w, "still-edit");
+   const routes: { endpointId: string; operationClass: OperationClass; provider: string; model: string }[] = [];
+   const transport: StudioMediaTransport = {
+    ...w.runtime.transport, async prepare(request, context) {
+     if (!("kind" in request) || request.kind !== "image_edit" || context === undefined) throw new Error("missing edit publisher");
+     await context.publishInput(request.base);
+     return w.runtime.transport.prepare(request, context);
+    }
+   };
+   const runtime: StudioMediaRuntime = {
+    ...w.runtime, transport,
+    providerInput: (route) => {
+     routes.push(route);
+     return available ? { sign: async () => ({ url: "https://storage.googleapis.com/signed", expiresAtMs: NOW + 100_000 }), minValidityMs: 10, maxValidityMs: 100_000, allowedHosts: ["storage.googleapis.com"] } : null;
+    },
+   };
+   const queued = await enqueueStudioMediaJob(w.db, ADDRESS, input);
+   expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, runtime)).kind).toBe(available ? "finished" : "held");
+   expect(routes).toEqual([{ endpointId: "fal.queue", operationClass: "still-edit", provider: "fal", model: "fal-ai/flux-pro/kontext" }]);
+   if (available) {
+    expect(w.sent).toHaveLength(1);
+    expect((await w.budget.getAccountBudget())?.reservedMicros).toBe(100);
+   } else {
+    expect((await readStudioMediaJob(w.db, ADDRESS, queued.actionId)).outcome).toMatchObject({ outcome: "held", reason: "route_unavailable" });
+    expect(w.quoted).toEqual([]);
+    expect(w.sent).toEqual([]);
+    expect(await readOperationLedger(w.db, ACCOUNT, ADDRESS.productionId)).toEqual([]);
+    expect((await w.budget.getAccountBudget())?.reservedMicros).toBe(0);
+   }
+  }
+ });
+
+ test("a reclaimed operation reuses the selected candidate's signature after other candidates prepared", async () => {
+  const w = await world("still-edit", ["atlasCloud", "fal"], { prices: { atlasCloud: 10, fal: 100 } });
+  let signatures = 0;
+  const transport: StudioMediaTransport = {
+   ...w.runtime.transport, async prepare(request, context) {
+    if (!("kind" in request) || request.kind !== "image_edit" || context === undefined) throw new Error("missing edit publisher");
+    const published = await context.publishInput(request.base);
+    const prepared = await w.runtime.transport.prepare(request, context);
+    return { ...prepared, transport: { ...prepared.transport, bodyDigest: operationInputDigest({ request: request as unknown as Json, signedInput: published.url }) } };
+   }
+  };
+  const runtime: StudioMediaRuntime = {
+   ...w.runtime, transport,
+   providerInput: () => ({
+    sign: async () => ({ url: `https://storage.googleapis.com/signed-${++signatures}`, expiresAtMs: NOW + 100_000 }),
+    minValidityMs: 10, maxValidityMs: 100_000, allowedHosts: ["storage.googleapis.com"],
+   }),
+  };
+  const entered = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const stalled: StudioMediaRuntime = { ...runtime, credentials: { ...runtime.credentials, async forOperation() { entered.resolve(); await resume.promise; return "test-key"; } } };
+  const queued = await enqueueStudioMediaJob(w.db, ADDRESS, await inputFor(w, "still-edit"));
+  const first = advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, stalled);
+  await entered.promise;
+  expect(w.prepared.map((request) => request.provider)).toEqual(["atlasCloud", "fal"]);
+  expect(signatures).toBe(2);
+  w.setNow(NOW + 1001);
+  expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, runtime)).kind).toBe("finished");
+  expect(w.sent.map((request) => request.provider)).toEqual(["atlasCloud"]);
+  expect(signatures).toBe(2);
+  resume.resolve();
+  await expect(first).rejects.toThrow();
+  expect(w.sent).toHaveLength(1);
+ });
+
  test("a cheaper KIE edit outside its documented duration never prepares, publishes or quotes", async () => {
   const w = await world("shot-edit", ["kie", "atlasCloud"], { models: { kie: "wan/2-7-videoedit", atlasCloud: "alibaba/happyhorse-1.0/video-edit" }, prices: { kie: 1, atlasCloud: 200 } });
   w.setDuration(11);
   const input = await inputFor(w, "shot-edit");
   let signatures = 0;
   const base = w.runtime.transport;
-  const transport: StudioMediaTransport = { ...base, async prepare(request, context) {
-   if (!("kind" in request) || request.kind !== "video_edit" || context === undefined) throw new Error("missing edit publisher");
-   await context.publishInput(request.base);
-   return base.prepare(request, context);
-  } };
-  const runtime: StudioMediaRuntime = { ...w.runtime, transport, providerInput: {
-   sign: async () => { signatures++; return { url: "https://storage.googleapis.com/signed", expiresAtMs: NOW + 100_000 }; },
-   minValidityMs: 10, maxValidityMs: 100_000, allowedHosts: ["storage.googleapis.com"],
-  } };
+  const transport: StudioMediaTransport = {
+   ...base, async prepare(request, context) {
+    if (!("kind" in request) || request.kind !== "video_edit" || context === undefined) throw new Error("missing edit publisher");
+    await context.publishInput(request.base);
+    return base.prepare(request, context);
+   }
+  };
+  const runtime: StudioMediaRuntime = {
+   ...w.runtime, transport, providerInput: () => ({
+    sign: async () => { signatures++; return { url: "https://storage.googleapis.com/signed", expiresAtMs: NOW + 100_000 }; },
+    minValidityMs: 10, maxValidityMs: 100_000, allowedHosts: ["storage.googleapis.com"],
+   })
+  };
   const queued = await enqueueStudioMediaJob(w.db, ADDRESS, input);
   expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, runtime)).kind).toBe("finished");
   expect(w.prepared.map((item) => item.provider)).toEqual(["atlasCloud"]);
@@ -739,6 +949,92 @@ describe("studio media jobs", () => {
   expect(w.sent).toEqual([]);
  });
 
+ for (const branch of ["ack", "receipt", "fetch", "put", "revision", "size", "success"] as const) {
+  test(`a spooled media result is disposed after ${branch}`, async () => {
+   const w = await world("poc-study", ["fal"]);
+   const input = await inputFor(w, "poc-study");
+   const queued = await enqueueStudioMediaJob(w.db, ADDRESS, input);
+   const dir = await mkdtemp(join(tmpdir(), "studio-media-spool-"));
+   const path = join(dir, "result");
+   const bytes = new TextEncoder().encode("private spooled result");
+   await writeFile(path, bytes, { flag: "wx", mode: 0o600 });
+   let disposed = 0, puts = 0;
+   const file = { path, bytes: bytes.length + (branch === "size" ? 1 : 0), async dispose() { disposed++; await rm(dir, { recursive: true, force: true }); } };
+   const transport: StudioMediaTransport = {
+    ...w.runtime.transport, async send(_prepared, context) {
+     if (branch === "fetch") {
+      if (!context) throw new Error("missing context");
+      try { await context.downloadMedia("fal.flux", "https://files.test.invalid/result"); } catch { /* transport returns a result despite refusal */ }
+     }
+     return { providerJobId: branch === "receipt" || branch === "fetch" ? null : "job-1", result: { file, mediaType: "image/png" }, ...(branch === "receipt" ? { receipt: { httpStatus: 0, headers: {} } } : {}) };
+    }
+   };
+   const raw: ArtifactStore = {
+    async put(source, type) { puts++; if (branch === "put") throw new Error("put interrupted"); return w.store.put(typeof source === "string" ? new Uint8Array(await readFile(source)) : source, type); },
+    get: (digest) => w.store.get(digest), verify: (digest) => w.store.verify(digest),
+   };
+   const revisionPath = studioArtifactRevisionPath(ACCOUNT, ADDRESS.productionId, input.result.artifactId, 1);
+   const db: StateDatabase = {
+    get: (key) => w.db.get(key), listActions: (key, id) => w.db.listActions(key, id),
+    transaction: (body) => w.db.transaction((tx) => body({
+     ...tx,
+     create<T>(key: string, value: T) { if (branch === "revision" && key === revisionPath) throw new Error("revision interrupted"); tx.create(key, value); },
+     set<T>(key: string, value: T) { if (branch === "ack" && typeof value === "object" && value !== null && "state" in value && value.state === "acknowledged") throw new Error("ack interrupted"); tx.set(key, value); },
+    })),
+   };
+   const runtime: StudioMediaRuntime = { ...w.runtime, transport, artifacts: raw, downloadMedia: async () => { throw new StudioMediaFetchRefused("Result unavailable."); } };
+   try {
+    if (branch === "success" || branch === "fetch") await advanceStudioMediaJob(db, ADDRESS, queued.actionId, runtime);
+    else await expect(advanceStudioMediaJob(db, ADDRESS, queued.actionId, runtime)).rejects.toThrow();
+    expect(disposed).toBe(1);
+    await expect(access(dir)).rejects.toThrow();
+    const view = await readStudioMediaJob(w.db, ADDRESS, queued.actionId);
+    const operation = await w.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, view.operationId!));
+    expect(JSON.stringify(await w.db.get<Action>(hostedActionPath(ACCOUNT, queued.actionId)))).not.toContain(path);
+    expect(JSON.stringify(operation)).not.toContain(path);
+    expect((await w.budget.getAccountBudget())?.reservedMicros).toBe(100);
+    if (branch === "success") {
+     expect(view.outcome?.outcome).toBe("result");
+     expect(operation?.state).toBe("result_ready");
+    } else if (branch === "fetch") {
+     expect(view.outcome).toMatchObject({ outcome: "held", reason: "route_unavailable" });
+     expect(operation?.state).toBe("unknown");
+    } else {
+     expect(view.state).toBe("queued");
+     expect(operation?.state).toBe(branch === "ack" || branch === "receipt" ? "dispatching" : "acknowledged");
+    }
+    if (branch === "size") expect(puts).toBe(0);
+   } finally { await rm(dir, { recursive: true, force: true }); }
+  });
+ }
+
+ test("a 2 MiB spooled media result persists with a 1 MiB cache and leaves no cache entry", async () => {
+  const w = await world("poc-study", ["fal"]);
+  const root = await mkdtemp(join(tmpdir(), "studio-capped-spool-"));
+  const spool = join(root, "spool");
+  const path = join(spool, "result");
+  const cache = join(root, "cache");
+  const bytes = new Uint8Array(2 * 1024 * 1024).fill(0x5a);
+  const driver = new MemoryGcsStorageDriver();
+  const store = new GcsArtifactStore({ bucket: "test-bucket", storageDriver: driver, localCacheDir: cache, prefix: "store-v2", immutableWrites: true, cache: { maxBytes: 1024 * 1024, requireScope: true } });
+  try {
+   await mkdir(spool);
+   await writeFile(path, bytes, { flag: "wx", mode: 0o600 });
+   const transport: StudioMediaTransport = { ...w.runtime.transport, async send() { return { providerJobId: "job-1", result: { file: { path, bytes: bytes.length, async dispose() { await rm(spool, { recursive: true, force: true }); } }, mediaType: "image/png" } }; } };
+   const runtime: StudioMediaRuntime = { ...w.runtime, artifacts: store, transport, withClaimScope: (_lease, fn) => withArtifactScope({ untilMs: 0 }, fn) };
+   const queued = await enqueueStudioMediaJob(w.db, ADDRESS, await inputFor(w, "poc-study"));
+   expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, runtime)).kind).toBe("finished");
+   const outcome = (await readStudioMediaJob(w.db, ADDRESS, queued.actionId)).outcome;
+   if (outcome?.outcome !== "result") throw new Error("missing result");
+   const hex = outcome.digest.slice(7);
+   const remote = await driver.download("test-bucket", `store-v2/sha256/${hex.slice(0, 2)}/${hex}`);
+   expect(remote?.bytes.byteLength).toBe(bytes.byteLength);
+   expect(`sha256:${createHash("sha256").update(remote!.bytes).digest("hex")}`).toBe(outcome.digest);
+   await expect(access(spool)).rejects.toThrow();
+   await expect(access(cache)).rejects.toThrow();
+  } finally { await store.dispose(); await rm(root, { recursive: true, force: true }); }
+ });
+
  test("a conflicting output created after enqueue is refused before spending", async () => {
   const w = await world("poc-study", ["fal"]);
   const input = await inputFor(w, "poc-study");
@@ -794,6 +1090,20 @@ describe("studio media jobs", () => {
   expect([request.video.durationSeconds, request.audio.durationSeconds]).toEqual([8, 8]);
  });
 
+ test("nonpositive and nonfinite measurements cannot reserve or submit timed input", async () => {
+  for (const duration of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+   const w = await world("lip-sync", ["kie"]);
+   const queued = await enqueueStudioMediaJob(w.db, ADDRESS, await inputFor(w, "lip-sync"));
+   w.setDuration(duration);
+   expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, w.runtime)).kind).toBe("held");
+   expect((await readStudioMediaJob(w.db, ADDRESS, queued.actionId)).outcome).toMatchObject({ outcome: "held", reason: "prohibition" });
+   expect(w.quoted).toEqual([]);
+   expect(w.sent).toEqual([]);
+   expect(await readOperationLedger(w.db, ACCOUNT, ADDRESS.productionId)).toEqual([]);
+   expect((await w.budget.getAccountBudget())?.reservedMicros).toBe(0);
+  }
+ });
+
  test("an uncertain submission remains reserved and is never sent again", async () => {
   const w = await world("poc-study", ["fal"]);
   w.setSend("lost");
@@ -808,17 +1118,79 @@ describe("studio media jobs", () => {
   expect(await clearStudioOpenWork(w.db, ADDRESS)).toBe(false);
  });
 
+ test("a synchronous result download refusal stays reserved and is not resubmitted", async () => {
+  const w = await world("poc-study", ["fal"]);
+  let sends = 0;
+  const bindings: StudioMediaFetchBinding[] = [];
+  const transport: StudioMediaTransport = {
+   ...w.runtime.transport, async send(_prepared, context) {
+    sends++;
+    if (context === undefined) throw new Error("missing send context");
+    try { await context.downloadMedia("fal.flux", "https://files.test.invalid/still.png"); }
+    catch { return { providerJobId: null, failed: "wrapped download refusal" }; }
+    throw new Error("the download should have been refused");
+   }
+  };
+  const runtime: StudioMediaRuntime = {
+   ...w.runtime, transport, downloadMedia: async (_endpoint, _url, binding) => {
+    bindings.push(binding);
+    throw new StudioMediaFetchRefused("This result host is unavailable.");
+   }
+  };
+  const queued = await enqueueStudioMediaJob(w.db, ADDRESS, await inputFor(w, "poc-study"));
+  expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, runtime)).kind).toBe("held");
+  const view = await readStudioMediaJob(w.db, ADDRESS, queued.actionId);
+  expect(view.outcome).toMatchObject({ outcome: "held", reason: "route_unavailable" });
+  expect(bindings).toEqual([{ operationId: view.operationId!, operationClass: "poc-study", provider: "fal", model: "fal-ai/flux/dev", leaseExpiresAtMs: NOW + 1000 }]);
+  const operation = await w.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, view.operationId!));
+  expect(operation?.state).toBe("unknown");
+  expect(operation?.resultDigest).toBeNull();
+  expect((await w.budget.getAccountBudget())?.reservedMicros).toBe(100);
+  expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, runtime)).kind).toBe("nothing");
+  expect(sends).toBe(1);
+ });
+
+ test("a stale synchronous fetch refusal cannot replace the newer claim's unknown hold", async () => {
+  const w = await world("poc-study", ["fal"]);
+  const entered = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const transport: StudioMediaTransport = {
+   ...w.runtime.transport, async send(_prepared, context) {
+    if (context === undefined) throw new Error("missing send context");
+    entered.resolve();
+    await resume.promise;
+    try { await context.downloadMedia("fal.flux", "https://files.test.invalid/still.png"); }
+    catch { return { providerJobId: null, failed: "wrapped download refusal" }; }
+    throw new Error("the download should have been refused");
+   }
+  };
+  const runtime: StudioMediaRuntime = { ...w.runtime, transport, downloadMedia: async () => { throw new StudioMediaFetchRefused("This result host is unavailable."); } };
+  const queued = await enqueueStudioMediaJob(w.db, ADDRESS, await inputFor(w, "poc-study"));
+  const stale = advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, runtime);
+  await entered.promise;
+  w.setNow(NOW + 1001);
+  expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, w.runtime)).kind).toBe("held");
+  resume.resolve();
+  await expect(stale).rejects.toThrow();
+  const view = await readStudioMediaJob(w.db, ADDRESS, queued.actionId);
+  expect(view.outcome).toMatchObject({ outcome: "held", reason: "submission_unknown" });
+  expect((await w.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, view.operationId!)))?.state).toBe("unknown");
+  expect((await w.budget.getAccountBudget())?.reservedMicros).toBe(100);
+ });
+
  test("a late provider acknowledgement cannot move an unknown hold after the claim expires", async () => {
   const w = await world("poc-study", ["fal"]);
   const accepted = Promise.withResolvers<void>();
   const reply = Promise.withResolvers<void>();
   let sends = 0;
-  const transport: StudioMediaTransport = { ...w.runtime.transport, async send() {
-   sends++;
-   accepted.resolve();
-   await reply.promise;
-   return { providerJobId: "late-job", pending: true };
-  } };
+  const transport: StudioMediaTransport = {
+   ...w.runtime.transport, async send() {
+    sends++;
+    accepted.resolve();
+    await reply.promise;
+    return { providerJobId: "late-job", pending: true };
+   }
+  };
   const runtime: StudioMediaRuntime = { ...w.runtime, transport };
   const queued = await enqueueStudioMediaJob(w.db, ADDRESS, await inputFor(w, "poc-study"));
   const stale = advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, runtime);
@@ -834,6 +1206,86 @@ describe("studio media jobs", () => {
   expect(operation?.providerJobId).toBeNull();
   expect((await w.budget.getAccountBudget())?.reservedMicros).toBe(100);
   expect(sends).toBe(1);
+ });
+
+ for (const customStore of [false, true]) {
+  test(`a lost claim publishes no media grant or revision with ${customStore ? "the injected" : "the default"} result store`, async () => {
+   const w = await world("poc-study", ["fal"]);
+   const input = await inputFor(w, "poc-study");
+   const entered = Promise.withResolvers<void>();
+   const resume = Promise.withResolvers<void>();
+   const resultBytes = new TextEncoder().encode("result:poc-study:fal-ai/flux/dev");
+   const digest = `sha256:${createHash("sha256").update(resultBytes).digest("hex")}`;
+   const raw: ArtifactStore = {
+    async put(bytes, mediaType) {
+     entered.resolve();
+     await resume.promise;
+     return w.store.put(bytes, mediaType);
+    },
+    get: (value) => w.store.get(value),
+    verify: (value) => w.store.verify(value),
+   };
+   let selectedStore = false;
+   const resultStore: NonNullable<StudioMediaRuntime["resultStore"]> = (owner, guard) => {
+    selectedStore = true;
+    return createOwnedArtifactStore({ accountId: owner.accountId, source: { productionId: owner.productionId, unitId: owner.unitId, operation: owner.operation }, state: w.db, store: raw, guard });
+   };
+   const runtime: StudioMediaRuntime = { ...w.runtime, artifacts: raw, ...(customStore ? { resultStore } : {}) };
+   const queued = await enqueueStudioMediaJob(w.db, ADDRESS, input);
+   const stale = advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, runtime);
+   await entered.promise;
+   w.setNow(NOW + 1001);
+   expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, w.runtime)).kind).toBe("held");
+   resume.resolve();
+   await expect(stale).rejects.toThrow();
+   const view = await readStudioMediaJob(w.db, ADDRESS, queued.actionId);
+   const operation = await w.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, view.operationId!));
+   expect(selectedStore).toBe(customStore);
+   expect(await w.db.get(hostedArtifactPath(ACCOUNT, digest))).toBeNull();
+   expect(await w.db.get(hostedArtifactProductionGrantPath(ACCOUNT, digest, ADDRESS.productionId))).toBeNull();
+   expect(await readStudioArtifact(w.db, { ...ADDRESS, artifactId: input.result.artifactId })).toBeNull();
+   expect(operation?.state).toBe("unknown");
+   expect(operation?.resultDigest).toBeNull();
+   expect((await w.budget.getAccountBudget())?.reservedMicros).toBe(100);
+   expect(w.sent).toHaveLength(1);
+  });
+ }
+
+ test("a lease expiring between artifact preflight and its revision transaction writes no revision or result", async () => {
+  const w = await world("poc-study", ["fal"]);
+  const input = await inputFor(w, "poc-study");
+  let arm = false;
+  let operationReads = 0;
+  const db: StateDatabase = {
+   get: (path) => w.db.get(path),
+   listActions: (key, id) => w.db.listActions(key, id),
+   transaction: (body) => w.db.transaction((tx) => body({
+    ...tx,
+    async get<T>(path: string) {
+     const value = await tx.get<T>(path);
+     if (arm && path.startsWith(`hostedAccounts/${hostedAccountKey(ACCOUNT)}/operations/`) && ++operationReads === 2) w.setNow(NOW + 1001);
+     return value;
+    },
+   })),
+  };
+  const runtime: StudioMediaRuntime = {
+   ...w.runtime,
+   resultStore: (owner, guard) => {
+    const owned = createOwnedArtifactStore({ accountId: owner.accountId, source: { productionId: owner.productionId, unitId: owner.unitId, operation: owner.operation }, state: db, store: w.store, guard });
+    return {
+     ...owned,
+     async put(bytes, mediaType) { const result = await owned.put(bytes, mediaType); arm = true; return result; },
+    };
+   },
+  };
+  const queued = await enqueueStudioMediaJob(db, ADDRESS, input);
+  await expect(advanceStudioMediaJob(db, ADDRESS, queued.actionId, runtime)).rejects.toThrow(/lease/);
+  const ledger = await readOperationLedger(w.db, ACCOUNT, ADDRESS.productionId);
+  const operation = await w.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, ledger[0]!.operationId));
+  expect(operationReads).toBe(2);
+  expect(await readStudioArtifact(w.db, { ...ADDRESS, artifactId: input.result.artifactId })).toBeNull();
+  expect(operation?.resultDigest).toBeNull();
+  expect((await w.budget.getAccountBudget())?.reservedMicros).toBe(100);
  });
 
  test("a stored synchronous result survives a lost operation update without another submit", async () => {
@@ -867,11 +1319,13 @@ describe("studio media jobs", () => {
   const w = await world("temp-score", ["kie"]);
   w.setSend("pending");
   let reads = 0;
-  const transport: StudioMediaTransport = { ...w.runtime.transport, async poll(context) {
-   const url = `https://api.kie.ai/api/v1/jobs/recordInfo?taskId=${context.providerJobId}`;
-   await paidFetch("kie.music", url, { method: "GET" }, async () => { reads++; return new Response("{}"); });
-   return { state: "result", bytes: new TextEncoder().encode("completed score"), mediaType: "audio/wav", evidence: null };
-  } };
+  const transport: StudioMediaTransport = {
+   ...w.runtime.transport, async poll(context) {
+    const url = `https://api.kie.ai/api/v1/jobs/recordInfo?taskId=${context.providerJobId}`;
+    await paidFetch("kie.music", url, { method: "GET" }, async () => { reads++; return new Response("{}"); });
+    return { state: "result", bytes: new TextEncoder().encode("completed score"), mediaType: "audio/wav", evidence: null };
+   }
+  };
   const runtime: StudioMediaRuntime = { ...w.runtime, transport };
   const queued = await enqueueStudioMediaJob(w.db, ADDRESS, await inputFor(w, "temp-score"));
   expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, runtime)).kind).toBe("sent");
@@ -882,6 +1336,71 @@ describe("studio media jobs", () => {
   expect(await readOperationLedger(w.db, ACCOUNT, ADDRESS.productionId)).toHaveLength(1);
  });
 
+ test("a poll response arriving after lease expiry cannot record evidence", async () => {
+  const w = await world("temp-score", ["kie"]);
+  w.setSend("pending");
+  const entered = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const responseBytes = new TextEncoder().encode('{"result":"late"}');
+  const responseDigest = `sha256:${createHash("sha256").update(responseBytes).digest("hex")}`;
+  const transport: StudioMediaTransport = {
+   ...w.runtime.transport, async poll(context) {
+    await paidFetch("kie.music", `https://api.kie.ai/api/v1/jobs/recordInfo?taskId=${context.providerJobId}`, { method: "GET" }, async () => new Response("{}"));
+    entered.resolve();
+    await resume.promise;
+    return { state: "result", bytes: new TextEncoder().encode("late result"), mediaType: "audio/wav", evidence: { httpStatus: 200, responseBytes } };
+   }
+  };
+  const runtime: StudioMediaRuntime = { ...w.runtime, transport };
+  const queued = await enqueueStudioMediaJob(w.db, ADDRESS, await inputFor(w, "temp-score"));
+  expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, runtime)).kind).toBe("sent");
+  const stale = advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, runtime);
+  await entered.promise;
+  w.setNow(NOW + 1001);
+  resume.resolve();
+  await expect(stale).rejects.toThrow(/lease/);
+  const view = await readStudioMediaJob(w.db, ADDRESS, queued.actionId);
+  expect((await w.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, view.operationId!)))?.state).toBe("acknowledged");
+  expect(await w.store.get(responseDigest as never)).toBeNull();
+  expect((await w.budget.getAccountBudget())?.reservedMicros).toBe(100);
+ });
+
+ for (const wrongEndpoint of [false, true]) {
+  test(`a ${wrongEndpoint ? "mismatched endpoint" : "broker refusal"} holds an acknowledged job even when its transport wraps the error`, async () => {
+   const w = await world("temp-score", ["kie"]);
+   w.setSend("pending");
+   let reads = 0;
+   const bindings: StudioMediaFetchBinding[] = [];
+   const transport: StudioMediaTransport = {
+    ...w.runtime.transport, async poll(context) {
+     await paidFetch("kie.music", `https://api.kie.ai/api/v1/jobs/recordInfo?taskId=${context.providerJobId}`, { method: "GET" }, async () => { reads++; return new Response("{}"); });
+     try {
+      await context.downloadMedia(wrongEndpoint ? "atlas.audio" : "kie.music", "https://files.test.invalid/result");
+     } catch {
+      return { state: "failed", reason: "transport wrapped the download error", evidence: null };
+     }
+     throw new Error("the download should have been refused");
+    }
+   };
+   const runtime: StudioMediaRuntime = {
+    ...w.runtime, transport,
+    downloadMedia: async (_endpoint, _url, binding) => { bindings.push(binding); throw new StudioMediaFetchRefused("This result host is unavailable."); },
+   };
+   const queued = await enqueueStudioMediaJob(w.db, ADDRESS, await inputFor(w, "temp-score"));
+   expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, runtime)).kind).toBe("sent");
+   expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, runtime)).kind).toBe("held");
+   const view = await readStudioMediaJob(w.db, ADDRESS, queued.actionId);
+   expect(view.outcome).toMatchObject({ outcome: "held", reason: "route_unavailable" });
+   expect(await w.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, view.operationId!))).toMatchObject({ state: "acknowledged", resultDigest: null });
+   expect((await w.budget.getAccountBudget())?.reservedMicros).toBe(100);
+   expect(w.sent).toHaveLength(1);
+   if (wrongEndpoint) expect(bindings).toEqual([]);
+   else expect(bindings).toEqual([{ operationId: view.operationId!, operationClass: "temp-score", provider: "kie", model: "suno/v6", leaseExpiresAtMs: NOW + 1000 }]);
+   expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, runtime)).kind).toBe("nothing");
+   expect(reads).toBe(1);
+  });
+ }
+
  test("a completed fal status persists its result phase across fresh runtimes and claims", async () => {
   const w = await world("still-edit", ["fal"], { models: { fal: "fal-ai/flux-pro/kontext" } });
   const id = "764cabcf-b745-4b3e-ae38-1200304cf45b";
@@ -889,7 +1408,8 @@ describe("studio media jobs", () => {
   const reads: string[] = [];
   const phases: (Json | null)[] = [];
   let sends = 0;
-  const makeTransport = (): StudioMediaTransport => ({ ...w.runtime.transport,
+  const makeTransport = (): StudioMediaTransport => ({
+   ...w.runtime.transport,
    async send() { sends++; return { providerJobId: id, pending: true }; },
    async poll(context) {
     const phase = context.phase ?? null;
@@ -921,9 +1441,10 @@ describe("studio media jobs", () => {
    if (lost) fake.inject("queue.submit", { kind: "network_after_accept" });
    const fetcher = mountStudioWireFakes({ fal: fake });
    const makeTransport = () => createStudioTransport({ still: w.runtime.transport, video: w.runtime.transport, falQueue: createStudioFalQueueTransport({ fetch: fetcher }) });
-   const runtime: StudioMediaRuntime = { ...w.runtime, transport: makeTransport(),
+   const runtime: StudioMediaRuntime = {
+    ...w.runtime, transport: makeTransport(),
     credentials: { forOperation: async () => key, forRead: async () => key },
-    providerInput: { sign: async () => ({ url: "https://storage.googleapis.com/signed", expiresAtMs: NOW + 100_000 }), minValidityMs: 10, maxValidityMs: 100_000, allowedHosts: ["storage.googleapis.com"] },
+    providerInput: () => ({ sign: async () => ({ url: "https://storage.googleapis.com/signed", expiresAtMs: NOW + 100_000 }), minValidityMs: 10, maxValidityMs: 100_000, allowedHosts: ["storage.googleapis.com"] }),
     downloadMedia: async (_endpoint, url) => {
      const response = await fetcher(url);
      return { bytes: new Uint8Array(await response.arrayBuffer()), mediaType: response.headers.get("content-type") ?? "image/png" };
@@ -951,13 +1472,15 @@ describe("studio media jobs", () => {
   const w = await world("temp-score", ["kie"]);
   w.setSend("pending");
   let reads = 0;
-  const transport: StudioMediaTransport = { ...w.runtime.transport, async poll(context) {
-   const url = `https://api.kie.ai/api/v1/jobs/recordInfo?taskId=${context.providerJobId}`;
-   const fake = async () => { reads++; return new Response("{}"); };
-   await paidFetch("kie.music", url, { method: "GET" }, fake);
-   await paidFetch("kie.music", url, { method: "GET" }, fake);
-   return { state: "result", bytes: new TextEncoder().encode("unreachable"), mediaType: "audio/wav", evidence: null };
-  } };
+  const transport: StudioMediaTransport = {
+   ...w.runtime.transport, async poll(context) {
+    const url = `https://api.kie.ai/api/v1/jobs/recordInfo?taskId=${context.providerJobId}`;
+    const fake = async () => { reads++; return new Response("{}"); };
+    await paidFetch("kie.music", url, { method: "GET" }, fake);
+    await paidFetch("kie.music", url, { method: "GET" }, fake);
+    return { state: "result", bytes: new TextEncoder().encode("unreachable"), mediaType: "audio/wav", evidence: null };
+   }
+  };
   const runtime: StudioMediaRuntime = { ...w.runtime, transport };
   const queued = await enqueueStudioMediaJob(w.db, ADDRESS, await inputFor(w, "temp-score"));
   expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, runtime)).kind).toBe("sent");
@@ -973,16 +1496,20 @@ describe("studio media jobs", () => {
   const started = Promise.withResolvers<void>();
   const unblock = Promise.withResolvers<void>();
   const read = async (job: string) => paidFetch("kie.music", `https://api.kie.ai/api/v1/jobs/recordInfo?taskId=${job}`, { method: "GET" }, async () => new Response("{}"));
-  const slow: StudioMediaTransport = { ...w.runtime.transport, async poll(context) {
-   await read(context.providerJobId);
-   started.resolve();
-   await unblock.promise;
-   return { state: "pending", nextPhase: "stale-phase" };
-  } };
-  const fast: StudioMediaTransport = { ...w.runtime.transport, async poll(context) {
-   await read(context.providerJobId);
-   return { state: "pending", nextPhase: "fal-result" };
-  } };
+  const slow: StudioMediaTransport = {
+   ...w.runtime.transport, async poll(context) {
+    await read(context.providerJobId);
+    started.resolve();
+    await unblock.promise;
+    return { state: "pending", nextPhase: "stale-phase" };
+   }
+  };
+  const fast: StudioMediaTransport = {
+   ...w.runtime.transport, async poll(context) {
+    await read(context.providerJobId);
+    return { state: "pending", nextPhase: "fal-result" };
+   }
+  };
   const queued = await enqueueStudioMediaJob(w.db, ADDRESS, await inputFor(w, "temp-score"));
   await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, { ...w.runtime, transport: slow });
   const stale = advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, { ...w.runtime, transport: slow });
@@ -1067,18 +1594,20 @@ describe("studio media jobs", () => {
  test("a media job admits and dispatches a provider quote through the authorized quote boundary", async () => {
   const w = await world("poc-study", ["atlasCloud"]);
   let reads = 0;
-  const quotes: StudioQuoteSource = { async quote(input) {
-   const read = STUDIO_QUOTE_READS["atlasCloud"]!;
-   await input.authorize({ ...read, bodyDigest: "quote-read" });
-   reads++;
-   const ref = await recordStudioQuoteEvidence(w.db, {
-    format: STUDIO_QUOTE_EVIDENCE_FORMAT, accountId: ACCOUNT, productionId: input.productionId, actionId: input.actionId,
-    provider: input.candidate.provider, model: input.candidate.model, endpointId: input.prepared.transport.endpointId,
-    requestDigest: operationInputDigest(input.request as unknown as Json), transportDigest: operationTransportDigest(input.prepared.transport),
-    input: { model: input.candidate.model }, responseDigest: studioDigest({ quote: 100 }), estimated: false, priceMicros: 100, maximumMicros: 100, observedAtMs: NOW,
-   });
-   return { ...input.candidate, accountId: ACCOUNT, ref, maximumMicroUsd: 100, source: "provider_quote", current: true };
-  } };
+  const quotes: StudioQuoteSource = {
+   async quote(input) {
+    const read = STUDIO_QUOTE_READS["atlasCloud"]!;
+    await input.authorize({ ...read, bodyDigest: "quote-read" });
+    reads++;
+    const ref = await recordStudioQuoteEvidence(w.db, {
+     format: STUDIO_QUOTE_EVIDENCE_FORMAT, accountId: ACCOUNT, productionId: input.productionId, actionId: input.actionId,
+     provider: input.candidate.provider, model: input.candidate.model, endpointId: input.prepared.transport.endpointId,
+     requestDigest: operationInputDigest(input.request as unknown as Json), transportDigest: operationTransportDigest(input.prepared.transport),
+     input: { model: input.candidate.model }, responseDigest: studioDigest({ quote: 100 }), estimated: false, priceMicros: 100, maximumMicros: 100, observedAtMs: NOW,
+    });
+    return { ...input.candidate, accountId: ACCOUNT, ref, maximumMicroUsd: 100, source: "provider_quote", current: true };
+   }
+  };
   const runtime: StudioMediaRuntime = { ...w.runtime, quotes, pricing: { trustedTariffKeys: {}, quoteMaxAgeMs: 10_000 } };
   const queued = await enqueueStudioMediaJob(w.db, ADDRESS, await inputFor(w, "poc-study"));
   await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, runtime);
@@ -1115,10 +1644,94 @@ describe("studio media jobs", () => {
   const sign = async () => { signatures++; return { url: "https://storage.googleapis.com/signed", expiresAtMs: NOW + 100_000 }; };
   const options = { clock: () => NOW, maxClockSkewMs: 0, minValidityMs: 10, maxValidityMs: 100_000, allowedHosts: ["storage.googleapis.com"] };
   const claim = { lease, expectedRevision: production.revision };
-  const first = await publishStudioProviderInput(w.db, ADDRESS, claim, input.draft.base, w.store, sign, options);
-  expect(await publishStudioProviderInput(w.db, ADDRESS, claim, input.draft.base, w.store, sign, options)).toEqual(first);
-  await expect(publishStudioProviderInput(w.db, ADDRESS, claim, { ...input.draft.base, digest: `sha256:${"f".repeat(64)}` }, w.store, sign, options)).rejects.toThrow(/not named/);
+  const first = await publishStudioProviderInput(w.db, ADDRESS, claim, input.draft.base, sign, options);
+  expect(await publishStudioProviderInput(w.db, ADDRESS, claim, input.draft.base, sign, options)).toEqual(first);
+  await expect(publishStudioProviderInput(w.db, ADDRESS, claim, { ...input.draft.base, digest: `sha256:${"f".repeat(64)}` }, sign, options)).rejects.toThrow(/not named/);
   expect(signatures).toBe(1);
+ });
+
+ test("a 2 MiB input passes only owned metadata to a verifying signer without materializing the store", async () => {
+  const w = await world("still-edit", ["fal"]);
+  const job = await inputFor(w, "still-edit");
+  if (job.draft.kind !== "image_edit") throw new Error("expected image edit");
+  const bytes = new Uint8Array(2 * 1024 * 1024).fill(0x5a);
+  const owned = createOwnedArtifactStore({ accountId: ACCOUNT, source: { productionId: ADDRESS.productionId, unitId: "large-input", operation: "fixture" }, state: w.db, store: w.store });
+  const stored = await owned.put(bytes, "image/png");
+  await writeStudioArtifact(w.db, { ...ADDRESS, artifactId: job.draft.base.artifactId, type: "shot-still", baseRevision: 1, content: null, digest: stored.digest, author: { kind: "system", component: "test" }, origin: "transform", summary: "Large input", inputs: [], inputDigest: studioDigest({ large: true }) }, { clock: () => NOW });
+  const input = { ...job.draft.base, revision: 2, digest: stored.digest };
+  const queued = await enqueueStudioMediaJob(w.db, ADDRESS, { ...job, draft: { ...job.draft, base: input } });
+  const production = await w.db.get<Production>(hostedProductionPath(ACCOUNT, ADDRESS.productionId));
+  if (production === null) throw new Error("production missing");
+  const lease = await new ProductionRepository(w.db, ACCOUNT, { clock: () => NOW, maxClockSkewMs: 0 }).claim(ADDRESS.productionId, queued.actionId, production.revision, "worker", "large", 1000);
+  if (lease === null) throw new Error("claim missing");
+  const get = spyOn(w.store, "get");
+  const verify = spyOn(w.store, "verify");
+  const sign = async (metadata: { readonly digest: string; readonly bytes: number; readonly mediaType: string }) => {
+   expect(metadata).toEqual({ digest: stored.digest, bytes: bytes.byteLength, mediaType: "image/png" });
+   expect(`sha256:${createHash("sha256").update(bytes).digest("hex")}`).toBe(metadata.digest);
+   return { url: "https://storage.googleapis.com/large", expiresAtMs: NOW + 100_000 };
+  };
+  try {
+   await publishStudioProviderInput(w.db, ADDRESS, { lease, expectedRevision: production.revision }, input, sign, { clock: () => NOW, maxClockSkewMs: 0, minValidityMs: 10, maxValidityMs: 100_000, allowedHosts: ["storage.googleapis.com"] });
+   expect(get).not.toHaveBeenCalled();
+   expect(verify).not.toHaveBeenCalled();
+  } finally { get.mockRestore(); verify.mockRestore(); }
+ });
+
+ test("a granted 2 MiB remote input signs with a 1 MiB cache and never calls get", async () => {
+  const w = await world("still-edit", ["fal"]);
+  const job = await inputFor(w, "still-edit");
+  if (job.draft.kind !== "image_edit") throw new Error("expected image edit");
+  const bytes = new Uint8Array(2 * 1024 * 1024).fill(0x33);
+  const owned = createOwnedArtifactStore({ accountId: ACCOUNT, source: { productionId: ADDRESS.productionId, unitId: "remote-input", operation: "fixture" }, state: w.db, store: w.store });
+  const stored = await owned.put(bytes, "image/png");
+  await writeStudioArtifact(w.db, { ...ADDRESS, artifactId: job.draft.base.artifactId, type: "shot-still", baseRevision: 1, content: null, digest: stored.digest, author: { kind: "system", component: "test" }, origin: "transform", summary: "Remote input", inputs: [], inputDigest: studioDigest({ remote: true }) }, { clock: () => NOW });
+  const input = { ...job.draft.base, revision: 2, digest: stored.digest };
+  const queued = await enqueueStudioMediaJob(w.db, ADDRESS, { ...job, draft: { ...job.draft, base: input } });
+  const production = await w.db.get<Production>(hostedProductionPath(ACCOUNT, ADDRESS.productionId));
+  if (production === null) throw new Error("production missing");
+  const lease = await new ProductionRepository(w.db, ACCOUNT, { clock: () => NOW, maxClockSkewMs: 0 }).claim(ADDRESS.productionId, queued.actionId, production.revision, "worker", "remote", 1000);
+  if (lease === null) throw new Error("claim missing");
+  const root = await mkdtemp(join(tmpdir(), "studio-capped-input-"));
+  const cache = join(root, "cache"), bucket = "test-bucket", hex = stored.digest.slice(7);
+  const objectPath = `store-v2/sha256/${hex.slice(0, 2)}/${hex}`;
+  const driver = new MemoryGcsStorageDriver();
+  await driver.upload(bucket, objectPath, bytes, { contentType: "image/png", metadata: { digest: stored.digest, mediaType: "image/png", bytes: String(bytes.length) } });
+  const capped = new GcsArtifactStore({ bucket, storageDriver: driver, localCacheDir: cache, prefix: "store-v2", immutableWrites: true, cache: { maxBytes: 1024 * 1024, requireScope: true } });
+  const get = spyOn(capped, "get");
+  let signed = 0;
+  const storage = {
+   bucket(name: string) {
+    return {
+     file(key: string, options?: { generation?: string }) {
+      return {
+       async getMetadata() {
+        const info = await driver.stat(name, key);
+        if (!info || (options?.generation !== undefined && options.generation !== String(info.generation))) throw new Error("object missing");
+        return [{ generation: String(info.generation), size: String(info.size), contentType: info.contentType, metadata: info.metadata }];
+       },
+       async *createReadStream() {
+        const info = await driver.stat(name, key);
+        if (!info || options?.generation !== String(info.generation)) throw new Error("generation mismatch");
+        for (let start = 0; start < info.size; start += 256 * 1024) {
+         const chunk = await driver.downloadRange(name, key, { start, end: Math.min(start + 256 * 1024, info.size) - 1 }, info.generation);
+         if (!chunk) throw new Error("object missing");
+         yield Buffer.from(chunk);
+        }
+       },
+       async getSignedUrl() { signed++; return ["https://storage.googleapis.com/remote"]; },
+      };
+     }
+    };
+   }
+  } as unknown as Storage;
+  try {
+   const sign: StudioArtifactSigner = (artifact) => signHostedProviderArtifact({ artifact, bucket, storage, clock: () => NOW, ttlMs: 100_000, assertLeaseActive: () => { } });
+   await publishStudioProviderInput(w.db, ADDRESS, { lease, expectedRevision: production.revision }, input, sign, { clock: () => NOW, maxClockSkewMs: 0, minValidityMs: 10, maxValidityMs: 100_000, allowedHosts: ["storage.googleapis.com"] });
+   expect(signed).toBe(1);
+   expect(get).not.toHaveBeenCalled();
+   await expect(access(cache)).rejects.toThrow();
+  } finally { get.mockRestore(); await capped.dispose(); await rm(root, { recursive: true, force: true }); }
  });
 
  test("media preparation publishes only the claimed action's input and expires with its lease", async () => {
@@ -1129,17 +1742,21 @@ describe("studio media jobs", () => {
   let publishLater: ((ref: StudioInputRef) => Promise<{ readonly url: string }>) | null = null;
   let signed = 0;
   const base = w.runtime.transport;
-  const transport: StudioMediaTransport = { ...base, async prepare(request, context) {
-   if (!("kind" in request) || request.kind !== "image_edit" || context === undefined) throw new Error("missing media publisher context");
-   publishLater = context.publishInput;
-   await expect(context.publishInput({ ...input, digest: `sha256:${"f".repeat(64)}` })).rejects.toThrow(/not named/);
-   expect((await context.publishInput(request.base)).url).toBe("https://storage.googleapis.com/signed");
-   return base.prepare(request);
-  } };
-  const runtime: StudioMediaRuntime = { ...w.runtime, transport, providerInput: {
-   sign: async () => { signed++; return { url: "https://storage.googleapis.com/signed", expiresAtMs: NOW + 100_000 }; },
-   minValidityMs: 10, maxValidityMs: 100_000, allowedHosts: ["storage.googleapis.com"],
-  } };
+  const transport: StudioMediaTransport = {
+   ...base, async prepare(request, context) {
+    if (!("kind" in request) || request.kind !== "image_edit" || context === undefined) throw new Error("missing media publisher context");
+    publishLater = context.publishInput;
+    await expect(context.publishInput({ ...input, digest: `sha256:${"f".repeat(64)}` })).rejects.toThrow(/not named/);
+    expect((await context.publishInput(request.base)).url).toBe("https://storage.googleapis.com/signed");
+    return base.prepare(request);
+   }
+  };
+  const runtime: StudioMediaRuntime = {
+   ...w.runtime, transport, providerInput: () => ({
+    sign: async () => { signed++; return { url: "https://storage.googleapis.com/signed", expiresAtMs: NOW + 100_000 }; },
+    minValidityMs: 10, maxValidityMs: 100_000, allowedHosts: ["storage.googleapis.com"],
+   })
+  };
   const queued = await enqueueStudioMediaJob(w.db, ADDRESS, job);
   await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, runtime);
   expect((await readStudioMediaJob(w.db, ADDRESS, queued.actionId)).outcome?.outcome).toBe("result");
@@ -1154,7 +1771,7 @@ describe("studio media jobs", () => {
    const entered = Promise.withResolvers<void>();
    const resume = Promise.withResolvers<void>();
    const sign = async () => { entered.resolve(); await resume.promise; return { url: "https://storage.googleapis.com/signed", expiresAtMs: NOW + 100_000 }; };
-   const publishing = publishStudioProviderInput(w.db, ADDRESS, claim, input, w.store, sign, options);
+   const publishing = publishStudioProviderInput(w.db, ADDRESS, claim, input, sign, options);
    await entered.promise;
    if (change === "revision") await replacePublisherInput(w, input);
    else if (change === "grant") await w.db.transaction(async (tx) => tx.delete(hostedArtifactProductionGrantPath(ACCOUNT, input.digest, ADDRESS.productionId)));
@@ -1166,12 +1783,12 @@ describe("studio media jobs", () => {
   });
  }
 
- for (const change of ["revision", "grant", "ownership"] as const) {
+ for (const change of ["revision", "grant", "ownership", "lease"] as const) {
   test(`cached input rechecks ${change} in the binding transaction`, async () => {
    const { w, input, claim, options } = await publisherWorld();
    let signed = 0;
    const sign = async () => { signed++; return { url: "https://storage.googleapis.com/signed", expiresAtMs: NOW + 100_000 }; };
-   await publishStudioProviderInput(w.db, ADDRESS, claim, input, w.store, sign, options);
+   await publishStudioProviderInput(w.db, ADDRESS, claim, input, sign, options);
    const entered = Promise.withResolvers<void>();
    const resume = Promise.withResolvers<void>();
    let delay = true;
@@ -1183,11 +1800,12 @@ describe("studio media jobs", () => {
      return w.db.transaction(body);
     },
    };
-   const cached = publishStudioProviderInput(interleaved, ADDRESS, claim, input, w.store, sign, options);
+   const cached = publishStudioProviderInput(interleaved, ADDRESS, claim, input, sign, options);
    await entered.promise;
    if (change === "revision") await replacePublisherInput(w, input);
    else if (change === "grant") await w.db.transaction(async (tx) => tx.delete(hostedArtifactProductionGrantPath(ACCOUNT, input.digest, ADDRESS.productionId)));
-   else await w.db.transaction(async (tx) => tx.delete(hostedArtifactPath(ACCOUNT, input.digest)));
+   else if (change === "ownership") await w.db.transaction(async (tx) => tx.delete(hostedArtifactPath(ACCOUNT, input.digest)));
+   else w.setNow(NOW + 1001);
    resume.resolve();
    await expect(cached).rejects.toThrow();
    expect(signed).toBe(1);
@@ -1197,17 +1815,70 @@ describe("studio media jobs", () => {
  test("input signatures cannot exceed the required maximum and an overlong cached URL is not reused", async () => {
   const { w, input, claim, options, headPath } = await publisherWorld();
   const tooLong = async () => ({ url: "https://storage.googleapis.com/too-long", expiresAtMs: NOW + 100_001 });
-  await expect(publishStudioProviderInput(w.db, ADDRESS, claim, input, w.store, tooLong, options)).rejects.toThrow(/maximum validity/);
+  await expect(publishStudioProviderInput(w.db, ADDRESS, claim, input, tooLong, options)).rejects.toThrow(/maximum validity/);
   expect(await w.db.get(headPath)).toBeNull();
   let calls = 0;
   const sign = async () => {
    calls++;
    return { url: `https://storage.googleapis.com/signed-${calls}`, expiresAtMs: NOW + (calls === 1 ? 100_000 : 20_000) };
   };
-  const first = await publishStudioProviderInput(w.db, ADDRESS, claim, input, w.store, sign, options);
-  const second = await publishStudioProviderInput(w.db, ADDRESS, claim, input, w.store, sign, { ...options, maxValidityMs: 50_000 });
+  const first = await publishStudioProviderInput(w.db, ADDRESS, claim, input, sign, options);
+  const second = await publishStudioProviderInput(w.db, ADDRESS, claim, input, sign, { ...options, maxValidityMs: 50_000 });
   expect(first.url).not.toBe(second.url);
   expect(second.expiresAtMs).toBe(NOW + 20_000);
   expect(calls).toBe(2);
+ });
+
+ test("each exact candidate retains its own cached signature while legacy bindings remain readable", async () => {
+  const { w, input, claim, options } = await publisherWorld();
+  let calls = 0;
+  const sign = async () => ({ url: `https://storage.googleapis.com/route-${++calls}`, expiresAtMs: NOW + 100_000 });
+  const a = { endpointId: "fal.queue", operationClass: "still-edit", provider: "fal", model: "model-a" };
+  const variants = [
+   a,
+   { ...a, model: "model-b" },
+   { ...a, provider: "atlasCloud" },
+   { ...a, endpointId: "atlas.image" },
+   { ...a, operationClass: "model-3d" },
+  ];
+  const legacy = await publishStudioProviderInput(w.db, ADDRESS, claim, input, sign, options);
+  const bound = [];
+  for (const route of variants) bound.push(await publishStudioProviderInput(w.db, ADDRESS, claim, input, sign, { ...options, routeDigest: studioDigest(route) }));
+  const resumed = await publishStudioProviderInput(w.db, ADDRESS, claim, input, sign, { ...options, routeDigest: studioDigest(a) });
+  expect(resumed).toEqual(bound[0]!);
+  expect(new Set(bound.map((binding) => binding.url)).size).toBe(variants.length);
+  expect(await publishStudioProviderInput(w.db, ADDRESS, claim, input, sign, options)).toEqual(legacy);
+  expect(calls).toBe(variants.length + 1);
+ });
+
+ test("a resumed admission can revalidate an older unscoped signature without changing its URL", async () => {
+  const { w, input, claim, options } = await publisherWorld();
+  let calls = 0;
+  const sign = async () => ({ url: `https://storage.googleapis.com/old-${++calls}`, expiresAtMs: NOW + 100_000 });
+  const legacy = await publishStudioProviderInput(w.db, ADDRESS, claim, input, sign, options);
+  const routeDigest = studioDigest({ endpointId: "fal.queue", operationClass: "still-edit", provider: "fal", model: "fal-ai/flux-pro/kontext" });
+  const resumed = await publishStudioProviderInput(w.db, ADDRESS, claim, input, sign, { ...options, routeDigest, reuseLegacyBinding: true });
+  expect(resumed.url).toBe(legacy.url);
+  expect(resumed.routeDigest).toBe(routeDigest);
+  expect(calls).toBe(1);
+  await w.db.transaction(async (tx) => tx.delete(hostedArtifactProductionGrantPath(ACCOUNT, input.digest, ADDRESS.productionId)));
+  await expect(publishStudioProviderInput(w.db, ADDRESS, claim, input, sign, { ...options, routeDigest, reuseLegacyBinding: true })).rejects.toThrow();
+  expect(calls).toBe(1);
+ });
+
+ test("a 24-hour input policy refuses a short URL and a shorter policy cannot reuse the long binding", async () => {
+  const { w, input, claim, options, headPath } = await publisherWorld();
+  const day = 24 * 60 * 60 * 1000;
+  const longPolicy = { ...options, minValidityMs: day + 5 * 60_000, maxValidityMs: day + 16 * 60_000 };
+  const shortSignature = async () => ({ url: "https://storage.googleapis.com/short", expiresAtMs: NOW + 15 * 60_000 });
+  await expect(publishStudioProviderInput(w.db, ADDRESS, claim, input, shortSignature, longPolicy)).rejects.toThrow(/expired or not authorized/);
+  expect(await w.db.get(headPath)).toBeNull();
+  const longSignature = async () => ({ url: "https://storage.googleapis.com/long", expiresAtMs: NOW + day + 15 * 60_000 });
+  const long = await publishStudioProviderInput(w.db, ADDRESS, claim, input, longSignature, longPolicy);
+  const shortPolicy = { ...options, minValidityMs: 120_000, maxValidityMs: 901_000 };
+  const short = await publishStudioProviderInput(w.db, ADDRESS, claim, input, shortSignature, shortPolicy);
+  expect(long.expiresAtMs - NOW).toBeGreaterThanOrEqual(day);
+  expect(short.url).not.toBe(long.url);
+  expect(short.expiresAtMs - NOW).toBe(15 * 60_000);
  });
 });

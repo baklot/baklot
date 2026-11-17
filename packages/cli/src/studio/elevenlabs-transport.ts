@@ -1,17 +1,119 @@
 import { createHash } from "node:crypto";
-import { paidFetch } from "../../../core/src/spend-authority.ts";
+import { open } from "node:fs/promises";
+import type { FileHandle } from "node:fs/promises";
+import { isAbsolute, join } from "node:path";
+import { paidFetch, type FetchImpl } from "../../../core/src/spend-authority.ts";
 import type { OperationClass } from "../../../core/src/operation-classes.ts";
 import { elevenLabsRequestShape } from "../../../core/src/elevenlabs-request-shape.ts";
-import type { StudioMediaTransport, StudioPreparedTransport, StudioSendContext, StudioSendResult } from "../../../pipeline/src/hosted/studio/contract.ts";
+import type { StudioMediaTransport, StudioPreparedTransport, StudioSendContext, StudioSendResult, StudioSpoolReservation } from "../../../pipeline/src/hosted/studio/contract.ts";
+import { STUDIO_MEDIA_MAX_BYTES } from "../../../pipeline/src/hosted/studio/media-store.ts";
 import { responseContainsCredential } from "../../../core/src/secret-scan.ts";
 
-export interface StudioElevenLabsTransportOptions { readonly fetch?: typeof fetch }
+export const STUDIO_DIRECT_AUDIO_MAX_BYTES = STUDIO_MEDIA_MAX_BYTES;
+export interface StudioElevenLabsTransportOptions {
+  readonly fetch?: FetchImpl;
+  readonly spool?: StudioSpoolReservation | null;
+}
 export class StudioElevenLabsRefused extends Error {
   constructor(message: string) { super(message); this.name = "StudioElevenLabsRefused"; }
 }
 interface Handle { readonly provider: "elevenLabs"; readonly model: string; readonly operationClass: OperationClass; readonly endpointId: "elevenlabs.tts" | "elevenlabs.sfx"; readonly url: string; readonly body: string }
 const hash = (body: string): string => createHash("sha256").update(body).digest("hex");
 const format = "?output_format=mp3_44100_128";
+
+/** Copies only bounded response bytes into a caller-owned file. */
+async function spoolDirectAudio(response: Response, file: FileHandle, maxBytes: number): Promise<number> {
+  const rawLength = response.headers.get("content-length");
+  const encoding = (response.headers.get("content-encoding") ?? "").trim().toLowerCase() || "identity";
+  let length: number | null = null;
+  if (rawLength !== null) {
+    length = /^\d+$/.test(rawLength) ? Number(rawLength) : NaN;
+    if (!Number.isSafeInteger(length) || length < 1 || (encoding === "identity" && length > maxBytes)) {
+      if (response.body) await response.body.cancel().catch(() => { });
+      throw new Error("Invalid audio length");
+    }
+  }
+  const reader = response.body?.getReader();
+  if (!reader) throw new Error("Missing audio");
+  let size = 0;
+  try {
+    for (; ;) {
+      const next = await reader.read();
+      if (next.done) break;
+      const chunk = next.value;
+      if (chunk.byteLength > maxBytes - size || (encoding === "identity" && length !== null && chunk.byteLength > length - size)) throw new Error("Audio exceeds its bound");
+      let written = 0;
+      while (written < chunk.byteLength) {
+        const result = await file.write(chunk, written, Math.min(1024 * 1024, chunk.byteLength - written), size + written);
+        if (result.bytesWritten < 1) throw new Error("Audio staging failed");
+        written += result.bytesWritten;
+      }
+      size += chunk.byteLength;
+    }
+  } finally {
+    await reader.cancel().catch(() => { });
+    reader.releaseLock();
+  }
+  if (size < 1 || (encoding === "identity" && length !== null && length !== size) || (await file.stat()).size !== size) throw new Error("Audio length changed");
+  return size;
+}
+
+async function readAudioBytes(file: FileHandle, buffer: Uint8Array, position: number): Promise<void> {
+  let offset = 0;
+  while (offset < buffer.byteLength) {
+    const result = await file.read(buffer, offset, buffer.byteLength - offset, position + offset);
+    if (result.bytesRead < 1) throw new Error("Audio staging changed");
+    offset += result.bytesRead;
+  }
+}
+
+/** Retains the existing credential rules without loading a large audio file. */
+async function audioContainsCredential(file: FileHandle, size: number, credential: string): Promise<boolean> {
+  const pageSize = 1024 * 1024;
+  if (size <= pageSize) {
+    const bytes = Buffer.allocUnsafe(size);
+    await readAudioBytes(file, bytes, 0);
+    return responseContainsCredential(bytes, credential);
+  }
+  if (!credential) return true;
+  const raw = Buffer.from(credential);
+  const escaped = Buffer.from(JSON.stringify(credential).slice(1, -1));
+  const patterns = (raw.equals(escaped) ? [raw] : [raw, escaped]).filter(pattern => pattern.length <= size);
+  const overlap = Math.max(0, ...patterns.map(pattern => pattern.length - 1));
+  const buffer = Buffer.allocUnsafe(pageSize + overlap);
+  const prefix = Buffer.allocUnsafe(3);
+  await readAudioBytes(file, prefix, 0);
+  const skip = prefix[0] === 0xef && prefix[1] === 0xbb && prefix[2] === 0xbf ? 3 : 0;
+  let position = 0, tail = 0, leading = true;
+  while (position < size) {
+    const count = Math.min(pageSize, size - position);
+    await readAudioBytes(file, buffer.subarray(tail, tail + count), position);
+    const content = buffer.subarray(0, tail + count);
+    if (patterns.some(pattern => content.includes(pattern))) return true;
+    if (leading) {
+      for (let index = tail + Math.max(0, skip - position); index < tail + count; index++) {
+        const value = buffer[index]!;
+        if (value === 0x20 || value === 0x0a || value === 0x0d || value === 0x09) continue;
+        if (value === 0x7b || value === 0x5b || value === 0x22) return true;
+        leading = false;
+        break;
+      }
+    }
+    tail = Math.min(overlap, content.length);
+    if (tail) content.copy(buffer, 0, content.length - tail);
+    position += count;
+  }
+  return false;
+}
+
+async function fileContainsCredential(path: string, size: number, credential: string): Promise<boolean> {
+  const file = await open(path, "r");
+  try {
+    const stat = await file.stat();
+    if (!stat.isFile() || stat.size !== size) throw new Error("Audio staging changed");
+    return await audioContainsCredential(file, size, credential);
+  } finally { await file.close(); }
+}
 
 /** Synchronous audio routes. Neither route requires a poll or a media download. */
 export function createStudioElevenLabsTransport(options: StudioElevenLabsTransportOptions = {}): StudioMediaTransport {
@@ -47,8 +149,12 @@ export function createStudioElevenLabsTransport(options: StudioElevenLabsTranspo
       let body: unknown;
       try { body = JSON.parse(h.body); } catch { throw new StudioElevenLabsRefused("Invalid ElevenLabs request"); }
       if (typeof body !== "object" || body === null || !("model_id" in body) || body.model_id !== op.model) throw new StudioElevenLabsRefused("ElevenLabs model does not match its operation");
+      const spool = options.spool;
+      if (!spool || spool.released !== false || !Number.isSafeInteger(spool.bytes) || spool.bytes < 1 || spool.bytes > STUDIO_DIRECT_AUDIO_MAX_BYTES || typeof spool.directory !== "string" || !isAbsolute(spool.directory) || typeof spool.release !== "function") throw new StudioElevenLabsRefused("Direct audio has no reserved spool");
+      let response: Response | undefined;
+      const dispose = async (): Promise<void> => { await spool.release(); };
       try {
-        const response = await paidFetch(endpoint, h.url, { method: "POST", headers: { "xi-api-key": context.apiKey, "content-type": "application/json", accept: "audio/mpeg" }, body: h.body, redirect: "error" }, options.fetch);
+        response = await paidFetch(endpoint, h.url, { method: "POST", headers: { "xi-api-key": context.apiKey, "content-type": "application/json", accept: "audio/mpeg" }, body: h.body, redirect: "error" }, options.fetch);
         const characterCost = response.headers.get("character-cost");
         const requestId = response.headers.get("request-id");
         if ((characterCost !== null && responseContainsCredential(characterCost, context.apiKey)) || (requestId !== null && responseContainsCredential(requestId, context.apiKey))) throw new Error();
@@ -56,10 +162,18 @@ export function createStudioElevenLabsTransport(options: StudioElevenLabsTranspo
         if (!response.ok) throw new Error();
         const mediaType = (response.headers.get("content-type") ?? "").split(";")[0]!.trim().toLowerCase();
         if (mediaType !== "audio/mpeg") throw new Error();
-        const bytes = new Uint8Array(await response.arrayBuffer());
-        if (!bytes.length || responseContainsCredential(bytes, context.apiKey)) throw new Error();
-        return { providerJobId: requestId || null, result: { bytes, mediaType }, receipt };
-      } catch { throw new StudioElevenLabsRefused("ElevenLabs submission outcome is unknown"); }
+        const path = join(spool.directory, "result");
+        const handle = await open(path, "wx", 0o600);
+        let bytes: number;
+        try { bytes = await spoolDirectAudio(response, handle, spool.bytes); }
+        finally { await handle.close(); }
+        if (await fileContainsCredential(path, bytes, context.apiKey)) throw new Error();
+        return { providerJobId: requestId || null, result: { file: { path, bytes, dispose }, mediaType }, receipt };
+      } catch {
+        try { if (response?.body && !response.body.locked) await response.body.cancel(); } catch { /* The ledger release still owns cleanup. */ }
+        await spool.release();
+        throw new StudioElevenLabsRefused("ElevenLabs submission outcome is unknown");
+      }
     },
   };
 }

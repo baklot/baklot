@@ -4,6 +4,8 @@ import type { SelectionInput, SelectionQuote } from "../../../core/src/provider-
 import { studioRouteFor } from "../../../core/src/provider-endpoints.ts";
 import type { ModelRef } from "../../../core/src/provider-vocabulary.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
+import { reservationPath } from "../../src/hosted/budget-state.ts";
+import { hostedOperationId, hostedOperationPath } from "../../src/hosted/operation-state.ts";
 import { loadProviderCatalog, type ProviderCatalog } from "../../src/hosted/provider-catalog.ts";
 import { admitStudioRequest, StudioAdmissionHeld, type StudioAdmissionFacts, type StudioSelectionPlan } from "../../src/hosted/studio/admission.ts";
 import type { StudioGenerationRequest, StudioMediaRequest } from "../../src/hosted/studio/contract.ts";
@@ -82,4 +84,195 @@ test("a pinned incompatible offer holds even if another route can serve the shot
  expect(s.prepared).toEqual([]);
  expect(s.quoted).toEqual([]);
  expect(s.published).toEqual([]);
+});
+
+const policyStill: StudioGenerationRequest = {
+ ...take, operationClass: "shot-still", fps: null, frames: null, durationSeconds: null, audioMode: null, startFrame: null,
+};
+const policyDetail = "The provider's result route is not yet verified. Nothing was sent or reserved.";
+
+/** Synthetic models share the real fal route, so these tests isolate selection from vendor request schemas. */
+function policyEntries(models: readonly string[], identities: readonly string[] = models): CatalogEntry[] {
+ const template = entry("fal", "fal-ai/flux/dev");
+ return models.map((model, index): CatalogEntry => ({
+  ...template, model, operationClasses: ["shot-still"], deprecation: { unknown: true },
+  identity: { value: { id: identities[index]!, name: identities[index]! }, source: { kind: "provider_api", observedAt: "2026-11-16T00:00:00Z" } },
+ }));
+}
+
+test("an unavailable cheaper result route is skipped before quote and the cheapest remaining eligible model wins", async () => {
+ const models = ["a-cheap", "b-dearer", "c-eligible"];
+ const s = scenario(policyEntries(models), policyStill);
+ if (s.input.plan.status !== "ready") throw new Error("missing selection plan");
+ const plan = {
+  ...s.input.plan, draft: {
+   ...s.input.plan.draft, input: {
+    ...s.input.plan.draft.input,
+    budgets: { kind: "consulted" as const, account: { availableMicroUsd: 15, breached: false }, production: { availableMicroUsd: 15, breached: false } },
+   }
+  },
+ };
+ const prices: Record<string, number> = { "a-cheap": 1, "b-dearer": 50, "c-eligible": 10 };
+ const attempted: string[] = [];
+ const priced: string[] = [];
+ const prepared = await admitStudioRequest({
+  ...s.input, plan, requestShape: null,
+  prepare: async (request) => {
+   attempted.push(request.model);
+   if (request.model === "a-cheap") throw new StudioAdmissionHeld("route_unavailable", policyDetail);
+   return s.input.prepare(request);
+  },
+  quote: async ({ candidate }) => {
+   priced.push(candidate.model);
+   return { ...candidate, accountId: ACCOUNT, ref: candidate.model, maximumMicroUsd: prices[candidate.model]!, source: "provider_facts", current: true };
+  },
+ });
+ expect(attempted).toEqual(models);
+ expect(priced).toEqual(["b-dearer", "c-eligible"]);
+ expect(prepared.chosen).toMatchObject({ provider: "fal", model: "c-eligible" });
+ expect(prepared.quote.maximumMicros).toBe(10);
+ expect(prepared.request.model).toBe("c-eligible");
+ expect(s.published).toEqual(["fal", "fal"]);
+ const id = hostedOperationId("film", "step", 0);
+ expect(await s.input.db.get(hostedOperationPath(ACCOUNT, id))).toBeNull();
+ expect(await s.input.db.get(reservationPath(ACCOUNT, id))).toBeNull();
+});
+
+test("all unavailable result routes hold with each candidate's refusal and no quote or reservation", async () => {
+ const models = ["a", "b", "c", "d"];
+ const s = scenario(policyEntries(models), policyStill);
+ const attempted: string[] = [];
+ const quote = async () => { throw new Error("unavailable routes must not be quoted"); };
+ let held: unknown;
+ try {
+  await admitStudioRequest({
+   ...s.input, requestShape: null, quote, prepare: async (request) => {
+    attempted.push(request.model);
+    throw new StudioAdmissionHeld("route_unavailable", `${policyDetail} ${request.model}`);
+   }
+  });
+ } catch (error) { held = error; }
+ expect(held).toBeInstanceOf(StudioAdmissionHeld);
+ if (!(held instanceof StudioAdmissionHeld)) throw new Error("expected a hold");
+ expect(held.reason).toBe("route_unavailable");
+ for (const model of models) expect(held.detail).toContain(`fal/${model}: route_unavailable: ${policyDetail} ${model}`);
+ expect(held.detail).not.toContain("not_permitted");
+ expect(attempted).toEqual(models);
+ expect(s.prepared).toEqual([]);
+ expect(s.published).toEqual([]);
+ expect(s.quoted).toEqual([]);
+ const id = hostedOperationId("film", "step", 0);
+ expect(await s.input.db.get(hostedOperationPath(ACCOUNT, id))).toBeNull();
+ expect(await s.input.db.get(reservationPath(ACCOUNT, id))).toBeNull();
+});
+
+test("an unavailable exact pin holds instead of falling back to a permitted model", async () => {
+ const models = ["a-pinned", "b-other"];
+ const s = scenario(policyEntries(models), policyStill, { provider: "fal", model: models[0]! });
+ const attempted: string[] = [];
+ let held: unknown;
+ try {
+  await admitStudioRequest({
+   ...s.input, requestShape: null, prepare: async (request) => {
+    attempted.push(request.model);
+    throw new StudioAdmissionHeld("route_unavailable", policyDetail);
+   }
+  });
+ } catch (error) { held = error; }
+ expect(held).toBeInstanceOf(StudioAdmissionHeld);
+ expect(held).toMatchObject({ reason: "route_unavailable", detail: expect.stringContaining(`fal/a-pinned cannot take this request (route_unavailable: ${policyDetail})`) });
+ expect(attempted).toEqual(["a-pinned"]);
+ expect(s.quoted).toEqual([]);
+ expect(s.published).toEqual([]);
+});
+
+test("an identity pin skips its unavailable offer but never falls through to a different identity", async () => {
+ const models = ["a-unavailable", "b-available", "c-other"];
+ const s = scenario(policyEntries(models, ["same", "same", "other"]), policyStill, { identity: "same" });
+ const attempted: string[] = [];
+ const prepared = await admitStudioRequest({
+  ...s.input, requestShape: null, prepare: async (request) => {
+   attempted.push(request.model);
+   if (request.model === "a-unavailable") throw new StudioAdmissionHeld("route_unavailable", policyDetail);
+   return s.input.prepare(request);
+  }
+ });
+ expect(attempted).toEqual(["a-unavailable", "b-available"]);
+ expect(prepared.chosen).toMatchObject({ provider: "fal", model: "b-available" });
+ expect(s.quoted.map((item) => item.model)).toEqual(["b-available"]);
+
+ const heldCase = scenario(policyEntries(models, ["same", "same", "other"]), policyStill, { identity: "same" });
+ const heldAttempts: string[] = [];
+ let held: unknown;
+ try {
+  await admitStudioRequest({
+   ...heldCase.input, requestShape: null, prepare: async (request) => {
+    heldAttempts.push(request.model);
+    throw new StudioAdmissionHeld("route_unavailable", `${policyDetail} ${request.model}`);
+   }
+  });
+ } catch (error) { held = error; }
+ expect(held).toBeInstanceOf(StudioAdmissionHeld);
+ expect(held).toMatchObject({ reason: "route_unavailable", detail: expect.stringContaining("fal/a-unavailable: route_unavailable:") });
+ expect((held as StudioAdmissionHeld).detail).toContain("fal/b-available: route_unavailable:");
+ expect(heldAttempts).toEqual(["a-unavailable", "b-available"]);
+ expect(heldCase.quoted).toEqual([]);
+});
+
+test("another hold or any unexpected preparation or quote exception propagates unchanged", async () => {
+ for (const failure of [new Error("preparation failed"), new StudioAdmissionHeld("spend_refused", "budget moved")]) {
+  const s = scenario(policyEntries(["a", "b"]), policyStill);
+  const attempted: string[] = [];
+  await expect(admitStudioRequest({
+   ...s.input, requestShape: null, prepare: async (request) => {
+    attempted.push(request.model);
+    throw failure;
+   }
+  })).rejects.toBe(failure);
+  expect(attempted).toEqual(["a"]);
+  expect(s.quoted).toEqual([]);
+ }
+ const s = scenario(policyEntries(["a", "b"]), policyStill);
+ const failure = new StudioAdmissionHeld("route_unavailable", "quote source failure");
+ await expect(admitStudioRequest({ ...s.input, requestShape: null, quote: async () => { throw failure; } })).rejects.toBe(failure);
+ expect(s.prepared.map((item) => item.model)).toEqual(["a"]);
+});
+
+test("a remaining quote failure keeps its hold reason and also names the unavailable route", async () => {
+ const s = scenario(policyEntries(["a-unavailable", "b-unquoted"]), policyStill);
+ let held: unknown;
+ try {
+  await admitStudioRequest({
+   ...s.input, requestShape: null,
+   prepare: async (request) => {
+    if (request.model === "a-unavailable") throw new StudioAdmissionHeld("route_unavailable", policyDetail);
+    return s.input.prepare(request);
+   },
+   quote: async () => null,
+  });
+ } catch (error) { held = error; }
+ expect(held).toBeInstanceOf(StudioAdmissionHeld);
+ expect(held).toMatchObject({ reason: "quote_unavailable", detail: expect.stringContaining("fal/b-unquoted no_quote") });
+ expect((held as StudioAdmissionHeld).detail).toContain(`fal/a-unavailable: route_unavailable: ${policyDetail}`);
+});
+
+test("3D candidates remain held before preparation and quote until a safe mesh consumer is available", async () => {
+ const template = policyEntries(["mesh"])[0]!;
+ const mesh: CatalogEntry = {
+  ...template, operationClasses: ["model-3d"], capabilities: {
+   ...template.capabilities, imageTo3d: { value: true, source: { kind: "measurement", observedAt: "2026-11-16T00:00:00Z" } },
+  }
+ };
+ const draft: StudioMediaRequest = { schemaVersion: 1, operationClass: "model-3d", provider: "fal", model: "mesh", kind: "mesh", images: [{ artifactId: "still", revision: 1, digest: `sha256:${"a".repeat(64)}`, mediaType: "image/png", durationSeconds: null }], textured: true };
+ const s = scenario([mesh], draft);
+ let held: unknown;
+ try { await admitStudioRequest({ ...s.input, requestShape: null }); } catch (error) { held = error; }
+ expect(held).toBeInstanceOf(StudioAdmissionHeld);
+ expect(held).toMatchObject({ reason: "route_unavailable", detail: expect.stringContaining("mesh_delivery") });
+ expect(s.built).toEqual([]);
+ expect(s.prepared).toEqual([]);
+ expect(s.quoted).toEqual([]);
+ const id = hostedOperationId("film", "step", 0);
+ expect(await s.input.db.get(hostedOperationPath(ACCOUNT, id))).toBeNull();
+ expect(await s.input.db.get(reservationPath(ACCOUNT, id))).toBeNull();
 });

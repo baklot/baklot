@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { ArtifactDigest } from "../../../../core/src/domain.ts";
-import type { ArtifactStore, StoredArtifact } from "../../../../core/src/ports.ts";
+import type { StoredArtifact } from "../../../../core/src/ports.ts";
 import { studioDocumentValidator } from "../../../../core/src/studio/documents/index.ts";
 import { validateStudioPointer, type StudioPointer } from "../../../../core/src/studio/revision.ts";
 import { hasArtifactProductionGrant } from "../artifact-grants.ts";
@@ -11,8 +11,9 @@ import { approvedStartFrame } from "./admission.ts";
 import { readStudioArtifact } from "./artifact-store.ts";
 import type { StudioBindingState, StudioInputRef, StudioMediaActionPayload, StudioStartFrame } from "./contract.ts";
 import { studioArtifactPointerPath, studioDigest } from "./contract.ts";
-import { assertStudioLease, outstandingStudioActions, type StudioAddress, type StudioClockOptions } from "./controller-core.ts";
+import { assertStudioLease, outstandingStudioActions, sameStudioCommitFence, studioCommitFence, type StudioAddress, type StudioClockOptions, type StudioCommitFence } from "./controller-core.ts";
 import type { StudioGenerationClaim } from "./generation.ts";
+import { STUDIO_MEDIA_MAX_BYTES } from "./media-store.ts";
 import { STUDIO_GENERATE_ACTION_FORMAT, STUDIO_GENERATE_ACTION_KIND, STUDIO_MEDIA_ACTION_FORMAT, STUDIO_MEDIA_ACTION_KIND } from "./kind.ts";
 
 /**
@@ -24,6 +25,7 @@ export interface StudioStartFrameBinding {
  readonly productionId: string;
  readonly actionId: string;
  readonly artifactDigest: string;
+ readonly routeDigest?: string;
  readonly url: string;
  readonly expiresAtMs: number;
 }
@@ -33,6 +35,10 @@ export interface StudioProviderInputOptions extends StudioClockOptions {
  readonly minValidityMs: number;
  readonly maxValidityMs: number;
  readonly allowedHosts: readonly string[];
+ /** Distinguishes candidate routes that publish the same input during one admission. */
+ readonly routeDigest?: string;
+ /** Reuse an older unscoped URL only while rebuilding a previously admitted transport. */
+ readonly reuseLegacyBinding?: boolean;
 }
 
 export interface StudioStartFrameOptions extends StudioProviderInputOptions {
@@ -41,7 +47,7 @@ export interface StudioStartFrameOptions extends StudioProviderInputOptions {
 }
 
 /** Signs one stored artifact into a provider-readable URL. The process injects it; the engine never imports the signer. */
-export type StudioArtifactSigner = (artifact: StoredArtifact) => Promise<{ readonly url: string; readonly expiresAtMs: number }>;
+export type StudioArtifactSigner = (artifact: Pick<StoredArtifact, "digest" | "bytes" | "mediaType">) => Promise<{ readonly url: string; readonly expiresAtMs: number }>;
 
 interface BindingHead {
  readonly bindingId: string;
@@ -57,16 +63,16 @@ export async function publishStudioStartFrame(
  address: StudioAddress,
  claim: StudioGenerationClaim,
  startFrame: StudioStartFrame,
- store: ArtifactStore,
  sign: StudioArtifactSigner,
  options: StudioStartFrameOptions,
 ): Promise<StudioStartFrameBinding> {
+ const fence = await studioCommitFence(db, address);
  const action = await claimedTakeOf(db, address, claim, options);
  const approved = approvedStartFrame((await options.readState()).state, takeShotOf(action));
  if ("unavailable" in approved || approved.artifactId !== startFrame.artifactId || approved.digest !== startFrame.digest) {
   throw new StateConflict("start frame is not the take's approved still");
  }
- return publishOwnedInput(db, address, claim, action.id, startFrame.digest, null, null, store, sign, options);
+ return publishOwnedInput(db, address, claim, action.id, startFrame.digest, null, null, startFrame, fence, sign, options);
 }
 
 /** Publish only an input named by the claimed media action and still current at its address. */
@@ -75,7 +81,6 @@ export async function publishStudioProviderInput(
  address: StudioAddress,
  claim: StudioGenerationClaim,
  input: StudioInputRef,
- store: ArtifactStore,
  sign: StudioArtifactSigner,
  options: StudioProviderInputOptions,
 ): Promise<StudioStartFrameBinding> {
@@ -84,7 +89,7 @@ export async function publishStudioProviderInput(
  assertInputNamedBy(action, input);
  const current = await readStudioArtifact(db, { ...address, artifactId: input.artifactId });
  if (current === null || current.pointer.revision !== input.revision || current.pointer.digest !== input.digest || current.content !== null) throw new StateConflict("provider input is not the current media revision");
- return publishOwnedInput(db, address, claim, action.id, input.digest, input.mediaType, input, store, sign, options);
+ return publishOwnedInput(db, address, claim, action.id, input.digest, input.mediaType, input, null, null, sign, options);
 }
 
 function assertInputNamedBy(action: Action, input: StudioInputRef): void {
@@ -95,12 +100,16 @@ function assertInputNamedBy(action: Action, input: StudioInputRef): void {
  if (!Array.isArray(refs) || !refs.some((ref) => ref && ref.artifactId === input.artifactId && ref.revision === input.revision && ref.digest === input.digest && ref.mediaType === input.mediaType)) throw new StateConflict("provider input is not named by this action");
 }
 
-async function publishOwnedInput(db: StateDatabase, address: StudioAddress, claim: StudioGenerationClaim, actionId: string, digest: string, mediaType: string | null, input: StudioInputRef | null, store: ArtifactStore, sign: StudioArtifactSigner, options: StudioProviderInputOptions): Promise<StudioStartFrameBinding> {
+async function publishOwnedInput(db: StateDatabase, address: StudioAddress, claim: StudioGenerationClaim, actionId: string, digest: string, mediaType: string | null, input: StudioInputRef | null, startFrame: StudioStartFrame | null, fence: StudioCommitFence | null, sign: StudioArtifactSigner, options: StudioProviderInputOptions): Promise<StudioStartFrameBinding> {
  policyOf(options);
- const initial = await guardedBinding(db, address, claim, actionId, digest, mediaType, input, options, null);
+ const initial = await guardedBinding(db, address, claim, actionId, digest, mediaType, input, startFrame, fence, options, null);
  if (initial.binding !== null) return initial.binding;
- const artifact = await store.get(digest as ArtifactDigest);
- if (!artifact || artifact.digest !== digest || artifact.mediaType !== initial.metadata.mediaType || artifact.bytes !== initial.metadata.bytes || !(await store.verify(digest as ArtifactDigest))) throw new StateConflict("provider input bytes are unavailable");
+ const artifact = await db.transaction(async (tx): Promise<Pick<StoredArtifact, "digest" | "bytes" | "mediaType">> => {
+  const owned = await tx.get<OwnedArtifact>(hostedArtifactPath(address.accountId, digest));
+  const granted = await hasArtifactProductionGrant(tx, address.accountId, digest, address.productionId);
+  if (owned === null || owned.digest !== digest || !/^sha256:[a-f0-9]{64}$/.test(digest) || typeof owned.mediaType !== "string" || !owned.mediaType.trim() || Buffer.byteLength(owned.mediaType, "utf8") > 500 || !Number.isSafeInteger(owned.bytes) || owned.bytes < 1 || owned.bytes > STUDIO_MEDIA_MAX_BYTES || !Number.isSafeInteger(owned.verifiedAtMs) || owned.verifiedAtMs < 1 || owned.bytes !== initial.metadata.bytes || owned.mediaType !== initial.metadata.mediaType || !granted) throw new StateConflict("provider input bytes are unavailable");
+  return { digest: digest as ArtifactDigest, bytes: owned.bytes, mediaType: owned.mediaType };
+ });
  const signed = await sign(artifact);
  const binding: StudioStartFrameBinding = {
   accountId: address.accountId,
@@ -109,16 +118,12 @@ async function publishOwnedInput(db: StateDatabase, address: StudioAddress, clai
   artifactDigest: digest,
   url: signed.url,
   expiresAtMs: signed.expiresAtMs,
+  ...(options.routeDigest === undefined ? {} : { routeDigest: options.routeDigest }),
  };
  assertStudioAssetUrl(binding, options);
- const published = await guardedBinding(db, address, claim, actionId, digest, mediaType, input, options, binding);
+ const published = await guardedBinding(db, address, claim, actionId, digest, mediaType, input, startFrame, fence, options, binding);
  if (published.binding === null) throw new StateConflict("provider asset binding was not published");
  return published.binding;
-}
-
-/** The binding this action holds for one digest, when it is still usable. An expired or foreign binding reads as absent. */
-export async function readStudioStartFrame(db: StateDatabase, address: StudioAddress, actionId: string, digest: string, options: StudioStartFrameOptions): Promise<StudioStartFrameBinding | null> {
- return currentBinding(db, address, actionId, digest, options);
 }
 
 async function claimedTakeOf(db: StateDatabase, address: StudioAddress, claim: StudioGenerationClaim, options: StudioStartFrameOptions): Promise<Action> {
@@ -142,6 +147,7 @@ function takeShotOf(action: Action): string {
 function policyOf(options: StudioProviderInputOptions) {
  const now = (options.clock ?? Date.now)();
  if (!Number.isSafeInteger(now) || now < 0 || !Number.isSafeInteger(options.minValidityMs) || options.minValidityMs < 0 || !Number.isSafeInteger(options.maxClockSkewMs) || options.maxClockSkewMs < 0 || !Number.isSafeInteger(options.maxValidityMs) || options.maxValidityMs <= options.minValidityMs + options.maxClockSkewMs || !Number.isSafeInteger(now + options.maxValidityMs) || !Array.isArray(options.allowedHosts) || options.allowedHosts.length === 0) throw new StateConflict("invalid provider asset validity policy");
+ if (options.routeDigest !== undefined && !/^sha256:[a-f0-9]{64}$/.test(options.routeDigest)) throw new StateConflict("invalid provider input route");
  return { allowedHosts: options.allowedHosts, minValidityMs: options.minValidityMs, maxClockSkewMs: options.maxClockSkewMs, now };
 }
 
@@ -151,18 +157,10 @@ function assertStudioAssetUrl(binding: StudioStartFrameBinding, options: StudioP
  if (binding.expiresAtMs > policy.now + options.maxValidityMs) throw new StateConflict("provider asset URL exceeds maximum validity");
 }
 
-async function currentBinding(db: StateDatabase, address: StudioAddress, actionId: string, digest: string, options: StudioProviderInputOptions): Promise<StudioStartFrameBinding | null> {
- const head = await db.get<BindingHead>(headPath(address, actionId, digest));
- if (head === null) return null;
- const binding = await db.get<StudioStartFrameBinding>(versionPath(address, head.bindingId));
- if (!usable(binding, address, actionId, digest, head.bindingId, options)) return null;
- return binding;
-}
-
 /** Whether a stored binding is this action's, for this digest, content-addressed as its head names it, and still valid. */
 function usable(binding: StudioStartFrameBinding | null, address: StudioAddress, actionId: string, digest: string, bindingId: string, options: StudioProviderInputOptions): binding is StudioStartFrameBinding {
  if (binding === null || studioDigest(binding).slice(7) !== bindingId) return false;
- if (binding.accountId !== address.accountId || binding.productionId !== address.productionId || binding.actionId !== actionId || binding.artifactDigest !== digest) return false;
+ if (binding.accountId !== address.accountId || binding.productionId !== address.productionId || binding.actionId !== actionId || binding.artifactDigest !== digest || binding.routeDigest !== options.routeDigest) return false;
  try {
   assertStudioAssetUrl(binding, options);
   return true;
@@ -180,17 +178,20 @@ async function guardedBinding(
  digest: string,
  mediaType: string | null,
  input: StudioInputRef | null,
+ startFrame: StudioStartFrame | null,
+ fence: StudioCommitFence | null,
  options: StudioProviderInputOptions,
  candidate: StudioStartFrameBinding | null,
 ): Promise<{ readonly metadata: OwnedArtifact; readonly binding: StudioStartFrameBinding | null }> {
  if (claim.lease.actionId !== actionId) throw new StateConflict("provider input claim does not match the action");
- const headKey = headPath(address, actionId, digest);
+ const headKey = headPath(address, actionId, digest, options.routeDigest);
  return db.transaction(async (tx) => {
   const production = await tx.get<Production>(hostedProductionPath(address.accountId, address.productionId));
   const action = await tx.get<Action>(hostedActionPath(address.accountId, actionId));
   const metadata = await tx.get<OwnedArtifact>(hostedArtifactPath(address.accountId, digest));
   const granted = await hasArtifactProductionGrant(tx, address.accountId, digest, address.productionId);
-  const pointer = input === null ? null : await tx.get<StudioPointer>(studioArtifactPointerPath(address.accountId, address.productionId, input.artifactId));
+  const artifactId = input?.artifactId ?? startFrame?.artifactId;
+  const pointer = artifactId === undefined ? null : await tx.get<StudioPointer>(studioArtifactPointerPath(address.accountId, address.productionId, artifactId));
   if (production === null || production.revision !== claim.expectedRevision) throw new StateConflict("production revision moved since the claim");
   assertStudioLease(action, claim.lease, address.productionId, (options.clock ?? Date.now)(), options.maxClockSkewMs);
   if (input !== null) {
@@ -199,27 +200,37 @@ async function guardedBinding(
   } else if (action.kind !== STUDIO_GENERATE_ACTION_KIND) {
    throw new StateConflict("a start frame belongs to a take action");
   } else {
+   if (startFrame === null || fence === null || !sameStudioCommitFence(fence, await studioCommitFence(tx, address))) throw new StateConflict("the approved still moved");
    takeShotOf(action);
+   if (pointer === null || !validateStudioPointer(pointer).valid || pointer.artifactId !== startFrame.artifactId || pointer.digest !== startFrame.digest || pointer.type !== "shot-still") throw new StateConflict("start frame is not the current still");
   }
-  if (metadata === null || metadata.digest !== digest || !Number.isSafeInteger(metadata.bytes) || metadata.bytes < 1 || (mediaType !== null && metadata.mediaType !== mediaType) || !granted) throw new StateConflict("provider input is not owned by this production");
+  if (metadata === null || metadata.digest !== digest || !Number.isSafeInteger(metadata.bytes) || metadata.bytes < 1 || (mediaType !== null && metadata.mediaType !== mediaType) || (startFrame !== null && !metadata.mediaType.startsWith("image/")) || !granted) throw new StateConflict("provider input is not owned by this production");
   const head = await tx.get<BindingHead>(headKey);
   const existing = head === null ? null : await tx.get<StudioStartFrameBinding>(versionPath(address, head.bindingId));
   if (head !== null && usable(existing, address, actionId, digest, head.bindingId, options)) return { metadata, binding: existing };
-  if (candidate === null) return { metadata, binding: null };
-  assertStudioAssetUrl(candidate, options);
-  const id = studioDigest(candidate).slice(7);
+  let next = candidate;
+  const scope = options.routeDigest;
+  if (next === null && scope !== undefined && options.reuseLegacyBinding === true) {
+   const legacyHead = await tx.get<BindingHead>(headPath(address, actionId, digest));
+   const legacy = legacyHead === null ? null : await tx.get<StudioStartFrameBinding>(versionPath(address, legacyHead.bindingId));
+   const { routeDigest: _routeDigest, ...legacyOptions } = options;
+   if (legacyHead !== null && usable(legacy, address, actionId, digest, legacyHead.bindingId, legacyOptions)) next = { ...legacy, routeDigest: scope };
+  }
+  if (next === null) return { metadata, binding: null };
+  assertStudioAssetUrl(next, options);
+  const id = studioDigest(next).slice(7);
   const versionKey = versionPath(address, id);
   const version = await tx.get<StudioStartFrameBinding>(versionKey);
-  if (version !== null && studioDigest(version) !== studioDigest(candidate)) throw new StateConflict("provider asset binding conflict");
-  if (version === null) tx.create(versionKey, candidate);
+  if (version !== null && studioDigest(version) !== studioDigest(next)) throw new StateConflict("provider asset binding conflict");
+  if (version === null) tx.create(versionKey, next);
   if (head === null) tx.create(headKey, { bindingId: id });
   else tx.set(headKey, { bindingId: id });
-  return { metadata, binding: candidate };
+  return { metadata, binding: next };
  });
 }
 
-function headPath(address: StudioAddress, actionId: string, digest: string): string {
- const key = createHash("sha256").update(JSON.stringify([actionId, digest])).digest("hex");
+function headPath(address: StudioAddress, actionId: string, digest: string, routeDigest?: string): string {
+ const key = createHash("sha256").update(JSON.stringify(routeDigest === undefined ? [actionId, digest] : [actionId, digest, routeDigest])).digest("hex");
  return `${hostedProductionPath(address.accountId, address.productionId)}/studioProviderAssets/${key}`;
 }
 

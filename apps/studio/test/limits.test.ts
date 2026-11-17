@@ -4,12 +4,22 @@ import { operationClassSettingsPath } from "../../../packages/pipeline/src/hoste
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
 import { hostedProductionPath, type StateDatabase } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { INTERPRETATION_CLASS, PAGES_STATION } from "../../../packages/pipeline/src/hosted/studio/interpretation-availability.ts";
+import { STUDIO_ADMISSION, STUDIO_STATE_FORMAT } from "../../../packages/pipeline/src/hosted/studio/kind.ts";
+import { STUDIO_LIBRARY_PRODUCTION_ID } from "../../../packages/pipeline/src/hosted/studio/library.ts";
+import { ownerActConsumedPath, prepareOwnerAct, recordOwnerAct } from "../../../packages/pipeline/src/hosted/studio/owner-acts.ts";
+import { STUDIO_PRODUCTION_INDEX_FORMAT, studioIndexPath } from "../../../packages/pipeline/src/hosted/studio/views.ts";
+import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../../packages/pipeline/src/hosted/studio/title.ts";
+import { OPERATION_CLASS_IDS } from "../../../packages/core/src/operation-classes.ts";
+import { accountPath } from "../server/identity.ts";
+import { studioOwnerActOptions, type StudioLimitsView } from "../server/limits.ts";
 import { createStudioServer } from "../server/app.ts";
 import { relyingPartyOf } from "../server/passkeys.ts";
-import { limitsRoutes } from "../server/routes/limits.ts";
+import { sessionPath } from "../server/session.ts";
+import { limitsRoutes, studioLimitsViewRoute } from "../server/routes/limits.ts";
 import type { PasskeyBrowserSession } from "../server/routes/passkeys.ts";
 import type { StudioServerDeps } from "../server/deps.ts";
 import { ACCOUNT, browserSession, enroll, get, manualClock, pathsWithPrefix, post, wire, type BrowserClient } from "./browser-acts.ts";
+import { signIn, withServer } from "./agent-support.ts";
 import { SoftwareAuthenticator } from "./software-authenticator.ts";
 import { closeServer, listenLoopback, loopbackRequest, testDeps } from "./support.ts";
 
@@ -42,7 +52,8 @@ async function withLimitsRoutes<T>(deps: StudioServerDeps, sessionOf: () => Pass
 
 async function commissionProduction(db: StateDatabase): Promise<void> {
  await db.transaction(async (tx) => {
-  tx.create(hostedProductionPath(ACCOUNT, PRODUCTION), { id: PRODUCTION, revision: 0, status: "active", state: {}, updatedAtMs: START });
+  tx.create(accountPath(ACCOUNT), { format: "studio-account-v1", email: "limits@example.test", createdAt: START });
+  tx.create(hostedProductionPath(ACCOUNT, PRODUCTION), { id: PRODUCTION, revision: 0, status: "active", state: { hostedAdmission: STUDIO_ADMISSION, stateFormat: STUDIO_STATE_FORMAT }, updatedAtMs: START });
  });
 }
 
@@ -146,5 +157,186 @@ describe("limits (L81)", () => {
    }
   });
   expect(await new BudgetRepository(db, ACCOUNT).getAccountBudget()).toBeNull();
+ });
+});
+
+test("null or absent limits leave the other targets alone, including without a production", async () => {
+ const db = new MemoryStateDatabase();
+ const clock = manualClock(START);
+ const deps = testDeps({ db, clock });
+ const auth = new SoftwareAuthenticator();
+ const rp = relyingPartyOf(deps.config);
+ await enroll(db, rp, auth, ACCOUNT, clock);
+ await commissionProduction(db);
+ await withLimitsRoutes(deps, () => browserSession(ACCOUNT, clock.now()), async (client) => {
+  const started = await prepare(client, {
+   productionId: null, accountBudgetMicros: 2_000_000, sharedLibraryBudgetMicros: 750_000,
+   productionBudgetMicros: null, stageBudgets: { pages: null }, caps: { "shot-still": 250_000, "shot-video": null }
+  });
+  expect(started.status).toBe(200);
+  expect(await db.get(hostedProductionPath(ACCOUNT, STUDIO_LIBRARY_PRODUCTION_ID))).toBeNull();
+  expect(await new BudgetRepository(db, ACCOUNT).getAccountBudget()).toBeNull();
+  const bad = await post<{ error: string }>(client, "/account/limits", { challengeId: started.body.challengeId, response: {} });
+  expect(bad.status).toBe(403);
+  expect(await db.get(hostedProductionPath(ACCOUNT, STUDIO_LIBRARY_PRODUCTION_ID))).toBeNull();
+  expect(await db.get(ownerActConsumedPath(ACCOUNT, started.body.challengeId))).toBeNull();
+  const applied = await record(client, auth, rp, started.body);
+  expect(applied.status).toBe(200);
+  expect(await new BudgetRepository(db, ACCOUNT).getAccountBudget()).toMatchObject({ limitMicros: 2_000_000 });
+  expect(await new BudgetRepository(db, ACCOUNT).getProductionBudget(STUDIO_LIBRARY_PRODUCTION_ID)).toMatchObject({ limitMicros: 750_000 });
+  expect(await new BudgetRepository(db, ACCOUNT).getProductionBudget(PRODUCTION)).toBeNull();
+  expect(await db.get(operationClassSettingsPath(ACCOUNT))).toEqual({ schemaVersion: 1, revision: 1, classes: { "shot-still": { maxOperationMicroUsd: 250_000 } } });
+  expect(await db.get(hostedProductionPath(ACCOUNT, STUDIO_LIBRARY_PRODUCTION_ID))).toMatchObject({ state: { format: "studio-library-v1" } });
+  const second = await prepare(client, { accountBudgetMicros: null, caps: { "shot-video": 12 } });
+  expect(second.status).toBe(200);
+  expect((await record(client, auth, rp, second.body)).status).toBe(200);
+  expect(await new BudgetRepository(db, ACCOUNT).getAccountBudget()).toMatchObject({ limitMicros: 2_000_000 });
+  expect(await db.get(operationClassSettingsPath(ACCOUNT))).toEqual({
+   schemaVersion: 1, revision: 2, classes: {
+    "shot-still": { maxOperationMicroUsd: 250_000 }, "shot-video": { maxOperationMicroUsd: 12 },
+   }
+  });
+ });
+});
+
+test("optional form rejects empty, invalid, unknown and productionless targets before creating a challenge", async () => {
+ const db = new MemoryStateDatabase();
+ const clock = manualClock(START);
+ const deps = testDeps({ db, clock });
+ await enroll(db, relyingPartyOf(deps.config), new SoftwareAuthenticator(), ACCOUNT, clock);
+ await commissionProduction(db);
+ await withLimitsRoutes(deps, () => browserSession(ACCOUNT, clock.now()), async (client) => {
+  for (const form of [
+   {}, { productionId: null, accountBudgetMicros: null, stageBudgets: { pages: null } },
+   { productionBudgetMicros: 10 }, { stageBudgets: { pages: 10 } },
+   { accountBudgetMicros: -1 }, { accountBudgetMicros: 0.5 }, { accountBudgetMicros: Number.MAX_SAFE_INTEGER + 1 },
+   { sharedLibraryBudgetMicros: "10" }, { caps: { "shot-still": 0 } }, { caps: { bogus: 10 } },
+   { productionId: PRODUCTION, stageBudgets: { bogus: 10 } }, { productionId: PRODUCTION, stageBudgets: { pages: -1 } },
+  ]) {
+   const reply = await post<{ error: string }>(client, "/account/limits/options", form);
+   expect(reply.status).toBe(400);
+   expect(reply.body).toEqual({ error: "invalid_payload" });
+  }
+ });
+ expect(pathsWithPrefix(db, "hostedAccounts/").filter((path) => path.includes("ownerActChallenge"))).toEqual([]);
+ expect(await db.get(hostedProductionPath(ACCOUNT, STUDIO_LIBRARY_PRODUCTION_ID))).toBeNull();
+});
+
+test("injected new limits view keeps the old mounted route separate and prints exact money fields", async () => {
+ const db = new MemoryStateDatabase();
+ const deps = testDeps({ db, clock: manualClock(START) });
+ await commissionProduction(db);
+ const session = await signIn(deps, ACCOUNT);
+ await db.transaction(async (tx) => {
+  tx.create(studioIndexPath(ACCOUNT), { format: STUDIO_PRODUCTION_INDEX_FORMAT, productions: [{ productionId: PRODUCTION, createdAt: new Date(START).toISOString() }] });
+  tx.create(studioTitlePath(ACCOUNT, PRODUCTION), { format: STUDIO_TITLE_FORMAT, title: "A real production" });
+ });
+ const budget = new BudgetRepository(db, ACCOUNT);
+ await budget.createAccountBudget(1_000_000);
+ await budget.createProductionBudget(PRODUCTION, 900_000);
+ await budget.createStationBudget(PRODUCTION, "pages", 100_001);
+ await withServer(deps, [], async (port) => {
+  const old = await loopbackRequest(port, { method: "GET", path: "/api/studio/account/limits", headers: { cookie: session.cookie } });
+  expect(old.status).toBe(200);
+  expect(JSON.parse(old.body).changeCapMicros).toBeNull();
+  expect(JSON.parse(old.body).rows).toBeUndefined();
+ });
+ await withServer(deps, [[studioLimitsViewRoute]], async (port) => {
+  const result = await loopbackRequest(port, { method: "GET", path: `/api/studio/account/limits?productionId=${PRODUCTION}`, headers: { cookie: session.cookie } });
+  expect(result.status).toBe(200);
+  const body = JSON.parse(result.body);
+  expect(body.emptyFormLine).toBe("set at least one limit");
+  expect(body.productionId).toBe(PRODUCTION);
+  expect(body.productions).toEqual([{ id: PRODUCTION, title: "A real production" }]);
+  expect(body.rows.find((row: { label: string }) => row.label === "A real production · Script")).toMatchObject({ limitMicros: 100_001, limit: "$0.1000", spent: "$0.00", reserved: "$0.00" });
+  expect(body.rows.find((row: { label: string }) => row.label === "Shared library").limit).toBe("Not set");
+  expect(body.fields.caps).toHaveLength(OPERATION_CLASS_IDS.length);
+  expect(body.fields.amounts).toEqual({ account: "1", library: "", production: "0.9" });
+  const missing = await loopbackRequest(port, { method: "GET", path: "/api/studio/account/limits?productionId=foreign", headers: { cookie: session.cookie } });
+  expect(missing.status).toBe(404);
+  expect(JSON.parse(missing.body)).toEqual({ error: "not_found" });
+ });
+});
+
+test("a new owner with no productions gets account, library and per-job limit fields", async () => {
+ const db = new MemoryStateDatabase();
+ const deps = testDeps({ db, clock: manualClock(START) });
+ const session = await signIn(deps, "acct_no_productions");
+ await withServer(deps, [[studioLimitsViewRoute]], async (port) => {
+  const response = await loopbackRequest(port, { method: "GET", path: "/api/studio/account/limits", headers: { cookie: session.cookie } });
+  expect(response.status).toBe(200);
+  const view = JSON.parse(response.body) as StudioLimitsView;
+  expect(view.productions).toEqual([]);
+  expect(view.productionId).toBeNull();
+  expect(view.fields.stages).toEqual([]);
+  expect(view.fields.caps).toHaveLength(OPERATION_CLASS_IDS.length);
+  expect(view.rows.slice(0, 2).map((row) => [row.label, row.limit, row.spent, row.reserved])).toEqual([
+   ["Account budget", "Not set", "Not set", "Not set"],
+   ["Shared library", "Not set", "Not set", "Not set"],
+  ]);
+ });
+});
+
+test("a session revoked during passkey verification cannot commit or consume the limits act", async () => {
+ const db = new MemoryStateDatabase();
+ const deps = testDeps({ db, clock: manualClock(START) });
+ const session = await signIn(deps, ACCOUNT);
+ const actor = { kind: "person" as const, accountId: ACCOUNT };
+ const options = studioOwnerActOptions(deps, session.token);
+ const prepared = await prepareOwnerAct(db, ACCOUNT, {
+  actor, act: {
+   kind: "set_limit", targets: [{ target: { kind: "account" }, limitMicros: 1000 }],
+  }
+ }, options);
+ const verifier = {
+  verify: async () => {
+   await db.transaction(async (tx) => { tx.set(sessionPath(session.token), { format: "studio-session-v1", revokedAt: START }); });
+   return { credentialId: "owner-passkey" };
+  }
+ };
+ await expect(recordOwnerAct(db, ACCOUNT, { actor, challengeId: prepared.challengeId, response: null }, { ...options, verifier }))
+  .rejects.toMatchObject({ code: "not_owner" });
+ expect(await new BudgetRepository(db, ACCOUNT).getAccountBudget()).toBeNull();
+ expect(await db.get(ownerActConsumedPath(ACCOUNT, prepared.challengeId))).toBeNull();
+});
+
+test("account, library, production, stages and multiple caps are one fenced passkey act", async () => {
+ const db = new MemoryStateDatabase();
+ const clock = manualClock(START);
+ const deps = testDeps({ db, clock });
+ const auth = new SoftwareAuthenticator();
+ const rp = relyingPartyOf(deps.config);
+ await enroll(db, rp, auth, ACCOUNT, clock);
+ await commissionProduction(db);
+ const budgets = new BudgetRepository(db, ACCOUNT);
+ const form = {
+  productionId: PRODUCTION, accountBudgetMicros: 1_000_000, sharedLibraryBudgetMicros: 500_000,
+  productionBudgetMicros: 400_000, stageBudgets: { pages: 200_000, sources: 100_000 },
+  caps: { "shot-still": 20_000, "model-review": 30_000 }
+ };
+ await withLimitsRoutes(deps, () => browserSession(ACCOUNT, clock.now()), async (client) => {
+  const first = await prepare(client, form);
+  expect(first.status).toBe(200);
+  await budgets.createStationBudget(PRODUCTION, "sources", 250);
+  expect((await record(client, auth, rp, first.body)).status).toBe(409);
+  expect(await budgets.getAccountBudget()).toBeNull();
+  expect(await budgets.getProductionBudget(PRODUCTION)).toBeNull();
+  expect(await budgets.getStationBudget(PRODUCTION, "pages")).toBeNull();
+  expect(await db.get(hostedProductionPath(ACCOUNT, STUDIO_LIBRARY_PRODUCTION_ID))).toBeNull();
+  expect(await db.get(operationClassSettingsPath(ACCOUNT))).toBeNull();
+  expect(await db.get(ownerActConsumedPath(ACCOUNT, first.body.challengeId))).toBeNull();
+  const second = await prepare(client, form);
+  expect(second.status).toBe(200);
+  expect((await record(client, auth, rp, second.body)).status).toBe(200);
+  expect(await budgets.getAccountBudget()).toMatchObject({ limitMicros: 1_000_000 });
+  expect(await budgets.getProductionBudget(STUDIO_LIBRARY_PRODUCTION_ID)).toMatchObject({ limitMicros: 500_000 });
+  expect(await budgets.getProductionBudget(PRODUCTION)).toMatchObject({ limitMicros: 400_000 });
+  expect(await budgets.getStationBudget(PRODUCTION, "pages")).toMatchObject({ limitMicros: 200_000 });
+  expect(await budgets.getStationBudget(PRODUCTION, "sources")).toMatchObject({ limitMicros: 100_000 });
+  expect(await db.get(operationClassSettingsPath(ACCOUNT))).toEqual({
+   schemaVersion: 1, revision: 1, classes: {
+    "shot-still": { maxOperationMicroUsd: 20_000 }, "model-review": { maxOperationMicroUsd: 30_000 },
+   }
+  });
  });
 });
