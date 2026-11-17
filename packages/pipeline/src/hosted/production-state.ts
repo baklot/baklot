@@ -64,6 +64,7 @@ export interface StateTransaction {
  get<T>(path: string): Promise<T | null>;
  create<T>(path: string, value: T): void;
  set<T>(path: string, value: T): void;
+ delete(path: string): void;
 }
 export interface StateDatabase {
  transaction<T>(body: (tx: StateTransaction) => Promise<T>): Promise<T>;

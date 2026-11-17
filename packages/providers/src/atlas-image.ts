@@ -10,6 +10,8 @@ import {
 import type { ImageGenerator, ImageRequest, ImageResult } from "./image.ts";
 import type { ProviderDescriptor } from "./registry.ts";
 import type { PreparedProviderRequest } from "./kie.ts";
+import { responseContainsCredential } from "../../core/src/secret-scan.ts";
+import { ATLAS_FLUX3_ASPECTS as FLUX_3_ASPECTS, atlasRequestShape } from "../../core/src/atlas-request-shape.ts";
 import { paidFetch } from "../../core/src/spend-authority.ts";
 
 /**
@@ -26,7 +28,6 @@ interface AtlasImageModel {
   readonly seeded: boolean;
 }
 
-const FLUX_3_ASPECTS = ["21:9", "2:1", "16:9", "3:2", "7:5", "4:3", "5:4", "1:1", "4:5", "3:4", "5:7", "2:3", "9:16", "1:2"];
 
 function greatestCommonDivisor(a: number, b: number): number {
   return b === 0 ? a : greatestCommonDivisor(b, a % b);
@@ -52,12 +53,13 @@ const ATLAS_IMAGE_MODELS: Readonly<Record<string, AtlasImageModel>> = {
     seeded: false,
     shape: (request) => {
       const { width, height } = requireSize(request, "black-forest-labs/flux-3/text-to-image");
-      const divisor = greatestCommonDivisor(width, height);
-      const aspect = `${width / divisor}:${height / divisor}`;
-      if (!FLUX_3_ASPECTS.includes(aspect)) {
+      const shape = atlasRequestShape({ model: "atlas:black-forest-labs/flux-3/text-to-image" }, { kind: "image", width, height });
+      if (!shape.usable || !shape.stillAspect) {
+        const divisor = greatestCommonDivisor(width, height);
+        const aspect = `${width / divisor}:${height / divisor}`;
         throw new AtlasError(400, "UNSUPPORTED_ASPECT", `black-forest-labs/flux-3/text-to-image has no ${aspect} aspect ratio`);
       }
-      return { aspect_ratio: aspect, resolution: "1k", output_format: "jpeg" };
+      return { aspect_ratio: shape.stillAspect, resolution: "1k", output_format: "jpeg" };
     },
   },
 };
@@ -143,8 +145,15 @@ export class AtlasImageGenerator implements ImageGenerator {
   private readonly quotes = new Map<string, Promise<AtlasCalculateQuote>>();
 
   constructor(config: AtlasImageConfig = {}) {
-    this.client = new AtlasClient(config);
     this.fetchFn = config.fetchFn ?? globalThis.fetch;
+    this.client = new AtlasClient({
+      ...config,
+      fetchFn: async (input, init) => {
+        const response = await safeHostedFetch(this.fetchFn)(input, init);
+        if (responseContainsCredential(new Uint8Array(await response.clone().arrayBuffer()), this.client.getApiKey())) throw new AtlasError(502, "UNSAFE_RESPONSE", "Atlas response cannot be retained safely");
+        return response;
+      },
+    });
     this.defaultModel = config.defaultModel ?? `${ATLAS_IMAGE_PREFIX}black-forest-labs/flux-dev`;
   }
 
@@ -209,18 +218,21 @@ export class AtlasImageGenerator implements ImageGenerator {
     const submission = await this.client.submit(prepared.url, prepared.body, { endpointId: prepared.endpointId });
     const done = await this.client.pollUntilDone(atlasPollTarget(submission.rawResponse, submission.predictionId));
 
-    const download = await this.fetchFn(done.resultUrl);
+    const download = await safeHostedFetch(this.fetchFn)(done.resultUrl);
     if (!download.ok) {
       throw new AtlasError(download.status, "DOWNLOAD_FAILED", `Failed to download the image from ${done.resultUrl}: HTTP ${download.status}`);
     }
     const bytes = new Uint8Array(await download.arrayBuffer());
+    const mediaType = download.headers.get("content-type") ?? "image/jpeg";
+    const key = this.client.getApiKey();
+    if (responseContainsCredential(bytes, key) || responseContainsCredential(mediaType, key)) throw new AtlasError(502, "UNSAFE_RESPONSE", "Atlas output cannot be retained safely");
     if (bytes.length === 0) throw new AtlasError(200, "EMPTY_IMAGE", `Prediction ${done.predictionId} returned an empty image`);
     const settledDollars = atlasSettledPriceDollars(done.rawResponse);
 
     return {
       image: {
         bytes,
-        mediaType: download.headers.get("content-type") ?? "image/jpeg",
+        mediaType,
         width: prepared.width ?? 0,
         height: prepared.height ?? 0,
         costCents: settledDollars === undefined ? quote.estimatedCents : Math.round(settledDollars * 100 * 1000) / 1000,
@@ -235,23 +247,24 @@ export class AtlasImageGenerator implements ImageGenerator {
 
   /**
    * Hosted submit: one POST of the prepared body, byte for byte, under the caller's hosted authorization. It takes no quote,
-   * because the quote was taken at admission. The hosted authorization pins the admitted URL and body digest. A 4xx answer
-   * refuses the request and creates no prediction. Any other failure may have created one, so it throws and stays unknown.
+   * because the quote was taken at admission. Definite 4xx refusals exclude 408 and 429, which remain uncertain.
+   * A response containing the account credential is never returned, retained or parsed.
    */
-  async submitPrepared(prepared: PreparedAtlasImageRequest, call: AtlasHostedKey): Promise<AtlasSubmitOutcome> {
+  async submitPrepared(prepared: PreparedAtlasImageRequest, call: AtlasHostedKey, idempotencyKey?: string): Promise<AtlasSubmitOutcome> {
     assertHostedKey(call.apiKey);
     assertPreparedTransport(prepared);
     const res = await paidFetch(
       ATLAS_IMAGE_ENDPOINT,
       prepared.url,
-      { method: prepared.method, headers: atlasHeaders(call.apiKey, true), body: prepared.body },
-      this.fetchFn,
+      { method: prepared.method, headers: { ...atlasHeaders(call.apiKey, true), ...(idempotencyKey ? { "Idempotency-Key": idempotencyKey } : {}) }, body: prepared.body },
+      safeHostedFetch(this.fetchFn),
     );
     const responseBytes = new Uint8Array(await res.arrayBuffer());
+    if (responseContainsCredential(responseBytes, call.apiKey)) throw new AtlasError(502, "UNSAFE_RESPONSE", "Atlas response cannot be retained safely");
     const text = new TextDecoder().decode(responseBytes);
     const evidence: AtlasHttpEvidence = { httpStatus: res.status, responseBytes };
     if (!res.ok) {
-      if (res.status >= 400 && res.status < 500) return { kind: "refused", message: envelopeError(res.status, text).message, evidence };
+      if (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429) return { kind: "refused", message: envelopeError(res.status, text).message, evidence };
       throw envelopeError(res.status, text);
     }
     const parsed = parseEnvelope(res.status, text);
@@ -274,9 +287,10 @@ export class AtlasImageGenerator implements ImageGenerator {
       ATLAS_IMAGE_ENDPOINT,
       `${this.client.baseUrl}/api/v1/model/prediction/${encodeURIComponent(predictionId)}`,
       { headers: atlasHeaders(call.apiKey, false) },
-      this.fetchFn,
+      safeHostedFetch(this.fetchFn),
     );
     const responseBytes = new Uint8Array(await res.arrayBuffer());
+    if (responseContainsCredential(responseBytes, call.apiKey)) throw new AtlasError(502, "UNSAFE_RESPONSE", "Atlas response cannot be retained safely");
     const text = new TextDecoder().decode(responseBytes);
     const evidence: AtlasHttpEvidence = { httpStatus: res.status, responseBytes };
     if (!res.ok) throw envelopeError(res.status, text);
@@ -290,7 +304,10 @@ export class AtlasImageGenerator implements ImageGenerator {
       if (!output) {
         return { state: "failed", reason: new AtlasError(200, "EMPTY_OUTPUTS", `Task ${predictionId} completed but returned no outputs`).message, evidence };
       }
-      const media = await call.downloadMedia(output);
+      let media: { readonly bytes: Uint8Array; readonly mediaType: string };
+      try { media = await call.downloadMedia(output); }
+      catch { throw new AtlasError(502, "DOWNLOAD_FAILED", "Atlas media download failed"); }
+      if (responseContainsCredential(media.bytes, call.apiKey) || responseContainsCredential(media.mediaType, call.apiKey)) throw new AtlasError(502, "UNSAFE_RESPONSE", "Atlas output cannot be retained safely");
       if (media.bytes.length === 0) {
         return { state: "failed", reason: new AtlasError(200, "EMPTY_IMAGE", `Prediction ${predictionId} returned an empty image`).message, evidence };
       }
@@ -340,6 +357,14 @@ function atlasHeaders(apiKey: string, json: boolean): Record<string, string> {
   const headers: Record<string, string> = { Authorization: `Bearer ${apiKey}`, "User-Agent": "backlot" };
   if (json) headers["Content-Type"] = "application/json";
   return headers;
+}
+
+/** Provider network errors can contain credentials; do not return their text to the engine. */
+function safeHostedFetch(fetchFn: FetchFn): FetchFn {
+  return async (input, init) => {
+    try { return await fetchFn(input, { ...init, redirect: "error" }); }
+    catch { throw new AtlasError(502, "NETWORK_ERROR", "Atlas request could not be read"); }
+  };
 }
 
 function parseEnvelope(status: number, text: string): AtlasEnvelope {

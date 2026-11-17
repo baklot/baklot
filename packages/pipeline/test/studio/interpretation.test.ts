@@ -1,13 +1,16 @@
 import { describe, expect, test } from "bun:test";
+import { validateRoutingRecord } from "../../../core/src/routing-record.ts";
 import { lookupTextModelFacts, type TextProvider } from "../../../providers/src/text-model-facts.ts";
 import { literalReplaceAnswer, type ScenarioAnswer } from "../../../providers/test/wire-fakes/text-scenarios.ts";
-import { hostedOperationPath, type ProviderOperation } from "../../src/hosted/operation-state.ts";
+import { hostedOperationPath, OperationRepository, type ProviderOperation } from "../../src/hosted/operation-state.ts";
+import { loadProviderCatalog, type ProviderCatalog } from "../../src/hosted/provider-catalog.ts";
 import { ProductionRepository } from "../../src/hosted/production-state.ts";
 import { studioProduction } from "../../src/hosted/studio/controller-core.ts";
-import { StudioInterpretationRefused } from "../../src/hosted/studio/interpretation.ts";
+import { createHostedChangeInterpreter, StudioInterpretationRefused } from "../../src/hosted/studio/interpretation.ts";
 import { interpretationQuote, type InterpretationFacts } from "../../src/hosted/studio/interpretation-pricing.ts";
+import { studioMoney } from "../../src/hosted/studio/stage-view.ts";
 import { PAGES_STATION } from "../../src/hosted/studio/interpretation-availability.ts";
-import { ADDRESS, ALL_MODELS, MODELS, PERSON, ROUTING_TARGET, TODAY, budgetsOf, changeContext, changeRequest, fakesWith, interpreterFor, meteredMicrosOf, moveTarget, newLog, requestCounts, seed, storedActions, storedOperations, storedText, type CountLog, type Fakes, type RoutingRule } from "./fixtures/interpretation-harness.ts";
+import { ADDRESS, ALL_MODELS, MODELS, NOW_MS, PERSON, ROUTING_TARGET, TODAY, budgetsOf, changeContext, changeRequest, fakesWith, interpreterFor, meteredMicrosOf, moveTarget, newLog, providerPort, requestCounts, seed, storedActions, storedOperations, storedText, testKeys, type CountLog, type Fakes, type RoutingRule } from "./fixtures/interpretation-harness.ts";
 
 /** The quote the pricing module gives a model at a counted input, from the facts the registry holds. */
 function quoteOf(model: string, countedInput: number): number {
@@ -91,6 +94,35 @@ describe("change interpretation (IN3)", () => {
     expect(log.counts.map((count) => count.model)).toEqual([MODELS.openaiDear.model]);
   });
 
+  test("a pinned model hold leads with the pinned model's own exclusion", async () => {
+    const pin = { provider: "gemini", model: "gemini-2.0-flash" };
+    const db = await seed({ keys: ["openai", "gemini"], routing: { mode: "pinned", pin, permitted: [pin] } });
+    const fakes = fakesWith();
+    const result = await interpret(interpreterFor(db, fakes));
+    if (result.kind !== "held") throw new Error("expected the removed model to hold");
+    expect(result.reason).toBe("route_unavailable");
+    expect(result.detail.startsWith("change interpretation at stage pages: gemini/gemini-2.0-flash removal_date_passed")).toBe(true);
+    expect(requestCounts(fakes).paid).toBe(0);
+    expect(storedOperations(db)).toEqual([]);
+    expect(await storedActions(db)).toEqual([]);
+    const budgets = await budgetsOf(db);
+    for (const budget of [budgets.account, budgets.production, budgets.station]) expect(budget?.reservedMicros ?? 0).toBe(0);
+  });
+
+  test("an identity pin is refused until the pinned judge widens routing and adds the interpretation case", () => {
+    const record = {
+      schemaVersion: 1,
+      scope: { kind: "class", operationClass: "change-interpretation" },
+      rules: { mode: "pinned", permitted: ALL_MODELS, fallback: false, estimates: false },
+    };
+    const identity = validateRoutingRecord({ ...record, rules: { ...record.rules, pin: { identity: "shared-model" } } });
+    expect(identity.valid).toBe(false);
+    if (identity.valid) throw new Error("expected the routing record to refuse an identity pin");
+    expect(identity.failures.map((failure) => failure.field)).toContain("rules.pin.provider");
+    expect(identity.failures.map((failure) => failure.field)).toContain("rules.pin.model");
+    expect(validateRoutingRecord({ ...record, rules: { ...record.rules, pin: MODELS.openaiDear } }).valid).toBe(true);
+  });
+
   test("each holds with nothing reserved and no paid request: no key, no cap, no routing record, no quote, a budget too small, a breached budget", async () => {
     await expectHeld(await seed({ keys: [] }), fakesWith(), "credential_unavailable");
     await expectHeld(await seed({ keys: ["openai", "gemini"], cap: null }), fakesWith(), "spend_refused");
@@ -110,6 +142,42 @@ describe("change interpretation (IN3)", () => {
   test("a quote over the class cap is held spend_refused with nothing reserved", async () => {
     // The negative control of this test removes the cap from the selection: the request is then admitted and the test fails.
     await expectHeld(await seed({ keys: ["openai", "gemini"], cap: 10 }), fakesWith(), "spend_refused", "over_operation_cap");
+  });
+
+  test("the hold detail leads with the cheapest cap exclusion even when earlier steps exclude four alphabetically earlier models", async () => {
+    const original = loadProviderCatalog();
+    const base = original.entry(MODELS.openaiCheap.provider, MODELS.openaiCheap.model);
+    if (base === undefined) throw new Error("no admitted model");
+    const early = Array.from({ length: 4 }, (_, index) => ({
+      ...base, provider: "gemini", model: `aaa-unavailable-${index}`,
+      capabilities: { ...base.capabilities, structuredOutput: { unknown: true } as const },
+    }));
+    const admitted = ALL_MODELS.map((model) => {
+      const entry = original.entry(model.provider, model.model);
+      if (entry === undefined) throw new Error(`missing ${model.provider}/${model.model}`);
+      return entry;
+    });
+    const entries = [...early, ...admitted];
+    const catalog: ProviderCatalog = {
+      revision: original.revision,
+      entries,
+      entry: (provider, model) => entries.find((entry) => entry.provider === provider && entry.model === model),
+      forClass: (operationClass) => entries.filter((entry) => entry.operationClasses.includes(operationClass)),
+    };
+    const log = newLog();
+    const db = await seed({ keys: ["openai", "gemini"], cap: 10 });
+    const interpreter = createHostedChangeInterpreter({ db, text: providerPort(fakesWith(), log), keys: testKeys, clock: () => NOW_MS, catalog: () => catalog });
+    const result = await interpret(interpreter);
+    if (result.kind !== "held") throw new Error("expected an operation-cap hold");
+    expect(result.reason).toBe("spend_refused");
+    const ranked = log.counts.map((count) => {
+      const ref = ALL_MODELS.find((model) => model.model === count.model);
+      if (ref === undefined) throw new Error(`no routing entry for ${count.model}`);
+      return { key: `${ref.provider}/${ref.model}`, quote: quoteOf(count.model, count.inputTokens) };
+    }).sort((a, b) => a.quote - b.quote || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+    expect(ranked).toHaveLength(4);
+    const expected = ranked.slice(0, 3).map((row) => `${row.key} over_operation_cap`).join("; ");
+    expect(result.detail).toBe(`change interpretation at stage pages: ${expected}; 5 more`);
   });
 
   test("a schema-invalid first answer admits a second operation at the next ordinal with a fresh quote; a second invalid answer returns unsupported; never more than two paid requests", async () => {
@@ -139,6 +207,70 @@ describe("change interpretation (IN3)", () => {
     expect(requestCounts(invalidFakes).paid).toBe(2);
   });
 
+  test("a catalog change after a settled invalid answer reports its cost and keeps the earlier operation", async () => {
+    const db = await seed({ keys: ["openai", "gemini"] });
+    const fakes = fakesWith(() => ({ status: "unknown" }) as unknown as ScenarioAnswer);
+    const port = providerPort(fakes, newLog());
+    const original = loadProviderCatalog();
+    const changed = { ...original, revision: `sha256:${"7".repeat(64)}` };
+    let catalogChanged = false;
+    const interpreter = createHostedChangeInterpreter({
+      db, keys: testKeys, clock: () => NOW_MS, catalog: () => catalogChanged ? changed : original,
+      text: { ...port, send: async (call, options) => { const result = await port.send(call, options); catalogChanged = true; return result; } },
+    });
+    const result = await interpret(interpreter, "req-catalog-after-paid-attempt");
+    expect(result.kind).toBe("held");
+    if (result.kind !== "held") throw new Error("expected a catalog hold");
+    const paid = storedOperations(db).find((operation) => operation.state === "settled");
+    if (paid === undefined) throw new Error("no settled first operation");
+    const amount = meteredMicrosOf(paid);
+    expect(amount).toBeGreaterThan(0);
+    expect(result.reason).toBe("catalog_changed");
+    expect(result.operationIds).toEqual([paid.id]);
+    expect(result.detail).toBe(`The price list changed before this was sent. Earlier work cost ${studioMoney(amount)}, from the listed rate. Ask again to see the new price.`);
+    expect(requestCounts(fakes).paid).toBe(1);
+    const action = (await storedActions(db))[0];
+    expect(action?.result).toMatchObject({ outcome: "held", reason: "catalog_changed", operationIds: [paid.id] });
+  });
+
+  test("a catalog hold states the settled earlier charge without a listed-rate qualifier", async () => {
+    const db = await seed({ keys: ["openai", "gemini"], routing: { mode: "pinned", pin: MODELS.openaiCheap } });
+    const fakes = fakesWith(() => ({ status: "unknown" }) as unknown as ScenarioAnswer);
+    const port = providerPort(fakes, newLog());
+    const original = loadProviderCatalog();
+    const changed = { ...original, revision: `sha256:${"8".repeat(64)}` };
+    let sent = false;
+    let billed = false;
+    const interpreter = createHostedChangeInterpreter({
+      db, keys: testKeys, clock: () => NOW_MS, catalog: () => sent ? changed : original,
+      text: {
+        ...port,
+        send: async (call, options) => { const result = await port.send(call, options); sent = true; return result; },
+        count: async (call, options) => {
+          if (sent && !billed) {
+            const operation = storedOperations(db).find((item) => item.state === "settled");
+            if (!operation?.dispatchNonce || !operation.resultDigest) throw new Error("first operation was not settled");
+            const repository = new OperationRepository(db, ADDRESS.accountId, { maxClockSkewMs: 0, clock: () => NOW_MS, authority: {
+              quote: async () => { throw new Error("unexpected quote"); },
+              dispatch: async () => {},
+              cost: async (_tx, _operation, evidenceDigest) => ({ basis: "provider_billed", micros: 400, evidenceDigest }),
+            } });
+            await repository.recordResultAndAccount({ operationId: operation.id, nonce: operation.dispatchNonce }, operation.resultDigest, "final-bill");
+            billed = true;
+          }
+          return port.count(call, options);
+        },
+      },
+    });
+    const result = await interpret(interpreter, "req-catalog-after-bill");
+    expect(result.kind).toBe("held");
+    if (result.kind !== "held") throw new Error("expected a catalog hold");
+    expect(result.reason).toBe("catalog_changed");
+    expect(result.detail).toBe("The price list changed before this was sent. Earlier work cost $0.0004. Ask again to see the new price.");
+    expect(result.operationIds).toHaveLength(1);
+    expect(requestCounts(fakes).paid).toBe(1);
+  });
+
   test("network_after_accept leaves the operation unknown and the action failed, resends nothing, and refuses the request submission_unknown naming the operation", async () => {
     const db = await seed({ keys: ["openai", "gemini"] });
     const fakes = fakesWith();
@@ -164,6 +296,48 @@ describe("change interpretation (IN3)", () => {
     );
     expect(again).toBeInstanceOf(StudioInterpretationRefused);
     expect((again as StudioInterpretationRefused).operationId).toBe(refused.operationId);
+    expect(requestCounts(fakes).paid).toBe(1);
+  });
+
+  test("a late interpretation acknowledgement cannot revive a finished unknown operation", async () => {
+    const db = await seed({ keys: ["openai", "gemini"] });
+    const fakes = fakesWith();
+    const port = providerPort(fakes, newLog());
+    const received = Promise.withResolvers<void>();
+    const reply = Promise.withResolvers<void>();
+    let now = NOW_MS;
+    const interpreter = createHostedChangeInterpreter({
+      db, keys: testKeys, clock: () => now, leaseMs: 1000,
+      text: { ...port, async send(call, options) {
+        const result = await port.send(call, options);
+        received.resolve();
+        await reply.promise;
+        return result;
+      } },
+    });
+    const stale = interpret(interpreter, "req-late-ack");
+    await received.promise;
+    const operation = storedOperations(db)[0];
+    const action = (await storedActions(db))[0];
+    if (!operation?.dispatchNonce || !action) throw new Error("dispatched interpretation missing");
+    now = NOW_MS + 1001;
+    const production = await studioProduction(db, ADDRESS);
+    const repository = new ProductionRepository(db, ADDRESS.accountId, { maxClockSkewMs: 0, clock: () => now });
+    const lease = await repository.claim(ADDRESS.productionId, action.id, production.revision, "recovery", "later", 1000);
+    if (lease === null) throw new Error("recovery claim missing");
+    const operations = new OperationRepository(db, ADDRESS.accountId, { maxClockSkewMs: 0, clock: () => now, authority: {
+      quote: async () => { throw new Error("no quote in recovery"); },
+      dispatch: async () => {},
+      cost: async () => { throw new Error("no accounting in recovery"); },
+    } });
+    await operations.markUnknown({ operationId: operation.id, nonce: operation.dispatchNonce });
+    await repository.finish({ productionId: ADDRESS.productionId, expectedRevision: production.revision, lease, outcome: "failed", result: { outcome: "submission_unknown" }, nextStatus: "active", nextState: production.state });
+    reply.resolve();
+    await expect(stale).rejects.toThrow();
+    const after = await operationOf(db, operation.id);
+    expect(after.state).toBe("unknown");
+    expect(after.providerJobId).toBeNull();
+    expect((await budgetsOf(db)).account?.reservedMicros).toBeGreaterThan(0);
     expect(requestCounts(fakes).paid).toBe(1);
   });
 

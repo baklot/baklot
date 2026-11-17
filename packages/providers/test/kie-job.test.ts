@@ -7,7 +7,7 @@ type FetchHandler = (input: RequestInfo | URL, init?: RequestInit) => Promise<Re
 function createMockFetch(handler: FetchHandler): typeof fetch {
   const fn = (input: RequestInfo | URL, init?: RequestInit) => handler(input, init);
   return Object.assign(fn, {
-    preconnect: () => {},
+    preconnect: () => { },
   });
 }
 
@@ -110,6 +110,35 @@ describe("KieJobClient", () => {
         globalThis.fetch = originalFetch;
       }
     });
+
+    it("KIE job escaped credential never appears in submission errors or acknowledgements", async () => {
+      const originalFetch = globalThis.fetch;
+      const key = "provider-private-key";
+      const encoded = `\\u0070${key.slice(1)}`;
+      const client = new KieJobClient({ apiKey: key });
+      try {
+        for (const body of [
+          `{"code":400,"msg":"${encoded}"}`,
+          `{"code":200,"data":{"taskId":"task","details":{"note":"${encoded}"}}}`,
+        ]) {
+          globalThis.fetch = createMockFetch(async () => new Response(body, { status: 200 }));
+          let caught: unknown;
+          try { await client.createTask("model", {}, "operation"); } catch (error) { caught = error; }
+          expect(caught).toBeInstanceOf(KieError);
+          if (!(caught instanceof KieError)) throw new Error("expected KIE refusal");
+          expect(caught.code).toBe("UNSAFE_RESPONSE");
+          expect(caught.responseBody).toBe("");
+          expect(caught.message).not.toContain(key);
+        }
+        globalThis.fetch = createMockFetch(async () => { throw new KieError(500, "NETWORK", "request failed", `{"secret":"${encoded}"}`); });
+        let caught: unknown;
+        try { await client.createTask("model", {}, "operation"); } catch (error) { caught = error; }
+        expect(caught).toBeInstanceOf(KieError);
+        if (!(caught instanceof KieError)) throw new Error("expected KIE refusal");
+        expect(caught.code).toBe("UNSAFE_RESPONSE");
+        expect(caught.responseBody).toBe("");
+      } finally { globalThis.fetch = originalFetch; }
+    });
   });
 
   describe("poll", () => {
@@ -121,6 +150,30 @@ describe("KieJobClient", () => {
         expect(outcome.retryable).toBe(false);
         expect(outcome.reason).toContain("KIE_API_KEY is not configured");
       }
+    });
+
+    it("KIE job escaped credential never reaches poll results or output downloads", async () => {
+      const originalFetch = globalThis.fetch;
+      const key = "provider-private-key";
+      const encoded = `\\u0070${key.slice(1)}`;
+      let downloads = 0;
+      const client = new KieJobClient({ apiKey: key });
+      try {
+        const nested = `{"resultUrls":["https://download.example/clip.mp4"],"details":{"note":"${encoded}"}}`;
+        for (const [status, body] of [
+          [200, `{"code":200,"data":{"state":"fail","failMsg":"${encoded}"}}`],
+          [401, `{"code":401,"msg":"${encoded}"}`],
+          [200, JSON.stringify({ code: 200, data: { state: "success", resultJson: nested } })],
+          [200, JSON.stringify({ code: 200, data: { state: "success", resultJson: JSON.stringify({ resultUrls: [`https://download.example/clip.mp4?token=%70${key.slice(1)}`] }) } })],
+        ] as const) {
+          globalThis.fetch = createMockFetch(async (input) => {
+            if (String(input).includes("download.example")) downloads += 1;
+            return new Response(body, { status });
+          });
+          expect(await client.poll("task")).toEqual({ kind: "failed", reason: "KIE poll response cannot be retained safely", retryable: true });
+        }
+        expect(downloads).toBe(0);
+      } finally { globalThis.fetch = originalFetch; }
     });
 
     it("handles 429 as pending and 500 as retryable failure", async () => {

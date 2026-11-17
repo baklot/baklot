@@ -1,0 +1,61 @@
+{
+  "schemaVersion": 3,
+  "title": "Animated native protocol admission control",
+  "brief": "An explicitly animated red-block character remains visible while a native audio route is declared. This fixture proves plan admission, not human performance or generated output quality.",
+  "canonVersion": "sha256:84d7168c7ba5b2b33bb359f74855b1bf9de60c15a298473e35186c43864ec6be",
+  "aspectRatio": "16:9",
+  "resolution": { "width": 1920, "height": 1080 },
+  "fps": 24,
+  "durationEnvelope": { "minFrames": 120, "maxFrames": 120 },
+  "cast": [{ "id": "father", "role": "character", "visualIdentity": "A red square block character on a plain white ground", "voiceDescription": "calm elder voice" }],
+  "narration": [],
+  "canon": [{
+    "key": "character:father",
+    "domain": "character",
+    "body": { "name": "Animated block control", "description": "A red square block character used for controlled presence admission" },
+    "referenceAssets": [{ "name": "portrait.png", "digest": "sha256:14b74ee9088be3e1d5218cb0f360621273718e1f3419af40733d6eb253006796" }]
+  }],
+  "prohibitions": [],
+  "contractDocuments": [
+    { "artifactId": "canon", "digest": "sha256:84d7168c7ba5b2b33bb359f74855b1bf9de60c15a298473e35186c43864ec6be" },
+    { "artifactId": "shot-contract/s01", "digest": "sha256:eaefc6b8a68390b7ccc58228c5dad4cc3e217b925783253bb8d0f25d2d82f936" }
+  ],
+  "deliverables": [],
+  "transitions": [],
+  "passages": [],
+  "shots": [{
+    "id": "s01",
+    "sceneId": "scene-1",
+    "ordinal": 0,
+    "narrativePurpose": "Establish the father speaking in the room.",
+    "prompt": "Hand-drawn 2D animation. A red block character remains visible on white and says: You have all the time there is. The video model generates its scene soundtrack with the picture.",
+    "targetFrames": 120,
+    "handleFrames": 0,
+    "requiredVisible": ["red block present"],
+    "canonRefs": [{ "key": "character:father", "digest": "sha256:605e2130fcc82bcf51437479e34f41ccb649f21b6c44000a711886ba466e702b" }],
+    "requiredDepartments": ["character"],
+    "waivedDepartments": [],
+    "permittedSubstitutions": [],
+    "narrationCueId": null,
+    "stillSource": "generated",
+    "performance": {
+      "source": { "kind": "generated" },
+      "characters": { "kind": "present", "ids": ["father"] },
+      "audio": { "mode": "native_joint", "sceneIntent": "The model generates the father's scene audio with the picture.", "dialogue": [{ "id": "father-line-1", "speakerId": "father", "text": "You have all the time there is.", "language": "en" }] }
+    },
+    "requirements": {
+      "capabilities": ["endFrame", "referenceImage", "referenceVideo", "nativeAudio", "lipSync", "seedControl", "deterministic", "textToVideo", "imageToVideo", "imageEdit", "videoEdit", "imageTo3d", "textTo3d", "readsImages", "readsVideo", "readsAudio", "structuredOutput", "not_a_capability"],
+      "startFrame": "required",
+      "durationSeconds": 5,
+      "audioMode": "native_joint"
+    },
+    "referenceImages": ["sha256:14b74ee9088be3e1d5218cb0f360621273718e1f3419af40733d6eb253006796"],
+    "measures": {
+      "medium": "cel_animation",
+      "renderStyle": "animated_line_art",
+      "forbidText": true,
+      "clauses": [{ "clause": "red block present", "kind": "presence", "measuredBy": [{ "gate": "state_sequence", "subject": "red block" }] }],
+      "tracks": [{ "subject": "red block", "canonKey": "character:father", "states": ["visible"], "motion": "held", "observed": "throughout" }]
+    }
+  }]
+}

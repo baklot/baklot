@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { requestStudioChange } from "../../src/hosted/studio/change.ts";
 import { quoteStudioChange, sendStudioChange } from "../../src/hosted/studio/change-quote.ts";
+import { studioProposalPath, type StudioProposalRecord } from "../../src/hosted/studio/contract.ts";
 import { createStudioProduction } from "../../src/hosted/studio/front-door.ts";
 import { writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
@@ -121,8 +122,10 @@ describe("interpretation quote and ceiling", () => {
    ...scriptedInterpreter(() => ({ kind: "held", reason: "quote_unavailable", detail: "not sent" })),
    quote: async () => {
     const content = JSON.parse(JSON.stringify(STARTER_SCRIPT).replace("Energy storage", "Battery storage")) as Json;
-    await writeStudioArtifact(db, { ...address, artifactId: "script", type: "script", baseRevision: 1, content,
-     author: OWNER, origin: "change_request", proposalId: "prop_fixture", summary: "A revised script" });
+    await writeStudioArtifact(db, {
+     ...address, artifactId: "script", type: "script", baseRevision: 1, content,
+     author: OWNER, origin: "change_request", proposalId: "prop_fixture", summary: "A revised script"
+    });
     return { kind: "held" as const, reason: "quote_unavailable" as const, detail: "not sent" };
    },
   };
@@ -147,6 +150,40 @@ describe("interpretation quote and ceiling", () => {
    for (const link of result.links) expect(result.line.split(link.text)).toHaveLength(2);
   }
   expect(counted.writes()).toBe(0);
+ });
+
+ test("catalog holds keep their cost sentence and earlier operation references, including an expired target", async () => {
+  for (const move of [false, true]) {
+   const db = new MemoryStateDatabase();
+   const created = await createStudioProduction(runtimeOver(db, null), { accountId: OWNER.accountId, person: OWNER, title: "Catalog hold", createToken: `catalog-hold-${move}` });
+   const address = { accountId: OWNER.accountId, productionId: created.productionId };
+   const detail = "The price list changed before this was sent. Earlier work cost $0.0004, from the listed rate. Ask again to see the new price.";
+   const operationIds = ["op_earlier_fixture"];
+   const interpreter = {
+    ...scriptedInterpreter(async () => {
+     if (move) {
+      const content = JSON.parse(JSON.stringify(STARTER_SCRIPT).replace("Energy storage", "Battery storage")) as Json;
+      await writeStudioArtifact(db, {
+       ...address, artifactId: "script", type: "script", baseRevision: 1, content,
+       author: OWNER, origin: "human_edit", summary: "The target changed during interpretation."
+      });
+     }
+     return { kind: "held", reason: "catalog_changed", detail, operationIds };
+    }),
+    quote: async () => ({ kind: "quoted" as const, provider: "openai", model: "fixture", maximumMicros: 1, capMicros: 10, quotedCandidates: 1, quoteDigest: "fixture-digest" }),
+   };
+   const rt = runtimeOver(db, interpreter);
+   const quoted = await quoteStudioChange(rt, address, { person: OWNER, stageId: "pages", artifactId: "script", baseRevision: 1, text: "Change the script" });
+   if (quoted.kind !== "quoted") throw new Error("expected a quote");
+   const result = await sendStudioChange(rt, address, { person: OWNER, requestId: quoted.requestId });
+   if (!move) expect(result).toEqual({ kind: "held", reason: "catalog_changed", detail, line: detail, links: [], operationIds });
+   else {
+    if (result.kind !== "proposal") throw new Error("expected an expired proposal");
+    const stored = await db.get<StudioProposalRecord>(studioProposalPath(address.accountId, address.productionId, result.proposalId));
+    expect(stored?.proposal.status).toBe("expired");
+    expect(stored?.operationIds).toEqual(operationIds);
+   }
+  }
  });
 
  test("every held send carries the reason's server sentence and only its applicable link", async () => {

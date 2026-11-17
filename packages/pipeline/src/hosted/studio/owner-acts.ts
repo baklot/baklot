@@ -17,6 +17,7 @@ import type { Principal } from "../../../../core/src/studio/common.ts";
 import { operationCapFor, type OperationCap } from "../../../../core/src/operation-class-settings.ts";
 import { OPERATION_CLASS_IDS, type OperationClass } from "../../../../core/src/operation-classes.ts";
 import { accountBudgetPath, BudgetRepository, productionBudgetPath, reservationPath, stationBudgetPath, type Budget, type BudgetTarget, type Reservation } from "../budget-state.ts";
+import { ledgerAmounts, readOperationLedger } from "../operation-ledger.ts";
 import { operationClassSettingsPath, readOperationClassSettingsInTransaction } from "../operation-class-settings.ts";
 import { hostedOperationPath, OperationRepository, type OperationAuthority, type ProviderOperation } from "../operation-state.ts";
 import { hostedAccountKey, hostedActionPath, hostedProductionPath, StateConflict, type Action, type ActionStatus, type Json, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
@@ -24,6 +25,7 @@ import { canonicalStateJson } from "../state-values.ts";
 import { studioDigest, type StudioAccountAuthority, type StudioAssertionVerifier } from "./contract.ts";
 import { nowOf, type StudioClockOptions } from "./controller-core.ts";
 import { STUDIO_ADMISSION } from "./kind.ts";
+import { isStudioChecks, isStudioLibrary } from "./library.ts";
 import { STUDIO_CHALLENGE_LIFETIME_MS } from "./review.ts";
 
 export const OWNER_ACT_CHALLENGE_FORMAT = "owner-act-challenge-v1" as const;
@@ -64,6 +66,7 @@ export type OwnerLimitEntry = OwnerTargetLimit | OwnerClassCap;
 /** One owner act. `set_limit` takes a list of entries, or one class cap; the two arms differ by their fields. */
 export type OwnerAct =
  | { readonly kind: "write_off"; readonly operationId: string }
+ | { readonly kind: "write_off_many"; readonly operationIds: readonly string[] }
  | { readonly kind: "clear_breach"; readonly target: BudgetTarget; readonly limitMicros: number; readonly evidence: OwnerBreachEvidence }
  | { readonly kind: "set_limit"; readonly targets: readonly OwnerLimitEntry[] }
  | ({ readonly kind: "set_limit" } & OwnerClassCap);
@@ -82,6 +85,7 @@ const evidenceSchema = z.union([
 const operationClassSchema = z.enum(OPERATION_CLASS_IDS as unknown as [OperationClass, ...OperationClass[]]);
 const actSchema = z.union([
  z.object({ kind: z.literal("write_off"), operationId: nonEmpty }).strict(),
+ z.object({ kind: z.literal("write_off_many"), operationIds: z.array(nonEmpty).min(1).max(50) }).strict(),
  z.object({ kind: z.literal("clear_breach"), target: budgetTargetSchema, limitMicros: money, evidence: evidenceSchema }).strict(),
  z.object({ kind: z.literal("set_limit"), targets: z.array(z.union([z.object({ target: budgetTargetSchema, limitMicros: money }).strict(), z.object({ operationClass: operationClassSchema, maxOperationMicroUsd: z.number().int().safe().min(1) }).strict()])).min(1) }).strict(),
  z.object({ kind: z.literal("set_limit"), operationClass: operationClassSchema, maxOperationMicroUsd: z.number().int().safe().min(1) }).strict(),
@@ -95,6 +99,7 @@ function parseAct(value: unknown): OwnerAct {
  const parsed = actSchema.safeParse(value);
  if (!parsed.success) refuse("invalid_payload", `owner act does not validate: ${parsed.error.issues.map((issue) => `${issue.path.join(".") || "(root)"} ${issue.message}`).join("; ")}`);
  const act = parsed.data as OwnerAct;
+ if (act.kind === "write_off_many" && new Set(act.operationIds).size !== act.operationIds.length) refuse("invalid_payload", "a write_off_many names each operation once");
  if (act.kind === "set_limit" && "targets" in act) {
   const keys = new Set(act.targets.map((entry) => canonicalStateJson(jsonOf("target" in entry ? entry.target : { operationClass: entry.operationClass }))));
   if (keys.size !== act.targets.length) refuse("invalid_payload", "a set_limit names each target once");
@@ -125,11 +130,12 @@ export interface OwnerOperationState {
 
 /** The state of one entry of a set_limit list: a budget's figures and its production, or a class cap and its settings revision. */
 export type OwnerLimitBound =
- | { readonly kind: "budget"; readonly budget: OwnerBudgetState | null; readonly productionExists: boolean | null }
+ | { readonly kind: "budget"; readonly budget: OwnerBudgetState | null; readonly productionExists: boolean | null; readonly adoption?: { readonly spentMicros: number; readonly reservedMicros: number; readonly open: readonly { readonly operationId: string; readonly reservation: Reservation }[] } }
  | { readonly kind: "cap"; readonly revision: number; readonly cap: OperationCap };
 
 export type OwnerBound =
  | { readonly kind: "write_off"; readonly operation: OwnerOperationState | null; readonly studio: boolean }
+ | { readonly kind: "write_off_many"; readonly operations: readonly { readonly operation: OwnerOperationState | null; readonly studio: boolean }[] }
  | { readonly kind: "clear_breach"; readonly budget: OwnerBudgetState | null; readonly evidence: readonly (OwnerOperationState | null)[] }
  | { readonly kind: "set_limit_entries"; readonly entries: readonly OwnerLimitBound[] }
  | { readonly kind: "set_limit_cap"; readonly revision: number; readonly cap: OperationCap };
@@ -219,13 +225,21 @@ async function readOperation(tx: StateTransaction, accountId: string, operationI
 async function isStudioProduction(tx: StateTransaction, accountId: string, productionId: string): Promise<boolean> {
  const production = await tx.get<Production>(hostedProductionPath(accountId, productionId));
  const state = production?.state;
- return typeof state === "object" && state !== null && !Array.isArray(state) && state.hostedAdmission === STUDIO_ADMISSION;
+ return isStudioLibrary(production) || isStudioChecks(production) || (typeof state === "object" && state !== null && !Array.isArray(state) && state.hostedAdmission === STUDIO_ADMISSION);
 }
 
 async function readBound(tx: StateTransaction, accountId: string, act: OwnerAct): Promise<OwnerBound> {
  if (act.kind === "write_off") {
   const operation = await readOperation(tx, accountId, act.operationId);
   return { kind: "write_off", operation, studio: operation === null ? false : await isStudioProduction(tx, accountId, operation.productionId) };
+ }
+ if (act.kind === "write_off_many") {
+  const operations: { operation: OwnerOperationState | null; studio: boolean }[] = [];
+  for (const id of act.operationIds) {
+   const operation = await readOperation(tx, accountId, id);
+   operations.push({ operation, studio: operation === null ? false : await isStudioProduction(tx, accountId, operation.productionId) });
+  }
+  return { kind: "write_off_many", operations };
  }
  if (act.kind === "clear_breach") {
   const evidence: (OwnerOperationState | null)[] = [];
@@ -235,13 +249,42 @@ async function readBound(tx: StateTransaction, accountId: string, act: OwnerAct)
  if ("targets" in act) {
   const settings = act.targets.some((entry) => "operationClass" in entry) ? await readOperationClassSettingsInTransaction(tx, accountId) : null;
   const entries: OwnerLimitBound[] = [];
+  let adoptionWrites = 0;
   for (const entry of act.targets) {
    if ("operationClass" in entry) {
     entries.push({ kind: "cap", revision: settings?.revision ?? 0, cap: operationCapFor(settings, entry.operationClass) });
     continue;
    }
    const productionExists = entry.target.kind === "account" ? null : (await tx.get<Production>(hostedProductionPath(accountId, entry.target.productionId))) !== null;
-   entries.push({ kind: "budget", budget: await readBudget(tx, accountId, entry.target), productionExists });
+   const budget = await readBudget(tx, accountId, entry.target);
+   if (entry.target.kind === "account" || budget !== null || productionExists === false) {
+    entries.push({ kind: "budget", budget, productionExists });
+    continue;
+   }
+   const target = entry.target;
+   const rows = (await readOperationLedger(tx, accountId, target.productionId)).filter((row) => target.kind !== "station" || row.stationId === target.stationId);
+   let spentMicros = 0;
+   let reservedMicros = 0;
+   const open: { operationId: string; reservation: Reservation }[] = [];
+   for (const row of rows) {
+    const reservation = await tx.get<Reservation>(reservationPath(accountId, row.operationId));
+    if (reservation === null || reservation.actionId !== row.operationId || reservation.productionId !== target.productionId) throw new StateConflict("budget ledger reservation is missing or invalid");
+    if (reservation.accountOnly) {
+     if (target.kind === "station") throw new StateConflict("stage ledger reservation is missing or invalid");
+     continue;
+    }
+    if (target.kind === "station" && reservation.stationId !== undefined) throw new StateConflict("stage ledger reservation is missing or invalid");
+    const amounts = ledgerAmounts(reservation);
+    spentMicros += amounts.spentMicros;
+    reservedMicros += amounts.reservedMicros;
+    if (!Number.isSafeInteger(spentMicros) || !Number.isSafeInteger(reservedMicros) || !Number.isSafeInteger(spentMicros + reservedMicros)) throw new StateConflict("budget spend overflow");
+    // Provisional debits may later be replaced by an invoice or billing event.
+    if (target.kind === "station" && (reservation.status === "reserved" || reservation.accounting?.basis === "metered_list_price")) {
+     open.push({ operationId: row.operationId, reservation });
+     if (++adoptionWrites > 400) refuse("invalid_payload", "too many runs are in progress on this stage to add a budget now");
+    }
+   }
+   entries.push({ kind: "budget", budget, productionExists, ...(rows.length === 0 ? {} : { adoption: { spentMicros, reservedMicros, open } }) });
   }
   return { kind: "set_limit_entries", entries };
  }
@@ -261,6 +304,10 @@ async function validateAct(act: OwnerAct, bound: OwnerBound): Promise<void> {
   if (bound.operation === null) refuse("not_found", "no operation has that id");
   if (!bound.studio) refuse("invalid_payload", "an outbox-v2 operation cannot be written off");
   if (bound.operation.parentActionStatus === "pending" || bound.operation.parentActionStatus === "running") refuse("invalid_payload", "the generation action that admitted this operation is still outstanding; it can be written off once that action finishes");
+  return;
+ }
+ if (act.kind === "write_off_many" && bound.kind === "write_off_many") {
+  for (const item of bound.operations) await validateAct({ kind: "write_off", operationId: "" }, { kind: "write_off", ...item });
   return;
  }
  if (act.kind === "clear_breach" && bound.kind === "clear_breach") {
@@ -290,7 +337,8 @@ async function validateAct(act: OwnerAct, bound: OwnerBound): Promise<void> {
    }
    if (current.kind !== "budget") throw new StateConflict("owner act bound state does not match its targets");
    if (current.productionExists === false) refuse("not_found", "the production does not exist");
-   if (current.budget !== null && entry.limitMicros < current.budget.spentMicros + current.budget.reservedMicros) refuse("invalid_payload", "the limit is below spent plus reserved");
+   const figures = current.budget ?? current.adoption;
+   if (figures !== undefined && figures !== null && entry.limitMicros < figures.spentMicros + figures.reservedMicros) refuse("invalid_payload", "the limit is below spent plus reserved");
   }
  }
 }
@@ -340,7 +388,10 @@ async function applyAct(db: StateDatabase, tx: StateTransaction, accountId: stri
    if (current.kind !== "budget") mismatch();
    const path = budgetPathOf(accountId, entry.target);
    if (current.budget === null) {
-    tx.create(path, jsonOf({ limitMicros: entry.limitMicros, reservedMicros: 0, spentMicros: 0, breached: false, revision: 1 } satisfies Budget));
+    tx.create(path, jsonOf({ limitMicros: entry.limitMicros, reservedMicros: current.adoption?.reservedMicros ?? 0, spentMicros: current.adoption?.spentMicros ?? 0, breached: false, revision: 1 } satisfies Budget));
+    if (current.adoption !== undefined && entry.target.kind === "station") {
+     for (const open of current.adoption.open) tx.set(reservationPath(accountId, open.operationId), jsonOf({ ...open.reservation, stationId: entry.target.stationId }));
+    }
     after.push(jsonOf({ target: entry.target, revision: 1, limitMicros: entry.limitMicros }));
    } else {
     // A limit moves only here: the revision advances by one, spent, reserved and breached keep their values (L54).
@@ -556,6 +607,37 @@ async function recordWriteOff(db: StateDatabase, input: CommitInput, challenge: 
  return done.record;
 }
 
+async function recordWriteOffMany(db: StateDatabase, input: CommitInput, challenge: OwnerActChallengeRecord): Promise<OwnerActRecord> {
+ const { accountId, challengeId } = input;
+ const act = challenge.act;
+ const prepared = challenge.boundState;
+ if (act.kind !== "write_off_many" || prepared.kind !== "write_off_many" || act.operationIds.length !== prepared.operations.length) mismatch();
+ const items = act.operationIds.map((operationId, index) => {
+  const state = prepared.operations[index]?.operation;
+  if (state == null) mismatch();
+  return { operationId, evidenceDigest: writeOffEvidence(challengeId, operationId, state) };
+ });
+ const done: { checked?: Checked; record?: OwnerActRecord } = {};
+ const operations = new OperationRepository(db, accountId, { maxClockSkewMs: 0, authority: writeOffOnlyAuthority });
+ await operations.writeOffManyOperations({
+  items,
+  states: WRITE_OFF_STATES,
+  guard: async (tx) => { done.checked = await checkInTransaction(tx, input); },
+  finish: async (tx, settled) => {
+   if (done.checked === undefined) mismatch();
+   const effect: Effect = {
+    subject: jsonOf({ kind: "operations", operationIds: act.operationIds }),
+    after: jsonOf(settled.map((operation) => ({ operationId: operation.id, state: "settled", actualMicros: operation.maximumMicros }))),
+    evidence: jsonOf(items),
+   };
+   done.record = actRecord(input, done.checked, effect);
+   writeActRecord(tx, accountId, done.record);
+  },
+ });
+ if (done.record === undefined) mismatch();
+ return done.record;
+}
+
 /**
  * Records one owner act. The verifier runs first, outside any transaction, and a rejected response writes nothing. The commit
  * then re-checks everything inside one transaction, and the act and its effect commit together or not at all.
@@ -569,5 +651,6 @@ export async function recordOwnerAct(db: StateDatabase, accountId: string, input
  const credentialId = await verifyAssertion(options.verifier, stored, input.response);
  const commit: CommitInput = { accountId, challengeId: input.challengeId, credentialId, options };
  if (stored.act.kind === "write_off") return recordWriteOff(db, commit, stored);
+ if (stored.act.kind === "write_off_many") return recordWriteOffMany(db, commit, stored);
  return db.transaction((tx) => commitInTransaction(db, tx, commit));
 }

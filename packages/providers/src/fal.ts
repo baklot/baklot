@@ -1,7 +1,9 @@
 import type { ImageGenerator, ImageRequest, ImageResult } from "./image.ts";
 import type { ProviderDescriptor } from "./registry.ts";
 import { paidFetch } from "../../core/src/spend-authority.ts";
+import { FAL_STILL_MODELS } from "../../core/src/fal-request-shape.ts";
 import type { HostedMediaDownloader, HostedProviderOperation, PreparedProviderRequest } from "./kie.ts";
+import { responseContainsCredential } from "../../core/src/secret-scan.ts";
 
 export class FalError extends Error {
   readonly status: number;
@@ -36,12 +38,7 @@ export const FAL_FLUX_DESCRIPTOR: ProviderDescriptor = {
   id: "fal-flux",
   label: "fal Flux Image Generator",
   capability: "image",
-  models: [
-    "fal-ai/flux/schnell",
-    "fal-ai/flux/dev",
-    "flux-schnell",
-    "flux-dev",
-  ],
+  models: Object.keys(FAL_STILL_MODELS),
   credential: {
     envVar: "FAL_KEY",
     required: true,
@@ -90,9 +87,7 @@ export class FalFluxImageGenerator implements ImageGenerator {
 
   private resolveModel(requestedModel?: string): string {
     if (!requestedModel) return this.defaultModel;
-    if (requestedModel === "flux-schnell") return "fal-ai/flux/schnell";
-    if (requestedModel === "flux-dev") return "fal-ai/flux/dev";
-    return requestedModel;
+    return Object.hasOwn(FAL_STILL_MODELS, requestedModel) ? FAL_STILL_MODELS[requestedModel as keyof typeof FAL_STILL_MODELS] : requestedModel;
   }
 
   private calculateCostCents(model: string): number {
@@ -175,8 +170,14 @@ export class FalFluxImageGenerator implements ImageGenerator {
         responseText = await response.text();
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : String(err);
-        throw new FalError(0, "NETWORK_ERROR", msg, "");
+        throw new FalError(0, "NETWORK_ERROR", responseContainsCredential(msg, key) ? "fal request failed" : msg, "");
       }
+
+      if (responseContainsCredential(responseText, key)) {
+        throw new FalError(response.status, "SECRET_IN_RESPONSE", "fal response contained a credential", "");
+      }
+      const requestId = response.headers.get("x-fal-request-id") ?? response.headers.get("x-request-id");
+      if (requestId && responseContainsCredential(requestId, key)) throw new FalError(response.status, "SECRET_IN_RESPONSE", "fal response contained a credential", "");
 
       if (!response.ok) {
         throw new FalError(response.status, "API_ERROR", responseText, responseText);
@@ -213,15 +214,17 @@ export class FalFluxImageGenerator implements ImageGenerator {
           imageBuffer = await imageResponse.arrayBuffer();
         } catch (err: unknown) {
           const msg = err instanceof Error ? err.message : String(err);
-          throw new FalError(0, "IMAGE_FETCH_ERROR", `Failed to download image: ${msg}`, "");
+          throw new FalError(0, "IMAGE_FETCH_ERROR", responseContainsCredential(msg, key) ? "Failed to download image" : `Failed to download image: ${msg}`, "");
         }
         bytes = new Uint8Array(imageBuffer);
         mediaType = firstImage.content_type ?? imageResponse.headers?.get("content-type") ?? "image/jpeg";
       }
+      if (responseContainsCredential(bytes, key) || responseContainsCredential(mediaType, key)) {
+        throw new FalError(response.status, "SECRET_IN_RESPONSE", "fal media contained a credential", "");
+      }
       const width = firstImage.width ?? prepared.width ?? 1024;
       const height = firstImage.height ?? prepared.height ?? 1024;
       const costCents = this.calculateCostCents(prepared.model);
-      const requestId = response.headers.get("x-fal-request-id") ?? response.headers.get("x-request-id");
       const acknowledgement = requestId ? { providerJobId: requestId } : undefined;
       return { value: { bytes, mediaType, width, height, costCents }, ...(acknowledgement ? { acknowledgement } : {}) };
     };

@@ -3,14 +3,14 @@ import { PAID_ENDPOINTS } from "./spend-authority.ts";
 /**
  * Credential probe destinations (studio-application phase E, L53). A probe reads one account-level status route with the
  * provider's own key. This table is the only place a probe may send a request: anything else is refused before the
- * network. Each destination takes its host from the paid endpoint row it names, so every host lives in one place. Oxen
- * has no free status read, so Oxen is never probed. fal has no probe until its pricing read is on the paid table.
+ * network. Each destination takes its host from the paid endpoint row it names. The documented fal and Oxen reads
+ * do not establish that the requests are free, so neither provider is probed.
  */
 
 /** What one probe found. The same four classes as the stored probe record. */
 export type ProbeOutcomeClass = "ok" | "unauthorized" | "forbidden" | "unreachable";
 
-export type ProbeAuthStyle = "bearer" | "xi-api-key";
+export type ProbeAuthStyle = "bearer" | "xi-api-key" | "x-goog-api-key";
 
 export interface ProbeDestination {
  readonly provider: string;
@@ -32,6 +32,7 @@ const ROWS: readonly ProbeRow[] = [
  { provider: "atlasCloud", endpointId: "atlas.balance", path: "/public/v1/balance", auth: "bearer" },
  { provider: "elevenLabs", endpointId: "elevenlabs.user", path: "/v1/user/subscription", auth: "xi-api-key" },
  { provider: "openai", endpointId: "openai.models", path: "/v1/models", auth: "bearer" },
+ { provider: "gemini", endpointId: "gemini.models", path: "/v1beta/models?pageSize=1", auth: "x-goog-api-key" },
 ];
 
 /** The probe destination of a provider, or null when the provider is never probed. */
@@ -46,6 +47,7 @@ export function probeDestinationOf(provider: string): ProbeDestination | null {
 /** The request headers of a probe that carries `key`. */
 export function probeHeaders(destination: ProbeDestination, key: string): Record<string, string> {
  if (destination.auth === "xi-api-key") return { "xi-api-key": key };
+ if (destination.auth === "x-goog-api-key") return { "x-goog-api-key": key };
  return { Authorization: `Bearer ${key}` };
 }
 

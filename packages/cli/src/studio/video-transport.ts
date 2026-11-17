@@ -11,7 +11,11 @@
 import { createHash } from "node:crypto";
 import type { ArtifactDigest, ShotContract } from "../../../core/src/domain.ts";
 import type { GenerationRequest } from "../../../core/src/ports.ts";
-import type { OperationTransport } from "../../../pipeline/src/hosted/operation-state.ts";
+import { atlasRequestShape } from "../../../core/src/atlas-request-shape.ts";
+import { KIE_SHOT_VIDEO_MODEL, kieRequestShape } from "../../../core/src/kie-request-shape.ts";
+import { oxenRequestShape, oxenResolutionOf } from "../../../core/src/oxen-request-shape.ts";
+import { studioShotExtraField } from "../../../core/src/studio-generation-fields.ts";
+import { operationTransportDigest, type OperationTransport } from "../../../pipeline/src/hosted/operation-state.ts";
 import type {
   StudioGenerationRequest,
   StudioMediaTransport,
@@ -32,22 +36,18 @@ import {
   type PreparedProviderRequest,
 } from "../../../providers/src/kie.ts";
 import { OXEN_POLL_ENDPOINT, OXEN_VIDEO_ENDPOINT } from "../../../providers/src/oxen-client.ts";
-import { OXEN_VIDEO_MODEL_FACTS, OXEN_VIDEO_MODELS, OxenVideoGenerator, type PreparedOxenRequest } from "../../../providers/src/oxen-video.ts";
+import { OXEN_VIDEO_MODELS, OxenVideoGenerator, type PreparedOxenRequest } from "../../../providers/src/oxen-video.ts";
+import { responseContainsCredential } from "../../../core/src/secret-scan.ts";
 
 /** The one KIE model with a sourced first-frame fact (kie.json, kling-3.0/video). Its first frame is `image_urls[0]`. */
-export const KIE_START_FRAME_MODEL = "kling-3.0/video";
+export const KIE_START_FRAME_MODEL = KIE_SHOT_VIDEO_MODEL;
 
 const KIE_VIDEO_ENDPOINT = "kie.video";
+/** Added at send from the persisted operation id, never from a prepared request. */
+export const OXEN_OPERATION_BOUND_FIELD = "target_directory";
 const ATLAS_VIDEO_ENDPOINT = "atlas.video";
 /** The operation's label on the hosted authorization. Spend is authorized by the caller's grant, not by this label. */
 const HOSTED_ACCOUNT_LABEL = "studio";
-/** Every field a typed take request carries. Any other field is a second reference or an element, and is refused. */
-const REQUEST_FIELDS: ReadonlySet<string> = new Set([
-  "schemaVersion", "operationClass", "shotId", "provider", "model", "prompt", "steering", "width", "height", "aspect",
-  "fps", "frames", "durationSeconds", "audioMode", "startFrame", "seed",
-]);
-/** Pixel heights the Oxen resolution labels name. A label a model does not document is refused by the adapter. */
-const OXEN_RESOLUTION_LABELS: Readonly<Record<number, string>> = { 360: "360p", 480: "480p", 720: "720p", 768: "768p", 1080: "1080p", 1440: "2k", 2160: "4k" };
 
 export interface StudioVideoTransportOptions {
   /** Routes kling-3.0/video. Its key arrives with each send, from the operation's credential. */
@@ -96,10 +96,22 @@ export function startFramePlacement(provider: string, model: string): string | n
 
 export function createStudioVideoTransport(options: StudioVideoTransportOptions): StudioMediaTransport {
   return {
-    async prepare(request: StudioGenerationRequest): Promise<StudioPreparedTransport> {
+    async prepare(request: StudioGenerationRequest, context): Promise<StudioPreparedTransport> {
       const startFrame = refuseUnroutable(request, options);
+      if (context?.admittedTransportDigest === undefined) {
+        const offer = { model: request.model, operationClass: request.operationClass };
+        const shape = request.provider === "kie" ? kieRequestShape(offer, request)
+          : request.provider === "atlasCloud" ? atlasRequestShape(offer, request)
+          : oxenRequestShape(offer, request);
+        if (!shape.usable) throw new StudioVideoRefused(`${request.provider} cannot prepare this take: ${shape.reason}`);
+      }
       const published = await options.publishStartFrame(startFrame);
-      return prepareVideo(request, startFrame, published.url, options);
+      const current = await prepareVideo(request, startFrame, published.url, options, context?.operationId, false);
+      if (context?.admittedTransportDigest && context.admittedTransportDigest !== operationTransportDigest(current.transport)) {
+        const earlier = await prepareVideo(request, startFrame, published.url, options, context.operationId, true);
+        if (operationTransportDigest(earlier.transport) === context.admittedTransportDigest) return earlier;
+      }
+      return current;
     },
 
     async send(prepared: StudioPreparedTransport, context?: StudioSendContext): Promise<StudioSendResult> {
@@ -107,7 +119,14 @@ export function createStudioVideoTransport(options: StudioVideoTransportOptions)
         throw new StudioVideoRefused(`operation class ${context?.operation.operationClass ?? prepared.operationClass} does not match the prepared video`);
       }
       if (context === undefined) throw new StudioVideoRefused("a video send needs its send context: the key and the download broker");
-      return sendVideo(handleOf(prepared), context, options);
+      const handle = handleOf(prepared);
+      if (handle.provider === "oxen" && (context.operation.provider !== "oxen" || context.operation.endpointId !== OXEN_VIDEO_ENDPOINT ||
+        context.operation.model !== handle.model || prepared.transport.endpointId !== handle.prepared.endpointId ||
+        prepared.transport.url !== handle.prepared.url || prepared.transport.method !== handle.prepared.method ||
+        prepared.transport.bodyDigest !== digestOf(handle.prepared.body))) {
+        throw new StudioVideoRefused("the Oxen operation does not match its prepared transport");
+      }
+      return sendVideo(handle, context, options);
     },
 
     async poll(context: StudioSendContext & { readonly providerJobId: string }): Promise<StudioPollResult> {
@@ -119,11 +138,69 @@ export function createStudioVideoTransport(options: StudioVideoTransportOptions)
   };
 }
 
+export interface OxenReconcileContext {
+  readonly operation: StudioSendContext["operation"] & { readonly state: "unknown" };
+  readonly apiKey: string;
+  readonly targetRepo: string;
+  readonly targetNamespace?: string;
+  readonly fetch?: FetchFn;
+  authorize(transport: OperationTransport): Promise<void>;
+}
+
+export type StudioOxenReconciliation =
+  | { readonly kind: "adopted"; readonly providerJobId: string }
+  | { readonly kind: "held"; readonly reason: "none_found" | "multiple_found" };
+
+/** P9 authorizes each exact operation folder and its five status reads on an unknown operation. */
+export const OXEN_RECONCILIATION_READ = {
+  endpointId: OXEN_POLL_ENDPOINT, method: "GET", host: "hub.oxen.ai", path: "/api/ai/queue",
+  folder: "studio-op/<operationId>", requiredQuery: ["repo", "folder", "status"], optionalQuery: ["namespace"],
+  statuses: ["queued", "processing", "succeeded", "failed", "cancelled"],
+} as const;
+
+/** The listing does not establish non-submission: oxen-queue.md lines 95-112 documents filters, not consistency. */
+export async function reconcileOxenOperation(context: OxenReconcileContext): Promise<StudioOxenReconciliation> {
+  const operation = context.operation;
+  if (operation.state !== "unknown" || operation.provider !== "oxen" || operation.endpointId !== OXEN_VIDEO_ENDPOINT ||
+    operation.operationClass !== "shot-video" || operation.providerJobId !== null || !/^[A-Za-z0-9_-]+$/.test(operation.id) || !context.targetRepo) {
+    throw new StudioVideoRefused("Oxen reconciliation needs an unknown video operation.");
+  }
+  const folder = `studio-op/${operation.id}`;
+  const fetchFn: FetchFn = async (input, init) => {
+    const href = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    const url = new URL(href);
+    const keys = [...url.searchParams.keys()];
+    const expectedKeys: readonly string[] = context.targetNamespace === undefined ? OXEN_RECONCILIATION_READ.requiredQuery : [...OXEN_RECONCILIATION_READ.requiredQuery, ...OXEN_RECONCILIATION_READ.optionalQuery];
+    if (url.protocol !== "https:" || url.host !== OXEN_RECONCILIATION_READ.host || url.pathname !== OXEN_RECONCILIATION_READ.path || url.username || url.password || url.hash ||
+      (init?.method ?? "GET") !== OXEN_RECONCILIATION_READ.method || keys.length !== expectedKeys.length || expectedKeys.some((key) => keys.filter((part) => part === key).length !== 1) ||
+      url.searchParams.get("repo") !== context.targetRepo || url.searchParams.get("folder") !== folder ||
+      (context.targetNamespace !== undefined && url.searchParams.get("namespace") !== context.targetNamespace) ||
+      !(OXEN_RECONCILIATION_READ.statuses as readonly string[]).includes(url.searchParams.get("status") ?? "")) {
+      throw new StudioVideoRefused("Invalid Oxen reconciliation read.");
+    }
+    await context.authorize({ endpointId: OXEN_POLL_ENDPOINT, method: "GET", url: href, bodyDigest: digestOf("") });
+    const response = await (context.fetch ?? globalThis.fetch)(input, init);
+    if (responseContainsCredential(new Uint8Array(await response.clone().arrayBuffer()), context.apiKey)) throw new StudioVideoRefused("Oxen returned unsafe evidence.");
+    return response;
+  };
+  const generator = new OxenVideoGenerator({
+    apiKey: context.apiKey, targetRepo: context.targetRepo,
+    ...(context.targetNamespace === undefined ? {} : { targetNamespace: context.targetNamespace }), fetchFn,
+  });
+  try {
+    const found = await generator.findOperationGenerations(context.targetRepo, folder);
+    if (found.length === 0) return { kind: "held", reason: "none_found" };
+    if (found.length > 1) return { kind: "held", reason: "multiple_found" };
+    return { kind: "adopted", providerJobId: found[0]!.generationId };
+  } catch {
+    throw new StudioVideoRefused("Oxen reconciliation could not be read safely.");
+  }
+}
+
 /** Refuses a request this transport does not place, and returns its start frame. Every refusal names what it refused. */
 function refuseUnroutable(request: StudioGenerationRequest, options: StudioVideoTransportOptions): StudioStartFrame {
-  for (const key of Object.keys(request)) {
-    if (!REQUEST_FIELDS.has(key)) throw new StudioVideoRefused(`the start-frame transport places no ${key}: a take takes one start frame and nothing else`);
-  }
+  const extra = studioShotExtraField(request);
+  if (extra !== null) throw new StudioVideoRefused(`the start-frame transport places no ${extra}: a take takes one start frame and nothing else`);
   if (request.operationClass !== "shot-video") throw new StudioVideoRefused(`operation class ${request.operationClass} is not a video`);
   const startFrame = request.startFrame;
   if (startFrame === null) throw new StudioVideoRefused("a take starts from its approved still, and the request names none");
@@ -138,7 +215,7 @@ function refuseUnroutable(request: StudioGenerationRequest, options: StudioVideo
   return startFrame;
 }
 
-async function prepareVideo(request: StudioGenerationRequest, startFrame: StudioStartFrame, url: string, options: StudioVideoTransportOptions): Promise<StudioPreparedTransport> {
+async function prepareVideo(request: StudioGenerationRequest, startFrame: StudioStartFrame, url: string, options: StudioVideoTransportOptions, operationId: string | undefined, legacy: boolean): Promise<StudioPreparedTransport> {
   const requestDigest = digestOf(JSON.stringify(request));
   const resolveAssetUrl = async (digest: string): Promise<string> => {
     if (digest !== startFrame.digest) throw new StudioVideoRefused("the start-frame resolver serves only the take's approved still");
@@ -151,7 +228,7 @@ async function prepareVideo(request: StudioGenerationRequest, startFrame: Studio
       resolveAssetUrl,
       ...(options.kie?.centsPerCredit === undefined ? {} : { centsPerCredit: options.kie.centsPerCredit }),
     });
-    const prepared = await generator.prepareSubmission(request.model, generationRequest(request, startFrame, { aspect_ratio: request.aspect, sound }), requestDigest);
+    const prepared = await generator.prepareSubmission(request.model, generationRequest(request, startFrame, { aspect_ratio: request.aspect, sound }, legacy), requestDigest);
     return wrap({ provider: "kie", model: request.model, prepared });
   }
   if (request.provider === "atlasCloud") {
@@ -160,7 +237,7 @@ async function prepareVideo(request: StudioGenerationRequest, startFrame: Studio
       resolveAssetUrl,
       ...(options.atlas?.baseUrl === undefined ? {} : { baseUrl: options.atlas.baseUrl }),
     });
-    const prepared = await generator.prepareSubmission(request.model, generationRequest(request, startFrame, { aspect_ratio: request.aspect, sound }));
+    const prepared = await generator.prepareSubmission(request.model, generationRequest(request, startFrame, { aspect_ratio: request.aspect, sound }, legacy));
     return wrap({ provider: "atlasCloud", model: request.model, prepared });
   }
   const oxen = options.oxen;
@@ -172,9 +249,13 @@ async function prepareVideo(request: StudioGenerationRequest, startFrame: Studio
     targetRepo: oxen.targetRepo,
     ...(oxen.targetNamespace === undefined ? {} : { targetNamespace: oxen.targetNamespace }),
   });
-  // The folder is a hash of this id and is fixed in the prepared body, so the id is the request's own digest.
-  const prepared = await generator.prepareSubmission(request.model, generationRequest(request, startFrame, resolution === undefined ? {} : { resolution }), `studio-take:${requestDigest}`);
-  return wrap({ provider: "oxen", model: request.model, prepared });
+  if (!legacy && (!operationId || !/^[A-Za-z0-9_-]+$/.test(operationId))) throw new StudioVideoRefused("Oxen preparation needs its operation id");
+  const prepared = await generator.prepareSubmission(request.model, generationRequest(request, startFrame, resolution === undefined ? {} : { resolution }, legacy), legacy ? `studio-take:${requestDigest}` : operationId!);
+  if (legacy) return wrap({ provider: "oxen", model: request.model, prepared });
+  const body = JSON.parse(prepared.body) as Record<string, unknown>;
+  const operationFolder = `studio-op/${operationId}`;
+  body[OXEN_OPERATION_BOUND_FIELD] = operationFolder;
+  return wrap({ provider: "oxen", model: request.model, prepared: { ...prepared, body: JSON.stringify(body), operationFolder } });
 }
 
 function wrap(handle: VideoHandle): StudioPreparedTransport {
@@ -189,10 +270,10 @@ function wrap(handle: VideoHandle): StudioPreparedTransport {
 }
 
 /** The adapter's request, built from the typed take. The adapters read no shot field; the typed request carries only the id. */
-function generationRequest(request: StudioGenerationRequest, startFrame: StudioStartFrame, settings: Readonly<Record<string, string | number | boolean>>): GenerationRequest {
+function generationRequest(request: StudioGenerationRequest, startFrame: StudioStartFrame, settings: Readonly<Record<string, string | number | boolean>>, legacy: boolean): GenerationRequest {
   return {
     shot: { id: request.shotId } as unknown as ShotContract,
-    prompt: promptFor(request),
+    prompt: legacy ? [request.prompt, ...request.steering.map((reason) => `Avoid: ${reason}`)].join("\n") : promptFor(request),
     negativePrompt: null,
     referenceImages: [startFrame.digest as ArtifactDigest],
     elements: [],
@@ -205,16 +286,11 @@ function generationRequest(request: StudioGenerationRequest, startFrame: StudioS
   };
 }
 
-function oxenResolutionOf(model: string, height: number): string | undefined {
-  const facts = OXEN_VIDEO_MODEL_FACTS.find((candidate) => candidate.id === model);
-  if (facts === undefined || facts.resolutions === null) return undefined;
-  return OXEN_RESOLUTION_LABELS[height] ?? `${height}p`;
-}
 
 /** The prompt the adapter sends. Steering reasons follow the prompt, one line each, because the adapter has no field for them. */
 function promptFor(request: StudioGenerationRequest): string {
   if (request.steering.length === 0) return request.prompt;
-  return [request.prompt, ...request.steering.map((reason) => `Avoid: ${reason}`)].join("\n");
+  return [request.prompt, ...request.steering.map((reason) => `Change: ${reason}`)].join("\n");
 }
 
 async function sendVideo(handle: VideoHandle, context: StudioSendContext, options: StudioVideoTransportOptions): Promise<StudioSendResult> {
@@ -229,7 +305,7 @@ async function sendVideo(handle: VideoHandle, context: StudioSendContext, option
       });
       // KIE documents no idempotency key. The operation row is persisted before send, so its id is the key (kie.ts:520).
       const prepared: PreparedKieVideoRequest = { ...handle.prepared, idempotencyKey: context.operation.id };
-      return submitted(() => generator.submitPrepared(prepared));
+      return submitted(() => generator.submitPrepared(prepared), context.apiKey);
     }
     case "atlasCloud": {
       const generator = new AtlasVideoGenerator({
@@ -238,9 +314,9 @@ async function sendVideo(handle: VideoHandle, context: StudioSendContext, option
         operation: hostedOperation(context),
         downloadMedia: mediaOf(context, ATLAS_VIDEO_ENDPOINT),
         ...(options.atlas?.baseUrl === undefined ? {} : { baseUrl: options.atlas.baseUrl }),
-        ...(options.atlas?.fetch === undefined ? {} : { fetchFn: options.atlas.fetch }),
+        fetchFn: safeProviderFetch(options.atlas?.fetch, context.apiKey),
       });
-      return submitted(() => generator.submitPrepared(handle.prepared));
+      return submitted(() => generator.submitPrepared(handle.prepared, context.operation.id), context.apiKey);
     }
     case "oxen": {
       const oxen = options.oxen;
@@ -252,10 +328,17 @@ async function sendVideo(handle: VideoHandle, context: StudioSendContext, option
         downloadMedia: mediaOf(context, OXEN_VIDEO_ENDPOINT),
         targetRepo: oxen.targetRepo,
         ...(oxen.targetNamespace === undefined ? {} : { targetNamespace: oxen.targetNamespace }),
-        ...(oxen.fetch === undefined ? {} : { fetchFn: oxen.fetch }),
+        fetchFn: safeProviderFetch(oxen.fetch, context.apiKey),
       });
-      // Enqueue only: the folder was fixed at prepare, and a studio send never reconciles by folder (L56).
-      return submitted(() => generator.enqueuePrepared(handle.prepared));
+      // The operation folder is part of the prepared and authorized request bytes.
+      if (handle.prepared.operationFolder !== `studio-op/${context.operation.id}`) throw new StudioVideoRefused("the Oxen folder does not match the operation");
+      try {
+        const submission = await generator.enqueuePrepared(handle.prepared);
+        return { providerJobId: submission.providerJobId, pending: true };
+      } catch (error) {
+        if (providerRefused(error)) return { providerJobId: null, failed: "Oxen rejected the submission." };
+        throw new StudioVideoRefused("Oxen submission outcome is unknown.");
+      }
     }
   }
 }
@@ -270,15 +353,21 @@ async function pollVideo(context: StudioSendContext & { readonly providerJobId: 
       operation: hostedOperation(context),
       downloadMedia: mediaOf(context, KIE_VIDEO_ENDPOINT),
       recordPollEvidence: async (record) => {
+        if (responseContainsCredential(record.responseBytes, context.apiKey)) throw new StudioVideoRefused("The provider returned unsafe evidence.");
         completion = { httpStatus: record.httpStatus, responseBytes: record.responseBytes };
       },
       ...(options.kie?.centsPerCredit === undefined ? {} : { centsPerCredit: options.kie.centsPerCredit }),
     });
-    const outcome = await generator.poll(context.providerJobId);
-    return settle(outcome, completion);
+    try {
+      const outcome = await generator.poll(context.providerJobId);
+      if (outcome.kind === "failed" && responseContainsCredential(outcome.reason, context.apiKey)) throw new StudioVideoRefused("The provider returned unsafe error text.");
+      return settle(outcome, completion);
+    } catch {
+      throw new StudioVideoRefused("The KIE poll could not be read safely.");
+    }
   }
   if (context.operation.provider === "atlasCloud" && endpoint === ATLAS_VIDEO_ENDPOINT) {
-    const tap = evidenceTap(options.atlas?.fetch, /\/api\/v1\/model\/prediction\//);
+    const tap = evidenceTap(options.atlas?.fetch, /\/api\/v1\/model\/prediction\//, context.apiKey);
     const generator = new AtlasVideoGenerator({
       credentialMode: "hosted",
       apiKey: context.apiKey,
@@ -287,34 +376,51 @@ async function pollVideo(context: StudioSendContext & { readonly providerJobId: 
       fetchFn: tap.fetch,
       ...(options.atlas?.baseUrl === undefined ? {} : { baseUrl: options.atlas.baseUrl }),
     });
-    const outcome = await generator.poll(context.providerJobId);
-    return settle(outcome, tap.evidence());
+    try {
+      const outcome = await generator.poll(context.providerJobId);
+      if (outcome.kind === "failed" && responseContainsCredential(outcome.reason, context.apiKey)) throw new StudioVideoRefused("The provider returned unsafe error text.");
+      return settle(outcome, tap.evidence());
+    } catch {
+      throw new StudioVideoRefused("The Atlas poll could not be read safely.");
+    }
   }
   const oxen = options.oxen;
   if (context.operation.provider === "oxen" && oxen !== undefined && (endpoint === OXEN_VIDEO_ENDPOINT || endpoint === OXEN_POLL_ENDPOINT)) {
-    const tap = evidenceTap(oxen.fetch, /\/api\/ai\/queue\//);
+    if (context.operation.providerJobId !== context.providerJobId) throw new StudioVideoRefused("the poll does not match the acknowledged generation");
+    const tap = evidenceTap(oxen.fetch, /\/api\/ai\/queue\//, context.apiKey);
     const generator = new OxenVideoGenerator({
       credentialMode: "hosted",
       apiKey: context.apiKey,
       operation: hostedOperation(context),
-      downloadMedia: mediaOf(context, OXEN_VIDEO_ENDPOINT),
+      downloadMedia: async (url) => {
+        if (responseContainsCredential(url, context.apiKey)) throw new StudioVideoRefused("Oxen returned an unsafe output URL.");
+        const media = await context.downloadMedia(OXEN_VIDEO_ENDPOINT, url);
+        if (responseContainsCredential(media.bytes, context.apiKey) || responseContainsCredential(media.mediaType, context.apiKey)) throw new StudioVideoRefused("Oxen returned unsafe media.");
+        return media;
+      },
       targetRepo: oxen.targetRepo,
       fetchFn: tap.fetch,
     });
-    const outcome = await generator.poll(context.providerJobId);
-    return settle(outcome, tap.evidence());
+    try {
+      const outcome = await generator.poll(context.providerJobId);
+      if (outcome.kind === "failed" && responseContainsCredential(outcome.reason, context.apiKey)) throw new StudioVideoRefused("Oxen returned unsafe error text.");
+      return settle(outcome, tap.evidence());
+    } catch {
+      throw new StudioVideoRefused("Oxen poll could not be read safely.");
+    }
   }
   throw new StudioVideoRefused(`no video poll route for ${context.operation.provider} at ${endpoint}`);
 }
 
 /** Runs one submit. A 4xx refusal is a definite answer that no job exists; anything else leaves the outcome unknown. */
-async function submitted(run: () => Promise<{ readonly providerJobId: string }>): Promise<StudioSendResult> {
+async function submitted(run: () => Promise<{ readonly providerJobId: string }>, secret: string): Promise<StudioSendResult> {
   try {
     const submission = await run();
+    if (responseContainsCredential(submission.providerJobId, secret)) throw new StudioVideoRefused("The provider returned an unsafe job id.");
     return { providerJobId: submission.providerJobId, pending: true };
   } catch (error) {
-    if (providerRefused(error)) return { providerJobId: null, failed: error instanceof Error ? error.message : String(error) };
-    throw error;
+    if (providerRefused(error)) return { providerJobId: null, failed: "The provider rejected the submission." };
+    throw new StudioVideoRefused("The provider submission outcome is unknown.");
   }
 }
 
@@ -351,14 +457,27 @@ function hostedOperation(context: StudioSendContext): HostedProviderOperation {
 }
 
 function mediaOf(context: StudioSendContext, endpointId: string): HostedMediaDownloader {
-  return (url: string) => context.downloadMedia(endpointId, url);
+  return async (url) => {
+    if (responseContainsCredential(url, context.apiKey)) throw new StudioVideoRefused("The provider returned an unsafe output URL.");
+    const media = await context.downloadMedia(endpointId, url);
+    if (responseContainsCredential(media.bytes, context.apiKey) || responseContainsCredential(media.mediaType, context.apiKey)) throw new StudioVideoRefused("The provider returned unsafe media.");
+    return media;
+  };
+}
+
+function safeProviderFetch(base: FetchFn | undefined, secret: string): FetchFn {
+  return async (input, init) => {
+    const response = await (base ?? globalThis.fetch)(input, init);
+    if (responseContainsCredential(new Uint8Array(await response.clone().arrayBuffer()), secret)) throw new StudioVideoRefused("Oxen returned unsafe evidence.");
+    return response;
+  };
 }
 
 /**
  * Records the response of the one poll read the client makes through `fetch`. The adapter keeps no response bytes, so this
  * is the only place the completion body is seen. The request is passed on unchanged.
  */
-function evidenceTap(base: FetchFn | undefined, path: RegExp): { readonly fetch: FetchFn; readonly evidence: () => StudioProviderResponse | null } {
+function evidenceTap(base: FetchFn | undefined, path: RegExp, secret?: string): { readonly fetch: FetchFn; readonly evidence: () => StudioProviderResponse | null } {
   let captured: StudioProviderResponse | null = null;
   const inner: FetchFn = base ?? ((input, init) => globalThis.fetch(input, init));
   return {
@@ -366,7 +485,9 @@ function evidenceTap(base: FetchFn | undefined, path: RegExp): { readonly fetch:
       const response = await inner(input, init);
       const href = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
       if ((init?.method ?? "GET").toUpperCase() === "GET" && path.test(new URL(href).pathname)) {
-        captured = { httpStatus: response.status, responseBytes: new Uint8Array(await response.clone().arrayBuffer()) };
+        const responseBytes = new Uint8Array(await response.clone().arrayBuffer());
+        if (secret !== undefined && responseContainsCredential(responseBytes, secret)) throw new StudioVideoRefused("The provider returned unsafe evidence.");
+        captured = { httpStatus: response.status, responseBytes };
       }
       return response;
     },

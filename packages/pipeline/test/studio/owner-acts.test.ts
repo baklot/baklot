@@ -5,6 +5,7 @@ import type { ArtifactStore, StoredArtifact } from "../../../core/src/ports.ts";
 import type { Principal } from "../../../core/src/studio/common.ts";
 import { accountBudgetPath, BudgetRepository, productionBudgetPath, reservationPath, stationBudgetPath, type Budget, type BudgetTarget, type Reservation } from "../../src/hosted/budget-state.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
+import { appendOperationLedgerEntry } from "../../src/hosted/operation-ledger.ts";
 import { captureProviderPollEvidence } from "../../src/hosted/provider-poll-evidence.ts";
 import { prepareOperationIndexAppend, readActionOperationIndexInTransaction, type ActionOperationIndex, type IndexedOperationState } from "../../src/hosted/operation-index.ts";
 import { operationClassSettingsPath } from "../../src/hosted/operation-class-settings.ts";
@@ -23,6 +24,7 @@ import {
   StudioOwnerActRefused,
 } from "../../src/hosted/studio/owner-acts.ts";
 import { STUDIO_CHALLENGE_LIFETIME_MS } from "../../src/hosted/studio/review.ts";
+import { ensureStudioLibrary } from "../../src/hosted/studio/library.ts";
 
 const ACCOUNT = "account";
 const OWNER: Principal = { kind: "person", accountId: ACCOUNT };
@@ -50,7 +52,7 @@ interface Fixture {
 }
 
 /** An account with a production, an account budget of 1000, a production budget of 1000 and a station budget of 500. */
-async function fixture(studio: boolean, maximumMicros = 60): Promise<Fixture> {
+async function fixture(studio: boolean, maximumMicros = 60, stationBudget = true): Promise<Fixture> {
   const db = new MemoryStateDatabase();
   const budget = new BudgetRepository(db, ACCOUNT);
   const productions = new ProductionRepository(db, ACCOUNT, { maxClockSkewMs: 0 });
@@ -75,7 +77,7 @@ async function fixture(studio: boolean, maximumMicros = 60): Promise<Fixture> {
   await budget.createAccountBudget(1000);
   await productions.create("film", state);
   await budget.createProductionBudget("film", 1000);
-  await budget.createStationBudget("film", "shot-1", 500);
+  if (stationBudget) await budget.createStationBudget("film", "shot-1", 500);
   await productions.enqueue({ productionId: "film", expectedRevision: 0, nextStatus: "active", nextState: state, action: { id: "action", kind: "generate", paid: false, payload: null } });
   await db.transaction(async (tx) => {
     const path = hostedActionOperationIndexPath(ACCOUNT, "action");
@@ -158,6 +160,46 @@ async function recordFor(s: Fixture, challengeId: string) {
 function beginNext(s: Fixture, logicalStepId: string) {
   return s.operations.beginOperation({ ...s.binding, logicalStepId, inputBindingDigest: `binding-${logicalStepId}` });
 }
+
+describe("owner acts: batch write-off", () => {
+  test("invalid counts and duplicate ids are refused before any state or money read", async () => {
+    let reads = 0;
+    const db: StateDatabase = {
+      get: async () => { reads++; throw new Error("unexpected read"); },
+      transaction: async () => { reads++; throw new Error("unexpected transaction"); },
+      listActions: async () => { reads++; throw new Error("unexpected list"); },
+    };
+    for (const operationIds of [[], ["same", "same"], Array.from({ length: 51 }, (_, n) => `id-${n}`)]) {
+      expect(await refusal(prepareOwnerAct(db, ACCOUNT, { actor: OWNER, act: { kind: "write_off_many", operationIds } }, { authority: personAccountAuthority }))).toBe("invalid_payload");
+    }
+    expect(reads).toBe(0);
+  });
+
+  test("a failed member rolls back the whole batch; a valid batch updates shared budgets and its action index once", async () => {
+    const s = await fixture(true);
+    const first = await dispatching(s, "batch-1");
+    const second = await dispatching(s, "batch-2");
+    await s.operations.markUnknown(first.permit);
+    await s.operations.markUnknown(second.permit);
+    await setActionStatus(s, "failed");
+    const prepared = await prepareOwnerAct(s.db, ACCOUNT, { actor: OWNER, act: { kind: "write_off_many", operationIds: [first.id, second.id] } }, ownerOptions(s));
+    const path = reservationPath(ACCOUNT, second.id);
+    const reservation = (await s.db.get<Reservation>(path))!;
+    await s.db.transaction(async (tx) => { tx.set(path, { ...reservation, status: "settled" }); });
+    const before = await budgetsOf(s);
+    await expect(recordFor(s, prepared.challengeId)).rejects.toThrow();
+    expect(await budgetsOf(s)).toEqual(before);
+    expect((await s.operations.getOperation(first.id))?.state).toBe("unknown");
+    expect((await s.operations.getOperation(second.id))?.state).toBe("unknown");
+    expect(await s.db.get(ownerActConsumedPath(ACCOUNT, prepared.challengeId))).toBeNull();
+    await s.db.transaction(async (tx) => { tx.set(path, reservation); });
+    await recordFor(s, prepared.challengeId);
+    expect((await s.operations.getOperation(first.id))?.actualMicros).toBe(60);
+    expect((await s.operations.getOperation(second.id))?.actualMicros).toBe(60);
+    for (const budget of await budgetsOf(s)) expect(budget).toMatchObject({ spentMicros: 120, reservedMicros: 0 });
+    expect((await s.db.get<ActionOperationIndex>(hostedActionOperationIndexPath(ACCOUNT, "action")))?.stateCounts).toMatchObject({ unknown: 0, settled: 2 });
+  });
+});
 
 describe("owner acts: write-off", () => {
   test("writing off an unknown take operation settles owner_write_off at its maximum, releases the reservation, raises spent by the maximum on all three budgets, and the next SH02 enqueue succeeds", async () => {
@@ -280,6 +322,140 @@ describe("owner acts: clear breach", () => {
 });
 
 describe("owner acts: set limit", () => {
+  test("a late stage budget adopts provisional debits and follows both upward and downward invoice replacement", async () => {
+    const s = await fixture(true, 100, false);
+    const first = await dispatching(s, "provisional-up");
+    const second = await dispatching(s, "provisional-down");
+    const accounting = new OperationRepository(s.db, ACCOUNT, {
+      maxClockSkewMs: 0,
+      authority: {
+        quote: async () => { throw new Error("unused"); },
+        dispatch: async () => { throw new Error("unused"); },
+        cost: async (_tx, _operation, digest) => digest === "metered"
+          ? { basis: "metered_list_price", micros: 30, evidenceDigest: digest }
+          : { basis: "operator_invoice", micros: digest === "invoice-up" ? 90 : 10, evidenceDigest: digest },
+      },
+    });
+    await accounting.recordResultAndAccount(first.permit, "result-a", "metered");
+    await accounting.recordResultAndAccount(second.permit, "result-b", "metered");
+    const prepared = await prepareSetLimit(s, [{ target: SHOT_1, limitMicros: 80 }]);
+    await recordFor(s, prepared.challengeId);
+    expect((await s.budget.getReservation(first.id))?.stationId).toBe("shot-1");
+    expect((await s.budget.getReservation(second.id))?.stationId).toBe("shot-1");
+    await accounting.recordResultAndAccount(first.permit, "result-a", "invoice-up");
+    expect(await s.budget.getStationBudget("film", "shot-1")).toMatchObject({ spentMicros: 120, reservedMicros: 0, breached: true });
+    await accounting.recordResultAndAccount(second.permit, "result-b", "invoice-down");
+    expect(await s.budget.getStationBudget("film", "shot-1")).toMatchObject({ spentMicros: 100, reservedMicros: 0, breached: true });
+    expect(await s.budget.getProductionBudget("film")).toMatchObject({ spentMicros: 100 });
+    expect(await s.budget.getAccountBudget()).toMatchObject({ spentMicros: 100 });
+  });
+  test("more than 400 mutable reservations across two new stages refuse the entire act", async () => {
+    const s = await fixture(true, 60, false);
+    for (let n = 0; n < 401; n++) {
+      const id = `prior-${n}`;
+      const stationId = n < 201 ? "shot-1" : "shot-2";
+      await s.db.transaction(async (tx) => {
+        const append = await appendOperationLedgerEntry(tx, ACCOUNT, "film", { operationId: id, actionId: "old-action", operationClass: "shot-still", stationId, createdAtMs: n });
+        tx.create(reservationPath(ACCOUNT, id), { actionId: id, productionId: "film", maximumMicros: 1, status: "settled", actualMicros: null, settlementEvidence: `evidence-${n}`, accounting: { schema: 1, basis: "metered_list_price", provisionalMicros: 1 } });
+        append.commit();
+      });
+    }
+    const act = prepareSetLimit(s, [{ target: SHOT_1, limitMicros: 1000 }, { target: SHOT_2, limitMicros: 1000 }]);
+    await expect(act).rejects.toMatchObject({ code: "invalid_payload", message: "too many runs are in progress on this stage to add a budget now" });
+    expect(await s.budget.getStationBudget("film", "shot-1")).toBeNull();
+    expect(await s.budget.getStationBudget("film", "shot-2")).toBeNull();
+    expect((await s.budget.getReservation("prior-0"))?.stationId).toBeUndefined();
+  });
+  test("400 mutable reservations are adopted while final settled debits need no reservation write", async () => {
+    const s = await fixture(true, 60, false);
+    for (let n = 0; n < 401; n++) {
+      const id = `bounded-${n}`;
+      const accounting = n < 200 ? { schema: 1, basis: "pending" } : n < 400 ? { schema: 1, basis: "metered_list_price", provisionalMicros: 1 } : { schema: 1, basis: "provider_billed", priorMetered: null };
+      const reservation = { actionId: id, productionId: "film", maximumMicros: 1, status: n < 200 ? "reserved" : "settled", actualMicros: n === 400 ? 1 : null, settlementEvidence: n < 200 ? null : `evidence-${n}`, accounting };
+      await s.db.transaction(async (tx) => {
+        const append = await appendOperationLedgerEntry(tx, ACCOUNT, "film", { operationId: id, actionId: "old-action", operationClass: "shot-still", stationId: "shot-1", createdAtMs: n });
+        tx.create(reservationPath(ACCOUNT, id), reservation);
+        append.commit();
+      });
+    }
+    const prepared = await prepareSetLimit(s, [{ target: SHOT_1, limitMicros: 1000 }]);
+    await recordFor(s, prepared.challengeId);
+    expect(await s.budget.getStationBudget("film", "shot-1")).toMatchObject({ spentMicros: 201, reservedMicros: 200 });
+    expect((await s.budget.getReservation("bounded-0"))?.stationId).toBe("shot-1");
+    expect((await s.budget.getReservation("bounded-200"))?.stationId).toBe("shot-1");
+    expect((await s.budget.getReservation("bounded-400"))?.stationId).toBeUndefined();
+  });
+  test("a missing production budget adopts ledger spend and reservations before a later invoice", async () => {
+    const s = await fixture(true, 100, false);
+    const first = await dispatching(s, "production-provisional");
+    const second = await dispatching(s, "production-open");
+    const accounting = new OperationRepository(s.db, ACCOUNT, {
+      maxClockSkewMs: 0,
+      authority: {
+        quote: async () => { throw new Error("unused"); },
+        dispatch: async () => { throw new Error("unused"); },
+        cost: async (_tx, _operation, digest) => digest === "metered"
+          ? { basis: "metered_list_price", micros: 30, evidenceDigest: digest }
+          : { basis: "operator_invoice", micros: 90, evidenceDigest: digest },
+      },
+    });
+    await accounting.recordResultAndAccount(first.permit, "result-a", "metered");
+    await s.db.transaction(async (tx) => { tx.delete(productionBudgetPath(ACCOUNT, "film")); });
+    await expect(prepareSetLimit(s, [{ target: PRODUCTION, limitMicros: 129 }])).rejects.toMatchObject({ code: "invalid_payload", message: "the limit is below spent plus reserved" });
+    const prepared = await prepareSetLimit(s, [{ target: PRODUCTION, limitMicros: 130 }]);
+    await recordFor(s, prepared.challengeId);
+    expect(await s.budget.getProductionBudget("film")).toMatchObject({ spentMicros: 30, reservedMicros: 100 });
+    await accounting.recordResultAndAccount(first.permit, "result-a", "invoice");
+    expect(await s.budget.getProductionBudget("film")).toMatchObject({ spentMicros: 90, reservedMicros: 100, breached: true });
+    await accounting.recordResultAndAccount(second.permit, "result-b", "invoice");
+    expect(await s.budget.getProductionBudget("film")).toMatchObject({ spentMicros: 180, reservedMicros: 0, breached: true });
+  });
+
+  test("a missing shared-library budget adopts scoped ledger spend and reservations", async () => {
+    const db = new MemoryStateDatabase();
+    const budget = new BudgetRepository(db, ACCOUNT);
+    await ensureStudioLibrary(db, ACCOUNT);
+    await budget.createAccountBudget(1000);
+    await budget.createProductionBudget("studio-library", 1000);
+    const lease: Lease = { actionId: "library-action", productionId: "studio-library", owner: "worker", claimId: "claim", epoch: 1, expiresAtMs: 10_000 };
+    await db.transaction(async (tx) => {
+      tx.create(hostedActionPath(ACCOUNT, lease.actionId), { id: lease.actionId, productionId: lease.productionId, kind: "studio.media", paid: false, payload: { operationClass: "shot-still" }, fingerprint: "library", status: "running", epoch: 1, owner: lease.owner, claimId: lease.claimId, expiresAtMs: lease.expiresAtMs, createdAtMs: 1000, updatedAtMs: 1000, result: null });
+      tx.create(hostedActionOperationIndexPath(ACCOUNT, lease.actionId), emptyActionOperationIndex(lease.productionId, lease.actionId));
+    });
+    const operations = new OperationRepository(db, ACCOUNT, { clock: () => 1000, maxClockSkewMs: 0, authority: {
+      quote: async () => ({ provider: "fal", model: "model", credentialRevision: 1, requestDigest: "request", quoteDigest: "quote", maximumMicros: 100, operationClass: "shot-still", scope: { kind: "client", id: "client-1" } }),
+      dispatch: async () => {},
+      cost: async (_tx, _operation, digest) => digest === "metered"
+        ? { basis: "metered_list_price", micros: 30, evidenceDigest: digest }
+        : { basis: "operator_invoice", micros: 90, evidenceDigest: digest },
+    } });
+    const request = { productionId: lease.productionId, expectedRevision: 0, lease };
+    const first = await operations.beginOperation({ ...request, logicalStepId: "library-first", inputBindingDigest: "first" });
+    const second = await operations.beginOperation({ ...request, logicalStepId: "library-second", inputBindingDigest: "second" });
+    const firstPermit = await operations.authorizeDispatch({ ...request, operationId: first.operation.id });
+    const secondPermit = await operations.authorizeDispatch({ ...request, operationId: second.operation.id });
+    await operations.recordResultAndAccount(firstPermit, "result-a", "metered");
+    await db.transaction(async (tx) => { tx.delete(productionBudgetPath(ACCOUNT, "studio-library")); });
+    const target: BudgetTarget = { kind: "production", productionId: "studio-library" };
+    await expect(prepareOwnerAct(db, ACCOUNT, { actor: OWNER, act: { kind: "set_limit", targets: [{ target, limitMicros: 129 }] } }, { authority: personAccountAuthority, clock: () => 1000 })).rejects.toMatchObject({ code: "invalid_payload" });
+    const prepared = await prepareOwnerAct(db, ACCOUNT, { actor: OWNER, act: { kind: "set_limit", targets: [{ target, limitMicros: 130 }] } }, { authority: personAccountAuthority, clock: () => 1000 });
+    await recordOwnerAct(db, ACCOUNT, { actor: OWNER, challengeId: prepared.challengeId, response: "passkey-ok" }, { authority: personAccountAuthority, clock: () => 1000, verifier });
+    expect(await budget.getProductionBudget("studio-library")).toMatchObject({ spentMicros: 30, reservedMicros: 100 });
+    await operations.recordResultAndAccount(firstPermit, "result-a", "invoice");
+    await operations.recordResultAndAccount(secondPermit, "result-b", "invoice");
+    expect(await budget.getProductionBudget("studio-library")).toMatchObject({ spentMicros: 180, reservedMicros: 0, breached: true });
+  });
+  test("account, production and library budgets must exist before those scopes can reserve money", async () => {
+    const s = await fixture(true, 60, false);
+    await s.db.transaction(async (tx) => { tx.delete(productionBudgetPath(ACCOUNT, "film")); });
+    await expect(s.db.transaction((tx) => s.budget.reserveInTransaction(tx, "film", "without-production", 1))).rejects.toThrow("missing or invalid budget");
+    await expect(s.db.transaction((tx) => s.budget.reserveInTransaction(tx, "studio-library", "without-library", 1))).rejects.toThrow("missing or invalid budget");
+    expect(await s.budget.getReservation("without-production")).toBeNull();
+    expect(await s.budget.getReservation("without-library")).toBeNull();
+    await s.db.transaction(async (tx) => { tx.delete(accountBudgetPath(ACCOUNT)); });
+    await expect(s.db.transaction((tx) => s.budget.reserveAccountInTransaction(tx, "studio-checks", "without-account", 1))).rejects.toThrow("missing or invalid budget");
+    expect(await s.budget.getReservation("without-account")).toBeNull();
+  });
   test("set_limit on the shot-video cap moves it with revision + 1", async () => {
     const s = await fixture(true);
     const first = await prepareOwnerAct(s.db, ACCOUNT, { actor: OWNER, act: { kind: "set_limit", operationClass: "shot-video", maxOperationMicroUsd: 500 } }, ownerOptions(s));

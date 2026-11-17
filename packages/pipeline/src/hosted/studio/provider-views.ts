@@ -14,8 +14,9 @@ import type { ModelRef, SpendHoldReason } from "../../../../core/src/provider-vo
 import type { RoutingRecordRevision } from "../../../../core/src/routing-record.ts";
 import { BudgetRepository, reservationPath, type Budget, type BudgetTarget, type Reservation } from "../budget-state.ts";
 import { hostedCredentialDocumentId } from "../credential-identity.ts";
-import { hostedAccountKey, StateConflict, type Json, type StateDatabase } from "../production-state.ts";
-import { hostedOperationId, hostedOperationPath, operationInputDigest, type ProviderOperation } from "../operation-state.ts";
+import { hostedActionPath, StateConflict, type Action, type Json, type StateDatabase } from "../production-state.ts";
+import { hostedOperationPath, operationInputDigest, type ProviderOperation } from "../operation-state.ts";
+import { ledgerAmounts, readOperationLedger } from "../operation-ledger.ts";
 import { loadProviderCatalog, type ProviderCatalog } from "../provider-catalog.ts";
 import { TariffRepository, tariffDigest } from "../tariff-state.ts";
 import { approvedStartFrame, capIn, loadStudioAdmissionFacts, storedRoutingOf, studioGenerationRequest, studioSelectionInput, type StudioAdmissionFacts, type StudioOperationExtras } from "./admission.ts";
@@ -23,22 +24,10 @@ import { loadStudioBindingState } from "./controller.ts";
 import { studioProduction, type StudioAddress } from "./controller-core.ts";
 import { type StudioBindingState, type StudioGenerateActionPayload, type StudioPricing, type StudioStartFrame } from "./contract.ts";
 import { STUDIO_GENERATE_ACTION_FORMAT, STUDIO_GENERATE_ACTION_KIND } from "./kind.ts";
-import { probeCredentialState, readProviderProbe, type ProbeCredentialState, type ProviderProbeRecord } from "./probe-record.ts";
+import { probeCredentialState, readProviderProbe } from "./probe-record.ts";
 import { studioQuoteEvidencePath, type StudioQuoteEvidence } from "./quotes.ts";
 
-/** The operation classes the studio generates. The audio classes wait for their stations (Phase H). */
-export const STUDIO_VIEW_CLASSES: readonly OperationClass[] = ["shot-still", "shot-video"];
-
-/** The mock surface each view backs. Evidence and Comparison have no view yet (DISPATCH section 11). */
-export const PROVIDER_SURFACE_VIEWS: Readonly<Record<string, string>> = {
- Providers: "studioProviderPanel",
- "Model catalog": "studioModelCatalog",
- Budgets: "studioBudgetPanel",
- "Shot contracts: routing": "studioShotRouting",
- "Admission preview (stills and takes)": "studioAdmissionPreview",
- Operations: "studioOperationLedger",
- Holds: "studioHolds",
-};
+const SHOT_CLASSES: readonly OperationClass[] = ["shot-still", "shot-video"];
 
 export interface ViewOptions {
  readonly catalog?: ProviderCatalog;
@@ -56,27 +45,6 @@ export interface BudgetViewOptions extends ViewOptions {
  readonly stationIds: readonly string[];
 }
 
-/** The key state a provider's panel shows: the stored state, or failing when a probe fails at the current revision (L53). */
-export type ProviderKeyState = "active" | "revoked" | "failing" | "missing";
-
-export interface ProviderPanelRow {
- readonly provider: string;
- readonly credential: { readonly state: ProviderKeyState; readonly revision: number | null };
- readonly probe: { readonly result: ProviderProbeRecord["result"]; readonly credentialRevision: number; readonly httpStatus: number | null; readonly checkedAt: number } | null;
- readonly probeState: ProbeCredentialState;
- readonly models: readonly { readonly model: string; readonly operationClass: OperationClass }[];
-}
-
-export interface CatalogRow {
- readonly provider: string;
- readonly model: string;
- readonly operationClasses: readonly OperationClass[];
- readonly capabilities: unknown;
- readonly limits: unknown;
- readonly licence: unknown;
- readonly deprecation: unknown;
- readonly listPrice: unknown;
-}
 
 export interface BudgetRow {
  readonly target: BudgetTarget;
@@ -101,18 +69,23 @@ export type LedgerHold = { readonly reason: "submission_unknown"; readonly clear
 export interface LedgerRow {
  readonly operationId: string;
  readonly logicalStepId: string;
- readonly shotId: string;
- readonly artifact: string;
+ readonly shotId: string | null;
+ readonly artifact: string | null;
  readonly ordinal: number;
+ readonly operationClass: string;
+ readonly createdAtMs: number | null;
  readonly provider: string;
  readonly model: string;
  readonly endpointId: string;
  readonly state: ProviderOperation["state"];
+ readonly actionStatus: Action["status"] | null;
  readonly quoteSource: string | null;
  readonly quoteRef: string;
  readonly maximumMicros: number;
  readonly settledMicros: number | null;
- readonly basis: string | null;
+ readonly basis: "pending" | "provisional" | "actual" | "write_off" | null;
+ readonly spentMicros: number;
+ readonly reservedMicros: number;
  readonly stationId: string | null;
  readonly overrun: boolean;
  readonly hold: LedgerHold;
@@ -151,7 +124,7 @@ export type StudioAdmissionPreview =
   readonly candidates: readonly PreviewCandidate[];
   readonly excluded: readonly PreviewExclusion[];
   readonly selection: PreviewSelection;
-  readonly budgets: { readonly account: PreviewBudget; readonly production: PreviewBudget; readonly station: PreviewBudget };
+  readonly budgets: { readonly account: PreviewBudget; readonly production: PreviewBudget; readonly station: PreviewBudget | null };
  };
 
 export interface StudioHold {
@@ -188,47 +161,6 @@ function isGeneratePayload(value: unknown): value is StudioGenerateActionPayload
  return isObject(value) && value["format"] === STUDIO_GENERATE_ACTION_FORMAT && typeof value["logicalStepId"] === "string" && typeof value["shotId"] === "string" && typeof value["artifact"] === "string";
 }
 
-/** The Providers surface: each provider's key state, its latest probe at the revision it names, and its studio models. */
-export async function studioProviderPanel(db: StateDatabase, address: StudioAddress, options: ViewOptions): Promise<ProviderPanelRow[]> {
- const catalog = options.catalog ?? loadProviderCatalog();
- const rows: ProviderPanelRow[] = [];
- for (const provider of [...new Set(STUDIO_VIEW_CLASSES.flatMap((cls) => catalog.forClass(cls).map((entry) => entry.provider)))].sort()) {
-  const record = await db.get<{ schema: number; revision: number; state: string }>(`providerCredentials/${hostedCredentialDocumentId(address.accountId, provider)}`);
-  const stored = record !== null && record.schema === 1 && Number.isSafeInteger(record.revision) && record.revision >= 1 ? record : null;
-  const probe = await readProviderProbe(db, address.accountId, provider);
-  const probeState = probeCredentialState(probe, stored?.revision ?? 0);
-  let state: ProviderKeyState = "missing";
-  if (stored !== null && probeState === "failing" && stored.state === "active") state = "failing";
-  else if (stored !== null && (stored.state === "active" || stored.state === "revoked")) state = stored.state;
-  const models: { model: string; operationClass: OperationClass }[] = [];
-  for (const cls of STUDIO_VIEW_CLASSES) {
-   for (const entry of catalog.forClass(cls)) if (entry.provider === provider) models.push({ model: entry.model, operationClass: cls });
-  }
-  rows.push({
-   provider,
-   credential: { state, revision: stored?.revision ?? null },
-   probe: probe === null ? null : { result: probe.result, credentialRevision: probe.credentialRevision, httpStatus: probe.httpStatus, checkedAt: probe.checkedAt },
-   probeState,
-   models,
-  });
- }
- return rows;
-}
-
-/** The Model catalog surface: models as data, each fact as the catalog holds it, with the studio classes it serves. */
-export function studioModelCatalog(options: ViewOptions): CatalogRow[] {
- const catalog = options.catalog ?? loadProviderCatalog();
- return catalog.entries.map((entry) => ({
-  provider: entry.provider,
-  model: entry.model,
-  operationClasses: STUDIO_VIEW_CLASSES.filter((cls) => catalog.forClass(cls).some((item) => item.provider === entry.provider && item.model === entry.model)),
-  capabilities: entry.capabilities,
-  limits: entry.limits,
-  licence: entry.licence,
-  deprecation: entry.deprecation,
-  listPrice: entry.listPrice,
- }));
-}
 
 /**
  * The amount a settlement recorded: the reservation's actual figure, else the provisional figure of a metered settlement
@@ -241,47 +173,48 @@ function settledMicrosOf(op: ProviderOperation, reservation: Reservation | null)
  return op.actualMicros;
 }
 
-/** Reads every admitted operation of the production and its reservation, from its generation actions and their logical steps. Writes nothing. */
+/** Reads the lasting index and each operation's accounting, including finished actions. */
 export async function readStudioLedger(db: StateDatabase, address: StudioAddress): Promise<LedgerReadout> {
- const actions = await db.listActions(hostedAccountKey(address.accountId), address.productionId);
- const steps = new Map<string, StudioGenerateActionPayload>();
- for (const action of actions) {
-  if (action.kind !== STUDIO_GENERATE_ACTION_KIND || !isGeneratePayload(action.payload)) continue;
-  steps.set(action.payload.logicalStepId, action.payload);
- }
- const rows: LedgerRow[] = [];
- const operations = new Map<string, { readonly op: ProviderOperation; readonly reservation: Reservation | null }>();
- for (const [logicalStepId, payload] of steps) {
-  for (let ordinal = 0; ordinal < 100; ordinal += 1) {
-   const operationId = hostedOperationId(address.productionId, logicalStepId, ordinal);
-   const op = await db.get<ProviderOperation>(hostedOperationPath(address.accountId, operationId));
-   if (op === null) break;
-   const reservation = await db.get<Reservation>(reservationPath(address.accountId, operationId));
-   operations.set(operationId, { op, reservation });
-   const studio: StudioOperationRecord = op;
-   const settled = settledMicrosOf(op, reservation);
-   rows.push({
-    operationId,
-    logicalStepId,
-    shotId: payload.shotId,
-    artifact: payload.artifact,
-    ordinal,
-    provider: op.provider,
-    model: op.model,
-    endpointId: studio.endpointId ?? op.provider,
-    state: op.state,
-    quoteSource: op.quoteSource ?? null,
-    quoteRef: studio.quoteRef ?? "",
-    maximumMicros: op.maximumMicros,
-    settledMicros: settled,
-    basis: op.accounting?.basis ?? reservation?.accounting?.basis ?? null,
-    stationId: reservation?.stationId ?? null,
-    overrun: reservation !== null && reservation.status === "settled" && settled !== null && settled > reservation.maximumMicros,
-    hold: op.state === "unknown" ? { reason: "submission_unknown", clearedBy: "write_off" } : null,
-   });
+ const entries = await readOperationLedger(db, address.accountId, address.productionId);
+ const records = await Promise.all(entries.map(async (entry) => {
+  const [op, reservation, action] = await Promise.all([
+   db.get<ProviderOperation>(hostedOperationPath(address.accountId, entry.operationId)),
+   db.get<Reservation>(reservationPath(address.accountId, entry.operationId)),
+   db.get<Action>(hostedActionPath(address.accountId, entry.actionId)),
+  ]);
+  if (op === null || op.id !== entry.operationId || op.productionId !== address.productionId || op.parentActionId !== entry.actionId) {
+   throw new StateConflict("operation ledger entry does not match its operation");
   }
- }
- return { rows, operations };
+  if (reservation !== null && (reservation.actionId !== entry.operationId || reservation.productionId !== address.productionId)) {
+   throw new StateConflict("operation ledger entry does not match its reservation");
+  }
+  if (action !== null && (action.id !== entry.actionId || action.productionId !== address.productionId)) {
+   throw new StateConflict("operation ledger entry does not match its action");
+  }
+  const payload = action?.kind === STUDIO_GENERATE_ACTION_KIND && isGeneratePayload(action.payload) ? action.payload : null;
+  const amounts = reservation === null ? { spentMicros: 0, reservedMicros: 0 } : ledgerAmounts(reservation);
+  const basis: LedgerRow["basis"] = reservation === null ? null
+   : reservation.status === "reserved" ? "pending"
+   : reservation.accounting?.basis === "metered_list_price" ? "provisional"
+   : reservation.accounting?.basis === "owner_write_off" ? "write_off" : "actual";
+  const studio: StudioOperationRecord = op;
+  const settled = settledMicrosOf(op, reservation);
+  const row: LedgerRow = {
+   operationId: entry.operationId, logicalStepId: op.logicalStepId,
+   shotId: payload?.shotId ?? null, artifact: payload?.artifact ?? null,
+   ordinal: op.admissionOrdinal ?? 0, operationClass: entry.operationClass, createdAtMs: entry.createdAtMs,
+   provider: op.provider, model: op.model, endpointId: studio.endpointId ?? op.provider, state: op.state, actionStatus: action?.status ?? null,
+   quoteSource: op.quoteSource ?? null, quoteRef: studio.quoteRef ?? "", maximumMicros: op.maximumMicros,
+   settledMicros: settled, basis, ...amounts, stationId: entry.stationId,
+   overrun: reservation !== null && reservation.status === "settled" && settled !== null && settled > reservation.maximumMicros,
+   hold: op.state === "unknown" ? { reason: "submission_unknown", clearedBy: "write_off" } : null,
+  };
+  return { row, op, reservation };
+ }));
+ return {
+  rows: records.map(({ row }) => row),
+  operations: new Map(records.map(({ row, op, reservation }) => [row.operationId, { op, reservation }])),
+ };
 }
 
 /** The Operations surface: each admitted operation with its endpoint, state, quote source, maximum, settled amount, basis and hold. */
@@ -342,11 +275,15 @@ export async function studioHolds(db: StateDatabase, address: StudioAddress, opt
   const subject = budget.target.kind === "station" ? `station ${budget.target.stationId}` : budget.target.kind;
   holds.push({ reason: "budget_breached", shotId: null, subject, detail: `breached by ${budget.evidence.length} settled operation(s)`, clearedBy: "clear_breach" });
  }
- for (const provider of await studioProviderPanel(db, address, options)) {
-  if (provider.credential.state !== "active") holds.push({ reason: "credential_unavailable", shotId: null, subject: provider.provider, detail: `credential is ${provider.credential.state}`, clearedBy: "credential" });
- }
  const catalog = options.catalog ?? loadProviderCatalog();
- for (const cls of STUDIO_VIEW_CLASSES) {
+ for (const provider of [...new Set(SHOT_CLASSES.flatMap((cls) => catalog.forClass(cls).map((entry) => entry.provider)))].sort()) {
+  const stored = await db.get<{ schema: number; revision: number; state: string }>(`providerCredentials/${hostedCredentialDocumentId(address.accountId, provider)}`);
+  const valid = stored !== null && stored.schema === 1 && Number.isSafeInteger(stored.revision) && stored.revision >= 1;
+  const probe = valid ? await readProviderProbe(db, address.accountId, provider) : null;
+  const state = !valid ? "missing" : stored.state === "active" && probeCredentialState(probe, stored.revision) === "failing" ? "failing" : stored.state;
+  if (state !== "active") holds.push({ reason: "credential_unavailable", shotId: null, subject: provider, detail: `credential is ${state}`, clearedBy: "credential" });
+ }
+ for (const cls of SHOT_CLASSES) {
   if (catalog.forClass(cls).length === 0) continue;
   if ((await capIn(db, address.accountId, cls)).kind === "unset") holds.push({ reason: "spend_refused", shotId: null, subject: cls, detail: `no operation cap is set for ${cls}`, clearedBy: "set_limit" });
  }
@@ -436,7 +373,7 @@ export async function studioAdmissionPreview(db: StateDatabase, address: StudioA
   budgets: {
    account: { availableMicroUsd: facts.budgets.account.availableMicroUsd, breached: facts.budgets.account.breached },
    production: { availableMicroUsd: facts.budgets.production.availableMicroUsd, breached: facts.budgets.production.breached },
-   station: { availableMicroUsd: facts.budgets.station.availableMicroUsd, breached: facts.budgets.station.breached },
+   station: facts.budgets.station === undefined ? null : { availableMicroUsd: facts.budgets.station.availableMicroUsd, breached: facts.budgets.station.breached },
   },
  };
 }
@@ -454,11 +391,11 @@ export async function studioShotRouting(db: StateDatabase, address: StudioAddres
  const prohibited = state.plan.plan.prohibitions.some((item) => item.kind === "generated_imagery" && (item.scope === "production" || item.shotId === shotId));
  const generated = shot.stillSource === "generated" && !prohibited;
  const classRecords: Record<string, RoutingRecordRevision | null> = {};
- for (const cls of STUDIO_VIEW_CLASSES) classRecords[cls] = await storedRoutingOf(db, address, `routing/class/${cls}`);
+ for (const cls of SHOT_CLASSES) classRecords[cls] = await storedRoutingOf(db, address, `routing/class/${cls}`);
  let previews: Record<string, StudioAdmissionPreview> | null = null;
  if (generated) {
   previews = {};
-  for (const cls of STUDIO_VIEW_CLASSES) previews[cls] = await studioAdmissionPreview(db, address, shotId, cls, options);
+  for (const cls of SHOT_CLASSES) previews[cls] = await studioAdmissionPreview(db, address, shotId, cls, options);
  }
  return {
   shotId,

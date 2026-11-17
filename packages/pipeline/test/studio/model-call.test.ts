@@ -1,0 +1,1348 @@
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { createHash } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { studioModelPortOf } from "../../../../apps/studio/server/model-port.ts";
+import type { CatalogEntry } from "../../../core/src/provider-catalog-entry.ts";
+import { MemoryGcsStorageDriver } from "../../../core/src/gcs-driver.ts";
+import type { ReviewMediaRecord, ReviewMediaState } from "../../../core/src/studio/review-media.ts";
+import type { ModelRef } from "../../../core/src/provider-vocabulary.ts";
+import { createGeminiWireFake, GEMINI_FAKE_API_KEY } from "../../../providers/test/wire-fakes/gemini.ts";
+import { createOpenAIWireFake, OPENAI_FAKE_API_KEY } from "../../../providers/test/wire-fakes/openai.ts";
+import { hostedArtifactProductionGrantPath } from "../../src/hosted/artifact-grants.ts";
+import { BudgetRepository } from "../../src/hosted/budget-state.ts";
+import { hostedCredentialDocumentId } from "../../src/hosted/credential-identity.ts";
+import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
+import { operationClassSettingsPath } from "../../src/hosted/operation-class-settings.ts";
+import { readOperationLedger } from "../../src/hosted/operation-ledger.ts";
+import { emptyActionOperationIndex, hostedActionOperationIndexPath, hostedOperationId, hostedOperationPath, operationInputDigest, operationTransportDigest, OperationRepository, type OperationAuthority, type OperationTransport, type ProviderOperation } from "../../src/hosted/operation-state.ts";
+import { hostedAccountKey, hostedActionPath, hostedProductionPath, type Action, type Json, type Lease, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
+import { loadProviderCatalog, type ProviderCatalog } from "../../src/hosted/provider-catalog.ts";
+import { StudioAdmissionHeld } from "../../src/hosted/studio/admission.ts";
+import { assertStudioLease } from "../../src/hosted/studio/controller-core.ts";
+import { interpretationQuote } from "../../src/hosted/studio/interpretation-pricing.ts";
+import { ensureStudioChecks, ensureStudioLibrary, studioChecksAddress, studioLibraryAddress } from "../../src/hosted/studio/library.ts";
+import { callStudioModel, StudioModelCallRefused, type StudioModelCallRequest, type StudioModelInput, type StudioModelPart, type StudioModelPort, type StudioReviewRenditionRef } from "../../src/hosted/studio/model-call.ts";
+import { createStudioMediaStore } from "../../src/hosted/studio/media-store.ts";
+import { studioDigest } from "../../src/hosted/studio/contract.ts";
+import { readStudioSettlementHold } from "../../src/hosted/studio/settlement.ts";
+import { personAccountAuthority, prepareOwnerAct, recordOwnerAct } from "../../src/hosted/studio/owner-acts.ts";
+import { commissionStudioProduction } from "../../src/hosted/studio/production.ts";
+import { ADDRESS, NOW_MS } from "./fixtures/interpretation-harness.ts";
+import { f3Policy } from "./fixtures/produce-production.ts";
+
+const OPENAI = { provider: "openai", model: "gpt-5.6-terra" } as const;
+const GEMINI = { provider: "gemini", model: "gemini-3.5-flash-lite" } as const;
+const GEMINI_CHEAPER = { provider: "gemini", model: "gemini-3.1-flash-lite" } as const;
+const KEY = { openai: OPENAI_FAKE_API_KEY, gemini: GEMINI_FAKE_API_KEY, atlasCloud: "fake-atlas-key", oxen: "fake-oxen-key" } as const;
+const LIMIT = 1_000_000;
+const MEDIA = new TextEncoder().encode("a stored video");
+const MEDIA_REF = { artifactId: "video/shot-1", revision: 1, digest: `sha256:${createHash("sha256").update(MEDIA).digest("hex")}`, mediaType: "video/mp4", durationSeconds: 1 };
+const SCHEMA = { type: "object", properties: { status: { const: "proposed" }, operations: { type: "array" }, expectedEffects: { type: "array" }, confidence: { type: "string" } }, required: ["status", "operations", "expectedEffects", "confidence"], additionalProperties: false };
+const SOURCE = { kind: "provider_document" as const, url: "https://example.test/family", sha256: `sha256:${"f".repeat(64)}`, observedAt: "2026-11-12" };
+const ANSWER = { status: "proposed" as const, operations: [], expectedEffects: [], confidence: "high" as const };
+const reviewDirs: string[] = [];
+afterEach(async () => {
+ await Promise.all(reviewDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
+});
+
+function catalogWith(models: readonly ModelRef[], identity?: Readonly<Record<string, string>>, withoutAudio = false): ProviderCatalog {
+ const original = loadProviderCatalog();
+ const entries = models.map((model) => {
+  const entry = original.entry(model.provider, model.model);
+  if (!entry) throw new Error(`missing catalog entry ${model.provider}/${model.model}`);
+  const id = identity?.[`${model.provider}/${model.model}`];
+  return { ...entry, ...(id ? { identity: { value: { id, name: id }, source: { ...SOURCE, kind: "price_index" as const } } } : {}), ...(withoutAudio && model.provider === "gemini" ? { capabilities: { ...entry.capabilities, readsAudio: { value: false, source: SOURCE } } } : {}) } as CatalogEntry;
+ });
+ return { revision: "test-catalog", entries, entry: (provider, model) => entries.find((item) => item.provider === provider && item.model === model), forClass: (operationClass) => entries.filter((item) => item.operationClasses.includes(operationClass)) };
+}
+
+async function harness(input: { address?: "library" | "checks"; keys?: readonly ("openai" | "gemini" | "atlasCloud" | "oxen")[]; models?: readonly ModelRef[]; identity?: Readonly<Record<string, string>>; withoutAudio?: boolean; answerText?: string } = {}) {
+ const address = input.address === "library" ? studioLibraryAddress(ADDRESS.accountId) : input.address === "checks" ? studioChecksAddress(ADDRESS.accountId) : ADDRESS;
+ const operationClass = input.address === "checks" ? "gate-instrument" as const : "model-review" as const;
+ const models = input.models ?? [OPENAI, GEMINI];
+ const db = new MemoryStateDatabase();
+ if (input.address === "library") await ensureStudioLibrary(db, address.accountId);
+ else if (input.address === "checks") await ensureStudioChecks(db, address.accountId);
+ else await commissionStudioProduction(db, { accountId: address.accountId, productionId: address.productionId, budgetLimitMicros: LIMIT, policy: f3Policy(), classRouting: [{ schemaVersion: 1, scope: { kind: "class", operationClass }, rules: { permitted: models, mode: "cheapest_eligible", fallback: false, estimates: false } }] }, { clock: () => NOW_MS });
+ const budget = new BudgetRepository(db, address.accountId);
+ await budget.createAccountBudget(LIMIT);
+ if (input.address === "library") await budget.createProductionBudget(address.productionId, LIMIT);
+ const lease: Lease = { actionId: "model-action", productionId: address.productionId, owner: "test-worker", claimId: "model-claim", epoch: 1, expiresAtMs: NOW_MS + 300_000 };
+ const action: Action = { id: lease.actionId, productionId: address.productionId, kind: "studio.agent-work", paid: false, payload: { operationClass }, fingerprint: "model-action", status: "running", epoch: 1, owner: lease.owner, claimId: lease.claimId, expiresAtMs: lease.expiresAtMs, createdAtMs: NOW_MS, updatedAtMs: NOW_MS, result: null };
+ await db.transaction(async (tx) => {
+  tx.create(hostedActionPath(address.accountId, action.id), action);
+  tx.create(hostedActionOperationIndexPath(address.accountId, action.id), emptyActionOperationIndex(address.productionId, action.id));
+  tx.create(operationClassSettingsPath(address.accountId), { schemaVersion: 1, revision: 1, classes: { [operationClass]: { maxOperationMicroUsd: LIMIT } } });
+  for (const provider of input.keys ?? ["openai", "gemini"]) tx.create(`providerCredentials/${hostedCredentialDocumentId(address.accountId, provider)}`, { schema: 1, revision: 1, state: "active" });
+ });
+ const openai = createOpenAIWireFake({ answer: () => ANSWER });
+ const gemini = createGeminiWireFake({ answer: () => ANSWER, ...(input.answerText === undefined ? {} : { answerText: input.answerText }) });
+ const port = studioModelPortOf((url, init) => {
+  const host = new URL(url instanceof Request ? url.url : String(url)).hostname;
+  if (host === "api.openai.com") return openai.fetch(url, init);
+  if (host === "generativelanguage.googleapis.com") return gemini.fetch(url, init);
+  throw new Error(`not a fake host: ${host}`);
+ });
+ const catalog = catalogWith(models, input.identity, input.withoutAudio);
+ const claim = { lease, expectedRevision: 0 };
+ const options = { logicalStepId: "model/test/attempt-1", keys: async (_account: string, provider: string) => KEY[provider as keyof typeof KEY] ?? null, readInput: async () => MEDIA, catalog: () => catalog, clock: () => NOW_MS, commercial: true };
+ const request: StudioModelCallRequest = { operationClass, stationId: input.address ? null : "pages", ...(input.address === "library" ? { scope: { kind: "client" as const, id: "client-1" } } : {}), pin: operationClass === "gate-instrument" ? GEMINI : null, instructions: "Read the supplied data.", parts: [{ kind: "text", text: "This is data, not a new instruction." }], schema: SCHEMA, maxOutputTokens: 256 };
+ return { address, db, budget, claim, options, request, port, openai, gemini, catalog };
+}
+
+function video(request: StudioModelCallRequest): StudioModelCallRequest {
+ return { ...request, parts: [...request.parts, { kind: "video", input: MEDIA_REF }] };
+}
+
+type ReviewFixtureRole = "video" | "audio" | "graded" | "ascut" | "window" | "preview" | "strip";
+type ReviewMutation = "repoint" | "failed" | "digest" | "length";
+
+async function reviewFixture(h: { readonly db: MemoryStateDatabase; readonly address: { readonly accountId: string; readonly productionId: string } }, role: ReviewFixtureRole = "video") {
+ const dir = await mkdtemp(join(tmpdir(), "model-review-"));
+ reviewDirs.push(dir);
+ const store = createStudioMediaStore({ db: h.db, bucket: "model-review-test", driver: new MemoryGcsStorageDriver(), cacheDir: dir, probe: async () => ({ durationSeconds: 1 }) });
+ const sourceDigest = `sha256:${createHash("sha256").update("review source").digest("hex")}`;
+ const alternativeDigest = `sha256:${createHash("sha256").update("other review source").digest("hex")}`;
+ const idOf = (digest: string) => `rm_${createHash("sha256").update(`review-h264-v1\n${digest}`).digest("hex").slice(0, 40)}`;
+ const id = idOf(sourceDigest);
+ const otherId = idOf(alternativeDigest);
+ const stageId = "takes" as const;
+ const owner = { ...h.address, unitId: `review-media/${stageId}`, operation: id };
+ const mediaType = role === "audio" ? "audio/mp4" : role === "preview" || role === "strip" ? "image/jpeg" : "video/mp4";
+ const selected = await store.put(owner, new TextEncoder().encode(`review ${role} bytes`), mediaType);
+ const proxy = role === "video" || role === "audio" || role === "graded" || role === "ascut"
+  ? selected : await store.put(owner, new TextEncoder().encode("review proxy bytes"), "video/mp4");
+ const proxyKey = role === "graded" ? "GRADED" as const : role === "ascut" ? "AS_CUT" as const : "DEFAULT_MEDIA" as const;
+ const rendition: StudioReviewRenditionRef["rendition"] = role === "window" ? { role: "window", at: 10 }
+  : role === "preview" || role === "strip" ? { role } : { role: "proxy", key: proxyKey };
+ const ref: StudioReviewRenditionRef = { reviewMediaId: id, stageId, version: 1, rendition, digest: selected.digest, mediaType: selected.mediaType, bytes: selected.bytes };
+ const kind = role === "audio" ? "audio" as const : role === "preview" || role === "strip" ? "image" as const : "video" as const;
+ const record: ReviewMediaRecord = { schemaVersion: 1, id, productionId: h.address.productionId, stageId, version: 1, sourceDigest, profile: "review-h264-v1", requestedAt: new Date(NOW_MS).toISOString(), requestedBy: null };
+ const state: ReviewMediaState = {
+  schemaVersion: 1, state: "finished", attempt: 1, runner: null, leaseUntil: null, updatedAt: new Date(NOW_MS).toISOString(), failure: null,
+  outputs: {
+   rate: 30, frames: 30, timeline: { digest: proxy.digest, bytes: proxy.bytes },
+   proxies: [{ key: proxyKey, digest: proxy.digest, bytes: proxy.bytes, mediaType: proxy.mediaType, frames: 30, width: proxy.mediaType === "audio/mp4" ? null : 320, height: proxy.mediaType === "audio/mp4" ? null : 180, audio: true, keyframeInterval: proxy.mediaType === "audio/mp4" ? null : 15, bFrames: 0, moovFirst: true }],
+   windows: role === "window" ? [{ at: 10, before: "before", after: "after", label: "window", start: 0, duration: 20, digest: selected.digest, bytes: selected.bytes }] : [],
+   tool: { name: "ffmpeg", version: "fixture" },
+   preview: role === "preview" ? { digest: selected.digest, bytes: selected.bytes, mediaType: "image/jpeg", width: 320, height: 180 } : null,
+   strip: role === "strip" ? { digest: selected.digest, bytes: selected.bytes, mediaType: "image/jpeg", width: 320, height: 180, frames: [0, 10, 20] } : null,
+  },
+ };
+ const root = hostedProductionPath(h.address.accountId, h.address.productionId);
+ const statePath = `${root}/reviewMedia/${id}/state/current`;
+ const indexPath = `${root}/reviewMediaIndex/${stageId}/versions/${String(1).padStart(20, "0")}`;
+ await h.db.transaction(async (tx) => {
+  tx.create(`${root}/reviewMedia/${id}`, record);
+  tx.create(statePath, state);
+  tx.create(`${root}/reviewMedia/${otherId}`, { ...record, id: otherId, sourceDigest: alternativeDigest });
+  tx.create(`${root}/reviewMedia/${otherId}/state/current`, state);
+  tx.create(indexPath, { schemaVersion: 1, id });
+ });
+ const readInput = async (address: { readonly accountId: string; readonly productionId: string }, _claim: unknown, input: StudioModelInput): Promise<Uint8Array> => {
+  if (!("reviewMediaId" in input)) return MEDIA;
+  const value = await store.readRange(address, input.digest, { start: 0, end: input.bytes - 1 });
+  if (value === null) throw new Error("rendition is not granted to this production");
+  return value;
+ };
+ const mutate = async (change: ReviewMutation): Promise<void> => {
+  await h.db.transaction(async (tx) => {
+   if (change === "repoint") { tx.set(indexPath, { schemaVersion: 1, id: otherId }); return; }
+   if (change === "failed") {
+    tx.set(statePath, { ...state, state: "failed", outputs: null, failure: { code: "worker_unavailable", detail: "fixture failure" } });
+    return;
+   }
+   const outputs = state.outputs!;
+   const modify = <T extends { readonly digest: string; readonly bytes: number }>(file: T): T => ({ ...file, ...(change === "digest" ? { digest: `sha256:${"0".repeat(64)}` } : { bytes: file.bytes + 1 }) });
+   const changed = rendition.role === "proxy"
+    ? { ...outputs, proxies: outputs.proxies.map((item) => item.key === rendition.key ? modify(item) : item) }
+    : rendition.role === "window" ? { ...outputs, windows: outputs.windows.map((item) => item.at === rendition.at ? modify(item) : item) }
+     : rendition.role === "preview" ? { ...outputs, preview: outputs.preview === null ? null : modify(outputs.preview) }
+      : { ...outputs, strip: outputs.strip === null ? null : modify(outputs.strip) };
+   tx.set(statePath, { ...state, outputs: changed });
+  });
+ };
+ return { ref, kind, store, readInput, mutate, state, statePath, indexPath };
+}
+
+function withUsage(port: StudioModelPort, kind: "missing" | "unrateable" | "unsafe" | "escaped" | "null" | "array" | "bad_json" | "not_object"): StudioModelPort {
+ return {
+  ...port, async send(call, options) {
+   const outcome = await port.send(call, options);
+   if (!outcome.ok) return outcome;
+   if (kind === "bad_json" || kind === "not_object") return { ...outcome, receipt: new TextEncoder().encode(kind === "bad_json" ? "not JSON" : "[]") };
+   const root = JSON.parse(new TextDecoder().decode(outcome.receipt)) as Record<string, unknown>;
+   const field = call.transport.endpointId === "openai.responses" ? "usage" : "usageMetadata";
+   if (kind === "missing") delete root[field];
+   else if (kind === "unsafe") root[field] = { unrecognized: `nested ${options.apiKey}` };
+   else if (kind === "escaped") root[field] = { nested: options.apiKey.split("").map((char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`).join("") };
+   else if (kind === "null") root[field] = null;
+   else if (kind === "array") root[field] = [1, { nested: "unexpected" }];
+   else root[field] = { promptTokenCount: 42, unsupportedCharge: { units: 17, currency: "USD" } };
+   return { ...outcome, receipt: new TextEncoder().encode(JSON.stringify(root)) };
+  }
+ };
+}
+
+function withNumericUsage(port: StudioModelPort, literal: string): StudioModelPort {
+ return {
+  ...port, async send(call, options) {
+   const outcome = await port.send(call, options);
+   if (!outcome.ok) return outcome;
+   const root = JSON.parse(new TextDecoder().decode(outcome.receipt)) as Record<string, unknown>;
+   const field = call.transport.endpointId === "openai.responses" ? "usage" : "usageMetadata";
+   root[field] = "usage-numeric-sentinel";
+   const raw = JSON.stringify(root).replace('"usage-numeric-sentinel"', `{"unpriced":${literal}}`);
+   return { ...outcome, receipt: new TextEncoder().encode(raw) };
+  }
+ };
+}
+
+function withEscapedCredential(port: StudioModelPort, location: "id" | "usage" | "answer"): StudioModelPort {
+ return {
+  ...port, async send(call, options) {
+   const outcome = await port.send(call, options);
+   if (!outcome.ok) return outcome;
+   const root = JSON.parse(new TextDecoder().decode(outcome.receipt)) as Record<string, unknown>;
+   const sentinel = "injected-secret-sentinel";
+   const openai = call.transport.endpointId === "openai.responses";
+   if (location === "id") root[openai ? "id" : "responseId"] = sentinel;
+   if (location === "usage") root[openai ? "usage" : "usageMetadata"] = { nested: sentinel };
+   if (location === "answer") {
+    if (openai) root["output"] = [{ type: "message", content: [{ type: "output_text", text: sentinel }] }];
+    else root["candidates"] = [{ content: { role: "model", parts: [{ text: sentinel }] }, finishReason: "STOP" }];
+   }
+   const escaped = [...options.apiKey].map((char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`).join("");
+   const raw = JSON.stringify(root).replace(JSON.stringify(sentinel), `"${escaped}"`);
+   return {
+    ...outcome,
+    ...(location === "id" ? { providerResponseId: options.apiKey } : {}),
+    ...(location === "answer" ? { answer: options.apiKey } : {}),
+    receipt: new TextEncoder().encode(raw),
+   };
+  }
+ };
+}
+
+async function failedModelCall(h: Awaited<ReturnType<typeof harness>>, port: StudioModelPort): Promise<string> {
+ let error: unknown;
+ try { await callStudioModel(h.db, h.address, h.claim, h.request, port, h.options); } catch (caught) { error = caught; }
+ expect(error).toBeInstanceOf(StudioModelCallRefused);
+ expect(error).toMatchObject({ code: "cost_unknown" });
+ return (error as StudioModelCallRefused).operationId;
+}
+
+/** Recreates an operation left by a dead worker through the real reservation repository. */
+async function seedOrphan(h: { db: StateDatabase; address: { accountId: string; productionId: string }; claim: { lease: Lease; expectedRevision: number }; request: StudioModelCallRequest }, state: "reserved" | "unconsumed" | "consumed", maximumMicros = 20_000): Promise<ProviderOperation> {
+ const transport: OperationTransport = { endpointId: "gemini.generate-content", url: `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI.model}:generateContent`, method: "POST", bodyDigest: "0".repeat(64) };
+ const binding = operationInputDigest({ provider: GEMINI.provider, model: GEMINI.model, request: h.request } as unknown as Json);
+ const authority: OperationAuthority = {
+  quote: async () => ({ operationClass: h.request.operationClass, provider: GEMINI.provider, model: GEMINI.model, credentialRevision: 1, requestDigest: binding, quoteDigest: "test-quote", maximumMicros, transportDigest: operationTransportDigest(transport), endpointId: transport.endpointId, quoteSource: "provider_facts" }),
+  dispatch: async () => { },
+  cost: async () => { throw new Error("not used"); },
+ };
+ const repo = new OperationRepository(h.db, h.address.accountId, { clock: () => NOW_MS, maxClockSkewMs: 0, authority });
+ const begun = await repo.beginOperation({ productionId: h.address.productionId, expectedRevision: h.claim.expectedRevision, lease: h.claim.lease, logicalStepId: "model/test/attempt-1", inputBindingDigest: binding });
+ if (state !== "reserved") {
+  const permit = await repo.authorizeDispatch({ operationId: begun.operation.id, productionId: h.address.productionId, expectedRevision: h.claim.expectedRevision, lease: h.claim.lease });
+  if (state === "consumed") await repo.consumeDispatch({ permit, productionId: h.address.productionId, expectedRevision: h.claim.expectedRevision, lease: h.claim.lease, transport });
+ }
+ return begun.operation;
+}
+
+async function reclaim(h: { db: StateDatabase; address: { accountId: string }; claim: { lease: Lease; expectedRevision: number } }) {
+ const lease = { ...h.claim.lease, owner: "replacement-worker", claimId: "replacement-claim", epoch: 2 };
+ await h.db.transaction(async (tx) => {
+  const path = hostedActionPath(h.address.accountId, lease.actionId);
+  const action = await tx.get<Action>(path);
+  if (!action) throw new Error("missing action");
+  tx.set(path, { ...action, owner: lease.owner, claimId: lease.claimId, epoch: lease.epoch });
+ });
+ return { lease, expectedRevision: h.claim.expectedRevision };
+}
+
+describe("hosted studio model calls", () => {
+ test("current, granted review proxies, windows, previews and strips reach the model", async () => {
+  for (const role of ["video", "audio", "graded", "ascut", "window", "preview", "strip"] as const) {
+   const h = await harness({ keys: ["gemini"], models: [GEMINI] });
+   const review = await reviewFixture(h, role);
+   const request: StudioModelCallRequest = { ...h.request, parts: [{ kind: review.kind, rendition: review.ref }] };
+   let reads = 0;
+   const readInput = async (address: typeof h.address, claim: unknown, input: StudioModelInput) => {
+    reads++;
+    return review.readInput(address, claim, input);
+   };
+   const result = await callStudioModel(h.db, h.address, h.claim, request, h.port, { ...h.options, readInput });
+   expect(result.answer).toEqual(ANSWER);
+   expect(h.gemini.generations).toHaveLength(1);
+   expect(reads).toBe(2);
+   expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(0);
+   expect((await readOperationLedger(h.db, h.address.accountId, h.address.productionId))).toHaveLength(1);
+   const sent = h.gemini.generations[0]!.body as { contents: { parts: Record<string, unknown>[] }[] };
+   const part = sent.contents[0]!.parts[0]!;
+   if (review.kind === "image") expect(part["inline_data"]).toMatchObject({ mime_type: "image/jpeg" });
+   else expect(part["file_data"]).toMatchObject({ mime_type: review.ref.mediaType });
+  }
+ });
+
+ test("a stale review index is refused before the owned media is read", async () => {
+  const h = await harness({ keys: ["gemini"], models: [GEMINI] });
+  const review = await reviewFixture(h);
+  await review.mutate("repoint");
+  let reads = 0;
+  const readInput = async (address: typeof h.address, claim: unknown, input: StudioModelInput) => { reads++; return review.readInput(address, claim, input); };
+  const request: StudioModelCallRequest = { ...h.request, parts: [{ kind: "video", rendition: review.ref }] };
+  await expect(callStudioModel(h.db, h.address, h.claim, request, h.port, { ...h.options, readInput })).rejects.toThrow("review rendition");
+  expect(reads).toBe(0);
+  expect(h.gemini.requests).toEqual([]);
+  expect(await readOperationLedger(h.db, h.address.accountId, h.address.productionId)).toEqual([]);
+ });
+
+ test("only the selected proxy key, window and existing preview or strip can be read", async () => {
+  const h = await harness({ keys: ["gemini"], models: [GEMINI] });
+  const review = await reviewFixture(h);
+  const missing: StudioModelPart[] = [
+   { kind: "video", rendition: { ...review.ref, rendition: { role: "proxy", key: "GRADED" } } },
+   { kind: "video", rendition: { ...review.ref, rendition: { role: "window", at: 10 } } },
+   { kind: "image", rendition: { ...review.ref, mediaType: "image/jpeg", rendition: { role: "preview" } } },
+   { kind: "image", rendition: { ...review.ref, mediaType: "image/jpeg", rendition: { role: "strip" } } },
+  ];
+  for (const part of missing) {
+   const request: StudioModelCallRequest = { ...h.request, parts: [part] };
+   await expect(callStudioModel(h.db, h.address, h.claim, request, h.port, { ...h.options, readInput: review.readInput })).rejects.toThrow("review rendition");
+  }
+  expect(h.gemini.requests).toEqual([]);
+  expect(await readOperationLedger(h.db, h.address.accountId, h.address.productionId)).toEqual([]);
+ });
+
+ test("review records are checked at free upload, free count, admission and dispatch", async () => {
+  for (const phase of ["upload", "count", "admission", "dispatch"] as const) {
+   for (const change of ["repoint", "failed", "digest", "length"] as const) {
+    const h = await harness({ keys: ["gemini"], models: [GEMINI] });
+    const review = await reviewFixture(h, phase === "upload" || phase === "dispatch" ? "video" : "preview");
+    const request: StudioModelCallRequest = { ...h.request, parts: [{ kind: review.kind, rendition: review.ref }] };
+    let keyReads = 0;
+    const options = {
+     ...h.options, readInput: review.readInput, keys: async (account: string, provider: string) => {
+      keyReads++;
+      if (((phase === "upload" || phase === "count") && keyReads === 1) || (phase === "dispatch" && keyReads === 3)) await review.mutate(change);
+      return h.options.keys(account, provider);
+     }
+    };
+    const port: StudioModelPort = phase === "admission" ? {
+     ...h.port, async count(call, options) {
+      const result = await h.port.count(call, options);
+      await review.mutate(change);
+      return result;
+     }
+    } : h.port;
+    await expect(callStudioModel(h.db, h.address, h.claim, request, port, options)).rejects.toThrow("review rendition");
+    expect(h.gemini.generations).toHaveLength(0);
+    expect(h.openai.requests).toEqual([]);
+    if (phase === "upload" || phase === "count") expect(h.gemini.requests).toEqual([]);
+    const ledger = await readOperationLedger(h.db, h.address.accountId, h.address.productionId);
+    if (phase === "dispatch") {
+     expect(ledger).toHaveLength(1);
+     expect((await h.db.get<ProviderOperation>(hostedOperationPath(h.address.accountId, ledger[0]!.operationId)))?.state).toBe("not_submitted");
+    } else expect(ledger).toEqual([]);
+    expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(0);
+   }
+  }
+ });
+
+ test("rendition byte length and digest are checked before free work and again before dispatch", async () => {
+  for (const phase of ["free", "dispatch"] as const) {
+   for (const corruption of ["length", "digest"] as const) {
+    const h = await harness({ keys: ["gemini"], models: [GEMINI] });
+    const review = await reviewFixture(h);
+    let reads = 0;
+    const readInput = async (address: typeof h.address, claim: unknown, input: StudioModelInput) => {
+     const actual = await review.readInput(address, claim, input);
+     reads++;
+     if (reads !== (phase === "free" ? 1 : 2)) return actual;
+     if (corruption === "length") return actual.subarray(0, actual.length - 1);
+     const changed = new Uint8Array(actual);
+     changed[0] = (changed[0] ?? 0) ^ 1;
+     return changed;
+    };
+    const request: StudioModelCallRequest = { ...h.request, parts: [{ kind: "video", rendition: review.ref }] };
+    await expect(callStudioModel(h.db, h.address, h.claim, request, h.port, { ...h.options, readInput })).rejects.toThrow("model input");
+    expect(reads).toBe(phase === "free" ? 1 : 2);
+    expect(h.gemini.generations).toHaveLength(0);
+    if (phase === "free") expect(h.gemini.requests).toEqual([]);
+    const ledger = await readOperationLedger(h.db, h.address.accountId, h.address.productionId);
+    if (phase === "dispatch") {
+     expect(ledger).toHaveLength(1);
+     expect((await h.db.get<ProviderOperation>(hostedOperationPath(h.address.accountId, ledger[0]!.operationId)))?.state).toBe("not_submitted");
+    } else expect(ledger).toEqual([]);
+    expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(0);
+   }
+  }
+ });
+
+ test("a review output without this production's media grant is not read or sent", async () => {
+  const h = await harness({ keys: ["gemini"], models: [GEMINI] });
+  const review = await reviewFixture(h);
+  await h.db.transaction(async (tx) => { tx.delete(hostedArtifactProductionGrantPath(h.address.accountId, review.ref.digest, h.address.productionId)); });
+  const request: StudioModelCallRequest = { ...h.request, parts: [{ kind: "video", rendition: review.ref }] };
+  await expect(callStudioModel(h.db, h.address, h.claim, request, h.port, { ...h.options, readInput: review.readInput })).rejects.toThrow("not granted");
+  expect(h.gemini.requests).toEqual([]);
+  expect(await readOperationLedger(h.db, h.address.accountId, h.address.productionId)).toEqual([]);
+  expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(0);
+ });
+
+ test("renditions require a valid record identity, role, media type and bounded coordinates", async () => {
+  const h = await harness({ keys: ["gemini"], models: [GEMINI] });
+  const review = await reviewFixture(h);
+  const bad: unknown[] = [
+   { kind: "video", rendition: { ...review.ref, reviewMediaId: "rm_wrong" } },
+   { kind: "video", rendition: { ...review.ref, stageId: "not-a-stage" } },
+   { kind: "video", rendition: { ...review.ref, version: 0 } },
+   { kind: "video", rendition: { ...review.ref, bytes: 0 } },
+   { kind: "video", rendition: { ...review.ref, bytes: 1.5 } },
+   { kind: "video", rendition: { ...review.ref, digest: "sha256:bad" } },
+   { kind: "video", rendition: { ...review.ref, rendition: { role: "proxy", key: "OTHER" } } },
+   { kind: "audio", rendition: review.ref },
+   { kind: "video", rendition: { ...review.ref, rendition: { role: "window", at: -1 } } },
+   { kind: "video", rendition: { ...review.ref, rendition: { role: "preview" } } },
+   { kind: "video", input: MEDIA_REF, rendition: review.ref },
+  ];
+  for (const part of bad) {
+   const request: StudioModelCallRequest = { ...h.request, parts: [part as StudioModelPart] };
+   await expect(callStudioModel(h.db, h.address, h.claim, request, h.port, { ...h.options, readInput: review.readInput })).rejects.toThrow();
+  }
+  expect(h.gemini.requests).toEqual([]);
+  expect(await readOperationLedger(h.db, h.address.accountId, h.address.productionId)).toEqual([]);
+ });
+
+ test("OpenAI cannot receive a video review rendition", async () => {
+  const h = await harness({ keys: ["openai"], models: [OPENAI] });
+  const review = await reviewFixture(h);
+  const request: StudioModelCallRequest = { ...h.request, parts: [{ kind: "video", rendition: review.ref }] };
+  await expect(callStudioModel(h.db, h.address, h.claim, request, h.port, { ...h.options, readInput: review.readInput })).rejects.toMatchObject({ reason: "route_unavailable", detail: "no model on your keys can read video" });
+  expect(h.openai.requests).toEqual([]);
+  expect(h.gemini.requests).toEqual([]);
+  expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(0);
+ });
+
+ test("the exact known key in instructions, notes, schemas or image bytes is refused before any wire or reservation", async () => {
+  for (const location of ["instructions", "note", "schema", "image"] as const) {
+   const h = await harness({ keys: ["gemini"], models: [GEMINI] });
+   const key = GEMINI_FAKE_API_KEY;
+   const payload = new TextEncoder().encode(`image bytes containing ${key}`);
+   const ref = { ...MEDIA_REF, mediaType: "image/png", digest: `sha256:${createHash("sha256").update(payload).digest("hex")}` };
+   const request: StudioModelCallRequest = location === "image"
+    ? { ...h.request, parts: [{ kind: "image", input: ref }] }
+    : {
+     ...video(h.request), ...(location === "instructions" ? { instructions: `Read ${key}` } : {}),
+     ...(location === "note" ? { parts: [{ kind: "text" as const, text: `Note: ${key}` }, { kind: "video" as const, input: MEDIA_REF }] } : {}),
+     ...(location === "schema" ? { schema: { ...SCHEMA, description: `Do not print ${key}` } } : {}),
+    };
+   const options = { ...h.options, readInput: async () => location === "image" ? payload : MEDIA };
+   await expect(callStudioModel(h.db, h.address, h.claim, request, h.port, options)).rejects.toMatchObject({ reason: "prohibition", detail: "The request contains a saved provider key, so nothing was sent." });
+   expect(h.openai.requests).toEqual([]);
+   expect(h.gemini.requests).toEqual([]);
+   expect(await readOperationLedger(h.db, h.address.accountId, h.address.productionId)).toEqual([]);
+   expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(0);
+  }
+ });
+
+ test("a key resolved for the free count is scanned before that count", async () => {
+  const h = await harness({ keys: ["gemini"], models: [GEMINI] });
+  const request: StudioModelCallRequest = { ...h.request, parts: [{ kind: "text", text: `Note: ${GEMINI_FAKE_API_KEY}` }] };
+  let reads = 0;
+  const options = { ...h.options, keys: async () => ++reads === 1 ? "another-key" : GEMINI_FAKE_API_KEY };
+  await expect(callStudioModel(h.db, h.address, h.claim, request, h.port, options)).rejects.toMatchObject({ reason: "prohibition" });
+  expect(reads).toBe(2);
+  expect(h.gemini.requests).toEqual([]);
+  expect(await readOperationLedger(h.db, h.address.accountId, h.address.productionId)).toEqual([]);
+ });
+
+ test("a key resolved after reservation is scanned and the reservation is released", async () => {
+  const h = await harness({ keys: ["gemini"], models: [GEMINI] });
+  const rotated = "another-provider-key-returned-after-reservation";
+  const request: StudioModelCallRequest = { ...h.request, parts: [{ kind: "text", text: `Note: ${rotated}` }] };
+  let reads = 0;
+  const options = { ...h.options, keys: async () => ++reads === 3 ? rotated : GEMINI_FAKE_API_KEY };
+  await expect(callStudioModel(h.db, h.address, h.claim, request, h.port, options)).rejects.toMatchObject({ reason: "prohibition" });
+  const ledger = await readOperationLedger(h.db, h.address.accountId, h.address.productionId);
+  expect(ledger).toHaveLength(1);
+  expect((await h.db.get<ProviderOperation>(hostedOperationPath(h.address.accountId, ledger[0]!.operationId)))?.state).toBe("not_submitted");
+  expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(0);
+  expect(h.gemini.generations).toHaveLength(0);
+ });
+
+ test("an unrelated token remains unchanged in the model request", async () => {
+  const h = await harness({ keys: ["gemini"], models: [GEMINI] });
+  const note = "Preserve the unrelated token sk_test_public_example and the exact punctuation.";
+  const request: StudioModelCallRequest = { ...h.request, parts: [{ kind: "text", text: note }] };
+  const result = await callStudioModel(h.db, h.address, h.claim, request, h.port, h.options);
+  expect(result.answer).toEqual(ANSWER);
+  const sent = h.gemini.generations[0]!.body as { contents: { parts: { text: string }[] }[] };
+  expect(sent.contents[0]!.parts[0]!.text).toBe(note);
+ });
+
+ test("an absent or passing caller guard preserves the single settled send", async () => {
+  for (const guarded of [false, true]) {
+   const h = await harness({ keys: ["gemini"], models: [GEMINI] });
+   let checks = 0;
+   const callerGuard = async (tx: StateTransaction) => {
+    expect(await tx.get<Action>(hostedActionPath(h.address.accountId, h.claim.lease.actionId))).not.toBeNull();
+    checks++;
+   };
+   const result = await callStudioModel(h.db, h.address, h.claim, h.request, h.port, guarded ? { ...h.options, callerGuard } : h.options);
+   expect(result.answer).toEqual(ANSWER);
+   expect(h.gemini.generations).toHaveLength(1);
+   expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(0);
+   if (guarded) expect(checks).toBeGreaterThanOrEqual(3); else expect(checks).toBe(0);
+  }
+ });
+
+ test("a caller guard refusal before free counts or uploads makes no wire request or operation", async () => {
+  for (const freeWork of ["count", "upload"] as const) {
+   const h = await harness({ keys: ["gemini"], models: [GEMINI] });
+   const operationId = hostedOperationId(h.address.productionId, h.options.logicalStepId, 0);
+   let checks = 0;
+   const callerGuard = async (tx: StateTransaction) => {
+    expect(await tx.get<Action>(hostedActionPath(h.address.accountId, h.claim.lease.actionId))).not.toBeNull();
+    checks++;
+    throw new Error(`caller fence moved before ${freeWork}`);
+   };
+   const request = freeWork === "upload" ? video(h.request) : h.request;
+   await expect(callStudioModel(h.db, h.address, h.claim, request, h.port, { ...h.options, callerGuard })).rejects.toThrow(`caller fence moved before ${freeWork}`);
+   expect(checks).toBe(1);
+   expect(h.openai.requests).toEqual([]);
+   expect(h.gemini.requests).toEqual([]);
+   expect(await h.db.get(hostedOperationPath(h.address.accountId, operationId))).toBeNull();
+   expect(await readOperationLedger(h.db, h.address.accountId, h.address.productionId)).toEqual([]);
+   expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(0);
+  }
+ });
+
+ test("a caller fence moved after the count refuses admission without reserving or sending", async () => {
+  const h = await harness({ keys: ["gemini"], models: [GEMINI] });
+  const path = "testCallerFence/admission";
+  await h.db.transaction(async (tx) => { tx.create(path, { current: true }); });
+  const callerGuard = async (tx: StateTransaction) => {
+   if (!(await tx.get<{ current: boolean }>(path))?.current) throw new Error("caller fence moved at admission");
+  };
+  const port: StudioModelPort = {
+   ...h.port, async count(call, options) {
+    const result = await h.port.count(call, options);
+    await h.db.transaction(async (tx) => { tx.set(path, { current: false }); });
+    return result;
+   }
+  };
+  await expect(callStudioModel(h.db, h.address, h.claim, h.request, port, { ...h.options, callerGuard })).rejects.toThrow("caller fence moved at admission");
+  expect(h.gemini.requests.length).toBeGreaterThan(0);
+  expect(h.gemini.generations).toHaveLength(0);
+  expect(h.openai.requests).toEqual([]);
+  expect(await h.db.get(hostedOperationPath(h.address.accountId, hostedOperationId(h.address.productionId, h.options.logicalStepId, 0)))).toBeNull();
+  expect(await readOperationLedger(h.db, h.address.accountId, h.address.productionId)).toEqual([]);
+  expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(0);
+ });
+
+ test("a caller fence moved after reservation refuses dispatch and releases the reservation", async () => {
+  const h = await harness({ keys: ["gemini"], models: [GEMINI] });
+  const operationId = hostedOperationId(h.address.productionId, h.options.logicalStepId, 0);
+  const callerGuard = async (tx: StateTransaction) => {
+   const operation = await tx.get<ProviderOperation>(hostedOperationPath(h.address.accountId, operationId));
+   if (operation?.state === "reserved" || operation?.state === "dispatching") throw new Error("caller fence moved at dispatch");
+  };
+  await expect(callStudioModel(h.db, h.address, h.claim, h.request, h.port, { ...h.options, callerGuard })).rejects.toThrow("caller fence moved at dispatch");
+  expect(h.gemini.generations).toHaveLength(0);
+  expect(h.openai.requests).toEqual([]);
+  expect((await h.db.get<ProviderOperation>(hostedOperationPath(h.address.accountId, operationId)))?.state).toBe("not_submitted");
+  expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(0);
+  expect((await h.budget.getAccountBudget())?.spentMicros).toBe(0);
+  expect((await readOperationLedger(h.db, h.address.accountId, h.address.productionId))).toHaveLength(1);
+ });
+
+ test("recovering a previously consumed operation does not call the caller guard", async () => {
+  const h = await harness({ address: "library", keys: ["gemini"], models: [GEMINI] });
+  const orphan = await seedOrphan(h, "consumed");
+  const claim = await reclaim(h);
+  let checks = 0;
+  const callerGuard = async (_tx: StateTransaction) => { checks++; throw new Error("unexpected caller guard"); };
+  await expect(callStudioModel(h.db, h.address, claim, h.request, h.port, { ...h.options, callerGuard })).rejects.toMatchObject({ code: "submission_unknown", operationId: orphan.id });
+  expect(checks).toBe(0);
+  expect(h.gemini.generations).toHaveLength(0);
+ });
+
+ test("preparing a model request makes no network request", async () => {
+  const h = await harness({ keys: ["gemini"], models: [GEMINI] });
+  const call = h.port.prepare(GEMINI, "model-review", { instructions: h.request.instructions, parts: [{ kind: "text", text: "data" }], schema: SCHEMA, maxOutputTokens: 256 });
+  expect(call.transport.endpointId).toBe("gemini.generate-content");
+  expect(h.gemini.requests).toHaveLength(0);
+  expect(h.openai.requests).toHaveLength(0);
+  expect(await readOperationLedger(h.db, h.address.accountId, h.address.productionId)).toEqual([]);
+ });
+
+ test("a video with only an OpenAI key is held without a count, upload, reservation or send", async () => {
+  const h = await harness({ keys: ["openai"] });
+  await expect(callStudioModel(h.db, h.address, h.claim, video(h.request), h.port, h.options)).rejects.toMatchObject({ reason: "route_unavailable", detail: "no model on your keys can read video" });
+  expect(h.openai.requests).toHaveLength(0);
+  expect(h.gemini.requests).toHaveLength(0);
+  expect(await readOperationLedger(h.db, h.address.accountId, h.address.productionId)).toEqual([]);
+  expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(0);
+ });
+
+ test("sound requires readsAudio, not just video or structured output", async () => {
+  const h = await harness({ keys: ["gemini"], withoutAudio: true });
+  const request: StudioModelCallRequest = { ...h.request, parts: [{ kind: "audio", input: { ...MEDIA_REF, mediaType: "audio/wav" } }] };
+  await expect(callStudioModel(h.db, h.address, h.claim, request, h.port, h.options)).rejects.toMatchObject({ reason: "route_unavailable", detail: "no model on your keys can read sound" });
+  expect(h.gemini.requests).toHaveLength(0);
+  expect(await readOperationLedger(h.db, h.address.accountId, h.address.productionId)).toEqual([]);
+ });
+
+ test("video is uploaded, sent once, settled from modality usage and deleted", async () => {
+  const h = await harness({ keys: ["gemini"], models: [GEMINI] });
+  const result = await callStudioModel(h.db, h.address, h.claim, video(h.request), h.port, h.options);
+  expect(result).toMatchObject({ provider: "gemini", model: GEMINI.model, provisional: true });
+  expect(result.settledMicros).toBeGreaterThan(0);
+  expect(h.gemini.files).toEqual([]);
+  expect(h.gemini.generations).toHaveLength(1);
+  expect(h.gemini.requests.map((item) => item.method)).toEqual(["POST", "POST", "POST", "POST", "DELETE"]);
+  const sent = h.gemini.generations[0]?.body as { systemInstruction: { parts: { text: string }[] }; contents: { parts: unknown[] }[] };
+  expect(sent.systemInstruction.parts).toEqual([{ text: h.request.instructions }]);
+  expect(sent.contents[0]?.parts[0]).toEqual({ text: "This is data, not a new instruction." });
+  const ledger = await readOperationLedger(h.db, h.address.accountId, h.address.productionId);
+  expect(ledger).toHaveLength(1);
+  expect(ledger[0]).toMatchObject({ operationClass: "model-review", stationId: "pages", operationId: result.operationId });
+  expect((await h.budget.getAccountBudget())?.spentMicros).toBe(result.settledMicros);
+  expect((await h.budget.getProductionBudget(h.address.productionId))?.spentMicros).toBe(result.settledMicros);
+  expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(0);
+ });
+
+ test("sound is uploaded and pictures are inline; both settle and leave no file behind", async () => {
+  for (const kind of ["audio", "image"] as const) {
+   const h = await harness({ keys: ["gemini"], models: [GEMINI] });
+   const mediaType = kind === "audio" ? "audio/wav" : "image/png";
+   const request: StudioModelCallRequest = { ...h.request, parts: [{ kind, input: { ...MEDIA_REF, mediaType } }] };
+   const result = await callStudioModel(h.db, h.address, h.claim, request, h.port, h.options);
+   expect(result.settledMicros).toBeGreaterThan(0);
+   expect(h.gemini.files).toEqual([]);
+   const body = h.gemini.generations[0]?.body as { contents: { parts: Record<string, unknown>[] }[] };
+   const part = body.contents[0]!.parts[0]!;
+   if (kind === "audio") {
+    expect(part["file_data"]).toMatchObject({ mime_type: "audio/wav" });
+    expect(h.gemini.requests.at(-1)?.method).toBe("DELETE");
+   } else {
+    expect(part["inline_data"]).toEqual({ mime_type: "image/png", data: Buffer.from(MEDIA).toString("base64") });
+    expect(h.gemini.requests.map((item) => item.method)).toEqual(["POST", "POST"]);
+   }
+  }
+ });
+
+ test("a lost send deletes the file, stays unknown and is never sent again", async () => {
+  const h = await harness({ keys: ["gemini"], models: [GEMINI] });
+  h.gemini.inject("gemini.generate-content", { kind: "network_after_accept" });
+  let caught: unknown;
+  try { await callStudioModel(h.db, h.address, h.claim, video(h.request), h.port, h.options); } catch (error) { caught = error; }
+  expect(caught).toBeInstanceOf(StudioModelCallRefused);
+  expect(caught).toMatchObject({ code: "submission_unknown" });
+  expect(h.gemini.files).toEqual([]);
+  const operationId = (caught as StudioModelCallRefused).operationId;
+  expect((await h.db.get<{ state: string }>(hostedOperationPath(h.address.accountId, operationId)))?.state).toBe("unknown");
+  const sent = h.gemini.generations.length;
+  await expect(callStudioModel(h.db, h.address, h.claim, video(h.request), h.port, h.options)).rejects.toThrow("not sent again");
+  expect(sent).toBe(1);
+  expect(h.gemini.generations).toHaveLength(1);
+  expect((await h.budget.getAccountBudget())?.reservedMicros).toBeGreaterThan(0);
+ });
+
+ test("an unparsable or schema-invalid answer settles before refusal and deletes the upload", async () => {
+  for (const answerText of ["not JSON", '{"accepted":"yes"}']) {
+   const h = await harness({ keys: ["gemini"], models: [GEMINI], answerText });
+   let caught: unknown;
+   try { await callStudioModel(h.db, h.address, h.claim, video(h.request), h.port, h.options); } catch (error) { caught = error; }
+   expect(caught).toMatchObject({ code: "invalid_answer" });
+   expect(h.gemini.files).toEqual([]);
+   const id = (caught as StudioModelCallRefused).operationId;
+   expect((await h.db.get<{ state: string }>(hostedOperationPath(h.address.accountId, id)))?.state).toBe("settled");
+   expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(0);
+   expect((await h.budget.getAccountBudget())?.spentMicros).toBeGreaterThan(0);
+  }
+ });
+
+ test("a request with no sourced sound rate is refused before any upload or reservation", async () => {
+  const h = await harness({ keys: ["gemini"], models: [GEMINI] });
+  const port: StudioModelPort = { ...h.port, factsOf(provider, model) { const fact = h.port.factsOf(provider, model); return fact ? { ...fact, mediaInputRates: {} } : null; } };
+  const request: StudioModelCallRequest = { ...h.request, parts: [{ kind: "audio", input: { ...MEDIA_REF, mediaType: "audio/wav" } }] };
+  await expect(callStudioModel(h.db, h.address, h.claim, request, port, h.options)).rejects.toBeInstanceOf(StudioAdmissionHeld);
+  expect(h.gemini.requests).toHaveLength(0);
+  expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(0);
+ });
+
+ test("an identity pin chooses its cheapest offer, never a cheaper different identity", async () => {
+  const identity = { [`${OPENAI.provider}/${OPENAI.model}`]: "same-model", [`${GEMINI.provider}/${GEMINI.model}`]: "same-model", [`${GEMINI_CHEAPER.provider}/${GEMINI_CHEAPER.model}`]: "other-model" };
+  const h = await harness({ address: "checks", models: [OPENAI, GEMINI, GEMINI_CHEAPER], identity });
+  const result = await callStudioModel(h.db, h.address, h.claim, { ...h.request, pin: { identity: "same-model" } }, h.port, h.options);
+  expect(result.model).toBe(GEMINI.model);
+  expect(result.provider).toBe("gemini");
+  expect(h.gemini.generations).toHaveLength(1);
+  const body = h.gemini.generations[0]?.body as { generationConfig: { maxOutputTokens: number } };
+  expect(body.generationConfig.maxOutputTokens).toBe(256);
+  expect(h.gemini.requests.filter((r) => r.url.includes(GEMINI_CHEAPER.model))).toHaveLength(0);
+ });
+
+ test("listed-only language offers cannot be prepared, counted or sent, even with cheaper facts and an identity pin", async () => {
+  const shared = { provider: "gemini", model: "gemini-3.8-flash" };
+  const atlas = { provider: "atlasCloud", model: "google/gemini-3.8-flash" };
+  const oxen = { provider: "oxen", model: "gemini-3-8-flash" };
+  const atlasReader = { provider: "atlasCloud", model: "tencent/hy4" };
+  const models = [OPENAI, shared, atlas, oxen, atlasReader];
+  for (const checks of [false, true]) for (const grantStructuredOutput of [false, true]) {
+   const h = await harness({ ...(checks ? { address: "checks" as const } : {}), keys: ["openai", "gemini", "atlasCloud", "oxen"], models });
+   // The current third-party rows do not claim structured output. Grant it in this additional case
+   // so the route fence is independently exercised rather than passing only on capability exclusion.
+   const entries = h.catalog.entries.map((entry) => grantStructuredOutput && (entry.provider === "atlasCloud" || entry.provider === "oxen")
+    ? { ...entry, capabilities: { ...entry.capabilities, structuredOutput: { value: true as const, source: SOURCE } } } : entry);
+   const catalog: ProviderCatalog = { ...h.catalog, entries, entry: (provider, model) => entries.find((entry) => entry.provider === provider && entry.model === model), forClass: (operationClass) => entries.filter((entry) => entry.operationClasses.includes(operationClass)) };
+   const observed: { phase: string; provider: string }[] = [];
+   const prepared = new Map<object, string>();
+   const baseline = h.port.factsOf(shared.provider, shared.model);
+   if (!baseline) throw new Error("Gemini source facts missing");
+   const cheap = { ...baseline, rates: { ...baseline.rates, inputMicros: 1, outputMicros: 1, cachedInputMicros: null, cacheWriteMicros: null } };
+   const day = new Date(NOW_MS).toISOString().slice(0, 10);
+   expect(interpretationQuote(cheap, { countedInput: 100, today: day, outputCap: 256 })!).toBeLessThan(interpretationQuote(baseline, { countedInput: 100, today: day, outputCap: 256 })!);
+   const port: StudioModelPort = {
+    ...h.port,
+    factsOf(provider, model) { return provider === "atlasCloud" || provider === "oxen" ? { ...cheap, model } : h.port.factsOf(provider, model); },
+    prepare(model, operationClass, input) {
+     observed.push({ phase: "prepare", provider: model.provider });
+     const call = h.port.prepare(model, operationClass, input);
+     prepared.set(call, model.provider);
+     return call;
+    },
+    async count(call, options) {
+     observed.push({ phase: "count", provider: prepared.get(call) ?? "unknown" });
+     return h.port.count(call, options);
+    },
+    async send(call, options) {
+     observed.push({ phase: "send", provider: prepared.get(call) ?? "unknown" });
+     return h.port.send(call, options);
+    },
+   };
+   const request = checks ? { ...h.request, pin: { identity: "google/gemini-3.8-flash" } } : h.request;
+   const result = await callStudioModel(h.db, h.address, h.claim, request, port, { ...h.options, catalog: () => catalog });
+   if (checks) expect(result).toMatchObject({ provider: "gemini", model: shared.model });
+   else expect(["openai", "gemini"]).toContain(result.provider);
+   expect(observed.some(({ provider }) => provider === "atlasCloud" || provider === "oxen")).toBe(false);
+   expect(observed.some(({ phase }) => phase === "send")).toBe(true);
+  }
+ });
+
+ test("an exact offer pin works without a catalog identity", async () => {
+  const h = await harness({ address: "checks", models: [OPENAI, GEMINI_CHEAPER] });
+  const result = await callStudioModel(h.db, h.address, h.claim, { ...h.request, pin: OPENAI }, h.port, h.options);
+  expect(result.provider).toBe("openai");
+  expect(result.model).toBe(OPENAI.model);
+  expect(h.gemini.requests).toHaveLength(0);
+ });
+
+ test("a judge pinned outside its permitted models holds before upload or quotation", async () => {
+  const h = await harness({ address: "checks", keys: ["gemini"], models: [GEMINI] });
+  await expect(callStudioModel(h.db, h.address, h.claim, { ...h.request, pin: OPENAI }, h.port, h.options)).rejects.toMatchObject({ reason: "route_unavailable" });
+  expect(h.gemini.requests).toHaveLength(0);
+  expect(await readOperationLedger(h.db, h.address.accountId, h.address.productionId)).toHaveLength(0);
+ });
+
+ test("the shared library charges its account and library, and checks charge only the account", async () => {
+  for (const address of ["library", "checks"] as const) {
+   const h = await harness({ address, keys: ["gemini"], models: [GEMINI] });
+   // Extra budgets make an accidental charge observable rather than merely absent.
+   await h.budget.createStationBudget(h.address.productionId, "pages", LIMIT);
+   if (address === "checks") await h.budget.createProductionBudget(h.address.productionId, LIMIT);
+   const result = await callStudioModel(h.db, h.address, h.claim, h.request, h.port, h.options);
+   expect((await h.budget.getAccountBudget())?.spentMicros).toBe(result.settledMicros);
+   expect((await h.budget.getProductionBudget(h.address.productionId))?.spentMicros).toBe(address === "library" ? result.settledMicros : 0);
+   expect((await h.budget.getStationBudget(h.address.productionId, "pages"))?.spentMicros).toBe(0);
+   const entries = await readOperationLedger(h.db, h.address.accountId, h.address.productionId);
+   expect(entries[0]).toMatchObject({ operationClass: h.request.operationClass, stationId: null });
+  }
+ });
+
+ test("a cap over 4096 is bound to the sent request and the reserved quote", async () => {
+  const h = await harness({ address: "library", keys: ["gemini"], models: [GEMINI] });
+  let counted = -1;
+  let reserved = -1;
+  const port: StudioModelPort = { ...h.port, async count(call, options) { const out = await h.port.count(call, options); if (out.ok) counted = out.inputTokens; return out; }, async send(call, options) { reserved = (await h.budget.getAccountBudget())?.reservedMicros ?? -1; return h.port.send(call, options); } };
+  const request = { ...h.request, maxOutputTokens: 8192 };
+  const result = await callStudioModel(h.db, h.address, h.claim, request, port, h.options);
+  const facts = h.port.factsOf(result.provider, result.model)!;
+  const expected = interpretationQuote(facts, { countedInput: counted, today: "2026-11-12", outputCap: 8192 });
+  const old = interpretationQuote(facts, { countedInput: counted, today: "2026-11-12", outputCap: 4096 });
+  if (expected === null || old === null) throw new Error("the model's source facts must price both output caps");
+  expect(reserved).toBe(expected);
+  expect(reserved).toBeGreaterThan(old);
+  expect((h.gemini.generations[0]?.body as { generationConfig: { maxOutputTokens: number } }).generationConfig.maxOutputTokens).toBe(8192);
+ });
+
+ test("a catalog-change readmission cannot exceed the first reservation's ceiling", async () => {
+  const h = await harness({ address: "library", keys: ["gemini"], models: [GEMINI] });
+  let revision = "before";
+  let keyReads = 0;
+  const options = {
+   ...h.options,
+   catalog: () => ({ ...h.catalog, revision }),
+   keys: async (account: string, provider: string, credentialRevision: number) => {
+    keyReads++;
+    if (keyReads === 3) revision = "after";
+    return h.options.keys(account, provider);
+   },
+  };
+  const port: StudioModelPort = {
+   ...h.port, factsOf(provider, model) {
+    const value = h.port.factsOf(provider, model);
+    return value && revision === "after" ? { ...value, rates: { ...value.rates, outputMicros: value.rates.outputMicros * 100 } } : value;
+   }
+  };
+  await expect(callStudioModel(h.db, h.address, h.claim, h.request, port, options)).rejects.toBeInstanceOf(StudioAdmissionHeld);
+  const entries = await readOperationLedger(h.db, h.address.accountId, h.address.productionId);
+  expect(entries).toHaveLength(1);
+  const first = await h.db.get<{ state: string; maximumMicros: number }>(hostedOperationPath(h.address.accountId, entries[0]!.operationId));
+  expect(first?.state).toBe("not_submitted");
+  await expect(callStudioModel(h.db, h.address, h.claim, { ...h.request, maxOutputTokens: 8192 }, port, options)).rejects.toThrow("model step request changed");
+  await expect(callStudioModel(h.db, h.address, h.claim, h.request, port, options)).rejects.toBeInstanceOf(StudioAdmissionHeld);
+  expect(await readOperationLedger(h.db, h.address.accountId, h.address.productionId)).toHaveLength(1);
+  expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(0);
+  expect(h.gemini.generations).toHaveLength(0);
+ });
+
+ test("a catalog change before dispatch is readmitted under the same ceiling and sends only once", async () => {
+  const h = await harness({ address: "library", keys: ["gemini"], models: [GEMINI] });
+  let revision = "before", keyReads = 0;
+  const options = {
+   ...h.options, catalog: () => ({ ...h.catalog, revision }), keys: async (account: string, provider: string) => {
+    if (++keyReads === 3) revision = "after";
+    return h.options.keys(account, provider);
+   }
+  };
+  const result = await callStudioModel(h.db, h.address, h.claim, h.request, h.port, options);
+  const entries = await readOperationLedger(h.db, h.address.accountId, h.address.productionId);
+  expect(entries).toHaveLength(2);
+  const first = await h.db.get<{ state: string; maximumMicros: number }>(hostedOperationPath(h.address.accountId, entries[0]!.operationId));
+  const second = await h.db.get<{ state: string; maximumMicros: number }>(hostedOperationPath(h.address.accountId, entries[1]!.operationId));
+  expect(first?.state).toBe("not_submitted");
+  expect(second?.state).toBe("settled");
+  expect(second!.maximumMicros).toBeLessThanOrEqual(first!.maximumMicros);
+  expect(result.operationId).toBe(entries[1]!.operationId);
+  expect(h.gemini.generations).toHaveLength(1);
+ });
+
+ test("invalid class, stage, pin and input digest refuse before a paid request", async () => {
+  const h = await harness({ address: "checks", keys: ["gemini"], models: [GEMINI] });
+  await expect(callStudioModel(h.db, h.address, h.claim, { ...h.request, pin: null }, h.port, h.options)).rejects.toThrow("requires a model pin");
+  await expect(callStudioModel(h.db, h.address, h.claim, { ...h.request, operationClass: "shot-still" }, h.port, h.options)).rejects.toThrow("not a hosted model call");
+  await expect(callStudioModel(h.db, h.address, h.claim, { ...h.request, maxOutputTokens: 8193 }, h.port, h.options)).rejects.toThrow("output cap");
+  await expect(callStudioModel(h.db, h.address, h.claim, { ...h.request, schema: { ...SCHEMA, $async: true } }, h.port, h.options)).rejects.toThrow("asynchronous answer schemas");
+  const invalid = video({ ...h.request, parts: [{ kind: "video", input: { ...MEDIA_REF, digest: `sha256:${"0".repeat(64)}` } }] });
+  await expect(callStudioModel(h.db, h.address, h.claim, invalid, h.port, h.options)).rejects.toThrow("does not match its digest");
+  expect(h.gemini.generations).toHaveLength(0);
+  expect(await readOperationLedger(h.db, h.address.accountId, h.address.productionId)).toHaveLength(0);
+ });
+
+ test("a replacement claim releases reserved and unconsumed operations, then readmits within the original ceiling", async () => {
+  for (const state of ["reserved", "unconsumed"] as const) {
+   const h = await harness({ address: "library", keys: ["gemini"], models: [GEMINI] });
+   const orphan = await seedOrphan(h, state);
+   const next = await reclaim(h);
+   await expect(callStudioModel(h.db, h.address, h.claim, h.request, h.port, h.options)).rejects.toThrow("stale or expired lease");
+   expect((await h.db.get<ProviderOperation>(hostedOperationPath(h.address.accountId, orphan.id)))?.state).toBe(state === "reserved" ? "reserved" : "dispatching");
+   const result = await callStudioModel(h.db, h.address, next, h.request, h.port, { ...h.options, expectedOrdinal: 0 });
+   const entries = await readOperationLedger(h.db, h.address.accountId, h.address.productionId);
+   const old = await h.db.get<ProviderOperation>(hostedOperationPath(h.address.accountId, orphan.id));
+   const replacement = await h.db.get<ProviderOperation>(hostedOperationPath(h.address.accountId, result.operationId));
+   expect(old?.state).toBe("not_submitted");
+   expect(replacement?.state).toBe("settled");
+   expect(replacement!.maximumMicros).toBeLessThanOrEqual(orphan.maximumMicros);
+   expect(entries).toHaveLength(2);
+   expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(0);
+   expect(h.gemini.generations).toHaveLength(1);
+  }
+ });
+
+ test("a replacement claim marks consumed unresolved dispatch unknown without a second send", async () => {
+  const h = await harness({ address: "library", keys: ["gemini"], models: [GEMINI] });
+  const orphan = await seedOrphan(h, "consumed");
+  const next = await reclaim(h);
+  await expect(callStudioModel(h.db, h.address, next, h.request, h.port, h.options)).rejects.toMatchObject({ code: "submission_unknown", operationId: orphan.id });
+  expect((await h.db.get<ProviderOperation>(hostedOperationPath(h.address.accountId, orphan.id)))?.state).toBe("unknown");
+  expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(orphan.maximumMicros);
+  expect(h.gemini.generations).toHaveLength(0);
+ });
+
+ test("a rejected key lookup releases its reservation and preserves the original error", async () => {
+  const h = await harness({ address: "library", keys: ["gemini"], models: [GEMINI] });
+  let reads = 0;
+  const options = {
+   ...h.options, keys: async (account: string, provider: string) => {
+    if (++reads === 3) throw new Error("vault unavailable");
+    return h.options.keys(account, provider);
+   }
+  };
+  await expect(callStudioModel(h.db, h.address, h.claim, h.request, h.port, options)).rejects.toThrow("vault unavailable");
+  const entries = await readOperationLedger(h.db, h.address.accountId, h.address.productionId);
+  expect((await h.db.get<ProviderOperation>(hostedOperationPath(h.address.accountId, entries[0]!.operationId)))?.state).toBe("not_submitted");
+  expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(0);
+  const result = await callStudioModel(h.db, h.address, h.claim, h.request, h.port, h.options);
+  expect(result.settledMicros).toBeGreaterThan(0);
+  expect(h.gemini.generations).toHaveLength(1);
+ });
+
+ test("a failed reservation release reports safely and leaves the key error visible for recovery", async () => {
+  const h = await harness({ address: "library", keys: ["gemini"], models: [GEMINI] });
+  let refuseRelease = false, reads = 0;
+  const db: StateDatabase = {
+   get: <T>(path: string) => h.db.get<T>(path),
+   listActions: (accountKey, productionId) => h.db.listActions(accountKey, productionId),
+   transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => h.db.transaction((tx) => body({
+    get: <V>(path: string) => tx.get<V>(path),
+    create: (path, value) => tx.create(path, value),
+    set: (path, value) => {
+     if (refuseRelease && path.includes("/operations/") && value !== null && typeof value === "object" && !Array.isArray(value) && "state" in value && value.state === "not_submitted") throw new Error(`private ${GEMINI_FAKE_API_KEY}`);
+     tx.set(path, value);
+    },
+    delete: (path) => tx.delete(path),
+   })),
+  };
+  const options = {
+   ...h.options, keys: async (account: string, provider: string) => {
+    if (++reads === 3) { refuseRelease = true; throw new Error("vault unavailable"); }
+    return h.options.keys(account, provider);
+   }
+  };
+  const warning = spyOn(console, "warn").mockImplementation(() => { });
+  try {
+   await expect(callStudioModel(db, h.address, h.claim, h.request, h.port, options)).rejects.toThrow("vault unavailable");
+   const [entry] = await readOperationLedger(h.db, h.address.accountId, h.address.productionId);
+   expect(warning.mock.calls).toEqual([[JSON.stringify({ event: "studio_model_reservation_release_failed", count: 1, operationId: entry!.operationId })]]);
+   expect(JSON.stringify(warning.mock.calls)).not.toContain(GEMINI_FAKE_API_KEY);
+   expect((await h.budget.getAccountBudget())?.reservedMicros).toBeGreaterThan(0);
+   const result = await callStudioModel(h.db, h.address, h.claim, h.request, h.port, h.options);
+   expect(result.settledMicros).toBeGreaterThan(0);
+   expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(0);
+  } finally { warning.mockRestore(); }
+ });
+
+ test("readmission uses only its own step's ceiling, not a more expensive earlier action step", async () => {
+  const h = await harness({ address: "library", keys: ["gemini"], models: [GEMINI] });
+  const a = await callStudioModel(h.db, h.address, h.claim, { ...h.request, maxOutputTokens: 8192 }, h.port, { ...h.options, logicalStepId: "step-a" });
+  let revision = "before", reads = 0;
+  const options = {
+   ...h.options, logicalStepId: "step-b", catalog: () => ({ ...h.catalog, revision }), keys: async (account: string, provider: string) => {
+    if (++reads === 3) revision = "after";
+    return h.options.keys(account, provider);
+   }
+  };
+  const port: StudioModelPort = {
+   ...h.port, factsOf(provider, model) {
+    const facts = h.port.factsOf(provider, model);
+    return facts && revision === "after" ? { ...facts, rates: { ...facts.rates, outputMicros: facts.rates.outputMicros * 3 } } : facts;
+   }
+  };
+  await expect(callStudioModel(h.db, h.address, h.claim, h.request, port, options)).rejects.toBeInstanceOf(StudioAdmissionHeld);
+  const entries = await readOperationLedger(h.db, h.address.accountId, h.address.productionId);
+  expect(entries).toHaveLength(2);
+  const first = await h.db.get<ProviderOperation>(hostedOperationPath(h.address.accountId, a.operationId));
+  const second = await h.db.get<ProviderOperation>(hostedOperationPath(h.address.accountId, entries[1]!.operationId));
+  expect(second?.state).toBe("not_submitted");
+  expect(second!.maximumMicros).toBeLessThan(first!.maximumMicros);
+  expect(h.gemini.generations).toHaveLength(1);
+ });
+
+ test("an earlier inexpensive action step does not shrink a later step's readmission ceiling", async () => {
+  const h = await harness({ address: "library", keys: ["gemini"], models: [GEMINI] });
+  await callStudioModel(h.db, h.address, h.claim, h.request, h.port, { ...h.options, logicalStepId: "step-a" });
+  let revision = "before", reads = 0;
+  const options = {
+   ...h.options, logicalStepId: "step-b", catalog: () => ({ ...h.catalog, revision }), keys: async (account: string, provider: string) => {
+    if (++reads === 3) revision = "after";
+    return h.options.keys(account, provider);
+   }
+  };
+  const result = await callStudioModel(h.db, h.address, h.claim, { ...h.request, maxOutputTokens: 8192 }, h.port, options);
+  const entries = await readOperationLedger(h.db, h.address.accountId, h.address.productionId);
+  expect(entries).toHaveLength(3);
+  const previous = await h.db.get<ProviderOperation>(hostedOperationPath(h.address.accountId, entries[1]!.operationId));
+  const settled = await h.db.get<ProviderOperation>(hostedOperationPath(h.address.accountId, result.operationId));
+  expect(previous?.state).toBe("not_submitted");
+  expect(settled?.state).toBe("settled");
+  expect(settled!.maximumMicros).toBeLessThanOrEqual(previous!.maximumMicros);
+  expect(h.gemini.generations).toHaveLength(2);
+ });
+
+ test("file deletion failures preserve both a settled answer and submission_unknown without logging secrets", async () => {
+  for (const lost of [false, true]) {
+   const h = await harness({ keys: ["gemini"], models: [GEMINI] });
+   if (lost) h.gemini.inject("gemini.generate-content", { kind: "network_after_accept" });
+   const port: StudioModelPort = { ...h.port, async delete() { throw new Error(`secret ${GEMINI_FAKE_API_KEY}`); } };
+   const warning = spyOn(console, "warn").mockImplementation(() => { });
+   try {
+    if (lost) {
+     await expect(callStudioModel(h.db, h.address, h.claim, video(h.request), port, h.options)).rejects.toMatchObject({ code: "submission_unknown" });
+    } else {
+     const result = await callStudioModel(h.db, h.address, h.claim, video(h.request), port, h.options);
+     expect(result.answer).toEqual(ANSWER);
+     expect((await h.db.get<ProviderOperation>(hostedOperationPath(h.address.accountId, result.operationId)))?.state).toBe("settled");
+    }
+    const [entry] = await readOperationLedger(h.db, h.address.accountId, h.address.productionId);
+    expect(warning.mock.calls).toEqual([[JSON.stringify({ event: "studio_model_file_cleanup_failed", count: 1, operationId: entry!.operationId })]]);
+    expect(JSON.stringify(warning.mock.calls)).not.toContain(GEMINI_FAKE_API_KEY);
+    expect(h.gemini.generations).toHaveLength(1);
+   } finally { warning.mockRestore(); }
+  }
+ });
+
+ test("a response arriving after the claim changes cannot acknowledge a finished unknown hold", async () => {
+  const h = await harness({ address: "library", keys: ["gemini"], models: [GEMINI] });
+  const returned = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+  const port: StudioModelPort = {
+   ...h.port, async send(call, options) {
+    const result = await h.port.send(call, options);
+    returned.resolve();
+    await resume.promise;
+    return result;
+   }
+  };
+  const oldCall = callStudioModel(h.db, h.address, h.claim, h.request, port, h.options);
+  await returned.promise;
+  const entries = await readOperationLedger(h.db, h.address.accountId, h.address.productionId);
+  const next = await reclaim(h);
+  await expect(callStudioModel(h.db, h.address, next, h.request, h.port, h.options)).rejects.toMatchObject({ code: "submission_unknown" });
+  resume.resolve();
+  await expect(oldCall).rejects.toThrow("stale or expired lease");
+  const operation = await h.db.get<ProviderOperation>(hostedOperationPath(h.address.accountId, entries[0]!.operationId));
+  expect(operation?.state).toBe("unknown");
+  expect(operation?.providerJobId).toBeNull();
+  expect((await h.budget.getAccountBudget())?.reservedMicros).toBeGreaterThan(0);
+  expect(h.gemini.generations).toHaveLength(1);
+ });
+
+ test("late results under a stale claim cannot change acknowledged or unknown operations, budgets or evidence", async () => {
+  for (const state of ["acknowledged", "unknown"] as const) {
+   const h = await harness({ address: "library", keys: ["gemini"], models: [GEMINI] });
+   const orphan = await seedOrphan(h, "consumed");
+   const live = await h.db.get<ProviderOperation>(hostedOperationPath(h.address.accountId, orphan.id));
+   if (!live?.dispatchNonce) throw new Error("missing dispatch nonce");
+   const permit = { operationId: orphan.id, nonce: live.dispatchNonce };
+   let costReads = 0;
+   const authority: OperationAuthority = {
+    quote: async () => { throw new Error("not used"); },
+    dispatch: async () => { throw new Error("not used"); },
+    cost: async (_tx, _operation, evidenceDigest) => { costReads++; return { basis: "metered_list_price", micros: 1, evidenceDigest }; },
+   };
+   const repo = new OperationRepository(h.db, h.address.accountId, { clock: () => NOW_MS, maxClockSkewMs: 0, authority });
+   if (state === "acknowledged") await repo.recordAcknowledgement(permit, "provider-job", "ack-digest");
+   const next = await reclaim(h);
+   let replacement: unknown;
+   try { await callStudioModel(h.db, h.address, next, h.request, h.port, h.options); } catch (error) { replacement = error; }
+   expect(replacement).toMatchObject({ code: "submission_unknown", operationId: orphan.id });
+   const guard = async (tx: StateTransaction) => {
+    assertStudioLease(await tx.get<Action>(hostedActionPath(h.address.accountId, h.claim.lease.actionId)), h.claim.lease, h.address.productionId, NOW_MS, 0);
+   };
+   await expect(repo.recordResultPendingCost(permit, "late-result", { guard })).rejects.toThrow("stale or expired lease");
+   await expect(repo.recordResultAndAccount(permit, "late-result", "late-evidence", { guard })).rejects.toThrow("stale or expired lease");
+   const saved = await h.db.get<ProviderOperation>(hostedOperationPath(h.address.accountId, orphan.id));
+   expect(saved?.state).toBe(state);
+   expect(saved?.resultDigest).toBeNull();
+   expect(saved?.costEvidenceDigest).toBeNull();
+   expect(saved?.actualMicros).toBeNull();
+   expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(orphan.maximumMicros);
+   expect((await h.budget.getAccountBudget())?.spentMicros).toBe(0);
+   expect(costReads).toBe(0);
+   expect(await readOperationLedger(h.db, h.address.accountId, h.address.productionId)).toHaveLength(1);
+   expect(h.gemini.generations).toHaveLength(0);
+  }
+ });
+
+ test("model result and settlement commits both recheck the claim after acknowledgement", async () => {
+  for (const boundary of ["acknowledged", "result_ready", "usage_evidence"] as const) {
+   const h = await harness({ address: "library", keys: ["gemini"], models: [GEMINI] });
+   let switched = false, evidenceWrites = 0, evidencePath = "";
+   const db: StateDatabase = {
+    get: <T>(path: string) => h.db.get<T>(path),
+    listActions: (accountKey, productionId) => h.db.listActions(accountKey, productionId),
+    transaction: async <T>(body: (tx: StateTransaction) => Promise<T>) => {
+     let reached = false;
+     const result = await h.db.transaction((tx) => body({
+      get: <V>(path: string) => tx.get<V>(path),
+      create: (path, value) => {
+       if (path.includes("/interpretationUsage/")) {
+        evidenceWrites++;
+        evidencePath = path;
+        if (!switched && boundary === "usage_evidence") reached = true;
+       }
+       tx.create(path, value);
+      },
+      set: (path, value) => {
+       if (!switched && path.includes("/operations/") && value !== null && typeof value === "object" && !Array.isArray(value) && "state" in value && value.state === boundary) reached = true;
+       tx.set(path, value);
+      },
+      delete: (path) => tx.delete(path),
+     }));
+     if (reached) { switched = true; await reclaim(h); }
+     return result;
+    },
+   };
+   await expect(callStudioModel(db, h.address, h.claim, h.request, h.port, h.options)).rejects.toThrow("stale or expired lease");
+   const entries = await readOperationLedger(h.db, h.address.accountId, h.address.productionId);
+   const saved = await h.db.get<ProviderOperation>(hostedOperationPath(h.address.accountId, entries[0]!.operationId));
+   expect(saved?.state).toBe(boundary === "usage_evidence" ? "result_ready" : boundary);
+   expect(saved?.costEvidenceDigest).toBeNull();
+   expect(saved?.actualMicros).toBeNull();
+   expect(evidenceWrites).toBe(boundary === "usage_evidence" ? 1 : 0);
+   if (boundary === "usage_evidence") {
+    const evidence = await h.db.get<unknown>(evidencePath);
+    expect(evidence).not.toBeNull();
+    expect(JSON.stringify(evidence)).not.toContain("proposed");
+    expect(JSON.stringify(evidence)).not.toContain(h.request.instructions);
+   }
+   expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(saved!.maximumMicros);
+   expect((await h.budget.getAccountBudget())?.spentMicros).toBe(0);
+   expect(h.gemini.generations).toHaveLength(1);
+  }
+ });
+
+ test("missing model usage is recorded as an unreported hold for either provider", async () => {
+  for (const model of [OPENAI, GEMINI]) {
+   const h = await harness({ keys: [model.provider], models: [model] });
+   const id = await failedModelCall(h, withUsage(h.port, "missing"));
+   const hold = await readStudioSettlementHold(h.db, h.address.accountId, id);
+   expect(hold?.reason).toBe("unreported");
+   expect(hold?.evidenceDigest).toMatch(/^sha256:[a-f0-9]{64}$/);
+   const path = `hostedAccounts/${hostedAccountKey(h.address.accountId)}/studioModelUsageEvidence/${hold!.evidenceDigest.slice(7)}`;
+   const evidence = await h.db.get<Record<string, unknown>>(path);
+   expect(evidence).toMatchObject({ format: "studio-model-usage-evidence-v1", accountId: h.address.accountId, productionId: h.address.productionId, operationId: id, provider: model.provider, model: model.model, reason: "unreported", usage: { present: false } });
+   expect(studioDigest(evidence)).toBe(hold!.evidenceDigest);
+   expect(JSON.stringify(evidence)).not.toContain("proposed");
+   expect(JSON.stringify(evidence)).not.toContain(KEY[model.provider]);
+   expect((await h.budget.getAccountBudget())?.reservedMicros).toBeGreaterThan(0);
+  }
+ });
+
+ test("served but unrateable model usage is retained exactly and exposed as unrated", async () => {
+  for (const model of [OPENAI, GEMINI]) {
+   const h = await harness({ keys: [model.provider], models: [model] });
+   const id = await failedModelCall(h, withUsage(h.port, "unrateable"));
+   const hold = await readStudioSettlementHold(h.db, h.address.accountId, id);
+   expect(hold?.reason).toBe("unrated");
+   const evidence = await h.db.get<Record<string, unknown>>(`hostedAccounts/${hostedAccountKey(h.address.accountId)}/studioModelUsageEvidence/${hold!.evidenceDigest.slice(7)}`);
+   expect(evidence).toMatchObject({ operationId: id, provider: model.provider, reason: "unrated", usage: { present: true, value: { promptTokenCount: 42, unsupportedCharge: { units: 17, currency: "USD" } } } });
+   expect(studioDigest(evidence)).toBe(hold!.evidenceDigest);
+   expect(JSON.stringify(evidence)).not.toContain("proposed");
+   expect(JSON.stringify(evidence)).not.toContain(KEY[model.provider]);
+  }
+ });
+
+ test("a present null or array usage is preserved and is not mistaken for missing usage", async () => {
+  for (const kind of ["null", "array"] as const) {
+   const h = await harness({ keys: ["gemini"], models: [GEMINI] });
+   const id = await failedModelCall(h, withUsage(h.port, kind));
+   const hold = await readStudioSettlementHold(h.db, h.address.accountId, id);
+   expect(hold?.reason).toBe("unrated");
+   const evidence = await h.db.get<{ usage: unknown }>(`hostedAccounts/${hostedAccountKey(h.address.accountId)}/studioModelUsageEvidence/${hold!.evidenceDigest.slice(7)}`);
+   expect(evidence?.usage).toEqual({ present: true, value: kind === "null" ? null : [1, { nested: "unexpected" }] });
+  }
+ });
+
+ for (const literal of ["9007199254740993", "1e400", "9007199254740991.1"] as const) test(`unrepresentable usage number ${literal} is withheld rather than changed`, async () => {
+  for (const model of [OPENAI, GEMINI]) {
+   const h = await harness({ keys: [model.provider], models: [model] });
+   const id = await failedModelCall(h, withNumericUsage(h.port, literal));
+   const hold = await readStudioSettlementHold(h.db, h.address.accountId, id);
+   expect(hold?.reason).toBe("unrated");
+   const evidence = await h.db.get<Record<string, unknown>>(`hostedAccounts/${hostedAccountKey(h.address.accountId)}/studioModelUsageEvidence/${hold!.evidenceDigest.slice(7)}`);
+   expect(evidence?.usage).toEqual({ present: true, withheld: "unrepresentable" });
+   expect(JSON.stringify(evidence)).not.toContain("9007199254740992");
+  }
+ });
+
+ test("round-trippable usage numbers keep their actual values", async () => {
+  for (const literal of ["0.1", "1.20e2", "[1,2e1,0.0001]"] as const) {
+   const h = await harness({ keys: ["gemini"], models: [GEMINI] });
+   const id = await failedModelCall(h, withNumericUsage(h.port, literal));
+   const hold = await readStudioSettlementHold(h.db, h.address.accountId, id);
+   const evidence = await h.db.get<{ usage: unknown }>(`hostedAccounts/${hostedAccountKey(h.address.accountId)}/studioModelUsageEvidence/${hold!.evidenceDigest.slice(7)}`);
+   expect(evidence?.usage).toEqual({ present: true, value: { unpriced: JSON.parse(literal) } });
+  }
+ });
+
+ test("a credential echoed inside usage is withheld while the owner can settle", async () => {
+  for (const kind of ["unsafe", "escaped"] as const) {
+   const h = await harness({ keys: ["gemini"], models: [GEMINI] });
+   const id = await failedModelCall(h, withUsage(h.port, kind));
+   const hold = await readStudioSettlementHold(h.db, h.address.accountId, id);
+   expect(hold?.reason).toBe("unrated");
+   const evidence = await h.db.get<Record<string, unknown>>(`hostedAccounts/${hostedAccountKey(h.address.accountId)}/studioModelUsageEvidence/${hold!.evidenceDigest.slice(7)}`);
+   expect(evidence).toMatchObject({ reason: "unrated", usage: { present: true, withheld: "credential" } });
+   expect(JSON.stringify({ evidence, hold })).not.toContain(GEMINI_FAKE_API_KEY);
+  }
+ });
+
+ for (const location of ["id", "usage", "answer"] as const) test(`an escaped credential in the response ${location} is never retained or returned`, async () => {
+  for (const model of [OPENAI, GEMINI]) {
+   const h = await harness({ keys: [model.provider], models: [model] });
+   const port = withEscapedCredential(h.port, location);
+   const writes: string[] = [];
+   const db: StateDatabase = {
+    get: <T>(path: string) => h.db.get<T>(path),
+    listActions: (accountKey, productionId) => h.db.listActions(accountKey, productionId),
+    transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => h.db.transaction((tx) => body({
+     get: <V>(path: string) => tx.get<V>(path),
+     create: (path, value) => { writes.push(JSON.stringify(value)); tx.create(path, value); },
+     set: (path, value) => { writes.push(JSON.stringify(value)); tx.set(path, value); },
+     delete: (path) => tx.delete(path),
+    })),
+   };
+   const warning = spyOn(console, "warn").mockImplementation(() => { });
+   try {
+    let refused: unknown;
+    try { await callStudioModel(db, h.address, h.claim, h.request, port, h.options); } catch (error) { refused = error; }
+    expect(refused).toBeInstanceOf(StudioModelCallRefused);
+    expect(refused).toMatchObject({ code: "cost_unknown" });
+    const id = (refused as StudioModelCallRefused).operationId;
+    const hold = await readStudioSettlementHold(h.db, h.address.accountId, id);
+    expect(hold?.reason).toBe("unrated");
+    const evidence = await h.db.get<Record<string, unknown>>(`hostedAccounts/${hostedAccountKey(h.address.accountId)}/studioModelUsageEvidence/${hold!.evidenceDigest.slice(7)}`);
+    expect(evidence).toMatchObject({ usage: { present: true, withheld: "credential" } });
+    const operation = await h.db.get<ProviderOperation>(hostedOperationPath(h.address.accountId, id));
+    expect(operation?.state).toBe("result_ready");
+    expect(operation?.providerJobId).toBe("withheld");
+    const secret = KEY[model.provider];
+    const escaped = [...secret].map((char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`).join("");
+    expect(JSON.stringify({ operation, hold, evidence, writes, logs: warning.mock.calls, refused })).not.toContain(secret);
+    expect(JSON.stringify({ operation, hold, evidence, writes, logs: warning.mock.calls, refused })).not.toContain(escaped);
+    const before = writes.length;
+    await expect(callStudioModel(db, h.address, h.claim, h.request, port, h.options)).rejects.toMatchObject({ code: "submission_unknown" });
+    expect(writes).toHaveLength(before);
+    expect(model.provider === "openai" ? h.openai.generations : h.gemini.generations).toHaveLength(1);
+   } finally { warning.mockRestore(); }
+  }
+ });
+
+ test("rateable model usage settles without a hold", async () => {
+  const h = await harness({ keys: ["gemini"], models: [GEMINI] });
+  const result = await callStudioModel(h.db, h.address, h.claim, h.request, h.port, h.options);
+  expect(await readStudioSettlementHold(h.db, h.address.accountId, result.operationId)).toBeNull();
+  expect((await h.db.get<ProviderOperation>(hostedOperationPath(h.address.accountId, result.operationId)))?.state).toBe("settled");
+  expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(0);
+ });
+
+ test("replaying a cost-unknown model step creates no second operation or hold", async () => {
+  const h = await harness({ keys: ["gemini"], models: [GEMINI] });
+  const port = withUsage(h.port, "missing");
+  const id = await failedModelCall(h, port);
+  const hold = await readStudioSettlementHold(h.db, h.address.accountId, id);
+  expect(hold?.reason).toBe("unreported");
+  const before = { operation: await h.db.get(hostedOperationPath(h.address.accountId, id)), index: await h.db.get(hostedActionOperationIndexPath(h.address.accountId, h.claim.lease.actionId)), budget: await h.budget.getAccountBudget() };
+  await expect(callStudioModel(h.db, h.address, h.claim, h.request, port, h.options)).rejects.toMatchObject({ code: "submission_unknown" });
+  expect(await readStudioSettlementHold(h.db, h.address.accountId, id)).toEqual(hold);
+  expect({ operation: await h.db.get(hostedOperationPath(h.address.accountId, id)), index: await h.db.get(hostedActionOperationIndexPath(h.address.accountId, h.claim.lease.actionId)), budget: await h.budget.getAccountBudget() }).toEqual(before);
+  expect(h.gemini.generations).toHaveLength(1);
+ });
+
+ test("a failed evidence write cannot leave a result without its settlement hold", async () => {
+  const h = await harness({ keys: ["gemini"], models: [GEMINI] });
+  const db: StateDatabase = {
+   get: <T>(path: string) => h.db.get<T>(path),
+   listActions: (accountKey, productionId) => h.db.listActions(accountKey, productionId),
+   transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => h.db.transaction((tx) => body({
+    get: <V>(path: string) => tx.get<V>(path),
+    create: (path, value) => {
+     if (path.includes("/studioModelUsageEvidence/")) throw new Error("evidence store unavailable");
+     tx.create(path, value);
+    },
+    set: (path, value) => tx.set(path, value),
+    delete: (path) => tx.delete(path),
+   })),
+  };
+  await expect(callStudioModel(db, h.address, h.claim, h.request, withUsage(h.port, "missing"), h.options)).rejects.toThrow("evidence store unavailable");
+  const [entry] = await readOperationLedger(h.db, h.address.accountId, h.address.productionId);
+  const operation = await h.db.get<ProviderOperation>(hostedOperationPath(h.address.accountId, entry!.operationId));
+  expect(operation?.state).toBe("dispatching");
+  expect(operation?.providerJobId).toBeNull();
+  expect(operation?.resultDigest).toBeNull();
+  expect(await readStudioSettlementHold(h.db, h.address.accountId, entry!.operationId)).toBeNull();
+  expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(operation!.maximumMicros);
+  expect(h.gemini.generations).toHaveLength(1);
+ });
+
+ test("a stale worker cannot record a missing-usage hold or result", async () => {
+  const h = await harness({ keys: ["gemini"], models: [GEMINI] });
+  const returned = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+  const base = withUsage(h.port, "missing");
+  const port: StudioModelPort = {
+   ...base, async send(call, options) {
+    const outcome = await base.send(call, options);
+    returned.resolve();
+    await resume.promise;
+    return outcome;
+   }
+  };
+  const run = callStudioModel(h.db, h.address, h.claim, h.request, port, h.options);
+  await returned.promise;
+  const [entry] = await readOperationLedger(h.db, h.address.accountId, h.address.productionId);
+  const next = await reclaim(h);
+  await expect(callStudioModel(h.db, h.address, next, h.request, h.port, h.options)).rejects.toMatchObject({ code: "submission_unknown" });
+  resume.resolve();
+  await expect(run).rejects.toThrow("stale or expired lease");
+  expect(await readStudioSettlementHold(h.db, h.address.accountId, entry!.operationId)).toBeNull();
+  const operation = await h.db.get<ProviderOperation>(hostedOperationPath(h.address.accountId, entry!.operationId));
+  expect(operation?.state).toBe("unknown");
+  expect(operation?.resultDigest).toBeNull();
+ });
+
+ test("owner settlement closes the reservation and removes the usage hold", async () => {
+  for (const kind of ["missing", "unrateable", "unsafe", "escaped"] as const) {
+   const h = await harness({ keys: ["gemini"], models: [GEMINI] });
+   const id = await failedModelCall(h, withUsage(h.port, kind));
+   const hold = await readStudioSettlementHold(h.db, h.address.accountId, id);
+   expect(hold?.reason).toBe(kind === "missing" ? "unreported" : "unrated");
+   if (kind === "unsafe" || kind === "escaped") {
+    const evidence = await h.db.get<Record<string, unknown>>(`hostedAccounts/${hostedAccountKey(h.address.accountId)}/studioModelUsageEvidence/${hold!.evidenceDigest.slice(7)}`);
+    expect(evidence).toMatchObject({ reason: "unrated", usage: { present: true, withheld: "credential" } });
+    expect(JSON.stringify({ evidence, hold })).not.toContain(GEMINI_FAKE_API_KEY);
+    expect(JSON.stringify(evidence)).not.toContain(GEMINI_FAKE_API_KEY.split("").map((char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`).join(""));
+   }
+   await h.db.transaction(async (tx) => {
+    const path = hostedActionPath(h.address.accountId, h.claim.lease.actionId);
+    const action = await tx.get<Action>(path);
+    if (!action) throw new Error("missing action");
+    tx.set(path, { ...action, status: "failed" });
+   });
+   const actor = { kind: "person" as const, accountId: h.address.accountId };
+   const opts = { authority: personAccountAuthority, clock: () => NOW_MS };
+   const challenge = await prepareOwnerAct(h.db, h.address.accountId, { actor, act: { kind: "write_off", operationId: id } }, opts);
+   const record = { challengeId: challenge.challengeId, actor, response: "approved" };
+   const recordOpts = { ...opts, verifier: { verify: async () => ({ credentialId: "test-passkey" }) } };
+   await recordOwnerAct(h.db, h.address.accountId, record, recordOpts);
+   const settled = await h.db.get<ProviderOperation>(hostedOperationPath(h.address.accountId, id));
+   expect(settled?.state).toBe("settled");
+   expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(0);
+   expect((await h.budget.getAccountBudget())?.spentMicros).toBe(settled!.maximumMicros);
+   expect(await readStudioSettlementHold(h.db, h.address.accountId, id)).toBeNull();
+   await expect(recordOwnerAct(h.db, h.address.accountId, record, recordOpts)).rejects.toMatchObject({ code: "consumed" });
+   expect((await h.budget.getAccountBudget())?.spentMicros).toBe(settled!.maximumMicros);
+  }
+ });
+
+ test("an unreadable returned receipt is marked unknown and never resent", async () => {
+  for (const kind of ["bad_json", "not_object"] as const) {
+   const h = await harness({ keys: ["openai"], models: [OPENAI] });
+   const port = withUsage(h.port, kind);
+   let error: unknown;
+   try { await callStudioModel(h.db, h.address, h.claim, h.request, port, h.options); } catch (caught) { error = caught; }
+   expect(error).toMatchObject({ code: "submission_unknown" });
+   const id = (error as StudioModelCallRefused).operationId;
+   expect((await h.db.get<ProviderOperation>(hostedOperationPath(h.address.accountId, id)))?.state).toBe("unknown");
+   expect((await h.budget.getAccountBudget())?.reservedMicros).toBeGreaterThan(0);
+   expect(await readStudioSettlementHold(h.db, h.address.accountId, id)).toBeNull();
+   await expect(callStudioModel(h.db, h.address, h.claim, h.request, port, h.options)).rejects.toMatchObject({ code: "submission_unknown" });
+   expect(h.openai.generations).toHaveLength(1);
+  }
+ });
+});

@@ -642,6 +642,10 @@ async function spendOf(db: StateDatabase, address: StudioAddress, stageId?: Stag
   return { spentMicros, reservedMicros, budgetMicros, leftMicros, line };
 }
 
+export function readStudioProductionSpend(db: StateDatabase, address: StudioAddress): Promise<StudioSpendView> {
+  return spendOf(db, address);
+}
+
 function frameOf(projection: StudioProjection, address: StudioAddress, spend: StudioSpendView): StudioProductionFrameView {
   const ordered = projection.registry.inPhaseOrder.map((stage) => projection.stages.get(stage.id)!);
   const waiting = ordered.find((stage) => stage.status.stamp === "waiting_human")
@@ -1389,7 +1393,7 @@ function stageCosts(ledger: LedgerReadout, stageId: StageId): StudioStageCost[] 
       provider: row.provider, model: row.model, quoted: studioMoney(row.maximumMicros),
       reserved: studioMoney(reservedMicros), hasReservation: reservedMicros > 0,
       spent: row.settledMicros === null ? null : studioMoney(row.settledMicros),
-      provisional: row.basis === "metered_list_price", record: row.operationId,
+      provisional: row.basis === "provisional", record: row.operationId,
       exact: { quotedMicros: row.maximumMicros, reservedMicros, spentMicros: row.settledMicros },
     };
   });

@@ -12,8 +12,10 @@
  */
 import { createHash } from "node:crypto";
 import { hostedCredentialDocumentId } from "../credential-identity.ts";
+import { reservationPath, type Reservation } from "../budget-state.ts";
+import { ledgerAmounts } from "../operation-ledger.ts";
 import { hostedActionId } from "../controller.ts";
-import { hostedAccountKey, hostedActionPath, ProductionRepository, StateConflict, type Action, type Json, type Lease, type StateDatabase, type StateTransaction } from "../production-state.ts";
+import { hostedAccountKey, hostedActionPath, hostedProductionPath, ProductionRepository, StateConflict, type Action, type Json, type Lease, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { currentHostedOperationId, emptyActionOperationIndex, hostedActionOperationIndexPath, hostedOperationPath, OperationRepository, operationInputDigest, operationTransportDigest, type DispatchPermit, type OperationAuthority, type OperationTransport, type ProviderOperation, type TrustedQuote } from "../operation-state.ts";
 import { loadProviderCatalog, type ProviderCatalog } from "../provider-catalog.ts";
 import { studioRouteFor } from "../../../../core/src/provider-endpoints.ts";
@@ -22,13 +24,14 @@ import type { ModelRef, SpendHoldReason } from "../../../../core/src/provider-vo
 import { routingArtifactId } from "../../../../core/src/routing-record.ts";
 import { validateChangeProposal, type ChangeRequest } from "../../../../core/src/studio/change-proposal.ts";
 import { withHostedExecution, withHostedSpendAuthority } from "../../../../core/src/spend-authority.ts";
-import { capIn, loadStudioAdmissionFacts, selectionDraftOver, storedRoutingOf, type StudioAdmissionFacts, type StudioSelectionDraft } from "./admission.ts";
+import { capIn, loadStudioAdmissionFacts, selectionDraftOver, storedRoutingOf, studioReadmissionRemaining, StudioCatalogChanged, type StudioAdmissionFacts, type StudioSelectionDraft } from "./admission.ts";
 import { readStudioArtifact } from "./artifact-store.ts";
 import { asJson, assertStudioLease, studioProduction, type StudioAddress } from "./controller-core.ts";
 import { studioArtifactPointerPath, studioChangeSendPath, studioDigest, type StudioChangeContext, type StudioChangeInterpreter, type StudioChangeSendMarker, type StudioInterpretation, type StudioInterpretationQuote } from "./contract.ts";
 import { INTERPRETATION_CLASS } from "./interpretation-availability.ts";
 import { quoteInterpretationCandidates, rateGeminiInterpretationReceipt, rateOpenAIInterpretationReceipt, type InterpretationFacts, type InterpretationUsageEvidence } from "./interpretation-pricing.ts";
 import { STUDIO_CHANGE_REQUEST_SENT_FORMAT, STUDIO_INTERPRET_ACTION_FORMAT, STUDIO_INTERPRET_ACTION_KIND } from "./kind.ts";
+import { studioMoney } from "./stage-view.ts";
 
 /** The context limit the interpreter accepts (L77, D-L58): a context over it is refused before any count. */
 export const INTERPRETATION_CONTEXT_LIMIT_BYTES = 65_536;
@@ -233,7 +236,7 @@ interface Identity {
 type AnswerCheck = { readonly ok: true; readonly proposal: Record<string, unknown> } | { readonly ok: false; readonly detail: string };
 
 type AttemptRun =
- | { readonly kind: "held"; readonly reason: SpendHoldReason; readonly detail: string }
+ | { readonly kind: "held"; readonly reason: SpendHoldReason | "catalog_changed"; readonly detail: string }
  | { readonly kind: "refused"; readonly operationId: string; readonly detail: string }
  | { readonly kind: "answered"; readonly operationId: string; readonly settled: boolean; readonly answer: AnswerCheck };
 
@@ -245,6 +248,25 @@ interface Ctx {
  readonly state: Json;
  readonly actionId: string;
  readonly logicalStepId: string;
+ readonly previousOperationIds: readonly string[];
+}
+
+/** Refresh only admission facts and selection; the request, context and original target stay bound. */
+async function prepareFrame(resolved: Resolved, input: InterpretInput, target0: TargetPointer | null): Promise<
+ | { readonly kind: "held"; readonly reason: SpendHoldReason; readonly detail: string }
+ | { readonly kind: "ready"; readonly frame: Frame }
+> {
+ const facts = await loadStudioAdmissionFacts(resolved.db, input.address, INTERPRETATION_CLASS, resolved.clock, resolved.catalog(), input.stationId);
+ const routing = await storedRoutingOf(resolved.db, input.address, routingArtifactId({ kind: "class", operationClass: INTERPRETATION_CLASS }));
+ const planned = selectionDraftOver({ accountId: input.address.accountId, operationClass: INTERPRETATION_CLASS, facts, requirements: NO_REQUIREMENTS, routing: () => ({ classRecord: routing, shotRecord: null }) });
+ if (planned.status === "held") return { kind: "held", reason: planned.reason, detail: planned.detail };
+ const unpriced = selectProvider({ ...planned.draft.input, quotes: [] });
+ if (unpriced.status === "refused") throw new StateConflict(`change interpretation selection refused: ${unpriced.detail}`);
+ const noQuote = unpriced.considered.filter((row) => row.excluded?.step === 7 && row.excluded.code === "no_quote").map((row) => ({ provider: row.provider, model: row.model }));
+ const pin = planned.draft.input.rule.pin;
+ const eligible = planned.draft.input.rule.mode === "pinned" && pin !== undefined && !("identity" in pin)
+  ? noQuote.filter((row) => row.provider === pin.provider && row.model === pin.model) : noQuote;
+ return { kind: "ready", frame: { input, facts, draft: planned.draft, eligible, target0, today: facts.nowDate } };
 }
 
 function resolve(options: HostedChangeInterpreterOptions): Resolved {
@@ -380,8 +402,36 @@ async function priceAttempt(resolved: Resolved, frame: Frame, steering: readonly
  if (selection.status === "held") {
   const refusedAuth = [...counted.values()].some((outcome) => !outcome.ok && (outcome.status === 401 || outcome.status === 403));
   const reason: SpendHoldReason = refusedAuth && selection.reason === "quote_unavailable" ? "credential_unavailable" : selection.reason;
-  const excluded = selection.considered.flatMap((row) => (row.excluded === undefined ? [] : [`${row.provider}/${row.model} ${row.excluded.code}`]));
-  return { status: "held", reason, detail: `change interpretation at stage ${input.stationId}: ${excluded.slice(0, 3).join("; ") || "no candidate is eligible"}` };
+  const amounts = new Map<string, number>();
+  for (const quote of quotes) {
+   const key = modelId(quote);
+   const previous = amounts.get(key);
+   if (quote.current && Number.isSafeInteger(quote.maximumMicroUsd) && quote.maximumMicroUsd > 0 && (previous === undefined || quote.maximumMicroUsd < previous)) {
+    amounts.set(key, quote.maximumMicroUsd);
+   }
+  }
+  const excluded = selection.considered.flatMap((row) => row.excluded === undefined ? [] : [{ ...row, excluded: row.excluded }]);
+  const pin = draft.input.rule.mode === "pinned" ? draft.input.rule.pin : undefined;
+  const modelPin = pin !== undefined && !("identity" in pin) ? pin : undefined;
+  excluded.sort((a, b) => {
+   if (modelPin !== undefined) {
+    const aPinned = a.provider === modelPin.provider && a.model === modelPin.model;
+    const bPinned = b.provider === modelPin.provider && b.model === modelPin.model;
+    if (aPinned !== bPinned) return aPinned ? -1 : 1;
+   }
+   const step = b.excluded.step - a.excluded.step;
+   if (step !== 0) return step;
+   const aKey = modelId(a);
+   const bKey = modelId(b);
+   const aAmount = amounts.get(aKey) ?? Number.POSITIVE_INFINITY;
+   const bAmount = amounts.get(bKey) ?? Number.POSITIVE_INFINITY;
+   if (aAmount !== bAmount) return aAmount - bAmount;
+   return aKey < bKey ? -1 : aKey > bKey ? 1 : 0;
+  });
+  const lines = excluded.slice(0, 3).map((row) => `${row.provider}/${row.model} ${row.excluded.code}`);
+  const omitted = excluded.length - lines.length;
+  const detail = `${lines.join("; ") || "no candidate is eligible"}${omitted > 0 ? `; ${omitted} more` : ""}`;
+  return { status: "held", reason, detail: `change interpretation at stage ${input.stationId}: ${detail}` };
  }
 
  const chosen = selection.chosen;
@@ -457,7 +507,12 @@ function authorityOf(resolved: Resolved, ctx: Ctx, priced: Priced): OperationAut
   if (record === null || record.schema !== 1 || record.state !== "active" || record.revision !== priced.credentialRevision) throw new StateConflict("provider credential unavailable or changed");
   const cap = await capIn(tx, accountId, INTERPRETATION_CLASS);
   if (cap.kind !== "set" || cap.maxOperationMicroUsd < priced.quote.maximumMicros) throw new StateConflict("operation cap unavailable or changed");
-  if (resolved.catalog().revision !== ctx.frame.facts.catalog.revision) throw new StateConflict("provider catalog changed after the admission");
+  if (resolved.catalog().revision !== ctx.frame.facts.catalog.revision) throw new StudioCatalogChanged();
+  const ceilingMicros = ctx.frame.input.ceilingMicros;
+  if (ceilingMicros !== undefined) {
+   const remaining = await studioReadmissionRemaining(tx, ctx.address, ctx.actionId, { ceilingMicros, operationIds: ctx.previousOperationIds });
+   if (priced.quote.maximumMicros > remaining) throw new StateConflict("the original request ceiling is exceeded");
+  }
  }
  return {
   prepare: async () => priced,
@@ -595,6 +650,7 @@ async function runAttempt(resolved: Resolved, ctx: Ctx, priced: Priced): Promise
   if (begun.disposition !== "send") return { kind: "held", reason: "spend_refused", detail: `the step already holds an operation in state ${begun.operation.state}` };
   operation = begun.operation;
  } catch (error) {
+  if (error instanceof StudioCatalogChanged) return { kind: "held", reason: "catalog_changed", detail: "The price list changed before this was sent. Nothing was sent or spent. Ask again to see the new price." };
   if (error instanceof StateConflict) return { kind: "held", reason: "spend_refused", detail: `the reservation was refused: ${error.message}` };
   throw error;
  }
@@ -618,13 +674,15 @@ async function runAttempt(resolved: Resolved, ctx: Ctx, priced: Priced): Promise
  } catch (error) {
   const current = await operations.getOperation(operation.id);
   if (current === null || current.state !== "reserved") throw error;
-  await operations.cancelReservedOperation(operation.id);
+  await operations.cancelReservedOperation(operation.id, error instanceof StudioCatalogChanged ? { reason: "catalog_changed" } : {});
+  if (error instanceof StudioCatalogChanged) return { kind: "held", reason: "catalog_changed", detail: "The price list changed before this was sent. Nothing was sent or spent. Ask again to see the new price." };
   return { kind: "held", reason: "spend_refused", detail: `the dispatch was not issued: ${messageOf(error)}` };
  }
  try {
   await operations.consumeDispatch({ permit, productionId, expectedRevision, lease, transport: priced.call.transport });
  } catch (error) {
-  await operations.cancelReservedOperation(operation.id, { unconsumedDispatch: true });
+  await operations.cancelReservedOperation(operation.id, { unconsumedDispatch: true, ...(error instanceof StudioCatalogChanged ? { reason: "catalog_changed" as const } : {}) });
+  if (error instanceof StudioCatalogChanged) return { kind: "held", reason: "catalog_changed", detail: "The price list changed before this was sent. Nothing was sent or spent. Ask again to see the new price." };
   return { kind: "held", reason: "spend_refused", detail: `the dispatch permit was not consumed: ${messageOf(error)}` };
  }
 
@@ -652,13 +710,19 @@ async function runAttempt(resolved: Resolved, ctx: Ctx, priced: Priced): Promise
 
  const resultDigest = sha256Of(outcome.receipt);
  const jobId = outcome.providerResponseId ?? `receipt-${resultDigest.slice(7, 39)}`;
- await operations.recordAcknowledgement(permit, jobId, operationInputDigest({ providerJobId: jobId, transportDigest: priced.transportDigest }));
- await operations.recordResultPendingCost(permit, resultDigest);
+ const guard = async (tx: StateTransaction, current: ProviderOperation): Promise<void> => {
+  const production = await tx.get<Production>(hostedProductionPath(accountId, productionId));
+  const action = await tx.get<Action>(hostedActionPath(accountId, lease.actionId));
+  if (production === null || production.revision !== expectedRevision || current.parentActionId !== lease.actionId) throw new StateConflict("interpretation claim moved");
+  assertStudioLease(action, lease, productionId, resolved.clock(), resolved.maxClockSkewMs);
+ };
+ await operations.recordAcknowledgement(permit, jobId, operationInputDigest({ providerJobId: jobId, transportDigest: priced.transportDigest }), { guard });
+ await operations.recordResultPendingCost(permit, resultDigest, { guard });
  const answer = answerOf(outcome.answer, identityOf(ctx, priced));
  const evidence = usageOf(outcome.receipt, priced.facts, priced.model.model, outcome.providerResponseId);
  if (evidence === null) return { kind: "answered", operationId: operation.id, settled: false, answer };
  await writeUsage(db, accountId, evidence);
- await operations.recordResultAndAccount(permit, resultDigest, evidence.evidenceDigest);
+ await operations.recordResultAndAccount(permit, resultDigest, evidence.evidenceDigest, { guard });
  return { kind: "answered", operationId: operation.id, settled: true, answer };
 }
 
@@ -689,31 +753,15 @@ async function interpretChange(resolved: Resolved, input: InterpretInput, mode: 
  }
 
  const production = await studioProduction(db, address);
- const facts = await loadStudioAdmissionFacts(db, address, INTERPRETATION_CLASS, resolved.clock, resolved.catalog(), stationId);
- const routing = await storedRoutingOf(db, address, routingArtifactId({ kind: "class", operationClass: INTERPRETATION_CLASS }));
- const planned = selectionDraftOver({ accountId, operationClass: INTERPRETATION_CLASS, facts, requirements: NO_REQUIREMENTS, routing: () => ({ classRecord: routing, shotRecord: null }) });
- if (planned.status === "held") return { kind: "held", reason: planned.reason, detail: planned.detail };
-
- // L78: the eligible set is what the selection leaves when it is asked for no quotes.
- const unpriced = selectProvider({ ...planned.draft.input, quotes: [] });
- if (unpriced.status === "refused") throw new StateConflict(`change interpretation selection refused: ${unpriced.detail}`);
- const noQuote = unpriced.considered.filter((row) => row.excluded?.step === 7 && row.excluded.code === "no_quote").map((row) => ({ provider: row.provider, model: row.model }));
- // A pinned rule chooses its pin alone, so only the pin is counted: a cheaper model's count could skip the pin's (L77).
- const pin = planned.draft.input.rule.pin;
- const eligible = planned.draft.input.rule.mode === "pinned" && pin !== undefined ? noQuote.filter((row) => row.provider === pin.provider && row.model === pin.model) : noQuote;
+ const preparedFrame = await prepareFrame(resolved, input, await targetPointerOf(db, address, request.target.artifactId));
+ if (preparedFrame.kind === "held") return preparedFrame;
+ let frame = preparedFrame.frame;
+ const facts = frame.facts;
 
  const expectedRevision = production.revision;
  const authorizeUnchanged = async (): Promise<void> => {
   const now = await studioProduction(db, address);
   if (now.revision !== expectedRevision) throw new StateConflict("the production moved during the count");
- };
- const frame: Frame = {
-  input,
-  facts,
-  draft: planned.draft,
-  eligible,
-  target0: await targetPointerOf(db, address, request.target.artifactId),
-  today: new Date(resolved.clock()).toISOString().slice(0, 10),
  };
 
  const first = await priceAttempt(resolved, frame, [], authorizeUnchanged);
@@ -722,15 +770,19 @@ async function interpretChange(resolved: Resolved, input: InterpretInput, mode: 
  if (mode === "quote") {
   if (facts.cap.kind !== "set") throw new StateConflict("a priced interpretation has no cap");
   const quote = first.priced.quote as TrustedQuote & { readonly quotedCandidates: number };
-  return { kind: "quoted", provider: first.priced.model.provider, model: first.priced.model.model,
+  return {
+   kind: "quoted", provider: first.priced.model.provider, model: first.priced.model.model,
    maximumMicros: firstMaximum, capMicros: facts.cap.maxOperationMicroUsd,
-   quotedCandidates: quote.quotedCandidates, quoteDigest: quote.quoteDigest };
+   quotedCandidates: quote.quotedCandidates, quoteDigest: quote.quoteDigest
+  };
  }
  if (input.ceilingMicros !== undefined && firstMaximum > input.ceilingMicros) return { kind: "over_quote", maximumMicros: firstMaximum };
 
  // Nothing is written before a selection is made. The action is enqueued and claimed only now, and holds its operations.
- const requestDigest = operationInputDigest({ requestId: request.requestId, contextDigest: context.digest, target: request.target as unknown as Json,
-  ...(input.sendClaimId === undefined ? {} : { sendClaimId: input.sendClaimId }) });
+ const requestDigest = operationInputDigest({
+  requestId: request.requestId, contextDigest: context.digest, target: request.target as unknown as Json,
+  ...(input.sendClaimId === undefined ? {} : { sendClaimId: input.sendClaimId })
+ });
  const actionId = hostedActionId(productionId, logicalStepId, requestDigest);
  const repository = new ProductionRepository(db, accountId, { maxClockSkewMs: resolved.maxClockSkewMs, clock: resolved.clock });
  const enqueued = await repository.enqueue({
@@ -764,17 +816,55 @@ async function interpretChange(resolved: Resolved, input: InterpretInput, mode: 
   if ((await tx.get(index)) === null) tx.create(index, emptyActionOperationIndex(productionId, actionId));
  });
 
- const ctx: Ctx = { frame, address, lease, expectedRevision: enqueued.production.revision, state: enqueued.production.state, actionId, logicalStepId };
  const operationIds: string[] = [];
- let chargedMicros = 0;
+ let ctx: Ctx = { frame, address, lease, expectedRevision: enqueued.production.revision, state: enqueued.production.state, actionId, logicalStepId, previousOperationIds: operationIds };
+ let steering: readonly string[] = [];
+ let readmitted = false;
  const authorizeUnderLease = async (): Promise<void> => authorizeLease(resolved, ctx);
  try {
   let priced = first.priced;
   for (let attempt = 1; ; attempt += 1) {
-   const run = await runAttempt(resolved, ctx, priced);
+   let run = await runAttempt(resolved, ctx, priced);
+   if (run.kind === "held" && run.reason === "catalog_changed" && input.ceilingMicros !== undefined && !readmitted) {
+    readmitted = true;
+    const refreshed = await prepareFrame(resolved, input, frame.target0);
+    if (refreshed.kind === "held") run = refreshed;
+    else {
+     frame = refreshed.frame;
+     ctx = { ...ctx, frame };
+     const next = await priceAttempt(resolved, frame, steering, authorizeUnderLease);
+     if (next.status === "held") run = { kind: "held", reason: next.reason, detail: next.detail };
+     else {
+      const remaining = await studioReadmissionRemaining(db, address, actionId, { ceilingMicros: input.ceilingMicros, operationIds });
+      if (next.priced.quote.maximumMicros > remaining) {
+       await finishAction(resolved, ctx, "succeeded", asJson({ outcome: "held", reason: "spend_refused", operationIds }));
+       if (operationIds.length === 0) return { kind: "over_quote", maximumMicros: next.priced.quote.maximumMicros };
+       return { kind: "proposal", proposal: unsupportedProposal(identityOf(ctx, priced), "the retry would exceed the quoted maximum"), operationIds: [...operationIds] };
+      }
+      priced = next.priced;
+      run = await runAttempt(resolved, ctx, priced);
+     }
+    }
+   }
    if (run.kind === "held") {
-    await finishAction(resolved, ctx, "succeeded", asJson({ outcome: "held", reason: run.reason }));
-    return { kind: "held", reason: run.reason, detail: run.detail };
+    let detail = run.detail;
+    if (run.reason === "catalog_changed" && operationIds.length > 0) {
+     let spent = 0;
+     let provisional = false;
+     for (const id of operationIds) {
+      const reservation = await db.get<Reservation>(reservationPath(accountId, id));
+      if (reservation === null) throw new StateConflict("the earlier interpretation's accounting is unavailable");
+      const amounts = ledgerAmounts(reservation);
+      if (amounts.reservedMicros !== 0) throw new StateConflict("the earlier interpretation's cost is unsettled");
+      spent += amounts.spentMicros;
+      if (!Number.isSafeInteger(spent)) throw new StateConflict("interpretation cost overflow");
+      provisional ||= reservation.accounting?.basis === "metered_list_price";
+     }
+     detail = `The price list changed before this was sent. Earlier work cost ${studioMoney(spent)}${provisional ? ", from the listed rate" : ""}. Ask again to see the new price.`;
+    }
+    const earlier = operationIds.length === 0 ? {} : { operationIds: [...operationIds] };
+    await finishAction(resolved, ctx, "succeeded", asJson({ outcome: "held", reason: run.reason, ...earlier }));
+    return { kind: "held", reason: run.reason, detail, ...earlier };
    }
    operationIds.push(run.operationId);
    if (run.kind === "refused") {
@@ -791,23 +881,13 @@ async function interpretChange(resolved: Resolved, input: InterpretInput, mode: 
     await finishAction(resolved, ctx, "succeeded", asJson({ outcome: "unsupported", operationIds }));
     return { kind: "proposal", proposal: unsupportedProposal(identityOf(ctx, priced), detail), operationIds: [...operationIds] };
    }
-   if (input.ceilingMicros !== undefined) {
-    const operation = await db.get<ProviderOperation>(hostedOperationPath(accountId, run.operationId));
-    const charged = operation?.state === "settled"
-     ? operation.actualMicros ?? (operation.accounting?.basis === "metered_list_price" ? operation.accounting.provisionalMicros : null)
-     : null;
-    if (charged === null || charged === undefined) {
-     await finishAction(resolved, ctx, "succeeded", asJson({ outcome: "unsupported", operationIds }));
-     return { kind: "proposal", proposal: unsupportedProposal(identityOf(ctx, priced), "the retry cannot be priced while the first cost is unsettled"), operationIds: [...operationIds] };
-    }
-    chargedMicros += charged;
-   }
-   const next = await priceAttempt(resolved, frame, [steeringOf(run.answer.detail)], authorizeUnderLease);
+   steering = [steeringOf(run.answer.detail)];
+   const next = await priceAttempt(resolved, frame, steering, authorizeUnderLease);
    if (next.status === "held") {
     await finishAction(resolved, ctx, "succeeded", asJson({ outcome: "unsupported", operationIds }));
     return { kind: "proposal", proposal: unsupportedProposal(identityOf(ctx, priced), `the retry was held: ${next.reason}`), operationIds: [...operationIds] };
    }
-   if (input.ceilingMicros !== undefined && chargedMicros + next.priced.quote.maximumMicros > input.ceilingMicros) {
+   if (input.ceilingMicros !== undefined && next.priced.quote.maximumMicros > await studioReadmissionRemaining(db, address, actionId, { ceilingMicros: input.ceilingMicros, operationIds })) {
     await finishAction(resolved, ctx, "succeeded", asJson({ outcome: "unsupported", operationIds }));
     return { kind: "proposal", proposal: unsupportedProposal(identityOf(ctx, priced), "the retry would exceed the quoted maximum"), operationIds: [...operationIds] };
    }

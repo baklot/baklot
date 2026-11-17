@@ -27,7 +27,7 @@ export const OPERATION_CLASS_IDS = [
 ] as const;
 export type OperationClass = (typeof OPERATION_CLASS_IDS)[number];
 
-export const OPERATION_CLASSES_DATA_SHA256 = "67cb706267098ad22a232dfd9c45df4829fa8a2d3175e8d987392e5914b6abd8";
+export const OPERATION_CLASSES_DATA_SHA256 = "916f9afa25c0eb494bac46b3fb6e38c2b89a649664b03f8e532aba4e15f2e751";
 
 export type ServiceCapability =
   | "image"
@@ -96,7 +96,7 @@ export const OPERATION_CLASSES: Readonly<Record<OperationClass, OperationClassDe
     spendClass: "still",
     owningStation: { kind: "requesting" },
     routedByPrice: true,
-    launchProviders: [],
+    launchProviders: ["fal", "atlasCloud"],
     job: "Changing a still by a note",
     sharedLibrary: true,
     requiredCapabilities: ["imageEdit"],
@@ -116,7 +116,7 @@ export const OPERATION_CLASSES: Readonly<Record<OperationClass, OperationClassDe
     spendClass: "production",
     owningStation: { kind: "requesting" },
     routedByPrice: true,
-    launchProviders: [],
+    launchProviders: ["kie", "atlasCloud"],
     job: "Changing a shot by a note",
     sharedLibrary: false,
     requiredCapabilities: ["videoEdit"],
@@ -126,7 +126,7 @@ export const OPERATION_CLASSES: Readonly<Record<OperationClass, OperationClassDe
     spendClass: "still",
     owningStation: { kind: "requesting" },
     routedByPrice: true,
-    launchProviders: [],
+    launchProviders: ["fal", "atlasCloud"],
     job: "3D models of products and characters",
     sharedLibrary: true,
     requiredCapabilities: ["imageTo3d"],

@@ -12,8 +12,9 @@ export interface ProviderPollEvidence {
 }
 
 /** Outbox operations (no endpointId) keep the KIE pair they always had. A studio operation names its endpoint (L42, L46). */
-const STUDIO_POLL_EVIDENCE_ENDPOINTS: readonly string[] = ["kie.video", "kie.music", "atlas.image", "atlas.video", "atlas.audio", "oxen.video"];
+const STUDIO_POLL_EVIDENCE_ENDPOINTS: readonly string[] = ["kie.video", "kie.music", "atlas.image", "atlas.video", "atlas.audio", "atlas.3d", "oxen.video", "fal.queue"];
 function pollEvidenceEndpoint(operation: ProviderOperation): boolean {
+ if (operation.endpointId === "fal.queue") return operation.provider === "fal" && (operation.operationClass === "still-edit" || operation.operationClass === "model-3d");
  return operation.endpointId === undefined ? ["kie.video", "kie.music"].includes(operation.provider) : STUDIO_POLL_EVIDENCE_ENDPOINTS.includes(operation.endpointId);
 }
 /** Captures the exact authenticated provider response privately. The digest is
@@ -31,7 +32,7 @@ export async function captureProviderPollEvidence(input: { db: StateDatabase; st
  await input.db.transaction(async tx => {
   const current = await tx.get<ProviderOperation>(hostedOperationPath(accountId, operation.id));
   const existing = await tx.get<ProviderPollEvidence>(path);
-  if (!current || current.productionId !== operation.productionId || current.logicalStepId !== operation.logicalStepId || current.provider !== operation.provider || current.providerJobId !== operation.providerJobId || current.dispatchNonce !== operation.dispatchNonce || current.credentialRevision !== operation.credentialRevision || current.state !== "acknowledged") throw new StateConflict("provider poll evidence operation changed");
+  if (!current || current.productionId !== operation.productionId || current.logicalStepId !== operation.logicalStepId || current.provider !== operation.provider || current.operationClass !== operation.operationClass || current.endpointId !== operation.endpointId || current.providerJobId !== operation.providerJobId || current.dispatchNonce !== operation.dispatchNonce || current.credentialRevision !== operation.credentialRevision || current.state !== "acknowledged") throw new StateConflict("provider poll evidence operation changed");
   if (existing && JSON.stringify(existing) !== JSON.stringify(evidence)) throw new StateConflict("provider poll evidence conflict");
   input.assertLeaseActive?.();
   // A studio operation's settlement finds its poll evidence through this pointer (E11b); an outbox operation has no endpointId and writes none.

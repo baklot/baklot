@@ -15,6 +15,7 @@
 import type { ArtifactRef, ChangeOrigin, Principal } from "../../../../core/src/studio/common.ts";
 import type { ProductionPlanShotV3 } from "../../../../core/src/production-plan-v3.ts";
 import type { ArtifactStore } from "../../../../core/src/ports.ts";
+import type { SpendHoldReason } from "../../../../core/src/provider-vocabulary.ts";
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
 import { getDefaultPipelineSpec } from "../../gates.ts";
 import { withHostedExecution, withHostedSpendAuthority } from "../../../../core/src/spend-authority.ts";
@@ -22,11 +23,11 @@ import { captureProviderPollEvidence } from "../provider-poll-evidence.ts";
 import { createOwnedArtifactStore } from "../artifact-registry-v2.ts";
 import { hostedAccountKey, hostedActionPath, ProductionRepository, StateConflict, type Action, type Json, type Lease, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { loadStudioBindingState } from "./controller.ts";
-import { loadProviderCatalog } from "../provider-catalog.ts";
+import { loadProviderCatalog, type ProviderCatalog } from "../provider-catalog.ts";
 import { hostedActionId } from "../controller.ts";
 import { currentHostedOperationId, emptyActionOperationIndex, hostedActionOperationIndexPath, hostedOperationPath, nextStudioAdmissionOrdinal, operationInputDigest, operationTransportDigest, OperationRepository, type DispatchPermit, type OperationAuthority, type OperationTransport, type ProviderOperation } from "../operation-state.ts";
 import { readStudioArtifact, writeStudioArtifact, type StudioGenerator } from "./artifact-store.ts";
-import { createStudioOperationAuthority, StudioAdmissionHeld, studioGenerationRequest, studioStepInputs, type PreparedStudioAdmission, type StudioAdmissionContext } from "./admission.ts";
+import { createStudioOperationAuthority, StudioAdmissionHeld, StudioCatalogChanged, studioGenerationRequest, studioStepInputs, type PreparedStudioAdmission, type StudioAdmissionContext } from "./admission.ts";
 import { studioShotAttempts } from "./attempts.ts";
 import {
  assertActive,
@@ -64,6 +65,7 @@ import { evaluateStudio, graphStateOf, studioCandidate, type StudioEvaluation } 
 import { studioArtifactInputDigest } from "./graph.ts";
 import { STUDIO_GENERATE_ACTION_FORMAT, STUDIO_GENERATE_ACTION_KIND } from "./kind.ts";
 import { loadStudioReviewState, studioHumanAuthority, type StudioReviewState } from "./review.ts";
+import { markStudioOpenWork } from "./work-index.ts";
 
 export interface StudioGenerationTarget {
  readonly shotId: string;
@@ -95,6 +97,8 @@ export interface StudioGenerationRuntime {
  downloadMedia(endpointId: string, url: string): Promise<{ readonly bytes: Uint8Array; readonly mediaType: string }>;
  /** Verifies tariffs and quote evidence at admission and dispatch (L43, L44). */
  readonly pricing: StudioPricing;
+ /** Trusted process catalog source; absent uses the generated catalog. */
+ readonly catalog?: (() => ProviderCatalog) | undefined;
  readonly maxClockSkewMs: number;
  readonly clock?: () => number;
 }
@@ -108,7 +112,7 @@ export interface StudioGenerationClaim {
 export type StudioGenerationOutcome =
  | { readonly outcome: "result"; readonly artifactId: string; readonly revision: number; readonly digest: string; readonly operationId: string | null }
  | { readonly outcome: "failed"; readonly reason: string; readonly operationId: string | null }
- | { readonly outcome: "not_submitted"; readonly operationId: string | null }
+ | { readonly outcome: "not_submitted"; readonly operationId: string | null; readonly reason?: SpendHoldReason | "catalog_changed" | "request_changed" | "dispatch_refused" | "admission_refused"; readonly detail?: string; readonly notSubmittedReason?: "catalog_changed" }
  | { readonly outcome: "held"; readonly reason: string; readonly detail: string }
  | { readonly outcome: "waiting_provider"; readonly operationId: string };
 
@@ -296,6 +300,7 @@ export async function enqueueStudioGeneration(db: StateDatabase, address: Studio
   nextStatus: "active",
   nextState: production.state,
   action: { id: actionId, kind: STUDIO_GENERATE_ACTION_KIND, paid: false, payload: asJson(payload) },
+  guard: (tx) => markStudioOpenWork(tx, address, clock()),
  });
  return { actionId, payload, production: enqueued.production };
 }
@@ -311,6 +316,7 @@ function studioAuthority(db: StateDatabase, accountId: string, runtime: StudioGe
    return { state: loaded.state, run: loaded.run, review: loaded.review };
   },
   pricing: runtime.pricing,
+  catalog: runtime.catalog,
   clock: runtime.clock ?? Date.now,
  });
  return {
@@ -496,11 +502,36 @@ interface StudioDispatchable {
 }
 
 /** Cancels an operation whose request was never sent, under the lease, and finishes the action not submitted (no budget). */
-async function cancelUnsent(db: StateDatabase, address: StudioAddress, claim: StudioGenerationClaim, runtime: StudioGenerationRuntime, context: StudioGenerationContext, payload: StudioGenerateActionPayload, operation: ProviderOperation): Promise<StudioGenerationFinished> {
+async function cancelUnsent(db: StateDatabase, address: StudioAddress, claim: StudioGenerationClaim, runtime: StudioGenerationRuntime, context: StudioGenerationContext, payload: StudioGenerateActionPayload, operation: ProviderOperation, reason: SpendHoldReason | "catalog_changed" | "request_changed" | "dispatch_refused" | "admission_refused" = "request_changed", detail?: string, catalogRefusal = false): Promise<StudioGenerationFinished> {
  const clock = runtime.clock ?? Date.now;
- await repositoryOf(db, address, runtime).cancelReservedOperation(operation.id, { guard: leaseGuard(address, claim, runtime), unconsumedDispatch: true });
- const outcome: StudioGenerationOutcome = { outcome: "not_submitted", operationId: operation.id };
- return finish(db, address, claim, runtime, context, payload, attemptOf(payload, { mode: "generation", operationId: operation.id, artifactId: null, outcome: "not_submitted" }, clock()), outcome);
+ const operations = repositoryOf(db, address, runtime);
+ await operations.cancelReservedOperation(operation.id, { guard: leaseGuard(address, claim, runtime), unconsumedDispatch: true });
+ const cancelled = await operations.getOperation(operation.id);
+ const outcome: StudioGenerationOutcome = { outcome: "not_submitted", operationId: operation.id, reason, ...(detail === undefined ? {} : { detail }), ...(cancelled?.notSubmittedReason === "catalog_changed" ? { notSubmittedReason: "catalog_changed" as const } : {}) };
+ const guard = async (tx: StateTransaction): Promise<void> => {
+  const currentId = await currentHostedOperationId(tx, address.accountId, address.productionId, payload.logicalStepId);
+  if (currentId !== operation.id) throw new StateConflict("a replacement operation owns this admission");
+  const current = await tx.get<ProviderOperation>(hostedOperationPath(address.accountId, operation.id));
+  if (current === null || current.state !== "not_submitted" || current.parentActionId !== claim.lease.actionId) throw new StateConflict("the cancelled operation moved");
+  if (current.notSubmittedReason === "catalog_changed" && !catalogRefusal) throw new StateConflict("catalog readmission is in progress");
+ };
+ return finish(db, address, claim, runtime, context, payload, attemptOf(payload, { mode: "generation", operationId: operation.id, artifactId: null, outcome: "not_submitted" }, clock()), outcome, "succeeded", guard);
+}
+
+/** Release only an unsent reservation, then quote the same action under the current catalog and original ceiling. */
+async function readmitAfterCatalogChange(db: StateDatabase, address: StudioAddress, claim: StudioGenerationClaim, runtime: StudioGenerationRuntime, context: StudioGenerationContext, payload: StudioGenerateActionPayload, operation: ProviderOperation): Promise<StudioGenerationFinished> {
+ await repositoryOf(db, address, runtime).cancelReservedOperation(operation.id, { guard: leaseGuard(address, claim, runtime), unconsumedDispatch: true, reason: "catalog_changed" });
+ let next: StudioBegun;
+ try {
+  next = await beginStudioGeneration(db, address, claim, runtime);
+ } catch (error) {
+  if (error instanceof StudioCatalogChanged) return cancelUnsent(db, address, claim, runtime, context, payload, operation, "catalog_changed", error.message, true);
+  if (error instanceof StateConflict && error.message === "the original request ceiling is exceeded") return cancelUnsent(db, address, claim, runtime, context, payload, operation, "spend_refused", error.message, true);
+  if (error instanceof StudioAdmissionHeld) return cancelUnsent(db, address, claim, runtime, context, payload, operation, error.reason, error.detail, true);
+  if (error instanceof StudioControllerRefused) return cancelUnsent(db, address, claim, runtime, context, payload, operation, "admission_refused", error.message, true);
+  throw error;
+ }
+ return dispatchAdmitted(db, address, claim, runtime, context, payload, next.operation, next.prepared, false);
 }
 
 /**
@@ -515,24 +546,26 @@ async function dispatchAdmitted(db: StateDatabase, address: StudioAddress, claim
  const clock = runtime.clock ?? Date.now;
  const operations = repositoryOf(db, address, runtime);
  const apiKey = await runtime.credentials.forOperation(operation);
- if (apiKey === null) return cancelUnsent(db, address, claim, runtime, context, payload, operation);
+ if (apiKey === null) return cancelUnsent(db, address, claim, runtime, context, payload, operation, "credential_unavailable", `no saved key for ${operation.provider}`);
  let permit: DispatchPermit;
  if (authorized) {
   permit = { operationId: operation.id, nonce: operation.dispatchNonce ?? "" };
  } else {
   try {
    permit = await operations.authorizeDispatch({ operationId: operation.id, productionId, expectedRevision: claim.expectedRevision, lease: claim.lease });
-  } catch {
-   // Nothing was issued. A reservation still reserved is cancelled; one another execution has dispatched is that execution's to finish (S7 decision 1).
+  } catch (error) {
+   // Only a still-unsent operation can be released or re-admitted.
    const current = await operations.getOperation(operation.id);
    if (current === null || current.state !== "reserved") throw new StateConflict("another execution holds this operation's dispatch");
-   return cancelUnsent(db, address, claim, runtime, context, payload, operation);
+   if (error instanceof StudioCatalogChanged) return readmitAfterCatalogChange(db, address, claim, runtime, context, payload, operation);
+   return cancelUnsent(db, address, claim, runtime, context, payload, operation, "dispatch_refused", messageOf(error));
   }
  }
  try {
   await operations.consumeDispatch({ permit, productionId, expectedRevision: claim.expectedRevision, lease: claim.lease, transport: prepared.transport });
- } catch {
-  return cancelUnsent(db, address, claim, runtime, context, payload, operation);
+ } catch (error) {
+  if (error instanceof StudioCatalogChanged) return readmitAfterCatalogChange(db, address, claim, runtime, context, payload, operation);
+  return cancelUnsent(db, address, claim, runtime, context, payload, operation, "dispatch_refused", messageOf(error));
  }
 
  let sent: StudioSendResult;
@@ -548,7 +581,7 @@ async function dispatchAdmitted(db: StateDatabase, address: StudioAddress, claim
   sent = { providerJobId: null, failed: messageOf(error) };
  }
  if (sent.providerJobId !== null) {
-  await operations.recordAcknowledgement(permit, sent.providerJobId, operationInputDigest({ providerJobId: sent.providerJobId, transportDigest: prepared.transportDigest }));
+  await operations.recordAcknowledgement(permit, sent.providerJobId, operationInputDigest({ providerJobId: sent.providerJobId, transportDigest: prepared.transportDigest }), { guard: leaseGuard(address, claim, runtime) });
  }
  if ("failed" in sent) {
   // A failed request may have been submitted: its cost is unknown, so the reservation stays held (E11 settles it).
@@ -575,10 +608,10 @@ async function dispatchAdmitted(db: StateDatabase, address: StudioAddress, claim
   generator: {
    provider: operation.provider,
    model: operation.model,
-   ...generatorDigests(prepared.request),
+   ...generatorDigests(prepared.request, operation),
   },
  });
- await operations.recordResultPendingCost(permit, stored.digest);
+ await operations.recordResultPendingCost(permit, stored.digest, { guard: leaseGuard(address, claim, runtime) });
  const outcome: StudioGenerationOutcome = { outcome: "result", artifactId, revision: revision.revision, digest: stored.digest, operationId: operation.id };
  return finish(db, address, claim, runtime, context, payload, attemptOf(payload, { mode: "generation", operationId: operation.id, artifactId, outcome: "result" }, clock()), outcome);
 }
@@ -596,7 +629,11 @@ async function rebuildRequest(runtime: StudioGenerationRuntime, context: StudioG
  }
  const requestDigest = operationInputDigest(request as unknown as Json);
  if (requestDigest !== operation.requestDigest) return null;
- const prepared = await runtime.transport.prepare(request);
+ const prepared = await runtime.transport.prepare(request, {
+  operationId: operation.id,
+  ...(operation.transportDigest === undefined ? {} : { admittedTransportDigest: operation.transportDigest }),
+  publishInput: async () => { throw new StateConflict("shot generation does not publish media job inputs"); },
+ });
  if (prepared.operationClass !== payload.operationClass) return null;
  const transportDigest = operationTransportDigest(prepared.transport);
  if (transportDigest !== operation.transportDigest) return null;
@@ -634,7 +671,7 @@ async function resumeAcknowledged(db: StateDatabase, address: StudioAddress, cla
  const artifactId = `${payload.artifact}/${payload.shotId}/${payload.attempt}`;
  const stored = await readStudioArtifact(db, { accountId: address.accountId, productionId: address.productionId, artifactId });
  if (stored !== null && stored.revision.operationId === operation.id) {
-  await repositoryOf(db, address, runtime).recordResultPendingCost({ operationId: operation.id, nonce: operation.dispatchNonce ?? "" }, stored.pointer.digest);
+  await repositoryOf(db, address, runtime).recordResultPendingCost({ operationId: operation.id, nonce: operation.dispatchNonce ?? "" }, stored.pointer.digest, { guard: leaseGuard(address, claim, runtime) });
   return resultFinish(db, address, claim, runtime, context, payload, operation, artifactId, stored.pointer.revision, stored.pointer.digest);
  }
  if (runtime.transport.poll !== undefined) return pollAcknowledged(db, address, claim, runtime, context, payload, operation);
@@ -732,9 +769,9 @@ async function pollResult(db: StateDatabase, address: StudioAddress, claim: Stud
   summary: `${artifactId} generated by ${operation.provider}/${operation.model}`,
   inputDigest: payload.inputDigest,
   operationId: operation.id,
-  generator: { provider: operation.provider, model: operation.model, ...generatorDigests(rebuilt.request) },
+  generator: { provider: operation.provider, model: operation.model, ...generatorDigests(rebuilt.request, operation) },
  });
- await repositoryOf(db, address, runtime).recordResultPendingCost({ operationId: operation.id, nonce: operation.dispatchNonce ?? "" }, stored.digest);
+ await repositoryOf(db, address, runtime).recordResultPendingCost({ operationId: operation.id, nonce: operation.dispatchNonce ?? "" }, stored.digest, { guard: leaseGuard(address, claim, runtime) });
  return resultFinish(db, address, claim, runtime, context, payload, operation, artifactId, revision.revision, stored.digest);
 }
 
@@ -773,6 +810,7 @@ async function resumeOperation(db: StateDatabase, address: StudioAddress, claim:
   case "settled":
    return resultRecorded(db, address, claim, runtime, context, payload, operation);
   case "not_submitted":
+   if (operation.notSubmittedReason === "catalog_changed") return readmitAfterCatalogChange(db, address, claim, runtime, context, payload, operation);
    return finish(db, address, claim, runtime, context, payload, attemptOf(payload, { mode: "generation", operationId: operation.id, artifactId: null, outcome: "not_submitted" }, (runtime.clock ?? Date.now)()), { outcome: "not_submitted", operationId: operation.id });
   default:
    return refuse("the operation is in an unknown state", [operation.state]);
@@ -866,9 +904,10 @@ export async function executeStudioGeneration(db: StateDatabase, address: Studio
 }
 
 /** The generator's digests (L36): the parameters without the prompt and steering, the prompt with its steering, and the catalog revision. */
-function generatorDigests(request: StudioGenerationRequest): Omit<StudioGenerator, "provider" | "model"> {
+function generatorDigests(request: StudioGenerationRequest, operation: ProviderOperation): Omit<StudioGenerator, "provider" | "model"> {
  const { prompt, steering, ...parameters } = request;
- return { parametersDigest: studioDigest(parameters), promptDigest: studioDigest({ prompt, steering }), catalogRevision: loadProviderCatalog().revision };
+ const revision = (operation as ProviderOperation & { catalogRevision?: string }).catalogRevision ?? loadProviderCatalog().revision;
+ return { parametersDigest: studioDigest(parameters), promptDigest: studioDigest({ prompt, steering }), catalogRevision: revision };
 }
 
 /**

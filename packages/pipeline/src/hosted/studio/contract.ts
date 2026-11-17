@@ -1,6 +1,6 @@
 import { createHash, type KeyLike } from "node:crypto";
 import type { ProductionPlanShotV3, ProductionPlanV3 } from "../../../../core/src/production-plan-v3.ts";
-import type { ArtifactRef, ArtifactType, AspectRatio, AudioMode, EngineGate, EngineStation, HumanStage, OperationClass, Principal, UnitKind } from "../../../../core/src/studio/common.ts";
+import type { ArtifactRef, ArtifactType, AspectRatio, AudioMode, CreativeStation, EngineGate, EngineStation, HumanStage, ModelCapability, OperationClass, Principal, UnitKind } from "../../../../core/src/studio/common.ts";
 import type { StudioPolicySnapshot } from "../../../../core/src/studio/policy.ts";
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
 import type { BacklotRunState } from "../../run.ts";
@@ -303,13 +303,93 @@ export type StudioGenerationRequest = {
   readonly seed: null;
 };
 
+/** A stored input a provider reads through a signed URL bound to one action and digest. */
+export interface StudioInputRef {
+  readonly artifactId: string;
+  readonly revision: number;
+  readonly digest: string;
+  readonly mediaType: string;
+  readonly durationSeconds: number | null;
+}
+
+/** A region of a still or a frame, as fractions of its width and height. */
+export interface StudioArea {
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+}
+
+export type StudioMediaRequestDraft =
+  | { readonly kind: "image"; readonly prompt: string; readonly steering: readonly string[]; readonly width: number; readonly height: number; readonly aspect: AspectRatio }
+  | { readonly kind: "image_edit"; readonly base: StudioInputRef; readonly instruction: string; readonly area: StudioArea | null }
+  | { readonly kind: "video_edit"; readonly base: StudioInputRef; readonly instruction: string; readonly area: StudioArea | null }
+  | { readonly kind: "mesh"; readonly images: readonly StudioInputRef[]; readonly textured: boolean }
+  | { readonly kind: "speech"; readonly text: string; readonly voice: { readonly provider: "elevenLabs" | "atlasCloud"; readonly id: string }; readonly languageCode: string | null; readonly settings: Json | null }
+  | { readonly kind: "sound_effect"; readonly description: string; readonly durationSeconds: number }
+  | { readonly kind: "lip_sync"; readonly video: StudioInputRef; readonly audio: StudioInputRef }
+  | { readonly kind: "music"; readonly brief: string; readonly title: string; readonly durationSeconds: number; readonly instrumental: boolean };
+
+/** The draft with the chosen candidate, as a transport prepares it. */
+export type StudioMediaRequest = StudioMediaRequestDraft & {
+  readonly schemaVersion: 1;
+  readonly operationClass: OperationClass;
+  readonly provider: string;
+  readonly model: string;
+};
+
+export interface StudioMediaResultTarget {
+  readonly artifactId: string;
+  readonly type: ArtifactType;
+  readonly summary: string;
+  readonly inputs: readonly ArtifactRef[];
+}
+
+export interface StudioMediaActionPayload {
+  readonly format: "studio-media-action-v1";
+  readonly operationClass: OperationClass;
+  readonly unit: { readonly kind: string; readonly id: string };
+  readonly stationId: CreativeStation | null;
+  readonly scope: null | { readonly kind: "client" | "series"; readonly id: string };
+  readonly draft: StudioMediaRequestDraft;
+  readonly technique: string | null;
+  readonly pin: null | { readonly provider: string; readonly model: string };
+  readonly requiredCapabilities: readonly ModelCapability[];
+  readonly result: StudioMediaResultTarget;
+  readonly priorOutcome?: StudioMediaOutcome;
+  readonly attempt: number;
+  readonly logicalStepId: string;
+  readonly expectedOrdinal: number;
+  readonly inputDigest: string;
+}
+
+export type StudioMediaOutcome =
+  | { readonly outcome: "result"; readonly artifactId: string; readonly revision: number; readonly digest: string; readonly mediaType: string; readonly operationId: string; readonly provider: string; readonly model: string }
+  | { readonly outcome: "failed"; readonly reason: string; readonly operationId: string | null }
+  | { readonly outcome: "not_submitted"; readonly operationId: string | null }
+  | { readonly outcome: "held"; readonly reason: SpendHoldReason | "submission_unknown"; readonly detail: string };
+
+export interface StudioMediaJobView {
+  readonly actionId: string;
+  readonly state: "queued" | "running" | "done" | "held" | "failed";
+  readonly outcome: StudioMediaOutcome | null;
+  readonly operationId: string | null;
+  readonly quotedMicros: number | null;
+}
+
 /** A transport prepared for one class: the wire request the adapter will send, and the handle its send needs. */
 export type StudioPreparedTransport = { readonly operationClass: OperationClass; readonly transport: OperationTransport; readonly handle: unknown };
 
+/** A synchronous HTTP response's cost evidence. Header values are copied verbatim from the provider. */
+export interface StudioSynchronousReceipt {
+  readonly httpStatus: number;
+  readonly headers: { readonly "character-cost"?: string };
+}
+
 /** The outcome of sending one prepared transport. A synchronous route returns bytes or a failure, and its job id is null until the provider accepts the request. An asynchronous submit returns its job id as `pending` and is polled by it (L46). */
 export type StudioSendResult =
-  | { readonly providerJobId: string | null; readonly result: { readonly bytes: Uint8Array; readonly mediaType: string } }
-  | { readonly providerJobId: string | null; readonly failed: string }
+  | { readonly providerJobId: string | null; readonly result: { readonly bytes: Uint8Array; readonly mediaType: string }; readonly receipt?: StudioSynchronousReceipt }
+  | { readonly providerJobId: string | null; readonly failed: string; readonly receipt?: StudioSynchronousReceipt }
   | { readonly providerJobId: string; readonly pending: true };
 
 /** A provider's HTTP response, kept as poll or completion evidence for settlement (L46, L51). */
@@ -320,7 +400,7 @@ export interface StudioProviderResponse {
 
 /** One read of an acknowledged job: still running, finished with its media, or failed by the vendor with the response that said so. */
 export type StudioPollResult =
-  | { readonly state: "pending" }
+  | { readonly state: "pending"; readonly nextPhase?: Json }
   | { readonly state: "result"; readonly bytes: Uint8Array; readonly mediaType: string; readonly evidence: StudioProviderResponse | null }
   | { readonly state: "failed"; readonly reason: string; readonly evidence: StudioProviderResponse | null };
 
@@ -340,11 +420,21 @@ export interface StudioSendContext {
   downloadMedia(endpointId: string, url: string): Promise<{ readonly bytes: Uint8Array; readonly mediaType: string }>;
 }
 
+/** Per-action publisher: an input is authorized under the preparing action's current lease. */
+export interface StudioPrepareContext {
+  readonly operationId?: string;
+  readonly admittedTransportDigest?: string;
+  publishInput(input: StudioInputRef): Promise<{ readonly url: string }>;
+}
+
+/** Omitted phase is the initial status read; a returned nextPhase is persisted for the next sweep. */
+export type StudioPollContext = StudioSendContext & { readonly providerJobId: string; readonly phase?: Json | null };
+
 /** Prepares and sends one generation through a provider. The process injects it; the engine never imports a provider. `send` makes one paid request (the submit); `poll` makes one read of an acknowledged job. */
 export interface StudioMediaTransport {
-  prepare(request: StudioGenerationRequest): Promise<StudioPreparedTransport>;
+  prepare(request: StudioGenerationRequest | StudioMediaRequest, context?: StudioPrepareContext): Promise<StudioPreparedTransport>;
   send(prepared: StudioPreparedTransport, context?: StudioSendContext): Promise<StudioSendResult>;
-  poll?(context: StudioSendContext & { readonly providerJobId: string }): Promise<StudioPollResult>;
+  poll?(context: StudioPollContext): Promise<StudioPollResult>;
 }
 
 /** Prices one candidate model for one request. The process injects it. A studio admission prepares the request first (L45) and passes `prepared` and `authorize`; `productionId` and `actionId` bind a provider quote's evidence (L44). The returned `ref` is the source's record: a tariff digest or a quote-evidence id. */
@@ -355,7 +445,7 @@ export interface StudioQuoteSource {
     readonly actionId: string;
     readonly candidate: ModelRef;
     readonly operationClass: OperationClass;
-    readonly request: StudioGenerationRequest;
+    readonly request: StudioGenerationRequest | StudioMediaRequest;
     readonly prepared: StudioPreparedTransport;
     authorize(transport: OperationTransport): Promise<void>;
   }): Promise<SelectionQuote | null>;
@@ -567,10 +657,10 @@ export interface StudioInterpretationInput {
 }
 
 
-/** What an interpretation returns: a typed proposal that has cost the operations it names, or a hold with nothing reserved and nothing sent (L80, L82). `proposal` is validated by the front door, never trusted. */
+/** An interpretation returns a typed proposal or a hold. A hold may follow a paid attempt of the same request and carries its operation ids. The front door validates `proposal`. */
 export type StudioInterpretation =
   | { readonly kind: "proposal"; readonly proposal: unknown; readonly operationIds: readonly string[] }
-  | { readonly kind: "held"; readonly reason: SpendHoldReason; readonly detail: string }
+  | { readonly kind: "held"; readonly reason: SpendHoldReason | "catalog_changed"; readonly detail: string; readonly operationIds?: readonly string[] }
   | { readonly kind: "over_quote"; readonly maximumMicros: number; readonly reason?: never; readonly detail?: never };
 
 /** Interprets one change request into a typed proposal. The process injects it. A hosted interpreter admits an operation under a `studio.interpret` action (L78); a connected agent proposes through MCP and never reaches this port. */

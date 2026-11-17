@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { MODEL_CAPABILITIES, validateCatalogEntry, type CatalogEntry } from "../../../core/src/provider-catalog-entry.ts";
 import type { OperationClass } from "../../../core/src/operation-classes.ts";
+import { categoryOfClass } from "../../../core/src/provider-records.ts";
 import { hostedContentDigest } from "./intent.ts";
 import { PROVIDER_CATALOG_FILES, PROVIDER_CATALOG_REVISION } from "./provider-catalog-data.ts";
 
@@ -13,6 +14,8 @@ import { PROVIDER_CATALOG_FILES, PROVIDER_CATALOG_REVISION } from "./provider-ca
 
 /** Every fact a catalog entry carries, as a JSON pointer inside the entry. Equal to FACT_POINTERS in scripts/provider-catalog/generate.ts. */
 export const KNOWN_FACT_POINTERS: readonly string[] = [
+  "/identity",
+  "/quoteRate",
   ...MODEL_CAPABILITIES.map((capability) => `/capabilities/${capability}`),
   "/limits/durationSeconds",
   "/limits/aspectRatios",
@@ -24,8 +27,28 @@ export const KNOWN_FACT_POINTERS: readonly string[] = [
   "/rate/concurrentJobs",
   "/region",
   "/licence/commercialUse",
+  "/licence/inputTraining",
   "/deprecation",
   "/listPrice",
+  "/language/protocols",
+  "/language/inputModalities",
+  "/language/outputModalities",
+  "/language/contextTokens",
+  "/language/inputTokens",
+  "/language/outputTokens",
+  "/language/rateCard",
+  "/language/actualRateCard",
+  "/mediaInputRates/image",
+  "/mediaInputRates/video",
+  "/mediaInputRates/audio",
+  "/meshWhiteRate",
+  "/meshTexturedMultiplier",
+  "/requestShape/editInput",
+  "/requestShape/editArea",
+  "/requestShape/instrumental",
+  "/requestShape/untextured",
+  "/requestShape/maxImages",
+  "/requestShape/voiceModel",
 ];
 
 const CATALOG_FILE_PATTERN = /^contracts\/provider-catalog\/catalog\/([a-z][A-Za-z0-9]*)\.json$/;
@@ -58,6 +81,7 @@ const unitFactMirror = z
       .object({
         kind: z.enum(["provider_document", "provider_api", "measurement"]),
         url: z.string().regex(/^https:\/\//).optional(),
+        title: z.string().refine(nonBlank, "must be a non-empty string").optional(),
         sha256: z.string().optional(),
         observedAt: z.string().refine(nonBlank, "must be a non-empty string"),
       })
@@ -65,6 +89,12 @@ const unitFactMirror = z
   })
   .strict();
 const unitsMirror = z.object({ credit: unitFactMirror.optional() }).strict();
+
+const withheldRow = z.object({
+  model: z.string().refine(nonBlank, "must be a non-empty string"),
+  reason: z.string().refine(nonBlank, "must be a non-empty string"),
+  from: z.array(z.string().regex(FROM)).min(1),
+}).strict();
 
 /** The mirror of catalog-file.schema.json. Each entry is checked again by validateCatalogEntry. */
 const catalogFileMirror = z
@@ -74,6 +104,7 @@ const catalogFileMirror = z
     entries: z.array(z.unknown()).min(1),
     derivations: z.record(z.string(), z.array(derivationRow).min(1)),
     findings: z.array(findingRow),
+    withheld: z.array(withheldRow).optional(),
     units: unitsMirror.optional(),
   })
   .strict();
@@ -96,6 +127,8 @@ function fail(message: string): never {
 /** Each fact of an entry, keyed by its pointer. */
 function factsOf(entry: CatalogEntry): Record<string, unknown> {
   const facts: Record<string, unknown> = {};
+  facts["/identity"] = entry.identity;
+  facts["/quoteRate"] = entry.quoteRate;
   for (const capability of MODEL_CAPABILITIES) facts[`/capabilities/${capability}`] = entry.capabilities[capability];
   facts["/limits/durationSeconds"] = entry.limits.durationSeconds;
   facts["/limits/aspectRatios"] = entry.limits.aspectRatios;
@@ -107,8 +140,28 @@ function factsOf(entry: CatalogEntry): Record<string, unknown> {
   facts["/rate/concurrentJobs"] = entry.rate.concurrentJobs;
   facts["/region"] = entry.region;
   facts["/licence/commercialUse"] = entry.licence.commercialUse;
+  facts["/licence/inputTraining"] = entry.licence.inputTraining;
   facts["/deprecation"] = entry.deprecation;
   facts["/listPrice"] = entry.listPrice;
+  facts["/language/protocols"] = entry.language?.protocols;
+  facts["/language/inputModalities"] = entry.language?.inputModalities;
+  facts["/language/outputModalities"] = entry.language?.outputModalities;
+  facts["/language/contextTokens"] = entry.language?.contextTokens;
+  facts["/language/inputTokens"] = entry.language?.inputTokens;
+  facts["/language/outputTokens"] = entry.language?.outputTokens;
+  facts["/language/rateCard"] = entry.language?.rateCard;
+  facts["/language/actualRateCard"] = entry.language?.actualRateCard;
+  facts["/mediaInputRates/image"] = entry.mediaInputRates?.image;
+  facts["/mediaInputRates/video"] = entry.mediaInputRates?.video;
+  facts["/mediaInputRates/audio"] = entry.mediaInputRates?.audio;
+  facts["/meshWhiteRate"] = entry.meshWhiteRate;
+  facts["/meshTexturedMultiplier"] = entry.meshTexturedMultiplier;
+  facts["/requestShape/editInput"] = entry.requestShape?.editInput;
+  facts["/requestShape/editArea"] = entry.requestShape?.editArea;
+  facts["/requestShape/instrumental"] = entry.requestShape?.instrumental;
+  facts["/requestShape/untextured"] = entry.requestShape?.untextured;
+  facts["/requestShape/maxImages"] = entry.requestShape?.maxImages;
+  facts["/requestShape/voiceModel"] = entry.requestShape?.voiceModel;
   return facts;
 }
 
@@ -151,6 +204,9 @@ export function verifyProviderCatalog(files: Readonly<Record<string, unknown>>):
       if (!verdict.valid) fail(`${path} entry ${index} fails the entry mirror: ${JSON.stringify(verdict.failures)}`);
       const entry = verdict.entry;
       if (entry.provider !== file.provider) fail(`${path} entry ${index} holds provider ${entry.provider}`);
+      if ((entry.language !== undefined) !== entry.operationClasses.some((cls) => categoryOfClass(cls) === "language")) {
+        fail(`${entry.provider} ${entry.model}: language record does not match its classes`);
+      }
       if (previous !== undefined && byteOrder(previous, entry.model) >= 0) fail(`${path} entries are not sorted and unique by model at ${entry.model}`);
       previous = entry.model;
       models.add(entry.model);
@@ -162,10 +218,14 @@ export function verifyProviderCatalog(files: Readonly<Record<string, unknown>>):
       verifyDerivations(entry, file.derivations[entry.model] ?? []);
       entries.push(entry);
     }
+    for (const row of file.withheld ?? []) {
+      if (models.has(row.model)) fail(`${path} withholds ${row.model}, which is also an entry`);
+    }
     for (const model of Object.keys(file.derivations)) {
       if (!models.has(model)) fail(`${path} derivations name ${model}, which has no entry`);
     }
     for (const finding of file.findings) {
+      if (!KNOWN_FACT_POINTERS.includes(finding.fact)) fail(`${path} finding names unknown fact ${finding.fact}`);
       if (!models.has(finding.model)) fail(`${path} finding names ${finding.model}, which has no entry`);
       const entry = entries.find((candidate) => candidate.provider === file.provider && candidate.model === finding.model);
       if (entry === undefined || hasValue(factsOf(entry)[finding.fact])) fail(`${path} finding ${finding.fact} on ${finding.model} names a fact with a value`);
@@ -198,7 +258,7 @@ export function loadProviderCatalog(): ProviderCatalog {
 export interface UnitPrice {
   readonly amountMicroUsd: number;
   readonly unit: string;
-  readonly source: { readonly kind: string; readonly url?: string | undefined; readonly observedAt: string };
+  readonly source: { readonly kind: string; readonly url?: string | undefined; readonly title?: string | undefined; readonly observedAt: string };
 }
 
 /** The sourced price of one unit of a provider, or undefined when the catalog states none. Verifies the catalog first. */

@@ -1,17 +1,25 @@
 import type { ArtifactDigest } from "../../../core/src/domain.ts";
 import { createHash } from "node:crypto";
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import type { EngineGate, Principal } from "../../../core/src/studio/common.ts";
 import type { SelectionQuote } from "../../../core/src/provider-selection.ts";
 import type { ArtifactStore, StoredArtifact } from "../../../core/src/ports.ts";
 import { syntheticPng } from "../../../providers/test/wire-fakes/png.ts";
+import { createAtlasWireFake } from "../../../providers/test/wire-fakes/atlas.ts";
+import { createFalWireFake } from "../../../providers/test/wire-fakes/fal.ts";
+import { createStudioStillTransport } from "../../../cli/src/studio/still-transport.ts";
+import { createStudioVideoTransport } from "../../../cli/src/studio/video-transport.ts";
+import { createOxenWireFake, OXEN_FAKE_KEY } from "../../../providers/test/wire-fakes/oxen.ts";
+import { oxenOperationFolder } from "../../../providers/src/oxen-video.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { hostedAccountKey, hostedActionPath, ProductionRepository, StateConflict, type Action, type Json, type Lease, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
 import { currentHostedOperationId, hostedOperationId, hostedOperationPath, OperationRepository, operationInputDigest, type ProviderOperation } from "../../src/hosted/operation-state.ts";
+import { readOperationLedger } from "../../src/hosted/operation-ledger.ts";
 import { operationClassSettingsPath } from "../../src/hosted/operation-class-settings.ts";
 import { BudgetRepository } from "../../src/hosted/budget-state.ts";
 import { loadProviderCatalog } from "../../src/hosted/provider-catalog.ts";
 import { loadStudioBindingState, openStudioIntentReview, openStudioStillRound } from "../../src/hosted/studio/controller.ts";
+import * as requestShapes from "../../src/hosted/studio/request-shape.ts";
 import { commitStudioTransition, loadStudioRun, readStudioHead, studioProduction, StudioControllerRefused, type StudioAddress } from "../../src/hosted/studio/controller-core.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { createOwnedArtifactStore } from "../../src/hosted/artifact-registry-v2.ts";
@@ -258,7 +266,7 @@ async function installProduce(db: StateDatabase, release: F3Seeded["release"]): 
 
 async function world(options: { readonly intent?: boolean } = {}): Promise<World> {
   const db = new MemoryStateDatabase();
-  const seeded = await seedF3(db, { clock });
+  const seeded = await seedF3(db, { clock, takeFrames: 120 });
   if (options.intent !== false) await installProduce(db, seeded.release);
   const transport = new RecordingTransport();
   const runtime: StudioGenerationRuntime = { release: seeded.release, transport, quotes, renderer, artifacts: new MemoryArtifacts(), credentials: { forOperation: async () => "test-key", forRead: async () => "test-key" }, downloadMedia: async () => { throw new Error("the 10a fixture downloads nothing through the broker"); }, pricing: { trustedTariffKeys: {}, quoteMaxAgeMs: null }, maxClockSkewMs: 0, clock };
@@ -403,6 +411,62 @@ describe("the take: admitted only under a current approval, from the approved st
     expect(operation!.state).toBe("result_ready");
     const takeArtifact = await readStudioArtifact(w.db, { accountId: ACCOUNT, productionId: PRODUCTION, artifactId: "take/SH02/1" });
     expect(takeArtifact!.revision.origin).toBe("generation");
+  });
+
+  test("an acknowledged Oxen take prepared with the earlier folder completes and publishes without resubmitting", async () => {
+    const db = new MemoryStateDatabase();
+    const seeded = await seedF3(db, { clock, takeFrames: 120 });
+    const pin = { provider: "oxen", model: "kling-video-o1-image-to-video" };
+    await writeStudioArtifact(db, { ...ADDRESS, artifactId: "routing/shot/SH02", type: "routing", baseRevision: null, content: { schemaVersion: 1, scope: { kind: "shot", shotId: "SH02" }, rules: { "shot-video": { mode: "pinned", permitted: [pin], fallback: false, estimates: false, pin } } }, author: OWNER, origin: "human_edit", summary: "Pin the replay provider" }, { clock });
+    await installProduce(db, seeded.release);
+    const base: StudioGenerationRuntime = { release: seeded.release, transport: new RecordingTransport(), quotes, renderer, artifacts: new MemoryArtifacts(), credentials: { forOperation: async () => OXEN_FAKE_KEY, forRead: async () => OXEN_FAKE_KEY }, downloadMedia: async () => { throw new Error("unexpected download"); }, pricing: { trustedTariffKeys: {}, quoteMaxAgeMs: null }, maxClockSkewMs: 0, clock };
+    const still = await enqueueStudioGeneration(db, ADDRESS, { shotId: "SH02", artifact: "shot-still" }, { release: seeded.release, clock });
+    await executeStudioGeneration(db, ADDRESS, await claim(db, still.actionId, still.production.revision), base);
+    await judgeStill(db, seeded.release, "SH02", { decision: "approve" });
+    const take = await enqueueStudioGeneration(db, ADDRESS, { shotId: "SH02", artifact: "take" }, { release: seeded.release, clock });
+    const fake = createOxenWireFake();
+    const transport = createStudioVideoTransport({ oxen: { targetRepo: "playground", fetch: fake.fetch }, publishStartFrame: async () => ({ url: "https://storage.googleapis.com/start.png" }) });
+    const preparedProviders: string[] = [];
+    const legacy: StudioMediaTransport = {
+      ...transport,
+      async prepare(request, context) {
+        preparedProviders.push(request.provider);
+        const prepared = await transport.prepare(request, context);
+        if (typeof prepared.handle !== "object" || prepared.handle === null || !("prepared" in prepared.handle) || typeof prepared.handle.prepared !== "object" || prepared.handle.prepared === null || !("body" in prepared.handle.prepared) || typeof prepared.handle.prepared.body !== "string") throw new Error("missing prepared Oxen request");
+        const body = JSON.parse(prepared.handle.prepared.body) as Record<string, unknown>;
+        body["target_directory"] = oxenOperationFolder(`studio-take:${createHash("sha256").update(JSON.stringify(request)).digest("hex")}`);
+        const text = JSON.stringify(body);
+        const bodyDigest = createHash("sha256").update(text).digest("hex");
+        return { ...prepared, transport: { ...prepared.transport, bodyDigest }, handle: { ...prepared.handle, prepared: { ...prepared.handle.prepared, body: text }, body: text } };
+      },
+      async send(prepared) {
+        if (typeof prepared.handle !== "object" || prepared.handle === null || !("body" in prepared.handle) || typeof prepared.handle.body !== "string") throw new Error("missing Oxen body");
+        const response = await fake.fetch("https://hub.oxen.ai/api/ai/queue", { method: "POST", headers: { authorization: `Bearer ${OXEN_FAKE_KEY}`, "content-type": "application/json" }, body: prepared.handle.body });
+        const result = await response.json() as { generations: { generation_id: string }[] };
+        return { providerJobId: result.generations[0]!.generation_id, pending: true };
+      },
+    };
+    const oxenQuotes: StudioQuoteSource = {
+      async quote({ candidate }) {
+        return candidate.provider === "oxen" && candidate.model === "kling-video-o1-image-to-video" ? { ...candidate, ref: "oxen-old", accountId: ACCOUNT, maximumMicroUsd: 100_000, source: "provider_facts", current: true } : null;
+      }
+    };
+    const runtime: StudioGenerationRuntime = {
+      ...base, transport: legacy, quotes: oxenQuotes, downloadMedia: async (_endpoint, url) => {
+        const response = await fake.fetch(url);
+        return { bytes: new Uint8Array(await response.arrayBuffer()), mediaType: response.headers.get("content-type") ?? "video/mp4" };
+      }
+    };
+    const waiting = await executeStudioGeneration(db, ADDRESS, await claim(db, take.actionId, take.production.revision), runtime);
+    expect(preparedProviders).toEqual(["oxen"]);
+    expect(waiting.outcome.outcome).toBe("waiting_provider");
+    const admitted = await operationOf(db, "shot/SH02/take/1");
+    expect(admitted?.state).toBe("acknowledged");
+    const upgraded = { ...runtime, transport };
+    const finished = await executeStudioGeneration(db, ADDRESS, await claim(db, take.actionId, take.production.revision), upgraded);
+    expect(finished.outcome).toMatchObject({ outcome: "result", artifactId: "take/SH02/1" });
+    expect((await readStudioArtifact(db, { ...ADDRESS, artifactId: "take/SH02/1" }))?.revision.operationId).toBe(admitted?.id);
+    expect(fake.requests.filter((item) => item.method === "POST")).toHaveLength(1);
   });
 });
 
@@ -552,7 +616,60 @@ class FailingArtifacts extends MemoryArtifacts {
 describe("recovery, retries and fences: a provider answer is never lost or resent, a hold or a cancel is retried (L29, L37)", () => {
   const STILL = { shotId: "SH02", artifact: "shot-still" } as const;
 
-  test("a crash after the provider answered and its result was recorded finishes from that result on a fresh claim: one attempt, one revision, one provider call", async () => {
+  test("an acknowledged Atlas still with legacy steering completes and publishes without another submit", async () => {
+    const w = await world();
+    const first = await enqueueStudioGeneration(w.db, ADDRESS, STILL, { release: w.seeded.release, clock });
+    await executeStudioGeneration(w.db, ADDRESS, await claim(w.db, first.actionId, first.production.revision), w.runtime);
+    await judgeStill(w.db, w.seeded.release, "SH02", { decision: "reject", reason: "make the sky brighter" });
+    const next = await enqueueStudioGeneration(w.db, ADDRESS, STILL, { release: w.seeded.release, clock });
+    const fake = createAtlasWireFake();
+    const transport = createStudioStillTransport({ fal: { apiKey: "test-key" }, atlas: { apiKey: "test-key", fetch: fake.fetch } });
+    const legacyTransport: StudioMediaTransport = {
+      ...transport,
+      async prepare(request) {
+        if (!("steering" in request)) throw new Error("expected a still request");
+        const prompt = [request.prompt, ...request.steering.map((item) => `Avoid: ${item}`)].join("\n");
+        return transport.prepare({ ...request, prompt, steering: [] });
+      },
+    };
+    const atlasQuotes: StudioQuoteSource = {
+      async quote({ candidate }) {
+        if (candidate.provider !== "atlasCloud" || candidate.model !== "atlas:black-forest-labs/flux-dev") return null;
+        return { ...candidate, ref: `atlas-old/${candidate.model}`, accountId: ACCOUNT, maximumMicroUsd: 100_000, source: "provider_facts", current: true };
+      }
+    };
+    const runtime: StudioGenerationRuntime = {
+      ...w.runtime, transport: legacyTransport, quotes: atlasQuotes, downloadMedia: async (_endpoint, url) => {
+        const response = await fake.fetch(url);
+        return { bytes: new Uint8Array(await response.arrayBuffer()), mediaType: response.headers.get("content-type") ?? "image/png" };
+      }
+    };
+    const waiting = await executeStudioGeneration(w.db, ADDRESS, await claim(w.db, next.actionId, next.production.revision), runtime);
+    expect(waiting.outcome.outcome).toBe("waiting_provider");
+    const admitted = await operationOf(w.db, "shot/SH02/still/2");
+    expect(admitted?.state).toBe("acknowledged");
+    expect(admitted?.provider).toBe("atlasCloud");
+    const submittedBody = fake.requests.find((item) => item.method === "POST")?.json;
+    if (typeof submittedBody !== "object" || submittedBody === null || !("prompt" in submittedBody)) throw new Error("missing Atlas prompt");
+    expect(submittedBody.prompt).toContain("Avoid: make the sky brighter");
+    const upgraded = { ...runtime, transport };
+    const processing = await executeStudioGeneration(w.db, ADDRESS, await claim(w.db, next.actionId, next.production.revision), upgraded);
+    expect(processing.outcome.outcome).toBe("waiting_provider");
+    if (admitted === null) throw new Error("missing admitted operation");
+    const finalClaim = await claim(w.db, next.actionId, next.production.revision);
+    await w.db.transaction(async (tx) => tx.set(hostedOperationPath(ACCOUNT, admitted.id), { ...admitted, transportDigest: "f".repeat(64) }));
+    await expect(executeStudioGeneration(w.db, ADDRESS, finalClaim, upgraded)).rejects.toThrow("the acknowledged request no longer matches its admission");
+    expect(await readStudioArtifact(w.db, { ...ADDRESS, artifactId: "shot-still/SH02/2" })).toBeNull();
+    await w.db.transaction(async (tx) => tx.set(hostedOperationPath(ACCOUNT, admitted.id), admitted));
+    const finished = await executeStudioGeneration(w.db, ADDRESS, finalClaim, upgraded);
+    expect(finished.outcome).toMatchObject({ outcome: "result", artifactId: "shot-still/SH02/2" });
+    const artifact = await readStudioArtifact(w.db, { ...ADDRESS, artifactId: "shot-still/SH02/2" });
+    expect(artifact?.revision.operationId).toBe(admitted?.id);
+    expect((await operationOf(w.db, "shot/SH02/still/2"))?.state).toBe("result_ready");
+    expect(fake.requests.filter((item) => item.method === "POST")).toHaveLength(1);
+  });
+
+  test("a provider answer after lease expiry stays unknown and is not resent", async () => {
     const w = await world();
     let now = CLOCK_MS;
     const clockNow = () => now;
@@ -563,17 +680,18 @@ describe("recovery, retries and fences: a provider answer is never lost or resen
     });
     await expect(executeStudioGeneration(w.db, ADDRESS, first, { ...w.runtime, transport: crashing, clock: clockNow })).rejects.toThrow("stale or expired lease");
     expect(crashing.sent).toHaveLength(1);
-    expect((await operationOf(w.db, "shot/SH02/still/1"))!.state).toBe("result_ready");
+    expect((await operationOf(w.db, "shot/SH02/still/1"))!.state).toBe("dispatching");
     expect(await attemptsOf(w.db)).toHaveLength(0);
 
     const fresh = await new ProductionRepository(w.db, ACCOUNT, { maxClockSkewMs: 0, clock: clockNow }).claim(PRODUCTION, enqueued.actionId, first.expectedRevision, "worker", "claim-2", LEASE_MS);
     if (fresh === null) throw new Error("the fresh claim failed");
     const finished = await executeStudioGeneration(w.db, ADDRESS, { lease: fresh, expectedRevision: first.expectedRevision }, { ...w.runtime, clock: clockNow });
-    expect(finished.outcome).toMatchObject({ outcome: "result", artifactId: "shot-still/SH02/1" });
+    expect(finished.outcome).toMatchObject({ outcome: "failed", reason: "dispatched; its result was not recorded" });
+    expect((await operationOf(w.db, "shot/SH02/still/1"))!.state).toBe("unknown");
     expect(w.transport.sent).toHaveLength(0);
     expect(await attemptsOf(w.db)).toHaveLength(1);
-    expect((await readStudioArtifact(w.db, { accountId: ACCOUNT, productionId: PRODUCTION, artifactId: "shot-still/SH02/1" }))!.revision.revision).toBe(1);
-    expect((await w.db.get<Action>(hostedActionPath(ACCOUNT, enqueued.actionId)))!.status).toBe("succeeded");
+    expect(await readStudioArtifact(w.db, { accountId: ACCOUNT, productionId: PRODUCTION, artifactId: "shot-still/SH02/1" })).toBeNull();
+    expect((await w.db.get<Action>(hostedActionPath(ACCOUNT, enqueued.actionId)))!.status).toBe("failed");
   });
 
   test("a crash after dispatch with no result recorded finishes failed on a fresh claim, without a second provider call", async () => {
@@ -944,6 +1062,44 @@ describe("S7 review corrections: one execution per claim, a hold that yields to 
     expect(w.transport.sent).toHaveLength(1);
   });
 
+  test("a reserved legacy body replays its admitted digests without consulting current shape readiness", async () => {
+    const w = await world();
+    const first = await enqueueStudioGeneration(w.db, ADDRESS, STILL, { release: w.seeded.release, clock });
+    await executeStudioGeneration(w.db, ADDRESS, await claim(w.db, first.actionId, first.production.revision), w.runtime);
+    await judgeStill(w.db, w.seeded.release, "SH02", { decision: "reject", reason: "make the sky brighter" });
+    const enqueued = await enqueueStudioGeneration(w.db, ADDRESS, STILL, { release: w.seeded.release, clock });
+    const lease = await claim(w.db, enqueued.actionId, enqueued.production.revision);
+    const fake = createFalWireFake({ apiKey: "test-key", imageBytes: (_path, width, height) => syntheticPng(width, height) });
+    const transport = createStudioStillTransport({ fal: { apiKey: "test-key", fetch: fake.fetch }, atlas: { apiKey: "test-key" } });
+    const legacy: StudioMediaTransport = { ...transport, async prepare(request, context) {
+      if (!("steering" in request)) throw new Error("expected still request");
+      return transport.prepare({ ...request, prompt: [request.prompt, ...request.steering.map((reason) => `Avoid: ${reason}`)].join("\n"), steering: [] }, context);
+    } };
+    const falQuotes: StudioQuoteSource = { async quote({ candidate }) {
+      return candidate.provider === "fal" && candidate.model === "fal-ai/flux/dev"
+        ? { ...candidate, ref: "legacy-fal", accountId: ACCOUNT, maximumMicroUsd: 100_000, source: "provider_facts", current: true } : null;
+    } };
+    const runtime: StudioGenerationRuntime = { ...w.runtime, transport: legacy, quotes: falQuotes, downloadMedia: async (_endpoint, url) => {
+      const response = await fake.fetch(url);
+      return { bytes: new Uint8Array(await response.arrayBuffer()), mediaType: response.headers.get("content-type") ?? "image/png" };
+    } };
+    const begun = await beginStudioGeneration(w.db, ADDRESS, lease, runtime);
+    const readiness = spyOn(requestShapes, "studioRequestShape").mockReturnValue({ usable: false, reason: "changed-shape" });
+    try {
+      const finished = await executeStudioGeneration(w.db, ADDRESS, lease, { ...runtime, transport });
+      expect(finished.outcome).toMatchObject({ outcome: "result" });
+      const operation = await operationOf(w.db, "shot/SH02/still/2");
+      expect(operation?.requestDigest).toBe(begun.operation.requestDigest);
+      expect(operation?.transportDigest).toBe(begun.operation.transportDigest);
+      expect(readiness).not.toHaveBeenCalled();
+      const submits = fake.requests.filter((item) => item.method === "POST");
+      expect(submits).toHaveLength(1);
+      expect(submits[0]?.json).toMatchObject({ prompt: expect.stringContaining("Avoid: make the sky brighter") });
+    } finally {
+      readiness.mockRestore();
+    }
+  });
+
   test("an acknowledged operation whose revision was published finishes from it on a fresh claim: a crash before its result is recorded resends nothing", async () => {
     const w = await world();
     const enqueued = await enqueueStudioGeneration(w.db, ADDRESS, STILL, { release: w.seeded.release, clock });
@@ -989,6 +1145,42 @@ describe("S7 review corrections: one execution per claim, a hold that yields to 
     expect(finished.outcome).toMatchObject({ outcome: "failed", reason: "dispatched; its result was not recorded" });
     expect(w.transport.sent).toHaveLength(1);
     expect((await operationOf(w.db, "shot/SH02/still/1"))!.state).toBe("unknown");
+  });
+
+  test("a late shot acknowledgement cannot change a finished unknown operation", async () => {
+    const w = await world();
+    const accepted = Promise.withResolvers<void>();
+    const reply = Promise.withResolvers<void>();
+    let sends = 0;
+    let now = CLOCK_MS;
+    const transport: StudioMediaTransport = {
+      prepare: (request) => {
+        if (!("shotId" in request)) throw new Error("expected shot request");
+        return w.transport.prepare(request);
+      },
+      async send() {
+        sends++;
+        accepted.resolve();
+        await reply.promise;
+        return { providerJobId: "late-shot-job", pending: true };
+      },
+    };
+    const runtime: StudioGenerationRuntime = { ...w.runtime, transport, clock: () => now };
+    const enqueued = await enqueueStudioGeneration(w.db, ADDRESS, STILL, { release: w.seeded.release, clock });
+    const first = await claim(w.db, enqueued.actionId, enqueued.production.revision);
+    const stale = executeStudioGeneration(w.db, ADDRESS, first, runtime);
+    await accepted.promise;
+    now = CLOCK_MS + LEASE_MS + 1_000;
+    const later = await new ProductionRepository(w.db, ACCOUNT, { maxClockSkewMs: 0, clock: () => now }).claim(PRODUCTION, enqueued.actionId, first.expectedRevision, "worker-2", "claim-2", LEASE_MS);
+    if (later === null) throw new Error("later claim failed");
+    const finished = await executeStudioGeneration(w.db, ADDRESS, { lease: later, expectedRevision: first.expectedRevision }, runtime);
+    expect(finished.outcome).toMatchObject({ outcome: "failed", reason: "dispatched; its result was not recorded" });
+    reply.resolve();
+    await expect(stale).rejects.toThrow();
+    const operation = await operationOf(w.db, "shot/SH02/still/1");
+    expect(operation?.state).toBe("unknown");
+    expect(operation?.providerJobId).toBeNull();
+    expect(sends).toBe(1);
   });
 
   test("a reservation cancelled as not submitted, whose finish never landed, finishes not_submitted on a fresh claim", async () => {
@@ -1038,5 +1230,178 @@ describe("S7 review corrections: a permit issued to a claim that then ended, nev
     expect(finished.outcome).toMatchObject({ outcome: "result", artifactId: "shot-still/SH02/1" });
     expect(w.transport.sent).toHaveLength(1);
     expect((await operationOf(w.db, "shot/SH02/still/1"))!.dispatchConsumed).toBe(true);
+  });
+});
+
+describe("catalog changes before generation dispatch", () => {
+  test("a reserved request is requoted under the current catalog and sent once within its original bound", async () => {
+    const w = await world();
+    const original = loadProviderCatalog();
+    let current = original;
+    const runtime: StudioGenerationRuntime = { ...w.runtime, catalog: () => current };
+    const queued = await enqueueStudioGeneration(w.db, ADDRESS, { shotId: "SH02", artifact: "shot-still" }, { release: w.seeded.release, clock });
+    const lease = await claim(w.db, queued.actionId, queued.production.revision);
+    const first = await beginStudioGeneration(w.db, ADDRESS, lease, runtime);
+    current = { ...original, revision: `sha256:${"1".repeat(64)}` };
+    const finished = await executeStudioGeneration(w.db, ADDRESS, lease, runtime);
+    expect(finished.outcome.outcome).toBe("result");
+    const old = await w.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, first.operation.id));
+    expect(old).toMatchObject({ state: "not_submitted", notSubmittedReason: "catalog_changed" });
+    const latest = await operationOf(w.db, queued.payload.logicalStepId);
+    expect(latest).toMatchObject({ state: "result_ready", admissionOrdinal: 1, maximumMicros: first.operation.maximumMicros, catalogRevision: current.revision });
+    expect(latest?.id).not.toBe(first.operation.id);
+    expect(w.transport.sent).toHaveLength(1);
+  });
+
+  test("a catalog change after permit issue but before consumption requotes without a duplicate send", async () => {
+    const w = await world();
+    const original = loadProviderCatalog();
+    const changed = { ...original, revision: `sha256:${"4".repeat(64)}` };
+    let reads = 0;
+    const runtime: StudioGenerationRuntime = { ...w.runtime, catalog: () => ++reads <= 3 ? original : changed };
+    const queued = await enqueueStudioGeneration(w.db, ADDRESS, { shotId: "SH02", artifact: "shot-still" }, { release: w.seeded.release, clock });
+    const lease = await claim(w.db, queued.actionId, queued.production.revision);
+    const finished = await executeStudioGeneration(w.db, ADDRESS, lease, runtime);
+    expect(finished.outcome.outcome).toBe("result");
+    const entries = await readOperationLedger(w.db, ACCOUNT, PRODUCTION);
+    expect(entries).toHaveLength(2);
+    const old = await w.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, entries[0]!.operationId));
+    const latest = await w.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, entries[1]!.operationId));
+    expect(old).toMatchObject({ state: "not_submitted", notSubmittedReason: "catalog_changed" });
+    expect(latest).toMatchObject({ state: "result_ready", catalogRevision: changed.revision });
+    expect(w.transport.sent).toHaveLength(1);
+  });
+
+  test("an obsolete execution cannot finish while its replacement holds the admission", async () => {
+    const w = await world();
+    const original = loadProviderCatalog();
+    let catalog = original;
+    const queued = await enqueueStudioGeneration(w.db, ADDRESS, { shotId: "SH02", artifact: "shot-still" }, { release: w.seeded.release, clock });
+    const lease = await claim(w.db, queued.actionId, queued.production.revision);
+    const base: StudioGenerationRuntime = { ...w.runtime, catalog: () => catalog };
+    const first = await beginStudioGeneration(w.db, ADDRESS, lease, base);
+    const operations = new OperationRepository(w.db, ACCOUNT, {
+      maxClockSkewMs: 0, clock,
+      authority: createStudioOperationAuthority({
+        db: w.db, accountId: ACCOUNT, transport: w.transport, quotes, clock, catalog: () => catalog,
+        context: async (productionId) => {
+          const loaded = await loadStudioGenerationContext(w.db, { accountId: ACCOUNT, productionId }, w.seeded.release);
+          return { state: loaded.state, run: loaded.run, review: loaded.review };
+        },
+      }),
+    });
+    await operations.authorizeDispatch({ operationId: first.operation.id, productionId: PRODUCTION, expectedRevision: lease.expectedRevision, lease: lease.lease });
+    catalog = { ...original, revision: `sha256:${"5".repeat(64)}` };
+    const oldReached = Promise.withResolvers<void>();
+    const releaseOld = Promise.withResolvers<void>();
+    const replacementReached = Promise.withResolvers<string>();
+    const releaseReplacement = Promise.withResolvers<void>();
+    const staleRuntime: StudioGenerationRuntime = { ...base, credentials: { ...base.credentials, forOperation: async () => { oldReached.resolve(); await releaseOld.promise; return "test-key"; } } };
+    const activeRuntime: StudioGenerationRuntime = {
+      ...base, credentials: {
+        ...base.credentials, forOperation: async (operation) => {
+          if (operation.id !== first.operation.id) { replacementReached.resolve(operation.id); await releaseReplacement.promise; }
+          return "test-key";
+        }
+      }
+    };
+    const stale = executeStudioGeneration(w.db, ADDRESS, lease, staleRuntime).then((value) => ({ value }), (error: unknown) => ({ error }));
+    await oldReached.promise;
+    const active = executeStudioGeneration(w.db, ADDRESS, lease, activeRuntime).then((value) => ({ value }), (error: unknown) => ({ error }));
+    const replacementId = await replacementReached.promise;
+    releaseOld.resolve();
+    const staleResult = await stale;
+    const actionBeforeRelease = await w.db.get<Action>(hostedActionPath(ACCOUNT, queued.actionId));
+    const replacementBeforeRelease = await w.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, replacementId));
+    releaseReplacement.resolve();
+    const activeResult = await active;
+    expect("error" in staleResult && staleResult.error).toBeInstanceOf(StateConflict);
+    expect(actionBeforeRelease?.status).toBe("running");
+    expect(replacementBeforeRelease?.state).toBe("reserved");
+    expect("value" in activeResult && activeResult.value.outcome.outcome).toBe("result");
+    expect(w.transport.sent).toHaveLength(1);
+    const replacement = await w.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, replacementId));
+    if (!replacement?.dispatchNonce || !replacement.resultDigest) throw new Error("replacement did not finish");
+    const settlement = new OperationRepository(w.db, ACCOUNT, {
+      maxClockSkewMs: 0, clock, authority: {
+        quote: async () => { throw new Error("unexpected quote"); },
+        dispatch: async () => { },
+        cost: async (_tx, operation, evidenceDigest) => ({ basis: "provider_billed", micros: operation.maximumMicros, evidenceDigest }),
+      }
+    });
+    await settlement.recordResultAndAccount({ operationId: replacementId, nonce: replacement.dispatchNonce }, replacement.resultDigest, "replacement-cost");
+    expect((await new BudgetRepository(w.db, ACCOUNT).getAccountBudget())?.reservedMicros).toBe(0);
+    expect((await w.db.get<Action>(hostedActionPath(ACCOUNT, queued.actionId)))?.status).toBe("succeeded");
+  });
+
+  test("a catalog cancellation interrupted before readmission resumes under a new claim", async () => {
+    const w = await world();
+    const original = loadProviderCatalog();
+    let catalog = original;
+    const runtime: StudioGenerationRuntime = { ...w.runtime, catalog: () => catalog };
+    const queued = await enqueueStudioGeneration(w.db, ADDRESS, { shotId: "SH02", artifact: "shot-still" }, { release: w.seeded.release, clock });
+    const firstClaim = await claim(w.db, queued.actionId, queued.production.revision);
+    const first = await beginStudioGeneration(w.db, ADDRESS, firstClaim, runtime);
+    catalog = { ...original, revision: `sha256:${"6".repeat(64)}` };
+    crashOnce(w.db, "after", stateIs("not_submitted"));
+    await expect(executeStudioGeneration(w.db, ADDRESS, firstClaim, runtime)).rejects.toThrow("crashed after commit");
+    expect((await w.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, first.operation.id)))?.notSubmittedReason).toBe("catalog_changed");
+    const later = () => CLOCK_MS + LEASE_MS + 1_000;
+    const nextLease = await new ProductionRepository(w.db, ACCOUNT, { maxClockSkewMs: 0, clock: later }).claim(PRODUCTION, queued.actionId, firstClaim.expectedRevision, "worker", "catalog-recovery", LEASE_MS);
+    if (nextLease === null) throw new Error("new claim unavailable");
+    const finished = await executeStudioGeneration(w.db, ADDRESS, { lease: nextLease, expectedRevision: firstClaim.expectedRevision }, { ...runtime, clock: later });
+    expect(finished.outcome.outcome).toBe("result");
+    const replacement = await operationOf(w.db, queued.payload.logicalStepId);
+    expect(replacement).toMatchObject({ admissionOrdinal: 1, maximumMicros: first.operation.maximumMicros, catalogRevision: catalog.revision });
+    expect(w.transport.sent).toHaveLength(1);
+  });
+
+  test("a new quote above the original bound is not submitted and reports the cap refusal", async () => {
+    const w = await world();
+    const original = loadProviderCatalog();
+    let current = original;
+    const runtime: StudioGenerationRuntime = {
+      ...w.runtime,
+      catalog: () => current,
+      quotes: {
+        quote: async (input) => {
+          const result = await quotes.quote(input);
+          return result === null ? null : { ...result, maximumMicroUsd: current === original ? result.maximumMicroUsd : result.maximumMicroUsd + 1 };
+        }
+      },
+    };
+    const queued = await enqueueStudioGeneration(w.db, ADDRESS, { shotId: "SH02", artifact: "shot-still" }, { release: w.seeded.release, clock });
+    const lease = await claim(w.db, queued.actionId, queued.production.revision);
+    const first = await beginStudioGeneration(w.db, ADDRESS, lease, runtime);
+    current = { ...original, revision: `sha256:${"1".repeat(64)}` };
+    const finished = await executeStudioGeneration(w.db, ADDRESS, lease, runtime);
+    expect(finished.outcome).toMatchObject({ outcome: "not_submitted", reason: "spend_refused", notSubmittedReason: "catalog_changed" });
+    expect((await w.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, first.operation.id)))?.state).toBe("not_submitted");
+    expect(w.transport.sent).toHaveLength(0);
+    expect((await new BudgetRepository(w.db, ACCOUNT).getAccountBudget())?.reservedMicros).toBe(0);
+  });
+
+  test("a result arriving after a catalog change keeps the revision it was admitted under", async () => {
+    const w = await world();
+    const original = loadProviderCatalog();
+    let current = { ...original, revision: `sha256:${"2".repeat(64)}` };
+    const admittedRevision = current.revision;
+    const transport: StudioMediaTransport = {
+      prepare: (request) => {
+        if (!("shotId" in request)) throw new Error("shot fixture cannot prepare a media job");
+        return w.transport.prepare(request);
+      },
+      send: async (prepared) => {
+        current = { ...original, revision: `sha256:${"3".repeat(64)}` };
+        return w.transport.send(prepared);
+      },
+    };
+    const runtime: StudioGenerationRuntime = { ...w.runtime, transport, catalog: () => current };
+    const queued = await enqueueStudioGeneration(w.db, ADDRESS, { shotId: "SH02", artifact: "shot-still" }, { release: w.seeded.release, clock });
+    const lease = await claim(w.db, queued.actionId, queued.production.revision);
+    const finished = await executeStudioGeneration(w.db, ADDRESS, lease, runtime);
+    expect(finished.outcome.outcome).toBe("result");
+    expect((await readStudioArtifact(w.db, { ...ADDRESS, artifactId: "shot-still/SH02/1" }))?.revision.generator?.catalogRevision).toBe(admittedRevision);
+    expect(current.revision).not.toBe(admittedRevision);
   });
 });

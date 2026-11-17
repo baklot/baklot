@@ -73,6 +73,10 @@ class RecordingDb extends MemoryStateDatabase {
           pending.push(path);
           tx.set(path, value);
         },
+        delete: (path) => {
+          pending.push(path);
+          tx.delete(path);
+        },
       }),
     );
     this.writes.push(...pending);

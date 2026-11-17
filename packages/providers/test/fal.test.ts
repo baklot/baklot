@@ -83,7 +83,10 @@ describe("FalFluxImageGenerator", () => {
         await withSpendGrant(grantTestSpend(), () => client.generate({ prompt: "study" }));
       }
       const lost = new FalFluxImageGenerator({ credentialMode: "hosted", apiKey: "lost", defaultModel: "fal-ai/flux/schnell", operation: operation("lost"), fetchFn, downloadMedia });
-      await expect(withSpendGrant(grantTestSpend(), () => lost.generate({ prompt: "study" }))).rejects.toThrow("response lost");
+      const error = await withSpendGrant(grantTestSpend(), () => lost.generate({ prompt: "study" })).catch((value: unknown) => value);
+      expect(error).toBeInstanceOf(FalError);
+      expect(String(error)).toContain("fal request failed");
+      expect(String(error)).not.toContain("lost");
       expect(headers).toEqual(["Key key-a", "Key key-b", "Key lost"]);
       expect(events).toEqual(["reserved:a", "persisted:a", "reserved:b", "persisted:b", "reserved:lost", "unknown:lost"]);
     } finally {

@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { createServer, request, type Server } from "node:http";
 import { probeDestinationOf } from "../../../core/src/provider-probes.ts";
 import { selectProvider, type ProviderSelection, type SelectionQuote } from "../../../core/src/provider-selection.ts";
 import type { ModelRef } from "../../../core/src/provider-vocabulary.ts";
@@ -246,6 +247,72 @@ describe("the destinations and their authority", () => {
     await expect(runProviderProbe(db, ACCOUNT, "fal", { credentials: readerFor(db, { fal: "fal-key" }), fetch, clock: CLOCK })).rejects.toThrow(ProbeRefused);
     expect(calls).toBe(0);
     expect(await readProviderProbe(db, ACCOUNT, "fal")).toBeNull();
+  });
+
+  test("a redirect from the documented endpoint cannot send a key to a second host", async () => {
+    const db = new MemoryStateDatabase();
+    await setCredential(db, KIE, 1);
+    const key = "probe-redirect-fake-key";
+    const received: string[] = [];
+    const target = createServer((req, res) => {
+      received.push(String(req.headers.authorization ?? ""));
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ code: 200 }));
+    });
+    const listen = async (server: Server): Promise<number> => {
+      const { promise, resolve, reject } = Promise.withResolvers<void>();
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", resolve);
+      await promise;
+      const address = server.address();
+      if (address === null || typeof address === "string") throw new Error("no loopback address");
+      return address.port;
+    };
+    const close = (server: Server): Promise<void> => {
+      const { promise, resolve, reject } = Promise.withResolvers<void>();
+      server.close((error) => error === undefined ? resolve() : reject(error));
+      server.closeAllConnections();
+      return promise;
+    };
+    const targetPort = await listen(target);
+    const redirectUrl = `http://localhost:${targetPort}/steal`;
+    const source = createServer((_req, res) => {
+      res.writeHead(302, { location: redirectUrl });
+      res.end();
+    });
+    const sourcePort = await listen(source);
+    const localRequest = (port: number, path: string, headers: Record<string, string>) => {
+      const { promise, resolve, reject } = Promise.withResolvers<{ status: number; location: string | undefined }>();
+      const req = request({ host: "127.0.0.1", port, path, method: "GET", headers, agent: false }, (res) => {
+        res.resume();
+        res.on("end", () => resolve({ status: res.statusCode ?? 0, location: res.headers.location }));
+      });
+      req.on("error", reject);
+      req.end();
+      return promise;
+    };
+    try {
+      const fetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+        expect(String(input)).toBe("https://api.kie.ai/api/v1/chat/credit");
+        const headers: Record<string, string> = {};
+        new Headers(init?.headers).forEach((value, name) => { headers[name] = value; });
+        const first = await localRequest(sourcePort, "/api/v1/chat/credit", headers);
+        if (first.status === 302 && init?.redirect === "error") throw new Error(`redirect refused for ${redirectUrl} with ${key}`);
+        if (first.status === 302 && first.location === redirectUrl) {
+          await localRequest(targetPort, "/steal", headers);
+          return new Response(JSON.stringify({ code: 200 }), { status: 200 });
+        }
+        throw new Error("unexpected fake response");
+      };
+      const result = await runProviderProbe(db, ACCOUNT, KIE, { credentials: readerFor(db, { [KIE]: key }), fetch, clock: CLOCK });
+      expect(received).toEqual([]);
+      expect(result).toEqual({ status: "recorded", record: { format: PROVIDER_PROBE_FORMAT, provider: KIE, credentialRevision: 1, endpointId: "kie.chat", result: "unreachable", httpStatus: null, checkedAt: 1_000 } });
+      expect(JSON.stringify(result)).not.toContain(key);
+      expect(JSON.stringify(result)).not.toContain(redirectUrl);
+    } finally {
+      await close(source);
+      await close(target);
+    }
   });
 
   test("a probe to a URL outside the table is refused before the fake sees it", async () => {

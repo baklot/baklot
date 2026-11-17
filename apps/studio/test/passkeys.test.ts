@@ -87,6 +87,10 @@ function countingWrites(inner: StateDatabase): { db: StateDatabase; writes(): nu
             counter.writes++;
             tx.set(path, value);
           },
+          delete: (path) => {
+            counter.writes++;
+            tx.delete(path);
+          },
         }),
       ),
     get: (path) => inner.get(path),

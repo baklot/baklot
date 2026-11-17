@@ -12,6 +12,7 @@ import { F3_SHOT_IDS, f3Timeline } from "./fixtures/produce-production.ts";
 import {
   ADDRESS,
   OPTIONS,
+  FLOW_TAKE_FRAMES,
   SYSTEM,
   clock,
   committedFixture,
@@ -25,6 +26,7 @@ import {
   passAudio,
   passCutLock,
   refusalOf,
+  requireGenerated,
   reviewStills,
   runGate,
   runtimeOf,
@@ -66,11 +68,11 @@ const CUT_UPSTREAM: readonly StudioUnitRef[] = [...F3_SHOT_IDS.map((shotId) => s
  * timeline can be written and cut_lock is judged on its unit dependency alone.
  */
 async function passAllExcept(db: StateDatabase, runtime: Runtime, release: StudioGateRelease, skip: StudioUnitRef): Promise<void> {
-  for (const shotId of F3_SHOT_IDS) await generate(db, runtime, shotId, "shot-still");
+  for (const shotId of F3_SHOT_IDS) await requireGenerated(db, runtime, shotId, "shot-still");
   for (const shotId of F3_SHOT_IDS) await judgeStillGate(db, runtime, release, shotId);
   await reviewStills(db, release, F3_SHOT_IDS, Object.fromEntries(F3_SHOT_IDS.map((shotId) => [shotId, "approve" as const])));
   for (const shotId of F3_SHOT_IDS) {
-    await generate(db, runtime, shotId, "take");
+    await requireGenerated(db, runtime, shotId, "take");
     if (shotUnit(shotId).id === skip.id) continue;
     await runGate(db, release, shotUnit(shotId), "technical", "instrument");
     await runGate(db, release, shotUnit(shotId), "review", "agent");
@@ -242,7 +244,7 @@ describe("the masters: derivable only after the cut lock, written as transform r
     await writeMaster(db, ADDRESS, assertStudioArtifactDerivable(await stateOf(db, release), MASTER_ID));
     expect(await cutGateStatus(db, release, "cut_lock")).toBe("passed");
 
-    const recut = f3Timeline(takes) as { items: Record<string, Json>[] };
+    const recut = f3Timeline(takes, FLOW_TAKE_FRAMES) as { items: Record<string, Json>[] };
     recut.items[0]!["digest"] = studioDigest({ recut: "SH01" });
     await writeDocument(db, "timeline", "timeline", recut as unknown as Json, "The F3 timeline, recut");
 

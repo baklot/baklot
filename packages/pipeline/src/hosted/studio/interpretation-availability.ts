@@ -81,12 +81,13 @@ export async function studioInterpretationAvailability(db: StateDatabase, addres
  }
 
  const budgets = new BudgetRepository(db, accountId);
- const checks: readonly (readonly [string, Budget | null])[] = [
-  ["account", await budgets.getAccountBudget()],
-  ["production", await budgets.getProductionBudget(productionId)],
-  [stationId, await budgets.getStationBudget(productionId, stationId)],
+ const checks: readonly (readonly [string, Budget | null, boolean])[] = [
+  ["account", await budgets.getAccountBudget(), true],
+  ["production", await budgets.getProductionBudget(productionId), true],
+  [stationId, await budgets.getStationBudget(productionId, stationId), false],
  ];
- for (const [name, budget] of checks) {
+ for (const [name, budget, required] of checks) {
+  if (budget === null && !required) continue;
   if (budget === null) {
    return held({ reason: "spend_refused", why: `No ${name} budget is set.`, clears: `Set the ${name} budget on Limits.`, who: OWNER, link: "limits" });
   }

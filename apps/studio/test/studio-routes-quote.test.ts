@@ -51,24 +51,24 @@ function tracking(memory: MemoryStateDatabase) {
    let createdIndex = false;
    let createdReservation = false;
    const result = await memory.transaction((tx) => {
-   const wrapped = {
-    get: <T>(path: string) => tx.get<T>(path),
-    create: <T>(path: string, value: T) => {
-     if (path.includes("/actionOperationIndexes/") && !path.includes("/members/")) createdIndex = true;
-     markerWrite(path, value);
-     if (path.includes("/reservations/")) { reservations += 1; createdReservation = true; }
-     if (path.endsWith("/sent/current")) markers += 1;
-     count += 1;
-     tx.create(path, value);
-    },
-    set: <T>(path: string, value: T) => { markerWrite(path, value); count += 1; tx.set(path, value); },
-    delete: (path: string) => {
-     count += 1;
-     const remove = (tx as StateTransaction & { delete(path: string): void }).delete;
-     remove.call(tx, path);
-    },
-   };
-   return body(wrapped);
+    const wrapped = {
+     get: <T>(path: string) => tx.get<T>(path),
+     create: <T>(path: string, value: T) => {
+      if (path.includes("/actionOperationIndexes/") && !path.includes("/members/")) createdIndex = true;
+      markerWrite(path, value);
+      if (path.includes("/reservations/")) { reservations += 1; createdReservation = true; }
+      if (path.endsWith("/sent/current")) markers += 1;
+      count += 1;
+      tx.create(path, value);
+     },
+     set: <T>(path: string, value: T) => { markerWrite(path, value); count += 1; tx.set(path, value); },
+     delete: (path: string) => {
+      count += 1;
+      const remove = (tx as StateTransaction & { delete(path: string): void }).delete;
+      remove.call(tx, path);
+     },
+    };
+    return body(wrapped);
    });
    if (createdIndex) await hooks.afterActionIndex?.();
    if (createdReservation) await hooks.afterReservation?.();
@@ -89,8 +89,10 @@ async function world(ready = true) {
   if (url.endsWith("/input_tokens") || url.endsWith(":countTokens")) await hooks.beforeCount?.();
   return fetch(input, init);
  };
- const stack = await startStudioLocalStack({ db: counted.db, accounts: [LISTED], bundleDir: await testBundleDirectory(),
-  wireFakes: [{ host: OPENAI_HOST, fetch: wrap(fakes.openai.fetch) }, { host: GEMINI_HOST, fetch: wrap(fakes.gemini.fetch) }] });
+ const stack = await startStudioLocalStack({
+  db: counted.db, accounts: [LISTED], bundleDir: await testBundleDirectory(),
+  wireFakes: [{ host: OPENAI_HOST, fetch: wrap(fakes.openai.fetch) }, { host: GEMINI_HOST, fetch: wrap(fakes.gemini.fetch) }]
+ });
  started.push(stack);
  const session = await signIn(stack, LISTED);
  let productionId: string;
@@ -120,8 +122,10 @@ async function writeScript(memory: MemoryStateDatabase, session: Session, produc
  const source = STUDIO_STARTER.documents.find((item) => item.artifactId === "script");
  if (source === undefined) throw new Error("starter has no script");
  const content = JSON.parse(JSON.stringify(source.content).replace("93 percent", "94 percent")) as Json;
- await writeStudioArtifact(memory, { accountId: session.accountId, productionId, artifactId, type: "script", baseRevision,
-  content, author: { kind: "person", accountId: session.accountId }, origin: "change_request", proposalId: "prop_fixture", summary: "A revised script" });
+ await writeStudioArtifact(memory, {
+  accountId: session.accountId, productionId, artifactId, type: "script", baseRevision,
+  content, author: { kind: "person", accountId: session.accountId }, origin: "change_request", proposalId: "prop_fixture", summary: "A revised script"
+ });
 }
 
 describe("change quote routes", () => {
@@ -315,20 +319,22 @@ describe("change quote routes", () => {
   const quoted = await quote(w.stack, w.session, w.productionId);
   const address = { accountId: w.session.accountId, productionId: w.productionId };
   const repo = new ProductionRepository(w.memory, address.accountId, { maxClockSkewMs: 0 });
-  let listReads = 0;
   let moved = false;
   w.counted.hooks.afterActionList = async () => {
-   listReads += 1;
-   if (listReads < 2 || moved) return;
+   if (moved) return;
    moved = true;
    const production = await repo.getProduction(address.productionId);
    if (production === null) throw new Error("missing production");
-   const enqueued = await repo.enqueue({ productionId: address.productionId, expectedRevision: production.revision,
-    nextStatus: "active", nextState: production.state, action: { id: "competing-test-action", kind: "test", paid: false, payload: {} } });
+   const enqueued = await repo.enqueue({
+    productionId: address.productionId, expectedRevision: production.revision,
+    nextStatus: "active", nextState: production.state, action: { id: "competing-test-action", kind: "test", paid: false, payload: {} }
+   });
    const lease = await repo.claim(address.productionId, enqueued.action.id, enqueued.production.revision, "test", "test-claim", 5000);
    if (lease === null) throw new Error("missing test lease");
-   await repo.finish({ productionId: address.productionId, expectedRevision: enqueued.production.revision, lease,
-    outcome: "succeeded", result: {}, nextStatus: "active", nextState: enqueued.production.state });
+   await repo.finish({
+    productionId: address.productionId, expectedRevision: enqueued.production.revision, lease,
+    outcome: "succeeded", result: {}, nextStatus: "active", nextState: enqueued.production.state
+   });
   };
   const first = await sendQuote(w.stack, w.session, w.productionId, quoted.requestId);
   expect(moved).toBe(true);
@@ -511,9 +517,11 @@ describe("change quote routes", () => {
    const source = STUDIO_STARTER.documents.find((item) => item.artifactId === `shot-contract/${STUDIO_STARTER.shotId}`);
    if (source === undefined || typeof source.content !== "object" || source.content === null || Array.isArray(source.content)) throw new Error("starter has no shot contract");
    const copy: Json = { ...source.content, id: "EXTRA-SHOT", narrativePurpose: "A second shot", subjectAction: "A second action" };
-   await writeStudioArtifact(w.memory, { accountId: w.session.accountId, productionId: w.productionId, artifactId: "shot-contract/EXTRA-SHOT",
+   await writeStudioArtifact(w.memory, {
+    accountId: w.session.accountId, productionId: w.productionId, artifactId: "shot-contract/EXTRA-SHOT",
     type: "shot-contract", baseRevision: null, content: copy, author: { kind: "person", accountId: w.session.accountId },
-    origin: "change_request", proposalId: "prop_fixture", summary: "A second shot" });
+    origin: "change_request", proposalId: "prop_fixture", summary: "A second shot"
+   });
    const response = await send(w.stack, "GET", `/api/studio/productions/${w.productionId}/stages/shot-plan`, { cookie: w.session.cookie });
    expect(response.status).toBe(200);
    const view = jsonOf(response) as StudioStageView;
