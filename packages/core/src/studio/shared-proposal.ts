@@ -3,6 +3,7 @@ import { artifactIdSchema, artifactTypeSchema, digestSchema, opaqueAccountIdSche
 import { changeOperationSchema } from "./change-proposal.ts";
 import { studioLayerSchema } from "./shared-freeze.ts";
 import { validateWithZod, type StudioValidationResult } from "./validation.ts";
+import { studioAgentRoleIdSchema } from "./agent-charter.ts";
 
 export const STUDIO_SHARED_PROPOSAL_SCHEMA_SHA256 = "08122913d737b6caa894c0efc6f2d39890e557fdff9d880466cea0ac0129f725";
 export const STUDIO_SHARED_PROPOSAL_DECISION_SCHEMA_SHA256 = "f9e464af850e397a2116075369d39ecf1cb01252f985ca266173b07bd967307d";
@@ -25,10 +26,10 @@ const writeSchema = z.union([
 
 export const sharedProposalSchema = z.object({
   schemaVersion: z.literal(1), proposalId: sharedProposalIdSchema, asset: studioAssetRefSchema,
-  maker: z.union([
+  maker: z.discriminatedUnion("kind", [
     z.object({ kind: z.literal("system"), component: z.literal("studio.share") }).strict(),
     z.object({ kind: z.literal("person") }).strict(),
-    z.object({ kind: z.literal("agent"), role: z.string().min(1), executor: z.enum(["hosted", "connected"]), model: z.string().nullable(), clientId: z.string().nullable() }).strict(),
+    z.object({ kind: z.literal("agent"), role: studioAgentRoleIdSchema, executor: z.enum(["hosted", "connected"]), model: z.string().nullable(), clientId: z.string().nullable() }).strict(),
   ]),
   summary: text, writes: z.array(writeSchema).min(1).max(20),
   request: z.object({ words: text, operations: z.array(changeOperationSchema) }).strict().nullable(),

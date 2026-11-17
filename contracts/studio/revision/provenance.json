@@ -1,6 +1,26 @@
 {
   "schemaVersion": 1,
   "fixtures": {
+    "valid-transform-copied.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/revision.schema.json", "packages/core/src/studio/revision.ts"],
+      "assumptions": ["A scope migration records the production canon revision it copies into the series. The copy source matches one transform input."],
+      "dropped": []
+    },
+    "invalid-copied-on-human-edit.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/revision/valid-human-edit-second.json", "contracts/studio/revision.schema.json"],
+      "assumptions": ["A human edit cannot claim to be a copied transform."],
+      "dropped": [],
+      "rejects": { "layer": "schema", "instancePath": "/origin", "keyword": "const" }
+    },
+    "invalid-copied-not-input.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/revision/valid-transform-copied.json", "packages/core/src/studio/revision.ts"],
+      "assumptions": ["Only copiedFrom.revision differs from the valid fixture. It no longer identifies a transform input."],
+      "dropped": [],
+      "rejects": { "layer": "mirror", "field": "copiedFrom" }
+    },
     "invalid-agent-proposal-without-proposal.json": {
       "class": "synthetic",
       "sources": [

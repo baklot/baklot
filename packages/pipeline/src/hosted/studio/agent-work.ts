@@ -12,7 +12,7 @@ import { hostedActionPath, hostedProductionPath, StateConflict, type Action, typ
 import { assertStateMutationBudget, canonicalStateJson, STATE_MUTATION_MAX_DOCUMENTS, StateValueIntegrityError } from "../state-values.ts";
 import type { StudioAct } from "./after-act.ts";
 import type { StudioAgentTaskLookup } from "./agent-availability.ts";
-import { studioAgentMediaOwner, studioAgentStageScope } from "./agent-context.ts";
+import { studioAgentGateNodes, studioAgentMediaOwner, studioAgentStageScope } from "./agent-context.ts";
 import { agentCandidateHeadPath, agentCandidatePath, agentWorkIndexPath, agentWorkOpenFits, agentWorkOpenPath, agentWorkPath, closeProductionAgentWork, pruneTerminalAgentWork, readAgentWork, readAgentWorkIndex, readAgentWorkOpen, readStageAgentState, type StudioStageAgentState } from "./agent-records.ts";
 import { readAgentExecutor } from "./agent-executor.ts";
 export { closeProductionAgentWork } from "./agent-records.ts";
@@ -719,14 +719,9 @@ async function gateWorkOrigin(
   return null;
 }
 
-function agentGateNodes(env: PreparedEnvironment, view: StudioProductionView, gate: LiveAgentGate, stage: StudioStageDefinition) {
-  return studioEvidenceNodes(view.state, env.scope.medium).filter((node) => node.authority === "agent"
-    && node.gate === gate.payload.gate && node.unitKind === gate.unit.kind
-    && (node.station === stage.id || stage.evidence.selectors.some((selector) => selector.authority === "agent" && selector.gate === node.gate)));
-}
 
 async function gateReviewSourcesReady(rt: StudioRuntime, address: StudioAddress, env: PreparedEnvironment, view: StudioProductionView, gate: LiveAgentGate, stage: StudioStageDefinition, ports: StudioAgentWorkPorts): Promise<boolean> {
-  const nodes = agentGateNodes(env, view, gate, stage);
+  const nodes = studioAgentGateNodes(view.state, env.scope.medium, stage, gate.payload.gate, gate.unit.kind);
   if (nodes.length === 0) return false;
   let needsMedia = nodes.some((node) => node.media.some((kind) => kind !== "document"));
   const media = new Map<string, { readonly stageId: CreativeStation; readonly subject: Extract<NonNullable<StudioAgentWorkRecord["subject"]>, { readonly kind: "revision" }> }>();

@@ -1,6 +1,7 @@
 {
   "schemaVersion": 1,
   "fixtures": {
+    "invalid-agent-role.json": { "class": "synthetic", "sources": ["contracts/studio/shared-proposal/valid-assistant-change.json", "packages/core/src/studio/agent-charter.ts"], "assumptions": ["An agent maker must name a role in the registry; brand-steward is not registered."], "dropped": [], "rejects": { "layer": "mirror", "field": "maker.role" } },
     "valid-share-up.json": { "class": "synthetic", "sources": ["contracts/studio/shared-proposal.schema.json"], "assumptions": ["A system proposes a series asset."], "dropped": [] },
     "valid-assistant-change.json": { "class": "synthetic", "sources": ["contracts/studio/shared-proposal.schema.json"], "assumptions": ["An agent proposes a client change."], "dropped": [] },
     "valid-whole-share-up.json": { "class": "synthetic", "sources": ["contracts/studio/shared-proposal.schema.json"], "assumptions": ["A whole document moves from a production to a series."], "dropped": [] },

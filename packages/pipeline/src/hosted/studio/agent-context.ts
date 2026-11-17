@@ -139,7 +139,7 @@ async function candidateOf(rt: StudioRuntime, address: StudioAddress, work: Stud
 }
 
 /** Provenance is taken from the same layered binding that supplied the effective document. */
-async function effectiveSources(rt: StudioRuntime, address: StudioAddress, source: StudioStageBindingSource, artifact: StudioArtifactSnapshot): Promise<readonly StudioEffectiveSource[]> {
+export async function effectiveSources(rt: StudioRuntime, address: StudioAddress, source: StudioStageBindingSource, artifact: StudioArtifactSnapshot): Promise<readonly StudioEffectiveSource[]> {
   if (!sharedAssetDefinitionOf(artifact.type)) return [];
   if (artifact.content === null || studioDigest(artifact.content) !== artifact.digest) fail(`effective document ${artifact.artifactId} has an invalid digest`);
   const state = (await source.productionView()).state;
@@ -161,6 +161,15 @@ async function effectiveSources(rt: StudioRuntime, address: StudioAddress, sourc
     if (!layers.sourceSnapshots.some((item) => canonicalStateJson(item.layer) === canonicalStateJson(layer) && item.artifactId === row.artifactId && item.revision === row.revision && item.digest === row.digest)) fail(`effective document ${artifact.artifactId} has an unbound source`);
   }
   return rows;
+}
+
+export function studioAgentGateNodes(
+  state: StudioBindingState, medium: StudioStageScope["medium"], stage: StudioStageRegistry["byId"][CreativeStation],
+  gate: StudioGateActionPayload["gate"], unitKind: StudioGateActionPayload["unitKind"],
+) {
+  return studioEvidenceNodes(state, medium).filter((node) => node.authority === "agent"
+    && node.gate === gate && node.unitKind === unitKind
+    && (node.station === stage.id || stage.evidence.selectors.some((selector) => selector.authority === "agent" && selector.gate === node.gate)));
 }
 
 /** The same production-scoped content is used for the prompt and for the authoring checks. */
@@ -347,7 +356,7 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
     if (!unit) fail("gate action has no current unit");
     const live = studioGateBinding(view.state, unit, payload.gate, "agent");
     if (!live.ok || canonicalStateJson(live.binding) !== canonicalStateJson(payload.binding)) fail("gate binding has moved");
-    const nodes = studioEvidenceNodes(view.state, scope.medium).filter((node) => node.gate === payload.gate && node.unitKind === unit.kind && node.authority === "agent" && (node.station === stage.id || stage.evidence.selectors.some((selector) => selector.authority === "agent" && selector.gate === node.gate)));
+    const nodes = studioAgentGateNodes(view.state, scope.medium, stage, payload.gate, unit.kind);
     if (nodes.length === 0) fail("gate action has no registered read for this stage");
     gateNeedsMedia = nodes.some((node) => node.media.some((kind) => kind !== "document"));
     for (const node of nodes) for (const input of node.inputs) {

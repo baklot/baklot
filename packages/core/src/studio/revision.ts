@@ -8,6 +8,7 @@ import {
   nonEmptyStringSchema,
   positiveIntegerSchema,
   principalSchema,
+  productionIdSchema,
   providerIdSchema,
   recordIdSchema,
   timestampSchema,
@@ -15,9 +16,16 @@ import {
 import { validateWithZod, type StudioValidationResult } from "./validation.ts";
 
 /** The sha256 of contracts/studio/revision.schema.json. The mirror agreement test checks this pin. */
-export const STUDIO_REVISION_SCHEMA_SHA256 = "c21d84adeaec4e1cdc2888c3463d8b736062e333ca683ff04c14967b2c7da576";
+export const STUDIO_REVISION_SCHEMA_SHA256 = "0ea84f0c5bf8a028ce2cdd5e99bc5462f3dfebbc9b23b342a68b4d6d2e8c698b";
 
 const operationIdSchema = z.string().regex(/^operation-[a-f0-9]{64}$/);
+
+const copySourceSchema = z.object({
+  productionId: productionIdSchema,
+  artifactId: artifactIdSchema,
+  revision: positiveIntegerSchema,
+  digest: digestSchema,
+}).strict();
 
 const generatorSchema = z
   .object({
@@ -46,6 +54,7 @@ const revisionFieldsSchema = z
     generator: generatorSchema.optional(),
     inputDigest: digestSchema.optional(),
     inputs: z.array(artifactRefSchema).optional(),
+    copiedFrom: copySourceSchema.optional(),
     summary: nonEmptyStringSchema,
   })
   .strict();
@@ -69,6 +78,16 @@ export const studioRevisionSchema = revisionFieldsSchema.superRefine((revision, 
   } else {
     if (revision.parentRevision === null) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["parentRevision"], message: "must be set after revision 1" });
     if (revision.baseDigest === null) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["baseDigest"], message: "must be set after revision 1" });
+  }
+
+  const copySource = revision.copiedFrom;
+  if (copySource !== undefined) {
+    if (revision.origin !== "transform") {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["origin"], message: "a copy source is recorded only on a transform" });
+    } else if (!revision.inputs?.some((input) => input.artifactId === copySource.artifactId
+      && input.revision === copySource.revision && input.digest === copySource.digest)) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["copiedFrom"], message: "a copy source is one of the transform's inputs" });
+    }
   }
 
   switch (revision.origin) {
@@ -108,6 +127,7 @@ export const studioPointerSchema = z
   .strict();
 
 export type StudioRevision = z.infer<typeof studioRevisionSchema>;
+export type StudioRevisionCopySource = z.infer<typeof copySourceSchema>;
 export type StudioPointer = z.infer<typeof studioPointerSchema>;
 
 export function validateStudioRevision(value: unknown): StudioValidationResult<StudioRevision> {

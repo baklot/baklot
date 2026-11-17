@@ -38,7 +38,7 @@ const layerOf = (asset: StudioAssetRef): StudioLayer => asset.where === "client"
 const keyOf = (asset: StudioAssetRef): string => b64(`${asset.type}/${asset.key}`);
 const noteIndex = (root: string, asset: StudioAssetRef): string => `${root}/assetNoteIndex/${keyOf(asset)}`;
 const proposalIndex = (root: string, asset: StudioAssetRef): string => `${root}/sharedProposalIndex/${keyOf(asset)}`;
-const proposalPath = (root: string, proposalId: string): string => `${root}/sharedProposals/${proposalId}`;
+export const proposalPath = (root: string, proposalId: string): string => `${root}/sharedProposals/${proposalId}`;
 const decisionPath = (root: string, proposalId: string): string => `${root}/sharedProposalDecisions/${proposalId}`;
 const notePath = (root: string, noteId: string): string => `${root}/assetNotes/${noteId}`;
 const answerPath = (root: string, noteId: string): string => `${root}/assetNoteAnswers/${noteId}`;
@@ -73,7 +73,7 @@ async function proposalOf(reader: Pick<StateDatabase, "get">, root: string, asse
  if (!parsed.valid || parsed.value.proposalId !== proposalId || !same(parsed.value.asset, asset)) throw new StudioSharedRefused("not_found", "Proposal not found.");
  return parsed.value;
 }
-async function decisionOf(reader: Pick<StateDatabase, "get">, root: string, proposalId: string): Promise<SharedProposalDecision | null> {
+export async function decisionOf(reader: Pick<StateDatabase, "get">, root: string, proposalId: string): Promise<SharedProposalDecision | null> {
  const raw = await reader.get(decisionPath(root, proposalId));
  if (raw === null) return null;
  const checked = validateSharedProposalDecision(raw);
