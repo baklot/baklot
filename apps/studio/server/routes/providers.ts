@@ -1,0 +1,138 @@
+import { PROVIDER_CATEGORIES, PROVIDER_RECORDS, type StudioCategoryId } from "../../../../packages/core/src/provider-records.ts";
+import type { Json } from "../../../../packages/pipeline/src/hosted/production-state.ts";
+import { studioActivity } from "../../../../packages/pipeline/src/hosted/studio/activity.ts";
+import type { StudioPerson } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
+import type { StudioAddress } from "../../../../packages/pipeline/src/hosted/studio/controller-core.ts";
+import { ownerActChallengePath, prepareOwnerAct, recordOwnerAct, type OwnerActChallengeRecord } from "../../../../packages/pipeline/src/hosted/studio/owner-acts.ts";
+import { studioModelPageView, studioProviderPageView, studioProvidersView } from "../../../../packages/pipeline/src/hosted/studio/provider-pages.ts";
+import { studioSpendPage } from "../../../../packages/pipeline/src/hosted/studio/spend.ts";
+import { StudioViewRefused, studioProductionOf } from "../../../../packages/pipeline/src/hosted/studio/views.ts";
+import type { StudioServerDeps } from "../deps.ts";
+import { HttpError, type StudioContext, type StudioRouteModule } from "../http.ts";
+import { limitsWebAuthnChallenge, studioOwnerActOptions } from "../limits.ts";
+import { createStudioAssertionVerifier, relyingPartyOf } from "../passkeys.ts";
+import { requireBrowserSession, requireSignedInWrite, sessionCookieName, sessionTokenOf } from "../session.ts";
+import { refusals } from "./browser-act.ts";
+
+const PRODUCTION_ID = /^[A-Za-z0-9_-]{1,100}$/;
+const TIME_ZONE = /^[A-Za-z0-9_+\-/]{1,64}$/;
+
+async function owner(ctx: StudioContext, write = false): Promise<StudioPerson> {
+ const session = write ? await requireSignedInWrite(ctx, { members: true }) : await requireBrowserSession(ctx, { members: true });
+ if (session.standing !== "owner") throw new HttpError(404, "not_found");
+ return { kind: "person", accountId: session.accountId };
+}
+
+async function addressOf(ctx: StudioContext, accountId: string): Promise<StudioAddress> {
+ const productionId = ctx.params.id ?? "";
+ if (!PRODUCTION_ID.test(productionId)) throw new HttpError(404, "not_found");
+ const address = { accountId, productionId };
+ try {
+  await studioProductionOf(ctx.deps.db, address);
+ } catch (error) {
+  if (error instanceof StudioViewRefused && (error.code === "not_found" || error.code === "not_studio")) throw new HttpError(404, "not_found");
+  throw error;
+ }
+ return address;
+}
+
+function timeZoneOf(ctx: StudioContext): string {
+ const requested = ctx.url.searchParams.get("tz") ?? "";
+ if (!TIME_ZONE.test(requested)) return "UTC";
+ try { new Intl.DateTimeFormat("en-GB", { timeZone: requested }); return requested; } catch { return "UTC"; }
+}
+
+function bodyOf(ctx: StudioContext): Record<string, unknown> {
+ const value = ctx.readJson();
+ if (typeof value !== "object" || value === null || Array.isArray(value)) throw new HttpError(400, "invalid_payload");
+ return value as Record<string, unknown>;
+}
+
+async function ownerRefusals<T>(action: () => Promise<T>): Promise<T> {
+ try { return await refusals(action); }
+ catch (error) {
+  if (error instanceof HttpError && error.code === "not_owner") throw new HttpError(404, "not_found");
+  throw error;
+ }
+}
+
+/** The new account and production routes. The app wiring mounts this module in P13. */
+export function providerRoutes(deps: StudioServerDeps): StudioRouteModule {
+ return [
+  {
+   method: "GET", path: "/api/studio/account/providers", bearerRefusalStatus: 401,
+   handle: async (ctx) => {
+    const person = await owner(ctx);
+    const category = ctx.url.searchParams.get("category") ?? "video";
+    if (!PROVIDER_CATEGORIES.some((item) => item.id === category)) throw new HttpError(400, "invalid_payload");
+    ctx.json(200, await studioProvidersView(deps.db, person.accountId, category as StudioCategoryId, { now: deps.clock.now(), timeZone: timeZoneOf(ctx) }));
+   },
+  },
+  {
+   method: "GET", path: "/api/studio/account/providers/:provider", bearerRefusalStatus: 401,
+   handle: async (ctx) => {
+    const person = await owner(ctx);
+    if (!Object.hasOwn(PROVIDER_RECORDS, ctx.params.provider ?? "")) throw new HttpError(404, "not_found");
+    const view = await studioProviderPageView(deps.db, person.accountId, ctx.params.provider ?? "", { now: deps.clock.now(), timeZone: timeZoneOf(ctx) });
+    if (view === null) throw new HttpError(404, "not_found");
+    ctx.json(200, view);
+   },
+  },
+  {
+   method: "GET", path: "/api/studio/account/providers/:provider/models/:model", bearerRefusalStatus: 401,
+   handle: async (ctx) => {
+    const person = await owner(ctx);
+    if (!Object.hasOwn(PROVIDER_RECORDS, ctx.params.provider ?? "")) throw new HttpError(404, "not_found");
+    const view = await studioModelPageView(deps.db, person.accountId, ctx.params.provider ?? "", ctx.params.model ?? "", { now: deps.clock.now(), timeZone: timeZoneOf(ctx) });
+    if (view === null) throw new HttpError(404, "not_found");
+    ctx.json(200, view);
+   },
+  },
+  {
+   method: "GET", path: "/api/studio/productions/:id/spend", bearerRefusalStatus: 401,
+   handle: async (ctx) => {
+    const person = await owner(ctx);
+    const address = await addressOf(ctx, person.accountId);
+    ctx.json(200, await studioSpendPage(deps.db, address));
+   },
+  },
+  {
+   method: "GET", path: "/api/studio/productions/:id/activity", bearerRefusalStatus: 401,
+   handle: async (ctx) => {
+    const person = await owner(ctx);
+    const address = await addressOf(ctx, person.accountId);
+    ctx.json(200, await studioActivity(deps.db, address, { now: deps.clock.now(), timeZone: timeZoneOf(ctx) }));
+   },
+  },
+  {
+   method: "POST", path: "/api/studio/productions/:id/spend/settle/options", bearerRefusalStatus: 401,
+   handle: async (ctx) => {
+    const person = await owner(ctx, true);
+    const address = await addressOf(ctx, person.accountId);
+    const operationIds = bodyOf(ctx).operationIds;
+    if (!Array.isArray(operationIds) || operationIds.length < 1 || operationIds.length > 50 ||
+     operationIds.some((id) => typeof id !== "string" || id.length === 0 || Buffer.byteLength(id, "utf8") > 500) ||
+     new Set(operationIds).size !== operationIds.length) throw new HttpError(400, "invalid_payload");
+    const prepared = await ownerRefusals(() => prepareOwnerAct(deps.db, person.accountId, {
+     actor: person, act: { kind: "write_off_many", productionId: address.productionId, operationIds },
+    }, studioOwnerActOptions(deps, sessionTokenOf(ctx.headers, sessionCookieName(deps.config)))));
+    ctx.json(200, { challengeId: prepared.challengeId, webAuthnChallenge: limitsWebAuthnChallenge(prepared), expiresAt: prepared.challenge.expiresAt });
+   },
+  },
+  {
+   method: "POST", path: "/api/studio/productions/:id/spend/settle", bearerRefusalStatus: 401,
+   handle: async (ctx) => {
+    const person = await owner(ctx, true);
+    const address = await addressOf(ctx, person.accountId);
+    const body = bodyOf(ctx);
+    if (typeof body.challengeId !== "string" || body.challengeId.length === 0 || body.response === undefined) throw new HttpError(400, "invalid_payload");
+    const challenge = await deps.db.get<OwnerActChallengeRecord>(ownerActChallengePath(person.accountId, body.challengeId));
+    if (challenge === null || challenge.act.kind !== "write_off_many" || challenge.act.productionId !== address.productionId) throw new HttpError(404, "not_found");
+    const result = await ownerRefusals(() => recordOwnerAct(deps.db, person.accountId, { challengeId: body.challengeId as string, actor: person, response: body.response as Json }, {
+     ...studioOwnerActOptions(deps, sessionTokenOf(ctx.headers, sessionCookieName(deps.config))), verifier: createStudioAssertionVerifier({ db: deps.db, rp: relyingPartyOf(deps.config), person }),
+    }));
+    ctx.json(200, { kind: result.kind, at: result.at, after: result.after });
+   },
+  },
+ ];
+}

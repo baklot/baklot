@@ -76,10 +76,11 @@ export async function studioActivity(db: StateDatabase, address: StudioAddress, 
   }
   if (spent > headline.spentMicros || reserved > headline.reservedMicros) throw new StateConflict("activity exceeds production total");
   const runs = formatStudioActivityRuns(sources.flat(), options);
+  const incomplete = spent < headline.spentMicros || reserved < headline.reservedMicros;
   return {
    runs,
-   note: spent < headline.spentMicros || reserved < headline.reservedMicros ? "Earlier work is counted in the total and is not listed here yet." : null,
-   empty: runs.length === 0 ? "Nothing has run yet." : null,
+   note: incomplete ? "Earlier work is counted in the total and is not listed here yet." : null,
+   empty: runs.length === 0 && !incomplete ? "Nothing has run yet." : null,
   };
  });
 }
