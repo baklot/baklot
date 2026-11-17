@@ -13,14 +13,13 @@ import type { StudioProposalPreview } from "./change.ts";
 import { INTERPRETATION_CLASS, PAGES_STATION } from "./interpretation-availability.ts";
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
 import type { AgentExecutorChoice } from "./agent-executor.ts";
+import { parseStudioTitle, studioTitlePath } from "./title.ts";
 import type { CreativeStation } from "../../../../core/src/studio/common.ts";
 import { readStudioArtifact } from "./artifact-store.ts";
 import { changeScopeOf } from "./change-scope.ts";
 import { loadStudioStageRegistry } from "./stage-registry.ts";
 import { studioDayMonth, studioMoney, type StudioLineLink } from "./stage-view.ts";
 
-/** `format` of a production's title record at `<production>/title/current`. */
-export const STUDIO_TITLE_FORMAT = "studio-title-v1";
 /** `format` of an account's production index at `hostedAccounts/<acct>/studioProductions/index`, oldest first. */
 export const STUDIO_PRODUCTION_INDEX_FORMAT = "studio-production-index-v1";
 
@@ -156,21 +155,9 @@ export interface StudioIndexEntry {
  readonly createdAt: string;
 }
 
-/** The path of a production's title record. */
-export function studioTitlePath(accountId: string, productionId: string): string {
- return `${hostedProductionPath(accountId, productionId)}/title/current`;
-}
-
 /** The path of an account's production index. */
 export function studioIndexPath(accountId: string): string {
  return `hostedAccounts/${hostedAccountKey(accountId)}/studioProductions/index`;
-}
-
-/** Reads a title record, checking its format. Throws on any other value. */
-export function parseStudioTitle(value: unknown): string {
- const fields = objectOf(value, "title record");
- if (fields.format !== STUDIO_TITLE_FORMAT) throw new Error("title record has an unknown format");
- return textOf(fields.title, "title");
 }
 
 /** Reads an account's production index, checking its format, oldest first. Throws on any other value. */
@@ -397,6 +384,7 @@ export interface StudioProposalView {
  readonly interpreter?: StudioProposalInterpreterView | null;
  /** The refusal's code and message, or null. */
  readonly refusal: { readonly code: string; readonly message: string } | null;
+ readonly inherited?: { readonly title: string; readonly href: string };
  /** The clarification question and its readings, or null when none is needed. */
  readonly clarification: { readonly question: string; readonly readings: readonly { readonly id: string; readonly summary: string; readonly operations: readonly StudioDiffRow[] }[] } | null;
  /** The operations the proposal would apply, with the value before and after. */
@@ -549,6 +537,7 @@ export function studioProposalViewOf(preview: StudioProposalPreview, record: Stu
   interpreterLine: interpreterLineOf(preview.interpreter),
   interpreter: interpreterViewOf(preview, record),
   refusal: refusal === null ? null : { code: refusal.code, message: refusal.detail },
+  ...(preview.inherited === undefined ? {} : { inherited: { title: preview.inherited.title, href: preview.inherited.href } }),
   clarification: preview.clarification === null ? null : {
    question: preview.clarification.question,
    readings: preview.clarification.readings.map((reading) => ({ ...reading, operations: readings[reading.id]!.diff })),

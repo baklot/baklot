@@ -4,7 +4,7 @@ import { hostedProductionPath, ProductionRepository, type StateDatabase, type St
 import { studioPolicyPath, type StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { studioInvitationAdmits, studioInvitationIndexPath, studioInviteeIndexPath, withdrawStudioInvitation } from "../../../packages/pipeline/src/hosted/studio/invitations.ts";
 import { studioStarterPolicy } from "../../../packages/pipeline/src/hosted/studio/starter.ts";
-import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../../packages/pipeline/src/hosted/studio/views.ts";
+import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../../packages/pipeline/src/hosted/studio/title.ts";
 import { studioRuntimeOf } from "../server/app.ts";
 import { readStudioConfig } from "../server/config.ts";
 import { createVendorFetchGuard, type StudioServerDeps, type VendorFetchGuard } from "../server/deps.ts";
@@ -65,20 +65,24 @@ function world(): World {
   const config = readStudioConfig({ STUDIO_PUBLIC_ORIGIN: ORIGIN, STUDIO_ACCOUNTS: `${OWNER},${OTHER_OWNER}` });
   const deps = testDeps({ db, config, clock: { now: () => now }, vendorFetch: guard.fetch, mail: { from: MAIL_FROM, apiKey: MAIL_KEY } });
   const rt = studioRuntimeOf(deps);
-  return { db, deps, rt, resend, guard, admissionWhenSent, advance: (ms: number) => { now += ms; },
+  return {
+    db, deps, rt, resend, guard, admissionWhenSent, advance: (ms: number) => { now += ms; },
     failMail: () => { failInvitation = true; }, stallMail: () => { stallInvitation = true; },
-    releaseMail: () => { stalled.resolve(Response.json({ id: "released-test-mail" })); } };
+    releaseMail: () => { stalled.resolve(Response.json({ id: "released-test-mail" })); }
+  };
 }
 
 async function request(port: number, method: "GET" | "POST", path: string, session?: Session, json?: unknown,
   extra: Record<string, string> = {}): Promise<LoopbackResponse> {
   const body = json === undefined ? undefined : Buffer.from(JSON.stringify(json));
-  return loopbackRequest(port, { method, path, headers: {
-    ...(method === "POST" ? { origin: ORIGIN } : {}),
-    ...(session === undefined ? {} : { cookie: session.cookie, "x-csrf-token": session.csrf }),
-    ...(body === undefined ? {} : { "content-type": "application/json", "content-length": String(body.length) }),
-    ...extra,
-  }, body });
+  return loopbackRequest(port, {
+    method, path, headers: {
+      ...(method === "POST" ? { origin: ORIGIN } : {}),
+      ...(session === undefined ? {} : { cookie: session.cookie, "x-csrf-token": session.csrf }),
+      ...(body === undefined ? {} : { "content-type": "application/json", "content-length": String(body.length) }),
+      ...extra,
+    }, body
+  });
 }
 
 function parsed(res: LoopbackResponse): Record<string, unknown> {
@@ -250,10 +254,12 @@ describe("studio invitations", () => {
       const route = authRoutes.find((item) => item.method === "POST" && item.path === "/auth/code");
       if (route === undefined) throw new Error("code route missing");
       let baseline = 0, responseReads = -1;
-      const observed = [{ ...route, handle: (ctx: Parameters<typeof route.handle>[0]) => route.handle({
-        ...ctx,
-        json: (status, value, headers) => { responseReads = reads - baseline; ctx.json(status, value, headers); },
-      }) }];
+      const observed = [{
+        ...route, handle: (ctx: Parameters<typeof route.handle>[0]) => route.handle({
+          ...ctx,
+          json: (status, value, headers) => { responseReads = reads - baseline; ctx.json(status, value, headers); },
+        })
+      }];
       await withServer({ ...w.deps, db: counted }, [observed], async (httpPort) => {
         for (const email of ["never@example.com", INVITEE, removed]) {
           baseline = reads;
@@ -356,8 +362,10 @@ describe("studio invitations", () => {
           const result = await verifying;
           if (result.kind === "signed_in") {
             expect(sessionCommittedBeforeWithdrawal).toBe(true);
-            const session = { accountId: result.accountId, cookie: `${sessionCookieName(w.deps.config)}=${result.token}`,
-              csrf: csrfTokenFor(result.token) };
+            const session = {
+              accountId: result.accountId, cookie: `${sessionCookieName(w.deps.config)}=${result.token}`,
+              csrf: csrfTokenFor(result.token)
+            };
             errorIs(await request(port, "GET", `/api/studio/productions/${id}/stages/storyboard`, session), 404, "not_found");
           } else {
             expect(result.kind).toBe("refused");
@@ -441,8 +449,10 @@ describe("studio invitations", () => {
           errorIs(await request(port, route.method, route.path, owner, route.body, { origin: "https://elsewhere.example" }), 403, "origin_refused");
           errorIs(await request(port, route.method, route.path, owner, route.body, { "x-csrf-token": "bad" }), 403, "csrf_refused");
           const body = Buffer.from(JSON.stringify(route.body));
-          errorIs(await loopbackRequest(port, { method: "POST", path: route.path,
-            headers: { origin: ORIGIN, cookie: owner.cookie, "content-type": "application/json" }, body }), 403, "csrf_refused");
+          errorIs(await loopbackRequest(port, {
+            method: "POST", path: route.path,
+            headers: { origin: ORIGIN, cookie: owner.cookie, "content-type": "application/json" }, body
+          }), 403, "csrf_refused");
         }
       }
       const items = parsed(await request(port, "GET", invitationsPath(id), owner))["items"] as unknown[];
@@ -488,8 +498,10 @@ describe("studio invitations", () => {
     const person = { kind: "person" as const, accountId: ownerId };
     const id = "studio-busy";
     await w.db.transaction(async (tx) => {
-      tx.create(hostedProductionPath(ownerId, id), { id, revision: 0, status: "active", updatedAtMs: START,
-        state: { hostedAdmission: "studio-v1", stateFormat: "studio-state-v1", policyVersion: 1 } });
+      tx.create(hostedProductionPath(ownerId, id), {
+        id, revision: 0, status: "active", updatedAtMs: START,
+        state: { hostedAdmission: "studio-v1", stateFormat: "studio-state-v1", policyVersion: 1 }
+      });
       tx.create(studioPolicyPath(ownerId, id, 1), studioStarterPolicy(id, person, new Date(START).toISOString()));
       tx.create(studioTitlePath(ownerId, id), { format: STUDIO_TITLE_FORMAT, title: TITLE });
     });
@@ -498,9 +510,11 @@ describe("studio invitations", () => {
     await withServer(w.deps, [studioInvitationRoutes(w.rt)], async (port) => {
       const invitationId = field(await invite(port, session, id), "invitationId");
       const repo = new ProductionRepository(w.db, ownerId, { maxClockSkewMs: 1000, clock: () => START });
-      const action = await repo.enqueue({ productionId: id, expectedRevision: 1, nextStatus: "active",
+      const action = await repo.enqueue({
+        productionId: id, expectedRevision: 1, nextStatus: "active",
         nextState: { hostedAdmission: "studio-v1", stateFormat: "studio-state-v1", policyVersion: 2 },
-        action: { id: "membership-running", kind: "gate", paid: false, payload: {} } });
+        action: { id: "membership-running", kind: "gate", paid: false, payload: {} }
+      });
       expect(await repo.claim(id, action.action.id, action.production.revision, "runner", "claim", 60_000)).not.toBeNull();
       errorIs(await invite(port, session, id, "other-reviewer@example.com"), 409, "policy_busy");
       errorIs(await request(port, "POST", withdrawPath(id, invitationId), session, {}), 409, "policy_busy");

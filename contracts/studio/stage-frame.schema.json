@@ -204,6 +204,10 @@
                       "episodic",
                       "podcast"
                     ]
+                  },
+                  "placement": {
+                    "const": "standalone",
+                    "description": "Match a production placed on its own, or one not placed yet."
                   }
                 }
               },

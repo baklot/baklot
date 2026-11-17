@@ -13,7 +13,8 @@
  * act record and the consumption, so the settlement, the record and the consumption commit together.
  */
 import { z } from "zod";
-import type { Principal } from "../../../../core/src/studio/common.ts";
+import { recordIdSchema, type Principal } from "../../../../core/src/studio/common.ts";
+import { validateRightsRecord, type RightsRecord } from "../../../../core/src/studio/rights.ts";
 import { operationCapFor, type OperationCap } from "../../../../core/src/operation-class-settings.ts";
 import { OPERATION_CLASS_IDS, type OperationClass } from "../../../../core/src/operation-classes.ts";
 import { accountBudgetPath, BudgetRepository, productionBudgetPath, reservationPath, stationBudgetPath, type Budget, type BudgetTarget, type Reservation } from "../budget-state.ts";
@@ -27,6 +28,8 @@ import { nowOf, type StudioClockOptions } from "./controller-core.ts";
 import { STUDIO_ADMISSION } from "./kind.ts";
 import { isStudioChecks, isStudioLibrary } from "./library.ts";
 import { STUDIO_CHALLENGE_LIFETIME_MS } from "./review.ts";
+import { readStudioRightsRecord, studioRightsHistoryPath, studioRightsPath } from "./rights-ledger.ts";
+import type { StudioWriteLayer } from "./scope-store.ts";
 
 export const OWNER_ACT_CHALLENGE_FORMAT = "owner-act-challenge-v1" as const;
 export const OWNER_ACT_FORMAT = "owner-act-v1" as const;
@@ -68,6 +71,7 @@ export type OwnerAct =
  | { readonly kind: "write_off"; readonly operationId: string }
  | { readonly kind: "write_off_many"; readonly operationIds: readonly string[] }
  | { readonly kind: "clear_breach"; readonly target: BudgetTarget; readonly limitMicros: number; readonly evidence: OwnerBreachEvidence }
+ | { readonly kind: "withdraw_rights_grant"; readonly layer: StudioWriteLayer; readonly recordId: string }
  | { readonly kind: "set_limit"; readonly targets: readonly OwnerLimitEntry[] }
  | ({ readonly kind: "set_limit" } & OwnerClassCap);
 
@@ -83,10 +87,16 @@ const evidenceSchema = z.union([
  z.object({ kind: z.literal("budget_figures") }).strict(),
 ]);
 const operationClassSchema = z.enum(OPERATION_CLASS_IDS as unknown as [OperationClass, ...OperationClass[]]);
+const rightsLayerSchema = z.union([
+ z.object({ kind: z.literal("client"), clientId: nonEmpty }).strict(),
+ z.object({ kind: z.literal("series"), seriesId: nonEmpty }).strict(),
+ z.object({ kind: z.literal("production"), productionId: nonEmpty }).strict(),
+]);
 const actSchema = z.union([
  z.object({ kind: z.literal("write_off"), operationId: nonEmpty }).strict(),
  z.object({ kind: z.literal("write_off_many"), operationIds: z.array(nonEmpty).min(1).max(50) }).strict(),
  z.object({ kind: z.literal("clear_breach"), target: budgetTargetSchema, limitMicros: money, evidence: evidenceSchema }).strict(),
+ z.object({ kind: z.literal("withdraw_rights_grant"), layer: rightsLayerSchema, recordId: recordIdSchema }).strict(),
  z.object({ kind: z.literal("set_limit"), targets: z.array(z.union([z.object({ target: budgetTargetSchema, limitMicros: money }).strict(), z.object({ operationClass: operationClassSchema, maxOperationMicroUsd: z.number().int().safe().min(1) }).strict()])).min(1) }).strict(),
  z.object({ kind: z.literal("set_limit"), operationClass: operationClassSchema, maxOperationMicroUsd: z.number().int().safe().min(1) }).strict(),
 ]);
@@ -137,6 +147,7 @@ export type OwnerBound =
  | { readonly kind: "write_off"; readonly operation: OwnerOperationState | null; readonly studio: boolean }
  | { readonly kind: "write_off_many"; readonly operations: readonly { readonly operation: OwnerOperationState | null; readonly studio: boolean }[] }
  | { readonly kind: "clear_breach"; readonly budget: OwnerBudgetState | null; readonly evidence: readonly (OwnerOperationState | null)[] }
+ | { readonly kind: "withdraw_rights_grant"; readonly record: RightsRecord | null }
  | { readonly kind: "set_limit_entries"; readonly entries: readonly OwnerLimitBound[] }
  | { readonly kind: "set_limit_cap"; readonly revision: number; readonly cap: OperationCap };
 
@@ -246,6 +257,9 @@ async function readBound(tx: StateTransaction, accountId: string, act: OwnerAct)
   if (act.evidence.kind === "settled_overrun") for (const id of act.evidence.operationIds) evidence.push(await readOperation(tx, accountId, id));
   return { kind: "clear_breach", budget: await readBudget(tx, accountId, act.target), evidence };
  }
+ if (act.kind === "withdraw_rights_grant") {
+  return { kind: "withdraw_rights_grant", record: await readStudioRightsRecord(tx, accountId, act.layer, act.recordId) };
+ }
  if ("targets" in act) {
   const settings = act.targets.some((entry) => "operationClass" in entry) ? await readOperationClassSettingsInTransaction(tx, accountId) : null;
   const entries: OwnerLimitBound[] = [];
@@ -310,6 +324,12 @@ async function validateAct(act: OwnerAct, bound: OwnerBound): Promise<void> {
   for (const item of bound.operations) await validateAct({ kind: "write_off", operationId: "" }, { kind: "write_off", ...item });
   return;
  }
+ if (act.kind === "withdraw_rights_grant" && bound.kind === "withdraw_rights_grant") {
+  if (bound.record === null) refuse("not_found", "no rights grant has that id");
+  if (bound.record.cites !== null) refuse("invalid_payload", "a use cannot be withdrawn as a grant");
+  if (bound.record.status === "withdrawn") refuse("moved", "the rights grant was already withdrawn");
+  return;
+ }
  if (act.kind === "clear_breach" && bound.kind === "clear_breach") {
   const budget = bound.budget;
   if (budget === null) refuse("invalid_payload", "the budget does not exist");
@@ -357,8 +377,18 @@ function mismatch(): never {
  throw new StateConflict("owner act bound state does not match its kind");
 }
 
-/** Applies a budget or cap act's writes. Every value comes from the bound reads, which the moved check has confirmed current. */
-async function applyAct(db: StateDatabase, tx: StateTransaction, accountId: string, act: OwnerAct, bound: OwnerBound): Promise<Effect> {
+/** Applies an act's writes from the bound reads confirmed current in this transaction. */
+async function applyAct(db: StateDatabase, tx: StateTransaction, accountId: string, act: OwnerAct, bound: OwnerBound, actor: Principal, at: number): Promise<Effect> {
+ if (act.kind === "withdraw_rights_grant") {
+  if (bound.kind !== "withdraw_rights_grant" || bound.record === null || actor.kind !== "person") mismatch();
+  const withdrawnAt = new Date(at).toISOString();
+  if (Date.parse(withdrawnAt) < Date.parse(bound.record.recordedAt)) refuse("invalid_payload", "the withdrawal precedes the grant");
+  const next = validateRightsRecord({ ...bound.record, status: "withdrawn", withdrawnAt, withdrawnBy: actor });
+  if (!next.valid) throw new StateConflict("the withdrawn rights grant does not validate");
+  tx.create(studioRightsHistoryPath(accountId, act.layer, act.recordId, 1), bound.record);
+  tx.set(studioRightsPath(accountId, act.layer, act.recordId), next.value);
+  return { subject: jsonOf({ kind: "rights_grant", layer: act.layer, recordId: act.recordId }), after: jsonOf(next.value), evidence: jsonOf({}) };
+ }
  if (act.kind === "clear_breach") {
   if (bound.kind !== "clear_breach" || bound.budget === null) mismatch();
   await new BudgetRepository(db, accountId).clearBreachInTransaction(tx, act.target, { revision: bound.budget.revision, limitMicros: act.limitMicros });
@@ -552,7 +582,7 @@ function actRecord(input: CommitInput, checked: Checked, effect: Effect): OwnerA
 /** Every act except a write-off: its checks, its effect, then the act record and the consumption, in one transaction. */
 async function commitInTransaction(db: StateDatabase, tx: StateTransaction, input: CommitInput): Promise<OwnerActRecord> {
  const checked = await checkInTransaction(tx, input);
- const effect = await applyAct(db, tx, input.accountId, checked.challenge.act, checked.bound);
+ const effect = await applyAct(db, tx, input.accountId, checked.challenge.act, checked.bound, checked.challenge.actor, checked.at);
  const record = actRecord(input, checked, effect);
  writeActRecord(tx, input.accountId, record);
  return record;

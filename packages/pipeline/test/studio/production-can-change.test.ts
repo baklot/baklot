@@ -27,7 +27,8 @@ import {
 } from "../../src/hosted/studio/controller.ts";
 import { commissionStudioProduction } from "../../src/hosted/studio/production.ts";
 import { studioArtifactCurrency, studioArtifactInputDigest } from "../../src/hosted/studio/graph.ts";
-import { F1_PRODUCTION_ID, f1Artifacts, f1Documents, f1Policy, f1Release } from "./fixtures/synthetic-production.ts";
+import { F1_PRODUCTION_ID, confirmedProduceRelease, f1Artifacts, f1Documents, f1Policy, f1Release, seedCheckCalls } from "./fixtures/synthetic-production.ts";
+import { placeF1Fixture } from "./fixtures/fixture-placement.ts";
 
 /**
  * The done-when of Phase C1 (14-build-plan.md C1), on fixture F1 in MemoryStateDatabase, with no vendor call. The seven
@@ -43,7 +44,8 @@ const clock = () => CLOCK_MS;
 const SKEW_MS = 1_000;
 const LEASE_MS = 60_000;
 const OPTIONS = { clock, maxClockSkewMs: SKEW_MS };
-const RELEASE = f1Release();
+const CONFIRMED = confirmedProduceRelease(f1Release());
+const RELEASE = CONFIRMED.release;
 const GATE = { ...OPTIONS, release: RELEASE };
 const WORKFLOW = { release: RELEASE };
 const PERSON: Principal = { kind: "person", accountId: "f1-owner" };
@@ -164,7 +166,9 @@ function currentOf(view: StudioWorkflowView, artifactId: string): boolean {
 describe("Phase C1 done-when: a production that can change (F1)", () => {
   test("step 1: commission, write the contract documents, recompile (plan revision 1), start intent", async () => {
     db = new MemoryStateDatabase();
+    await seedCheckCalls(db, CONFIRMED.calls);
     await commissionStudioProduction(db, { accountId: ACCOUNT, productionId: PRODUCTION, budgetLimitMicros: BUDGET, policy: f1Policy() }, { clock });
+    await placeF1Fixture(db, ADDRESS, PERSON, clock);
     await writeF1Documents(db);
 
     const compiled = await recompileStudioPlan(db, ADDRESS, { clock });
@@ -394,6 +398,7 @@ describe("the fence", () => {
   test("a store write that moves the production revision makes step 4's renew fail", async () => {
     const store = new MemoryStateDatabase();
     await commissionStudioProduction(store, { accountId: ACCOUNT, productionId: PRODUCTION, budgetLimitMicros: BUDGET, policy: f1Policy() }, { clock });
+    await placeF1Fixture(store, ADDRESS, PERSON, clock);
     await writeF1Documents(store);
     await recompileStudioPlan(store, ADDRESS, { clock });
     await startStudioIntent(store, ADDRESS, { clock });

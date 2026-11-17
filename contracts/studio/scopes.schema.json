@@ -1,0 +1,69 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backlot.local/contracts/studio/scopes.schema.json",
+  "title": "Studio clients, series and production placements",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "clients", "series", "placements"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "clients": {
+      "type": "array",
+      "maxItems": 200,
+      "description": "Client ids and names are unique, with names compared ignoring case. The own client is implicit and is never listed.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["clientId", "name", "createdAt", "createdBy"],
+        "properties": {
+          "clientId": { "type": "string", "pattern": "^c_[a-z2-7]{26}$" },
+          "name": { "type": "string", "minLength": 1, "maxLength": 120, "pattern": "^\\S(?:[\\s\\S]*\\S)?(?![\\s\\S])" },
+          "createdAt": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/timestamp" },
+          "createdBy": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/principal" }
+        }
+      }
+    },
+    "series": {
+      "type": "array",
+      "maxItems": 500,
+      "description": "Series ids are unique and titles are unique within a client ignoring case. Every client is own or a listed client.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["seriesId", "kind", "clientId", "title", "plannedEpisodes", "createdAt", "createdBy"],
+        "properties": {
+          "seriesId": { "type": "string", "pattern": "^(?:s_[a-z2-7]{26}|[a-z][a-z0-9-]{0,63})$" },
+          "kind": { "enum": ["series", "campaign"] },
+          "clientId": { "type": "string", "pattern": "^(?:own|c_[a-z2-7]{26})$" },
+          "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+          "plannedEpisodes": { "anyOf": [{ "type": "integer", "minimum": 1, "maximum": 999 }, { "type": "null" }] },
+          "createdAt": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/timestamp" },
+          "createdBy": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/principal" }
+        },
+        "allOf": [
+          {
+            "if": { "properties": { "kind": { "const": "campaign" } }, "required": ["kind"] },
+            "then": { "description": "The parent schema validates all other series fields.", "additionalProperties": true, "properties": { "plannedEpisodes": { "type": "null" } } }
+          }
+        ]
+      }
+    },
+    "placements": {
+      "type": "array",
+      "maxItems": 2000,
+      "description": "Sorted by production id, with unique production ids. Each client is own or listed, and a named series is listed under that same client.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["productionId", "clientId", "seriesId", "placedAt", "placedBy"],
+        "properties": {
+          "productionId": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/productionId" },
+          "clientId": { "type": "string", "pattern": "^(?:own|c_[a-z2-7]{26})$" },
+          "seriesId": { "type": ["string", "null"] },
+          "placedAt": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/timestamp" },
+          "placedBy": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/principal" }
+        }
+      }
+    }
+  }
+}

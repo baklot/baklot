@@ -22,6 +22,8 @@ import { finishStudioGateAction, loadStudioBindingState } from "./controller.ts"
 import { outstandingStudioActions, productionPathOf, readStudioHead, readStudioPlanPointer, sameStudioCommitFence, studioCommitFence, type StudioAddress } from "./controller-core.ts";
 import { INTENT_UNIT, studioDigest, type StudioBindingState, type StudioGateActionPayload, type StudioGateBindingResult, type StudioGateOutcome } from "./contract.ts";
 import { studioGateBinding } from "./graph.ts";
+import { STUDIO_DEPENDENCY_GRAPH, type StudioEvidenceNode } from "./dependency-graph.ts";
+import { loadStudioCheckCalls, studioCheckStanding } from "./control-standing.ts";
 import { isStudioState, STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND } from "./kind.ts";
 import { afterStudioAct } from "./after-act.ts";
 import type { StudioAdvanceRuntime } from "./loop.ts";
@@ -188,7 +190,7 @@ async function pendingPlanAction(db: StateDatabase, address: StudioAddress): Pro
 
 async function liveBinding(db: StateDatabase, address: StudioAddress, release: StudioGateRelease): Promise<{ readonly state: StudioBindingState; readonly bound: StudioGateBindingResult }> {
  const state = await loadStudioBindingState(db, address, release);
- return { state, bound: studioGateBinding(state, INTENT_UNIT, PLAN_GATE) };
+ return { state, bound: studioGateBinding(state, INTENT_UNIT, PLAN_GATE, "agent") };
 }
 
 /**
@@ -269,12 +271,18 @@ export async function completeStudioPlanAssessment(db: StateDatabase, address: S
   evidence: request.evidence.map((item) => ({ id: item.id, digest: item.digest })),
   principal,
  });
+ const node = (STUDIO_DEPENDENCY_GRAPH.evidence as unknown as readonly StudioEvidenceNode[])
+  .find((item) => item.unitKind === INTENT_UNIT.kind && item.gate === PLAN_GATE && item.authority === "agent");
+ const confirmed = await loadStudioCheckCalls(db, release, options.loop?.catalog ?? []);
+ const standing = node === undefined || node.media.length !== 1 ? null
+  : studioCheckStanding({ node, medium: node.media[0]!, release, confirmed, judgeModel: null, catalog: options.loop?.catalog ?? [] });
  const result: StudioGateOutcome = {
   result: RESULT_OF[request.outcome],
   evidenceId: action.id,
-  instrumentAvailable: true,
+  instrumentAvailable: standing === null || !("holds" in standing),
   detail: `agent assessment ${request.outcome}, digest ${digest}`,
   actor: principal,
+  ...(standing !== null && "decides" in standing && standing.decides === true ? {} : { decides: false as const }),
  };
 
  const lease = await db.transaction(async (tx) => {
@@ -295,15 +303,15 @@ export async function completeStudioPlanAssessment(db: StateDatabase, address: S
  });
 
  try {
-  await finishStudioGateAction(db, address, { lease, expectedRevision: production.revision, outcome: result }, { clock, maxClockSkewMs: options.maxClockSkewMs });
+  await finishStudioGateAction(db, address, { lease, expectedRevision: production.revision, outcome: result }, { clock, maxClockSkewMs: options.maxClockSkewMs, fence });
  } catch (error) {
   // The original error is the one reported. A claim that cannot be released expires and is claimable again.
   await releaseClaim(db, address, lease, clock, options.maxClockSkewMs).catch(() => undefined);
   throw error;
  }
  if (options.loop !== undefined) {
-  const { clock: loopClock, catalog, release: loopRelease, ...loop } = options.loop;
-  await afterStudioAct({ db, interpreter: null, ...loop, ...(loopClock === undefined ? {} : { clock: loopClock }), ...(catalog === undefined ? {} : { catalog }), ...(loopRelease === undefined ? {} : { release: loopRelease }) }, address, { kind: "plan_assessed", actionId: action.id });
+  const { clock: loopClock, catalog, release: loopRelease, measure, ...loop } = options.loop;
+  await afterStudioAct({ db, interpreter: null, ...loop, ...(loopClock === undefined ? {} : { clock: loopClock }), ...(catalog === undefined ? {} : { catalog }), ...(loopRelease === undefined ? {} : { release: loopRelease }), ...(measure === undefined ? {} : { measure }) }, address, { kind: "plan_assessed", actionId: action.id });
  }
  return { actionId: action.id, result: result.result === "env_blocked" ? "held" : result.result };
 }

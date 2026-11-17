@@ -11,7 +11,7 @@ import { answerStageNote, noteStates, readStageBinding, readStageCalls, readStag
 import { loadStudioStageRegistry } from "../../src/hosted/studio/stage-registry.ts";
 import { readStudioProductionFrame, readStudioStageCallView, readStudioStageView } from "../../src/hosted/studio/stage-view.ts";
 import { STUDIO_STAGE_MODULES } from "../../src/hosted/studio/stages/index.ts";
-import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../src/hosted/studio/views.ts";
+import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../src/hosted/studio/title.ts";
 import type { StudioStageModule } from "../../src/hosted/studio/stages/generic.ts";
 import { ADDRESS, OWNER, clock, runtimeOver, startedProduction } from "./fixtures/change-harness.ts";
 
@@ -20,8 +20,12 @@ const still = { artifactId: "shot-still/SH001/v1", revision: 1, digest: studioDi
 const source = (version: number): StudioReviewSource => ({
   schemaVersion: 1, productionId: ADDRESS.productionId, stageId: "pages", version, label: `Version ${version}`, title: "Script",
   rate: 30, frames: 30, programs: [{ key: "DEFAULT_MEDIA", digest: studioDigest("program"), mediaType: "video/mp4" }],
-  tracks: [{ id: "V1", kind: "Video", label: "Picture", items: [{ id: "SH001", label: "Shot one", description: null, start: 0, duration: 30,
-    source: { artifactId: "take/SH001", revision: 1, digest: studioDigest(version < 3 ? "take-one" : "take-two"), start: 0, duration: 30 } }] }],
+  tracks: [{
+    id: "V1", kind: "Video", label: "Picture", items: [{
+      id: "SH001", label: "Shot one", description: null, start: 0, duration: 30,
+      source: { artifactId: "take/SH001", revision: 1, digest: studioDigest(version < 3 ? "take-one" : "take-two"), start: 0, duration: 30 }
+    }]
+  }],
   markers: [], joins: null,
 });
 
@@ -49,8 +53,10 @@ describe("note words in stage projections", () => {
         madeOn: { version: call.version, bindingDigest: call.binding.digest }, anchor, author: OWNER,
         body: `Review ${id}`, createdAt: new Date(clock() - 1).toISOString(),
       });
-      tx.create(studioStageNotesHeadPath(ADDRESS, "pages"), { format: STUDIO_STAGE_NOTE_HEAD_FORMAT,
-        productionId: ADDRESS.productionId, stageId: "pages", notes: anchors.map(([id]) => ({ id: `note_${id}`, answer: false, withdrawal: false })) });
+      tx.create(studioStageNotesHeadPath(ADDRESS, "pages"), {
+        format: STUDIO_STAGE_NOTE_HEAD_FORMAT,
+        productionId: ADDRESS.productionId, stageId: "pages", notes: anchors.map(([id]) => ({ id: `note_${id}`, answer: false, withdrawal: false }))
+      });
     });
     const modules = STUDIO_STAGE_MODULES as Record<string, StudioStageModule>;
     const original = modules["pages"]!;
@@ -79,10 +85,14 @@ describe("note words in stage projections", () => {
       const current = await readStudioStageCallView(rt, ADDRESS, OWNER, "pages", options);
       const frame = await readStudioProductionFrame(rt, ADDRESS, OWNER, options);
       const member = { kind: "person" as const, accountId: "delegate-test" };
-      const input = { access: { address: ADDRESS, person: member, viewer: { kind: "member" as const, role: "delegate" as const }, ownerEmail: "owner@example.test",
-        authorization: { kind: "member" as const, email: "delegate@example.test", invitationId: "inv_delegate", policyVersion: 1 } },
+      const input = {
+        access: {
+          address: ADDRESS, person: member, viewer: { kind: "member" as const, role: "delegate" as const }, ownerEmail: "owner@example.test",
+          authorization: { kind: "member" as const, email: "delegate@example.test", invitationId: "inv_delegate", policyVersion: 1 }
+        },
         registry: loadStudioStageRegistry(), stage: second, frame, binding: current.binding, notes, shown: [], versionAuthors: new Map([[1, OWNER], [2, OWNER]]),
-        callActor: null, memberDecision: null, hasPasskey: true, madeAuthor: OWNER, timeZone: "UTC" };
+        callActor: null, memberDecision: null, hasPasskey: true, madeAuthor: OWNER, timeZone: "UTC"
+      };
       const scoped = scopeStudioStageView(input);
       expect(scoped.notes.find((note) => note.id === "note_line")).toMatchObject({ pointsAtLine: line.pointsAtLine, unansweredLine: line.unansweredLine });
       expect("spend" in scoped).toBe(false);
@@ -126,13 +136,19 @@ test("cross-stage players refresh source and page pins and scope their authors",
         madeOn: { version: null, bindingDigest: binding[stageId].digest }, anchor: entry.anchor, author: entry.author,
         body: `Review ${entry.id}`, createdAt: new Date(clock() - 1).toISOString(),
       });
-      tx.create(studioStageNotesHeadPath(ADDRESS, stageId), { format: STUDIO_STAGE_NOTE_HEAD_FORMAT, productionId: ADDRESS.productionId, stageId,
-        notes: entries.map((entry) => ({ id: entry.id, answer: false, withdrawal: false })) });
+      tx.create(studioStageNotesHeadPath(ADDRESS, stageId), {
+        format: STUDIO_STAGE_NOTE_HEAD_FORMAT, productionId: ADDRESS.productionId, stageId,
+        notes: entries.map((entry) => ({ id: entry.id, answer: false, withdrawal: false }))
+      });
     }
   });
-  const made = { kind: "player" as const, madeBy: { maker: { kind: "system" as const, label: "Studio" }, at: new Date(clock()).toISOString() },
-    player: { stageId: "animatic" as const, title: "Animatic", focus: "screening" as const, emphasize: [], shotDetails: false,
-      range: null, current: 1, timelines: [], pins: [], state: "missing" as const, line: "Preparing this for review.", records: [] }, blocks: [] };
+  const made = {
+    kind: "player" as const, madeBy: { maker: { kind: "system" as const, label: "Studio" }, at: new Date(clock()).toISOString() },
+    player: {
+      stageId: "animatic" as const, title: "Animatic", focus: "screening" as const, emphasize: [], shotDetails: false,
+      range: null, current: 1, timelines: [], pins: [], state: "missing" as const, line: "Preparing this for review.", records: []
+    }, blocks: []
+  };
   const modules = STUDIO_STAGE_MODULES as Record<string, StudioStageModule>;
   const previous = modules["screening"]!;
   modules["screening"] = { ...previous, made: async () => made };
@@ -150,11 +166,15 @@ test("cross-stage players refresh source and page pins and scope their authors",
     const pageCalls = await readStageCalls(db, ADDRESS, "screening");
     const pageNotes = noteStates(await readStageNotes(db, ADDRESS, "screening"), await readStageNoteSends(db, ADDRESS, "screening", pageCalls));
     const frame = await readStudioProductionFrame(rt, ADDRESS, OWNER, options);
-    const access = { address: ADDRESS, person: member, viewer: { kind: "member" as const, role: "delegate" as const }, ownerEmail: "owner@example.test",
-      authorization: { kind: "member" as const, email: "delegate@example.test", invitationId: "inv_delegate", policyVersion: 1 } };
-    const input = { access, registry, stage: page, frame, binding: binding.screening, notes: pageNotes, shown: [],
+    const access = {
+      address: ADDRESS, person: member, viewer: { kind: "member" as const, role: "delegate" as const }, ownerEmail: "owner@example.test",
+      authorization: { kind: "member" as const, email: "delegate@example.test", invitationId: "inv_delegate", policyVersion: 1 }
+    };
+    const input = {
+      access, registry, stage: page, frame, binding: binding.screening, notes: pageNotes, shown: [],
       playerSource: { address: ADDRESS, stageId: "animatic" as const, versions: [], notes: sourceView.notes, noteRecords: sourceNotes },
-      versionAuthors: new Map(), callActor: null, memberDecision: null, hasPasskey: true, madeAuthor: null, timeZone: "UTC" };
+      versionAuthors: new Map(), callActor: null, memberDecision: null, hasPasskey: true, madeAuthor: null, timeZone: "UTC"
+    };
     const delegate = scopeStudioStageView(input);
     if (delegate.made.kind !== "player") throw new Error("delegate player missing");
     expect(delegate.made.player.pins.map((note) => [note.id, note.author])).toEqual([

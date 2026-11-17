@@ -33,6 +33,7 @@ export type OracleEvidence = {
   readonly gate: string;
   readonly instrument: string;
   readonly authority: string;
+  readonly decides?: "required" | "when_armed" | "never";
   readonly media: readonly string[];
   readonly inputs: readonly GraphInput[];
   readonly requiredForMedium?: readonly string[];
@@ -76,6 +77,20 @@ export const PROJECTION_POINTERS: Readonly<Record<string, readonly string[]>> = 
   "direction-book#shot-defaults": ["/shotDefaults"],
   "constraints#picture": ["/timebase/aspect", "/timebase/resolution", "/timebase/fps"],
   "constraints#prohibitions": ["/prohibitions"],
+};
+
+/** L-ASSETS S7: the checks' declared inputs, independently stated from the shared-assets specification and rulings. */
+export const SHARED_ASSET_GATE_INPUTS: Readonly<Record<string, readonly string[]>> = {
+  "intent/plan/shared-inheritance-digest": [
+    "production-plan", "production-plan#shared-layers", "cast", "canon", "references", "direction-book",
+    "series-state", "brand", "product/{productId}", "ident/{identId}",
+  ],
+  "intent/plan/intro-conformance": ["production-plan", "series-state", "series:series-state", "script", "shot-contract/{shotId}"],
+};
+
+/** Ruling 115: the cut binds its timeline, placement, declaration and compiled intro shots. */
+export const INTRO_CUT_GATE_INPUTS: Readonly<Record<string, readonly string[]>> = {
+  "cut/cut_lock/intro-cut-conformance": ["timeline", "production-plan#shared-layers", "series-state", "series:series-state", "shot-contract/{shotId}"],
 };
 
 /** The picture format of constraints#picture: aspect, resolution and fps. */
@@ -238,20 +253,29 @@ function declarationOf(ctx: Ctx): Declaration {
 }
 
 function declareGateInto(ctx: Ctx, unitKind: string, gate: string, params: Readonly<Record<string, string>>): void {
+  const nested = ctx.stack.length > 0;
   const key = `gate|${unitKind}|${gate}|${JSON.stringify(params)}`;
   if (ctx.stack.includes(key)) return;
   ctx.stack.push(key);
+  // A deciding authority carries all of its release nodes; an advisory-only authority carries none into a waiter.
+  const authorityDecides = (authority: string): boolean => {
+    const nodes = ctx.input.graph.evidence.filter((node) => node.unitKind === unitKind && node.gate === gate && node.authority === authority
+      && (node.requiredForMedium === undefined || node.requiredForMedium.includes(ctx.input.medium ?? "picture")));
+    return nodes.length === 0 || nodes.some((node) => node.decides === "required" || (node.decides === "when_armed"
+      && node.media.some((medium) => field(field(field(field(ctx.input.release, "instruments"), node.instrument), "armed"), medium) !== undefined)));
+  };
   const judging: OracleEvidence[] = [];
   for (const node of ctx.input.graph.evidence) {
     if (node.unitKind !== unitKind || node.gate !== gate || (node.requiredForMedium !== undefined && !node.requiredForMedium.includes(ctx.input.medium ?? "picture"))) continue;
-    for (const edge of node.inputs) {
-      if (edge.edge === "binds") declareSelectorInto(ctx, edge.selector, params, false);
-    }
-    if (node.authority !== "human") judging.push(node);
+    const independent = INTRO_CUT_GATE_INPUTS[`${node.unitKind}/${node.gate}/${node.instrument}`] ?? SHARED_ASSET_GATE_INPUTS[`${node.unitKind}/${node.gate}/${node.instrument}`];
+    const inputs = independent === undefined ? node.inputs.filter((edge) => edge.edge === "binds").map((edge) => edge.selector) : independent;
+    for (const selector of inputs) declareSelectorInto(ctx, selector, params, false);
+    if (node.authority !== "human" && (!nested || authorityDecides(node.authority))) judging.push(node);
   }
   declareReleaseInto(ctx, judging);
-  for (const { index } of gateRecordsOf(ctx.input, unitKind, gate)) {
-    for (const slot of POLICY_SLOTS) put(ctx.acc, slot.name, slot.pointers.map((pointer) => ({ artifact: "policy", pointer: `/gates/${index}${pointer}` })));
+  for (const { index, human, authorities } of gateRecordsOf(ctx.input, unitKind, gate)) {
+    const slots = nested && !human && authorities.every((authority) => !authorityDecides(authority)) ? POLICY_SLOTS.filter((slot) => slot.name === "policy:identity") : POLICY_SLOTS;
+    for (const slot of slots) put(ctx.acc, slot.name, slot.pointers.map((pointer) => ({ artifact: "policy", pointer: `/gates/${index}${pointer}` })));
   }
   // The assembly gate waits on cut_lock having passed (02 section 5.2, 03 section 1.2): it declares the cut_lock gate, its
   // record's approval fields and, where a human approves, the owner membership the review reads.
@@ -262,10 +286,11 @@ function declareGateInto(ctx: Ctx, unitKind: string, gate: string, params: Reado
   ctx.stack.pop();
 }
 
-function gateRecordsOf(input: OracleInput, unitKind: string, gate: string): { index: number; human: boolean }[] {
+function gateRecordsOf(input: OracleInput, unitKind: string, gate: string): { index: number; human: boolean; authorities: string[] }[] {
   return arrayOf(field(input.policy, "gates")).flatMap((record, index) => {
     if (field(record, "unitKind") !== unitKind || field(record, "gate") !== gate) return [];
-    return [{ index, human: arrayOf(field(record, "authorities")).includes("human") }];
+    const authorities = arrayOf(field(record, "authorities")).filter((item): item is string => typeof item === "string");
+    return [{ index, human: authorities.includes("human"), authorities }];
   });
 }
 
@@ -362,6 +387,9 @@ function declareReleaseInto(ctx: Ctx, judging: readonly OracleEvidence[]): void 
       if (seenControl.has(key) || typeof field(field(entry, "controls"), medium) !== "string") continue;
       seenControl.add(key);
       controls.push({ artifact: RELEASE_ARTIFACT, pointer: `/instruments/${node.instrument}/controls/${medium}` });
+      if (field(field(entry, "armed"), medium) !== undefined) {
+        controls.push({ artifact: RELEASE_ARTIFACT, pointer: `/instruments/${node.instrument}/armed/${medium}` });
+      }
     }
   }
   if (implementation.length > 0) put(ctx.acc, "release:implementation", implementation);
@@ -407,6 +435,12 @@ function declareSelectorInto(ctx: Ctx, text: string, params: Readonly<Record<str
   const projectionKey = hash === undefined ? base : `${base}#${hash}`;
   const projection = ctx.input.graph.projections[projectionKey];
   if (projection !== undefined) {
+    if (projection.source === "binding") {
+      if (projectionKey !== "production-plan#shared-layers") throw new Error(`oracle: unknown binding projection ${projectionKey}`);
+      // F1 to F3 have no placement or shared source state; no artifact leaf can perturb this binding input.
+      put(ctx.acc, name, []);
+      return;
+    }
     // A policy or release slot is declared by declareGateInto's rules, never by its projection (L21).
     if (projectionKey === "passage#previous") {
       const argument = bindText(match[4] ?? "", params);

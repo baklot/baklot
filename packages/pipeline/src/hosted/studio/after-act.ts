@@ -19,7 +19,7 @@ export const STUDIO_AFTER_ACT_ORDER = ["intent", "agent", "production", "editori
 type StudioAdvancer = (rt: StudioRuntime, address: StudioAddress, act: StudioAct) => Promise<void>;
 
 async function advanceIntent(rt: StudioRuntime, address: StudioAddress): Promise<void> {
-  await advanceStudio(rt.db, address, { isProven: rt.isProven, catalog: rt.catalog, clock: rt.clock, release: rt.release ?? STUDIO_GATE_RELEASE, leaseMs: rt.leaseMs, maxClockSkewMs: rt.maxClockSkewMs });
+  await advanceStudio(rt.db, address, { isProven: rt.isProven, catalog: rt.catalog, measure: rt.measure, clock: rt.clock, release: rt.release ?? STUDIO_GATE_RELEASE, leaseMs: rt.leaseMs, maxClockSkewMs: rt.maxClockSkewMs });
 }
 
 /** The imported-production guard precedes these steps when that production kind is added. */

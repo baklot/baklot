@@ -2,9 +2,9 @@
  * The greenlight of a studio production (Phase D, slice B9; decisions L55 and L56 of docs/plans/studio-application/phase-d/DISPATCH.md).
  *
  * A person greenlights the board with a passkey. The review version is a `board` version over the production, bound to the
- * live binding (L55). Prepare refuses until every authority of the plan and board gates has evidence on its live binding,
- * whatever the result, so the person sees both results before deciding. Record reads the live bindings beside the artifact
- * fence and passes them to recordStudioDecision, so a script or policy change between prepare and record refuses (L55).
+ * live binding (L55). Prepare requires evidence from each deciding authority of the plan and board gates; an unarmed
+ * optional read remains visible when it arrives but does not hold the decision. Record reads the live bindings beside the
+ * artifact fence and passes them to recordStudioDecision, so a script or policy change between prepare and record refuses.
  *
  * The passkey challenge is the review challenge hashed as L56 says (studioWebAuthnChallenge). The verifier is the injected
  * StudioAssertionVerifier; this module names no WebAuthn library.
@@ -13,20 +13,24 @@
  * challenge; record writes the decision records, the consumption and the review head only through the review engine.
  */
 import { createHash } from "node:crypto";
-import type { Principal, Role, DecisionValue } from "../../../../core/src/studio/common.ts";
+import type { Principal, Role, DecisionValue, ControlMedium } from "../../../../core/src/studio/common.ts";
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
 import type { StudioPolicySnapshot } from "../../../../core/src/studio/policy.ts";
 import type { StudioReviewChallenge, StudioReviewDecision, StudioReviewVersion } from "../../../../core/src/studio/review.ts";
 import { StateConflict, type Json, type StateDatabase } from "../production-state.ts";
+import { loadProviderCatalog } from "../provider-catalog.ts";
 import { canonicalStateJson } from "../state-values.ts";
 import type { WorkflowBinding, WorkflowEvidence } from "../workflow-graph.ts";
 import { assertStudioAccessCurrent, StudioAccessRefused, type StudioAccess } from "./access.ts";
 import { loadStudioArtifacts, studioArtifactFence } from "./artifact-store.ts";
-import { INTENT_UNIT, studioDigest, studioReviewConsumedPath, type StudioAssertionVerifier, type StudioRunValue } from "./contract.ts";
-import { loadStudioBindingState, openStudioIntentReview, readStudioLiveReviewBindings, type StudioBindingState } from "./controller.ts";
+import { INTENT_UNIT, studioDigest, studioReviewConsumedPath, studioSubjectKey, type StudioAssertionVerifier, type StudioRunValue } from "./contract.ts";
+import { loadStudioBindingState, openStudioIntentReview, readStudioLiveReviewBindings, readStudioProductionView, type StudioBindingState } from "./controller.ts";
 import { loadStudioRun, readStudioHead, readStudioPlanPointer, type StudioAddress, type StudioClockOptions, type StudioReader } from "./controller-core.ts";
-import { studioGateBinding } from "./graph.ts";
+import { studioEvidenceNodes, studioGateBinding } from "./graph.ts";
 import { studioUnitPolicies } from "./evaluation.ts";
+import { STUDIO_DEPENDENCY_GRAPH, type StudioEvidenceNode } from "./dependency-graph.ts";
+import { loadStudioCheckCalls, studioAuthorityDecides, studioAuthorityUnarmed, studioCheckArming, studioInstrumentCost, type StudioConfirmedChecks, type StudioJudgeCatalogOffer } from "./control-standing.ts";
+import { STUDIO_INSTRUMENTS } from "./instruments/index.ts";
 import { readStudioPolicy } from "./production.ts";
 import { assertStageNotesCanAccept, noteStates, readStageNotes, readStageNoteSends, StudioStageCallRefused } from "./stage-calls.ts";
 import { studioShownDocuments } from "./shown-documents.ts";
@@ -65,12 +69,22 @@ export interface StudioGreenlightEvidence {
  readonly authority: WorkflowEvidence["authority"];
  readonly result: WorkflowEvidence["result"];
 }
+/** A release-named confirmation and whether its stored call verifies. */
+export interface StudioGreenlightConfirmationStanding {
+ readonly instrument: string;
+ readonly medium: ControlMedium;
+ readonly authority: StudioEvidenceNode["authority"];
+ readonly confirmed: boolean;
+}
+
 
 export interface StudioGreenlightGateView {
  /** The gate's live binding, which the evidence below is recorded against. */
  readonly binding: WorkflowBinding;
  /** Every evidence record on that live binding, whatever its result, in evidence id order. */
  readonly evidence: readonly StudioGreenlightEvidence[];
+ /** Present only when a deciding or potentially deciding node names a confirmation. */
+ readonly confirmationStanding?: readonly StudioGreenlightConfirmationStanding[];
 }
 
 /** What the person is shown before deciding (L55). Its digest is the viewing digest the prepare request carries. */
@@ -137,34 +151,70 @@ export function studioGreenlightViewDigest(view: StudioGreenlightView): string {
 type GateViewResult = { readonly ok: true; readonly view: StudioGreenlightGateView } | { readonly ok: false; readonly reasons: readonly string[] };
 
 /**
- * One gate's live binding and the evidence recorded on it (L55, as B9b amends it). The gate is not ready while any authority of
- * its policy has no evidence on the live binding: a plan gate that lists an agent waits for the agent's record as well as the
- * instrument's. A record's result is not read here; the person sees each result, and the verdict is the evaluator's.
+ * One gate's live binding and evidence. Authorities whose graph nodes do not decide need no evidence to open the view.
  */
-function gateViewOf(state: StudioBindingState, run: StudioRunValue, gate: StudioGreenlightGate): GateViewResult {
+function gateViewOf(state: StudioBindingState, run: StudioRunValue, gate: StudioGreenlightGate,
+ confirmed: StudioConfirmedChecks, catalog: readonly StudioJudgeCatalogOffer[]): GateViewResult {
  const bound = studioGateBinding(state, INTENT_UNIT, gate);
  if (!bound.ok) return { ok: false, reasons: bound.reasons.map((reason) => `${gate}: ${reason}`) };
  const policy = studioUnitPolicies(state.policy).find((item) => item.station === "intent" && item.unitKind === INTENT_UNIT.kind && item.gate === gate);
  if (policy === undefined) return { ok: false, reasons: [`${gate} has no gate policy`] };
- const evidence = run.evidence
-  .filter((item) => item.station === "intent" && item.unitId === INTENT_UNIT.id && item.gate === gate && BINDING_KEYS.every((key) => item.binding[key] === bound.binding[key]))
-  .map((item): StudioGreenlightEvidence => ({ evidenceId: item.evidenceId, authority: item.authority, result: item.result }))
+ const current = run.evidence.filter((item) => {
+  if (item.station !== "intent" || item.unitId !== INTENT_UNIT.id || item.gate !== gate) return false;
+  const instrumentNodes = studioEvidenceNodes(state).filter((node) =>
+   node.unitKind === INTENT_UNIT.kind && node.gate === gate && node.authority === "instrument");
+  const costOf = (node: StudioEvidenceNode) => studioInstrumentCost({ node, state, unit: INTENT_UNIT, release: state.release, registry: STUDIO_INSTRUMENTS });
+  if (item.authority === "instrument" && item.cost === undefined && instrumentNodes.some((node) => costOf(node) === "judged")) return false;
+  const group = item.authority === "instrument" && item.cost !== undefined
+   ? { cost: item.cost, instruments: instrumentNodes.filter((node) => costOf(node) === item.cost).map((node) => node.instrument) } : undefined;
+  const live = studioGateBinding(state, INTENT_UNIT, gate, item.authority, group);
+  return live.ok && ((item.authority === "human" ? HUMAN_CURRENCY_KEYS : BINDING_KEYS).every((key) => item.binding[key] === live.binding[key])
+   || (item.authority === "instrument" && item.cost === undefined && BINDING_KEYS.every((key) => item.binding[key] === bound.binding[key])));
+ });
+ const evidence = current.map((item): StudioGreenlightEvidence => ({ evidenceId: item.evidenceId, authority: item.authority, result: item.result }))
   .sort((a, b) => (a.evidenceId < b.evidenceId ? -1 : a.evidenceId > b.evidenceId ? 1 : 0));
- const missing = policy.authorities.filter((authority) => !evidence.some((item) => item.authority === authority));
+ const nodes = studioEvidenceNodes(state).filter((node) =>
+  node.unitKind === INTENT_UNIT.kind && node.gate === gate && node.authority !== "human" && (policy.authorities as readonly string[]).includes(node.authority));
+ const brief = state.artifacts.get("brief")?.content;
+ const form = brief !== null && brief !== undefined && typeof brief === "object" && !Array.isArray(brief) ? brief.form : null;
+ const applicable = nodes.filter((node) => typeof form !== "string" || node.requiredFor === undefined || (node.requiredFor as readonly string[]).includes(form));
+ const unarmed = applicable.filter((node) => studioAuthorityUnarmed({ nodes: [node], release: state.release, confirmed, catalog }));
+ if (unarmed.length > 0) return { ok: false, reasons: unarmed.map((node) => `${gate}: ${node.instrument} is unarmed`) };
+ const missing = policy.authorities.filter((authority) => (authority === "human" || studioAuthorityDecides({
+  nodes: applicable.filter((node) => node.authority === authority), release: state.release, confirmed, catalog,
+ })) && !current.some((item) => item.authority === authority && item.decides !== false));
  if (missing.length > 0) return { ok: false, reasons: missing.map((authority) => `${gate} has no ${authority} evidence on its live binding`) };
- return { ok: true, view: { binding: bound.binding, evidence } };
+ if (policy.authorities.includes("instrument")) for (const cost of ["free", "judged"] as const) {
+  const group = applicable.filter((node) => node.authority === "instrument"
+   && studioInstrumentCost({ node, state, unit: INTENT_UNIT, release: state.release, registry: STUDIO_INSTRUMENTS }) === cost);
+  if (group.length > 0 && studioAuthorityDecides({ nodes: group, release: state.release, confirmed, catalog })
+   && !current.some((item) => item.authority === "instrument" && (item.cost ?? "free") === cost && item.decides !== false && item.result === "pass" && item.instrumentAvailable)) {
+   return { ok: false, reasons: [`${gate} has no ${cost} instrument evidence on its live binding`] };
+  }
+ }
+ const confirmationStanding: StudioGreenlightConfirmationStanding[] = [];
+ if (state.release !== null) for (const node of applicable) {
+  if (node.decides === "never") continue;
+  for (const medium of node.media) {
+   if (state.release.instruments[node.instrument]?.armed?.[medium] === undefined) continue;
+   confirmationStanding.push({
+    instrument: node.instrument, medium, authority: node.authority,
+    confirmed: studioCheckArming({ node, medium, release: state.release, confirmed, catalog }) !== null
+   });
+  }
+ }
+ return { ok: true, view: { binding: bound.binding, evidence, ...(confirmationStanding.length === 0 ? {} : { confirmationStanding }) } };
 }
 
 /**
- * The greenlight view of a production under a state and its run (L55). Pure. The view is not ready, with the reasons, while
- * the greenlight is unbound or an authority of the plan or board gate has no evidence on its live binding.
+ * The greenlight view of a production under a state and its run. Each deciding authority needs current evidence.
  */
-export function studioGreenlightView(input: { readonly productionId: string; readonly state: StudioBindingState; readonly run: StudioRunValue; readonly plan: { readonly revision: number; readonly digest: string } }): StudioGreenlightViewResult {
+export function studioGreenlightView(input: { readonly productionId: string; readonly state: StudioBindingState; readonly run: StudioRunValue; readonly plan: { readonly revision: number; readonly digest: string }; readonly confirmed?: StudioConfirmedChecks; readonly catalog?: readonly StudioJudgeCatalogOffer[] }): StudioGreenlightViewResult {
  const reasons: string[] = [];
  const greenlight = studioGateBinding(input.state, INTENT_UNIT, "greenlight");
  if (!greenlight.ok) reasons.push(...greenlight.reasons.map((reason) => `greenlight: ${reason}`));
- const plan = gateViewOf(input.state, input.run, "plan");
- const board = gateViewOf(input.state, input.run, "board");
+ const plan = gateViewOf(input.state, input.run, "plan", input.confirmed ?? new Map(), input.catalog ?? []);
+ const board = gateViewOf(input.state, input.run, "board", input.confirmed ?? new Map(), input.catalog ?? []);
  if (!plan.ok) reasons.push(...plan.reasons);
  if (!board.ok) reasons.push(...board.reasons);
  if (!greenlight.ok || !plan.ok || !board.ok) return { ok: false, reasons };
@@ -181,13 +231,15 @@ export function studioGreenlightView(input: { readonly productionId: string; rea
 
 /** The greenlight view of a production, read outside any transaction. Not ready while intent has not started (L55). */
 export async function readStudioGreenlightView(db: StateDatabase, address: StudioAddress, release: StudioGateRelease): Promise<StudioGreenlightViewResult> {
- const head = await readStudioHead(db, address);
- if (head === null) return { ok: false, reasons: ["intent is not started"] };
+ if (await readStudioHead(db, address) === null) return { ok: false, reasons: ["intent is not started"] };
+ const production = await readStudioProductionView(db, address, release);
+ if (production.head === null || production.run === null) return { ok: false, reasons: ["intent is not started"] };
  const pointer = await readStudioPlanPointer(db, address);
  if (pointer === null) return { ok: false, reasons: ["production-plan has no revision"] };
- const state = await loadStudioBindingState(db, address, release);
- const run = await loadStudioRun(db, address, head);
- return studioGreenlightView({ productionId: address.productionId, state, run, plan: { revision: pointer.revision, digest: pointer.digest } });
+ return studioGreenlightView({
+  productionId: address.productionId, state: production.state, run: production.run,
+  plan: { revision: pointer.revision, digest: pointer.digest }, confirmed: production.checkCalls, catalog: production.checkCatalog
+ });
 }
 
 /**
@@ -329,21 +381,45 @@ export async function recordStudioGreenlight(db: StateDatabase, address: StudioA
  if (access !== null) await db.transaction((tx) => assertStudioAccessCurrent(tx, access));
  const record = await readStudioReviewVersion(db, address, challenge.challenge.version);
  if (record === null || record.version.stage !== "board") throw new StudioDecisionRefused("not_found", "the challenge is not a greenlight");
- // N2: a ready view on the binding this decision judges must be the view the person was shown; otherwise the approval is for
- // something unseen. A view that moved with its binding is left to the live check below, which refuses binding_moved. Evidence
- // is append-only on a live binding, so a view that is not ready means the binding moved too.
+ // The binding distinguishes an artifact change from a changed confirmation or evidence view.
  const shown = await readStudioGreenlightView(db, address, options.release);
- const unmoved = shown.ok && BINDING_KEYS.every((key) => shown.view.greenlight[key] === record.version.binding[key]);
- if (shown.ok && unmoved && (challenge.viewDigest === undefined || shown.digest !== challenge.viewDigest)) {
+ const live = await readStudioLiveReviewBindings(db, address, options.release, input.challengeId);
+ if (!shown.ok) {
+  const binding = live.bindings[studioSubjectKey("board", record.version.subject)];
+  if (binding === undefined || !HUMAN_CURRENCY_KEYS.every((key) => binding[key] === record.version.binding[key])) {
+   throw new StudioDecisionRefused("binding_moved", "the greenlight binding moved since the decision was prepared");
+  }
+  throw new StudioGreenlightRefused("view_changed", "the greenlight no longer has its deciding evidence", shown.reasons);
+ }
+ const unmoved = BINDING_KEYS.every((key) => shown.view.greenlight[key] === record.version.binding[key]);
+ if (unmoved && (challenge.viewDigest === undefined || shown.digest !== challenge.viewDigest)) {
   throw new StudioGreenlightRefused("view_changed", "the greenlight changed since the view was shown");
  }
- const live = await readStudioLiveReviewBindings(db, address, options.release, input.challengeId);
+ const standing = [
+  ...(shown.view.plan.confirmationStanding ?? []).map((item) => ({ ...item, gate: "plan" as const })),
+  ...(shown.view.board.confirmationStanding ?? []).map((item) => ({ ...item, gate: "board" as const })),
+ ];
+ const catalog = loadProviderCatalog().entries;
  if (challenge.challenge.decision === undefined) throw new StudioDecisionRefused("invalid_payload", "a greenlight needs a decision");
  const decision = challenge.reason === undefined ? { value: challenge.challenge.decision } : { value: challenge.challenge.decision, reason: challenge.reason };
  return recordStudioDecision(
   withGreenlightNoteGuard(db, address, decision, access),
   address,
   { challengeId: input.challengeId, actor: input.actor, response: input.response },
-  { verifier: options.verifier, live, ...(options.clock === undefined ? {} : { clock: options.clock }) },
+  {
+   verifier: options.verifier, live, ...(options.clock === undefined ? {} : { clock: options.clock }), guard: async (tx) => {
+    const instruments: Record<string, StudioGateRelease["instruments"][string]> = {};
+    for (const item of standing) instruments[item.instrument] = options.release.instruments[item.instrument]!;
+    const confirmed = await loadStudioCheckCalls(tx, { ...options.release, instruments }, catalog);
+    const nodes = STUDIO_DEPENDENCY_GRAPH.evidence as unknown as readonly StudioEvidenceNode[];
+    for (const item of standing) {
+     const node = nodes.find((candidate) => candidate.unitKind === INTENT_UNIT.kind && candidate.gate === item.gate
+      && candidate.instrument === item.instrument && candidate.authority === item.authority);
+     if (node === undefined || (studioCheckArming({ node, medium: item.medium, release: options.release, confirmed, catalog }) !== null) !== item.confirmed) {
+      throw new StudioGreenlightRefused("view_changed", "a check's confirmation changed while the decision was recorded");
+     }
+    }
+   }
+  },
  );
 }

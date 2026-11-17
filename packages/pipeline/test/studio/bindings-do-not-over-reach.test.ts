@@ -18,6 +18,7 @@ import {
 import { studioArtifactInputDigest } from "../../src/hosted/studio/graph.ts";
 import { amendStudioPolicy, commissionStudioProduction, readStudioPolicy } from "../../src/hosted/studio/production.ts";
 import { F1_PRODUCTION_ID, f1Artifacts, f1Documents, f1Policy, f1Release } from "./fixtures/synthetic-production.ts";
+import { placeF1Fixture } from "./fixtures/fixture-placement.ts";
 
 /**
  * The done-when of Phase C2 (DISPATCH S4): bindings do not over-reach. Fixture F1 in MemoryStateDatabase, with no vendor
@@ -192,6 +193,7 @@ describe("Phase C2 done-when: bindings do not over-reach (F1, release R1)", () =
   test("setup: commission F1 with f1Policy(), write its documents, recompile (plan revision 1), start intent", async () => {
     db = new MemoryStateDatabase();
     await commissionStudioProduction(db, { accountId: ACCOUNT, productionId: PRODUCTION, budgetLimitMicros: BUDGET, policy: f1Policy() }, { clock });
+    await placeF1Fixture(db, ADDRESS, PERSON, clock);
     await writeF1Documents(db);
 
     const compiled = await recompileStudioPlan(db, ADDRESS, { clock });

@@ -28,7 +28,7 @@ import {
  type StudioStillRoundItem,
  type StudioReviewVersion,
 } from "../../../../core/src/studio/review.ts";
-import { hostedProductionPath, StateConflict, type Json, type Production, type StateDatabase } from "../production-state.ts";
+import { hostedProductionPath, StateConflict, type Json, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { canonicalStateJson, StateValueIntegrityError } from "../state-values.ts";
 import type { HumanReviewBinding, WorkflowBinding, WorkflowEvidence, WorkflowHumanAuthority, WorkflowHumanReview } from "../workflow-graph.ts";
 import type { StationSlug } from "../../schema.ts";
@@ -195,6 +195,8 @@ export interface RecordStudioDecisionOptions extends StudioClockOptions {
  readonly verifier: StudioAssertionVerifier;
  /** Read inside the decision transaction against the fence. Omitted, the decision checks its record bindings only. */
  readonly live?: StudioLiveReview;
+ /** Read-only guard in the decision transaction, before any write. */
+ readonly guard?: (tx: StateTransaction) => Promise<void>;
 }
 
 /** An eligibility grant that held when a decision was recorded (L26). */
@@ -581,6 +583,7 @@ export async function recordStudioDecision(db: StateDatabase, address: StudioAdd
     }
    }
   }
+  if (options.guard !== undefined) await options.guard(tx);
 
   const sequence = head.sequence + 1;
   const decisions: StudioReviewDecision[] = targets.map((target) => {

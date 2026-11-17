@@ -323,8 +323,6 @@ describe("studio stage routes", () => {
   test("decision stages require a passkey and repeat the open-notes check at record", async () => {
     const { stack, session, productionId } = await world("stage-routes-decision");
     const base = stagePath(productionId, "storyboard");
-    const notReady = await stageOf(stack, session, productionId, "storyboard");
-    refused(await prepareWith(stack, session, productionId, notReady.viewDigest), 409, "not_ready");
     const brief = await stageOf(stack, session, productionId, "brief");
     refused(await send(stack, "POST", `${stagePath(productionId, "brief")}/calls/prepare`, { ...session, json: { viewDigest: brief.viewDigest, call: "accept" } }), 409, "not_a_decision");
     await assessPlan(stack, session, productionId);

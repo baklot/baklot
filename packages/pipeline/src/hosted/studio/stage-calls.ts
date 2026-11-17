@@ -22,7 +22,7 @@ import { isStudioState, STUDIO_STAGE_CALL_HEAD_FORMAT, STUDIO_STAGE_NOTE_HEAD_FO
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { studioReviewMediaFrom, studioViewingDigests } from "./review-media.ts";
 import { HUMAN_CURRENCY_KEYS, loadStudioReviewState, studioReviewSequence, type PreparedStudioDecision } from "./review.ts";
-import { studioSeriesArtifactIndexPath } from "./series-store.ts";
+import { studioLayerArtifactIndexPath } from "./scope-store.ts";
 import { effectiveStageDefinition, loadStudioStageRegistry, studioEvidenceStation, type StudioStageScope } from "./stage-registry.ts";
 import type { StudioEscalationChoice, StudioLineLink } from "./stage-view.ts";
 import type { StudioReads } from "./views.ts";
@@ -296,7 +296,7 @@ export async function readStageSourceFence(reader: StudioReader, address: Studio
  const [productionResult, controllerResult, seriesResult, artifactsResult, reviewResult] = await Promise.allSettled([
   Promise.resolve().then(() => reader.get<Production>(hostedProductionPath(address.accountId, address.productionId))),
   Promise.resolve().then(() => readStudioHead(reader, address)),
-  Promise.resolve().then(() => seriesId === null ? null : reader.get<unknown>(studioSeriesArtifactIndexPath({ accountId: address.accountId, seriesId }))),
+  Promise.resolve().then(() => seriesId === null ? null : reader.get<unknown>(studioLayerArtifactIndexPath(address.accountId, { kind: "series", seriesId }, "series-state"))),
   Promise.resolve().then(() => studioArtifactFence(reader, address)),
   Promise.resolve().then(() => studioReviewSequence(reader, address)),
  ] as const);
@@ -368,7 +368,12 @@ export async function stageBindingFrom(db: StateDatabase, address: StudioAddress
   const items = await Promise.allSettled([...(view.run?.evidence ?? []), ...view.human.evidence].map(async (item) => {
    const selectedEvidence: { id: string; inputDigest: string }[] = [];
    const unit = view.evaluation?.units.find((candidate) => candidate.unit.id === item.unitId);
-   const live = unit?.bindings[item.gate];
+   const groups = unit?.instrumentBindings[item.gate];
+   const live = item.authority === "human" ? unit?.bindings[item.gate] : item.authority === "instrument"
+    ? item.cost === undefined ? groups?.judged === undefined && unit?.bindings[item.gate] !== undefined && sameBinding(item.binding, unit.bindings[item.gate]!)
+     ? unit.bindings[item.gate] : groups?.judged === undefined ? unit?.authorityBindings[item.gate]?.instrument : undefined
+     : groups?.[item.cost]
+    : unit?.authorityBindings[item.gate]?.agent;
    if (unit === undefined || live === undefined || !(item.authority === "human" ? HUMAN_CURRENCY_KEYS.every((key) => item.binding[key] === live[key]) : sameBinding(item.binding, live))) return selectedEvidence;
    const possible = nodes.filter((node) => node.gate === item.gate && node.authority === item.authority && node.unitKind === unit.unit.kind && matchesUnit(item.unitId, node.unit));
    const selectors = stage.evidence.selectors.filter((selector) => selector.gate === item.gate && selector.authority === item.authority);

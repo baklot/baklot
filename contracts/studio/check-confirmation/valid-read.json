@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "instrument": "produce-assessment",
+  "medium": "photoreal",
+  "callId": "check-call-sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "recordDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "manifestDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "runId": "check-run-1",
+  "runDigest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+  "confirmedAt": "2026-11-15T12:00:00Z",
+  "confirmedBy": "jason@waldrip.net",
+  "checks": [],
+  "judge": {
+    "model": {
+      "provider": "gemini",
+      "model": "gemini-3.8-flash"
+    },
+    "identity": null,
+    "instructionsDigest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+  },
+  "goodCount": 4,
+  "badCount": 2
+}

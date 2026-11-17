@@ -25,7 +25,13 @@
   "readers": [
     "continuity"
   ],
-  "change": null,
+  "change": {
+    "artifactType": "series-state",
+    "editablePaths": ["/description"],
+    "maxOperations": 1,
+    "maxChangedBytes": 2000,
+    "context": ["series:series-state"]
+  },
   "flow": {
     "waitsForLock": false,
     "gate": null,

@@ -5,7 +5,7 @@ import { CHANGE_REFUSALS } from "../../../../core/src/studio/change-refusals-dat
 import { hostedActionPath, hostedProductionPath, type Action, type Json, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { hostedActionOperationIndexPath, hostedOperationAdmissionPath, hostedOperationId, hostedOperationPath, readActionOperationIndexInTransaction, type ActionOperationIndex, type OperationAdmission, type ProviderOperation } from "../operation-state.ts";
 import { assertStateMutationBudget, StateValueIntegrityError } from "../state-values.ts";
-import { assertPerson, assembleContext, currentOf, fillProposal, interpretOnce, loadStudioChangeReads, manifestOf, StudioChangeRefused, targetAt, unanswered, validateProposal } from "./change.ts";
+import { assertPerson, assembleContext, currentOf, fillProposal, interpretOnce, loadStudioChangeReads, manifestOf, StudioChangeRefused, targetAt, unanswered, validateProposal, withInheritedRefusal } from "./change.ts";
 import { studioArtifactPointerPath, studioChangeSendPath, studioDigest, studioProposalPath, type StudioChangeSendMarker, type StudioChangeSentResult, type StudioInterpretation, type StudioInterpretationQuote, type StudioPerson, type StudioProposalRecord } from "./contract.ts";
 import { outstandingStudioActions, studioProduction, type StudioAddress } from "./controller-core.ts";
 import type { StudioRuntime } from "./front-door.ts";
@@ -351,7 +351,8 @@ async function sendClaimedChange(rt: StudioRuntime, address: StudioAddress, inpu
     validation = { ok: false, refusal: cause };
    } else {
     proposal = filled;
-    validation = validateProposal(proposal, target.scope, currentAfter.content, reads);
+    validation = await withInheritedRefusal(rt.db, address, target, proposal, currentAfter.content,
+     validateProposal(proposal, target.scope, currentAfter.content, reads));
    }
   }
  }

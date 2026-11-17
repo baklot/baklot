@@ -10,6 +10,7 @@ import { studioMediaUrl } from "./media-store.ts";
 import { studioReviewMediaFor, studioViewingDigests, type StudioReviewMediaRead } from "./review-media.ts";
 import { studioReviewTargetUrl } from "./review-timeline.ts";
 import { loadStudioReviewState, type StudioReviewState } from "./review.ts";
+import { readStudioPlacement } from "./scopes.ts";
 import {
   loadStageBindingSource, noteStates, readStageCalls, readStageCallsHead, readStageNotes, readStageNotesHead, readStageNoteSends,
   readStageSourceFence, stageBindingFrom, StudioStageCallRefused,
@@ -20,7 +21,7 @@ import { STUDIO_STAGE_MODULES } from "./stages/index.ts";
 import {
   readStudioHomeView, readStudioProductionFrame, readStudioStageView, studioDayMonth, studioNothingMade,
   type StageId, type StageLink, type StudioHomeView, type StudioMediaRef, type StudioProductionFrameView,
-  type StudioStageCall, type StudioStageMade, type StudioStageNote, type StudioBlock, type StudioStageView, type StudioStageViewOptions,
+  type StudioStageCall, type StudioStageMade, type StudioMadeBy, type StudioStageNote, type StudioBlock, type StudioStageView, type StudioStageViewOptions,
 } from "./stage-view.ts";
 import type { StudioReads } from "./views.ts";
 
@@ -421,14 +422,17 @@ function memberPlayer(made: Extract<StudioStageMade, { kind: "player" }>, input:
   return { kind: "player", madeBy, player: rebuilt, blocks: [] };
 }
 
+function memberMadeBy(madeBy: StudioMadeBy, input: StudioMemberProjectionInput): StudioMadeBy {
+  const maker = madeBy.maker.kind === "person"
+    ? { kind: "person" as const, name: personName(input.madeAuthor, input) }
+    : madeBy.maker.kind === "agent"
+      ? { ...madeBy.maker, label: memberAgentLabel(madeBy.maker.label), client: null }
+      : madeBy.maker;
+  return { maker, at: madeBy.at };
+}
+
 function memberMade(made: StudioStageMade, input: StudioMemberProjectionInput, visible: ReadonlySet<StageId>): StudioStageMade {
   if (made.kind === "nothing" || made.kind === "not_applicable") return made;
-  const maker = made.madeBy.maker.kind === "person"
-    ? { kind: "person" as const, name: personName(input.madeAuthor, input) }
-    : made.madeBy.maker.kind === "agent"
-      ? { ...made.madeBy.maker, label: memberAgentLabel(made.madeBy.maker.label), client: null }
-      : made.madeBy.maker;
-  const madeBy = { maker, at: made.madeBy.at };
   switch (made.kind) {
     case "document":
     case "table":
@@ -439,10 +443,12 @@ function memberMade(made: StudioStageMade, input: StudioMemberProjectionInput, v
       const blocks = input.stage.stage.id === "pages" && note !== null
         ? made.blocks.map((block) => block.type === "page" ? { ...block, note } : block)
         : made.blocks;
-      return { kind: made.kind, madeBy, blocks };
+      return made.kind === "document"
+        ? { kind: "document", madeBy: made.madeBy === null ? null : memberMadeBy(made.madeBy, input), blocks }
+        : { kind: made.kind, madeBy: memberMadeBy(made.madeBy, input), blocks };
     }
-    case "board": return { kind: "board", madeBy, board: made.board };
-    case "player": return memberPlayer(made, input, visible, madeBy);
+    case "board": return { kind: "board", madeBy: memberMadeBy(made.madeBy, input), board: made.board };
+    case "player": return memberPlayer(made, input, visible, memberMadeBy(made.madeBy, input));
   }
 }
 
@@ -469,10 +475,11 @@ function memberPatternMade(input: StudioMemberProjectionInput, visible: Readonly
     const documents = [...selected.values()];
     const first = documents[0];
     if (first === undefined || documents.some((document) => document.made.kind !== first.made.kind)) return studioNothingMade();
-    return memberMade({
-      kind: first.made.kind, madeBy: first.made.madeBy,
-      blocks: documents.flatMap((document) => document.made.blocks)
-    }, input, visible);
+    const blocks = documents.flatMap((document) => document.made.blocks);
+    const made = first.made;
+    return memberMade(made.kind === "document"
+      ? { kind: "document", madeBy: made.madeBy, blocks }
+      : { kind: made.kind, madeBy: made.madeBy, blocks }, input, visible);
   }
   const made = memberMade(input.stage.made, input, visible);
   if (made.kind !== "document" && made.kind !== "table" && made.kind !== "checks") return studioNothingMade();
@@ -482,7 +489,11 @@ function memberPatternMade(input: StudioMemberProjectionInput, visible: Readonly
   if (made.blocks.some((block) => block.type !== "list")) return studioNothingMade();
   const allowed = new Set(currentShown.map((ref) => `${ref.artifactId}, version ${ref.revision}`));
   const items = made.blocks.flatMap((block) => block.type === "list" ? block.items.filter((item) => allowed.has(item)) : []);
-  return items.length === 0 ? studioNothingMade() : { kind: made.kind, madeBy: made.madeBy, blocks: [{ type: "list", items }] };
+  if (items.length === 0) return studioNothingMade();
+  const blocks: StudioBlock[] = [{ type: "list", items }];
+  return made.kind === "document"
+    ? { kind: "document", madeBy: made.madeBy, blocks }
+    : { kind: made.kind, madeBy: made.madeBy, blocks };
 }
 
 /** Rebuilds a member view from named fields. It never copies the owner view wholesale. */
@@ -739,6 +750,8 @@ async function memberStage(rt: StudioRuntime, access: StudioAccess & { readonly 
   }
   const patternDocuments: StudioMemberPatternDocument[] = [];
   if (primary === null && access.viewer.role !== "delegate" && !eligible(access.viewer, stageId)) {
+    const bindingState = (await source.productionView()).state;
+    const placement = await readStudioPlacement(rt.db, address);
     for (const ref of shownAt(registry, stageId, shown)) {
       if (!binding.artifacts.some((item) => item.artifactId === ref.artifactId && item.revision === ref.revision && item.digest === ref.digest)) continue;
       const artifact = await readStudioArtifact(rt.db, { ...address, artifactId: ref.artifactId, revision: ref.revision });
@@ -748,6 +761,7 @@ async function memberStage(rt: StudioRuntime, access: StudioAccess & { readonly 
       const made = await STUDIO_STAGE_MODULES[stageId].made({
         rt, address, person: owner, reads: options.reads,
         definition, artifacts: [artifact], primary: null, effective: null,
+        binding: bindingState, placement,
         madeBy: stage.made.kind === "nothing" || stage.made.kind === "not_applicable" ? null : stage.made.madeBy
       });
       try { patternDocuments.push(studioPatternDocument(ref, made)); } catch (error) {

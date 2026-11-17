@@ -9,8 +9,9 @@ import { loadStudioStageRegistry } from "../stage-registry.ts";
 import type { Json } from "../../production-state.ts";
 import type { StudioAgentWorkRecord } from "../agent-ports.ts";
 import type { StudioArtifactRead } from "../artifact-store.ts";
-import type { StudioPerson, StudioRuntime } from "../contract.ts";
+import type { StudioBindingState, StudioPerson, StudioRuntime } from "../contract.ts";
 import type { StudioAddress } from "../controller-core.ts";
+import type { StudioPlacementView } from "../scopes.ts";
 import type { StageId, StudioStageDecisionHandler } from "../stage-calls.ts";
 import type { StudioMakerAvailability } from "../stage-executor.ts";
 import { studioNothingMade, type StudioBlock, type StudioLineLink, type StudioMadeBy, type StudioStageMade, type StudioStageMeasurement } from "../stage-view.ts";
@@ -24,6 +25,8 @@ export interface StudioStageContext {
   readonly definition: StudioStageDefinition;
   readonly artifacts: readonly StudioArtifactRead[];
   readonly primary: StudioArtifactRead | null;
+  readonly binding: StudioBindingState;
+  readonly placement: StudioPlacementView | null;
   readonly effective: { readonly content: Json; readonly digest: string; readonly revision: number } | null;
   readonly madeBy: StudioMadeBy | null;
 }

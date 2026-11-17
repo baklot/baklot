@@ -41,6 +41,8 @@ export function studioRuntimeOf(deps: StudioServerDeps): StudioRuntime {
     clock: () => deps.clock.now(),
     leaseMs: LEASE_MS,
     maxClockSkewMs: MAX_CLOCK_SKEW_MS,
+    ...(deps.catalog === undefined ? {} : { catalog: deps.catalog }),
+    ...(deps.measure === undefined ? {} : { measure: deps.measure }),
     isProven: (gate, kind, medium) => {
       predicate ??= createIsProvenFromRegistry(loadControlsRegistry());
       return predicate(gate, kind, medium);
@@ -77,7 +79,7 @@ export function createStudioRequestListener(deps: StudioServerDeps, extraModules
       maxClockSkewMs: MAX_CLOCK_SKEW_MS,
       clock,
       release: STUDIO_GATE_RELEASE,
-      loop: { isProven: runtime.isProven, release: STUDIO_GATE_RELEASE, clock, leaseMs: LEASE_MS, maxClockSkewMs: MAX_CLOCK_SKEW_MS },
+      loop: { isProven: runtime.isProven, catalog: runtime.catalog, measure: runtime.measure, release: STUDIO_GATE_RELEASE, clock, leaseMs: LEASE_MS, maxClockSkewMs: MAX_CLOCK_SKEW_MS },
     });
   const production: readonly StudioRouteModule[] = [
     healthRoutes,

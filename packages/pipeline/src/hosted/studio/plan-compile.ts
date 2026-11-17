@@ -562,8 +562,14 @@ function buildPlan(b: Bundle): { ok: true; plan: Json; shotOrder: readonly ShotC
       cast.push(compact({ id: member.id, name: member.name, role: "character", visualIdentity: member.visualIdentity, voiceDescription: member.voiceDescription }));
     } else if (member.role === "narrator") {
       cast.push({ id: member.id, name: member.name, role: "narrator", voiceId: member.voiceId });
-    } else {
-      failures.push(fail(b.cast.artifactId, `members[${index}].role`, `is ${member.role}; a plan cast member is a character or a narrator`));
+    } else if (member.role === "known_person") {
+      if (!member.rightsRequired.likeness && !member.rightsRequired.voice) {
+        failures.push(fail(b.cast.artifactId, `members[${index}].rightsRequired`, "a known person must require likeness or voice rights"));
+      }
+    } else if (member.role === "product") {
+      if (typeof member.geometryReference === "string" || member.geometryReference.artifactId !== `product/${member.id}`) {
+        failures.push(fail(b.cast.artifactId, `members[${index}].geometryReference`, `must name product/${member.id}`));
+      }
     }
   });
   if (failures.length > 0) return { ok: false, failures };

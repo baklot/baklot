@@ -10,6 +10,7 @@ import type { StageNoteAnchor } from "../../../../core/src/studio/stage-note.ts"
 import { hostedProductionPath, type Json, type Production, type StateDatabase } from "../production-state.ts";
 import { studioDigest, type StudioAssertionVerifier, type StudioChangeInterpreter, type StudioPerson } from "./contract.ts";
 import type { StudioHostedExecutor, StudioToolPort, StudioWorkDispatcher } from "./agent-ports.ts";
+import type { StudioAdvanceRuntime } from "./loop.ts";
 import { readStudioArtifact } from "./artifact-store.ts";
 import { changeScopeOf } from "./change-scope.ts";
 import { afterStudioAct } from "./after-act.ts";
@@ -30,20 +31,18 @@ import { loadStudioStageRegistry } from "./stage-registry.ts";
 import { readStudioHomeView, readStudioProductionFrame, readStudioStageCallView, readStudioStageView, type StageId, type StudioHomeView, type StudioProductionFrameView, type StudioStageView, type StudioStageViewOptions } from "./stage-view.ts";
 import { STUDIO_STAGE_MODULES } from "./stages/index.ts";
 import type { PreparedStudioDecision } from "./review.ts";
+import { parseStudioTitle, STUDIO_TITLE_FORMAT, studioTitlePath } from "./title.ts";
 import type { StudioMediaRuntime } from "./review-media.ts";
 import {
  parseStudioIndex,
- parseStudioTitle,
  readStudioKeysView,
  readStudioLimitsView,
  studioAgentsViewOf,
  studioProductionOf,
  StudioViewRefused,
  STUDIO_PRODUCTION_INDEX_FORMAT,
- STUDIO_TITLE_FORMAT,
  studioIndexPath,
  studioProposalViewOf,
- studioTitlePath,
  type StudioAgentGrant,
  type StudioAgentsView,
  type StudioAgentsViewInput,
@@ -72,6 +71,8 @@ export interface StudioRuntime {
  readonly interpreter: StudioChangeInterpreter | null;
  /** The gate release the bindings read. Absent: the generated release (release-data.ts). */
  readonly release?: StudioGateRelease;
+ readonly catalog?: NonNullable<StudioAdvanceRuntime["catalog"]>;
+ readonly measure?: NonNullable<StudioAdvanceRuntime["measure"]>;
  readonly agentExecutor?: StudioHostedExecutor;
  readonly workDispatcher?: StudioWorkDispatcher;
  readonly tools?: StudioToolPort;

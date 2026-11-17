@@ -126,13 +126,16 @@ export interface StudioStageScope {
   readonly medium: StudioMedium;
   readonly form: Brief["form"] | null;
   readonly story: Brief["story"] | null;
+  /** The series or campaign the production is placed in; absent or null when it stands alone or is unplaced. */
+  readonly seriesId?: string | null;
 }
 
 export function studioStageNotApplicable(registry: StudioStageRegistry, id: CreativeStation, scope: StudioStageScope): StudioStageFrame["notApplicable"][number] | null {
   return registry.frame.notApplicable.find((rule) => {
     if (rule.stage !== id) return false;
     if ("medium" in rule.when) return rule.when.medium === scope.medium;
-    return "form" in rule.when ? rule.when.form === scope.form : rule.when.story === scope.story;
+    if ("form" in rule.when) return rule.when.form === scope.form && !(rule.when.placement === "standalone" && scope.seriesId != null);
+    return rule.when.story === scope.story;
   }) ?? null;
 }
 
