@@ -72,6 +72,8 @@ export interface StudioModelCallOptions {
  readonly keys: (accountId: string, provider: string, credentialRevision: number) => Promise<string | null>;
  /** Resolves only content this address and action may use, including granted shared-library media. */
  readonly readInput: (address: StudioAddress, claim: StudioGenerationClaim, input: StudioInputRef) => Promise<Uint8Array>;
+ /** Reads only through tx and throws if the caller's state moved before free work, admission or dispatch. */
+ readonly callerGuard?: (tx: StateTransaction) => Promise<void>;
  readonly commercial?: boolean;
  readonly catalog?: () => ProviderCatalog;
  readonly clock?: () => number;
@@ -312,6 +314,7 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
    if (!key) continue;
    const current = async () => {
     await authorize();
+    if (options.callerGuard) await db.transaction(options.callerGuard);
     const record = await db.get<{ schema: number; state: string; revision: number }>(`providerCredentials/${hostedCredentialDocumentId(address.accountId, provider)}`);
     if (!record || record.schema !== 1 || record.state !== "active" || record.revision !== credential.revision) throw new StateConflict("provider credential unavailable or changed");
    };
@@ -348,6 +351,7 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
     if (!modelFacts || !credential) return null;
     const check = async () => {
      await authorize();
+     if (options.callerGuard) await db.transaction(options.callerGuard);
      const current = await db.get<{ schema: number; state: string; revision: number }>(`providerCredentials/${hostedCredentialDocumentId(address.accountId, candidate.provider)}`);
      if (!current || current.schema !== 1 || current.state !== "active" || current.revision !== credential.revision) throw new StateConflict("provider credential unavailable or changed");
     };
@@ -371,6 +375,7 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
    if (prepared.quote.readmissionBound && await studioReadmissionRemaining(tx, address, actionId, prepared.quote.readmissionBound) < prepared.quote.maximumMicros) throw new StateConflict("the original request ceiling is exceeded");
    const current = await fenceOf(tx, address);
    if (current.artifacts !== fence.artifacts || current.reviewSequence !== fence.reviewSequence) throw new StateConflict("studio artifacts or reviews moved after admission");
+   if (options.callerGuard) await options.callerGuard(tx);
   };
   const authority: OperationAuthority = {
    quote: async (tx, context) => {

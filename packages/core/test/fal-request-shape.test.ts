@@ -12,7 +12,7 @@ describe("fal request shape", () => {
     expect(FAL_STILL_MODELS["flux-dev"]).toBe("fal-ai/flux/dev");
     for (const model of Object.keys(FAL_STILL_MODELS)) {
       expect(falRequestShape({ model, operationClass: "shot-still" }, still)).toEqual({ usable: true, kind: "image" });
-      for (const operationClass of ["poc-study", "board-study"]) {
+      for (const operationClass of ["shot-still", "poc-study", "board-study"]) {
         expect(falRequestShape({ model, operationClass }, image)).toEqual({ usable: true, kind: "image" });
       }
     }
@@ -27,7 +27,10 @@ describe("fal request shape", () => {
     }
     expect(falRequestShape({ model, operationClass: "shot-still" }, { ...still, startFrame: { digest: "still" } })).toEqual({ usable: false, reason: "startFrame" });
     expect(falRequestShape({ model, operationClass: "shot-video" }, { ...still, operationClass: "shot-video" })).toEqual({ usable: false, reason: "operationClass" });
-    expect(falRequestShape({ model, operationClass: "shot-still" }, image)).toEqual({ usable: false, reason: "operationClass" });
+    expect(falRequestShape({ model, operationClass: "shot-video" }, image)).toEqual({ usable: false, reason: "operationClass" });
+    expect(falRequestShape({ model, operationClass: "shot-still" }, { ...image, width: 0 })).toEqual({ usable: false, reason: "resolution" });
+    expect(falRequestShape({ model: "unknown", operationClass: "shot-still" }, image)).toEqual({ usable: false, reason: "stillModel" });
+    expect(falRequestShape({ model, operationClass: "shot-still" }, { kind: "video_edit" })).toEqual({ usable: false, reason: "requestKind" });
     expect(falRequestShape({ model, operationClass: "board-study" }, { ...still, operationClass: "shot-still" })).toEqual({ usable: false, reason: "operationClass" });
   });
 

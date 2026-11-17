@@ -281,7 +281,7 @@ function refuseUnroutable(request: StudioGenerationRequest | StudioMediaRequest,
     throw new StudioStillRefused(`operation class ${request.operationClass} is not a still`);
   }
   if ("kind" in request) {
-    if (request.kind !== "image" || request.operationClass === "shot-still") throw new StudioStillRefused("a study needs an image request");
+    if (request.kind !== "image") throw new StudioStillRefused("a study needs an image request");
   } else {
     if (request.operationClass !== "shot-still") throw new StudioStillRefused("a shot request must use shot-still");
     if (request.startFrame !== null) throw new StudioStillRefused("a still takes no start frame");

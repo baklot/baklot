@@ -68,7 +68,7 @@ export interface StudioMediaRuntime {
 export interface StudioMediaStep { readonly kind: "sent" | "polled" | "finished" | "held" | "nothing"; readonly nextAtMs: number | null }
 
 const SYSTEM = { kind: "system", component: "studio.media" } as const;
-const EDIT_DETAIL = "an edit runs only as a step of changing a still or a shot by a note";
+const EDIT_DETAIL = "an edit runs only as a step of changing a still or a shot by a note, or of staging a real product";
 const DURATION_DETAIL = "The input's measured duration is unavailable. Nothing was sent or reserved.";
 const nonempty = (max: number) => z.string().min(1).max(max).refine((value) => /\S/.test(value));
 const inputRef = z.object({ artifactId: artifactIdSchema, revision: z.number().int().positive().safe(), digest: digestSchema, mediaType: nonempty(200), durationSeconds: z.number().finite().positive().nullable() }).strict();
@@ -110,6 +110,19 @@ export function studioMediaResultArtifactId(scope: StudioMediaActionPayload["sco
  if (scope === null) return artifactId;
  if ((scope.kind !== "client" && scope.kind !== "series") || !stepComponent.safeParse(scope.id).success) throw new StateConflict("invalid media result scope");
  return `${scope.kind}/${scope.id}/${artifactId}`;
+}
+
+function assertTechniqueImage(job: Pick<StudioMediaJobInput, "operationClass" | "draft" | "technique" | "unit" | "attempt" | "result" | "scope">, scoped: boolean): void {
+ const allowed = job.technique === "composite-real-product" || job.technique === "place-the-mark";
+ if (job.operationClass !== "shot-still") {
+  if (job.draft.kind === "image" && allowed) throw new StateConflict("a technique image requires the shot-still class");
+  return;
+ }
+ const artifactId = `technique-image/${job.unit.id}/${job.attempt}`;
+ const expected = scoped ? studioMediaResultArtifactId(job.scope, artifactId) : artifactId;
+ if (job.draft.kind !== "image" || !allowed || job.unit.kind !== "technique" || job.result.type !== "source" || job.result.artifactId !== expected) {
+  throw new StateConflict("invalid technique image job");
+ }
 }
 
 function mediaRefs(draft: StudioMediaRequestDraft): readonly { readonly ref: StudioInputRef; readonly prefix: "image/" | "video/" | "audio/" }[] {
@@ -166,7 +179,8 @@ export async function enqueueStudioMediaJob(db: StateDatabase, address: StudioAd
  if (!checked.success) throw new StateConflict("invalid media job request");
  const value = checked.data as StudioMediaJobInput;
  const definition = OPERATION_CLASSES[value.operationClass];
- if (value.operationClass === "shot-still" || value.operationClass === "shot-video" || !definition.serviceCapabilities.includes(value.draft.kind as ServiceCapability)) throw new StateConflict("operation class does not match a media job");
+ if (value.operationClass === "shot-video" || !definition.serviceCapabilities.includes(value.draft.kind as ServiceCapability)) throw new StateConflict("operation class does not match a media job");
+ assertTechniqueImage(value, false);
  if (value.requiredCapabilities?.some((capability) => capability === "textToVideo" || capability === "textTo3d")) throw new StateConflict("a media job cannot require generation from words alone");
  if (studioDocumentValidator(value.result.type) !== undefined) throw new StateConflict("a media job cannot write a document");
  const production = await db.get<Production>(hostedProductionPath(address.accountId, address.productionId));
@@ -272,7 +286,9 @@ function prepareContext(db: StateDatabase, address: StudioAddress, lease: Lease,
 }
 
 async function prepareMedia(db: StateDatabase, address: StudioAddress, payload: StudioMediaActionPayload, actionId: string, lease: Lease, expectedRevision: number, runtime: StudioMediaRuntime): Promise<PreparedStudioAdmission<StudioMediaRequest, StudioMediaActionPayload>> {
- if ((payload.operationClass === "still-edit" || payload.operationClass === "shot-edit") && payload.technique !== "edit-by-note") throw new StudioAdmissionHeld("prohibition", EDIT_DETAIL);
+ assertTechniqueImage(payload, true);
+ if ((payload.operationClass === "still-edit" && payload.technique !== "edit-by-note" && payload.technique !== "stage-real-product") ||
+  (payload.operationClass === "shot-edit" && payload.technique !== "edit-by-note")) throw new StudioAdmissionHeld("prohibition", EDIT_DETAIL);
  const fence = await studioCommitFence(db, address);
  const result = await readStudioArtifact(db, { ...address, artifactId: payload.result.artifactId });
  if (result !== null && result.pointer.type !== payload.result.type) throw new StudioAdmissionHeld("prohibition", "The requested output already belongs to a different kind of artifact. Nothing was sent or reserved.");

@@ -10,7 +10,7 @@ import { hostedCredentialDocumentId } from "../../src/hosted/credential-identity
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { operationClassSettingsPath } from "../../src/hosted/operation-class-settings.ts";
 import { readOperationLedger } from "../../src/hosted/operation-ledger.ts";
-import { emptyActionOperationIndex, hostedActionOperationIndexPath, hostedOperationPath, operationInputDigest, operationTransportDigest, OperationRepository, type OperationAuthority, type OperationTransport, type ProviderOperation } from "../../src/hosted/operation-state.ts";
+import { emptyActionOperationIndex, hostedActionOperationIndexPath, hostedOperationId, hostedOperationPath, operationInputDigest, operationTransportDigest, OperationRepository, type OperationAuthority, type OperationTransport, type ProviderOperation } from "../../src/hosted/operation-state.ts";
 import { hostedAccountKey, hostedActionPath, type Action, type Json, type Lease, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
 import { loadProviderCatalog, type ProviderCatalog } from "../../src/hosted/provider-catalog.ts";
 import { StudioAdmissionHeld } from "../../src/hosted/studio/admission.ts";
@@ -176,6 +176,93 @@ async function reclaim(h: { db: StateDatabase; address: { accountId: string }; c
 }
 
 describe("hosted studio model calls", () => {
+ test("an absent or passing caller guard preserves the single settled send", async () => {
+  for (const guarded of [false, true]) {
+   const h = await harness({ keys: ["gemini"], models: [GEMINI] });
+   let checks = 0;
+   const callerGuard = async (tx: StateTransaction) => {
+    expect(await tx.get<Action>(hostedActionPath(h.address.accountId, h.claim.lease.actionId))).not.toBeNull();
+    checks++;
+   };
+   const result = await callStudioModel(h.db, h.address, h.claim, h.request, h.port, guarded ? { ...h.options, callerGuard } : h.options);
+   expect(result.answer).toEqual(ANSWER);
+   expect(h.gemini.generations).toHaveLength(1);
+   expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(0);
+   if (guarded) expect(checks).toBeGreaterThanOrEqual(3); else expect(checks).toBe(0);
+  }
+ });
+
+ test("a caller guard refusal before free counts or uploads makes no wire request or operation", async () => {
+  for (const freeWork of ["count", "upload"] as const) {
+   const h = await harness({ keys: ["gemini"], models: [GEMINI] });
+   const operationId = hostedOperationId(h.address.productionId, h.options.logicalStepId, 0);
+   let checks = 0;
+   const callerGuard = async (tx: StateTransaction) => {
+    expect(await tx.get<Action>(hostedActionPath(h.address.accountId, h.claim.lease.actionId))).not.toBeNull();
+    checks++;
+    throw new Error(`caller fence moved before ${freeWork}`);
+   };
+   const request = freeWork === "upload" ? video(h.request) : h.request;
+   await expect(callStudioModel(h.db, h.address, h.claim, request, h.port, { ...h.options, callerGuard })).rejects.toThrow(`caller fence moved before ${freeWork}`);
+   expect(checks).toBe(1);
+   expect(h.openai.requests).toEqual([]);
+   expect(h.gemini.requests).toEqual([]);
+   expect(await h.db.get(hostedOperationPath(h.address.accountId, operationId))).toBeNull();
+   expect(await readOperationLedger(h.db, h.address.accountId, h.address.productionId)).toEqual([]);
+   expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(0);
+  }
+ });
+
+ test("a caller fence moved after the count refuses admission without reserving or sending", async () => {
+  const h = await harness({ keys: ["gemini"], models: [GEMINI] });
+  const path = "testCallerFence/admission";
+  await h.db.transaction(async (tx) => { tx.create(path, { current: true }); });
+  const callerGuard = async (tx: StateTransaction) => {
+   if (!(await tx.get<{ current: boolean }>(path))?.current) throw new Error("caller fence moved at admission");
+  };
+  const port: StudioModelPort = {
+   ...h.port, async count(call, options) {
+    const result = await h.port.count(call, options);
+    await h.db.transaction(async (tx) => { tx.set(path, { current: false }); });
+    return result;
+   }
+  };
+  await expect(callStudioModel(h.db, h.address, h.claim, h.request, port, { ...h.options, callerGuard })).rejects.toThrow("caller fence moved at admission");
+  expect(h.gemini.requests.length).toBeGreaterThan(0);
+  expect(h.gemini.generations).toHaveLength(0);
+  expect(h.openai.requests).toEqual([]);
+  expect(await h.db.get(hostedOperationPath(h.address.accountId, hostedOperationId(h.address.productionId, h.options.logicalStepId, 0)))).toBeNull();
+  expect(await readOperationLedger(h.db, h.address.accountId, h.address.productionId)).toEqual([]);
+  expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(0);
+ });
+
+ test("a caller fence moved after reservation refuses dispatch and releases the reservation", async () => {
+  const h = await harness({ keys: ["gemini"], models: [GEMINI] });
+  const operationId = hostedOperationId(h.address.productionId, h.options.logicalStepId, 0);
+  const callerGuard = async (tx: StateTransaction) => {
+   const operation = await tx.get<ProviderOperation>(hostedOperationPath(h.address.accountId, operationId));
+   if (operation?.state === "reserved" || operation?.state === "dispatching") throw new Error("caller fence moved at dispatch");
+  };
+  await expect(callStudioModel(h.db, h.address, h.claim, h.request, h.port, { ...h.options, callerGuard })).rejects.toThrow("caller fence moved at dispatch");
+  expect(h.gemini.generations).toHaveLength(0);
+  expect(h.openai.requests).toEqual([]);
+  expect((await h.db.get<ProviderOperation>(hostedOperationPath(h.address.accountId, operationId)))?.state).toBe("not_submitted");
+  expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(0);
+  expect((await h.budget.getAccountBudget())?.spentMicros).toBe(0);
+  expect((await readOperationLedger(h.db, h.address.accountId, h.address.productionId))).toHaveLength(1);
+ });
+
+ test("recovering a previously consumed operation does not call the caller guard", async () => {
+  const h = await harness({ address: "library", keys: ["gemini"], models: [GEMINI] });
+  const orphan = await seedOrphan(h, "consumed");
+  const claim = await reclaim(h);
+  let checks = 0;
+  const callerGuard = async (_tx: StateTransaction) => { checks++; throw new Error("unexpected caller guard"); };
+  await expect(callStudioModel(h.db, h.address, claim, h.request, h.port, { ...h.options, callerGuard })).rejects.toMatchObject({ code: "submission_unknown", operationId: orphan.id });
+  expect(checks).toBe(0);
+  expect(h.gemini.generations).toHaveLength(0);
+ });
+
  test("preparing a model request makes no network request", async () => {
   const h = await harness({ keys: ["gemini"], models: [GEMINI] });
   const call = h.port.prepare(GEMINI, "model-review", { instructions: h.request.instructions, parts: [{ kind: "text", text: "data" }], schema: SCHEMA, maxOutputTokens: 256 });

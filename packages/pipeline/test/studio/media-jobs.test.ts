@@ -5,10 +5,12 @@ import { MODEL_CAPABILITIES, type CatalogEntry, type Fact } from "../../../core/
 import { OPERATION_CLASSES, type OperationClass } from "../../../core/src/operation-classes.ts";
 import { STUDIO_QUOTE_READS, STUDIO_ROUTES, studioRouteFor } from "../../../core/src/provider-endpoints.ts";
 import { paidFetch } from "../../../core/src/spend-authority.ts";
-import type { CreativeStation } from "../../../core/src/studio/common.ts";
+import type { CreativeStation, EngineGate, Principal } from "../../../core/src/studio/common.ts";
+import { createAtlasWireFake } from "../../../providers/test/wire-fakes/atlas.ts";
 import { createFalWireFake } from "../../../providers/test/wire-fakes/fal.ts";
 import { mountStudioWireFakes } from "../../../providers/test/wire-fakes/mounts.ts";
 import { createStudioFalQueueTransport } from "../../../cli/src/studio/fal-queue-transport.ts";
+import { createStudioStillTransport } from "../../../cli/src/studio/still-transport.ts";
 import { createStudioTransport } from "../../../cli/src/studio/transport.ts";
 import { BudgetRepository, reservationPath, type Reservation } from "../../src/hosted/budget-state.ts";
 import { createOwnedArtifactStore, hostedArtifactPath, hostedArtifactProductionGrantPath } from "../../src/hosted/artifact-registry-v2.ts";
@@ -20,15 +22,23 @@ import { hostedOperationPath, operationInputDigest, operationTransportDigest, ty
 import { hostedAccountKey, hostedActionPath, hostedProductionPath, ProductionRepository, type Action, type Json, type Production, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
 import type { ProviderCatalog } from "../../src/hosted/provider-catalog.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
-import { studioArtifactPointerPath, studioArtifactRevisionPath, studioDigest, type StudioInputRef, type StudioMediaRequest, type StudioMediaRequestDraft, type StudioMediaTransport, type StudioQuoteSource } from "../../src/hosted/studio/contract.ts";
+import { commitStudioTransition, loadStudioRun, readStudioHead, studioProduction } from "../../src/hosted/studio/controller-core.ts";
+import { loadStudioBindingState } from "../../src/hosted/studio/controller.ts";
+import { enqueueStudioGeneration } from "../../src/hosted/studio/generation.ts";
+import { studioGateBinding } from "../../src/hosted/studio/graph.ts";
+import { loadStudioReviewState, openStudioReviewVersion, prepareStudioDecision, recordStudioDecision } from "../../src/hosted/studio/review.ts";
+import { readStageBinding } from "../../src/hosted/studio/stage-calls.ts";
+import { loadStudioStageRegistry } from "../../src/hosted/studio/stage-registry.ts";
+import { AUDIO_UNIT, CUT_UNIT, INTENT_UNIT, shotUnit, STUDIO_UNIT_GATES, studioArtifactPointerPath, studioArtifactRevisionPath, studioDigest, type StudioInputRef, type StudioMediaRequest, type StudioMediaRequestDraft, type StudioMediaTransport, type StudioQuoteSource, type StudioRunValue } from "../../src/hosted/studio/contract.ts";
 import { studioLibraryAddress, ensureStudioLibrary } from "../../src/hosted/studio/library.ts";
 import { advanceStudioMediaJob, cancelStudioMediaJob, enqueueStudioMediaJob, readStudioMediaJob, type StudioMediaJobInput, type StudioMediaRuntime } from "../../src/hosted/studio/media-jobs.ts";
 import { publishStudioProviderInput } from "../../src/hosted/studio/provider-asset.ts";
 import { commissionStudioProduction } from "../../src/hosted/studio/production.ts";
 import { authorizeStudioQuoteRead, recordStudioQuoteEvidence, STUDIO_QUOTE_EVIDENCE_FORMAT } from "../../src/hosted/studio/quotes.ts";
 import { clearStudioOpenWork, markStudioOpenWork, readStudioOpenWork } from "../../src/hosted/studio/work-index.ts";
+import type { WorkflowBinding, WorkflowEvidence } from "../../src/hosted/workflow-graph.ts";
 import { MemoryArtifacts } from "./fixtures/produce-flow.ts";
-import { F3_ACCOUNT_ID, F3_PRODUCTION_ID, f3Policy, f3Release } from "./fixtures/produce-production.ts";
+import { F3_ACCOUNT_ID, F3_OWNER_ID, F3_PRODUCTION_ID, F3_SHOT_IDS, f3Policy, f3Release, seedF3 } from "./fixtures/produce-production.ts";
 
 const ACCOUNT = F3_ACCOUNT_ID;
 const ADDRESS = { accountId: ACCOUNT, productionId: F3_PRODUCTION_ID };
@@ -66,6 +76,7 @@ interface Harness {
 const TEST_MODELS: Partial<Record<OperationClass, Record<string, string>>> = {
  "poc-study": { fal: "fal-ai/flux/dev", atlasCloud: "atlas:black-forest-labs/flux-dev" },
  "board-study": { fal: "fal-ai/flux/dev", atlasCloud: "atlas:black-forest-labs/flux-dev" },
+ "shot-still": { fal: "fal-ai/flux/dev", atlasCloud: "atlas:black-forest-labs/flux-dev" },
  "still-edit": { fal: "fal-ai/flux-pro/kontext", atlasCloud: "alibaba/wan-2.5/image-edit" },
  "shot-edit": { kie: "happyhorse/video-edit", atlasCloud: "alibaba/happyhorse-1.0/video-edit" },
  "model-3d": { fal: "fal-ai/trellis", atlasCloud: "meshy-v7/image-to-3d" },
@@ -158,6 +169,100 @@ async function inputFor(w: Harness, operationClass: OperationClass, address = AD
  return { operationClass, unit: { kind: "test", id: "one" }, stationId, scope: stationId === null ? { kind: "client", id: "client-1" } : null, draft, technique: operationClass === "still-edit" || operationClass === "shot-edit" ? "edit-by-note" : null, pin: null, attempt: 1, result: { artifactId: `${output}/output/1`, type: output, summary: "Generated test output", inputs: [] } };
 }
 
+function techniqueImage(technique: "composite-real-product" | "place-the-mark", library = false): StudioMediaJobInput {
+ return {
+  operationClass: "shot-still",
+  unit: { kind: "technique", id: "SH02-plate" },
+  stationId: library ? null : "sources",
+  scope: library ? { kind: "client", id: "client-1" } : null,
+  draft: { kind: "image", prompt: "A room without writing", steering: [], width: 320, height: 180, aspect: "16:9" },
+  technique,
+  pin: null,
+  attempt: 7,
+  result: { artifactId: "technique-image/SH02-plate/7", type: "source", summary: "Intermediate technique image", inputs: [] },
+ };
+}
+
+function falImageRuntime(w: Harness) {
+ const key = "fal-test-key";
+ const fake = createFalWireFake({ apiKey: key });
+ const fetcher = mountStudioWireFakes({ fal: fake });
+ const still = createStudioStillTransport({ fal: { apiKey: key, fetch: fetcher } });
+ const transport = createStudioTransport({ still, video: w.runtime.transport });
+ const runtime: StudioMediaRuntime = {
+  ...w.runtime, transport, credentials: { forOperation: async () => key, forRead: async () => key },
+  downloadMedia: async (_endpoint, url) => {
+   const response = await fetcher(url);
+   return { bytes: new Uint8Array(await response.arrayBuffer()), mediaType: response.headers.get("content-type") ?? "image/png" };
+  },
+ };
+ return { runtime, fake };
+}
+
+/** Prepare the F3 run for a real shot enqueue, using the same decisions as the generation fixture. */
+async function installProduceForTechniqueTest(db: StateDatabase): Promise<void> {
+ const clock = () => NOW;
+ const at = new Date(NOW).toISOString();
+ const state = await loadStudioBindingState(db, ADDRESS, f3Release());
+ const binding = (gate: EngineGate): WorkflowBinding => {
+  const result = studioGateBinding(state, INTENT_UNIT, gate);
+  if (!result.ok) throw new Error(`missing ${gate} binding: ${result.reasons.join("; ")}`);
+  return result.binding;
+ };
+ const owner: Principal = { kind: "person", accountId: F3_OWNER_ID };
+ const approver: Principal = { kind: "person", accountId: "f3-approver-1" };
+ const screener: Principal = { kind: "person", accountId: "f3-screener" };
+ const production = await studioProduction(db, ADDRESS);
+ const verifier = {
+  async verify({ challenge, response }: { readonly challenge: Json; readonly response: Json }) {
+   const request = typeof challenge === "object" && challenge !== null && !Array.isArray(challenge) ? challenge : {};
+   const reply = typeof response === "object" && response !== null && !Array.isArray(response) ? response : {};
+   if (reply["challengeId"] !== request["id"] || reply["credentialId"] !== "test-credential") throw new Error("wrong challenge");
+   return { credentialId: "test-credential" };
+  }
+ };
+ const decide = async (actor: Principal) => {
+  const version = ((await loadStudioReviewState(db, ADDRESS)).head?.nextVersion ?? 1) - 1;
+  const prepared = await prepareStudioDecision(db, ADDRESS, { actor, version, decision: { value: "approve" } }, { clock });
+  await recordStudioDecision(db, ADDRESS, { challengeId: prepared.challengeId, actor, response: { challengeId: prepared.challengeId, credentialId: "test-credential" } }, { verifier, clock });
+ };
+ await openStudioReviewVersion(db, ADDRESS, { stage: "board", subject: { kind: "production" }, binding: binding("greenlight"), eligibleReviewersByRole: { owner: [owner], approver: [approver] }, viewingDigests: [], workingDocumentsShown: [], openedAtProductionRevision: production.revision }, { clock });
+ await decide(approver);
+ await openStudioReviewVersion(db, ADDRESS, { stage: "screening", subject: { kind: "production" }, binding: binding("screening"), eligibleReviewersByRole: { screener: [screener] }, viewingDigests: [], workingDocumentsShown: [], openedAtProductionRevision: production.revision }, { clock });
+ await decide(screener);
+ const evidence = (gate: EngineGate, authority: "instrument" | "agent"): WorkflowEvidence => ({
+  station: "intent", unitId: INTENT_UNIT.id, gate, binding: binding(gate), evidenceId: `technique-fixture-${gate}-${authority}`, instrumentAvailable: true, result: "pass", authority, recordedAt: at,
+ });
+ const gates: readonly EngineGate[] = ["plan", "board", "greenlight", "animatic", "screening"];
+ const records = [evidence("plan", "instrument"), evidence("plan", "agent"), ...gates.filter((gate) => gate !== "plan").map((gate) => evidence(gate, "instrument"))];
+ const outputs = ["production-plan", "board", "animatic"].map((id) => {
+  const digest = state.artifacts.get(id)?.digest;
+  if (digest === undefined) throw new Error(`missing fixture ${id}`);
+  return digest;
+ });
+ const beat = (kind: "make" | "challenge" | "resolve") => ({ kind, worker: "technique-fixture", note: "installed by the test", at });
+ const intent = { id: INTENT_UNIT.id, outputs, requiredGates: [...gates], beats: [beat("make"), beat("challenge"), beat("resolve")], gates: Object.fromEntries(gates.map((gate) => [gate, { status: "pass" as const, detail: "installed by the test" }])) };
+ const units = [
+  ...F3_SHOT_IDS.map((id) => ({ id: shotUnit(id).id, outputs: [], requiredGates: [...STUDIO_UNIT_GATES.shot], beats: [], gates: {} })),
+  { id: AUDIO_UNIT.id, outputs: [], requiredGates: [...STUDIO_UNIT_GATES.audio], beats: [], gates: {} },
+  { id: CUT_UNIT.id, outputs: [], requiredGates: [...STUDIO_UNIT_GATES.cut], beats: [], gates: {} },
+ ];
+ const head = await readStudioHead(db, ADDRESS);
+ if (head === null) throw new Error("the fixture has no head");
+ const run: StudioRunValue = await loadStudioRun(db, ADDRESS, head);
+ const next: StudioRunValue = {
+  ...run, evidence: [...run.evidence, ...records], run: {
+   ...run.run, activeStationIndex: 1, status: "active", updatedAt: at, stations: [
+    { slug: "intent", status: "locked", units: [intent], lockedAt: at },
+    { slug: "produce", status: "active", units, lockedAt: null },
+    { slug: "deliver", status: "pending", units: [], lockedAt: null },
+   ]
+  }
+ };
+ const current = await studioProduction(db, ADDRESS);
+ await commitStudioTransition(db, ADDRESS, { expectedRevision: current.revision, expectedHead: { sequence: head.sequence, tailDigest: head.tailDigest }, eventId: `technique-fixture:${head.sequence}`, kind: "studio.lock", payload: { test: "install" }, run: next }, { maxClockSkewMs: 0, clock });
+}
+
 async function publisherWorld() {
  const w = await world("still-edit", ["fal"]);
  const job = await inputFor(w, "still-edit");
@@ -184,6 +289,212 @@ async function replacePublisherInput(w: Harness, input: StudioInputRef): Promise
 const classes: readonly OperationClass[] = ["poc-study", "board-study", "still-edit", "shot-edit", "model-3d", "scratch-narration", "final-voice", "sound-effect", "lip-sync", "temp-score", "score"];
 
 describe("studio media jobs", () => {
+ test("stage-real-product runs a still edit through the fal wire fake", async () => {
+  const w = await world("still-edit", ["fal"]);
+  const key = "fal-test-key";
+  const fake = createFalWireFake({ apiKey: key });
+  const fetcher = mountStudioWireFakes({ fal: fake });
+  const transport = createStudioTransport({ still: w.runtime.transport, video: w.runtime.transport, falQueue: createStudioFalQueueTransport({ fetch: fetcher }) });
+  const runtime: StudioMediaRuntime = {
+   ...w.runtime, transport, credentials: { forOperation: async () => key, forRead: async () => key },
+   providerInput: { sign: async () => ({ url: "https://storage.googleapis.com/signed", expiresAtMs: NOW + 100_000 }), minValidityMs: 10, maxValidityMs: 100_000, allowedHosts: ["storage.googleapis.com"] },
+  };
+  const input = { ...await inputFor(w, "still-edit"), technique: "stage-real-product" };
+  const queued = await enqueueStudioMediaJob(w.db, ADDRESS, input);
+  expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, runtime)).kind).toBe("sent");
+  expect(fake.jobs).toHaveLength(1);
+  expect(fake.requests.filter((request) => request.method === "POST")).toHaveLength(1);
+  expect((await readOperationLedger(w.db, ACCOUNT, ADDRESS.productionId))[0]).toMatchObject({ operationClass: "still-edit" });
+ });
+
+ test("only the ruled techniques may use still and shot edit classes", async () => {
+  for (const [operationClass, provider, technique] of [
+   ["still-edit", "fal", null],
+   ["still-edit", "fal", "composite-real-product"],
+   ["shot-edit", "kie", null],
+   ["shot-edit", "kie", "stage-real-product"],
+   ["shot-edit", "kie", "place-the-mark"],
+  ] as const) {
+   const w = await world(operationClass, [provider]);
+   const input = { ...await inputFor(w, operationClass), technique };
+   const queued = await enqueueStudioMediaJob(w.db, ADDRESS, input);
+   expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, w.runtime)).kind).toBe("held");
+   expect((await readStudioMediaJob(w.db, ADDRESS, queued.actionId)).outcome).toEqual({
+    outcome: "held", reason: "prohibition", detail: "an edit runs only as a step of changing a still or a shot by a note, or of staging a real product",
+   });
+   expect(await readOperationLedger(w.db, ACCOUNT, ADDRESS.productionId)).toEqual([]);
+   expect(w.sent).toEqual([]);
+   expect((await w.budget.getAccountBudget())?.reservedMicros).toBe(0);
+  }
+ });
+
+ test("staging still rejects a base whose digest no longer names the current image", async () => {
+  const w = await world("still-edit", ["fal"]);
+  const input = await inputFor(w, "still-edit");
+  if (input.draft.kind !== "image_edit") throw new Error("expected an image edit");
+  const draft = { ...input.draft, base: { ...input.draft.base, digest: `sha256:${"0".repeat(64)}` } };
+  await expect(enqueueStudioMediaJob(w.db, ADDRESS, { ...input, draft, technique: "stage-real-product" })).rejects.toMatchObject({ reason: "prohibition" });
+  expect(w.sent).toEqual([]);
+  expect(await readOperationLedger(w.db, ACCOUNT, ADDRESS.productionId)).toEqual([]);
+  expect((await w.budget.getAccountBudget())?.reservedMicros).toBe(0);
+ });
+
+ test("staging accepts an owned library source, but a production source is not an editable shot still", async () => {
+  for (const library of [false, true]) {
+   const address = library ? LIBRARY : ADDRESS;
+   const w = await world("still-edit", ["fal"], { library });
+   const input = await inputFor(w, "still-edit", address);
+   if (input.draft.kind !== "image_edit") throw new Error("expected an image edit");
+   const artifactId = library ? "client/client-1/source/base" : "source/base";
+   const owned = createOwnedArtifactStore({ accountId: ACCOUNT, source: { productionId: address.productionId, unitId: "source-base", operation: "fixture" }, state: w.db, store: w.store });
+   const stored = await owned.put("library source image", "image/png");
+   await writeStudioArtifact(w.db, { ...address, artifactId, type: "source", baseRevision: null, content: null, digest: stored.digest, author: { kind: "system", component: "test" }, origin: "transform", summary: "Source image", inputs: [], inputDigest: studioDigest({ source: true }) }, { clock: () => NOW });
+   const base: StudioInputRef = { artifactId, revision: 1, digest: stored.digest, mediaType: "image/png", durationSeconds: null };
+   const job: StudioMediaJobInput = { ...input, draft: { ...input.draft, base }, technique: "stage-real-product" };
+   if (library) {
+    const queued = await enqueueStudioMediaJob(w.db, address, job);
+    expect((await advanceStudioMediaJob(w.db, address, queued.actionId, w.runtime)).kind).toBe("finished");
+    expect(w.sent).toHaveLength(1);
+   } else {
+    await expect(enqueueStudioMediaJob(w.db, address, job)).rejects.toMatchObject({ reason: "prohibition" });
+    expect(w.sent).toEqual([]);
+    expect(await readOperationLedger(w.db, ACCOUNT, address.productionId)).toEqual([]);
+    expect((await w.budget.getAccountBudget())?.reservedMicros).toBe(0);
+   }
+  }
+ });
+
+ test("both technique images use the existing still wire once at production and shared-library addresses", async () => {
+  for (const technique of ["composite-real-product", "place-the-mark"] as const) {
+   for (const scope of ["production", "client", "series"] as const) {
+    const library = scope !== "production";
+    const address = library ? LIBRARY : ADDRESS;
+    const w = await world("shot-still", ["fal"], { library });
+    const { runtime, fake } = falImageRuntime(w);
+    const input = techniqueImage(technique, library);
+    const request: StudioMediaJobInput = scope === "series" ? { ...input, scope: { kind: "series", id: "series-1" } } : input;
+    const expected = library ? `${scope}/${scope === "client" ? "client-1" : "series-1"}/${request.result.artifactId}` : request.result.artifactId;
+    const queued = await enqueueStudioMediaJob(w.db, address, request);
+    expect(queued.payload.result.artifactId).toBe(expected);
+    expect((await advanceStudioMediaJob(w.db, address, queued.actionId, runtime)).kind).toBe("finished");
+    expect((await readStudioMediaJob(w.db, address, queued.actionId)).outcome).toMatchObject({ outcome: "result", artifactId: expected });
+    expect((await readStudioArtifact(w.db, { ...address, artifactId: expected }))?.pointer.type).toBe("source");
+    expect(fake.requests.filter((item) => item.method === "POST")).toHaveLength(1);
+    expect((await readOperationLedger(w.db, ACCOUNT, address.productionId))).toHaveLength(1);
+    expect((await w.budget.getAccountBudget())?.reservedMicros).toBe(100);
+   }
+  }
+ });
+
+ test("both technique images also submit through the Atlas still wire at both address kinds", async () => {
+  for (const technique of ["composite-real-product", "place-the-mark"] as const) {
+   for (const library of [false, true]) {
+    const address = library ? LIBRARY : ADDRESS;
+    const w = await world("shot-still", ["atlasCloud"], { library });
+    const key = "atlas-test-key";
+    const fake = createAtlasWireFake();
+    const fetcher = mountStudioWireFakes({ atlasCloud: fake });
+    const still = createStudioStillTransport({ atlas: { apiKey: key, fetch: fetcher } });
+    const runtime: StudioMediaRuntime = { ...w.runtime, transport: createStudioTransport({ still, video: w.runtime.transport }), credentials: { forOperation: async () => key, forRead: async () => key } };
+    const queued = await enqueueStudioMediaJob(w.db, address, techniqueImage(technique, library));
+    expect((await advanceStudioMediaJob(w.db, address, queued.actionId, runtime)).kind).toBe("sent");
+    expect(fake.requests.filter((item) => item.method === "POST")).toHaveLength(1);
+    expect(fake.jobs).toHaveLength(1);
+    expect(fake.jobs[0]?.kind).toBe("image");
+    expect((await readOperationLedger(w.db, ACCOUNT, address.productionId))).toHaveLength(1);
+    expect((await w.budget.getAccountBudget())?.reservedMicros).toBe(100);
+   }
+  }
+ });
+
+ test("invalid technique-image classes, techniques, units, outputs and addresses reserve and send nothing", async () => {
+  for (const library of [false, true]) {
+   const address = library ? LIBRARY : ADDRESS;
+   const w = await world("shot-still", ["fal"], { library });
+   const base = techniqueImage("composite-real-product", library);
+   const invalid: StudioMediaJobInput[] = [
+    { ...base, technique: null },
+    { ...base, technique: "edit-by-note" },
+    { ...base, technique: "other-technique" },
+    { ...base, operationClass: "poc-study" },
+    { ...base, operationClass: "board-study" },
+    { ...base, operationClass: "shot-video" },
+    { ...base, operationClass: "model-3d" },
+    { ...base, unit: { kind: "shot", id: base.unit.id } },
+    { ...base, unit: { kind: "technique", id: "SH02/plate" } },
+    { ...base, result: { ...base.result, type: "shot-still" } },
+    { ...base, result: { ...base.result, type: "take" } },
+    { ...base, result: { ...base.result, artifactId: "source/SH02" } },
+    { ...base, result: { ...base.result, artifactId: "shot-still/SH02/7" } },
+    { ...base, result: { ...base.result, artifactId: "take/SH02/7" } },
+    { ...base, result: { ...base.result, artifactId: "technique-image/SH02-plate/8" } },
+    { ...base, result: { ...base.result, artifactId: "technique-image/SH02-plate/7/extra" } },
+    { ...base, attempt: 8 },
+    { ...base, requiredCapabilities: ["textToVideo"] },
+    { ...base, requiredCapabilities: ["textTo3d"] },
+    { ...base, draft: { kind: "music", brief: "A score", title: "Scene", durationSeconds: 10, instrumental: true } },
+    library ? { ...base, stationId: "sources" } : { ...base, stationId: null },
+    library ? { ...base, scope: null } : { ...base, scope: { kind: "client", id: "client-1" } },
+    library ? { ...base, scope: { kind: "client", id: "client/other" } } : { ...base, stationId: "takes" },
+   ];
+   for (const input of invalid) await expect(enqueueStudioMediaJob(w.db, address, input)).rejects.toThrow();
+   expect(await w.db.listActions(hostedAccountKey(ACCOUNT), address.productionId)).toEqual([]);
+   expect(await readOperationLedger(w.db, ACCOUNT, address.productionId)).toEqual([]);
+   expect((await w.budget.getAccountBudget())?.reservedMicros).toBe(0);
+   expect(w.sent).toEqual([]);
+  }
+ });
+
+ test("admission rechecks the exact intermediate identity even if a queued payload changes", async () => {
+  for (const library of [false, true]) {
+   const address = library ? LIBRARY : ADDRESS;
+   const w = await world("shot-still", ["fal"], { library });
+   const queued = await enqueueStudioMediaJob(w.db, address, techniqueImage("place-the-mark", library));
+   const path = hostedActionPath(ACCOUNT, queued.actionId);
+   await w.db.transaction(async (tx) => {
+    const action = await tx.get<Action>(path);
+    if (action === null) throw new Error("queued action missing");
+    tx.set(path, { ...action, payload: { ...queued.payload, result: { ...queued.payload.result, artifactId: "shot-still/SH02/7" } } as unknown as Json });
+   });
+   await expect(advanceStudioMediaJob(w.db, address, queued.actionId, w.runtime)).rejects.toThrow("invalid technique image job");
+   expect(await readOperationLedger(w.db, ACCOUNT, address.productionId)).toEqual([]);
+   expect((await w.budget.getAccountBudget())?.reservedMicros).toBe(0);
+   expect(w.sent).toEqual([]);
+  }
+ });
+
+ test("a technique image leaves Sources bindings and the production's shot attempts unchanged", async () => {
+  const db = new MemoryStateDatabase();
+  const seeded = await seedF3(db, { clock: () => NOW });
+  const w = await world("shot-still", ["fal"]);
+  const owned = createOwnedArtifactStore({ accountId: ACCOUNT, source: { productionId: ADDRESS.productionId, unitId: "source-control", operation: "fixture" }, state: db, store: w.store });
+  const control = await owned.put("a real source", "image/png");
+  await writeStudioArtifact(db, { ...ADDRESS, artifactId: "source/control", type: "source", baseRevision: null, content: null, digest: control.digest, author: { kind: "system", component: "test" }, origin: "transform", summary: "A source", inputs: [], inputDigest: studioDigest({ source: true }) }, { clock: () => NOW });
+  await installProduceForTechniqueTest(db);
+  const { runtime, fake } = falImageRuntime(w);
+  const sources = loadStudioStageRegistry().byId.sources;
+  const before = await readStageBinding(db, ADDRESS, sources, seeded.release);
+  expect(before.binding.artifacts.some((item) => item.artifactId === "source/control")).toBe(true);
+  const head = await readStudioHead(db, ADDRESS);
+  if (head === null) throw new Error("the seeded production has no run");
+  const attempts = (await loadStudioRun(db, ADDRESS, head)).attempts ?? [];
+  const request = techniqueImage("composite-real-product");
+  const queued = await enqueueStudioMediaJob(db, ADDRESS, request, { clock: () => NOW });
+  expect((await advanceStudioMediaJob(db, ADDRESS, queued.actionId, { ...runtime, release: seeded.release })).kind).toBe("finished");
+  const after = await readStageBinding(db, ADDRESS, sources, seeded.release);
+  expect(after.binding.artifacts).toEqual(before.binding.artifacts);
+  expect(after.binding.artifacts.some((item) => item.artifactId === request.result.artifactId)).toBe(false);
+  const afterHead = await readStudioHead(db, ADDRESS);
+  if (afterHead === null) throw new Error("the production lost its run");
+  expect((await loadStudioRun(db, ADDRESS, afterHead)).attempts ?? []).toEqual(attempts);
+  expect(await readStudioArtifact(db, { ...ADDRESS, artifactId: "shot-still/SH02/7" })).toBeNull();
+  expect(await readStudioArtifact(db, { ...ADDRESS, artifactId: "take/SH02/7" })).toBeNull();
+  const next = await enqueueStudioGeneration(db, ADDRESS, { shotId: "SH02", artifact: "shot-still" }, { release: seeded.release, clock: () => NOW });
+  expect(next.payload.attempt).toBe(1);
+  expect(next.payload.logicalStepId).toBe("shot/SH02/still/1");
+  expect(fake.requests.filter((item) => item.method === "POST")).toHaveLength(1);
+ });
+
  test("every media class reaches a stored result with its class and stage in the lasting ledger", async () => {
   for (const operationClass of classes.filter((item) => item !== "model-3d")) {
    const route = STUDIO_ROUTES.find((item) => item.operationClass === operationClass);
@@ -413,7 +724,7 @@ describe("studio media jobs", () => {
   const input = { ...await inputFor(w, "still-edit"), technique: null };
   const queued = await enqueueStudioMediaJob(w.db, ADDRESS, input);
   await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, w.runtime);
-  expect((await readStudioMediaJob(w.db, ADDRESS, queued.actionId)).outcome).toEqual({ outcome: "held", reason: "prohibition", detail: "an edit runs only as a step of changing a still or a shot by a note" });
+  expect((await readStudioMediaJob(w.db, ADDRESS, queued.actionId)).outcome).toEqual({ outcome: "held", reason: "prohibition", detail: "an edit runs only as a step of changing a still or a shot by a note, or of staging a real product" });
   expect(await readOperationLedger(w.db, ACCOUNT, ADDRESS.productionId)).toEqual([]);
  });
 
