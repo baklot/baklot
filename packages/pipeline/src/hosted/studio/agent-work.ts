@@ -2,23 +2,23 @@ import { createHash, randomBytes } from "node:crypto";
 import { studioAgentItemPatterns, studioAgentTaskSchema, type StudioAgentTask } from "../../../../core/src/studio/agent-task.ts";
 import type { StudioStageDefinition } from "../../../../core/src/studio/stage.ts";
 import {
-  STUDIO_AGENT_WORK_FORMAT, studioAgentCandidateIdSchema, studioAgentCandidateSchema, studioAgentWorkIdSchema, studioAgentWorkIndexSchema, studioAgentWorkOpenSchema,
-  studioAgentWorkRecordSchema, type StudioAgentWorkIndex, type StudioAgentWorkRecord,
+  STUDIO_AGENT_WORK_FORMAT, studioAgentWorkIdSchema, studioAgentWorkIndexSchema, studioAgentWorkOpenSchema,
+  studioAgentWorkRecordSchema, type StudioAgentWorkIndex, type StudioAgentWorkRecord
 } from "../../../../core/src/studio/agent-work.ts";
 import { engineGateSchema, type CreativeStation, type StatusReasonCode } from "../../../../core/src/studio/common.ts";
 import type { StageCall } from "../../../../core/src/studio/stage-call.ts";
-import { validateStudioPointer, validateStudioRevision, type StudioPointer, type StudioRevision } from "../../../../core/src/studio/revision.ts";
+import { validateStudioPointer, type StudioPointer } from "../../../../core/src/studio/revision.ts";
 import { hostedActionPath, hostedProductionPath, StateConflict, type Action, type Production, type StateTransaction } from "../production-state.ts";
 import { assertStateMutationBudget, canonicalStateJson, STATE_MUTATION_MAX_DOCUMENTS, StateValueIntegrityError } from "../state-values.ts";
 import type { StudioAct } from "./after-act.ts";
 import type { StudioAgentTaskLookup } from "./agent-availability.ts";
-import { studioAgentGateNodes, studioAgentMediaOwner, studioAgentStageScope } from "./agent-context.ts";
+import { effectiveSources, studioAgentGateNodes, studioAgentMediaOwner, studioAgentStageScope } from "./agent-context.ts";
 import { agentCandidateHeadPath, agentCandidatePath, agentWorkIndexPath, agentWorkOpenFits, agentWorkOpenPath, agentWorkPath, closeProductionAgentWork, pruneTerminalAgentWork, readAgentWork, readAgentWorkIndex, readAgentWorkOpen, readStageAgentState, type StudioStageAgentState } from "./agent-records.ts";
 import { readAgentExecutor } from "./agent-executor.ts";
 export { closeProductionAgentWork } from "./agent-records.ts";
 import { readStudioArtifact } from "./artifact-store.ts";
-import { studioArtifactPointerPath, studioArtifactRevisionPath, studioDigest, studioSubjectKey, type StudioGateActionPayload, type StudioPerson, type StudioRuntime, type StudioUnitRef } from "./contract.ts";
-import { assertActive, type StudioAddress, type StudioReader } from "./controller-core.ts";
+import { studioArtifactPointerPath, studioDigest, studioSubjectKey, type StudioGateActionPayload, type StudioPerson, type StudioRuntime, type StudioUnitRef } from "./contract.ts";
+import { assertActive, outstandingStudioActions, type StudioAddress, type StudioReader } from "./controller-core.ts";
 import { studioInstrumentCost } from "./control-standing.ts";
 import { parseStudioSelector, resolveStudioSelector, studioArtifactCurrency, studioDecisionBinding, studioEvidenceNodes, studioGateBinding } from "./graph.ts";
 import { STUDIO_INSTRUMENTS } from "./instruments/index.ts";
@@ -35,6 +35,7 @@ import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { studioCommissionPath, parseStudioCommissionRecord, readStudioCommission } from "./commission-store.ts";
 import type { StudioProductionView } from "./controller.ts";
 import { STUDIO_DEPENDENCY_GRAPH } from "./dependency-graph.ts";
+import { agentRowMakers, agentRowsMakers, type StudioAgentMakers, type StudioMakerRow } from "./agent-makers.ts";
 
 export const AGENT_RUNNER_LEASE_MS = 900_000;
 export const AGENT_STUDIO_LEASE_MS = 300_000;
@@ -196,6 +197,7 @@ export interface StudioAgentInputFence {
   readonly notesHeadDigest: string;
   readonly notesStage: CreativeStation;
   readonly candidate: { readonly stageId: CreativeStation; readonly id: string; readonly headDigest: string; readonly recordDigest: string } | null;
+  readonly provenance: readonly { readonly path: string; readonly digest: string }[];
 }
 export async function prepareAgentWorkFence(rt: StudioRuntime, address: StudioAddress, id: string): Promise<StudioAgentInputFence> {
   const work = await readAgentWork(rt.db, address, id);
@@ -215,12 +217,23 @@ export async function prepareAgentWorkFence(rt: StudioRuntime, address: StudioAd
     if (head?.candidateId !== candidateId || record?.candidateId !== candidateId || (work.kind === "read" && record.state !== "current")) throw new StateConflict("binding_moved");
     candidate = { stageId: work.stageId, id: candidateId, headDigest: studioDigest(head), recordDigest: studioDigest(record) };
   }
-  return { productionId: address.productionId, workId: id, source: env.source.source, heads: [...env.heads].map(([stageId, head]) => ({ stageId, digest: studioDigest(head) })), commissionDigest: commission?.digest ?? null, notesHeadDigest: studioDigest(notesHead), notesStage, candidate };
+  const provenance = new Map<string, string>();
+  if (work.kind === "read" && work.subject?.kind === "gate") {
+    const view = await env.source.productionView();
+    const gate = currentAgentGate(await rt.db.get<Action>(hostedActionPath(address.accountId, work.subject.actionId)), work.subject.actionId, address, view);
+    const stage = env.stages.get(work.stageId);
+    if (gate === null || stage === undefined) throw new StateConflict("binding_moved");
+    const rows = await gateSourceRows(rt, address, env, view, gate, stage);
+    const makers = await agentRowsMakers(rt.db, address.accountId, rows);
+    if (makers.unknown !== null || makers.roles.has(work.role)) throw new StateConflict("binding_moved");
+    mergeProvenance(provenance, makers.fences);
+  }
+  return { productionId: address.productionId, workId: id, source: env.source.source, heads: [...env.heads].map(([stageId, head]) => ({ stageId, digest: studioDigest(head) })), commissionDigest: commission?.digest ?? null, notesHeadDigest: studioDigest(notesHead), notesStage, candidate, provenance: [...provenance].map(([path, digest]) => ({ path, digest })) };
 }
 /** A send's reservation and dispatch authorization must call this before their writes. */
 export async function assertAgentWorkFenceInTransaction(tx: StateTransaction, rt: StudioRuntime, address: StudioAddress, fence: StudioAgentInputFence, lease: AgentWorkLease, runner?: AgentRunnerLease): Promise<void> {
   if (fence.productionId !== address.productionId) throw new StateConflict("binding_moved");
-  const [work, index, source, heads, notes, commission, candidateHead, candidateRecord] = await Promise.all([
+  const [work, index, source, heads, notes, commission, candidateHead, candidateRecord, provenance] = await Promise.all([
     readAgentWork(tx, address, fence.workId), readAgentWorkIndex(tx, address),
     readStageSourceFence(tx, address, fence.source.series?.id ?? null),
     Promise.all(fence.heads.map((item) => readStageCallsHead(tx, address, item.stageId))),
@@ -228,6 +241,7 @@ export async function assertAgentWorkFenceInTransaction(tx: StateTransaction, rt
     tx.get(`${hostedProductionPath(address.accountId, address.productionId)}/commission/current`),
     fence.candidate === null ? null : tx.get(agentCandidateHeadPath(address, fence.candidate.stageId)),
     fence.candidate === null ? null : tx.get(agentCandidatePath(address, fence.candidate.id)),
+    Promise.all(fence.provenance.map((item) => tx.get(item.path))),
     activeProduction(tx, address),
   ]);
   if (work === null) throw new StateConflict("work not found");
@@ -235,6 +249,7 @@ export async function assertAgentWorkFenceInTransaction(tx: StateTransaction, rt
   assertLease(work, lease, now, rt.maxClockSkewMs);
   if (work.executor === "studio") assertRunner(index, runner, now, rt.maxClockSkewMs);
   if (studioDigest(source) !== studioDigest(fence.source) || heads.some((head, i) => studioDigest(head) !== fence.heads[i]!.digest) || studioDigest(notes) !== fence.notesHeadDigest || (commission === null ? null : studioDigest(commission)) !== fence.commissionDigest || (fence.candidate !== null && (studioDigest(candidateHead) !== fence.candidate.headDigest || studioDigest(candidateRecord) !== fence.candidate.recordDigest))) throw new StateConflict("binding_moved");
+  if (provenance.some((value, index) => studioDigest(value) !== fence.provenance[index]!.digest)) throw new StateConflict("binding_moved");
 }
 function checkedTask(taskFor: StudioAgentTaskLookup, id: CreativeStation): StudioAgentTask | null {
   const value = taskFor(id);
@@ -254,30 +269,62 @@ export function workTaskEnabled(taskFor: StudioAgentTaskLookup, work: StudioAgen
   if (work.kind === "make") return task?.make?.enabled === true && task.make.role === work.role && !(task.make.returns === "read" && task.make.gate);
   return task?.revise?.enabled === true && task.revise.role === work.role && (task.revise.at ?? stageId) === work.stageId;
 }
-async function revisionMaker(reader: StudioReader, address: StudioAddress, revision: StudioRevision): Promise<{ readonly role: StudioAgentWorkRecord["role"]; readonly id: string; readonly digest: string } | null> {
-  if (revision.origin !== "agent_proposal") return null;
-  const id = studioAgentCandidateIdSchema.safeParse(revision.proposalId);
-  if (!id.success) throw new StateValueIntegrityError("agent revision has no candidate identity");
-  const candidate = await reader.get<unknown>(agentCandidatePath(address, id.data));
-  const parsed = studioAgentCandidateSchema.safeParse(candidate);
-  if (!parsed.success || parsed.data.productionId !== address.productionId || parsed.data.candidateId !== id.data
-    || parsed.data.state !== "accepted" || !parsed.data.documents.some((document) => document.artifactId === revision.artifactId)) throw new StateValueIntegrityError("agent revision has no matching accepted candidate");
-  return { role: parsed.data.role, id: id.data, digest: studioDigest(candidate) };
+function mergeProvenance(target: Map<string, string>, source: ReadonlyMap<string, string>): void {
+  for (const [path, digest] of source) {
+    const previous = target.get(path);
+    if (previous !== undefined && previous !== digest) throw new StateConflict("view_changed");
+    target.set(path, digest);
+  }
 }
-async function currentRevisionMaker(reader: StudioReader, address: StudioAddress, work: StudioAgentWorkRecord): Promise<{ readonly current: boolean; readonly role: StudioAgentWorkRecord["role"] | null }> {
-  if (work.subject?.kind !== "revision") return { current: false, role: null };
+
+async function currentRevisionMakers(reader: StudioReader, address: StudioAddress, work: StudioAgentWorkRecord): Promise<
+  { readonly current: false; readonly makers: null } | { readonly current: true; readonly makers: StudioAgentMakers }
+> {
+  if (work.subject?.kind !== "revision") return { current: false, makers: null };
   const subject = work.subject;
-  const [pointer, raw] = await Promise.all([
-    reader.get<StudioPointer>(studioArtifactPointerPath(address.accountId, address.productionId, subject.artifactId)),
-    reader.get<unknown>(studioArtifactRevisionPath(address.accountId, address.productionId, subject.artifactId, subject.revision)),
-  ]);
-  if (pointer === null) return { current: false, role: null };
+  const pointer = await reader.get<StudioPointer>(studioArtifactPointerPath(address.accountId, address.productionId, subject.artifactId));
+  if (pointer === null) return { current: false, makers: null };
   if (!validateStudioPointer(pointer).valid || pointer.artifactId !== subject.artifactId) throw new StateValueIntegrityError("invalid read pointer");
-  if (pointer.revision !== subject.revision || pointer.digest !== subject.digest) return { current: false, role: null };
-  const revision = validateStudioRevision(raw);
-  if (!revision.valid || revision.value.artifactId !== subject.artifactId || revision.value.revision !== subject.revision || revision.value.digest !== subject.digest) throw new StateValueIntegrityError("invalid read revision");
-  return { current: true, role: (await revisionMaker(reader, address, revision.value))?.role ?? null };
+  if (pointer.revision !== subject.revision || pointer.digest !== subject.digest) return { current: false, makers: null };
+  const makers = await agentRowMakers(reader, address.accountId, { layer: { kind: "production", productionId: address.productionId }, artifactId: subject.artifactId, revision: subject.revision, digest: subject.digest });
+  return { current: true, makers };
 }
+
+async function gateSourceRows(
+  rt: StudioRuntime, address: StudioAddress, env: PreparedEnvironment, view: StudioProductionView,
+  gate: LiveAgentGate, stage: StudioStageDefinition,
+): Promise<readonly StudioMakerRow[]> {
+  const nodes = studioAgentGateNodes(view.state, env.scope.medium, stage, gate.payload.gate, gate.unit.kind);
+  if (nodes.length === 0) throw new StateValueIntegrityError("gate action has no registered read for this stage");
+  const rows: StudioMakerRow[] = [];
+  for (const node of nodes) for (const input of node.inputs) {
+    if (input.edge !== "binds") continue;
+    const selector = parseStudioSelector(input.selector);
+    if (!selector.series && !Object.hasOwn(STUDIO_DEPENDENCY_GRAPH.artifactTypes, selector.type)) continue;
+    const resolved = resolveStudioSelector(view.state, input.selector, selector.series ? {} : gate.unit.params);
+    if ("unavailable" in resolved) throw new StateValueIntegrityError(`gate maker input is unavailable: ${resolved.unavailable}`);
+    if (selector.series) {
+      const series = view.state.series;
+      const seriesId = view.state.layers === undefined ? env.source.source.series?.id ?? null : view.state.layers.placement.seriesId;
+      if (!series || series.seriesId !== seriesId) throw new StateValueIntegrityError("gate maker series is outside the production binding");
+      for (const entry of resolved.entries) {
+        const artifact = series.artifacts.get(entry.id);
+        if (!artifact || artifact.digest !== entry.digest) throw new StateValueIntegrityError("gate maker series source is unavailable");
+        rows.push({ layer: { kind: "series", seriesId: series.seriesId }, artifactId: artifact.artifactId, revision: artifact.revision, digest: artifact.digest });
+      }
+      continue;
+    }
+    for (const entry of resolved.entries) {
+      const artifact = env.source.snapshots.find((item) => item.artifactId === entry.id && item.digest === entry.digest);
+      if (!artifact) throw new StateValueIntegrityError("gate maker artifact has no bound source");
+      const sources = await effectiveSources(rt, address, env.source, artifact);
+      if (sources.length > 0) rows.push(...sources);
+      else rows.push({ layer: { kind: "production", productionId: address.productionId }, artifactId: artifact.artifactId, revision: artifact.revision, digest: artifact.digest });
+    }
+  }
+  return rows;
+}
+
 function matches(id: string, pattern: string): boolean {
   const actual = id.split("/"); const wanted = pattern.split("/");
   return actual.length === wanted.length && wanted.every((part, index) => part === "*" || part === actual[index]);
@@ -314,7 +361,7 @@ interface AgentReadSubject {
   readonly subject: Extract<NonNullable<StudioAgentWorkRecord["subject"]>, { readonly kind: "candidate" | "revision" }>;
   readonly startedBy: StudioAgentWorkRecord["startedBy"];
   readonly bases: StudioAgentWorkRecord["bases"];
-  readonly makerRole: StudioAgentWorkRecord["role"] | null;
+  readonly makers: StudioAgentMakers;
 }
 
 /** One subject resolver serves both media-ready admission and ordinary read proposals. */
@@ -326,13 +373,13 @@ async function collectAgentReadSubjects(
   selection: StudioAgentTask["reads"][number]["subjects"],
   state: StudioStageAgentState,
   commission: Awaited<ReturnType<typeof commissionOf>>,
-  watchedMakers: Map<string, string>,
+  watchedProvenance: Map<string, string>,
 ): Promise<readonly AgentReadSubject[]> {
   if (state.candidate?.state === "current") {
     const source = await readAgentWork(rt.db, address, state.candidate.workId);
     if (!source || source.state !== "done" || source.kind === "read" || source.startedBy.person.kind !== "person"
       || source.resultId !== state.candidate.candidateId || source.role !== state.candidate.role) return [];
-    return [{ subject: { kind: "candidate", candidateId: state.candidate.candidateId }, startedBy: source.startedBy, bases: source.bases, makerRole: state.candidate.role }];
+    return [{ subject: { kind: "candidate", candidateId: state.candidate.candidateId }, startedBy: source.startedBy, bases: source.bases, makers: { roles: new Set([state.candidate.role]), unknown: null, fences: new Map() } }];
   }
   if (!await requiredInstrumentsPassed(env, stage.id)) return [];
   let refs: StudioAgentWorkRecord["bases"] = env.bindings.get(stage.id)?.artifacts ?? [];
@@ -359,9 +406,9 @@ async function collectAgentReadSubjects(
       ? { kind: "version", stageId: stage.id, id: `${item.artifactId}/${item.revision}`, at: artifact.revision.createdAt, person: artifact.revision.author }
       : inputDigest(stage.id, env, commission, address.productionId)?.startedBy ?? null;
     if (startedBy === null) continue;
-    const maker = await revisionMaker(rt.db, address, artifact.revision);
-    if (maker !== null) watchedMakers.set(maker.id, maker.digest);
-    subjects.push({ subject: { kind: "revision", artifactId: item.artifactId, revision: item.revision, digest: item.digest }, startedBy, bases: [item], makerRole: maker?.role ?? null });
+    const makers = await agentRowMakers(rt.db, address.accountId, { layer: { kind: "production", productionId: address.productionId }, artifactId: item.artifactId, revision: item.revision, digest: item.digest });
+    mergeProvenance(watchedProvenance, makers.fences);
+    subjects.push({ subject: { kind: "revision", artifactId: item.artifactId, revision: item.revision, digest: item.digest }, startedBy, bases: [item], makers });
   }
   return subjects;
 }
@@ -376,7 +423,7 @@ export interface StudioAgentWorkPorts {
   readonly reviewSource?: StudioAgentReviewSourcePort;
 }
 
-type StudioAgentAct = Exclude<StudioAct, { readonly kind: "proposal_accepted" | "plan_assessed" }>;
+type StudioAgentAct = Exclude<StudioAct, { readonly kind: "proposal_accepted" | "plan_assessed" | "action_finished" }>;
 
 export interface StudioAgentAdvanceResult {
   readonly workIds: readonly string[];
@@ -395,7 +442,7 @@ async function advanceAgentWorkOnce(rt: StudioRuntime, address: StudioAddress, a
   const proposals: NewWork[] = [];
   const watchedNotes = new Map<CreativeStation, string>();
   const watchedStates = new Map<CreativeStation, StudioStageAgentState>();
-  const watchedMakers = new Map<string, string>();
+  const watchedProvenance = new Map<string, string>();
   const stateFor = async (stageId: CreativeStation) => {
     const existing = watchedStates.get(stageId);
     if (existing !== undefined) return existing;
@@ -408,7 +455,7 @@ async function advanceAgentWorkOnce(rt: StudioRuntime, address: StudioAddress, a
     const key = `${stage.id}:${selection ?? "person"}`;
     const existing = readSubjects.get(key);
     if (existing !== undefined) return existing;
-    const subjects = await collectAgentReadSubjects(rt, address, env, stage, selection, await stateFor(stage.id), commission, watchedMakers);
+    const subjects = await collectAgentReadSubjects(rt, address, env, stage, selection, await stateFor(stage.id), commission, watchedProvenance);
     readSubjects.set(key, subjects);
     return subjects;
   };
@@ -441,6 +488,7 @@ async function advanceAgentWorkOnce(rt: StudioRuntime, address: StudioAddress, a
     const stage = env.stages.get(act.stageId)!;
     const task = checkedTask(taskFor, stage.id);
     const subjects = new Map<string, AgentReadSubject["subject"]>();
+    for (const value of await subjectsFor(stage, undefined)) subjects.set(studioDigest(value.subject), value.subject);
     for (const read of task?.reads ?? []) {
       if (!read.enabled || read.gate) continue;
       for (const value of await subjectsFor(stage, read.subjects)) subjects.set(studioDigest(value.subject), value.subject);
@@ -530,12 +578,12 @@ async function advanceAgentWorkOnce(rt: StudioRuntime, address: StudioAddress, a
         else subjects.set(key, { value, reads: [read] });
       }
     }
-    for (const { value: { subject, startedBy, bases, makerRole }, reads } of subjects.values()) {
+    for (const { value: { subject, startedBy, bases, makers }, reads } of subjects.values()) {
       const isMediaStage = act.kind === "media_ready" && stage.id === act.stageId;
       const media = ports.reviewSource === undefined ? null : await ports.reviewSource(rt, address, { stageId: stage.id, subject, version: isMediaStage ? act.version : null });
       if (isMediaStage && (media?.kind !== "ready" || media.version !== act.version)) continue;
       for (const read of reads) {
-        if (read.role === makerRole) continue;
+        if (makers.unknown !== null || makers.roles.has(read.role)) continue;
         const timed = read.medium === "video" || read.medium === "audio";
         if (timed && media?.kind !== "ready" && media?.kind !== "no_source") continue;
         proposals.push({ stageId: stage.id, role: read.role, kind: "read", startedBy, bases, from: null, subject, noteIds: [], notesStageId: null, inputBindingDigest: studioDigest({ subject, role: read.role }), attempt: 1 });
@@ -552,8 +600,8 @@ async function advanceAgentWorkOnce(rt: StudioRuntime, address: StudioAddress, a
     for (const [stageId, digest] of watchedNotes) {
       if (studioDigest(await readStageNotes(tx, address, stageId)) !== digest) throw new StateConflict("view_changed");
     }
-    for (const [candidateId, digest] of watchedMakers) {
-      if (studioDigest(await tx.get(agentCandidatePath(address, candidateId))) !== digest) throw new StateConflict("view_changed");
+    for (const [path, digest] of watchedProvenance) {
+      if (studioDigest(await tx.get(path)) !== digest) throw new StateConflict("view_changed");
     }
     const liveStates = new Map<CreativeStation, StudioStageAgentState>();
     for (const [stageId, previous] of watchedStates) {
@@ -641,8 +689,8 @@ async function hasClaimableStudioWork(rt: StudioRuntime, address: StudioAddress,
         if (state.candidate?.state !== "current" || state.candidate.candidateId !== work.subject.candidateId || state.candidate.role === work.role) continue;
       }
       if (work.kind === "read" && work.subject?.kind === "revision") {
-        const maker = await currentRevisionMaker(tx, address, work);
-        if (!maker.current || maker.role === work.role) continue;
+        const maker = await currentRevisionMakers(tx, address, work);
+        if (!maker.current || maker.makers.unknown !== null || maker.makers.roles.has(work.role)) continue;
       }
       return true;
     }
@@ -751,6 +799,148 @@ async function gateReviewSourcesReady(rt: StudioRuntime, address: StudioAddress,
   return true;
 }
 
+async function advanceAgentGateWorkOnce(rt: StudioRuntime, address: StudioAddress, act: StudioAgentAct, taskFor: StudioAgentTaskLookup, ports: StudioAgentWorkPorts): Promise<StudioAgentAdvanceResult> {
+  const production = await rt.db.get<Production>(hostedProductionPath(address.accountId, address.productionId));
+  if (production === null || production.status === "cancelled" || production.status === "completed") return { workIds: [], dispatch: false };
+  const [env, commission, observedIndex, actions] = await Promise.all([
+    prepareEnvironment(rt, address), commissionOf(rt, address), readAgentWorkIndex(rt.db, address), outstandingStudioActions(rt.db, address),
+  ]);
+  const view = await env.source.productionView();
+  const watchedWorks = new Map<string, string>();
+  const startedBy = await gateWorkOrigin(rt, address, act, env, view, commission, watchedWorks);
+  const current = await Promise.all(observedIndex.open.map((entry) => readAgentWork(rt.db, address, entry.workId)));
+  const observedActions = new Map<string, Action | null>(actions.map((action) => [action.id, action]));
+  for (const work of current) {
+    if (work === null) throw new StateValueIntegrityError("agent work index names a missing record");
+    watchedWorks.set(work.workId, studioDigest(work));
+    if (work.subject?.kind === "gate" && !observedActions.has(work.subject.actionId)) {
+      observedActions.set(work.subject.actionId, await rt.db.get<Action>(hostedActionPath(address.accountId, work.subject.actionId)));
+    }
+  }
+  const gates = new Map<string, { readonly gate: LiveAgentGate; readonly stage: StudioStageDefinition; readonly role: StudioAgentWorkRecord["role"]; readonly eligible: boolean; readonly ready: boolean }>();
+  const provenance = new Map<string, string>();
+  const now = nowOf(rt);
+  const at = new Date(now).toISOString();
+  for (const action of actions) {
+    const gate = currentAgentGate(action, action.id, address, view);
+    if (gate === null) continue;
+    const matches: { stage: StudioStageDefinition; role: StudioAgentWorkRecord["role"] }[] = [];
+    for (const stage of env.stages.values()) {
+      if (env.notApplicable.has(stage.id) || studioAgentGateNodes(view.state, env.scope.medium, stage, gate.payload.gate, gate.unit.kind).length === 0) continue;
+      const task = checkedTask(taskFor, stage.id);
+      if (task === null) continue;
+      const roles = new Set(task.reads.filter((read) => read.enabled && read.gate).map((read) => read.role));
+      if (task.make?.enabled && task.make.returns === "read" && task.make.gate) roles.add(task.make.role);
+      for (const role of roles) matches.push({ stage, role });
+    }
+    if (matches.length > 1) throw new StateValueIntegrityError("agent gate matches multiple stage readers");
+    const match = matches[0];
+    if (match === undefined) continue;
+    const rows = await gateSourceRows(rt, address, env, view, gate, match.stage);
+    const makers = await agentRowsMakers(rt.db, address.accountId, rows);
+    mergeProvenance(provenance, makers.fences);
+    const eligible = makers.unknown === null && !makers.roles.has(match.role);
+    const waiting = current.some((work) => work?.subject?.kind === "gate" && work.subject.actionId === action.id
+      && work.stageId === match.stage.id && work.role === match.role && work.state === "held" && work.hold?.reason === "binding_unavailable");
+    const ready = eligible && waiting && gateActionClaimable(action, now, rt.maxClockSkewMs)
+      && await gateReviewSourcesReady(rt, address, env, view, gate, match.stage, ports);
+    gates.set(action.id, { gate, ...match, eligible, ready });
+  }
+  const proposals: NewWork[] = startedBy === null ? [] : [...gates.values()].filter((gate) => gate.eligible).map(({ gate, stage, role }) => ({
+    stageId: stage.id, role, kind: "read", startedBy, bases: [], from: null, subject: { kind: "gate", actionId: gate.action.id },
+    noteIds: [], notesStageId: null, inputBindingDigest: studioDigest({ actionId: gate.action.id, binding: gate.payload.binding }), attempt: 1,
+  }));
+  return rt.db.transaction(async (tx) => {
+    const [index, open, choice] = await Promise.all([
+      readAgentWorkIndex(tx, address), readAgentWorkOpen(tx, address.accountId), readAgentExecutor(tx, address.accountId),
+      activeProduction(tx, address), assertEnvironment(tx, address, env),
+    ]);
+    if (canonicalStateJson(index) !== canonicalStateJson(observedIndex)) throw new StateConflict("view_changed");
+    const storedCommission = await tx.get(studioCommissionPath(address));
+    if ((storedCommission === null ? null : studioDigest(storedCommission)) !== (commission?.digest ?? null)) throw new StateConflict("view_changed");
+    for (const [id, digest] of watchedWorks) if (studioDigest(await tx.get(agentWorkPath(address, id))) !== digest) throw new StateConflict("view_changed");
+    for (const [id, action] of observedActions) {
+      if (canonicalStateJson(await tx.get(hostedActionPath(address.accountId, id))) !== canonicalStateJson(action)) throw new StateConflict("view_changed");
+    }
+    for (const [path, digest] of provenance) if (studioDigest(await tx.get(path)) !== digest) throw new StateConflict("view_changed");
+    const ids = proposals.map((proposal) => workId(address.productionId, proposal.stageId, proposal.kind, proposal.role, proposal.inputBindingDigest, proposal.attempt));
+    const existing = await Promise.all(ids.map((id) => readAgentWork(tx, address, id)));
+    const changes: StudioAgentWorkRecord[] = [];
+    let nextOpen = [...index.open];
+    let accountItems = [...open.items];
+    const queued: string[] = [];
+    let full = false;
+    let capacity = false;
+    const stageChange = (work: StudioAgentWorkRecord, entries: typeof nextOpen, items: typeof accountItems): "applied" | "batch" | "capacity" => {
+      const nextIndex = studioAgentWorkIndexSchema.parse({ ...index, open: entries });
+      const nextAccount = studioAgentWorkOpenSchema.parse({ ...open, items });
+      if (!agentWorkOpenFits(nextAccount)) return "capacity";
+      if (changes.length + 3 > STATE_MUTATION_MAX_DOCUMENTS) return "batch";
+      try { assertStateMutationBudget([nextIndex, nextAccount, ...changes, work]); }
+      catch (error) {
+        if (changes.length > 0 && error instanceof StateValueIntegrityError && error.message.startsWith("state mutation exceeds")) return "batch";
+        throw error;
+      }
+      changes.push(work); nextOpen = entries; accountItems = items;
+      return "applied";
+    };
+    for (const work of current) {
+      if (work === null) throw new StateValueIntegrityError("agent work index names a missing record");
+      const task = checkedTask(taskFor, work.stageId);
+      const obsoleteMake = work.kind === "make" && task?.make?.returns === "read" && task.make.gate;
+      const staleGate = work.subject?.kind === "gate" && currentAgentGate(observedActions.get(work.subject.actionId) ?? null, work.subject.actionId, address, view) === null;
+      if (!obsoleteMake && !staleGate) continue;
+      const stopped = checkedWork({ ...work, state: "superseded", lease: null, hold: null, updatedAt: at });
+      const result = stageChange(stopped, nextOpen.filter((entry) => entry.workId !== work.workId), accountItems.filter((entry) => entry.productionId !== address.productionId || entry.workId !== work.workId));
+      if (result !== "applied") { full = result === "batch"; capacity = result === "capacity"; break; }
+    }
+    if (!full && !capacity) for (const work of current) {
+      if (work?.subject?.kind !== "gate" || work.state !== "held" || work.hold?.reason !== "binding_unavailable") continue;
+      const gate = gates.get(work.subject.actionId);
+      if (!gate?.ready || gate.stage.id !== work.stageId || gate.role !== work.role || !nextOpen.some((entry) => entry.workId === work.workId)) continue;
+      const resumed = checkedWork({ ...work, state: "queued", hold: null, executor: null, lease: null, updatedAt: at });
+      const items = accountItems.filter((entry) => entry.productionId !== address.productionId || entry.workId !== work.workId);
+      const result = stageChange(resumed, nextOpen.map((entry) => entry.workId === work.workId ? workEntry(resumed) : entry), [...items, { productionId: address.productionId, workId: work.workId }]);
+      if (result !== "applied") { full = result === "batch"; capacity = result === "capacity"; break; }
+      queued.push(work.workId);
+    }
+    if (!full && !capacity) for (let index = 0; index < proposals.length; index++) {
+      const proposal = proposals[index]!;
+      const id = ids[index]!;
+      if (existing[index] !== null || current.some((work) => work?.subject?.kind === "gate"
+        && proposal.subject?.kind === "gate" && work.subject.actionId === proposal.subject.actionId
+        && nextOpen.some((entry) => entry.workId === work.workId))) continue;
+      const work = checkedWork({
+        schemaVersion: 1, format: STUDIO_AGENT_WORK_FORMAT, workId: id, productionId: address.productionId, ...proposal,
+        executor: null, instructionsDigest: null, contextDigest: null, context: null, state: "queued", hold: null, lease: null,
+        operationIds: [], resultId: null, createdAt: at, updatedAt: at
+      });
+      const result = stageChange(work, [...nextOpen, workEntry(work)], [...accountItems, { productionId: address.productionId, workId: id }]);
+      if (result !== "applied") { capacity = result === "capacity"; break; }
+      queued.push(id);
+    }
+    if (changes.length > 0) {
+      const nextIndex = studioAgentWorkIndexSchema.parse({ ...index, open: nextOpen });
+      const nextAccount = studioAgentWorkOpenSchema.parse({ ...open, items: accountItems });
+      assertStateMutationBudget([nextIndex, nextAccount, ...changes]);
+      tx.set(agentWorkIndexPath(address), nextIndex); tx.set(agentWorkOpenPath(address.accountId), nextAccount);
+      for (const work of changes) tx.set(agentWorkPath(address, work.workId), work);
+    }
+    return { workIds: queued, dispatch: queued.length > 0 && choice.choice === "studio", ...(capacity ? { capacity: { openWork: accountItems.length } } : {}) };
+  });
+}
+
+/** Gate work is admitted after the controllers have enqueued their unpaid actions. */
+export async function advanceAgentGateWork(rt: StudioRuntime, address: StudioAddress, act: StudioAgentAct, taskFor: StudioAgentTaskLookup, ports: StudioAgentWorkPorts = {}): Promise<StudioAgentAdvanceResult> {
+  if (!act || !["commission", "stage_call", "decision", "version", "make_again", "work_finished", "media_ready"].includes(act.kind)) return { workIds: [], dispatch: false };
+  let result = await advanceAgentGateWorkOnce(rt, address, act, taskFor, ports);
+  if (result.capacity !== undefined && await pruneTerminalAgentWork(rt, address.accountId) > 0) {
+    const next = await advanceAgentGateWorkOnce(rt, address, act, taskFor, ports);
+    result = { ...next, workIds: [...new Set([...result.workIds, ...next.workIds])], dispatch: result.dispatch || next.dispatch };
+  }
+  return { ...result, dispatch: result.dispatch || await hasClaimableStudioWork(rt, address, taskFor) };
+}
+
 export async function claimAgentWork(rt: StudioRuntime, address: StudioAddress, input: { readonly workId: string; readonly owner: string; readonly runner?: AgentRunnerLease; readonly taskFor: StudioAgentTaskLookup }): Promise<StudioAgentWorkRecord | null> {
   const before = await readAgentWork(rt.db, address, input.workId);
   if (before === null) return null;
@@ -762,6 +952,14 @@ export async function claimAgentWork(rt: StudioRuntime, address: StudioAddress, 
   const env = before.kind === "make" || (before.kind === "read" && before.subject?.kind === "gate") ? await prepareEnvironment(rt, address) : null;
   const commission = before.kind === "make" ? await commissionOf(rt, address) : null;
   const gateView = env !== null && before.subject?.kind === "gate" ? await env.source.productionView() : null;
+  let gateRows: readonly StudioMakerRow[] | null = null;
+  if (env !== null && gateView !== null && before.subject?.kind === "gate") {
+    const gate = currentAgentGate(await rt.db.get<Action>(hostedActionPath(address.accountId, before.subject.actionId)), before.subject.actionId, address, gateView);
+    const stage = env.stages.get(before.stageId);
+    if (gate !== null && stage !== undefined) {
+      gateRows = await gateSourceRows(rt, address, env, gateView, gate, stage);
+    }
+  }
   return rt.db.transaction(async (tx) => {
     const now = nowOf(rt);
     const [work, index, open, choice, currentProduction] = await Promise.all([readAgentWork(tx, address, input.workId), readAgentWorkIndex(tx, address), readAgentWorkOpen(tx, address.accountId), readAgentExecutor(tx, address.accountId), tx.get<Production>(hostedProductionPath(address.accountId, address.productionId))]);
@@ -795,9 +993,8 @@ export async function claimAgentWork(rt: StudioRuntime, address: StudioAddress, 
       if (!staleRead && state.candidate?.role === work.role) return null;
     }
     if (work.kind === "read" && work.subject?.kind === "revision") {
-      const maker = await currentRevisionMaker(tx, address, work);
-      staleRead = !maker.current;
-      if (!staleRead && maker.role === work.role) return null;
+      const maker = await currentRevisionMakers(tx, address, work);
+      staleRead = !maker.current || maker.makers.unknown !== null || maker.makers.roles.has(work.role);
     }
     if (work.kind === "read" && work.subject?.kind === "gate") {
       if (env === null || gateView === null) throw new StateConflict("view_changed");
@@ -809,6 +1006,9 @@ export async function claimAgentWork(rt: StudioRuntime, address: StudioAddress, 
           ? gate.action.status === "pending" || (gate.action.status === "running" && gate.action.owner === work.lease!.owner && gate.action.claimId === work.lease!.claimId)
           : gateActionClaimable(gate.action, now, rt.maxClockSkewMs);
         if (!claimable) return null;
+        if (gateRows === null) throw new StateConflict("view_changed");
+        const makers = await agentRowsMakers(tx, address.accountId, gateRows);
+        staleRead = makers.unknown !== null || makers.roles.has(work.role);
       }
     }
     if (staleRead) {

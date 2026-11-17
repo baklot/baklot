@@ -5,30 +5,47 @@ import type { CreativeStation } from "../../../core/src/studio/common.ts";
 import { hostedActionPath, hostedProductionPath, ProductionRepository, type Action, type Production } from "../../src/hosted/production-state.ts";
 import { loadStudioAgentTasks } from "../../src/hosted/studio/agent-instructions.ts";
 import { agentWorkIndexPath, agentWorkOpenPath, agentWorkPath, emptyAgentWorkIndex, emptyAgentWorkOpen, readAgentWork, readAgentWorkIndex, readAgentWorkOpen } from "../../src/hosted/studio/agent-records.ts";
-import { AGENT_ASSISTANT_LEASE_MS, claimAgentWork, holdAgentWork, queueMakeAgain, workTaskEnabled } from "../../src/hosted/studio/agent-work.ts";
+import { AGENT_ASSISTANT_LEASE_MS, advanceAgentGateWork, advanceAgentWork, assertAgentWorkFenceInTransaction, claimAgentWork, holdAgentWork, prepareAgentWorkFence, queueMakeAgain, workTaskEnabled } from "../../src/hosted/studio/agent-work.ts";
 import { studioCommissionPath, type StudioCommissionRecord } from "../../src/hosted/studio/commission-store.ts";
 import { INTENT_UNIT, studioDigest } from "../../src/hosted/studio/contract.ts";
-import { enqueueStudioGateAction, finishStudioGateAction, loadStudioBindingState, startStudioIntent } from "../../src/hosted/studio/controller.ts";
+import { enqueueStudioGateAction, finishStudioGateAction, loadStudioBindingState, recompileStudioPlan, startStudioIntent } from "../../src/hosted/studio/controller.ts";
 import { studioGateBinding } from "../../src/hosted/studio/graph.ts";
 import { STUDIO_COMMISSION_FORMAT } from "../../src/hosted/studio/kind.ts";
 import { STUDIO_GATE_RELEASE } from "../../src/hosted/studio/release-data.ts";
 import { readStudioStageCallView } from "../../src/hosted/studio/stage-view.ts";
 import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../src/hosted/studio/title.ts";
 import { ADDRESS, CLOCK_MS, OWNER, clock, countingWrites, runtimeOver, startedProduction } from "./fixtures/change-harness.ts";
+import type { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
+import { prepareStudioArtifactRevision, prepareStudioArtifactWrite, readStudioArtifact, writePreparedStudioArtifactRevisions } from "../../src/hosted/studio/artifact-store.ts";
+import { readStudioLayerArtifact } from "../../src/hosted/studio/scope-store.ts";
+import { placeStudioProduction, readStudioPlacement, readStudioScopes, studioScopesPath } from "../../src/hosted/studio/scopes.ts";
+import { acceptStudioSharedProposal, proposeStudioSharedChange, readStudioAssetState } from "../../src/hosted/studio/shared-change.ts";
+import { commissionStudioProduction } from "../../src/hosted/studio/production.ts";
+import { STUDIO_STARTER, studioStarterPolicy } from "../../src/hosted/studio/starter.ts";
+import { validateBrief } from "../../../core/src/studio/documents/brief.ts";
+import { validateConstraints } from "../../../core/src/studio/documents/constraints.ts";
 
 const taskFor = (stage: CreativeStation) => stage === "script-review" ? loadStudioAgentTasks()[stage] : null;
 const viewOptions = { reads: { release: STUDIO_GATE_RELEASE, agentGrants: [] }, hasPasskey: true, timeZone: "UTC" };
 
-async function pendingGate() {
+async function pendingGate(setup?: (db: MemoryStateDatabase) => Promise<void>) {
   const db = await startedProduction();
+  const brief = validateBrief((await readStudioArtifact(db, { ...ADDRESS, artifactId: "brief" }))?.content);
+  const constraints = validateConstraints((await readStudioArtifact(db, { ...ADDRESS, artifactId: "constraints" }))?.content);
+  if (!brief.valid || !constraints.valid) throw new Error("starter commission source is invalid");
+  if (brief.value.container === "series") throw new Error("a gate fixture must commission one production");
   const commission: StudioCommissionRecord = {
     format: STUDIO_COMMISSION_FORMAT,
-    commission: { schemaVersion: 1, productionId: ADDRESS.productionId, title: "A short film", form: "film", medium: "picture", story: "scripted fiction", container: "standalone", ask: "Make a film", createdAt: new Date(clock()).toISOString(), createdBy: OWNER },
+    commission: { schemaVersion: 1, productionId: ADDRESS.productionId, title: brief.value.title, form: brief.value.form, medium: constraints.value.timebase.kind, story: brief.value.story, container: brief.value.container, ask: brief.value.purpose, createdAt: new Date(clock()).toISOString(), createdBy: OWNER },
   };
   await db.transaction(async (tx) => {
     tx.set(studioCommissionPath(ADDRESS), commission);
     tx.set(studioTitlePath(ADDRESS.accountId, ADDRESS.productionId), { format: STUDIO_TITLE_FORMAT, title: commission.commission.title });
   });
+  if (setup !== undefined) {
+    await setup(db);
+    await recompileStudioPlan(db, ADDRESS, { clock });
+  }
   await startStudioIntent(db, ADDRESS, { clock });
   const options = { clock, maxClockSkewMs: 1000 };
   const instrument = await enqueueStudioGateAction(db, ADDRESS, { unit: INTENT_UNIT, gate: "plan", authority: "instrument" }, { ...options, release: STUDIO_GATE_RELEASE });
@@ -40,8 +57,8 @@ async function pendingGate() {
   return { db, gate };
 }
 
-async function queuedGate() {
-  const { db, gate } = await pendingGate();
+async function queuedGate(setup?: (db: MemoryStateDatabase) => Promise<void>) {
+  const { db, gate } = await pendingGate(setup);
   const work = studioAgentWorkRecordSchema.parse({
     ...workFixture, productionId: ADDRESS.productionId, stageId: "script-review", role: "story-editor", kind: "read",
     startedBy: { kind: "commission", stageId: "script-review", id: ADDRESS.productionId, at: new Date(clock()).toISOString(), person: OWNER },
@@ -55,6 +72,138 @@ async function queuedGate() {
   });
   return { db, gate, work };
 }
+
+async function acceptReferenceCopy(db: MemoryStateDatabase, role: "fact-checker" | "story-editor"): Promise<void> {
+  const placement = await readStudioPlacement(db, ADDRESS);
+  if (!placement?.seriesId) throw new Error("shared references placement unavailable");
+  const layer = { kind: "series" as const, seriesId: placement.seriesId };
+  const current = await readStudioLayerArtifact(db, ADDRESS.accountId, layer, "references");
+  const content = current === null ? {
+    schemaVersion: 1, scope: "series",
+    entries: [{ id: "reference-one", claim: "A source", classification: "external_fact", location: "A test record", revisionOrDigest: "Revision 1", supportingPassage: "A test passage", sourceAccess: "opened", useLimit: "Fixture" }],
+  } : current.content;
+  if (content === null) throw new Error("shared references content unavailable");
+  const asset = { clientId: placement.clientId, where: placement.seriesId, type: "references" as const, key: "references" };
+  const rt = runtimeOver(db, null);
+  const proposal = await proposeStudioSharedChange(rt, ADDRESS.accountId, {
+    asset, maker: { kind: "agent", role, executor: "hosted", model: null, clientId: null }, summary: "Review the recorded references.",
+    writes: [{ layer, artifactId: "references", type: "references", baseRevision: current?.pointer.revision ?? null, content }], request: null,
+  });
+  const state = await readStudioAssetState(db, ADDRESS.accountId, asset);
+  await acceptStudioSharedProposal(rt, ADDRESS.accountId, OWNER, { asset, proposalId: proposal.proposalId, viewDigest: state.viewDigest });
+}
+
+async function placedGateSource(db: MemoryStateDatabase): Promise<void> {
+  await acceptReferenceCopy(db, "fact-checker");
+}
+
+async function unplacedGateSource(db: MemoryStateDatabase): Promise<void> {
+  const placement = await readStudioPlacement(db, ADDRESS);
+  if (!placement?.seriesId) throw new Error("starter placement missing");
+  const shared = await readStudioLayerArtifact(db, ADDRESS.accountId, { kind: "series", seriesId: placement.seriesId }, "canon");
+  const own = await readStudioArtifact(db, { ...ADDRESS, artifactId: "canon" });
+  if (!shared?.content || typeof shared.content !== "object" || Array.isArray(shared.content) || !own) throw new Error("starter canon missing");
+  const prepared = await prepareStudioArtifactWrite(db, { ...ADDRESS, artifactId: "canon", type: "canon", baseRevision: own.pointer.revision, content: { ...shared.content, scope: "production" }, author: OWNER, origin: "human_edit", summary: "Legacy local canon." });
+  const scopes = await readStudioScopes(db, ADDRESS.accountId);
+  await db.transaction(async (tx) => {
+    const revision = await prepareStudioArtifactRevision(tx, prepared, new Date(clock()).toISOString());
+    writePreparedStudioArtifactRevisions(tx, [revision]);
+    tx.set(studioScopesPath(ADDRESS.accountId), { ...scopes, placements: scopes.placements.filter((entry) => entry.productionId !== ADDRESS.productionId) });
+  });
+  expect(await readStudioPlacement(db, ADDRESS)).toBeNull();
+}
+
+describe("agent gate work admission", () => {
+  test("a recorded commission queues one gate read and no generic gate make", async () => {
+    const { db, gate } = await pendingGate();
+    const rt = runtimeOver(db, null);
+    expect((await advanceAgentWork(rt, ADDRESS, { kind: "commission" }, taskFor)).workIds).toEqual([]);
+    const created = await advanceAgentGateWork(rt, ADDRESS, { kind: "commission" }, taskFor);
+    expect(created.workIds).toHaveLength(1);
+    expect(await readAgentWork(db, ADDRESS, created.workIds[0]!)).toMatchObject({
+      kind: "read", stageId: "script-review", role: "story-editor", attempt: 1, state: "queued",
+      subject: { kind: "gate", actionId: gate.action.id }, inputBindingDigest: studioDigest({ actionId: gate.action.id, binding: gate.binding }),
+    });
+    expect((await advanceAgentGateWork(rt, ADDRESS, { kind: "commission" }, taskFor)).workIds).toEqual([]);
+    expect<readonly string[]>((await readAgentWorkIndex(db, ADDRESS)).open.map((work) => work.workId)).toEqual(created.workIds);
+  });
+
+  test("media readiness cannot invent a human origin and resumes only a binding hold", async () => {
+    const fresh = await pendingGate();
+    const event = { kind: "media_ready", stageId: "script-review", version: 1 } as const;
+    expect((await advanceAgentGateWork(runtimeOver(fresh.db, null), ADDRESS, event, taskFor)).workIds).toEqual([]);
+    for (const reason of ["binding_unavailable", "submission_unknown"] as const) {
+      const { db, work } = await queuedGate();
+      const rt = runtimeOver(db, null);
+      const claimed = await claimAgentWork(rt, ADDRESS, { workId: work.workId, owner: "assistant:one", taskFor });
+      if (!claimed?.lease) throw new Error("gate work was not claimed");
+      await holdAgentWork(rt, ADDRESS, { workId: work.workId, lease: claimed.lease, reason, detail: "Waiting for the bound source." });
+      const result = await advanceAgentGateWork(rt, ADDRESS, event, taskFor);
+      expect(result.workIds).toEqual(reason === "binding_unavailable" ? [work.workId] : []);
+      expect(await readAgentWork(db, ADDRESS, work.workId)).toMatchObject({ state: reason === "binding_unavailable" ? "queued" : "held", attempt: 1, startedBy: work.startedBy });
+    }
+  });
+
+  test("legacy generic gate makes release their open-work capacity", async () => {
+    const { db, work } = await queuedGate();
+    await db.transaction(async (tx) => {
+      tx.set(agentWorkPath(ADDRESS, work.workId), { ...work, kind: "make", subject: null });
+      tx.set(agentWorkIndexPath(ADDRESS), { ...emptyAgentWorkIndex(), open: [{ workId: work.workId, stageId: work.stageId, kind: "make", executor: null, state: "queued" }] });
+    });
+    const result = await advanceAgentGateWork(runtimeOver(db, null), ADDRESS, { kind: "commission" }, taskFor);
+    expect((await readAgentWork(db, ADDRESS, work.workId))?.state).toBe("superseded");
+    expect(result.workIds).toHaveLength(1);
+    expect((await readAgentWorkIndex(db, ADDRESS)).open.map((entry) => entry.kind)).toEqual(["read"]);
+    expect<readonly string[]>((await readAgentWorkOpen(db, ADDRESS.accountId)).items.map((entry) => entry.workId)).toEqual(result.workIds);
+  });
+});
+
+describe("gate maker independence at claim and send", () => {
+  test("a shared maker re-accepting identical content stops a claim and a renewal", async () => {
+    for (const running of [false, true]) {
+      const { db, gate, work } = await queuedGate(placedGateSource);
+      const rt = runtimeOver(db, null);
+      if (running) expect((await claimAgentWork(rt, ADDRESS, { workId: work.workId, owner: "assistant:one", taskFor }))?.state).toBe("running");
+      await acceptReferenceCopy(db, "story-editor");
+      const binding = studioGateBinding(await loadStudioBindingState(db, ADDRESS, STUDIO_GATE_RELEASE), INTENT_UNIT, "plan", "agent");
+      expect(binding.ok && binding.binding).toEqual(gate.binding);
+      expect(await claimAgentWork(rt, ADDRESS, { workId: work.workId, owner: "assistant:one", taskFor })).toBeNull();
+      expect((await readAgentWork(db, ADDRESS, work.workId))?.state).toBe(running ? "running" : "superseded");
+      if (running) await expect(prepareAgentWorkFence(rt, ADDRESS, work.workId)).rejects.toThrow("binding_moved");
+    }
+  });
+
+  test("the existing send fence catches this production's new placement, not another's", async () => {
+    for (const changed of [ADDRESS.productionId, "another-production"]) {
+      const { db, work } = await queuedGate(unplacedGateSource);
+      const rt = runtimeOver(db, null);
+      const claimed = await claimAgentWork(rt, ADDRESS, { workId: work.workId, owner: "assistant:one", taskFor });
+      if (!claimed?.lease) throw new Error("gate work was not claimed");
+      const fence = await prepareAgentWorkFence(rt, ADDRESS, work.workId);
+      await expect(db.transaction((tx) => assertAgentWorkFenceInTransaction(tx, rt, ADDRESS, fence, claimed.lease!))).resolves.toBeUndefined();
+      const address = { ...ADDRESS, productionId: changed };
+      if (changed !== ADDRESS.productionId) await commissionStudioProduction(db, { ...address, budgetLimitMicros: 0, policy: studioStarterPolicy(changed, OWNER, new Date(clock()).toISOString()) }, { clock });
+      await placeStudioProduction(db, address, OWNER, { client: { clientId: "own" }, part: { seriesId: STUDIO_STARTER.series.seriesId } }, "episodic", { clock });
+      const send = db.transaction((tx) => assertAgentWorkFenceInTransaction(tx, rt, ADDRESS, fence, claimed.lease!));
+      if (changed === ADDRESS.productionId) await expect(send).rejects.toThrow("binding_moved");
+      else await expect(send).resolves.toBeUndefined();
+      expect((await readAgentWork(db, ADDRESS, work.workId))?.state).toBe("running");
+    }
+  });
+
+  test("the existing send fence catches a new shared revision with identical content", async () => {
+    const { db, gate, work } = await queuedGate(placedGateSource);
+    const rt = runtimeOver(db, null);
+    const claimed = await claimAgentWork(rt, ADDRESS, { workId: work.workId, owner: "assistant:one", taskFor });
+    if (!claimed?.lease) throw new Error("gate work was not claimed");
+    const fence = await prepareAgentWorkFence(rt, ADDRESS, work.workId);
+    await expect(db.transaction((tx) => assertAgentWorkFenceInTransaction(tx, rt, ADDRESS, fence, claimed.lease!))).resolves.toBeUndefined();
+    await acceptReferenceCopy(db, "fact-checker");
+    const binding = studioGateBinding(await loadStudioBindingState(db, ADDRESS, STUDIO_GATE_RELEASE), INTENT_UNIT, "plan", "agent");
+    expect(binding.ok && binding.binding).toEqual(gate.binding);
+    await expect(db.transaction((tx) => assertAgentWorkFenceInTransaction(tx, rt, ADDRESS, fence, claimed.lease!))).rejects.toThrow("binding_moved");
+  });
+});
 
 describe("agent gate work leases", () => {
   test("the script-review gate make enables a read, never a generic make", async () => {
