@@ -2,7 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { connect, constants, createServer, type ClientHttp2Session, type ClientHttp2Stream } from "node:http2";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,7 +11,7 @@ import { deflateSync } from "node:zlib";
 import type { ArtifactDigest } from "../../core/src/domain.ts";
 import type { ArtifactStore, StoredArtifact } from "../../core/src/ports.ts";
 import type { StudioRenderJob } from "../../core/src/studio/render-job.ts";
-import { loadStudioToolRegistry } from "../../pipeline/src/hosted/studio/tools.ts";
+import { loadStudioToolRegistry, studioMediaInputOptions, studioToolArgvWithInputOptions } from "../../pipeline/src/hosted/studio/tools.ts";
 import { executeRenderJob, isMeasuredNormalizeRefusal, readMeasuredNormalizeRefusal, RenderRefusal, RenderTimeout } from "../render-worker/execute.ts";
 import { createRenderServer, isRenderHttp2Stream } from "../render-worker/server.ts";
 import { writeRenderOutcome } from "../render-worker/framing.ts";
@@ -117,7 +117,7 @@ describe("render worker boundary", () => {
     expect(isMeasuredNormalizeRefusal(null, manifest)).toBe(false);
   });
   it("returns only the bound rejected report and refuses a missing report or a produced model", async () => {
-    const directory = await mkdtemp(join(tmpdir(), "render-report-"));
+    const directory = await realpath(await mkdtemp(join(tmpdir(), "render-report-")));
     const output = join(directory, "normalized.glb"), reportPath = join(directory, "report.json");
     const manifest = { inputDigests: { "model.glb": `sha256:${"1".repeat(64)}` }, productRecordDigest: `sha256:${"2".repeat(64)}`, scriptDigests: { "blender/build_scene.py": `sha256:${"3".repeat(64)}` } };
     const report = { kind: "normalize-model", outputDigest: null, measurement: { status: "rejected" }, ...manifest };
@@ -620,7 +620,8 @@ describe("render worker boundary", () => {
         stream.respond({ ":status": 200, "content-type": "application/octet-stream", "x-backlot-render-request-digest": `sha256:${createHash("sha256").update(header).digest("hex")}` }, { waitForTrailers: true });
         const expected = Buffer.from("expected");
         const command = registry.commandsById[request.command]!;
-        const argv = command.argv.map(part => {
+        const inputOptions = studioMediaInputOptions(command, "input", request.inputs.find(input => input.name === request.params.input)?.mediaType);
+        const argv = studioToolArgvWithInputOptions(command, inputOptions).map(part => {
           if (typeof part === "string") return part;
           const kind = command.params[part.param]!.kind;
           const value = String(request.params[part.param]);
