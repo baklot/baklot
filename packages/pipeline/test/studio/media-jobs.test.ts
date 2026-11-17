@@ -1183,12 +1183,14 @@ describe("studio media jobs", () => {
   const accepted = Promise.withResolvers<void>();
   const reply = Promise.withResolvers<void>();
   let sends = 0;
-  const transport: StudioMediaTransport = { ...w.runtime.transport, async send() {
-   sends++;
-   accepted.resolve();
-   await reply.promise;
-   return { providerJobId: "late-job", pending: true };
-  } };
+  const transport: StudioMediaTransport = {
+   ...w.runtime.transport, async send() {
+    sends++;
+    accepted.resolve();
+    await reply.promise;
+    return { providerJobId: "late-job", pending: true };
+   }
+  };
   const runtime: StudioMediaRuntime = { ...w.runtime, transport };
   const queued = await enqueueStudioMediaJob(w.db, ADDRESS, await inputFor(w, "poc-study"));
   const stale = advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, runtime);
@@ -1317,11 +1319,13 @@ describe("studio media jobs", () => {
   const w = await world("temp-score", ["kie"]);
   w.setSend("pending");
   let reads = 0;
-  const transport: StudioMediaTransport = { ...w.runtime.transport, async poll(context) {
-   const url = `https://api.kie.ai/api/v1/jobs/recordInfo?taskId=${context.providerJobId}`;
-   await paidFetch("kie.music", url, { method: "GET" }, async () => { reads++; return new Response("{}"); });
-   return { state: "result", bytes: new TextEncoder().encode("completed score"), mediaType: "audio/wav", evidence: null };
-  } };
+  const transport: StudioMediaTransport = {
+   ...w.runtime.transport, async poll(context) {
+    const url = `https://api.kie.ai/api/v1/jobs/recordInfo?taskId=${context.providerJobId}`;
+    await paidFetch("kie.music", url, { method: "GET" }, async () => { reads++; return new Response("{}"); });
+    return { state: "result", bytes: new TextEncoder().encode("completed score"), mediaType: "audio/wav", evidence: null };
+   }
+  };
   const runtime: StudioMediaRuntime = { ...w.runtime, transport };
   const queued = await enqueueStudioMediaJob(w.db, ADDRESS, await inputFor(w, "temp-score"));
   expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, runtime)).kind).toBe("sent");
@@ -1404,7 +1408,8 @@ describe("studio media jobs", () => {
   const reads: string[] = [];
   const phases: (Json | null)[] = [];
   let sends = 0;
-  const makeTransport = (): StudioMediaTransport => ({ ...w.runtime.transport,
+  const makeTransport = (): StudioMediaTransport => ({
+   ...w.runtime.transport,
    async send() { sends++; return { providerJobId: id, pending: true }; },
    async poll(context) {
     const phase = context.phase ?? null;
@@ -1436,7 +1441,8 @@ describe("studio media jobs", () => {
    if (lost) fake.inject("queue.submit", { kind: "network_after_accept" });
    const fetcher = mountStudioWireFakes({ fal: fake });
    const makeTransport = () => createStudioTransport({ still: w.runtime.transport, video: w.runtime.transport, falQueue: createStudioFalQueueTransport({ fetch: fetcher }) });
-   const runtime: StudioMediaRuntime = { ...w.runtime, transport: makeTransport(),
+   const runtime: StudioMediaRuntime = {
+    ...w.runtime, transport: makeTransport(),
     credentials: { forOperation: async () => key, forRead: async () => key },
     providerInput: () => ({ sign: async () => ({ url: "https://storage.googleapis.com/signed", expiresAtMs: NOW + 100_000 }), minValidityMs: 10, maxValidityMs: 100_000, allowedHosts: ["storage.googleapis.com"] }),
     downloadMedia: async (_endpoint, url) => {
@@ -1466,13 +1472,15 @@ describe("studio media jobs", () => {
   const w = await world("temp-score", ["kie"]);
   w.setSend("pending");
   let reads = 0;
-  const transport: StudioMediaTransport = { ...w.runtime.transport, async poll(context) {
-   const url = `https://api.kie.ai/api/v1/jobs/recordInfo?taskId=${context.providerJobId}`;
-   const fake = async () => { reads++; return new Response("{}"); };
-   await paidFetch("kie.music", url, { method: "GET" }, fake);
-   await paidFetch("kie.music", url, { method: "GET" }, fake);
-   return { state: "result", bytes: new TextEncoder().encode("unreachable"), mediaType: "audio/wav", evidence: null };
-  } };
+  const transport: StudioMediaTransport = {
+   ...w.runtime.transport, async poll(context) {
+    const url = `https://api.kie.ai/api/v1/jobs/recordInfo?taskId=${context.providerJobId}`;
+    const fake = async () => { reads++; return new Response("{}"); };
+    await paidFetch("kie.music", url, { method: "GET" }, fake);
+    await paidFetch("kie.music", url, { method: "GET" }, fake);
+    return { state: "result", bytes: new TextEncoder().encode("unreachable"), mediaType: "audio/wav", evidence: null };
+   }
+  };
   const runtime: StudioMediaRuntime = { ...w.runtime, transport };
   const queued = await enqueueStudioMediaJob(w.db, ADDRESS, await inputFor(w, "temp-score"));
   expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, runtime)).kind).toBe("sent");
@@ -1488,16 +1496,20 @@ describe("studio media jobs", () => {
   const started = Promise.withResolvers<void>();
   const unblock = Promise.withResolvers<void>();
   const read = async (job: string) => paidFetch("kie.music", `https://api.kie.ai/api/v1/jobs/recordInfo?taskId=${job}`, { method: "GET" }, async () => new Response("{}"));
-  const slow: StudioMediaTransport = { ...w.runtime.transport, async poll(context) {
-   await read(context.providerJobId);
-   started.resolve();
-   await unblock.promise;
-   return { state: "pending", nextPhase: "stale-phase" };
-  } };
-  const fast: StudioMediaTransport = { ...w.runtime.transport, async poll(context) {
-   await read(context.providerJobId);
-   return { state: "pending", nextPhase: "fal-result" };
-  } };
+  const slow: StudioMediaTransport = {
+   ...w.runtime.transport, async poll(context) {
+    await read(context.providerJobId);
+    started.resolve();
+    await unblock.promise;
+    return { state: "pending", nextPhase: "stale-phase" };
+   }
+  };
+  const fast: StudioMediaTransport = {
+   ...w.runtime.transport, async poll(context) {
+    await read(context.providerJobId);
+    return { state: "pending", nextPhase: "fal-result" };
+   }
+  };
   const queued = await enqueueStudioMediaJob(w.db, ADDRESS, await inputFor(w, "temp-score"));
   await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, { ...w.runtime, transport: slow });
   const stale = advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, { ...w.runtime, transport: slow });
@@ -1837,6 +1849,21 @@ describe("studio media jobs", () => {
   expect(new Set(bound.map((binding) => binding.url)).size).toBe(variants.length);
   expect(await publishStudioProviderInput(w.db, ADDRESS, claim, input, sign, options)).toEqual(legacy);
   expect(calls).toBe(variants.length + 1);
+ });
+
+ test("a resumed admission can revalidate an older unscoped signature without changing its URL", async () => {
+  const { w, input, claim, options } = await publisherWorld();
+  let calls = 0;
+  const sign = async () => ({ url: `https://storage.googleapis.com/old-${++calls}`, expiresAtMs: NOW + 100_000 });
+  const legacy = await publishStudioProviderInput(w.db, ADDRESS, claim, input, sign, options);
+  const routeDigest = studioDigest({ endpointId: "fal.queue", operationClass: "still-edit", provider: "fal", model: "fal-ai/flux-pro/kontext" });
+  const resumed = await publishStudioProviderInput(w.db, ADDRESS, claim, input, sign, { ...options, routeDigest, reuseLegacyBinding: true });
+  expect(resumed.url).toBe(legacy.url);
+  expect(resumed.routeDigest).toBe(routeDigest);
+  expect(calls).toBe(1);
+  await w.db.transaction(async (tx) => tx.delete(hostedArtifactProductionGrantPath(ACCOUNT, input.digest, ADDRESS.productionId)));
+  await expect(publishStudioProviderInput(w.db, ADDRESS, claim, input, sign, { ...options, routeDigest, reuseLegacyBinding: true })).rejects.toThrow();
+  expect(calls).toBe(1);
  });
 
  test("a resumed admission can revalidate an older unscoped signature without changing its URL", async () => {

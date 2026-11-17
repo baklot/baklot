@@ -322,6 +322,231 @@ describe("durable completion obligations", () => {
  const pathOf = (a: StudioAddress) => `${hostedProductionPath(a.accountId, a.productionId)}/studioWork/afterWork`;
  type Stored = { obligations: Record<string, { tokenId: string; dueAtMs: number; failures: number }> };
 
+ async function seedObligations(h: Harness, a: StudioAddress, ids: readonly string[]): Promise<Stored> {
+  const obligations = Object.fromEntries(ids.map((id) => [id, { tokenId: randomUUID(), dueAtMs: INITIAL, failures: 0 }]));
+  const stored = { format: "studio-after-work-v3", obligations };
+  await h.db.transaction(async (tx) => { tx.create(pathOf(a), stored); });
+  return stored;
+ }
+
+ for (const status of ["pending", "running-expired", "running-live"] as const) {
+  test(`a cancelled production retires its abandoned ${status} action without a callback`, async () => {
+   const h = harness(), a = address(`cancelled-obligation-${status}`);
+   await production(h, a);
+   const pending = action(a, "job", "studio.media");
+   const original: Action = status === "pending" ? pending : {
+    ...pending, status: "running", epoch: 3, owner: "worker", claimId: "worker-claim",
+    expiresAtMs: status === "running-live" ? INITIAL + 100_000 : INITIAL - 1,
+   };
+   await enqueue(h, a, [original]);
+   await seedObligations(h, a, ["job"]);
+   const repository = new ProductionRepository(h.db, a.accountId, { clock: h.clock, maxClockSkewMs: 0 });
+   const cancelled = await repository.cancel(a.productionId, 0);
+   const delivered: string[] = [];
+   await nudgeStudioWork(h.runtime({ async afterWork(_address, id) { delivered.push(id); } }), a, { budgetMs: 10_000 });
+   expect(delivered).toEqual([]);
+   expect(await h.db.get(pathOf(a))).toBeNull();
+   expect(await h.db.get(hostedActionPath(a.accountId, "job"))).toEqual(original);
+   expect(await h.db.get(hostedProductionPath(a.accountId, a.productionId))).toEqual(cancelled);
+   expect(await readStudioOpenWork(h.db)).toEqual([]);
+  });
+ }
+
+ test("retiring an abandoned terminal action preserves an unknown operation and its reservation", async () => {
+  const h = harness(), a = address("cancelled-unknown-obligation");
+  const f = await admission(h, a, "job", "studio.media", "unknown");
+  await seedObligations(h, a, ["job"]);
+  const repository = new ProductionRepository(h.db, a.accountId, { clock: h.clock, maxClockSkewMs: 0 });
+  await repository.cancel(a.productionId, 0);
+  const beforeOperation = await operation(h, a, f.operation.id);
+  const beforeReservation = await reservation(h, a, f.operation.id);
+  const beforeLedger = await readOperationLedger(h.db, a.accountId, a.productionId);
+  const beforeBudget = await f.budget.getProductionBudget(a.productionId);
+  let callbacks = 0;
+  await nudgeStudioWork(h.runtime({ async afterWork() { callbacks++; } }), a, { budgetMs: 10_000 });
+  expect(callbacks).toBe(0);
+  expect(await h.db.get(pathOf(a))).toBeNull();
+  expect(await operation(h, a, f.operation.id)).toEqual(beforeOperation);
+  expect(await reservation(h, a, f.operation.id)).toEqual(beforeReservation);
+  expect(await readOperationLedger(h.db, a.accountId, a.productionId)).toEqual(beforeLedger);
+  expect(await f.budget.getProductionBudget(a.productionId)).toEqual(beforeBudget);
+  expect(await clearStudioOpenWork(h.db, a)).toBe(false);
+  expect((await readStudioOpenWork(h.db)).map((item) => item.productionId)).toContain(a.productionId);
+ });
+
+ test("an action finishing after its outside read keeps the token and delivers on the next pass", async () => {
+  const h = harness(), a = address("abandoned-success-race");
+  await production(h, a);
+  await enqueue(h, a, [action(a, "job", "studio.media")]);
+  const original = await seedObligations(h, a, ["job"]);
+  await new ProductionRepository(h.db, a.accountId, { clock: h.clock, maxClockSkewMs: 0 }).cancel(a.productionId, 0);
+  const path = hostedActionPath(a.accountId, "job");
+  const observed = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+  let intercepted = false;
+  const db: StateDatabase = {
+   async get<T>(name: string): Promise<T | null> {
+    const value = await h.db.get<T>(name);
+    if (!intercepted && name === path) { intercepted = true; observed.resolve(); await resume.promise; }
+    return value;
+   },
+   listActions: (key, productionId) => h.db.listActions(key, productionId),
+   transaction: (body) => h.db.transaction(body),
+  };
+  const delivered: string[] = [];
+  const rt = h.runtime({ db, async afterWork(_address, id) { delivered.push(id); } });
+  const first = nudgeStudioWork(rt, a, { budgetMs: 10_000 });
+  await observed.promise;
+  await finishAction(h.db, a, "job");
+  resume.resolve(); await first;
+  expect(delivered).toEqual([]);
+  expect((await h.db.get<Stored>(pathOf(a)))?.obligations["job"]).toEqual(original.obligations["job"]);
+  expect((await readStudioOpenWork(h.db)).map((item) => item.productionId)).toContain(a.productionId);
+  await nudgeStudioWork({ ...rt, db: h.db }, a, { budgetMs: 10_000 });
+  expect(delivered).toEqual(["job"]);
+  expect(await h.db.get(pathOf(a))).toBeNull();
+  expect(await readStudioOpenWork(h.db)).toEqual([]);
+ });
+
+ test("a stale pending snapshot after a real finish never retires the completion callback", async () => {
+  const h = harness(), a = address("abandoned-stale-pending");
+  await production(h, a);
+  await enqueue(h, a, [action(a, "job", "studio.media")]);
+  const original = await seedObligations(h, a, ["job"]);
+  await finishAction(h.db, a, "job");
+  await new ProductionRepository(h.db, a.accountId, { clock: h.clock, maxClockSkewMs: 0 }).cancel(a.productionId, 0);
+  const path = hostedActionPath(a.accountId, "job");
+  let intercepted = false;
+  const db: StateDatabase = {
+   async get<T>(name: string): Promise<T | null> {
+    const value = await h.db.get<T>(name);
+    if (!intercepted && name === path && value !== null) {
+     intercepted = true;
+     return { ...(value as unknown as Action), status: "pending" } as unknown as T;
+    }
+    return value;
+   },
+   listActions: (key, productionId) => h.db.listActions(key, productionId),
+   transaction: (body) => h.db.transaction(body),
+  };
+  const delivered: string[] = [];
+  const rt = h.runtime({ db, async afterWork(_address, id) { delivered.push(id); } });
+  await nudgeStudioWork(rt, a, { budgetMs: 10_000 });
+  expect(delivered).toEqual([]);
+  expect((await h.db.get<Stored>(pathOf(a)))?.obligations["job"]).toEqual(original.obligations["job"]);
+  await nudgeStudioWork({ ...rt, db: h.db }, a, { budgetMs: 10_000 });
+  expect(delivered).toEqual(["job"]);
+  expect(await h.db.get(pathOf(a))).toBeNull();
+ });
+
+ test("replacing the obligation token between observation and retirement preserves the replacement", async () => {
+  const h = harness(), a = address("abandoned-token-race");
+  await production(h, a);
+  await enqueue(h, a, [action(a, "job", "studio.media")]);
+  await seedObligations(h, a, ["job"]);
+  await new ProductionRepository(h.db, a.accountId, { clock: h.clock, maxClockSkewMs: 0 }).cancel(a.productionId, 0);
+  const actionPath = hostedActionPath(a.accountId, "job");
+  const observed = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+  let intercepted = false;
+  const db: StateDatabase = {
+   async get<T>(name: string): Promise<T | null> {
+    const value = await h.db.get<T>(name);
+    if (!intercepted && name === actionPath) { intercepted = true; observed.resolve(); await resume.promise; }
+    return value;
+   },
+   listActions: (key, productionId) => h.db.listActions(key, productionId),
+   transaction: (body) => h.db.transaction(body),
+  };
+  let callbacks = 0;
+  const running = nudgeStudioWork(h.runtime({ db, async afterWork() { callbacks++; } }), a, { budgetMs: 10_000 });
+  await observed.promise;
+  const replacement = randomUUID();
+  await h.db.transaction(async (tx) => {
+   const before = await tx.get<Stored>(pathOf(a));
+   if (!before) throw new Error("missing obligation");
+   tx.set(pathOf(a), { ...before, obligations: { ...before.obligations, job: { ...before.obligations["job"]!, tokenId: replacement } } });
+  });
+  resume.resolve(); await running;
+  expect(callbacks).toBe(0);
+  expect((await h.db.get<Stored>(pathOf(a)))?.obligations["job"]?.tokenId).toBe(replacement);
+  expect((await readStudioOpenWork(h.db)).map((item) => item.productionId)).toContain(a.productionId);
+ });
+
+ test("an active production defers a pending action rather than retiring or delivering it", async () => {
+  const h = harness(), a = address("active-obligation");
+  await production(h, a);
+  await enqueue(h, a, [action(a, "job", "studio.interpret")]);
+  const original = await seedObligations(h, a, ["job"]);
+  let callbacks = 0;
+  await nudgeStudioWork(h.runtime({ async afterWork() { callbacks++; } }), a, { budgetMs: 10_000 });
+  expect(callbacks).toBe(0);
+  expect((await h.db.get<Stored>(pathOf(a)))?.obligations["job"]).toEqual({
+   tokenId: original.obligations["job"]!.tokenId, dueAtMs: INITIAL + 300_000, failures: 0,
+  });
+  expect((await h.db.get<Production>(hostedProductionPath(a.accountId, a.productionId)))?.status).toBe("active");
+ });
+
+ for (const staleField of ["productionId", "revision", "status", "epoch"] as const) {
+  test(`retirement refuses a stale ${staleField} observation`, async () => {
+   const h = harness(), a = address(`abandoned-stale-${staleField}`);
+   await production(h, a);
+   await enqueue(h, a, [action(a, "job", "studio.media")]);
+   const original = await seedObligations(h, a, ["job"]);
+   await new ProductionRepository(h.db, a.accountId, { clock: h.clock, maxClockSkewMs: 0 }).cancel(a.productionId, 0);
+   const productionPath = hostedProductionPath(a.accountId, a.productionId);
+   const actionPath = hostedActionPath(a.accountId, "job");
+   let intercepted = false;
+   const db: StateDatabase = {
+    async get<T>(name: string): Promise<T | null> {
+     const value = await h.db.get<T>(name);
+     if (!intercepted && value !== null && staleField !== "epoch" && name === productionPath) {
+      intercepted = true;
+      const film = value as unknown as Production;
+      const changed = staleField === "productionId" ? { id: "another-production" } : staleField === "revision" ? { revision: film.revision - 1 } : { status: "completed" };
+      return { ...film, ...changed } as unknown as T;
+     }
+     if (!intercepted && value !== null && staleField === "epoch" && name === actionPath) {
+      intercepted = true;
+      const current = value as unknown as Action;
+      return { ...current, epoch: current.epoch + 1 } as unknown as T;
+     }
+     return value;
+    },
+    listActions: (key, productionId) => h.db.listActions(key, productionId),
+    transaction: (body) => h.db.transaction(body),
+   };
+   let callbacks = 0;
+   const rt = h.runtime({ db, async afterWork() { callbacks++; } });
+   await nudgeStudioWork(rt, a, { budgetMs: 10_000 });
+   expect(intercepted).toBe(true);
+   expect(callbacks).toBe(0);
+   expect((await h.db.get<Stored>(pathOf(a)))?.obligations["job"]).toEqual(original.obligations["job"]);
+   expect((await readStudioOpenWork(h.db)).map((item) => item.productionId)).toContain(a.productionId);
+   await nudgeStudioWork({ ...rt, db: h.db }, a, { budgetMs: 10_000 });
+   expect(await h.db.get(pathOf(a))).toBeNull();
+  });
+ }
+
+ test("a completed production delivers the finished action and retires the abandoned sibling", async () => {
+  const h = harness(), a = address("completed-two-obligations");
+  await production(h, a);
+  const done = { ...action(a, "done", "studio.generate"), status: "succeeded" as const };
+  const pending = action(a, "pending", "studio.media");
+  await enqueue(h, a, [done, pending]);
+  await seedObligations(h, a, ["done", "pending"]);
+  await h.db.transaction(async (tx) => {
+   const path = hostedProductionPath(a.accountId, a.productionId), current = await tx.get<Production>(path);
+   if (!current) throw new Error("missing production");
+   tx.set(path, { ...current, status: "completed", revision: current.revision + 1 });
+  });
+  const delivered: string[] = [];
+  await nudgeStudioWork(h.runtime({ async afterWork(_address, id) { delivered.push(id); } }), a, { budgetMs: 10_000 });
+  expect(delivered).toEqual(["done"]);
+  expect(await h.db.get(pathOf(a))).toBeNull();
+  expect(await readStudioOpenWork(h.db)).toEqual([]);
+  expect(await h.db.get(hostedActionPath(a.accountId, "done"))).toEqual(done);
+  expect(await h.db.get(hostedActionPath(a.accountId, "pending"))).toEqual(pending);
+ });
+
  test("a failed callback stays indexed, backs off and is delivered after restart", async () => {
   const h = harness(), a = address("callback-failure");
   await production(h, a);

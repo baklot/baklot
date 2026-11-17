@@ -1,21 +1,18 @@
 import { createHash } from "node:crypto";
-import { mkdtemp, open, rm } from "node:fs/promises";
+import { open } from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
-import { paidFetch } from "../../../core/src/spend-authority.ts";
+import { paidFetch, type FetchImpl } from "../../../core/src/spend-authority.ts";
 import type { OperationClass } from "../../../core/src/operation-classes.ts";
 import { elevenLabsRequestShape } from "../../../core/src/elevenlabs-request-shape.ts";
-import type { StudioMediaTransport, StudioPreparedTransport, StudioSendContext, StudioSendResult } from "../../../pipeline/src/hosted/studio/contract.ts";
+import type { StudioMediaTransport, StudioPreparedTransport, StudioSendContext, StudioSendResult, StudioSpoolReservation } from "../../../pipeline/src/hosted/studio/contract.ts";
 import { STUDIO_MEDIA_MAX_BYTES } from "../../../pipeline/src/hosted/studio/media-store.ts";
 import { responseContainsCredential } from "../../../core/src/secret-scan.ts";
 
 export const STUDIO_DIRECT_AUDIO_MAX_BYTES = STUDIO_MEDIA_MAX_BYTES;
 export interface StudioElevenLabsTransportOptions {
-  readonly fetch?: typeof fetch;
-  /** Optional tighter bound and staging root for local callers and tests. */
-  readonly maxBytes?: number;
-  readonly spoolRoot?: string;
+  readonly fetch?: FetchImpl;
+  readonly spool?: StudioSpoolReservation | null;
 }
 export class StudioElevenLabsRefused extends Error {
   constructor(message: string) { super(message); this.name = "StudioElevenLabsRefused"; }
@@ -120,10 +117,6 @@ async function fileContainsCredential(path: string, size: number, credential: st
 
 /** Synchronous audio routes. Neither route requires a poll or a media download. */
 export function createStudioElevenLabsTransport(options: StudioElevenLabsTransportOptions = {}): StudioMediaTransport {
-  const maxAudioBytes = options.maxBytes ?? STUDIO_DIRECT_AUDIO_MAX_BYTES;
-  if (!Number.isSafeInteger(maxAudioBytes) || maxAudioBytes < 1 || maxAudioBytes > STUDIO_DIRECT_AUDIO_MAX_BYTES) throw new StudioElevenLabsRefused("Invalid audio byte limit");
-  const spoolRoot = options.spoolRoot ?? tmpdir();
-  if (!isAbsolute(spoolRoot)) throw new StudioElevenLabsRefused("Invalid audio spool root");
   return {
     async prepare(request): Promise<StudioPreparedTransport> {
       if (!("kind" in request) || request.provider !== "elevenLabs") throw new StudioElevenLabsRefused("Not an ElevenLabs media request");
@@ -156,13 +149,10 @@ export function createStudioElevenLabsTransport(options: StudioElevenLabsTranspo
       let body: unknown;
       try { body = JSON.parse(h.body); } catch { throw new StudioElevenLabsRefused("Invalid ElevenLabs request"); }
       if (typeof body !== "object" || body === null || !("model_id" in body) || body.model_id !== op.model) throw new StudioElevenLabsRefused("ElevenLabs model does not match its operation");
-      let directory: string | undefined, disposal: Promise<void> | undefined, response: Response | undefined;
-      const dispose = (): Promise<void> => {
-        disposal ??= Promise.resolve().then(async () => {
-          if (directory !== undefined) await rm(directory, { recursive: true, force: true });
-        }).catch(() => { });
-        return disposal;
-      };
+      const spool = options.spool;
+      if (!spool || spool.released !== false || !Number.isSafeInteger(spool.bytes) || spool.bytes < 1 || spool.bytes > STUDIO_DIRECT_AUDIO_MAX_BYTES || typeof spool.directory !== "string" || !isAbsolute(spool.directory) || typeof spool.release !== "function") throw new StudioElevenLabsRefused("Direct audio has no reserved spool");
+      let response: Response | undefined;
+      const dispose = async (): Promise<void> => { await spool.release(); };
       try {
         response = await paidFetch(endpoint, h.url, { method: "POST", headers: { "xi-api-key": context.apiKey, "content-type": "application/json", accept: "audio/mpeg" }, body: h.body, redirect: "error" }, options.fetch);
         const characterCost = response.headers.get("character-cost");
@@ -172,17 +162,16 @@ export function createStudioElevenLabsTransport(options: StudioElevenLabsTranspo
         if (!response.ok) throw new Error();
         const mediaType = (response.headers.get("content-type") ?? "").split(";")[0]!.trim().toLowerCase();
         if (mediaType !== "audio/mpeg") throw new Error();
-        directory = await mkdtemp(join(spoolRoot, "baklot-studio-send-"));
-        const path = join(directory, "result");
+        const path = join(spool.directory, "result");
         const handle = await open(path, "wx", 0o600);
         let bytes: number;
-        try { bytes = await spoolDirectAudio(response, handle, maxAudioBytes); }
+        try { bytes = await spoolDirectAudio(response, handle, spool.bytes); }
         finally { await handle.close(); }
         if (await fileContainsCredential(path, bytes, context.apiKey)) throw new Error();
         return { providerJobId: requestId || null, result: { file: { path, bytes, dispose }, mediaType }, receipt };
       } catch {
-        if (response?.body && !response.body.locked) await response.body.cancel().catch(() => { });
-        await dispose();
+        try { if (response?.body && !response.body.locked) await response.body.cancel(); } catch { /* The ledger release still owns cleanup. */ }
+        await spool.release();
         throw new StudioElevenLabsRefused("ElevenLabs submission outcome is unknown");
       }
     },

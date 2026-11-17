@@ -314,6 +314,7 @@ export async function requestStudioReviewMedia(rt: StudioReviewRuntime, address:
       const state = await rt.db.transaction(async (tx) => {
         const [rawState, rawClaim] = await Promise.all([tx.get<unknown>(stateDoc), tx.get<unknown>(claimDoc)]);
         const current = checkedState(rawState), now = clock(rt);
+        if (checkedClaim(rawClaim)?.committed !== undefined) return current;
         const unclaimed = current.state === "queued" ||
           (current.state === "running" && (current.leaseUntil === null || !(Date.parse(current.leaseUntil) > now)));
         const unchanged = current.state === result.state.state && current.attempt === result.state.attempt &&
@@ -439,7 +440,7 @@ async function commitReviewOutputs(rt: StudioReviewJobRuntime, address: StudioAd
   });
 }
 
-async function finishCommittedReview(rt: StudioReviewJobRuntime, address: StudioAddress, record: ReviewMediaRecord, generation: number, committed: ReviewCommit, recovery: boolean): Promise<StudioReviewMediaState | null> {
+async function finishCommittedReview(rt: StudioReviewJobRuntime, address: StudioAddress, record: ReviewMediaRecord, generation: number, committed: ReviewCommit, holder: Pick<Claim, "runner" | "attempt">, recovery: boolean): Promise<StudioReviewMediaState | "lost" | null> {
   const staging = rt.media.store.staging;
   if (!staging) return null;
   const owner = ownerOf(address, record.stageId, record.id, generation);
@@ -487,7 +488,7 @@ async function finishCommittedReview(rt: StudioReviewJobRuntime, address: Studio
       if (!proofMatches(file, proof?.digests[file.digest], await staging.storedMetadata(file.digest))) return null;
     } else if (!(await staging.stored(file))) return null;
   }
-  const finished = await rt.db.transaction(async (tx) => {
+  const finished = await rt.db.transaction<StudioReviewMediaState | "lost" | null>(async (tx) => {
     const [rawClaim, rawState, rawProof] = await Promise.all([
       tx.get<unknown>(claimPath(address, record.id)), tx.get<unknown>(statePath(address, record.id)), tx.get<unknown>(proofDoc),
     ]);
@@ -500,6 +501,7 @@ async function finishCommittedReview(rt: StudioReviewJobRuntime, address: Studio
     }
     if (currentState.state === "finished") return canonicalStateJson(currentState.outputs) === canonicalStateJson(committed.outputs) ? currentState : null;
     if (currentState.state !== "running") return null;
+    if (currentState.runner !== holder.runner || currentState.attempt !== holder.attempt) return "lost";
     const next: StudioReviewMediaState = { ...currentState, state: "finished", leaseUntil: null, updatedAt: new Date(clock(rt)).toISOString(), outputs: committed.outputs, failure: null };
     tx.set(statePath(address, record.id), next);
     return next;
@@ -515,7 +517,22 @@ export async function runStudioReviewMedia(rt: StudioReviewJobRuntime, address: 
     ]);
     const record = checkedRecord(rawRecord, address, id), state = checkedState(rawState), now = clock(rt), document = checkedClaim(rawClaim);
     if (state.state === "finished") return { record, state, claim: null, disposition: "settled" as const };
-    if (document?.committed !== undefined) return { record, state, claim: null, disposition: "committed" as const, committed: document.committed, generation: document.generation };
+    if (document?.committed !== undefined) {
+      if (state.state === "running" && state.leaseUntil !== null && Date.parse(state.leaseUntil) > now) {
+        if (state.runner === null || state.attempt < 1) throw new StateConflict("invalid live review recovery identity");
+        const claim = { runner: state.runner, attempt: state.attempt, generation: document.generation };
+        return { record, state, claim, disposition: "committed" as const, committed: document.committed, generation: document.generation };
+      }
+      const attempt = state.attempt + 1;
+      if (!Number.isSafeInteger(attempt)) throw new StateConflict("review recovery attempt exhausted");
+      const claim = { runner: options.runner, attempt, generation: document.generation };
+      const running: StudioReviewMediaState = {
+        ...state, state: "running", runner: claim.runner, attempt: claim.attempt,
+        leaseUntil: new Date(now + LEASE_MS).toISOString(), updatedAt: new Date(now).toISOString(), outputs: null, failure: null
+      };
+      tx.set(statePath(address, id), running);
+      return { record, state: running, claim, disposition: "committed" as const, committed: document.committed, generation: document.generation };
+    }
     if (state.state === "failed") return { record, state, claim: null, disposition: "settled" as const };
     if (state.state === "running" && state.leaseUntil !== null && Date.parse(state.leaseUntil) > now) return { record, state, claim: null, disposition: "busy" as const };
     if (state.attempt >= 3) {
@@ -534,7 +551,11 @@ export async function runStudioReviewMedia(rt: StudioReviewJobRuntime, address: 
   options.onDisposition?.(claimed.disposition);
   if (claimed.disposition === "committed") {
     try {
-      const finished = await finishCommittedReview(rt, address, claimed.record, claimed.generation, claimed.committed, true);
+      const finished = await finishCommittedReview(rt, address, claimed.record, claimed.generation, claimed.committed, claimed.claim, true);
+      if (finished === "lost") {
+        options.onDisposition?.("lost");
+        return checkedState(await rt.db.get<unknown>(statePath(address, id)));
+      }
       if (finished !== null) return finished;
     } catch { /* The durable commit remains available for another recovery. */ }
     options.onDisposition?.("promotion_blocked");
@@ -615,7 +636,8 @@ export async function runStudioReviewMedia(rt: StudioReviewJobRuntime, address: 
     if (!checked.success) throw new MediaFailure("source_unreadable", "Review output facts are invalid");
     durable = await commitReviewOutputs(rt, address, claimed.record, beforeTimeline.state, claim, checked.data);
     if (durable === null) return lost(checkedState(await rt.db.get<unknown>(statePath(address, id))));
-    const finished = await finishCommittedReview(rt, address, claimed.record, claim.generation, durable, false);
+    const finished = await finishCommittedReview(rt, address, claimed.record, claim.generation, durable, claim, false);
+    if (finished === "lost") return lost(checkedState(await rt.db.get<unknown>(statePath(address, id))));
     if (finished !== null) return finished;
     options.onDisposition?.("promotion_blocked");
     return checkedState(await rt.db.get<unknown>(statePath(address, id)));
@@ -736,17 +758,19 @@ export async function reclaimStudioReviewStaging(rt: StudioReviewReclaimRuntime,
         if (claim.generation > parsed.generation) return { kind: "delete" as const };
         const live = state.state === "running" && (state.leaseUntil === null || Date.parse(state.leaseUntil) + skew > now);
         if (claim.committed !== undefined) {
+          const recoveryLive = state.state === "running" && state.leaseUntil !== null && Date.parse(state.leaseUntil) + skew > now;
+          const restart = !recoveryLive && state.state !== "finished";
           const keep = studioReviewRecordDigests({ record, state: { ...state, outputs: claim.committed.outputs } });
           const source = claim.committed.sources[parsed.digest];
-          if (!source) return { kind: "keep" as const };
-          if (source.generation !== object.generation) return { kind: "keep" as const, alarm: "Review staging generation changed after commit." };
-          if (!keep.includes(parsed.digest)) return { kind: "keep" as const };
+          if (!source) return { kind: "keep" as const, restart };
+          if (source.generation !== object.generation) return { kind: "keep" as const, alarm: "Review staging generation changed after commit.", restart };
+          if (!keep.includes(parsed.digest)) return { kind: "keep" as const, restart };
           const proof = checkedPromotion(rawProof, parsed.recordId, parsed.generation)?.digests[parsed.digest];
-          if (!proof) return { kind: "keep" as const, restart: !live && state.state !== "finished" };
+          if (!proof) return { kind: "keep" as const, restart };
           if (proof.bytes !== source.bytes || proof.mediaType !== source.mediaType) {
-            return { kind: "keep" as const, alarm: "Review promotion proof conflicts with its commit.", restart: !live && state.state !== "finished" };
+            return { kind: "keep" as const, alarm: "Review promotion proof conflicts with its commit.", restart };
           }
-          return { kind: "check" as const, file: { digest: parsed.digest, bytes: source.bytes, mediaType: source.mediaType }, proof, restart: !live && state.state !== "finished" };
+          return { kind: "check" as const, file: { digest: parsed.digest, bytes: source.bytes, mediaType: source.mediaType }, proof, restart };
         }
         if (live || state.state === "finished") return { kind: "keep" as const };
         if (claim.reclaimed?.generation !== parsed.generation) {

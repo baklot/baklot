@@ -1,4 +1,4 @@
-import { createPublicKey, verify, type JsonWebKey, type KeyObject } from "node:crypto";
+import { createPublicKey, verify, type JsonWebKeyInput, type KeyObject } from "node:crypto";
 import type { VendorFetch } from "./deps.ts";
 
 export const GOOGLE_OIDC_CERTS_URL = "https://www.googleapis.com/oauth2/v3/certs";
@@ -29,7 +29,7 @@ export function googleSweeperKeys(input: { readonly fetch: VendorFetch; readonly
     const duplicates = new Set<string>();
     for (const item of body.keys) {
       if (item === null || typeof item !== "object") continue;
-      const jwk = item as JsonWebKey & { kid?: unknown; alg?: unknown; use?: unknown };
+      const jwk = item as JsonWebKeyInput["key"] & { kid?: unknown; alg?: unknown; use?: unknown };
       if (jwk.kty !== "RSA" || typeof jwk.kid !== "string" || jwk.kid.length === 0 || jwk.kid.length > 256 ||
         (jwk.alg !== undefined && jwk.alg !== "RS256") || (jwk.use !== undefined && jwk.use !== "sig")) continue;
       if (keys.has(jwk.kid) || duplicates.has(jwk.kid)) {

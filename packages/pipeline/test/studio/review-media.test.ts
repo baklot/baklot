@@ -77,7 +77,7 @@ describe("studio review media engine", () => {
     };
     const rt: StudioReviewRuntime = {
       db, clock: () => now, leaseMs: 30_000, maxClockSkewMs: 1000, isProven: () => false, interpreter: null,
-      media: { store, tool, jobs: { async start(target) { starts.push(target.id); return true; } }, async notify() {} },
+      media: { store, tool, jobs: { async start(target) { starts.push(target.id); return true; } }, async notify() { } },
     };
     const source = { ...fixture(), programs: [{ key: "DEFAULT_MEDIA" as const, digest: program.digest, mediaType: "video/mp4" }] };
     return { db, driver, store, program, starts, calls, rt, source, setTime(value: number) { now = value; }, setHook(value: typeof hook) { hook = value; } };
@@ -148,6 +148,148 @@ describe("studio review media engine", () => {
       const stored = await w.driver.stat("review-test", `store-v2/sha256/${digest.slice(7, 9)}/${digest.slice(7)}`);
       expect(stored?.contentType).toBe(source.mediaType);
       expect(stored?.metadata).toEqual({ digest, bytes: String(source.bytes), mediaType: source.mediaType });
+    }
+  });
+
+  test("concurrent recoveries keep one immutable commit and one set of proofs", async () => {
+    const w = await world(), staging = w.store.staging!;
+    let blocked = true;
+    const store: StudioMediaStore = {
+      ...w.store, staging: {
+        ...staging, async promote(...args) {
+          return blocked ? null : staging.promote(...args);
+        }
+      }
+    };
+    const rt: StudioReviewRuntime = { ...w.rt, media: { ...w.rt.media, store } };
+    const requested = await requestStudioReviewMedia(rt, ADDRESS, w.source, null);
+    expect((await runStudioReviewMedia(rt, ADDRESS, requested.id, { runner: "first" })).state).toBe("running");
+    const root = `${hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId)}/reviewMedia/${requested.id}`;
+    const before = await w.db.get(`${root}/claim/current`);
+    blocked = false;
+    const [left, right] = await Promise.all([
+      runStudioReviewMedia(rt, ADDRESS, requested.id, { runner: "recovery-a" }),
+      runStudioReviewMedia(rt, ADDRESS, requested.id, { runner: "recovery-b" }),
+    ]);
+    expect([left.state, right.state]).toContain("finished");
+    expect([left.state, right.state].every((state) => state === "running" || state === "finished")).toBe(true);
+    expect((await runStudioReviewMedia(rt, ADDRESS, requested.id, { runner: "final-read" })).state).toBe("finished");
+    expect(await w.db.get(`${root}/claim/current`)).toEqual(before);
+    expect(await w.db.get(`${root}/promotion/${String(1).padStart(20, "0")}`)).not.toBeNull();
+  });
+
+  test("a crash after shared upload and before its marker resumes the committed attempt", async () => {
+    const w = await world();
+    const requested = await requestStudioReviewMedia(w.rt, ADDRESS, w.source, null);
+    const upload = w.driver.upload.bind(w.driver);
+    let failMarker = true;
+    w.driver.upload = async (bucket, path, data, options) => {
+      if (failMarker && path.startsWith("store-v2/") && path.endsWith(".meta.json")) {
+        failMarker = false;
+        throw new Error("marker interrupted");
+      }
+      return upload(bucket, path, data, options);
+    };
+    const dispositions: string[] = [];
+    expect((await runStudioReviewMedia(w.rt, ADDRESS, requested.id, { runner: "first", onDisposition: (value) => dispositions.push(value) })).state).toBe("running");
+    expect(dispositions).toContain("promotion_blocked");
+    const root = `${hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId)}/reviewMedia/${requested.id}`;
+    const claim = await w.db.get<{ generation: number; committed: { sources: Record<string, unknown> } }>(`${root}/claim/current`);
+    expect(claim?.generation).toBe(1);
+    let incomplete = "";
+      const path = `store-v2/sha256/${digest.slice(7, 9)}/${digest.slice(7)}`;
+      if (await w.driver.stat("review-test", path) && !(await w.driver.stat("review-test", `${path}.meta.json`))) incomplete = path;
+    }
+    expect(incomplete).not.toBe("");
+    expect((await runStudioReviewMedia(w.rt, ADDRESS, requested.id, { runner: "recovery" })).state).toBe("finished");
+    expect(await w.driver.stat("review-test", `${incomplete}.meta.json`)).not.toBeNull();
+    expect((await w.db.get<{ generation: number }>(`${root}/claim/current`))?.generation).toBe(1);
+  });
+
+  test("a proof survives a crash before finish and recovery does not reread promoted sources", async () => {
+    const w = await world();
+    const requested = await requestStudioReviewMedia(w.rt, ADDRESS, w.source, null);
+    const root = `${hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId)}/reviewMedia/${requested.id}`;
+    const transaction = w.db.transaction.bind(w.db);
+    let interrupt = true;
+    w.db.transaction = async (body) => transaction(async (tx) => {
+      const wrapped: StateTransaction = {
+        get: (path) => tx.get(path), create: (path, value) => tx.create(path, value), delete: (path) => tx.delete(path),
+        set(path, value) {
+          if (interrupt && path === `${root}/state/current` && typeof value === "object" && value !== null &&
+            "state" in value && value.state === "finished") {
+            interrupt = false;
+            throw new Error("finish interrupted");
+          }
+          tx.set(path, value);
+        },
+      };
+      return body(wrapped);
+    });
+    expect((await runStudioReviewMedia(w.rt, ADDRESS, requested.id, { runner: "first" })).state).toBe("running");
+    const claim = await w.db.get<{ committed: { sources: Record<string, unknown> } }>(`${root}/claim/current`);
+    expect(await w.db.get(`${root}/promotion/${String(1).padStart(20, "0")}`)).not.toBeNull();
+    expect((await reclaimStudioReviewStaging(w.rt, { untilMs: INITIAL_TIME + 60_000 })).kept).toBeGreaterThan(0);
+    const sourcePaths = new Set(Object.keys(claim!.committed.sources).map((digest) => `store-v2/sha256/${digest.slice(7, 9)}/${digest.slice(7)}`));
+    const download = w.driver.downloadRange.bind(w.driver);
+    let protectedReads = 0;
+    w.driver.downloadRange = async (bucket, path, range, generation, signal) => {
+      if (path.startsWith("review-staging/") || sourcePaths.has(path)) protectedReads++;
+      return download(bucket, path, range, generation, signal);
+    };
+    expect((await runStudioReviewMedia(w.rt, ADDRESS, requested.id, { runner: "recovery" })).state).toBe("finished");
+    expect(protectedReads).toBe(0);
+  });
+
+  test("finished committed staging survives both job completion and the global sweep", async () => {
+    const w = await world(), staging = w.store.staging!;
+    const store: StudioMediaStore = { ...w.store, staging: { ...staging, async remove() { throw new Error("committed cleanup attempted"); } } };
+    const rt: StudioReviewRuntime = { ...w.rt, media: { ...w.rt.media, store } };
+    const requested = await requestStudioReviewMedia(rt, ADDRESS, w.source, null);
+    expect((await runStudioReviewMedia(rt, ADDRESS, requested.id, { runner: "job" })).state).toBe("finished");
+    const before = await w.driver.list("review-test", { prefix: "review-staging/", limit: 100 });
+    expect(before.length).toBeGreaterThan(0);
+    const sweep = await reclaimStudioReviewStaging(w.rt, { untilMs: INITIAL_TIME + 60_000 });
+    expect(sweep.deleted).toBe(0);
+    expect(sweep.kept).toBe(before.length);
+    expect((await studioReviewMediaFor(w.db, ADDRESS, "animatic", 2))?.state.state).toBe("finished");
+    expect(await w.driver.list("review-test", { prefix: "review-staging/", limit: 100 })).toEqual(before);
+  });
+
+  test("a reclaim fence wins against a worker paused before its commit", async () => {
+    const w = await world(), staging = w.store.staging!;
+    const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    let paused = false;
+    const store: StudioMediaStore = {
+      ...w.store, staging: {
+        ...staging, async source(...args) {
+          const result = await staging.source(...args);
+          if (result !== null && !paused) { paused = true; entered.resolve(); await release.promise; }
+          return result;
+        }
+      }
+    };
+    const rt: StudioReviewRuntime = { ...w.rt, media: { ...w.rt.media, store } };
+    const requested = await requestStudioReviewMedia(rt, ADDRESS, w.source, null);
+    const working = runStudioReviewMedia(rt, ADDRESS, requested.id, { runner: "slow" });
+    try {
+      await entered.promise;
+      w.setTime(INITIAL_TIME + 11 * 60_000);
+      const sweep = await reclaimStudioReviewStaging(rt, { untilMs: INITIAL_TIME + 12 * 60_000 });
+      expect(sweep.deleted).toBeGreaterThan(0);
+      const root = `${hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId)}/reviewMedia/${requested.id}`;
+      const fenced = await w.db.get<{ reclaimed?: { generation: number }; committed?: unknown }>(`${root}/claim/current`);
+      expect(fenced?.reclaimed?.generation).toBe(1);
+      expect(fenced?.committed).toBeUndefined();
+      release.resolve();
+      const stopped = await working;
+      expect(stopped.state).toBe("running");
+      expect((await w.db.get<{ committed?: unknown }>(`${root}/claim/current`))?.committed).toBeUndefined();
+      expect((await runStudioReviewMedia(rt, ADDRESS, requested.id, { runner: "next" })).state).toBe("finished");
+      expect((await w.db.get<{ generation: number }>(`${root}/claim/current`))?.generation).toBe(2);
+    } finally {
+      release.resolve();
+      await working.catch(() => undefined);
     }
   });
 
@@ -408,10 +550,12 @@ describe("studio review media engine", () => {
   test("an interrupted source write stays queued and a stale replay stores and launches it", async () => {
     const w = await world();
     let fail = true;
-    const store: StudioMediaStore = { ...w.store, async put(owner, bytes, mediaType, guard) {
-      if (fail && mediaType === "application/json") { fail = false; throw new Error("source storage interrupted"); }
-      return w.store.put(owner, bytes, mediaType, guard);
-    } };
+    const store: StudioMediaStore = {
+      ...w.store, async put(owner, bytes, mediaType, guard) {
+        if (fail && mediaType === "application/json") { fail = false; throw new Error("source storage interrupted"); }
+        return w.store.put(owner, bytes, mediaType, guard);
+      }
+    };
     const rt: StudioReviewRuntime = { ...w.rt, media: { ...w.rt.media, store } };
     await expect(requestStudioReviewMedia(rt, ADDRESS, w.source, null)).rejects.toThrow("source storage interrupted");
     expect(w.starts).toEqual([]);
@@ -505,11 +649,15 @@ describe("studio review media engine", () => {
     w.setHook(async (_input, call) => { if (call === 1) { entered.resolve(); await release.promise; } });
     let rt: StudioReviewRuntime;
     rt = {
-      ...w.rt, media: { ...w.rt.media, jobs: { async start(target) {
-        await w.rt.media.jobs.start(target);
-        if (w.starts.length === 2) void runStudioReviewMedia(rt, ADDRESS, target.id, { runner: "relaunched" }).then(relaunched.resolve, relaunched.reject);
-        return true;
-      } } },
+      ...w.rt, media: {
+        ...w.rt.media, jobs: {
+          async start(target) {
+            await w.rt.media.jobs.start(target);
+            if (w.starts.length === 2) void runStudioReviewMedia(rt, ADDRESS, target.id, { runner: "relaunched" }).then(relaunched.resolve, relaunched.reject);
+            return true;
+          }
+        }
+      },
     };
     const queued = await requestStudioReviewMedia(rt, ADDRESS, w.source, null);
     const claimDoc = `${hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId)}/reviewMedia/${queued.id}/claim/current`;
@@ -851,12 +999,16 @@ describe("studio review media engine", () => {
     let started = false;
     w.setHook(async () => { entered.resolve(); await release.promise; });
     const unavailable: StudioReviewRuntime = {
-      ...w.rt, media: { ...w.rt.media, tool: null, jobs: { async start() {
-        started = true;
-        void runStudioReviewMedia(w.rt, ADDRESS, previous.id, { runner: "replacement" }).then(completed.resolve, completed.reject);
-        await entered.promise;
-        return false;
-      } } },
+      ...w.rt, media: {
+        ...w.rt.media, tool: null, jobs: {
+          async start() {
+            started = true;
+            void runStudioReviewMedia(w.rt, ADDRESS, previous.id, { runner: "replacement" }).then(completed.resolve, completed.reject);
+            await entered.promise;
+            return false;
+          }
+        }
+      },
     };
     try {
       const requested = await requestStudioReviewMedia(unavailable, ADDRESS, w.source, null);

@@ -5,10 +5,22 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { Writable } from "node:stream";
 import type { Storage } from "@google-cloud/storage";
+import { digestBytes } from "../src/fingerprint.ts";
 import { CloudGcsStorageDriver, FileSystemGcsStorageDriver, MemoryGcsStorageDriver } from "../src/gcs-driver.ts";
 import { ArtifactCacheCapacityError, ArtifactCacheRootActive, ArtifactCacheRootClosing, ArtifactCacheRootExists, ArtifactCacheRootShared, ArtifactCacheRootUnknown, ArtifactScopeRequired, ArtifactStoreDisposed, GcsArtifactStore, artifactCacheRoots, destroyPrivateArtifactCacheRoot, holdArtifactScope, withArtifactScope } from "../src/gcs-store.ts";
 import { createArtifactStore, FileSystemArtifactStore } from "../src/store.ts";
 import type { ArtifactDigest } from "../src/domain.ts";
+
+// These controls exercise Date.now-backed deadlines against the platform clock.
+async function expectCapacityRefusalWithin500ms(reservation: Promise<unknown>): Promise<void> {
+  const timeout = Promise.withResolvers<never>();
+  const timer = setTimeout(() => timeout.reject(new Error("Capacity refusal did not settle promptly")), 500);
+  try {
+    await expect(Promise.race([reservation, timeout.promise])).rejects.toBeInstanceOf(ArtifactCacheCapacityError);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 describe("GcsArtifactStore", () => {
   let driver: MemoryGcsStorageDriver;
@@ -439,6 +451,92 @@ describe("GcsArtifactStore", () => {
     });
   });
 
+  it("refuses a nested reservation held by its own adopted credit immediately", async () => {
+    const store = new GcsArtifactStore({ bucket: BUCKET, storageDriver: driver, localCacheDir: tempDir, prefix: "store-v2", immutableWrites: true, cache: { maxBytes: 8, requireScope: true } });
+    const capacity = await store.reserveCapacity(8, 0);
+    await withArtifactScope({ untilMs: 0, capacity }, async () => {
+      await expectCapacityRefusalWithin500ms(store.reserveCapacity(1, Date.now() + 10_000));
+    });
+  });
+
+  it("counts a partially converted credit and its pinned entry exactly once each", async () => {
+    const store = new GcsArtifactStore({ bucket: BUCKET, storageDriver: driver, localCacheDir: tempDir, prefix: "store-v2", immutableWrites: true, cache: { maxBytes: 8, requireScope: true } });
+    const capacity = await store.reserveCapacity(6, 0);
+    await withArtifactScope({ untilMs: 0, capacity }, async () => {
+      await store.put("abcd", "text/plain");
+      await expectCapacityRefusalWithin500ms(store.reserveCapacity(3, Date.now() + 10_000));
+      const boundary = await store.reserveCapacity(2, 0);
+      expect(boundary.bytes).toBe(2);
+      boundary.release();
+    });
+  });
+
+  it("counts adopted credits across ancestor scopes without rejecting the exact boundary", async () => {
+    const store = new GcsArtifactStore({ bucket: BUCKET, storageDriver: driver, localCacheDir: tempDir, prefix: "store-v2", immutableWrites: true, cache: { maxBytes: 8, requireScope: true } });
+    const parent = await store.reserveCapacity(3, 0);
+    await withArtifactScope({ untilMs: 0, capacity: parent }, async () => {
+      const child = await store.reserveCapacity(3, 0);
+      await withArtifactScope({ untilMs: 0, capacity: child }, async () => {
+        await withArtifactScope({ untilMs: 0 }, async () => {
+          await expectCapacityRefusalWithin500ms(store.reserveCapacity(3, Date.now() + 10_000));
+          const boundary = await store.reserveCapacity(2, 0);
+          expect(boundary.bytes).toBe(2);
+          boundary.release();
+        });
+      });
+    });
+  });
+
+  it("waits for a foreign scope's credit and only times out at its own deadline", async () => {
+    const store = new GcsArtifactStore({ bucket: BUCKET, storageDriver: driver, localCacheDir: tempDir, prefix: "store-v2", immutableWrites: true, cache: { maxBytes: 8, requireScope: true } });
+    for (const releaseBeforeDeadline of [true, false]) {
+      const capacity = await store.reserveCapacity(8, 0);
+      const release = Promise.withResolvers<void>();
+      const ready = Promise.withResolvers<void>();
+      const owner = withArtifactScope({ untilMs: 0, capacity }, async () => {
+        ready.resolve();
+        await release.promise;
+      });
+      await ready.promise;
+      try {
+        const deadline = Date.now() + 2000;
+        const pending = withArtifactScope({ untilMs: deadline }, async () => store.reserveCapacity(1, deadline));
+        let settled = false;
+        void pending.then((value) => { settled = true; value.release(); }, () => { settled = true; });
+        // This observation distinguishes a genuine wait from immediate self-refusal.
+        await Bun.sleep(50);
+        expect(settled).toBe(false);
+        if (releaseBeforeDeadline) {
+          release.resolve();
+          await owner;
+          expect((await pending).bytes).toBe(1);
+        } else {
+          await expect(pending).rejects.toBeInstanceOf(ArtifactCacheCapacityError);
+          expect(Date.now()).toBeGreaterThanOrEqual(deadline);
+        }
+      } finally {
+        release.resolve();
+        await owner;
+      }
+    }
+  });
+
+  it("ignores another ledger's credit and an already released credit", async () => {
+    const options = { bucket: BUCKET, storageDriver: driver, prefix: "store-v2", immutableWrites: true, cache: { maxBytes: 8, requireScope: true } } as const;
+    const first = new GcsArtifactStore({ ...options, localCacheDir: path.join(tempDir, "first") });
+    const second = new GcsArtifactStore({ ...options, localCacheDir: path.join(tempDir, "second") });
+    const capacity = await first.reserveCapacity(8, 0);
+    await withArtifactScope({ untilMs: 0, capacity }, async () => {
+      const otherLedger = await second.reserveCapacity(8, 0);
+      expect(otherLedger.bytes).toBe(8);
+      otherLedger.release();
+      capacity.release();
+      const released = await first.reserveCapacity(8, 0);
+      expect(released.bytes).toBe(8);
+      released.release();
+    });
+  });
+
   it("converts reserved credit once, and cache hits do not consume the remaining credit", async () => {
     const options = { maxBytes: 8, requireScope: true };
     const store = new GcsArtifactStore({ bucket: BUCKET, storageDriver: driver, localCacheDir: tempDir, prefix: "store-v2", immutableWrites: true, cache: options });
@@ -500,6 +598,103 @@ describe("GcsArtifactStore", () => {
       expect(await store.verify(item.digest)).toBe(true);
       expect(fs.existsSync(path.join(store.localCacheDir, ".tmp"))).toBe(false);
     });
+  });
+
+  it("publishes files below, at, and above a full pinned cache without changing its ledger", async () => {
+    class RecordingDriver extends MemoryGcsStorageDriver {
+      readonly uploads: { file: string; precondition: number | undefined }[] = [];
+      override async uploadFile(bucket: string, objectPath: string, localFilePath: string, options?: Parameters<MemoryGcsStorageDriver["uploadFile"]>[3]) {
+        this.uploads.push({ file: localFilePath, precondition: options?.precondition?.ifGenerationMatch });
+        return super.uploadFile(bucket, objectPath, localFilePath, options);
+      }
+    }
+    const remote = new RecordingDriver();
+    const store = new GcsArtifactStore({ bucket: BUCKET, storageDriver: remote, localCacheDir: path.join(tempDir, "cache"), prefix: "store-v2", immutableWrites: true, cache: { maxBytes: 64, requireScope: true } });
+    const ledger = Reflect.get(store, "ledger") as { readonly used: number };
+    const capacity = await store.reserveCapacity(64, 0);
+    const sources: string[] = [];
+    await withArtifactScope({ untilMs: 0, capacity }, async () => {
+      await store.put(Buffer.alloc(64, 0xff), "application/octet-stream");
+      expect(ledger.used).toBe(64);
+      await expectCapacityRefusalWithin500ms(store.reserveCapacity(1, Date.now() + 10_000));
+      for (const [index, size] of [63, 64, 65].entries()) {
+        const source = path.join(tempDir, `spool-${size}`);
+        const bytes = Buffer.alloc(size, index + 1);
+        await fs.promises.writeFile(source, bytes);
+        sources.push(source);
+        const timeout = Promise.withResolvers<never>();
+        // Real-clock control verifies that a full cache does not make publication wait.
+        const timer = setTimeout(() => timeout.reject(new Error("File publication waited for cache capacity")), 500);
+        try {
+          const item = await Promise.race([store.publishFile(source, "audio/mpeg"), timeout.promise]);
+          const digest = digestBytes(bytes);
+          expect(item).toEqual({ digest, bytes: size, mediaType: "audio/mpeg", path: source });
+          expect(await fs.promises.readFile(source)).toEqual(bytes);
+          const hex = digest.slice(7);
+          const object = `store-v2/sha256/${hex.slice(0, 2)}/${hex}`;
+          const info = await remote.stat(BUCKET, object);
+          expect(info?.size).toBe(size);
+          expect(info?.contentType).toBe("audio/mpeg");
+          expect(info?.metadata).toEqual({ digest, mediaType: "audio/mpeg", bytes: String(size) });
+          const marker = await remote.download(BUCKET, `${object}.meta.json`);
+          expect(marker?.metadata.contentType).toBe("application/json");
+          expect(JSON.parse(Buffer.from(marker!.bytes).toString("utf8"))).toEqual({
+            digest, bytes: size, mediaType: "audio/mpeg", createdAt: info!.updated,
+          });
+          expect(fs.existsSync(path.join(store.localCacheDir, object))).toBe(false);
+          expect(ledger.used).toBe(64);
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+      expect(remote.uploads.slice(1)).toEqual(sources.map((file) => ({ file, precondition: 0 })));
+      await expectCapacityRefusalWithin500ms(store.reserveCapacity(1, Date.now() + 10_000));
+      expect(ledger.used).toBe(64);
+    });
+    const recovered = await store.reserveCapacity(64, 0);
+    expect(recovered.bytes).toBe(64);
+    recovered.release();
+  });
+
+  it("publishes without a scope but rejects symlinks, non-immutable stores, and disposed stores", async () => {
+    const source = path.join(tempDir, "regular-source");
+    const link = path.join(tempDir, "source-link");
+    await fs.promises.writeFile(source, "source");
+    await fs.promises.symlink(source, link);
+    const store = new GcsArtifactStore({ bucket: BUCKET, storageDriver: driver, localCacheDir: path.join(tempDir, "cache"), prefix: "store-v2", immutableWrites: true, cache: { maxBytes: 8, requireScope: true } });
+    const digest = digestBytes("source");
+    const hex = digest.slice(7);
+    await expect(store.publishFile(link, "text/plain")).rejects.toThrow("regular file");
+    await expect(store.publishFile(tempDir, "text/plain")).rejects.toThrow("regular file");
+    expect(await driver.stat(BUCKET, `store-v2/sha256/${hex.slice(0, 2)}/${hex}`)).toBeNull();
+    const item = await store.publishFile(source, "text/plain");
+    expect(item).toEqual({ digest, bytes: 6, mediaType: "text/plain", path: source });
+    expect(fs.existsSync(store.localCacheDir)).toBe(false);
+    const mutable = new GcsArtifactStore({ bucket: BUCKET, storageDriver: driver, localCacheDir: path.join(tempDir, "mutable") });
+    await expect(mutable.publishFile(source, "text/plain")).rejects.toThrow("Only immutable");
+    await store.dispose();
+    await expect(store.publishFile(source, "text/plain")).rejects.toBeInstanceOf(ArtifactStoreDisposed);
+  });
+
+  it("rejects a file changed after its create-only remote upload", async () => {
+    class MutatingDriver extends MemoryGcsStorageDriver {
+      override async uploadFile(bucket: string, objectPath: string, localFilePath: string, options?: Parameters<MemoryGcsStorageDriver["uploadFile"]>[3]) {
+        const uploaded = await super.uploadFile(bucket, objectPath, localFilePath, options);
+        await fs.promises.writeFile(localFilePath, "modified");
+        return uploaded;
+      }
+    }
+    const source = path.join(tempDir, "changing-source");
+    await fs.promises.writeFile(source, "original");
+    const store = new GcsArtifactStore({ bucket: BUCKET, storageDriver: new MutatingDriver(), localCacheDir: path.join(tempDir, "cache"), prefix: "store-v2", immutableWrites: true, cache: { maxBytes: 8, requireScope: true } });
+    let failure: unknown;
+    try { await store.publishFile(source, "text/plain"); }
+    catch (error) { failure = error; }
+    expect(failure).toBeInstanceOf(Error);
+    if (!(failure instanceof Error)) throw new Error("Publication did not refuse the changed source");
+    expect(failure.constructor.name).toBe("ArtifactIntegrityError");
+    expect(failure.message).toContain("Source changed during upload");
+    expect(fs.existsSync(store.localCacheDir)).toBe(false);
   });
 
   it("does not download an oversized get or upload oversized bytes, but uploads an oversized file without caching it", async () => {

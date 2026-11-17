@@ -204,7 +204,7 @@ test("provider pages, an encoded model segment, spend and activity return the P1
   expect(listView.categories.map((item) => item.id)).toEqual(["video", "images", "3d", "audio", "music", "language"]);
   expect(listView.spend.amounts.reserved).toBe("$0.12");
   expect((await request(port, w, "GET", `${base}?category=wrong`, w.session)).status).toBe(400);
-  for (const category of ["images", "3d", "audio", "music", "language"]) {
+  for (const category of ["images", "3d", "audio", "music", "language"] as const) {
    const response = await request(port, w, "GET", `${base}?category=${category}`, w.session);
    expect(response.status).toBe(200);
    expect(parsed<StudioProvidersView>(response).category.id).toBe(category);
@@ -221,7 +221,9 @@ test("provider pages, an encoded model segment, spend and activity return the P1
   const model = await request(port, w, "GET", `${base}/fal/models/${encodeURIComponent(entry.model)}`, w.session);
   expect(model.status).toBe(200);
   expect(parsed<StudioModelPageView>(model).model).toBe(entry.model);
-  expect(parsed<StudioModelPageView>(model)).toEqual(await studioModelPageView(w.db, ACCOUNT, "fal", entry.model, { now: NOW, timeZone: "UTC" }));
+  const expectedModel = await studioModelPageView(w.db, ACCOUNT, "fal", entry.model, { now: NOW, timeZone: "UTC" });
+  if (expectedModel === null) throw new Error("catalog model has no provider page");
+  expect(parsed<StudioModelPageView>(model)).toEqual(expectedModel);
   const catalog = loadProviderCatalog();
   for (const providerId of new Set(catalog.entries.map((item) => item.provider))) {
    const detail = await request(port, w, "GET", `${base}/${encodeURIComponent(providerId)}`, w.session);

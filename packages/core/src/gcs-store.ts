@@ -315,7 +315,13 @@ class ArtifactCacheLedger {
     for (; ;) {
       const result = await this.locked<{ capacity: ReservedArtifactCapacity } | { waiter: CacheWaiter }>(async () => {
         if (scope && !scope.active) throw new ArtifactScopeRequired();
-        if (bytes + this.pinnedBy(scope) > this.maxBytes) throw new ArtifactCacheCapacityError(bytes, this.maxBytes);
+        // Only an adopted credit is held by this scope chain; converted bytes are already pinned entries.
+        let held = this.pinnedBy(scope);
+        for (let current = scope; current; current = current.parent) {
+          const capacity = current.capacity;
+          if (capacity && capacity.ledger === this && !capacity.released) held += capacity.remaining;
+        }
+        if (bytes + held > this.maxBytes) throw new ArtifactCacheCapacityError(bytes, this.maxBytes);
         await this.evict(bytes);
         if (this.used + bytes <= this.maxBytes) {
           this.used += bytes;
@@ -646,6 +652,40 @@ export class GcsArtifactStore implements ArtifactStore {
       if (error instanceof ArtifactIntegrityError) return false;
       throw error;
     }
+  }
+
+  /** Publish a caller-owned file without creating or pinning a cache entry. */
+  publishFile(file: string, mediaType: string): Promise<StoredArtifact> {
+    return this.perform(async () => {
+      if (!this.immutableWrites) throw new Error("Only immutable artifacts can be published from a file");
+      const source = await fs.promises.lstat(file, { bigint: true });
+      if (!source.isFile()) throw new ArtifactIntegrityError("Artifact source must be a regular file");
+      const assertSourceUnchanged = async () => {
+        let current: fs.BigIntStats;
+        try { current = await fs.promises.lstat(file, { bigint: true }); }
+        catch (error) {
+          if (isMissing(error)) throw new ArtifactIntegrityError("Source changed during upload");
+          throw error;
+        }
+        if (!current.isFile() || current.dev !== source.dev || current.ino !== source.ino ||
+          current.size !== source.size || current.mtimeNs !== source.mtimeNs || current.ctimeNs !== source.ctimeNs) {
+          throw new ArtifactIntegrityError("Source changed during upload");
+        }
+      };
+      const before = await hashFile(file);
+      if (BigInt(before.bytes) !== source.size) throw new ArtifactIntegrityError("Source changed during upload");
+      await assertSourceUnchanged();
+      await this.persistRemote(before.digest, before.bytes, mediaType, file, true);
+      let after: { digest: ArtifactDigest; bytes: number };
+      try { after = await hashFile(file); }
+      catch (error) {
+        if (isMissing(error)) throw new ArtifactIntegrityError("Source changed during upload");
+        throw error;
+      }
+      await assertSourceUnchanged();
+      if (after.digest !== before.digest || after.bytes !== before.bytes) throw new ArtifactIntegrityError("Source changed during upload");
+      return { digest: before.digest, bytes: before.bytes, mediaType, path: file };
+    });
   }
 
   private async persistRemote(digest: ArtifactDigest, bytes: number, mediaType: string, file: string, createOnly: boolean): Promise<void> {

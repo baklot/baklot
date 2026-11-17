@@ -1,20 +1,24 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import type { Firestore } from "@google-cloud/firestore";
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { defaultClassRoutingRecords } from "../../../packages/core/src/default-class-routing.ts";
+import { digestBytes } from "../../../packages/core/src/fingerprint.ts";
+import { creativeStationSchema } from "../../../packages/core/src/studio/common.ts";
+import { validateStudioPolicySnapshot, type StudioPolicySnapshot } from "../../../packages/core/src/studio/policy.ts";
 import { MemoryGcsStorageDriver } from "../../../packages/core/src/gcs-driver.ts";
-import { ArtifactCacheCapacityError, GcsArtifactStore } from "../../../packages/core/src/gcs-store.ts";
+import { ArtifactCacheCapacityError, GcsArtifactStore, holdArtifactScope, withArtifactScope } from "../../../packages/core/src/gcs-store.ts";
 import { OPERATION_CLASSES } from "../../../packages/core/src/operation-classes.ts";
 import { BudgetRepository } from "../../../packages/pipeline/src/hosted/budget-state.ts";
 import { operationClassSettingsPath } from "../../../packages/pipeline/src/hosted/operation-class-settings.ts";
 import { loadProviderCatalog } from "../../../packages/pipeline/src/hosted/provider-catalog.ts";
 import { readStudioArtifact } from "../../../packages/pipeline/src/hosted/studio/artifact-store.ts";
 import { enqueueStudioMediaJob } from "../../../packages/pipeline/src/hosted/studio/media-jobs.ts";
-import { createStudioMediaStore, STUDIO_MEDIA_PREFIX } from "../../../packages/pipeline/src/hosted/studio/media-store.ts";
-import { commissionStudioProduction } from "../../../packages/pipeline/src/hosted/studio/production.ts";
+import { createStudioMediaStore, STUDIO_MEDIA_MAX_BYTES, STUDIO_MEDIA_PREFIX } from "../../../packages/pipeline/src/hosted/studio/media-store.ts";
+import { commissionStudioProduction, readStudioPolicy } from "../../../packages/pipeline/src/hosted/studio/production.ts";
 import { STUDIO_GENERATE_ACTION_FORMAT, STUDIO_GENERATE_ACTION_KIND } from "../../../packages/pipeline/src/hosted/studio/kind.ts";
 import { F3_ACCOUNT_ID, F3_PRODUCTION_ID, f3Policy } from "../../../packages/pipeline/test/studio/fixtures/produce-production.ts";
 import { createElevenLabsWireFake, ELEVENLABS_FAKE_API_KEY } from "../../../packages/providers/test/wire-fakes/elevenlabs.ts";
@@ -22,32 +26,44 @@ import type { ArtifactStore, StoredArtifact } from "../../../packages/core/src/p
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
 import { reservationPath } from "../../../packages/pipeline/src/hosted/budget-state.ts";
 import { hostedActionPath, hostedProductionPath, type Action, type Production } from "../../../packages/pipeline/src/hosted/production-state.ts";
-import { hostedOperationPath, type ProviderOperation } from "../../../packages/pipeline/src/hosted/operation-state.ts";
-import { emptyActionOperationIndex, hostedActionOperationIndexPath, prepareOperationIndexAppend, prepareOperationIndexTransition, type ActionOperationIndex } from "../../../packages/pipeline/src/hosted/operation-index.ts";
+import { hostedOperationAdmissionPath, hostedOperationId, hostedOperationPath, type ProviderOperation } from "../../../packages/pipeline/src/hosted/operation-state.ts";
+import { emptyActionOperationIndex, hostedActionOperationIndexPath, prepareActionOperationMembership, prepareOperationIndexAppend, prepareOperationIndexTransition, type ActionOperationIndex } from "../../../packages/pipeline/src/hosted/operation-index.ts";
 import { StateConflict, type StateDatabase, type StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { createOxenWireFake, OXEN_FAKE_KEY } from "../../../packages/providers/test/wire-fakes/oxen.ts";
 import { refreshStudioReleases } from "../../../packages/pipeline/src/hosted/studio/work-index.ts";
-import type { StudioOxenReconcileState } from "../../../packages/pipeline/src/hosted/studio/work-index.ts";
+import type { StudioOxenReconcileState, StudioWorkStep } from "../../../packages/pipeline/src/hosted/studio/work-index.ts";
 import { studioProviderFailurePath } from "../../../packages/pipeline/src/hosted/studio/settlement.ts";
 import type { StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/front-door.ts";
 import type { StudioMediaStore } from "../../../packages/pipeline/src/hosted/studio/media-store.ts";
+import type { StudioMediaRequest, StudioPrepareContext, StudioSpoolReservation } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { readStudioConfig } from "../server/config.ts";
 import { readStudioAccountsPage } from "../server/main.ts";
 import type { StudioProviderIo, StudioServerDeps } from "../server/deps.ts";
 import { acceptStudioRenderer, reconcileStudioUnknownOxen, studioCredentialsForAction, studioDownloadMedia, studioFetchPolicy, studioMediaRuntimeOf, studioProviderInputPolicy, studioProviderPermit, studioWorkMountOf, studioWorkRuntime } from "../server/runtime.ts";
+import { StudioSpoolLedger, studioDirectAudioSpool } from "../server/direct-audio-spool.ts";
 import { studioVault } from "../server/vault.ts";
 
 const address = { accountId: "acct-owner", productionId: "production-one" };
 const actionId = "media-action";
 const owner = "worker-one";
 const now = 1_000_000;
-const digest = `sha256:${"b".repeat(64)}` as const;
+const digest = digestBytes("fake");
 const artifact: StoredArtifact = { digest, bytes: 4, mediaType: "image/png", path: "/unused" };
 const content: ArtifactStore = {
  async put() { throw new Error("not used"); },
  async get() { return null; },
  async verify() { return false; },
 };
+
+function policyFor(productionId: string): StudioPolicySnapshot {
+ const base = f3Policy();
+ const parsed = validateStudioPolicySnapshot({
+  ...base, productionId,
+  memberships: base.memberships.map((membership) => membership.scope === "production" && membership.scopeId === base.productionId ? { ...membership, scopeId: productionId } : membership),
+ });
+ if (!parsed.valid) throw new Error(`fixture policy for ${productionId} does not validate`);
+ return parsed.value;
+}
 
 async function world(overrides: Partial<StudioProviderIo> = {}) {
  const db = new MemoryStateDatabase();
@@ -145,6 +161,125 @@ async function oxenWorld() {
  });
  if (!response.ok) throw new Error("Oxen fake setup refused");
  return { ...w, deps: { ...w.deps, vendorFetch: fake.fetch }, fake, current, guard, claimPath, continuationPath, pendingParent, target };
+}
+
+const MiB = 1024 * 1024;
+
+async function directAudioWorld(options: { cacheBytes?: number; spoolBytes?: number; audioBytes?: number; omitRequestId?: boolean; remove?: (path: string) => Promise<void> } = {}) {
+ const root = await mkdtemp(join(tmpdir(), "studio-audio-admission-"));
+ const cacheDir = join(root, "cache");
+ const bucket = "audio-admission";
+ const cacheBytes = options.cacheBytes ?? 4 * MiB;
+ const cache = { maxBytes: cacheBytes, requireScope: true };
+ const raw = new MemoryStateDatabase();
+ const events: string[] = [];
+ const db: StateDatabase = {
+  get: (path) => raw.get(path),
+  listActions: (accountKey, productionId) => raw.listActions(accountKey, productionId),
+  transaction: (body) => raw.transaction((tx) => body({
+   ...tx,
+   set(path, value) {
+    if (path.includes("/actions/") && (value as { status?: string } | null)?.status === "running") events.push("claim");
+    tx.set(path, value);
+   },
+  })),
+ };
+ const driver = new MemoryGcsStorageDriver();
+ const fake = createElevenLabsWireFake();
+ const fetches: string[] = [];
+ const logs: string[] = [];
+ const spool = new StudioSpoolLedger({
+  root: join(root, "spool"), maxBytes: options.spoolBytes ?? 8 * MiB,
+  log: (line) => logs.push(line), ...(options.remove === undefined ? {} : { remove: options.remove }),
+ });
+ const reservations: StudioSpoolReservation[] = [];
+ const reserve = spool.reserve.bind(spool);
+ const reserveSpy = spyOn(spool, "reserve").mockImplementation(async (bytes, untilMs) => {
+  events.push("reserve");
+  const result = await reserve(bytes, untilMs);
+  if (result !== null) reservations.push(result);
+  return result;
+ });
+ const store = createStudioMediaStore({ db, bucket, driver, cacheDir, cache, probe: async () => ({ durationSeconds: 1 }) });
+ const source = new GcsArtifactStore({ bucket, storageDriver: driver, localCacheDir: cacheDir, cache, prefix: STUDIO_MEDIA_PREFIX, immutableWrites: true });
+ let failPublish = false;
+ let onPublish: ((path: string) => void) | undefined;
+ const resultStore: StudioMediaStore = {
+  ...store,
+  artifactStore(owner, guard, storeOptions) {
+   const original = store.artifactStore(owner, guard, storeOptions);
+   return {
+    ...original,
+    async put(input, mediaType) {
+     if (typeof input === "string") {
+      expect(storeOptions?.files).toBe("publish");
+      onPublish?.(input);
+      if (failPublish) throw new Error("injected owned publish failure");
+     }
+     return original.put(input, mediaType);
+    },
+   };
+  },
+ };
+ const audio = new Uint8Array(options.audioBytes ?? 256).fill(0x36);
+ audio.set([0xff, 0xfb, 0x90, 0x64]);
+ const io: StudioProviderIo = {
+  content: source,
+  async sign() { throw new Error("speech has no signed input"); },
+  async fetch() { throw new Error("speech returns bytes directly"); },
+ };
+ const clock = () => Date.now();
+ const target = { accountId: F3_ACCOUNT_ID, productionId: F3_PRODUCTION_ID };
+ const catalog = loadProviderCatalog();
+ const routing = defaultClassRoutingRecords({ productionId: target.productionId, catalog: catalog.entries, operationClasses: ["final-voice"] }).records;
+ await commissionStudioProduction(db, { ...target, budgetLimitMicros: 10_000_000, policy: f3Policy(), classRouting: routing }, { clock });
+ await new BudgetRepository(db, target.accountId).createAccountBudget(10_000_000);
+ await db.transaction(async (tx) => {
+  tx.create(operationClassSettingsPath(target.accountId), { schemaVersion: 1, revision: 1, classes: { "final-voice": { maxOperationMicroUsd: 1_000_000 } } });
+ });
+ const deps: StudioServerDeps = {
+  config: readStudioConfig({ STUDIO_PUBLIC_ORIGIN: "http://localhost:8080" }), db, clock: { now: clock },
+  vendorFetch: async (input, init) => {
+   fetches.push(String(input));
+   const response = await fake.fetch(input, init);
+   if (!response.ok) return response;
+   const headers = new Headers(response.headers);
+   if (options.omitRequestId) headers.delete("request-id");
+   headers.set("content-length", String(audio.byteLength));
+   return new Response(audio, { status: response.status, headers });
+  },
+  vaultMaster: new Uint8Array(32).fill(5), providerIo: io,
+  media: { store: resultStore, tool: null, jobs: { async start() { return false; } }, async notify() { } },
+  pricing: { trustedTariffKeys: {}, quoteMaxAgeMs: null },
+ };
+ await studioVault(deps).save({ accountId: target.accountId }, "elevenLabs", ELEVENLABS_FAKE_API_KEY);
+ await studioVault(deps).save({ accountId: target.accountId }, "atlasCloud", "atlas-fake-key");
+ const studio: StudioRuntime = { db, clock, leaseMs: 30_000, maxClockSkewMs: 1_000, isProven: () => false, interpreter: null };
+ const work = studioWorkRuntime(deps, studio, { directAudioSpool: spool, log: () => { } });
+ async function enqueue(id: string, provider: "elevenLabs" | "atlasCloud" = "elevenLabs") {
+  const station = OPERATION_CLASSES["final-voice"].owningStation;
+  if (station.kind !== "fixed") throw new Error("final-voice has no fixed stage");
+  return enqueueStudioMediaJob(db, target, {
+   operationClass: "final-voice", unit: { kind: "test", id }, stationId: creativeStationSchema.parse(station.station), scope: null,
+   draft: { kind: "speech", text: "A spoken line.", voice: { provider, id: "voice-1" }, languageCode: null, settings: null },
+   technique: null, pin: { provider, model: provider === "elevenLabs" ? "eleven_v4" : "elevenlabs/v3/text-to-speech" }, attempt: 1,
+   result: { artifactId: `voice/${id}/1`, type: "voice-take", summary: "A spoken line", inputs: [] },
+  }, { clock });
+ }
+ async function action(id: string) { return db.get<Action>(hostedActionPath(target.accountId, id)); }
+ async function index(id: string) { return db.get<ActionOperationIndex>(hostedActionOperationIndexPath(target.accountId, id)); }
+ async function close() {
+  reserveSpy.mockRestore();
+  await store.dispose?.();
+  await source.dispose();
+  await rm(root, { recursive: true, force: true });
+ }
+ return {
+  root, cacheDir, cacheBytes, bucket, db, raw, driver, fake, fetches, logs, spool, reservations, reserveSpy, events,
+  store, source, deps, studio, work, target, audio, enqueue, action, index, close,
+  failPublish(value: boolean) { failPublish = value; },
+  onPublish(value: (path: string) => void) { onPublish = value; },
+ };
 }
 
 describe("studio provider work runtime", () => {
@@ -542,6 +677,23 @@ describe("studio work composition", () => {
   } finally { await media.close(); }
  });
 
+ test("terminal Oxen discovery holds when its original transport binding is missing", async () => {
+  const w = await oxenWorld();
+  const media = await withMemoryMedia(w.deps);
+  try {
+   await w.db.transaction(async (tx) => { tx.set(hostedActionPath(address.accountId, actionId), { ...w.pendingParent, status: "failed" }); });
+   const studio: StudioRuntime = { db: w.db, clock: () => now, leaseMs: 30_000, maxClockSkewMs: 1_000, isProven: () => false, interpreter: null };
+   const work = studioWorkRuntime(media.deps, studio, { oxenTarget: async () => w.target });
+   const { transportDigest, ...unbound } = w.current;
+   expect(transportDigest).toBeDefined();
+   let saved: StudioOxenReconcileState = { job: null, ready: null, failure: null, held: null };
+   expect(await work.reconcileUnknown(address, unbound, w.guard, saved, async (value) => { saved = value; }, { admissionUntilMs: now + 10_000, claimUntilMs: now + 60_000 })).toBe("held");
+   expect(saved.held).toBe("transport_binding_unavailable");
+   expect(w.fake.requests.filter((request) => request.method === "GET")).toHaveLength(0);
+   expect(await w.db.get(reservationPath(address.accountId, w.current.id))).toMatchObject({ status: "reserved" });
+  } finally { await media.close(); }
+ });
+
  test("an injected continuation guard permits five separately authorized fake Oxen reads and adoption", async () => {
   const w = await oxenWorld();
   let guards = 0;
@@ -626,30 +778,65 @@ describe("studio work composition", () => {
   const release = Promise.withResolvers<void>();
   const spoolObserved = Promise.withResolvers<string>();
   const persist = Promise.withResolvers<void>();
+  type StepOutcome = { readonly kind: "resolved"; readonly value: StudioWorkStep } | { readonly kind: "rejected"; readonly error: unknown };
+  type ObservedStep = { readonly done: Promise<StepOutcome>; settled(): StepOutcome | undefined };
+  const started: ObservedStep[] = [];
+  function observe(promise: Promise<StudioWorkStep>): ObservedStep {
+   let settled: StepOutcome | undefined;
+   const done = promise.then(
+    (value): StepOutcome => (settled = { kind: "resolved", value }),
+    (error: unknown): StepOutcome => (settled = { kind: "rejected", error }),
+   );
+   return { done, settled: () => settled };
+  }
+  function described(outcome: StepOutcome): string {
+   if (outcome.kind === "resolved") return `resolved ${JSON.stringify(outcome.value)}`;
+   return `rejected ${outcome.error instanceof Error ? `${outcome.error.name}: ${outcome.error.message}` : String(outcome.error)}`;
+  }
+  async function barrier<T>(name: string, gate: Promise<T>, watched: Readonly<Record<string, ObservedStep>>, state: () => Promise<unknown>): Promise<T> {
+   let timer: ReturnType<typeof setTimeout> | undefined;
+   // This integration path uses real filesystem and timer scheduling; the watchdog reports a stuck phase.
+   const timeout = new Promise<{ readonly kind: "timeout" }>((resolve) => { timer = setTimeout(() => resolve({ kind: "timeout" }), 10_000); });
+   try {
+    const winner = await Promise.race([
+     gate.then((value) => ({ kind: "gate" as const, value })),
+     ...Object.entries(watched).map(([label, step]) => step.done.then((outcome) => ({ kind: "step" as const, label, outcome }))),
+     timeout,
+    ]);
+    if (winner.kind === "gate") return winner.value;
+    const why = winner.kind === "timeout" ? "neither the signal nor a step outcome arrived" : `step ${winner.label} ${described(winner.outcome)} first`;
+    throw new Error(`barrier "${name}" did not open: ${why}; state ${JSON.stringify(await state())}`);
+   } finally { clearTimeout(timer); }
+  }
+  async function resolvedValue(name: string, outcome: StepOutcome, state: () => Promise<unknown>): Promise<StudioWorkStep> {
+   if (outcome.kind === "resolved") return outcome.value;
+   throw new Error(`step "${name}" ${described(outcome)}; state ${JSON.stringify(await state())}`, { cause: outcome.error });
+  }
   try {
    const db = new MemoryStateDatabase();
    const driver = new MemoryGcsStorageDriver();
    const fake = createElevenLabsWireFake();
-   let current = Date.UTC(2026, 10, 16);
-   const start = current;
+   let current = Date.now();
+   let start = current;
    const clock = () => current;
    const target = { accountId: F3_ACCOUNT_ID, productionId: F3_PRODUCTION_ID };
    const other = { ...target, productionId: `${target.productionId}-other` };
    const catalog = loadProviderCatalog();
-   const routing = defaultClassRoutingRecords({ productionId: target.productionId, catalog: catalog.entries, operationClasses: ["sound-effect"] }).records;
+   const routing = defaultClassRoutingRecords({ productionId: target.productionId, catalog: catalog.entries, operationClasses: ["final-voice"] }).records;
    await commissionStudioProduction(db, { ...target, budgetLimitMicros: 10_000_000, policy: f3Policy(), classRouting: routing }, { clock });
-   const otherRouting = defaultClassRoutingRecords({ productionId: other.productionId, catalog: catalog.entries, operationClasses: ["sound-effect"] }).records;
-   await commissionStudioProduction(db, { ...other, budgetLimitMicros: 10_000_000, policy: f3Policy(), classRouting: otherRouting }, { clock });
+   const otherRouting = defaultClassRoutingRecords({ productionId: other.productionId, catalog: catalog.entries, operationClasses: ["final-voice"] }).records;
+   await commissionStudioProduction(db, { ...other, budgetLimitMicros: 10_000_000, policy: policyFor(other.productionId), classRouting: otherRouting }, { clock });
+   expect((await readStudioPolicy(db, other)).productionId).toBe(other.productionId);
    await new BudgetRepository(db, target.accountId).createAccountBudget(10_000_000);
    await db.transaction(async (tx) => {
-    tx.create(operationClassSettingsPath(target.accountId), { schemaVersion: 1, revision: 1, classes: { "sound-effect": { maxOperationMicroUsd: 1_000_000 } } });
+    tx.create(operationClassSettingsPath(target.accountId), { schemaVersion: 1, revision: 1, classes: { "final-voice": { maxOperationMicroUsd: 1_000_000 } } });
    });
    const store = createStudioMediaStore({ db, bucket: "runtime-wire-test", driver, cacheDir: dir, probe: async () => ({ durationSeconds: 3 }) });
    let intercepted = false;
    const guardedStore: StudioMediaStore = {
     ...store,
-    artifactStore(owner, guard) {
-     const original = store.artifactStore(owner, guard);
+    artifactStore(owner, guard, options) {
+     const original = store.artifactStore(owner, guard, options);
      return {
       ...original,
       async put(input, mediaType) {
@@ -666,12 +853,14 @@ describe("studio work composition", () => {
    const source = new GcsArtifactStore({ bucket: "runtime-wire-test", storageDriver: driver, localCacheDir: dir, prefix: STUDIO_MEDIA_PREFIX, immutableWrites: true });
    const io: StudioProviderIo = {
     content: source,
-    async sign() { throw new Error("sound generation has no signed input"); },
-    async fetch() { throw new Error("sound generation returns bytes directly"); },
+    async sign() { throw new Error("speech has no signed input"); },
+    async fetch() { throw new Error("speech returns bytes directly"); },
    };
+   const fetches: string[] = [];
    const deps: StudioServerDeps = {
     config: readStudioConfig({ STUDIO_PUBLIC_ORIGIN: "http://localhost:8080" }), db, clock: { now: clock },
     vendorFetch: async (input, init) => {
+     fetches.push(String(input));
      const response = await fake.fetch(input, init);
      if (fake.generations.length !== 1) return response;
      const reader = response.body?.getReader();
@@ -694,47 +883,405 @@ describe("studio work composition", () => {
     pricing: { trustedTariffKeys: {}, quoteMaxAgeMs: null },
    };
    await studioVault(deps).save({ accountId: target.accountId }, "elevenLabs", ELEVENLABS_FAKE_API_KEY);
-   const station = OPERATION_CLASSES["sound-effect"].owningStation;
-   if (station.kind !== "fixed") throw new Error("sound-effect has no fixed stage");
+   const station = OPERATION_CLASSES["final-voice"].owningStation;
+   if (station.kind !== "fixed") throw new Error("final-voice has no fixed stage");
+   const stationId = creativeStationSchema.parse(station.station);
    const queued = await enqueueStudioMediaJob(db, target, {
-    operationClass: "sound-effect", unit: { kind: "test", id: "rain" }, stationId: station.station, scope: null,
-    draft: { kind: "sound_effect", description: "Rain on a window", durationSeconds: 3 }, technique: null, pin: null, attempt: 1,
-    result: { artifactId: "sound/rain/1", type: "sound", summary: "Rain", inputs: [] },
+    operationClass: "final-voice", unit: { kind: "test", id: "line-one" }, stationId, scope: null,
+    draft: { kind: "speech", text: "A spoken line.", voice: { provider: "elevenLabs", id: "voice-1" }, languageCode: null, settings: null },
+    technique: null, pin: { provider: "elevenLabs", model: "eleven_v4" }, attempt: 1,
+    result: { artifactId: "voice/line-one/1", type: "voice-take", summary: "A spoken line", inputs: [] },
    }, { clock });
    const otherQueued = await enqueueStudioMediaJob(db, other, {
-    operationClass: "sound-effect", unit: { kind: "test", id: "wind" }, stationId: station.station, scope: null,
-    draft: { kind: "sound_effect", description: "Wind in trees", durationSeconds: 3 }, technique: null, pin: null, attempt: 1,
-    result: { artifactId: "sound/wind/1", type: "sound", summary: "Wind", inputs: [] },
+    operationClass: "final-voice", unit: { kind: "test", id: "line-two" }, stationId, scope: null,
+    draft: { kind: "speech", text: "Another spoken line.", voice: { provider: "elevenLabs", id: "voice-1" }, languageCode: null, settings: null },
+    technique: null, pin: { provider: "elevenLabs", model: "eleven_v4" }, attempt: 1,
+    result: { artifactId: "voice/line-two/1", type: "voice-take", summary: "Another spoken line", inputs: [] },
    }, { clock });
    const studio: StudioRuntime = { db, clock, leaseMs: 30_000, maxClockSkewMs: 1_000, isProven: () => false, interpreter: null };
-   const work = studioWorkRuntime(deps, studio, { log: () => { } });
-   const first = work.stepMedia(target, queued.actionId, start + 10_000);
-   await entered.promise;
-   const second = work.stepMedia(other, otherQueued.actionId, start + 10_000);
+   const ledger = new StudioSpoolLedger({ root: join(dir, "spool"), maxBytes: MiB, log: () => { } });
+   const work = studioWorkRuntime(deps, studio, { directAudioSpool: ledger, log: () => { } });
+   start = Date.now();
+   current = start;
+   const state = async () => {
+    const view = (action: Action | null) => action === null ? null : { status: action.status, epoch: action.epoch, result: action.result };
+    return {
+     first: view(await db.get<Action>(hostedActionPath(target.accountId, queued.actionId))),
+     other: view(await db.get<Action>(hostedActionPath(other.accountId, otherQueued.actionId))),
+     generations: fake.generations.length, fetches, spoolUsedBytes: ledger.usedBytes, fakeClockAdvanceMs: current - start,
+    };
+   };
+   const first = observe(work.stepMedia(target, queued.actionId, start + 10_000));
+   started.push(first);
+   await barrier("vendor audio body", entered.promise, { first }, state);
+   const second = observe(work.stepMedia(other, otherQueued.actionId, start + 10_000));
+   started.push(second);
    await Promise.resolve();
+   const earlySecond = second.settled();
+   expect(earlySecond === undefined || (earlySecond.kind === "resolved" && earlySecond.value === "nothing")).toBe(true);
    expect(fake.generations).toHaveLength(1);
    expect((await db.get<Action>(hostedActionPath(other.accountId, otherQueued.actionId)))?.status).toBe("pending");
    release.resolve();
-   const spool = await spoolObserved.promise;
+   const spool = await barrier("spooled result publication", spoolObserved.promise, { first }, state);
    expect(existsSync(spool)).toBe(true);
    expect(fake.generations).toHaveLength(1);
+   expect(ledger.usedBytes).toBe(ledger.maxBytes);
+   const duringPublish = second.settled();
+   expect(duringPublish === undefined || (duringPublish.kind === "resolved" && duringPublish.value === "nothing")).toBe(true);
+   expect((await db.get<Action>(hostedActionPath(other.accountId, otherQueued.actionId)))?.status).toBe("pending");
    persist.resolve();
-   expect(await first).toBe("finished");
+   expect(await resolvedValue("first", await barrier("first completion", first.done, {}, state), state)).toBe("finished");
    expect(existsSync(spool)).toBe(false);
-   expect(await second).toBe("nothing");
+   expect(await resolvedValue("second", await barrier("second refusal", second.done, {}, state), state)).toBe("nothing");
+   const refused = await db.get<Action>(hostedActionPath(other.accountId, otherQueued.actionId));
+   expect(refused?.status).toBe("pending");
+   expect(refused?.epoch).toBe(0);
+   expect(fake.generations).toHaveLength(1);
+   expect(ledger.usedBytes).toBe(0);
    expect(current).toBeGreaterThan(start + 10_000);
-   expect(await work.stepMedia(other, otherQueued.actionId, current + 10_000)).toBe("finished");
+   const third = observe(work.stepMedia(other, otherQueued.actionId, current + 10_000));
+   started.push(third);
+   expect(await resolvedValue("third", await barrier("post-admission completion", third.done, {}, state), state)).toBe("finished");
    expect(fake.generations).toHaveLength(2);
+   expect(ledger.usedBytes).toBe(0);
    const action = await db.get<Action>(hostedActionPath(target.accountId, queued.actionId));
    expect(action?.status).toBe("succeeded");
    expect(action?.result).toMatchObject({ outcome: "result" });
-   const result = await readStudioArtifact(db, { ...target, artifactId: "sound/rain/1" });
+   const result = await readStudioArtifact(db, { ...target, artifactId: "voice/line-one/1" });
    expect(result).not.toBeNull();
    expect((await store.stat(target, result!.pointer.digest))?.durationSeconds).toBe(3);
+   const otherAction = await db.get<Action>(hostedActionPath(other.accountId, otherQueued.actionId));
+   expect(otherAction?.status).toBe("succeeded");
+   expect(otherAction?.result).toMatchObject({ outcome: "result" });
+   expect(await readStudioArtifact(db, { ...other, artifactId: "voice/line-two/1" })).not.toBeNull();
   } finally {
    release.resolve();
    persist.resolve();
-   await rm(dir, { recursive: true, force: true });
+   const settled = Promise.allSettled(started.map((step) => step.done));
+   let timer: ReturnType<typeof setTimeout> | undefined;
+   // The real filesystem and permit must settle before deleting their private test directory.
+   const finished = await Promise.race([
+    settled.then(() => true),
+    new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), 10_000); }),
+   ]);
+   clearTimeout(timer);
+   if (finished) await rm(dir, { recursive: true, force: true });
+   else void settled.then(() => rm(dir, { recursive: true, force: true })).catch((error: unknown) => console.error("studio test cleanup failed", error));
   }
+ });
+});
+
+describe("direct-audio spool admission", () => {
+ test("production reserves the complete media maximum", () => {
+  expect(STUDIO_MEDIA_MAX_BYTES).toBe(2 * 1024 ** 3);
+  expect(studioDirectAudioSpool().maxBytes).toBe(STUDIO_MEDIA_MAX_BYTES);
+ });
+
+ test("spool exhaustion leaves the action, budget and permit untouched", async () => {
+  const w = await directAudioWorld({ spoolBytes: MiB });
+  let held: StudioSpoolReservation | null = null;
+  try {
+   held = await w.spool.reserve(w.spool.maxBytes, Date.now() + 5_000);
+   expect(held).not.toBeNull();
+   const queued = await w.enqueue("no-spool");
+   const before = await w.action(queued.actionId);
+   const operationId = hostedOperationId(w.target.productionId, queued.payload.logicalStepId, queued.payload.expectedOrdinal);
+   w.reserveSpy.mockClear();
+   expect(await w.work.stepMedia(w.target, queued.actionId, Date.now() + 500)).toBe("nothing");
+   expect(await w.action(queued.actionId)).toEqual(before);
+   expect(await w.db.get(hostedOperationPath(w.target.accountId, operationId))).toBeNull();
+   expect(await w.db.get(hostedOperationAdmissionPath(w.target.accountId, w.target.productionId, queued.payload.logicalStepId))).toBeNull();
+   expect(await w.db.get(reservationPath(w.target.accountId, operationId))).toBeNull();
+   expect(await w.index(queued.actionId)).toBeNull();
+   expect(await new BudgetRepository(w.db, w.target.accountId).getAccountBudget()).toMatchObject({ reservedMicros: 0, spentMicros: 0 });
+   expect(w.fetches).toHaveLength(0);
+   expect(w.spool.usedBytes).toBe(w.spool.maxBytes);
+   expect(w.reserveSpy.mock.calls[0]?.[0]).toBe(w.spool.maxBytes);
+   const capacity = await w.store.reserveCapacity!(w.cacheBytes, Date.now() + 1_000);
+   capacity.release();
+   expect(await w.work.stepMedia(w.target, queued.actionId, Date.now() + 500)).toBe("nothing");
+   expect(w.reserveSpy).toHaveBeenCalledTimes(2);
+   expect(await held!.release()).toBe(true);
+   expect(await w.work.stepMedia(w.target, queued.actionId, Date.now() + 5_000)).toBe("finished");
+   expect(w.fake.generations).toHaveLength(1);
+   expect((await w.action(queued.actionId))?.status).toBe("succeeded");
+  } finally {
+   if (held !== null) await held.release();
+   await w.close();
+  }
+ });
+
+ test("foreign pins exhausting cache prevent a claim before spool admission", async () => {
+  const w = await directAudioWorld();
+  const blocker = Promise.withResolvers<void>();
+  const pinned = Promise.withResolvers<void>();
+  const foreign = withArtifactScope({ untilMs: Date.now() + 10_000 }, async () => {
+   await w.source.put(new Uint8Array(w.cacheBytes).fill(0x22), "application/octet-stream");
+   holdArtifactScope(blocker.promise);
+   pinned.resolve();
+  });
+  try {
+   await pinned.promise;
+   const queued = await w.enqueue("no-cache");
+   const before = await w.action(queued.actionId);
+   const operationId = hostedOperationId(w.target.productionId, queued.payload.logicalStepId, queued.payload.expectedOrdinal);
+   expect(await w.work.stepMedia(w.target, queued.actionId, Date.now() + 500)).toBe("nothing");
+   expect(await w.action(queued.actionId)).toEqual(before);
+   expect(await w.db.get(hostedOperationPath(w.target.accountId, operationId))).toBeNull();
+   expect(await w.db.get(hostedOperationAdmissionPath(w.target.accountId, w.target.productionId, queued.payload.logicalStepId))).toBeNull();
+   expect(await w.db.get(reservationPath(w.target.accountId, operationId))).toBeNull();
+   expect(await w.index(queued.actionId)).toBeNull();
+   expect(await new BudgetRepository(w.db, w.target.accountId).getAccountBudget()).toMatchObject({ reservedMicros: 0, spentMicros: 0 });
+   expect(w.fetches).toHaveLength(0);
+   expect(w.spool.usedBytes).toBe(0);
+   expect(w.reserveSpy).not.toHaveBeenCalled();
+   blocker.resolve();
+   await foreign;
+   const capacity = await w.store.reserveCapacity!(w.cacheBytes, Date.now() + 1_000);
+   capacity.release();
+   expect(await w.work.stepMedia(w.target, queued.actionId, Date.now() + 5_000)).toBe("finished");
+   expect(w.fake.generations).toHaveLength(1);
+  } finally {
+   blocker.resolve();
+   await foreign;
+   await w.close();
+  }
+ });
+
+ for (const scenario of [
+  { name: "under the cache cap with foreign pins", bytes: 3 * MiB, pinned: true },
+  { name: "exactly at the cache cap with foreign pins", bytes: 4 * MiB, pinned: true },
+  { name: "above the cache cap but within the spool cap", bytes: 6 * MiB, pinned: false },
+ ]) test(`publishes direct audio ${scenario.name}`, async () => {
+  const w = await directAudioWorld({ audioBytes: scenario.bytes, spoolBytes: 16 * MiB });
+  const blocker = Promise.withResolvers<void>();
+  const pinned = Promise.withResolvers<void>();
+  const foreign = scenario.pinned ? withArtifactScope({ untilMs: Date.now() + 30_000 }, async () => {
+   await w.source.put(new Uint8Array(2 * MiB).fill(0x22), "application/octet-stream");
+   holdArtifactScope(blocker.promise);
+   pinned.resolve();
+  }) : null;
+  try {
+   if (foreign !== null) await pinned.promise;
+   const queued = await w.enqueue(`publish-${scenario.bytes}`);
+   const digest = `sha256:${createHash("sha256").update(w.audio).digest("hex")}`;
+   let publishedFile = "";
+   w.onPublish((path) => {
+    const reservation = w.reservations.at(-1);
+    expect(reservation).toBeDefined();
+    expect(path).toBe(join(reservation!.directory, "result"));
+    expect(existsSync(path)).toBe(true);
+    expect(w.spool.usedBytes).toBe(w.spool.maxBytes);
+    publishedFile = path;
+   });
+   expect(await w.work.stepMedia(w.target, queued.actionId, Date.now() + 10_000)).toBe("finished");
+   expect(w.reserveSpy.mock.calls.at(-1)?.[0]).toBe(w.spool.maxBytes);
+   expect(publishedFile).not.toBe("");
+   const hex = digest.slice(7);
+   const remotePath = join(STUDIO_MEDIA_PREFIX, "sha256", hex.slice(0, 2), hex);
+   const object = await w.driver.download(w.bucket, remotePath);
+   expect(object?.bytes.byteLength).toBe(scenario.bytes);
+   expect(`sha256:${createHash("sha256").update(object!.bytes).digest("hex")}`).toBe(digest);
+   const processDirs = await readdir(w.cacheDir).catch(() => [] as string[]);
+   for (const entry of processDirs.filter((name) => name.startsWith("p-"))) {
+    expect(existsSync(join(w.cacheDir, entry, remotePath))).toBe(false);
+   }
+   const action = await w.action(queued.actionId);
+   expect(action).toMatchObject({ status: "succeeded", result: { outcome: "result", digest } });
+   const membership = await prepareActionOperationMembership(w.db, w.target.accountId, w.target.productionId, queued.actionId);
+   expect(membership.operationIds).toHaveLength(1);
+   expect(await w.db.get<ProviderOperation>(hostedOperationPath(w.target.accountId, membership.operationIds[0]!))).toMatchObject({ state: "result_ready", resultDigest: digest });
+   expect(w.fake.generations).toHaveLength(1);
+   expect(existsSync(publishedFile)).toBe(false);
+   expect(existsSync(w.reservations.at(-1)!.directory)).toBe(false);
+   expect(w.spool.usedBytes).toBe(0);
+   if (scenario.pinned) {
+    const stillPinned = await w.store.reserveCapacity!(2 * MiB, Date.now() + 1_000);
+    stillPinned.release();
+    await expect(w.store.reserveCapacity!(2 * MiB + 1, Date.now() + 100)).rejects.toBeInstanceOf(ArtifactCacheCapacityError);
+   }
+  } finally {
+   blocker.resolve();
+   if (foreign !== null) await foreign;
+   await w.close();
+  }
+ }, 30_000);
+
+ test("failed spool deletion keeps capacity until a later reserve removes it", async () => {
+  let removeWorks = false;
+  const w = await directAudioWorld({
+   spoolBytes: MiB,
+   async remove(path) {
+    if (!removeWorks) throw new Error("injected removal failure");
+    await rm(path, { recursive: true, force: true });
+   },
+  });
+  try {
+   const first = await w.enqueue("leaked-first");
+   expect(await w.work.stepMedia(w.target, first.actionId, Date.now() + 5_000)).toBe("finished");
+   const leaked = w.reservations.at(-1)!;
+   expect(w.spool.usedBytes).toBe(w.spool.maxBytes);
+   expect(existsSync(leaked.directory)).toBe(true);
+   expect(w.logs).toEqual(["studio direct audio spool removal failed"]);
+   const second = await w.enqueue("leaked-second");
+   const before = await w.action(second.actionId);
+   const budgetBefore = await new BudgetRepository(w.db, w.target.accountId).getAccountBudget();
+   const secondOperation = hostedOperationId(w.target.productionId, second.payload.logicalStepId, second.payload.expectedOrdinal);
+   expect(await w.work.stepMedia(w.target, second.actionId, Date.now() + 500)).toBe("nothing");
+   expect(await w.action(second.actionId)).toEqual(before);
+   expect(await w.index(second.actionId)).toBeNull();
+   expect(await w.db.get(hostedOperationPath(w.target.accountId, secondOperation))).toBeNull();
+   expect(await w.db.get(reservationPath(w.target.accountId, secondOperation))).toBeNull();
+   expect(await new BudgetRepository(w.db, w.target.accountId).getAccountBudget()).toEqual(budgetBefore);
+   expect(w.fake.generations).toHaveLength(1);
+   expect(w.logs).toEqual(["studio direct audio spool removal failed"]);
+   removeWorks = true;
+   expect(await w.work.stepMedia(w.target, second.actionId, Date.now() + 5_000)).toBe("finished");
+   expect(existsSync(leaked.directory)).toBe(false);
+   expect(w.spool.usedBytes).toBe(0);
+   expect(w.fake.generations).toHaveLength(2);
+  } finally {
+   removeWorks = true;
+   await w.close();
+  }
+ });
+
+ for (const leaked of [false, true]) test(`Atlas-bound speech holds without writing the ${leaked ? "recovered" : "unused"} spool`, async () => {
+  let removeWorks = !leaked;
+  const removedContents: string[][] = [];
+  const w = await directAudioWorld({
+   async remove(path) {
+    if (!removeWorks) throw new Error("injected removal failure");
+    removedContents.push(await readdir(path));
+    await rm(path, { recursive: true, force: true });
+   },
+  });
+  try {
+   if (leaked) {
+    const old = await w.spool.reserve(w.spool.maxBytes, Date.now() + 5_000);
+    expect(await old!.release()).toBe(false);
+   }
+   const queued = await w.enqueue(`atlas-${leaked}`, "atlasCloud");
+   const before = await w.action(queued.actionId);
+   const operationId = hostedOperationId(w.target.productionId, queued.payload.logicalStepId, queued.payload.expectedOrdinal);
+   if (leaked) {
+    expect(await w.work.stepMedia(w.target, queued.actionId, Date.now() + 500)).toBe("nothing");
+    expect(await w.action(queued.actionId)).toEqual(before);
+    expect(w.fetches).toHaveLength(0);
+    removeWorks = true;
+   }
+   w.events.length = 0;
+   w.reserveSpy.mockClear();
+   expect(await w.work.stepMedia(w.target, queued.actionId, Date.now() + 5_000)).toBe("held");
+   expect(w.events.indexOf("reserve")).toBeGreaterThanOrEqual(0);
+   expect(w.events.indexOf("claim")).toBeGreaterThan(w.events.indexOf("reserve"));
+   expect(w.reserveSpy.mock.calls[0]?.[0]).toBe(w.spool.maxBytes);
+   expect(await w.action(queued.actionId)).toMatchObject({
+    status: "succeeded",
+    result: {
+     outcome: "held", reason: "route_unavailable",
+     detail: "atlasCloud/elevenlabs/v3/text-to-speech cannot take this request (route_unavailable: The provider's result route is not yet verified. Nothing was sent or reserved.)",
+    },
+   });
+   expect(await w.db.get(hostedOperationPath(w.target.accountId, operationId))).toBeNull();
+   expect(await w.db.get(hostedOperationAdmissionPath(w.target.accountId, w.target.productionId, queued.payload.logicalStepId))).toBeNull();
+   expect(await w.db.get(reservationPath(w.target.accountId, operationId))).toBeNull();
+   expect(await w.index(queued.actionId)).toBeNull();
+   expect(await new BudgetRepository(w.db, w.target.accountId).getAccountBudget()).toMatchObject({ reservedMicros: 0, spentMicros: 0 });
+   expect(w.fetches).toHaveLength(0);
+   const reservation = w.reservations.at(-1)!;
+   expect(removedContents.at(-1)).toEqual([]);
+   expect(existsSync(join(reservation.directory, "result"))).toBe(false);
+   expect(existsSync(reservation.directory)).toBe(false);
+   expect(w.spool.usedBytes).toBe(0);
+  } finally {
+   removeWorks = true;
+   await w.close();
+  }
+ });
+
+ test("a failed owned publish releases the spool without a second send", async () => {
+  const w = await directAudioWorld({ omitRequestId: true });
+  try {
+   const queued = await w.enqueue("publish-fails");
+   w.failPublish(true);
+   await expect(w.work.stepMedia(w.target, queued.actionId, Date.now() + 5_000)).rejects.toThrow("injected owned publish failure");
+   const reservation = w.reservations.at(-1)!;
+   expect(existsSync(reservation.directory)).toBe(false);
+   expect(w.spool.usedBytes).toBe(0);
+   expect(w.fake.generations).toHaveLength(1);
+   const membership = await prepareActionOperationMembership(w.db, w.target.accountId, w.target.productionId, queued.actionId);
+   expect(membership.operationIds).toHaveLength(1);
+   const operationId = membership.operationIds[0]!;
+   expect(await w.db.get<ProviderOperation>(hostedOperationPath(w.target.accountId, operationId))).toMatchObject({ state: "dispatching", dispatchConsumed: true });
+   expect(await w.db.get(reservationPath(w.target.accountId, operationId))).toMatchObject({ status: "reserved" });
+   w.failPublish(false);
+   expect(await w.work.stepMedia(w.target, queued.actionId, Date.now() + 5_000)).toBe("held");
+   expect(await w.action(queued.actionId)).toMatchObject({ result: { outcome: "held", reason: "submission_unknown" } });
+   expect(w.fake.generations).toHaveLength(1);
+  } finally { await w.close(); }
+ });
+
+ test("claim-bound direct-audio preparation requires a live spool", async () => {
+  const w = await directAudioWorld();
+  let live: StudioSpoolReservation | null = null;
+  try {
+   const request: StudioMediaRequest = {
+    schemaVersion: 1, operationClass: "final-voice", provider: "elevenLabs", model: "eleven_v4",
+    kind: "speech", text: "A spoken line.", voice: { provider: "elevenLabs", id: "voice-1" }, languageCode: null, settings: null,
+   };
+   const context: StudioPrepareContext = { async publishInput() { throw new Error("speech has no inputs"); } };
+   const noSpool = studioMediaRuntimeOf(w.deps, w.studio, w.target, "prepare-test", "worker");
+   await expect(noSpool.transport.prepare(request, context)).rejects.toBeInstanceOf(StateConflict);
+   expect((await noSpool.transport.prepare(request)).transport.endpointId).toBe("elevenlabs.tts");
+   const released = await w.spool.reserve(w.spool.maxBytes, Date.now() + 5_000);
+   expect(await released!.release()).toBe(true);
+   const old = studioMediaRuntimeOf(w.deps, w.studio, w.target, "prepare-test", "worker", undefined, released!);
+   await expect(old.transport.prepare(request, context)).rejects.toBeInstanceOf(StateConflict);
+   live = await w.spool.reserve(w.spool.maxBytes, Date.now() + 5_000);
+   const ready = studioMediaRuntimeOf(w.deps, w.studio, w.target, "prepare-test", "worker", undefined, live!);
+   expect((await ready.transport.prepare(request, context)).transport.endpointId).toBe("elevenlabs.tts");
+   expect(w.fetches).toHaveLength(0);
+  } finally {
+   if (live !== null) await live.release();
+   await w.close();
+  }
+ });
+
+ test("a stale pre-claim read cannot admit a direct-audio operation without a spool", async () => {
+  const w = await directAudioWorld();
+  try {
+   const queued = await w.enqueue("read-disagreement");
+   const actionPath = hostedActionPath(w.target.accountId, queued.actionId);
+   const operationId = hostedOperationId(w.target.productionId, queued.payload.logicalStepId, queued.payload.expectedOrdinal);
+   let altered = false;
+   const faultDb: StateDatabase = {
+    transaction: (body) => w.db.transaction(body),
+    listActions: (accountKey, productionId) => w.db.listActions(accountKey, productionId),
+    async get<T>(path: string): Promise<T | null> {
+     const found = await w.db.get<T>(path);
+     if (path !== actionPath || altered || found === null) return found;
+     altered = true;
+     const actual = found as unknown as Action;
+     const payload = { ...(actual.payload as unknown as Record<string, unknown>) };
+     delete payload["operationClass"];
+     return { ...actual, payload } as unknown as T;
+    },
+   };
+   const faultWork = studioWorkRuntime({ ...w.deps, db: faultDb }, { ...w.studio, db: faultDb }, { directAudioSpool: w.spool, log: () => { } });
+   await expect(faultWork.stepMedia(w.target, queued.actionId, Date.now() + 5_000)).rejects.toBeInstanceOf(StateConflict);
+   expect(altered).toBe(true);
+   expect(await w.action(queued.actionId)).toMatchObject({ status: "pending" });
+   expect(await w.db.get(hostedOperationPath(w.target.accountId, operationId))).toBeNull();
+   expect(await w.db.get(hostedOperationAdmissionPath(w.target.accountId, w.target.productionId, queued.payload.logicalStepId))).toBeNull();
+   expect(await w.db.get(reservationPath(w.target.accountId, operationId))).toBeNull();
+   expect(await w.index(queued.actionId)).toBeNull();
+   expect(await new BudgetRepository(w.db, w.target.accountId).getAccountBudget()).toMatchObject({ reservedMicros: 0, spentMicros: 0 });
+   expect(w.fetches).toHaveLength(0);
+   expect(w.reserveSpy).not.toHaveBeenCalled();
+   expect(await w.work.stepMedia(w.target, queued.actionId, Date.now() + 5_000)).toBe("finished");
+   expect(w.fake.generations).toHaveLength(1);
+   expect((await w.action(queued.actionId))?.status).toBe("succeeded");
+  } finally { await w.close(); }
  });
 });

@@ -249,6 +249,33 @@ async function removeAfterWork(rt: StudioWorkRuntime, address: StudioAddress, ac
  });
 }
 
+interface AbandonedAfterWorkObservation {
+ readonly productionId: string;
+ readonly productionRevision: number;
+ readonly productionStatus: "completed" | "cancelled";
+ readonly actionStatus: "pending" | "running";
+ readonly actionEpoch: number;
+}
+
+/** Retire only the same unfinished action under the same terminal production snapshot. */
+async function retireAbandonedAfterWork(rt: StudioWorkRuntime, address: StudioAddress, actionId: string, tokenId: string, observed: AbandonedAfterWorkObservation): Promise<boolean> {
+ return rt.db.transaction(async (tx) => {
+  const before = await readAfterWork(tx, address);
+  const action = await tx.get<Action>(hostedActionPath(address.accountId, actionId));
+  const production = await tx.get<Production>(hostedProductionPath(address.accountId, address.productionId));
+  const obligation = before && Object.hasOwn(before.obligations, actionId) ? before.obligations[actionId] : undefined;
+  if (!obligation || obligation.tokenId !== tokenId || !production || observed.productionId !== address.productionId ||
+   production.id !== observed.productionId || production.status !== observed.productionStatus ||
+   !terminalProduction(production) || production.revision !== observed.productionRevision ||
+   !action || action.id !== actionId || action.productionId !== address.productionId ||
+   action.status !== observed.actionStatus || action.epoch !== observed.actionEpoch) return false;
+  const obligations = { ...before!.obligations };
+  delete obligations[actionId];
+  writeAfterWork(tx, address, before, Object.keys(obligations).length ? { format: "studio-after-work-v3", obligations } : null);
+  return true;
+ });
+}
+
 async function deferAfterWork(rt: StudioWorkRuntime, address: StudioAddress, actionId: string, tokenId: string, failure: boolean): Promise<void> {
  await rt.db.transaction(async (tx) => {
   const before = await readAfterWork(tx, address);
@@ -273,12 +300,19 @@ async function deliverAfterWork(rt: StudioWorkRuntime, address: StudioAddress, a
 async function recoverAfterWork(rt: StudioWorkRuntime, address: StudioAddress, untilMs: number): Promise<void> {
  const saved = await readAfterWork(rt.db, address);
  const entries = Object.entries(saved?.obligations ?? {}).sort(([a, x], [b, y]) => x.dueAtMs - y.dueAtMs || a.localeCompare(b));
+ const production = await rt.db.get<Production>(hostedProductionPath(address.accountId, address.productionId));
  for (const [actionId, obligation] of entries) {
   if (rt.clock() >= untilMs) return;
   if (obligation.dueAtMs > rt.clock()) continue;
   const action = await rt.db.get<Action>(hostedActionPath(address.accountId, actionId));
   if (!action || action.id !== actionId || action.productionId !== address.productionId) await removeAfterWork(rt, address, actionId, obligation.tokenId, "missing");
-  else if (action.status === "pending" || action.status === "running") await deferAfterWork(rt, address, actionId, obligation.tokenId, false);
+  else if (action.status === "pending" || action.status === "running") {
+   if (production && (production.status === "completed" || production.status === "cancelled")) {
+    await retireAbandonedAfterWork(rt, address, actionId, obligation.tokenId, {
+     productionId: production.id, productionRevision: production.revision, productionStatus: production.status, actionStatus: action.status, actionEpoch: action.epoch,
+    });
+   } else await deferAfterWork(rt, address, actionId, obligation.tokenId, false);
+  }
   else await deliverAfterWork(rt, address, actionId, obligation.tokenId);
  }
 }

@@ -386,6 +386,20 @@ export interface StudioSynchronousReceipt {
   readonly headers: { readonly "character-cost"?: string };
 }
 
+/** Capacity for one direct-send result, reserved before the paid send. */
+export interface StudioSpoolReservation {
+  /** The most bytes this spool may hold. Production: STUDIO_MEDIA_MAX_BYTES. */
+  readonly bytes: number;
+  /** Absolute path of a private directory (0o700) created for this reservation; the transport writes only inside it. */
+  readonly directory: string;
+  /** True once removal of `directory` was verified and the bytes returned to the ledger. */
+  readonly released: boolean;
+  /** Removes `directory` and verifies it is gone (lstat ENOENT) before returning the bytes. Never rejects.
+   *  Resolves true when the bytes were returned; false when removal failed, in which case the bytes stay reserved
+   *  and the ledger retries removal later. Repeat calls after success resolve true. */
+  release(): Promise<boolean>;
+}
+
 /** A synchronous result streamed to a file by the transport that received it. */
 export interface StudioSpooledFile {
   /** Absolute path of a regular file this process created with exclusive create (`wx`, mode 0o600) inside a directory it created with mkdtemp.
@@ -393,7 +407,8 @@ export interface StudioSpooledFile {
   readonly path: string;
   /** Exact size in bytes: 1 <= bytes <= STUDIO_MEDIA_MAX_BYTES. */
   readonly bytes: number;
-  /** Removes the file and its directory. Idempotent; never rejects. */
+  /** Attempts to remove the file and its directory. Idempotent; never rejects.
+   *  For direct-send results, this delegates to `StudioSpoolReservation.release()`; failed removal keeps the bytes accounted. */
   dispose(): Promise<void>;
 }
 export type StudioSendSource =

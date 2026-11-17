@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import type { ArtifactDigest } from "../../../packages/core/src/domain.ts";
 import type { ArtifactStore, StoredArtifact } from "../../../packages/core/src/ports.ts";
-import { studioRouteFor } from "../../../packages/core/src/provider-endpoints.ts";
+import { STUDIO_ROUTES, studioRouteFor } from "../../../packages/core/src/provider-endpoints.ts";
 import { withHostedExecution, withHostedSpendAuthority } from "../../../packages/core/src/spend-authority.ts";
 import { ArtifactCacheCapacityError, withArtifactScope, type ArtifactCapacity } from "../../../packages/core/src/gcs-store.ts";
 import { responseContainsCredential } from "../../../packages/core/src/secret-scan.ts";
@@ -23,8 +23,8 @@ import { hostedActionPath, hostedProductionPath, ProductionRepository, StateConf
 import { hostedOperationPath, operationInputDigest, OperationRepository, type OperationAuthority, type ProviderOperation } from "../../../packages/pipeline/src/hosted/operation-state.ts";
 import { TariffRepository } from "../../../packages/pipeline/src/hosted/tariff-state.ts";
 import { assertStudioLease, type StudioAddress } from "../../../packages/pipeline/src/hosted/studio/controller-core.ts";
-import { studioDigest, type StudioCredentials, type StudioMediaTransport, type StudioStillRenderer } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
-import type { StudioServerDeps } from "./deps.ts";
+import { studioDigest, type StudioCredentials, type StudioMediaTransport, type StudioSpoolReservation, type StudioStillRenderer } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
+import type { StudioServerDeps, VendorFetch } from "./deps.ts";
 import { advanceStudioMediaJob, type StudioMediaRoute, type StudioMediaRuntime, type StudioProviderInputPolicy } from "../../../packages/pipeline/src/hosted/studio/media-jobs.ts";
 import { StudioMediaFetchRefused, type StudioMediaFetchBinding } from "../../../packages/pipeline/src/hosted/studio/media-fetch.ts";
 import type { StudioModelPort } from "../../../packages/pipeline/src/hosted/studio/model-call.ts";
@@ -46,12 +46,15 @@ import { readStudioPollResponse, readStudioUnknownFailureResponse, recordStudioP
 import fetchPolicies from "./media-fetch-policies.json";
 import { studioVault } from "./vault.ts";
 import { STUDIO_ARTIFACT_CACHE_MAX_BYTES } from "./media-runtime.ts";
+import { studioDirectAudioSpool, type StudioSpoolLedger } from "./direct-audio-spool.ts";
 
 const WORK_LEASE_MS = 300_000;
 const SHORT_INPUT_TTL_MS = 15 * 60_000;
 const HUNYUAN_INPUT_TTL_MS = 24 * 60 * 60_000 + 15 * 60_000;
 const HUNYUAN_INPUT_MIN_MS = 24 * 60 * 60_000 + 5 * 60_000;
 const PROVIDER_INPUT_HOSTS = ["storage.googleapis.com"] as const;
+const DIRECT_AUDIO_ENDPOINTS: Readonly<Record<string, true>> = { "elevenlabs.tts": true, "elevenlabs.sfx": true };
+const DIRECT_AUDIO_CLASSES = new Set<string>(STUDIO_ROUTES.filter((route) => DIRECT_AUDIO_ENDPOINTS[route.endpointId] === true).map((route) => route.operationClass));
 
 const PROVIDER_WAIT_MS = 10_000;
 interface ProviderWaiter {
@@ -540,12 +543,14 @@ async function reconcileTerminalOxen(
   if (clock() + skew >= deadlines.claimUntilMs) throw new StateConflict("Oxen reconciliation deadline elapsed");
   await db.transaction(guard);
  };
- const safeFetch: typeof fetch = async (input, init) => {
+ const safeFetch: VendorFetch = async (input, init) => {
   const checked = await boundedOxenResponse(await deps.vendorFetch(input, init), apiKey);
   return checked.response;
  };
  let job = operation.state === "acknowledged" ? operation.providerJobId : saved.job?.providerJobId ?? null;
  if (job === null && operation.state === "unknown") {
+  const transportDigest = operation.transportDigest;
+  if (!transportDigest) return hold("transport_binding_unavailable");
   if (target === null || !target.targetRepo) return hold("repository_unavailable");
   const found = await withHostedExecution(() => reconcileOxenOperation({
    operation: { operationClass: "shot-video", id: operation.id, provider: "oxen", model: operation.model, credentialRevision: operation.credentialRevision, endpointId: "oxen.video", providerJobId: null, state: "unknown" },
@@ -560,7 +565,7 @@ async function reconcileTerminalOxen(
   }));
   if (found.kind !== "adopted") return hold(found.reason);
   job = found.providerJobId;
-  saved = { ...saved, job: { providerJobId: job, acknowledgementDigest: operationInputDigest({ providerJobId: job, transportDigest: operation.transportDigest }) } };
+  saved = { ...saved, job: { providerJobId: job, acknowledgementDigest: operationInputDigest({ providerJobId: job, transportDigest }) } };
   await save(saved);
   return "pending";
  }
@@ -607,7 +612,8 @@ export function studioMediaRuntimeOf(
  actionId: string,
  owner: string,
  claim?: StudioGenerationClaim,
-): StudioMediaRuntime & { readonly modelPort: StudioModelPort } {
+ spool?: StudioSpoolReservation,
+): StudioMediaRuntime & { readonly modelPort: StudioModelPort; readonly clock: () => number } {
  const io = deps.providerIo;
  const media = deps.media;
  if (io === undefined || media === undefined) throw new StateConflict("provider media services are unavailable");
@@ -658,13 +664,14 @@ export function studioMediaRuntimeOf(
   falQueue: createStudioFalQueueTransport({ fetch: deps.vendorFetch }),
   atlas: createStudioAtlasTransport({ fetch: deps.vendorFetch }),
   kie: createStudioKieTransport({ fetch: deps.vendorFetch }),
-  elevenLabs: createStudioElevenLabsTransport({ fetch: deps.vendorFetch }),
+  elevenLabs: createStudioElevenLabsTransport({ fetch: deps.vendorFetch, spool: spool ?? null }),
  });
  const transport: StudioMediaTransport = {
   async prepare(request, context) {
    const route = studioRouteFor(request.provider, request.operationClass);
    if (route === null) throw new StudioAdmissionHeld("route_unavailable", "The provider route is unavailable.");
-   const directAudio = route.endpointId === "elevenlabs.tts" || route.endpointId === "elevenlabs.sfx";
+   const directAudio = DIRECT_AUDIO_ENDPOINTS[route.endpointId] === true;
+   if (directAudio && context !== undefined && (spool === undefined || spool.released)) throw new StateConflict("Direct audio spool was not reserved");
    if (!directAudio && studioFetchPolicy({ provider: request.provider, model: request.model, operationClass: request.operationClass }, route.endpointId) === null) {
     throw new StudioAdmissionHeld("route_unavailable", "The provider's result route is not yet verified. Nothing was sent or reserved.");
    }
@@ -688,7 +695,7 @@ export function studioMediaRuntimeOf(
    return stored !== null && stored.digest === input.digest && stored.mediaType === input.mediaType ? stored.durationSeconds : null;
   },
   downloadMedia: (endpointId, url, binding) => studioDownloadMedia(deps, db, address, actionId, owner, endpointId, url, binding, clock, skew),
-  resultStore: (target, guard) => media.store.artifactStore(target, guard),
+  resultStore: (target, guard) => media.store.artifactStore(target, guard, { files: "publish" }),
   modelPort: studioModelPortOf(deps.vendorFetch),
  };
 }
@@ -702,6 +709,8 @@ export interface StudioWorkRuntimeOptions {
  readonly renderer?: StudioStillRenderer;
  /** Resolves the repository originally bound to this operation, not the account's current preference. */
  readonly oxenTarget?: (address: StudioAddress, operation: ProviderOperation) => Promise<StudioOxenTarget | null>;
+ /** Test injection for the process-local direct-audio spool budget. */
+ readonly directAudioSpool?: StudioSpoolLedger;
  readonly log?: (line: string) => void;
 }
 
@@ -745,8 +754,9 @@ export function studioGenerationRuntime(
  address: StudioAddress,
  claim: StudioGenerationClaim,
  renderer?: StudioStillRenderer,
+ spool?: StudioSpoolReservation,
 ): StudioMediaRuntime & StudioGenerationRuntime & { readonly modelPort: StudioModelPort } {
- return { ...studioMediaRuntimeOf(deps, studio, address, claim.lease.actionId, claim.lease.owner, claim), ...(renderer === undefined ? {} : { renderer }) };
+ return { ...studioMediaRuntimeOf(deps, studio, address, claim.lease.actionId, claim.lease.owner, claim, spool), ...(renderer === undefined ? {} : { renderer }) };
 }
 
 /** Build the server's bounded work executor over its existing runtime database. */
@@ -757,30 +767,40 @@ export function studioWorkRuntime(deps: StudioServerDeps, studio: StudioRuntime,
  const accountsPage = options.accountsPage ?? deps.studioAccountsPage;
  const releaseKey = studioDigest(studio.release ?? STUDIO_GATE_RELEASE);
  const renderer = acceptStudioRenderer(options.renderer, options.log ?? console.log);
+ const spoolLedger = options.directAudioSpool ?? studioDirectAudioSpool();
  return {
   db, clock, maxClockSkewMs: studio.maxClockSkewMs, workerId: sweepId, leaseMs: WORK_LEASE_MS, releaseKey,
   async stepMedia(address, actionId, untilMs) {
    const release = await providerPermitUntil(untilMs, clock);
    if (release === null) return "nothing";
    let capacity: ArtifactCapacity | null = null;
+   let spool: StudioSpoolReservation | null = null;
    try {
     if (clock() >= untilMs) return "nothing";
     const action = await db.get<Action>(hostedActionPath(address.accountId, actionId));
     const payload = action?.payload as { readonly operationClass?: unknown } | undefined;
     capacity = await reserveStudioCapacity(deps, stepOutputCapacity(typeof payload?.operationClass === "string" ? payload.operationClass : null), untilMs);
     if (capacity === null || clock() >= untilMs) return "nothing";
+    if (typeof payload?.operationClass === "string" && DIRECT_AUDIO_CLASSES.has(payload.operationClass)) {
+     spool = await spoolLedger.reserve(spoolLedger.maxBytes, untilMs);
+     if (spool === null || clock() >= untilMs) return "nothing";
+    }
     const reserved = capacity;
     const instance: StudioMediaRuntime = {
-     ...studioMediaRuntimeOf(deps, studio, address, actionId, workerId()), claimDeadlineMs: untilMs,
+     ...studioMediaRuntimeOf(deps, studio, address, actionId, workerId(), undefined, spool ?? undefined), claimDeadlineMs: untilMs,
      withClaimScope: (lease, fn) => withArtifactScope({ untilMs: lease.expiresAtMs - studio.maxClockSkewMs, capacity: reserved }, fn),
     };
     return (await advanceStudioMediaJob(db, address, actionId, instance)).kind;
-   } finally { capacity?.release(); release(); }
+   } finally {
+    try { if (spool !== null) await spool.release(); }
+    finally { try { capacity?.release(); } finally { release(); } }
+   }
   },
   async stepGeneration(address, actionId, untilMs) {
    const release = await providerPermitUntil(untilMs, clock);
    if (release === null) return "nothing";
    let capacity: ArtifactCapacity | null = null;
+   let spool: StudioSpoolReservation | null = null;
    try {
     if (clock() >= untilMs) return "nothing";
     const production = await db.get<Production>(hostedProductionPath(address.accountId, address.productionId));
@@ -792,6 +812,10 @@ export function studioWorkRuntime(deps: StudioServerDeps, studio: StudioRuntime,
      : stepOutputCapacity(typeof payload?.operationClass === "string" ? payload.operationClass : null);
     capacity = await reserveStudioCapacity(deps, bytes, untilMs);
     if (capacity === null || clock() >= untilMs) return "nothing";
+    if (typeof payload?.operationClass === "string" && DIRECT_AUDIO_CLASSES.has(payload.operationClass)) {
+     spool = await spoolLedger.reserve(spoolLedger.maxBytes, untilMs);
+     if (spool === null || clock() >= untilMs) return "nothing";
+    }
     const owner = workerId();
     const repository = new ProductionRepository(db, address.accountId, { clock, maxClockSkewMs: studio.maxClockSkewMs });
     const lease = await claimGenerationBefore(db, address, actionId, production.revision, owner, untilMs, clock, studio.maxClockSkewMs);
@@ -799,14 +823,17 @@ export function studioWorkRuntime(deps: StudioServerDeps, studio: StudioRuntime,
     const claim = { lease, expectedRevision: production.revision };
     return await withArtifactScope({ untilMs: lease.expiresAtMs - studio.maxClockSkewMs, capacity }, async () => {
      try {
-      const result = await executeStudioGeneration(db, address, claim, studioGenerationRuntime(deps, studio, address, claim, renderer));
+      const result = await executeStudioGeneration(db, address, claim, studioGenerationRuntime(deps, studio, address, claim, renderer, spool ?? undefined));
       return result.outcome.outcome === "waiting_provider" ? "polled" : result.outcome.outcome === "held" ? "held" : "finished";
      } catch (error) {
       try { await repository.release(address.productionId, production.revision, lease); } catch { /* A completed or replaced claim cannot be released. */ }
       throw error;
      }
     });
-   } finally { capacity?.release(); release(); }
+   } finally {
+    try { if (spool !== null) await spool.release(); }
+    finally { try { capacity?.release(); } finally { release(); } }
+   }
   },
   async afterWork(address, actionId) { await afterStudioAct(studio, address, { kind: "action_finished", actionId }); },
   ...(renderer === undefined ? {} : {

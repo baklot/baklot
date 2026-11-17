@@ -106,7 +106,7 @@ export interface StudioMediaStore {
   put(owner: StudioMediaOwner, bytes: Uint8Array, mediaType: string, guard?: StudioMediaWriteGuard): Promise<StudioStoredMedia>;
   stat(address: StudioAddress, digest: string): Promise<StudioStoredMedia | null>;
   readRange(address: StudioAddress, digest: string, range: { readonly start: number; readonly end: number }, signal?: AbortSignal): Promise<Uint8Array | null>;
-  artifactStore(owner: StudioMediaOwner, guard?: StudioMediaWriteGuard): ArtifactStore;
+  artifactStore(owner: StudioMediaOwner, guard?: StudioMediaWriteGuard, options?: { readonly files?: "cache" | "publish" }): ArtifactStore;
   readonly staging?: StudioReviewStagingStore;
   reserveCapacity?(bytes: number, untilMs: number): Promise<ArtifactCapacity>;
   dispose?(): Promise<void>;
@@ -561,7 +561,7 @@ export function createStudioMediaStore(input: {
     };
   }
 
-  function artifactStore(owner: StudioMediaOwner, guard?: StudioMediaWriteGuard): ArtifactStore {
+  function artifactStore(owner: StudioMediaOwner, guard?: StudioMediaWriteGuard, options?: { readonly files?: "cache" | "publish" }): ArtifactStore {
     if (owner.staging !== undefined) {
       if (guard === undefined) throw new StateConflict("review staging requires a claim guard");
       return stagedArtifactStore(owner, guard);
@@ -573,6 +573,8 @@ export function createStudioMediaStore(input: {
         const size = sourceIsFile ? (await statFile(source as string)).size
           : typeof source === "string" ? Buffer.byteLength(source) : source.byteLength;
         if (size < 1 || size > STUDIO_MEDIA_MAX_BYTES) throw new StudioMediaInputError("Media size is outside the allowed bounds");
+        const persist = () => sourceIsFile && options?.files === "publish"
+          ? base.publishFile(source as string, mediaType) : base.put(source, mediaType);
         let durationSeconds: number | null = null;
         let artifact: StoredArtifact;
         if (timed) {
@@ -588,12 +590,12 @@ export function createStudioMediaStore(input: {
             }
             if (typeof durationSeconds !== "number" || !Number.isFinite(durationSeconds) || durationSeconds <= 0) throw new StudioMediaRefused();
             if ((await statFile(probePath)).size !== size) throw new StudioMediaInputError("Media size changed during probing");
-            artifact = await storageCall(() => base.put(source, mediaType));
+            artifact = await storageCall(persist);
           } finally {
             if (scratch !== null) await rm(scratch, { force: true });
           }
         } else {
-          artifact = await storageCall(() => base.put(source, mediaType));
+          artifact = await storageCall(persist);
         }
         if (artifact.bytes !== size || artifact.bytes > STUDIO_MEDIA_MAX_BYTES) throw new StudioMediaInputError("Media size changed during storage");
         if (!(await storageCall(() => base.verify(artifact.digest)))) throw new StudioMediaRefused("storage_unavailable");
@@ -635,9 +637,9 @@ export function createStudioMediaStore(input: {
   }
 
   return {
-    artifactStore(owner, guard) {
+    artifactStore(owner, guard, options) {
       if (disposed) throw new StudioMediaRefused("storage_unavailable");
-      const inner = artifactStore(owner, guard);
+      const inner = artifactStore(owner, guard, options);
       return {
         put: (source, mediaType) => tracked(() => inner.put(source, mediaType)),
         get: (digest) => tracked(() => inner.get(digest)),

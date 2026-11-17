@@ -1,5 +1,6 @@
-import { afterEach, describe, expect, test } from "bun:test";
-import { createHash } from "node:crypto";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { digestBytes } from "../../../core/src/fingerprint.ts";
+import { existsSync } from "node:fs";
 import { mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -16,11 +17,11 @@ import { createStudioMediaStore, STUDIO_MEDIA_PREFIX, STUDIO_MEDIA_TYPES, Studio
 const BUCKET = "media-test";
 const OWNER: StudioMediaOwner = { accountId: "account", productionId: "production", unitId: "unit", operation: "operation" };
 const OTHER = { accountId: OWNER.accountId, productionId: "other" };
-const digestOf = (value: Uint8Array | string) => `sha256:${createHash("sha256").update(value).digest("hex")}`;
+const digestOf = (value: Uint8Array | string) => digestBytes(value);
 const objectOf = (digest: string) => `${STUDIO_MEDIA_PREFIX}/sha256/${digest.slice(7, 9)}/${digest.slice(7)}`;
 const text = (value: Uint8Array | null) => value === null ? null : Buffer.from(value).toString("utf8");
 
-async function expectStorageFailure(promise: Promise<unknown>): Promise<void> {
+async function expectStorageFailure(promise: Promise<unknown>, hidden: readonly string[] = []): Promise<void> {
   let caught: unknown;
   try {
     await promise;
@@ -30,6 +31,11 @@ async function expectStorageFailure(promise: Promise<unknown>): Promise<void> {
   expect(caught).toBeInstanceOf(StudioMediaRefused);
   expect((caught as StudioMediaRefused).code).toBe("storage_unavailable");
   expect((caught as StudioMediaRefused).message).toBe("storage_unavailable");
+  expect((caught as Error & { cause?: unknown }).cause).toBeUndefined();
+  for (const value of hidden) {
+    expect((caught as Error).message).not.toContain(value);
+    expect(JSON.stringify(caught)).not.toContain(value);
+  }
 }
 
 class ObservedDriver extends MemoryGcsStorageDriver {
@@ -48,6 +54,15 @@ class ObservedDriver extends MemoryGcsStorageDriver {
   watchedStats = 0;
   watchStats = false;
   abortedRanges = 0;
+  failedReads = 0;
+
+  /** Begin a new segment of read, failure and cancellation observations. */
+  beginSegment(): { start: number; end: number; generation: number }[] {
+    const previous = this.ranges.splice(0);
+    this.failedReads = 0;
+    this.abortedRanges = 0;
+    return previous;
+  }
 
   override async upload(bucket: string, objectPath: string, bytes: Uint8Array | string, options?: Parameters<MemoryGcsStorageDriver["upload"]>[3]) {
     if (this.failUpload) throw new Error(`upload failed for ${bucket}/${objectPath}`);
@@ -82,7 +97,11 @@ class ObservedDriver extends MemoryGcsStorageDriver {
         }
       }
     }
-    if (this.ranges.length === this.failReadAt) throw new Error(`read failed for ${bucket}/${objectPath}`);
+    if (this.ranges.length === this.failReadAt) {
+      this.failReadAt = null;
+      this.failedReads++;
+      throw new Error(`read failed for ${bucket}/${objectPath}`);
+    }
     if (this.replaceOnNextRead !== null) {
       const replacement = this.replaceOnNextRead;
       this.replaceOnNextRead = null;
@@ -145,6 +164,51 @@ describe("studio media store", () => {
     expect(await db.get(hostedArtifactProductionGrantPath(OWNER.accountId, media.digest, OWNER.productionId))).not.toBeNull();
     expect(await store.stat(OWNER, media.digest)).toEqual(media);
     expect(Buffer.from((await store.readRange(OWNER, media.digest, { start: 0, end: bytes.length - 1 }))!)).toEqual(bytes);
+  });
+
+  test("forwards a configured cache scope requirement while the default store stays unscoped", async () => {
+    const { db, driver, dir, store: defaultStore } = await setup();
+    const configured = createStudioMediaStore({
+      db, driver, bucket: BUCKET, cacheDir: join(dir, "scoped"), probe: async () => ({ durationSeconds: 1 }),
+      cache: { maxBytes: 1024 * 1024, requireScope: true },
+    });
+    const bytes = Buffer.from("scoped image");
+    await expect(configured.put(OWNER, bytes, "image/png")).rejects.toMatchObject({ code: "storage_unavailable" });
+    expect(await db.get(hostedArtifactPath(OWNER.accountId, digestOf(bytes)))).toBeNull();
+    const recordId = `rm_${"a".repeat(40)}`;
+    const stagedOwner: StudioMediaOwner = { ...OWNER, unitId: "review-media/animatic", operation: recordId, staging: { recordId, generation: 1 } };
+    await expect(configured.put(stagedOwner, bytes, "image/png", async () => { })).rejects.toMatchObject({ code: "storage_unavailable" });
+    const untilMs = Date.now() + 60_000;
+    const capacity = await configured.reserveCapacity!(bytes.length, untilMs);
+    expect(capacity.bytes).toBe(bytes.length);
+    const media = await withArtifactScope({ untilMs, capacity }, () => configured.put(OWNER, bytes, "image/png"));
+    expect(media.digest).toBe(digestOf(bytes));
+    expect((await defaultStore.put(OWNER, Buffer.from("unscoped image"), "image/png")).durationSeconds).toBeNull();
+  });
+
+  test("disposal drains in-flight puts and refuses new store and staging operations", async () => {
+    const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    const { store } = await setup(async () => { entered.resolve(); await release.promise; return { durationSeconds: 1 }; });
+    const prior = store.artifactStore(OWNER);
+    const pending = store.put(OWNER, Buffer.from("timed media"), "audio/wav");
+    await entered.promise;
+    const disposal = store.dispose!();
+    let settled = false;
+    void disposal.then(() => { settled = true; });
+    expect(store.dispose!()).toBe(disposal);
+    await Promise.resolve();
+    expect(settled).toBe(false);
+    await expect(store.put(OWNER, Buffer.from("later"), "image/png")).rejects.toMatchObject({ code: "storage_unavailable" });
+    await expect(store.readRange(OWNER, digestOf("timed media"), { start: 0, end: 0 })).rejects.toMatchObject({ code: "storage_unavailable" });
+    await expect(store.reserveCapacity!(1, Date.now() + 60_000)).rejects.toMatchObject({ code: "storage_unavailable" });
+    await expect(store.stat(OWNER, digestOf("timed media"))).rejects.toMatchObject({ code: "storage_unavailable" });
+    expect(() => store.artifactStore(OWNER)).toThrow(StudioMediaRefused);
+    await expect(prior.put(Buffer.from("later"), "image/png")).rejects.toMatchObject({ code: "storage_unavailable" });
+    await expect(store.staging!.stored({ digest: digestOf("later"), bytes: 5, mediaType: "image/png" })).rejects.toMatchObject({ code: "storage_unavailable" });
+    release.resolve();
+    expect((await pending).durationSeconds).toBe(1);
+    await disposal;
+    expect(settled).toBe(true);
   });
 
   test("forwards a configured cache scope requirement while the default store stays unscoped", async () => {
@@ -301,16 +365,35 @@ describe("studio media store", () => {
 
   test("generation verification failures are typed and hide object identifiers", async () => {
     const { driver, store } = await setup();
-    const media = await store.put(OWNER, Buffer.from("verify source"), "image/png");
+    const bytes = Buffer.from("verify source");
+    const media = await store.put(OWNER, bytes, "image/png");
+    const generation = (await driver.stat(BUCKET, objectOf(media.digest)))!.generation;
+    driver.beginSegment();
     driver.failReadAt = 1;
-    await expectStorageFailure(store.readRange(OWNER, media.digest, { start: 0, end: 1 }));
+    await expectStorageFailure(store.readRange(OWNER, media.digest, { start: 0, end: 1 }), [BUCKET, objectOf(media.digest), media.digest.slice(7)]);
+    expect(driver.failedReads).toBe(1);
+    expect(driver.ranges).toEqual([{ start: 0, end: bytes.length - 1, generation }]);
+    driver.beginSegment();
+    expect(text(await store.readRange(OWNER, media.digest, { start: 0, end: 1 }))).toBe("ve");
+    expect(driver.ranges).toEqual([
+      { start: 0, end: bytes.length - 1, generation },
+      { start: 0, end: 1, generation },
+    ]);
   });
 
   test("range download failures are typed and hide object identifiers", async () => {
     const { driver, store } = await setup();
-    const media = await store.put(OWNER, Buffer.from("range source"), "image/png");
+    const bytes = Buffer.from("range source");
+    const media = await store.put(OWNER, bytes, "image/png");
+    const generation = (await driver.stat(BUCKET, objectOf(media.digest)))!.generation;
+    driver.beginSegment();
     driver.failReadAt = 2;
-    await expectStorageFailure(store.readRange(OWNER, media.digest, { start: 0, end: 1 }));
+    await expectStorageFailure(store.readRange(OWNER, media.digest, { start: 0, end: 1 }), [BUCKET, objectOf(media.digest), media.digest.slice(7)]);
+    expect(driver.failedReads).toBe(1);
+    expect(driver.ranges).toEqual([
+      { start: 0, end: bytes.length - 1, generation },
+      { start: 0, end: 1, generation },
+    ]);
   });
 
   test("both write paths type storage failures without publishing grants", async () => {
@@ -327,6 +410,7 @@ describe("studio media store", () => {
     const { driver, store } = await setup();
     const media = await store.put(OWNER, Buffer.from("0123456789"), "image/png");
     const generation = (await driver.stat(BUCKET, objectOf(media.digest)))!.generation;
+    driver.beginSegment();
     expect(text(await store.readRange(OWNER, media.digest, { start: 2, end: 5 }))).toBe("2345");
     expect(driver.ranges).toEqual([
       { start: 0, end: 9, generation },
@@ -367,6 +451,7 @@ describe("studio media store", () => {
     const bytes = Buffer.alloc(1024 * 1024 + 8, 65);
     const media = await store.put(OWNER, bytes, "image/png");
     const generation = (await driver.stat(BUCKET, objectOf(media.digest)))!.generation;
+    driver.beginSegment();
     expect(await store.readRange(OWNER, media.digest, { start: 3, end: 4 })).toEqual(new Uint8Array([65, 65]));
     expect(driver.ranges).toEqual([
       { start: 0, end: 1024 * 1024 - 1, generation },
@@ -378,6 +463,7 @@ describe("studio media store", () => {
   test("a canceled verification stops its waiter and never caches its partial generation", async () => {
     const { driver, store } = await setup();
     const media = await store.put(OWNER, Buffer.alloc(2 * 1024 * 1024 + 4, 67), "image/png");
+    driver.beginSegment();
     driver.holdNextRange = true;
     const controller = new AbortController();
     const pending = store.readRange(OWNER, media.digest, { start: 0, end: 3 }, controller.signal);
@@ -402,6 +488,7 @@ describe("studio media store", () => {
   test("concurrent cold ranges share a generation verification and warm reads skip it", async () => {
     const { driver, store } = await setup();
     const media = await store.put(OWNER, Buffer.alloc(2 * 1024 * 1024 + 4, 68), "image/png");
+    driver.beginSegment();
     driver.holdNextRange = true;
     driver.watchStats = true;
     const first = store.readRange(OWNER, media.digest, { start: 0, end: 1 });
@@ -424,6 +511,7 @@ describe("studio media store", () => {
   test("one canceled waiter leaves the shared verification running for its peer", async () => {
     const { driver, store } = await setup();
     const media = await store.put(OWNER, Buffer.alloc(2 * 1024 * 1024 + 4, 69), "image/png");
+    driver.beginSegment();
     driver.holdNextRange = true;
     driver.watchStats = true;
     const controller = new AbortController();
@@ -467,6 +555,7 @@ describe("studio media store", () => {
   test("a new waiter does not overlap an uninterruptible canceled chunk", async () => {
     const { driver, store } = await setup();
     const media = await store.put(OWNER, Buffer.alloc(1024 * 1024 + 4, 72), "image/png");
+    driver.beginSegment();
     driver.holdNextRange = true;
     driver.ignoreRangeAbort = true;
     driver.watchStats = true;
@@ -491,10 +580,12 @@ describe("studio media store", () => {
     const calls: unknown[] = [];
     const storage = {
       bucket(name: string) {
-        return { file(path: string, options: unknown) {
-          calls.push({ name, path, options });
-          return { createReadStream(range: unknown) { calls.push(range); return stream; } };
-        } };
+        return {
+          file(path: string, options: unknown) {
+            calls.push({ name, path, options });
+            return { createReadStream(range: unknown) { calls.push(range); return stream; } };
+          }
+        };
       },
     };
     const driver = new CloudGcsStorageDriver(storage as never);
@@ -577,9 +668,197 @@ describe("studio media store", () => {
     expect(stored.bytes).toBe(19);
   });
 
+  for (const mediaType of ["audio/wav", "image/png"] as const) {
+    test(`publish mode sends a ${mediaType} file directly and preserves ownership`, async () => {
+      let source = "", inode = 0, probes = 0;
+      const { db, driver, store, dir: root } = await setup(async ({ path }, actualType) => {
+        probes++;
+        expect(path).toBe(source);
+        expect((await stat(path)).ino).toBe(inode);
+        expect(actualType).toBe(mediaType);
+        return { durationSeconds: 3.5 };
+      });
+      source = join(root, "provider-result");
+      const bytes = Buffer.from(`file result ${mediaType}`);
+      await writeFile(source, bytes);
+      inode = (await stat(source)).ino;
+      const publish = spyOn(GcsArtifactStore.prototype, "publishFile");
+      const put = spyOn(GcsArtifactStore.prototype, "put");
+      const verify = spyOn(GcsArtifactStore.prototype, "verify");
+      try {
+        const artifact = await store.artifactStore(OWNER, undefined, { files: "publish" }).put(source, mediaType);
+        expect(artifact).toMatchObject({ digest: digestOf(bytes), bytes: bytes.length, mediaType, path: source });
+        expect(publish).toHaveBeenCalledTimes(1);
+        expect(publish).toHaveBeenCalledWith(source, mediaType);
+        expect(put).not.toHaveBeenCalled();
+        expect(verify).toHaveBeenCalledWith(artifact.digest);
+        expect(probes).toBe(mediaType === "audio/wav" ? 1 : 0);
+        const durationSeconds = mediaType === "audio/wav" ? 3.5 : null;
+        expect(await db.get(hostedArtifactPath(OWNER.accountId, artifact.digest))).toMatchObject({
+          digest: artifact.digest, bytes: bytes.length, mediaType, durationSeconds,
+        });
+        expect(await db.get(hostedArtifactProductionGrantPath(OWNER.accountId, artifact.digest, OWNER.productionId))).not.toBeNull();
+        expect(await db.get(hostedArtifactSourceGrantPath(OWNER.accountId, artifact.digest, OWNER))).not.toBeNull();
+        expect(await store.stat(OWNER, artifact.digest)).toMatchObject({ durationSeconds });
+        expect(await driver.stat(BUCKET, objectOf(artifact.digest))).not.toBeNull();
+        expect(await readFile(source)).toEqual(bytes);
+      } finally {
+        verify.mockRestore(); put.mockRestore(); publish.mockRestore();
+      }
+    });
+  }
+
+  test("publish mode leaves bytes on put and the default and cache modes leave files on put", async () => {
+    const { store, dir: root } = await setup(async () => ({ durationSeconds: 2 }));
+    const file = join(root, "default-file");
+    await writeFile(file, "default file bytes");
+    const publish = spyOn(GcsArtifactStore.prototype, "publishFile");
+    const put = spyOn(GcsArtifactStore.prototype, "put");
+    try {
+      await store.artifactStore(OWNER, undefined, { files: "publish" }).put(Buffer.from("byte source"), "audio/wav");
+      await store.artifactStore(OWNER, undefined, { files: "publish" }).put("literal content, not a path", "image/png");
+      await store.artifactStore(OWNER).put(file, "image/png");
+      await store.artifactStore(OWNER, undefined, { files: "cache" }).put(file, "image/png");
+      expect(put).toHaveBeenCalledTimes(4);
+      expect(publish).not.toHaveBeenCalled();
+    } finally {
+      put.mockRestore(); publish.mockRestore();
+    }
+  });
+
+  test("publish mode leaves review staging in its existing namespace", async () => {
+    const { store, driver, dir: root } = await setup();
+    const recordId = `rm_${"a".repeat(40)}`;
+    const owner: StudioMediaOwner = { ...OWNER, unitId: "review-media/animatic", operation: recordId, staging: { recordId, generation: 1 } };
+    const bytes = Buffer.from("staged image file");
+    const file = join(root, "staged-file");
+    await writeFile(file, bytes);
+    const publish = spyOn(GcsArtifactStore.prototype, "publishFile");
+    const put = spyOn(GcsArtifactStore.prototype, "put");
+    try {
+      const stored = await store.artifactStore(owner, async () => { }, { files: "publish" }).put(file, "image/png");
+      expect(stored.digest).toBe(digestOf(bytes));
+      expect(await store.staging!.source(owner, { digest: stored.digest, bytes: bytes.length, mediaType: "image/png" })).not.toBeNull();
+      expect(await driver.stat(BUCKET, objectOf(stored.digest))).toBeNull();
+      expect(publish).not.toHaveBeenCalled();
+      expect(put).not.toHaveBeenCalled();
+    } finally {
+      put.mockRestore(); publish.mockRestore();
+    }
+  });
+
+  test("publish mode does not require cache scope or capacity for a file", async () => {
+    const { db, driver, dir: root } = await setup();
+    const store = createStudioMediaStore({
+      db, driver, bucket: BUCKET, cacheDir: join(root, "limited"), probe: async () => ({ durationSeconds: 1 }),
+      cache: { maxBytes: 64, requireScope: true },
+    });
+    const file = join(root, "uncached-audio");
+    await writeFile(file, "uncached audio");
+    const result = await store.artifactStore(OWNER, undefined, { files: "publish" }).put(file, "audio/wav");
+    expect(result.digest).toBe(digestOf("uncached audio"));
+    expect((await store.stat(OWNER, result.digest))?.durationSeconds).toBe(1);
+    await expect(store.artifactStore(OWNER).put(file, "audio/wav")).rejects.toMatchObject({ code: "storage_unavailable" });
+  });
+
+  test("a full pinned cache times out default and cache files while publish finishes", async () => {
+    const { db, driver, dir: root } = await setup();
+    const store = createStudioMediaStore({
+      db, driver, bucket: BUCKET, cacheDir: join(root, "full-cache"),
+      probe: async () => ({ durationSeconds: 1 }), cache: { maxBytes: 8, requireScope: true },
+    });
+    const file = join(root, "result");
+    await writeFile(file, "12345678");
+    const ready = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    const holder = withArtifactScope({ untilMs: 0 }, async () => {
+      await store.artifactStore(OWNER).put(Buffer.from("abcdefgh"), "image/png");
+      ready.resolve();
+      await release.promise;
+    });
+    const pending: Promise<unknown>[] = [];
+    try {
+      await Promise.race([ready.promise, holder.then(() => { throw new Error("cache holder ended before pinning"); })]);
+      const deadline = Date.now() + 2000;
+      let settled = 0;
+      const attempt = (options?: { readonly files?: "cache" }) => {
+        const operation = withArtifactScope({ untilMs: deadline }, () => store.artifactStore(OWNER, undefined, options).put(file, "image/png"));
+        pending.push(operation);
+        return operation.then(
+          () => { settled++; return { kind: "cache-succeeded" as const }; },
+          (error: unknown) => { settled++; return { kind: "cache-rejected" as const, error }; },
+        );
+      };
+      const implicit = attempt(), explicit = attempt({ files: "cache" });
+      // The cache ledger uses Date.now and native deadline timers; this exercises actual waiting and expiry.
+      await Bun.sleep(30);
+      expect(settled).toBe(0);
+      const publishing = store.artifactStore(OWNER, undefined, { files: "publish" }).put(file, "image/png");
+      pending.push(publishing);
+      const first = await Promise.race([
+        implicit, explicit, publishing.then((value) => ({ kind: "published" as const, value })),
+      ]);
+      expect(first.kind).toBe("published");
+      if (first.kind !== "published") throw new Error("cache attempt settled before uncached publication");
+      expect(first.value).toMatchObject({ digest: digestOf("12345678"), bytes: 8, path: file });
+      expect(settled).toBe(0);
+      expect(await driver.stat(BUCKET, objectOf(first.value.digest))).not.toBeNull();
+      const outcomes = await Promise.all([implicit, explicit]);
+      for (const outcome of outcomes) {
+        expect(outcome.kind).toBe("cache-rejected");
+        if (outcome.kind !== "cache-rejected") throw new Error("cache put succeeded while all capacity was pinned");
+        expect(outcome.error).toMatchObject({ code: "storage_unavailable" });
+      }
+      expect(Date.now()).toBeGreaterThanOrEqual(deadline);
+    } finally {
+      release.resolve();
+      await Promise.allSettled([holder, ...pending]);
+    }
+  });
+
+  test("publish mode still refuses an empty file or failed timed probe before publishing", async () => {
+    const { db, driver, store, dir: root } = await setup(async () => { throw new Error("probe failed"); });
+    const empty = join(root, "empty"), audio = join(root, "unprobeable");
+    await writeFile(empty, "");
+    await writeFile(audio, "bad audio");
+    const publish = spyOn(GcsArtifactStore.prototype, "publishFile");
+    try {
+      await expect(store.artifactStore(OWNER, undefined, { files: "publish" }).put(empty, "image/png")).rejects.toThrow();
+      await expect(store.artifactStore(OWNER, undefined, { files: "publish" }).put(audio, "audio/wav")).rejects.toMatchObject({ code: "duration_unavailable" });
+      expect(publish).not.toHaveBeenCalled();
+      expect(await driver.stat(BUCKET, objectOf(digestOf("bad audio")))).toBeNull();
+      expect(await db.get(hostedArtifactPath(OWNER.accountId, digestOf("bad audio")))).toBeNull();
+    } finally {
+      publish.mockRestore();
+    }
+  });
+
+  test("a failed claim guard grants no ownership to a published file", async () => {
+    const { db, driver, store, dir: root } = await setup();
+    const bytes = Buffer.from("guarded published file"), digest = digestOf(bytes);
+    const file = join(root, "guarded");
+    await writeFile(file, bytes);
+    await expect(store.artifactStore(OWNER, async () => { throw new StateConflict("lease lost"); }, { files: "publish" })
+      .put(file, "image/png")).rejects.toThrow("lease lost");
+    expect(await driver.stat(BUCKET, objectOf(digest))).not.toBeNull();
+    expect(await db.get(hostedArtifactPath(OWNER.accountId, digest))).toBeNull();
+    expect(await db.get(hostedArtifactProductionGrantPath(OWNER.accountId, digest, OWNER.productionId))).toBeNull();
+    expect(await db.get(hostedArtifactSourceGrantPath(OWNER.accountId, digest, OWNER))).toBeNull();
+  });
+
   test("missing, failed, zero, and non-finite duration measurements publish nothing", async () => {
+    const regularFiles = async (directory: string): Promise<string[]> => {
+      const files: string[] = [];
+      for (const entry of await readdir(directory, { withFileTypes: true })) {
+        const path = join(directory, entry.name);
+        if (entry.isDirectory()) files.push(...await regularFiles(path));
+        else if (entry.isFile()) files.push(path);
+      }
+      return files;
+    };
     for (const result of ["throws", "missing", 0, -1, NaN, Infinity] as const) {
-      const { db, driver, store, dir: currentDir } = await setup(async () => {
+      const probed: string[] = [];
+      const { db, driver, store, dir: currentDir } = await setup(async ({ path }) => {
+        probed.push(path);
         if (result === "throws") throw new Error("decoder unavailable");
         if (result === "missing") return {} as { durationSeconds: number };
         return { durationSeconds: result };
@@ -591,7 +870,14 @@ describe("studio media store", () => {
       expect(await db.get(hostedArtifactPath(OWNER.accountId, digestOf(source)))).toBeNull();
       expect(await db.get(hostedArtifactProductionGrantPath(OWNER.accountId, digestOf(source), OWNER.productionId))).toBeNull();
       expect(await db.get(hostedArtifactSourceGrantPath(OWNER.accountId, digestOf(source), OWNER))).toBeNull();
-      expect(await readdir(join(currentDir, ".tmp"))).toEqual([]);
+      expect(probed).toHaveLength(2);
+      expect(probed[0]).not.toBe(probed[1]);
+      for (const path of probed) {
+        expect(path).not.toBe(source.toString("utf8"));
+        expect(path.startsWith(join(tmpdir(), "studio-probe-"))).toBe(true);
+        expect(existsSync(path)).toBe(false);
+      }
+      expect(await regularFiles(currentDir)).toEqual([]);
       await rm(currentDir, { recursive: true, force: true });
     }
   });
