@@ -27,8 +27,8 @@ import type { StudioPlayerSource } from "./review-media.ts";
 import {
   assertStageBindingSourceCurrent, loadStageBindingSource, stageBindingFrom, noteStates, readStageCalls,
   readStageCallsHead, readStageNotes, readStageNotesHead, readStageNoteSends, readStagePinsFence, stageCallFence, stageCallState, stageViewDigest,
-  StudioStageCallRefused, type StudioDecisionCall, type StudioNoteState, type StudioStageBinding, type StudioStageBindingSource,
-  type StudioStageCallView, type StudioStageCallsHead, type StudioStageNotesHead, type StudioStagePinsFence, type StudioStageSourceFence,
+  STUDIO_PLAYER_CALL_NOT_READY, StudioStageCallRefused, type StudioDecisionCall, type StudioNoteState, type StudioStageBinding, type StudioStageBindingSource,
+  type StudioStageCallView, type StudioStageCallsHead, type StudioStageNotesHead, type StudioStagePinsFence, type StudioStageReviewMediaFence, type StudioStageSourceFence,
 } from "./stage-calls.ts";
 import { makerAvailability } from "./stage-executor.ts";
 import { loadStudioStageRegistry, type StudioStageRegistry } from "./stage-registry.ts";
@@ -39,10 +39,6 @@ export type StageId = CreativeStation;
 export type StageStamp = "passed" | "held" | "failed" | "stale" | "waiting_human" | "pending";
 export interface StageLink { readonly id: StageId; readonly label: string }
 export interface StudioLineLink { readonly text: string; readonly path: string }
-const EDITORIAL_STAGES: Readonly<Partial<Record<StageId, true>>> = {
-  cut: true, continuity: true, "sound-edit": true, "cut-review": true,
-  picture: true, mix: true, "titles-captions": true, qc: true,
-};
 
 export function studioEditorialStaleLine(stageId: StageId, version: number, medium: "picture" | "audio"): string | null {
   const lock = medium === "audio" ? "the edit" : "picture";
@@ -680,19 +676,48 @@ export async function readStudioHomeView(rt: StudioRuntime, accountId: string, p
 function playerDigest(made: StudioStageMade | null, pins: StudioStagePinsFence | null): string | null {
   if (made?.kind !== "player") return null;
   const player = made.player;
-  return studioDigest({ stageId: player.stageId, current: player.current, state: player.state, records: [...player.records].sort(),
+  return studioDigest({
+    stageId: player.stageId, current: player.current, state: player.state, records: [...player.records].sort(),
     timelines: player.timelines.map((timeline) => ({ version: timeline.version, record: timeline.otio.artifactId, timeline: timeline.otio.digest })),
-    ...(pins === null ? {} : { pins }) });
+    ...(pins === null ? {} : { pins })
+  });
+}
+type PlayerCallReadiness = NonNullable<Extract<StudioStageMade, { kind: "player" }>["callReadiness"]>;
+
+async function effectivePlayerCallReadiness(
+  made: Extract<StudioStageMade, { kind: "player" }>,
+  hook: (() => Promise<PlayerCallReadiness>) | undefined,
+): Promise<PlayerCallReadiness> {
+  if (made.player.state !== "ready") return { ready: false, line: STUDIO_PLAYER_CALL_NOT_READY };
+  return hook === undefined ? { ready: true } : hook();
+}
+
+function playerReviewMediaFence(made: StudioStageMade | null): StudioStageReviewMediaFence | undefined {
+  if (made?.kind !== "player") return undefined;
+  const player = made.player;
+  if (!player.timelines.some((timeline) => timeline.version === player.current)) return undefined;
+  return {
+    stageId: player.stageId, current: player.current,
+    copies: player.timelines.map((timeline) => ({
+      version: timeline.version, recordId: timeline.otio.artifactId,
+      viewingDigests: [...new Set([timeline.otio.digest, ...Object.values(timeline.media).map((ref) => ref.digest)])].sort(),
+    })),
+  };
 }
 
 function currentCallView(stage: StageProjection, made: StudioStageMade | null = null, pins: StudioStagePinsFence | null = null): StudioStageCallView {
   if (stage.binding === null || stage.source === null) throw new StateValueIntegrityError("the selected stage has no binding");
+  const reviewMedia = playerReviewMediaFence(made);
   return {
     stageId: stage.definition.id, decisionStage: stage.decisionStage,
     waiting: stage.status.stamp === "waiting_human", version: stage.version, binding: stage.binding,
-    viewDigest: stageViewDigest({ binding: stage.binding, status: stage.status, notes: stage.notes, current: stage.current,
-      decisionViewDigest: stage.decisionView?.viewDigest ?? null, player: playerDigest(made, pins) }),
+    viewDigest: stageViewDigest({
+      binding: stage.binding, status: stage.status, notes: stage.notes, current: stage.current,
+      decisionViewDigest: stage.decisionView?.viewDigest ?? null, player: playerDigest(made, pins)
+    }),
     fence: stageCallFence(stage.binding, stage.callsHead, stage.notesHead, stage.source), ...(pins === null ? {} : { pins }),
+    ...(reviewMedia === undefined ? {} : { reviewMedia }),
+    ...(made?.kind === "player" && made.callReadiness?.ready === false ? { notReadyLine: made.callReadiness.line } : {}),
   };
 }
 
@@ -706,7 +731,7 @@ function requireStage(projection: StudioProjection, id: StageId): StageProjectio
 export async function readStudioStageCallView(rt: StudioRuntime, address: StudioAddress, person: StudioPerson,
   stageId: StageId, options: StudioStageViewOptions): Promise<StudioStageCallView> {
   if (loadStudioStageRegistry().byId[stageId] === undefined) throw new StudioViewRefused("not_found", "stage not found");
-  const needsReadiness = EDITORIAL_STAGES[stageId] === true && STUDIO_STAGE_MODULES[stageId].callReadiness !== undefined;
+  const needsReadiness = STUDIO_STAGE_MODULES[stageId].callReadiness !== undefined;
   const hasMedia = "media" in rt && Boolean(rt.media);
   return withProjection(rt, address, person, options, stageId, needsReadiness || hasMedia, async (projection, normalizedOptions) => {
     const selected = requireStage(projection, stageId);
@@ -716,12 +741,16 @@ export async function readStudioStageCallView(rt: StudioRuntime, address: Studio
         ? await readStagePinsFence(rt.db, address, page.made.player.stageId) : null;
       const view = currentCallView(selected, page.made, pins);
       if (view.viewDigest !== page.viewDigest) throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
-      return page.made.kind === "player" && page.made.callReadiness?.ready === false
-        ? { ...view, notReadyLine: page.made.callReadiness.line } : view;
+      return view;
     }
     if (!hasMedia) return currentCallView(selected);
-    const { made } = stageMadeOf(rt, address, person, normalizedOptions, selected);
-    const result = await made;
+    const { made, module, context } = stageMadeOf(rt, address, person, normalizedOptions, selected);
+    let result = await made;
+    if (result.kind === "player") {
+      const readiness = await effectivePlayerCallReadiness(result, module.callReadiness === undefined
+        ? undefined : async () => module.callReadiness!(await context));
+      result = { ...result, callReadiness: readiness };
+    }
     const pins = result.kind === "player" && result.player.stageId !== stageId
       ? await readStagePinsFence(rt.db, address, result.player.stageId) : null;
     return currentCallView(selected, result, pins);
@@ -1375,8 +1404,9 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
   }
   const spend = projection.spend;
   let call = initialCall;
-  if (EDITORIAL_STAGES[stageId] === true && madeResult.kind === "player" && module.callReadiness !== undefined) {
-    const readiness = await module.callReadiness(await context);
+  if (madeResult.kind === "player") {
+    const readiness = await effectivePlayerCallReadiness(madeResult, module.callReadiness === undefined
+      ? undefined : async () => module.callReadiness!(await context));
     madeResult = { ...madeResult, callReadiness: readiness };
     if (!readiness.ready && call.kind === "decide") {
       call = { ...call, accept: { ...call.accept, enabled: false, why: readiness.line, whyLinks: [] }, sendBack: { ...call.sendBack, enabled: false } };

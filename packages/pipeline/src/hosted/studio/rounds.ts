@@ -16,6 +16,7 @@ import { assertStageNotesCanAccept, loadStageBindingSource, noteStates, readStag
 import { STUDIO_DEPENDENCY_GRAPH } from "./dependency-graph.ts";
 import { loadStudioStageRegistry } from "./stage-registry.ts";
 import { studioVisibleStages } from "./scope.ts";
+import type { StudioLineLink } from "./stage-view.ts";
 import { studioShownDocuments } from "./shown-documents.ts";
 import type { StudioReads } from "./views.ts";
 
@@ -38,7 +39,7 @@ export interface StudioRoundView {
   readonly current: StudioDecisionCall | null;
   readonly version: StudioReviewVersion | null;
   readonly decided: { readonly count: number; readonly of: number; readonly line: string } | null;
-  readonly invite: { readonly role: "approver" | "screener"; readonly href: string } | null;
+  readonly invite: StudioLineLink | null;
 }
 export class StudioRoundRefused extends Error {
   constructor(readonly code: "not_found" | "not_ready" | "view_changed" | "note_required" | "note_unpinned" | "invalid_payload", message: string) {
@@ -268,9 +269,9 @@ async function roundSnapshot(rt: StudioRuntime, address: StudioAddress, person: 
   const decided = round.humanStage === "screening" ? { count: decidedCount, of: eligibleScreeners.length,
     line: `${decidedCount} of ${eligibleScreeners.length} screeners have decided.` } : null;
   const invite = round.humanStage === "screening" && access.viewer.kind === "owner" && eligibleScreeners.length === 0
-    ? { role: "screener" as const, href: `/studio/${encodeURIComponent(address.productionId)}/invite?role=screener` } : null;
+    ? { text: "Invite a screener", path: `/studio/${encodeURIComponent(address.productionId)}/invite?role=screener` } : null;
   const why = !eligible ? (round.humanStage === "screening" && access.viewer.kind === "owner"
-    ? (invite === null ? "Screeners make this call." : "A screener makes this call. Invite one.") : "You are not asked to make this call.")
+    ? "A screener makes this call: someone who did not make the film. Invite one to watch it straight through." : "You are not asked to make this call.")
     : !mediaReady ? "The review copy is still being prepared."
     : !versionCurrent && !round.opensAtCall ? "Nothing is open for your call here yet." : null;
   const openNoteIds = notes.filter((note) => note.state === "open" || note.state === "sent").map((note) => note.note.id).sort();

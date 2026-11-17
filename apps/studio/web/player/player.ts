@@ -1580,10 +1580,12 @@ export function createPlayer(host: HTMLElement, options: PlayerOptions): Player 
     if (intent !== null) stopPlayback(true);
     if (draft !== undefined && draft.anchor !== null) selectAnchor(draft.anchor);
     const want = draft !== undefined && draft.anchor === null ? "none" : selection.type === "clip" ? "shot" : selection.type === "track" ? "track" : "moment";
+    const radios: HTMLInputElement[] = [];
     replaceChildren(choiceList, choices().map((choice) => {
       const input = h("input", { type: "radio", name: "pin", value: choice.value });
       input.checked = choice.value === want;
       choiceOf.set(input, choice.selection);
+      radios.push(input);
       return h(
         "label",
         { class: "pin-choice" },
@@ -1591,6 +1593,14 @@ export function createPlayer(host: HTMLElement, options: PlayerOptions): Player 
         h("span", { class: "pin-choice-text" }, h("span", { class: "pin-choice-name" }, choice.text), choice.detail !== "" ? [" ", h("span", { class: "pin-choice-detail" }, choice.detail)] : null),
       );
     }));
+    // One stop in the Tab order for the choices, as the browser gives native radios and the invite page's roles keep: the
+    // chosen one. The arrow keys move between them.
+    const tabStop = (): void => {
+      const stop = radios.find((radio) => radio.checked) ?? radios[0];
+      for (const radio of radios) radio.tabIndex = radio === stop ? 0 : -1;
+    };
+    for (const radio of radios) radio.addEventListener("change", tabStop);
+    tabStop();
     refusal.textContent = draft?.refusal ?? "";
     if (draft !== undefined) textarea.value = draft.body;
     const active = document.activeElement;

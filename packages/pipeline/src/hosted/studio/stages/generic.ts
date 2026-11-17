@@ -61,8 +61,10 @@ export const genericStage: StudioStageModule = {
     return {
       schemaVersion: 1, productionId: address.productionId, stageId, version, label: `Version ${version}`, title: definition.label,
       rate: null, frames: null, programs: [{ key: "DEFAULT_MEDIA", digest: media.digest, mediaType: media.mediaType }],
-      tracks: [{ id: picture ? "V1" : "A1", kind: picture ? "Video" : "Audio", label: picture ? "Picture" : "Sound",
-        items: [{ id: primary, label: definition.label, description: null, start: 0, duration: 1, source: null }] }],
+      tracks: [{
+        id: picture ? "V1" : "A1", kind: picture ? "Video" : "Audio", label: picture ? "Picture" : "Sound",
+        items: [{ id: primary, label: definition.label, description: null, start: 0, duration: 1, source: null }]
+      }],
       markers: [], joins: null,
     };
   },
@@ -94,13 +96,18 @@ export const genericStage: StudioStageModule = {
           continue;
         }
         const shot = /^shot-still\/([A-Za-z0-9][A-Za-z0-9._~-]*)\/[1-9][0-9]*$/.exec(revision.artifactId)?.[1];
-        const media = studioMediaRef({ productionId: ctx.address.productionId, stageId: ctx.definition.id,
-          artifactId: revision.artifactId, revision: revision.revision, digest: revision.digest, kind: "image" });
-        sketches.push({ type: "sketch", shotId: shot ?? revision.artifactId, media,
-          caption: revision.artifactId === ctx.definition.artifacts.primary ? label : `${label}, version ${revision.revision}` });
+        const media = studioMediaRef({
+          productionId: ctx.address.productionId, stageId: ctx.definition.id,
+          artifactId: revision.artifactId, revision: revision.revision, digest: revision.digest, kind: "image"
+        });
+        const caption = revision.artifactId === ctx.definition.artifacts.primary
+          ? label : `${shot === undefined ? label : `The still for ${shot}`}, version ${revision.revision}`;
+        sketches.push({ type: "sketch", shotId: shot ?? revision.artifactId, media, caption });
       }
-      if (sketches.length > 0) return { kind: "document", madeBy: ctx.madeBy,
-        blocks: [...(other.length === 0 ? [] : [{ type: "list" as const, items: other }]), ...sketches] };
+      if (sketches.length > 0) return {
+        kind: "document", madeBy: ctx.madeBy,
+        blocks: [...(other.length === 0 ? [] : [{ type: "list" as const, items: other }]), ...sketches]
+      };
     }
     return {
       kind: "document",

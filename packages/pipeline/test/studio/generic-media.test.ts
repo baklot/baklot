@@ -29,7 +29,7 @@ async function world() {
   const { productionId } = await createStudioProduction(plain, { accountId, person, title: "Generic media", createToken: "generic-media" });
   const address = { accountId, productionId };
   const store = createStudioMediaStore({ db, bucket: "generic-media", driver: new MemoryGcsStorageDriver(), cacheDir: dir, probe: async () => ({ durationSeconds: 6 }) });
-  const rt: StudioRuntime = { ...plain, media: { store, tool: null, jobs: { async start() { return true; } }, async notify() {} } };
+  const rt: StudioRuntime = { ...plain, media: { store, tool: null, jobs: { async start() { return true; } }, async notify() { } } };
   async function put(artifactId: "animatic" | "source/second" | "shot-still/SH001/1" | "shot-still/SH002/1", type: "animatic" | "source" | "shot-still", mediaType: string, revision: number) {
     const media = await store.put({ ...address, unitId: "fixture", operation: `${artifactId}-${revision}` }, Buffer.from(`${artifactId}-${revision}`), mediaType);
     await writeStudioArtifact(db, { ...address, artifactId, type, baseRevision: revision === 1 ? null : revision - 1, content: null, digest: media.digest, author: person, origin: "human_edit", summary: "Made." });
@@ -82,17 +82,29 @@ test("primary-less stages list non-images and show every owned bound still", asy
   if (made.kind !== "document") throw new Error("missing document");
   expect(made.blocks).toEqual([
     { type: "list", items: ["brief, version 1"] },
-    { type: "sketch", shotId: "SH001", caption: "shot-still/SH001/1, version 1",
-      media: { artifactId: first.revision.artifactId, revision: 1, digest: first.revision.digest,
-        kind: "image", url: `/api/studio/productions/${w.address.productionId}/stages/sources/media/${first.revision.digest.slice(7)}` } },
-    { type: "sketch", shotId: "SH002", caption: "shot-still/SH002/1, version 1",
-      media: { artifactId: second.revision.artifactId, revision: 1, digest: second.revision.digest,
-        kind: "image", url: `/api/studio/productions/${w.address.productionId}/stages/sources/media/${second.revision.digest.slice(7)}` } },
+    {
+      type: "sketch", shotId: "SH001", caption: "The still for SH001, version 1",
+      media: {
+        artifactId: first.revision.artifactId, revision: 1, digest: first.revision.digest,
+        kind: "image", url: `/api/studio/productions/${w.address.productionId}/stages/sources/media/${first.revision.digest.slice(7)}`
+      }
+    },
+    {
+      type: "sketch", shotId: "SH002", caption: "The still for SH002, version 1",
+      media: {
+        artifactId: second.revision.artifactId, revision: 1, digest: second.revision.digest,
+        kind: "image", url: `/api/studio/productions/${w.address.productionId}/stages/sources/media/${second.revision.digest.slice(7)}`
+      }
+    },
   ]);
   const noMedia = await genericStage.made({ ...context, rt: w.plain });
-  expect(noMedia).toEqual({ kind: "document", madeBy, blocks: [{ type: "list", items: [
-    "shot-still/SH001/1, version 1", "brief, version 1", "shot-still/SH002/1, version 1",
-  ] }] });
+  expect(noMedia).toEqual({
+    kind: "document", madeBy, blocks: [{
+      type: "list", items: [
+        "shot-still/SH001/1, version 1", "brief, version 1", "shot-still/SH002/1, version 1",
+      ]
+    }]
+  });
   const unowned = { ...first, revision: { ...first.revision, artifactId: "source/unowned", digest: `sha256:${"f".repeat(64)}` } };
   const denied = await genericStage.made({ ...context, artifacts: [first, document, second, unowned] });
   if (denied.kind !== "document") throw new Error("missing document");

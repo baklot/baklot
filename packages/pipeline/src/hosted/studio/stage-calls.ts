@@ -18,6 +18,7 @@ import { readStudioProductionView, type StudioProductionView } from "./controlle
 import { STUDIO_DEPENDENCY_GRAPH } from "./dependency-graph.ts";
 import { isStudioState, STUDIO_STAGE_CALL_HEAD_FORMAT, STUDIO_STAGE_NOTE_HEAD_FORMAT } from "./kind.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
+import { studioReviewMediaFrom, studioViewingDigests } from "./review-media.ts";
 import { HUMAN_CURRENCY_KEYS, loadStudioReviewState, studioReviewSequence, type PreparedStudioDecision } from "./review.ts";
 import { studioSeriesArtifactIndexPath } from "./series-store.ts";
 import { loadStudioStageRegistry } from "./stage-registry.ts";
@@ -96,6 +97,15 @@ export interface StudioStagePinsFence {
  readonly callsHead: string;
  readonly review: number | null;
 }
+export interface StudioStageReviewMediaFence {
+ readonly stageId: StageId;
+ readonly current: number;
+ readonly copies: readonly {
+  readonly version: number;
+  readonly recordId: string;
+  readonly viewingDigests: readonly string[];
+ }[];
+}
 /** Built by stage-view.ts from the stage view it just computed, and handed to a call by the front door. */
 export interface StudioStageCallView {
  readonly stageId: StageId;
@@ -106,6 +116,7 @@ export interface StudioStageCallView {
  readonly viewDigest: string;
  readonly notReadyLine?: string;
  readonly pins?: StudioStagePinsFence;
+ readonly reviewMedia?: StudioStageReviewMediaFence;
  readonly fence: StudioStageCallFence;
 }
 export interface StudioStageBindingRead { readonly binding: StudioStageBinding; readonly source: StudioStageSourceFence }
@@ -256,8 +267,10 @@ export function stageCallState(calls: readonly StageCall[], bindingDigest: strin
 }
 export function stageViewDigest(parts: { readonly binding: StudioStageBinding; readonly status: { readonly stamp: string; readonly word: string }; readonly notes: readonly StudioNoteState[]; readonly current: StageCall | StudioDecisionCall | null; readonly decisionViewDigest: string | null; readonly player?: string | null }): string {
  const openNoteIds = parts.notes.filter((item) => item.state === "open" || item.state === "sent").map((item) => item.note.id).sort();
- return studioDigest({ bindingDigest: parts.binding.digest, status: { stamp: parts.status.stamp, word: parts.status.word }, openNoteIds, currentCall: parts.current, decisionViewDigest: parts.decisionViewDigest,
-  ...(parts.player == null ? {} : { player: parts.player }) });
+ return studioDigest({
+  bindingDigest: parts.binding.digest, status: { stamp: parts.status.stamp, word: parts.status.word }, openNoteIds, currentCall: parts.current, decisionViewDigest: parts.decisionViewDigest,
+  ...(parts.player == null ? {} : { player: parts.player })
+ });
 }
 export function stageCallFence(binding: StudioStageBinding, calls: StudioStageCallsHead | null, notes: StudioStageNotesHead | null, source: StudioStageSourceFence): StudioStageCallFence {
  return { bindingDigest: binding.digest, callsHead: studioDigest(calls), notesHead: studioDigest(notes), source };
@@ -440,6 +453,34 @@ function checkWaiting(view: StudioStageCallView, calls: readonly StageCall[]): v
 export function assertStageCallReady(view: StudioStageCallView): void {
  if (view.notReadyLine !== undefined) throw new StudioStageCallRefused("not_ready", view.notReadyLine, view.notReadyLine);
 }
+export const STUDIO_PLAYER_CALL_NOT_READY =
+ "It is still being prepared. You can make the call when it plays.";
+
+export async function assertStageCallReviewMediaCurrent(
+ reader: Pick<StateTransaction, "get">,
+ address: StudioAddress,
+ view: StudioStageCallView,
+): Promise<void> {
+ assertStageCallReady(view);
+ const fence = view.reviewMedia;
+ if (fence === undefined) return;
+ const copies = await Promise.all(fence.copies.map(async (copy) => ({
+  copy, read: await studioReviewMediaFrom(reader, address, fence.stageId, copy.version),
+ })));
+ const current = copies.find(({ copy }) => copy.version === fence.current);
+ if (current === undefined) refuse("view_changed", "the stage changed while it was being read");
+ if (current.read === null || current.read.state.state !== "finished" || current.read.state.outputs === null) {
+  throw new StudioStageCallRefused("not_ready", STUDIO_PLAYER_CALL_NOT_READY, STUDIO_PLAYER_CALL_NOT_READY);
+ }
+ for (const { copy, read } of copies) {
+  if (read === null || read.state.state !== "finished" || read.state.outputs === null
+   || read.record.id !== copy.recordId) refuse("view_changed", "the stage changed while it was being read");
+  const digests = studioViewingDigests(read);
+  if (digests.length !== copy.viewingDigests.length || digests.some((digest, index) => digest !== copy.viewingDigests[index])) {
+   refuse("view_changed", "the stage changed while it was being read");
+  }
+ }
+}
 function nextId(prefix: "call" | "note"): string { return `${prefix}_${randomBytes(16).toString("hex")}`; }
 
 export async function recordStageCall(rt: StudioRuntime, address: StudioAddress, input: { readonly person: StudioPerson; readonly call: "accept" | "send_back"; readonly clientViewDigest: string; readonly view: StudioStageCallView }): Promise<{ readonly callId: string }> {
@@ -449,7 +490,7 @@ export async function recordStageCall(rt: StudioRuntime, address: StudioAddress,
  return rt.db.transaction(async (tx) => {
   const current = await stageContext(tx, address, input.view);
   checkWaiting(input.view, current.calls);
-  assertStageCallReady(input.view);
+  await assertStageCallReviewMediaCurrent(tx, address, input.view);
   if (input.call === "accept") assertStageNotesCanAccept(current.notes);
   const noteIds = input.call === "send_back" ? assertStageNotesCanSendBack(current.notes, input.view.binding.digest) : [];
   const candidate = { schemaVersion: 1, id: callId, productionId: address.productionId, stageId: input.view.stageId, call: input.call, binding: input.view.binding, version: input.view.version, noteIds, actor: input.person, createdAt };
@@ -470,9 +511,11 @@ export async function pinStageNote(rt: StudioRuntime, address: StudioAddress, in
  checkView(address, input.person, input.clientViewDigest, input.view, input.access);
  if (input.person.accountId !== address.accountId && (input.access?.viewer.kind !== "member" || input.authorize === undefined)) refuse("not_found", "studio production not found");
  const noteId = nextId("note"); const createdAt = iso(nowOf(rt));
- const candidate = { schemaVersion: 1, id: noteId, productionId: address.productionId, stageId: input.view.stageId,
+ const candidate = {
+  schemaVersion: 1, id: noteId, productionId: address.productionId, stageId: input.view.stageId,
   madeOn: { version: input.view.version, bindingDigest: input.view.binding.digest }, anchor: input.anchor ?? null,
-  author: input.person, body: input.body, createdAt };
+  author: input.person, body: input.body, createdAt
+ };
  const checked = validateStageNote(candidate);
  if (!checked.valid) refuse("invalid_body", "a note needs 1 to 2000 characters and a valid anchor");
  return rt.db.transaction(async (tx) => {
