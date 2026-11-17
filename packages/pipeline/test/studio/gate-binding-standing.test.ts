@@ -6,13 +6,19 @@ import { STUDIO_DEPENDENCY_GRAPH, type StudioEvidenceNode } from "../../src/host
 import { resolveStudioSelector, studioGateBinding } from "../../src/hosted/studio/graph.ts";
 import { STUDIO_GATE_RELEASE } from "../../src/hosted/studio/release-data.ts";
 import { STUDIO_STARTER, studioStarterPolicy } from "../../src/hosted/studio/starter.ts";
+import { starterEffectiveContent } from "./fixtures/starter-effective.ts";
 
 const owner = { kind: "person" as const, accountId: "binding-owner" };
 const productionId = "binding-production";
 const policy = studioStarterPolicy(productionId, owner, "2026-11-16T00:00:00.000Z");
-const artifacts: StudioArtifactSnapshot[] = STUDIO_STARTER.documents.map((doc) => ({ artifactId: doc.artifactId, type: doc.type, revision: 1, digest: studioDigest(doc.content), content: doc.content, inputDigest: null }));
+const artifacts: StudioArtifactSnapshot[] = STUDIO_STARTER.documents.map((doc) => {
+ const content = starterEffectiveContent(doc.artifactId, doc.content);
+ return { artifactId: doc.artifactId, type: doc.type, revision: 1, digest: studioDigest(content), content, inputDigest: null };
+});
 const state = buildStudioBindingState({ productionId, artifacts, policy, release: STUDIO_GATE_RELEASE });
-const nodes = STUDIO_DEPENDENCY_GRAPH.evidence as unknown as readonly StudioEvidenceNode[];
+/** The starter is a picture production; an absent restriction applies to both media. */
+const nodes = (STUDIO_DEPENDENCY_GRAPH.evidence as unknown as readonly StudioEvidenceNode[])
+ .filter((node) => node.requiredForMedium === undefined || node.requiredForMedium.includes("picture"));
 const byText = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
 
 test("every resolving starter intent gate retains all six legacy binding digests without armed media", () => {

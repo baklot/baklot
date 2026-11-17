@@ -6,9 +6,10 @@ import { outstandingStudioActions } from "../../../packages/pipeline/src/hosted/
 import { requestStudioChange } from "../../../packages/pipeline/src/hosted/studio/change.ts";
 import { sendStudioChange } from "../../../packages/pipeline/src/hosted/studio/change-quote.ts";
 import { STUDIO_STARTER } from "../../../packages/pipeline/src/hosted/studio/starter.ts";
+import { STUDIO_GATE_RELEASE } from "../../../packages/pipeline/src/hosted/studio/release-data.ts";
 import { loadStudioStageRegistry } from "../../../packages/pipeline/src/hosted/studio/stage-registry.ts";
 import type { StudioStageChangeScope } from "../../../packages/core/src/studio/stage.ts";
-import { studioMoney, type StudioStageView } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
+import { readStudioStageView, studioMoney, type StudioStageView } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
 import type { StudioChangeRequestView } from "../../../packages/pipeline/src/hosted/studio/change-quote.ts";
 import type { StudioChangeInterpreter } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { ProductionRepository, type Json, type StateDatabase, type StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
@@ -315,11 +316,19 @@ describe("change quote routes", () => {
   const quoted = await quote(w.stack, w.session, w.productionId);
   const address = { accountId: w.session.accountId, productionId: w.productionId };
   const repo = new ProductionRepository(w.memory, address.accountId, { maxClockSkewMs: 0 });
+  const person = { kind: "person" as const, accountId: w.session.accountId };
+  // Read the stage as send does, then inject on the claim's own action snapshot.
   let listReads = 0;
+  w.counted.hooks.afterActionList = async () => { listReads += 1; };
+  await readStudioStageView(studioRuntimeOf(w.stack.deps), address, person, "pages", {
+   reads: { release: STUDIO_GATE_RELEASE, agentGrants: [] }, hasPasskey: true, timeZone: "UTC",
+  });
+  const snapshot = listReads + 1;
+  listReads = 0;
   let moved = false;
   w.counted.hooks.afterActionList = async () => {
    listReads += 1;
-   if (listReads < 2 || moved) return;
+   if (moved || listReads !== snapshot) return;
    moved = true;
    const production = await repo.getProduction(address.productionId);
    if (production === null) throw new Error("missing production");

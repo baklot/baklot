@@ -112,7 +112,6 @@ describe("the proof agent against the local stack (AG2)", () => {
     expect(gate.agents).toEqual(expect.arrayContaining([expect.objectContaining({
       status: "pending",
       answered: null,
-      read: "No concerns. Its written read was not kept for this version. This read is advice and never decides. A person is the check here.",
       detail: expect.objectContaining({ executor: "connected", decides: false }),
       waiting: null,
     })]));

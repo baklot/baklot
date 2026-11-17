@@ -8,7 +8,7 @@ import { buildStudioBindingState } from "../../src/hosted/studio/binding-state.t
 import { studioDigest, type StudioArtifactSnapshot, type StudioPerson, type StudioUnitRef } from "../../src/hosted/studio/contract.ts";
 import { STUDIO_DEPENDENCY_GRAPH, STUDIO_DEPENDENCY_GRAPH_SHA256 } from "../../src/hosted/studio/dependency-graph.ts";
 import { effectiveStudioArtifacts, type StudioLayers } from "../../src/hosted/studio/effective.ts";
-import { studioGateBinding } from "../../src/hosted/studio/graph.ts";
+import { studioEvidenceNodes, studioGateBinding } from "../../src/hosted/studio/graph.ts";
 import { STUDIO_INSTRUMENTS } from "../../src/hosted/studio/instruments/index.ts";
 import { instrumentOutcome } from "../../src/hosted/studio/loop.ts";
 import { STUDIO_GATE_RELEASE } from "../../src/hosted/studio/release-data.ts";
@@ -139,11 +139,14 @@ describe("the committed release value (B5, L54)", () => {
  });
 
  test("the production port's type closure does not reach a view or the instrument registry", () => {
+  const measurePort = "packages/pipeline/src/hosted/studio/instruments/media/port.ts";
   const closure = Object.keys(importClosure("packages/pipeline/src/hosted/studio/production-ports.ts", readRepo));
+  // Registry 8's types-only measure contract is shared with StudioRuntime.
+  expect(closure).toContain(measurePort);
   expect(closure.filter((path) =>
    path === "packages/pipeline/src/hosted/studio/views.ts"
    || path === "packages/pipeline/src/hosted/studio/stage-view.ts"
-   || path.startsWith("packages/pipeline/src/hosted/studio/instruments/"))).toEqual([]);
+   || (path.startsWith("packages/pipeline/src/hosted/studio/instruments/") && path !== measurePort))).toEqual([]);
  });
 });
 
@@ -304,18 +307,32 @@ describe("registry 8 re-binding", () => {
 });
 
 describe("registry 18 unimplemented instruments", () => {
- test("unregistered checks are held on their gates until their implementations and G2 land", () => {
+ test("required checks hold their gates while unarmed optional checks do not decide", () => {
   const state = starterState(STUDIO_GATE_RELEASE);
-  for (const [kind, gate, instrument] of [
-   ["intent", "animatic", "join-sound-timing"],
-   ["shot", "technical", "technique-starts-on-still"],
-   ["passage", "technical", "technique-starts-on-still"],
-   ["audio", "technical", "score-duration-continuity"],
+  for (const [kind, gate, instrument, holding] of [
+   ["intent", "animatic", "join-sound-timing", ["narration-overlap"]],
+   ["shot", "technical", "technique-starts-on-still", ["container-facts-ffprobe"]],
+   ["passage", "technical", "technique-starts-on-still", []],
+   ["audio", "technical", "score-duration-continuity", ["audio-duration-transcript-continuity"]],
   ] as const) {
    const outcome = instrumentOutcome(state, kind, gate, `unregistered-${instrument}`, STUDIO_GATE_RELEASE, BASE_INPUT.deps);
-   expect(outcome.result).toBe("env_blocked");
-   expect(outcome.instrumentAvailable).toBe(false);
-   expect(outcome.checks?.some((check) => check.instrument === instrument && check.result === "held")).toBe(true);
+   expect(outcome.checks?.find((check) => check.instrument === instrument)).toEqual({
+    instrument, check: "release", result: "held", reasons: [`unimplemented: ${instrument} has no registry entry`], decides: false,
+   });
+   expect((outcome.checks ?? []).filter((check) => check.decides !== false).map((check) => check.instrument)).toEqual([...holding]);
+   expect(outcome.result).toBe(holding.length > 0 ? "env_blocked" : "pass");
+   expect(outcome.instrumentAvailable).toBe(holding.length === 0);
+   expect(outcome.decides).toBe(holding.length > 0 ? undefined : false);
   }
+  const audioPlan = studioEvidenceNodes(state, "audio").filter((node) => node.instrument === "audio-plan-preflight");
+  expect(audioPlan.map((node) => [node.unitKind, node.gate, node.decides])).toEqual([["intent", "plan", "required"]]);
+  expect(studioEvidenceNodes(state).some((node) => node.instrument === "audio-plan-preflight")).toBe(false);
+  const picture = instrumentOutcome(state, "intent", "plan", "unregistered-audio-plan-preflight", STUDIO_GATE_RELEASE, BASE_INPUT.deps);
+  expect(picture.checks?.some((check) => check.instrument === "audio-plan-preflight")).toBe(false);
+  const audio = instrumentOutcome(state, "intent", "plan", "unregistered-audio-plan-preflight", STUDIO_GATE_RELEASE, BASE_INPUT.deps, { nodes: audioPlan });
+  expect(audio).toMatchObject({ result: "env_blocked", instrumentAvailable: false });
+  expect(audio.checks).toEqual([{
+   instrument: "audio-plan-preflight", check: "release", result: "held", reasons: ["unimplemented: audio-plan-preflight has no registry entry"],
+  }]);
  });
 });
