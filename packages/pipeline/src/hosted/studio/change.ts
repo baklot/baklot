@@ -258,7 +258,7 @@ function applyOne(doc: Json, op: ChangeOperation): void {
 }
 
 /** The document after the operations, on a copy. Throws when an operation does not apply. */
-function applyOperations(content: Json, operations: readonly ChangeOperation[]): Json {
+export function applyOperations(content: Json, operations: readonly ChangeOperation[]): Json {
  const next = structuredClone(content) as Json;
  for (const op of operations) applyOne(next, op);
  return next;

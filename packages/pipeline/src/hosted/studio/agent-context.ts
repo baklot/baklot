@@ -1,0 +1,430 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { artifactTypeSchema, engineGateSchema, type ArtifactType, type CreativeStation } from "../../../../core/src/studio/common.ts";
+import { validateBrief } from "../../../../core/src/studio/documents/brief.ts";
+import { validateConstraints } from "../../../../core/src/studio/documents/constraints.ts";
+import { studioAgentCandidateHeadSchema, studioAgentCandidateSchema, studioAgentWorkRecordSchema, type StudioAgentCandidate, type StudioAgentContext, type StudioAgentWorkRecord } from "../../../../core/src/studio/agent-work.ts";
+import { hostedActionPath, type Action, type Json } from "../production-state.ts";
+import { canonicalStateJson, loadJsonValue, StateValueIntegrityError } from "../state-values.ts";
+import { readAgentWork, agentCandidateHeadPath, agentCandidatePath } from "./agent-records.ts";
+import { loadStudioAgentTasks } from "./agent-instructions.ts";
+import type { StudioAgentWorkPorts } from "./agent-work.ts";
+import { readStudioCommission } from "./commission-store.ts";
+import { shotUnit, studioDigest, studioProductionScope, studioSubjectKey, studioUnitOf, type StudioGateActionPayload, type StudioRuntime } from "./contract.ts";
+import { studioProduction, type StudioAddress } from "./controller-core.ts";
+import { parseStudioSelector, resolveStudioSelector, studioDecisionBinding, studioEvidenceNodes, studioGateBinding } from "./graph.ts";
+import { STUDIO_DEPENDENCY_GRAPH } from "./dependency-graph.ts";
+import { STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND } from "./kind.ts";
+import type { StudioMediaStore, StudioStoredMedia } from "./media-store.ts";
+import { HUMAN_CURRENCY_KEYS } from "./review.ts";
+import { loadStageBindingSource, readStageCalls, stageBindingFrom, stageCallState, readStageNotes, type StudioStageBindingSource, type StudioStageSourceFence } from "./stage-calls.ts";
+import { effectiveStageDefinition, loadStudioStageRegistry, type StudioStageScope } from "./stage-registry.ts";
+import type { StudioMediaRef } from "./stage-view.ts";
+import { STUDIO_STAGE_MODULES } from "./stages/index.ts";
+
+export type StudioAgentContextPart =
+  | { readonly kind: "text"; readonly text: string }
+  | { readonly kind: "image" | "video" | "audio"; readonly input: Pick<StudioMediaRef, "artifactId" | "revision" | "digest"> & Pick<StudioStoredMedia, "mediaType" | "durationSeconds"> };
+export type StudioAgentContextResult =
+  | { readonly kind: "ready"; readonly context: StudioAgentContext; readonly parts: readonly StudioAgentContextPart[]; readonly sourceFence: StudioStageSourceFence }
+  | { readonly kind: "held"; readonly reason: "context_too_large" | "binding_unavailable"; readonly detail: string };
+
+type Item = StudioAgentContext["items"][number] & { readonly value: Json };
+export type StudioAgentBaseDocument = { readonly artifactId: string; readonly revision: number | null; readonly digest: string; readonly type: ArtifactType; readonly content: Json };
+const MAX_TEXT = 196_608;
+const MAX_IMAGE = 2 * 1024 * 1024;
+const IMAGE_TYPES: Readonly<Record<string, true>> = { "image/png": true, "image/jpeg": true, "image/webp": true };
+const REVIEW_NOT_READY = "The review copy this reads is not ready.";
+const CONTRACTS = fileURLToPath(new URL("../../../../../contracts/", import.meta.url));
+const schemas = new Map<string, Json>();
+
+function fail(message: string): never { throw new StateValueIntegrityError(message); }
+function matches(id: string, pattern: string): boolean {
+  const parts = id.split("/"), expected = pattern.split("/");
+  return parts.length === expected.length && expected.every((part, index) => part === "*" || part === parts[index]);
+}
+function privateKey(key: string, reviewer: boolean): boolean {
+  const normalized = key.replace(/[^a-z0-9]/gi, "").toLowerCase();
+  return /^(?:(?:provider)?credentials?|providerkeys?|apikeys?|apisecrets?|clientsecrets?|privatekeys?|encryptedkeys?|sealedkeys?|authorization|bearertokens?|accesstokens?|refreshtokens?|secrets?|passwords?|(?:account|production|stage)?budget(?:limit|amount)?(?:micros|cents)?|spent(?:micros|cents)?|reserved(?:micros|cents)?|leftmicros|revieweremail|revieweraddress|screeneremail|screeneraddress|email|rightsevidence|licenceevidence)$/.test(normalized)
+    || (reviewer && /^(?:address|contact|contactaddress|mail)$/.test(normalized));
+}
+/** These projections never read a credential or rights ledger; omit sensitive fields in a selected document too. */
+function materialValue(value: Json, reviewer = false): Json {
+  if (Array.isArray(value)) return value.map((child) => materialValue(child, reviewer));
+  if (value !== null && typeof value === "object") return Object.fromEntries(Object.entries(value)
+    .filter(([key]) => !privateKey(key, reviewer))
+    .map(([key, child]) => [key, materialValue(child, reviewer || /^(?:reviewers?|screeners?)$/i.test(key))]));
+  return value;
+}
+function typeOfId(id: string): ArtifactType {
+  const parsed = artifactTypeSchema.safeParse(id.split("/", 1)[0]);
+  if (!parsed.success) fail(`unknown document type for ${id}`);
+  return parsed.data;
+}
+function schemaOf(path: string): Json {
+  const segments = path.split("/");
+  if (!segments.every((segment) => /^[A-Za-z0-9._-]+$/.test(segment) && segment !== "." && segment !== "..") || !path.endsWith(".schema.json")) fail("invalid schema reference");
+  const cached = schemas.get(path);
+  if (cached !== undefined) return cached;
+  try {
+    const schema = JSON.parse(readFileSync(join(CONTRACTS, path), "utf8")) as Json;
+    schemas.set(path, schema);
+    return schema;
+  } catch { return fail(`document schema unavailable: contracts/${path}`); }
+}
+function schemaReferences(value: Json): string[] {
+  const found: string[] = [];
+  const visit = (node: Json): void => {
+    if (Array.isArray(node)) { for (const child of node) visit(child); return; }
+    if (node === null || typeof node !== "object") return;
+    for (const [key, child] of Object.entries(node)) {
+      if (key === "$ref" && typeof child === "string" && !child.startsWith("#")) {
+        const prefix = "https://backlot.local/contracts/";
+        if (!child.startsWith(prefix)) fail("schema has an external reference");
+        found.push(child.slice(prefix.length).split("#", 1)[0]!);
+      } else visit(child);
+    }
+  };
+  visit(value);
+  return found;
+}
+function stableWork(work: StudioAgentWorkRecord): unknown {
+  const { workId, productionId, stageId, role, kind, startedBy, attempt, bases, from, subject, noteIds, notesStageId, inputBindingDigest } = work;
+  return { workId, productionId, stageId, role, kind, startedBy, attempt, bases, from, subject, noteIds, notesStageId, inputBindingDigest };
+}
+async function assertWork(rt: StudioRuntime, address: StudioAddress, work: StudioAgentWorkRecord): Promise<void> {
+  if (!studioAgentWorkRecordSchema.safeParse(work).success || work.productionId !== address.productionId) fail("work does not belong to this production");
+  await studioProduction(rt.db, address);
+  const stored = await readAgentWork(rt.db, address, work.workId);
+  if (stored === null || canonicalStateJson(stableWork(stored)) !== canonicalStateJson(stableWork(work))) fail("work does not belong to this account and production");
+}
+
+async function candidateOf(rt: StudioRuntime, address: StudioAddress, work: StudioAgentWorkRecord, id: string, state: "sent_back" | "current"): Promise<StudioAgentCandidate> {
+  const [raw, rawHead] = await Promise.all([
+    rt.db.get<unknown>(agentCandidatePath(address, id)),
+    rt.db.get<unknown>(agentCandidateHeadPath(address, work.stageId)),
+  ]);
+  const candidate = studioAgentCandidateSchema.safeParse(raw);
+  const head = studioAgentCandidateHeadSchema.safeParse(rawHead);
+  if (!candidate.success || !head.success || candidate.data.candidateId !== id || candidate.data.productionId !== address.productionId || candidate.data.stageId !== work.stageId || candidate.data.state !== state || head.data.candidateId !== id) fail("candidate is not current for this production and stage");
+  const patterns = loadStudioStageRegistry().byId[work.stageId].artifacts.patterns;
+  const ids = candidate.data.documents.map((document) => document.artifactId);
+  if (new Set(ids).size !== ids.length || ids.some((artifactId) => !patterns.some((pattern) => matches(artifactId, pattern)))) fail("candidate contains an artifact outside its stage");
+  return candidate.data;
+}
+
+/** The same production-scoped content is used for the prompt and for the authoring checks. */
+export async function loadAgentBaseDocuments(rt: StudioRuntime, address: StudioAddress, work: StudioAgentWorkRecord, binding?: StudioStageBindingSource): Promise<readonly StudioAgentBaseDocument[]> {
+  const source = binding ?? await loadStageBindingSource(rt.db, address, rt.release);
+  if (binding !== undefined && work.bases.length > 0) await stageBindingFrom(rt.db, address, source, loadStudioStageRegistry().byId[work.stageId]);
+  const documents: StudioAgentBaseDocument[] = [];
+  const seen = new Set<string>();
+  for (const base of work.bases) {
+    if (seen.has(base.artifactId)) fail("duplicate work base");
+    seen.add(base.artifactId);
+    const item = source.snapshots.find((entry) => entry.artifactId === base.artifactId && entry.revision === base.revision && entry.digest === base.digest);
+    if (!item) fail(`work base ${base.artifactId} is not current in this production`);
+    if (item.content !== null) documents.push({ artifactId: base.artifactId, revision: base.revision, digest: base.digest, type: item.type, content: item.content });
+  }
+  if (work.from !== null) {
+    const candidate = await candidateOf(rt, address, work, work.from.candidateId, "sent_back");
+    for (const document of candidate.documents) {
+      if (document.base !== null && !work.bases.some((base) => base.artifactId === document.artifactId && base.revision === document.base?.revision && base.digest === document.base?.digest)) fail("candidate base does not match the work base");
+      const content = await loadJsonValue(rt.db, studioProductionScope(address.accountId, address.productionId), document.content);
+      const index = documents.findIndex((item) => item.artifactId === document.artifactId);
+      const next: StudioAgentBaseDocument = { artifactId: document.artifactId, revision: document.base?.revision ?? null, digest: document.content.digest, type: typeOfId(document.artifactId), content };
+      if (index < 0) documents.push(next); else documents[index] = next;
+    }
+  }
+  return documents;
+}
+
+/** Material is assembled separately from the immutable rules, charter and task. */
+export async function assembleAgentContext(rt: StudioRuntime, address: StudioAddress, work: StudioAgentWorkRecord, ports: StudioAgentWorkPorts = {}): Promise<StudioAgentContextResult> {
+  await assertWork(rt, address, work);
+  const [source, commission] = await Promise.all([
+    loadStageBindingSource(rt.db, address, rt.release), readStudioCommission(rt.db, address),
+  ]);
+  const bases = await loadAgentBaseDocuments(rt, address, work, source);
+  const registry = loadStudioStageRegistry();
+  const briefContent = source.snapshots.find((item) => item.artifactId === "brief")?.content;
+  const brief = briefContent === null || briefContent === undefined ? null : validateBrief(briefContent);
+  if (brief !== null && !brief.valid) fail("invalid production brief");
+  const constraints = source.snapshots.find((item) => item.artifactId === "constraints");
+  const checkedConstraints = constraints?.content == null ? null : validateConstraints(constraints.content);
+  if (checkedConstraints !== null && !checkedConstraints.valid) fail("invalid production constraints");
+  const constraintMedium = checkedConstraints?.valid ? checkedConstraints.value.timebase.kind : undefined;
+  if (commission && (constraintMedium === "picture" || constraintMedium === "audio") && commission.medium !== constraintMedium) fail("the commissioned medium conflicts with the constraints");
+  if (commission && brief?.valid && (commission.form !== brief.value.form || commission.story !== brief.value.story || commission.container !== brief.value.container)) fail("the commissioned form conflicts with the brief");
+  const medium = commission?.medium ?? constraintMedium;
+  const form = commission?.form ?? (brief?.valid ? brief.value.form : null);
+  const story = commission?.story ?? (brief?.valid ? brief.value.story : null);
+  if ((medium !== "picture" && medium !== "audio") || form === null || story === null) fail("the production medium or form is unavailable");
+  const scope: StudioStageScope = { medium, form, story };
+  const definition = (id: CreativeStation) => effectiveStageDefinition(registry, id, scope).definition;
+  const stage = definition(work.stageId);
+  const tasks = loadStudioAgentTasks();
+  const isRead = work.kind === "read" || (work.kind === "make" && tasks[work.stageId].make?.returns === "read");
+  if (isRead && work.subject === null) fail("read has no bound subject");
+  const readTask = tasks[work.stageId].reads.find((read) => read.role === work.role);
+  const mediaKind = work.kind === "read" ? readTask?.medium : undefined;
+  const targets = tasks[work.stageId].make?.targets ?? stage.artifacts.patterns;
+  const items: Item[] = [];
+  const add = (kind: string, id: string, value: Json, digest = studioDigest(value)) => { items.push({ kind, id, digest, value }); };
+  add("stage", stage.id, { label: stage.label, purpose: stage.purpose, question: stage.question, targets: [...targets] });
+
+  if (constraints?.content !== null && constraints?.content !== undefined) {
+    const binding = await stageBindingFrom(rt.db, address, source, definition("constraints"), scope);
+    const call = stageCallState(await readStageCalls(rt.db, address, "constraints"), binding.digest);
+    if (call?.call === "accept") {
+      const value = constraints.content;
+      if (typeof value !== "object" || Array.isArray(value) || !Array.isArray(value.prohibitions)) fail("invalid constraints prohibitions");
+      add("prohibitions", constraints.artifactId, value.prohibitions);
+    }
+  }
+  const types = new Set<ArtifactType>();
+  const schemaFiles = new Set<string>();
+  const pendingSchemas: string[] = [];
+  for (const target of targets) {
+    const type = typeOfId(target);
+    if (types.has(type)) continue;
+    types.add(type);
+    // A generation stage's patterns are media, not authoring schemas.
+    if (tasks[work.stageId].make?.returns !== "document" && (work.kind !== "revise" || tasks[work.notesStageId ?? work.stageId].revise?.returns !== "document")) continue;
+    const path = `studio/documents/${type}.schema.json`;
+    const schema = schemaOf(path);
+    schemaFiles.add(path);
+    pendingSchemas.push(...schemaReferences(schema));
+    add("schema", type, { schema, editablePaths: work.kind === "revise" && stage.change?.artifactType === type ? [...stage.change.editablePaths] : [] });
+  }
+  for (let index = 0; index < pendingSchemas.length; index++) {
+    const path = pendingSchemas[index]!;
+    if (schemaFiles.has(path)) continue;
+    schemaFiles.add(path);
+    const schema = schemaOf(path);
+    pendingSchemas.push(...schemaReferences(schema));
+    add("schema-reference", path, schema);
+  }
+  for (const base of bases) add("base", base.artifactId, { revision: base.revision, content: materialValue(base.content) }, base.digest);
+
+  if (work.noteIds.length > 0) {
+    if (work.notesStageId === null || new Set(work.noteIds).size !== work.noteIds.length) fail("invalid work notes");
+    const records = await readStageNotes(rt.db, address, work.notesStageId);
+    for (const id of work.noteIds) {
+      const record = records.find((item) => item.note.id === id);
+      if (!record || record.withdrawal !== null || record.answer !== null) fail(`work note ${id} is unavailable`);
+      add("note", id, { noteId: id, body: record.note.body, anchor: record.note.anchor as Json, author: "you" });
+    }
+  }
+
+  const selected: typeof source.snapshots[number][] = [];
+  const inputMedia: StudioAgentWorkRecord["bases"][number][] = [];
+  const view = await source.productionView();
+  const inputIds = work.subject?.kind === "gate" ? [] : stage.inputs[0] === "*" ? registry.inPhaseOrder.filter((entry) => entry.id !== stage.id).map((entry) => entry.id) : stage.inputs;
+  for (const inputId of inputIds) {
+    if (inputId === "*") continue;
+    const input = definition(inputId);
+    const binding = await stageBindingFrom(rt.db, address, source, input, scope);
+    let accepted = false;
+    if (input.decision === null) accepted = stageCallState(await readStageCalls(rt.db, address, inputId), binding.digest)?.call === "accept";
+    else {
+      const latest = new Map<string, (typeof view.review.versions)[number]["decisions"][number]>();
+      for (const decision of view.review.versions.flatMap((entry) => entry.decisions)) {
+        if (decision.stage !== input.decision?.humanStage || decision.actor.kind !== "person") continue;
+        const key = studioSubjectKey(decision.stage, decision.subject);
+        if (view.review.head?.current[key] !== decision.version) continue;
+        const live = studioDecisionBinding(view.state, decision.stage, decision.subject);
+        if (!live.ok || !HUMAN_CURRENCY_KEYS.every((slot) => live.binding[slot] === decision.digests[slot])) continue;
+        const prior = latest.get(key);
+        if (!prior || prior.committedSequence < decision.committedSequence) latest.set(key, decision);
+      }
+      accepted = latest.size > 0 && [...latest.values()].every((decision) => decision.decision === "approve");
+    }
+    if (!accepted) {
+      if (stage.inputs[0] !== "*") fail(`required input stage ${inputId} is not accepted`);
+      continue;
+    }
+    if (input.artifacts.primary !== null) {
+      const primary = source.snapshots.find((item) => item.artifactId === input.artifacts.primary);
+      if (!primary) fail(`accepted input ${input.artifacts.primary} is unavailable as material`);
+    }
+    for (const artifact of source.snapshots) {
+      const primary = input.artifacts.primary;
+      const matchesInput = primary === null ? input.artifacts.patterns.some((pattern) => matches(artifact.artifactId, pattern)) : artifact.artifactId === primary;
+      if (!matchesInput) continue;
+      if (artifact.content === null) {
+        if (mediaKind !== "image" || !binding.artifacts.some((item) => item.artifactId === artifact.artifactId && item.revision === artifact.revision && item.digest === artifact.digest)) return { kind: "held", reason: "binding_unavailable", detail: REVIEW_NOT_READY };
+        inputMedia.push({ artifactId: artifact.artifactId, revision: artifact.revision, digest: artifact.digest });
+        continue;
+      }
+      if (!selected.some((item) => item.artifactId === artifact.artifactId)) {
+        selected.push(artifact);
+        add("input", artifact.artifactId, { revision: artifact.revision, content: materialValue(artifact.content) }, artifact.digest);
+      }
+    }
+  }
+
+  let gateNeedsMedia = false;
+  if (work.subject?.kind === "gate") {
+    const action = await rt.db.get<Action>(hostedActionPath(address.accountId, work.subject.actionId));
+    if (!action || action.id !== work.subject.actionId || action.productionId !== address.productionId || action.kind !== STUDIO_GATE_ACTION_KIND || (action.status !== "pending" && action.status !== "running")) fail("gate action is not current in this production");
+    const payload = action.payload as unknown as StudioGateActionPayload;
+    if (!payload || payload.format !== STUDIO_GATE_ACTION_FORMAT || payload.authority !== "agent" || !engineGateSchema.safeParse(payload.gate).success) fail("invalid agent gate action");
+    const unit = view.evaluation?.units.find((entry) => entry.unit.id === payload.unitId && entry.unit.kind === payload.unitKind)?.unit;
+    if (!unit) fail("gate action has no current unit");
+    const live = studioGateBinding(view.state, unit, payload.gate);
+    if (!live.ok || canonicalStateJson(live.binding) !== canonicalStateJson(payload.binding)) fail("gate binding has moved");
+    const nodes = studioEvidenceNodes(view.state, scope.medium).filter((node) => node.gate === payload.gate && node.unitKind === unit.kind && node.authority === "agent" && (node.station === stage.id || stage.evidence.selectors.some((selector) => selector.authority === "agent" && selector.gate === node.gate)));
+    if (nodes.length === 0) fail("gate action has no registered read for this stage");
+    gateNeedsMedia = nodes.some((node) => node.media.some((kind) => kind !== "document"));
+    for (const node of nodes) for (const input of node.inputs) {
+      if (input.edge !== "binds" || !Object.hasOwn(STUDIO_DEPENDENCY_GRAPH.artifactTypes, parseStudioSelector(input.selector).type)) continue;
+      const resolved = resolveStudioSelector(view.state, input.selector, unit.params);
+      if ("unavailable" in resolved) fail(`gate input is unavailable: ${resolved.unavailable}`);
+      for (const entry of resolved.entries) {
+        const artifact = source.snapshots.find((item) => item.artifactId === entry.id && item.digest === entry.digest);
+        if (!artifact) fail(`gate input ${entry.id} has no bound artifact`);
+        if (artifact.content === null) { gateNeedsMedia = true; continue; }
+        if (!selected.some((item) => item.artifactId === artifact.artifactId)) {
+          selected.push(artifact);
+          add("input", artifact.artifactId, { revision: artifact.revision, content: materialValue(artifact.content) }, artifact.digest);
+        }
+        if (!items.some((item) => item.kind === "subject")) add("subject", `${artifact.artifactId}@${artifact.revision}`, materialValue(artifact.content), artifact.digest);
+      }
+    }
+  }
+
+  if (source.source.series !== null) {
+    const artifactNeedsSeries = selected.some((artifact) => {
+      const definition = Object.entries(STUDIO_DEPENDENCY_GRAPH.artifactTypes).find(([id]) => id === artifact.type)?.[1];
+      return definition?.inputs.some((input) => input.selector.startsWith("series:")) ?? false;
+    });
+    const stageNeedsSeries = STUDIO_DEPENDENCY_GRAPH.evidence.some((node) => node.station === work.stageId && node.inputs.some((input) => input.selector.startsWith("series:")));
+    if (artifactNeedsSeries || stageNeedsSeries) fail("inherited context resolver is unavailable");
+  }
+
+  // A unit is eligible only when it was actually listed by the stored run or an input shot record.
+  const units = new Map<string, string>();
+  for (const artifact of selected) {
+    if (artifact.type === "shot-contract" && artifact.content !== null && typeof artifact.content === "object" && !Array.isArray(artifact.content) && typeof artifact.content.id === "string") {
+      if (artifact.artifactId !== `shot-contract/${artifact.content.id}`) fail("shot record identity does not match its artifact");
+      units.set(shotUnit(artifact.content.id).id, artifact.digest);
+    }
+  }
+  const allowedKinds = new Set(studioEvidenceNodes(view.state, scope.medium).filter((node) => node.station === work.stageId).map((node) => node.unitKind));
+  for (const station of view.run?.run.stations ?? []) for (const unit of station.units) {
+    const identity = studioUnitOf(unit.id);
+    if (identity !== null && allowedKinds.has(identity.kind)) units.set(unit.id, studioDigest(unit));
+  }
+  if (work.kind === "revise" && tasks[work.notesStageId ?? work.stageId].revise?.returns === "generation_request") {
+    for (const [id, digest] of units) add("unit", id, { id }, digest);
+  }
+
+  const referenced = new Map<string, string | null>();
+  const rememberCanon = (key: string, digest: string | null): void => {
+    const prior = referenced.get(key);
+    if (prior !== undefined && prior !== null && digest !== null && prior !== digest) fail(`canon ${key} has conflicting referenced digests`);
+    referenced.set(key, digest ?? prior ?? null);
+  };
+  const collectCanon = (value: Json): void => {
+    if (Array.isArray(value)) { for (const child of value) collectCanon(child); return; }
+    if (value === null || typeof value !== "object") return;
+    if (Array.isArray(value.canonKeys)) for (const key of value.canonKeys) if (typeof key === "string") rememberCanon(key, null);
+    if (typeof value.canonKey === "string") rememberCanon(value.canonKey, null);
+    if (Array.isArray(value.canonRefs)) for (const ref of value.canonRefs) {
+      if (ref !== null && typeof ref === "object" && !Array.isArray(ref) && typeof ref.key === "string" && typeof ref.digest === "string") rememberCanon(ref.key, ref.digest);
+    }
+    for (const child of Object.values(value)) collectCanon(child);
+  };
+  for (const artifact of selected) if (artifact.content !== null) collectCanon(artifact.content);
+  if (referenced.size) {
+    const canon = source.snapshots.find((item) => item.type === "canon" && item.content !== null);
+    const content = canon?.content;
+    if (!content || typeof content !== "object" || Array.isArray(content) || !Array.isArray(content.entries)) fail("referenced canon is unavailable");
+    for (const [key, expected] of referenced) {
+      const entry = content.entries.find((item) => item !== null && typeof item === "object" && !Array.isArray(item) && item.key === key);
+      if (entry === undefined) fail(`referenced canon ${key} is unavailable`);
+      const digest = studioDigest(entry);
+      if (expected !== null && digest !== expected) fail(`referenced canon ${key} has changed`);
+      add("canon", key, materialValue(entry), digest);
+    }
+  }
+  if (work.stageId === "brief" && work.kind === "make") {
+    if (commission === null) fail("production commission is unavailable");
+    add("production", work.productionId, { title: commission.title, form: commission.form, medium: commission.medium, story: commission.story, container: commission.container, ask: commission.ask });
+  }
+
+  if (work.subject?.kind === "candidate") {
+    const candidate = await candidateOf(rt, address, work, work.subject.candidateId, "current");
+    for (const document of candidate.documents) {
+      const content = await loadJsonValue(rt.db, studioProductionScope(address.accountId, address.productionId), document.content);
+      add("subject", `${document.artifactId}@${document.base === null ? 1 : document.base.revision + 1}`, materialValue(content), document.content.digest);
+    }
+  } else if (work.subject?.kind === "revision") {
+    const subject = work.subject;
+    if (!stage.artifacts.patterns.some((pattern) => matches(subject.artifactId, pattern))) fail("read subject is not a stage artifact");
+    const found = source.snapshots.find((item) => item.artifactId === subject.artifactId && item.revision === subject.revision && item.digest === subject.digest);
+    if (!found) fail("read subject is not current in this production");
+    if (found.content !== null) add("subject", `${subject.artifactId}@${subject.revision}`, materialValue(found.content), subject.digest);
+  }
+
+  const mediaParts: StudioAgentContextPart[] = [];
+  if (gateNeedsMedia) return { kind: "held", reason: "binding_unavailable", detail: REVIEW_NOT_READY };
+  if (mediaKind && mediaKind !== "text") {
+    if (!ports.reviewSource || work.subject === null || work.subject.kind === "gate") return { kind: "held", reason: "binding_unavailable", detail: REVIEW_NOT_READY };
+    const review = await ports.reviewSource(rt, address, { stageId: work.stageId, subject: work.subject, version: null });
+    if (mediaKind !== "image" || work.subject.kind !== "revision" || review.kind !== "no_source") return { kind: "held", reason: "binding_unavailable", detail: REVIEW_NOT_READY };
+    const store = (rt as StudioRuntime & { readonly media?: { readonly store: StudioMediaStore } }).media?.store;
+    if (!store) return { kind: "held", reason: "binding_unavailable", detail: REVIEW_NOT_READY };
+    const binding = await stageBindingFrom(rt.db, address, source, stage, scope);
+    const refs = [work.subject, ...work.bases, ...inputMedia];
+    const seen = new Set<string>();
+    for (const ref of refs) {
+      if (seen.has(ref.artifactId)) continue;
+      seen.add(ref.artifactId);
+      const current = source.snapshots.find((item) => item.artifactId === ref.artifactId && item.revision === ref.revision && item.digest === ref.digest);
+      if (!current) fail(`media ${ref.artifactId} is not current in this production`);
+      if (current.content !== null) continue;
+      if (!binding.artifacts.some((item) => item.artifactId === ref.artifactId && item.revision === ref.revision && item.digest === ref.digest)
+        && !inputMedia.some((item) => item.artifactId === ref.artifactId && item.revision === ref.revision && item.digest === ref.digest)) fail(`media ${ref.artifactId} is outside the current stage binding`);
+      const stored = await store.stat(address, ref.digest);
+      if (!stored || stored.digest !== ref.digest || !Object.hasOwn(IMAGE_TYPES, stored.mediaType) || stored.durationSeconds !== null || !Number.isSafeInteger(stored.bytes) || stored.bytes <= 0) return { kind: "held", reason: "binding_unavailable", detail: REVIEW_NOT_READY };
+      if (stored.bytes > MAX_IMAGE || mediaParts.length >= 8) return { kind: "held", reason: "context_too_large", detail: "The required images exceed the review limit." };
+      add("media", `${ref.artifactId}@${ref.revision}`, { kind: "image", mediaType: stored.mediaType, durationSeconds: null }, ref.digest);
+      mediaParts.push({ kind: "image", input: { artifactId: ref.artifactId, revision: ref.revision, digest: ref.digest, mediaType: stored.mediaType, durationSeconds: null } });
+    }
+    if (mediaParts.length === 0) return { kind: "held", reason: "binding_unavailable", detail: REVIEW_NOT_READY };
+  }
+
+  const extra = await STUDIO_STAGE_MODULES[work.stageId].agentContext?.(rt, address, work);
+  if (extra !== null && extra !== undefined) add("input", extra.kind, materialValue(extra.value));
+  if (isRead && !items.some((item) => item.kind === "subject" || item.kind === "media")) fail("read subject material is unavailable");
+  const manifest = items.map(({ kind, id, digest }) => ({ kind, id, digest }));
+  const context = { items: manifest, digest: studioDigest(manifest) };
+  const text = canonicalStateJson({ work: { kind: work.kind, stageId: work.stageId }, material: { items, digest: context.digest } });
+  const bytes = Buffer.byteLength(text, "utf8");
+  if (bytes > MAX_TEXT) return { kind: "held", reason: "context_too_large", detail: `The required context is ${bytes} bytes; the limit is ${MAX_TEXT}.` };
+  return { kind: "ready", context, parts: [{ kind: "text", text }, ...mediaParts], sourceFence: source.source };
+}
+
+function itemWords(item: StudioAgentContext["items"][number]): string {
+  const match = /^(.*)@([1-9][0-9]*)$/.exec(item.id);
+  const id = match?.[1] ?? item.id;
+  const shot = /^(take|shot-still)\/([^/]+)\/[1-9][0-9]*$/.exec(id);
+  const sketch = /^board-study\/([^/]+)$/.exec(id);
+  const stage = loadStudioStageRegistry().inPhaseOrder.find((entry) => entry.artifacts.patterns.some((pattern) => matches(id, pattern)));
+  const name = shot ? `The ${shot[2]} ${shot[1] === "take" ? "take" : "still"}` : sketch ? `The ${sketch[1]} sketch` : stage?.label ?? id;
+  return match ? `${name}, version ${match[2]}` : name;
+}
+export function studioAgentReadWords(context: StudioAgentContext, evidence: readonly { readonly id: string; readonly digest: string }[]): { readonly watched: string; readonly source: string | null } {
+  if (context.digest !== studioDigest(context.items)) fail("invalid agent context manifest");
+  const subject = context.items.find((item) => item.kind === "subject" || item.kind === "media");
+  if (!subject) fail("read context has no subject");
+  const cited = evidence.map((entry) => {
+    const found = context.items.find((item) => item.id === entry.id && item.digest === entry.digest);
+    if (!found) fail("read evidence is not in the context manifest");
+    return found;
+  });
+  return { watched: itemWords(subject), source: cited[0] === undefined ? null : itemWords(cited[0]) };
+}
