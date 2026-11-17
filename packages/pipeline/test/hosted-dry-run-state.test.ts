@@ -14,6 +14,7 @@ class BaseProbe implements StateDatabase {
    get: tx.get.bind(tx),
    create: (path, value) => { this.writes++; tx.create(path, value); },
    set: (path, value) => { this.writes++; tx.set(path, value); },
+   delete: (path) => { this.writes++; tx.delete(path); },
   }));
  }
 }
@@ -41,6 +42,23 @@ describe("dry run state", () => {
   await dry.transaction(async (tx) => { tx.create("a/b", { value: 1 }); });
   expect(await dry.get("a/b")).toEqual({ value: 1 });
   expect(await base.get("a/b")).toBeNull();
+  expect(base.writes).toBe(0);
+ });
+
+ test("deletes and recreates only overlay records, and rolls a deletion back on refusal", async () => {
+  const inner = new MemoryStateDatabase();
+  await inner.transaction(async (tx) => tx.create("a/b", { value: 1 }));
+  const base = new BaseProbe(inner);
+  const dry = new DryRunStateDatabase(base);
+  await dry.transaction(async (tx) => tx.delete("a/b"));
+  expect(await dry.get("a/b")).toBeNull();
+  expect(await base.get("a/b")).toEqual({ value: 1 });
+  await dry.transaction(async (tx) => tx.create("a/b", { value: 2 }));
+  await expect(dry.transaction(async (tx) => { tx.delete("a/b"); throw new Error("abort"); })).rejects.toThrow("abort");
+  expect(await dry.get("a/b")).toEqual({ value: 2 });
+  await expect(dry.transaction(async (tx) => { tx.delete("a/b"); await tx.get("a/b"); })).rejects.toThrow("all reads before writes");
+  expect(await dry.get("a/b")).toEqual({ value: 2 });
+  expect(await base.get("a/b")).toEqual({ value: 1 });
   expect(base.writes).toBe(0);
  });
 

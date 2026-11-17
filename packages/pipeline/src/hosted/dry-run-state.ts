@@ -40,6 +40,10 @@ export class DryRunStateDatabase implements StateDatabase {
      wrote = true;
      staged.set(path, { value: checked, create });
     },
+    delete: (path) => {
+     wrote = true;
+     staged.set(path, { value: null, create: false });
+    },
    };
    const result = await body(tx);
    for (const [path, item] of staged) {

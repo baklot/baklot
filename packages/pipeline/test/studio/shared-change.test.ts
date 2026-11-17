@@ -78,6 +78,7 @@ class BeforeArtifactCommit implements StateDatabase {
     get: <V>(path: string) => tx.get<V>(path),
     create: (path, value) => { beforeMutation(path); tx.create(path, value); },
     set: (path, value) => { beforeMutation(path); tx.set(path, value); },
+    delete: (path) => { beforeMutation(path); tx.delete(path); },
    }));
   } catch (error) {
    if (error !== this.pause) throw error;

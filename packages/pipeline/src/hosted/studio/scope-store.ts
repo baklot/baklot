@@ -208,6 +208,7 @@ async function prepareLayerRefusals(db: StateDatabase, accountId: string, writes
       },
       create: () => { throw new StateValueIntegrityError("freeze reader cannot write"); },
       set: () => { throw new StateValueIntegrityError("freeze reader cannot write"); },
+      delete: () => { throw new StateValueIntegrityError("freeze reader cannot write"); },
     })),
   };
   const targets = new Set(fenceTargets ? writes.flatMap((write) => write.layer.kind === "production" ? [write.layer.productionId] : []) : []);
@@ -458,6 +459,7 @@ export async function writeStudioLayerArtifacts(db: StateDatabase, accountId: st
           if (path.includes("/sharedProposalDecisions/")) throw new StateValueIntegrityError("shared proposal decisions are written only by the shared proposal authorizer");
           extra.push({ path, value, create: false });
         },
+        delete: () => { throw new StateValueIntegrityError("layer transactions cannot delete records; removals use revisions"); },
       });
     }
     if (sharedDecision !== null) extra.push({ ...sharedDecision, create: true });

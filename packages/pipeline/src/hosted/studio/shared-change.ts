@@ -421,7 +421,7 @@ function observePreview(db: StateDatabase): { readonly reader: StateDatabase; re
   listActions: db.listActions.bind(db),
   transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => db.transaction((tx) => body({
    get: async <V>(path: string) => record(path, await tx.get<V>(path)),
-   create: tx.create.bind(tx), set: tx.set.bind(tx),
+   create: tx.create.bind(tx), set: tx.set.bind(tx), delete: tx.delete.bind(tx),
   })),
  };
  return { reader, assertCurrent: async (tx) => {
