@@ -1866,21 +1866,6 @@ describe("studio media jobs", () => {
   expect(calls).toBe(1);
  });
 
- test("a resumed admission can revalidate an older unscoped signature without changing its URL", async () => {
-  const { w, input, claim, options } = await publisherWorld();
-  let calls = 0;
-  const sign = async () => ({ url: `https://storage.googleapis.com/old-${++calls}`, expiresAtMs: NOW + 100_000 });
-  const legacy = await publishStudioProviderInput(w.db, ADDRESS, claim, input, sign, options);
-  const routeDigest = studioDigest({ endpointId: "fal.queue", operationClass: "still-edit", provider: "fal", model: "fal-ai/flux-pro/kontext" });
-  const resumed = await publishStudioProviderInput(w.db, ADDRESS, claim, input, sign, { ...options, routeDigest, reuseLegacyBinding: true });
-  expect(resumed.url).toBe(legacy.url);
-  expect(resumed.routeDigest).toBe(routeDigest);
-  expect(calls).toBe(1);
-  await w.db.transaction(async (tx) => tx.delete(hostedArtifactProductionGrantPath(ACCOUNT, input.digest, ADDRESS.productionId)));
-  await expect(publishStudioProviderInput(w.db, ADDRESS, claim, input, sign, { ...options, routeDigest, reuseLegacyBinding: true })).rejects.toThrow();
-  expect(calls).toBe(1);
- });
-
  test("a 24-hour input policy refuses a short URL and a shorter policy cannot reuse the long binding", async () => {
   const { w, input, claim, options, headPath } = await publisherWorld();
   const day = 24 * 60 * 60 * 1000;

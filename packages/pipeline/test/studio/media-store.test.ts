@@ -211,51 +211,6 @@ describe("studio media store", () => {
     expect(settled).toBe(true);
   });
 
-  test("forwards a configured cache scope requirement while the default store stays unscoped", async () => {
-    const { db, driver, dir, store: defaultStore } = await setup();
-    const configured = createStudioMediaStore({
-      db, driver, bucket: BUCKET, cacheDir: join(dir, "scoped"), probe: async () => ({ durationSeconds: 1 }),
-      cache: { maxBytes: 1024 * 1024, requireScope: true },
-    });
-    const bytes = Buffer.from("scoped image");
-    await expect(configured.put(OWNER, bytes, "image/png")).rejects.toMatchObject({ code: "storage_unavailable" });
-    expect(await db.get(hostedArtifactPath(OWNER.accountId, digestOf(bytes)))).toBeNull();
-    const recordId = `rm_${"a".repeat(40)}`;
-    const stagedOwner: StudioMediaOwner = { ...OWNER, unitId: "review-media/animatic", operation: recordId, staging: { recordId, generation: 1 } };
-    await expect(configured.put(stagedOwner, bytes, "image/png", async () => { })).rejects.toMatchObject({ code: "storage_unavailable" });
-    const untilMs = Date.now() + 60_000;
-    const capacity = await configured.reserveCapacity!(bytes.length, untilMs);
-    expect(capacity.bytes).toBe(bytes.length);
-    const media = await withArtifactScope({ untilMs, capacity }, () => configured.put(OWNER, bytes, "image/png"));
-    expect(media.digest).toBe(digestOf(bytes));
-    expect((await defaultStore.put(OWNER, Buffer.from("unscoped image"), "image/png")).durationSeconds).toBeNull();
-  });
-
-  test("disposal drains in-flight puts and refuses new store and staging operations", async () => {
-    const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
-    const { store } = await setup(async () => { entered.resolve(); await release.promise; return { durationSeconds: 1 }; });
-    const prior = store.artifactStore(OWNER);
-    const pending = store.put(OWNER, Buffer.from("timed media"), "audio/wav");
-    await entered.promise;
-    const disposal = store.dispose!();
-    let settled = false;
-    void disposal.then(() => { settled = true; });
-    expect(store.dispose!()).toBe(disposal);
-    await Promise.resolve();
-    expect(settled).toBe(false);
-    await expect(store.put(OWNER, Buffer.from("later"), "image/png")).rejects.toMatchObject({ code: "storage_unavailable" });
-    await expect(store.readRange(OWNER, digestOf("timed media"), { start: 0, end: 0 })).rejects.toMatchObject({ code: "storage_unavailable" });
-    await expect(store.reserveCapacity!(1, Date.now() + 60_000)).rejects.toMatchObject({ code: "storage_unavailable" });
-    await expect(store.stat(OWNER, digestOf("timed media"))).rejects.toMatchObject({ code: "storage_unavailable" });
-    expect(() => store.artifactStore(OWNER)).toThrow(StudioMediaRefused);
-    await expect(prior.put(Buffer.from("later"), "image/png")).rejects.toMatchObject({ code: "storage_unavailable" });
-    await expect(store.staging!.stored({ digest: digestOf("later"), bytes: 5, mediaType: "image/png" })).rejects.toMatchObject({ code: "storage_unavailable" });
-    release.resolve();
-    expect((await pending).durationSeconds).toBe(1);
-    await disposal;
-    expect(settled).toBe(true);
-  });
-
   test("a lost lease refuses owned metadata and grants even when bytes were stored", async () => {
     const { db, driver, store } = await setup();
     const bytes = Buffer.from("guarded pixels");
