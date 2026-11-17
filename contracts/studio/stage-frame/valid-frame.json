@@ -184,6 +184,19 @@
       }
     }
   },
+  "media": {
+    "audio": {
+      "shot-plan": {
+        "kind": "decision",
+        "decision": { "humanStage": "plan", "gate": "greenlight", "handler": "greenlight", "applies": "always" },
+        "artifacts": { "patterns": ["recording-plan"], "primary": "recording-plan" },
+        "maker": { "kind": "agent", "role": "producer" },
+        "readers": ["producer"],
+        "inputs": ["pages"],
+        "change": { "artifactType": "recording-plan", "editablePaths": ["/recordings/-"], "maxOperations": 8, "maxChangedBytes": 2000, "context": ["script"] }
+      }
+    }
+  },
   "notApplicable": [
     {
       "stage": "storyboard",

@@ -10,9 +10,9 @@ import { studioArtifactCurrency } from "./graph.ts";
 import type { StudioMediaSubjects } from "./instruments/media/port.ts";
 import type { StudioInstrumentRegistry } from "./instruments/index.ts";
 
-/** The five document checks released before confirmation records existed. */
-const RELEASED_DOCUMENT_CHECKS: Readonly<Record<string, true>> = {
- "plan-preflight": true, "plan-preflight-new-checks": true, "canon-guard": true, "series-inheritance-digest": true, "board-index": true,
+/** The document checks main released before confirmation records existed: the original five and authoring-checks. This set only shrinks after cutover. */
+export const RELEASED_DOCUMENT_CHECKS: Readonly<Record<string, true>> = {
+ "plan-preflight": true, "plan-preflight-new-checks": true, "canon-guard": true, "series-inheritance-digest": true, "board-index": true, "authoring-checks": true,
 };
 
 /** The identity fact added to the provider catalog by L-PROV P1. An absent fact is unknown. */
@@ -80,8 +80,10 @@ export function studioCheckArming(input: {
   || record.checks.some((check, index) => check !== armed.checks[index])) return null;
  try {
   if (studioDigest(record.judge) !== studioDigest(armed.judge)) return null;
-  const digest = studioDigest({ schema: "studio-check-confirmation-v1", instrument: node.instrument, medium, manifestDigest,
-   runId: record.runId, runDigest: record.runDigest, checks: armed.checks, judge: armed.judge });
+  const digest = studioDigest({
+   schema: "studio-check-confirmation-v1", instrument: node.instrument, medium, manifestDigest,
+   runId: record.runId, runDigest: record.runDigest, checks: armed.checks, judge: armed.judge
+  });
   return digest === armed.confirmation.recordDigest ? armed : null;
  } catch {
   return null;
@@ -134,8 +136,10 @@ export function studioCheckStanding(input: {
 }
 
 /** Uses actual subjects or declared shot media; a cut needs its current timeline and every named shot. */
-export function studioSubjectMedia(input: { readonly state: StudioBindingState; readonly unit: StudioUnitRef;
- readonly node: StudioEvidenceNode; readonly subjects?: StudioMediaSubjects }): readonly ControlMedium[] | null {
+export function studioSubjectMedia(input: {
+ readonly state: StudioBindingState; readonly unit: StudioUnitRef;
+ readonly node: StudioEvidenceNode; readonly subjects?: StudioMediaSubjects
+}): readonly ControlMedium[] | null {
  const { state, unit, node, subjects } = input;
  if (unit.kind === "cut" && node.media.length > 1) {
   if (!state.plan.ok || !studioArtifactCurrency(state, "cut-proxy").current
@@ -170,8 +174,10 @@ export function studioSubjectMedia(input: { readonly state: StudioBindingState; 
 }
 
 /** Classifies the whole node, keeping its free and model checks together. Unknown media are conservatively judged. */
-export function studioInstrumentCost(input: { readonly node: StudioEvidenceNode; readonly state: StudioBindingState; readonly unit: StudioUnitRef;
- readonly release: StudioGateRelease | null; readonly registry: StudioInstrumentRegistry }): "free" | "judged" {
+export function studioInstrumentCost(input: {
+ readonly node: StudioEvidenceNode; readonly state: StudioBindingState; readonly unit: StudioUnitRef;
+ readonly release: StudioGateRelease | null; readonly registry: StudioInstrumentRegistry
+}): "free" | "judged" {
  const { node, state, unit, release, registry } = input;
  const entry = registry[node.instrument];
  if (node.decides === "never" || entry?.kind !== "media" || entry.judged.length === 0 || release === null) return "free";

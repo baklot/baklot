@@ -13,6 +13,11 @@ import type { StudioProposalPreview } from "./change.ts";
 import { INTERPRETATION_CLASS, PAGES_STATION } from "./interpretation-availability.ts";
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
 import { parseStudioTitle, studioTitlePath } from "./title.ts";
+import type { CreativeStation } from "../../../../core/src/studio/common.ts";
+import { readStudioArtifact } from "./artifact-store.ts";
+import { changeScopeOf } from "./change-scope.ts";
+import { loadStudioStageRegistry } from "./stage-registry.ts";
+import { studioMoney } from "./stage-view.ts";
 
 /** `format` of an account's production index at `hostedAccounts/<acct>/studioProductions/index`, oldest first. */
 export const STUDIO_PRODUCTION_INDEX_FORMAT = "studio-production-index-v1";
@@ -356,7 +361,7 @@ export interface StudioProposalView {
  readonly status: StudioProposalStatus;
  /** The person's request text and the revision it names. */
  readonly request: { readonly text: string; readonly baseRevision: number };
- /** "Hosted · <provider> <model> · reserved up to $<max> · cost $<settled> (provisional, from the provider's reported usage)", or null when the proposal records no operation. */
+ /** Hosted interpreter, with the current reservation or cost and a listed-rate qualifier when provisional; null without an operation. */
  readonly interpreterLine: string | null;
  /** The interpreter operation summary (operation id and exact micro-USD settlement), or null when the proposal records no operation. */
  readonly interpreter?: StudioProposalInterpreterView | null;
@@ -372,6 +377,27 @@ export interface StudioProposalView {
  readonly goesOutOfDate: readonly string[];
  readonly paidRegeneration: "none";
  readonly decision: { readonly outcome: "accepted" | "rejected"; readonly by: string; readonly at: string; readonly reason: string | null; readonly revision: number | null } | null;
+}
+
+/** The proposal page's stage and server-printed navigation. */
+export interface StudioProposalPageView extends StudioProposalView {
+ readonly stageId: CreativeStation;
+ readonly revisionLine: string;
+ readonly stageLink: { readonly text: string; readonly path: string };
+}
+
+export async function studioProposalPageView(db: StateDatabase, address: StudioAddress, record: StudioProposalRecord, view: StudioProposalView): Promise<StudioProposalPageView> {
+ const target = record.request.target;
+ const base = await readStudioArtifact(db, { ...address, artifactId: target.artifactId, revision: target.baseRevision });
+ const scope = base === null ? null : changeScopeOf(base.revision.type);
+ if (scope === null) throw new StudioViewRefused("not_found", "proposal stage not found");
+ const label = loadStudioStageRegistry().byId[scope.stageId].label;
+ return {
+  ...view,
+  stageId: scope.stageId,
+  revisionLine: `${label.toLowerCase()} revision ${target.baseRevision}`,
+  stageLink: { text: `${label} revision ${view.decision?.revision ?? target.baseRevision}`, path: `/studio/${encodeURIComponent(address.productionId)}/${encodeURIComponent(scope.stageId)}` },
+ };
 }
 
 const KEY_ROWS = [
@@ -441,14 +467,16 @@ export async function readStudioLimitsView(db: StateDatabase, accountId: string)
 }
 
 
-const usd = (micros: number): string => `$${(micros / 1_000_000).toFixed(4)}`;
+const usd = studioMoney;
 
 /** The interpreter line of a proposal, read from its operations. Null when the proposal records none. */
 function interpreterLineOf(interpreter: StudioProposalPreview["interpreter"]): string | null {
  if (interpreter.operationCount === 0 || interpreter.provider === null || interpreter.model === null) return null;
- const cost = interpreter.settledMicros === null ? "cost pending" : `cost ${usd(interpreter.settledMicros)}`;
+ const amount = interpreter.settledMicros === null
+  ? `reserved up to ${usd(interpreter.reservedMaximumMicros)}`
+  : `cost ${usd(interpreter.settledMicros)}${interpreter.provisional ? " (provisional, from the listed rate)" : ""}`;
  const quoted = interpreter.quotedCandidates === undefined ? "" : ` · cheapest of ${interpreter.quotedCandidates} quoted`;
- return `Hosted · ${interpreter.provider} ${interpreter.model}${quoted} · reserved up to ${usd(interpreter.reservedMaximumMicros)} · ${cost} (provisional, from the provider's reported usage)`;
+ return `Hosted · ${interpreter.provider} ${interpreter.model}${quoted} · ${amount}`;
 }
 
 /** The interpreter operation summary of a proposal, or null when no operation was recorded. */

@@ -13,8 +13,8 @@ import {
 import { briefSchema, type Brief } from "./documents/brief.ts";
 import { validateWithZod, type StudioValidationResult } from "./validation.ts";
 
-export const STUDIO_STAGE_SCHEMA_SHA256 = "6dd375f4e647c41d92f14a489829a3458c23860de4a509a93ac181bb352f1195";
-export const STUDIO_STAGE_FRAME_SCHEMA_SHA256 = "b6032df3060792e8d4590575f032ad0ac8b5e2110cab83eec93a67e660b2ae0c";
+export const STUDIO_STAGE_SCHEMA_SHA256 = "56abc02b25f1df6d725608690298115efbfbf479aa76458077c4b1a3370fddf5";
+export const STUDIO_STAGE_FRAME_SCHEMA_SHA256 = "1ab3226e1e6dee5551fc95bd5dfdabfb162a717a39e813152d4645b76dcf6b60";
 
 function uniqueStrings<T extends z.ZodType<string>>(item: T) {
   return z.array(item).superRefine((values, ctx) => {
@@ -31,7 +31,7 @@ const agentRoleIdSchema = studioAgentRolesSchema.shape.roles.keyof();
 const makerSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("agent"), role: agentRoleIdSchema }).strict(),
   z.object({ kind: z.literal("generation"), operationClass: operationClassSchema }).strict(),
-  z.object({ kind: z.literal("tool"), tool: z.enum(["source-ledger", "final-checks", "archive"]) }).strict(),
+  z.object({ kind: z.literal("tool"), tool: z.enum(["source-ledger", "final-checks", "master", "archive"]) }).strict(),
   z.object({ kind: z.literal("none") }).strict(),
 ]);
 const changeScopeSchema = z.object({
@@ -103,6 +103,15 @@ const overrideSchema = z.object({
   accept: nonEmptyStringSchema.optional(),
 }).strict();
 const overrideMapSchema = z.record(z.string(), overrideSchema);
+const mediumOverrideSchema = z.object({
+  kind: z.enum(["authoring", "gate", "decision", "projection"]).optional(),
+  decision: decisionSchema.nullable().optional(),
+  artifacts: z.object({ patterns: uniqueStrings(artifactPatternSchema), primary: artifactIdSchema.nullable() }).strict().optional(),
+  maker: makerSchema.optional(),
+  readers: uniqueStrings(agentRoleIdSchema).optional(),
+  inputs: z.union([uniqueStrings(creativeStationSchema), z.tuple([z.literal("*")])]).optional(),
+  change: changeScopeSchema.nullable().optional(),
+}).strict();
 const phaseSchema = z.object({ id: nonEmptyStringSchema, name: nonEmptyStringSchema, stages: uniqueStrings(creativeStationSchema) }).strict();
 const whenSchema = z.union([
   z.object({ medium: z.enum(["audio", "picture"]) }).strict(),
@@ -128,6 +137,7 @@ export const studioStageFrameSchema = z.object({
   schemaVersion: z.literal(1),
   phases: z.array(phaseSchema),
   forms: z.object({ audio: overrideMapSchema, commercial: overrideMapSchema }).strict(),
+  media: z.object({ audio: z.record(z.string(), mediumOverrideSchema) }).strict().optional(),
   notApplicable: z.array(notApplicableSchema),
   formWords: z.object(formWordShape).strict(),
   storyWords: z.object(storyWordShape).strict(),
@@ -137,6 +147,11 @@ export const studioStageFrameSchema = z.object({
       if (!creativeStationSchema.safeParse(id).success) {
         ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["forms", form, id], message: "does not name a stage" });
       }
+    }
+  }
+  for (const id of Object.keys(frame.media?.audio ?? {})) {
+    if (!creativeStationSchema.safeParse(id).success) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["media", "audio", id], message: "does not name a stage" });
     }
   }
 });

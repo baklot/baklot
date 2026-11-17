@@ -228,6 +228,19 @@ describe("the greenlight's run status through evaluateStudio (L98)", () => {
  test("a recorded reject reads failed with Human review rejected", async () => {
   const db = await started();
   await seedBothGates(db);
+  const root = hostedProductionPath(ACCOUNT, PRODUCTION);
+  await db.transaction(async (tx) => {
+   tx.create(`${root}/stageNotes/storyboard/records/note_greenlight_reject`, {
+    schemaVersion: 1, id: "note_greenlight_reject", productionId: PRODUCTION, stageId: "storyboard",
+    madeOn: { version: null, bindingDigest: `sha256:${"a".repeat(64)}` },
+    anchor: { kind: "object", objectId: "board", digest: `sha256:${"b".repeat(64)}` },
+    author: OWNER, body: "the board misses the argument", createdAt: new Date(CLOCK_MS - 1).toISOString(),
+   });
+   tx.create(`${root}/stageNotes/storyboard`, {
+    format: "studio-stage-note-head-v1", productionId: PRODUCTION, stageId: "storyboard",
+    notes: [{ id: "note_greenlight_reject", answer: false, withdrawal: false }],
+   });
+  });
   const prepared = await prepareWith(db, { value: "reject", reason: "the board misses the argument" });
   const decisions = await recordStudioGreenlight(db, ADDRESS, { challengeId: prepared.challengeId, actor: OWNER, response: assertionOf(prepared) }, { verifier, release, clock });
   expect(decisions[0]!.decision).toBe("reject");

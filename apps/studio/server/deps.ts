@@ -2,6 +2,7 @@ import type { StateDatabase } from "../../../packages/pipeline/src/hosted/produc
 import type { StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { isLoopbackHost, type StudioConfig, type StudioProofEnvironment } from "./config.ts";
 import type { StudioPlanAssessmentPort } from "./plan-assessment-port.ts";
+import type { StudioMediaRuntime } from "../../../packages/pipeline/src/hosted/studio/review-media.ts";
 
 /** The fetch vendor clients use. Locally it is the guard below; deployed it is the platform fetch. */
 export type VendorFetch = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
@@ -38,6 +39,7 @@ export interface StudioServerDeps {
   readonly planAssessment?: StudioPlanAssessmentPort;
   readonly catalog?: StudioRuntime["catalog"];
   readonly measure?: StudioRuntime["measure"];
+  readonly media?: StudioMediaRuntime;
 }
 
 export interface VendorFetchMount {

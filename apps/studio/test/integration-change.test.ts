@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
-import { readStudioArtifact } from "../../../packages/pipeline/src/hosted/studio/artifact-store.ts";
 import { storedText } from "./browser-acts.ts";
 import type { StudioLocalStack } from "../server/local-stack.ts";
 import {
@@ -11,8 +10,9 @@ import {
  OTHER_LISTED,
  pagesOf,
  proposalOf,
+ quoteChange,
  readyProduction,
- requestChange,
+ sendQuotedChange,
  saveKey,
  send,
  enrollPasskey,
@@ -42,7 +42,7 @@ async function start(options: Parameters<typeof startChangeStack>[0]): Promise<S
 }
 
 describe("a hosted change over a real loopback server (M2)", () => {
- test("requested, previewed, accepted and read back after a restart; no key reaches a record or a reply; the vendor is only the fakes", async () => {
+ test("quoted, sent, previewed, accepted and read back after a restart; no key reaches a record or a reply; the vendor is only the fakes", async () => {
   const db = new MemoryStateDatabase();
   const first = await start({ db, accounts: [LISTED] });
   const session = await signIn(first, LISTED);
@@ -53,16 +53,28 @@ describe("a hosted change over a real loopback server (M2)", () => {
   expect(before).toMatchObject({ version: 1, change: { target: { artifactId: "script", baseRevision: 1 } }, made: { kind: "document", blocks: [{ type: "page" }] } });
   expect(before.versions).toEqual(expect.arrayContaining([expect.objectContaining({ version: 1, summary: expect.any(String), by: "you" })]));
 
-  const requested = await requestChange(first, session, productionId, "script", 1, LITERAL_TEXT);
+  const quoted = await quoteChange(first, session, productionId, "script", 1, LITERAL_TEXT);
+  expect(quoted.status).toBe(200);
+  expect(jsonOf(quoted)).toMatchObject({ kind: "quoted" });
+  const requestId = textOf(quoted, "requestId");
+  const quoteView = await send(first, "GET", `/api/studio/productions/${productionId}/requests/${requestId}`, { cookie: session.cookie });
+  expect(quoteView.status).toBe(200);
+  expect(jsonOf(quoteView)).toMatchObject({
+   requestId, stageId: "pages", text: LITERAL_TEXT, target: { artifactId: "script", baseRevision: 1 }, sent: null,
+  });
+  const requested = await sendQuotedChange(first, session, productionId, requestId);
   expect(requested.status).toBe(200);
   expect(jsonOf(requested)).toMatchObject({ kind: "proposal" });
   const proposalId = textOf(requested, "proposalId");
+  const sentView = await send(first, "GET", `/api/studio/productions/${productionId}/requests/${requestId}`, { cookie: session.cookie });
+  expect(jsonOf(sentView)).toMatchObject({ sent: { kind: "proposal", proposalId } });
 
   const preview = await proposalOf(first, session, productionId, proposalId);
   expect(preview.diff).toEqual([expect.objectContaining({ op: "set", path: "/lines/0/text" })]);
   expect(preview.interpreterLine).toMatch(/^Hosted · (openai|gemini) /);
-  expect(preview.interpreterLine).toContain("reserved up to $");
+  expect(preview.interpreterLine).not.toContain("reserved up to $");
   expect(preview.interpreterLine).toMatch(/· cost \$/);
+  expect(preview.interpreterLine).toContain("(provisional, from the listed rate)");
   expect(preview.interpreterLine).not.toContain("cost pending");
   expect(preview.status).toBe("proposed");
 
@@ -73,9 +85,8 @@ describe("a hosted change over a real loopback server (M2)", () => {
   const after = await pagesOf(first, session, productionId);
   expect(after).toMatchObject({ version: 2, change: { target: { artifactId: "script", baseRevision: 2 } }, made: { kind: "document", blocks: [{ type: "page" }] } });
   expect(JSON.stringify(after.made)).toContain("95 percent");
-  const script = await readStudioArtifact(db, { accountId: session.accountId, productionId, artifactId: "script", revision: 2 });
-  expect(script?.revision).toMatchObject({ artifactId: "script", revision: 2, origin: "change_request", proposalId });
-  expect(after.versions).toEqual(expect.arrayContaining([expect.objectContaining({ version: 2, summary: script?.revision.summary, by: "you" })]));
+  const revision = after.versions.find((version) => version.version === 2);
+  expect(revision).toMatchObject({ version: 2, origin: "change_request", proposalId, by: "you" });
 
   // Every vendor request the process made was answered by a wire fake on loopback.
   expect(first.vendor.refused()).toBe(0);
@@ -84,7 +95,7 @@ describe("a hosted change over a real loopback server (M2)", () => {
   // A key reaches no stored record and no reply.
   for (const key of [OPENAI_KEY, GEMINI_KEY]) {
    expect(storedText(db)).not.toContain(key);
-   for (const reply of [requested, accepted]) expect(reply.body).not.toContain(key);
+   for (const reply of [quoted, quoteView, requested, sentView, accepted]) expect(reply.body).not.toContain(key);
   }
   await first.close();
   started.splice(started.indexOf(first), 1);
@@ -93,7 +104,7 @@ describe("a hosted change over a real loopback server (M2)", () => {
   const again: Session = await signIn(second, LISTED);
   const reread = await pagesOf(second, again, productionId);
   expect(reread).toMatchObject({ version: 2, change: { target: { artifactId: "script", baseRevision: 2 } } });
-  expect(reread.versions).toEqual(expect.arrayContaining([expect.objectContaining({ version: 2, summary: script?.revision.summary, by: "you" })]));
+  expect(reread.versions).toEqual(expect.arrayContaining([expect.objectContaining({ version: 2, summary: revision?.summary, by: "you" })]));
   const decided = await proposalOf(second, again, productionId, proposalId);
   expect(decided.status).toBe("accepted");
  });
@@ -106,7 +117,7 @@ describe("a hosted change over a real loopback server (M2)", () => {
   const created = await send(stack, "POST", "/api/studio/productions", { ...session, json: { title: "Held card", createToken: "held-1" } });
   const productionId = textOf(created, "productionId");
 
-  const requested = await requestChange(stack, session, productionId, "script", 1, LITERAL_TEXT);
+  const requested = await quoteChange(stack, session, productionId, "script", 1, LITERAL_TEXT);
   expect(requested.status).toBe(200);
   expect(jsonOf(requested)).toMatchObject({ kind: "held" });
   expect(stack.vendor.text()).toBe(0);
@@ -123,12 +134,19 @@ describe("a hosted change over a real loopback server (M2)", () => {
   const stranger = await signIn(stack, OTHER_LISTED);
   const auth = await enrollPasskey(stack, owner);
   const productionId = await readyProduction(stack, owner, auth, "isolated-1");
-  const requested = await requestChange(stack, owner, productionId, "script", 1, LITERAL_TEXT);
+  const quoted = await quoteChange(stack, owner, productionId, "script", 1, LITERAL_TEXT);
+  expect(jsonOf(quoted)).toMatchObject({ kind: "quoted" });
+  const requestId = textOf(quoted, "requestId");
+  const requested = await sendQuotedChange(stack, owner, productionId, requestId);
   const proposalId = textOf(requested, "proposalId");
 
-  const change = await requestChange(stack, stranger, productionId, "script", 1, LITERAL_TEXT);
+  const change = await quoteChange(stack, stranger, productionId, "script", 1, LITERAL_TEXT);
   expect(change.status).toBe(404);
   expect(jsonOf(change)).toEqual({ error: "not_found" });
+  const requestView = await send(stack, "GET", `/api/studio/productions/${productionId}/requests/${requestId}`, { cookie: stranger.cookie });
+  expect(requestView.status).toBe(404);
+  const requestSend = await sendQuotedChange(stack, stranger, productionId, requestId);
+  expect(requestSend.status).toBe(404);
   const view = await send(stack, "GET", `/api/studio/productions/${productionId}/proposals/${proposalId}`, { cookie: stranger.cookie });
   expect(view.status).toBe(404);
   const accept = await send(stack, "POST", `/api/studio/productions/${productionId}/proposals/${proposalId}/accept`, { ...stranger, json: {} });

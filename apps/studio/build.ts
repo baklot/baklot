@@ -21,7 +21,7 @@ export interface ProvenanceFile {
 
 export interface StudioProvenance {
   readonly format: typeof STUDIO_PROVENANCE_FORMAT;
-  /** sha256 over the sorted paths and content digests of web/ and the copied identity files. */
+  /** sha256 over the sorted paths and content digests of the bundled, copied and generated-shell inputs. */
   readonly sourceTreeDigest: string;
   readonly entry: string;
   readonly bunVersion: string;
@@ -30,6 +30,7 @@ export interface StudioProvenance {
 }
 
 const here = path.dirname(fileURLToPath(import.meta.url));
+const repositoryRoot = path.resolve(here, "../..");
 const identityRoot = path.resolve(here, "../../packages/identity");
 export const STUDIO_APP_ROOT = here;
 export const STUDIO_DIST_DIR = path.join(here, "dist");
@@ -68,11 +69,15 @@ export async function buildStudioBundle(options: { readonly outDir?: string } = 
     format: "esm",
     minify: true,
     sourcemap: "none",
+    metafile: true,
     naming: { entry: "app.js" },
   });
   if (!built.success) {
     const messages = built.logs.map((log) => log.message).join("\n");
     throw new Error(`studio client build failed:\n${messages}`);
+  }
+  if (built.metafile === undefined || Object.keys(built.metafile.inputs).length === 0) {
+    throw new Error("studio client build did not report its inputs");
   }
 
   const stylesDir = path.join(here, "web/styles");
@@ -81,9 +86,12 @@ export async function buildStudioBundle(options: { readonly outDir?: string } = 
     throw error;
   });
   const css: Buffer[] = [];
+  const styleFiles: string[] = [];
   for (const relative of styles) {
     if (relative.includes("/") || !relative.endsWith(".css")) continue;
-    css.push(await readFile(path.join(stylesDir, relative)), Buffer.from("\n"));
+    const source = path.join(stylesDir, relative);
+    styleFiles.push(source);
+    css.push(await readFile(source), Buffer.from("\n"));
   }
   await writeFile(path.join(outDir, "app.css"), Buffer.concat(css));
 
@@ -102,7 +110,12 @@ export async function buildStudioBundle(options: { readonly outDir?: string } = 
   }
   const provenance: StudioProvenance = {
     format: STUDIO_PROVENANCE_FORMAT,
-    sourceTreeDigest: await sourceTreeDigest(identityFiles),
+    sourceTreeDigest: await sourceTreeDigest([
+      fileURLToPath(import.meta.url),
+      ...Object.keys(built.metafile.inputs).map((input) => path.resolve(input)),
+      ...styleFiles,
+      ...identityFiles.map((relative) => path.join(identityRoot, relative)),
+    ]),
     entry: STUDIO_ENTRY,
     bunVersion: Bun.version,
     files,
@@ -122,14 +135,13 @@ function isStudioIdentityFile(relative: string): boolean {
     || /^assets\/marks\/[^/]+\.svg$/.test(relative);
 }
 
-/** The digest needs no git, so the image builds without one. */
-async function sourceTreeDigest(identityFiles: readonly string[]): Promise<string> {
+/** The digest needs no git, so the image builds without one. Paths are relative to the repository, not the checkout. */
+export async function sourceTreeDigest(inputs: readonly string[], root = repositoryRoot): Promise<string> {
+  const files = [...new Set(inputs.map((input) => path.resolve(input)))];
   const lines: string[] = [];
-  for (const relative of identityFiles) {
-    lines.push(`identity/${relative}\t${digest(await readFile(path.join(identityRoot, relative)))}`);
-  }
-  for (const relative of await listFiles(path.join(here, "web"))) {
-    lines.push(`web/${relative}\t${digest(await readFile(path.join(here, "web", relative)))}`);
+  for (const file of files) {
+    const relative = path.relative(root, file).split(path.sep).join("/");
+    lines.push(`${relative}\t${digest(await readFile(file))}`);
   }
   lines.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   return digest(Buffer.from(lines.join("\n") + "\n"));

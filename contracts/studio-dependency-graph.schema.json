@@ -241,6 +241,13 @@
               "type": "string",
               "enum": ["film", "commercial", "episodic", "podcast"]
             }
+          },
+          "requiredForMedium": {
+            "type": "array",
+            "description": "The production media this evidence is required for. Absent means both media.",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/studioMedium" }
           }
         }
       }

@@ -17,19 +17,23 @@ import type { Principal, Role, DecisionValue, ControlMedium } from "../../../../
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
 import type { StudioPolicySnapshot } from "../../../../core/src/studio/policy.ts";
 import type { StudioReviewChallenge, StudioReviewDecision, StudioReviewVersion } from "../../../../core/src/studio/review.ts";
-import type { Json, StateDatabase } from "../production-state.ts";
+import { StateConflict, type Json, type StateDatabase } from "../production-state.ts";
 import { loadProviderCatalog } from "../provider-catalog.ts";
 import { canonicalStateJson } from "../state-values.ts";
 import type { WorkflowBinding, WorkflowEvidence } from "../workflow-graph.ts";
+import { assertStudioAccessCurrent, StudioAccessRefused, type StudioAccess } from "./access.ts";
+import { loadStudioArtifacts, studioArtifactFence } from "./artifact-store.ts";
 import { INTENT_UNIT, studioDigest, studioReviewConsumedPath, studioSubjectKey, type StudioAssertionVerifier, type StudioRunValue } from "./contract.ts";
-import { openStudioIntentReview, readStudioLiveReviewBindings, readStudioProductionView, type StudioBindingState } from "./controller.ts";
-import { readStudioHead, readStudioPlanPointer, type StudioAddress, type StudioClockOptions } from "./controller-core.ts";
-import { studioGateBinding } from "./graph.ts";
+import { loadStudioBindingState, openStudioIntentReview, readStudioLiveReviewBindings, readStudioProductionView, type StudioBindingState } from "./controller.ts";
+import { loadStudioRun, readStudioHead, readStudioPlanPointer, type StudioAddress, type StudioClockOptions, type StudioReader } from "./controller-core.ts";
+import { studioEvidenceNodes, studioGateBinding } from "./graph.ts";
 import { studioUnitPolicies } from "./evaluation.ts";
 import { STUDIO_DEPENDENCY_GRAPH, type StudioEvidenceNode } from "./dependency-graph.ts";
 import { loadStudioCheckCalls, studioAuthorityDecides, studioAuthorityUnarmed, studioCheckArming, studioInstrumentCost, type StudioConfirmedChecks, type StudioJudgeCatalogOffer } from "./control-standing.ts";
 import { STUDIO_INSTRUMENTS } from "./instruments/index.ts";
 import { readStudioPolicy } from "./production.ts";
+import { assertStageNotesCanAccept, noteStates, readStageNotes, readStageNoteSends, StudioStageCallRefused } from "./stage-calls.ts";
+import { studioShownDocuments } from "./shown-documents.ts";
 import {
  HUMAN_CURRENCY_KEYS,
  loadStudioReviewState,
@@ -99,6 +103,8 @@ export type StudioGreenlightViewResult =
 
 export interface PrepareStudioGreenlightInput {
  readonly actor: Principal;
+ /** Required for an invited approver; supplied by the authenticated route, never by request data. */
+ readonly access?: StudioAccess;
  readonly release: StudioGateRelease;
  /** The digest of the greenlight view the person was shown. The server recomputes it; a mismatch refuses view_changed. */
  readonly viewingDigest: string;
@@ -118,6 +124,8 @@ export interface PreparedStudioGreenlight {
 export interface RecordStudioGreenlightInput {
  readonly challengeId: string;
  readonly actor: Principal;
+ /** Required for an invited approver; supplied by the authenticated route, never by request data. */
+ readonly access?: StudioAccess;
  /** The passkey response. The verifier decides what it must name. */
  readonly response: Json;
 }
@@ -153,7 +161,7 @@ function gateViewOf(state: StudioBindingState, run: StudioRunValue, gate: Studio
  if (policy === undefined) return { ok: false, reasons: [`${gate} has no gate policy`] };
  const current = run.evidence.filter((item) => {
   if (item.station !== "intent" || item.unitId !== INTENT_UNIT.id || item.gate !== gate) return false;
-  const instrumentNodes = (STUDIO_DEPENDENCY_GRAPH.evidence as unknown as readonly StudioEvidenceNode[]).filter((node) =>
+  const instrumentNodes = studioEvidenceNodes(state).filter((node) =>
    node.unitKind === INTENT_UNIT.kind && node.gate === gate && node.authority === "instrument");
   const costOf = (node: StudioEvidenceNode) => studioInstrumentCost({ node, state, unit: INTENT_UNIT, release: state.release, registry: STUDIO_INSTRUMENTS });
   if (item.authority === "instrument" && item.cost === undefined && instrumentNodes.some((node) => costOf(node) === "judged")) return false;
@@ -165,7 +173,7 @@ function gateViewOf(state: StudioBindingState, run: StudioRunValue, gate: Studio
  });
  const evidence = current.map((item): StudioGreenlightEvidence => ({ evidenceId: item.evidenceId, authority: item.authority, result: item.result }))
   .sort((a, b) => (a.evidenceId < b.evidenceId ? -1 : a.evidenceId > b.evidenceId ? 1 : 0));
- const nodes = (STUDIO_DEPENDENCY_GRAPH.evidence as unknown as readonly StudioEvidenceNode[]).filter((node) =>
+ const nodes = studioEvidenceNodes(state).filter((node) =>
   node.unitKind === INTENT_UNIT.kind && node.gate === gate && node.authority !== "human" && (policy.authorities as readonly string[]).includes(node.authority));
  const brief = state.artifacts.get("brief")?.content;
  const form = brief !== null && brief !== undefined && typeof brief === "object" && !Array.isArray(brief) ? brief.form : null;
@@ -189,8 +197,10 @@ function gateViewOf(state: StudioBindingState, run: StudioRunValue, gate: Studio
   if (node.decides === "never") continue;
   for (const medium of node.media) {
    if (state.release.instruments[node.instrument]?.armed?.[medium] === undefined) continue;
-   confirmationStanding.push({ instrument: node.instrument, medium, authority: node.authority,
-    confirmed: studioCheckArming({ node, medium, release: state.release, confirmed, catalog }) !== null });
+   confirmationStanding.push({
+    instrument: node.instrument, medium, authority: node.authority,
+    confirmed: studioCheckArming({ node, medium, release: state.release, confirmed, catalog }) !== null
+   });
   }
  }
  return { ok: true, view: { binding: bound.binding, evidence, ...(confirmationStanding.length === 0 ? {} : { confirmationStanding }) } };
@@ -226,8 +236,10 @@ export async function readStudioGreenlightView(db: StateDatabase, address: Studi
  if (production.head === null || production.run === null) return { ok: false, reasons: ["intent is not started"] };
  const pointer = await readStudioPlanPointer(db, address);
  if (pointer === null) return { ok: false, reasons: ["production-plan has no revision"] };
- return studioGreenlightView({ productionId: address.productionId, state: production.state, run: production.run,
-  plan: { revision: pointer.revision, digest: pointer.digest }, confirmed: production.checkCalls, catalog: production.checkCatalog });
+ return studioGreenlightView({
+  productionId: address.productionId, state: production.state, run: production.run,
+  plan: { revision: pointer.revision, digest: pointer.digest }, confirmed: production.checkCalls, catalog: production.checkCatalog
+ });
 }
 
 /**
@@ -256,18 +268,67 @@ function eligibleReviewersOf(policy: StudioPolicySnapshot, accountId: string): S
 async function greenlightVersion(
  db: StateDatabase,
  address: StudioAddress,
- input: { readonly release: StudioGateRelease; readonly digest: string; readonly eligibleReviewersByRole: StudioReviewVersion["eligibleReviewersByRole"]; readonly binding: WorkflowBinding },
+ input: { readonly release: StudioGateRelease; readonly digest: string; readonly eligibleReviewersByRole: StudioReviewVersion["eligibleReviewersByRole"]; readonly binding: WorkflowBinding; readonly access: StudioAccess | null },
  options: StudioClockOptions,
 ): Promise<StudioReviewVersion> {
+ const fence = await studioArtifactFence(db, address);
+ const documents = studioShownDocuments("board", await loadStudioArtifacts(db, address));
  const current = studioCurrentVersion(await loadStudioReviewState(db, address), "board", { kind: "production" });
- if (current !== null && HUMAN_CURRENCY_KEYS.every((key) => current.version.binding[key] === input.binding[key])) return current.version;
+ if (current !== null && HUMAN_CURRENCY_KEYS.every((key) => current.version.binding[key] === input.binding[key])
+  && canonicalStateJson(current.version.workingDocumentsShown) === canonicalStateJson(documents)) return current.version;
+ const guarded: StateDatabase = {
+  get: db.get.bind(db),
+  listActions: db.listActions.bind(db),
+  transaction: (body) => db.transaction(async (tx) => {
+   if (input.access !== null) await assertStudioAccessCurrent(tx, input.access);
+   if (await studioArtifactFence(tx, address) !== fence) throw new StateConflict("the shown documents changed before the review opened");
+   return body(tx);
+  }),
+ };
  return openStudioIntentReview(
-  db,
+  guarded,
   address,
   "board",
-  { release: input.release, eligibleReviewersByRole: input.eligibleReviewersByRole, viewingDigests: [input.digest], workingDocumentsShown: [] },
+  { release: input.release, eligibleReviewersByRole: input.eligibleReviewersByRole, viewingDigests: [input.digest], workingDocumentsShown: documents },
   options,
  );
+}
+
+/** A send-back signs the actual open pinned notes; acceptance waits for every unanswered note. */
+async function assertGreenlightNotes(reader: StudioReader, address: StudioAddress, decision: { readonly value: DecisionValue; readonly reason?: string }): Promise<void> {
+ const records = await readStageNotes(reader, address, "storyboard");
+ const states = noteStates(records, await readStageNoteSends(reader, address, "storyboard"));
+ if (decision.value === "approve") {
+  assertStageNotesCanAccept(states);
+  return;
+ }
+ const open = states.filter((item) => item.state === "open");
+ if (!open.some((item) => item.note.anchor !== null)) throw new StudioStageCallRefused("note_required", "Add a pinned note first.");
+ if (decision.reason !== open.map((item) => item.note.body).join("\n\n")) {
+  throw new StudioGreenlightRefused("view_changed", "the notes changed since the greenlight was shown");
+ }
+}
+
+function withGreenlightNoteGuard(db: StateDatabase, address: StudioAddress, decision: { readonly value: DecisionValue; readonly reason?: string }, access: StudioAccess | null): StateDatabase {
+ return {
+  get: db.get.bind(db),
+  listActions: db.listActions.bind(db),
+  transaction: (body) => db.transaction(async (tx) => {
+   if (access !== null) await assertStudioAccessCurrent(tx, access);
+   await assertGreenlightNotes(tx, address, decision);
+   return body(tx);
+  }),
+ };
+}
+
+/** Owners keep their existing path; an invited approver must bring the server's access decision. */
+function greenlightMemberAccess(address: StudioAddress, actor: Principal, access: StudioAccess | undefined): StudioAccess | null {
+ if (actor.kind !== "person") throw new StudioAccessRefused();
+ if (actor.accountId === address.accountId) return null;
+ if (access === undefined || access.address.accountId !== address.accountId || access.address.productionId !== address.productionId
+  || access.person.accountId !== actor.accountId || access.viewer.kind !== "member" || access.viewer.role !== "approver"
+  || access.authorization.kind !== "member") throw new StudioAccessRefused();
+ return access;
 }
 
 /**
@@ -278,16 +339,22 @@ async function greenlightVersion(
 export async function prepareStudioGreenlight(db: StateDatabase, address: StudioAddress, input: PrepareStudioGreenlightInput, options: StudioClockOptions = {}): Promise<PreparedStudioGreenlight> {
  const decision = input.decision ?? { value: "approve" as const };
  if (decision.value === "reject" && (decision.reason ?? "").trim() === "") throw new StudioGreenlightRefused("invalid_payload", "a reject carries its reason");
+ const access = greenlightMemberAccess(address, input.actor, input.access);
+ if (access !== null) await db.transaction((tx) => assertStudioAccessCurrent(tx, access));
  const policy = await readStudioPolicy(db, address);
  const eligibleReviewersByRole = eligibleReviewersOf(policy, address.accountId);
- if (studioEligibility(policy, input.actor, "board", address.accountId) === null) throw new StudioGreenlightRefused("not_eligible", "the actor may not greenlight this production");
+ if (studioEligibility(policy, input.actor, "board", address.accountId) === null) {
+  if (access !== null) throw new StudioAccessRefused();
+  throw new StudioGreenlightRefused("not_eligible", "the actor may not greenlight this production");
+ }
  const read = await readStudioGreenlightView(db, address, input.release);
  if (!read.ok) throw new StudioGreenlightRefused("not_ready", "the greenlight waits for the plan and board gates to have evidence", read.reasons);
  if (read.digest !== input.viewingDigest) throw new StudioGreenlightRefused("view_changed", "the greenlight changed since the view was shown");
+ await assertGreenlightNotes(db, address, decision);
 
- const version = await greenlightVersion(db, address, { release: input.release, digest: read.digest, eligibleReviewersByRole, binding: read.view.greenlight }, options);
+ const version = await greenlightVersion(db, address, { release: input.release, digest: read.digest, eligibleReviewersByRole, binding: read.view.greenlight, access }, options);
  const decisionInput = decision.reason === undefined ? { value: decision.value } : { value: decision.value, reason: decision.reason };
- const prepared = await prepareStudioDecision(db, address, { actor: input.actor, version: version.version, decision: decisionInput, viewDigest: read.digest }, options);
+ const prepared = await prepareStudioDecision(withGreenlightNoteGuard(db, address, decisionInput, access), address, { actor: input.actor, version: version.version, decision: decisionInput, viewDigest: read.digest }, options);
  return {
   challengeId: prepared.challengeId,
   challenge: prepared.challenge,
@@ -310,6 +377,8 @@ export async function recordStudioGreenlight(db: StateDatabase, address: StudioA
  if (challenge === null) throw new StudioDecisionRefused("not_found", "no challenge has that id");
  if (canonicalStateJson(challenge.actor) !== canonicalStateJson(input.actor)) throw new StudioDecisionRefused("not_found", "no challenge of this actor has that id");
  if ((await db.get(studioReviewConsumedPath(address.accountId, address.productionId, input.challengeId))) !== null) throw new StudioDecisionRefused("challenge_consumed", "the challenge was already consumed");
+ const access = greenlightMemberAccess(address, input.actor, input.access);
+ if (access !== null) await db.transaction((tx) => assertStudioAccessCurrent(tx, access));
  const record = await readStudioReviewVersion(db, address, challenge.challenge.version);
  if (record === null || record.version.stage !== "board") throw new StudioDecisionRefused("not_found", "the challenge is not a greenlight");
  // The binding distinguishes an artifact change from a changed confirmation or evidence view.
@@ -331,22 +400,26 @@ export async function recordStudioGreenlight(db: StateDatabase, address: StudioA
   ...(shown.view.board.confirmationStanding ?? []).map((item) => ({ ...item, gate: "board" as const })),
  ];
  const catalog = loadProviderCatalog().entries;
+ if (challenge.challenge.decision === undefined) throw new StudioDecisionRefused("invalid_payload", "a greenlight needs a decision");
+ const decision = challenge.reason === undefined ? { value: challenge.challenge.decision } : { value: challenge.challenge.decision, reason: challenge.reason };
  return recordStudioDecision(
-  db,
+  withGreenlightNoteGuard(db, address, decision, access),
   address,
   { challengeId: input.challengeId, actor: input.actor, response: input.response },
-  { verifier: options.verifier, live, ...(options.clock === undefined ? {} : { clock: options.clock }), guard: async (tx) => {
-   const instruments: Record<string, StudioGateRelease["instruments"][string]> = {};
-   for (const item of standing) instruments[item.instrument] = options.release.instruments[item.instrument]!;
-   const confirmed = await loadStudioCheckCalls(tx, { ...options.release, instruments }, catalog);
-   const nodes = STUDIO_DEPENDENCY_GRAPH.evidence as unknown as readonly StudioEvidenceNode[];
-   for (const item of standing) {
-    const node = nodes.find((candidate) => candidate.unitKind === INTENT_UNIT.kind && candidate.gate === item.gate
-     && candidate.instrument === item.instrument && candidate.authority === item.authority);
-    if (node === undefined || (studioCheckArming({ node, medium: item.medium, release: options.release, confirmed, catalog }) !== null) !== item.confirmed) {
-     throw new StudioGreenlightRefused("view_changed", "a check's confirmation changed while the decision was recorded");
+  {
+   verifier: options.verifier, live, ...(options.clock === undefined ? {} : { clock: options.clock }), guard: async (tx) => {
+    const instruments: Record<string, StudioGateRelease["instruments"][string]> = {};
+    for (const item of standing) instruments[item.instrument] = options.release.instruments[item.instrument]!;
+    const confirmed = await loadStudioCheckCalls(tx, { ...options.release, instruments }, catalog);
+    const nodes = STUDIO_DEPENDENCY_GRAPH.evidence as unknown as readonly StudioEvidenceNode[];
+    for (const item of standing) {
+     const node = nodes.find((candidate) => candidate.unitKind === INTENT_UNIT.kind && candidate.gate === item.gate
+      && candidate.instrument === item.instrument && candidate.authority === item.authority);
+     if (node === undefined || (studioCheckArming({ node, medium: item.medium, release: options.release, confirmed, catalog }) !== null) !== item.confirmed) {
+      throw new StudioGreenlightRefused("view_changed", "a check's confirmation changed while the decision was recorded");
+     }
     }
    }
-  } },
+  },
  );
 }

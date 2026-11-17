@@ -49,7 +49,7 @@ import {
 } from "./contract.ts";
 import { STUDIO_DEPENDENCY_GRAPH, type StudioEvidenceNode, type StudioProductionForm } from "./dependency-graph.ts";
 import { isStudioState, STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND } from "./kind.ts";
-import { studioGateBinding } from "./graph.ts";
+import { studioArtifactCurrency, studioEvidenceNodes, studioGateBinding } from "./graph.ts";
 import { STUDIO_INSTRUMENTS, type StudioInstrumentDeps, type StudioInstrumentRegistry } from "./instruments/index.ts";
 import type { StudioMediaSubjects, StudioMeasurePort } from "./instruments/media/port.ts";
 import { loadStudioCheckCalls, studioAuthorityUnarmed, studioCheckArming, studioCheckStanding, studioInstrumentCost, type StudioConfirmedChecks } from "./control-standing.ts";
@@ -176,8 +176,13 @@ async function currentView(loop: Loop): Promise<StudioProductionView> {
 }
 
 function nodesOfCost(state: StudioBindingState, unit: StudioUnitRef, gate: string, cost: "free" | "judged"): StudioEvidenceNode[] {
- return EVIDENCE.filter((node) => node.unitKind === unit.kind && node.gate === gate && node.authority === "instrument"
+ return studioEvidenceNodes(state).filter((node) => node.unitKind === unit.kind && node.gate === gate && node.authority === "instrument"
   && studioInstrumentCost({ node, state, unit, release: state.release, registry: STUDIO_INSTRUMENTS }) === cost);
+}
+
+function requiredArtifactsCurrent(state: StudioBindingState, nodes: readonly StudioEvidenceNode[]): boolean {
+ const needed = nodes.flatMap((node) => STUDIO_INSTRUMENTS[node.instrument]?.requiredArtifacts ?? []);
+ return !needed.some((type) => ![...state.artifacts.values()].some((artifact) => artifact.type === type && studioArtifactCurrency(state, artifact.artifactId).current));
 }
 
 /** The digest of a gate's binding as the state reads it now, or null when that binding is unavailable. */
@@ -306,6 +311,7 @@ async function enqueueInstrumentGates(loop: Loop): Promise<boolean> {
    if (!view.state.policy.gates.some((record) => record.station === INTENT_STATION && record.unitKind === INTENT_UNIT.kind && record.gate === gate && record.authorities.includes("instrument"))) continue;
    const nodes = nodesOfCost(view.state, INTENT_UNIT, gate, cost);
    if (nodes.length === 0) continue;
+   if (!requiredArtifactsCurrent(view.state, nodes)) continue;
    const bound = studioGateBinding(view.state, INTENT_UNIT, gate as EngineGate, "instrument", { cost, instruments: nodes.map((node) => node.instrument) });
    if (!bound.ok) {
     loop.waiting.push({ step: `${gate} instrument`, reasons: bound.reasons });
@@ -336,7 +342,7 @@ async function enqueueAgentGates(loop: Loop): Promise<boolean> {
   if (groups === undefined || !Object.entries(groups).every(([cost, binding]) => instrumentEvidenceOn(view, INTENT_UNIT, gate, cost as "free" | "judged", binding).some((item) => item.result === "pass" && item.instrumentAvailable && item.decides !== false))) continue;
   if (evidenceOn(view.run, gate, "agent", bound.binding).length > 0) continue;
   const confirmed = await loadStudioCheckCalls(loop.db, loop.rt.release, loop.rt.deps.catalog ?? []);
-  const nodes = EVIDENCE.filter((node) => node.unitKind === INTENT_UNIT.kind && node.gate === gate && node.authority === "agent");
+  const nodes = studioEvidenceNodes(view.state).filter((node) => node.unitKind === INTENT_UNIT.kind && node.gate === gate && node.authority === "agent");
   const blocked = nodes.find((node) => studioAuthorityUnarmed({ nodes: [node], release: loop.rt.release, confirmed, catalog: loop.rt.deps.catalog ?? [] }));
   if (blocked !== undefined) {
    loop.waiting.push({ step: `${gate} agent`, reasons: [`unarmed: ${blocked.instrument}`] });
@@ -407,11 +413,13 @@ export async function refreshStudioChecks(db: StateDatabase, address: StudioAddr
  if (initial.evaluation !== null) {
   for (const evaluated of initial.evaluation.units) {
    const unit = evaluated.unit;
-   const gates = [...new Set(EVIDENCE.filter((node) => node.unitKind === unit.kind && node.authority === "instrument"
+   const gates = [...new Set(studioEvidenceNodes(initial.state).filter((node) => node.unitKind === unit.kind && node.authority === "instrument"
     && Object.hasOwn(STUDIO_INSTRUMENTS, node.instrument)).map((node) => node.gate))];
    for (const gate of gates) {
     const view = await currentView(loop);
     if (!view.state.policy.gates.some((record) => record.unitKind === unit.kind && record.gate === gate && record.authorities.includes("instrument"))) continue;
+    const nodes = nodesOfCost(view.state, unit, gate, "free");
+    if (nodes.length === 0 || !requiredArtifactsCurrent(view.state, nodes)) continue;
     const bound = view.evaluation?.units.find((item) => item.unit.id === unit.id)?.instrumentBindings[gate]?.free;
     if (bound === undefined || instrumentEvidenceOn(view, unit, gate, "free", bound).length > 0) continue;
     const outstanding = await outstandingGateActions(loop);
@@ -467,7 +475,7 @@ export function instrumentOutcome(state: StudioBindingState, unitInput: UnitKind
  const notRequired: { instrument: string; form: string }[] = [];
  const parts: (StudioInstrumentCheck[] | Promise<StudioInstrumentCheck[]>)[] = [];
  const ran = new Set<string>();
- const nodes = (options.nodes ?? EVIDENCE).filter((node) => node.unitKind === unit.kind && node.gate === gate && node.authority === "instrument");
+ const nodes = (options.nodes ?? studioEvidenceNodes(state)).filter((node) => node.unitKind === unit.kind && node.gate === gate && node.authority === "instrument");
  for (const node of nodes) {
   if (form !== null && node.requiredFor !== undefined && !node.requiredFor.includes(form as StudioProductionForm)) {
    notRequired.push({ instrument: node.instrument, form });
@@ -477,8 +485,10 @@ export function instrumentOutcome(state: StudioBindingState, unitInput: UnitKind
   ran.add(node.instrument);
   const entry = registry[node.instrument];
   if (entry === undefined) {
-   parts.push([{ instrument: node.instrument, check: "release", result: "held", reasons: [`unimplemented: ${node.instrument} has no registry entry`],
-    ...(node.decides === "required" ? {} : { decides: false as const }) }]);
+   parts.push([{
+    instrument: node.instrument, check: "release", result: "held", reasons: [`unimplemented: ${node.instrument} has no registry entry`],
+    ...(node.decides === "required" ? {} : { decides: false as const })
+   }]);
    continue;
   }
   if (entry.requiredArtifacts?.some((type) => ![...state.artifacts.values()].some((artifact) => artifact.type === type))) continue;
@@ -497,8 +507,10 @@ export function instrumentOutcome(state: StudioBindingState, unitInput: UnitKind
     return "decides" in checkStanding && checkStanding.decides === true ? check : { ...check, decides: false as const };
    });
    if (result.result !== "pass" && !result.checks.some((check) => check.result === result.result)) {
-    checks.push({ instrument: node.instrument, check: "instrument", result: result.result, reasons: [`${node.instrument} ${result.result}`],
-     ...(standing.decides === false ? { decides: false as const } : {}) });
+    checks.push({
+     instrument: node.instrument, check: "instrument", result: result.result, reasons: [`${node.instrument} ${result.result}`],
+     ...(standing.decides === false ? { decides: false as const } : {})
+    });
    }
    parts.push(checks);
    continue;
@@ -510,8 +522,10 @@ export function instrumentOutcome(state: StudioBindingState, unitInput: UnitKind
   if ("unavailable" in subjects) {
    const medium = node.media.length === 1 ? node.media[0] : undefined;
    const standing = medium === undefined ? null : studioCheckStanding({ node, medium, release, confirmed, judgeModel: null, catalog, judged: false });
-   parts.push([{ instrument: node.instrument, check: "measure", result: "held", reasons: [subjects.unavailable],
-    ...(node.decides !== "required" && (standing === null || ("decides" in standing && standing.decides === false)) ? { decides: false as const } : {}) }]);
+   parts.push([{
+    instrument: node.instrument, check: "measure", result: "held", reasons: [subjects.unavailable],
+    ...(node.decides !== "required" && (standing === null || ("decides" in standing && standing.decides === false)) ? { decides: false as const } : {})
+   }]);
    continue;
   }
   for (const subject of subjects.subjects) {
@@ -523,8 +537,10 @@ export function instrumentOutcome(state: StudioBindingState, unitInput: UnitKind
    }
    const measure = options.measure;
    if (measure === undefined) {
-    parts.push([{ instrument: node.instrument, check: "measure", medium, result: "held", reasons: ["measure_unavailable: the measurement port is not configured"],
-     ...(standing.decides === false ? { decides: false as const } : {}) }]);
+    parts.push([{
+     instrument: node.instrument, check: "measure", medium, result: "held", reasons: ["measure_unavailable: the measurement port is not configured"],
+     ...(standing.decides === false ? { decides: false as const } : {})
+    }]);
     continue;
    }
    const arming = studioCheckArming({ node, medium, release, confirmed, catalog });
@@ -537,21 +553,29 @@ export function instrumentOutcome(state: StudioBindingState, unitInput: UnitKind
     || (node.decides !== "never" && arming?.judge != null && arming.checks.includes(check)));
    const judge = checks.some((check) => entry.judged.includes(check)) ? arming?.judge ?? null : null;
    parts.push(Promise.resolve().then(() => entry.operation(subject, { measure, checks, judge })).then((measured): StudioInstrumentCheck[] => {
-    if ("unavailable" in measured) return [{ instrument: node.instrument, check: "measure", medium, result: "held", reasons: [measured.unavailable],
-     ...(standing.decides === false ? { decides: false as const } : {}) }];
+    if ("unavailable" in measured) return [{
+     instrument: node.instrument, check: "measure", medium, result: "held", reasons: [measured.unavailable],
+     ...(standing.decides === false ? { decides: false as const } : {})
+    }];
     const reported: StudioInstrumentCheck[] = measured.checks.map((check) => {
-     const checkStanding = studioCheckStanding({ node, medium, release, confirmed, judgeModel: check.measured.read, catalog,
-      check: check.check, judged: entry.judged.includes(check.check) });
-     return { instrument: node.instrument, medium, ...check,
-      ...(!checks.includes(check.check) || !("decides" in checkStanding) || checkStanding.decides === false ? { decides: false as const } : {}) };
+     const checkStanding = studioCheckStanding({
+      node, medium, release, confirmed, judgeModel: check.measured.read, catalog,
+      check: check.check, judged: entry.judged.includes(check.check)
+     });
+     return {
+      instrument: node.instrument, medium, ...check,
+      ...(!checks.includes(check.check) || !("decides" in checkStanding) || checkStanding.decides === false ? { decides: false as const } : {})
+     };
     });
     if (node.decides === "required" && reported.some((check) => entry.judged.includes(check.check)
      && arming?.checks.includes(check.check) && check.decides === false)) {
      reported.push({ instrument: node.instrument, check: "judge", medium, result: "held", reasons: ["judge_mismatch: the read does not match the confirmed judge"] });
     }
     return reported;
-   }).catch(() => [{ instrument: node.instrument, check: "run", medium, result: "held", reasons: [`instrument_error: ${node.instrument} threw`],
-    ...(standing.decides === false ? { decides: false as const } : {}) }]));
+   }).catch(() => [{
+    instrument: node.instrument, check: "run", medium, result: "held", reasons: [`instrument_error: ${node.instrument} threw`],
+    ...(standing.decides === false ? { decides: false as const } : {})
+   }]));
   }
  }
  const finish = (groups: StudioInstrumentCheck[][]): StudioGateOutcome => {
@@ -561,9 +585,11 @@ export function instrumentOutcome(state: StudioBindingState, unitInput: UnitKind
   const failed = deciding.filter((check) => check.result === "fail");
   const result: StudioGateOutcome["result"] = failed.length > 0 ? "fail" : held.length > 0 ? "env_blocked" : "pass";
   const reasons = [...held, ...failed].flatMap((check) => check.reasons);
-  return { result, evidenceId: actionId, instrumentAvailable: held.length === 0,
+  return {
+   result, evidenceId: actionId, instrumentAvailable: held.length === 0,
    detail: reasons.length > 0 ? reasons.join("; ") : "every required instrument passed", checks, notRequired,
-   ...(checks.length > 0 && deciding.length === 0 ? { decides: false as const } : {}) };
+   ...(checks.length > 0 && deciding.length === 0 ? { decides: false as const } : {})
+  };
  };
  if (parts.some((part) => part instanceof Promise)) return Promise.all(parts).then(finish);
  return finish(parts as StudioInstrumentCheck[][]);

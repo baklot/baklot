@@ -58,15 +58,16 @@ import {
  type StudioRunValue,
  type StudioUnitRef,
 } from "./contract.ts";
-import { STUDIO_DEPENDENCY_GRAPH, type StudioEvidenceNode } from "./dependency-graph.ts";
+import { STUDIO_DEPENDENCY_GRAPH } from "./dependency-graph.ts";
 import { evaluateStudio, graphStateOf, studioCandidate, studioUnitPolicies, type StudioEvaluation, type StudioUnitEvaluation } from "./evaluation.ts";
 import { loadStudioCheckCalls, studioInstrumentCost, studioSubjectMedia, type StudioConfirmedChecks, type StudioJudgeCatalogOffer } from "./control-standing.ts";
 import { STUDIO_INSTRUMENTS } from "./instruments/index.ts";
-import { resolveStudioSelector, studioArtifactCurrency, studioArtifactInputDigest, studioDecisionBinding, studioGateBinding } from "./graph.ts";
+import { resolveStudioSelector, studioArtifactCurrency, studioArtifactInputDigest, studioDecisionBinding, studioEvidenceNodes, studioGateBinding } from "./graph.ts";
 import { STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND, STUDIO_HEAD_FORMAT, STUDIO_RUN_FORMAT, isStudioState } from "./kind.ts";
 import { compileStudioPlan, type StudioCompileDocument } from "./plan-compile.ts";
 import { readStudioPolicy } from "./production.ts";
 import { loadStudioReviewState, openStudioReviewVersion, readStudioReviewChallenge, readStudioReviewVersion, reviewTargetsOf, studioHumanAuthority, studioLiveFenceOf, studioReviewSequence, type StudioHumanAuthority, type StudioLiveReview, type StudioReviewBinding, type StudioReviewState, type StudioRoundItem } from "./review.ts";
+import { STUDIO_STAGE_MODULES } from "./stages/index.ts";
 import {
  PLAN_ARTIFACT,
  StudioControllerRefused,
@@ -281,15 +282,17 @@ export async function loadStudioBindingState(db: StateDatabase, address: StudioA
     : layers.series?.kind === "series" ? { seriesId: layers.series.seriesId, artifacts: layers.seriesState } : null;
    result = buildStudioBindingState({
     productionId: address.productionId, artifacts, policy, release, series,
-    ...(layers.placement === null ? {} : { layers: {
-     placement: layers.placement,
-     sources,
-     freeze: layers.freeze,
-     sourceSnapshots: [
-      ...layers.shared,
-      ...own.map((snapshot) => ({ ...snapshot, layer: { kind: "production" as const, productionId: address.productionId } })),
-     ],
-    } }),
+    ...(layers.placement === null ? {} : {
+     layers: {
+      placement: layers.placement,
+      sources,
+      freeze: layers.freeze,
+      sourceSnapshots: [
+       ...layers.shared,
+       ...own.map((snapshot) => ({ ...snapshot, layer: { kind: "production" as const, productionId: address.productionId } })),
+      ],
+     }
+    }),
    });
   } catch (error) {
    failed = true;
@@ -509,7 +512,8 @@ async function viewOf(db: StateDatabase, address: StudioAddress, initialState: S
   const run = head === null ? null : await loadStudioRun(db, address, head);
   const review = await loadStudioReviewState(db, address);
   const human = studioHumanAuthority(review, state.policy, production, address.accountId);
-  const evaluation = run === null ? null : evaluateStudio({ state, run, human, policy: state.policy, pipeline: getDefaultPipelineSpec(),
+  const evaluation = run === null ? null : evaluateStudio({
+   state, run, human, policy: state.policy, pipeline: getDefaultPipelineSpec(),
    productionId: address.productionId, confirmed, catalog, mediaOf: (current, unit, node) => {
     const entry = STUDIO_INSTRUMENTS[node.instrument];
     if (entry !== undefined && entry.kind === "media") {
@@ -517,12 +521,15 @@ async function viewOf(db: StateDatabase, address: StudioAddress, initialState: S
      catch { return null; }
     }
     return studioSubjectMedia({ state: current, unit, node });
-   } });
+   }
+  });
   const again = state.release === null ? new Map() : await loadStudioCheckCalls(db, state.release, catalog);
   const ordered = (calls: StudioConfirmedChecks) => [...calls.entries()].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
   if (studioDigest(ordered(confirmed)) === studioDigest(ordered(again))) {
-   return { production, state: evaluation === null ? state : { ...state, qualified: evaluation.qualified }, head, run, review, human, evaluation,
-    checkCalls: confirmed, checkCatalog: catalog };
+   return {
+    production, state: evaluation === null ? state : { ...state, qualified: evaluation.qualified }, head, run, review, human, evaluation,
+    checkCalls: confirmed, checkCatalog: catalog
+   };
   }
   state = await loadStudioBindingState(db, address, state.release);
   production = await studioProduction(db, address);
@@ -554,10 +561,20 @@ function gateRunReasons(view: StudioProductionView, evaluation: StudioEvaluation
  if (gate === "cut_lock") {
   const decision = studioArtifactCurrency(view.state, "edit-decision");
   if (!decision.current) reasons.push(`the edit decision is not current: ${decision.reasons.join("; ") || "no current revision"}`);
+  if (STUDIO_STAGE_MODULES.cut.requiresRenderedGateInputs) {
+   const proxy = studioArtifactCurrency(view.state, "cut-proxy");
+   if (!proxy.current) reasons.push(`the cut proxy is not current: ${proxy.reasons.join("; ") || "no current revision"}`);
+  }
  }
  if (gate === "assembly") {
   const cutLock = gateStatusOf(evaluation.graph, CUT_UNIT.id, "cut_lock");
   if (cutLock !== "passed") reasons.push(`assembly waits for cut_lock to pass: cut_lock is ${cutLock ?? "absent"}`);
+  if (STUDIO_STAGE_MODULES.qc.requiresRenderedGateInputs) {
+   for (const artifactId of ["program-mix", "finished-cut"] as const) {
+    const artifact = studioArtifactCurrency(view.state, artifactId);
+    if (!artifact.current) reasons.push(`${artifactId} is not current: ${artifact.reasons.join("; ") || "no current revision"}`);
+   }
+  }
  }
  return reasons;
 }
@@ -593,12 +610,14 @@ export async function enqueueStudioGateAction(db: StateDatabase, address: Studio
  const record = state.policy.gates.find((item) => item.station === UNIT_KIND_STATION[unit.kind] && item.unitKind === unit.kind && item.gate === gate);
  if (record === undefined) reasons.push(`no policy record for ${unit.kind} gate ${gate}`);
  else if (!record.authorities.includes(authority)) reasons.push(`${authority} is not an authority of ${gate}`);
- const hasInstrumentNodes = (STUDIO_DEPENDENCY_GRAPH.evidence as unknown as readonly StudioEvidenceNode[])
+ const hasInstrumentNodes = studioEvidenceNodes(view.state)
   .some((node) => node.unitKind === unit.kind && node.gate === gate && node.authority === "instrument");
  const cost = authority === "instrument" && (hasInstrumentNodes || request.cost !== undefined) ? request.cost ?? "free" : undefined;
- const group = cost === undefined ? undefined : { cost, instruments: (STUDIO_DEPENDENCY_GRAPH.evidence as unknown as readonly StudioEvidenceNode[])
-  .filter((node) => node.unitKind === unit.kind && node.gate === gate && node.authority === "instrument"
-   && studioInstrumentCost({ node, state: view.state, unit, release: options.release, registry: STUDIO_INSTRUMENTS }) === cost).map((node) => node.instrument) };
+ const group = cost === undefined ? undefined : {
+  cost, instruments: studioEvidenceNodes(view.state)
+   .filter((node) => node.unitKind === unit.kind && node.gate === gate && node.authority === "instrument"
+    && studioInstrumentCost({ node, state: view.state, unit, release: options.release, registry: STUDIO_INSTRUMENTS }) === cost).map((node) => node.instrument)
+ };
  if (group !== undefined && group.instruments.length === 0) reasons.push(`${cost} instrument group is empty`);
  const bound: StudioGateBindingResult = studioGateBinding(view.state, unit, gate, authority, group);
  if (!bound.ok) reasons.push(...bound.reasons);

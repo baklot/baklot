@@ -1,12 +1,13 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
+import { isStudioReviewText } from "./review-anchor.ts";
 import { artifactIdSchema, creativeStationSchema, digestSchema, nonNegativeIntegerSchema, opaqueAccountIdSchema, positiveIntegerSchema, productionIdSchema, timestampSchema } from "./common.ts";
 import { validateWithZod, type StudioValidationResult } from "./validation.ts";
 
 /** SHA-256 of contracts/studio/review-media.schema.json. */
 export const STUDIO_REVIEW_MEDIA_SCHEMA_SHA256 = "714b1cf3346c97fc8f50d5f511bd1e4d9cb49e0606e96ea2a81278e9d7f536cc";
 
-const text = z.string().refine((s) => [...s].length >= 1 && [...s].length <= 500, "must be 1 to 500 characters");
+const text = z.string().refine(isStudioReviewText, "must be 1 to 500 characters");
 const key = z.enum(["DEFAULT_MEDIA", "AS_CUT", "GRADED"]);
 const rate = z.number().int().min(1).max(120);
 const size = z.number().int().min(1).max(1536);

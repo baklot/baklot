@@ -159,6 +159,17 @@
         "craft": null,
         "purpose": "How each question should be asked: pace, weight and where to pause.",
         "question": "Is this how the questions should sound?"
+      },
+      "bridges": {
+        "purpose": "How each recording hands over to the next: a straight cut, or sound that carries across."
+      },
+      "continuity": {
+        "purpose": "Each cut checked against the recordings either side: place, voice, level and story."
+      },
+      "cut-review": {
+        "purpose": "The whole cut heard, with your notes pinned where they belong. Locking the edit means the cut stops changing, so the mix, the chapters and the transcript can be finished against it.",
+        "question": "Is the edit ready to lock?",
+        "accept": "Lock the edit"
       }
     },
     "commercial": {
@@ -182,6 +193,31 @@
         "purpose": "Each version of the commercial to be delivered, and its shape.",
         "question": "Are these the versions to deliver?"
       }
+    }
+  },
+  "media": {
+    "audio": {
+      "shot-plan": {
+        "kind": "decision",
+        "decision": { "humanStage": "plan", "gate": "greenlight", "handler": "greenlight", "applies": "always" },
+        "artifacts": { "patterns": ["recording-plan"], "primary": "recording-plan" },
+        "maker": { "kind": "agent", "role": "producer" },
+        "readers": ["producer"],
+        "inputs": ["pages", "people", "dialogue-voice"],
+        "change": {
+          "artifactType": "recording-plan",
+          "editablePaths": ["/recordings/*/where", "/recordings/*/targetSeconds", "/recordings/*/speakerIds", "/recordings/*/lineIds", "/recordings/*/order", "/recordings/*/segmentId", "/recordings/-"],
+          "maxOperations": 8,
+          "maxChangedBytes": 2000,
+          "context": ["script", "voice-direction", "cast", "constraints"]
+        }
+      },
+      "bridges": { "artifacts": { "patterns": ["audio-relation/*"], "primary": null }, "inputs": ["shot-plan"] },
+      "screening": { "maker": { "kind": "agent", "role": "editor" }, "artifacts": { "patterns": ["animatic", "scratch-narration/*", "temp-score"], "primary": "animatic" }, "inputs": ["shot-plan", "bridges", "pages"] },
+      "sources": { "kind": "authoring", "decision": null, "artifacts": { "patterns": ["source/*", "recording/*/*"], "primary": null } },
+      "voice": { "artifacts": { "patterns": ["recording/*/*", "transcript/*/*", "recording-set"], "primary": "recording-set" }, "maker": { "kind": "none" }, "readers": ["voice-director"], "inputs": ["shot-plan", "screening"] },
+      "cut": { "inputs": ["voice", "score", "sound"] },
+      "qc": { "inputs": ["mix", "titles-captions"] }
     }
   },
   "notApplicable": [
@@ -208,6 +244,24 @@
       },
       "text": "Audio productions have no picture to color.",
       "go": null
+    },
+    {
+      "stage": "takes",
+      "when": { "medium": "audio" },
+      "text": "Audio productions have no footage. Recording takes its place.",
+      "go": "voice"
+    },
+    {
+      "stage": "shot-review",
+      "when": { "medium": "audio" },
+      "text": "Audio productions have no shots to review. Each recording is checked at Recording.",
+      "go": "voice"
+    },
+    {
+      "stage": "direction-book",
+      "when": { "medium": "audio" },
+      "text": "Audio productions have no picture to direct. The sound follows the creative directions.",
+      "go": "directions"
     },
     {
       "stage": "episode-arc",

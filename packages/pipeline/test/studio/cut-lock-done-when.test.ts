@@ -1,9 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import type { StudioGateRelease } from "../../../core/src/studio/gate-release.ts";
 import type { Json, StateDatabase } from "../../src/hosted/production-state.ts";
-import { AUDIO_UNIT, CUT_UNIT, shotUnit, studioDigest, type StudioUnitRef } from "../../src/hosted/studio/contract.ts";
+import { AUDIO_UNIT, CUT_UNIT, shotUnit, studioDigest, type StudioArtifactSnapshot, type StudioBindingState, type StudioUnitRef } from "../../src/hosted/studio/contract.ts";
 import { assertStudioArtifactDerivable, enqueueStudioGateAction, openStudioCutReview, readStudioWorkflow } from "../../src/hosted/studio/controller.ts";
 import { enqueueStudioGeneration } from "../../src/hosted/studio/generation.ts";
+import { STUDIO_DEPENDENCY_GRAPH } from "../../src/hosted/studio/dependency-graph.ts";
+import { studioArtifactCurrency } from "../../src/hosted/studio/graph.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { lockStudioProduce, resolveStudioUnits } from "../../src/hosted/studio/lock.ts";
 import { StudioControllerRefused, type StudioAddress } from "../../src/hosted/studio/controller-core.ts";
@@ -190,6 +192,39 @@ describe("the cut depends on all five units", () => {
 });
 
 describe("the masters: derivable only after the cut lock, written as transform revisions", () => {
+  test("the locked edit still guards a master when none of the five new graph inputs is present", async () => {
+    const { db, release } = await seedWorld();
+    await lockIntent(db, release);
+    await passAllShots(db, runtimeOf(release, spend), release);
+    await passAudio(db, release);
+    const takes = await takeRefs(db, GENERATED);
+    await writeCut(db, takes);
+    const inputs = ["finished-cut", "program-mix", "master-spec", "captions", "script"] as const;
+    expect(STUDIO_DEPENDENCY_GRAPH.artifactTypes.master.inputs.map((input) => input.selector))
+      .toEqual(["edit-decision@locked", ...inputs]);
+    const withoutNewInputs = (state: StudioBindingState): StudioBindingState => ({
+      ...state,
+      artifacts: new Map([...state.artifacts].filter(([, artifact]) => !inputs.some((type) => artifact.type === type))),
+    });
+    const before = withoutNewInputs(await stateOf(db, release));
+    for (const type of inputs) expect([...before.artifacts.values()].some((artifact) => artifact.type === type)).toBe(false);
+    expect(() => assertStudioArtifactDerivable(before, MASTER_ID)).toThrow(StudioControllerRefused);
+
+    await passCutLock(db, release, takes);
+    const locked = withoutNewInputs(await stateOf(db, release));
+    const inputDigest = assertStudioArtifactDerivable(locked, MASTER_ID);
+    const master: StudioArtifactSnapshot = { artifactId: MASTER_ID, type: "master", revision: 1, digest: studioDigest("master bytes"), content: null, inputDigest };
+    const withMaster = (state: StudioBindingState): StudioBindingState => ({ ...state, artifacts: new Map([...state.artifacts, [MASTER_ID, master]]) });
+    expect(studioArtifactCurrency(withMaster(locked), MASTER_ID).current).toBe(true);
+
+    const recut = f3Timeline(takes) as { items: Record<string, Json>[] };
+    recut.items[0]!["digest"] = studioDigest({ recut: "SH01" });
+    await writeDocument(db, "timeline", "timeline", recut as unknown as Json, "The F3 timeline, recut");
+    const changed = withMaster(withoutNewInputs(await stateOf(db, release)));
+    expect(() => assertStudioArtifactDerivable(changed, MASTER_ID)).toThrow(StudioControllerRefused);
+    expect(studioArtifactCurrency(changed, MASTER_ID).current).toBe(false);
+  });
+
   test("before the cut lock a master is not derivable; after it, with the five finishing documents written, master/16x9 is derivable and written as a transform revision", async () => {
     const { db, release } = await seedWorld();
     await lockIntent(db, release);
