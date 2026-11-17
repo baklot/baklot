@@ -16,6 +16,8 @@ import { validateCast } from "./cast.ts";
 import { validateClaims } from "./claims.ts";
 import { validateConstraints } from "./constraints.ts";
 import { validateDeliverables } from "./deliverables.ts";
+import { validateCurrentDeliveryManifest } from "./delivery-manifest.ts";
+import { validateDestinations } from "./destinations.ts";
 import { validateDirectionBook } from "./direction-book.ts";
 import { validateDirections } from "./directions.ts";
 import { validateEditDecision } from "./edit-decision.ts";
@@ -64,6 +66,8 @@ const VALIDATORS: Readonly<Partial<Record<ArtifactType, StudioDocumentValidator>
   audience: registered(validateAudience),
   constraints: registered(validateConstraints),
   deliverables: registered(validateDeliverables),
+  "delivery-manifest": registered(validateCurrentDeliveryManifest),
+  destinations: registered(validateDestinations),
   premise: registered(validatePremise),
   directions: registered(validateDirections),
   canon: registered(validateCanon),
@@ -80,7 +84,12 @@ const VALIDATORS: Readonly<Partial<Record<ArtifactType, StudioDocumentValidator>
   "direction-book": registered(validateDirectionBook),
   ident: registered(validateIdent),
   product: registered(validateProduct),
-  transition: registered(validateTransition),
+  transition: registered((value) => {
+    if (value !== null && typeof value === "object" && !Array.isArray(value) && Object.hasOwn(value, "audioOverlapFrames")) {
+      return { valid: false, failures: [{ field: "value", reason: "Unrecognized key(s) in object: 'audioOverlapFrames'" }] };
+    }
+    return validateTransition(value);
+  }),
   passage: registered(validatePassage),
   "picture-treatment": registered(validatePictureTreatment),
   "shot-contract": registered(validateShotContract),
@@ -91,7 +100,14 @@ const VALIDATORS: Readonly<Partial<Record<ArtifactType, StudioDocumentValidator>
   "edit-decision": registered(validateEditDecision),
   "master-spec": registered(validateMasterSpec),
   mix: registered(validateMix),
-  "production-plan": registered(validateProductionPlanV3),
+  "production-plan": registered((value) => {
+    if (value !== null && typeof value === "object" && "transitions" in value && Array.isArray(value.transitions)
+      && value.transitions.some((item) => item !== null && typeof item === "object" && !Array.isArray(item)
+        && Object.hasOwn(item, "audioOverlapFrames"))) {
+      return { valid: false, failures: [{ field: "value", reason: "Unrecognized key(s) in object: 'audioOverlapFrames'" }] };
+    }
+    return validateProductionPlanV3(value);
+  }),
   routing: registered(validateRoutingRecord),
 };
 

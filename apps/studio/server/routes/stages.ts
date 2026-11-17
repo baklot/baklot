@@ -49,8 +49,10 @@ const REFUSAL_STATUS: Readonly<Record<string, number>> = {
   not_studio: 404,
   binding_moved: 409,
   already_answered: 409,
+  choice_unavailable: 409,
   challenge_consumed: 409,
   conflict: 409,
+  model_not_eligible: 409,
   not_a_decision: 409,
   not_open: 409,
   not_ready: 409,
@@ -236,7 +238,9 @@ export function stageRoutes(rt: StudioRuntime): StudioRouteModule {
         await guarded(async () => {
           const access = await accessOf(rt, ctx, session);
           const address = access.address;
-          const body = objectBody(ctx, ["viewDigest", "call", "tz"]);
+          const body = objectBody(ctx, ["viewDigest", "call", "tz", "choice"]);
+          // L-PROD's decision handler and front door validate choices when they ship.
+          if (body["call"] === "choose" || Object.hasOwn(body, "choice")) throw new HttpError(400, "invalid_body");
           const input = {
             person: access.person, stageId, viewDigest: viewDigestOf(body), call: callOf(body), access,
             ownerAgentGrants: (accountId: string) => listAgentGrants({ db: rt.db }, accountId)

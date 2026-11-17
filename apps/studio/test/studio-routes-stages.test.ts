@@ -3,13 +3,16 @@ import { createConnection } from "node:net";
 import type { StageNote } from "../../../packages/core/src/studio/stage-note.ts";
 import { productionBudgetPath } from "../../../packages/pipeline/src/hosted/budget-state.ts";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
-import { studioReviewChallengePath, studioReviewDecisionPath } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
+import type { Json } from "../../../packages/pipeline/src/hosted/production-state.ts";
+import { studioPolicyPath, studioReviewChallengePath, studioReviewDecisionPath } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { openStudioIntentReview } from "../../../packages/pipeline/src/hosted/studio/controller.ts";
+import { readStudioPolicy } from "../../../packages/pipeline/src/hosted/studio/production.ts";
 import { STUDIO_GATE_RELEASE } from "../../../packages/pipeline/src/hosted/studio/release-data.ts";
 import { STUDIO_STAGE_NOTE_HEAD_FORMAT } from "../../../packages/pipeline/src/hosted/studio/kind.ts";
 import { readStudioReviewChallenge, readStudioReviewVersion, type StudioReviewChallengeRecord } from "../../../packages/pipeline/src/hosted/studio/review.ts";
-import { readStageNotesHead, studioStageNotePath, studioStageNotesHeadPath } from "../../../packages/pipeline/src/hosted/studio/stage-calls.ts";
+import { readStageNotesHead, studioStageNotePath, studioStageNotesHeadPath, StudioStageCallRefused } from "../../../packages/pipeline/src/hosted/studio/stage-calls.ts";
 import type { StudioHomeView, StudioProductionFrameView, StudioStageView } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
+import { STUDIO_STAGE_MODULES } from "../../../packages/pipeline/src/hosted/studio/stages/index.ts";
 import type { StudioLocalStack } from "../server/local-stack.ts";
 import { JSON_BODY_LIMIT } from "../server/http.ts";
 import { storedText } from "./browser-acts.ts";
@@ -260,6 +263,61 @@ describe("studio stage routes", () => {
     const after = await stageOf(stack, session, productionId, "brief");
     expect(after.call).toMatchObject({ kind: "made", outcome: "sent_back" });
     expect(after.notes).toMatchObject([{ id: noteId, state: "sent" }]);
+  });
+
+  test("choose is refused like an unknown call without writing, including for a person who cannot decide", async () => {
+    const { db, stack, session, productionId } = await world("stage-routes-choose");
+    await assessPlan(stack, session, productionId);
+    const other = await signIn(stack, OTHER_LISTED);
+    const base = stagePath(productionId, "storyboard");
+    const view = await greenlightOf(stack, session, productionId);
+    const before = storedText(db);
+    const unknown = await send(stack, "POST", `${base}/calls/prepare`, { ...session, json: { viewDigest: view.viewDigest, call: "unknown" } });
+    refused(unknown, 400, "invalid_body");
+    for (const body of [
+      { viewDigest: view.viewDigest, call: "choose" },
+      { viewDigest: view.viewDigest, call: "choose", choice: "still_frame" },
+      { viewDigest: view.viewDigest, call: "accept", choice: "still_frame" },
+      { viewDigest: view.viewDigest, call: "send_back", choice: null },
+    ]) {
+      const reply = await send(stack, "POST", `${base}/calls/prepare`, { ...session, json: body });
+      expect(reply.status).toBe(unknown.status);
+      expect(jsonOf(reply)).toEqual(jsonOf(unknown));
+    }
+    refused(await send(stack, "POST", `${base}/calls`, { ...session, json: { viewDigest: view.viewDigest, call: "choose", choice: "still_frame" } }), 400, "invalid_body");
+    refused(await send(stack, "POST", `${base}/calls/prepare`, { ...other, json: { viewDigest: view.viewDigest, call: "choose", choice: "still_frame" } }), 404, "not_found");
+    expect(storedText(db)).toBe(before);
+
+    const address = { accountId: session.accountId, productionId };
+    const policy = await readStudioPolicy(db, address);
+    const revoked = {
+      ...policy, memberships: policy.memberships.map((membership) =>
+        membership.role === "owner" ? { ...membership, revokedAt: new Date().toISOString() } : membership)
+    };
+    await db.transaction(async (tx) => { tx.set(studioPolicyPath(session.accountId, productionId, policy.version), revoked as unknown as Json); });
+    const revokedView = await greenlightOf(stack, session, productionId);
+    const afterRevocation = storedText(db);
+    refused(await prepareWith(stack, session, productionId, revokedView.viewDigest), 403, "not_eligible");
+    refused(await send(stack, "POST", `${base}/calls/prepare`, { ...session, json: { viewDigest: revokedView.viewDigest, call: "choose", choice: "still_frame" } }), 400, "invalid_body");
+    expect(storedText(db)).toBe(afterRevocation);
+  });
+
+  test("choice handler refusals use their 409 codes without exposing engine details", async () => {
+    const { db, stack, session, productionId } = await world("stage-routes-choice-refusals");
+    await assessPlan(stack, session, productionId);
+    const view = await greenlightOf(stack, session, productionId);
+    const handler = STUDIO_STAGE_MODULES.storyboard.decision!;
+    const prepare = spyOn(handler, "prepare");
+    const before = storedText(db);
+    try {
+      for (const code of ["choice_unavailable", "model_not_eligible"] as const) {
+        prepare.mockImplementation(async () => { throw new StudioStageCallRefused(code, "private engine detail"); });
+        refused(await prepareWith(stack, session, productionId, view.viewDigest), 409, code);
+        expect(storedText(db)).toBe(before);
+      }
+    } finally {
+      prepare.mockRestore();
+    }
   });
 
   test("decision stages require a passkey and repeat the open-notes check at record", async () => {

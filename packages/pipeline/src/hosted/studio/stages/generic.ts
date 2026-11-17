@@ -1,3 +1,4 @@
+import type { OperationClass } from "../../../../../core/src/operation-classes.ts";
 import type { StudioStageDefinition } from "../../../../../core/src/studio/stage.ts";
 import type { StudioReviewSource } from "../../../../../core/src/studio/review-media.ts";
 import { creativeStationSchema } from "../../../../../core/src/studio/common.ts";
@@ -10,7 +11,7 @@ import type { StudioAgentWorkRecord } from "../agent-ports.ts";
 import type { StudioArtifactRead } from "../artifact-store.ts";
 import type { StudioPerson, StudioRuntime } from "../contract.ts";
 import type { StudioAddress } from "../controller-core.ts";
-import type { StudioStageDecisionHandler } from "../stage-calls.ts";
+import type { StageId, StudioStageDecisionHandler } from "../stage-calls.ts";
 import type { StudioMakerAvailability } from "../stage-executor.ts";
 import { studioNothingMade, type StudioBlock, type StudioLineLink, type StudioMadeBy, type StudioStageMade, type StudioStageMeasurement } from "../stage-view.ts";
 import type { StudioReads } from "../views.ts";
@@ -27,6 +28,13 @@ export interface StudioStageContext {
   readonly madeBy: StudioMadeBy | null;
 }
 
+export interface StudioStartsItem {
+  readonly stageId: StageId;
+  readonly operationClass: OperationClass;
+  readonly quantity: number;
+  readonly attempts: number;
+}
+
 export interface StudioStageModule {
   readonly made: (ctx: StudioStageContext) => Promise<StudioStageMade>;
   readonly decision?: StudioStageDecisionHandler;
@@ -35,7 +43,9 @@ export interface StudioStageModule {
   readonly measurements?: (ctx: StudioStageContext) => Promise<readonly StudioStageMeasurement[]>;
   readonly callReadiness?: (ctx: StudioStageContext) => Promise<{ readonly ready: true } | { readonly ready: false; readonly line: string }>;
   readonly requiresRenderedGateInputs?: boolean;
+  readonly waitingLine?: (ctx: StudioStageContext) => string | null;
   readonly reviewSource?: (rt: StudioRuntime, address: StudioAddress, version: number, stageId: StudioStageDefinition["id"]) => Promise<StudioReviewSource | null>;
+  readonly starts?: (ctx: StudioStageContext, call: "accept" | "send_back" | "choose", choice: string | null) => Promise<readonly StudioStartsItem[]>;
   readonly agentContext?: (rt: StudioRuntime, address: StudioAddress, work: StudioAgentWorkRecord) => Promise<{ readonly kind: string; readonly value: Json } | null>;
   readonly checkCandidate?: (rt: StudioRuntime, address: StudioAddress, input: {
     readonly work: StudioAgentWorkRecord;

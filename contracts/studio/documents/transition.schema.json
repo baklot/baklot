@@ -44,6 +44,11 @@
     "audioRelation": {
       "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/audioRelation"
     },
+    "audioOverlapFrames": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 300
+    },
     "prompt": {
       "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString",
       "description": "The prompt of a generated bridge. Its name is a choice, not a spec field.",

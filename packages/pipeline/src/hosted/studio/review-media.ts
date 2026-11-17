@@ -466,6 +466,17 @@ export function studioViewMediaDigests(view: Pick<StudioStageView, "made">): Rea
         case "board":
           board(block.board.cards);
           break;
+        case "stills":
+          for (const card of block.cards) {
+            add(card.still);
+            add(card.sketch);
+            for (const earlier of card.earlier) add(earlier.still);
+          }
+          break;
+        case "shot-details":
+          for (const shot of block.shots) add(shot.still);
+          break;
+        case "uploads":
         case "rows":
         case "read":
         case "heading":

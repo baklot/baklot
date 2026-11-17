@@ -138,6 +138,7 @@ const PATTERN_DOCUMENT_BLOCKS = {
   rows: true, read: true, heading: true, list: true, quote: true, points: true, table: true,
   page: true, shots: true, beats: true, source: true, archive: true,
   sketch: false, release: false, board: false, mark: false, swatches: false,
+  stills: false, uploads: false, "shot-details": false,
 } as const satisfies Record<StudioBlock["type"], boolean>;
 
 /** A producer calls this with output made from this one stored artifact, never the combined owner view. */

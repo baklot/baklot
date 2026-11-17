@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backlot.local/contracts/studio/documents/transcript.schema.json",
+  "title": "Recording transcript",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "recordingId", "recording", "words", "text"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "recordingId": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/localId" },
+    "recording": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/artifactRef" },
+    "words": {
+      "type": "array", "maxItems": 200000,
+      "items": {
+        "type": "object", "additionalProperties": false,
+        "required": ["text", "startMs", "endMs"],
+        "properties": {
+          "text": { "type": "string", "minLength": 1, "maxLength": 100 },
+          "startMs": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonNegativeInteger" },
+          "endMs": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonNegativeInteger" }
+        }
+      }
+    },
+    "text": { "type": "string", "maxLength": 2000000 }
+  }
+}

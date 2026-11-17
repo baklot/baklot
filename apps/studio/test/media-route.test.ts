@@ -577,9 +577,10 @@ describe("studio media route", () => {
     });
   });
 
-  test("collects player, board, sketch and mark references and ignores blocks without media", () => {
+  test("collects every displayed media reference and ignores blocks without media", () => {
     const ref = (digit: string): StudioMediaRef => ({ artifactId: "fixture", revision: 1, digest: `sha256:${digit.repeat(64)}`, url: `/media/${digit}`, kind: "image" });
     const sketch = ref("1"), mark = ref("2"), boardRef = ref("3"), timeline = ref("4"), video = ref("5");
+    const still = ref("6"), stillSketch = ref("7"), earlier = ref("8"), detail = ref("9");
     const board = { cards: [{ shotId: "one", label: "One", frames: 1, textOnly: false, clauses: [], line: "", sketch: boardRef }] };
     const blocks: StudioBlock[] = [
       { type: "sketch", shotId: "one", media: sketch, caption: "" },
@@ -590,9 +591,22 @@ describe("studio media route", () => {
       { type: "points", items: [] }, { type: "table", head: [], rows: [] }, { type: "page", artifactId: "script", revision: 1, note: "", scenes: [] },
       { type: "shots", rows: [] }, { type: "beats", beats: [] }, { type: "swatches", items: [] },
       { type: "source", entries: [] }, { type: "archive", rows: [] }, { type: "release", gates: [] },
+      { type: "uploads", items: [{ id: "recording", label: "Recording", line: "", action: "add", path: "/recordings", accept: ["audio/wav"] }] },
+      {
+        type: "stills", round: null, line: "", cards: [
+          { shotId: "two", says: "", still, sketch: stillSketch, contract: [], source: "", stamp: "passed", word: "", line: "", tries: "", earlier: [{ still: earlier, reason: "", date: "" }] },
+          { shotId: "three", says: "", still: null, sketch: null, contract: [], source: "", stamp: "pending", word: "", line: "", tries: "", earlier: [] },
+        ]
+      },
+      {
+        type: "shot-details", shots: [
+          { shotId: "two", still: detail, contract: [], checks: [], read: null, stamp: "passed", word: "", line: "", tries: "" },
+          { shotId: "three", still: null, contract: [], checks: [], read: null, stamp: "pending", word: "", line: "", tries: "" },
+        ]
+      },
     ];
     expect([...studioViewMediaDigests({ made: { kind: "document", madeBy: MADE_BY, blocks } })].sort())
-      .toEqual([sketch.digest, mark.digest, boardRef.digest].sort());
+      .toEqual([sketch.digest, mark.digest, boardRef.digest, still.digest, stillSketch.digest, earlier.digest, detail.digest].sort());
     expect([...studioViewMediaDigests({ made: { kind: "board", madeBy: MADE_BY, board } })]).toEqual([boardRef.digest]);
     const player: StudioStageMade = {
       kind: "player", madeBy: MADE_BY, player: {

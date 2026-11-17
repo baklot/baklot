@@ -301,6 +301,12 @@
         "transition",
         "transition-intent",
         "passage",
+        "recording-plan",
+        "audio-relation",
+        "recording",
+        "recording-set",
+        "transcript",
+        "bridge-frame",
         "production-plan",
         "board-study",
         "board",
@@ -331,6 +337,7 @@
         "captions",
         "master-spec",
         "delivery-manifest",
+        "destinations",
         "brand",
         "product",
         "ident"
@@ -770,7 +777,8 @@
         "review",
         "cut_lock",
         "assembly",
-        "package"
+        "package",
+        "bridge_continuity"
       ]
     },
     "humanStage": {
@@ -898,6 +906,10 @@
         "editor",
         "agent"
       ]
+    },
+    "studioMedium": {
+      "type": "string",
+      "enum": ["picture", "audio"]
     },
     "controlMedium": {
       "type": "string",

@@ -60,7 +60,8 @@ async function world(token: string): Promise<World> {
     get: <T>(path: string) => actual.get<T>(path),
     listActions: actual.listActions.bind(actual),
     transaction: async <T>(body: (tx: StateTransaction) => Promise<T>): Promise<T> => {
-      if (beforeCall !== null && (new Error().stack ?? "").includes("recordStageCall")) {
+      // Bun drops the caller frame after async validation; name the committing callback instead of counting transactions.
+      if (beforeCall !== null && body.name === "recordStageCallMutation") {
         const run = beforeCall;
         beforeCall = null;
         barrierFired = true;

@@ -2,6 +2,7 @@ import type { SessionView, StudioMadeBy, StudioStageView } from "../api.ts";
 import { h } from "../dom.ts";
 import { stagePlayerOf } from "../player/mount.ts";
 import { attachRegionPickers, takeComposerDraft, type ComposerDraft, type PendingRegion } from "../review/anchors.ts";
+import { changeWork } from "../stage/change.ts";
 import { genericBlock } from "../stage/blocks.ts";
 import { detailsPanel } from "../stage/details.ts";
 import { stageEvidence } from "../stage/evidence.ts";
@@ -47,7 +48,7 @@ function inheritedLines(view: StudioStageView): HTMLElement | null {
 function madeSection(view: StudioStageView, session: SessionView, actions: StageScreenActions): HTMLElement {
   const made = view.made;
   const by = made.kind === "not_applicable" || made.kind === "nothing" ? made.text : madeByText(made.madeBy);
-  const content = STUDIO_CLIENT_STAGE_MODULES[view.stage.id].made({ view, session, actions });
+  const content = changeWork(view, session, actions, STUDIO_CLIENT_STAGE_MODULES[view.stage.id].made({ view, session, actions }));
   return h(
     "section",
     { class: "stage-made", "aria-labelledby": "made-h" },
