@@ -48,7 +48,7 @@ test("real routes pin only shown targets and fence a withdrawn member", async ()
     },
     listActions: actual.listActions.bind(actual),
     transaction: async <T>(body: (tx: StateTransaction) => Promise<T>): Promise<T> => {
-      if (beforePin !== null && (new Error().stack ?? "").includes("pinStageNote")) {
+      if (beforePin !== null && body.name === "pinStageNoteMutation") {
         const run = beforePin;
         beforePin = null;
         await run();

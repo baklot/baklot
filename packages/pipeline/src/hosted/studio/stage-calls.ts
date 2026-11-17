@@ -535,7 +535,7 @@ export async function pinStageNote(rt: StudioRuntime, address: StudioAddress, in
  };
  const checked = validateStageNote(candidate);
  if (!checked.valid) refuse("invalid_body", "a note needs 1 to 2000 characters and a valid anchor");
- return rt.db.transaction(async (tx) => {
+ return rt.db.transaction(async function pinStageNoteMutation(tx) {
   if (input.access !== undefined) await assertStudioAccessCurrent(tx, input.access);
   if (input.authorize !== undefined) await input.authorize(tx);
   const current = await stageContext(tx, address, input.view);
