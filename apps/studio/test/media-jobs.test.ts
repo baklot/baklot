@@ -1,18 +1,19 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
-import { readFileSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { existsSync, readFileSync } from "node:fs";
+import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { IsolatedMediaPort } from "../../../packages/bridge/src/isolated-media.ts";
 import { MemoryGcsStorageDriver } from "../../../packages/core/src/gcs-driver.ts";
+import { artifactCacheRoots, destroyPrivateArtifactCacheRoot, GcsArtifactStore } from "../../../packages/core/src/gcs-store.ts";
 import type { ArtifactStore } from "../../../packages/core/src/ports.ts";
 import type { StudioReviewSource } from "../../../packages/core/src/studio/review-media.ts";
 import { hostedArtifactPath, hostedArtifactProductionGrantPath, hostedArtifactSourceGrantPath } from "../../../packages/pipeline/src/hosted/artifact-grants.ts";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
 import { hostedProductionPath, type Production } from "../../../packages/pipeline/src/hosted/production-state.ts";
-import { createStudioMediaStore, type StudioMediaOwner } from "../../../packages/pipeline/src/hosted/studio/media-store.ts";
+import { createStudioMediaStore, STUDIO_MEDIA_PREFIX, type StudioMediaOwner, type StudioMediaStore } from "../../../packages/pipeline/src/hosted/studio/media-store.ts";
 import { requestStudioReviewMedia, type StudioReviewMediaState, type StudioReviewRuntime } from "../../../packages/pipeline/src/hosted/studio/review-media.ts";
 import { executeStudioMediaJob, readStudioMediaJobArguments, readStudioMediaJobEnvironment } from "../server/media-job.ts";
 import { cloudRunMediaJobs, localMediaJobs } from "../server/media-jobs.ts";
@@ -90,6 +91,25 @@ describe("review media job entry", () => {
   const dirs: string[] = [];
   afterEach(async () => { for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true }); });
 
+  function successfulTool(store: StudioMediaStore): NonNullable<StudioReviewRuntime["media"]["tool"]> {
+    return {
+      async derive(input) {
+        const copy = await store.put(input.owner, Buffer.from("derived review copy"), "video/mp4", input.guard);
+        const windows = [];
+        for (const [index, window] of input.windows.entries()) {
+          const file = await store.put(input.owner, Buffer.from(`review window ${index}`), "video/mp4", input.guard);
+          windows.push({ digest: file.digest, bytes: file.bytes, start: window.start, duration: window.duration });
+        }
+        return {
+          kind: "review-media", sourceDigest: input.program.digest,
+          probe: { frames: 180, rate: 30, width: 320, height: 180, audio: true, durationSeconds: 6 },
+          copy: { digest: copy.digest, bytes: copy.bytes, mediaType: "video/mp4", frames: 180, keyframeInterval: 15, bFrames: 0, moovFirst: true },
+          windows, preview: null, strip: null, tool: { name: "ffmpeg", version: "fixture" },
+        };
+      },
+    };
+  }
+
   async function world(tool: StudioReviewRuntime["media"]["tool"] = null) {
     const dir = await mkdtemp(join(tmpdir(), "studio-media-job-test-"));
     dirs.push(dir);
@@ -100,7 +120,7 @@ describe("review media job entry", () => {
     const store = createStudioMediaStore({ db, bucket: "media-job-test", driver, cacheDir: dir, probe: async () => ({ durationSeconds: 6 }) });
     const program = await store.put(owner, Buffer.from("original program"), "video/mp4");
     const source = JSON.parse(readFileSync(new URL("../../../contracts/studio/review-media/valid-source-cut.json", import.meta.url), "utf8")) as StudioReviewSource;
-    const rt: StudioReviewRuntime = { db, clock: () => now, leaseMs: 30_000, maxClockSkewMs: 1000, isProven: () => false, interpreter: null, media: { store, tool, jobs: { async start() { return true; } }, async notify() {} } };
+    const rt: StudioReviewRuntime = { db, clock: () => now, leaseMs: 30_000, maxClockSkewMs: 1000, isProven: () => false, interpreter: null, media: { store, tool, jobs: { async start() { return true; } }, async notify() { } } };
     const requested = await requestStudioReviewMedia(rt, address, { ...source, programs: [{ key: "DEFAULT_MEDIA", digest: program.digest, mediaType: "video/mp4" }] }, null);
     const root = `${hostedProductionPath(address.accountId, address.productionId)}/reviewMedia/${requested.id}`;
     return { db, driver, rt, requested, statePath: `${root}/state/current`, claimPath: `${root}/claim/current` };
@@ -197,7 +217,7 @@ describe("review media job entry", () => {
     release.resolve();
     const result = await job;
     const producedBy: StudioMediaOwner = { ...address, unitId: "review-media/animatic", operation: w.requested.id };
-    expect(await w.driver.stat("media-job-test", `store-v2/sha256/${digest.slice(7, 9)}/${digest.slice(7)}`)).not.toBeNull();
+    expect(await w.driver.stat("media-job-test", `store-v2/sha256/${digest.slice(7, 9)}/${digest.slice(7)}`)).toBeNull();
     expect(await w.db.get(hostedArtifactPath(address.accountId, digest))).toBeNull();
     expect(await w.db.get(hostedArtifactProductionGrantPath(address.accountId, digest, address.productionId))).toBeNull();
     expect(await w.db.get(hostedArtifactSourceGrantPath(address.accountId, digest, producedBy))).toBeNull();
@@ -223,23 +243,87 @@ describe("review media job entry", () => {
     expect((await w.db.get<StudioReviewMediaState>(w.statePath))?.failure?.code).toBe("worker_unavailable");
   });
 
+  test("a committed review announces readiness only after recovered promotion is durable", async () => {
+    const w = await world();
+    const store = w.rt.media.store;
+    if (store.staging === undefined) throw new Error("staging is unavailable");
+    let blockPromotion = true;
+    const staging = {
+      ...store.staging,
+      async promote(...args: Parameters<NonNullable<typeof store.staging>["promote"]>) {
+        return blockPromotion ? null : store.staging!.promote(...args);
+      },
+    };
+    const guardedStore = { ...store, staging };
+    const tool = successfulTool(guardedStore);
+    const rt = { ...w.rt, media: { ...w.rt.media, store: guardedStore, tool } };
+    const events: unknown[] = [];
+    const after = (async (_rt: unknown, _address: unknown, event: unknown) => {
+      expect((await w.db.get<StudioReviewMediaState>(w.statePath))?.state).toBe("finished");
+      events.push(event);
+    }) as unknown as NonNullable<Parameters<typeof executeStudioMediaJob>[4]>;
+    expect(await executeStudioMediaJob(rt, address, w.requested.id, "first-execution", after)).toBe(1);
+    expect(events).toEqual([]);
+    expect((await w.db.get<StudioReviewMediaState>(w.statePath))?.state).not.toBe("finished");
+    expect(await w.db.get(w.claimPath)).toHaveProperty("committed");
+    blockPromotion = false;
+    expect(await executeStudioMediaJob(rt, address, w.requested.id, "recovery-execution", after)).toBe(0);
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({ kind: "media_ready" });
+    expect(await executeStudioMediaJob(rt, address, w.requested.id, "duplicate-execution", after)).toBe(0);
+    expect(events).toHaveLength(1);
+  });
+
   test("the local launcher starts the engine without waiting for its work", async () => {
     const entered = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
     const w = await world({ async derive() { entered.resolve(); await release.promise; throw new Error("local tool failed"); } });
     const completed = Promise.withResolvers<void>();
+    const cleaned = Promise.withResolvers<void>();
     const transact = w.db.transaction.bind(w.db);
     w.db.transaction = async (body) => {
       const result = await transact(body);
       if ((await w.db.get<StudioReviewMediaState>(w.statePath))?.state === "failed") completed.resolve();
       return result;
     };
-    expect(await localMediaJobs(w.rt).start({ ...address, id: w.requested.id })).toBe(true);
+    expect(await localMediaJobs(w.rt, undefined, async () => { cleaned.resolve(); }).start({ ...address, id: w.requested.id })).toBe(true);
     await entered.promise;
     expect((await w.db.get<StudioReviewMediaState>(w.statePath))?.state).toBe("running");
     release.resolve();
     await completed.promise;
+    await cleaned.promise;
     expect((await w.db.get<StudioReviewMediaState>(w.statePath))?.state).toBe("failed");
+  });
+
+  test("repeated detached jobs release only their private cache roots", async () => {
+    const parent = await mkdtemp(join(tmpdir(), "studio-local-jobs-"));
+    dirs.push(parent);
+    const canonicalParent = await realpath(parent);
+    for (let index = 0; index < 2; index++) {
+      const w = await world();
+      const live = await w.rt.media.store.put(owner, Buffer.from(`live media ${index}`), "video/mp4");
+      const jobRoot = join(parent, `job-${index}`);
+      const canonicalRoot = join(canonicalParent, `job-${index}`);
+      const source = new GcsArtifactStore({ bucket: "media-job-test", storageDriver: w.driver, localCacheDir: jobRoot, prefix: STUDIO_MEDIA_PREFIX, immutableWrites: true, privateCacheRoot: true });
+      const store = createStudioMediaStore({ db: w.db, bucket: "media-job-test", driver: w.driver, cacheDir: jobRoot, privateCacheRoot: true, probe: async () => ({ durationSeconds: 6 }) });
+      const rt = { ...w.rt, media: { ...w.rt.media, store, tool: successfulTool(store) } };
+      const finished = Promise.withResolvers<void>();
+      const after = (async () => { }) as unknown as NonNullable<Parameters<typeof localMediaJobs>[1]>;
+      const cleanup = async () => {
+        try {
+          await store.dispose!();
+          await source.dispose();
+          await destroyPrivateArtifactCacheRoot(jobRoot);
+        } finally { finished.resolve(); }
+      };
+      expect(artifactCacheRoots()).toContain(canonicalRoot);
+      expect(await localMediaJobs(rt, after, cleanup).start({ ...address, id: w.requested.id })).toBe(true);
+      await finished.promise;
+      expect((await w.db.get<StudioReviewMediaState>(w.statePath))?.state).toBe("finished");
+      expect(artifactCacheRoots()).not.toContain(canonicalRoot);
+      expect(existsSync(jobRoot)).toBe(false);
+      expect(await w.rt.media.store.stat(address, live.digest)).toMatchObject({ digest: live.digest });
+    }
   });
 
   test("validates the job environment and arguments before opening cloud clients", () => {

@@ -1,8 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { createIsProvenFromRegistry, loadControlsRegistry } from "../../../core/src/measurability.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
+import { hostedActionPath, type Action } from "../../src/hosted/production-state.ts";
 import { STUDIO_AFTER_ACT_ORDER, STUDIO_AFTER_ACT_STEPS, afterStudioAct } from "../../src/hosted/studio/after-act.ts";
-import { outstandingStudioActions, readStudioHead } from "../../src/hosted/studio/controller-core.ts";
+import { outstandingStudioActions, readStudioHead, StudioControllerRefused } from "../../src/hosted/studio/controller-core.ts";
+import { StudioRendererWaiting } from "../../src/hosted/studio/generation.ts";
 import { advanceStudio } from "../../src/hosted/studio/loop.ts";
 import { seedStudioStarter } from "../../src/hosted/studio/starter.ts";
 
@@ -36,5 +38,84 @@ describe("afterStudioAct", () => {
     const summary = async (db: MemoryStateDatabase) => (await outstandingStudioActions(db, address)).map((action) => ({ kind: action.kind, status: action.status, payload: action.payload }));
     expect(await summary(throughAct)).toEqual(await summary(direct));
     expect((await summary(throughAct)).length).toBeGreaterThan(0);
+  });
+
+  test("only a terminal provider action of this production advances, skipping the agent step", async () => {
+    const db = new MemoryStateDatabase();
+    const runtime = { db, interpreter: null, ...options };
+    const steps = STUDIO_AFTER_ACT_STEPS as unknown as Array<(typeof STUDIO_AFTER_ACT_STEPS)[number]>;
+    const before = steps.splice(0);
+    const seen: string[] = [];
+    steps.push(
+      { name: "intent", run: async () => { seen.push("intent"); } },
+      { name: "agent", run: async () => { seen.push("agent"); } },
+      { name: "production", run: async () => { seen.push("production"); } },
+    );
+    const make = (id: string, kind: string, status: Action["status"], productionId = address.productionId): Action => ({
+      id, productionId, kind, paid: false, payload: null, fingerprint: id, status, epoch: 1,
+      owner: null, claimId: null, expiresAtMs: null, createdAtMs: 1, updatedAtMs: 1, result: null,
+    });
+    try {
+      for (const kind of ["studio.media", "studio.generate", "studio.interpret"]) {
+        for (const status of ["succeeded", "failed"] as const) {
+          const id = `${kind}-${status}`;
+          await db.transaction(async (tx) => { tx.create(hostedActionPath(address.accountId, id), make(id, kind, status)); });
+          await afterStudioAct(runtime, address, { kind: "action_finished", actionId: id });
+          expect(seen.splice(0)).toEqual(["intent", "production"]);
+        }
+      }
+      for (const invalid of [
+        make("pending", "studio.media", "pending"),
+        make("running", "studio.generate", "running"),
+        make("wrong-kind", "studio.gate", "succeeded"),
+        make("wrong-production", "studio.media", "succeeded", "other-production"),
+      ]) {
+        await db.transaction(async (tx) => { tx.create(hostedActionPath(address.accountId, invalid.id), invalid); });
+        await expect(afterStudioAct(runtime, address, { kind: "action_finished", actionId: invalid.id })).rejects.toThrow("finished action unavailable");
+        expect(seen).toEqual([]);
+      }
+      await expect(afterStudioAct(runtime, address, { kind: "action_finished", actionId: "missing" })).rejects.toThrow("finished action unavailable");
+      await afterStudioAct(runtime, address, { kind: "work_finished" });
+      expect(seen).toEqual(["intent", "agent", "production"]);
+    } finally {
+      steps.splice(0, steps.length, ...before);
+    }
+  });
+
+  test("only the typed renderer-wait exception on action completion defers and continues", async () => {
+    const db = new MemoryStateDatabase();
+    const runtime = { db, interpreter: null, ...options };
+    const finished: Action = {
+      id: "finished", productionId: address.productionId, kind: "studio.generate", paid: false,
+      payload: null, fingerprint: "finished", status: "succeeded", epoch: 1, owner: null,
+      claimId: null, expiresAtMs: null, createdAtMs: 1, updatedAtMs: 1, result: null,
+    };
+    await db.transaction(async (tx) => { tx.create(hostedActionPath(address.accountId, finished.id), finished); });
+    const steps = STUDIO_AFTER_ACT_STEPS as unknown as Array<(typeof STUDIO_AFTER_ACT_STEPS)[number]>;
+    const before = steps.splice(0);
+    const seen: string[] = [];
+    let failure: unknown = new StudioRendererWaiting("step-id");
+    steps.push(
+      { name: "production", run: async () => { seen.push("production"); throw failure; } },
+      { name: "editorial", run: async () => { seen.push("editorial"); } },
+    );
+    try {
+      await afterStudioAct(runtime, address, { kind: "action_finished", actionId: finished.id });
+      expect(seen.splice(0)).toEqual(["production", "editorial"]);
+      failure = new StudioControllerRefused("other", ["not_renderer_wait"]);
+      await expect(afterStudioAct(runtime, address, { kind: "action_finished", actionId: finished.id })).rejects.toThrow("other");
+      expect(seen.splice(0)).toEqual(["production"]);
+      failure = new StudioControllerRefused("generic wait", ["renderer_wait", "step-id"]);
+      await expect(afterStudioAct(runtime, address, { kind: "action_finished", actionId: finished.id })).rejects.toThrow("generic wait");
+      expect(seen.splice(0)).toEqual(["production"]);
+      failure = new Error("renderer_wait");
+      await expect(afterStudioAct(runtime, address, { kind: "action_finished", actionId: finished.id })).rejects.toThrow("renderer_wait");
+      expect(seen.splice(0)).toEqual(["production"]);
+      failure = new StudioRendererWaiting("step-id");
+      await expect(afterStudioAct(runtime, address, { kind: "work_finished" })).rejects.toThrow("the renderer wait resumes this step");
+      expect(seen).toEqual(["production"]);
+    } finally {
+      steps.splice(0, steps.length, ...before);
+    }
   });
 });

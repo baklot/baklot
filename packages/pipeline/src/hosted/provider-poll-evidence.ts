@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import type { ArtifactStore } from "../../../core/src/ports.ts";
 import { createOwnedArtifactStore } from "./artifact-registry-v2.ts";
-import { hostedAccountKey, StateConflict, type StateDatabase } from "./production-state.ts";
+import { hostedAccountKey, StateConflict, type StateDatabase, type StateTransaction } from "./production-state.ts";
 import { hostedOperationPath, type ProviderOperation } from "./operation-state.ts";
 import { recordStudioPollEvidence } from "./studio/settlement.ts";
 
@@ -17,12 +17,20 @@ function pollEvidenceEndpoint(operation: ProviderOperation): boolean {
  if (operation.endpointId === "fal.queue") return operation.provider === "fal" && (operation.operationClass === "still-edit" || operation.operationClass === "model-3d");
  return operation.endpointId === undefined ? ["kie.video", "kie.music"].includes(operation.provider) : STUDIO_POLL_EVIDENCE_ENDPOINTS.includes(operation.endpointId);
 }
+function assertPollOperation(current: ProviderOperation | null, operation: ProviderOperation): asserts current is ProviderOperation {
+ if (!current || current.id !== operation.id || current.productionId !== operation.productionId || current.parentActionId !== operation.parentActionId || current.logicalStepId !== operation.logicalStepId || current.provider !== operation.provider || current.model !== operation.model || current.operationClass !== operation.operationClass || current.endpointId !== operation.endpointId || current.providerJobId !== operation.providerJobId || current.dispatchNonce !== operation.dispatchNonce || current.credentialRevision !== operation.credentialRevision || current.state !== "acknowledged") throw new StateConflict("provider poll evidence operation changed");
+}
 /** Captures the exact authenticated provider response privately. The digest is
  * evidence of receipt, not a USD cost or authorization to settle a reservation. */
-export async function captureProviderPollEvidence(input: { db: StateDatabase; store: ArtifactStore; accountId: string; operation: ProviderOperation; providerJobId: string; httpStatus: number; responseBytes: Uint8Array; assertLeaseActive?: () => void }): Promise<string> {
+export async function captureProviderPollEvidence(input: { db: StateDatabase; store: ArtifactStore; accountId: string; operation: ProviderOperation; providerJobId: string; httpStatus: number; responseBytes: Uint8Array; assertLeaseActive?: () => void; guard?: (tx: StateTransaction, operation: ProviderOperation) => Promise<void> }): Promise<string> {
  const { operation, accountId } = input;
  if (!operation.dispatchNonce || !operation.providerJobId || operation.providerJobId !== input.providerJobId || !pollEvidenceEndpoint(operation) || !Number.isSafeInteger(input.httpStatus) || input.httpStatus < 100 || input.httpStatus > 599 || !(input.responseBytes instanceof Uint8Array) || input.responseBytes.byteLength < 1 || input.responseBytes.byteLength > 1024 * 1024) throw new StateConflict("invalid provider poll evidence");
- const artifacts = createOwnedArtifactStore({ accountId, state: input.db, store: input.store, source: { productionId: operation.productionId, unitId: operation.logicalStepId, operation: "provider-poll" } });
+ const guard = input.guard === undefined ? undefined : async (tx: StateTransaction) => {
+  const current = await tx.get<ProviderOperation>(hostedOperationPath(accountId, operation.id));
+  assertPollOperation(current, operation);
+  await input.guard!(tx, current);
+ };
+ const artifacts = createOwnedArtifactStore({ accountId, state: input.db, store: input.store, source: { productionId: operation.productionId, unitId: operation.logicalStepId, operation: "provider-poll" }, ...(guard === undefined ? {} : { guard }) });
  input.assertLeaseActive?.();
  const artifact = await artifacts.put(input.responseBytes, "application/octet-stream");
  input.assertLeaseActive?.();
@@ -32,7 +40,8 @@ export async function captureProviderPollEvidence(input: { db: StateDatabase; st
  await input.db.transaction(async tx => {
   const current = await tx.get<ProviderOperation>(hostedOperationPath(accountId, operation.id));
   const existing = await tx.get<ProviderPollEvidence>(path);
-  if (!current || current.productionId !== operation.productionId || current.logicalStepId !== operation.logicalStepId || current.provider !== operation.provider || current.operationClass !== operation.operationClass || current.endpointId !== operation.endpointId || current.providerJobId !== operation.providerJobId || current.dispatchNonce !== operation.dispatchNonce || current.credentialRevision !== operation.credentialRevision || current.state !== "acknowledged") throw new StateConflict("provider poll evidence operation changed");
+  assertPollOperation(current, operation);
+  if (input.guard !== undefined) await input.guard(tx, current);
   if (existing && JSON.stringify(existing) !== JSON.stringify(evidence)) throw new StateConflict("provider poll evidence conflict");
   input.assertLeaseActive?.();
   // A studio operation's settlement finds its poll evidence through this pointer (E11b); an outbox operation has no endpointId and writes none.

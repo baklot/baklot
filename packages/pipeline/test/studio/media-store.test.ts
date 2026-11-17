@@ -1,17 +1,17 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import type { ArtifactDigest } from "../../../core/src/domain.ts";
 import { CloudGcsStorageDriver, MemoryGcsStorageDriver } from "../../../core/src/gcs-driver.ts";
-import { GcsArtifactStore } from "../../../core/src/gcs-store.ts";
+import { GcsArtifactStore, withArtifactScope } from "../../../core/src/gcs-store.ts";
 import { hostedArtifactPath, hostedArtifactProductionGrantPath, hostedArtifactSourceGrantPath } from "../../src/hosted/artifact-grants.ts";
 import { createOwnedArtifactStore } from "../../src/hosted/artifact-registry-v2.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { StateConflict, type StateTransaction } from "../../src/hosted/production-state.ts";
-import { createStudioMediaStore, STUDIO_MEDIA_PREFIX, StudioMediaRefused, studioMediaRef, studioMediaUrl, type StudioMediaOwner, type StudioMediaProbe } from "../../src/hosted/studio/media-store.ts";
+import { createStudioMediaStore, STUDIO_MEDIA_PREFIX, STUDIO_MEDIA_TYPES, StudioMediaRefused, studioMediaRef, studioMediaUrl, type StudioMediaOwner, type StudioMediaProbe } from "../../src/hosted/studio/media-store.ts";
 
 const BUCKET = "media-test";
 const OWNER: StudioMediaOwner = { accountId: "account", productionId: "production", unitId: "unit", operation: "operation" };
@@ -134,6 +134,62 @@ describe("studio media store", () => {
     expect(studioMediaRef({ productionId: "production", stageId: "pages", artifactId: "still", revision: 2, digest: media.digest, kind: "image" })).toEqual({
       artifactId: "still", revision: 2, digest: media.digest, kind: "image", url,
     });
+  });
+
+  test("GLB is untimed in storage but is not yet admitted by the browser media route", async () => {
+    const { db, store } = await setup();
+    const bytes = Buffer.from("glTF verified by the broker");
+    expect(STUDIO_MEDIA_TYPES as readonly string[]).not.toContain("model/gltf-binary");
+    const media = await store.put(OWNER, bytes, "model/gltf-binary");
+    expect(media).toEqual({ digest: digestOf(bytes), bytes: bytes.length, mediaType: "model/gltf-binary", durationSeconds: null });
+    expect(await db.get(hostedArtifactProductionGrantPath(OWNER.accountId, media.digest, OWNER.productionId))).not.toBeNull();
+    expect(await store.stat(OWNER, media.digest)).toEqual(media);
+    expect(Buffer.from((await store.readRange(OWNER, media.digest, { start: 0, end: bytes.length - 1 }))!)).toEqual(bytes);
+  });
+
+  test("forwards a configured cache scope requirement while the default store stays unscoped", async () => {
+    const { db, driver, dir, store: defaultStore } = await setup();
+    const configured = createStudioMediaStore({
+      db, driver, bucket: BUCKET, cacheDir: join(dir, "scoped"), probe: async () => ({ durationSeconds: 1 }),
+      cache: { maxBytes: 1024 * 1024, requireScope: true },
+    });
+    const bytes = Buffer.from("scoped image");
+    await expect(configured.put(OWNER, bytes, "image/png")).rejects.toMatchObject({ code: "storage_unavailable" });
+    expect(await db.get(hostedArtifactPath(OWNER.accountId, digestOf(bytes)))).toBeNull();
+    const recordId = `rm_${"a".repeat(40)}`;
+    const stagedOwner: StudioMediaOwner = { ...OWNER, unitId: "review-media/animatic", operation: recordId, staging: { recordId, generation: 1 } };
+    await expect(configured.put(stagedOwner, bytes, "image/png", async () => { })).rejects.toMatchObject({ code: "storage_unavailable" });
+    const untilMs = Date.now() + 60_000;
+    const capacity = await configured.reserveCapacity!(bytes.length, untilMs);
+    expect(capacity.bytes).toBe(bytes.length);
+    const media = await withArtifactScope({ untilMs, capacity }, () => configured.put(OWNER, bytes, "image/png"));
+    expect(media.digest).toBe(digestOf(bytes));
+    expect((await defaultStore.put(OWNER, Buffer.from("unscoped image"), "image/png")).durationSeconds).toBeNull();
+  });
+
+  test("disposal drains in-flight puts and refuses new store and staging operations", async () => {
+    const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    const { store } = await setup(async () => { entered.resolve(); await release.promise; return { durationSeconds: 1 }; });
+    const prior = store.artifactStore(OWNER);
+    const pending = store.put(OWNER, Buffer.from("timed media"), "audio/wav");
+    await entered.promise;
+    const disposal = store.dispose!();
+    let settled = false;
+    void disposal.then(() => { settled = true; });
+    expect(store.dispose!()).toBe(disposal);
+    await Promise.resolve();
+    expect(settled).toBe(false);
+    await expect(store.put(OWNER, Buffer.from("later"), "image/png")).rejects.toMatchObject({ code: "storage_unavailable" });
+    await expect(store.readRange(OWNER, digestOf("timed media"), { start: 0, end: 0 })).rejects.toMatchObject({ code: "storage_unavailable" });
+    await expect(store.reserveCapacity!(1, Date.now() + 60_000)).rejects.toMatchObject({ code: "storage_unavailable" });
+    await expect(store.stat(OWNER, digestOf("timed media"))).rejects.toMatchObject({ code: "storage_unavailable" });
+    expect(() => store.artifactStore(OWNER)).toThrow(StudioMediaRefused);
+    await expect(prior.put(Buffer.from("later"), "image/png")).rejects.toMatchObject({ code: "storage_unavailable" });
+    await expect(store.staging!.stored({ digest: digestOf("later"), bytes: 5, mediaType: "image/png" })).rejects.toMatchObject({ code: "storage_unavailable" });
+    release.resolve();
+    expect((await pending).durationSeconds).toBe(1);
+    await disposal;
+    expect(settled).toBe(true);
   });
 
   test("a lost lease refuses owned metadata and grants even when bytes were stored", async () => {
@@ -495,6 +551,30 @@ describe("studio media store", () => {
     ]);
     expect(await db.get(hostedArtifactPath(OWNER.accountId, video.digest))).toMatchObject({ durationSeconds: 2.75 });
     expect(await db.get(hostedArtifactPath(OWNER.accountId, audio.digest))).toMatchObject({ durationSeconds: 4.5 });
+  });
+
+  test("a file-backed timed probe uses the source inode without a second local copy", async () => {
+    let source = "", root = "", expectedInode = 0;
+    const fixture = await setup(async ({ path }) => {
+      expect((await stat(path)).ino).toBe(expectedInode);
+      const matching: string[] = [];
+      const visit = async (directory: string): Promise<void> => {
+        for (const entry of await readdir(directory, { withFileTypes: true })) {
+          const name = join(directory, entry.name);
+          if (entry.isDirectory()) await visit(name);
+          else if (entry.isFile() && (await stat(name)).size === 19) matching.push(name);
+        }
+      };
+      await visit(root);
+      expect(matching).toEqual([source]);
+      return { durationSeconds: 1 };
+    });
+    root = fixture.dir;
+    source = join(root, "source.wav");
+    await writeFile(source, "audio source bytes!");
+    expectedInode = (await stat(source)).ino;
+    const stored = await fixture.store.artifactStore(OWNER).put(source, "audio/wav");
+    expect(stored.bytes).toBe(19);
   });
 
   test("missing, failed, zero, and non-finite duration measurements publish nothing", async () => {

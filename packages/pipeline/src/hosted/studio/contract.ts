@@ -386,9 +386,23 @@ export interface StudioSynchronousReceipt {
   readonly headers: { readonly "character-cost"?: string };
 }
 
+/** A synchronous result streamed to a file by the transport that received it. */
+export interface StudioSpooledFile {
+  /** Absolute path of a regular file this process created with exclusive create (`wx`, mode 0o600) inside a directory it created with mkdtemp.
+   *  Fully written and closed before `send` returns. No other process can write it, and nothing reopens it for writing. */
+  readonly path: string;
+  /** Exact size in bytes: 1 <= bytes <= STUDIO_MEDIA_MAX_BYTES. */
+  readonly bytes: number;
+  /** Removes the file and its directory. Idempotent; never rejects. */
+  dispose(): Promise<void>;
+}
+export type StudioSendSource =
+  | { readonly bytes: Uint8Array; readonly mediaType: string }
+  | { readonly file: StudioSpooledFile; readonly mediaType: string };
+
 /** The outcome of sending one prepared transport. A synchronous route returns bytes or a failure, and its job id is null until the provider accepts the request. An asynchronous submit returns its job id as `pending` and is polled by it (L46). */
 export type StudioSendResult =
-  | { readonly providerJobId: string | null; readonly result: { readonly bytes: Uint8Array; readonly mediaType: string }; readonly receipt?: StudioSynchronousReceipt }
+  | { readonly providerJobId: string | null; readonly result: StudioSendSource; readonly receipt?: StudioSynchronousReceipt }
   | { readonly providerJobId: string | null; readonly failed: string; readonly receipt?: StudioSynchronousReceipt }
   | { readonly providerJobId: string; readonly pending: true };
 
@@ -475,6 +489,8 @@ export interface StudioAccountAuthority {
 
 /** Renders a composite still or a transform from the plan's shot. The process injects it. */
 export interface StudioStillRenderer {
+  /** Maximum bytes returned by render, when the process supplies a bound. */
+  readonly maxOutputBytes?: number;
   render(input: {
     readonly shotId: string;
     readonly artifact: "shot-still" | "take";

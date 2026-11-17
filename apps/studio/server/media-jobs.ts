@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { withArtifactScope } from "../../../packages/core/src/gcs-store.ts";
 import { startStudioCloudRunJob } from "../../../packages/bridge/src/cloud-run-job.ts";
 import type { StudioMediaJobs, StudioReviewJobRuntime } from "../../../packages/pipeline/src/hosted/studio/review-media.ts";
 import type { afterStudioAct } from "../../../packages/pipeline/src/hosted/studio/after-act.ts";
@@ -36,12 +37,14 @@ export function cloudRunMediaJobs(input: {
 }
 
 /** Local stacks launch the same engine in the background, without a Cloud Run request. */
-export function localMediaJobs(rt: StudioReviewJobRuntime & StudioRuntime, afterAct?: typeof afterStudioAct): StudioMediaJobs {
+export function localMediaJobs(rt: StudioReviewJobRuntime & StudioRuntime, afterAct?: typeof afterStudioAct, cleanup?: () => Promise<void>): StudioMediaJobs {
   return {
     async start(target) {
-      void executeStudioMediaJob(rt, target, target.id, `local-${randomUUID()}`, afterAct).catch((error: unknown) => {
-        console.error("Review media job failed", error);
-      });
+      void withArtifactScope({ untilMs: Date.now() + MEDIA_JOB_TIMEOUT_SECONDS * 1000 }, () =>
+        executeStudioMediaJob(rt, target, target.id, `local-${randomUUID()}`, afterAct))
+        .catch((error: unknown) => { console.error("Review media job failed", error); })
+        .finally(() => cleanup?.())
+        .catch((error: unknown) => { console.error("Review media job cleanup failed", error); });
       return true;
     },
   };

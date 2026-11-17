@@ -318,7 +318,7 @@ function transportFor(w: World, wires: Wires, claim: StudioGenerationClaim | nul
   };
   const publish = async (startFrame: StudioStartFrame): Promise<{ readonly url: string }> => {
     if (claim === null) return { url: SIGNED };
-    const startOptions: Parameters<typeof publishStudioStartFrame>[6] = {
+    const startOptions: Parameters<typeof publishStudioStartFrame>[5] = {
       clock,
       maxClockSkewMs: 0,
       minValidityMs: 60_000,
@@ -326,7 +326,7 @@ function transportFor(w: World, wires: Wires, claim: StudioGenerationClaim | nul
       allowedHosts: ["storage.googleapis.com"],
       readState: async () => ({ state: (await loadStudioGenerationContext(w.db, ADDRESS, w.seeded.release)).state }),
     };
-    const binding = await publishStudioStartFrame(w.db, ADDRESS, claim, startFrame, w.artifacts, signer, startOptions);
+    const binding = await publishStudioStartFrame(w.db, ADDRESS, claim, startFrame, signer, startOptions);
     return { url: binding.url };
   };
   const video = createStudioVideoTransport({

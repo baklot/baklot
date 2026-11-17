@@ -62,7 +62,7 @@ export async function executeStudioMediaJob(rt: StudioReviewJobRuntime & StudioR
   const state = await runStudioReviewMedia(rt, address, id, { runner, onDisposition: (value) => { claim.disposition = value; } });
   if (claim.disposition === "busy" || claim.disposition === "lost") return 0;
   if (claim.disposition === "settled" && state.state !== "finished") return 0;
-  if ((claim.disposition !== "claimed" && claim.disposition !== "settled") || state.state !== "finished" || state.outputs === null) return 1;
+  if ((claim.disposition !== "claimed" && claim.disposition !== "settled" && claim.disposition !== "committed") || state.state !== "finished" || state.outputs === null) return 1;
   const outputs = state.outputs;
   const root = `${hostedProductionPath(address.accountId, address.productionId)}/reviewMedia/${id}`;
   const event = await rt.db.transaction(async (tx) => {

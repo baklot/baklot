@@ -1,0 +1,1196 @@
+import { randomUUID } from "node:crypto";
+import { describe, expect, test } from "bun:test";
+import { holdArtifactScope } from "../../../core/src/gcs-store.ts";
+import { BudgetRepository, reservationPath, type Reservation } from "../../src/hosted/budget-state.ts";
+import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
+import { readOperationLedger } from "../../src/hosted/operation-ledger.ts";
+import { emptyActionOperationIndex, hostedActionOperationIndexPath, hostedOperationPath, operationTransportDigest, OperationRepository, type OperationAuthority, type OperationTransport, type ProviderOperation } from "../../src/hosted/operation-state.ts";
+import { hostedAccountKey, hostedActionPath, hostedProductionPath, ProductionRepository, type Action, type Json, type Lease, type Production, type StateDatabase } from "../../src/hosted/production-state.ts";
+import { STUDIO_ADMISSION, STUDIO_STATE_FORMAT } from "../../src/hosted/studio/kind.ts";
+import { readStudioRendererWait, studioRendererWaitPath, type StudioRendererWaitEntry } from "../../src/hosted/studio/renderer-wait.ts";
+import { clearStudioOpenWork, markStudioOpenWork, nudgeStudioWork, readStudioOpenWork, refreshStudioReleases, sweepStudioWork, type StudioWorkRuntime } from "../../src/hosted/studio/work-index.ts";
+import type { StudioAddress } from "../../src/hosted/studio/controller-core.ts";
+
+const RELEASE = `sha256:${"a".repeat(64)}`;
+const RELEASE_NEXT = `sha256:${"b".repeat(64)}`;
+const INITIAL = 1_000_000;
+const STUDIO: Json = { hostedAdmission: STUDIO_ADMISSION, stateFormat: STUDIO_STATE_FORMAT };
+const TRANSPORT: OperationTransport = { endpointId: "fal.queue", url: "https://example.invalid/", method: "POST", bodyDigest: "body" };
+const address = (productionId: string, accountId = "account"): StudioAddress => ({ accountId, productionId });
+
+interface Harness {
+ readonly db: MemoryStateDatabase;
+ readonly logs: string[];
+ readonly calls: string[];
+ readonly clock: () => number;
+ setNow(value: number): void;
+ runtime(overrides?: Partial<StudioWorkRuntime>): StudioWorkRuntime;
+}
+
+function harness(): Harness {
+ const db = new MemoryStateDatabase();
+ const logs: string[] = [];
+ const calls: string[] = [];
+ let now = INITIAL;
+ const clock = () => now;
+ return {
+  db, logs, calls, clock,
+  setNow(value) { now = value; },
+  runtime(overrides = {}) {
+   return {
+    db, clock, maxClockSkewMs: 0, workerId: "sweeper", leaseMs: 300_000, releaseKey: RELEASE,
+    async stepMedia(a, id) { calls.push(`media:${a.productionId}:${id}`); return "nothing"; },
+    async stepGeneration(a, id) { calls.push(`generation:${a.productionId}:${id}`); return "nothing"; },
+    async afterWork(a, actionId) { calls.push(`after:${a.productionId}:${actionId}`); },
+    async reconcileUnknown(a) { calls.push(`oxen:${a.productionId}`); return "held"; },
+    async settle(a) { calls.push(`settle:${a.productionId}`); return 0; },
+    async accountsPage() { return []; },
+    async productions() { return []; },
+    log(line) { logs.push(line); },
+    ...overrides,
+   };
+  },
+ };
+}
+
+async function production(h: Harness, a: StudioAddress): Promise<void> {
+ await new ProductionRepository(h.db, a.accountId, { clock: h.clock, maxClockSkewMs: 0 }).create(a.productionId, STUDIO);
+}
+
+function action(a: StudioAddress, id: string, kind: string, createdAtMs = INITIAL): Action {
+ return { id, productionId: a.productionId, kind, paid: false, payload: null, fingerprint: id, status: "pending", epoch: 0, owner: null, claimId: null, expiresAtMs: null, createdAtMs, updatedAtMs: createdAtMs, result: null };
+}
+
+async function enqueue(h: Harness, a: StudioAddress, actions: readonly Action[], sinceMs = INITIAL): Promise<void> {
+ await h.db.transaction(async (tx) => {
+  await markStudioOpenWork(tx, a, sinceMs);
+  for (const item of actions) tx.create(hostedActionPath(a.accountId, item.id), item);
+ });
+}
+
+async function finishAction(db: StateDatabase, a: StudioAddress, id: string): Promise<void> {
+ await db.transaction(async (tx) => {
+  const path = hostedActionPath(a.accountId, id);
+  const current = await tx.get<Action>(path);
+  if (!current) throw new Error("missing fixture action");
+  tx.set(path, { ...current, status: "succeeded", owner: null, claimId: null, expiresAtMs: null });
+ });
+}
+
+interface AdmissionFixture {
+ readonly budget: BudgetRepository;
+ readonly repository: OperationRepository;
+ readonly operation: ProviderOperation;
+ readonly lease: Lease;
+}
+
+async function admission(h: Harness, a: StudioAddress, id: string, kind: string, dispatch: "reserved" | "unconsumed" | "consumed" | "unknown" = "reserved", provider = "fal"): Promise<AdmissionFixture> {
+ const budget = new BudgetRepository(h.db, a.accountId);
+ if (!(await budget.getAccountBudget())) await budget.createAccountBudget(10_000);
+ if (!(await h.db.get<Production>(hostedProductionPath(a.accountId, a.productionId)))) await production(h, a);
+ if (!(await budget.getProductionBudget(a.productionId))) await budget.createProductionBudget(a.productionId, 10_000);
+ const lease: Lease = { actionId: id, productionId: a.productionId, owner: "old-worker", claimId: `claim-${id}`, epoch: 1, expiresAtMs: h.clock() + 100_000 };
+ const running: Action = { ...action(a, id, kind), status: "running", owner: lease.owner, claimId: lease.claimId, epoch: lease.epoch, expiresAtMs: lease.expiresAtMs };
+ await h.db.transaction(async (tx) => {
+  tx.create(hostedActionPath(a.accountId, id), running);
+  tx.create(hostedActionOperationIndexPath(a.accountId, id), emptyActionOperationIndex(a.productionId, id));
+ });
+ const authority: OperationAuthority = {
+  async quote() { return { provider, endpointId: provider === "oxen" ? "oxen.video" : "fal.queue", model: "model", credentialRevision: 1, requestDigest: "request", quoteDigest: "quote", maximumMicros: 100, transportDigest: operationTransportDigest(TRANSPORT) }; },
+  async dispatch() { },
+  async cost(_tx, _operation, evidenceDigest) { return { basis: "provider_billed", micros: 0, evidenceDigest }; },
+ };
+ const repository = new OperationRepository(h.db, a.accountId, { clock: h.clock, maxClockSkewMs: 0, authority });
+ const result = await repository.beginOperation({ productionId: a.productionId, expectedRevision: 0, lease, logicalStepId: `step-${id}`, inputBindingDigest: "binding" });
+ if (dispatch !== "reserved") {
+  const permit = await repository.authorizeDispatch({ operationId: result.operation.id, productionId: a.productionId, expectedRevision: 0, lease });
+  if (dispatch !== "unconsumed") {
+   await repository.consumeDispatch({ permit, productionId: a.productionId, expectedRevision: 0, lease, transport: TRANSPORT });
+   if (dispatch === "unknown") await repository.markUnknown(permit);
+  }
+ }
+ await h.db.transaction((tx) => markStudioOpenWork(tx, a, h.clock()));
+ return { budget, repository, operation: result.operation, lease };
+}
+
+async function setParentTerminal(h: Harness, a: StudioAddress, id: string): Promise<void> {
+ await h.db.transaction(async (tx) => {
+  const path = hostedActionPath(a.accountId, id);
+  const current = await tx.get<Action>(path);
+  if (!current) throw new Error("missing fixture action");
+  tx.set(path, { ...current, status: "failed", owner: null, claimId: null, expiresAtMs: null });
+ });
+}
+
+const operation = (h: Harness, a: StudioAddress, id: string) => h.db.get<ProviderOperation>(hostedOperationPath(a.accountId, id));
+const reservation = (h: Harness, a: StudioAddress, id: string) => h.db.get<Reservation>(reservationPath(a.accountId, id));
+
+describe("studio work sweep", () => {
+ test("oldest indexed production and action first, at most ten steps, and no unqueued work", async () => {
+  const h = harness(), first = address("first"), second = address("second"), untouched = address("not-indexed");
+  for (const a of [first, second, untouched]) await production(h, a);
+  await enqueue(h, second, [action(second, "second-one", "studio.generate")], INITIAL + 20);
+  await enqueue(h, first, Array.from({ length: 12 }, (_, n) => action(first, `first-${String(n).padStart(2, "0")}`, "studio.media", INITIAL + n)), INITIAL + 10);
+  await h.db.transaction(async (tx) => { tx.create(hostedActionPath(untouched.accountId, "not-enqueued-in-index"), action(untouched, "not-enqueued-in-index", "studio.media")); });
+  const rt = h.runtime({
+   async stepMedia(a, id) { h.calls.push(`step:${a.productionId}:${id}`); await finishAction(h.db, a, id); return "finished"; },
+   async stepGeneration(a, id) { h.calls.push(`step:${a.productionId}:${id}`); await finishAction(h.db, a, id); return "held"; },
+  });
+  const result = await sweepStudioWork(rt, { budgetMs: 45_000 });
+  expect(result.productions).toBe(2);
+  expect(result.steps).toBe(11);
+  expect(h.calls.filter((s) => s.startsWith("step:first:")).map((s) => s.slice(-2))).toEqual(["00", "01", "02", "03", "04", "05", "06", "07", "08", "09"]);
+  expect(h.calls.filter((s) => s.startsWith("step:"))[10]).toBe("step:second:second-one");
+  expect(h.calls.filter((s) => s.startsWith("after:"))).toHaveLength(11);
+  expect(h.calls.filter((s) => s.startsWith("after:"))).toEqual([
+   ...Array.from({ length: 10 }, (_, n) => `after:first:first-${String(n).padStart(2, "0")}`),
+   "after:second:second-one",
+  ]);
+  expect(h.calls.some((s) => s.includes("not-indexed"))).toBe(false);
+  expect((await h.db.listActions(hostedAccountKey(first.accountId), first.productionId)).map((a) => a.id)).toEqual(["first-10", "first-11"]);
+  expect(result.refresh).toEqual({ state: "unavailable", refreshed: 0, failed: 0 });
+  expect(h.logs).toContain("studio review orphan collection unavailable");
+ });
+
+ test("the budget stops new work and reserves time for release refresh", async () => {
+  const h = harness(), a = address("budget"), b = address("later");
+  await production(h, a); await production(h, b);
+  await enqueue(h, a, [action(a, "one", "studio.media")]);
+  await enqueue(h, b, [action(b, "two", "studio.media")], INITIAL + 1);
+  const rt = h.runtime({ async stepMedia(_a, _id, untilMs) { expect(untilMs).toBe(INITIAL + 35_000); h.setNow(INITIAL + 35_000); return "sent"; }, async accountsPage(after) { return after === null ? [a.accountId] : []; }, async productions() { return [a.productionId]; }, async refreshChecks(_db, item) { h.calls.push(`refresh:${item.productionId}`); } });
+  const result = await sweepStudioWork(rt, { budgetMs: 45_000 });
+  expect(result.productions).toBe(1);
+  expect(result.steps).toBe(1);
+  expect(result.settled).toBe(0);
+  expect(result.refresh).toEqual({ state: "complete", refreshed: 1, failed: 0 });
+  expect(h.calls).toContain("refresh:budget");
+  expect(h.calls.some((call) => call.includes("later"))).toBe(false);
+ });
+
+ test("a deadline reached while listing actions prevents arming and starting a step", async () => {
+  const h = harness(), a = address("expired-list");
+  await production(h, a);
+  await enqueue(h, a, [action(a, "job", "studio.media")]);
+  const db: StateDatabase = {
+   get: (path) => h.db.get(path),
+   transaction: (body) => h.db.transaction(body),
+   async listActions(key, id) { const found = await h.db.listActions(key, id); h.setNow(INITIAL + 10_000); return found; },
+  };
+  let steps = 0;
+  const result = await nudgeStudioWork(h.runtime({ db, async stepMedia() { steps++; return "sent"; } }), a, { budgetMs: 10_000 });
+  expect(result.steps).toBe(0);
+  expect(steps).toBe(0);
+  expect(await h.db.get(`${hostedProductionPath(a.accountId, a.productionId)}/studioWork/afterWork`)).toBeNull();
+ });
+
+ test("a deadline reached inside reconcile discovery prevents the claim and its port call", async () => {
+  const h = harness(), a = address("expired-reconcile");
+  const f = await admission(h, a, "request", "other", "unknown", "oxen");
+  const operationPath = hostedOperationPath(a.accountId, f.operation.id);
+  let reached = false, calls = 0;
+  const db: StateDatabase = {
+   get: (path) => h.db.get(path), listActions: (key, id) => h.db.listActions(key, id),
+   transaction: (body) => h.db.transaction((tx) => body({
+    async get<T>(path: string): Promise<T | null> {
+     const value = await tx.get<T>(path);
+     if (!reached && path === operationPath) { reached = true; h.setNow(INITIAL + 10_000); }
+     return value;
+    },
+    create: tx.create.bind(tx), set: tx.set.bind(tx), delete: tx.delete.bind(tx),
+   })),
+  };
+  const rt = h.runtime({ db, async reconcileUnknown() { calls++; return "held"; } });
+  await nudgeStudioWork(rt, a, { budgetMs: 10_000 });
+  expect(reached).toBe(true);
+  expect(calls).toBe(0);
+  expect(await h.db.get(`${operationPath}/studioReconcile/current`)).toBeNull();
+  expect((await reservation(h, a, f.operation.id))?.status).toBe("reserved");
+ });
+
+ test("a production failure is isolated and the other production still settles", async () => {
+  const h = harness(), a = address("bad"), b = address("good");
+  await production(h, a); await production(h, b);
+  await enqueue(h, a, [action(a, "bad-action", "studio.media")], INITIAL);
+  await enqueue(h, b, [action(b, "good-action", "studio.media")], INITIAL + 1);
+  const rt = h.runtime({ async stepMedia(item, id) { if (item.productionId === "bad") throw new Error("private detail"); await finishAction(h.db, item, id); return "finished"; }, async settle(item) { h.calls.push(`settle:${item.productionId}`); return 1; } });
+  const result = await sweepStudioWork(rt, { budgetMs: 45_000 });
+  expect(result.productions).toBe(2);
+  expect(result.settled).toBe(2);
+  expect(h.calls).toContain("settle:good");
+  expect(h.logs).toContain("studio work failed: bad");
+  expect(h.logs.join(" ")).not.toContain("private detail");
+  expect((await readStudioOpenWork(h.db)).map((item) => item.productionId)).toContain("bad");
+ });
+
+ test("overlapping sweeps cannot submit the same already-enqueued action twice", async () => {
+  const h = harness(), a = address("race");
+  await production(h, a);
+  await enqueue(h, a, [action(a, "existing", "studio.media")]);
+  const entered = Promise.withResolvers<void>(), unblock = Promise.withResolvers<void>();
+  let sends = 0;
+  const rt = h.runtime({
+   async stepMedia(item, id) {
+    const repository = new ProductionRepository(h.db, item.accountId, { clock: h.clock, maxClockSkewMs: 0 });
+    const film = await repository.getProduction(item.productionId);
+    if (!film) throw new Error("missing production");
+    const lease = await repository.claim(item.productionId, id, film.revision, "step-worker", randomUUID(), 300_000);
+    if (!lease) return "nothing";
+    sends++;
+    entered.resolve();
+    await unblock.promise;
+    return "sent";
+   }
+  });
+  const first = sweepStudioWork(rt, { budgetMs: 45_000 });
+  await entered.promise;
+  await sweepStudioWork(rt, { budgetMs: 45_000 });
+  unblock.resolve();
+  await first;
+  expect(sends).toBe(1);
+  expect((await h.db.listActions(hostedAccountKey(a.accountId), a.productionId)).map((item) => item.id)).toEqual(["existing"]);
+ });
+
+ test("an indexed production with no action performs cleanup but invents no work", async () => {
+  const h = harness(), a = address("empty");
+  await production(h, a);
+  await h.db.transaction((tx) => markStudioOpenWork(tx, a, INITIAL));
+  const rt = h.runtime({
+   async reclaimStaging(untilMs) {
+    h.calls.push(`staging:${untilMs}`);
+    return { state: "available", deleted: 2, promoted: 0, finished: 0, kept: 0, skipped: 0, complete: true };
+   }
+  });
+  const result = await nudgeStudioWork(rt, a, { budgetMs: 10_000 });
+  expect(result.steps).toBe(0);
+  expect(result.orphansRemoved).toBe(0);
+  expect(h.calls.some((call) => call.startsWith("staging:") || call.startsWith("media:") || call.startsWith("generation:"))).toBe(false);
+  expect(await h.db.listActions(hostedAccountKey(a.accountId), a.productionId)).toEqual([]);
+  expect((await sweepStudioWork(rt, { budgetMs: 45_000 })).orphansRemoved).toBe(2);
+  expect(h.calls.filter((call) => call === `staging:${INITIAL + 45_000}`)).toHaveLength(1);
+ });
+
+ test("work, global reclamation and release refresh each execute in an artifact scope", async () => {
+  const h = harness(), a = address("scoped"), seen: string[] = [];
+  await production(h, a);
+  await enqueue(h, a, [action(a, "job", "studio.media")]);
+  const rt = h.runtime({
+   async stepMedia() { holdArtifactScope(Promise.resolve()); seen.push("work"); return "nothing"; },
+   async reclaimStaging() {
+    holdArtifactScope(Promise.resolve()); seen.push("reclaim");
+    return { state: "available", deleted: 0, promoted: 0, finished: 0, kept: 0, skipped: 0, complete: true };
+   },
+   async accountsPage(after) { holdArtifactScope(Promise.resolve()); return after === null ? [a.accountId] : []; },
+   async productions() { return [a.productionId]; },
+   async refreshChecks() { holdArtifactScope(Promise.resolve()); seen.push("refresh"); },
+  });
+  await sweepStudioWork(rt, { budgetMs: 45_000 });
+  expect(seen).toEqual(["work", "reclaim", "refresh"]);
+  seen.length = 0;
+  await nudgeStudioWork(rt, a, { budgetMs: 10_000 });
+  expect(seen).toEqual(["work"]);
+ });
+
+ test("an unavailable staging reclaimer is reported without claiming a deletion", async () => {
+  const h = harness();
+  const rt = h.runtime({
+   async reclaimStaging() {
+    return { state: "unavailable", deleted: 0, promoted: 0, finished: 0, kept: 0, skipped: 0, complete: false };
+   }
+  });
+  const result = await sweepStudioWork(rt, { budgetMs: 45_000 });
+  expect(result.orphansRemoved).toBe(0);
+  expect(h.logs).toContain("studio review orphan collection unavailable");
+ });
+
+ test("a nudge processes only its named production, never the release pass", async () => {
+  const h = harness(), a = address("one"), b = address("two");
+  await production(h, a); await production(h, b);
+  await enqueue(h, a, [action(a, "one-action", "studio.generate")]);
+  await enqueue(h, b, [action(b, "two-action", "studio.media")]);
+  let refreshes = 0;
+  const rt = h.runtime({ async refreshChecks() { refreshes++; } });
+  const result = await nudgeStudioWork(rt, a, { budgetMs: 10_000 });
+  expect(result.productions).toBe(1);
+  expect(h.calls).toContain("generation:one:one-action");
+  expect(h.calls.some((call) => call.includes("two"))).toBe(false);
+  expect(refreshes).toBe(0);
+  expect(result.refresh).toEqual({ state: "partial", refreshed: 0, failed: 0 });
+ });
+});
+
+describe("durable completion obligations", () => {
+ const pathOf = (a: StudioAddress) => `${hostedProductionPath(a.accountId, a.productionId)}/studioWork/afterWork`;
+ type Stored = { obligations: Record<string, { tokenId: string; dueAtMs: number; failures: number }> };
+
+ test("a failed callback stays indexed, backs off and is delivered after restart", async () => {
+  const h = harness(), a = address("callback-failure");
+  await production(h, a);
+  await enqueue(h, a, [action(a, "job", "studio.media")]);
+  let attempts = 0, fails = true;
+  const rt = h.runtime({
+   async stepMedia(item, id) { await finishAction(h.db, item, id); return "finished"; },
+   async afterWork(_item, id) { expect(id).toBe("job"); attempts++; if (fails) throw new Error("callback failed"); },
+  });
+  await nudgeStudioWork(rt, a, { budgetMs: 10_000 });
+  const saved = await h.db.get<Stored>(pathOf(a));
+  expect(saved?.obligations["job"]?.failures).toBe(1);
+  expect(saved?.obligations["job"]?.dueAtMs).toBe(INITIAL + 60_000);
+  expect((await readStudioOpenWork(h.db)).map((item) => item.productionId)).toContain(a.productionId);
+  h.setNow(INITIAL + 59_999);
+  await nudgeStudioWork({ ...rt }, a, { budgetMs: 10_000 });
+  expect(attempts).toBe(1);
+  fails = false;
+  h.setNow(INITIAL + 60_000);
+  await nudgeStudioWork({ ...rt }, a, { budgetMs: 10_000 });
+  expect(attempts).toBe(2);
+  expect(await h.db.get(pathOf(a))).toBeNull();
+  expect(await readStudioOpenWork(h.db)).toEqual([]);
+ });
+
+ test("terminal productions remain indexed until a failed completion callback is delivered", async () => {
+  const h = harness(), a = address("terminal-callback");
+  await production(h, a);
+  await enqueue(h, a, [action(a, "job", "studio.media")]);
+  let failing = true, calls = 0;
+  const rt = h.runtime({
+   async stepMedia(item, id) {
+    await finishAction(h.db, item, id);
+    await h.db.transaction(async (tx) => {
+     const path = hostedProductionPath(item.accountId, item.productionId), film = await tx.get<Production>(path);
+     if (!film) throw new Error("missing production");
+     tx.set(path, { ...film, status: "completed" });
+    });
+    return "finished";
+   },
+   async afterWork() { calls++; if (failing) throw new Error("callback failed"); },
+  });
+  await nudgeStudioWork(rt, a, { budgetMs: 10_000 });
+  expect(await clearStudioOpenWork(h.db, a)).toBe(false);
+  h.setNow(INITIAL + 59_999);
+  await nudgeStudioWork(rt, a, { budgetMs: 10_000 });
+  expect((await readStudioOpenWork(h.db)).map((item) => item.productionId)).toContain(a.productionId);
+  expect(calls).toBe(1);
+  failing = false;
+  h.setNow(INITIAL + 60_000);
+  await nudgeStudioWork(rt, a, { budgetMs: 10_000 });
+  expect(calls).toBe(2);
+  expect(await readStudioOpenWork(h.db)).toEqual([]);
+ });
+
+ test("a crash after the action commits is recovered from the pre-step obligation", async () => {
+  const h = harness(), a = address("callback-crash");
+  await production(h, a);
+  await enqueue(h, a, [action(a, "job", "studio.generate")]);
+  const delivered: string[] = [];
+  const rt = h.runtime({
+   async stepGeneration(item, id) { await finishAction(h.db, item, id); throw new Error("process stopped"); },
+   async afterWork(_item, id) { delivered.push(id); },
+  });
+  await nudgeStudioWork(rt, a, { budgetMs: 10_000 });
+  expect(delivered).toEqual([]);
+  expect((await h.db.get<Stored>(pathOf(a)))?.obligations["job"]?.dueAtMs).toBe(INITIAL + 300_000);
+  h.setNow(INITIAL + 300_000);
+  await nudgeStudioWork({ ...rt }, a, { budgetMs: 10_000 });
+  expect(delivered).toEqual(["job"]);
+  expect(await h.db.get(pathOf(a))).toBeNull();
+ });
+
+ test("a losing overlap reuses the obligation and cannot erase the winner's crash recovery", async () => {
+  const h = harness(), a = address("obligation-race");
+  await production(h, a);
+  await enqueue(h, a, [action(a, "job", "studio.media")]);
+  const entered = Promise.withResolvers<void>(), unblock = Promise.withResolvers<void>();
+  let steps = 0;
+  const delivered: string[] = [];
+  const rt = h.runtime({
+   async stepMedia(item, id) {
+    if (++steps !== 1) return "nothing";
+    entered.resolve(); await unblock.promise;
+    await finishAction(h.db, item, id);
+    throw new Error("crash after finish");
+   },
+   async afterWork(_item, id) { delivered.push(id); },
+  });
+  const first = nudgeStudioWork(rt, a, { budgetMs: 10_000 });
+  await entered.promise;
+  const before = await h.db.get<Stored>(pathOf(a));
+  await nudgeStudioWork({ ...rt }, a, { budgetMs: 10_000 });
+  const after = await h.db.get<Stored>(pathOf(a));
+  expect(after?.obligations["job"]).toEqual(before?.obligations["job"]);
+  unblock.resolve(); await first;
+  expect(delivered).toEqual([]);
+  h.setNow(INITIAL + 300_000);
+  await nudgeStudioWork({ ...rt }, a, { budgetMs: 10_000 });
+  expect(delivered).toEqual(["job"]);
+  expect(await h.db.get(pathOf(a))).toBeNull();
+ });
+
+ test("an old callback cannot acknowledge a replacement token", async () => {
+  const h = harness(), a = address("stale-token");
+  await production(h, a);
+  await enqueue(h, a, [action(a, "job", "studio.media")]);
+  const entered = Promise.withResolvers<void>(), unblock = Promise.withResolvers<void>();
+  const rt = h.runtime({
+   async stepMedia(item, id) { await finishAction(h.db, item, id); return "finished"; },
+   async afterWork() { entered.resolve(); await unblock.promise; },
+  });
+  const running = nudgeStudioWork(rt, a, { budgetMs: 10_000 });
+  await entered.promise;
+  const replacement = randomUUID();
+  await h.db.transaction(async (tx) => {
+   const saved = await tx.get<Stored>(pathOf(a));
+   if (!saved) throw new Error("missing obligation");
+   tx.set(pathOf(a), { ...saved, obligations: { ...saved.obligations, job: { ...saved.obligations["job"]!, tokenId: replacement } } });
+  });
+  unblock.resolve(); await running;
+  expect((await h.db.get<Stored>(pathOf(a)))?.obligations["job"]?.tokenId).toBe(replacement);
+  expect((await readStudioOpenWork(h.db)).map((item) => item.productionId)).toContain(a.productionId);
+ });
+
+ test("a 33rd obligation is refused before any step starts", async () => {
+  const h = harness(), a = address("obligation-cap");
+  await production(h, a);
+  const obligations = Object.fromEntries(Array.from({ length: 32 }, (_, n) => [
+   `old-${n}`, { tokenId: randomUUID(), dueAtMs: INITIAL + 300_000, failures: 0 },
+  ]));
+  await h.db.transaction(async (tx) => {
+   await markStudioOpenWork(tx, a, INITIAL);
+   tx.create(pathOf(a), { format: "studio-after-work-v3", obligations });
+   tx.create(hostedActionPath(a.accountId, "new"), action(a, "new", "studio.media"));
+  });
+  let steps = 0;
+  await nudgeStudioWork(h.runtime({ async stepMedia() { steps++; return "sent"; } }), a, { budgetMs: 10_000 });
+  expect(steps).toBe(0);
+  const saved = await h.db.get<Stored>(pathOf(a));
+  expect(Object.keys(saved?.obligations ?? {})).toHaveLength(32);
+  expect(saved?.obligations["new"]).toBeUndefined();
+ });
+
+ test("a terminal clear racing an arm cannot erase its open-work entry", async () => {
+  const h = harness(), a = address("terminal-clear-race");
+  await production(h, a);
+  await h.db.transaction((tx) => markStudioOpenWork(tx, a, INITIAL));
+  const read = Promise.withResolvers<void>(), resumeClear = Promise.withResolvers<void>();
+  const reader: StateDatabase = {
+   get: (path) => h.db.get(path), transaction: (body) => h.db.transaction(body), async listActions(key, id) {
+    const snapshot = await h.db.listActions(key, id); read.resolve(); await resumeClear.promise; return snapshot;
+   }
+  };
+  const clearing = clearStudioOpenWork(reader, a);
+  await read.promise;
+  await h.db.transaction(async (tx) => { tx.create(hostedActionPath(a.accountId, "job"), action(a, "job", "studio.media")); });
+  const stepped = Promise.withResolvers<void>(), resumeStep = Promise.withResolvers<void>();
+  const rt = h.runtime({
+   async stepMedia(item, id) {
+    await finishAction(h.db, item, id);
+    await h.db.transaction(async (tx) => {
+     const path = hostedProductionPath(item.accountId, item.productionId), film = await tx.get<Production>(path);
+     if (!film) throw new Error("missing production");
+     tx.set(path, { ...film, status: "completed" });
+    });
+    stepped.resolve(); await resumeStep.promise;
+    return "finished";
+   }
+  });
+  const nudge = nudgeStudioWork(rt, a, { budgetMs: 10_000 });
+  await stepped.promise;
+  resumeClear.resolve();
+  expect(await clearing).toBe(false);
+  expect((await readStudioOpenWork(h.db))[0]?.revision).toBe(2);
+  expect((await h.db.get<Stored>(pathOf(a)))?.obligations["job"]).toBeDefined();
+  resumeStep.resolve(); await nudge;
+ });
+});
+
+describe("renderer waiting", () => {
+ const waiting = (actionId: string): StudioRendererWaitEntry => ({
+  logicalStepId: "shot/s1/take/1", unitId: "shot/s1", shotId: "s1", artifact: "take", attempt: 1,
+  inputDigest: `sha256:${"a".repeat(64)}`, actionId, heldAtMs: INITIAL, nextAtMs: 0,
+ });
+ async function seedWait(h: Harness, a: StudioAddress, entry: StudioRendererWaitEntry): Promise<void> {
+  await h.db.transaction(async (tx) => {
+   await markStudioOpenWork(tx, a, INITIAL);
+   tx.create(studioRendererWaitPath(a), { format: "studio-renderer-wait-v1", steps: { [entry.logicalStepId]: entry } });
+  });
+ }
+
+ test("an unavailable renderer leaves its wait indexed, then a stale wake consumes it", async () => {
+  const h = harness(), a = address("renderer-wait"), entry = waiting("old");
+  await production(h, a); await seedWait(h, a, entry);
+  await nudgeStudioWork(h.runtime(), a, { budgetMs: 10_000 });
+  expect(await readStudioRendererWait(h.db, a)).toEqual([entry]);
+  expect((await readStudioOpenWork(h.db)).map((item) => item.productionId)).toContain(a.productionId);
+  let wakes = 0;
+  await nudgeStudioWork(h.runtime({ async resumeRendererWait() { wakes++; return "stale"; } }), a, { budgetMs: 10_000 });
+  expect(wakes).toBe(1);
+  expect(await readStudioRendererWait(h.db, a)).toEqual([]);
+  expect(await readStudioOpenWork(h.db)).toEqual([]);
+ });
+
+ test("deferred wakes back off and terminal productions do not retain renderer waits in the work index", async () => {
+  const h = harness(), a = address("renderer-deferred"), entry = waiting("old");
+  await production(h, a); await seedWait(h, a, entry);
+  let wakes = 0;
+  const rt = h.runtime({ async resumeRendererWait() { wakes++; return "deferred"; } });
+  await nudgeStudioWork(rt, a, { budgetMs: 10_000 });
+  expect((await readStudioRendererWait(h.db, a))[0]?.nextAtMs).toBe(INITIAL + 3_600_000);
+  await nudgeStudioWork(rt, a, { budgetMs: 10_000 });
+  expect(wakes).toBe(1);
+  await h.db.transaction(async (tx) => {
+   const path = hostedProductionPath(a.accountId, a.productionId), film = await tx.get<Production>(path);
+   if (!film) throw new Error("missing production");
+   tx.set(path, { ...film, status: "completed" });
+  });
+  expect(await clearStudioOpenWork(h.db, a)).toBe(true);
+  expect(await readStudioRendererWait(h.db, a)).toHaveLength(1);
+ });
+});
+
+describe("release refresh", () => {
+ test("missing either port performs no reads or writes; binding both and a new release visit each production", async () => {
+  const h = harness(), seen: string[] = [];
+  let reads = 0, transactions = 0, pages = 0;
+  const counting: StateDatabase = {
+   get: (path) => { reads++; return h.db.get(path); },
+   listActions: (key, productionId) => h.db.listActions(key, productionId),
+   transaction: async (body) => { transactions++; return h.db.transaction(body); },
+  };
+  const base = h.runtime({
+   db: counting,
+   async accountsPage(after, limit) { pages++; return ["a", "b"].filter((id) => after === null || id > after).slice(0, limit); },
+   async productions(account) { return account === "a" ? ["p1", "p2"] : ["p3"]; },
+  });
+  expect(await refreshStudioReleases(base, { untilMs: INITIAL + 20_000 })).toEqual({ state: "unavailable", refreshed: 0, failed: 0 });
+  const bound = { ...base, async refreshChecks(db: StateDatabase, a: StudioAddress) { expect(db).toBe(counting); seen.push(`${a.accountId}/${a.productionId}`); } };
+  const { accountsPage: removedPage, ...unpaged } = bound;
+  expect(removedPage).toBeDefined();
+  expect(await refreshStudioReleases(unpaged, { untilMs: INITIAL + 20_000 })).toEqual({ state: "unavailable", refreshed: 0, failed: 0 });
+  expect(reads).toBe(0);
+  expect(transactions).toBe(0);
+  expect(pages).toBe(0);
+  expect(await refreshStudioReleases(bound, { untilMs: INITIAL + 20_000 })).toEqual({ state: "complete", refreshed: 3, failed: 0 });
+  expect(seen).toEqual(["a/p1", "a/p2", "b/p3"]);
+  expect(await refreshStudioReleases({ ...bound }, { untilMs: INITIAL + 20_000 })).toEqual({ state: "complete", refreshed: 0, failed: 0 });
+  expect(await refreshStudioReleases({ ...bound, releaseKey: RELEASE_NEXT }, { untilMs: INITIAL + 20_000 })).toEqual({ state: "complete", refreshed: 3, failed: 0 });
+  expect(seen).toEqual(["a/p1", "a/p2", "b/p3", "a/p1", "a/p2", "b/p3"]);
+ });
+
+ test("an unavailable page or insufficient page budget never reports a completed pass", async () => {
+  const h = harness();
+  let enumerated = 0, refreshed = 0;
+  const rt = h.runtime({
+   async accountsPage() { enumerated++; throw new Error("index unavailable"); },
+   async refreshChecks() { refreshed++; },
+  });
+  expect(await refreshStudioReleases(rt, { untilMs: INITIAL + 9_999 })).toEqual({ state: "partial", refreshed: 0, failed: 0 });
+  expect(enumerated).toBe(0);
+  expect(await refreshStudioReleases(rt, { untilMs: INITIAL + 20_000 })).toEqual({ state: "partial", refreshed: 0, failed: 1 });
+  expect(refreshed).toBe(0);
+  expect(await h.db.get(`studioReleaseRefresh/${RELEASE.slice(7)}`)).toBeNull();
+ });
+
+ test("an unsorted or oversized account page cannot advance a successful cursor", async () => {
+  const h = harness();
+  let refreshed = 0;
+  const rt = h.runtime({ async accountsPage() { return ["z", "a"]; }, async refreshChecks() { refreshed++; } });
+  expect(await refreshStudioReleases(rt, { untilMs: INITIAL + 20_000 })).toEqual({ state: "partial", refreshed: 0, failed: 1 });
+  const oversized = { ...rt, async accountsPage() { return Array.from({ length: 201 }, (_, n) => `acct-${String(n).padStart(3, "0")}`); } };
+  expect(await refreshStudioReleases(oversized, { untilMs: INITIAL + 20_000 })).toEqual({ state: "partial", refreshed: 0, failed: 1 });
+  expect(refreshed).toBe(0);
+  expect(await h.db.get(`studioReleaseRefresh/${RELEASE.slice(7)}`)).toBeNull();
+ });
+
+ test("450 accounts resume inside a page and inside a 250-production account", async () => {
+  const h = harness(), seen: string[] = [], pageCalls: Array<{ after: string | null; limit: number }> = [];
+  const ids = Array.from({ length: 450 }, (_, n) => `acct-${String(n).padStart(3, "0")}`);
+  const big = "acct-050";
+  let stoppedFirst = false, stoppedBig = false, bigVisits = 0;
+  const rt = h.runtime({
+   async accountsPage(after, limit) {
+    pageCalls.push({ after, limit });
+    return ids.filter((id) => after === null || id > after).slice(0, limit);
+   },
+   async productions(account) {
+    return account === big ? Array.from({ length: 250 }, (_, n) => `film-${String(n).padStart(3, "0")}`) : ["film"];
+   },
+   async refreshChecks(_db, a) {
+    seen.push(`${a.accountId}/${a.productionId}`);
+    if (!stoppedFirst && seen.length === 37) { stoppedFirst = true; h.setNow(INITIAL + 20_000); }
+    if (a.accountId === big && ++bigVisits === 130 && !stoppedBig) { stoppedBig = true; h.setNow(INITIAL + 40_000); }
+   },
+  });
+  expect((await refreshStudioReleases(rt, { untilMs: INITIAL + 20_000 })).state).toBe("partial");
+  const firstCursor = await h.db.get<{ accountAfter: string | null; current: { accountId: string; productionAfter: string | null } | null }>(`studioReleaseRefresh/${RELEASE.slice(7)}`);
+  expect(firstCursor?.accountAfter).toBe("acct-036");
+  expect(firstCursor?.current).toBeNull();
+  const beforeResume = pageCalls.length;
+  expect((await refreshStudioReleases({ ...rt }, { untilMs: INITIAL + 40_000 })).state).toBe("partial");
+  expect(pageCalls[beforeResume]).toEqual({ after: "acct-036", limit: 200 });
+  const midCursor = await h.db.get<{ accountAfter: string | null; current: { accountId: string; productionAfter: string | null } }>(`studioReleaseRefresh/${RELEASE.slice(7)}`);
+  expect(midCursor?.accountAfter).toBe("acct-049");
+  expect(midCursor?.current).toEqual({ accountId: big, productionAfter: "film-129" });
+  const beforeSecondResume = pageCalls.length;
+  expect((await refreshStudioReleases({ ...rt }, { untilMs: INITIAL + 60_000 })).state).toBe("complete");
+  expect(pageCalls[beforeSecondResume]).toEqual({ after: "acct-049", limit: 200 });
+  expect(pageCalls.every((call) => call.limit === 200)).toBe(true);
+  expect(seen).toHaveLength(699);
+  expect(new Set(seen).size).toBe(699);
+  expect(bigVisits).toBe(250);
+ });
+
+ test("failures stay owed after retries while later productions and accounts progress", async () => {
+  const h = harness(), seen: string[] = [];
+  let broken = true, nextAtMs = INITIAL;
+  const rt = h.runtime({
+   async accountsPage(after, limit) { return ["a", "b"].filter((id) => after === null || id > after).slice(0, limit); },
+   async productions(a) { return a === "a" ? ["1-first", "2-blocked", "3-last"] : ["other"]; },
+   async refreshChecks(_db, a) { seen.push(a.productionId); if (a.productionId === "2-blocked" && broken) throw new Error("unavailable"); },
+  });
+  const markerPath = `${hostedProductionPath("a", "2-blocked")}/releaseRefresh/${RELEASE.slice(7)}`;
+  for (let attempt = 1; attempt <= 4; attempt++) {
+   h.setNow(nextAtMs);
+   const result = await refreshStudioReleases(rt, { untilMs: h.clock() + 20_000 });
+   expect(result.state).toBe("partial");
+   expect(result.failed).toBe(1);
+   const marker = await h.db.get<{ state: string; attempts: number; nextAtMs: number }>(markerPath);
+   expect(marker?.state).toBe("failed");
+   expect(marker?.attempts).toBe(attempt);
+   nextAtMs = marker!.nextAtMs;
+   expect((await h.db.get<{ complete: boolean }>(`studioReleaseRefresh/${RELEASE.slice(7)}`))?.complete).toBe(false);
+  }
+  expect(seen.filter((id) => id === "2-blocked")).toHaveLength(4);
+  expect(seen.filter((id) => id === "3-last")).toHaveLength(1);
+  expect(seen.filter((id) => id === "other")).toHaveLength(1);
+  broken = false;
+  h.setNow(nextAtMs);
+  expect(await refreshStudioReleases(rt, { untilMs: h.clock() + 20_000 })).toEqual({ state: "complete", refreshed: 1, failed: 0 });
+ });
+
+ test("an unreadable marker remains untouched while other accounts refresh and completion stays false", async () => {
+  const h = harness(), seen: string[] = [];
+  const path = `${hostedProductionPath("a", "broken")}/releaseRefresh/${RELEASE.slice(7)}`;
+  const future = { format: "future-release-marker", state: "unknown" };
+  await h.db.transaction(async (tx) => { tx.create(path, future); });
+  const rt = h.runtime({
+   async accountsPage(after, limit) { return ["a", "b"].filter((id) => after === null || id > after).slice(0, limit); },
+   async productions(account) { return account === "a" ? ["broken"] : ["healthy"]; },
+   async refreshChecks(_db, a) { seen.push(a.productionId); },
+  });
+  const result = await refreshStudioReleases(rt, { untilMs: INITIAL + 20_000 });
+  expect(result.state).toBe("partial");
+  expect(result.failed).toBe(1);
+  expect(seen).toEqual(["healthy"]);
+  expect(await h.db.get(path)).toEqual(future);
+  expect((await h.db.get<{ complete: boolean }>(`studioReleaseRefresh/${RELEASE.slice(7)}`))?.complete).toBe(false);
+ });
+
+ test("concurrent refreshes cannot move the cursor backward or replace a completed marker with failure", async () => {
+  const h = harness(), entered = Promise.withResolvers<void>(), unblock = Promise.withResolvers<void>();
+  let calls = 0;
+  const rt = h.runtime({
+   async accountsPage(after) { return after === null ? ["a"] : []; },
+   async productions() { return ["one"]; },
+   async refreshChecks() { calls++; if (calls === 1) { entered.resolve(); await unblock.promise; throw new Error("late failure"); } },
+  });
+  const first = refreshStudioReleases(rt, { untilMs: INITIAL + 20_000 });
+  await entered.promise;
+  expect(await refreshStudioReleases(rt, { untilMs: INITIAL + 20_000 })).toEqual({ state: "complete", refreshed: 1, failed: 0 });
+  unblock.resolve();
+  expect(await first).toEqual({ state: "complete", refreshed: 0, failed: 1 });
+  expect(calls).toBe(2);
+  const marker = await h.db.get<{ state: string }>(`${hostedProductionPath("a", "one")}/releaseRefresh/${RELEASE.slice(7)}`);
+  const cursor = await h.db.get<{ complete: boolean }>(`studioReleaseRefresh/${RELEASE.slice(7)}`);
+  expect(marker?.state).toBe("done");
+  expect(cursor?.complete).toBe(true);
+ });
+
+ test("v1 progress migrates by revisiting markers, preserving done and waiting for a live legacy claim", async () => {
+  const h = harness(), seen: string[] = [], prefix = `${hostedProductionPath("a", "done")}/releaseRefresh/${RELEASE.slice(7)}`;
+  await h.db.transaction(async (tx) => {
+   tx.create(`studioReleaseRefresh/${RELEASE.slice(7)}`, { format: "studio-release-refresh-v1", release: RELEASE, accounts: { [hostedAccountKey("a")]: { done: 1, last: "done" } } });
+   tx.create(prefix, { format: "studio-release-refresh-marker-v1", state: "done", atMs: INITIAL });
+   tx.create(`${hostedProductionPath("a", "failed")}/releaseRefresh/${RELEASE.slice(7)}`, { format: "studio-release-refresh-marker-v1", state: "failed", atMs: INITIAL, attempts: 1 });
+   tx.create(`${hostedProductionPath("a", "running")}/releaseRefresh/${RELEASE.slice(7)}`, { format: "studio-release-refresh-marker-v1", state: "running", claimId: "old", untilMs: INITIAL + 30_000, attempts: 1 });
+  });
+  const rt = h.runtime({
+   async accountsPage(after) { return after === null ? ["a"] : []; },
+   async productions() { return ["done", "failed", "running"]; },
+   async refreshChecks(_db, a) { seen.push(a.productionId); },
+  });
+  expect(await refreshStudioReleases(rt, { untilMs: INITIAL + 20_000 })).toEqual({ state: "partial", refreshed: 1, failed: 0 });
+  expect(seen).toEqual(["failed"]);
+  expect((await h.db.get<{ format: string }>(prefix))?.format).toBe("studio-release-refresh-marker-v1");
+  expect((await h.db.get<{ format: string }>(`studioReleaseRefresh/${RELEASE.slice(7)}`))?.format).toBe("studio-release-refresh-v2");
+  h.setNow(INITIAL + 30_001);
+  expect(await refreshStudioReleases({ ...rt }, { untilMs: h.clock() + 20_000 })).toEqual({ state: "complete", refreshed: 1, failed: 0 });
+  expect(seen).toEqual(["failed", "running"]);
+ });
+
+ test("an account inserted behind the active position is visited in the next cycle", async () => {
+  const h = harness(), seen: string[] = [];
+  let ids = ["b", "c"], stopped = false;
+  const rt = h.runtime({
+   async accountsPage(after, limit) { return ids.filter((id) => after === null || id > after).slice(0, limit); },
+   async productions() { return ["film"]; },
+   async refreshChecks(_db, a) {
+    seen.push(a.accountId);
+    if (!stopped) { stopped = true; h.setNow(INITIAL + 20_000); }
+   },
+  });
+  expect((await refreshStudioReleases(rt, { untilMs: INITIAL + 20_000 })).state).toBe("partial");
+  ids = ["a", "b", "c"];
+  expect((await refreshStudioReleases({ ...rt }, { untilMs: INITIAL + 40_000 })).state).toBe("complete");
+  expect(seen).toEqual(["b", "c", "a"]);
+ });
+});
+
+describe("reservation recovery and clear", () => {
+ for (const dispatch of ["reserved", "unconsumed"] as const) {
+  test(`terminal parent releases ${dispatch} while retaining its ceiling and ledger membership`, async () => {
+   const h = harness(), a = address(`terminal-${dispatch}`);
+   const f = await admission(h, a, "request", "studio.interpret", dispatch);
+   await setParentTerminal(h, a, "request");
+   expect((await f.budget.getProductionBudget(a.productionId))?.reservedMicros).toBe(100);
+   const result = await nudgeStudioWork(h.runtime(), a, { budgetMs: 10_000 });
+   expect(result.released).toBe(1);
+   expect(await operation(h, a, f.operation.id)).toMatchObject({ state: "not_submitted", maximumMicros: 100 });
+   expect(await reservation(h, a, f.operation.id)).toMatchObject({ status: "settled", maximumMicros: 100, actualMicros: 0 });
+   expect((await readOperationLedger(h.db, a.accountId, a.productionId)).map((item) => item.operationId)).toEqual([f.operation.id]);
+   expect((await f.budget.getProductionBudget(a.productionId))?.reservedMicros).toBe(0);
+  });
+ }
+
+ test("a cancelled production releases an unconsumed dispatch and clears despite its orphaned action", async () => {
+  const h = harness(), a = address("cancelled");
+  const f = await admission(h, a, "request", "other", "unconsumed");
+  const productions = new ProductionRepository(h.db, a.accountId, { clock: h.clock, maxClockSkewMs: 0 });
+  await productions.cancel(a.productionId, 0);
+  expect((await nudgeStudioWork(h.runtime(), a, { budgetMs: 10_000 })).released).toBe(1);
+  expect((await operation(h, a, f.operation.id))?.state).toBe("not_submitted");
+  expect((await reservation(h, a, f.operation.id))?.actualMicros).toBe(0);
+  expect(await readStudioOpenWork(h.db)).toEqual([]);
+  expect((await h.db.get<Action>(hostedActionPath(a.accountId, "request")))?.status).toBe("running");
+ });
+
+ test("a consumed terminal dispatch becomes unknown and the reservation stays held", async () => {
+  const h = harness(), a = address("consumed");
+  const f = await admission(h, a, "request", "studio.interpret", "consumed");
+  await setParentTerminal(h, a, "request");
+  const rt = h.runtime();
+  const result = await nudgeStudioWork(rt, a, { budgetMs: 10_000 });
+  expect(result.released).toBe(0);
+  expect(await operation(h, a, f.operation.id)).toMatchObject({ state: "unknown", dispatchConsumed: true, maximumMicros: 100 });
+  expect(await reservation(h, a, f.operation.id)).toMatchObject({ status: "reserved", maximumMicros: 100 });
+  expect(h.calls.some((call) => call.startsWith("media:") || call.startsWith("generation:"))).toBe(false);
+  expect((await readStudioOpenWork(h.db)).map((item) => item.productionId)).toContain("consumed");
+ });
+
+ test("a legacy dispatch with no consumed flag is treated as unknown, never as unsent", async () => {
+  const h = harness(), a = address("legacy-dispatch");
+  const f = await admission(h, a, "request", "studio.interpret", "unconsumed");
+  await h.db.transaction(async (tx) => {
+   const path = hostedOperationPath(a.accountId, f.operation.id);
+   const current = await tx.get<ProviderOperation>(path);
+   if (!current) throw new Error("missing operation");
+   delete current.dispatchConsumed;
+   tx.set(path, current);
+  });
+  await setParentTerminal(h, a, "request");
+  expect((await nudgeStudioWork(h.runtime(), a, { budgetMs: 10_000 })).released).toBe(0);
+  expect((await operation(h, a, f.operation.id))?.state).toBe("unknown");
+  expect(await reservation(h, a, f.operation.id)).toMatchObject({ status: "reserved", maximumMicros: 100 });
+ });
+
+ for (const dispatch of ["reserved", "unconsumed", "consumed"] as const) {
+  test(`an expired interpretation lease reconciles ${dispatch} and fails the action`, async () => {
+   const h = harness(), a = address(`expired-${dispatch}`);
+   const f = await admission(h, a, "request", "studio.interpret", dispatch);
+   h.setNow(f.lease.expiresAtMs + 1);
+   const result = await nudgeStudioWork(h.runtime(), a, { budgetMs: 10_000 });
+   expect(result.released).toBe(dispatch === "consumed" ? 0 : 1);
+   const current = await operation(h, a, f.operation.id);
+   expect(current?.state).toBe(dispatch === "consumed" ? "unknown" : "not_submitted");
+   expect(current?.maximumMicros).toBe(100);
+   expect((await reservation(h, a, f.operation.id))?.status).toBe(dispatch === "consumed" ? "reserved" : "settled");
+   const recovered = await h.db.get<Action>(hostedActionPath(a.accountId, "request"));
+   expect(recovered?.status).toBe("failed");
+   expect(recovered?.result).toEqual({ outcome: "error", message: dispatch === "consumed" ? "A request may have been sent. Check its cost before trying again." : "The request stopped before it was sent." });
+   expect(h.calls.filter((call) => call === `after:${a.productionId}:request`)).toHaveLength(1);
+  });
+ }
+
+ test("a live interpretation lease and reservation are never disturbed", async () => {
+  const h = harness(), a = address("live");
+  const f = await admission(h, a, "request", "studio.interpret", "unconsumed");
+  expect((await nudgeStudioWork(h.runtime(), a, { budgetMs: 10_000 })).released).toBe(0);
+  expect(await operation(h, a, f.operation.id)).toMatchObject({ state: "dispatching", dispatchConsumed: false });
+  expect(await reservation(h, a, f.operation.id)).toMatchObject({ status: "reserved", maximumMicros: 100 });
+  expect((await h.db.get<Action>(hostedActionPath(a.accountId, "request")))?.claimId).toBe(f.lease.claimId);
+ });
+
+ test("unknown Oxen attempts use durable backoff and never release an empty listing", async () => {
+  const h = harness(), a = address("oxen");
+  const f = await admission(h, a, "request", "other", "unknown", "oxen");
+  const rt = h.runtime();
+  await nudgeStudioWork(rt, a, { budgetMs: 10_000 });
+  await nudgeStudioWork(rt, a, { budgetMs: 10_000 });
+  expect(h.calls.filter((call) => call === "oxen:oxen")).toHaveLength(1);
+  h.setNow(INITIAL + 60_000);
+  await nudgeStudioWork(rt, a, { budgetMs: 10_000 });
+  expect(h.calls.filter((call) => call === "oxen:oxen")).toHaveLength(2);
+  expect(await operation(h, a, f.operation.id)).toMatchObject({ state: "unknown" });
+  expect(await reservation(h, a, f.operation.id)).toMatchObject({ status: "reserved" });
+ });
+
+ test("the generation and reconciliation ports receive the deadline and a pending permit does not start backoff", async () => {
+  const h = harness(), a = address("deadline");
+  const f = await admission(h, a, "request", "other", "unknown", "oxen");
+  await enqueue(h, a, [action(a, "generation", "studio.generate")]);
+  const stepDeadlines: number[] = [], reconcileDeadlines: Array<{ admissionUntilMs: number; claimUntilMs: number }> = [];
+  const rt = h.runtime({
+   async stepGeneration(_address, _id, untilMs) { stepDeadlines.push(untilMs); return "nothing"; },
+   async reconcileUnknown(_address, _operation, _guard, _saved, _save, deadlines) {
+    reconcileDeadlines.push(deadlines);
+    return "pending";
+   },
+  });
+  await nudgeStudioWork(rt, a, { budgetMs: 10_000 });
+  await nudgeStudioWork(rt, a, { budgetMs: 10_000 });
+  expect(stepDeadlines).toEqual([INITIAL + 10_000, INITIAL + 10_000]);
+  expect(reconcileDeadlines).toEqual([
+   { admissionUntilMs: INITIAL + 10_000, claimUntilMs: INITIAL + 300_000 },
+   { admissionUntilMs: INITIAL + 10_000, claimUntilMs: INITIAL + 300_000 },
+  ]);
+  expect((await operation(h, a, f.operation.id))?.state).toBe("unknown");
+  expect((await reservation(h, a, f.operation.id))?.status).toBe("reserved");
+ });
+
+ test("an expired Oxen listing cannot adopt after a newer reconciliation claim", async () => {
+  const h = harness(), a = address("oxen-claim-race");
+  const f = await admission(h, a, "request", "other", "unknown", "oxen");
+  const entered = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+  let listings = 0, adoptions = 0;
+  const rt = h.runtime({
+   async reconcileUnknown(_address, current, guard) {
+    const attempt = ++listings;
+    await h.db.transaction(guard);
+    if (attempt === 1) { entered.resolve(); await resume.promise; }
+    if (current.dispatchNonce === null) throw new Error("missing nonce");
+    await f.repository.recordAcknowledgement(
+     { operationId: current.id, nonce: current.dispatchNonce }, `job-${attempt}`, `evidence-${attempt}`,
+     { guard: async (tx) => guard(tx) },
+    );
+    adoptions++;
+    return "adopted";
+   },
+  });
+  const first = nudgeStudioWork(rt, a, { budgetMs: 1_000_000 });
+  await entered.promise;
+  await nudgeStudioWork(rt, a, { budgetMs: 1_000_000 });
+  expect(listings).toBe(1);
+  h.setNow(INITIAL + 300_001);
+  await nudgeStudioWork(rt, a, { budgetMs: 1_000_000 });
+  resume.resolve();
+  await first;
+  expect(listings).toBe(2);
+  expect(adoptions).toBe(1);
+  expect(await operation(h, a, f.operation.id)).toMatchObject({ state: "acknowledged", providerJobId: "job-2" });
+  expect(await reservation(h, a, f.operation.id)).toMatchObject({ status: "reserved" });
+ });
+
+ test("a stale Oxen claimant cannot save over the new claimant's checkpoint", async () => {
+  const h = harness(), a = address("oxen-checkpoint-race");
+  const f = await admission(h, a, "request", "other", "unknown", "oxen");
+  await setParentTerminal(h, a, "request");
+  const entered = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+  let calls = 0, staleRefusals = 0;
+  const rt = h.runtime({
+   async reconcileUnknown(_address, _operation, guard, saved, save) {
+    const attempt = ++calls;
+    await h.db.transaction(guard);
+    if (attempt === 1) { entered.resolve(); await resume.promise; }
+    try { await save({ ...saved, job: { providerJobId: `job-${attempt}`, acknowledgementDigest: `ack-${attempt}` } }); }
+    catch { staleRefusals++; }
+    return "held";
+   },
+  });
+  const first = nudgeStudioWork(rt, a, { budgetMs: 1_000_000 });
+  await entered.promise;
+  h.setNow(INITIAL + 300_001);
+  await nudgeStudioWork({ ...rt }, a, { budgetMs: 1_000_000 });
+  resume.resolve(); await first;
+  const checkpoint = await h.db.get<{ job: { providerJobId: string } }>(`${hostedOperationPath(a.accountId, f.operation.id)}/studioReconcile/current`);
+  expect(calls).toBe(2);
+  expect(staleRefusals).toBe(1);
+  expect(checkpoint?.job.providerJobId).toBe("job-2");
+  expect((await operation(h, a, f.operation.id))?.state).toBe("unknown");
+ });
+
+ test("terminal Oxen discovery and failure checkpoints survive restart without changing submission state", async () => {
+  const h = harness(), a = address("oxen-terminal-checkpoint");
+  const f = await admission(h, a, "request", "other", "unknown", "oxen");
+  await setParentTerminal(h, a, "request");
+  const savedJobs: Array<string | null> = [];
+  const rt = h.runtime({
+   async reconcileUnknown(_address, _current, guard, saved, save) {
+    await h.db.transaction(guard);
+    savedJobs.push(saved.job?.providerJobId ?? null);
+    if (saved.job === null) {
+     await save({ ...saved, job: { providerJobId: "job-1", acknowledgementDigest: "ack-1" } });
+     return "pending";
+    }
+    const next = { ...saved, failure: { providerJobId: "job-1", responseDigest: "failure-digest", responseBytes: 42, status: "failed" as const, httpStatus: 200, recordedAtMs: INITIAL + 60_000 }, held: "provider_failed" };
+    await save(next);
+    await expect(save({ ...next, job: { providerJobId: "job-1", acknowledgementDigest: "different" } })).rejects.toThrow("reconciliation job changed");
+    await expect(save({ ...next, failure: { ...next.failure, responseDigest: "different" } })).rejects.toThrow("reconciliation failure changed");
+    await expect(save({ ...next, ready: { resultDigest: "result", responseDigest: "response", httpStatus: 200 } })).rejects.toThrow("invalid reconciliation checkpoint");
+    return "held";
+   },
+  });
+  await nudgeStudioWork(rt, a, { budgetMs: 10_000 });
+  expect((await operation(h, a, f.operation.id))?.state).toBe("unknown");
+  expect(savedJobs).toEqual([null]);
+  h.setNow(INITIAL + 60_000);
+  await nudgeStudioWork({ ...rt }, a, { budgetMs: 10_000 });
+  expect(savedJobs).toEqual([null, "job-1"]);
+  const checkpoint = await h.db.get<{ job: { providerJobId: string }; failure: { providerJobId: string; responseDigest: string; responseBytes: number; status: string; httpStatus: number; recordedAtMs: number }; held: string }>(`${hostedOperationPath(a.accountId, f.operation.id)}/studioReconcile/current`);
+  expect(checkpoint?.job.providerJobId).toBe("job-1");
+  expect(checkpoint?.failure).toEqual({ providerJobId: "job-1", responseDigest: "failure-digest", responseBytes: 42, status: "failed", httpStatus: 200, recordedAtMs: INITIAL + 60_000 });
+  expect(checkpoint?.held).toBe("provider_failed");
+  expect((await operation(h, a, f.operation.id))?.state).toBe("unknown");
+  expect((await reservation(h, a, f.operation.id))?.status).toBe("reserved");
+  h.setNow(INITIAL + 180_000);
+  await nudgeStudioWork({ ...rt }, a, { budgetMs: 10_000 });
+  expect(savedJobs).toEqual([null, "job-1"]);
+  expect((await operation(h, a, f.operation.id))?.state).toBe("unknown");
+  await f.repository.writeOffOperation({ operationId: f.operation.id, evidenceDigest: "owner-proof", states: ["unknown"] });
+  expect(await reservation(h, a, f.operation.id)).toMatchObject({ status: "settled", actualMicros: 100 });
+ });
+
+ test("a cancelled Oxen failure stays unknown with its reservation and is not polled again", async () => {
+  const h = harness(), a = address("oxen-cancelled-failure");
+  const f = await admission(h, a, "request", "other", "unknown", "oxen");
+  await setParentTerminal(h, a, "request");
+  let reads = 0;
+  const rt = h.runtime({
+   async reconcileUnknown(_address, _operation, _guard, saved, save) {
+    reads++;
+    await save({
+     ...saved, job: { providerJobId: "job", acknowledgementDigest: "ack" },
+     failure: { providerJobId: "job", responseDigest: "digest", responseBytes: 1, httpStatus: 200, status: "cancelled", recordedAtMs: INITIAL },
+     held: "provider_failed"
+    });
+    return "held";
+   }
+  });
+  await nudgeStudioWork(rt, a, { budgetMs: 10_000 });
+  h.setNow(INITIAL + 60_000);
+  await nudgeStudioWork({ ...rt }, a, { budgetMs: 10_000 });
+  expect(reads).toBe(1);
+  expect((await operation(h, a, f.operation.id))?.state).toBe("unknown");
+  expect((await reservation(h, a, f.operation.id))?.status).toBe("reserved");
+ });
+
+ test("a checkpointed terminal result reaches result_ready under the same reservation and removes only its reconcile record", async () => {
+  const h = harness(), a = address("oxen-terminal-ready");
+  const f = await admission(h, a, "request", "other", "unknown", "oxen");
+  await setParentTerminal(h, a, "request");
+  const rt = h.runtime({
+   async reconcileUnknown(_address, current, guard, saved, save) {
+    if (!current.dispatchNonce) throw new Error("missing nonce");
+    const job = { providerJobId: "job-1", acknowledgementDigest: "ack-1" };
+    const ready = { resultDigest: "result-digest", responseDigest: "response-digest", httpStatus: 200 };
+    await save({ ...saved, job, ready });
+    const permit = { operationId: current.id, nonce: current.dispatchNonce };
+    await f.repository.recordAcknowledgement(permit, job.providerJobId, job.acknowledgementDigest, { guard: async (tx) => guard(tx) });
+    await f.repository.recordResultPendingCost(permit, ready.resultDigest, { guard: async (tx) => guard(tx) });
+    return "ready";
+   },
+  });
+  await nudgeStudioWork(rt, a, { budgetMs: 10_000 });
+  expect(await operation(h, a, f.operation.id)).toMatchObject({ state: "result_ready", providerJobId: "job-1", resultDigest: "result-digest" });
+  expect((await reservation(h, a, f.operation.id))?.status).toBe("reserved");
+  expect(await h.db.get(`${hostedOperationPath(a.accountId, f.operation.id)}/studioReconcile/current`)).toBeNull();
+  expect((await h.db.get<Action>(hostedActionPath(a.accountId, "request")))?.status).toBe("failed");
+ });
+
+ test("an acknowledged Oxen job is selected only after its parent becomes terminal", async () => {
+  const h = harness(), a = address("oxen-acknowledged");
+  const f = await admission(h, a, "request", "other", "unknown", "oxen");
+  const current = await operation(h, a, f.operation.id);
+  if (!current?.dispatchNonce) throw new Error("missing nonce");
+  await f.repository.recordAcknowledgement({ operationId: current.id, nonce: current.dispatchNonce }, "job-1", "ack-1");
+  let reads = 0;
+  const rt = h.runtime({ async reconcileUnknown(_address, _operation, guard) { await h.db.transaction(guard); reads++; return "held"; } });
+  await nudgeStudioWork(rt, a, { budgetMs: 10_000 });
+  expect(reads).toBe(0);
+  await setParentTerminal(h, a, "request");
+  await nudgeStudioWork(rt, a, { budgetMs: 10_000 });
+  expect(reads).toBe(1);
+  expect((await operation(h, a, f.operation.id))?.state).toBe("acknowledged");
+  expect((await reservation(h, a, f.operation.id))?.status).toBe("reserved");
+ });
+
+ test("a terminal production's exact status is fenced before an Oxen read", async () => {
+  const h = harness(), a = address("oxen-terminal-moved");
+  const f = await admission(h, a, "request", "other", "unknown", "oxen");
+  await h.db.transaction(async (tx) => {
+   const path = hostedProductionPath(a.accountId, a.productionId), film = await tx.get<Production>(path);
+   if (!film) throw new Error("missing production");
+   tx.set(path, { ...film, status: "cancelled" });
+  });
+  const entered = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+  let reads = 0;
+  const rt = h.runtime({
+   async reconcileUnknown(_address, _operation, guard) {
+    entered.resolve(); await resume.promise;
+    await h.db.transaction(guard);
+    reads++;
+    return "held";
+   }
+  });
+  const running = nudgeStudioWork(rt, a, { budgetMs: 10_000 });
+  await entered.promise;
+  await h.db.transaction(async (tx) => {
+   const path = hostedProductionPath(a.accountId, a.productionId), film = await tx.get<Production>(path);
+   if (!film) throw new Error("missing production");
+   tx.set(path, { ...film, status: "completed" });
+  });
+  resume.resolve(); await running;
+  expect(reads).toBe(0);
+  expect((await operation(h, a, f.operation.id))?.state).toBe("unknown");
+  expect((await reservation(h, a, f.operation.id))?.status).toBe("reserved");
+ });
+
+ test("a changed terminal parent identity cannot authorize an Oxen read", async () => {
+  const h = harness(), a = address("oxen-parent-moved");
+  const f = await admission(h, a, "request", "other", "unknown", "oxen");
+  await setParentTerminal(h, a, "request");
+  const entered = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+  let reads = 0;
+  const rt = h.runtime({
+   async reconcileUnknown(_address, _operation, guard) {
+    entered.resolve(); await resume.promise;
+    await h.db.transaction(guard);
+    reads++;
+    return "held";
+   }
+  });
+  const running = nudgeStudioWork(rt, a, { budgetMs: 10_000 });
+  await entered.promise;
+  await h.db.transaction(async (tx) => {
+   const path = hostedActionPath(a.accountId, "request"), parent = await tx.get<Action>(path);
+   if (!parent) throw new Error("missing parent");
+   tx.set(path, { ...parent, id: "different" });
+  });
+  resume.resolve(); await running;
+  expect(reads).toBe(0);
+  expect((await operation(h, a, f.operation.id))?.state).toBe("unknown");
+  expect((await reservation(h, a, f.operation.id))?.status).toBe("reserved");
+ });
+
+ test("an older v2 reconcile record without failure evidence remains readable and is upgraded", async () => {
+  const h = harness(), a = address("oxen-v2-legacy");
+  const f = await admission(h, a, "request", "other", "unknown", "oxen");
+  const path = `${hostedOperationPath(a.accountId, f.operation.id)}/studioReconcile/current`;
+  await h.db.transaction(async (tx) => { tx.create(path, { format: "studio-oxen-reconcile-v2", attempts: 1, nextAtMs: 0, claimId: null, untilMs: 0, job: null, ready: null, held: null }); });
+  let failure: unknown = "not-read";
+  const rt = h.runtime({ async reconcileUnknown(_address, _operation, _guard, saved) { failure = saved.failure; return "pending"; } });
+  await nudgeStudioWork(rt, a, { budgetMs: 10_000 });
+  expect(failure).toBeNull();
+  expect((await h.db.get<{ failure: unknown }>(path))?.failure).toBeNull();
+ });
+
+ test("a v1 Oxen backoff record upgrades without resetting its attempts or its due time", async () => {
+  const h = harness(), a = address("oxen-v1-legacy");
+  const f = await admission(h, a, "request", "other", "unknown", "oxen");
+  const path = `${hostedOperationPath(a.accountId, f.operation.id)}/studioReconcile/current`;
+  await h.db.transaction(async (tx) => { tx.create(path, { format: "studio-oxen-reconcile-v1", attempts: 3, nextAtMs: INITIAL + 60_000, claimId: null, untilMs: 0 }); });
+  let calls = 0;
+  const rt = h.runtime({ async reconcileUnknown() { calls++; return "pending"; } });
+  await nudgeStudioWork(rt, a, { budgetMs: 10_000 });
+  expect(calls).toBe(0);
+  h.setNow(INITIAL + 60_000);
+  await nudgeStudioWork(rt, a, { budgetMs: 10_000 });
+  expect(calls).toBe(1);
+  expect(await h.db.get(path)).toMatchObject({ format: "studio-oxen-reconcile-v2", attempts: 3, nextAtMs: INITIAL + 60_000, failure: null });
+ });
+
+ test("a legacy partial failure remains intact and cannot trigger another Oxen read", async () => {
+  const h = harness(), a = address("oxen-partial-failure");
+  const f = await admission(h, a, "request", "other", "unknown", "oxen");
+  await setParentTerminal(h, a, "request");
+  const path = `${hostedOperationPath(a.accountId, f.operation.id)}/studioReconcile/current`;
+  const legacy = {
+   format: "studio-oxen-reconcile-v2", attempts: 1, nextAtMs: 0, claimId: null, untilMs: 0,
+   job: { providerJobId: "job-1", acknowledgementDigest: "ack-1" }, ready: null,
+   failure: { responseDigest: "legacy-digest", status: "failed", httpStatus: 200 }, held: "provider_failed",
+  };
+  await h.db.transaction(async (tx) => { tx.create(path, legacy); });
+  let reads = 0;
+  const rt = h.runtime({ async reconcileUnknown() { reads++; return "held"; } });
+  await nudgeStudioWork(rt, a, { budgetMs: 10_000 });
+  expect(reads).toBe(0);
+  expect(await h.db.get(path)).toEqual(legacy);
+  expect((await operation(h, a, f.operation.id))?.state).toBe("unknown");
+  expect((await reservation(h, a, f.operation.id))?.status).toBe("reserved");
+ });
+
+ test("completed parents still reach the settlement port via the lasting ledger", async () => {
+  const h = harness(), a = address("ledger");
+  const f = await admission(h, a, "request", "other", "consumed");
+  const inFlight = await operation(h, a, f.operation.id);
+  if (!inFlight?.dispatchNonce) throw new Error("missing dispatch nonce");
+  await f.repository.recordResultPendingCost({ operationId: inFlight.id, nonce: inFlight.dispatchNonce }, "result-digest");
+  await setParentTerminal(h, a, "request");
+  let observed: readonly string[] = [], observedState: string | undefined;
+  const rt = h.runtime({
+   async settle(item) {
+    observed = (await readOperationLedger(h.db, item.accountId, item.productionId)).map((entry) => entry.operationId);
+    observedState = (await operation(h, item, f.operation.id))?.state;
+    return 1;
+   }
+  });
+  const result = await nudgeStudioWork(rt, a, { budgetMs: 10_000 });
+  expect(observed).toEqual([f.operation.id]);
+  expect(observedState).toBe("result_ready");
+  expect(result.settled).toBe(1);
+ });
+
+ test("legacy journal data is preserved without blocking a terminal production's clear", async () => {
+  const h = harness(), a = address("staged");
+  await production(h, a);
+  const entry = { unitId: "review-media/takes", operation: `rm_${"a".repeat(40)}`, digest: `sha256:${"b".repeat(64)}`, bytes: 1, mediaType: "image/png", stagedAtMs: INITIAL };
+  const journalPath = `${hostedProductionPath(a.accountId, a.productionId)}/stagedMedia/index`;
+  const journal = { format: "studio-staged-media-v1", entries: { [`${entry.operation}:${entry.digest.slice(7)}`]: entry } };
+  await h.db.transaction(async (tx) => {
+   await markStudioOpenWork(tx, a, INITIAL);
+   tx.create(journalPath, journal);
+   tx.create(hostedActionPath(a.accountId, "still-pending"), action(a, "still-pending", "studio.media"));
+  });
+  await h.db.transaction(async (tx) => {
+   const path = hostedProductionPath(a.accountId, a.productionId);
+   const current = await tx.get<Production>(path);
+   if (!current) throw new Error("missing production");
+   tx.set(path, { ...current, status: "completed" });
+  });
+  expect(await clearStudioOpenWork(h.db, a)).toBe(true);
+  expect(await readStudioOpenWork(h.db)).toEqual([]);
+  expect(await h.db.get(journalPath)).toEqual(journal);
+  expect((await h.db.get<Action>(hostedActionPath(a.accountId, "still-pending")))?.status).toBe("pending");
+ });
+
+ test("clear cannot erase an enqueue which races its outside-transaction reads", async () => {
+  const h = harness(), a = address("clear-race");
+  await production(h, a);
+  await h.db.transaction((tx) => markStudioOpenWork(tx, a, INITIAL));
+  const read = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+  const reader: StateDatabase = { get: (path) => h.db.get(path), transaction: (body) => h.db.transaction(body), async listActions(key, id) { const snapshot = await h.db.listActions(key, id); read.resolve(); await resume.promise; return snapshot; } };
+  const clearing = clearStudioOpenWork(reader, a);
+  await read.promise;
+  await enqueue(h, a, [action(a, "new-action", "studio.media")], INITIAL + 1);
+  resume.resolve();
+  expect(await clearing).toBe(false);
+  expect((await readStudioOpenWork(h.db))[0]?.revision).toBe(2);
+ });
+});

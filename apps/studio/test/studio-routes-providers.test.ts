@@ -1,13 +1,19 @@
 import { expect, test } from "bun:test";
+import { createHash } from "node:crypto";
+import type { ArtifactDigest } from "../../../packages/core/src/domain.ts";
+import type { ArtifactStore, StoredArtifact } from "../../../packages/core/src/ports.ts";
 import { accountBudgetPath, BudgetRepository, productionBudgetPath, reservationPath, type Budget, type Reservation } from "../../../packages/pipeline/src/hosted/budget-state.ts";
 import { hostedCredentialDocumentId } from "../../../packages/pipeline/src/hosted/credential-identity.ts";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
-import { emptyActionOperationIndex, hostedActionOperationIndexPath, OperationRepository } from "../../../packages/pipeline/src/hosted/operation-state.ts";
+import { emptyActionOperationIndex, hostedActionOperationIndexPath, hostedOperationPath, OperationRepository, type ProviderOperation } from "../../../packages/pipeline/src/hosted/operation-state.ts";
 import { hostedActionPath, hostedProductionPath, type Action, type Lease } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { loadProviderCatalog } from "../../../packages/pipeline/src/hosted/provider-catalog.ts";
+import { captureProviderPollEvidence } from "../../../packages/pipeline/src/hosted/provider-poll-evidence.ts";
+import type { StudioMediaStore } from "../../../packages/pipeline/src/hosted/studio/media-store.ts";
 import { STUDIO_ADMISSION, STUDIO_STATE_FORMAT } from "../../../packages/pipeline/src/hosted/studio/kind.ts";
 import { studioInviteeIndexPath } from "../../../packages/pipeline/src/hosted/studio/invitations.ts";
 import { ownerActConsumedPath } from "../../../packages/pipeline/src/hosted/studio/owner-acts.ts";
+import { readStudioPollResponse, recordStudioProviderFailure } from "../../../packages/pipeline/src/hosted/studio/settlement.ts";
 import { STUDIO_PRODUCTION_INDEX_FORMAT, STUDIO_TITLE_FORMAT, studioIndexPath, studioTitlePath } from "../../../packages/pipeline/src/hosted/studio/views.ts";
 import type { StudioActivityView } from "../../../packages/pipeline/src/hosted/studio/activity.ts";
 import { studioModelPageView, type StudioModelPageView, type StudioProviderPageView, type StudioProvidersView } from "../../../packages/pipeline/src/hosted/studio/provider-pages.ts";
@@ -96,6 +102,80 @@ async function addUnknownRuns(w: World, productionId: string, count: number): Pr
  }
  await w.db.transaction(async (tx) => { tx.set(hostedActionPath(ACCOUNT, actionId), { ...action, status: "failed" }); });
  return ids;
+}
+
+function fakeProviderMedia() {
+ const blobs = new Map<string, Uint8Array>();
+ let readable = true;
+ let rangeReads = 0;
+ const content: ArtifactStore = {
+  async put(source, mediaType): Promise<StoredArtifact> {
+   const bytes = typeof source === "string" ? new TextEncoder().encode(source) : source.slice();
+   const digest = `sha256:${createHash("sha256").update(bytes).digest("hex")}` as ArtifactDigest;
+   blobs.set(digest, bytes);
+   return { digest, bytes: bytes.byteLength, mediaType, path: `memory:${digest}` };
+  },
+  async get(digest) {
+   const bytes = blobs.get(digest);
+   return bytes ? { digest, bytes: bytes.byteLength, mediaType: "application/octet-stream", path: `memory:${digest}` } : null;
+  },
+  async verify(digest) {
+   const bytes = blobs.get(digest);
+   return bytes !== undefined && `sha256:${createHash("sha256").update(bytes).digest("hex")}` === digest;
+  },
+ };
+ const store: StudioMediaStore = {
+  async put() { throw new Error("unexpected media put"); },
+  artifactStore: () => content,
+  async stat(address, digest) {
+   if (address.accountId !== ACCOUNT || address.productionId !== FILM || !readable) return null;
+   const artifact = await content.get(digest as ArtifactDigest);
+   return artifact ? { digest, bytes: artifact.bytes, mediaType: artifact.mediaType, durationSeconds: null } : null;
+  },
+  async readRange(address, digest, range) {
+   if (address.accountId !== ACCOUNT || address.productionId !== FILM || !readable) return null;
+   rangeReads++;
+   const bytes = blobs.get(digest);
+   return bytes?.slice(range.start, range.end + 1) ?? null;
+  },
+ };
+ return { content, store, setReadable(value: boolean) { readable = value; }, rangeReads: () => rangeReads };
+}
+
+async function addAcknowledgedOxen(w: World, content: ArtifactStore, status: string) {
+ const actionId = `action-${FILM}`;
+ const lease: Lease = { actionId, productionId: FILM, owner: "worker", claimId: "claim", epoch: 1, expiresAtMs: NOW + 100_000 };
+ const action: Action = {
+  id: actionId, productionId: FILM, kind: "studio.generate", paid: false, payload: { operationClass: "shot-video" },
+  fingerprint: "fixture", status: "running", epoch: 1, owner: lease.owner, claimId: lease.claimId, expiresAtMs: lease.expiresAtMs,
+  createdAtMs: NOW, updatedAtMs: NOW, result: null,
+ };
+ await w.db.transaction(async (tx) => {
+  tx.create(hostedActionPath(ACCOUNT, actionId), action);
+  tx.create(hostedActionOperationIndexPath(ACCOUNT, actionId), emptyActionOperationIndex(FILM, actionId));
+ });
+ const operations = new OperationRepository(w.db, ACCOUNT, {
+  clock: () => NOW, maxClockSkewMs: 0, authority: {
+   quote: async () => ({ provider: "oxen", endpointId: "oxen.video", model: "kling-video-v4-0-image-to-video", credentialRevision: 1, requestDigest: "request", quoteDigest: "quote", transportDigest: "transport", maximumMicros: 60_000, stationId: "takes", operationClass: "shot-video" }),
+   dispatch: async () => { }, cost: async () => ({ basis: "proven_not_submitted", micros: 0, evidenceDigest: "none" }),
+  },
+ });
+ const binding = { productionId: FILM, expectedRevision: 0, lease };
+ const { operation } = await operations.beginOperation({ ...binding, logicalStepId: "take-oxen", inputBindingDigest: "binding-oxen" });
+ const permit = await operations.authorizeDispatch({ ...binding, operationId: operation.id });
+ await w.db.transaction(async (tx) => {
+  const path = hostedOperationPath(ACCOUNT, operation.id);
+  const current = await tx.get<ProviderOperation>(path);
+  if (!current) throw new Error("missing operation");
+  tx.set(path, { ...current, dispatchConsumed: true });
+ });
+ await operations.recordAcknowledgement(permit, "oxen-job-1", "acknowledgement");
+ const acknowledged = await operations.getOperation(operation.id);
+ if (!acknowledged) throw new Error("missing acknowledged operation");
+ const responseBytes = new TextEncoder().encode(JSON.stringify({ generation_id: "oxen-job-1", status }));
+ const pollEvidenceDigest = await captureProviderPollEvidence({ db: w.db, store: content, accountId: ACCOUNT, operation: acknowledged, providerJobId: "oxen-job-1", httpStatus: 200, responseBytes });
+ await w.db.transaction(async (tx) => { tx.set(hostedActionPath(ACCOUNT, actionId), { ...action, status: "failed" }); });
+ return { operation: acknowledged, pollEvidenceDigest };
 }
 
 function request(port: number, w: World, method: string, path: string, session?: SignedIn, body?: unknown, extra: Record<string, string> = {}): Promise<LoopbackResponse> {
@@ -313,5 +393,57 @@ test("unindexed earlier spend is not presented as an empty history or assigned a
   const spendView = parsed<StudioSpendPage>(spend);
   expect(spendView.byStage).toMatchObject([{ label: "Earlier work", spentMicros: 123_000 }]);
   expect(spendView.note).toBe("Earlier work is counted in the total and is not listed here yet.");
+ });
+});
+
+test("a captured Oxen failure without an attestation has no browser settlement offer", async () => {
+ const w = await world();
+ const media = fakeProviderMedia();
+ const { operation } = await addAcknowledgedOxen(w, media.content, "failed");
+ const deps: StudioServerDeps = { ...w.deps, media: { store: media.store, tool: null, jobs: { start: async () => false }, notify: async () => { } } };
+ const path = `/api/studio/productions/${FILM}/spend`;
+ await withServer(deps, [providerRoutes(deps)], async (port) => {
+  const spend = await request(port, w, "GET", path, w.session);
+  expect(spend.status).toBe(200);
+  expect(parsed<StudioSpendPage>(spend).toSettle).toEqual([]);
+  const prepare = await request(port, w, "POST", `${path}/settle/options`, w.session, { operationIds: [operation.id] });
+  expect(prepare.status).toBe(400);
+  expect(parsed(prepare)).toEqual({ error: "invalid_payload" });
+  expect(await w.budgets.getProductionBudget(FILM)).toMatchObject({ spentMicros: 0, reservedMicros: 60_000 });
+ });
+});
+
+test("the owner sees a verified Oxen failure and settles it only while the stored bytes still verify", async () => {
+ const w = await world();
+ const media = fakeProviderMedia();
+ const { operation } = await addAcknowledgedOxen(w, media.content, "failed");
+ const address = { accountId: ACCOUNT, productionId: FILM };
+ const verified = await readStudioPollResponse(w.db, media.store, address, operation);
+ if (!verified) throw new Error("missing poll response");
+ await recordStudioProviderFailure(w.db, address, operation, verified, async () => { });
+ const deps: StudioServerDeps = { ...w.deps, media: { store: media.store, tool: null, jobs: { start: async () => false }, notify: async () => { } } };
+ const path = `/api/studio/productions/${FILM}/spend`;
+ await withServer(deps, [providerRoutes(deps)], async (port) => {
+  const spend = await request(port, w, "GET", path, w.session);
+  expect(spend.status).toBe(200);
+  expect(parsed<StudioSpendPage>(spend).toSettle).toMatchObject([{ operationId: operation.id, why: "provider_failed", reservedMicros: 60_000 }]);
+  expect((await request(port, w, "POST", `${path}/settle/options`, w.session, { operationIds: [operation.id], providerFailure: { status: "failed" } })).status).toBe(400);
+  const started = await request(port, w, "POST", `${path}/settle/options`, w.session, { operationIds: [operation.id] });
+  expect(started.status).toBe(200);
+  const prepared = parsed<{ challengeId: string; webAuthnChallenge: string }>(started);
+  const proof = () => wire(w.auth.assert({ challenge: prepared.webAuthnChallenge, rpId: w.deps.config.relyingPartyId, origin: w.deps.config.publicOrigin }));
+  expect((await request(port, w, "POST", `${path}/settle`, w.session, { challengeId: prepared.challengeId, response: proof(), providerFailureDigests: {} })).status).toBe(400);
+  media.setReadable(false);
+  const moved = await request(port, w, "POST", `${path}/settle`, w.session, { challengeId: prepared.challengeId, response: proof() });
+  expect(moved.status).toBe(409);
+  expect(parsed(moved)).toEqual({ error: "moved" });
+  expect(await w.db.get(ownerActConsumedPath(ACCOUNT, prepared.challengeId))).toBeNull();
+  expect(await w.budgets.getProductionBudget(FILM)).toMatchObject({ spentMicros: 0, reservedMicros: 60_000 });
+  media.setReadable(true);
+  const settled = await request(port, w, "POST", `${path}/settle`, w.session, { challengeId: prepared.challengeId, response: proof() });
+  expect(settled.status).toBe(200);
+  expect(await w.budgets.getProductionBudget(FILM)).toMatchObject({ spentMicros: 60_000, reservedMicros: 0 });
+  expect(parsed<StudioSpendPage>(await request(port, w, "GET", path, w.session)).toSettle).toEqual([]);
+  expect(media.rangeReads()).toBeGreaterThanOrEqual(3);
  });
 });

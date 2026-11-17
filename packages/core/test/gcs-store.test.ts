@@ -1,11 +1,12 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Writable } from "node:stream";
 import type { Storage } from "@google-cloud/storage";
 import { CloudGcsStorageDriver, FileSystemGcsStorageDriver, MemoryGcsStorageDriver } from "../src/gcs-driver.ts";
-import { GcsArtifactStore } from "../src/gcs-store.ts";
+import { ArtifactCacheCapacityError, ArtifactCacheRootActive, ArtifactCacheRootClosing, ArtifactCacheRootExists, ArtifactCacheRootShared, ArtifactCacheRootUnknown, ArtifactScopeRequired, ArtifactStoreDisposed, GcsArtifactStore, artifactCacheRoots, destroyPrivateArtifactCacheRoot, holdArtifactScope, withArtifactScope } from "../src/gcs-store.ts";
 import { createArtifactStore, FileSystemArtifactStore } from "../src/store.ts";
 import type { ArtifactDigest } from "../src/domain.ts";
 
@@ -199,7 +200,7 @@ describe("GcsArtifactStore", () => {
     await expect(store.put("original", "text/plain")).rejects.toThrow("failed verification");
     const hex = new Bun.CryptoHasher("sha256").update("original").digest("hex");
     expect(await store.get(`sha256:${hex}` as ArtifactDigest)).toBeNull();
-    expect(await fs.promises.readdir(path.join(tempDir, ".tmp"))).toEqual([]);
+    expect(await fs.promises.readdir(path.join(store.localCacheDir, ".tmp"))).toEqual([]);
   });
 
   it("filesystem driver honors create-only preconditions for bytes and files", async () => {
@@ -268,6 +269,463 @@ describe("GcsArtifactStore", () => {
     expect(await store.verify(item.digest)).toBe(false);
   });
 
+  it("adopts and verifies a generation-pinned immutable object without local files", async () => {
+    const store = new GcsArtifactStore({ bucket: BUCKET, storageDriver: driver, localCacheDir: tempDir, prefix: "store-v2", immutableWrites: true });
+    const bytes = Buffer.from("review media");
+    const digest = `sha256:${createHash("sha256").update(bytes).digest("hex")}` as ArtifactDigest;
+    const hex = digest.slice(7);
+    const object = `store-v2/sha256/${hex.slice(0, 2)}/${hex}`;
+    await driver.upload(BUCKET, object, bytes, {
+      contentType: "image/png",
+      metadata: { digest, mediaType: "image/png", bytes: String(bytes.length) },
+      precondition: { ifGenerationMatch: 0 },
+    });
+    const metadata = await driver.stat(BUCKET, object);
+
+    expect(await store.adoptExisting(digest, "image/png")).toBe(true);
+    const marker = await driver.download(BUCKET, `${object}.meta.json`);
+    expect(marker?.metadata.contentType).toBe("application/json");
+    expect(JSON.parse(Buffer.from(marker!.bytes).toString("utf8"))).toEqual({
+      digest, bytes: bytes.length, mediaType: "image/png", createdAt: metadata!.updated,
+    });
+    expect(await store.verify(digest)).toBe(true);
+    expect(await fs.promises.readdir(tempDir)).toEqual([]);
+  });
+
+  it("does not adopt missing, inconsistent, or replaced objects", async () => {
+    const store = new GcsArtifactStore({ bucket: BUCKET, storageDriver: driver, localCacheDir: tempDir, prefix: "store-v2", immutableWrites: true });
+    const bytes = Buffer.from("expected");
+    const digest = `sha256:${createHash("sha256").update(bytes).digest("hex")}` as ArtifactDigest;
+    const hex = digest.slice(7);
+    const object = `store-v2/sha256/${hex.slice(0, 2)}/${hex}`;
+    expect(await store.adoptExisting(digest, "image/png")).toBe(false);
+    const candidates: Array<{ data: Buffer; contentType: string; metadata: Record<string, string> }> = [
+      { data: bytes, contentType: "image/jpeg", metadata: { digest, mediaType: "image/png", bytes: String(bytes.length) } },
+      { data: bytes, contentType: "image/png", metadata: { digest, mediaType: "image/png", bytes: String(bytes.length), extra: "not allowed" } },
+      { data: bytes, contentType: "image/png", metadata: { digest, mediaType: "image/png", bytes: "1" } },
+      { data: Buffer.from("not-the-expected-content"), contentType: "image/png", metadata: { digest, mediaType: "image/png", bytes: "24" } },
+    ];
+    for (const candidate of candidates) {
+      await driver.upload(BUCKET, object, candidate.data, { contentType: candidate.contentType, metadata: candidate.metadata });
+      const refused = await store.adoptExisting(digest, "image/png").then(value => !value, () => true);
+      expect(refused).toBe(true);
+      expect(await driver.download(BUCKET, `${object}.meta.json`)).toBeNull();
+    }
+    expect(await fs.promises.readdir(tempDir)).toEqual([]);
+  });
+
+  it("refuses an immutable marker that does not match its object's metadata", async () => {
+    const store = new GcsArtifactStore({ bucket: BUCKET, storageDriver: driver, localCacheDir: tempDir, prefix: "store-v2", immutableWrites: true });
+    const bytes = Buffer.from("content");
+    const digest = `sha256:${createHash("sha256").update(bytes).digest("hex")}` as ArtifactDigest;
+    const hex = digest.slice(7);
+    const object = `store-v2/sha256/${hex.slice(0, 2)}/${hex}`;
+    await driver.upload(BUCKET, object, bytes, { contentType: "image/png", metadata: { digest, mediaType: "image/png", bytes: String(bytes.length) } });
+    await driver.upload(BUCKET, `${object}.meta.json`, "{}", { contentType: "application/json" });
+    const refused = await store.adoptExisting(digest, "image/png").then(value => !value, () => true);
+    expect(refused).toBe(true);
+    expect(await store.verify(digest)).toBe(false);
+    expect(await fs.promises.readdir(tempDir)).toEqual([]);
+  });
+
+  it("does not adopt an object replaced while its generation is being verified", async () => {
+    const bytes = Buffer.from("content");
+    const digest = `sha256:${createHash("sha256").update(bytes).digest("hex")}` as ArtifactDigest;
+    const hex = digest.slice(7);
+    const object = `store-v2/sha256/${hex.slice(0, 2)}/${hex}`;
+    const replacement = new class extends MemoryGcsStorageDriver {
+      override async downloadRange(bucket: string, objectPath: string, range: { readonly start: number; readonly end: number }, generation: number, signal?: AbortSignal) {
+        await this.upload(bucket, objectPath, Buffer.from("changed"), { contentType: "image/png", metadata: { digest, mediaType: "image/png", bytes: String(bytes.length) } });
+        return super.downloadRange(bucket, objectPath, range, generation, signal);
+      }
+    }();
+    await replacement.upload(BUCKET, object, bytes, { contentType: "image/png", metadata: { digest, mediaType: "image/png", bytes: String(bytes.length) } });
+    const store = new GcsArtifactStore({ bucket: BUCKET, storageDriver: replacement, localCacheDir: tempDir, prefix: "store-v2", immutableWrites: true });
+    const refused = await store.adoptExisting(digest, "image/png").then(value => !value, () => true);
+    expect(refused).toBe(true);
+    expect(await replacement.download(BUCKET, `${object}.meta.json`)).toBeNull();
+    expect(await fs.promises.readdir(tempDir)).toEqual([]);
+  });
+
+  it("keeps a returned path pinned past its deadline until an explicit consumer hold settles", async () => {
+    const store = new GcsArtifactStore({ bucket: BUCKET, storageDriver: driver, localCacheDir: tempDir, prefix: "store-v2", immutableWrites: true, cache: { maxBytes: 8, requireScope: true } });
+    const consumer = Promise.withResolvers<void>();
+    const ready = Promise.withResolvers<string>();
+    const first = withArtifactScope({ untilMs: 0 }, async () => {
+      const item = await store.put("abcdefgh", "text/plain");
+      holdArtifactScope(consumer.promise);
+      ready.resolve(item.path);
+    });
+    const firstPath = await ready.promise;
+    await expect(withArtifactScope({ untilMs: Date.now() + 30 }, async () => store.put("12345678", "text/plain"))).rejects.toBeInstanceOf(ArtifactCacheCapacityError);
+    expect(fs.existsSync(firstPath)).toBe(true);
+    expect(await fs.promises.readFile(firstPath, "utf8")).toBe("abcdefgh");
+    consumer.resolve();
+    await first;
+    await withArtifactScope({ untilMs: 0 }, async () => {
+      const next = await store.put("12345678", "text/plain");
+      expect(await fs.promises.readFile(next.path, "utf8")).toBe("12345678");
+      expect(fs.existsSync(firstPath)).toBe(false);
+    });
+  });
+
+  it("pins a cached get until its scope's deferred consumer finishes", async () => {
+    const store = new GcsArtifactStore({ bucket: BUCKET, storageDriver: driver, localCacheDir: tempDir, prefix: "store-v2", immutableWrites: true, cache: { maxBytes: 8, requireScope: true } });
+    const seed = await withArtifactScope({ untilMs: 0 }, async () => store.put("abcdefgh", "text/plain"));
+    const consumer = Promise.withResolvers<void>();
+    const ready = Promise.withResolvers<string>();
+    const reader = withArtifactScope({ untilMs: 0 }, async () => {
+      const item = await store.get(seed.digest);
+      if (!item) throw new Error("seed is missing");
+      holdArtifactScope(consumer.promise);
+      ready.resolve(item.path);
+    });
+    const file = await ready.promise;
+    await expect(withArtifactScope({ untilMs: Date.now() + 30 }, async () => store.put("12345678", "text/plain"))).rejects.toBeInstanceOf(ArtifactCacheCapacityError);
+    expect(await fs.promises.readFile(file, "utf8")).toBe("abcdefgh");
+    consumer.resolve();
+    await reader;
+    await withArtifactScope({ untilMs: 0 }, async () => store.put("12345678", "text/plain"));
+    expect(fs.existsSync(file)).toBe(false);
+  });
+
+  it("keeps a live handler's pins after its response hold has already settled", async () => {
+    const store = new GcsArtifactStore({ bucket: BUCKET, storageDriver: driver, localCacheDir: tempDir, prefix: "store-v2", immutableWrites: true, cache: { maxBytes: 8, requireScope: true } });
+    const handler = Promise.withResolvers<void>();
+    const ready = Promise.withResolvers<string>();
+    const first = withArtifactScope({ untilMs: 0 }, async () => {
+      const item = await store.put("abcdefgh", "text/plain");
+      holdArtifactScope(Promise.resolve());
+      ready.resolve(item.path);
+      await handler.promise;
+    });
+    const firstPath = await ready.promise;
+    await expect(withArtifactScope({ untilMs: Date.now() + 30 }, async () => store.put("12345678", "text/plain"))).rejects.toBeInstanceOf(ArtifactCacheCapacityError);
+    expect(fs.existsSync(firstPath)).toBe(true);
+    handler.resolve();
+    await first;
+    await withArtifactScope({ untilMs: 0 }, async () => store.put("12345678", "text/plain"));
+    expect(fs.existsSync(firstPath)).toBe(false);
+  });
+
+  it("keeps an already-open file readable after its unpinned path is evicted", async () => {
+    const store = new GcsArtifactStore({ bucket: BUCKET, storageDriver: driver, localCacheDir: tempDir, prefix: "store-v2", immutableWrites: true, cache: { maxBytes: 8, requireScope: true } });
+    const { item, handle } = await withArtifactScope({ untilMs: 0 }, async () => {
+      const item = await store.put("abcdefgh", "text/plain");
+      return { item, handle: await fs.promises.open(item.path, "r") };
+    });
+    try {
+      await withArtifactScope({ untilMs: 0 }, async () => store.put("12345678", "text/plain"));
+      expect(fs.existsSync(item.path)).toBe(false);
+      const bytes = Buffer.alloc(8);
+      expect((await handle.read(bytes, 0, bytes.length, 0)).bytesRead).toBe(8);
+      expect(bytes.toString()).toBe("abcdefgh");
+    } finally {
+      await handle.close();
+    }
+  });
+
+  it("fails self-deadlocking nested requests immediately and rejects unscoped use", async () => {
+    const store = new GcsArtifactStore({ bucket: BUCKET, storageDriver: driver, localCacheDir: tempDir, prefix: "store-v2", immutableWrites: true, cache: { maxBytes: 8, requireScope: true } });
+    await expect(store.put("x", "text/plain")).rejects.toBeInstanceOf(ArtifactScopeRequired);
+    await expect(store.get(`sha256:${"0".repeat(64)}` as ArtifactDigest)).rejects.toBeInstanceOf(ArtifactScopeRequired);
+    expect(() => holdArtifactScope(Promise.resolve())).toThrow(ArtifactScopeRequired);
+    await withArtifactScope({ untilMs: Date.now() + 60_000 }, async () => {
+      const item = await store.put("abcdefgh", "text/plain");
+      const before = Date.now();
+      await expect(withArtifactScope({ untilMs: Date.now() + 60_000 }, async () => store.put("x", "text/plain"))).rejects.toBeInstanceOf(ArtifactCacheCapacityError);
+      expect(Date.now() - before).toBeLessThan(1000);
+      expect(await fs.promises.readFile(item.path, "utf8")).toBe("abcdefgh");
+    });
+  });
+
+  it("converts reserved credit once, and cache hits do not consume the remaining credit", async () => {
+    const options = { maxBytes: 8, requireScope: true };
+    const store = new GcsArtifactStore({ bucket: BUCKET, storageDriver: driver, localCacheDir: tempDir, prefix: "store-v2", immutableWrites: true, cache: options });
+    const second = new GcsArtifactStore({ bucket: BUCKET, storageDriver: driver, localCacheDir: tempDir, prefix: "store-v2", immutableWrites: true, cache: options });
+    expect(second.localCacheDir).toBe(store.localCacheDir);
+    const alias = path.join(tempDir, "alias");
+    await fs.promises.symlink(tempDir, alias, "dir");
+    const throughAlias = new GcsArtifactStore({ bucket: BUCKET, storageDriver: driver, localCacheDir: alias, prefix: "store-v2", immutableWrites: true, cache: options });
+    expect(throughAlias.localCacheDir).toBe(store.localCacheDir);
+    expect(() => new GcsArtifactStore({ bucket: BUCKET, storageDriver: driver, localCacheDir: tempDir, prefix: "store-v2", immutableWrites: true, cache: { maxBytes: 9, requireScope: true } })).toThrow("Conflicting");
+    const capacity = await store.reserveCapacity(8, Date.now() + 1000);
+    await withArtifactScope({ untilMs: 0, capacity }, async () => {
+      const first = await store.put("abcd", "text/plain");
+      const hit = await second.get(first.digest);
+      expect(hit?.path).toBe(first.path);
+      const other = await second.put("efgh", "text/plain");
+      expect(await fs.promises.readFile(other.path, "utf8")).toBe("efgh");
+      await expect(store.put("x", "text/plain")).rejects.toBeInstanceOf(ArtifactCacheCapacityError);
+    });
+    capacity.release();
+    await withArtifactScope({ untilMs: 0 }, async () => {
+      const item = await store.put("12345678", "text/plain");
+      expect(await fs.promises.readFile(item.path, "utf8")).toBe("12345678");
+    });
+  });
+
+  it("bounds a competing capacity wait and returns released credits exactly once", async () => {
+    const store = new GcsArtifactStore({ bucket: BUCKET, storageDriver: driver, localCacheDir: tempDir, prefix: "store-v2", immutableWrites: true, cache: { maxBytes: 8, requireScope: true } });
+    const first = await store.reserveCapacity(8, Date.now() + 1000);
+    await expect(store.reserveCapacity(1, Date.now() + 30)).rejects.toBeInstanceOf(ArtifactCacheCapacityError);
+    first.release();
+    first.release();
+    const next = await store.reserveCapacity(8, 0);
+    next.release();
+  });
+
+  it("restores reserved credit when a cache publication fails", async () => {
+    class FailingDriver extends MemoryGcsStorageDriver {
+      override async uploadFile(): Promise<{ generation: number }> { throw new Error("upload unavailable"); }
+    }
+    const options = { maxBytes: 8, requireScope: true };
+    const broken = new GcsArtifactStore({ bucket: BUCKET, storageDriver: new FailingDriver(), localCacheDir: tempDir, prefix: "store-v2", immutableWrites: true, cache: options });
+    const good = new GcsArtifactStore({ bucket: BUCKET, storageDriver: driver, localCacheDir: tempDir, prefix: "store-v2", immutableWrites: true, cache: options });
+    const capacity = await good.reserveCapacity(8, Date.now() + 1000);
+    await withArtifactScope({ untilMs: 0, capacity }, async () => {
+      await expect(broken.put("abcdefgh", "text/plain")).rejects.toThrow("upload unavailable");
+      const item = await good.put("abcdefgh", "text/plain");
+      expect(await fs.promises.readFile(item.path, "utf8")).toBe("abcdefgh");
+    });
+  });
+
+  it("hard-links an in-cap file source and verifies it without a check file", async () => {
+    const store = new GcsArtifactStore({ bucket: BUCKET, storageDriver: driver, localCacheDir: path.join(tempDir, "cache"), prefix: "store-v2", immutableWrites: true, cache: { maxBytes: 64, requireScope: true } });
+    const source = path.join(tempDir, "source");
+    await fs.promises.writeFile(source, "file source");
+    await withArtifactScope({ untilMs: 0 }, async () => {
+      const item = await store.put(source, "text/plain");
+      expect((await fs.promises.stat(item.path)).ino).toBe((await fs.promises.stat(source)).ino);
+      expect(await store.verify(item.digest)).toBe(true);
+      expect(fs.existsSync(path.join(store.localCacheDir, ".tmp"))).toBe(false);
+    });
+  });
+
+  it("does not download an oversized get or upload oversized bytes, but uploads an oversized file without caching it", async () => {
+    class CountingDriver extends MemoryGcsStorageDriver {
+      downloads = 0;
+      uploads = 0;
+      override async download(bucket: string, objectPath: string) {
+        this.downloads++;
+        return super.download(bucket, objectPath);
+      }
+      override async downloadRange(bucket: string, objectPath: string, range: { readonly start: number; readonly end: number }, generation: number, signal?: AbortSignal) {
+        this.downloads++;
+        return super.downloadRange(bucket, objectPath, range, generation, signal);
+      }
+      override async downloadToFile(bucket: string, objectPath: string, localPath: string) {
+        this.downloads++;
+        return super.downloadToFile(bucket, objectPath, localPath);
+      }
+      override async uploadFile(bucket: string, objectPath: string, localFilePath: string, options?: Parameters<MemoryGcsStorageDriver["uploadFile"]>[3]) {
+        this.uploads++;
+        return super.uploadFile(bucket, objectPath, localFilePath, options);
+      }
+    }
+    const remote = new CountingDriver();
+    const store = new GcsArtifactStore({ bucket: BUCKET, storageDriver: remote, localCacheDir: path.join(tempDir, "cache"), prefix: "store-v2", immutableWrites: true, cache: { maxBytes: 8, requireScope: true } });
+    const bytes = Buffer.from("123456789");
+    const digest = `sha256:${createHash("sha256").update(bytes).digest("hex")}` as ArtifactDigest;
+    const hex = digest.slice(7);
+    await remote.upload(BUCKET, `store-v2/sha256/${hex.slice(0, 2)}/${hex}`, bytes, { contentType: "text/plain", metadata: { digest, mediaType: "text/plain", bytes: String(bytes.length) } });
+    await withArtifactScope({ untilMs: 0 }, async () => {
+      await expect(store.get(digest)).rejects.toBeInstanceOf(ArtifactCacheCapacityError);
+      expect(remote.downloads).toBe(0);
+      await expect(store.put(bytes, "text/plain")).rejects.toBeInstanceOf(ArtifactCacheCapacityError);
+      expect(remote.uploads).toBe(0);
+      const source = path.join(tempDir, "large-source");
+      await fs.promises.writeFile(source, "abcdefghi");
+      const item = await store.put(source, "text/plain");
+      expect(item.path).toBe(source);
+      expect(item.bytes).toBe(9);
+      expect(await store.verify(item.digest)).toBe(true);
+      expect(remote.uploads).toBe(1);
+      expect(fs.existsSync(store.localCacheDir)).toBe(false);
+    });
+    const uncapped = new GcsArtifactStore({ bucket: BUCKET, storageDriver: new MemoryGcsStorageDriver(), localCacheDir: path.join(tempDir, "uncapped"), prefix: "store-v2", immutableWrites: true });
+    const item = await uncapped.put(bytes, "text/plain");
+    expect(await fs.promises.readFile(item.path)).toEqual(bytes);
+  });
+
+  it("disposes one shared store without invalidating another or deleting shared files", async () => {
+    const root = path.join(tempDir, "shared");
+    const options = { bucket: BUCKET, storageDriver: driver, localCacheDir: root, prefix: "store-v2", immutableWrites: true } as const;
+    const first = new GcsArtifactStore(options);
+    const second = new GcsArtifactStore(options);
+    expect(() => new GcsArtifactStore({ ...options, privateCacheRoot: true })).toThrow("Conflicting");
+    const item = await first.put("shared", "text/plain");
+    const canonical = await fs.promises.realpath(root);
+    const disposal = first.dispose();
+    expect(first.dispose()).toBe(disposal);
+    await disposal;
+    await expect(first.get(item.digest)).rejects.toBeInstanceOf(ArtifactStoreDisposed);
+    await expect(first.put("other", "text/plain")).rejects.toBeInstanceOf(ArtifactStoreDisposed);
+    await expect(first.verify(item.digest)).rejects.toBeInstanceOf(ArtifactStoreDisposed);
+    await expect(first.adoptExisting(item.digest, "text/plain")).rejects.toBeInstanceOf(ArtifactStoreDisposed);
+    await expect(first.reserveCapacity(1, 0)).rejects.toBeInstanceOf(ArtifactStoreDisposed);
+    expect(await fs.promises.readFile(item.path, "utf8")).toBe("shared");
+    expect((await second.get(item.digest))?.digest).toBe(item.digest);
+    expect(artifactCacheRoots()).toContain(canonical);
+    await second.dispose();
+    await expect(destroyPrivateArtifactCacheRoot(root)).rejects.toBeInstanceOf(ArtifactCacheRootShared);
+    expect(artifactCacheRoots()).toContain(canonical);
+    expect(fs.existsSync(item.path)).toBe(true);
+  });
+
+  it("refuses private ownership of existing or unregistered roots and refuses active-root destruction", async () => {
+    const existing = path.join(tempDir, "existing");
+    await fs.promises.mkdir(existing);
+    const untouched = path.join(existing, "untouched");
+    await fs.promises.writeFile(untouched, "keep");
+    expect(() => new GcsArtifactStore({ bucket: BUCKET, storageDriver: driver, localCacheDir: existing, privateCacheRoot: true })).toThrow(ArtifactCacheRootExists);
+    await expect(destroyPrivateArtifactCacheRoot(existing)).rejects.toBeInstanceOf(ArtifactCacheRootUnknown);
+    expect(await fs.promises.readFile(untouched, "utf8")).toBe("keep");
+
+    const root = path.join(tempDir, "private-active");
+    const store = new GcsArtifactStore({ bucket: BUCKET, storageDriver: driver, localCacheDir: root, prefix: "store-v2", immutableWrites: true, privateCacheRoot: true });
+    const item = await store.put("active", "text/plain");
+    const canonical = await fs.promises.realpath(root);
+    await expect(destroyPrivateArtifactCacheRoot(root)).rejects.toBeInstanceOf(ArtifactCacheRootActive);
+    expect(fs.existsSync(item.path)).toBe(true);
+    expect(artifactCacheRoots()).toContain(canonical);
+    await store.dispose();
+    await destroyPrivateArtifactCacheRoot(root);
+  });
+
+  it("drains an in-flight operation before releasing its private store reference", async () => {
+    class BlockingDriver extends MemoryGcsStorageDriver {
+      readonly entered = Promise.withResolvers<void>();
+      readonly resume = Promise.withResolvers<void>();
+      override async uploadFile(bucket: string, objectPath: string, localFilePath: string, options?: Parameters<MemoryGcsStorageDriver["uploadFile"]>[3]) {
+        this.entered.resolve();
+        await this.resume.promise;
+        return super.uploadFile(bucket, objectPath, localFilePath, options);
+      }
+    }
+    const remote = new BlockingDriver();
+    const root = path.join(tempDir, "private-inflight");
+    const store = new GcsArtifactStore({ bucket: BUCKET, storageDriver: remote, localCacheDir: root, prefix: "store-v2", immutableWrites: true, privateCacheRoot: true });
+    const operation = store.put("inflight", "text/plain");
+    await remote.entered.promise;
+    const disposal = store.dispose();
+    expect(store.dispose()).toBe(disposal);
+    await expect(store.put("new", "text/plain")).rejects.toBeInstanceOf(ArtifactStoreDisposed);
+    await expect(destroyPrivateArtifactCacheRoot(root)).rejects.toBeInstanceOf(ArtifactCacheRootActive);
+    let finished = false;
+    void disposal.then(() => { finished = true; });
+    await Promise.resolve();
+    expect(finished).toBe(false);
+    remote.resume.resolve();
+    const item = await operation;
+    await disposal;
+    expect(fs.existsSync(item.path)).toBe(true);
+    await destroyPrivateArtifactCacheRoot(root);
+  });
+
+  it("refuses destruction from a scope pinning its private ledger", async () => {
+    const root = path.join(tempDir, "private-self");
+    const store = new GcsArtifactStore({ bucket: BUCKET, storageDriver: driver, localCacheDir: root, prefix: "store-v2", immutableWrites: true, cache: { maxBytes: 8, requireScope: true }, privateCacheRoot: true });
+    await withArtifactScope({ untilMs: 0 }, async () => {
+      const item = await store.put("data", "text/plain");
+      await store.dispose();
+      await expect(destroyPrivateArtifactCacheRoot(root)).rejects.toThrow("active scope");
+      expect(fs.existsSync(item.path)).toBe(true);
+    });
+    await destroyPrivateArtifactCacheRoot(root);
+    expect(fs.existsSync(root)).toBe(false);
+    const creditRoot = path.join(tempDir, "private-self-credit");
+    const creditStore = new GcsArtifactStore({ bucket: BUCKET, storageDriver: driver, localCacheDir: creditRoot, prefix: "store-v2", immutableWrites: true, cache: { maxBytes: 8, requireScope: true }, privateCacheRoot: true });
+    const capacity = await creditStore.reserveCapacity(4, 0);
+    await withArtifactScope({ untilMs: 0, capacity }, async () => {
+      await creditStore.dispose();
+      await expect(destroyPrivateArtifactCacheRoot(creditRoot)).rejects.toThrow("active scope");
+    });
+    await destroyPrivateArtifactCacheRoot(creditRoot);
+  });
+
+  it("waits for scoped holders and credits, blocks reopening, and shares concurrent destroy calls", async () => {
+    const root = path.join(tempDir, "private-holds");
+    const options = { bucket: BUCKET, storageDriver: driver, localCacheDir: root, prefix: "store-v2", immutableWrites: true, cache: { maxBytes: 8, requireScope: true }, privateCacheRoot: true } as const;
+    const store = new GcsArtifactStore(options);
+    const hold = Promise.withResolvers<void>();
+    const ready = Promise.withResolvers<string>();
+    const scope = withArtifactScope({ untilMs: 0 }, async () => {
+      const item = await store.put("data", "text/plain");
+      holdArtifactScope(hold.promise);
+      ready.resolve(item.path);
+    });
+    const file = await ready.promise;
+    const capacity = await store.reserveCapacity(4, 0);
+    const canonical = await fs.promises.realpath(root);
+    await store.dispose();
+    const destroying = destroyPrivateArtifactCacheRoot(root);
+    expect(destroyPrivateArtifactCacheRoot(root)).toBe(destroying);
+    expect(() => new GcsArtifactStore(options)).toThrow(ArtifactCacheRootClosing);
+    let finished = false;
+    void destroying.then(() => { finished = true; });
+    await Promise.resolve();
+    expect(finished).toBe(false);
+    expect(fs.existsSync(file)).toBe(true);
+    hold.resolve();
+    await scope;
+    await Promise.resolve();
+    expect(finished).toBe(false);
+    capacity.release();
+    await destroying;
+    expect(fs.existsSync(root)).toBe(false);
+    expect(artifactCacheRoots()).not.toContain(canonical);
+    await destroyPrivateArtifactCacheRoot(root);
+    const fresh = new GcsArtifactStore(options);
+    await fresh.dispose();
+    await destroyPrivateArtifactCacheRoot(root);
+  });
+
+  it("forgets repeated private job roots without disturbing a live shared store", async () => {
+    const sharedRoot = path.join(tempDir, "live-shared");
+    const shared = new GcsArtifactStore({ bucket: BUCKET, storageDriver: driver, localCacheDir: sharedRoot, prefix: "store-v2", immutableWrites: true });
+    const item = await shared.put("shared", "text/plain");
+    const sharedCanonical = await fs.promises.realpath(sharedRoot);
+    for (let index = 0; index < 8; index++) {
+      const root = path.join(tempDir, `private-job-${index}`);
+      const store = new GcsArtifactStore({ bucket: BUCKET, storageDriver: driver, localCacheDir: root, prefix: "store-v2", immutableWrites: true, privateCacheRoot: true });
+      await store.put(`job-${index}`, "text/plain");
+      const canonical = await fs.promises.realpath(root);
+      await store.dispose();
+      await destroyPrivateArtifactCacheRoot(root);
+      expect(fs.existsSync(root)).toBe(false);
+      expect(artifactCacheRoots()).not.toContain(canonical);
+      expect(artifactCacheRoots()).toContain(sharedCanonical);
+      expect(await fs.promises.readFile(item.path, "utf8")).toBe("shared");
+    }
+    expect((await shared.get(item.digest))?.digest).toBe(item.digest);
+    await shared.dispose();
+  });
+
+  it("keeps a failed private-root removal closed and registered, then allows retry", async () => {
+    const root = path.join(tempDir, "private-rm-failure");
+    const options = { bucket: BUCKET, storageDriver: driver, localCacheDir: root, prefix: "store-v2", immutableWrites: true, privateCacheRoot: true } as const;
+    const store = new GcsArtifactStore(options);
+    const item = await store.put("private", "text/plain");
+    const canonical = await fs.promises.realpath(root);
+    await store.dispose();
+    const realRm = fs.promises.rm.bind(fs.promises);
+    const rm = spyOn(fs.promises, "rm").mockImplementation(async (target, options) => {
+      if (target === canonical) throw new Error("private root removal failed");
+      await realRm(target, options);
+    });
+    try {
+      await expect(destroyPrivateArtifactCacheRoot(root)).rejects.toThrow("private root removal failed");
+      expect(artifactCacheRoots()).toContain(canonical);
+      expect(fs.existsSync(item.path)).toBe(true);
+      expect(() => new GcsArtifactStore(options)).toThrow(ArtifactCacheRootClosing);
+    } finally {
+      rm.mockRestore();
+    }
+    await destroyPrivateArtifactCacheRoot(root);
+    expect(fs.existsSync(root)).toBe(false);
+    expect(artifactCacheRoots()).not.toContain(canonical);
+  });
   it("requires an explicitly separate namespace for immutable writes", () => {
     expect(() => new GcsArtifactStore({ bucket: BUCKET, storageDriver: driver, immutableWrites: true })).toThrow("separate explicit prefix");
     expect(() => new GcsArtifactStore({ bucket: BUCKET, storageDriver: driver, prefix: "store", immutableWrites: true })).toThrow("separate explicit prefix");

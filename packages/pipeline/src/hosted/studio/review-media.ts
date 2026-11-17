@@ -4,12 +4,13 @@ import { serializeOtio } from "../../../../assembly/src/otio/convert.ts";
 import { ReviewMediaError, type ReviewMediaOutcome } from "../../../../bridge/src/inspection/review-media.ts";
 import { REVIEW_MAX_FRAMES, REVIEW_MAX_WINDOWS, REVIEW_PROFILE_ID } from "../../../../bridge/src/review-profile.ts";
 import { reviewMediaOutputsSchema, validateReviewMediaRecord, validateReviewMediaState, validateReviewSource, type ReviewMediaFailure, type ReviewMediaOutputs, type ReviewMediaRecord, type ReviewMediaState, type StudioReviewSource } from "../../../../core/src/studio/review-media.ts";
+import { GcsPreconditionError, type GcsObjectMetadata } from "../../../../core/src/gcs-driver.ts";
 import type { StudioReviewVersion } from "../../../../core/src/studio/review.ts";
 import { hostedProductionPath, StateConflict, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { canonicalStateJson } from "../state-values.ts";
 import type { StudioPerson, StudioRuntime } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
-import { studioMediaRef, type StudioMediaOwner, type StudioMediaStore, type StudioStoredMedia } from "./media-store.ts";
+import { parseStudioReviewStagingName, studioMediaRef, studioReviewStagingObjectName, type StudioMediaOwner, type StudioMediaStore, type StudioReviewPromotionProof, type StudioStagedReviewFile, type StudioStagedReviewSource, type StudioStoredMedia } from "./media-store.ts";
 import { buildStudioReviewTimeline, studioReviewTargetUrl } from "./review-timeline.ts";
 import type { StageId, StudioMadeBy, StudioMediaRef, StudioStageNote, StudioStageView } from "./stage-view.ts";
 
@@ -37,7 +38,7 @@ export type StudioReviewRuntime = StudioRuntime & { readonly media: StudioMediaR
 export type StudioReviewJobRuntime = Pick<StudioRuntime, "db" | "clock"> & {
   readonly media: Pick<StudioMediaRuntime, "store" | "tool">;
 };
-export type StudioReviewJobDisposition = "claimed" | "settled" | "busy" | "exhausted" | "lost";
+export type StudioReviewJobDisposition = "claimed" | "committed" | "promotion_blocked" | "settled" | "busy" | "exhausted" | "lost";
 export interface StudioReviewJobOptions {
   readonly runner: string;
   readonly onDisposition?: (status: StudioReviewJobDisposition) => void;
@@ -101,6 +102,7 @@ function recordPath(address: StudioAddress, id: string): string {
 function statePath(address: StudioAddress, id: string): string {
   return `${recordPath(address, id)}/state/current`;
 }
+/** A record deletion must first remove its generation-fenced staging objects, or retain this claim as a tombstone. */
 function claimPath(address: StudioAddress, id: string): string {
   return `${recordPath(address, id)}/claim/current`;
 }
@@ -126,6 +128,89 @@ function claimGeneration(value: unknown): number {
   }
   return value.generation;
 }
+
+interface ReviewCommit {
+  readonly outputs: ReviewMediaOutputs;
+  readonly sources: Readonly<Record<string, StudioStagedReviewSource>>;
+}
+interface ReviewClaimDocument {
+  readonly schemaVersion: 1;
+  readonly generation: number;
+  readonly committed?: ReviewCommit;
+  readonly reclaimed?: { readonly generation: number; readonly atMs: number };
+}
+interface ReviewPromotionDocument {
+  readonly format: "studio-review-promotion-v1";
+  readonly recordId: string;
+  readonly generation: number;
+  readonly digests: Readonly<Record<string, StudioReviewPromotionProof>>;
+}
+
+function checkedClaim(value: unknown): ReviewClaimDocument | null {
+  if (value === null) return null;
+  const generation = claimGeneration(value);
+  const raw = value as Record<string, unknown>;
+  let reclaimed: ReviewClaimDocument["reclaimed"];
+  if (raw.reclaimed !== undefined) {
+    if (typeof raw.reclaimed !== "object" || raw.reclaimed === null || Array.isArray(raw.reclaimed)) throw new StateConflict("invalid review reclaim fence");
+    const fence = raw.reclaimed as Record<string, unknown>;
+    if (!Number.isSafeInteger(fence.generation) || (fence.generation as number) < 1 ||
+      !Number.isSafeInteger(fence.atMs) || (fence.atMs as number) < 0) throw new StateConflict("invalid review reclaim fence");
+    reclaimed = { generation: fence.generation as number, atMs: fence.atMs as number };
+  }
+  let committed: ReviewCommit | undefined;
+  if (raw.committed !== undefined) {
+    if (typeof raw.committed !== "object" || raw.committed === null || Array.isArray(raw.committed)) throw new StateConflict("invalid review commit");
+    const data = raw.committed as Record<string, unknown>, outputs = reviewMediaOutputsSchema.safeParse(data.outputs);
+    if (Object.keys(data).sort().join(",") !== "outputs,sources" || !outputs.success ||
+      typeof data.sources !== "object" || data.sources === null || Array.isArray(data.sources)) throw new StateConflict("invalid review commit");
+    const sources: Record<string, StudioStagedReviewSource> = {};
+    for (const [digest, value] of Object.entries(data.sources)) {
+      if (!/^sha256:[a-f0-9]{64}$/.test(digest) || typeof value !== "object" || value === null || Array.isArray(value)) throw new StateConflict("invalid review commit source");
+      const source = value as Record<string, unknown>;
+      if (Object.keys(source).sort().join(",") !== "bytes,generation,mediaType" || !Number.isSafeInteger(source.generation) || (source.generation as number) < 1 ||
+        !Number.isSafeInteger(source.bytes) || (source.bytes as number) < 1 ||
+        typeof source.mediaType !== "string" || !source.mediaType.trim()) throw new StateConflict("invalid review commit source");
+      sources[digest] = { generation: source.generation as number, bytes: source.bytes as number, mediaType: source.mediaType };
+    }
+    committed = { outputs: outputs.data, sources };
+  }
+  return { schemaVersion: 1, generation, ...(reclaimed === undefined ? {} : { reclaimed }), ...(committed === undefined ? {} : { committed }) };
+}
+
+function promotionPath(address: StudioAddress, id: string, generation: number): string {
+  return `${recordPath(address, id)}/promotion/${String(generation).padStart(20, "0")}`;
+}
+
+function checkedPromotion(value: unknown, id: string, generation: number): ReviewPromotionDocument | null {
+  if (value === null) return null;
+  if (typeof value !== "object" || Array.isArray(value)) throw new StateConflict("invalid review promotion proof");
+  const raw = value as Record<string, unknown>;
+  if (Object.keys(raw).sort().join(",") !== "digests,format,generation,recordId" ||
+    raw.format !== "studio-review-promotion-v1" || raw.recordId !== id || raw.generation !== generation ||
+    typeof raw.digests !== "object" || raw.digests === null || Array.isArray(raw.digests)) throw new StateConflict("invalid review promotion proof");
+  const digests: Record<string, StudioReviewPromotionProof> = {};
+  for (const [digest, value] of Object.entries(raw.digests)) {
+    if (!/^sha256:[a-f0-9]{64}$/.test(digest) || typeof value !== "object" || value === null || Array.isArray(value)) throw new StateConflict("invalid review promotion proof");
+    const proof = value as Record<string, unknown>;
+    if (Object.keys(proof).sort().join(",") !== "bytes,mediaType,storeGeneration,verifiedAtMs" || !Number.isSafeInteger(proof.storeGeneration) || (proof.storeGeneration as number) < 1 ||
+      !Number.isSafeInteger(proof.bytes) || (proof.bytes as number) < 1 || typeof proof.mediaType !== "string" ||
+      !proof.mediaType.trim() || !Number.isSafeInteger(proof.verifiedAtMs) || (proof.verifiedAtMs as number) < 0) throw new StateConflict("invalid review promotion proof");
+    digests[digest] = {
+      storeGeneration: proof.storeGeneration as number, bytes: proof.bytes as number,
+      mediaType: proof.mediaType, verifiedAtMs: proof.verifiedAtMs as number
+    };
+  }
+  return { format: "studio-review-promotion-v1", recordId: id, generation, digests };
+}
+
+function proofMatches(file: StudioStagedReviewFile, proof: StudioReviewPromotionProof | undefined, metadata: GcsObjectMetadata | null): boolean {
+  const fields = metadata?.metadata;
+  return proof !== undefined && metadata !== null && proof.storeGeneration === metadata.generation &&
+    proof.bytes === file.bytes && proof.mediaType === file.mediaType && metadata.size === file.bytes &&
+    metadata.contentType === file.mediaType && fields !== undefined && Object.keys(fields).length === 3 &&
+    fields.digest === file.digest && fields.bytes === String(file.bytes) && fields.mediaType === file.mediaType;
+}
 function imported(production: Production | null): boolean {
   const value = production?.state;
   return value !== null && typeof value === "object" && !Array.isArray(value) && value.hostedAdmission === "imported-v1" && value.stateFormat === "imported-state-v1";
@@ -137,8 +222,11 @@ function requireWritableProduction(production: Production | null, address: Studi
 function clock(rt: Pick<StudioRuntime, "clock">): number {
   return (rt.clock ?? Date.now)();
 }
-function ownerOf(address: StudioAddress, stageId: StageId, id: string): StudioMediaOwner {
-  return { ...address, unitId: `review-media/${stageId}`, operation: id };
+function ownerOf(address: StudioAddress, stageId: StageId, id: string, generation?: number): StudioMediaOwner {
+  return {
+    ...address, unitId: `review-media/${stageId}`, operation: id,
+    ...(generation === undefined ? {} : { staging: { recordId: id, generation } })
+  };
 }
 
 async function readSource(store: StudioMediaStore, address: StudioAddress, record: ReviewMediaRecord): Promise<StudioReviewSource> {
@@ -259,21 +347,20 @@ export async function studioReviewMediaFor(db: StateDatabase, address: StudioAdd
 type Claim = { readonly runner: string; readonly attempt: number; readonly generation: number };
 async function readClaim(tx: StateTransaction, rt: StudioReviewJobRuntime, address: StudioAddress, id: string, claim: Claim): Promise<{ readonly state: StudioReviewMediaState; readonly now: number; readonly held: boolean }> {
   const [rawState, rawGeneration] = await Promise.all([tx.get<unknown>(statePath(address, id)), tx.get<unknown>(claimPath(address, id))]);
-  const state = checkedState(rawState), now = clock(rt);
+  const state = checkedState(rawState), now = clock(rt), document = checkedClaim(rawGeneration);
   const held = state.state === "running" && state.runner === claim.runner && state.attempt === claim.attempt &&
-    state.leaseUntil !== null && Date.parse(state.leaseUntil) > now && claimGeneration(rawGeneration) === claim.generation;
+    state.leaseUntil !== null && Date.parse(state.leaseUntil) > now && document?.generation === claim.generation &&
+    document.committed === undefined && document.reclaimed?.generation !== claim.generation;
   return { state, now, held };
 }
-async function updateClaim(rt: StudioReviewJobRuntime, address: StudioAddress, id: string, claim: Claim, change: "renew" | { readonly outputs: ReviewMediaOutputs } | { readonly failure: ReviewMediaFailure }): Promise<{ readonly held: boolean; readonly state: StudioReviewMediaState }> {
+async function updateClaim(rt: StudioReviewJobRuntime, address: StudioAddress, id: string, claim: Claim, change: "renew" | { readonly failure: ReviewMediaFailure }): Promise<{ readonly held: boolean; readonly state: StudioReviewMediaState }> {
   return rt.db.transaction(async (tx) => {
     const path = statePath(address, id);
     const { state, now, held } = await readClaim(tx, rt, address, id, claim);
     if (!held) return { held: false, state };
     const updated: StudioReviewMediaState = change === "renew"
       ? { ...state, leaseUntil: new Date(now + LEASE_MS).toISOString(), updatedAt: new Date(now).toISOString() }
-      : "outputs" in change
-        ? { ...state, state: "finished", leaseUntil: null, updatedAt: new Date(now).toISOString(), outputs: change.outputs, failure: null }
-        : { ...state, state: "failed", leaseUntil: null, updatedAt: new Date(now).toISOString(), outputs: null, failure: change.failure };
+      : { ...state, state: "failed", leaseUntil: null, updatedAt: new Date(now).toISOString(), outputs: null, failure: change.failure };
     tx.set(path, updated);
     return { held: true, state: updated };
   });
@@ -317,19 +404,126 @@ async function verifyFile(store: StudioMediaStore, address: StudioAddress, file:
   if (stored === null || stored.bytes !== file.bytes || stored.mediaType !== mediaType) throw new MediaFailure("source_unreadable", "Review output was not stored");
 }
 
+async function reviewCommitFiles(store: StudioMediaStore, address: StudioAddress, record: ReviewMediaRecord, state: StudioReviewMediaState, outputs: ReviewMediaOutputs): Promise<readonly StudioStagedReviewFile[]> {
+  const digests = studioReviewRecordDigests({ record, state: { ...state, outputs } });
+  const files: StudioStagedReviewFile[] = [];
+  for (const digest of digests) {
+    const stored = await store.stat(address, digest);
+    if (stored === null) throw new MediaFailure("source_unreadable", "A review output is not granted");
+    files.push({ digest, bytes: stored.bytes, mediaType: stored.mediaType });
+  }
+  return files;
+}
+
+async function commitReviewOutputs(rt: StudioReviewJobRuntime, address: StudioAddress, record: ReviewMediaRecord, state: StudioReviewMediaState, claim: Claim, outputs: ReviewMediaOutputs): Promise<ReviewCommit | null> {
+  const staging = rt.media.store.staging;
+  if (!staging) throw new MediaFailure("worker_unavailable", "Review staging is unavailable");
+  const owner = ownerOf(address, record.stageId, record.id, claim.generation);
+  const files = await reviewCommitFiles(rt.media.store, address, record, state, outputs);
+  const sources: Record<string, StudioStagedReviewSource> = {};
+  for (const file of files) {
+    if (await staging.stored(file)) continue;
+    const source = await staging.source(owner, file);
+    if (source === null) throw new MediaFailure("source_unreadable", "A review output is not stored or staged by this attempt");
+    sources[file.digest] = source;
+  }
+  const committed: ReviewCommit = { outputs, sources };
+  return rt.db.transaction(async (tx) => {
+    const { held } = await readClaim(tx, rt, address, record.id, claim);
+    const raw = await tx.get<unknown>(claimPath(address, record.id));
+    const current = checkedClaim(raw);
+    if (!held || !current || current.generation !== claim.generation || current.committed !== undefined ||
+      current.reclaimed?.generation === claim.generation) return null;
+    tx.set(claimPath(address, record.id), { ...(raw as Record<string, unknown>), committed });
+    return committed;
+  });
+}
+
+async function finishCommittedReview(rt: StudioReviewJobRuntime, address: StudioAddress, record: ReviewMediaRecord, generation: number, committed: ReviewCommit, recovery: boolean): Promise<StudioReviewMediaState | null> {
+  const staging = rt.media.store.staging;
+  if (!staging) return null;
+  const owner = ownerOf(address, record.stageId, record.id, generation);
+  const stateRaw = await rt.db.get<unknown>(statePath(address, record.id));
+  const state = checkedState(stateRaw);
+  const files = await reviewCommitFiles(rt.media.store, address, record, state, committed.outputs);
+  const byDigest = new Map(files.map((file) => [file.digest, file]));
+  const proofDoc = promotionPath(address, record.id, generation);
+  for (const [digest, source] of Object.entries(committed.sources)) {
+    const file = byDigest.get(digest);
+    if (!file || file.bytes !== source.bytes || file.mediaType !== source.mediaType) return null;
+    let proof = checkedPromotion(await rt.db.get<unknown>(proofDoc), record.id, generation)?.digests[digest];
+    if (proof !== undefined) {
+      if (!proofMatches(file, proof, await staging.storedMetadata(digest))) return null;
+      continue;
+    }
+    const made = await staging.promote(owner, digest, source, recovery);
+    if (made === null) {
+      proof = checkedPromotion(await rt.db.get<unknown>(proofDoc), record.id, generation)?.digests[digest];
+      if (!proofMatches(file, proof, await staging.storedMetadata(digest))) return null;
+      continue;
+    }
+    await rt.db.transaction(async (tx) => {
+      const rawClaim = await tx.get<unknown>(claimPath(address, record.id));
+      const rawProof = await tx.get<unknown>(proofDoc);
+      const current = checkedClaim(rawClaim), existing = checkedPromotion(rawProof, record.id, generation);
+      if (!current || current.generation !== generation || current.committed === undefined ||
+        canonicalStateJson(current.committed) !== canonicalStateJson(committed)) throw new StateConflict("review commit moved");
+      const prior = existing?.digests[digest];
+      if (prior) {
+        if (prior.storeGeneration !== made.storeGeneration || prior.bytes !== made.bytes || prior.mediaType !== made.mediaType) throw new StateConflict("review promotion proof conflict");
+        return;
+      }
+      const next: ReviewPromotionDocument = {
+        format: "studio-review-promotion-v1", recordId: record.id, generation,
+        digests: { ...existing?.digests, [digest]: made }
+      };
+      if (existing === null) tx.create(proofDoc, next); else tx.set(proofDoc, next);
+    });
+  }
+  const proof = checkedPromotion(await rt.db.get<unknown>(proofDoc), record.id, generation);
+  for (const file of files) {
+    const source = committed.sources[file.digest];
+    if (source) {
+      if (!proofMatches(file, proof?.digests[file.digest], await staging.storedMetadata(file.digest))) return null;
+    } else if (!(await staging.stored(file))) return null;
+  }
+  const finished = await rt.db.transaction(async (tx) => {
+    const [rawClaim, rawState, rawProof] = await Promise.all([
+      tx.get<unknown>(claimPath(address, record.id)), tx.get<unknown>(statePath(address, record.id)), tx.get<unknown>(proofDoc),
+    ]);
+    const current = checkedClaim(rawClaim), currentState = checkedState(rawState), currentProof = checkedPromotion(rawProof, record.id, generation);
+    if (!current || current.generation !== generation || current.committed === undefined ||
+      canonicalStateJson(current.committed) !== canonicalStateJson(committed)) return null;
+    for (const [digest, source] of Object.entries(committed.sources)) {
+      const value = currentProof?.digests[digest];
+      if (!value || value.bytes !== source.bytes || value.mediaType !== source.mediaType) return null;
+    }
+    if (currentState.state === "finished") return canonicalStateJson(currentState.outputs) === canonicalStateJson(committed.outputs) ? currentState : null;
+    if (currentState.state !== "running") return null;
+    const next: StudioReviewMediaState = { ...currentState, state: "finished", leaseUntil: null, updatedAt: new Date(clock(rt)).toISOString(), outputs: committed.outputs, failure: null };
+    tx.set(statePath(address, record.id), next);
+    return next;
+  });
+  return finished;
+}
+
 export async function runStudioReviewMedia(rt: StudioReviewJobRuntime, address: StudioAddress, id: string, options: StudioReviewJobOptions): Promise<StudioReviewMediaState> {
   if (!options.runner || [...options.runner].length > 500) throw new StudioReviewMediaRefused("invalid_source", "Invalid review runner");
   const claimed = await rt.db.transaction(async (tx) => {
-    const [rawRecord, rawState] = await Promise.all([tx.get<unknown>(recordPath(address, id)), tx.get<unknown>(statePath(address, id))]);
-    const record = checkedRecord(rawRecord, address, id), state = checkedState(rawState), now = clock(rt);
-    if (state.state === "finished" || state.state === "failed") return { record, state, claim: null, disposition: "settled" as const };
+    const [rawRecord, rawState, rawClaim] = await Promise.all([
+      tx.get<unknown>(recordPath(address, id)), tx.get<unknown>(statePath(address, id)), tx.get<unknown>(claimPath(address, id)),
+    ]);
+    const record = checkedRecord(rawRecord, address, id), state = checkedState(rawState), now = clock(rt), document = checkedClaim(rawClaim);
+    if (state.state === "finished") return { record, state, claim: null, disposition: "settled" as const };
+    if (document?.committed !== undefined) return { record, state, claim: null, disposition: "committed" as const, committed: document.committed, generation: document.generation };
+    if (state.state === "failed") return { record, state, claim: null, disposition: "settled" as const };
     if (state.state === "running" && state.leaseUntil !== null && Date.parse(state.leaseUntil) > now) return { record, state, claim: null, disposition: "busy" as const };
     if (state.attempt >= 3) {
       const failed: StudioReviewMediaState = { ...state, state: "failed", leaseUntil: null, updatedAt: new Date(now).toISOString(), outputs: null, failure: { code: "worker_unavailable", detail: "Review media attempts were exhausted" } };
       tx.set(statePath(address, id), failed);
       return { record, state: failed, claim: null, disposition: "exhausted" as const };
     }
-    const generation = claimGeneration(await tx.get<unknown>(claimPath(address, id)));
+    const generation = document?.generation ?? 0;
     if (generation === Number.MAX_SAFE_INTEGER) throw new StateConflict("review claim generation exhausted");
     const claim = { runner: options.runner, attempt: state.attempt + 1, generation: generation + 1 };
     const running: StudioReviewMediaState = { ...state, state: "running", attempt: claim.attempt, runner: claim.runner, leaseUntil: new Date(now + LEASE_MS).toISOString(), updatedAt: new Date(now).toISOString(), outputs: null, failure: null };
@@ -338,8 +532,16 @@ export async function runStudioReviewMedia(rt: StudioReviewJobRuntime, address: 
     return { record, state: running, claim, disposition: "claimed" as const };
   });
   options.onDisposition?.(claimed.disposition);
+  if (claimed.disposition === "committed") {
+    try {
+      const finished = await finishCommittedReview(rt, address, claimed.record, claimed.generation, claimed.committed, true);
+      if (finished !== null) return finished;
+    } catch { /* The durable commit remains available for another recovery. */ }
+    options.onDisposition?.("promotion_blocked");
+    return checkedState(await rt.db.get<unknown>(statePath(address, id)));
+  }
   if (claimed.claim === null) return claimed.state;
-  const claim = claimed.claim, owner = ownerOf(address, claimed.record.stageId, id);
+  const claim = claimed.claim, owner = ownerOf(address, claimed.record.stageId, id, claimed.claim.generation);
   const guard = async (tx: StateTransaction): Promise<void> => {
     if (!(await readClaim(tx, rt, address, id, claim)).held) throw new StateConflict("review media lease lost");
   };
@@ -347,6 +549,7 @@ export async function runStudioReviewMedia(rt: StudioReviewJobRuntime, address: 
     options.onDisposition?.("lost");
     return state;
   };
+  let durable: ReviewCommit | null = null;
   try {
     const source = await readSource(rt.media.store, address, claimed.record);
     const joins = joinsOf(source);
@@ -410,9 +613,17 @@ export async function runStudioReviewMedia(rt: StudioReviewJobRuntime, address: 
     const outputs = { rate: first.probe.rate, frames: first.probe.frames, timeline: { digest: timelineFile.digest, bytes: timelineFile.bytes }, proxies, windows, tool: first.tool, preview: first.preview, strip: first.strip };
     const checked = reviewMediaOutputsSchema.safeParse(outputs);
     if (!checked.success) throw new MediaFailure("source_unreadable", "Review output facts are invalid");
-    const finished = await updateClaim(rt, address, id, claim, { outputs: checked.data });
-    return finished.held ? finished.state : lost(finished.state);
+    durable = await commitReviewOutputs(rt, address, claimed.record, beforeTimeline.state, claim, checked.data);
+    if (durable === null) return lost(checkedState(await rt.db.get<unknown>(statePath(address, id))));
+    const finished = await finishCommittedReview(rt, address, claimed.record, claim.generation, durable, false);
+    if (finished !== null) return finished;
+    options.onDisposition?.("promotion_blocked");
+    return checkedState(await rt.db.get<unknown>(statePath(address, id)));
   } catch (error) {
+    if (durable !== null) {
+      options.onDisposition?.("promotion_blocked");
+      return checkedState(await rt.db.get<unknown>(statePath(address, id)));
+    }
     const failed = await updateClaim(rt, address, id, claim, { failure: failureOf(error) });
     return failed.held ? failed.state : lost(failed.state);
   }
@@ -422,6 +633,164 @@ export function studioViewingDigests(read: StudioReviewMediaRead): readonly stri
   const outputs = read.state.outputs;
   if (read.state.state !== "finished" || outputs === null) return [];
   return [...new Set([outputs.timeline.digest, ...outputs.proxies.map((proxy) => proxy.digest), ...outputs.windows.map((window) => window.digest)])].sort();
+}
+
+/** All durable record references, including private review outputs, not just viewer media. */
+export function studioReviewRecordDigests(read: StudioReviewMediaRead): readonly string[] {
+  const digests = [read.record.sourceDigest];
+  const outputs = read.state.outputs;
+  if (outputs !== null) {
+    digests.push(outputs.timeline.digest, ...outputs.proxies.map((proxy) => proxy.digest), ...outputs.windows.map((window) => window.digest));
+    if (outputs.preview !== null) digests.push(outputs.preview.digest);
+    if (outputs.strip !== null) digests.push(outputs.strip.digest);
+    const items = (outputs as ReviewMediaOutputs & {
+      readonly items?: readonly {
+        readonly digest: string;
+        readonly source?: { readonly digest: string };
+        readonly preview?: { readonly digest: string } | null;
+        readonly strip?: { readonly digest: string } | null;
+      }[];
+    }).items ?? [];
+    for (const item of items) {
+      digests.push(item.digest);
+      if (item.source) digests.push(item.source.digest);
+      if (item.preview) digests.push(item.preview.digest);
+      if (item.strip) digests.push(item.strip.digest);
+    }
+  }
+  return [...new Set(digests)].sort();
+}
+
+export interface StudioStagingReclaim {
+  readonly state: "available" | "unavailable";
+  readonly deleted: number;
+  readonly promoted: number;
+  readonly finished: number;
+  readonly kept: number;
+  readonly skipped: number;
+  readonly complete: boolean;
+}
+export type StudioReviewReclaimRuntime = Pick<StudioRuntime, "db" | "clock"> & {
+  readonly media: Pick<StudioMediaRuntime, "store" | "jobs">;
+  readonly maxClockSkewMs?: number;
+  readonly log?: (line: string) => void;
+};
+
+const REVIEW_STAGING_CURSOR = "studioReviewStaging/cursor";
+interface ReviewStagingCursor { readonly format: "studio-review-staging-cursor-v1"; readonly after: string | null }
+
+function checkedStagingCursor(value: ReviewStagingCursor | null): ReviewStagingCursor {
+  if (value === null) return { format: "studio-review-staging-cursor-v1", after: null };
+  if (value.format !== "studio-review-staging-cursor-v1" || (value.after !== null && typeof value.after !== "string")) throw new StateConflict("invalid review staging cursor");
+  return value;
+}
+
+export async function reclaimStudioReviewStaging(rt: StudioReviewReclaimRuntime, options: {
+  readonly untilMs: number;
+  readonly pageSize?: number;
+}): Promise<StudioStagingReclaim> {
+  const limit = options.pageSize ?? 100, skew = rt.maxClockSkewMs ?? 1000;
+  if (!Number.isSafeInteger(options.untilMs) || options.untilMs < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 1000 ||
+    !Number.isSafeInteger(skew) || skew < 0) throw new StateConflict("invalid review staging sweep");
+  const staging = rt.media.store.staging;
+  if (!staging?.list) return { state: "unavailable", deleted: 0, promoted: 0, finished: 0, kept: 0, skipped: 0, complete: false };
+  const initial = checkedStagingCursor(await rt.db.get<ReviewStagingCursor>(REVIEW_STAGING_CURSOR));
+  const result = { state: "available" as const, deleted: 0, promoted: 0, finished: 0, kept: 0, skipped: 0, complete: false };
+  if (clock(rt) >= options.untilMs) return result;
+  const objects = await staging.list(initial.after, limit);
+  let last = initial.after;
+  const started = new Set<string>();
+  const advance = async (after: string | null, expected?: string | null): Promise<void> => {
+    await rt.db.transaction(async (tx) => {
+      const raw = await tx.get<ReviewStagingCursor>(REVIEW_STAGING_CURSOR);
+      const current = checkedStagingCursor(raw);
+      if (after === null) {
+        if (current.after !== expected) return;
+      } else if (current.after !== null && Buffer.compare(Buffer.from(current.after), Buffer.from(after)) >= 0) return;
+      const next: ReviewStagingCursor = { format: "studio-review-staging-cursor-v1", after };
+      if (raw === null) tx.create(REVIEW_STAGING_CURSOR, next); else tx.set(REVIEW_STAGING_CURSOR, next);
+    });
+  };
+  for (const object of objects) {
+    if (clock(rt) >= options.untilMs) return result;
+    const parsed = parseStudioReviewStagingName(object.name);
+    if (!parsed || !Number.isSafeInteger(object.generation) || object.generation < 1) {
+      result.skipped++;
+      rt.log?.("Review staging object has an invalid name or generation.");
+      await advance(object.name);
+      last = object.name;
+      continue;
+    }
+    const address = { accountId: parsed.accountId, productionId: parsed.productionId };
+    const now = clock(rt);
+    let decision: { readonly kind: "delete" | "keep" | "check"; readonly restart?: boolean; readonly alarm?: string; readonly file?: StudioStagedReviewFile; readonly proof?: StudioReviewPromotionProof };
+    try {
+      decision = await rt.db.transaction(async (tx) => {
+        const [rawRecord, rawState, rawClaim, rawProof] = await Promise.all([
+          tx.get<unknown>(recordPath(address, parsed.recordId)), tx.get<unknown>(statePath(address, parsed.recordId)),
+          tx.get<unknown>(claimPath(address, parsed.recordId)), tx.get<unknown>(promotionPath(address, parsed.recordId, parsed.generation)),
+        ]);
+        if (rawRecord === null || rawState === null || rawClaim === null) return { kind: "keep" as const, alarm: "Review staging claim is missing or older than its object." };
+        const record = checkedRecord(rawRecord, address, parsed.recordId), state = checkedState(rawState), claim = checkedClaim(rawClaim);
+        if (!claim || claim.generation < parsed.generation) return { kind: "keep" as const, alarm: "Review staging claim is missing or older than its object." };
+        if (claim.generation > parsed.generation) return { kind: "delete" as const };
+        const live = state.state === "running" && (state.leaseUntil === null || Date.parse(state.leaseUntil) + skew > now);
+        if (claim.committed !== undefined) {
+          const keep = studioReviewRecordDigests({ record, state: { ...state, outputs: claim.committed.outputs } });
+          const source = claim.committed.sources[parsed.digest];
+          if (!source) return { kind: "keep" as const };
+          if (source.generation !== object.generation) return { kind: "keep" as const, alarm: "Review staging generation changed after commit." };
+          if (!keep.includes(parsed.digest)) return { kind: "keep" as const };
+          const proof = checkedPromotion(rawProof, parsed.recordId, parsed.generation)?.digests[parsed.digest];
+          if (!proof) return { kind: "keep" as const, restart: !live && state.state !== "finished" };
+          if (proof.bytes !== source.bytes || proof.mediaType !== source.mediaType) {
+            return { kind: "keep" as const, alarm: "Review promotion proof conflicts with its commit.", restart: !live && state.state !== "finished" };
+          }
+          return { kind: "check" as const, file: { digest: parsed.digest, bytes: source.bytes, mediaType: source.mediaType }, proof, restart: !live && state.state !== "finished" };
+        }
+        if (live || state.state === "finished") return { kind: "keep" as const };
+        if (claim.reclaimed?.generation !== parsed.generation) {
+          tx.set(claimPath(address, parsed.recordId), { ...(rawClaim as Record<string, unknown>), reclaimed: { generation: parsed.generation, atMs: now } });
+        }
+        return { kind: "delete" as const };
+      });
+    } catch (error) {
+      if (!(error instanceof StateConflict)) throw error;
+      rt.log?.("Review staging record or promotion proof is invalid.");
+      decision = { kind: "keep" };
+    }
+    if (decision.alarm) rt.log?.(decision.alarm);
+    if (decision.kind === "check") {
+      if (!proofMatches(decision.file!, decision.proof, await staging.storedMetadata(parsed.digest))) {
+        rt.log?.("Review promotion generation or metadata changed.");
+      }
+      decision = { kind: "keep", ...(decision.restart === undefined ? {} : { restart: decision.restart }) };
+    }
+    if (decision.kind === "delete") {
+      try {
+        const removed = await staging.remove(object.name, object.generation);
+        if (removed === "deleted") result.deleted++; else result.skipped++;
+      } catch (error) {
+        if (!(error instanceof GcsPreconditionError)) throw error;
+        result.skipped++;
+      }
+    } else {
+      result.kept++;
+      const key = `${parsed.accountId}:${parsed.productionId}:${parsed.recordId}`;
+      if (decision.restart && !started.has(key)) {
+        started.add(key);
+        try { await rt.media.jobs.start({ ...address, id: parsed.recordId }); }
+        catch { rt.log?.("Review promotion recovery could not start."); }
+      }
+    }
+    await advance(object.name);
+    last = object.name;
+  }
+  if (objects.length < limit) {
+    await advance(null, last);
+    result.complete = true;
+  }
+  return result;
 }
 
 export async function studioPlayerMade(rt: StudioReviewRuntime, address: StudioAddress, input: StudioPlayerMadeInput): Promise<{ readonly kind: "player"; readonly madeBy: StudioMadeBy; readonly player: StudioPlayerSource; readonly blocks: readonly [] }> {

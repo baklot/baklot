@@ -482,10 +482,6 @@ export async function admitStudioRequest<Request, Payload>(input: StudioAdmitInp
   const reason = excluded.get(keyOf(pin));
   if (reason !== undefined) throw new StudioAdmissionHeld("route_unavailable", `${pin.provider}/${pin.model} cannot take this request (${reason})`);
  }
- const holds = [...excluded].map(([key, reason]) => {
-  const [provider, model] = JSON.parse(key) as [string, string];
-  return `${provider}/${model}: ${reason}`;
- });
  const selectionInput = {
   ...baseSelection,
   candidates: pin !== undefined && !("identity" in pin) ? baseSelection.candidates.filter((model) => keyOf(model) === keyOf(pin)) : baseSelection.candidates,
@@ -501,7 +497,17 @@ export async function admitStudioRequest<Request, Payload>(input: StudioAdmitInp
   const route = studioRouteFor(candidate.provider, operationClass);
   const request = requests.get(keyOf(candidate));
   if (route === null || request === undefined) throw new StateConflict("eligible candidate has no gated request or route");
-  const ready = await input.prepare(request, hostedOperationId(productionId, input.logicalStepId, input.expectedOrdinal));
+  let ready: StudioPreparedTransport;
+  try {
+   ready = await input.prepare(request, hostedOperationId(productionId, input.logicalStepId, input.expectedOrdinal));
+  } catch (error) {
+   // Only a route-specific preparation refusal can remove one offer without holding the request.
+   if (!(error instanceof StudioAdmissionHeld) || error.reason !== "route_unavailable") throw error;
+   const reason = `${error.reason}: ${error.detail}`;
+   if (pin !== undefined && !("identity" in pin)) throw new StudioAdmissionHeld(error.reason, `${candidate.provider}/${candidate.model} cannot take this request (${reason})`);
+   excluded.set(keyOf(candidate), reason);
+   continue;
+  }
   if (ready.operationClass !== operationClass) throw new StateConflict(`the prepared class ${ready.operationClass} does not match ${operationClass}`);
   const requestDigest = operationInputDigest(request as unknown as Json);
   const transportDigest = operationTransportDigest(ready.transport);
@@ -516,8 +522,16 @@ export async function admitStudioRequest<Request, Payload>(input: StudioAdmitInp
   quotes.push(quote);
   priced.set(`${candidate.provider}\u0000${candidate.model}`, { request, requestDigest, transport: ready.transport, transportDigest, handle: ready.handle, endpointId: route.endpointId });
  }
- const selection = selectProvider({ ...selectionInput, quotes });
- if (selection.status === "held") throw new StudioAdmissionHeld(selection.reason, [heldDetail(selection.considered, facts), ...holds].join("; "));
+ // Filter only this selection; the stored routing rule remains unchanged.
+ const selection = selectProvider({ ...selectionInput, rule: { ...selectionInput.rule, permitted: selectionInput.rule.permitted.filter((model) => !excluded.has(keyOf(model))) }, quotes });
+ if (selection.status === "held") {
+  const considered = selection.considered.filter((item) => item.excluded?.code !== "not_permitted" || !excluded.has(keyOf(item)));
+  const holds = [...excluded].map(([key, reason]) => {
+   const [provider, model] = JSON.parse(key) as [string, string];
+   return `${provider}/${model}: ${reason}`;
+  });
+  throw new StudioAdmissionHeld(selection.reason, [heldDetail(considered, facts), ...holds].join("; "));
+ }
  if (selection.status === "refused") throw new StudioControllerRefused(selection.detail, [selection.reason]);
  if (selection.status !== "selected") throw new StudioControllerRefused("a studio request selects one model, not a comparison", []);
  const chosen = selection.chosen;

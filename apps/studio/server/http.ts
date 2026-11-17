@@ -1,4 +1,5 @@
 import type { IncomingHttpHeaders, IncomingMessage, ServerResponse } from "node:http";
+import { holdArtifactScope, withArtifactScope } from "../../../packages/core/src/gcs-store.ts";
 import type { StudioServerDeps } from "./deps.ts";
 
 /** L73: every response carries this policy. */
@@ -18,6 +19,10 @@ export interface StudioRoute {
   readonly path: string;
   /** The largest body the route accepts. Defaults to JSON_BODY_LIMIT. */
   readonly bodyLimit?: number;
+  /** The matched route handles Authorization itself, rather than using the browser-route refusal. */
+  readonly allowAuthorization?: true;
+  /** This route creates and owns its operation scopes instead of the ordinary request scope. */
+  readonly artifactScope?: "self";
   /** The status a bearer token gets here before anything else runs. Browser routes answer 403; the studio routes answer 401 (SR-1 N7). */
   readonly bearerRefusalStatus?: 401 | 403;
   readonly handle: (ctx: StudioContext) => void | Promise<void>;
@@ -364,9 +369,24 @@ function matchSegments(segments: readonly Segment[], parts: readonly string[]): 
   return params;
 }
 
-/** The paths that take an agent's bearer token: the MCP endpoint and the OAuth and discovery routes. Every other route is a browser route and refuses any Authorization header (L88). */
+/** Existing agent endpoints accept bearer tokens; other routes refuse Authorization unless the matched route handles it. */
 export function agentBearerAllowed(pathname: string): boolean {
   return pathname === "/mcp" || pathname.startsWith("/oauth/") || pathname.startsWith("/.well-known/");
+}
+
+/** A returned handler may still have a response body consuming an artifact. */
+function responseSettled(res: ServerResponse): Promise<void> {
+  if (res.writableFinished || res.destroyed) return Promise.resolve();
+  return new Promise((resolve) => {
+    const done = () => {
+      res.off("finish", done);
+      res.off("close", done);
+      resolve();
+    };
+    res.once("finish", done);
+    res.once("close", done);
+    if (res.writableFinished || res.destroyed) done();
+  });
 }
 
 /**
@@ -385,7 +405,7 @@ export async function dispatchRequest(req: IncomingMessage, res: ServerResponse,
     sendJson(res, 405, { error: "method_not_allowed" });
     return;
   }
-  if (req.headers.authorization !== undefined && !agentBearerAllowed(url.pathname)) {
+  if (req.headers.authorization !== undefined && match.route.allowAuthorization !== true && !agentBearerAllowed(url.pathname)) {
     sendJson(res, match.route.bearerRefusalStatus ?? 403, { error: "bearer_refused" });
     return;
   }
@@ -400,19 +420,29 @@ export async function dispatchRequest(req: IncomingMessage, res: ServerResponse,
     body = bounded;
   }
   const ctx = createContext({ req, res, url, params: match.params, body, deps });
-  try {
-    await match.route.handle(ctx);
-  } catch (error) {
-    if (ctx.signal.aborted) return;
-    if (!(error instanceof HttpError)) logRequestFailure(method, match.route.path, error);
-    if (!res.headersSent) {
-      if (error instanceof HttpError) sendJson(res, error.status, { error: error.code });
-      else sendJson(res, 500, { error: "internal_error" });
+  const runHandler = async () => {
+    try {
+      await match.route.handle(ctx);
+    } catch (error) {
+      if (ctx.signal.aborted) return;
+      if (!(error instanceof HttpError)) logRequestFailure(method, match.route.path, error);
+      if (!res.headersSent) {
+        if (error instanceof HttpError) sendJson(res, error.status, { error: error.code });
+        else sendJson(res, 500, { error: "internal_error" });
+      }
+      return;
     }
-    return;
-  }
-  if (!ctx.signal.aborted && !res.headersSent) {
-    logRequestFailure(method, match.route.path, new Error("the route returned without a response"));
-    sendJson(res, 500, { error: "no_response" });
+    if (!ctx.signal.aborted && !res.headersSent) {
+      logRequestFailure(method, match.route.path, new Error("the route returned without a response"));
+      sendJson(res, 500, { error: "no_response" });
+    }
+  };
+  if (match.route.artifactScope === "self") {
+    await runHandler();
+  } else {
+    await withArtifactScope({ untilMs: Date.now() + 60_000 }, async () => {
+      holdArtifactScope(responseSettled(res));
+      await runHandler();
+    });
   }
 }

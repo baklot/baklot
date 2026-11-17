@@ -2,6 +2,8 @@ import type { StateDatabase } from "../../../packages/pipeline/src/hosted/produc
 import { isLoopbackHost, type StudioConfig, type StudioProofEnvironment } from "./config.ts";
 import type { StudioPlanAssessmentPort } from "./plan-assessment-port.ts";
 import type { StudioMediaRuntime } from "../../../packages/pipeline/src/hosted/studio/review-media.ts";
+import type { ArtifactStore, StoredArtifact } from "../../../packages/core/src/ports.ts";
+import type { StudioPricing } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 
 /** The fetch vendor clients use. Locally it is the guard below; deployed it is the platform fetch. */
 export type VendorFetch = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
@@ -21,6 +23,12 @@ export interface StudioMail {
   readonly apiKey: string;
 }
 
+export interface StudioProviderIo {
+  sign(artifact: Pick<StoredArtifact, "digest" | "bytes" | "mediaType">, ttlMs: number, assertLeaseActive: () => void): Promise<{ readonly url: string; readonly expiresAtMs: number }>;
+  fetch(policy: string, url: string, allowedMediaTypes: readonly string[], assertLeaseActive: () => void): Promise<{ readonly bytes: Uint8Array; readonly mediaType: string }>;
+  readonly content: ArtifactStore;
+}
+
 export interface StudioServerDeps {
   readonly config: StudioConfig;
   /** The one store every studio record lives in (L68). */
@@ -37,6 +45,11 @@ export interface StudioServerDeps {
   /** The engine port a connected agent's plan assessment completes through (L87). Absent until the loop is wired: then /mcp is not mounted. */
   readonly planAssessment?: StudioPlanAssessmentPort;
   readonly media?: StudioMediaRuntime;
+  readonly sweeperEmail?: string;
+  readonly pricing?: StudioPricing;
+  readonly providerIo?: StudioProviderIo;
+  /** Reads one bounded page of persisted studio account document IDs. */
+  readonly studioAccountsPage?: (after: string | null, limit: number) => Promise<readonly string[]>;
 }
 
 export interface VendorFetchMount {

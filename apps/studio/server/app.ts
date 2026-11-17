@@ -15,6 +15,8 @@ import { studioInvitationRoutes } from "./routes/invitations.ts";
 import { oauthRoutes } from "./routes/oauth.ts";
 import { mcpRoutes } from "./mcp.ts";
 import { operatorProofRoutes } from "./operator-proof.ts";
+import { studioWorkRoutes } from "./routes/work.ts";
+import { studioWorkMountOf } from "./runtime.ts";
 import { browserSessionOf } from "./session.ts";
 import { studioChangeInterpreterOf } from "./interpreter.ts";
 import { createStudioPlanAssessmentAdapter } from "./plan-assessment-adapter.ts";
@@ -93,6 +95,7 @@ export function createStudioRequestListener(deps: StudioServerDeps, extraModules
     oauthRoutes,
     mcpRoutes(planAssessment),
     operatorProofRoutes(deps.proof),
+    studioWorkRoutes(studioWorkMountOf(deps, runtime)),
   ];
   const compiled = compileRoutes([...withoutReplaced(production, extraModules), ...extraModules]);
   const shells = compileRoutes(shellModules);

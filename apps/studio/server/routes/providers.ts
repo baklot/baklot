@@ -5,6 +5,7 @@ import type { StudioPerson } from "../../../../packages/pipeline/src/hosted/stud
 import type { StudioAddress } from "../../../../packages/pipeline/src/hosted/studio/controller-core.ts";
 import { ownerActChallengePath, prepareOwnerAct, recordOwnerAct, type OwnerActChallengeRecord } from "../../../../packages/pipeline/src/hosted/studio/owner-acts.ts";
 import { studioModelPageView, studioProviderPageView, studioProvidersView } from "../../../../packages/pipeline/src/hosted/studio/provider-pages.ts";
+import { prepareStudioProviderFailure } from "../../../../packages/pipeline/src/hosted/studio/settlement.ts";
 import { studioSpendPage } from "../../../../packages/pipeline/src/hosted/studio/spend.ts";
 import { StudioViewRefused, studioProductionOf } from "../../../../packages/pipeline/src/hosted/studio/views.ts";
 import type { StudioServerDeps } from "../deps.ts";
@@ -58,6 +59,9 @@ async function ownerRefusals<T>(action: () => Promise<T>): Promise<T> {
 
 /** The new account and production routes. The app wiring mounts this module in P13. */
 export function providerRoutes(deps: StudioServerDeps): StudioRouteModule {
+ const mediaStore = deps.media?.store;
+ const providerFailure = mediaStore === undefined ? undefined : (address: StudioAddress, operationId: string) =>
+  prepareStudioProviderFailure(deps.db, mediaStore, address, operationId);
  return [
   {
    method: "GET", path: "/api/studio/account/providers", bearerRefusalStatus: 401,
@@ -93,7 +97,7 @@ export function providerRoutes(deps: StudioServerDeps): StudioRouteModule {
    handle: async (ctx) => {
     const person = await owner(ctx);
     const address = await addressOf(ctx, person.accountId);
-    ctx.json(200, await studioSpendPage(deps.db, address));
+    ctx.json(200, await studioSpendPage(deps.db, address, providerFailure === undefined ? {} : { providerFailure }));
    },
   },
   {
@@ -109,13 +113,14 @@ export function providerRoutes(deps: StudioServerDeps): StudioRouteModule {
    handle: async (ctx) => {
     const person = await owner(ctx, true);
     const address = await addressOf(ctx, person.accountId);
-    const operationIds = bodyOf(ctx).operationIds;
-    if (!Array.isArray(operationIds) || operationIds.length < 1 || operationIds.length > 50 ||
+    const body = bodyOf(ctx);
+    const operationIds = body.operationIds;
+    if (Object.keys(body).some((key) => key !== "operationIds") || !Array.isArray(operationIds) || operationIds.length < 1 || operationIds.length > 50 ||
      operationIds.some((id) => typeof id !== "string" || id.length === 0 || Buffer.byteLength(id, "utf8") > 500) ||
      new Set(operationIds).size !== operationIds.length) throw new HttpError(400, "invalid_payload");
     const prepared = await ownerRefusals(() => prepareOwnerAct(deps.db, person.accountId, {
      actor: person, act: { kind: "write_off_many", productionId: address.productionId, operationIds },
-    }, studioOwnerActOptions(deps, sessionTokenOf(ctx.headers, sessionCookieName(deps.config)))));
+    }, { ...studioOwnerActOptions(deps, sessionTokenOf(ctx.headers, sessionCookieName(deps.config))), ...(providerFailure === undefined ? {} : { providerFailure }) }));
     ctx.json(200, { challengeId: prepared.challengeId, webAuthnChallenge: limitsWebAuthnChallenge(prepared), expiresAt: prepared.challenge.expiresAt });
    },
   },
@@ -125,11 +130,11 @@ export function providerRoutes(deps: StudioServerDeps): StudioRouteModule {
     const person = await owner(ctx, true);
     const address = await addressOf(ctx, person.accountId);
     const body = bodyOf(ctx);
-    if (typeof body.challengeId !== "string" || body.challengeId.length === 0 || body.response === undefined) throw new HttpError(400, "invalid_payload");
+    if (Object.keys(body).some((key) => key !== "challengeId" && key !== "response") || typeof body.challengeId !== "string" || body.challengeId.length === 0 || body.response === undefined) throw new HttpError(400, "invalid_payload");
     const challenge = await deps.db.get<OwnerActChallengeRecord>(ownerActChallengePath(person.accountId, body.challengeId));
     if (challenge === null || challenge.act.kind !== "write_off_many" || challenge.act.productionId !== address.productionId) throw new HttpError(404, "not_found");
     const result = await ownerRefusals(() => recordOwnerAct(deps.db, person.accountId, { challengeId: body.challengeId as string, actor: person, response: body.response as Json }, {
-     ...studioOwnerActOptions(deps, sessionTokenOf(ctx.headers, sessionCookieName(deps.config))), verifier: createStudioAssertionVerifier({ db: deps.db, rp: relyingPartyOf(deps.config), person }),
+     ...studioOwnerActOptions(deps, sessionTokenOf(ctx.headers, sessionCookieName(deps.config))), ...(providerFailure === undefined ? {} : { providerFailure }), verifier: createStudioAssertionVerifier({ db: deps.db, rp: relyingPartyOf(deps.config), person }),
     }));
     ctx.json(200, { kind: result.kind, at: result.at, after: result.after });
    },
