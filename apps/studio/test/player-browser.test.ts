@@ -502,34 +502,50 @@ describe("the player on real stage pages", () => {
       const video = document.querySelector(".made-player video.frame");
       const section = document.querySelector(".made-player section.player");
       if (!(video instanceof HTMLVideoElement) || section === null) throw new Error("no player");
-      const out: { at: number; state: string | null; paused: boolean; time: number; picture: number; sound: number }[] = [];
+      const out: { at: number; state: string | null; paused: boolean; time: number; picture: number; sound: number; frameTime: number | null; presented: number; readyState: number; seeking: boolean }[] = [];
+      let frameTime: number | null = null;
+      let presented = 0;
+      const onFrame = (_now: number, metadata: VideoFrameCallbackMetadata): void => {
+        frameTime = metadata.mediaTime;
+        presented = metadata.presentedFrames;
+        callback = video.requestVideoFrameCallback(onFrame);
+      };
+      let callback = video.requestVideoFrameCallback(onFrame);
       const started = performance.now();
       while (performance.now() - started < 5_000) {
-        out.push({ at: Math.round(performance.now() - started), state: section.getAttribute("data-state"), paused: video.paused, time: video.currentTime,
-          picture: Number(Reflect.get(video, "webkitVideoDecodedByteCount")), sound: Number(Reflect.get(video, "webkitAudioDecodedByteCount")) });
+        out.push({
+          at: Math.round(performance.now() - started), state: section.getAttribute("data-state"), paused: video.paused, time: video.currentTime,
+          picture: Number(Reflect.get(video, "webkitVideoDecodedByteCount")), sound: Number(Reflect.get(video, "webkitAudioDecodedByteCount")),
+          frameTime, presented, readyState: video.readyState, seeking: video.seeking
+        });
         const tick = Promise.withResolvers<void>();
         setTimeout(() => tick.resolve(), 100);
         await tick.promise;
       }
+      video.cancelVideoFrameCallback(callback);
       return out;
     });
     const first = samples[0];
     const last = samples.at(-1);
+    const firstPresented = samples.find((sample) => sample.frameTime !== null);
     if (first === undefined || last === undefined) throw new Error("no samples");
-    // 6.4's invariant at every sample: playing means the element is not paused and its time moved since the sample before.
+    // currentTime is an approximate clock, not a frame-presented signal. Check non-regression at each poll
+    // and require both the native clock and presented picture to advance across the observed interval.
     const broken = samples.flatMap((sample, index) => {
       const before = samples[index - 1];
       if (sample.state !== "playing") return [];
       if (sample.paused) return [`paused at ${sample.at} ms`];
-      return before !== undefined && before.state === "playing" && sample.time <= before.time ? [`still at ${sample.at} ms`] : [];
+      return before !== undefined && before.state === "playing" && sample.time < before.time
+        ? [`media time regressed: ${JSON.stringify({ before, sample })}`] : [];
     });
     expect({
       reachedPlaying: samples.some((sample) => sample.state === "playing"),
       advancedOneSecond: last.time - first.time >= 1,
+      presentedOneSecond: firstPresented?.frameTime != null && last.frameTime !== null && last.frameTime - firstPresented.frameTime >= 1 && last.presented > firstPresented.presented,
       pictureBytesRose: last.picture > first.picture,
       soundBytesRose: last.sound > first.sound,
       broken,
-    }).toEqual({ reachedPlaying: true, advancedOneSecond: true, pictureBytesRose: true, soundBytesRose: true, broken: [] });
+    }).toEqual({ reachedPlaying: true, advancedOneSecond: true, presentedOneSecond: true, pictureBytesRose: true, soundBytesRose: true, broken: [] });
     await page.click('.made-player [data-player="play"]');
     expect(browser.nonLoopbackRequests()).toEqual([]);
   }, BROWSER_TIMEOUT_MS);
