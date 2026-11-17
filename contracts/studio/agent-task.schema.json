@@ -130,6 +130,18 @@
       "items": {
         "type": "object",
         "additionalProperties": false,
+        "not": {
+          "required": [
+            "gate",
+            "subjects"
+          ],
+          "properties": {
+            "subjects": {},
+            "gate": {
+              "const": true
+            }
+          }
+        },
         "required": [
           "role",
           "medium",
@@ -148,6 +160,12 @@
               "image",
               "video",
               "audio"
+            ]
+          },
+          "subjects": {
+            "enum": [
+              "items",
+              "primary"
             ]
           },
           "task": {

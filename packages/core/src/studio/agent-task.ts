@@ -7,7 +7,7 @@ import type { StudioStageDefinition } from "./stage.ts";
 import { validateWithZod, type StudioValidationResult } from "./validation.ts";
 
 /** SHA-256 of contracts/studio/agent-task.schema.json. */
-export const AGENT_TASK_SCHEMA_SHA256 = "a986df92ce9267dbc9d97b14bc408955bf121511ba7a0bf7b632b3e207136d8f";
+export const AGENT_TASK_SCHEMA_SHA256 = "571343997b46ce6f1ebf1230dcf2642ca075d7f15f3af7b666f44f9c4e90200b";
 
 const targetSchema = z.string().regex(/^[a-z][a-z0-9-]*(\/(\*|[A-Za-z0-9][A-Za-z0-9._~-]*))*$/);
 const tokensSchema = z.number().int().min(256).max(16384);
@@ -31,11 +31,14 @@ const reviseSchema = z.object({
 const readSchema = z.object({
   role: studioAgentRoleIdSchema,
   medium: z.enum(["text", "image", "video", "audio"]),
+  subjects: z.enum(["items", "primary"]).optional(),
   task: agentBoundedText(600),
   maxOutputTokens: tokensSchema,
   enabled: z.boolean(),
   gate: z.boolean(),
-}).strict();
+}).strict().refine((read) => !read.gate || read.subjects === undefined, {
+  path: ["subjects"], message: "gate reads select their gate inputs",
+});
 
 export const studioAgentTaskSchema = z.object({
   schemaVersion: z.literal(1),
@@ -73,6 +76,11 @@ export function validateStudioAgentTaskForStage(
   }
   for (const [index, read] of task.reads.entries()) {
     if (!stage.readers.includes(read.role)) fail(`reads[${index}].role`, "must be a reader of the stage");
+    if (read.subjects !== undefined && stage.artifacts.primary === null) {
+      fail(`reads[${index}].subjects`, "an explicit read subject requires a primary artifact");
+    } else if (read.subjects === "items" && studioAgentItemPatterns(stage).length === 0) {
+      fail(`reads[${index}].subjects`, "an item read requires a non-primary artifact pattern");
+    }
   }
   const checkDocuments = (targets: readonly string[], field: string) => {
     for (const target of targets) {
@@ -92,4 +100,14 @@ export function validateStudioAgentTaskForStage(
     }
   }
   return failures.length > 0 ? { valid: false, failures } : result;
+}
+
+/** Item reads exclude every pattern that can select the stage's primary artifact. */
+export function studioAgentItemPatterns(stage: Pick<StudioStageDefinition, "artifacts">): readonly string[] {
+  const primary = stage.artifacts.primary?.split("/");
+  if (primary === undefined) return [];
+  return stage.artifacts.patterns.filter((pattern) => {
+    const parts = pattern.split("/");
+    return parts.length !== primary.length || parts.some((part, index) => part !== "*" && part !== primary[index]);
+  });
 }

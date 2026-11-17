@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { AGENT_RULES_SCHEMA_SHA256, validateStudioAgentRules } from "../../src/studio/agent-rules.ts";
 import { AGENT_CHARTER_SCHEMA_SHA256, validateStudioAgentCharter } from "../../src/studio/agent-charter.ts";
-import { AGENT_TASK_SCHEMA_SHA256, validateStudioAgentTask, validateStudioAgentTaskForStage } from "../../src/studio/agent-task.ts";
+import { AGENT_TASK_SCHEMA_SHA256, studioAgentItemPatterns, validateStudioAgentTask, validateStudioAgentTaskForStage } from "../../src/studio/agent-task.ts";
 import { AGENT_EXECUTOR_SCHEMA_SHA256, validateStudioAgentExecutor } from "../../src/studio/agent-executor.ts";
 import {
   AGENT_CANDIDATE_SCHEMA_SHA256, AGENT_READ_SCHEMA_SHA256, AGENT_WORK_SCHEMA_SHA256,
@@ -69,6 +69,46 @@ describe("agent contract context", () => {
     const rejected = validateStudioAgentTaskForStage(routed, pages.value, { cut: cut.value }, { cut: unvalidated });
     expect(rejected.valid).toBe(false);
     if (!rejected.valid) expect(rejected.failures.some((failure) => failure.field === "revise.at")).toBe(true);
+  });
+
+  test("explicit subjects require a primary while an omitted selector preserves the existing rule", () => {
+    const task = validateStudioAgentTask(readJson("contracts/studio/agent-task/valid-primary-read.json"));
+    const stage = validateStudioStageDefinition(readJson("contracts/studio/stages/pages.json"));
+    if (!task.valid || !stage.valid) throw new Error("invalid primary-read fixture");
+    const withoutPrimary = { ...stage.value, artifacts: { ...stage.value.artifacts, primary: null } };
+    for (const subjects of ["primary", "items"] as const) {
+      const selected = { ...task.value, reads: task.value.reads.map((read) => ({ ...read, subjects })) };
+      const result = validateStudioAgentTaskForStage(selected, withoutPrimary);
+      expect(result.valid).toBe(false);
+      if (!result.valid) expect(result.failures.map((failure) => failure.field)).toContain("reads[0].subjects");
+    }
+    const existing = { ...task.value, reads: task.value.reads.map(({ subjects: _subjects, ...read }) => read) };
+    expect(validateStudioAgentTaskForStage(existing, withoutPrimary).valid).toBe(true);
+    expect(validateStudioAgentTaskForStage(task.value, stage.value).valid).toBe(true);
+  });
+
+  test("item patterns cannot select the primary through a wildcard", () => {
+    const task = validateStudioAgentTask(readJson("contracts/studio/agent-task/valid-primary-read.json"));
+    const stage = validateStudioStageDefinition(readJson("contracts/studio/stages/pages.json"));
+    if (!task.valid || !stage.valid) throw new Error("invalid primary-read fixture");
+    const items = { ...task.value, reads: task.value.reads.map((read) => ({ ...read, subjects: "items" as const })) };
+    const primaryOnly = { ...stage.value, artifacts: { primary: "reel/takes", patterns: ["reel/takes", "reel/*"] } };
+    expect(studioAgentItemPatterns(primaryOnly)).toEqual([]);
+    expect(validateStudioAgentTaskForStage(items, primaryOnly).valid).toBe(false);
+    const withItems = { ...primaryOnly, artifacts: { ...primaryOnly.artifacts, patterns: [...primaryOnly.artifacts.patterns, "take/*/*", "reel/*/*"] } };
+    expect(studioAgentItemPatterns(withItems)).toEqual(["take/*/*", "reel/*/*"]);
+    expect(validateStudioAgentTaskForStage(items, withItems).valid).toBe(true);
+  });
+
+  test("gate reads reject both explicit subject selectors", () => {
+    const task = validateStudioAgentTask(readJson("contracts/studio/agent-task/valid-primary-read.json"));
+    if (!task.valid) throw new Error("invalid primary-read fixture");
+    for (const subjects of ["primary", "items"]) {
+      const value = { ...task.value, reads: task.value.reads.map((read) => ({ ...read, gate: true, subjects })) };
+      expect(validateStudioAgentTask(value).valid).toBe(false);
+    }
+    const gate = { ...task.value, reads: task.value.reads.map(({ subjects: _subjects, ...read }) => ({ ...read, gate: true })) };
+    expect(validateStudioAgentTask(gate).valid).toBe(true);
   });
 
   test("bounded instructions and reads count Unicode code points", () => {
