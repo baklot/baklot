@@ -4,7 +4,7 @@ import {
   STUDIO_AGENT_WORK_FORMAT, studioAgentCandidateIdSchema, studioAgentCandidateSchema, studioAgentWorkIdSchema, studioAgentWorkIndexSchema, studioAgentWorkOpenSchema,
   studioAgentWorkRecordSchema, type StudioAgentWorkIndex, type StudioAgentWorkRecord,
 } from "../../../../core/src/studio/agent-work.ts";
-import { principalSchema, type CreativeStation, type StatusReasonCode } from "../../../../core/src/studio/common.ts";
+import { type CreativeStation, type StatusReasonCode } from "../../../../core/src/studio/common.ts";
 import { validateBrief } from "../../../../core/src/studio/documents/brief.ts";
 import type { StageCall } from "../../../../core/src/studio/stage-call.ts";
 import { validateStudioPointer, validateStudioRevision, type StudioPointer, type StudioRevision } from "../../../../core/src/studio/revision.ts";
@@ -30,6 +30,7 @@ import { loadStudioStageRegistry } from "./stage-registry.ts";
 import { STUDIO_STAGE_MODULES } from "./stages/index.ts";
 import { readStudioStageCallView, type StudioStageViewOptions } from "./stage-view.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
+import { studioCommissionPath, parseStudioCommissionRecord } from "./commission-store.ts";
 
 export const AGENT_RUNNER_LEASE_MS = 900_000;
 export const AGENT_STUDIO_LEASE_MS = 300_000;
@@ -170,11 +171,10 @@ function inputDigest(stageId: CreativeStation, env: PreparedEnvironment, commiss
   };
 }
 async function commissionOf(rt: StudioRuntime, address: StudioAddress): Promise<{ readonly at: string; readonly person: StudioPerson; readonly digest: string } | null> {
-  const raw = await rt.db.get<{ readonly format?: unknown; readonly commission?: { readonly schemaVersion?: unknown; readonly productionId?: unknown; readonly createdAt?: unknown; readonly createdBy?: unknown } }>(`${hostedProductionPath(address.accountId, address.productionId)}/commission/current`);
-  if (raw === null) return null;
-  const person = principalSchema.safeParse(raw.commission?.createdBy);
-  if (raw.format !== "studio-commission-v1" || raw.commission?.schemaVersion !== 1 || raw.commission.productionId !== address.productionId || typeof raw.commission.createdAt !== "string" || !Number.isFinite(Date.parse(raw.commission.createdAt)) || !person.success || person.data.kind !== "person" || person.data.accountId !== address.accountId) throw new StateValueIntegrityError("invalid studio commission");
-  return { at: raw.commission.createdAt, person: person.data, digest: studioDigest(raw) };
+  const raw = await rt.db.get<unknown>(studioCommissionPath(address));
+  const commission = parseStudioCommissionRecord(raw, address);
+  if (commission === null) return null;
+  return { at: commission.createdAt, person: commission.createdBy, digest: studioDigest(raw) };
 }
 async function assertEnvironment(tx: StateTransaction, address: StudioAddress, env: PreparedEnvironment): Promise<void> {
   const [source, heads] = await Promise.all([

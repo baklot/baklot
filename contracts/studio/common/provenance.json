@@ -1,6 +1,23 @@
 {
   "schemaVersion": 1,
   "fixtures": {
+    "valid-studio-medium-audio.json": {
+      "class": "synthetic", "sources": [], "assumptions": ["A sound production."], "dropped": [], "target": "#/$defs/studioMedium"
+    },
+    "invalid-studio-medium.json": {
+      "class": "synthetic", "sources": [], "assumptions": ["Video is not a production medium."], "dropped": [],
+      "target": "#/$defs/studioMedium", "rejects": { "layer": "schema", "instancePath": "", "keyword": "enum" }
+    },
+    "valid-engine-gate-bridge.json": {
+      "class": "synthetic", "sources": [], "assumptions": ["The bridge continuity gate."], "dropped": [], "target": "#/$defs/engineGate"
+    },
+    "valid-artifact-type-destinations.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/common.schema.json#/$defs/artifactType"],
+      "assumptions": [],
+      "dropped": [],
+      "target": "#/$defs/artifactType"
+    },
     "valid-human-stage-take.json": {
       "class": "synthetic",
       "sources": ["contracts/studio/common.schema.json#/$defs/humanStage"],
@@ -186,10 +203,10 @@
     "invalid-anchor-timeline-track-id.json": {
       "class": "synthetic",
       "sources": ["contracts/studio/common.schema.json#/$defs/anchor"],
-      "assumptions": ["A local track id cannot contain a slash."],
+      "assumptions": ["A track id cannot be empty."],
       "dropped": [],
       "target": "#/$defs/anchor",
-      "rejects": { "layer": "schema", "instancePath": "/track", "keyword": "pattern" }
+      "rejects": { "layer": "schema", "instancePath": "/track", "keyword": "minLength" }
     },
     "invalid-anchor-timeline-track-label-missing.json": {
       "class": "synthetic",
@@ -225,6 +242,20 @@
       "class": "synthetic",
       "sources": ["contracts/studio/common.schema.json#/$defs/anchor"],
       "assumptions": ["A single-frame moment does not name a track or an item."],
+      "dropped": [],
+      "target": "#/$defs/anchor"
+    },
+    "valid-anchor-timeline-spaced-ids.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/common.schema.json#/$defs/anchor", "contracts/studio/review-media.schema.json#/$defs/text"],
+      "assumptions": ["A review source's track and item ids can contain spaces."],
+      "dropped": [],
+      "target": "#/$defs/anchor"
+    },
+    "valid-anchor-timeline-slash-ids.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/common.schema.json#/$defs/anchor", "contracts/studio/review-media.schema.json#/$defs/text"],
+      "assumptions": ["A review source's track and item ids can contain slashes."],
       "dropped": [],
       "target": "#/$defs/anchor"
     },

@@ -6,14 +6,19 @@ import { stagePath } from "./head.ts";
 export const DETAILS_TABS = ["Evidence", "Versions", "Depends on", "Cost", "Files"] as const;
 export type DetailsTab = (typeof DETAILS_TABS)[number];
 
+/** The tabs of a view. A member's view (`viewer.kind === "member"`) carries no spend, cost or files: no Cost, no Files. */
+export function detailsTabsOf(view: StudioStageView): readonly DetailsTab[] {
+  return view.viewer.kind === "member" ? DETAILS_TABS.filter((tab) => tab !== "Cost" && tab !== "Files") : DETAILS_TABS;
+}
+
 const tabId = (tab: DetailsTab): string => `details-tab-${tab.toLowerCase().replace(/\s+/g, "-")}`;
 
 /** The proposal screen's route in `paths.ts`. Typed against that list, so a changed route fails the type check here. */
-const PROPOSAL_ROUTE: (typeof STUDIO_CLIENT_PATHS)[number] = "/studio/:productionId/pages/proposals/:proposalId";
+const PROPOSAL_ROUTE: (typeof STUDIO_CLIENT_PATHS)[number] = "/studio/:productionId/:stageId/proposals/:proposalId";
 
 /** The client address of a proposal: the proposal screen's route with its two segments filled. */
-function proposalPath(productionId: string, proposalId: string): string {
-  return PROPOSAL_ROUTE.replace(":productionId", encodeURIComponent(productionId)).replace(":proposalId", encodeURIComponent(proposalId));
+function proposalPath(productionId: string, stageId: string, proposalId: string): string {
+  return PROPOSAL_ROUTE.replace(":productionId", encodeURIComponent(productionId)).replace(":stageId", encodeURIComponent(stageId)).replace(":proposalId", encodeURIComponent(proposalId));
 }
 
 /** A record: each label with its fact. A pair with no fact is left out. */
@@ -33,7 +38,7 @@ function costRecord(cost: StudioStageCost): HTMLElement {
       ["Provider key", `${cost.provider} · ${cost.model}`],
       ["Quoted", cost.quoted],
       ["Reserved", cost.hasReservation ? cost.reserved : null],
-      ["Spent", cost.spent],
+      ["Spent", cost.spent !== null && cost.provisional ? `${cost.spent} (provisional, from the listed rate)` : cost.spent],
       ["Record", h("code", null, cost.record)],
     ]),
   );
@@ -97,7 +102,7 @@ function body(view: StudioStageView, tab: DetailsTab): Child {
               { class: "meta" },
               "Origin ",
               h("code", null, version.origin),
-              version.proposalId === null ? null : [" · ", h("a", { href: proposalPath(view.productionId, version.proposalId) }, "Proposal ", h("code", null, version.proposalId))],
+              version.proposalId === null ? null : [" · ", h("a", { href: proposalPath(view.productionId, view.stage.id, version.proposalId) }, "Proposal ", h("code", null, version.proposalId))],
             ),
           )));
     case "Depends on":
@@ -110,7 +115,8 @@ function body(view: StudioStageView, tab: DetailsTab): Child {
         h("p", null, view.inputs === "every" || view.inputs.length > 0 ? "Any stage it is made from gets a new version." : "Nothing: it is made from no other stage."),
       ];
     case "Cost":
-      return [
+      // Only the owner's view has this tab (detailsTabsOf) and carries spend; a member's view has none to draw.
+      return !("spend" in view) ? null : [
         h("p", null, view.spend.line),
         view.cost.map(costRecord),
         view.costEmpty === null ? null : h("p", null, view.costEmpty),
@@ -123,11 +129,12 @@ function body(view: StudioStageView, tab: DetailsTab): Child {
   }
 }
 
-/** The Details panel's content: its head with Close, the five tabs, and the selected tab's body. */
+/** The Details panel's content: its head with Close, the view's tabs (five for the owner), and the selected tab's body. */
 export function detailsPanel(view: StudioStageView, close: () => void): HTMLElement[] {
+  const tabsOfView = detailsTabsOf(view);
   let selected: DetailsTab = "Evidence";
   const panel = h("div", { class: "context-body", id: "details-body", role: "tabpanel", tabindex: "0" });
-  const buttons = DETAILS_TABS.map((tab) => {
+  const buttons = tabsOfView.map((tab) => {
     const button = h("button", { type: "button", role: "tab", id: tabId(tab), "aria-controls": "details-body", "data-action": `details-tab:${tab}` }, tab);
     button.addEventListener("click", () => select(tab));
     return button;
@@ -135,7 +142,7 @@ export function detailsPanel(view: StudioStageView, close: () => void): HTMLElem
   const select = (tab: DetailsTab): void => {
     selected = tab;
     for (const [index, button] of buttons.entries()) {
-      const on = DETAILS_TABS[index] === selected;
+      const on = tabsOfView[index] === selected;
       button.setAttribute("aria-selected", String(on));
       button.tabIndex = on ? 0 : -1;
     }
@@ -145,10 +152,10 @@ export function detailsPanel(view: StudioStageView, close: () => void): HTMLElem
   const tabs = h("div", { class: "details-tabs", role: "tablist", "aria-label": "Details" }, buttons);
   tabs.addEventListener("keydown", (event) => {
     if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") return;
-    const index = DETAILS_TABS.indexOf(selected);
-    const next = DETAILS_TABS[(index + (event.key === "ArrowRight" ? 1 : DETAILS_TABS.length - 1)) % DETAILS_TABS.length]!;
+    const index = tabsOfView.indexOf(selected);
+    const next = tabsOfView[(index + (event.key === "ArrowRight" ? 1 : tabsOfView.length - 1)) % tabsOfView.length]!;
     select(next);
-    buttons[DETAILS_TABS.indexOf(next)]!.focus();
+    buttons[tabsOfView.indexOf(next)]!.focus();
     event.preventDefault();
   });
   const closeButton = h("button", { type: "button", class: "quiet", "data-action": "details-close" }, "Close");

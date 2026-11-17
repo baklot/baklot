@@ -3,9 +3,14 @@ import { createHash } from "node:crypto";
 import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { MemoryGcsStorageDriver } from "../../../core/src/gcs-driver.ts";
+import { PassThrough } from "node:stream";
+import type { ArtifactDigest } from "../../../core/src/domain.ts";
+import { CloudGcsStorageDriver, MemoryGcsStorageDriver } from "../../../core/src/gcs-driver.ts";
+import { GcsArtifactStore } from "../../../core/src/gcs-store.ts";
 import { hostedArtifactPath, hostedArtifactProductionGrantPath, hostedArtifactSourceGrantPath } from "../../src/hosted/artifact-grants.ts";
+import { createOwnedArtifactStore } from "../../src/hosted/artifact-registry-v2.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
+import { StateConflict, type StateTransaction } from "../../src/hosted/production-state.ts";
 import { createStudioMediaStore, STUDIO_MEDIA_PREFIX, StudioMediaRefused, studioMediaRef, studioMediaUrl, type StudioMediaOwner, type StudioMediaProbe } from "../../src/hosted/studio/media-store.ts";
 
 const BUCKET = "media-test";
@@ -15,24 +20,69 @@ const digestOf = (value: Uint8Array | string) => `sha256:${createHash("sha256").
 const objectOf = (digest: string) => `${STUDIO_MEDIA_PREFIX}/sha256/${digest.slice(7, 9)}/${digest.slice(7)}`;
 const text = (value: Uint8Array | null) => value === null ? null : Buffer.from(value).toString("utf8");
 
+async function expectStorageFailure(promise: Promise<unknown>): Promise<void> {
+  let caught: unknown;
+  try {
+    await promise;
+  } catch (error) {
+    caught = error;
+  }
+  expect(caught).toBeInstanceOf(StudioMediaRefused);
+  expect((caught as StudioMediaRefused).code).toBe("storage_unavailable");
+  expect((caught as StudioMediaRefused).message).toBe("storage_unavailable");
+}
+
 class ObservedDriver extends MemoryGcsStorageDriver {
   readonly ranges: { start: number; end: number; generation: number }[] = [];
   uploads = 0;
   replaceOnNextRead: string | null = null;
   sizeOverride: number | null = null;
+  failStat = false;
+  failUpload = false;
+  failReadAt: number | null = null;
+  holdNextRange = false;
+  ignoreRangeAbort = false;
+  readonly entered = Promise.withResolvers<void>();
+  readonly release = Promise.withResolvers<void>();
+  readonly twoStats = Promise.withResolvers<void>();
+  watchedStats = 0;
+  watchStats = false;
+  abortedRanges = 0;
 
   override async upload(bucket: string, objectPath: string, bytes: Uint8Array | string, options?: Parameters<MemoryGcsStorageDriver["upload"]>[3]) {
+    if (this.failUpload) throw new Error(`upload failed for ${bucket}/${objectPath}`);
     this.uploads++;
     return super.upload(bucket, objectPath, bytes, options);
   }
 
   override async stat(bucket: string, objectPath: string) {
+    if (this.watchStats && ++this.watchedStats === 2) this.twoStats.resolve();
+    if (this.failStat) throw new Error(`stat failed for ${bucket}/${objectPath}`);
     const object = await super.stat(bucket, objectPath);
     return object && this.sizeOverride !== null ? { ...object, size: this.sizeOverride } : object;
   }
 
-  override async downloadRange(bucket: string, objectPath: string, range: { readonly start: number; readonly end: number }, generation: number) {
+  override async downloadRange(bucket: string, objectPath: string, range: { readonly start: number; readonly end: number }, generation: number, signal?: AbortSignal) {
     this.ranges.push({ ...range, generation });
+    if (this.holdNextRange) {
+      this.holdNextRange = false;
+      this.entered.resolve();
+      if (this.ignoreRangeAbort) {
+        await this.release.promise;
+      } else {
+        const aborted = Promise.withResolvers<void>();
+        const onAbort = () => { this.abortedRanges++; aborted.resolve(); };
+        signal?.addEventListener("abort", onAbort, { once: true });
+        try {
+          if (signal?.aborted) onAbort();
+          await Promise.race([this.release.promise, aborted.promise]);
+          signal?.throwIfAborted();
+        } finally {
+          signal?.removeEventListener("abort", onAbort);
+        }
+      }
+    }
+    if (this.ranges.length === this.failReadAt) throw new Error(`read failed for ${bucket}/${objectPath}`);
     if (this.replaceOnNextRead !== null) {
       const replacement = this.replaceOnNextRead;
       this.replaceOnNextRead = null;
@@ -86,6 +136,76 @@ describe("studio media store", () => {
     });
   });
 
+  test("a lost lease refuses owned metadata and grants even when bytes were stored", async () => {
+    const { db, driver, store } = await setup();
+    const bytes = Buffer.from("guarded pixels");
+    const digest = digestOf(bytes);
+    const guard = async () => { throw new StateConflict("lease lost"); };
+    await expect(store.put(OWNER, bytes, "image/png", guard)).rejects.toThrow("lease lost");
+    expect(await driver.stat(BUCKET, objectOf(digest))).not.toBeNull();
+    expect(await db.get(hostedArtifactPath(OWNER.accountId, digest))).toBeNull();
+    expect(await db.get(hostedArtifactProductionGrantPath(OWNER.accountId, digest, OWNER.productionId))).toBeNull();
+    expect(await db.get(hostedArtifactSourceGrantPath(OWNER.accountId, digest, OWNER))).toBeNull();
+    expect(await store.stat(OWNER, digest)).toBeNull();
+    expect(await store.readRange(OWNER, digest, { start: 0, end: bytes.length - 1 })).toBeNull();
+  });
+
+  test("the grant transaction also checks the lease when it changes after metadata", async () => {
+    const { db, store } = await setup();
+    const path = "leases/current";
+    await db.transaction(async (tx) => { tx.create(path, { held: true }); });
+    const transact = db.transaction.bind(db);
+    let first = true;
+    db.transaction = async (body) => {
+      const result = await transact(body);
+      if (first) {
+        first = false;
+        await transact(async (tx) => { tx.set(path, { held: false }); });
+      }
+      return result;
+    };
+    const guard = async (tx: StateTransaction) => {
+      if (!(await tx.get<{ held: boolean }>(path))?.held) throw new StateConflict("lease lost");
+    };
+    const bytes = Buffer.from("lost between writes");
+    const digest = digestOf(bytes);
+    await expect(store.put(OWNER, bytes, "image/png", guard)).rejects.toThrow("lease lost");
+    expect(await db.get(hostedArtifactPath(OWNER.accountId, digest))).not.toBeNull();
+    expect(await db.get(hostedArtifactProductionGrantPath(OWNER.accountId, digest, OWNER.productionId))).toBeNull();
+    expect(await db.get(hostedArtifactSourceGrantPath(OWNER.accountId, digest, OWNER))).toBeNull();
+    expect(await store.stat(OWNER, digest)).toBeNull();
+    expect(await store.readRange(OWNER, digest, { start: 0, end: bytes.length - 1 })).toBeNull();
+  });
+
+  test("the owned artifact registry applies its guard to the grant transaction", async () => {
+    const { db, driver, dir } = await setup();
+    const raw = new GcsArtifactStore({ bucket: BUCKET, storageDriver: driver, localCacheDir: dir, prefix: STUDIO_MEDIA_PREFIX, immutableWrites: true });
+    const guarded = createOwnedArtifactStore({ accountId: OWNER.accountId, source: OWNER, state: db, store: raw, guard: async () => { throw new StateConflict("lease lost"); } });
+    const bytes = Buffer.from("registry guarded bytes");
+    const digest = digestOf(bytes);
+    await expect(guarded.put(bytes, "image/png")).rejects.toThrow("lease lost");
+    expect(await driver.stat(BUCKET, objectOf(digest))).not.toBeNull();
+    expect(await db.get(hostedArtifactPath(OWNER.accountId, digest))).toBeNull();
+    expect(await db.get(hostedArtifactProductionGrantPath(OWNER.accountId, digest, OWNER.productionId))).toBeNull();
+    expect(await db.get(hostedArtifactSourceGrantPath(OWNER.accountId, digest, OWNER))).toBeNull();
+    expect(await guarded.get(digest as ArtifactDigest)).toBeNull();
+  });
+
+  test("an active lease permits both metadata and grant writes", async () => {
+    const { db, store } = await setup();
+    const path = "leases/current";
+    await db.transaction(async (tx) => { tx.create(path, { held: true }); });
+    let checks = 0;
+    const guard = async (tx: StateTransaction) => {
+      checks++;
+      if (!(await tx.get<{ held: boolean }>(path))?.held) throw new StateConflict("lease lost");
+    };
+    const media = await store.put(OWNER, Buffer.from("active lease"), "image/png", guard);
+    expect(checks).toBe(2);
+    expect(await store.stat(OWNER, media.digest)).toEqual(media);
+    expect(await db.get(hostedArtifactProductionGrantPath(OWNER.accountId, media.digest, OWNER.productionId))).not.toBeNull();
+  });
+
   test("a record naming another production is not exposed even with a grant", async () => {
     const { db, store } = await setup();
     const media = await store.put(OWNER, Buffer.from("still"), "image/png");
@@ -96,6 +216,55 @@ describe("studio media store", () => {
     });
     expect(await store.stat(OWNER, media.digest)).toBeNull();
     expect(await store.readRange(OWNER, media.digest, { start: 0, end: 1 })).toBeNull();
+  });
+
+  test("legacy granted media remains readable without a duration and reads do not rewrite its record", async () => {
+    const { db, driver, store, dir } = await setup(async () => ({ durationSeconds: 1.25 }));
+    const rawStore = new GcsArtifactStore({ bucket: BUCKET, storageDriver: driver, localCacheDir: dir, prefix: STUDIO_MEDIA_PREFIX, immutableWrites: true });
+    const legacy = createOwnedArtifactStore({ accountId: OWNER.accountId, source: { productionId: OWNER.productionId, unitId: OWNER.unitId, operation: OWNER.operation }, state: db, store: rawStore });
+    for (const mediaType of ["video/mp4", "image/png"]) {
+      const bytes = Buffer.from(`legacy ${mediaType}`);
+      const item = await legacy.put(bytes, mediaType);
+      const recordPath = hostedArtifactPath(OWNER.accountId, item.digest);
+      const before = await db.get<Record<string, unknown>>(recordPath);
+      expect(before?.durationSeconds).toBeUndefined();
+      expect(await store.stat(OWNER, item.digest)).toEqual({ digest: item.digest, bytes: bytes.length, mediaType, durationSeconds: null });
+      expect(text(await store.readRange(OWNER, item.digest, { start: 0, end: bytes.length - 1 }))).toBe(bytes.toString());
+      expect(await db.get(recordPath)).toEqual(before);
+    }
+  });
+
+  test("driver stat failures are typed and hide object identifiers", async () => {
+    const { driver, store } = await setup();
+    const artifact = await store.artifactStore(OWNER).put(Buffer.from("stat source"), "image/png");
+    driver.failStat = true;
+    await expectStorageFailure(store.readRange(OWNER, artifact.digest, { start: 0, end: 1 }));
+    await expectStorageFailure(store.artifactStore(OWNER).get(artifact.digest));
+    await expectStorageFailure(store.artifactStore(OWNER).verify(artifact.digest));
+  });
+
+  test("generation verification failures are typed and hide object identifiers", async () => {
+    const { driver, store } = await setup();
+    const media = await store.put(OWNER, Buffer.from("verify source"), "image/png");
+    driver.failReadAt = 1;
+    await expectStorageFailure(store.readRange(OWNER, media.digest, { start: 0, end: 1 }));
+  });
+
+  test("range download failures are typed and hide object identifiers", async () => {
+    const { driver, store } = await setup();
+    const media = await store.put(OWNER, Buffer.from("range source"), "image/png");
+    driver.failReadAt = 2;
+    await expectStorageFailure(store.readRange(OWNER, media.digest, { start: 0, end: 1 }));
+  });
+
+  test("both write paths type storage failures without publishing grants", async () => {
+    const { db, driver, store } = await setup();
+    const source = Buffer.from("failed source");
+    driver.failUpload = true;
+    await expectStorageFailure(store.put(OWNER, source, "image/png"));
+    await expectStorageFailure(store.artifactStore(OWNER).put(source, "image/png"));
+    expect(await db.get(hostedArtifactPath(OWNER.accountId, digestOf(source)))).toBeNull();
+    expect(await db.get(hostedArtifactProductionGrantPath(OWNER.accountId, digestOf(source), OWNER.productionId))).toBeNull();
   });
 
   test("verifies each generation once, clamps in the store, and refuses tampered bytes", async () => {
@@ -147,6 +316,140 @@ describe("studio media store", () => {
       { start: 0, end: 1024 * 1024 - 1, generation },
       { start: 1024 * 1024, end: 1024 * 1024 + 7, generation },
       { start: 3, end: 4, generation },
+    ]);
+  });
+
+  test("a canceled verification stops its waiter and never caches its partial generation", async () => {
+    const { driver, store } = await setup();
+    const media = await store.put(OWNER, Buffer.alloc(2 * 1024 * 1024 + 4, 67), "image/png");
+    driver.holdNextRange = true;
+    const controller = new AbortController();
+    const pending = store.readRange(OWNER, media.digest, { start: 0, end: 3 }, controller.signal);
+    await driver.entered.promise;
+    controller.abort();
+    const nextTurn = Promise.withResolvers<"still-waiting">();
+    setImmediate(() => nextTurn.resolve("still-waiting"));
+    try {
+      expect(await Promise.race([pending, nextTurn.promise])).toBeNull();
+      expect(driver.abortedRanges).toBe(1);
+      expect(driver.ranges).toHaveLength(1);
+    } finally {
+      driver.release.resolve();
+      await pending;
+    }
+    const before = driver.ranges.length;
+    expect(await store.readRange(OWNER, media.digest, { start: 0, end: 3 })).toEqual(new Uint8Array([67, 67, 67, 67]));
+    expect(driver.ranges.length - before).toBe(4);
+    expect(driver.ranges.slice(before, before + 3).map((range) => range.start)).toEqual([0, 1024 * 1024, 2 * 1024 * 1024]);
+  });
+
+  test("concurrent cold ranges share a generation verification and warm reads skip it", async () => {
+    const { driver, store } = await setup();
+    const media = await store.put(OWNER, Buffer.alloc(2 * 1024 * 1024 + 4, 68), "image/png");
+    driver.holdNextRange = true;
+    driver.watchStats = true;
+    const first = store.readRange(OWNER, media.digest, { start: 0, end: 1 });
+    await driver.entered.promise;
+    const second = store.readRange(OWNER, media.digest, { start: 2, end: 3 });
+    await driver.twoStats.promise;
+    const subscribed = Promise.withResolvers<void>();
+    setImmediate(() => subscribed.resolve());
+    await subscribed.promise;
+    driver.release.resolve();
+    expect(await first).toEqual(new Uint8Array([68, 68]));
+    expect(await second).toEqual(new Uint8Array([68, 68]));
+    expect(driver.ranges.filter((range) => range.end - range.start > 2).map((range) => range.start))
+      .toEqual([0, 1024 * 1024, 2 * 1024 * 1024]);
+    const before = driver.ranges.length;
+    expect(await store.readRange(OWNER, media.digest, { start: 4, end: 5 })).toEqual(new Uint8Array([68, 68]));
+    expect(driver.ranges.length - before).toBe(1);
+  });
+
+  test("one canceled waiter leaves the shared verification running for its peer", async () => {
+    const { driver, store } = await setup();
+    const media = await store.put(OWNER, Buffer.alloc(2 * 1024 * 1024 + 4, 69), "image/png");
+    driver.holdNextRange = true;
+    driver.watchStats = true;
+    const controller = new AbortController();
+    const first = store.readRange(OWNER, media.digest, { start: 0, end: 1 }, controller.signal);
+    await driver.entered.promise;
+    const second = store.readRange(OWNER, media.digest, { start: 2, end: 3 });
+    await driver.twoStats.promise;
+    const subscribed = Promise.withResolvers<void>();
+    setImmediate(() => subscribed.resolve());
+    await subscribed.promise;
+    controller.abort();
+    const nextTurn = Promise.withResolvers<"still-waiting">();
+    setImmediate(() => nextTurn.resolve("still-waiting"));
+    try {
+      expect(await Promise.race([first, nextTurn.promise])).toBeNull();
+      expect(driver.abortedRanges).toBe(0);
+    } finally {
+      driver.release.resolve();
+    }
+    expect(await second).toEqual(new Uint8Array([69, 69]));
+    expect(driver.ranges.filter((range) => range.end - range.start > 2).map((range) => range.start))
+      .toEqual([0, 1024 * 1024, 2 * 1024 * 1024]);
+  });
+
+  test("canceling a warm object's final range cancels only that download", async () => {
+    const { driver, store } = await setup();
+    const media = await store.put(OWNER, Buffer.from("warm range"), "image/png");
+    expect(text(await store.readRange(OWNER, media.digest, { start: 0, end: 0 }))).toBe("w");
+    driver.holdNextRange = true;
+    const controller = new AbortController();
+    const pending = store.readRange(OWNER, media.digest, { start: 1, end: 3 }, controller.signal);
+    await driver.entered.promise;
+    controller.abort();
+    expect(await pending).toBeNull();
+    expect(driver.abortedRanges).toBe(1);
+    const before = driver.ranges.length;
+    expect(text(await store.readRange(OWNER, media.digest, { start: 1, end: 3 }))).toBe("arm");
+    expect(driver.ranges.length - before).toBe(1);
+  });
+
+  test("a new waiter does not overlap an uninterruptible canceled chunk", async () => {
+    const { driver, store } = await setup();
+    const media = await store.put(OWNER, Buffer.alloc(1024 * 1024 + 4, 72), "image/png");
+    driver.holdNextRange = true;
+    driver.ignoreRangeAbort = true;
+    driver.watchStats = true;
+    const controller = new AbortController();
+    const first = store.readRange(OWNER, media.digest, { start: 0, end: 1 }, controller.signal);
+    await driver.entered.promise;
+    controller.abort();
+    expect(await first).toBeNull();
+    const second = store.readRange(OWNER, media.digest, { start: 2, end: 3 });
+    await driver.twoStats.promise;
+    const turn = Promise.withResolvers<void>();
+    setImmediate(() => turn.resolve());
+    await turn.promise;
+    expect(driver.ranges).toHaveLength(1);
+    driver.release.resolve();
+    expect(await second).toEqual(new Uint8Array([72, 72]));
+    expect(driver.ranges.map((range) => range.start)).toEqual([0, 0, 1024 * 1024, 2]);
+  });
+
+  test("the cloud driver destroys its in-flight bounded stream on cancellation", async () => {
+    const stream = new PassThrough();
+    const calls: unknown[] = [];
+    const storage = {
+      bucket(name: string) {
+        return { file(path: string, options: unknown) {
+          calls.push({ name, path, options });
+          return { createReadStream(range: unknown) { calls.push(range); return stream; } };
+        } };
+      },
+    };
+    const driver = new CloudGcsStorageDriver(storage as never);
+    const controller = new AbortController();
+    const pending = driver.downloadRange(BUCKET, "/object", { start: 2, end: 7 }, 19, controller.signal);
+    controller.abort();
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    expect(stream.destroyed).toBe(true);
+    expect(calls).toEqual([
+      { name: BUCKET, path: "object", options: { generation: 19 } },
+      { start: 2, end: 7 },
     ]);
   });
 

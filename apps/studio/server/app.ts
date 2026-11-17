@@ -9,6 +9,9 @@ import { keysRoutes } from "./routes/keys.ts";
 import { limitsRoutes } from "./routes/limits.ts";
 import { studioRoutes } from "./routes/studio.ts";
 import { stageRoutes } from "./routes/stages.ts";
+import { studioReviewRoutes } from "./routes/review.ts";
+import { studioMediaRoutes } from "./routes/media.ts";
+import { studioInvitationRoutes } from "./routes/invitations.ts";
 import { oauthRoutes } from "./routes/oauth.ts";
 import { mcpRoutes } from "./mcp.ts";
 import { operatorProofRoutes } from "./operator-proof.ts";
@@ -43,6 +46,7 @@ export function studioRuntimeOf(deps: StudioServerDeps): StudioRuntime {
       return predicate(gate, kind, medium);
     },
     interpreter: studioChangeInterpreterOf(deps, { maxClockSkewMs: MAX_CLOCK_SKEW_MS }),
+    ...(deps.media === undefined ? {} : { media: deps.media }),
   };
 }
 
@@ -78,11 +82,14 @@ export function createStudioRequestListener(deps: StudioServerDeps, extraModules
   const production: readonly StudioRouteModule[] = [
     healthRoutes,
     authRoutes,
-    passkeyRoutes(browserSessionOf),
+    passkeyRoutes((ctx) => browserSessionOf(ctx, { members: true })),
     keysRoutes(browserSessionOf),
     limitsRoutes(browserSessionOf),
     studioRoutes(runtime),
     stageRoutes(runtime),
+    studioReviewRoutes(runtime),
+    studioMediaRoutes(runtime),
+    studioInvitationRoutes(runtime),
     oauthRoutes,
     mcpRoutes(planAssessment),
     operatorProofRoutes(deps.proof),

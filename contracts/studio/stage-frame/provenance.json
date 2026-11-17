@@ -2,12 +2,19 @@
   "schemaVersion": 1,
   "fixtures": {
     "valid-frame.json": {
-      "class": "authored-from-facts",
+      "class": "synthetic",
       "sources": [
         "contracts/studio/stage-frame.json"
       ],
-      "assumptions": [],
+      "assumptions": ["The audio recording-plan override exercises each optional field."],
       "dropped": []
+    },
+    "invalid-audio-kind.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/stage-frame.schema.json"],
+      "assumptions": ["The audio override names an unsupported stage kind."],
+      "dropped": [],
+      "rejects": { "layer": "schema", "instancePath": "/media/audio/shot-plan/kind", "keyword": "enum" }
     },
     "invalid-missing-story-word.json": {
       "class": "upgraded",

@@ -1,0 +1,6 @@
+{
+  "repository": "jwaldrip/cld",
+  "run": 43901596939,
+  "step": "Run deployed decoder and assembler isolation canaries",
+  "line": "delete nonexistent sandbox failed: code=1 signal=none error=none Error: sandbox not found: sandbox backlot-missing-7a8ea33877f0d209fcc49f12 is not running"
+}

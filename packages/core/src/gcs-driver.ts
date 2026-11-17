@@ -29,7 +29,7 @@ export interface GcsDeleteOptions {
 export interface GcsStorageDriver {
  download(bucket: string, objectPath: string): Promise<{ bytes: Uint8Array; metadata: GcsObjectMetadata } | null>;
  /** Reads an inclusive range from one object generation, or null if it is absent. */
- downloadRange(bucket: string, objectPath: string, range: { readonly start: number; readonly end: number }, generation: number): Promise<Uint8Array | null>;
+ downloadRange(bucket: string, objectPath: string, range: { readonly start: number; readonly end: number }, generation: number, signal?: AbortSignal): Promise<Uint8Array | null>;
  downloadToFile(bucket: string, objectPath: string, localPath: string): Promise<GcsObjectMetadata | null>;
  upload(bucket: string, objectPath: string, data: Uint8Array | string, options?: GcsUploadOptions): Promise<{ generation: number }>;
  uploadFile(bucket: string, objectPath: string, localFilePath: string, options?: GcsUploadOptions): Promise<{ generation: number }>;
@@ -86,8 +86,9 @@ export class MemoryGcsStorageDriver implements GcsStorageDriver {
   };
  }
 
- async downloadRange(bucket: string, objectPath: string, range: { readonly start: number; readonly end: number }, generation: number): Promise<Uint8Array | null> {
+ async downloadRange(bucket: string, objectPath: string, range: { readonly start: number; readonly end: number }, generation: number, signal?: AbortSignal): Promise<Uint8Array | null> {
   assertRange(range);
+  signal?.throwIfAborted();
   const cleanPath = objectPath.replace(/^\/+/, "");
   const entry = this.store.get(`${bucket}/${cleanPath}`);
   if (!entry || entry.metadata.generation !== generation) return null;
@@ -192,24 +193,29 @@ export class FileSystemGcsStorageDriver implements GcsStorageDriver {
   }
  }
 
- async downloadRange(bucket: string, objectPath: string, range: { readonly start: number; readonly end: number }, generation: number): Promise<Uint8Array | null> {
+ async downloadRange(bucket: string, objectPath: string, range: { readonly start: number; readonly end: number }, generation: number, signal?: AbortSignal): Promise<Uint8Array | null> {
   assertRange(range);
+  signal?.throwIfAborted();
   const source = path.join(this.baseDir, bucket, objectPath.replace(/^\/+/, ""));
   let file: fs.promises.FileHandle | undefined;
   try {
    file = await fs.promises.open(source, "r");
+   signal?.throwIfAborted();
    const before = fileMetadata(await file.stat({ bigint: true }));
    if (before.generation !== generation) return null;
    if (range.end >= before.size) throw new RangeError("Object range exceeds its size");
    const bytes = new Uint8Array(range.end - range.start + 1);
    let offset = 0;
    while (offset < bytes.byteLength) {
+    signal?.throwIfAborted();
     const read = await file.read(bytes, offset, bytes.byteLength - offset, range.start + offset);
+    signal?.throwIfAborted();
     if (read.bytesRead === 0) return null;
     offset += read.bytesRead;
    }
    const after = fileMetadata(await file.stat({ bigint: true }));
    const current = fileMetadata(await fs.promises.stat(source, { bigint: true }));
+   signal?.throwIfAborted();
    return after.generation === generation && current.generation === generation ? bytes : null;
   } catch (err) {
    if (isErrorWithCode(err) && err.code === "ENOENT") return null;
@@ -312,15 +318,37 @@ export class CloudGcsStorageDriver implements GcsStorageDriver {
   }
  }
 
- async downloadRange(bucket: string, objectPath: string, range: { readonly start: number; readonly end: number }, generation: number): Promise<Uint8Array | null> {
+ async downloadRange(bucket: string, objectPath: string, range: { readonly start: number; readonly end: number }, generation: number, signal?: AbortSignal): Promise<Uint8Array | null> {
   assertRange(range);
+  signal?.throwIfAborted();
   const file = this.storage.bucket(bucket).file(objectPath.replace(/^\/+/, ""), { generation });
+  if (signal === undefined) {
+   try {
+    const [bytes] = await file.download({ start: range.start, end: range.end });
+    return bytes;
+   } catch (err: unknown) {
+    if (isErrorWithCode(err) && (err.code === 404 || err.code === "404" || err.code === 412 || err.code === "412")) return null;
+    throw err;
+   }
+  }
+  const stream = file.createReadStream({ start: range.start, end: range.end });
+  const abort = () => stream.destroy(signal.reason instanceof Error ? signal.reason : new DOMException("Aborted", "AbortError"));
+  signal.addEventListener("abort", abort, { once: true });
   try {
-   const [bytes] = await file.download({ start: range.start, end: range.end });
-   return bytes;
+   const chunks: Buffer[] = [];
+   for await (const chunk of stream) {
+    signal.throwIfAborted();
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+   }
+   signal.throwIfAborted();
+   return Buffer.concat(chunks);
   } catch (err: unknown) {
+   if (signal.aborted) signal.throwIfAborted();
    if (isErrorWithCode(err) && (err.code === 404 || err.code === "404" || err.code === 412 || err.code === "412")) return null;
    throw err;
+  } finally {
+   signal.removeEventListener("abort", abort);
+   stream.destroy();
   }
  }
 

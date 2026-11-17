@@ -106,12 +106,13 @@ describe("a change request is validated before it reaches the interpreter", () =
   const productionId = await readyProduction(stack, session, auth, "route-body");
   const path = `/api/studio/productions/${productionId}/changes`;
   const bodies: readonly unknown[] = [
-   { artifactId: "script", baseRevision: "1", text: LITERAL_TEXT },
-   { artifactId: "script", baseRevision: -1, text: LITERAL_TEXT },
-   { artifactId: "script", baseRevision: 1.5, text: LITERAL_TEXT },
-   { artifactId: "script", baseRevision: 1 },
-   { artifactId: "", baseRevision: 1, text: LITERAL_TEXT },
-   { artifactId: "script", baseRevision: 1, text: "" },
+   { stageId: "pages", artifactId: "script", baseRevision: "1", text: LITERAL_TEXT },
+   { stageId: "pages", artifactId: "script", baseRevision: -1, text: LITERAL_TEXT },
+   { stageId: "pages", artifactId: "script", baseRevision: 1.5, text: LITERAL_TEXT },
+   { stageId: "pages", artifactId: "script", baseRevision: 1 },
+   { stageId: "pages", artifactId: "", baseRevision: 1, text: LITERAL_TEXT },
+   { stageId: "pages", artifactId: "script", baseRevision: 1, text: "" },
+   { artifactId: "script", baseRevision: 1, text: LITERAL_TEXT },
    ["script", 1, LITERAL_TEXT],
   ];
   for (const json of bodies) {

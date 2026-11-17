@@ -1,0 +1,9 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backlot.local/contracts/production-plan.schema.json",
+  "title": "Production plan",
+  "oneOf": [
+    { "$ref": "https://backlot.local/contracts/production-plan-v3.schema.json" },
+    { "$ref": "https://backlot.local/contracts/production-plan-audio-v1.schema.json" }
+  ]
+}

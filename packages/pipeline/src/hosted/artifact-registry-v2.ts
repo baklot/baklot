@@ -1,10 +1,12 @@
 import type { ArtifactDigest } from "../../../core/src/domain.ts";
 import type { ArtifactStore, StoredArtifact } from "../../../core/src/ports.ts";
-import { hostedAccountKey, StateConflict, type StateDatabase } from "./production-state.ts";
+import { hostedAccountKey, StateConflict, type StateDatabase, type StateTransaction } from "./production-state.ts";
 import { hostedArtifactPath, hostedArtifactProductionGrantPath, hostedArtifactSourceGrantPath, hasArtifactProductionGrant, type ArtifactSource, type ArtifactProductionGrant, type ArtifactSourceGrant } from "./artifact-grants.ts";
 export { hostedArtifactPath, hostedArtifactProductionGrantPath, hostedArtifactSourceGrantPath, hasArtifactProductionGrant, hasArtifactSourceGrant } from "./artifact-grants.ts";
 export type { ArtifactSource, ArtifactProductionGrant, ArtifactSourceGrant } from "./artifact-grants.ts";
 export interface OwnedArtifact { digest: string; mediaType: string; bytes: number; verifiedAtMs: number }
+/** Runs before registry writes in the transaction that creates the grants. */
+export type ArtifactWriteGuard = (tx: StateTransaction) => Promise<void>;
 const digestPattern = /^sha256:[a-f0-9]{64}$/;
 const text = (value: unknown): value is string => typeof value === "string" && value.trim().length > 0 && Buffer.byteLength(value, "utf8") <= 500;
 function validSource(source: ArtifactSource): boolean {
@@ -21,8 +23,8 @@ export async function readOwnedArtifact(state: StateDatabase, accountId: string,
 }
 /** Writes immutable production/source grants only after content was persisted
  * and verified. Same bytes in another production do not grant access there. */
-export function createOwnedArtifactStore(options: { accountId: string; source: ArtifactSource; state: StateDatabase; store: ArtifactStore }): ArtifactStore {
- const { accountId, source, state, store } = options;
+export function createOwnedArtifactStore(options: { accountId: string; source: ArtifactSource; state: StateDatabase; store: ArtifactStore; guard?: ArtifactWriteGuard }): ArtifactStore {
+ const { accountId, source, state, store, guard } = options;
  if (!validSource(source)) throw new Error("Invalid artifact source");
  hostedAccountKey(accountId);
  return {
@@ -33,6 +35,7 @@ export function createOwnedArtifactStore(options: { accountId: string; source: A
    const path = hostedArtifactPath(accountId, artifact.digest), productionGrantPath = hostedArtifactProductionGrantPath(accountId, artifact.digest, source.productionId), sourceGrantPath = hostedArtifactSourceGrantPath(accountId, artifact.digest, source);
    await state.transaction(async (tx) => {
     const existing = await tx.get<OwnedArtifact>(path), productionGrant = await tx.get<ArtifactProductionGrant>(productionGrantPath), sourceGrant = await tx.get<ArtifactSourceGrant>(sourceGrantPath);
+    if (guard) await guard(tx);
     if (existing && (!validRecord(existing, artifact.digest) || existing.bytes !== artifact.bytes || existing.mediaType !== artifact.mediaType)) throw new StateConflict("artifact registry conflict");
     if (productionGrant && (productionGrant.digest !== artifact.digest || productionGrant.productionId !== source.productionId)) throw new StateConflict("artifact production grant conflict");
     if (sourceGrant && (sourceGrant.digest !== artifact.digest || sourceGrant.productionId !== source.productionId || sourceGrant.unitId !== source.unitId || sourceGrant.operation !== source.operation || sourceGrant.sourceDigest !== source.sourceDigest)) throw new StateConflict("artifact source grant conflict");

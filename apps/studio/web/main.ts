@@ -2,7 +2,11 @@ import { api, ApiError, useSession, type SessionView, type StudioProductionFrame
 import { h, replaceChildren } from "./dom.ts";
 import { openAbout } from "./frame/dialogs.ts";
 import { bindPhasesToggle, frameShell } from "./frame/rail.ts";
-import { STUDIO_CLIENT_PATHS } from "./paths.ts";
+import { proposalPath, requestPath, STUDIO_CLIENT_PATHS } from "./paths.ts";
+import { NOT_AN_OWNER } from "./refusals.ts";
+import { historyScreen } from "./review/history.ts";
+import { inviteScreen } from "./review/invite.ts";
+import { notesCallsScreen } from "./review/notes-calls.ts";
 import { Router, type RouteContext, type RouteHandler } from "./router.ts";
 import { renderChrome, type ChromePlace } from "./screens/chrome.ts";
 import { agentsScreen } from "./screens/agents.ts";
@@ -12,9 +16,11 @@ import { limitsScreen } from "./screens/limits.ts";
 import { newProductionScreen } from "./screens/new-production.ts";
 import { passkeyScreen } from "./screens/passkey.ts";
 import { proposalScreen } from "./screens/proposal.ts";
+import { quoteScreen } from "./screens/quote.ts";
 import { signInScreen } from "./screens/sign-in.ts";
 import { stageScreen } from "./screens/stage.ts";
 import { studioScreen } from "./screens/studio.ts";
+import { stagePath } from "./stage/head.ts";
 
 const topbar = requireElement("topbar");
 const main = requireElement("main");
@@ -38,8 +44,12 @@ const HANDLERS: Readonly<Record<(typeof STUDIO_CLIENT_PATHS)[number], RouteHandl
   "/studio": (context) => guarded(context, renderStudio),
   "/studio/new": (context) => guarded(context, renderNew),
   "/studio/:productionId": (context) => guarded(context, openProduction),
+  "/studio/:productionId/notes": (context) => guarded(context, renderNotesCalls),
+  "/studio/:productionId/history": (context) => guarded(context, renderHistory),
+  "/studio/:productionId/invite": (context) => guarded(context, renderInvite),
   "/studio/:productionId/:stageId": (context) => guarded(context, (_context, signedIn) => renderStage(context, signedIn)),
-  "/studio/:productionId/pages/proposals/:proposalId": (context) => guarded(context, renderProposal),
+  "/studio/:productionId/:stageId/requests/:requestId": (context) => guarded(context, renderQuote),
+  "/studio/:productionId/:stageId/proposals/:proposalId": (context) => guarded(context, renderProposal),
 };
 
 // In the order of `paths.ts`: `/studio/new` comes before `/studio/:productionId`.
@@ -73,12 +83,13 @@ async function currentSession(): Promise<Check> {
  */
 async function guarded(context: RouteContext, render: (context: RouteContext, signedIn: SessionView) => Promise<void>): Promise<void> {
   const current = await currentSession();
+  if (context.signal.aborted) return;
   if (current === "unreachable") return showMessage("The studio could not be reached. Reload to try again.");
   if (current === null) return router.navigate(`/signin?next=${encodeURIComponent(pathWithQuery(context))}`, { replace: true });
   try {
     await render(context, current);
   } catch (error) {
-    await failed(error);
+    if (!context.signal.aborted) await failed(error);
   }
 }
 
@@ -96,7 +107,11 @@ async function failed(error: unknown): Promise<void> {
     router.navigate("/signin", { replace: true });
     return;
   }
+  // An invited member who opens an owner's page (keys, limits, an agent connection, a proposal) is told it is the owner's.
+  if (error instanceof ApiError && error.status === 403 && error.code === "not_an_owner") return showMessage(NOT_AN_OWNER);
+  if (error instanceof ApiError && error.status === 403) return showMessage("You do not have access to this production.");
   if (error instanceof ApiError && error.status === 404) return showMessage("This production is not in your studio.");
+  if (error instanceof ApiError && error.status >= 400 && error.status < 500 && error.status !== 408 && error.status !== 429) return showMessage("The studio refused this request.");
   showMessage("The studio could not be reached. Reload to try again.");
 }
 
@@ -113,11 +128,14 @@ function showMessage(text: string): void {
   show("message", "Baklot", [h("section", { class: "glass-pane note-pane" }, h("p", { class: "empty", role: "alert" }, text))]);
 }
 
+/** The top bar for the session the page holds. A member's frame carries no spend, so inside it the bar shows none. */
 function drawChrome(options: { place: ChromePlace; frame?: StudioProductionFrameView; about?: boolean }): void {
+  const frame = options.frame;
   renderChrome(topbar, {
     email: session?.email ?? null,
+    standing: session?.standing ?? null,
     place: options.place,
-    ...(options.frame === undefined ? {} : { production: { title: options.frame.title, scope: options.frame.scope, spend: options.frame.spend } }),
+    ...(frame === undefined ? {} : { production: { title: frame.title, scope: frame.scope, spend: "spend" in frame ? frame.spend : null } }),
     about: options.about ?? true,
     onSignOut: () => void signOut(),
     onAbout: openAbout,
@@ -280,21 +298,84 @@ function showStageNotFound(frame: StudioProductionFrameView): void {
   show("not-found", "This page does not exist", [frameShell(frame, null, page)]);
 }
 
+/**
+ * A change request's quote, inside the production's frame. A request already sent goes on to what Send answered: its
+ * proposal, or the quote that replaced it. A request path under any stage but the one the change was asked on (a stage with
+ * no change scope among them) is not found, as is a request this production does not have.
+ */
+async function renderQuote(context: RouteContext, signedIn: SessionView): Promise<void> {
+  const productionId = context.params.productionId ?? "";
+  const stageId = context.params.stageId ?? "";
+  const requestId = context.params.requestId ?? "";
+  const [frame, view] = await Promise.all([
+    api.productionFrame(productionId),
+    api.changeRequest(productionId, requestId).catch((error: unknown) => {
+      if (error instanceof ApiError && error.status === 404) return null;
+      throw error;
+    }),
+  ]);
+  if (context.signal.aborted) return;
+  if (view === null || view.stageId !== stageId) return renderNotFound();
+  if (view.sent !== null) {
+    const next = view.sent.kind === "proposal" ? proposalPath(productionId, stageId, view.sent.proposalId) : requestPath(productionId, stageId, view.sent.requestId);
+    return router.navigate(next, { replace: true });
+  }
+  drawChrome({ place: null, frame });
+  show("quote", `Proposal · ${frame.title}`, [frameShell(frame, null, quoteScreen(view, signedIn, (path) => router.navigate(path), context.signal, (error) => void failed(error)))]);
+}
+
+/** A proposal, inside the production's frame, under the stage the change was asked on. Accepting it goes back to that stage. */
 async function renderProposal(context: RouteContext, signedIn: SessionView): Promise<void> {
   const productionId = context.params.productionId ?? "";
+  const stageId = context.params.stageId ?? "";
   const proposalId = context.params.proposalId ?? "";
   const [frame, view] = await Promise.all([api.productionFrame(productionId), api.proposal(productionId, proposalId)]);
+  if (view.stageId !== stageId) return renderNotFound();
+  const stage = frame.phases.flatMap((phase) => phase.stages).find((candidate) => candidate.id === stageId);
+  if (stage === undefined) return showStageNotFound(frame);
   drawChrome({ place: null, frame });
   show("proposal", `Proposal · ${frame.title}`, [
     frameShell(
       frame,
       null,
-      proposalScreen(view, productionId, signedIn, (outcome) => {
-        if (outcome === "accepted") router.navigate(`${productionPath(productionId)}/pages`);
+      proposalScreen(view, productionId, stage, signedIn, (outcome) => {
+        if (outcome === "accepted") router.navigate(stagePath(productionId, stageId));
         else void renderProposal(context, signedIn).catch(failed);
       }),
     ),
   ]);
+}
+
+/** Notes & calls: every note and every call on the stages the person may see, newest first, in the production's frame. */
+async function renderNotesCalls(context: RouteContext): Promise<void> {
+  const productionId = context.params.productionId ?? "";
+  const [frame, view] = await Promise.all([api.productionFrame(productionId), api.notesCalls(productionId)]);
+  drawChrome({ place: null, frame });
+  show("notes-calls", `Notes & calls · ${frame.title}`, [frameShell(frame, null, notesCallsScreen(frame, view))]);
+}
+
+/**
+ * History: each stage's versions, for the owner and a delegate. The server answers 404 to anyone else, as for a page
+ * that does not exist, so the frame shows its not-found page.
+ */
+async function renderHistory(context: RouteContext): Promise<void> {
+  const productionId = context.params.productionId ?? "";
+  const frame = await api.productionFrame(productionId);
+  const view = await api.history(productionId).catch((error: unknown) => {
+    if (error instanceof ApiError && error.status === 404) return null;
+    throw error;
+  });
+  if (view === null) return showStageNotFound(frame);
+  drawChrome({ place: null, frame });
+  show("history", `History · ${frame.title}`, [frameShell(frame, null, historyScreen(frame, view))]);
+}
+
+/** Invite someone: the owner's page, `?role=` preselecting what they do. A member reads that it is the owner's. */
+async function renderInvite(context: RouteContext): Promise<void> {
+  const productionId = context.params.productionId ?? "";
+  const frame = await api.productionFrame(productionId);
+  drawChrome({ place: null, frame });
+  show("invite", `Invite someone · ${frame.title}`, [frameShell(frame, null, inviteScreen(frame, context.query.get("role")))]);
 }
 
 /** An address the studio has no page for. The bar is drawn for the session the person has, signed in or not. */

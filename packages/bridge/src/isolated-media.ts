@@ -470,28 +470,39 @@ export class IsolatedMediaClient implements IsolatedMediaPort {
    session.destroy();
   }, timeoutMs);
 
-  const readResponse = async (): Promise<Buffer> => {
+  let totalSize = 0;
+  const meter = new Transform({
+   transform(chunk: Buffer, _encoding, callback) {
+    totalSize += chunk.length;
+    if (totalSize > MAX_RESPONSE_BYTES) return callback(new Error("Decoder response exceeds maximum allowed limit"));
+    callback(null, chunk);
+   },
+  });
+  // Attach the response consumer before upload, so a fast refusal cannot be lost.
+  const transfer = pipeline(stream, meter);
+  transfer.catch(() => { });
+  const responseBody = (async (): Promise<Buffer> => {
    const chunks: Buffer[] = [];
-   let totalSize = 0;
-   for await (const chunk of stream) {
-    const buf = Buffer.from(chunk);
-    totalSize += buf.length;
-    if (totalSize > MAX_RESPONSE_BYTES) {
-     throw new Error("Decoder response exceeds maximum allowed limit");
-    }
-    chunks.push(buf);
-   }
+   for await (const chunk of meter) chunks.push(Buffer.from(chunk));
    return Buffer.concat(chunks);
-  };
+  })();
+  responseBody.catch(() => { });
+  const upload = pipeline(framed?.stream ?? sourceStream, stream);
+  upload.catch(() => { });
 
   try {
-   const [, responseBuf] = await Promise.all([pipeline(framed?.stream ?? sourceStream, stream), readResponse()]);
+   const responseBuf = await responseBody;
    if (statusCode !== 200) {
     throw new Error(`Decoder request failed (${statusCode}): ${responseBuf.toString("utf8").slice(0, 1024)}`);
    }
-   return JSON.parse(responseBuf.toString("utf8"));
+   const parsed: unknown = JSON.parse(responseBuf.toString("utf8"));
+   // A probe refusal is authoritative even if the worker stopped reading the upload.
+   if (operation === "probe_media" && measurementRecord(parsed) && parsed.kind === "media-probe-error") return parsed;
+   await Promise.all([transfer, upload]);
+   return parsed;
   } finally {
    clearTimeout(timer);
+   sourceStream.destroy();
    stream.close();
    session.close();
   }
@@ -556,10 +567,6 @@ export class IsolatedMediaClient implements IsolatedMediaPort {
     stream.once("aborted", () => response.reject(new Error("Review response aborted")));
     stream.once("close", () => { if (!received) response.reject(new Error("Review response closed before headers")); });
     timer = setTimeout(() => { stream.close(constants.NGHTTP2_CANCEL); session?.destroy(); }, REVIEW_MEDIA_TIMEOUT_MS);
-    upload = pipeline(framed.stream, stream);
-    upload.catch(() => { });
-    const headers = await response.promise;
-    if (headers.status !== 200 || !headers.contentType.startsWith("application/octet-stream")) throw new ReviewMediaError("worker_unavailable", `Decoder request failed (${headers.status})`);
     let total = 0;
     const meter = new Transform({
      transform(chunk: Buffer, _encoding, callback) {
@@ -568,9 +575,14 @@ export class IsolatedMediaClient implements IsolatedMediaPort {
       callback(null, chunk);
      },
     });
+    // Begin receiving before the upload or response headers can complete.
     transfer = pipeline(stream, meter);
     transfer.catch(() => { });
     source = meter;
+    upload = pipeline(framed.stream, stream);
+    upload.catch(() => { });
+    const headers = await response.promise;
+    if (headers.status !== 200 || !headers.contentType.startsWith("application/octet-stream")) throw new ReviewMediaError("worker_unavailable", `Decoder request failed (${headers.status})`);
    }
    const parser = new FramedMediaStreamParser(source);
    const length = (await parser.getExactBytes(4)).readUInt32BE(0);

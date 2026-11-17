@@ -13,7 +13,63 @@ import {
   loopbackOnly,
   parseNetCensus,
   parseProbeOutput,
+  probeMissingSandbox,
 } from "../src/sandbox-canary.ts";
+import { SANDBOX_LAUNCHER } from "../src/sandbox-launch.ts";
+
+describe("missing sandbox canary probe", () => {
+  const fake = `
+const [mode, op, flag, name] = process.argv.slice(1);
+if (op !== "delete" || flag !== "--force") process.exit(9);
+if (mode === "missing" || mode === "wrong-code") {
+  process.stderr.write("Error: sandbox not found: sandbox " + name + " is not running\\n");
+  process.exit(mode === "missing" ? 1 : 2);
+}
+if (mode === "denied") {
+  process.stderr.write("permission denied\\n");
+  process.exit(1);
+}
+`;
+  const fakeLauncher = (mode: string) => (command: string, args: readonly string[]) => {
+    expect(command).toBe(SANDBOX_LAUNCHER);
+    expect(args).toHaveLength(3);
+    expect(args[0]).toBe("delete");
+    expect(args[1]).toBe("--force");
+    expect(args[2]).toMatch(/^backlot-missing-[0-9a-f]{24}$/);
+    return spawnSync(process.execPath, ["-e", fake, mode, ...args]);
+  };
+
+  it("reports the exit-zero answer from the fake launcher", () => {
+    const output: string[] = [];
+    probeMissingSandbox(fakeLauncher("success"), message => output.push(message));
+    expect(output).toEqual(["delete nonexistent sandbox: deleted (code=0)"]);
+  });
+  it("reports the exact exit-one missing-sandbox answer", () => {
+    const output: string[] = [];
+    probeMissingSandbox(fakeLauncher("missing"), message => output.push(message));
+    expect(output).toEqual(["delete nonexistent sandbox: already absent (code=1)"]);
+  });
+  it("fails without reporting success for other messages or exit codes", () => {
+    const output: string[] = [];
+    expect(() => probeMissingSandbox(fakeLauncher("denied"), message => output.push(message))).toThrow('stderr="permission denied\\n"');
+    expect(() => probeMissingSandbox(fakeLauncher("wrong-code"), message => output.push(message))).toThrow("code=2 signal=none error=none");
+    expect(output).toEqual([]);
+  });
+  it("escapes and bounds both launcher output streams on failure", () => {
+    const base = spawnSync(process.execPath, ["-e", "process.exit(1)"]);
+    const run = () => ({ ...base, stdout: Buffer.from(" out\n\t"), stderr: Buffer.from(` denied\r\n${"x".repeat(5000)}`) });
+    expect(() => probeMissingSandbox(run)).toThrow('stdout=" out\\n\\t"');
+    try {
+      probeMissingSandbox(run);
+      throw new Error("expected failure");
+    } catch (error) {
+      const message = (error as Error).message;
+      expect(message).toContain('stderr=" denied\\r\\n');
+      expect(message).toContain("[truncated]");
+      expect(message.length).toBeLessThan(2500);
+    }
+  });
+});
 
 describe("parseProbeOutput", () => {
   const nonce = "0123456789abcdef0123456789abcdef";

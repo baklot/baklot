@@ -2,6 +2,7 @@ import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { Firestore } from "@google-cloud/firestore";
 import { SecretManagerServiceClient } from "@google-cloud/secret-manager";
+import type { GcsStorageDriver } from "../../../packages/core/src/gcs-driver.ts";
 import { FirestoreStateDatabase } from "../../../packages/pipeline/src/hosted/firestore-state.ts";
 import type { StateDatabase } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { loadStudioStageRegistry } from "../../../packages/pipeline/src/hosted/studio/stage-registry.ts";
@@ -10,6 +11,7 @@ import { readDeployedConfig } from "./config.ts";
 import type { StudioClock, StudioMail, StudioSecretReader, StudioServerDeps, VendorFetch } from "./deps.ts";
 import { STUDIO_DIST_DIR } from "../build.ts";
 import { loadStudioBundle, studioAssetRoutes, studioShellRoutes } from "./static.ts";
+import { deployedStudioMediaRuntime } from "./media-runtime.ts";
 
 /** The vault master is 32 bytes (L68). */
 const VAULT_MASTER_BYTES = 32;
@@ -22,6 +24,8 @@ export interface DeployedInjection {
   readonly clock?: StudioClock;
   /** The fetch vendor clients and the Resend sender use. Deployed it is the platform fetch. */
   readonly vendorFetch?: VendorFetch;
+  readonly mediaDriver?: GcsStorageDriver;
+  readonly mediaToken?: () => Promise<string>;
 }
 
 export interface DeployedStudio {
@@ -51,7 +55,7 @@ export async function startDeployedStudio(env: Readonly<Record<string, string | 
     if (apiKey === "") throw new Error("the STUDIO_RESEND_KEY_SECRET payload is empty");
     mail = { from: environment.mail.from, apiKey };
   }
-  const deps: StudioServerDeps = {
+  const baseDeps: StudioServerDeps = {
     config: environment.config,
     db: injected.openDatabase(environment.gcpProject, environment.firestoreDatabase),
     clock: injected.clock ?? { now: () => Date.now() },
@@ -59,6 +63,10 @@ export async function startDeployedStudio(env: Readonly<Record<string, string | 
     vaultMaster,
     ...(mail === undefined ? {} : { mail }),
     ...(environment.proof === undefined ? {} : { proof: environment.proof }),
+  };
+  const deps: StudioServerDeps = environment.media === undefined ? baseDeps : {
+    ...baseDeps,
+    media: deployedStudioMediaRuntime(baseDeps, environment.media, { project: environment.gcpProject, ...(injected.mediaToken === undefined ? {} : { token: injected.mediaToken }), ...(injected.mediaDriver === undefined ? {} : { driver: injected.mediaDriver }) }),
   };
   const server = createStudioServer(deps, [studioAssetRoutes(bundle)], [studioShellRoutes(bundle)]);
   const bound = await listen(server, environment.config.port, environment.bindHost);

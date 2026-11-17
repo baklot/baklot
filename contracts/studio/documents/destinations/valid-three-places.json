@@ -1,0 +1,8 @@
+{
+  "schemaVersion": 1,
+  "destinations": {
+    "series-page": { "name": "The series page", "deliverables": ["16x9"] },
+    "youtube": { "name": "YouTube", "deliverables": ["16x9"] },
+    "podcast": { "name": "Podcast feed", "deliverables": ["soundtrack"] }
+  }
+}

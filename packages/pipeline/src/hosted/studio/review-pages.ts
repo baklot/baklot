@@ -1,0 +1,199 @@
+import { creativeStationSchema, type ArtifactRef, type Principal } from "../../../../core/src/studio/common.ts";
+import { validateStageNoteAnswer, validateStageNoteWithdrawal } from "../../../../core/src/studio/stage-note.ts";
+import type { StateTransaction } from "../production-state.ts";
+import { assertStateMutationBudget } from "../state-values.ts";
+import { assertStudioAccessCurrent, StudioAccessRefused, type StudioAccess } from "./access.ts";
+import { studioArtifactPointerPath, studioDigest, type StudioPerson, type StudioRuntime } from "./contract.ts";
+import type { StudioReader } from "./controller-core.ts";
+import { loadStudioReviewState, type StudioReviewState } from "./review.ts";
+import { readScopedStudioStageView, studioVisibleStages, type StudioOwnerAgentGrants } from "./scope.ts";
+import {
+  readStageCalls, readStageCallsHead, readStageNotes, readStageNotesHead, readStageSourceFence,
+  stageCallFence, studioStageNoteAnswerPath, studioStageNotesHeadPath, studioStageNoteWithdrawalPath,
+  type StageId, type StudioStageCallView,
+} from "./stage-calls.ts";
+import { loadStudioStageRegistry } from "./stage-registry.ts";
+import { studioDayMonth, type StageLink, type StudioStageNote, type StudioStageViewOptions } from "./stage-view.ts";
+import type { StudioReads } from "./views.ts";
+
+export interface StudioNotesCallsView {
+  readonly productionId: string;
+  readonly items: readonly (
+    | { readonly kind: "note"; readonly at: string; readonly stage: StageLink; readonly note: StudioStageNote }
+    | { readonly kind: "call"; readonly at: string; readonly when: string; readonly stage: StageLink; readonly text: string }
+  )[];
+}
+export interface StudioHistoryView {
+  readonly productionId: string;
+  readonly groups: readonly { readonly stage: StageLink; readonly versions: readonly { readonly version: number; readonly date: string; readonly summary: string; readonly by: string }[] }[];
+}
+export type StudioReviewRefusalCode = "not_found" | "view_changed" | "not_allowed" | "already_answered" | "not_open" | "not_author" | "invalid_body";
+export class StudioReviewRefused extends Error {
+  constructor(readonly code: StudioReviewRefusalCode) { super(code); this.name = "StudioReviewRefused"; }
+}
+
+const NOTE_ID = /^note_[A-Za-z0-9_-]{1,123}$/;
+
+/** The only shown references are those on a current review the member's role can see. */
+function shownDocuments(access: StudioAccess, review: StudioReviewState): readonly ArtifactRef[] {
+  if (access.viewer.kind === "owner" || access.viewer.role === "delegate") return [];
+  const registry = loadStudioStageRegistry();
+  const direct = studioVisibleStages(registry, access.viewer, []);
+  const humans = new Set(registry.inPhaseOrder.flatMap((stage) =>
+    direct.has(stage.id) && stage.decision !== null ? [stage.decision.humanStage] : []));
+  const current = new Set(Object.values(review.head?.current ?? {}));
+  return review.versions.filter((record) => current.has(record.version.version) && humans.has(record.version.stage))
+    .flatMap((record) => record.version.workingDocumentsShown);
+}
+
+/** The same scope check runs on the writer's transaction snapshot. */
+export async function assertStudioNoteStageAccess(reader: StudioReader, access: StudioAccess, stageId: StageId): Promise<void> {
+  await assertStudioAccessCurrent(reader, access);
+  if (!creativeStationSchema.safeParse(stageId).success) throw new StudioAccessRefused();
+  if (access.viewer.kind === "owner" || access.viewer.role === "delegate") return;
+  const review = await loadStudioReviewState(reader, access.address);
+  const visible = studioVisibleStages(loadStudioStageRegistry(), access.viewer, shownDocuments(access, review));
+  if (!visible.has(stageId)) throw new StudioAccessRefused();
+}
+
+/** The scoped read and the writer compare the same underlying stage fence. */
+export async function assertStudioReviewFence(reader: StudioReader, access: StudioAccess, view: StudioStageCallView): Promise<void> {
+  const [calls, notes, source] = await Promise.all([
+    readStageCallsHead(reader, access.address, view.stageId),
+    readStageNotesHead(reader, access.address, view.stageId),
+    readStageSourceFence(reader, access.address, view.fence.source.series?.id ?? null),
+  ]);
+  if (view.binding.digest !== studioDigest({ artifacts: view.binding.artifacts, evidence: view.binding.evidence })
+    || studioDigest(stageCallFence(view.binding, calls, notes, source)) !== studioDigest(view.fence)) throw new StudioReviewRefused("view_changed");
+}
+
+/** Must be called before any writes in the caller's transaction. */
+export async function writeStudioNoteAnswer(tx: StateTransaction, access: StudioAccess, input: {
+  readonly stageId: StageId; readonly noteId: string; readonly body: string; readonly at: string; readonly view: StudioStageCallView;
+}): Promise<{ readonly noteId: string }> {
+  if (!NOTE_ID.test(input.noteId) || input.view.stageId !== input.stageId) throw new StudioReviewRefused("not_found");
+  await assertStudioNoteStageAccess(tx, access, input.stageId);
+  await assertStudioReviewFence(tx, access, input.view);
+  const head = await readStageNotesHead(tx, access.address, input.stageId);
+  const entry = head?.notes.find((item) => item.id === input.noteId);
+  if (head === null || entry === undefined) throw new StudioReviewRefused("not_found");
+  const record = (await readStageNotes(tx, access.address, input.stageId, head)).find((item) => item.note.id === input.noteId);
+  if (record === undefined) throw new StudioReviewRefused("not_found");
+  if (access.viewer.kind !== "owner" && access.viewer.role !== "delegate" && record.note.author.accountId !== access.person.accountId) throw new StudioReviewRefused("not_allowed");
+  if (entry.withdrawal) throw new StudioReviewRefused("not_open");
+  if (entry.answer) throw new StudioReviewRefused("already_answered");
+  const answer = validateStageNoteAnswer({ author: access.person, body: input.body, version: null, createdAt: input.at });
+  if (!answer.valid) throw new StudioReviewRefused("invalid_body");
+  const next = { ...head, notes: head.notes.map((item) => item.id === input.noteId ? { ...item, answer: true } : item) };
+  assertStateMutationBudget([next, answer.value]);
+  tx.create(studioStageNoteAnswerPath(access.address, input.stageId, input.noteId), answer.value);
+  tx.set(studioStageNotesHeadPath(access.address, input.stageId), next);
+  return { noteId: input.noteId };
+}
+
+/** Withdrawal remains the author's act, including for the production owner. */
+export async function writeStudioNoteWithdrawal(tx: StateTransaction, access: StudioAccess, input: {
+  readonly stageId: StageId; readonly noteId: string; readonly at: string;
+}): Promise<{ readonly noteId: string }> {
+  if (!NOTE_ID.test(input.noteId)) throw new StudioReviewRefused("not_found");
+  await assertStudioNoteStageAccess(tx, access, input.stageId);
+  const head = await readStageNotesHead(tx, access.address, input.stageId);
+  const entry = head?.notes.find((item) => item.id === input.noteId);
+  if (head === null || entry === undefined) throw new StudioReviewRefused("not_found");
+  const record = (await readStageNotes(tx, access.address, input.stageId, head)).find((item) => item.note.id === input.noteId);
+  if (record === undefined) throw new StudioReviewRefused("not_found");
+  if (record.note.author.accountId !== access.person.accountId) throw new StudioReviewRefused("not_author");
+  if (entry.answer || entry.withdrawal) throw new StudioReviewRefused("not_open");
+  const withdrawal = validateStageNoteWithdrawal({ by: access.person, at: input.at });
+  if (!withdrawal.valid) throw new StudioReviewRefused("invalid_body");
+  const next = { ...head, notes: head.notes.map((item) => item.id === input.noteId ? { ...item, withdrawal: true } : item) };
+  assertStateMutationBudget([next, withdrawal.value]);
+  tx.create(studioStageNoteWithdrawalPath(access.address, input.stageId, input.noteId), withdrawal.value);
+  tx.set(studioStageNotesHeadPath(access.address, input.stageId), next);
+  return { noteId: input.noteId };
+}
+
+async function actorWords(reader: StudioReader, access: StudioAccess, actor: Principal): Promise<string> {
+  if (actor.kind !== "person" || actor.accountId === access.person.accountId) return "";
+  if (access.viewer.kind === "member") return " by another reviewer";
+  const account = await reader.get<{ readonly format?: unknown; readonly email?: unknown }>(`studioAccounts/${actor.accountId}`);
+  return ` by ${account?.format === "studio-account-v1" && typeof account.email === "string" ? account.email : "a person"}`;
+}
+
+export async function readStudioNotesCalls(rt: StudioRuntime, access: StudioAccess, reads: StudioReads,
+  ownerAgentGrants: StudioOwnerAgentGrants, timeZone = "UTC"): Promise<StudioNotesCallsView> {
+  const registry = loadStudioStageRegistry();
+  const snapshot = await rt.db.transaction(async (tx) => {
+    await assertStudioAccessCurrent(tx, access);
+    const review = await loadStudioReviewState(tx, access.address);
+    const visible = studioVisibleStages(registry, access.viewer, shownDocuments(access, review));
+    const stages = registry.inPhaseOrder.filter((stage) => visible.has(stage.id)
+      && !(access.viewer.kind === "member" && access.viewer.role === "screener" && stage.id !== "screening"));
+    const records = await Promise.all(stages.map(async (stage) => {
+      const [notesHead, callsHead] = await Promise.all([readStageNotesHead(tx, access.address, stage.id), readStageCallsHead(tx, access.address, stage.id)]);
+      const calls = await readStageCalls(tx, access.address, stage.id, callsHead);
+      const notes = await readStageNotes(tx, access.address, stage.id, notesHead);
+      return { stage, notesHead, callsHead, calls, notes };
+    }));
+    return { review, records };
+  });
+  const options: StudioStageViewOptions = { reads, hasPasskey: true, timeZone };
+  const items: StudioNotesCallsView["items"][number][] = [];
+  for (const record of snapshot.records) {
+    const stage = { id: record.stage.id, label: record.stage.label };
+    if (record.notes.length > 0) {
+      const view = await readScopedStudioStageView(rt, access, stage.id, options, ownerAgentGrants);
+      for (const note of view.notes) {
+        if (!record.notes.some((stored) => stored.note.id === note.id && stored.note.createdAt === note.createdAt)) throw new StudioReviewRefused("view_changed");
+        items.push({ kind: "note", at: note.createdAt, stage, note });
+      }
+      if (view.notes.length !== record.notes.length) throw new StudioReviewRefused("view_changed");
+    }
+    for (const call of record.calls) {
+      const day = studioDayMonth(call.createdAt, timeZone);
+      const who = await actorWords(rt.db, access, call.actor);
+      items.push({ kind: "call", at: call.createdAt, when: day, stage,
+        text: `${stage.label}: ${call.call === "accept" ? "accepted" : "sent back"}${who}, ${day}` });
+    }
+    if (record.stage.decision !== null) {
+      for (const version of snapshot.review.versions) for (const decision of version.decisions) {
+        if (decision.stage !== record.stage.decision.humanStage || decision.decision === undefined) continue;
+        const day = studioDayMonth(decision.createdAt, timeZone);
+        const who = await actorWords(rt.db, access, decision.actor);
+        items.push({ kind: "call", at: decision.createdAt, when: day, stage,
+          text: `${stage.label}: ${decision.decision === "approve" ? "accepted" : "sent back"} with a passkey${who}, ${day}` });
+      }
+    }
+  }
+  await rt.db.transaction(async (tx) => {
+    await assertStudioAccessCurrent(tx, access);
+    const review = await loadStudioReviewState(tx, access.address);
+    if (studioDigest(review) !== studioDigest(snapshot.review)) throw new StudioReviewRefused("view_changed");
+    for (const record of snapshot.records) {
+      const [notes, calls] = await Promise.all([readStageNotesHead(tx, access.address, record.stage.id), readStageCallsHead(tx, access.address, record.stage.id)]);
+      if (studioDigest(notes) !== studioDigest(record.notesHead) || studioDigest(calls) !== studioDigest(record.callsHead)) throw new StudioReviewRefused("view_changed");
+    }
+  });
+  items.sort((a, b) => b.at.localeCompare(a.at));
+  return { productionId: access.address.productionId, items };
+}
+
+export async function readStudioHistory(rt: StudioRuntime, access: StudioAccess, reads: StudioReads,
+  ownerAgentGrants: StudioOwnerAgentGrants, timeZone = "UTC"): Promise<StudioHistoryView> {
+  if (access.viewer.kind === "member" && access.viewer.role !== "delegate") throw new StudioAccessRefused();
+  await rt.db.transaction((tx) => assertStudioAccessCurrent(tx, access));
+  const options: StudioStageViewOptions = { reads, hasPasskey: true, timeZone };
+  const groups: StudioHistoryView["groups"][number][] = [];
+  for (const stage of loadStudioStageRegistry().inPhaseOrder) {
+    if (stage.artifacts.primary === null) continue;
+    const pointer = await rt.db.get(studioArtifactPointerPath(access.address.accountId, access.address.productionId, stage.artifacts.primary));
+    if (pointer === null) continue;
+    const view = await readScopedStudioStageView(rt, access, stage.id, options, ownerAgentGrants);
+    if (view.versions.length === 0) continue;
+    groups.push({ stage: { id: stage.id, label: stage.label }, versions: view.versions.map((version) => ({
+      version: version.version, date: version.when, summary: version.summary, by: version.by,
+    })) });
+  }
+  await rt.db.transaction((tx) => assertStudioAccessCurrent(tx, access));
+  return { productionId: access.address.productionId, groups };
+}

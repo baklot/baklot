@@ -84,6 +84,25 @@ export interface SandboxSession {
  readonly exec: SandboxLaunch;
  readonly remove: SandboxLaunch;
 }
+/**
+ * A successful force-delete or the launcher's missing-sandbox line for this
+ * name means the named sandbox is gone. All other launcher outcomes fail.
+ */
+export function requireSandboxDeleted(
+ name: string,
+ result: { readonly code: number | null; readonly signal: NodeJS.Signals | null; readonly stderr: Buffer | null; readonly error?: Error },
+ description = "Sandbox removal",
+): "deleted" | "already absent" {
+ const { code, signal, stderr, error } = result;
+ const message = stderr?.toString("utf8") ?? "";
+ if (!error && signal === null && code === 0) return "deleted";
+ const missing = `Error: sandbox not found: sandbox ${name} is not running`;
+ if (!error && signal === null && code === 1 && message.split(/\r\n|\r|\n/).some(line => line.trim() === missing)) {
+  return "already absent";
+ }
+ throw new Error(`${description} failed: code=${code} signal=${signal ?? "none"} error=${error?.message ?? "none"} ${message}`.trim());
+}
+
 
 export function assertConfined(args: readonly string[]): void {
  if (["--allow-egress", "--mount", "--import-tar", "--export-tar", "--sync-tar"].some(flag => args.includes(flag))) throw new Error("Confined sandbox launch refused an egress or host mount flag");
