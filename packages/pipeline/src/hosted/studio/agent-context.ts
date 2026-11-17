@@ -24,7 +24,7 @@ import type { StudioModelPart, StudioReviewRenditionRef } from "./model-call.ts"
 import { HUMAN_CURRENCY_KEYS } from "./review.ts";
 import { studioReviewMediaFor } from "./review-media.ts";
 import { loadStageBindingSource, readStageCalls, stageBindingFrom, stageCallState, readStageNotes, readStageSourceFence, type StudioStageBindingSource, type StudioStageSourceFence } from "./stage-calls.ts";
-import { effectiveStageDefinition, loadStudioStageRegistry, type StudioStageScope } from "./stage-registry.ts";
+import { effectiveStageDefinition, loadStudioStageRegistry, studioEvidenceStation, studioStageNotApplicable, type StudioStageRegistry, type StudioStageScope } from "./stage-registry.ts";
 import { STUDIO_STAGE_MODULES } from "./stages/index.ts";
 
 export type StudioAgentContextPart = StudioModelPart;
@@ -39,7 +39,7 @@ const MAX_IMAGE = 2 * 1024 * 1024;
 const MAX_VIDEO = 48 * 1024 * 1024;
 const MAX_AUDIO = 24 * 1024 * 1024;
 const IMAGE_TYPES: Readonly<Record<string, true>> = { "image/png": true, "image/jpeg": true, "image/webp": true };
-const REVIEW_NOT_READY = "The review copy this reads is not ready.";
+export const STUDIO_AGENT_REVIEW_NOT_READY = "The review copy this reads is not ready.";
 const CONTRACTS = fileURLToPath(new URL("../../../../../contracts/", import.meta.url));
 const schemas = new Map<string, Json>();
 
@@ -47,6 +47,21 @@ function fail(message: string): never { throw new StateValueIntegrityError(messa
 function matches(id: string, pattern: string): boolean {
   const parts = id.split("/"), expected = pattern.split("/");
   return parts.length === expected.length && expected.every((part, index) => part === "*" || part === parts[index]);
+}
+
+/** Resolve a gate input to its applicable media owner, preferring the evidence node's station. */
+export function studioAgentMediaOwner(registry: StudioStageRegistry, scope: StudioStageScope, station: string, artifactId: string): CreativeStation | null {
+  const stationId = studioEvidenceStation(registry, station, scope);
+  let owner: CreativeStation | null = null;
+  let ambiguous = false;
+  for (const entry of registry.inPhaseOrder) {
+    if (studioStageNotApplicable(registry, entry.id, scope) !== null
+      || !effectiveStageDefinition(registry, entry.id, scope).definition.artifacts.patterns.some((pattern) => matches(artifactId, pattern))) continue;
+    if (entry.id === stationId) return entry.id;
+    if (owner !== null) ambiguous = true;
+    else owner = entry.id;
+  }
+  return ambiguous ? null : owner;
 }
 function privateKey(key: string, reviewer: boolean): boolean {
   const normalized = key.replace(/[^a-z0-9]/gi, "").toLowerCase();
@@ -309,7 +324,7 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
       const matchesInput = primary === null ? input.artifacts.patterns.some((pattern) => matches(artifact.artifactId, pattern)) : artifact.artifactId === primary;
       if (!matchesInput) continue;
       if (artifact.content === null) {
-        if (!isRead || !binding.artifacts.some((item) => item.artifactId === artifact.artifactId && item.revision === artifact.revision && item.digest === artifact.digest)) return { kind: "held", reason: "binding_unavailable", detail: REVIEW_NOT_READY };
+        if (!isRead || !binding.artifacts.some((item) => item.artifactId === artifact.artifactId && item.revision === artifact.revision && item.digest === artifact.digest)) return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
         inputMedia.push({ stageId: inputId, ref: { artifactId: artifact.artifactId, revision: artifact.revision, digest: artifact.digest } });
         continue;
       }
@@ -330,7 +345,7 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
     if (!payload || payload.format !== STUDIO_GATE_ACTION_FORMAT || payload.authority !== "agent" || !engineGateSchema.safeParse(payload.gate).success) fail("invalid agent gate action");
     const unit = view.evaluation?.units.find((entry) => entry.unit.id === payload.unitId && entry.unit.kind === payload.unitKind)?.unit;
     if (!unit) fail("gate action has no current unit");
-    const live = studioGateBinding(view.state, unit, payload.gate);
+    const live = studioGateBinding(view.state, unit, payload.gate, "agent");
     if (!live.ok || canonicalStateJson(live.binding) !== canonicalStateJson(payload.binding)) fail("gate binding has moved");
     const nodes = studioEvidenceNodes(view.state, scope.medium).filter((node) => node.gate === payload.gate && node.unitKind === unit.kind && node.authority === "agent" && (node.station === stage.id || stage.evidence.selectors.some((selector) => selector.authority === "agent" && selector.gate === node.gate)));
     if (nodes.length === 0) fail("gate action has no registered read for this stage");
@@ -347,9 +362,9 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
         if (!artifact) fail(`gate input ${entry.id} has no bound artifact`);
         if (artifact.content === null) {
           gateNeedsMedia = true;
-          const owners = registry.inPhaseOrder.filter((entry) => entry.artifacts.patterns.some((pattern) => matches(artifact.artifactId, pattern)));
-          if (owners.length !== 1) return { kind: "held", reason: "binding_unavailable", detail: REVIEW_NOT_READY };
-          gateMedia.push({ stageId: owners[0]!.id, ref: { artifactId: artifact.artifactId, revision: artifact.revision, digest: artifact.digest } });
+          const owner = studioAgentMediaOwner(registry, scope, node.station, artifact.artifactId);
+          if (owner === null) return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
+          gateMedia.push({ stageId: owner, ref: { artifactId: artifact.artifactId, revision: artifact.revision, digest: artifact.digest } });
           continue;
         }
         if (!selected.some((item) => item.artifactId === artifact.artifactId)) {
@@ -476,7 +491,7 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
   type MediaNeed = { readonly stageId: CreativeStation; readonly subject: ReadSubject; readonly kind: "image" | "video" | "audio" | null };
   const needs: MediaNeed[] = [];
   if (mediaKind && mediaKind !== "text") {
-    if (work.subject === null || work.subject.kind === "gate") return { kind: "held", reason: "binding_unavailable", detail: REVIEW_NOT_READY };
+    if (work.subject === null || work.subject.kind === "gate") return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
     needs.push({ stageId: subjectInputStage ?? work.stageId, subject: work.subject, kind: mediaKind });
     if (work.subject.kind === "revision") {
       const binding = await stageBindingFrom(rt.db, address, source, stage, scope);
@@ -487,45 +502,45 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
     }
   }
   for (const entry of [...inputMedia, ...gateMedia]) needs.push({ stageId: entry.stageId, subject: { kind: "revision", ...entry.ref }, kind: null });
-  if (gateNeedsMedia && gateMedia.length === 0) return { kind: "held", reason: "binding_unavailable", detail: REVIEW_NOT_READY };
+  if (gateNeedsMedia && gateMedia.length === 0) return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
   if (needs.length > 0) {
     const store = (rt as StudioRuntime & { readonly media?: { readonly store: StudioMediaStore } }).media?.store;
-    if (!ports.reviewSource || !store) return { kind: "held", reason: "binding_unavailable", detail: REVIEW_NOT_READY };
+    if (!ports.reviewSource || !store) return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
     const seen = new Set<string>();
     const records: { readonly stageId: CreativeStation; readonly version: number; readonly digest: string }[] = [];
     let images = 0, videoBytes = 0, audioBytes = 0;
     for (const need of needs) {
       let kind = need.kind;
       if (kind === null) {
-        if (need.subject.kind !== "revision") return { kind: "held", reason: "binding_unavailable", detail: REVIEW_NOT_READY };
+        if (need.subject.kind !== "revision") return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
         const original = await store.stat(address, need.subject.digest);
-        if (!original) return { kind: "held", reason: "binding_unavailable", detail: REVIEW_NOT_READY };
+        if (!original) return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
         kind = original.mediaType.startsWith("image/") ? "image" : original.mediaType.startsWith("video/") ? "video" : original.mediaType.startsWith("audio/") ? "audio" : null;
-        if (kind === null) return { kind: "held", reason: "binding_unavailable", detail: REVIEW_NOT_READY };
+        if (kind === null) return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
       }
       const identity = need.subject.kind === "revision" ? `${need.subject.artifactId}@${need.subject.revision}` : need.subject.candidateId;
       const key = `${need.stageId}:${identity}:${kind}`;
       if (seen.has(key)) continue;
       seen.add(key);
       const review = await ports.reviewSource(rt, address, { stageId: need.stageId, subject: need.subject, version: null });
-      if (review.kind === "waiting") return { kind: "held", reason: "binding_unavailable", detail: REVIEW_NOT_READY };
+      if (review.kind === "waiting") return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
       if (review.kind === "no_source") {
-        if (kind !== "image" || need.subject.kind !== "revision") return { kind: "held", reason: "binding_unavailable", detail: REVIEW_NOT_READY };
+        if (kind !== "image" || need.subject.kind !== "revision") return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
         const ref = need.subject;
         const binding = await stageBindingFrom(rt.db, address, source, definition(need.stageId), scope);
-        if (!binding.artifacts.some((item) => item.artifactId === ref.artifactId && item.revision === ref.revision && item.digest === ref.digest)) return { kind: "held", reason: "binding_unavailable", detail: REVIEW_NOT_READY };
+        if (!binding.artifacts.some((item) => item.artifactId === ref.artifactId && item.revision === ref.revision && item.digest === ref.digest)) return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
         const stored = await store.stat(address, ref.digest);
-        if (!stored || stored.digest !== ref.digest || !Object.hasOwn(IMAGE_TYPES, stored.mediaType) || stored.durationSeconds !== null || !Number.isSafeInteger(stored.bytes) || stored.bytes <= 0) return { kind: "held", reason: "binding_unavailable", detail: REVIEW_NOT_READY };
+        if (!stored || stored.digest !== ref.digest || !Object.hasOwn(IMAGE_TYPES, stored.mediaType) || stored.durationSeconds !== null || !Number.isSafeInteger(stored.bytes) || stored.bytes <= 0) return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
         if (stored.bytes > MAX_IMAGE || ++images > 8) return { kind: "held", reason: "context_too_large", detail: "The required images exceed the review limit." };
         add("media", identity, { kind: "image", mediaType: stored.mediaType, durationSeconds: null }, ref.digest);
         mediaParts.push({ kind: "image", input: { artifactId: ref.artifactId, revision: ref.revision, digest: ref.digest, mediaType: stored.mediaType, durationSeconds: null } });
         continue;
       }
       // Until per-item renditions exist, a whole-program proxy cannot represent one timed item.
-      if ((kind === "video" || kind === "audio") && need.subject.kind === "revision" && need.subject.artifactId !== definition(need.stageId).artifacts.primary) return { kind: "held", reason: "binding_unavailable", detail: REVIEW_NOT_READY };
-      if (!Number.isSafeInteger(review.version) || review.version < 1 || !/^rm_[a-f0-9]{40}$/.test(review.reviewMediaId) || !/^sha256:[a-f0-9]{64}$/.test(review.sourceDigest)) return { kind: "held", reason: "binding_unavailable", detail: REVIEW_NOT_READY };
+      if ((kind === "video" || kind === "audio") && need.subject.kind === "revision" && need.subject.artifactId !== definition(need.stageId).artifacts.primary) return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
+      if (!Number.isSafeInteger(review.version) || review.version < 1 || !/^rm_[a-f0-9]{40}$/.test(review.reviewMediaId) || !/^sha256:[a-f0-9]{64}$/.test(review.sourceDigest)) return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
       const record = await currentReview(rt, address, need.stageId, review.version);
-      if (!record || record.record.id !== review.reviewMediaId || record.record.sourceDigest !== review.sourceDigest || record.state.state !== "finished" || !record.state.outputs) return { kind: "held", reason: "binding_unavailable", detail: REVIEW_NOT_READY };
+      if (!record || record.record.id !== review.reviewMediaId || record.record.sourceDigest !== review.sourceDigest || record.state.state !== "finished" || !record.state.outputs) return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
       const outputs = record.state.outputs;
       let selection: StudioReviewRenditionRef["rendition"];
       let file: { readonly digest: string; readonly bytes: number; readonly mediaType: string } | null;
@@ -538,9 +553,9 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
         const found = outputs.proxies.filter((item) => item.key === key && item.mediaType === `${kind}/mp4`);
         file = found.length === 1 ? found[0]! : null;
       }
-      if (!file || (kind === "image" && file.mediaType !== "image/jpeg")) return { kind: "held", reason: "binding_unavailable", detail: REVIEW_NOT_READY };
+      if (!file || (kind === "image" && file.mediaType !== "image/jpeg")) return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
       const stored = await store.stat(address, file.digest);
-      if (!stored || stored.digest !== file.digest || stored.mediaType !== file.mediaType || stored.bytes !== file.bytes || !Number.isSafeInteger(file.bytes) || file.bytes <= 0) return { kind: "held", reason: "binding_unavailable", detail: REVIEW_NOT_READY };
+      if (!stored || stored.digest !== file.digest || stored.mediaType !== file.mediaType || stored.bytes !== file.bytes || !Number.isSafeInteger(file.bytes) || file.bytes <= 0) return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
       if (kind === "image" && (file.bytes > MAX_IMAGE || ++images > 8)) return { kind: "held", reason: "context_too_large", detail: "The required images exceed the review limit." };
       if (kind === "video") videoBytes += file.bytes;
       if (kind === "audio") audioBytes += file.bytes;
@@ -552,9 +567,9 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
     }
     for (const check of records) {
       const current = await currentReview(rt, address, check.stageId, check.version);
-      if (!current || studioDigest(current) !== check.digest) return { kind: "held", reason: "binding_unavailable", detail: REVIEW_NOT_READY };
+      if (!current || studioDigest(current) !== check.digest) return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
     }
-    if (mediaParts.length === 0) return { kind: "held", reason: "binding_unavailable", detail: REVIEW_NOT_READY };
+    if (mediaParts.length === 0) return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
   }
 
   const extra = await STUDIO_STAGE_MODULES[work.stageId].agentContext?.(rt, address, work);

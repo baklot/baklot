@@ -19,7 +19,9 @@ import { readStudioArtifact } from "./artifact-store.ts";
 import { studioArtifactPointerPath, studioArtifactRevisionPath, studioDigest, studioSubjectKey, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import { assertActive, type StudioAddress, type StudioReader } from "./controller-core.ts";
 import { STUDIO_DEPENDENCY_GRAPH, type StudioEvidenceNode } from "./dependency-graph.ts";
+import { studioInstrumentCost } from "./control-standing.ts";
 import { studioArtifactCurrency, studioDecisionBinding } from "./graph.ts";
+import { STUDIO_INSTRUMENTS } from "./instruments/index.ts";
 import { isStudioState } from "./kind.ts";
 import { HUMAN_CURRENCY_KEYS } from "./review.ts";
 import {
@@ -290,10 +292,17 @@ async function requiredInstrumentsPassed(env: PreparedEnvironment, stageId: Crea
     const pattern = node.unit.split(/(\{[^}]+\})/).map((part) => /^\{[^}]+\}$/.test(part) ? "[^/]+" : part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("");
     const units = view.evaluation!.units.filter((unit) => unit.unit.kind === node.unitKind && new RegExp(`^${pattern}$`).test(unit.unit.id));
     return units.length > 0 && units.every((unit) => {
-      const live = unit.bindings[node.gate];
-      return live !== undefined && view.run!.evidence.some((evidence) => evidence.unitId === unit.unit.id && evidence.gate === node.gate
-        && evidence.authority === "instrument" && evidence.result === "pass" && evidence.instrumentAvailable
-        && studioDigest(evidence.binding) === studioDigest(live));
+      // Instrument evidence is scoped to its cost group, not the combined gate binding.
+      const cost = studioInstrumentCost({ node, state: view.state, unit: unit.unit, release: view.state.release, registry: STUDIO_INSTRUMENTS });
+      const groups = unit.instrumentBindings[node.gate];
+      return view.run!.evidence.some((evidence) => {
+        if (evidence.unitId !== unit.unit.id || evidence.gate !== node.gate || evidence.authority !== "instrument"
+          || evidence.result !== "pass" || !evidence.instrumentAvailable || (evidence.cost ?? "free") !== cost) return false;
+        const live = evidence.cost !== undefined ? groups?.[evidence.cost]
+          : groups?.judged !== undefined ? undefined
+            : [unit.bindings[node.gate], unit.authorityBindings[node.gate]?.instrument].find((binding) => binding !== undefined && studioDigest(binding) === studioDigest(evidence.binding));
+        return live !== undefined && studioDigest(evidence.binding) === studioDigest(live);
+      });
     });
   });
 }
