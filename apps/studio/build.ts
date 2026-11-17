@@ -93,7 +93,13 @@ export async function buildStudioBundle(options: { readonly outDir?: string } = 
     styleFiles.push(source);
     css.push(await readFile(source), Buffer.from("\n"));
   }
-  await writeFile(path.join(outDir, "app.css"), Buffer.concat(css));
+  const stylesheet = path.join(outDir, "app.css");
+  await writeFile(stylesheet, Buffer.concat(css));
+  const minifiedStyles = await Bun.build({ entrypoints: [stylesheet], target: "browser", minify: true, sourcemap: "none", external: ["assets/*"] });
+  if (!minifiedStyles.success || minifiedStyles.outputs.length !== 1) {
+    throw new Error(`studio stylesheet build failed:\n${minifiedStyles.logs.map((log) => log.message).join("\n")}`);
+  }
+  await writeFile(stylesheet, await minifiedStyles.outputs[0]!.text());
 
   const identityFiles = (await listFiles(identityRoot)).filter(isStudioIdentityFile);
   for (const relative of identityFiles) {
