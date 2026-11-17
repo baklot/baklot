@@ -304,7 +304,7 @@ export type StudioAgentReviewSourcePort = (rt: StudioRuntime, address: StudioAdd
   readonly stageId: CreativeStation;
   readonly subject: Extract<NonNullable<StudioAgentWorkRecord["subject"]>, { readonly kind: "candidate" | "revision" }>;
   readonly version: number | null;
-}) => Promise<{ readonly kind: "no_source" } | { readonly kind: "waiting" } | { readonly kind: "ready"; readonly version: number }>;
+}) => Promise<{ readonly kind: "no_source" } | { readonly kind: "waiting" } | { readonly kind: "ready"; readonly version: number; readonly reviewMediaId: string; readonly sourceDigest: string }>;
 export interface StudioAgentWorkPorts {
   readonly reviewSource?: StudioAgentReviewSourcePort;
 }
