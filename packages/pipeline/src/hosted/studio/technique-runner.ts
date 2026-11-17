@@ -69,7 +69,8 @@ export function studioTechniqueRunCurrent(run: StudioTechniqueRun, registry: Stu
 async function assertMechanicalBase(rt: StudioRuntime, address: StudioAddress, stage: StudioTechniqueJob["stage"], base: ArtifactRef): Promise<string> {
   const match = /^take\/([A-Za-z0-9][A-Za-z0-9._~-]*)\/([1-9][0-9]*)$/.exec(base.artifactId);
   if (!match || (stage !== "takes" && stage !== "cut" && stage !== "picture")) throw new Error("the mechanical base must be a take for this stage");
-  if (stage !== "takes" && !loadStudioStageRegistry().byId[stage].inputs.includes("takes")) throw new Error("the stage does not use takes");
+  const stageInputs: readonly string[] = loadStudioStageRegistry().byId[stage].inputs;
+  if (stage !== "takes" && !stageInputs.includes("takes")) throw new Error("the stage does not use takes");
   const source = await loadStageBindingSource(rt.db, address, rt.release);
   const view = await source.productionView();
   const snapshot = view.state.artifacts.get(base.artifactId);
