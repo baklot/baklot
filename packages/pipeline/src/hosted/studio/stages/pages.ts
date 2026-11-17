@@ -17,7 +17,8 @@ export const stage: StudioStageModule = {
  async made(ctx) {
   const { rt, address, primary, madeBy } = ctx;
   const content = ctx.effective?.content ?? ctx.primary?.content;
-  if (content === undefined || madeBy === null) return studioNothingMade();
+  // The page names the stored script it shows, so a note can be pinned to one of its lines: no stored script, no page.
+  if (content === undefined || primary === null || madeBy === null) return studioNothingMade();
   const script = validateScript(content);
   if (!script.valid) throw new StateValueIntegrityError("the script does not match its document schema");
   const artifact = script.value.lines.some((line) => line.hold !== undefined)
@@ -25,24 +26,25 @@ export const stage: StudioStageModule = {
   const constraints = artifact === null ? null : validateConstraints(artifact.content);
   if (constraints !== null && !constraints.valid) throw new StateValueIntegrityError("the constraints do not match their document schema");
   const fps = constraints?.valid && constraints.value.timebase.kind === "picture" ? constraints.value.timebase.fps : null;
-  const positions = new Map(script.value.lines.map((line, index) => [line.id, index + 1] as const));
   return {
    kind: "document",
    madeBy,
    blocks: [{
     type: "page",
-    note: primary === null ? "" : primary.revision.proposalId === undefined ? primary.revision.summary : `Proposal ${primary.revision.proposalId}`,
+    artifactId: primary.revision.artifactId,
+    revision: primary.revision.revision,
+    note: primary.revision.proposalId === undefined ? primary.revision.summary : `Proposal ${primary.revision.proposalId}`,
     scenes: script.value.scenes.map((scene) => ({
      id: scene.id,
      heading: scene.heading,
      purpose: scene.argumentPurpose,
-     lines: script.value.lines.filter((line) => scene.beatIds.includes(line.beatId)).map((line) => ({
-      id: line.id, beatId: line.beatId, text: line.text,
+     lines: script.value.lines.flatMap((line, index) => scene.beatIds.includes(line.beatId) ? [{
+      id: line.id, beatId: line.beatId, text: line.text, path: `/lines/${index}/text`,
       hold: line.hold === undefined ? null : {
        frames: line.hold.frames, intent: line.hold.intent,
-       line: pauseLine(positions.get(line.id)!, line.hold.frames, fps),
+       line: pauseLine(index + 1, line.hold.frames, fps),
       },
-     })),
+     }] : []),
     })),
    }],
   };

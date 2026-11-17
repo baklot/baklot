@@ -7,7 +7,9 @@ type PageBlock = Extract<StudioBlock, { readonly type: "page" }>;
 
 /**
  * The script as a page: each scene's id in the margin, its heading and purpose, then each line with its line and beat ids
- * in the margin. Every word is the script's, drawn as text. The revision note says where this revision came from.
+ * in the margin. Every word is the script's, drawn as text. Each line's text carries the stored script's id, its version and
+ * the pointer of that text, as the server sent them, so a note can be pinned to it. A line with a pause is followed by the
+ * server's pause sentence and the pause's intent. The revision note says where this revision came from.
  */
 function scriptPage(block: PageBlock): HTMLElement {
   return h(
@@ -25,8 +27,8 @@ function scriptPage(block: PageBlock): HTMLElement {
           h(
             "div",
             { class: "page-text" },
-            h("p", { class: "line-text read read-lg" }, line.text),
-            line.hold === null ? null : h("p", { class: "hold" }, h("span", { class: "hold-frames" }, `Hold ${line.hold.frames} frames`), h("span", { class: "read" }, line.hold.intent)),
+            h("p", { class: "line-text read read-lg", "data-line-path": line.path, "data-artifact": block.artifactId, "data-revision": block.revision }, line.text),
+            line.hold === null ? null : h("div", { class: "script-pause" }, h("p", { class: "pause-line" }, line.hold.line), h("p", { class: "read" }, line.hold.intent)),
           ),
         ]),
       ),
