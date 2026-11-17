@@ -1,11 +1,13 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { lstat, open, readdir, realpath } from "node:fs/promises";
+import { lstat, open, readFile, readdir, realpath } from "node:fs/promises";
 import { basename, isAbsolute, join, relative, sep } from "node:path";
 import { isSafeStudioToolFileName } from "../../core/src/studio/render-job.ts";
 import { validateStudioToolCommandReferences, type StudioToolCommand } from "../../core/src/studio/tool-command.ts";
-import { isSafeStudioCommandText, studioToolOutputSuffix, validateStudioCommandSafety, type StudioToolRegistry } from "../../pipeline/src/hosted/studio/tools.ts";
+import { isSafeStudioCommandText, studioMediaInputOptions, studioToolArgvWithInputOptions, studioToolInputCoder, studioToolOutputSuffix, validateStudioCommandSafety, type StudioToolRegistry } from "../../pipeline/src/hosted/studio/tools.ts";
+import { validateContainer } from "./inspection/container.ts";
+import { assertSafeSvgMark, SVG_MARK_LIMIT } from "./svg-mark.ts";
 
 export interface StudioCommandWorkspace {
   /** Private per-job directory created by the worker, not supplied by a request. */
@@ -14,7 +16,7 @@ export interface StudioCommandWorkspace {
   readonly resolveInput: (name: string) => Promise<StudioCommandInput | null>;
   readonly deadlineMs?: number;
 }
-export type StudioCommandInput = { readonly path: string; readonly digest: string } | { readonly sequence: readonly { readonly path: string; readonly digest: string }[] };
+export type StudioCommandInput = { readonly path: string; readonly digest: string; readonly mediaType?: string } | { readonly sequence: readonly { readonly path: string; readonly digest: string; readonly mediaType?: string }[] };
 export interface StudioCommandResult {
   readonly tool: { readonly id: string; readonly version: string };
   readonly argv: readonly string[];
@@ -45,6 +47,15 @@ function safeFilter(command: string, name: string, value: string): boolean {
     return match !== null && Number(match[1]) >= -1 && Number(match[1]) <= 1 &&
       Number(match[2]) >= 0 && Number(match[2]) <= 2 && Number(match[3]) >= 0 && Number(match[3]) <= 3;
   }
+  if (command === "shared-mark-scale") {
+    const match = name === "scale" ? /^scale=([1-9]\d{0,3}):([1-9]\d{0,3}):flags=lanczos$/.exec(value) : null;
+    return match !== null && Number(match[1]) <= 8192 && Number(match[2]) <= 8192;
+  }
+  if (command === "shared-picture-frame") return name === "frame" && /^select=eq\(n\\,(?:0|[1-9]\d{0,6})\)$/.test(value);
+  if (command === "shared-product-samples") {
+    const match = name === "sampling" ? /^(?:fps=([1-9]\d{0,2}\.\d{4}),)?scale=160:90$/.exec(value) : null;
+    return match !== null && (match[1] === undefined || Number(match[1]) <= 240);
+  }
   return SAFE_FILTER.test(value);
 }
 const MAX_OUTPUT = 4 * 1024 * 1024;
@@ -62,19 +73,23 @@ async function verifiedFile(input: { readonly path: string; readonly digest: str
   return path;
 }
 
-async function verifiedInput(name: string, directory: string, workspace: StudioCommandWorkspace, exactSequenceLength?: number): Promise<string> {
+async function verifiedInput(name: string, directory: string, workspace: StudioCommandWorkspace, command: StudioToolCommand, exactSequenceLength?: number): Promise<{ path: string; mediaType: string | undefined; sequence: boolean }> {
   if (!isSafeStudioToolFileName(name) || Buffer.byteLength(name) > 255) throw new Error("invalid input name");
   const input = await workspace.resolveInput(name);
   if (input === null) throw new Error("input is not authorized for this job");
   if ("path" in input) {
     if (exactSequenceLength !== undefined) throw new Error("turntable needs a verified sequence");
     if (name.includes("%")) throw new Error("a file name cannot select a sequence");
-    return verifiedFile(input, directory);
+    return { path: await verifiedFile(input, directory), mediaType: input.mediaType, sequence: false };
   }
   const parts = /^([^%]*)%d([^%]*)$/.exec(name);
   if (!parts || (exactSequenceLength === undefined
     ? input.sequence.length < 1 || input.sequence.length > 16
     : input.sequence.length !== exactSequenceLength || new Set(input.sequence.map(item => item.path)).size !== exactSequenceLength)) throw new Error("invalid input sequence");
+  if (command.tool !== "ffmpeg" || !["contact-sheet", "encode-turntable"].includes(command.id)) throw new Error("input sequence is not allowed");
+  const mediaType = exactSequenceLength === undefined ? input.sequence[0]!.mediaType : "image/png";
+  if (!mediaType || (exactSequenceLength === undefined && input.sequence.some(item => item.mediaType !== mediaType))) throw new Error("input sequence media types differ");
+  studioMediaInputOptions(command, "input", mediaType);
   const expected = input.sequence.map((_, index) => `${parts[1]}${index}${parts[2]}`);
   const matching = (await readdir(directory)).filter((entry) => {
     const prefix = parts[1]!, suffix = parts[2]!;
@@ -95,9 +110,37 @@ async function verifiedInput(name: string, directory: string, workspace: StudioC
             header.subarray(12, 16).toString("ascii") !== "IHDR" || header.readUInt32BE(16) !== 768 ||
             header.readUInt32BE(20) !== 768) throw new Error("invalid turntable frame");
       } finally { await file.close(); }
+    } else {
+      await validateMediaContent(path, mediaType);
     }
   }
-  return join(directory, name);
+  return { path: join(directory, name), mediaType, sequence: true };
+}
+
+async function validateMediaContent(path: string, mediaType: string): Promise<void> {
+  if (mediaType === "video/mp4" || mediaType === "audio/mp4") {
+    await validateContainer(path, (await lstat(path)).size);
+    return;
+  }
+  const file = await open(path, "r");
+  try {
+    const header = Buffer.alloc(24);
+    const { bytesRead } = await file.read(header, 0, header.length, 0);
+    let matches = false;
+    switch (mediaType) {
+      case "image/png":
+        matches = bytesRead >= 24 && header.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])) && header.toString("ascii", 12, 16) === "IHDR";
+        break;
+      case "image/jpeg": matches = bytesRead >= 3 && header[0] === 0xff && header[1] === 0xd8 && header[2] === 0xff; break;
+      case "image/webp": matches = bytesRead >= 12 && header.toString("ascii", 0, 4) === "RIFF" && header.toString("ascii", 8, 12) === "WEBP"; break;
+      case "audio/wav":
+      case "audio/x-wav": matches = bytesRead >= 12 && header.toString("ascii", 0, 4) === "RIFF" && header.toString("ascii", 8, 12) === "WAVE"; break;
+      case "audio/mpeg": matches = bytesRead >= 3 && (header.toString("ascii", 0, 3) === "ID3" || (header[0] === 0xff && (header[1]! & 0xe0) === 0xe0)); break;
+      case "audio/flac":
+      case "audio/x-flac": matches = bytesRead >= 4 && header.toString("ascii", 0, 4) === "fLaC"; break;
+    }
+    if (!matches) throw new Error("media content does not match its type");
+  } finally { await file.close(); }
 }
 
 /** Expands only registered positions; paths come from authorized digests or the private job directory. */
@@ -110,6 +153,7 @@ export async function buildToolCommand(registry: StudioToolRegistry, toolId: str
   const command = references.value.commands[0]!;
   validateStudioCommandSafety(command);
   const internalTurntable = toolId === "ffmpeg" && commandId === "encode-turntable";
+  const markRaster = toolId === "imagemagick" && commandId === "shared-mark-raster";
   if (internalTurntable && !internalTurntableWorkspaces.has(workspace)) throw new Error("turntable encoding is internal only");
   if (!params || typeof params !== "object" || Array.isArray(params)) throw new Error("invalid command parameters");
   for (const key of Object.keys(params)) if (!Object.hasOwn(command.params, key)) throw new Error(`undeclared command parameter: ${key}`);
@@ -119,6 +163,7 @@ export async function buildToolCommand(registry: StudioToolRegistry, toolId: str
   const values: Record<string, string> = Object.create(null) as Record<string, string>;
   const outputs: Record<string, string> = Object.create(null) as Record<string, string>;
   const outputNames = new Set<string>();
+  let inputOptions: readonly string[] | null = null;
   for (const [name, rule] of Object.entries(command.params)) {
     if (!Object.hasOwn(params, name)) throw new Error(`missing command parameter: ${name}`);
     const value = params[name];
@@ -127,7 +172,16 @@ export async function buildToolCommand(registry: StudioToolRegistry, toolId: str
     } else if (typeof value !== "string" || value.length === 0 || value.length > 4096 || /[\x00-\x1f\x7f]/.test(value)) throw new Error(`invalid parameter: ${name}`);
     const text = String(value);
     if (rule.pattern !== null && !new RegExp(`^(?:${rule.pattern})$`).test(text)) throw new Error(`parameter does not match its pattern: ${name}`);
-    if (rule.kind === "input") values[name] = await verifiedInput(text, directory, workspace, internalTurntable ? 24 : undefined);
+    if (rule.kind === "input") {
+      const input = await verifiedInput(text, directory, workspace, command, internalTurntable ? 24 : undefined);
+      if (markRaster) {
+        if ((await lstat(input.path)).size > SVG_MARK_LIMIT) throw new Error("mark is too large");
+        assertSafeSvgMark(await readFile(input.path));
+      }
+      inputOptions = studioMediaInputOptions(command, name, input.mediaType, typeof params.format === "string" ? params.format : undefined);
+      if (inputOptions !== null && !input.sequence) await validateMediaContent(input.path, input.mediaType!);
+      values[name] = studioToolInputCoder(command, name) + input.path;
+    }
     else if (rule.kind === "output") {
       const suffix = studioToolOutputSuffix(command, name);
       const actualName = text + suffix;
@@ -152,7 +206,7 @@ export async function buildToolCommand(registry: StudioToolRegistry, toolId: str
     if (!video || !audio || !safeFilter(commandId, "video-filter", video) || !safeFilter(commandId, "audio-filter", audio) ||
       video.slice("setpts=PTS/".length) !== audio.slice("atempo=".length)) throw new Error("video and audio speed must match");
   }
-  const argv = command.argv.map((part) => typeof part === "string" ? part : values[part.param]!);
+  const argv = studioToolArgvWithInputOptions(command, inputOptions).map((part) => typeof part === "string" ? part : values[part.param]!);
   return { command, argv, outputs };
 }
 

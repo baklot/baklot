@@ -75,6 +75,61 @@ describe("tool and technique registries", () => {
       expect(() => readStudioToolRegistry(dir)).toThrow("duplicate command");
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
+  test("admits only the fixed SVG-to-PNG mark rasterizer grammar", () => {
+    const dir = mkdtempSync(join(tmpdir(), "studio-mark-registry-"));
+    try {
+      mkdirSync(join(dir, "tools")); mkdirSync(join(dir, "tool-commands"));
+      writeFileSync(join(dir, "tools/imagemagick.json"), JSON.stringify(tools.byId.imagemagick));
+      const original = tools.commandsById["imagemagick/shared-mark-raster"]!;
+      const save = (command: typeof original) => writeFileSync(join(dir, "tool-commands/lane-one.json"), JSON.stringify({ schemaVersion: 1, lane: "lane-one", commands: [command] }));
+      expect(tools.commands).toHaveLength(31);
+      save(original);
+      expect(readStudioToolRegistry(dir).commands).toHaveLength(1);
+      const noPattern = structuredClone(original);
+      noPattern.params.input!.pattern = null;
+      const wrongOutput = structuredClone(original);
+      wrongOutput.params.output!.pattern = "^[A-Za-z0-9][A-Za-z0-9._-]*\\.svg$";
+      const script = structuredClone(original);
+      script.argv.splice(1, 0, "-script");
+      const swapped = structuredClone(original);
+      swapped.argv = ["magick", { param: "output" }, { param: "input" }];
+      for (const command of [noPattern, wrongOutput, script, swapped]) {
+        save(command);
+        expect(() => readStudioToolRegistry(dir)).toThrow("fixed SVG and PNG grammar");
+      }
+      const other = structuredClone(original);
+      other.id = "other-raster";
+      save(other);
+      expect(() => readStudioToolRegistry(dir)).toThrow("no safe argument grammar");
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+  test("keeps every render media reader closed to its reviewed argv", () => {
+    const dir = mkdtempSync(join(tmpdir(), "studio-media-registry-"));
+    try {
+      mkdirSync(join(dir, "tools")); mkdirSync(join(dir, "tool-commands"));
+      for (const id of ["ffmpeg", "ffprobe"]) writeFileSync(join(dir, `tools/${id}.json`), JSON.stringify(tools.byId[id]));
+      const save = (command: typeof tools.commands[number]) => writeFileSync(join(dir, "tool-commands/lane-one.json"), JSON.stringify({ schemaVersion: 1, lane: "lane-one", commands: [command] }));
+      const keys = ["ffprobe/shared-picture-dimensions", "ffprobe/shared-product-duration", "ffmpeg/shared-mark-scale", "ffmpeg/shared-picture-frame", "ffmpeg/shared-product-reference", "ffmpeg/shared-product-samples", "ffprobe/streams", "ffprobe/audio-duration", "ffmpeg/transcribe-audio", "ffmpeg/contact-sheet", "ffmpeg/image-to-video", "ffmpeg/encode-turntable", "ffmpeg/trim", "ffmpeg/speed", "ffmpeg/crop", "ffmpeg/reframe", "ffmpeg/colour"];
+      for (const key of keys) {
+        const original = structuredClone(tools.commandsById[key]!);
+        save(original); expect(readStudioToolRegistry(dir).commands).toHaveLength(1);
+        const extra = structuredClone(original);
+        extra.argv.splice(1, 0, "-report");
+        save(extra); expect(() => readStudioToolRegistry(dir)).toThrow(/fixed (?:input|frame and output) grammar/);
+        const noWhitelist = structuredClone(original);
+        const index = noWhitelist.argv.indexOf("-protocol_whitelist");
+        if (index >= 0) {
+          noWhitelist.argv.splice(index, 2);
+          save(noWhitelist); expect(() => readStudioToolRegistry(dir)).toThrow(/fixed (?:input|frame and output) grammar/);
+        }
+        if (original.tool === "ffmpeg") {
+          const stdin = structuredClone(original);
+          stdin.argv.splice(stdin.argv.indexOf("-nostdin"), 1);
+          save(stdin); expect(() => readStudioToolRegistry(dir)).toThrow(/fixed (?:input|frame and output) grammar/);
+        }
+      }
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
   test("rejects unbounded parameter declarations during registry load", () => {
     const dir = mkdtempSync(join(tmpdir(), "studio-command-bounds-"));
     try {
@@ -194,7 +249,7 @@ describe("tool and technique registries", () => {
   test("requires command-backed measurement evidence before persisting", async () => {
     const measured = { ...toolTechnique, guarantees: [{ id: "operation-exact", checkedBy: { kind: "measurement", tool: "ffprobe", command: "streams" } }] };
     const measuredRegistry = buildStudioTechniqueRegistry([measured], guarantees, tools, roles);
-    const argv = ["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", "/workspace/audio.wav"];
+    const argv = ["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", "-protocol_whitelist", "file,pipe", "-format_whitelist", "wav", "-f", "wav", "/workspace/audio.wav"];
     const valid: StudioTechniqueResult = {
       tools: [{ id: "ffprobe", version: tools.byId.ffprobe!.version, argv }], models: [],
       measurements: [{ guarantee: "operation-exact", tool: "ffprobe", command: "streams", argv, values: { duration: 1 }, status: "passed" }],
@@ -224,6 +279,41 @@ describe("tool and technique registries", () => {
     const failed = await execute({ ...valid, measurements: [{ ...valid.measurements[0]!, status: "failed", values: {} }] });
     expect(failed.kind === "recorded" && failed.failed).toBe(true);
     if (failed.kind === "recorded") expect(failed.run.measurements[0]!.status).toBe("failed");
+  });
+  test("matches only allowed expanded media profiles and pinned mark evidence", async () => {
+    const observed = countingWrites(new MemoryStateDatabase());
+    const execute = (tool: string, command: string, argv: string[], recordArgv = argv, version = tools.byId[tool]!.version) => {
+      const measured = { ...toolTechnique, guarantees: [{ id: "operation-exact", checkedBy: { kind: "measurement", tool, command } }] };
+      const measuredRegistry = buildStudioTechniqueRegistry([measured], guarantees, tools, roles);
+      return runTechnique(runtimeOver(observed.db, null), ADDRESS, {
+        ...job, registry: measuredRegistry, availability, controls: { isRegistered: () => true, isArmed: () => true },
+        implementations: {
+          "z-tools": {
+            module: "techniques/z-tools.ts", export: "run", digest, run: async () => ({
+              tools: [{ id: tool, version, argv: recordArgv }], models: [],
+              measurements: [{ guarantee: "operation-exact", tool, command, argv, values: { frame: 12 }, status: "passed" }], outputs: [],
+            })
+          }
+        },
+      });
+    };
+    const video = ["ffmpeg", "-nostdin", "-y", "-protocol_whitelist", "file,pipe", "-format_whitelist", "mov", "-f", "mov", "-enable_drefs", "0", "-use_absolute_path", "0", "-i", "/workspace/take.mp4", "-vf", "select=eq(n\\,12)", "-vframes", "1", "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"];
+    const wrongProfile = ["ffmpeg", "-nostdin", "-y", "-protocol_whitelist", "file,pipe", "-format_whitelist", "png_pipe", "-codec_whitelist", "png", "-f", "png_pipe", "-i", "/workspace/take.mp4", "-vf", "select=eq(n\\,12)", "-vframes", "1", "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"];
+    const extra = [...video]; extra.splice(1, 0, "-report");
+    const unpinned = [...video]; unpinned.splice(unpinned.indexOf("-enable_drefs"), 2);
+    for (const argv of [wrongProfile, extra, unpinned]) {
+      await expect(execute("ffmpeg", "shared-picture-frame", argv)).rejects.toThrow("measurement execution missing or mismatched");
+      expect(observed.writes()).toBe(0);
+    }
+    await expect(execute("ffmpeg", "shared-picture-frame", video, [...video, "-report"])).rejects.toThrow("measurement execution missing or mismatched");
+    await expect(execute("ffmpeg", "shared-picture-frame", video, video, "wrong")).rejects.toThrow("measurement execution missing or mismatched");
+    expect(observed.writes()).toBe(0);
+    expect((await execute("ffmpeg", "shared-picture-frame", video)).kind).toBe("recorded");
+    const mark = ["magick", "rsvg:/workspace/mark.svg", "/workspace/mark.png"];
+    for (const coder of ["/workspace/mark.svg", "svg:/workspace/mark.svg", "rsvg:mark.svg"]) {
+      await expect(execute("imagemagick", "shared-mark-raster", [mark[0]!, coder, mark[2]!])).rejects.toThrow("measurement execution missing or mismatched");
+    }
+    expect((await execute("imagemagick", "shared-mark-raster", mark)).kind).toBe("recorded");
   });
   test("keeps admission-backed results as status-only records", async () => {
     const admitted = { ...toolTechnique, guarantees: [{ id: "still-approved-first", checkedBy: { kind: "admission" } }] };
