@@ -8,7 +8,7 @@ import type { ArtifactDigest } from "../../core/src/domain.ts";
 import type { ArtifactStore } from "../../core/src/ports.ts";
 import { validateStudioRenderOutcome, type StudioRenderJob, type StudioRenderOutcome } from "../../core/src/studio/render-job.ts";
 import { loadStudioToolRegistry, studioToolOutputSuffix } from "../../pipeline/src/hosted/studio/tools.ts";
-import { renderOutputMediaType, validateRenderRequest } from "../render-worker/execute.ts";
+import { MEASURED_REFUSALS, renderOutputMediaType, validateRenderRequest } from "../render-worker/execute.ts";
 import { finishRenderFrames, readRenderFrame, readRenderOutcome, RENDER_FILE_COUNT, RENDER_FILE_LIMIT, RENDER_METADATA_LIMIT, RENDER_TOTAL_LIMIT } from "../render-worker/framing.ts";
 import { FramedMediaStreamParser, writeFramedMediaStream, type ConstituentFile } from "./media-framing.ts";
 
@@ -119,9 +119,11 @@ export class RenderWorkerClient {
       if (!validated.valid) throw new Error("invalid render outcome");
       const outcome = validated.value;
       const command = registry.commandsById[job.command]!;
-      const expectedNames = Object.entries(command.params).filter(([, param]) => param.kind === "output").map(([name]) => `${job.params[name]}${studioToolOutputSuffix(command, name)}`).sort();
+      const rule = Object.hasOwn(MEASURED_REFUSALS, job.command) ? MEASURED_REFUSALS[job.command] : undefined;
+      const refused = outcome.status === "refused" && outcome.reason === "measured_out_of_tolerance" && rule !== undefined;
+      const expectedNames = refused ? [String(job.params[rule!.report])] : Object.entries(command.params).filter(([, param]) => param.kind === "output").map(([name]) => `${job.params[name]}${studioToolOutputSuffix(command, name)}`).sort();
       const actualNames = outcome.outputs.map(output => output.name).sort();
-      if (outcome.status !== "ok" || outcome.reason !== null || outcome.jobId !== job.jobId || outcome.tool.id !== command.tool || outcome.tool.version !== registry.byId[command.tool]!.version || outcome.argv[0] !== command.argv[0] || JSON.stringify(actualNames) !== JSON.stringify(expectedNames) || new Set(actualNames).size !== actualNames.length || outcome.outputs.length > RENDER_FILE_COUNT || outcome.outputs.some(output => output.bytes > RENDER_FILE_LIMIT) || outcome.outputs.reduce((sum, output) => sum + output.bytes, 0) > RENDER_TOTAL_LIMIT) throw new Error("render outcome does not match the request");
+      if ((!refused && (outcome.status !== "ok" || outcome.reason !== null)) || outcome.jobId !== job.jobId || outcome.tool.id !== command.tool || outcome.tool.version !== registry.byId[command.tool]!.version || outcome.argv[0] !== command.argv[0] || JSON.stringify(actualNames) !== JSON.stringify(expectedNames) || new Set(actualNames).size !== actualNames.length || outcome.outputs.length > RENDER_FILE_COUNT || outcome.outputs.some(output => output.bytes > RENDER_FILE_LIMIT) || outcome.outputs.reduce((sum, output) => sum + output.bytes, 0) > RENDER_TOTAL_LIMIT) throw new Error("render outcome does not match the request");
       if (outcome.argv.length !== command.argv.length || command.argv.some((part, index) => {
         const actual = outcome.argv[index]!;
         if (typeof part === "string") return actual !== part;
@@ -130,6 +132,13 @@ export class RenderWorkerClient {
         return kind === "input" || kind === "output" ? !isAbsolute(actual) || basename(actual) !== value : actual !== value;
       })) throw new Error("render command does not match the request");
       if (outcome.outputs.some(output => output.mediaType !== renderOutputMediaType(output.name))) throw new Error("render output media type does not match its name");
+      const reportText = outcome.values.reportJson;
+      if (reportText !== undefined || refused || (command.tool === "blender" && command.params.report?.kind === "output")) {
+        const reportName = String(job.params[rule?.report ?? "report"]);
+        const report = outcome.outputs.find((output) => output.name === reportName);
+        if (typeof reportText !== "string" || !report || report.mediaType !== "application/json" || report.bytes > 256 * 1024 ||
+          Buffer.byteLength(reportText) !== report.bytes || `sha256:${createHash("sha256").update(reportText, "utf8").digest("hex")}` !== report.digest) throw new Error("render report does not match its digest");
+      }
       const paths: string[] = [];
       for (const [index, output] of outcome.outputs.entries()) {
         const path = join(directory, String(index));

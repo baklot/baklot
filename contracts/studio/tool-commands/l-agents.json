@@ -328,6 +328,75 @@
     },
     {
       "tool": "ffmpeg",
+      "id": "trim",
+      "argv": ["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file,pipe", "-i", {"param": "input"},
+        "-ss", {"param": "start"}, "-t", {"param": "duration"}, "-map", "0:v:0", "-map", "0:a?",
+        "-c:v", "libx264", "-c:a", "aac", "-y", {"param": "output"}],
+      "params": {
+        "input": {"kind": "input", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*\\.mp4$", "min": null, "max": null},
+        "start": {"kind": "time", "pattern": "^(?:0|[1-9][0-9]{0,4})(?:\\.[0-9]{1,6})?$", "min": null, "max": null},
+        "duration": {"kind": "time", "pattern": "^(?:0|[1-9][0-9]{0,4})(?:\\.[0-9]{1,6})?$", "min": null, "max": null},
+        "output": {"kind": "output", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*\\.mp4$", "min": null, "max": null}
+      },
+      "does": "Trims a shot to a requested start and duration.",
+      "timeoutMs": 600000
+    },
+    {
+      "tool": "ffmpeg",
+      "id": "speed",
+      "argv": ["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file,pipe", "-i", {"param": "input"},
+        "-map", "0:v:0", "-map", "0:a?", "-vf", {"param": "video-filter"}, "-af", {"param": "audio-filter"},
+        "-fps_mode", "vfr", "-c:v", "libx264", "-c:a", "aac", "-y", {"param": "output"}],
+      "params": {
+        "input": {"kind": "input", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*\\.mp4$", "min": null, "max": null},
+        "video-filter": {"kind": "filter", "pattern": "^setpts=PTS/(?:0\\.[5-9][0-9]{0,5}|1(?:\\.[0-9]{1,6})?|2(?:\\.0{1,6})?)$", "min": null, "max": null},
+        "audio-filter": {"kind": "filter", "pattern": "^atempo=(?:0\\.[5-9][0-9]{0,5}|1(?:\\.[0-9]{1,6})?|2(?:\\.0{1,6})?)$", "min": null, "max": null},
+        "output": {"kind": "output", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*\\.mp4$", "min": null, "max": null}
+      },
+      "does": "Changes a shot and its sound to the requested speed.",
+      "timeoutMs": 600000
+    },
+    {
+      "tool": "ffmpeg",
+      "id": "crop",
+      "argv": ["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file,pipe", "-i", {"param": "input"},
+        "-map", "0:v:0", "-map", "0:a?", "-vf", {"param": "filter"}, "-c:v", "libx264", "-c:a", "copy", "-y", {"param": "output"}],
+      "params": {
+        "input": {"kind": "input", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*\\.mp4$", "min": null, "max": null},
+        "filter": {"kind": "filter", "pattern": "^crop=[1-9][0-9]{0,3}:[1-9][0-9]{0,3}:(?:0|[1-9][0-9]{0,3}):(?:0|[1-9][0-9]{0,3}):exact=1$", "min": null, "max": null},
+        "output": {"kind": "output", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*\\.mp4$", "min": null, "max": null}
+      },
+      "does": "Crops the requested rectangle from a shot.",
+      "timeoutMs": 600000
+    },
+    {
+      "tool": "ffmpeg",
+      "id": "reframe",
+      "argv": ["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file,pipe", "-i", {"param": "input"},
+        "-map", "0:v:0", "-map", "0:a?", "-vf", {"param": "filter"}, "-c:v", "libx264", "-c:a", "copy", "-y", {"param": "output"}],
+      "params": {
+        "input": {"kind": "input", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*\\.mp4$", "min": null, "max": null},
+        "filter": {"kind": "filter", "pattern": "^crop=[1-9][0-9]{0,3}:[1-9][0-9]{0,3}:(?:0|[1-9][0-9]{0,3}):(?:0|[1-9][0-9]{0,3}):exact=1,scale=[1-9][0-9]{0,3}:[1-9][0-9]{0,3}$", "min": null, "max": null},
+        "output": {"kind": "output", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*\\.mp4$", "min": null, "max": null}
+      },
+      "does": "Reframes a requested rectangle at the requested frame size.",
+      "timeoutMs": 600000
+    },
+    {
+      "tool": "ffmpeg",
+      "id": "colour",
+      "argv": ["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file,pipe", "-i", {"param": "input"},
+        "-map", "0:v:0", "-map", "0:a?", "-vf", {"param": "filter"}, "-c:v", "libx264", "-c:a", "copy", "-y", {"param": "output"}],
+      "params": {
+        "input": {"kind": "input", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*\\.mp4$", "min": null, "max": null},
+        "filter": {"kind": "filter", "pattern": "^eq=brightness=-?(?:0(?:\\.[0-9]{1,6})?|1(?:\\.0{1,6})?):contrast=(?:[01](?:\\.[0-9]{1,6})?|2(?:\\.0{1,6})?):saturation=(?:[0-2](?:\\.[0-9]{1,6})?|3(?:\\.0{1,6})?)$", "min": null, "max": null},
+        "output": {"kind": "output", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*\\.mp4$", "min": null, "max": null}
+      },
+      "does": "Applies the requested brightness, contrast and saturation.",
+      "timeoutMs": 600000
+    },
+    {
+      "tool": "ffmpeg",
       "id": "version",
       "argv": ["ffmpeg", "-version"],
       "params": {},
@@ -355,7 +424,7 @@
       "id": "normalize-model",
       "argv": ["blender", "--background", "--factory-startup", "--disable-autoexec", "-noaudio", "--python-exit-code", "1", "--python", "/opt/render/blender/build_scene.py", "--", "__backlot_blender_job.json"],
       "params": {
-        "code": {"kind": "text", "pattern": "^sha256:cb08ebc2e3fca00c836913fc47f9af7425fa6c237bd13918e97882e32c97cd8d$", "min": null, "max": null},
+        "code": {"kind": "text", "pattern": "^sha256:02d584e122a8f74e786fb35e8256a34966e92170e12c6814b3929feb4d24a583$", "min": null, "max": null},
         "model": {"kind": "input", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*\\.glb$", "min": null, "max": null},
         "record": {"kind": "text", "pattern": "^[A-Za-z0-9_-]{1,4096}$", "min": null, "max": null},
         "assembly": {"kind": "text", "pattern": "^(?:none|sha256:[a-f0-9]{64})$", "min": null, "max": null},
@@ -370,7 +439,7 @@
       "id": "turntable",
       "argv": ["blender", "--background", "--factory-startup", "--disable-autoexec", "-noaudio", "--python-exit-code", "1", "--python", "/opt/render/blender/render_turntable.py", "--", "__backlot_blender_job.json"],
       "params": {
-        "code": {"kind": "text", "pattern": "^sha256:51268d24eb972069936761c601a26004168c6537f736749d7726272abe5038d9$", "min": null, "max": null},
+        "code": {"kind": "text", "pattern": "^sha256:8c86cd405eedfa46e241e35bfc560db076c7bc0c70fe6298c6122c1ccc071bdd$", "min": null, "max": null},
         "model": {"kind": "input", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*\\.glb$", "min": null, "max": null},
         "record": {"kind": "text", "pattern": "^[A-Za-z0-9_-]{1,4096}$", "min": null, "max": null},
         "assembly": {"kind": "text", "pattern": "^(?:none|sha256:[a-f0-9]{64})$", "min": null, "max": null},
@@ -385,7 +454,7 @@
       "id": "render-into-plate",
       "argv": ["blender", "--background", "--factory-startup", "--disable-autoexec", "-noaudio", "--python-exit-code", "1", "--python", "/opt/render/blender/render_into_plate.py", "--", "__backlot_blender_job.json"],
       "params": {
-        "code": {"kind": "text", "pattern": "^sha256:81d5139fef10369fd9f33eacc799dec606a38507501f331c56e1628c9a8749f0$", "min": null, "max": null},
+        "code": {"kind": "text", "pattern": "^sha256:c35524d74b93163c73ad41ed0644578ac2249f63b909eba5d737eae9bfa5fea1$", "min": null, "max": null},
         "model": {"kind": "input", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*\\.glb$", "min": null, "max": null},
         "plate": {"kind": "input", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*\\.(?:png|jpg|jpeg|webp)$", "min": null, "max": null},
         "record": {"kind": "text", "pattern": "^[A-Za-z0-9_-]{1,4096}$", "min": null, "max": null},
@@ -419,7 +488,7 @@
       "id": "staging-guide",
       "argv": ["blender", "--background", "--factory-startup", "--disable-autoexec", "-noaudio", "--python-exit-code", "1", "--python", "/opt/render/blender/render_into_plate.py", "--", "__backlot_blender_job.json"],
       "params": {
-        "code": {"kind": "text", "pattern": "^sha256:81d5139fef10369fd9f33eacc799dec606a38507501f331c56e1628c9a8749f0$", "min": null, "max": null},
+        "code": {"kind": "text", "pattern": "^sha256:c35524d74b93163c73ad41ed0644578ac2249f63b909eba5d737eae9bfa5fea1$", "min": null, "max": null},
         "model": {"kind": "input", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*\\.glb$", "min": null, "max": null},
         "plate": {"kind": "input", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*\\.(?:png|jpg|jpeg|webp)$", "min": null, "max": null},
         "record": {"kind": "text", "pattern": "^[A-Za-z0-9_-]{1,4096}$", "min": null, "max": null},
@@ -453,7 +522,7 @@
       "id": "mark-sign",
       "argv": ["blender", "--background", "--factory-startup", "--disable-autoexec", "-noaudio", "--python-exit-code", "1", "--python", "/opt/render/blender/mark_sign.py", "--", "__backlot_blender_job.json"],
       "params": {
-        "code": {"kind": "text", "pattern": "^sha256:45fad2365cd00e85c6f0a487eaaae0c7f39571e4470aaa891c2c640c0616389f$", "min": null, "max": null},
+        "code": {"kind": "text", "pattern": "^sha256:e56494c0e572ce94b7bf5d067d90974b6a68d63526e20277c934383ab941cc61$", "min": null, "max": null},
         "mark": {"kind": "input", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*\\.svg$", "min": null, "max": null},
         "plate": {"kind": "input", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*\\.(?:png|jpg|jpeg|webp)$", "min": null, "max": null},
         "output": {"kind": "output", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*\\.png$", "min": null, "max": null},

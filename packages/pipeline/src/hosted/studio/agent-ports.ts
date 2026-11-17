@@ -56,6 +56,10 @@ export interface StudioRenderOutcome {
   readonly wallMs: number;
 }
 
+export interface StudioToolOutputOwner {
+  readonly unitId: string;
+  readonly operation: string;
+}
 export interface StudioToolPort {
-  run(address: StudioAddress, job: StudioRenderJob): Promise<StudioRenderOutcome>;
+  run(address: StudioAddress, job: StudioRenderJob, owner: StudioToolOutputOwner): Promise<StudioRenderOutcome>;
 }

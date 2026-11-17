@@ -25,8 +25,28 @@ export interface StudioCommandResult {
 }
 const internalTurntableWorkspaces = new WeakSet<StudioCommandWorkspace>();
 const DIGEST = /^sha256:[0-9a-f]{64}$/;
-// These are the filter expressions declared today. Additional filter grammars need an explicit safe parser.
+// Dynamic filters use only these closed grammars; no expression can name a file or protocol.
 const SAFE_FILTER = /^scale=\d+:\d+:force_original_aspect_ratio=decrease,pad=\d+:\d+:\(ow-iw\)\/2:\(oh-ih\)\/2(?:,tile=\d+x\d+)?$/;
+const SPEED_FACTOR = /^(?:0\.[5-9][0-9]{0,5}|1(?:\.[0-9]{1,6})?|2(?:\.0{1,6})?)$/;
+function safeFilter(command: string, name: string, value: string): boolean {
+  if (command === "speed") {
+    const prefix = name === "video-filter" ? "setpts=PTS/" : name === "audio-filter" ? "atempo=" : null;
+    return prefix !== null && value.startsWith(prefix) && SPEED_FACTOR.test(value.slice(prefix.length));
+  }
+  if (command === "crop" || command === "reframe") {
+    if (name !== "filter") return false;
+    const match = /^crop=([1-9]\d{0,3}):([1-9]\d{0,3}):(0|[1-9]\d{0,3}):(0|[1-9]\d{0,3}):exact=1(?:,scale=([1-9]\d{0,3}):([1-9]\d{0,3}))?$/.exec(value);
+    if (!match || (command === "crop") !== (match[5] === undefined)) return false;
+    return match.slice(1).every((part) => part === undefined || Number(part) <= 8192);
+  }
+  if (command === "colour") {
+    if (name !== "filter") return false;
+    const match = /^eq=brightness=(-?(?:0(?:\.\d{1,6})?|1(?:\.0{1,6})?)):contrast=((?:[01](?:\.\d{1,6})?|2(?:\.0{1,6})?)):saturation=((?:[0-2](?:\.\d{1,6})?|3(?:\.0{1,6})?))$/.exec(value);
+    return match !== null && Number(match[1]) >= -1 && Number(match[1]) <= 1 &&
+      Number(match[2]) >= 0 && Number(match[2]) <= 2 && Number(match[3]) >= 0 && Number(match[3]) <= 3;
+  }
+  return SAFE_FILTER.test(value);
+}
 const MAX_OUTPUT = 4 * 1024 * 1024;
 
 async function verifiedFile(input: { readonly path: string; readonly digest: string }, directory: string): Promise<string> {
@@ -122,10 +142,15 @@ export async function buildToolCommand(registry: StudioToolRegistry, toolId: str
       outputs[name] = actual;
     } else {
       if (rule.kind === "text" && !isSafeStudioCommandText(command, text)) throw new Error(`unsafe text parameter: ${name}`);
-      if (rule.kind === "filter" && (rule.pattern === null || !SAFE_FILTER.test(text))) throw new Error(`unsafe filter parameter: ${name}`);
+      if (rule.kind === "filter" && (rule.pattern === null || !safeFilter(commandId, name, text))) throw new Error(`unsafe filter parameter: ${name}`);
       if (rule.kind === "time" && !/^\d+(?::[0-5]\d){0,2}(?:\.\d+)?$/.test(text)) throw new Error(`invalid time parameter: ${name}`);
       values[name] = text;
     }
+  }
+  if (toolId === "ffmpeg" && commandId === "speed") {
+    const video = values["video-filter"], audio = values["audio-filter"];
+    if (!video || !audio || !safeFilter(commandId, "video-filter", video) || !safeFilter(commandId, "audio-filter", audio) ||
+      video.slice("setpts=PTS/".length) !== audio.slice("atempo=".length)) throw new Error("video and audio speed must match");
   }
   const argv = command.argv.map((part) => typeof part === "string" ? part : values[part.param]!);
   return { command, argv, outputs };

@@ -1,13 +1,16 @@
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { z } from "zod";
 import { studioAgentRolesSchema } from "../../../../core/src/studio/agent-roles.ts";
-import { creativeStationSchema } from "../../../../core/src/studio/common.ts";
+import { artifactRefSchema, creativeStationSchema, digestSchema } from "../../../../core/src/studio/common.ts";
 import { validateStudioGuarantees, type StudioGuaranteeCheckedBy, type StudioGuaranteeId, type StudioGuarantees } from "../../../../core/src/studio/guarantees.ts";
 import { validateStudioTechnique, type StudioTechnique } from "../../../../core/src/studio/technique.ts";
 import { studioTechniqueRunSchema, type StudioTechniqueRun } from "../../../../core/src/studio/technique-run.ts";
 import type { OperationClass } from "../../../../core/src/operation-classes.ts";
-import { studioDigest } from "./contract.ts";
+import type { StateTransaction } from "../production-state.ts";
+import { studioDigest, type StudioRuntime } from "./contract.ts";
+import type { StudioAddress } from "./controller-core.ts";
 import { loadStudioToolRegistry, type StudioToolRegistry } from "./tools.ts";
 
 export interface StudioTechniqueRegistry {
@@ -19,13 +22,50 @@ export interface StudioTechniqueRegistry {
   readonly digest: string;
 }
 export type TechniqueRequirement = StudioTechniqueRun["requirements"][number];
+const seconds = z.number().finite().min(0).max(99999);
+const dimension = z.number().int().min(1).max(8192);
+const offset = z.number().int().min(0).max(8192);
+const decimalSafe = (value: number) => Number.isFinite(value) && Number(value.toFixed(6)) === value;
+export const studioMechanicalOperationSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("trim"), startSeconds: seconds, durationSeconds: seconds.positive() }).strict(),
+  z.object({ kind: z.literal("speed"), factor: z.number().finite().min(0.5).max(2) }).strict(),
+  z.object({ kind: z.literal("crop"), x: offset, y: offset, width: dimension, height: dimension }).strict(),
+  z.object({ kind: z.literal("reframe"), x: offset, y: offset, width: dimension, height: dimension, outputWidth: dimension, outputHeight: dimension }).strict(),
+  z.object({ kind: z.literal("colour"), brightness: z.number().finite().min(-1).max(1), contrast: z.number().finite().min(0).max(2), saturation: z.number().finite().min(0).max(3) }).strict(),
+]).refine((operation) => Object.values(operation).every((value) => typeof value !== "number" || decimalSafe(value)), "at most six decimal places");
+export const studioTechniqueMediaRefSchema = artifactRefSchema;
+export const studioTechniqueAskSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("mechanical-change"), base: studioTechniqueMediaRefSchema, operation: studioMechanicalOperationSchema }).strict(),
+  z.object({ kind: z.literal("turntable"), product: artifactRefSchema, assembly: z.union([z.literal("none"), digestSchema]) }).strict(),
+]);
+export type StudioTechniqueAsk = z.infer<typeof studioTechniqueAskSchema>;
+export type MechanicalFixOperation = z.infer<typeof studioMechanicalOperationSchema>;
 export interface StudioTechniqueJob {
   readonly stage: StudioTechnique["stages"][number];
+  readonly ask: StudioTechniqueAsk;
   readonly commercial: boolean;
   readonly productHasModel?: boolean;
   readonly showsClientMark?: boolean;
   readonly noteDriven?: boolean;
   readonly requirements?: readonly TechniqueRequirement[];
+}
+export interface StudioTechniqueBasePublication {
+  readonly prepare: () => Promise<{ readonly inputDigest: string; readonly guard: (tx: Pick<StateTransaction, "get">) => Promise<void> }>;
+}
+export type StudioTechniqueResult = Pick<StudioTechniqueRun, "tools" | "models" | "measurements" | "outputs"> & {
+  readonly recheck?: (tx: StateTransaction) => Promise<void>;
+};
+export interface StudioTechniqueImplementation {
+  readonly module: string;
+  readonly export: string;
+  readonly digest: string;
+  readonly run: (rt: StudioRuntime, address: StudioAddress, input: {
+    readonly job: StudioTechniqueJob;
+    readonly technique: StudioTechnique;
+    readonly requirements: readonly TechniqueRequirement[];
+    readonly runId: string;
+    readonly basePublication: StudioTechniqueBasePublication | null;
+  }) => Promise<StudioTechniqueResult>;
 }
 /** The provider lane supplies eligibility and its normalized price, not provider ranking. */
 export interface StudioTechniqueAvailability {
@@ -143,9 +183,12 @@ export function studioGuaranteeStatus(id: StudioGuaranteeId, checkedBy: StudioGu
 /** Derives the binding requirements every time, including any agent additions. */
 export function studioTechniqueRequirements(job: StudioTechniqueJob): readonly TechniqueRequirement[] {
   if ((job.stage !== "shared-library" && !creativeStationSchema.safeParse(job.stage).success) || typeof job.commercial !== "boolean" ||
-      [job.productHasModel, job.noteDriven, job.showsClientMark].some((flag) => flag !== undefined && typeof flag !== "boolean")) throw new Error("invalid technique job");
+    [job.productHasModel, job.noteDriven, job.showsClientMark].some((flag) => flag !== undefined && typeof flag !== "boolean")) throw new Error("invalid technique job");
+  const ask = studioTechniqueAskSchema.safeParse(job.ask);
+  if (!ask.success) throw new Error("invalid technique ask");
   const result: TechniqueRequirement[] = [];
-  if (job.stage === "takes") result.push({ guarantee: "still-approved-first", from: { kind: "stage" } });
+  const changesTake = ask.data.kind === "mechanical-change" && /^take\/[A-Za-z0-9][A-Za-z0-9._~-]*\/[1-9][0-9]*$/.test(ask.data.base.artifactId);
+  if (job.stage === "takes" && !changesTake) result.push({ guarantee: "still-approved-first", from: { kind: "stage" } });
   if (job.productHasModel) result.push({ guarantee: "product-shape-exact", from: { kind: "contract" } });
   if (job.noteDriven) result.push({ guarantee: "edit-stays-in-place", from: { kind: "note" } });
   if (job.showsClientMark) result.push({ guarantee: "mark-exact", from: { kind: "contract" } });
@@ -165,7 +208,7 @@ export async function selectTechnique(job: StudioTechniqueJob, registry: StudioT
   let firstMissing: string | null = null;
   let closest: readonly TechniqueRequirement[] | null = null;
   for (const technique of registry.techniques) {
-    if (!technique.stages.includes(job.stage) || technique.implementation === null) continue;
+    if (!technique.stages.includes(job.stage) || technique.implementation === null || !technique.implementation.asks.includes(job.ask.kind)) continue;
     const toolIds = new Set(technique.steps.flatMap((step) => step.tool === null ? [] : [step.tool]));
     let unavailable = false;
     for (const id of toolIds) {

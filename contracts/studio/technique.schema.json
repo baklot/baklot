@@ -245,7 +245,8 @@
           "additionalProperties": false,
           "required": [
             "module",
-            "export"
+            "export",
+            "asks"
           ],
           "properties": {
             "module": {
@@ -255,6 +256,12 @@
             "export": {
               "type": "string",
               "minLength": 1
+            },
+            "asks": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": { "enum": ["mechanical-change", "turntable"] }
             }
           }
         },

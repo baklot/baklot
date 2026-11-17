@@ -3,6 +3,7 @@
   "runId": "run_one",
   "techniqueId": "mechanical-fix",
   "registryDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "implementationDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
   "requirements": [
     {
       "guarantee": "operation-exact",

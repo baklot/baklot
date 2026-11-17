@@ -31,6 +31,9 @@
     "registryDigest": {
       "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
     },
+    "implementationDigest": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+    },
     "requirements": {
       "type": "array",
       "items": {

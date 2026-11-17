@@ -6,8 +6,8 @@ import { fileURLToPath } from "node:url";
 import type { StudioTechnique } from "../../../core/src/studio/technique.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { loadStudioToolRegistry, readStudioToolRegistry } from "../../src/hosted/studio/tools.ts";
-import { buildStudioTechniqueRegistry, loadStudioTechniqueRegistry, selectTechnique, studioGuaranteeStatus, type StudioTechniqueAvailability, type StudioTechniqueJob } from "../../src/hosted/studio/techniques.ts";
-import { readStudioTechniqueRun, runTechnique, type StudioTechniqueResult } from "../../src/hosted/studio/technique-runner.ts";
+import { buildStudioTechniqueRegistry, loadStudioTechniqueRegistry, selectTechnique, studioGuaranteeStatus, type StudioTechniqueAvailability, type StudioTechniqueJob, type StudioTechniqueResult } from "../../src/hosted/studio/techniques.ts";
+import { readStudioTechniqueRun, runTechnique, studioTechniqueRunCurrent } from "../../src/hosted/studio/technique-runner.ts";
 import { ADDRESS, countingWrites, runtimeOver } from "./fixtures/change-harness.ts";
 
 const root = fileURLToPath(new URL("../../../../contracts/studio/", import.meta.url));
@@ -26,13 +26,14 @@ function technique(id: string, kind: "tools_only" | "with_model", extra = false)
       { id: "operation-exact", checkedBy: { kind: "instrument", id: "technique-operation-exact" } },
       ...(extra ? [{ id: "edit-stays-in-place" as const, checkedBy: { kind: "instrument" as const, id: "technique-edit-stays-in-place" } }] : []),
     ],
-    inputs: [], stages: ["cut"], neverFor: [], owner: "l-agents", implementation: { module: `techniques/${id}.ts`, export: "run" },
+    inputs: [], stages: ["cut"], neverFor: [], owner: "l-agents", implementation: { module: `techniques/${id}.ts`, export: "run", asks: ["turntable"] },
   };
 }
 const toolTechnique = technique("z-tools", "tools_only");
 const modelTechnique = technique("a-model", "with_model", true);
 const registry = () => buildStudioTechniqueRegistry([modelTechnique, toolTechnique], guarantees, tools, roles);
-const job: StudioTechniqueJob = { stage: "cut", commercial: true, requirements: [{ guarantee: "operation-exact", from: { kind: "stage" } }] };
+const digest = `sha256:${"a".repeat(64)}`;
+const job: StudioTechniqueJob = { stage: "cut", commercial: true, ask: { kind: "turntable", product: { artifactId: "product/test", revision: 1, digest }, assembly: "none" }, requirements: [{ guarantee: "operation-exact", from: { kind: "stage" } }] };
 
 describe("tool and technique registries", () => {
   test("loads the shipped records once and keeps unbuilt instruments pending", () => {
@@ -168,16 +169,25 @@ describe("tool and technique registries", () => {
     const db = new MemoryStateDatabase();
     const result = await runTechnique(runtimeOver(db, null), ADDRESS, {
       ...job, registry: registry(), availability, controls: { isRegistered: () => false, isArmed: () => false },
-      implementations: { "z-tools": { module: "techniques/z-tools.ts", export: "run", run: async () => ({
-        tools: [{ id: "ffprobe", version: tools.byId.ffprobe!.version, argv: ["ffprobe", "-version"] }], models: [],
-        measurements: [{ guarantee: "operation-exact", status: "passed" }], outputs: [{ artifactId: "take/shot1", revision: 1, digest: `sha256:${"a".repeat(64)}` }],
-      }) } },
+      implementations: {
+        "z-tools": {
+          module: "techniques/z-tools.ts", export: "run", digest, run: async () => ({
+            tools: [{ id: "ffprobe", version: tools.byId.ffprobe!.version, argv: ["ffprobe", "-version"] }], models: [],
+            measurements: [{ guarantee: "operation-exact", status: "passed" }], outputs: [{ artifactId: "take/shot1", revision: 1, digest: `sha256:${"a".repeat(64)}` }],
+          })
+        }
+      },
     });
     expect(result.kind).toBe("recorded");
     if (result.kind === "recorded") {
       expect(result.run.techniqueId).toBe("z-tools");
       expect(result.run.measurements[0]!.status).toBe("pending");
       expect(await readStudioTechniqueRun(db, ADDRESS, result.run.runId)).toEqual(result.run);
+      const implementation = { module: "techniques/z-tools.ts", export: "run", digest, run: async () => ({ tools: [], models: [], measurements: [], outputs: [] }) };
+      expect(studioTechniqueRunCurrent(result.run, registry(), { "z-tools": implementation })).toBe(true);
+      expect(studioTechniqueRunCurrent({ ...result.run, implementationDigest: `sha256:${"b".repeat(64)}` }, registry(), { "z-tools": implementation })).toBe(false);
+      const { implementationDigest: _legacyDigest, ...legacy } = result.run;
+      expect(studioTechniqueRunCurrent(legacy, registry(), { "z-tools": implementation })).toBe(false);
       expect(await readStudioTechniqueRun(db, { ...ADDRESS, productionId: "other" }, result.run.runId)).toBeNull();
     }
   });
@@ -202,7 +212,7 @@ describe("tool and technique registries", () => {
     const observed = countingWrites(new MemoryStateDatabase());
     const execute = (result: StudioTechniqueResult) => runTechnique(runtimeOver(observed.db, null), ADDRESS, {
       ...job, registry: measuredRegistry, availability, controls: { isRegistered: () => true, isArmed: () => true },
-      implementations: { "z-tools": { module: "techniques/z-tools.ts", export: "run", run: async () => result } },
+      implementations: { "z-tools": { module: "techniques/z-tools.ts", export: "run", digest, run: async () => result } },
     });
     for (const candidate of invalid) {
       await expect(execute(candidate)).rejects.toThrow(/measurement (evidence|execution) missing or mismatched/);
@@ -220,11 +230,15 @@ describe("tool and technique registries", () => {
     const admittedRegistry = buildStudioTechniqueRegistry([admitted], guarantees, tools, roles);
     const db = new MemoryStateDatabase();
     const result = await runTechnique(runtimeOver(db, null), ADDRESS, {
-      stage: "cut", commercial: true, requirements: [{ guarantee: "still-approved-first", from: { kind: "stage" } }],
+      stage: "cut", commercial: true, ask: job.ask, requirements: [{ guarantee: "still-approved-first", from: { kind: "stage" } }],
       registry: admittedRegistry, availability, controls: { isRegistered: () => false, isArmed: () => false },
-      implementations: { "z-tools": { module: "techniques/z-tools.ts", export: "run", run: async () => ({
-        tools: [], models: [], measurements: [{ guarantee: "still-approved-first", status: "passed" }], outputs: [],
-      }) } },
+      implementations: {
+        "z-tools": {
+          module: "techniques/z-tools.ts", export: "run", digest, run: async () => ({
+            tools: [], models: [], measurements: [{ guarantee: "still-approved-first", status: "passed" }], outputs: [],
+          })
+        }
+      },
     });
     expect(result.kind).toBe("recorded");
     if (result.kind === "recorded") expect(result.run.measurements[0]!.status).toBe("passed");

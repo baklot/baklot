@@ -12,7 +12,7 @@ import type { ArtifactDigest } from "../../core/src/domain.ts";
 import type { ArtifactStore, StoredArtifact } from "../../core/src/ports.ts";
 import type { StudioRenderJob } from "../../core/src/studio/render-job.ts";
 import { loadStudioToolRegistry } from "../../pipeline/src/hosted/studio/tools.ts";
-import { executeRenderJob, RenderRefusal, RenderTimeout } from "../render-worker/execute.ts";
+import { executeRenderJob, isMeasuredNormalizeRefusal, readMeasuredNormalizeRefusal, RenderRefusal, RenderTimeout } from "../render-worker/execute.ts";
 import { createRenderServer, isRenderHttp2Stream } from "../render-worker/server.ts";
 import { writeRenderOutcome } from "../render-worker/framing.ts";
 import { SANDBOX_LAUNCHER, assertConfined } from "../src/sandbox-launch.ts";
@@ -104,6 +104,94 @@ async function bounded<T>(operation: Promise<T>): Promise<T> {
 
 const registry = loadStudioToolRegistry();
 describe("render worker boundary", () => {
+  it("recognizes only a rejected normalize report bound to every job digest", () => {
+    const manifest = { inputDigests: { "model.glb": `sha256:${"1".repeat(64)}` }, productRecordDigest: `sha256:${"2".repeat(64)}`, scriptDigests: { "blender/build_scene.py": `sha256:${"3".repeat(64)}` } };
+    const report = { kind: "normalize-model", outputDigest: null, measurement: { status: "rejected" }, ...manifest };
+    expect(isMeasuredNormalizeRefusal(report, manifest)).toBe(true);
+    expect(isMeasuredNormalizeRefusal({ ...report, measurement: { status: "verified" } }, manifest)).toBe(false);
+    expect(isMeasuredNormalizeRefusal({ ...report, outputDigest: `sha256:${"4".repeat(64)}` }, manifest)).toBe(false);
+    expect(isMeasuredNormalizeRefusal({ ...report, inputDigests: {} }, manifest)).toBe(false);
+    expect(isMeasuredNormalizeRefusal({ ...report, productRecordDigest: `sha256:${"5".repeat(64)}` }, manifest)).toBe(false);
+    expect(isMeasuredNormalizeRefusal({ ...report, scriptDigests: {} }, manifest)).toBe(false);
+    expect(isMeasuredNormalizeRefusal({ ...report, kind: "turntable" }, manifest)).toBe(false);
+    expect(isMeasuredNormalizeRefusal(null, manifest)).toBe(false);
+  });
+  it("returns only the bound rejected report and refuses a missing report or a produced model", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "render-report-"));
+    const output = join(directory, "normalized.glb"), reportPath = join(directory, "report.json");
+    const manifest = { inputDigests: { "model.glb": `sha256:${"1".repeat(64)}` }, productRecordDigest: `sha256:${"2".repeat(64)}`, scriptDigests: { "blender/build_scene.py": `sha256:${"3".repeat(64)}` } };
+    const report = { kind: "normalize-model", outputDigest: null, measurement: { status: "rejected" }, ...manifest };
+    try {
+      await expect(readMeasuredNormalizeRefusal(output, reportPath, directory, manifest)).rejects.toThrow();
+      const bytes = Buffer.from(JSON.stringify(report));
+      await writeFile(reportPath, bytes);
+      const accepted = await readMeasuredNormalizeRefusal(output, reportPath, directory, manifest);
+      expect(accepted.text).toBe(bytes.toString("utf8"));
+      expect(accepted.digest).toBe(digest(bytes));
+      await writeFile(output, "unexpected model");
+      await expect(readMeasuredNormalizeRefusal(output, reportPath, directory, manifest)).rejects.toThrow("tool failed");
+      await rm(output);
+      await writeFile(reportPath, JSON.stringify({ ...report, measurement: { status: "verified" } }));
+      await expect(readMeasuredNormalizeRefusal(output, reportPath, directory, manifest)).rejects.toThrow("tool failed");
+      await writeFile(reportPath, JSON.stringify({ ...report, outputDigest: `sha256:${"4".repeat(64)}` }));
+      await expect(readMeasuredNormalizeRefusal(output, reportPath, directory, manifest)).rejects.toThrow("tool failed");
+      await writeFile(reportPath, Buffer.alloc(256 * 1024 + 1, 0x20));
+      await expect(readMeasuredNormalizeRefusal(output, reportPath, directory, manifest)).rejects.toThrow("invalid Blender report");
+    } finally { await rm(directory, { recursive: true, force: true }); }
+  });
+  it("transports and stores a measured refusal, and rejects tampered report bytes", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "render-report-client-"));
+    const server = createServer();
+    const model = Buffer.from("test model"), modelDigest = digest(model);
+    const product = {
+      schemaVersion: 1, scope: "production", id: "lamp", name: "Lamp",
+      size: { widthMm: 120, depthMm: 160, heightMm: 400, tolerancePercent: 5, source: "Measured" },
+      model: { digest: modelDigest, format: "glb", origin: "client_file", measured: { widthMm: 120, depthMm: 160, heightMm: 400 } },
+      photos: [], finishes: [], mustShow: [], neverShow: []
+    };
+    const command = registry.commandsById["blender/normalize-model"]!;
+    const pin = /^\^(sha256:[a-f0-9]{64})\$$/.exec(command.params.code!.pattern!);
+    if (!pin) throw new Error("missing normalize pin");
+    const request: StudioRenderJob = {
+      schemaVersion: 1, jobId: "report_test", command: "blender/normalize-model", deadlineMs: 30000,
+      params: { model: "model.glb", record: Buffer.from(JSON.stringify(product)).toString("base64url"), assembly: "none", code: pin[1]!, output: "normalized.glb", report: "report.json" },
+      inputs: [{ name: "model.glb", digest: modelDigest, bytes: model.length, mediaType: "model/gltf-binary" }]
+    };
+    const bytes = Buffer.from(JSON.stringify({ kind: "normalize-model", measurement: { status: "rejected" }, outputDigest: null }));
+    let tampered = false;
+    server.on("stream", (stream, headers) => {
+      if (!isRenderHttp2Stream(stream)) throw new Error("not a server stream");
+      stream.on("error", () => { });
+      const header = String(headers["x-backlot-render"]);
+      stream.resume();
+      stream.once("end", () => {
+        stream.respond({ ":status": 200, "content-type": "application/octet-stream", "x-backlot-render-request-digest": `sha256:${createHash("sha256").update(header).digest("hex")}` }, { waitForTrailers: true });
+        const argv = command.argv.map((part) => { if (typeof part !== "string") throw new Error("unexpected dynamic Blender argv"); return part; });
+        writeRenderOutcome({
+          schemaVersion: 1, jobId: request.jobId, status: "refused", reason: "measured_out_of_tolerance",
+          outputs: [{ name: "report.json", digest: digest(bytes), bytes: bytes.length, mediaType: "application/json" }],
+          values: { reportJson: tampered ? `${bytes.toString("utf8")} ` : bytes.toString("utf8") },
+          tool: { id: "blender", version: registry.byId.blender!.version }, argv, wallMs: 1
+        }, stream);
+        stream.write(frame(bytes));
+        stream.once("wantTrailers", () => stream.sendTrailers({ "x-backlot-status": "ok" }));
+        stream.end();
+      });
+    });
+    try {
+      const port = await listen(server), store = new Store(directory);
+      await store.put(model, "model/gltf-binary");
+      const client = new RenderWorkerClient(store, { serviceUrl: `http://127.0.0.1:${port}`, getAuthToken: async () => "loopback" });
+      const outcome = await client.render(request);
+      expect(outcome.status).toBe("refused");
+      expect(outcome.outputs.map((item) => item.name)).toEqual(["report.json"]);
+      const stored = await store.get(digest(bytes));
+      expect(stored).not.toBeNull();
+      expect(await readFile(stored!.path)).toEqual(bytes);
+      tampered = true;
+      await expect(client.render(request)).rejects.toThrow("report does not match");
+    } finally { await close(server); await rm(directory, { recursive: true, force: true }); }
+  });
   it("uses closed, declared version commands for the image check", async () => {
     const directory = await mkdtemp(join(tmpdir(), "render-version-test-"));
     const workspace = { directory, resolveInput: async () => null };

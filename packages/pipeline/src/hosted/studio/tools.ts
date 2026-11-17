@@ -90,7 +90,8 @@ export function validateStudioCommandSafety(command: StudioToolCommand): void {
         if (safe && executable === "whisper-cli") studioToolOutputSuffix(command, arg.param);
         break;
       case "text": safe = executable === "ffmpeg" && previous === "-f"; break;
-      case "filter": safe = executable === "ffmpeg" && (previous === "-vf" || previous === "-filter_complex"); break;
+      case "filter": safe = executable === "ffmpeg" && (previous === "-vf" || previous === "-filter_complex" ||
+        (command.id === "speed" && arg.param === "audio-filter" && previous === "-af")); break;
       case "number": safe = executable === "ffmpeg" && (previous === "-framerate" || previous === "-frames:v"); break;
       case "time": safe = executable === "ffmpeg" && (previous === "-ss" || previous === "-t" || previous === "-to"); break;
     }
