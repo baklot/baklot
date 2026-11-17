@@ -29,7 +29,7 @@ import { readStudioCommission, studioCommissionPath } from "./commission-store.t
 import { studioChangeRules, type StudioChangeReads, type StudioChangeRuleInput } from "./change-rules/index.ts";
 import { PLAN_ARTIFACT, asJson, iso, loadStudioRun, nowOf, readStudioHead, studioProduction, type StudioAddress, type StudioClockOptions } from "./controller-core.ts";
 import { loadStudioBindingState, recompileStudioPlan } from "./controller.ts";
-import { readStudioEffectiveDocument } from "./effective.ts";
+import { effectiveStudioArtifacts, loadStudioLayers, readStudioEffectiveDocument } from "./effective.ts";
 import { readStudioPlacement } from "./scopes.ts";
 import { studioInstrumentCost } from "./control-standing.ts";
 import { STUDIO_INSTRUMENTS } from "./instruments/index.ts";
@@ -295,12 +295,14 @@ function emptyReads(beatIds: ReadonlySet<string>): StudioChangeReads {
  return { commission: null, brief: null, medium: null, beatIds, scriptLineIds: new Set(), referenceIds: new Set(), shotCanonKeys: new Set() };
 }
 
-/** Reads current production documents for the rules, not the interpreter's claims. */
+/** Reads effective production documents for the rules, including inherited sources. */
 export async function loadStudioChangeReads(db: StateDatabase, address: StudioAddress): Promise<StudioChangeReads> {
- const [artifacts, commission] = await Promise.all([
+ const [own, layers, commission] = await Promise.all([
   loadStudioArtifacts(db, address),
+  loadStudioLayers(db, address),
   readStudioCommission(db, address),
  ]);
+ const { artifacts } = effectiveStudioArtifacts(own, layers);
  const document = (type: ArtifactType): Json | null => artifacts.find((artifact) => artifact.type === type)?.content ?? null;
  const shotCanonKeys = new Set<string>();
  for (const artifact of artifacts) {
