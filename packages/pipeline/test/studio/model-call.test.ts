@@ -1,23 +1,30 @@
-import { describe, expect, spyOn, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { studioModelPortOf } from "../../../../apps/studio/server/model-port.ts";
 import type { CatalogEntry } from "../../../core/src/provider-catalog-entry.ts";
+import { MemoryGcsStorageDriver } from "../../../core/src/gcs-driver.ts";
+import type { ReviewMediaRecord, ReviewMediaState } from "../../../core/src/studio/review-media.ts";
 import type { ModelRef } from "../../../core/src/provider-vocabulary.ts";
 import { createGeminiWireFake, GEMINI_FAKE_API_KEY } from "../../../providers/test/wire-fakes/gemini.ts";
 import { createOpenAIWireFake, OPENAI_FAKE_API_KEY } from "../../../providers/test/wire-fakes/openai.ts";
+import { hostedArtifactProductionGrantPath } from "../../src/hosted/artifact-grants.ts";
 import { BudgetRepository } from "../../src/hosted/budget-state.ts";
 import { hostedCredentialDocumentId } from "../../src/hosted/credential-identity.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { operationClassSettingsPath } from "../../src/hosted/operation-class-settings.ts";
 import { readOperationLedger } from "../../src/hosted/operation-ledger.ts";
 import { emptyActionOperationIndex, hostedActionOperationIndexPath, hostedOperationId, hostedOperationPath, operationInputDigest, operationTransportDigest, OperationRepository, type OperationAuthority, type OperationTransport, type ProviderOperation } from "../../src/hosted/operation-state.ts";
-import { hostedAccountKey, hostedActionPath, type Action, type Json, type Lease, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
+import { hostedAccountKey, hostedActionPath, hostedProductionPath, type Action, type Json, type Lease, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
 import { loadProviderCatalog, type ProviderCatalog } from "../../src/hosted/provider-catalog.ts";
 import { StudioAdmissionHeld } from "../../src/hosted/studio/admission.ts";
 import { assertStudioLease } from "../../src/hosted/studio/controller-core.ts";
 import { interpretationQuote } from "../../src/hosted/studio/interpretation-pricing.ts";
 import { ensureStudioChecks, ensureStudioLibrary, studioChecksAddress, studioLibraryAddress } from "../../src/hosted/studio/library.ts";
-import { callStudioModel, StudioModelCallRefused, type StudioModelCallRequest, type StudioModelPort } from "../../src/hosted/studio/model-call.ts";
+import { callStudioModel, StudioModelCallRefused, type StudioModelCallRequest, type StudioModelInput, type StudioModelPart, type StudioModelPort, type StudioReviewRenditionRef } from "../../src/hosted/studio/model-call.ts";
+import { createStudioMediaStore } from "../../src/hosted/studio/media-store.ts";
 import { studioDigest } from "../../src/hosted/studio/contract.ts";
 import { readStudioSettlementHold } from "../../src/hosted/studio/settlement.ts";
 import { personAccountAuthority, prepareOwnerAct, recordOwnerAct } from "../../src/hosted/studio/owner-acts.ts";
@@ -35,6 +42,10 @@ const MEDIA_REF = { artifactId: "video/shot-1", revision: 1, digest: `sha256:${c
 const SCHEMA = { type: "object", properties: { status: { const: "proposed" }, operations: { type: "array" }, expectedEffects: { type: "array" }, confidence: { type: "string" } }, required: ["status", "operations", "expectedEffects", "confidence"], additionalProperties: false };
 const SOURCE = { kind: "provider_document" as const, url: "https://example.test/family", sha256: `sha256:${"f".repeat(64)}`, observedAt: "2026-11-12" };
 const ANSWER = { status: "proposed" as const, operations: [], expectedEffects: [], confidence: "high" as const };
+const reviewDirs: string[] = [];
+afterEach(async () => {
+ await Promise.all(reviewDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
+});
 
 function catalogWith(models: readonly ModelRef[], identity?: Readonly<Record<string, string>>, withoutAudio = false): ProviderCatalog {
  const original = loadProviderCatalog();
@@ -85,57 +96,134 @@ function video(request: StudioModelCallRequest): StudioModelCallRequest {
  return { ...request, parts: [...request.parts, { kind: "video", input: MEDIA_REF }] };
 }
 
+type ReviewFixtureRole = "video" | "audio" | "graded" | "ascut" | "window" | "preview" | "strip";
+type ReviewMutation = "repoint" | "failed" | "digest" | "length";
+
+async function reviewFixture(h: { readonly db: MemoryStateDatabase; readonly address: { readonly accountId: string; readonly productionId: string } }, role: ReviewFixtureRole = "video") {
+ const dir = await mkdtemp(join(tmpdir(), "model-review-"));
+ reviewDirs.push(dir);
+ const store = createStudioMediaStore({ db: h.db, bucket: "model-review-test", driver: new MemoryGcsStorageDriver(), cacheDir: dir, probe: async () => ({ durationSeconds: 1 }) });
+ const sourceDigest = `sha256:${createHash("sha256").update("review source").digest("hex")}`;
+ const alternativeDigest = `sha256:${createHash("sha256").update("other review source").digest("hex")}`;
+ const idOf = (digest: string) => `rm_${createHash("sha256").update(`review-h264-v1\n${digest}`).digest("hex").slice(0, 40)}`;
+ const id = idOf(sourceDigest);
+ const otherId = idOf(alternativeDigest);
+ const stageId = "takes" as const;
+ const owner = { ...h.address, unitId: `review-media/${stageId}`, operation: id };
+ const mediaType = role === "audio" ? "audio/mp4" : role === "preview" || role === "strip" ? "image/jpeg" : "video/mp4";
+ const selected = await store.put(owner, new TextEncoder().encode(`review ${role} bytes`), mediaType);
+ const proxy = role === "video" || role === "audio" || role === "graded" || role === "ascut"
+  ? selected : await store.put(owner, new TextEncoder().encode("review proxy bytes"), "video/mp4");
+ const proxyKey = role === "graded" ? "GRADED" as const : role === "ascut" ? "AS_CUT" as const : "DEFAULT_MEDIA" as const;
+ const rendition: StudioReviewRenditionRef["rendition"] = role === "window" ? { role: "window", at: 10 }
+  : role === "preview" || role === "strip" ? { role } : { role: "proxy", key: proxyKey };
+ const ref: StudioReviewRenditionRef = { reviewMediaId: id, stageId, version: 1, rendition, digest: selected.digest, mediaType: selected.mediaType, bytes: selected.bytes };
+ const kind = role === "audio" ? "audio" as const : role === "preview" || role === "strip" ? "image" as const : "video" as const;
+ const record: ReviewMediaRecord = { schemaVersion: 1, id, productionId: h.address.productionId, stageId, version: 1, sourceDigest, profile: "review-h264-v1", requestedAt: new Date(NOW_MS).toISOString(), requestedBy: null };
+ const state: ReviewMediaState = {
+  schemaVersion: 1, state: "finished", attempt: 1, runner: null, leaseUntil: null, updatedAt: new Date(NOW_MS).toISOString(), failure: null,
+  outputs: {
+   rate: 30, frames: 30, timeline: { digest: proxy.digest, bytes: proxy.bytes },
+   proxies: [{ key: proxyKey, digest: proxy.digest, bytes: proxy.bytes, mediaType: proxy.mediaType, frames: 30, width: proxy.mediaType === "audio/mp4" ? null : 320, height: proxy.mediaType === "audio/mp4" ? null : 180, audio: true, keyframeInterval: proxy.mediaType === "audio/mp4" ? null : 15, bFrames: 0, moovFirst: true }],
+   windows: role === "window" ? [{ at: 10, before: "before", after: "after", label: "window", start: 0, duration: 20, digest: selected.digest, bytes: selected.bytes }] : [],
+   tool: { name: "ffmpeg", version: "fixture" },
+   preview: role === "preview" ? { digest: selected.digest, bytes: selected.bytes, mediaType: "image/jpeg", width: 320, height: 180 } : null,
+   strip: role === "strip" ? { digest: selected.digest, bytes: selected.bytes, mediaType: "image/jpeg", width: 320, height: 180, frames: [0, 10, 20] } : null,
+  },
+ };
+ const root = hostedProductionPath(h.address.accountId, h.address.productionId);
+ const statePath = `${root}/reviewMedia/${id}/state/current`;
+ const indexPath = `${root}/reviewMediaIndex/${stageId}/versions/${String(1).padStart(20, "0")}`;
+ await h.db.transaction(async (tx) => {
+  tx.create(`${root}/reviewMedia/${id}`, record);
+  tx.create(statePath, state);
+  tx.create(`${root}/reviewMedia/${otherId}`, { ...record, id: otherId, sourceDigest: alternativeDigest });
+  tx.create(`${root}/reviewMedia/${otherId}/state/current`, state);
+  tx.create(indexPath, { schemaVersion: 1, id });
+ });
+ const readInput = async (address: { readonly accountId: string; readonly productionId: string }, _claim: unknown, input: StudioModelInput): Promise<Uint8Array> => {
+  if (!("reviewMediaId" in input)) return MEDIA;
+  const value = await store.readRange(address, input.digest, { start: 0, end: input.bytes - 1 });
+  if (value === null) throw new Error("rendition is not granted to this production");
+  return value;
+ };
+ const mutate = async (change: ReviewMutation): Promise<void> => {
+  await h.db.transaction(async (tx) => {
+   if (change === "repoint") { tx.set(indexPath, { schemaVersion: 1, id: otherId }); return; }
+   if (change === "failed") {
+    tx.set(statePath, { ...state, state: "failed", outputs: null, failure: { code: "worker_unavailable", detail: "fixture failure" } });
+    return;
+   }
+   const outputs = state.outputs!;
+   const modify = <T extends { readonly digest: string; readonly bytes: number }>(file: T): T => ({ ...file, ...(change === "digest" ? { digest: `sha256:${"0".repeat(64)}` } : { bytes: file.bytes + 1 }) });
+   const changed = rendition.role === "proxy"
+    ? { ...outputs, proxies: outputs.proxies.map((item) => item.key === rendition.key ? modify(item) : item) }
+    : rendition.role === "window" ? { ...outputs, windows: outputs.windows.map((item) => item.at === rendition.at ? modify(item) : item) }
+     : rendition.role === "preview" ? { ...outputs, preview: outputs.preview === null ? null : modify(outputs.preview) }
+      : { ...outputs, strip: outputs.strip === null ? null : modify(outputs.strip) };
+   tx.set(statePath, { ...state, outputs: changed });
+  });
+ };
+ return { ref, kind, store, readInput, mutate, state, statePath, indexPath };
+}
+
 function withUsage(port: StudioModelPort, kind: "missing" | "unrateable" | "unsafe" | "escaped" | "null" | "array" | "bad_json" | "not_object"): StudioModelPort {
- return { ...port, async send(call, options) {
-  const outcome = await port.send(call, options);
-  if (!outcome.ok) return outcome;
-  if (kind === "bad_json" || kind === "not_object") return { ...outcome, receipt: new TextEncoder().encode(kind === "bad_json" ? "not JSON" : "[]") };
-  const root = JSON.parse(new TextDecoder().decode(outcome.receipt)) as Record<string, unknown>;
-  const field = call.transport.endpointId === "openai.responses" ? "usage" : "usageMetadata";
-  if (kind === "missing") delete root[field];
-  else if (kind === "unsafe") root[field] = { unrecognized: `nested ${options.apiKey}` };
-  else if (kind === "escaped") root[field] = { nested: options.apiKey.split("").map((char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`).join("") };
-  else if (kind === "null") root[field] = null;
-  else if (kind === "array") root[field] = [1, { nested: "unexpected" }];
-  else root[field] = { promptTokenCount: 42, unsupportedCharge: { units: 17, currency: "USD" } };
-  return { ...outcome, receipt: new TextEncoder().encode(JSON.stringify(root)) };
- } };
+ return {
+  ...port, async send(call, options) {
+   const outcome = await port.send(call, options);
+   if (!outcome.ok) return outcome;
+   if (kind === "bad_json" || kind === "not_object") return { ...outcome, receipt: new TextEncoder().encode(kind === "bad_json" ? "not JSON" : "[]") };
+   const root = JSON.parse(new TextDecoder().decode(outcome.receipt)) as Record<string, unknown>;
+   const field = call.transport.endpointId === "openai.responses" ? "usage" : "usageMetadata";
+   if (kind === "missing") delete root[field];
+   else if (kind === "unsafe") root[field] = { unrecognized: `nested ${options.apiKey}` };
+   else if (kind === "escaped") root[field] = { nested: options.apiKey.split("").map((char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`).join("") };
+   else if (kind === "null") root[field] = null;
+   else if (kind === "array") root[field] = [1, { nested: "unexpected" }];
+   else root[field] = { promptTokenCount: 42, unsupportedCharge: { units: 17, currency: "USD" } };
+   return { ...outcome, receipt: new TextEncoder().encode(JSON.stringify(root)) };
+  }
+ };
 }
 
 function withNumericUsage(port: StudioModelPort, literal: string): StudioModelPort {
- return { ...port, async send(call, options) {
-  const outcome = await port.send(call, options);
-  if (!outcome.ok) return outcome;
-  const root = JSON.parse(new TextDecoder().decode(outcome.receipt)) as Record<string, unknown>;
-  const field = call.transport.endpointId === "openai.responses" ? "usage" : "usageMetadata";
-  root[field] = "usage-numeric-sentinel";
-  const raw = JSON.stringify(root).replace('"usage-numeric-sentinel"', `{"unpriced":${literal}}`);
-  return { ...outcome, receipt: new TextEncoder().encode(raw) };
- } };
+ return {
+  ...port, async send(call, options) {
+   const outcome = await port.send(call, options);
+   if (!outcome.ok) return outcome;
+   const root = JSON.parse(new TextDecoder().decode(outcome.receipt)) as Record<string, unknown>;
+   const field = call.transport.endpointId === "openai.responses" ? "usage" : "usageMetadata";
+   root[field] = "usage-numeric-sentinel";
+   const raw = JSON.stringify(root).replace('"usage-numeric-sentinel"', `{"unpriced":${literal}}`);
+   return { ...outcome, receipt: new TextEncoder().encode(raw) };
+  }
+ };
 }
 
 function withEscapedCredential(port: StudioModelPort, location: "id" | "usage" | "answer"): StudioModelPort {
- return { ...port, async send(call, options) {
-  const outcome = await port.send(call, options);
-  if (!outcome.ok) return outcome;
-  const root = JSON.parse(new TextDecoder().decode(outcome.receipt)) as Record<string, unknown>;
-  const sentinel = "injected-secret-sentinel";
-  const openai = call.transport.endpointId === "openai.responses";
-  if (location === "id") root[openai ? "id" : "responseId"] = sentinel;
-  if (location === "usage") root[openai ? "usage" : "usageMetadata"] = { nested: sentinel };
-  if (location === "answer") {
-   if (openai) root["output"] = [{ type: "message", content: [{ type: "output_text", text: sentinel }] }];
-   else root["candidates"] = [{ content: { role: "model", parts: [{ text: sentinel }] }, finishReason: "STOP" }];
+ return {
+  ...port, async send(call, options) {
+   const outcome = await port.send(call, options);
+   if (!outcome.ok) return outcome;
+   const root = JSON.parse(new TextDecoder().decode(outcome.receipt)) as Record<string, unknown>;
+   const sentinel = "injected-secret-sentinel";
+   const openai = call.transport.endpointId === "openai.responses";
+   if (location === "id") root[openai ? "id" : "responseId"] = sentinel;
+   if (location === "usage") root[openai ? "usage" : "usageMetadata"] = { nested: sentinel };
+   if (location === "answer") {
+    if (openai) root["output"] = [{ type: "message", content: [{ type: "output_text", text: sentinel }] }];
+    else root["candidates"] = [{ content: { role: "model", parts: [{ text: sentinel }] }, finishReason: "STOP" }];
+   }
+   const escaped = [...options.apiKey].map((char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`).join("");
+   const raw = JSON.stringify(root).replace(JSON.stringify(sentinel), `"${escaped}"`);
+   return {
+    ...outcome,
+    ...(location === "id" ? { providerResponseId: options.apiKey } : {}),
+    ...(location === "answer" ? { answer: options.apiKey } : {}),
+    receipt: new TextEncoder().encode(raw),
+   };
   }
-  const escaped = [...options.apiKey].map((char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`).join("");
-  const raw = JSON.stringify(root).replace(JSON.stringify(sentinel), `"${escaped}"`);
-  return {
-   ...outcome,
-   ...(location === "id" ? { providerResponseId: options.apiKey } : {}),
-   ...(location === "answer" ? { answer: options.apiKey } : {}),
-   receipt: new TextEncoder().encode(raw),
-  };
- } };
+ };
 }
 
 async function failedModelCall(h: Awaited<ReturnType<typeof harness>>, port: StudioModelPort): Promise<string> {
@@ -152,7 +240,7 @@ async function seedOrphan(h: { db: StateDatabase; address: { accountId: string; 
  const binding = operationInputDigest({ provider: GEMINI.provider, model: GEMINI.model, request: h.request } as unknown as Json);
  const authority: OperationAuthority = {
   quote: async () => ({ operationClass: h.request.operationClass, provider: GEMINI.provider, model: GEMINI.model, credentialRevision: 1, requestDigest: binding, quoteDigest: "test-quote", maximumMicros, transportDigest: operationTransportDigest(transport), endpointId: transport.endpointId, quoteSource: "provider_facts" }),
-  dispatch: async () => {},
+  dispatch: async () => { },
   cost: async () => { throw new Error("not used"); },
  };
  const repo = new OperationRepository(h.db, h.address.accountId, { clock: () => NOW_MS, maxClockSkewMs: 0, authority });
@@ -176,6 +264,226 @@ async function reclaim(h: { db: StateDatabase; address: { accountId: string }; c
 }
 
 describe("hosted studio model calls", () => {
+ test("current, granted review proxies, windows, previews and strips reach the model", async () => {
+  for (const role of ["video", "audio", "graded", "ascut", "window", "preview", "strip"] as const) {
+   const h = await harness({ keys: ["gemini"], models: [GEMINI] });
+   const review = await reviewFixture(h, role);
+   const request: StudioModelCallRequest = { ...h.request, parts: [{ kind: review.kind, rendition: review.ref }] };
+   let reads = 0;
+   const readInput = async (address: typeof h.address, claim: unknown, input: StudioModelInput) => {
+    reads++;
+    return review.readInput(address, claim, input);
+   };
+   const result = await callStudioModel(h.db, h.address, h.claim, request, h.port, { ...h.options, readInput });
+   expect(result.answer).toEqual(ANSWER);
+   expect(h.gemini.generations).toHaveLength(1);
+   expect(reads).toBe(2);
+   expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(0);
+   expect((await readOperationLedger(h.db, h.address.accountId, h.address.productionId))).toHaveLength(1);
+   const sent = h.gemini.generations[0]!.body as { contents: { parts: Record<string, unknown>[] }[] };
+   const part = sent.contents[0]!.parts[0]!;
+   if (review.kind === "image") expect(part["inline_data"]).toMatchObject({ mime_type: "image/jpeg" });
+   else expect(part["file_data"]).toMatchObject({ mime_type: review.ref.mediaType });
+  }
+ });
+
+ test("a stale review index is refused before the owned media is read", async () => {
+  const h = await harness({ keys: ["gemini"], models: [GEMINI] });
+  const review = await reviewFixture(h);
+  await review.mutate("repoint");
+  let reads = 0;
+  const readInput = async (address: typeof h.address, claim: unknown, input: StudioModelInput) => { reads++; return review.readInput(address, claim, input); };
+  const request: StudioModelCallRequest = { ...h.request, parts: [{ kind: "video", rendition: review.ref }] };
+  await expect(callStudioModel(h.db, h.address, h.claim, request, h.port, { ...h.options, readInput })).rejects.toThrow("review rendition");
+  expect(reads).toBe(0);
+  expect(h.gemini.requests).toEqual([]);
+  expect(await readOperationLedger(h.db, h.address.accountId, h.address.productionId)).toEqual([]);
+ });
+
+ test("only the selected proxy key, window and existing preview or strip can be read", async () => {
+  const h = await harness({ keys: ["gemini"], models: [GEMINI] });
+  const review = await reviewFixture(h);
+  const missing: StudioModelPart[] = [
+   { kind: "video", rendition: { ...review.ref, rendition: { role: "proxy", key: "GRADED" } } },
+   { kind: "video", rendition: { ...review.ref, rendition: { role: "window", at: 10 } } },
+   { kind: "image", rendition: { ...review.ref, mediaType: "image/jpeg", rendition: { role: "preview" } } },
+   { kind: "image", rendition: { ...review.ref, mediaType: "image/jpeg", rendition: { role: "strip" } } },
+  ];
+  for (const part of missing) {
+   const request: StudioModelCallRequest = { ...h.request, parts: [part] };
+   await expect(callStudioModel(h.db, h.address, h.claim, request, h.port, { ...h.options, readInput: review.readInput })).rejects.toThrow("review rendition");
+  }
+  expect(h.gemini.requests).toEqual([]);
+  expect(await readOperationLedger(h.db, h.address.accountId, h.address.productionId)).toEqual([]);
+ });
+
+ test("review records are checked at free upload, free count, admission and dispatch", async () => {
+  for (const phase of ["upload", "count", "admission", "dispatch"] as const) {
+   for (const change of ["repoint", "failed", "digest", "length"] as const) {
+    const h = await harness({ keys: ["gemini"], models: [GEMINI] });
+    const review = await reviewFixture(h, phase === "upload" || phase === "dispatch" ? "video" : "preview");
+    const request: StudioModelCallRequest = { ...h.request, parts: [{ kind: review.kind, rendition: review.ref }] };
+    let keyReads = 0;
+    const options = {
+     ...h.options, readInput: review.readInput, keys: async (account: string, provider: string) => {
+      keyReads++;
+      if (((phase === "upload" || phase === "count") && keyReads === 1) || (phase === "dispatch" && keyReads === 3)) await review.mutate(change);
+      return h.options.keys(account, provider);
+     }
+    };
+    const port: StudioModelPort = phase === "admission" ? {
+     ...h.port, async count(call, options) {
+      const result = await h.port.count(call, options);
+      await review.mutate(change);
+      return result;
+     }
+    } : h.port;
+    await expect(callStudioModel(h.db, h.address, h.claim, request, port, options)).rejects.toThrow("review rendition");
+    expect(h.gemini.generations).toHaveLength(0);
+    expect(h.openai.requests).toEqual([]);
+    if (phase === "upload" || phase === "count") expect(h.gemini.requests).toEqual([]);
+    const ledger = await readOperationLedger(h.db, h.address.accountId, h.address.productionId);
+    if (phase === "dispatch") {
+     expect(ledger).toHaveLength(1);
+     expect((await h.db.get<ProviderOperation>(hostedOperationPath(h.address.accountId, ledger[0]!.operationId)))?.state).toBe("not_submitted");
+    } else expect(ledger).toEqual([]);
+    expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(0);
+   }
+  }
+ });
+
+ test("rendition byte length and digest are checked before free work and again before dispatch", async () => {
+  for (const phase of ["free", "dispatch"] as const) {
+   for (const corruption of ["length", "digest"] as const) {
+    const h = await harness({ keys: ["gemini"], models: [GEMINI] });
+    const review = await reviewFixture(h);
+    let reads = 0;
+    const readInput = async (address: typeof h.address, claim: unknown, input: StudioModelInput) => {
+     const actual = await review.readInput(address, claim, input);
+     reads++;
+     if (reads !== (phase === "free" ? 1 : 2)) return actual;
+     if (corruption === "length") return actual.subarray(0, actual.length - 1);
+     const changed = new Uint8Array(actual);
+     changed[0] = (changed[0] ?? 0) ^ 1;
+     return changed;
+    };
+    const request: StudioModelCallRequest = { ...h.request, parts: [{ kind: "video", rendition: review.ref }] };
+    await expect(callStudioModel(h.db, h.address, h.claim, request, h.port, { ...h.options, readInput })).rejects.toThrow("model input");
+    expect(reads).toBe(phase === "free" ? 1 : 2);
+    expect(h.gemini.generations).toHaveLength(0);
+    if (phase === "free") expect(h.gemini.requests).toEqual([]);
+    const ledger = await readOperationLedger(h.db, h.address.accountId, h.address.productionId);
+    if (phase === "dispatch") {
+     expect(ledger).toHaveLength(1);
+     expect((await h.db.get<ProviderOperation>(hostedOperationPath(h.address.accountId, ledger[0]!.operationId)))?.state).toBe("not_submitted");
+    } else expect(ledger).toEqual([]);
+    expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(0);
+   }
+  }
+ });
+
+ test("a review output without this production's media grant is not read or sent", async () => {
+  const h = await harness({ keys: ["gemini"], models: [GEMINI] });
+  const review = await reviewFixture(h);
+  await h.db.transaction(async (tx) => { tx.delete(hostedArtifactProductionGrantPath(h.address.accountId, review.ref.digest, h.address.productionId)); });
+  const request: StudioModelCallRequest = { ...h.request, parts: [{ kind: "video", rendition: review.ref }] };
+  await expect(callStudioModel(h.db, h.address, h.claim, request, h.port, { ...h.options, readInput: review.readInput })).rejects.toThrow("not granted");
+  expect(h.gemini.requests).toEqual([]);
+  expect(await readOperationLedger(h.db, h.address.accountId, h.address.productionId)).toEqual([]);
+  expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(0);
+ });
+
+ test("renditions require a valid record identity, role, media type and bounded coordinates", async () => {
+  const h = await harness({ keys: ["gemini"], models: [GEMINI] });
+  const review = await reviewFixture(h);
+  const bad: unknown[] = [
+   { kind: "video", rendition: { ...review.ref, reviewMediaId: "rm_wrong" } },
+   { kind: "video", rendition: { ...review.ref, stageId: "not-a-stage" } },
+   { kind: "video", rendition: { ...review.ref, version: 0 } },
+   { kind: "video", rendition: { ...review.ref, bytes: 0 } },
+   { kind: "video", rendition: { ...review.ref, bytes: 1.5 } },
+   { kind: "video", rendition: { ...review.ref, digest: "sha256:bad" } },
+   { kind: "video", rendition: { ...review.ref, rendition: { role: "proxy", key: "OTHER" } } },
+   { kind: "audio", rendition: review.ref },
+   { kind: "video", rendition: { ...review.ref, rendition: { role: "window", at: -1 } } },
+   { kind: "video", rendition: { ...review.ref, rendition: { role: "preview" } } },
+   { kind: "video", input: MEDIA_REF, rendition: review.ref },
+  ];
+  for (const part of bad) {
+   const request: StudioModelCallRequest = { ...h.request, parts: [part as StudioModelPart] };
+   await expect(callStudioModel(h.db, h.address, h.claim, request, h.port, { ...h.options, readInput: review.readInput })).rejects.toThrow();
+  }
+  expect(h.gemini.requests).toEqual([]);
+  expect(await readOperationLedger(h.db, h.address.accountId, h.address.productionId)).toEqual([]);
+ });
+
+ test("OpenAI cannot receive a video review rendition", async () => {
+  const h = await harness({ keys: ["openai"], models: [OPENAI] });
+  const review = await reviewFixture(h);
+  const request: StudioModelCallRequest = { ...h.request, parts: [{ kind: "video", rendition: review.ref }] };
+  await expect(callStudioModel(h.db, h.address, h.claim, request, h.port, { ...h.options, readInput: review.readInput })).rejects.toMatchObject({ reason: "route_unavailable", detail: "no model on your keys can read video" });
+  expect(h.openai.requests).toEqual([]);
+  expect(h.gemini.requests).toEqual([]);
+  expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(0);
+ });
+
+ test("the exact known key in instructions, notes, schemas or image bytes is refused before any wire or reservation", async () => {
+  for (const location of ["instructions", "note", "schema", "image"] as const) {
+   const h = await harness({ keys: ["gemini"], models: [GEMINI] });
+   const key = GEMINI_FAKE_API_KEY;
+   const payload = new TextEncoder().encode(`image bytes containing ${key}`);
+   const ref = { ...MEDIA_REF, mediaType: "image/png", digest: `sha256:${createHash("sha256").update(payload).digest("hex")}` };
+   const request: StudioModelCallRequest = location === "image"
+    ? { ...h.request, parts: [{ kind: "image", input: ref }] }
+    : {
+     ...video(h.request), ...(location === "instructions" ? { instructions: `Read ${key}` } : {}),
+     ...(location === "note" ? { parts: [{ kind: "text" as const, text: `Note: ${key}` }, { kind: "video" as const, input: MEDIA_REF }] } : {}),
+     ...(location === "schema" ? { schema: { ...SCHEMA, description: `Do not print ${key}` } } : {}),
+    };
+   const options = { ...h.options, readInput: async () => location === "image" ? payload : MEDIA };
+   await expect(callStudioModel(h.db, h.address, h.claim, request, h.port, options)).rejects.toMatchObject({ reason: "prohibition", detail: "The request contains a saved provider key, so nothing was sent." });
+   expect(h.openai.requests).toEqual([]);
+   expect(h.gemini.requests).toEqual([]);
+   expect(await readOperationLedger(h.db, h.address.accountId, h.address.productionId)).toEqual([]);
+   expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(0);
+  }
+ });
+
+ test("a key resolved for the free count is scanned before that count", async () => {
+  const h = await harness({ keys: ["gemini"], models: [GEMINI] });
+  const request: StudioModelCallRequest = { ...h.request, parts: [{ kind: "text", text: `Note: ${GEMINI_FAKE_API_KEY}` }] };
+  let reads = 0;
+  const options = { ...h.options, keys: async () => ++reads === 1 ? "another-key" : GEMINI_FAKE_API_KEY };
+  await expect(callStudioModel(h.db, h.address, h.claim, request, h.port, options)).rejects.toMatchObject({ reason: "prohibition" });
+  expect(reads).toBe(2);
+  expect(h.gemini.requests).toEqual([]);
+  expect(await readOperationLedger(h.db, h.address.accountId, h.address.productionId)).toEqual([]);
+ });
+
+ test("a key resolved after reservation is scanned and the reservation is released", async () => {
+  const h = await harness({ keys: ["gemini"], models: [GEMINI] });
+  const rotated = "another-provider-key-returned-after-reservation";
+  const request: StudioModelCallRequest = { ...h.request, parts: [{ kind: "text", text: `Note: ${rotated}` }] };
+  let reads = 0;
+  const options = { ...h.options, keys: async () => ++reads === 3 ? rotated : GEMINI_FAKE_API_KEY };
+  await expect(callStudioModel(h.db, h.address, h.claim, request, h.port, options)).rejects.toMatchObject({ reason: "prohibition" });
+  const ledger = await readOperationLedger(h.db, h.address.accountId, h.address.productionId);
+  expect(ledger).toHaveLength(1);
+  expect((await h.db.get<ProviderOperation>(hostedOperationPath(h.address.accountId, ledger[0]!.operationId)))?.state).toBe("not_submitted");
+  expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(0);
+  expect(h.gemini.generations).toHaveLength(0);
+ });
+
+ test("an unrelated token remains unchanged in the model request", async () => {
+  const h = await harness({ keys: ["gemini"], models: [GEMINI] });
+  const note = "Preserve the unrelated token sk_test_public_example and the exact punctuation.";
+  const request: StudioModelCallRequest = { ...h.request, parts: [{ kind: "text", text: note }] };
+  const result = await callStudioModel(h.db, h.address, h.claim, request, h.port, h.options);
+  expect(result.answer).toEqual(ANSWER);
+  const sent = h.gemini.generations[0]!.body as { contents: { parts: { text: string }[] }[] };
+  expect(sent.contents[0]!.parts[0]!.text).toBe(note);
+ });
+
  test("an absent or passing caller guard preserves the single settled send", async () => {
   for (const guarded of [false, true]) {
    const h = await harness({ keys: ["gemini"], models: [GEMINI] });
@@ -486,10 +794,12 @@ describe("hosted studio model calls", () => {
     return h.options.keys(account, provider);
    },
   };
-  const port: StudioModelPort = { ...h.port, factsOf(provider, model) {
-   const value = h.port.factsOf(provider, model);
-   return value && revision === "after" ? { ...value, rates: { ...value.rates, outputMicros: value.rates.outputMicros * 100 } } : value;
-  } };
+  const port: StudioModelPort = {
+   ...h.port, factsOf(provider, model) {
+    const value = h.port.factsOf(provider, model);
+    return value && revision === "after" ? { ...value, rates: { ...value.rates, outputMicros: value.rates.outputMicros * 100 } } : value;
+   }
+  };
   await expect(callStudioModel(h.db, h.address, h.claim, h.request, port, options)).rejects.toBeInstanceOf(StudioAdmissionHeld);
   const entries = await readOperationLedger(h.db, h.address.accountId, h.address.productionId);
   expect(entries).toHaveLength(1);
@@ -505,10 +815,12 @@ describe("hosted studio model calls", () => {
  test("a catalog change before dispatch is readmitted under the same ceiling and sends only once", async () => {
   const h = await harness({ address: "library", keys: ["gemini"], models: [GEMINI] });
   let revision = "before", keyReads = 0;
-  const options = { ...h.options, catalog: () => ({ ...h.catalog, revision }), keys: async (account: string, provider: string) => {
-   if (++keyReads === 3) revision = "after";
-   return h.options.keys(account, provider);
-  } };
+  const options = {
+   ...h.options, catalog: () => ({ ...h.catalog, revision }), keys: async (account: string, provider: string) => {
+    if (++keyReads === 3) revision = "after";
+    return h.options.keys(account, provider);
+   }
+  };
   const result = await callStudioModel(h.db, h.address, h.claim, h.request, h.port, options);
   const entries = await readOperationLedger(h.db, h.address.accountId, h.address.productionId);
   expect(entries).toHaveLength(2);
@@ -566,10 +878,12 @@ describe("hosted studio model calls", () => {
  test("a rejected key lookup releases its reservation and preserves the original error", async () => {
   const h = await harness({ address: "library", keys: ["gemini"], models: [GEMINI] });
   let reads = 0;
-  const options = { ...h.options, keys: async (account: string, provider: string) => {
-   if (++reads === 3) throw new Error("vault unavailable");
-   return h.options.keys(account, provider);
-  } };
+  const options = {
+   ...h.options, keys: async (account: string, provider: string) => {
+    if (++reads === 3) throw new Error("vault unavailable");
+    return h.options.keys(account, provider);
+   }
+  };
   await expect(callStudioModel(h.db, h.address, h.claim, h.request, h.port, options)).rejects.toThrow("vault unavailable");
   const entries = await readOperationLedger(h.db, h.address.accountId, h.address.productionId);
   expect((await h.db.get<ProviderOperation>(hostedOperationPath(h.address.accountId, entries[0]!.operationId)))?.state).toBe("not_submitted");
@@ -595,11 +909,13 @@ describe("hosted studio model calls", () => {
     delete: (path) => tx.delete(path),
    })),
   };
-  const options = { ...h.options, keys: async (account: string, provider: string) => {
-   if (++reads === 3) { refuseRelease = true; throw new Error("vault unavailable"); }
-   return h.options.keys(account, provider);
-  } };
-  const warning = spyOn(console, "warn").mockImplementation(() => {});
+  const options = {
+   ...h.options, keys: async (account: string, provider: string) => {
+    if (++reads === 3) { refuseRelease = true; throw new Error("vault unavailable"); }
+    return h.options.keys(account, provider);
+   }
+  };
+  const warning = spyOn(console, "warn").mockImplementation(() => { });
   try {
    await expect(callStudioModel(db, h.address, h.claim, h.request, h.port, options)).rejects.toThrow("vault unavailable");
    const [entry] = await readOperationLedger(h.db, h.address.accountId, h.address.productionId);
@@ -616,14 +932,18 @@ describe("hosted studio model calls", () => {
   const h = await harness({ address: "library", keys: ["gemini"], models: [GEMINI] });
   const a = await callStudioModel(h.db, h.address, h.claim, { ...h.request, maxOutputTokens: 8192 }, h.port, { ...h.options, logicalStepId: "step-a" });
   let revision = "before", reads = 0;
-  const options = { ...h.options, logicalStepId: "step-b", catalog: () => ({ ...h.catalog, revision }), keys: async (account: string, provider: string) => {
-   if (++reads === 3) revision = "after";
-   return h.options.keys(account, provider);
-  } };
-  const port: StudioModelPort = { ...h.port, factsOf(provider, model) {
-   const facts = h.port.factsOf(provider, model);
-   return facts && revision === "after" ? { ...facts, rates: { ...facts.rates, outputMicros: facts.rates.outputMicros * 3 } } : facts;
-  } };
+  const options = {
+   ...h.options, logicalStepId: "step-b", catalog: () => ({ ...h.catalog, revision }), keys: async (account: string, provider: string) => {
+    if (++reads === 3) revision = "after";
+    return h.options.keys(account, provider);
+   }
+  };
+  const port: StudioModelPort = {
+   ...h.port, factsOf(provider, model) {
+    const facts = h.port.factsOf(provider, model);
+    return facts && revision === "after" ? { ...facts, rates: { ...facts.rates, outputMicros: facts.rates.outputMicros * 3 } } : facts;
+   }
+  };
   await expect(callStudioModel(h.db, h.address, h.claim, h.request, port, options)).rejects.toBeInstanceOf(StudioAdmissionHeld);
   const entries = await readOperationLedger(h.db, h.address.accountId, h.address.productionId);
   expect(entries).toHaveLength(2);
@@ -638,10 +958,12 @@ describe("hosted studio model calls", () => {
   const h = await harness({ address: "library", keys: ["gemini"], models: [GEMINI] });
   await callStudioModel(h.db, h.address, h.claim, h.request, h.port, { ...h.options, logicalStepId: "step-a" });
   let revision = "before", reads = 0;
-  const options = { ...h.options, logicalStepId: "step-b", catalog: () => ({ ...h.catalog, revision }), keys: async (account: string, provider: string) => {
-   if (++reads === 3) revision = "after";
-   return h.options.keys(account, provider);
-  } };
+  const options = {
+   ...h.options, logicalStepId: "step-b", catalog: () => ({ ...h.catalog, revision }), keys: async (account: string, provider: string) => {
+    if (++reads === 3) revision = "after";
+    return h.options.keys(account, provider);
+   }
+  };
   const result = await callStudioModel(h.db, h.address, h.claim, { ...h.request, maxOutputTokens: 8192 }, h.port, options);
   const entries = await readOperationLedger(h.db, h.address.accountId, h.address.productionId);
   expect(entries).toHaveLength(3);
@@ -658,7 +980,7 @@ describe("hosted studio model calls", () => {
    const h = await harness({ keys: ["gemini"], models: [GEMINI] });
    if (lost) h.gemini.inject("gemini.generate-content", { kind: "network_after_accept" });
    const port: StudioModelPort = { ...h.port, async delete() { throw new Error(`secret ${GEMINI_FAKE_API_KEY}`); } };
-   const warning = spyOn(console, "warn").mockImplementation(() => {});
+   const warning = spyOn(console, "warn").mockImplementation(() => { });
    try {
     if (lost) {
      await expect(callStudioModel(h.db, h.address, h.claim, video(h.request), port, h.options)).rejects.toMatchObject({ code: "submission_unknown" });
@@ -678,12 +1000,14 @@ describe("hosted studio model calls", () => {
  test("a response arriving after the claim changes cannot acknowledge a finished unknown hold", async () => {
   const h = await harness({ address: "library", keys: ["gemini"], models: [GEMINI] });
   const returned = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
-  const port: StudioModelPort = { ...h.port, async send(call, options) {
-   const result = await h.port.send(call, options);
-   returned.resolve();
-   await resume.promise;
-   return result;
-  } };
+  const port: StudioModelPort = {
+   ...h.port, async send(call, options) {
+    const result = await h.port.send(call, options);
+    returned.resolve();
+    await resume.promise;
+    return result;
+   }
+  };
   const oldCall = callStudioModel(h.db, h.address, h.claim, h.request, port, h.options);
   await returned.promise;
   const entries = await readOperationLedger(h.db, h.address.accountId, h.address.productionId);
@@ -874,7 +1198,7 @@ describe("hosted studio model calls", () => {
      delete: (path) => tx.delete(path),
     })),
    };
-   const warning = spyOn(console, "warn").mockImplementation(() => {});
+   const warning = spyOn(console, "warn").mockImplementation(() => { });
    try {
     let refused: unknown;
     try { await callStudioModel(db, h.address, h.claim, h.request, port, h.options); } catch (error) { refused = error; }
@@ -951,12 +1275,14 @@ describe("hosted studio model calls", () => {
   const h = await harness({ keys: ["gemini"], models: [GEMINI] });
   const returned = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
   const base = withUsage(h.port, "missing");
-  const port: StudioModelPort = { ...base, async send(call, options) {
-   const outcome = await base.send(call, options);
-   returned.resolve();
-   await resume.promise;
-   return outcome;
-  } };
+  const port: StudioModelPort = {
+   ...base, async send(call, options) {
+    const outcome = await base.send(call, options);
+    returned.resolve();
+    await resume.promise;
+    return outcome;
+   }
+  };
   const run = callStudioModel(h.db, h.address, h.claim, h.request, port, h.options);
   await returned.promise;
   const [entry] = await readOperationLedger(h.db, h.address.accountId, h.address.productionId);

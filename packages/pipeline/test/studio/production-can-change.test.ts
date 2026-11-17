@@ -297,12 +297,12 @@ describe("Phase C1 done-when: a production that can change (F1)", () => {
     expect(finished.production.revision).toBe(enqueued.production.revision + 1);
   });
 
-  test("step 5: plan stale; board and animatic passed; every board study and the board current; animatic stale", async () => {
+  test("step 5: plan and animatic evidence are stale; the board and its studies remain current", async () => {
     const view = await readStudioWorkflow(db, ADDRESS, WORKFLOW);
     expect(intentGate(view, "plan").status).toBe("stale");
     expect(intentGate(view, "plan").reason).toBe("Evidence does not match current bindings");
     expect(intentGate(view, "board").status).toBe("passed");
-    expect(intentGate(view, "animatic").status).toBe("passed");
+    expect(intentGate(view, "animatic").status).toBe("stale");
     for (const shot of SHOTS) expect(currentOf(view, `board-study/${shot}`)).toBe(true);
     expect(currentOf(view, "board")).toBe(true);
     expect(currentOf(view, "animatic")).toBe(false);

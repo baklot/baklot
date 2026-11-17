@@ -17,18 +17,18 @@ import type { SpendHoldReason } from "../../../../core/src/provider-vocabulary.t
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
 import type { StudioRevision } from "../../../../core/src/studio/revision.ts";
 import type { StudioReviewDecision } from "../../../../core/src/studio/review.ts";
-import { validateScript } from "../../../../core/src/studio/documents/script.ts";
 import { studioDocumentValidator } from "../../../../core/src/studio/documents/index.ts";
 import { hostedOperationPath, type ProviderOperation } from "../operation-state.ts";
 import type { Json, StateDatabase, StateTransaction } from "../production-state.ts";
 import { canonicalStateJson } from "../state-values.ts";
-import { loadStudioArtifacts, readStudioArtifact, StudioArtifactConflict, writeStudioArtifact } from "./artifact-store.ts";
+import { loadStudioArtifacts, readStudioArtifact, studioArtifactFence, StudioArtifactConflict, StudioArtifactGuardRefused, writeStudioArtifact } from "./artifact-store.ts";
 import { buildStudioBindingState } from "./binding-state.ts";
 import { changeScopeOf, isEditablePath, touchesProhibition, type StudioChangeScope } from "./change-scope.ts";
+import { readStudioCommission, studioCommissionPath } from "./commission-store.ts";
+import { studioChangeRules, type StudioChangeReads, type StudioChangeRuleInput } from "./change-rules/index.ts";
 import { PLAN_ARTIFACT, asJson, iso, loadStudioRun, nowOf, readStudioHead, studioProduction, type StudioAddress, type StudioClockOptions } from "./controller-core.ts";
 import { loadStudioBindingState, recompileStudioPlan } from "./controller.ts";
-import { STUDIO_DEPENDENCY_GRAPH } from "./dependency-graph.ts";
-import { studioArtifactCurrency, studioArtifactInputDigest, studioDecisionBinding, studioGateBinding } from "./graph.ts";
+import { studioArtifactCurrency, studioArtifactInputDigest, studioDecisionBinding, studioEvidenceNodes, studioGateBinding } from "./graph.ts";
 import { STUDIO_PROPOSAL_DECISION_FORMAT, STUDIO_PROPOSAL_FORMAT } from "./kind.ts";
 import { runPlanPreflight } from "./instruments/plan-preflight.ts";
 import {
@@ -113,6 +113,7 @@ export type StudioProposalPreview = {
   readonly reservedMaximumMicros: number;
   /** The settled amount, or null while any operation is unsettled. */
   readonly settledMicros: number | null;
+  /** True when any operation uses metered list-price accounting, including when another operation remains pending. */
   readonly provisional: boolean;
   /** How many candidate models were quoted for the request, when the operations record it. Absent for an unpriced request. */
   readonly quotedCandidates?: number;
@@ -141,7 +142,7 @@ function refusal(code: RefusalCode, detail: string, pointer?: string): ChangeRef
  return pointer === undefined ? { code, detail } : { code, detail, pointer };
 }
 
-function assertPerson(address: StudioAddress, person: StudioPerson): void {
+export function assertPerson(address: StudioAddress, person: StudioPerson): void {
  if (person.kind !== "person" || person.accountId !== address.accountId) throw new StudioChangeRefused("not_permitted", NOT_PERMITTED);
 }
 
@@ -205,7 +206,7 @@ function assignAt(parent: Json, key: string, value: Json, insert: boolean): void
  }
  if (insert) throw new Error("insert needs an array");
  if (parent !== null && typeof parent === "object") {
-  parent[key] = value;
+  Object.defineProperty(parent, key, { value, enumerable: true, writable: true, configurable: true });
   return;
  }
  throw new Error("the parent is not a container");
@@ -272,31 +273,171 @@ function bytesOf(value: unknown): number {
  return Buffer.byteLength(canonicalStateJson(value as Json), "utf8");
 }
 
-function beatIdsOf(content: Json | null): ReadonlySet<string> {
+function idsOf(content: Json | null, array: string, field: string): ReadonlySet<string> {
  const ids = new Set<string>();
- if (isRecord(content) && Array.isArray(content.beats)) {
-  for (const beat of content.beats) if (isRecord(beat) && typeof beat.id === "string") ids.add(beat.id);
+ if (isRecord(content) && Array.isArray(content[array])) {
+  for (const item of content[array]) if (isRecord(item) && typeof item[field] === "string") ids.add(item[field]);
  }
  return ids;
 }
 
-/**
- * The server validations of 06 section 2.4 on a set of operations, in L57's order: 7, 3, 4, 5, 6. Validation 1 (the schema)
- * runs when the proposal is read, and validation 2 (the base) before any call. Validation 8 is vacuous for the script:
- * its mirror carries no canon references, so no operation can contradict a canon rule the script names.
- */
-export function refuseOperations(scope: StudioChangeScope, operations: readonly ChangeOperation[], current: Json, beatIds: ReadonlySet<string>): ChangeRefusal | null {
+function beatIdsOf(content: Json | null): ReadonlySet<string> {
+ return idsOf(content, "beats", "id");
+}
+
+function emptyReads(beatIds: ReadonlySet<string>): StudioChangeReads {
+ return { commission: null, brief: null, medium: null, beatIds, scriptLineIds: new Set(), referenceIds: new Set(), shotCanonKeys: new Set() };
+}
+
+/** Reads current production documents for the rules, not the interpreter's claims. */
+export async function loadStudioChangeReads(db: StateDatabase, address: StudioAddress): Promise<StudioChangeReads> {
+ const [artifacts, commission] = await Promise.all([
+  loadStudioArtifacts(db, address),
+  readStudioCommission(db, address),
+ ]);
+ const document = (type: ArtifactType): Json | null => artifacts.find((artifact) => artifact.type === type)?.content ?? null;
+ const shotCanonKeys = new Set<string>();
+ for (const artifact of artifacts) {
+  if (artifact.type !== "shot-contract" || !isRecord(artifact.content) || !Array.isArray(artifact.content.canonKeys)) continue;
+  for (const key of artifact.content.canonKeys) if (typeof key === "string") shotCanonKeys.add(key);
+ }
+ const brief = document("brief");
+ const constraints = document("constraints");
+ const timebase = isRecord(constraints) && isRecord(constraints.timebase) ? constraints.timebase : null;
+ return {
+  commission,
+  brief: isRecord(brief) && typeof brief.form === "string" && typeof brief.story === "string" && typeof brief.container === "string"
+   ? { form: brief.form, story: brief.story, container: brief.container } : null,
+  medium: commission?.medium ?? (timebase?.kind === "picture" || timebase?.kind === "audio" ? timebase.kind : null),
+  beatIds: beatIdsOf(document("beats")),
+  scriptLineIds: idsOf(document("script"), "lines", "id"),
+  referenceIds: idsOf(document("references"), "entries", "id"),
+  shotCanonKeys,
+ };
+}
+
+function neverEditable(type: ArtifactType, path: string): boolean {
+ const parts = segmentsOf(path);
+ if (type === "routing") return true;
+ for (const identity of studioChangeRules(type)?.identities ?? []) {
+  const array = segmentsOf(identity.array);
+  if (array.every((part, index) => parts[index] === part) && /^(0|[1-9][0-9]*)$/.test(parts[array.length] ?? "") && parts[array.length + 1] === identity.key) return true;
+ }
+ if (parts[0] === "schemaVersion") return true;
+ if (type === "brief" && ["form", "story", "container"].includes(parts[0] ?? "")) return true;
+ if (type === "constraints" && parts[0] === "timebase" && parts[1] === "kind") return true;
+ if (type === "episode-arc" && parts[0] === "episodeNumber") return true;
+ if (type === "shot-contract" && ["id", "ordinal", "sceneId", "canonKeys", "permittedSubstitutions", "requirements"].includes(parts[0] ?? "")) return true;
+ const field = parts[2];
+ if (parts.length < 3) return false;
+ if (type === "beats" && parts[0] === "beats") return field === "id" || field === "order";
+ if (type === "canon" && parts[0] === "entries") return field === "key";
+ if (type === "cast" && parts[0] === "members") return field === "id" || field === "personId";
+ if (type === "references" && parts[0] === "entries") return ["id", "revisionOrDigest", "sourceAccess", "classification"].includes(field ?? "");
+ if (type === "claims" && parts[0] === "claims") return ["id", "sourceIds", "lineIds"].includes(field ?? "");
+ if (type === "voice-direction" && parts[0] === "lines") return field === "lineId" || field === "speakerId";
+ return type === "script" && (parts[0] === "lines" || parts[0] === "scenes") && (field === "id" || (field === "hold" && parts[3] === "id"));
+}
+
+/** Refuse replacing a keyed member with a different identity, even when its whole object is editable. */
+function changedIdentity(type: ArtifactType, before: Json, after: Json, op: ChangeOperation): ChangeRefusal | null {
+ for (const identity of studioChangeRules(type)?.identities ?? []) {
+  const prefix = `${identity.array}/`;
+  if (!op.path.startsWith(prefix) || op.op === "insert" || op.op === "remove") continue;
+  const suffix = op.path.slice(prefix.length).split("/");
+  const index = suffix[0];
+  if (index === undefined || !/^(0|[1-9][0-9]*)$/.test(index)) continue;
+  if (suffix.length > 1 && suffix[1] !== identity.key) continue;
+  const pointer = `${prefix}${index}/${identity.key}`;
+  const oldValue = valueAt(before, pointer);
+  const newValue = valueAt(after, pointer);
+  if (oldValue.found && (!newValue.found || canonicalStateJson(oldValue.value) !== canonicalStateJson(newValue.value))) {
+   return refusal(type === "cast" ? "likeness_or_identity" : "out_of_scope", `${pointer} is an identity and cannot be changed`, pointer);
+  }
+ }
+ return null;
+}
+
+/** Validates the mirror and semantic rules for a proposed document. */
+export function validateStudioChangeDocument(type: ArtifactType, input: StudioChangeRuleInput): ChangeRefusal | null {
+ const validator = studioDocumentValidator(type);
+ if (validator === undefined) return refusal("unsupported", `no document validator for ${type}`);
+ const checked = validator(input.after);
+ if (!checked.valid) {
+  const first = checked.failures[0];
+  return refusal("unsupported", `the result does not validate: ${first === undefined ? "value" : `${first.field} ${first.reason}`}`);
+ }
+ const rules = studioChangeRules(type);
+ if (input.before !== null) {
+  if (isRecord(input.before) && Array.isArray(input.before.prohibitions)) {
+   const after = isRecord(input.after) && Array.isArray(input.after.prohibitions) ? input.after.prohibitions : [];
+   if (input.before.prohibitions.some((item, index) => index >= after.length || canonicalStateJson(item) !== canonicalStateJson(after[index]))) {
+    return refusal("prohibited_content", "existing prohibitions must remain unchanged and in order", "/prohibitions");
+   }
+  }
+
+  const removals = new Map<string, Set<string>>();
+  let replay: Json = structuredClone(input.before);
+  let identity: ChangeRefusal | null = null;
+  let replayed = true;
+  try {
+   for (const operation of input.operations) {
+    for (const entry of rules?.identities ?? []) {
+     const prefix = `${entry.array}/`;
+     const index = operation.path.startsWith(prefix) ? operation.path.slice(prefix.length) : "";
+     if (operation.op !== "remove" || !/^(0|[1-9][0-9]*)$/.test(index)) continue;
+     const value = valueAt(replay, `${operation.path}/${entry.key}`);
+     if (value.found && typeof value.value === "string") {
+      const keys = removals.get(entry.array) ?? new Set<string>();
+      keys.add(value.value);
+      removals.set(entry.array, keys);
+     }
+    }
+    if (operation.path === "" && operation.op === "set" && operation.value !== undefined) {
+     replay = structuredClone(operation.value as Json);
+    } else {
+     const beforeOperation = structuredClone(replay);
+     applyOne(replay, operation);
+     identity ??= changedIdentity(type, beforeOperation, replay, operation);
+    }
+   }
+   replayed = canonicalStateJson(replay) === canonicalStateJson(input.after);
+  } catch {
+   replayed = false;
+  }
+  if (identity !== null) return identity;
+
+  for (const entry of rules?.identities ?? []) {
+   const previous = valueAt(input.before, entry.array);
+   const next = valueAt(input.after, entry.array);
+   if (!previous.found || !next.found || !Array.isArray(previous.value) || !Array.isArray(next.value)) continue;
+   const keys = (values: Json[]): Set<string> => new Set(values.flatMap((item) => isRecord(item) && typeof item[entry.key] === "string" ? [item[entry.key] as string] : []));
+   const oldKeys = keys(previous.value);
+   const newKeys = keys(next.value);
+   const added = [...newKeys].some((key) => !oldKeys.has(key));
+   const deleted = [...oldKeys].filter((key) => !newKeys.has(key));
+   if (added && deleted.some((key) => !replayed || !removals.get(entry.array)?.has(key))) {
+    return refusal(type === "cast" ? "likeness_or_identity" : "out_of_scope", `${entry.array} contains a changed identity`, entry.array);
+   }
+  }
+ }
+ return rules?.check?.(input) ?? null;
+}
+
+/** Applies the ordered change checks to one document. */
+export function refuseOperations(scope: StudioChangeScope, operations: readonly ChangeOperation[], current: Json, facts: StudioChangeReads | ReadonlySet<string>, origin: "change_request" | "agent_proposal" = "change_request"): ChangeRefusal | null {
+ const reads = facts instanceof Set ? emptyReads(facts) : facts as StudioChangeReads;
  for (const op of operations) {
   for (const path of pathsOf(op)) {
    const append = path === op.path && op.op === "insert" && path === "/prohibitions/-"
-    && isRecord(current) && Array.isArray(current.prohibitions) && isEditablePath(scope, path)
+    && isRecord(current) && Array.isArray(current.prohibitions) && isEditablePath(scope, path, op.op)
     && prohibitionSchema.safeParse(op.value).success;
    if (touchesProhibition(path) && !append) return refusal("prohibited_content", `${op.op} ${path} would change a typed prohibition`, path);
   }
  }
  for (const op of operations) {
   for (const path of pathsOf(op)) {
-   if (!isEditablePath(scope, path)) return refusal("out_of_scope", `${path} is not editable at ${scope.stageId}`, path);
+   if (neverEditable(scope.artifactType, path) || !isEditablePath(scope, path, op.op)) return refusal("out_of_scope", `${path} is not editable at ${scope.stageId}`, path);
   }
  }
  for (const op of operations) {
@@ -315,29 +456,12 @@ export function refuseOperations(scope: StudioChangeScope, operations: readonly 
  } catch (error) {
   return refusal("unsupported", `the operations do not apply: ${error instanceof Error ? error.message : String(error)}`);
  }
- if (scope.artifactType === "script") {
-  const checked = validateScript(next);
-  if (!checked.valid) {
-   const first = checked.failures[0];
-   return refusal("unsupported", `the result does not validate: ${first === undefined ? "value" : `${first.field} ${first.reason}`}`);
-  }
-  for (const line of checked.value.lines) {
-   if (!beatIds.has(line.beatId)) return refusal("unsupported", `line ${line.id} names beat ${line.beatId}, which is not in the beat map`);
-  }
- } else {
-  const validator = studioDocumentValidator(scope.artifactType);
-  if (validator === undefined) return refusal("unsupported", `no document validator for ${scope.artifactType}`);
-  const checked = validator(next);
-  if (!checked.valid) {
-   const first = checked.failures[0];
-   return refusal("unsupported", `the result does not validate: ${first === undefined ? "value" : `${first.field} ${first.reason}`}`);
-  }
- }
- return null;
+ return validateStudioChangeDocument(scope.artifactType, { before: current, after: next, operations, origin, reads });
 }
 
+
 /** Validations 1 to 8 on a proposal, from its status: refusals the interpreter gave are the proposal's own, not a refusal of the change. */
-function validateProposal(proposal: ChangeProposal, scope: StudioChangeScope, current: Json, beatIds: ReadonlySet<string>): Validation {
+export function validateProposal(proposal: ChangeProposal, scope: StudioChangeScope, current: Json, reads: StudioChangeReads): Validation {
  if (proposal.status === "refused") return { ok: true };
  if (proposal.status === "expired") return { ok: false, refusal: refusal("unsupported", "an interpreter cannot return an expired proposal") };
  if (proposal.generation !== undefined) {
@@ -345,13 +469,13 @@ function validateProposal(proposal: ChangeProposal, scope: StudioChangeScope, cu
  }
  if (proposal.status === "needs_clarification") {
   for (const reading of proposal.clarification?.readings ?? []) {
-   const found = refuseOperations(scope, reading.operations, current, beatIds);
+   const found = refuseOperations(scope, reading.operations, current, reads);
    if (found !== null) return { ok: false, refusal: found };
   }
   return { ok: true };
  }
  if (proposal.operations.length === 0) return { ok: false, refusal: refusal("unsupported", "the proposal names no operation") };
- const found = refuseOperations(scope, proposal.operations, current, beatIds);
+ const found = refuseOperations(scope, proposal.operations, current, reads);
  return found === null ? { ok: true } : { ok: false, refusal: found };
 }
 
@@ -367,7 +491,7 @@ function chosenOperations(proposal: ChangeProposal, readingId: string | undefine
 
 /* Reads */
 
-async function targetAt(db: StateDatabase, address: StudioAddress, artifactId: string, revision: number): Promise<Target> {
+export async function targetAt(db: StateDatabase, address: StudioAddress, artifactId: string, revision: number): Promise<Target> {
  const at = await readStudioArtifact(db, { accountId: address.accountId, productionId: address.productionId, artifactId, revision });
  if (at === null) throw new StudioChangeRefused("missing_requirements", `artifact ${artifactId} at revision ${revision} is not in this production`);
  const scope = changeScopeOf(at.revision.type);
@@ -386,16 +510,12 @@ async function targetAt(db: StateDatabase, address: StudioAddress, artifactId: s
  };
 }
 
-async function currentOf(db: StateDatabase, address: StudioAddress, artifactId: string): Promise<{ readonly type: ArtifactType; readonly revision: number; readonly content: Json } | null> {
+export async function currentOf(db: StateDatabase, address: StudioAddress, artifactId: string): Promise<{ readonly type: ArtifactType; readonly revision: number; readonly content: Json } | null> {
  const read = await readStudioArtifact(db, { accountId: address.accountId, productionId: address.productionId, artifactId });
  if (read === null || read.content === null) return null;
  return { type: read.revision.type, revision: read.pointer.revision, content: read.content };
 }
 
-async function beatIdsFor(db: StateDatabase, address: StudioAddress): Promise<ReadonlySet<string>> {
- const artifacts = await loadStudioArtifacts(db, address);
- return beatIdsOf(artifacts.find((artifact) => artifact.type === "beats")?.content ?? null);
-}
 
 export async function loadStudioProposal(db: StateDatabase, address: StudioAddress, proposalId: string): Promise<StudioProposalRecord | null> {
  return db.get<StudioProposalRecord>(studioProposalPath(address.accountId, address.productionId, proposalId));
@@ -433,7 +553,7 @@ function editableLeavesOf(scope: StudioChangeScope, content: unknown): { readonl
  return found;
 }
 
-async function assembleContext(db: StateDatabase, address: StudioAddress, target: Target, limit: number): Promise<StudioChangeContext> {
+export async function assembleContext(db: StateDatabase, address: StudioAddress, target: Target, limit: number): Promise<StudioChangeContext> {
  const artifacts = await loadStudioArtifacts(db, address);
  const items: StudioChangeContextItem[] = [];
  items.push({
@@ -449,6 +569,7 @@ async function assembleContext(db: StateDatabase, address: StudioAddress, target
   station: target.scope.stageId,
   artifactType: target.scope.artifactType,
   editablePaths: [...target.scope.editablePaths],
+  ...(target.scope.operationRestrictions === undefined ? {} : { operationRestrictions: Object.fromEntries(Object.entries(target.scope.operationRestrictions).map(([path, operations]) => [path, [...operations]])) }),
   maxOperations: target.scope.maxOperations,
   maxChangedBytes: target.scope.maxChangedBytes,
  };
@@ -482,7 +603,7 @@ async function assembleContext(db: StateDatabase, address: StudioAddress, target
 
 /* Proposal construction (L78, L82): the server fills ids, target and the interpreter's record */
 
-function fillProposal(raw: unknown, ids: { readonly requestId: string; readonly target: ChangeRequest["target"]; readonly contextDigest: string }): ChangeProposal | null {
+export function fillProposal(raw: unknown, ids: { readonly requestId: string; readonly target: ChangeRequest["target"]; readonly contextDigest: string }): ChangeProposal | null {
  if (!isRecord(raw) || !isRecord(raw.interpreter)) return null;
  const block = raw.interpreter;
  const interpreter = {
@@ -518,7 +639,7 @@ function fillProposal(raw: unknown, ids: { readonly requestId: string; readonly 
 }
 
 /** A proposal the server writes itself when no typed proposal can be read, or when the base moved before any call. */
-function unanswered(request: ChangeRequest, status: "refused" | "expired", contextDigest: string, cause: ChangeRefusal): ChangeProposal {
+export function unanswered(request: ChangeRequest, status: "refused" | "expired", contextDigest: string, cause: ChangeRefusal): ChangeProposal {
  const interpreter = {
   kind: "hosted" as const,
   provider: "unknown",
@@ -531,7 +652,7 @@ function unanswered(request: ChangeRequest, status: "refused" | "expired", conte
  return { schemaVersion: 1, proposalId, requestId: request.requestId, target: request.target, status, operations: [], expectedEffects: [], refusal: cause, confidence: "low", interpreter };
 }
 
-async function writeProposal(
+export async function writeProposal(
  db: StateDatabase,
  address: StudioAddress,
  body: Omit<StudioProposalRecord, "format" | "proposal"> & { readonly proposal: ChangeProposal },
@@ -590,15 +711,17 @@ export async function requestStudioChange(rt: StudioRuntime, address: StudioAddr
 
  const first = await ask();
  if (first.kind === "held") return { kind: "held", reason: first.reason, detail: first.detail, ...(first.operationIds === undefined ? {} : { operationIds: first.operationIds }) };
+ if (first.kind === "over_quote") throw new StudioChangeRefused("over_budget", "the legacy change request has no quote ceiling");
  operationIds.push(...first.operationIds);
  let proposal = fillProposal(first.proposal, { requestId, target: requestTarget, contextDigest: context.digest });
  if (proposal === null) {
   const second = await ask();
   if (second.kind === "held") return { kind: "held", reason: second.reason, detail: second.detail, ...((operationIds.length === 0 && second.operationIds === undefined) ? {} : { operationIds: [...operationIds, ...(second.operationIds ?? [])] }) };
+  if (second.kind === "over_quote") throw new StudioChangeRefused("over_budget", "the legacy change request has no quote ceiling");
   operationIds.push(...second.operationIds);
   proposal = fillProposal(second.proposal, { requestId, target: requestTarget, contextDigest: context.digest });
  }
- const beatIds = await beatIdsFor(rt.db, address);
+ const reads = await loadStudioChangeReads(rt.db, address);
  const current = await currentOf(rt.db, address, target.artifactId);
  if (proposal === null) {
   const cause = refusal("unsupported", "the interpreter's answer is not a typed proposal, after one retry");
@@ -613,7 +736,7 @@ export async function requestStudioChange(rt: StudioRuntime, address: StudioAddr
   });
   return { kind: "proposal", proposalId };
  }
- const validation = validateProposal(proposal, target.scope, current?.content ?? target.content, beatIds);
+ const validation = validateProposal(proposal, target.scope, current?.content ?? target.content, reads);
  const proposalId = await writeProposal(rt.db, address, {
   request,
   proposal,
@@ -630,7 +753,7 @@ export async function requestStudioChange(rt: StudioRuntime, address: StudioAddr
  * operation; it is refused by name here. The interpreter has already recorded that operation, so this writes nothing and
  * never resends (L78, L79).
  */
-async function interpretOnce(interpreter: StudioChangeInterpreter, input: Parameters<StudioChangeInterpreter["interpret"]>[0]): Promise<StudioInterpretation> {
+export async function interpretOnce(interpreter: StudioChangeInterpreter, input: Parameters<StudioChangeInterpreter["interpret"]>[0]): Promise<StudioInterpretation> {
  try {
   return await interpreter.interpret(input);
  } catch (error) {
@@ -644,7 +767,7 @@ function isSubmissionUnknown(error: unknown): error is Error & { readonly code: 
  return error instanceof Error && "code" in error && error.code === "submission_unknown" && "operationId" in error && typeof error.operationId === "string";
 }
 
-function manifestOf(context: StudioChangeContext): { readonly kind: string; readonly id: string; readonly digest: string }[] {
+export function manifestOf(context: StudioChangeContext): { readonly kind: string; readonly id: string; readonly digest: string }[] {
  return context.items.map(({ kind, id, digest }) => ({ kind, id, digest }));
 }
 
@@ -653,8 +776,8 @@ function manifestOf(context: StudioChangeContext): { readonly kind: string; read
 const sameBinding = (a: unknown, b: unknown): boolean => canonicalStateJson(a as Json) === canonicalStateJson(b as Json);
 
 /** Whether an intent gate's evidence is bound to the plan (the gate's graph node binds the production plan). */
-function readsPlan(gate: string): boolean {
- return STUDIO_DEPENDENCY_GRAPH.evidence.some((node) => node.unitKind === "intent" && node.gate === gate && node.inputs.some((input) => input.selector.startsWith(PLAN_ARTIFACT)));
+function readsPlan(state: StudioBindingState, gate: string): boolean {
+ return studioEvidenceNodes(state).some((node) => node.unitKind === "intent" && node.gate === gate && node.inputs.some((input) => input.selector.startsWith(PLAN_ARTIFACT)));
 }
 
 /**
@@ -708,7 +831,7 @@ async function staleOf(db: StateDatabase, address: StudioAddress, before: Studio
    && item.gate === record.gate && item.authority !== "human" && sameBinding(item.binding, was.binding))) continue;
   const now = studioGateBinding(after, INTENT_UNIT, record.gate);
   if (now.ok && sameBinding(was.binding, now.binding)) continue;
-  const name = readsPlan(record.gate) && planRevision !== null ? `${record.gate} gate evidence on plan revision ${planRevision}` : `${record.gate} gate evidence`;
+  const name = readsPlan(before, record.gate) && planRevision !== null ? `${record.gate} gate evidence on plan revision ${planRevision}` : `${record.gate} gate evidence`;
   stale.push({ kind: "gate", name });
  }
  const greenlight = await currentGreenlight(db, address);
@@ -744,7 +867,7 @@ async function costOf(db: StateDatabase, address: StudioAddress, operationIds: r
   model: found[0]?.model ?? null,
   reservedMaximumMicros: found.reduce((sum, operation) => sum + operation.maximumMicros, 0),
   settledMicros: settled ? charged.reduce<number>((sum, amount) => sum + (amount ?? 0), 0) : null,
-  provisional: !settled,
+  provisional: found.some((operation) => operation.accounting?.basis === "metered_list_price"),
   operationCount: found.length,
   ...(quoted === undefined ? {} : { quotedCandidates: quoted }),
  };
@@ -792,8 +915,8 @@ export async function studioProposalPreview(
  let compileFailures: StudioProposalPreview["compileFailures"] = [];
  if (operations !== null && baseContent !== null && !expired) {
   const scope = base === null ? null : changeScopeOf(base.revision.type);
-  const beatIds = await beatIdsFor(rt.db, address);
-  const check = scope === null ? null : refuseOperations(scope, operations, baseContent, beatIds);
+  const reads = await loadStudioChangeReads(rt.db, address);
+  const check = scope === null ? null : refuseOperations(scope, operations, baseContent, reads);
   if (check === null) {
    const before = await loadStudioBindingState(rt.db, address, input.release ?? null);
    const after = afterChange(before, target.artifactId, applyOperations(baseContent, operations));
@@ -867,6 +990,10 @@ export async function acceptStudioProposal(rt: StudioRuntime, address: StudioAdd
   await recompileStudioPlan(rt.db, address, clock);
   return { revision: await finishAccept(rt.db, address, input.proposalId, input.person, { artifactId: target.artifactId, revision: retried.revision.revision, digest: retried.revision.digest }, iso(nowOf(clock))) };
  }
+ const [factsFence, commission] = await Promise.all([
+  studioArtifactFence(rt.db, address),
+  rt.db.get<Json>(studioCommissionPath(address)),
+ ]);
  const current = await currentOf(rt.db, address, target.artifactId);
  if (current === null) throw new StudioChangeRefused("missing_requirements", `${target.artifactId} has no current revision`);
  if (current.revision !== target.baseRevision) {
@@ -874,7 +1001,7 @@ export async function acceptStudioProposal(rt: StudioRuntime, address: StudioAdd
  }
  const scope = changeScopeOf(current.type);
  if (scope === null) throw new StudioChangeRefused("out_of_scope", `${target.artifactId} is a ${current.type}, which no change request may edit in this phase`);
- const refused = refuseOperations(scope, operations, current.content, await beatIdsFor(rt.db, address));
+ const refused = refuseOperations(scope, operations, current.content, await loadStudioChangeReads(rt.db, address));
  if (refused !== null) throw new StudioChangeRefused(refused.code, refused.detail);
  const content = applyOperations(current.content, operations);
  let written: StudioRevision;
@@ -894,9 +1021,18 @@ export async function acceptStudioProposal(rt: StudioRuntime, address: StudioAdd
     summary: `Change accepted: ${record.proposal.expectedEffects[0] ?? input.proposalId}`,
    },
    clock,
+   async (tx) => {
+    const [currentFence, currentCommission] = await Promise.all([
+     studioArtifactFence(tx, address),
+     tx.get<Json>(studioCommissionPath(address)),
+    ]);
+    return currentFence === factsFence && canonicalStateJson(currentCommission) === canonicalStateJson(commission)
+     ? null : refusal("expired", "the documents used to check this change have changed");
+   },
   );
  } catch (error) {
   if (error instanceof StudioArtifactConflict) throw new StudioChangeRefused("expired", error.message);
+  if (error instanceof StudioArtifactGuardRefused) throw new StudioChangeRefused(error.refusal.code, error.refusal.detail);
   throw error;
  }
  await recompileStudioPlan(rt.db, address, clock);

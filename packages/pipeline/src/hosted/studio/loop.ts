@@ -48,7 +48,7 @@ import {
 } from "./contract.ts";
 import { STUDIO_DEPENDENCY_GRAPH, STUDIO_DEPENDENCY_GRAPH_SHA256, type StudioEvidenceNode, type StudioProductionForm } from "./dependency-graph.ts";
 import { isStudioState, STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND } from "./kind.ts";
-import { studioGateBinding } from "./graph.ts";
+import { studioArtifactCurrency, studioEvidenceNodes, studioGateBinding } from "./graph.ts";
 import { STUDIO_INSTRUMENTS, type StudioInstrumentDeps } from "./instruments/index.ts";
 import { readStudioProduction } from "./production.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
@@ -263,6 +263,9 @@ async function enqueueInstrumentGates(loop: Loop): Promise<boolean> {
  for (const gate of studioInstrumentGates()) {
   const view = await currentView(loop);
   if (!view.state.policy.gates.some((record) => record.station === INTENT_STATION && record.unitKind === INTENT_UNIT.kind && record.gate === gate && record.authorities.includes("instrument"))) continue;
+  const needed = studioEvidenceNodes(view.state).filter((node) => node.gate === gate && node.unitKind === INTENT_UNIT.kind && node.authority === "instrument")
+   .flatMap((node) => STUDIO_INSTRUMENTS[node.instrument]?.requiredArtifacts ?? []);
+  if (needed.some((type) => ![...view.state.artifacts.values()].some((artifact) => artifact.type === type && studioArtifactCurrency(view.state, artifact.artifactId).current))) continue;
   const bound = studioGateBinding(view.state, INTENT_UNIT, gate as EngineGate);
   if (!bound.ok) {
    loop.waiting.push({ step: `${gate} instrument`, reasons: bound.reasons });
@@ -393,7 +396,7 @@ export function instrumentOutcome(state: StudioBindingState, unitKind: UnitKind,
  const notRequired: { instrument: string; form: string }[] = [];
  const checks: StudioInstrumentCheck[] = [];
  const ran = new Set<string>();
- for (const node of EVIDENCE.filter((item) => item.unitKind === unitKind && item.gate === gate && item.authority === "instrument")) {
+ for (const node of studioEvidenceNodes(state).filter((item) => item.unitKind === unitKind && item.gate === gate && item.authority === "instrument")) {
   if (form !== null && node.requiredFor !== undefined && !node.requiredFor.includes(form as StudioProductionForm)) {
    notRequired.push({ instrument: node.instrument, form });
    continue;

@@ -1,0 +1,239 @@
+import { describe, expect, test } from "bun:test";
+import { requestStudioChange } from "../../src/hosted/studio/change.ts";
+import { quoteStudioChange, sendStudioChange } from "../../src/hosted/studio/change-quote.ts";
+import { studioProposalPath, type StudioProposalRecord } from "../../src/hosted/studio/contract.ts";
+import { createStudioProduction } from "../../src/hosted/studio/front-door.ts";
+import { writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
+import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
+import { PAGES_STATION } from "../../src/hosted/studio/interpretation-availability.ts";
+import { literalReplaceAnswer, type ScenarioAnswer } from "../../../providers/test/wire-fakes/text-scenarios.ts";
+import { ADDRESS, PERSON, budgetsOf, changeContext, changeRequest, fakesWith, interpreterFor, requestCounts, seed, storedActions, storedOperations } from "./fixtures/interpretation-harness.ts";
+import { ADDRESS as CHANGE_ADDRESS, OWNER, STARTER_SCRIPT, runtimeOver, startedProduction } from "./fixtures/change-harness.ts";
+import { literalReplace, scriptedInterpreter } from "./fixtures/scripted-interpreter.ts";
+import type { Json, StateDatabase, StateTransaction } from "../../src/hosted/production-state.ts";
+import type { SpendHoldReason } from "../../../core/src/provider-vocabulary.ts";
+import type { StudioLineLink } from "../../src/hosted/studio/stage-view.ts";
+
+const HOLD_CASES: Readonly<Record<SpendHoldReason, { readonly line: string; readonly links: readonly StudioLineLink[] }>> = {
+ prohibition: { line: "The contract forbids what was asked for.", links: [] },
+ route_unavailable: { line: "No allowed model can do this with the keys saved.", links: [] },
+ credential_unavailable: { line: "A key this needs is missing or was changed.", links: [{ text: "key", path: "/account/keys" }] },
+ quote_unavailable: { line: "No current price is available for any allowed model.", links: [] },
+ spend_refused: { line: "This would go over a spending limit.", links: [{ text: "spending limit", path: "/account/limits" }] },
+ budget_breached: { line: "A spending limit was breached. Nothing more is spent until it is cleared.", links: [{ text: "spending limit", path: "/account/limits" }] },
+};
+
+function tracking(memory: StateDatabase) {
+ let count = 0;
+ const db: StateDatabase = {
+  get: (path) => memory.get(path),
+  listActions: (accountKey, productionId) => memory.listActions(accountKey, productionId),
+  transaction: (body) => memory.transaction((tx) => body({
+   get: <T>(path: string) => tx.get<T>(path),
+   create: <T>(path: string, value: T) => { count += 1; tx.create(path, value); },
+   set: <T>(path: string, value: T) => { count += 1; tx.set(path, value); },
+   delete: (path: string) => { count += 1; (tx as StateTransaction & { delete(path: string): void }).delete(path); },
+  } as StateTransaction & { delete(path: string): void })),
+ };
+ return { db, writes: () => count };
+}
+
+const input = () => ({ address: ADDRESS, stationId: PAGES_STATION, person: PERSON, request: changeRequest(), context: changeContext() });
+
+describe("interpretation quote and ceiling", () => {
+ test("quote prices the actual request without an action, operation, reservation or paid send", async () => {
+  const db = await seed({ keys: ["openai", "gemini"] });
+  const fakes = fakesWith();
+  const before = await budgetsOf(db);
+  const quote = await interpreterFor(db, fakes).quote(input());
+  expect(quote.kind).toBe("quoted");
+  if (quote.kind !== "quoted") throw new Error("expected a quote");
+  expect(quote.maximumMicros).toBeGreaterThan(0);
+  expect(quote.maximumMicros).toBeLessThanOrEqual(quote.capMicros);
+  expect(quote.quotedCandidates).toBeGreaterThan(0);
+  expect(await budgetsOf(db)).toEqual(before);
+  expect(storedOperations(db)).toEqual([]);
+  expect(await storedActions(db)).toEqual([]);
+  expect(requestCounts(fakes).paid).toBe(0);
+ });
+
+ test("a changed price above the person's ceiling refuses before writing or sending", async () => {
+  const db = await seed({ keys: ["openai", "gemini"] });
+  const fakes = fakesWith();
+  const interpreter = interpreterFor(db, fakes);
+  const quote = await interpreter.quote(input());
+  if (quote.kind !== "quoted") throw new Error("expected a quote");
+  const result = await interpreter.interpret({ ...input(), ceilingMicros: quote.maximumMicros - 1 });
+  expect(result).toEqual({ kind: "over_quote", maximumMicros: quote.maximumMicros });
+  expect(storedOperations(db)).toEqual([]);
+  expect(await storedActions(db)).toEqual([]);
+  expect(requestCounts(fakes).paid).toBe(0);
+ });
+
+ test("a retry cannot reserve more than remains of the quoted maximum", async () => {
+  let answers = 0;
+  const invalidThenValid = (message: string | null): ScenarioAnswer => {
+   answers += 1;
+   return answers === 1 ? ({ status: "unknown" } as unknown as ScenarioAnswer) : literalReplaceAnswer(message);
+  };
+  const db = await seed({ keys: ["openai", "gemini"] });
+  const fakes = fakesWith(invalidThenValid);
+  const interpreter = interpreterFor(db, fakes);
+  const quote = await interpreter.quote(input());
+  if (quote.kind !== "quoted") throw new Error("expected a quote");
+  const result = await interpreter.interpret({ ...input(), ceilingMicros: quote.maximumMicros });
+  expect(result.kind).toBe("proposal");
+  const budgets = await budgetsOf(db);
+  for (const budget of [budgets.account, budgets.production, budgets.station]) {
+   expect((budget?.spentMicros ?? 0) + (budget?.reservedMicros ?? 0)).toBeLessThanOrEqual(quote.maximumMicros);
+  }
+  expect(requestCounts(fakes).paid).toBe(1);
+  expect(storedOperations(db)).toHaveLength(1);
+ });
+
+ test("a retry still runs when both its reservation and the first cost fit the ceiling", async () => {
+  let answers = 0;
+  const db = await seed({ keys: ["openai", "gemini"] });
+  const fakes = fakesWith((message) => {
+   answers += 1;
+   return answers === 1 ? ({ status: "unknown" } as unknown as ScenarioAnswer) : literalReplaceAnswer(message);
+  });
+  const interpreter = interpreterFor(db, fakes);
+  const quote = await interpreter.quote(input());
+  if (quote.kind !== "quoted") throw new Error("expected a quote");
+  const ceiling = quote.maximumMicros * 3;
+  const result = await interpreter.interpret({ ...input(), ceilingMicros: ceiling });
+  expect(result.kind).toBe("proposal");
+  if (result.kind !== "proposal") throw new Error("expected a proposal");
+  expect(result.operationIds).toHaveLength(2);
+  expect(requestCounts(fakes).paid).toBe(2);
+  const budgets = await budgetsOf(db);
+  expect((budgets.production?.spentMicros ?? 0) + (budgets.production?.reservedMicros ?? 0)).toBeLessThanOrEqual(ceiling);
+ });
+
+ test("a target that moves while the quote is held is refused expired without a request write", async () => {
+  const db = new MemoryStateDatabase();
+  const created = await createStudioProduction(runtimeOver(db, null), {
+   accountId: OWNER.accountId, person: OWNER, title: "Quote", createToken: "quote-held-target-moved",
+  });
+  const address = { accountId: OWNER.accountId, productionId: created.productionId };
+  const counted = tracking(db);
+  const interpreter = {
+   ...scriptedInterpreter(() => ({ kind: "held", reason: "quote_unavailable", detail: "not sent" })),
+   quote: async () => {
+    const content = JSON.parse(JSON.stringify(STARTER_SCRIPT).replace("Energy storage", "Battery storage")) as Json;
+    await writeStudioArtifact(db, {
+     ...address, artifactId: "script", type: "script", baseRevision: 1, content,
+     author: OWNER, origin: "change_request", proposalId: "prop_fixture", summary: "A revised script"
+    });
+    return { kind: "held" as const, reason: "quote_unavailable" as const, detail: "not sent" };
+   },
+  };
+  await expect(quoteStudioChange(runtimeOver(counted.db, interpreter), address, {
+   person: OWNER, stageId: "pages", artifactId: "script", baseRevision: 1, text: "Change the script",
+  })).rejects.toMatchObject({ code: "expired" });
+  expect(counted.writes()).toBe(0);
+ });
+
+ test("every held quote carries the reason's server sentence and only its applicable link", async () => {
+  const db = new MemoryStateDatabase();
+  const created = await createStudioProduction(runtimeOver(db, null), { accountId: OWNER.accountId, person: OWNER, title: "Quote", createToken: "quote-hold-lines" });
+  const address = { accountId: OWNER.accountId, productionId: created.productionId };
+  const counted = tracking(db);
+  for (const reason of Object.keys(HOLD_CASES) as SpendHoldReason[]) {
+   const detail = `internal-detail-${reason}`;
+   const interpreter = { ...scriptedInterpreter(() => ({ kind: "held", reason, detail })), quote: async () => ({ kind: "held" as const, reason, detail }) };
+   const result = await quoteStudioChange(runtimeOver(counted.db, interpreter), address, { person: OWNER, stageId: "pages", artifactId: "script", baseRevision: 1, text: "Change the script" });
+   expect(result).toEqual({ kind: "held", reason, detail, ...HOLD_CASES[reason] });
+   if (result.kind !== "held") throw new Error("expected a hold");
+   expect(result.line).not.toContain(detail);
+   for (const link of result.links) expect(result.line.split(link.text)).toHaveLength(2);
+  }
+  expect(counted.writes()).toBe(0);
+ });
+
+ test("catalog holds keep their cost sentence and earlier operation references, including an expired target", async () => {
+  for (const move of [false, true]) {
+   const db = new MemoryStateDatabase();
+   const created = await createStudioProduction(runtimeOver(db, null), { accountId: OWNER.accountId, person: OWNER, title: "Catalog hold", createToken: `catalog-hold-${move}` });
+   const address = { accountId: OWNER.accountId, productionId: created.productionId };
+   const detail = "The price list changed before this was sent. Earlier work cost $0.0004, from the listed rate. Ask again to see the new price.";
+   const operationIds = ["op_earlier_fixture"];
+   const interpreter = {
+    ...scriptedInterpreter(async () => {
+     if (move) {
+      const content = JSON.parse(JSON.stringify(STARTER_SCRIPT).replace("Energy storage", "Battery storage")) as Json;
+      await writeStudioArtifact(db, {
+       ...address, artifactId: "script", type: "script", baseRevision: 1, content,
+       author: OWNER, origin: "human_edit", summary: "The target changed during interpretation."
+      });
+     }
+     return { kind: "held", reason: "catalog_changed", detail, operationIds };
+    }),
+    quote: async () => ({ kind: "quoted" as const, provider: "openai", model: "fixture", maximumMicros: 1, capMicros: 10, quotedCandidates: 1, quoteDigest: "fixture-digest" }),
+   };
+   const rt = runtimeOver(db, interpreter);
+   const quoted = await quoteStudioChange(rt, address, { person: OWNER, stageId: "pages", artifactId: "script", baseRevision: 1, text: "Change the script" });
+   if (quoted.kind !== "quoted") throw new Error("expected a quote");
+   const result = await sendStudioChange(rt, address, { person: OWNER, requestId: quoted.requestId });
+   if (!move) expect(result).toEqual({ kind: "held", reason: "catalog_changed", detail, line: detail, links: [], operationIds });
+   else {
+    if (result.kind !== "proposal") throw new Error("expected an expired proposal");
+    const stored = await db.get<StudioProposalRecord>(studioProposalPath(address.accountId, address.productionId, result.proposalId));
+    expect(stored?.proposal.status).toBe("expired");
+    expect(stored?.operationIds).toEqual(operationIds);
+   }
+  }
+ });
+
+ test("every held send carries the reason's server sentence and only its applicable link", async () => {
+  const db = new MemoryStateDatabase();
+  const created = await createStudioProduction(runtimeOver(db, null), { accountId: OWNER.accountId, person: OWNER, title: "Quote", createToken: "send-hold-lines" });
+  const address = { accountId: OWNER.accountId, productionId: created.productionId };
+  for (const reason of Object.keys(HOLD_CASES) as SpendHoldReason[]) {
+   const detail = `internal-detail-${reason}`;
+   const interpreter = {
+    ...scriptedInterpreter(() => ({ kind: "held", reason, detail })),
+    quote: async () => ({ kind: "quoted" as const, provider: "openai", model: "fixture", maximumMicros: 1, capMicros: 10, quotedCandidates: 1, quoteDigest: "fixture-digest" }),
+   };
+   const rt = runtimeOver(db, interpreter);
+   const quoted = await quoteStudioChange(rt, address, { person: OWNER, stageId: "pages", artifactId: "script", baseRevision: 1, text: "Change the script" });
+   if (quoted.kind !== "quoted") throw new Error("expected a quote");
+   const result = await sendStudioChange(rt, address, { person: OWNER, requestId: quoted.requestId });
+   expect(result).toEqual({ kind: "held", reason, detail, ...HOLD_CASES[reason] });
+   if (result.kind !== "held") throw new Error("expected a hold");
+   expect(result.line).not.toContain(detail);
+   for (const link of result.links) expect(result.line.split(link.text)).toHaveLength(2);
+  }
+ });
+
+ test("a held send releases its claim so a later send can produce a proposal", async () => {
+  const db = new MemoryStateDatabase();
+  const created = await createStudioProduction(runtimeOver(db, null), { accountId: OWNER.accountId, person: OWNER, title: "Quote", createToken: "send-hold-retry" });
+  const address = { accountId: OWNER.accountId, productionId: created.productionId };
+  const text = 'Replace "Energy storage" with "Battery storage"';
+  let calls = 0;
+  const interpreter = {
+   ...scriptedInterpreter(() => {
+    calls += 1;
+    return calls === 1 ? { kind: "held", reason: "quote_unavailable", detail: "not priced" } : literalReplace(text, STARTER_SCRIPT);
+   }),
+   quote: async () => ({ kind: "quoted" as const, provider: "openai", model: "fixture", maximumMicros: 1, capMicros: 10, quotedCandidates: 1, quoteDigest: "fixture-digest" }),
+  };
+  const rt = runtimeOver(db, interpreter);
+  const quoted = await quoteStudioChange(rt, address, { person: OWNER, stageId: "pages", artifactId: "script", baseRevision: 1, text });
+  if (quoted.kind !== "quoted") throw new Error("expected a quote");
+  expect((await sendStudioChange(rt, address, { person: OWNER, requestId: quoted.requestId })).kind).toBe("held");
+  expect((await sendStudioChange(rt, address, { person: OWNER, requestId: quoted.requestId })).kind).toBe("proposal");
+  expect(calls).toBe(2);
+ });
+
+ test("a legacy request refuses an unexpected over_quote without writing", async () => {
+  const counted = tracking(await startedProduction());
+  const interpreter = scriptedInterpreter(() => ({ kind: "over_quote", maximumMicros: 42 }));
+  await expect(requestStudioChange(runtimeOver(counted.db, interpreter), CHANGE_ADDRESS, {
+   person: OWNER, artifactId: "script", baseRevision: 1, text: 'Replace "Energy storage" with "Battery storage"',
+  })).rejects.toMatchObject({ code: "over_budget" });
+  expect(counted.writes()).toBe(0);
+ });
+});

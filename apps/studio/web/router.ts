@@ -3,6 +3,7 @@ export interface RouteContext {
   readonly params: Readonly<Record<string, string>>;
   readonly query: URLSearchParams;
   readonly path: string;
+  readonly signal: AbortSignal;
 }
 
 export type RouteHandler = (context: RouteContext) => void | Promise<void>;
@@ -17,6 +18,7 @@ export class Router {
   private readonly routes: readonly Route[];
   private readonly fallback: RouteHandler;
   private generation = 0;
+  private activeRoute: AbortController | null = null;
 
   constructor(routes: readonly Route[], fallback: RouteHandler) {
     this.routes = routes;
@@ -54,14 +56,18 @@ export class Router {
   }
 
   private async dispatch(): Promise<void> {
+    this.activeRoute?.abort();
+    this.activeRoute = new AbortController();
+    const signal = this.activeRoute.signal;
+    this.beginRender();
     const path = location.pathname.replace(/\/+$/, "") || "/";
     for (const route of this.routes) {
       const match = matchPattern(route.pattern, path);
       if (match === null) continue;
-      await route.handle({ params: match, query: new URLSearchParams(location.search), path });
+      await route.handle({ params: match, query: new URLSearchParams(location.search), path, signal });
       return;
     }
-    await this.fallback({ params: {}, query: new URLSearchParams(location.search), path });
+    await this.fallback({ params: {}, query: new URLSearchParams(location.search), path, signal });
   }
 
   private interceptLink(event: MouseEvent): void {

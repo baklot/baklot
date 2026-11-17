@@ -1,5 +1,9 @@
 import type { SessionView, StudioMadeBy, StudioStageView } from "../api.ts";
 import { h } from "../dom.ts";
+import { stagePlayerOf } from "../player/mount.ts";
+import { attachRegionPickers, takeComposerDraft, type ComposerDraft, type PendingRegion } from "../review/anchors.ts";
+import { changeWork } from "../stage/change.ts";
+import { genericBlock } from "../stage/blocks.ts";
 import { detailsPanel } from "../stage/details.ts";
 import { stageEvidence } from "../stage/evidence.ts";
 import { linkedLine, stageHead } from "../stage/head.ts";
@@ -44,12 +48,13 @@ function inheritedLines(view: StudioStageView): HTMLElement | null {
 function madeSection(view: StudioStageView, session: SessionView, actions: StageScreenActions): HTMLElement {
   const made = view.made;
   const by = made.kind === "not_applicable" || made.kind === "nothing" ? made.text : madeByText(made.madeBy);
-  const content = STUDIO_CLIENT_STAGE_MODULES[view.stage.id].made({ view, session, actions });
+  const content = changeWork(view, session, actions, STUDIO_CLIENT_STAGE_MODULES[view.stage.id].made({ view, session, actions }));
   return h(
     "section",
     { class: "stage-made", "aria-labelledby": "made-h" },
     h("div", { class: "made-head glass-pane" }, h("h2", { id: "made-h" }, "What was made"), h("p", { class: "made-by" }, view.madeWhen === null || made.kind === "not_applicable" || made.kind === "nothing" ? by : `${by}, ${view.madeWhen}`)),
     content,
+    made.kind === "player" ? made.blocks.map(genericBlock) : null,
   );
 }
 
@@ -59,7 +64,8 @@ function madeSection(view: StudioStageView, session: SessionView, actions: Stage
  * server and then `actions.reload`.
  */
 export function stageScreen(view: StudioStageView, session: SessionView, actions: StageScreenActions): HTMLElement {
-  let composer: ComposerState = { open: false, why: null };
+  const kept = takeComposerDraft(view);
+  let composer: ComposerState = { open: kept !== null, why: null, pending: null, draft: kept };
   let detailsOpen = false;
 
   const toggle = h("button", { type: "button", class: "quiet details-toggle", "data-action": "details", "aria-expanded": "false", "aria-controls": "details-panel" }, "Details");
@@ -87,23 +93,44 @@ export function stageScreen(view: StudioStageView, session: SessionView, actions
   let notesNode: Node = document.createComment("notes");
   const drawNotes = (): void => {
     const next = stageNotes(view, actions, composer, () => {
-      composer = { open: false, why: null };
+      composer = { open: false, why: null, pending: null, draft: null };
       drawNotes();
     }) ?? document.createComment("notes");
     notesNode.parentNode?.replaceChild(next, notesNode);
     notesNode = next;
   };
-  const openComposer = (why: string): void => {
-    composer = { open: true, why };
+  /** What the open composer holds now, so a redraw keeps it: the typed words and the `Pin it to` choice. */
+  const typed = (): ComposerDraft | null => {
+    const form = notesNode instanceof HTMLElement ? notesNode.querySelector("[data-composer]") : null;
+    const field = form?.querySelector("textarea") ?? null;
+    return field === null || field.value === "" ? null : { body: field.value, chosen: form?.querySelector("select")?.value ?? "none" };
+  };
+  const showComposer = (why: string | null, pending: PendingRegion | null): void => {
+    composer = { open: true, why, pending, draft: typed() };
     drawNotes();
     if (notesNode instanceof HTMLElement) {
       notesNode.scrollIntoView({ block: "nearest" });
       notesNode.querySelector("textarea")?.focus();
     }
   };
+  // A stage with a player pins its notes from the player's own form; the composer is for every other stage.
+  const openComposer = (why: string): void => {
+    const player = stagePlayerOf(view);
+    if (player === null) return showComposer(why, null);
+    void player.openNote().then((opened) => {
+      if (!opened) showComposer(why, null);
+    });
+  };
 
   const canvas = h("div", { class: view.made.kind === "player" ? "canvas has-player" : "canvas" }, inheritedLines(view), madeSection(view, session, actions), notesNode, stageEvidence(view));
   drawNotes();
+  attachRegionPickers(canvas, (pending) => showComposer(null, pending), () => {
+    if (composer.pending === null) return;
+    composer = { ...composer, pending: null, draft: typed() };
+    drawNotes();
+  });
+  // A composer kept across a fresh read of the stage takes focus once the page is shown.
+  if (kept !== null) queueMicrotask(() => (notesNode instanceof HTMLElement ? notesNode.querySelector("textarea")?.focus() : undefined));
   workgrid.append(canvas, aside);
 
   return h(

@@ -1,0 +1,23 @@
+/* The authoring stages (lane L-AUTH): the Change work area every stage with a change scope draws, and the quote's price
+   (studio.css: the pages work area and the proposal's slips). Page layout only: material, type, controls, statuses and
+   focus come from identity.css; the stage around them from 30-stage.css; the Change form and the proposal from 40-script.css. */
+
+/* ---- The artifact and its Change form: one work area, the form beside the artifact when the work area has room (the mock's
+   two columns of `.pages`), so at desktop width both are in the first viewport under the stage head. The work area's own
+   width decides, so Details open beside it stacks them again. */
+.change-work { container-type: inline-size; min-width: 0; }
+.change-work-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px 24px; align-items: start; }
+.change-work-grid > * { min-width: 0; }
+@container (min-width: 900px) {
+  .change-work-grid { grid-template-columns: minmax(0, 1fr) 360px; }
+}
+.change-which { margin-bottom: 14px; }
+
+/* ---- The quote: the most a change can cost, on whose key, and Send ------------------------------------------------ */
+.price .requote { margin: 0 0 10px; }
+.price .most { margin-top: 4px; font-size: 30px; line-height: 1.2; font-weight: 760; letter-spacing: -0.01em; }
+.terms { margin: 12px 0 18px; padding-left: 22px; }
+.terms li + li { margin-top: 4px; }
+.price .lit { width: 100%; }
+.price .status-line { margin-top: 12px; overflow-wrap: anywhere; }
+.price .status-line a { display: inline-flex; align-items: center; min-height: 44px; min-width: 44px; }

@@ -1,6 +1,8 @@
+import { creativeStationSchema, type CreativeStation } from "../../../../packages/core/src/studio/common.ts";
 import type { StudioPerson } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
 import type { StudioAddress } from "../../../../packages/pipeline/src/hosted/studio/controller-core.ts";
 import { loadStudioProposal, StudioChangeRefused } from "../../../../packages/pipeline/src/hosted/studio/change.ts";
+import { quoteStudioChange, sendStudioChange, studioChangeRequestView } from "../../../../packages/pipeline/src/hosted/studio/change-quote.ts";
 import {
  createStudioProduction,
  studioAcceptProposal,
@@ -10,10 +12,9 @@ import {
  studioNewView,
  studioProposalView,
  studioRejectProposal,
- studioRequestChange,
  type StudioRuntime,
 } from "../../../../packages/pipeline/src/hosted/studio/front-door.ts";
-import { StudioViewRefused, studioProductionOf, type StudioViewRefusalCode } from "../../../../packages/pipeline/src/hosted/studio/views.ts";
+import { StudioViewRefused, studioProductionOf, studioProposalPageView, type StudioViewRefusalCode } from "../../../../packages/pipeline/src/hosted/studio/views.ts";
 import { HttpError, type StudioContext, type StudioRoute, type StudioRouteModule } from "../http.ts";
 import { requireBrowserSession, requireSignedInWrite } from "../session.ts";
 import { listAgentGrants, type AgentGrantView } from "../oauth.ts";
@@ -92,7 +93,31 @@ export function studioRoutes(rt: StudioRuntime): StudioRouteModule {
     const address = await studioAddressOf(rt, ctx, session.accountId);
     const body = changeBodyOf(ctx);
     const person: StudioPerson = { kind: "person", accountId: session.accountId };
-    await changeCall(ctx, () => refusals(() => studioRequestChange(rt, address, { person, ...body })));
+    await changeCall(ctx, () => refusals(() => quoteStudioChange(rt, address, { person, ...body })));
+   },
+  },
+  {
+   method: "GET",
+   path: "/api/studio/productions/:id/requests/:requestId",
+   handle: async (ctx) => {
+    const session = await requireBrowserSession(ctx);
+    const address = await studioAddressOf(rt, ctx, session.accountId);
+    const requestId = requestIdOf(ctx);
+    const person: StudioPerson = { kind: "person", accountId: session.accountId };
+    await changeCall(ctx, () => requestCall(() => studioChangeRequestView(rt, address, { person, requestId })));
+   },
+  },
+  {
+   method: "POST",
+   path: "/api/studio/productions/:id/requests/:requestId/send",
+   handle: async (ctx) => {
+    const session = await requireSignedInWrite(ctx);
+    const address = await studioAddressOf(rt, ctx, session.accountId);
+    const requestId = requestIdOf(ctx);
+    const body = ctx.body.length === 0 ? {} : objectBodyOf(ctx);
+    if (Object.keys(body).length !== 0) throw new HttpError(400, "invalid_body");
+    const person: StudioPerson = { kind: "person", accountId: session.accountId };
+    await changeCall(ctx, () => requestCall(() => sendStudioChange(rt, address, { person, requestId })));
    },
   },
   {
@@ -104,7 +129,12 @@ export function studioRoutes(rt: StudioRuntime): StudioRouteModule {
     const proposalId = await proposalOf(rt, ctx, address);
     const readingId = optionalStringOf(ctx.url.searchParams.get("readingId") ?? undefined, "readingId");
     const person: StudioPerson = { kind: "person", accountId: session.accountId };
-    await changeCall(ctx, () => refusals(() => studioProposalView(rt, address, { person, proposalId, release: null, ...(readingId === undefined ? {} : { readingId }) })));
+    await changeCall(ctx, () => refusals(async () => {
+     const record = await loadStudioProposal(rt.db, address, proposalId);
+     if (record === null) throw new StudioViewRefused("not_found", "proposal not found");
+     const view = await studioProposalView(rt, address, { person, proposalId, release: null, ...(readingId === undefined ? {} : { readingId }) });
+     return studioProposalPageView(rt.db, address, record, view);
+    }));
    },
   },
   {
@@ -163,15 +193,32 @@ async function proposalOf(rt: StudioRuntime, ctx: StudioContext, address: Studio
  return proposalId;
 }
 
-function changeBodyOf(ctx: StudioContext): { readonly artifactId: string; readonly baseRevision: number; readonly text: string } {
+function requestIdOf(ctx: StudioContext): string {
+ const requestId = ctx.params["requestId"] ?? "";
+ if (!PROPOSAL_ID.test(requestId)) throw new HttpError(404, "not_found");
+ return requestId;
+}
+
+async function requestCall<T>(action: () => Promise<T>): Promise<T> {
+ try {
+  return await action();
+ } catch (error) {
+  if (error instanceof StudioChangeRefused && error.code === "missing_requirements") throw new HttpError(404, "not_found");
+  return refusals(() => Promise.reject(error));
+ }
+}
+
+function changeBodyOf(ctx: StudioContext): { readonly stageId: CreativeStation; readonly artifactId: string; readonly baseRevision: number; readonly text: string } {
  const body = objectBodyOf(ctx);
+ const stageId = creativeStationSchema.safeParse(Reflect.get(body, "stageId"));
+ if (!stageId.success) throw new HttpError(400, "invalid_body");
  const artifactId: unknown = Reflect.get(body, "artifactId");
  const baseRevision: unknown = Reflect.get(body, "baseRevision");
  const text: unknown = Reflect.get(body, "text");
  if (typeof artifactId !== "string" || artifactId.length === 0 || artifactId.length > ARTIFACT_ID_MAX) throw new HttpError(400, "invalid_body");
  if (typeof baseRevision !== "number" || !Number.isSafeInteger(baseRevision) || baseRevision < 0) throw new HttpError(400, "invalid_body");
  if (typeof text !== "string" || text.length === 0 || Buffer.byteLength(text, "utf8") > TEXT_MAX_BYTES) throw new HttpError(400, "invalid_body");
- return { artifactId, baseRevision, text };
+ return { stageId: stageId.data, artifactId, baseRevision, text };
 }
 
 /** A JSON object body. Anything else is refused before a store is read. */
@@ -203,7 +250,7 @@ async function changeCall(ctx: StudioContext, action: () => Promise<unknown>): P
   ctx.json(200, await action());
  } catch (error) {
   if (error instanceof StudioChangeRefused) {
-   ctx.json(changeStatusOf(error.code), error.operationId === undefined ? { error: error.code } : { error: error.code, operationId: error.operationId });
+   ctx.json(changeStatusOf(error.code), { error: error.code });
    return;
   }
   throw error;

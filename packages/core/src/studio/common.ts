@@ -1,8 +1,9 @@
 import { z } from "zod";
+import { isStudioReviewText } from "./review-anchor.ts";
 import { validateWithZod, type StudioValidationResult } from "./validation.ts";
 
 /** The sha256 of contracts/studio/common.schema.json. The mirror agreement test checks this pin. */
-export const STUDIO_COMMON_SCHEMA_SHA256 = "f7a7f83c0516c43479f9b02668297f1966c262b8bd794f40585e2860804b1059";
+export const STUDIO_COMMON_SCHEMA_SHA256 = "6f93ad8e05f718dafc9d860f0463448e320155c7ff47c10628a3187f34398bfc";
 
 /** Every JSON Schema maximum in this file is Number.MAX_SAFE_INTEGER. */
 const MAX_SAFE = Number.MAX_SAFE_INTEGER;
@@ -46,6 +47,12 @@ export const artifactTypeSchema = z.enum([
   "transition",
   "transition-intent",
   "passage",
+  "recording-plan",
+  "audio-relation",
+  "recording",
+  "recording-set",
+  "transcript",
+  "bridge-frame",
   "production-plan",
   "board-study",
   "board",
@@ -76,6 +83,7 @@ export const artifactTypeSchema = z.enum([
   "captions",
   "master-spec",
   "delivery-manifest",
+  "destinations",
   "brand",
   "product",
   "ident",
@@ -94,6 +102,7 @@ const agentPrincipalSchema = z
 const systemPrincipalSchema = z.object({ kind: z.literal("system"), component: nonEmptyStringSchema }).strict();
 export const principalSchema = z.discriminatedUnion("kind", [personPrincipalSchema, agentPrincipalSchema, systemPrincipalSchema]);
 const timelineLabelSchema = z.string().min(1).refine((label) => [...label].length <= 200, "must be at most 200 characters");
+const timelineIdSchema = z.union([localIdSchema, z.string().refine(isStudioReviewText, "must be 1 to 500 characters")]);
 
 export const anchorSchema = z.discriminatedUnion("kind", [
   z
@@ -145,9 +154,9 @@ export const anchorSchema = z.discriminatedUnion("kind", [
       start: nonNegativeIntegerSchema,
       duration: z.number().int().min(1).max(216000),
       rate: z.number().int().min(1).max(120),
-      track: localIdSchema.nullable(),
+      track: timelineIdSchema.nullable(),
       trackLabel: timelineLabelSchema.nullable(),
-      item: localIdSchema.nullable(),
+      item: timelineIdSchema.nullable(),
       itemLabel: timelineLabelSchema.nullable(),
     })
     .strict(),
@@ -312,6 +321,7 @@ export const engineGateSchema = z.enum([
   "cut_lock",
   "assembly",
   "package",
+  "bridge_continuity",
 ]);
 export const humanStageSchema = z.enum(["board", "plan", "screening", "still", "take", "escalation", "cut", "package"]);
 export const decisionValueSchema = z.enum(["approve", "reject"]);
@@ -383,6 +393,7 @@ export const operationClassSchema = z.enum([
 ]);
 export const spendClassSchema = z.enum(["analysis", "sketch", "animatic", "still", "production", "finishing"]);
 export const roleSchema = z.enum(["owner", "approver", "screener", "delegate", "director", "editor", "agent"]);
+export const studioMediumSchema = z.enum(["picture", "audio"]);
 export const controlMediumSchema = z.enum(["cel_animation", "photoreal", "image", "audio", "document"]);
 export const providerIdSchema = z.string().regex(/^[a-z][A-Za-z0-9]*$/);
 export const modelRefSchema = z.object({ provider: providerIdSchema, model: nonEmptyStringSchema }).strict();
@@ -485,6 +496,7 @@ export const STUDIO_COMMON_DEFS = {
   operationClass: operationClassSchema,
   spendClass: spendClassSchema,
   role: roleSchema,
+  studioMedium: studioMediumSchema,
   controlMedium: controlMediumSchema,
   providerId: providerIdSchema,
   modelRef: modelRefSchema,
@@ -536,6 +548,7 @@ export type CreativeStation = z.infer<typeof creativeStationSchema>;
 export type OperationClass = z.infer<typeof operationClassSchema>;
 export type SpendClass = z.infer<typeof spendClassSchema>;
 export type Role = z.infer<typeof roleSchema>;
+export type StudioMedium = z.infer<typeof studioMediumSchema>;
 export type ControlMedium = z.infer<typeof controlMediumSchema>;
 export type ModelRef = z.infer<typeof modelRefSchema>;
 export type FactSource = z.infer<typeof factSourceSchema>;

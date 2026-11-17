@@ -24,13 +24,13 @@ import type { ModelRef, SpendHoldReason } from "../../../../core/src/provider-vo
 import { routingArtifactId } from "../../../../core/src/routing-record.ts";
 import { validateChangeProposal, type ChangeRequest } from "../../../../core/src/studio/change-proposal.ts";
 import { withHostedExecution, withHostedSpendAuthority } from "../../../../core/src/spend-authority.ts";
-import { capIn, loadStudioAdmissionFacts, selectionDraftOver, storedRoutingOf, StudioCatalogChanged, type StudioAdmissionFacts, type StudioSelectionDraft } from "./admission.ts";
+import { capIn, loadStudioAdmissionFacts, selectionDraftOver, storedRoutingOf, studioReadmissionRemaining, StudioCatalogChanged, type StudioAdmissionFacts, type StudioSelectionDraft } from "./admission.ts";
 import { readStudioArtifact } from "./artifact-store.ts";
 import { asJson, assertStudioLease, studioProduction, type StudioAddress } from "./controller-core.ts";
-import { studioDigest, type StudioChangeContext, type StudioChangeInterpreter, type StudioInterpretation } from "./contract.ts";
+import { studioArtifactPointerPath, studioChangeSendPath, studioDigest, type StudioChangeContext, type StudioChangeInterpreter, type StudioChangeSendMarker, type StudioInterpretation, type StudioInterpretationQuote } from "./contract.ts";
 import { INTERPRETATION_CLASS } from "./interpretation-availability.ts";
 import { quoteInterpretationCandidates, rateGeminiInterpretationReceipt, rateOpenAIInterpretationReceipt, type InterpretationFacts, type InterpretationUsageEvidence } from "./interpretation-pricing.ts";
-import { STUDIO_INTERPRET_ACTION_FORMAT, STUDIO_INTERPRET_ACTION_KIND } from "./kind.ts";
+import { STUDIO_CHANGE_REQUEST_SENT_FORMAT, STUDIO_INTERPRET_ACTION_FORMAT, STUDIO_INTERPRET_ACTION_KIND } from "./kind.ts";
 import { studioMoney } from "./stage-view.ts";
 
 /** The context limit the interpreter accepts (L77, D-L58): a context over it is refused before any count. */
@@ -183,6 +183,8 @@ interface InterpretInput {
  readonly stationId: string;
  readonly request: ChangeRequest;
  readonly context: StudioChangeContext;
+ readonly ceilingMicros?: number;
+ readonly sendClaimId?: string;
 }
 
 /** The target's current pointer, or null while the artifact has no revision. */
@@ -245,6 +247,25 @@ interface Ctx {
  readonly state: Json;
  readonly actionId: string;
  readonly logicalStepId: string;
+ readonly previousOperationIds: readonly string[];
+}
+
+/** Refresh only admission facts and selection; the request, context and original target stay bound. */
+async function prepareFrame(resolved: Resolved, input: InterpretInput, target0: TargetPointer | null): Promise<
+ | { readonly kind: "held"; readonly reason: SpendHoldReason; readonly detail: string }
+ | { readonly kind: "ready"; readonly frame: Frame }
+> {
+ const facts = await loadStudioAdmissionFacts(resolved.db, input.address, INTERPRETATION_CLASS, resolved.clock, resolved.catalog(), input.stationId);
+ const routing = await storedRoutingOf(resolved.db, input.address, routingArtifactId({ kind: "class", operationClass: INTERPRETATION_CLASS }));
+ const planned = selectionDraftOver({ accountId: input.address.accountId, operationClass: INTERPRETATION_CLASS, facts, requirements: NO_REQUIREMENTS, routing: () => ({ classRecord: routing, shotRecord: null }) });
+ if (planned.status === "held") return { kind: "held", reason: planned.reason, detail: planned.detail };
+ const unpriced = selectProvider({ ...planned.draft.input, quotes: [] });
+ if (unpriced.status === "refused") throw new StateConflict(`change interpretation selection refused: ${unpriced.detail}`);
+ const noQuote = unpriced.considered.filter((row) => row.excluded?.step === 7 && row.excluded.code === "no_quote").map((row) => ({ provider: row.provider, model: row.model }));
+ const pin = planned.draft.input.rule.pin;
+ const eligible = planned.draft.input.rule.mode === "pinned" && pin !== undefined && !("identity" in pin)
+  ? noQuote.filter((row) => row.provider === pin.provider && row.model === pin.model) : noQuote;
+ return { kind: "ready", frame: { input, facts, draft: planned.draft, eligible, target0, today: facts.nowDate } };
 }
 
 function resolve(options: HostedChangeInterpreterOptions): Resolved {
@@ -268,7 +289,8 @@ export function createHostedChangeInterpreter(options: HostedChangeInterpreterOp
  return {
   id: options.id ?? HOSTED_INTERPRETER_ID,
   contextLimitBytes: INTERPRETATION_CONTEXT_LIMIT_BYTES,
-  interpret: (input) => interpretChange(resolved, { address: input.address, stationId: input.stationId, request: input.request, context: input.context }),
+  quote: (input) => interpretChange(resolved, input, "quote"),
+  interpret: (input) => interpretChange(resolved, input, "interpret"),
  };
 }
 
@@ -455,16 +477,41 @@ async function priceAttempt(resolved: Resolved, frame: Frame, steering: readonly
   },
  };
 }
+/** The per-request claim fences stale workers before they start or admit a paid operation. */
+async function verifySendClaim(tx: Pick<StateTransaction, "get">, input: InterpretInput): Promise<void> {
+ if (input.sendClaimId === undefined) return;
+ const { accountId, productionId } = input.address;
+ const marker = await tx.get<StudioChangeSendMarker>(studioChangeSendPath(accountId, productionId, input.request.requestId));
+ if (marker === null || marker.format !== STUDIO_CHANGE_REQUEST_SENT_FORMAT || "result" in marker
+  || marker.state !== "sending" || marker.claimId !== input.sendClaimId) throw new StateConflict("the change send claim moved");
+}
+
+/** Admission and dispatch bind to the revision and digest the person quoted, not a fresh baseline. */
+async function verifyQuotedTarget(tx: Pick<StateTransaction, "get">, input: InterpretInput): Promise<void> {
+ if (input.sendClaimId === undefined) return;
+ const { accountId, productionId } = input.address;
+ const target = input.request.target;
+ const pointer = await tx.get<{ readonly revision: number; readonly digest: string }>(studioArtifactPointerPath(accountId, productionId, target.artifactId));
+ if (pointer === null || pointer.revision !== target.baseRevision || pointer.digest !== target.baseDigest) throw new StateConflict("the quoted change target moved");
+}
+
 
 /** The operation authority of one priced request. It re-checks the credential, the cap and the catalog in each transaction. */
 function authorityOf(resolved: Resolved, ctx: Ctx, priced: Priced): OperationAuthority {
  const { accountId, productionId } = ctx.address;
  async function verify(tx: StateTransaction): Promise<void> {
+  await verifySendClaim(tx, ctx.frame.input);
+  await verifyQuotedTarget(tx, ctx.frame.input);
   const record = await tx.get<{ schema: number; state: string; revision: number }>(`providerCredentials/${hostedCredentialDocumentId(accountId, priced.model.provider)}`);
   if (record === null || record.schema !== 1 || record.state !== "active" || record.revision !== priced.credentialRevision) throw new StateConflict("provider credential unavailable or changed");
   const cap = await capIn(tx, accountId, INTERPRETATION_CLASS);
   if (cap.kind !== "set" || cap.maxOperationMicroUsd < priced.quote.maximumMicros) throw new StateConflict("operation cap unavailable or changed");
   if (resolved.catalog().revision !== ctx.frame.facts.catalog.revision) throw new StudioCatalogChanged();
+  const ceilingMicros = ctx.frame.input.ceilingMicros;
+  if (ceilingMicros !== undefined) {
+   const remaining = await studioReadmissionRemaining(tx, ctx.address, ctx.actionId, { ceilingMicros, operationIds: ctx.previousOperationIds });
+   if (priced.quote.maximumMicros > remaining) throw new StateConflict("the original request ceiling is exceeded");
+  }
  }
  return {
   prepare: async () => priced,
@@ -478,7 +525,7 @@ function authorityOf(resolved: Resolved, ctx: Ctx, priced: Priced): OperationAut
    const op = context.operation;
    const action = context.action.payload;
    if (typeof action !== "object" || action === null || Array.isArray(action) || action.operationClass !== INTERPRETATION_CLASS ||
-       (op.operationClass !== undefined && op.operationClass !== action.operationClass)) {
+    (op.operationClass !== undefined && op.operationClass !== action.operationClass)) {
     throw new StateConflict("studio operation class does not match its action");
    }
    if (op.requestDigest !== priced.requestDigest || op.transportDigest !== priced.transportDigest || op.quoteDigest !== priced.quote.quoteDigest) throw new StateConflict("interpretation dispatch binding changed");
@@ -690,7 +737,10 @@ async function finishAction(resolved: Resolved, ctx: Ctx, outcome: "succeeded" |
  });
 }
 
-async function interpretChange(resolved: Resolved, input: InterpretInput): Promise<StudioInterpretation> {
+async function interpretChange(resolved: Resolved, input: InterpretInput, mode: "quote"): Promise<StudioInterpretationQuote>;
+async function interpretChange(resolved: Resolved, input: InterpretInput, mode: "interpret"): Promise<StudioInterpretation>;
+async function interpretChange(resolved: Resolved, input: InterpretInput, mode: "quote" | "interpret"): Promise<StudioInterpretation | StudioInterpretationQuote> {
+ if (input.ceilingMicros !== undefined && (!Number.isSafeInteger(input.ceilingMicros) || input.ceilingMicros < 0)) throw new StateConflict("invalid interpretation ceiling");
  const { db } = resolved;
  const { address, stationId, request, context } = input;
  const { accountId, productionId } = address;
@@ -702,43 +752,42 @@ async function interpretChange(resolved: Resolved, input: InterpretInput): Promi
  }
 
  const production = await studioProduction(db, address);
- const facts = await loadStudioAdmissionFacts(db, address, INTERPRETATION_CLASS, resolved.clock, resolved.catalog(), stationId);
- const routing = await storedRoutingOf(db, address, routingArtifactId({ kind: "class", operationClass: INTERPRETATION_CLASS }));
- const planned = selectionDraftOver({ accountId, operationClass: INTERPRETATION_CLASS, facts, requirements: NO_REQUIREMENTS, routing: () => ({ classRecord: routing, shotRecord: null }) });
- if (planned.status === "held") return { kind: "held", reason: planned.reason, detail: planned.detail };
-
- // L78: the eligible set is what the selection leaves when it is asked for no quotes.
- const unpriced = selectProvider({ ...planned.draft.input, quotes: [] });
- if (unpriced.status === "refused") throw new StateConflict(`change interpretation selection refused: ${unpriced.detail}`);
- const noQuote = unpriced.considered.filter((row) => row.excluded?.step === 7 && row.excluded.code === "no_quote").map((row) => ({ provider: row.provider, model: row.model }));
- // A pinned rule chooses its pin alone, so only the pin is counted: a cheaper model's count could skip the pin's (L77).
- const pin = planned.draft.input.rule.pin;
- const eligible = planned.draft.input.rule.mode === "pinned" && pin !== undefined && !("identity" in pin) ? noQuote.filter((row) => row.provider === pin.provider && row.model === pin.model) : noQuote;
+ const preparedFrame = await prepareFrame(resolved, input, await targetPointerOf(db, address, request.target.artifactId));
+ if (preparedFrame.kind === "held") return preparedFrame;
+ let frame = preparedFrame.frame;
+ const facts = frame.facts;
 
  const expectedRevision = production.revision;
  const authorizeUnchanged = async (): Promise<void> => {
   const now = await studioProduction(db, address);
   if (now.revision !== expectedRevision) throw new StateConflict("the production moved during the count");
  };
- const frame: Frame = {
-  input: { address, stationId, request, context },
-  facts,
-  draft: planned.draft,
-  eligible,
-  target0: await targetPointerOf(db, address, request.target.artifactId),
-  today: new Date(resolved.clock()).toISOString().slice(0, 10),
- };
 
  const first = await priceAttempt(resolved, frame, [], authorizeUnchanged);
  if (first.status === "held") return { kind: "held", reason: first.reason, detail: first.detail };
+ const firstMaximum = first.priced.quote.maximumMicros;
+ if (mode === "quote") {
+  if (facts.cap.kind !== "set") throw new StateConflict("a priced interpretation has no cap");
+  const quote = first.priced.quote as TrustedQuote & { readonly quotedCandidates: number };
+  return {
+   kind: "quoted", provider: first.priced.model.provider, model: first.priced.model.model,
+   maximumMicros: firstMaximum, capMicros: facts.cap.maxOperationMicroUsd,
+   quotedCandidates: quote.quotedCandidates, quoteDigest: quote.quoteDigest
+  };
+ }
+ if (input.ceilingMicros !== undefined && firstMaximum > input.ceilingMicros) return { kind: "over_quote", maximumMicros: firstMaximum };
 
  // Nothing is written before a selection is made. The action is enqueued and claimed only now, and holds its operations.
- const requestDigest = operationInputDigest({ requestId: request.requestId, contextDigest: context.digest, target: request.target as unknown as Json });
+ const requestDigest = operationInputDigest({
+  requestId: request.requestId, contextDigest: context.digest, target: request.target as unknown as Json,
+  ...(input.sendClaimId === undefined ? {} : { sendClaimId: input.sendClaimId })
+ });
  const actionId = hostedActionId(productionId, logicalStepId, requestDigest);
  const repository = new ProductionRepository(db, accountId, { maxClockSkewMs: resolved.maxClockSkewMs, clock: resolved.clock });
  const enqueued = await repository.enqueue({
   productionId,
   expectedRevision,
+  guard: async (tx) => verifySendClaim(tx, input),
   nextStatus: "active",
   nextState: production.state,
   action: {
@@ -766,13 +815,36 @@ async function interpretChange(resolved: Resolved, input: InterpretInput): Promi
   if ((await tx.get(index)) === null) tx.create(index, emptyActionOperationIndex(productionId, actionId));
  });
 
- const ctx: Ctx = { frame, address, lease, expectedRevision: enqueued.production.revision, state: enqueued.production.state, actionId, logicalStepId };
  const operationIds: string[] = [];
+ let ctx: Ctx = { frame, address, lease, expectedRevision: enqueued.production.revision, state: enqueued.production.state, actionId, logicalStepId, previousOperationIds: operationIds };
+ let steering: readonly string[] = [];
+ let readmitted = false;
  const authorizeUnderLease = async (): Promise<void> => authorizeLease(resolved, ctx);
  try {
   let priced = first.priced;
   for (let attempt = 1; ; attempt += 1) {
-   const run = await runAttempt(resolved, ctx, priced);
+   let run = await runAttempt(resolved, ctx, priced);
+   if (run.kind === "held" && run.reason === "catalog_changed" && input.ceilingMicros !== undefined && !readmitted) {
+    readmitted = true;
+    const refreshed = await prepareFrame(resolved, input, frame.target0);
+    if (refreshed.kind === "held") run = refreshed;
+    else {
+     frame = refreshed.frame;
+     ctx = { ...ctx, frame };
+     const next = await priceAttempt(resolved, frame, steering, authorizeUnderLease);
+     if (next.status === "held") run = { kind: "held", reason: next.reason, detail: next.detail };
+     else {
+      const remaining = await studioReadmissionRemaining(db, address, actionId, { ceilingMicros: input.ceilingMicros, operationIds });
+      if (next.priced.quote.maximumMicros > remaining) {
+       await finishAction(resolved, ctx, "succeeded", asJson({ outcome: "held", reason: "spend_refused", operationIds }));
+       if (operationIds.length === 0) return { kind: "over_quote", maximumMicros: next.priced.quote.maximumMicros };
+       return { kind: "proposal", proposal: unsupportedProposal(identityOf(ctx, priced), "the retry would exceed the quoted maximum"), operationIds: [...operationIds] };
+      }
+      priced = next.priced;
+      run = await runAttempt(resolved, ctx, priced);
+     }
+    }
+   }
    if (run.kind === "held") {
     let detail = run.detail;
     if (run.reason === "catalog_changed" && operationIds.length > 0) {
@@ -808,10 +880,15 @@ async function interpretChange(resolved: Resolved, input: InterpretInput): Promi
     await finishAction(resolved, ctx, "succeeded", asJson({ outcome: "unsupported", operationIds }));
     return { kind: "proposal", proposal: unsupportedProposal(identityOf(ctx, priced), detail), operationIds: [...operationIds] };
    }
-   const next = await priceAttempt(resolved, frame, [steeringOf(run.answer.detail)], authorizeUnderLease);
+   steering = [steeringOf(run.answer.detail)];
+   const next = await priceAttempt(resolved, frame, steering, authorizeUnderLease);
    if (next.status === "held") {
     await finishAction(resolved, ctx, "succeeded", asJson({ outcome: "unsupported", operationIds }));
     return { kind: "proposal", proposal: unsupportedProposal(identityOf(ctx, priced), `the retry was held: ${next.reason}`), operationIds: [...operationIds] };
+   }
+   if (input.ceilingMicros !== undefined && next.priced.quote.maximumMicros > await studioReadmissionRemaining(db, address, actionId, { ceilingMicros: input.ceilingMicros, operationIds })) {
+    await finishAction(resolved, ctx, "succeeded", asJson({ outcome: "unsupported", operationIds }));
+    return { kind: "proposal", proposal: unsupportedProposal(identityOf(ctx, priced), "the retry would exceed the quoted maximum"), operationIds: [...operationIds] };
    }
    priced = next.priced;
   }

@@ -172,7 +172,7 @@ describe("greenlight prepare (L55)", () => {
   expect(version.subject).toEqual({ kind: "production" });
   expect(version.version).toBe(prepared.version);
   expect(version.viewingDigests).toEqual([prepared.viewDigest]);
-  expect(version.workingDocumentsShown).toEqual([]);
+  expect(version.workingDocumentsShown).toEqual([{ artifactId: "script", revision: 1, digest: studioDigest(STUDIO_STARTER.documents.find((document) => document.artifactId === "script")!.content) }]);
   expect(version.eligibleReviewersByRole).toEqual({ owner: [OWNER] });
   const read = await readStudioGreenlightView(db, ADDRESS, release);
   if (!read.ok) throw new Error("the view is not ready");
@@ -210,7 +210,7 @@ describe("greenlight prepare (L55)", () => {
   const db = await started();
   await seedBothGates(db);
   const before = await fullSnapshot(db);
-  await expect(prepare(db, STRANGER)).rejects.toMatchObject({ code: "not_eligible" });
+  await expect(prepare(db, STRANGER)).rejects.toMatchObject({ code: "not_found" });
   expect(await fullSnapshot(db)).toBe(before);
  });
 

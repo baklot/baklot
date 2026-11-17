@@ -69,7 +69,7 @@ export interface StudioReadmissionBound {
 
 /** Reads every prior liability using the same accounting amounts as the budgets. */
 export async function studioReadmissionRemaining(reader: Pick<StateTransaction, "get">, address: StudioAddress, actionId: string, bound: StudioReadmissionBound): Promise<number> {
- if (!Number.isSafeInteger(bound.ceilingMicros) || bound.ceilingMicros <= 0 || new Set(bound.operationIds).size !== bound.operationIds.length) throw new StateConflict("invalid request ceiling");
+ if (!Number.isSafeInteger(bound.ceilingMicros) || bound.ceilingMicros < 0 || new Set(bound.operationIds).size !== bound.operationIds.length) throw new StateConflict("invalid request ceiling");
  let spent = 0;
  for (const id of bound.operationIds) {
   const operation = await reader.get<ProviderOperation>(hostedOperationPath(address.accountId, id));

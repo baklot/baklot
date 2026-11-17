@@ -1,5 +1,7 @@
-import type { StudioBlock } from "../api.ts";
+import { uploadStudioRecording, type StudioBlock } from "../api.ts";
 import { h } from "../dom.ts";
+import { recordingRefusal } from "../refusals.ts";
+import { linkedLine } from "./head.ts";
 
 /** One row of a record: what it is on the left, the fact on the right (the mock's `.rule`). */
 export function ruleRow(label: string, value: Node | string): HTMLElement {
@@ -41,7 +43,7 @@ export function genericBlock(block: StudioBlock): HTMLElement | null {
     case "rows":
       return h("div", { class: "rules" }, block.rows.map(([label, value]) => ruleRow(label, value)));
     case "read":
-      return h("p", { class: "read" }, block.text);
+      return h("p", { class: "read" }, linkedLine(block.text, block.links ?? []));
     case "heading":
       return h("h3", { class: "made-heading" }, block.text);
     case "list":
@@ -50,6 +52,36 @@ export function genericBlock(block: StudioBlock): HTMLElement | null {
       return h("blockquote", { class: "read read-lg made-quote" }, block.text);
     case "points":
       return h("ol", { class: "read-points" }, block.items.map(([lead, text]) => h("li", null, h("p", null, h("strong", null, lead)), text === "" ? null : h("p", { class: "read" }, text))));
+    case "uploads":
+      return h("div", { class: "rules" }, block.items.map((item) => {
+        const status = h("p", { class: "read", role: "status" }, item.line);
+        if (item.action === null) return ruleRow(item.label, status);
+        const input = h("input", { type: "file", accept: item.accept.join(","), hidden: true });
+        const button = h("button", { type: "button" }, item.action === "add" ? "Add the file" : "Replace the file");
+        button.addEventListener("click", () => input.click());
+        input.addEventListener("change", () => {
+          const file = input.files?.[0];
+          if (file === undefined) return;
+          void (async () => {
+            button.disabled = true;
+            status.textContent = "Sending the file.";
+            try {
+              const bytes = await file.arrayBuffer();
+              const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+              const hex = Array.from(hash, (byte) => byte.toString(16).padStart(2, "0")).join("");
+              const record = await uploadStudioRecording(`${item.path}${hex}`, bytes, file.type);
+              if (typeof record.revision !== "number") throw new Error("invalid revision");
+              status.textContent = `Added as version ${record.revision}.`;
+            } catch (error) {
+              status.textContent = recordingRefusal(error);
+            } finally {
+              button.disabled = false;
+              input.value = "";
+            }
+          })();
+        });
+        return ruleRow(item.label, h("div", null, status, button, input));
+      }));
     case "table":
       return h(
         "div",
@@ -61,6 +93,10 @@ export function genericBlock(block: StudioBlock): HTMLElement | null {
           h("tbody", null, block.rows.map((row) => h("tr", null, row.map((cell, index) => h("td", { "data-label": block.head[index] ?? "" }, cell))))),
         ),
       );
+    case "sketch":
+      return h("figure", { class: "viewer" },
+        h("img", { src: block.media.url, alt: block.caption, "data-anchor-artifact": block.media.artifactId, "data-anchor-revision": block.media.revision, "data-anchor-digest": block.media.digest }),
+        h("figcaption", { class: "viewer-caption" }, block.caption));
     case "mark":
       // The mark on its own ground in the grading surround, as a still is, its caption beneath. With no picture yet, the
       // caption alone: no empty frame.

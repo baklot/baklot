@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "id": "package",
+  "evidence": { "selectors": [] },
+  "label": "Handoff",
+  "craft": "Also called the turnover",
+  "purpose": "Everything an editor or a distributor needs, in open formats: the timeline, the media and the notes.",
+  "question": "Is the handoff complete?",
+  "accept": "Accept",
+  "inputs": ["cut-review", "qc"],
+  "kind": "gate",
+  "decision": null,
+  "artifacts": { "patterns": ["master/*", "delivery-manifest"], "primary": "delivery-manifest" },
+  "maker": { "kind": "tool", "tool": "master" },
+  "readers": [],
+  "change": null,
+  "flow": { "waitsForLock": true, "gate": null, "gateTarget": null, "runningLine": null },
+  "empty": { "tools": null, "agents": null },
+  "detailsNote": null
+}

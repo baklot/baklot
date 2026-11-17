@@ -3,12 +3,16 @@ import { createConnection } from "node:net";
 import type { StageNote } from "../../../packages/core/src/studio/stage-note.ts";
 import { productionBudgetPath } from "../../../packages/pipeline/src/hosted/budget-state.ts";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
-import { studioReviewChallengePath, studioReviewDecisionPath } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
+import type { Json } from "../../../packages/pipeline/src/hosted/production-state.ts";
+import { studioPolicyPath, studioReviewChallengePath, studioReviewDecisionPath } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { openStudioIntentReview } from "../../../packages/pipeline/src/hosted/studio/controller.ts";
+import { readStudioPolicy } from "../../../packages/pipeline/src/hosted/studio/production.ts";
 import { STUDIO_GATE_RELEASE } from "../../../packages/pipeline/src/hosted/studio/release-data.ts";
+import { STUDIO_STAGE_NOTE_HEAD_FORMAT } from "../../../packages/pipeline/src/hosted/studio/kind.ts";
 import { readStudioReviewChallenge, readStudioReviewVersion, type StudioReviewChallengeRecord } from "../../../packages/pipeline/src/hosted/studio/review.ts";
-import { studioStageNotePath } from "../../../packages/pipeline/src/hosted/studio/stage-calls.ts";
+import { readStageNotesHead, studioStageNotePath, studioStageNotesHeadPath, StudioStageCallRefused } from "../../../packages/pipeline/src/hosted/studio/stage-calls.ts";
 import type { StudioHomeView, StudioProductionFrameView, StudioStageView } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
+import { STUDIO_STAGE_MODULES } from "../../../packages/pipeline/src/hosted/studio/stages/index.ts";
 import type { StudioLocalStack } from "../server/local-stack.ts";
 import { JSON_BODY_LIMIT } from "../server/http.ts";
 import { storedText } from "./browser-acts.ts";
@@ -181,7 +185,7 @@ describe("studio stage routes", () => {
     expect((await stageOf(stack, session, productionId, "brief")).notes).toEqual([]);
   });
 
-  test("new note anchor shapes are refused without writing until media validation exists", async () => {
+  test("anchors not shown on a stage are refused without writing", async () => {
     const { db, stack, session, productionId } = await world("stage-routes-new-anchors");
     const view = await stageOf(stack, session, productionId, "brief");
     const before = storedText(db);
@@ -204,37 +208,39 @@ describe("studio stage routes", () => {
 
   test("ordinary calls and notes enforce their binding, note requirement, withdrawal and waiting state", async () => {
     const { stack, session, productionId } = await world("stage-routes-notes");
-    const base = stagePath(productionId, "brief");
-    const first = await stageOf(stack, session, productionId, "brief");
+    const base = stagePath(productionId, "pages");
+    const first = await stageOf(stack, session, productionId, "pages");
     refused(await send(stack, "POST", `${base}/calls`, { ...session, json: { viewDigest: first.viewDigest, call: "send_back" } }), 400, "note_required");
     refused(await send(stack, "POST", `${base}/notes`, { ...session, json: { viewDigest: STALE_VIEW_DIGEST, body: "Change the scope." } }), 409, "view_changed");
     for (const body of ["", "x".repeat(2001), 4]) {
       refused(await send(stack, "POST", `${base}/notes`, { ...session, json: { viewDigest: first.viewDigest, body } }), 400, "invalid_body");
     }
     refused(await send(stack, "POST", `${base}/notes`, { ...session, json: { viewDigest: first.viewDigest, body: "Change the scope.", anchor: { kind: "time", ms: -1 } } }), 400, "invalid_body");
+    refused(await send(stack, "POST", `${base}/notes`, { ...session, json: { viewDigest: first.viewDigest, body: "Change the scope.", anchor: { kind: "time", ms: 1000 } } }), 400, "invalid_body");
     refused(await send(stack, "POST", `${base}/notes`, { ...session, json: { viewDigest: first.viewDigest, body: "x".repeat(JSON_BODY_LIMIT) } }), 413, "payload_too_large");
-    const pinned = await send(stack, "POST", `${base}/notes`, { ...session, json: { viewDigest: first.viewDigest, body: "Change the scope.", anchor: { kind: "time", ms: 1000 }, tz: "America/Denver" } });
+    const anchor = { kind: "line", artifactId: "script", revision: 1, path: "/lines/0/text", range: { from: 0, to: 6 } };
+    const pinned = await send(stack, "POST", `${base}/notes`, { ...session, json: { viewDigest: first.viewDigest, body: "Change the scope.", anchor, tz: "America/Denver" } });
     expect(pinned.status).toBe(200);
     const noteId = textOf(pinned, "noteId");
     refused(await send(stack, "POST", `${base}/calls`, { ...session, json: { viewDigest: first.viewDigest, call: "accept" } }), 409, "view_changed");
-    const withNote = await stageOf(stack, session, productionId, "brief");
-    expect(withNote.notes).toMatchObject([{ id: noteId, body: "Change the scope.", state: "open", anchor: { kind: "time", ms: 1000 } }]);
+    const withNote = await stageOf(stack, session, productionId, "pages");
+    expect(withNote.notes).toMatchObject([{ id: noteId, body: "Change the scope.", state: "open", anchor }]);
     expect(withNote.call).toMatchObject({ kind: "decide", accept: { enabled: false, why: "Each open note needs an answer, or withdraw it, before you accept." } });
     refused(await send(stack, "POST", `${base}/calls`, { ...session, json: { viewDigest: withNote.viewDigest, call: "accept", tz: "UTC" } }), 409, "notes_open");
     refused(await send(stack, "POST", `${base}/notes/note_missing/withdraw`, { ...session, json: {} }), 404, "not_found");
     const withdrawal = await send(stack, "POST", `${base}/notes/${noteId}/withdraw`, { ...session, json: {} });
     expect(jsonOf(withdrawal)).toEqual({ noteId });
     refused(await send(stack, "POST", `${base}/notes/${noteId}/withdraw`, { ...session, json: {} }), 409, "not_open");
-    const fresh = await stageOf(stack, session, productionId, "brief");
+    const fresh = await stageOf(stack, session, productionId, "pages");
     const accepted = await send(stack, "POST", `${base}/calls`, { ...session, json: { viewDigest: fresh.viewDigest, call: "accept", tz: "not valid" } });
     expect(accepted.status).toBe(200);
     expect(textOf(accepted, "callId")).toMatch(/^call_/);
-    const after = await stageOf(stack, session, productionId, "brief");
+    const after = await stageOf(stack, session, productionId, "pages");
     expect(after.call).toMatchObject({ kind: "made", outcome: "accepted", by: "you", passkey: false });
     expect(after.notes).toMatchObject([{ id: noteId, state: "withdrawn" }]);
     refused(await send(stack, "POST", `${base}/calls`, { ...session, json: { viewDigest: after.viewDigest, call: "accept" } }), 409, "not_waiting");
     refused(await send(stack, "POST", `${base}/notes`, { ...session, json: { viewDigest: after.viewDigest, body: "Another." } }), 409, "not_waiting");
-    expect((await stageOf(stack, session, productionId, "brief", "bad zone")).status.line).toBe(after.status.line);
+    expect((await stageOf(stack, session, productionId, "pages", "bad zone")).status.line).toBe(after.status.line);
   });
 
   test("send back records its note, and a different note author cannot withdraw it", async () => {
@@ -257,6 +263,61 @@ describe("studio stage routes", () => {
     const after = await stageOf(stack, session, productionId, "brief");
     expect(after.call).toMatchObject({ kind: "made", outcome: "sent_back" });
     expect(after.notes).toMatchObject([{ id: noteId, state: "sent" }]);
+  });
+
+  test("choose is refused like an unknown call without writing, including for a person who cannot decide", async () => {
+    const { db, stack, session, productionId } = await world("stage-routes-choose");
+    await assessPlan(stack, session, productionId);
+    const other = await signIn(stack, OTHER_LISTED);
+    const base = stagePath(productionId, "storyboard");
+    const view = await greenlightOf(stack, session, productionId);
+    const before = storedText(db);
+    const unknown = await send(stack, "POST", `${base}/calls/prepare`, { ...session, json: { viewDigest: view.viewDigest, call: "unknown" } });
+    refused(unknown, 400, "invalid_body");
+    for (const body of [
+      { viewDigest: view.viewDigest, call: "choose" },
+      { viewDigest: view.viewDigest, call: "choose", choice: "still_frame" },
+      { viewDigest: view.viewDigest, call: "accept", choice: "still_frame" },
+      { viewDigest: view.viewDigest, call: "send_back", choice: null },
+    ]) {
+      const reply = await send(stack, "POST", `${base}/calls/prepare`, { ...session, json: body });
+      expect(reply.status).toBe(unknown.status);
+      expect(jsonOf(reply)).toEqual(jsonOf(unknown));
+    }
+    refused(await send(stack, "POST", `${base}/calls`, { ...session, json: { viewDigest: view.viewDigest, call: "choose", choice: "still_frame" } }), 400, "invalid_body");
+    refused(await send(stack, "POST", `${base}/calls/prepare`, { ...other, json: { viewDigest: view.viewDigest, call: "choose", choice: "still_frame" } }), 404, "not_found");
+    expect(storedText(db)).toBe(before);
+
+    const address = { accountId: session.accountId, productionId };
+    const policy = await readStudioPolicy(db, address);
+    const revoked = {
+      ...policy, memberships: policy.memberships.map((membership) =>
+        membership.role === "owner" ? { ...membership, revokedAt: new Date().toISOString() } : membership)
+    };
+    await db.transaction(async (tx) => { tx.set(studioPolicyPath(session.accountId, productionId, policy.version), revoked as unknown as Json); });
+    const revokedView = await greenlightOf(stack, session, productionId);
+    const afterRevocation = storedText(db);
+    refused(await prepareWith(stack, session, productionId, revokedView.viewDigest), 403, "not_eligible");
+    refused(await send(stack, "POST", `${base}/calls/prepare`, { ...session, json: { viewDigest: revokedView.viewDigest, call: "choose", choice: "still_frame" } }), 400, "invalid_body");
+    expect(storedText(db)).toBe(afterRevocation);
+  });
+
+  test("choice handler refusals use their 409 codes without exposing engine details", async () => {
+    const { db, stack, session, productionId } = await world("stage-routes-choice-refusals");
+    await assessPlan(stack, session, productionId);
+    const view = await greenlightOf(stack, session, productionId);
+    const handler = STUDIO_STAGE_MODULES.storyboard.decision!;
+    const prepare = spyOn(handler, "prepare");
+    const before = storedText(db);
+    try {
+      for (const code of ["choice_unavailable", "model_not_eligible"] as const) {
+        prepare.mockImplementation(async () => { throw new StudioStageCallRefused(code, "private engine detail"); });
+        refused(await prepareWith(stack, session, productionId, view.viewDigest), 409, code);
+        expect(storedText(db)).toBe(before);
+      }
+    } finally {
+      prepare.mockRestore();
+    }
   });
 
   test("decision stages require a passkey and repeat the open-notes check at record", async () => {
@@ -302,9 +363,22 @@ describe("studio stage routes", () => {
     const auth = await enrollPasskey(stack, session);
     await assessPlan(stack, session, productionId);
     const base = stagePath(productionId, "storyboard");
-    for (const body of ["First change.", "Second change."]) {
+    const address = { accountId: session.accountId, productionId };
+    for (const [index, body] of ["First change.", "Second change."].entries()) {
+      const id = `note_legacy_board_${index}`;
       const view = await greenlightOf(stack, session, productionId);
-      expect((await send(stack, "POST", `${base}/notes`, { ...session, json: { viewDigest: view.viewDigest, body } })).status).toBe(200);
+      const head = await readStageNotesHead(db, address, "storyboard");
+      await db.transaction(async (tx) => {
+        tx.create(studioStageNotePath(address, "storyboard", id), {
+          schemaVersion: 1, id, productionId, stageId: "storyboard",
+          madeOn: { version: view.version, bindingDigest: `sha256:${"a".repeat(64)}` }, anchor: { kind: "frame", frame: 0 },
+          author: { kind: "person", accountId: session.accountId }, body, createdAt: new Date(Date.now() - 1000).toISOString()
+        });
+        tx.set(studioStageNotesHeadPath(address, "storyboard"), {
+          format: STUDIO_STAGE_NOTE_HEAD_FORMAT, productionId,
+          stageId: "storyboard", notes: [...(head?.notes ?? []), { id, answer: false, withdrawal: false }]
+        });
+      });
     }
     const shown = await greenlightOf(stack, session, productionId);
     const prepared = preparedOf(await prepareWith(stack, session, productionId, shown.viewDigest, "send_back"));

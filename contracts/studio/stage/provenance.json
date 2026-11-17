@@ -1,6 +1,19 @@
 {
   "schemaVersion": 1,
   "fixtures": {
+    "valid-master-tool.json": {
+      "class": "upgraded",
+      "sources": ["contracts/studio/stages/package.json"],
+      "assumptions": ["The package maker is the registered master tool."],
+      "dropped": []
+    },
+    "invalid-unknown-tool.json": {
+      "class": "upgraded",
+      "sources": ["contracts/studio/stage/valid-master-tool.json"],
+      "assumptions": ["The tool name is not registered."],
+      "dropped": [],
+      "rejects": { "layer": "schema", "instancePath": "/maker/tool", "keyword": "enum" }
+    },
     "valid-pages.json": {
       "class": "authored-from-facts",
       "sources": [

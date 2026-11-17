@@ -1996,6 +1996,16 @@
       "rule": "copy"
     },
     {
+      "plan": "/transitions/*/audioOverlapFrames",
+      "from": [
+        {
+          "document": "transition",
+          "path": "/audioOverlapFrames"
+        }
+      ],
+      "rule": "copy"
+    },
+    {
       "plan": "/transitions/*/correspondence",
       "from": [
         {

@@ -9,7 +9,7 @@
  * `{unavailable}`, and an unavailable input makes every binding and input digest that reads it unavailable.
  */
 
-import type { ControlMedium, EngineGate, UnitKind } from "../../../../core/src/studio/common.ts";
+import type { ControlMedium, EngineGate, StudioMedium, UnitKind } from "../../../../core/src/studio/common.ts";
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
 import type { Json } from "../production-state.ts";
 import {
@@ -38,6 +38,16 @@ import {
 import type { WorkflowBinding } from "../workflow-graph.ts";
 
 const GRAPH: StudioDependencyGraph = STUDIO_DEPENDENCY_GRAPH;
+
+/** Productions without the audio factory use picture. E1c supplies the commission's medium here. */
+function studioProductionMedium(_state: StudioBindingState): StudioMedium {
+ return "picture";
+}
+
+/** Evidence applicable to the production's medium; an absent restriction applies to both. */
+export function studioEvidenceNodes(state: StudioBindingState, medium: StudioMedium = studioProductionMedium(state)): readonly StudioEvidenceNode[] {
+ return GRAPH.evidence.filter((node) => node.requiredForMedium === undefined || node.requiredForMedium.includes(medium));
+}
 
 type Params = Readonly<Record<string, string>>;
 type Unavailable = { unavailable: string };
@@ -273,8 +283,47 @@ function documentField(state: StudioBindingState, document: string, key: string,
  return { selector: text, entries: [{ id: document, digest: value === undefined ? null : studioDigest(value) }] };
 }
 
+function acceptedTake(state: StudioBindingState, shotId: string): { id: string; digest: string } | Unavailable {
+ const entry = state.qualified?.get("accepted")?.get(`shot/${shotId}`);
+ if (entry === undefined) return unavailable(`@accepted for shot/${shotId}: no entry`);
+ if ("unavailable" in entry) return unavailable(`@accepted for shot/${shotId}: ${entry.unavailable}`);
+ return { id: entry.artifactId, digest: entry.digest };
+}
+
+function passageTakes(state: StudioBindingState, parsed: StudioSelector, params: Params, text: string): Outcome {
+ const argument = projectionArgument(parsed, params);
+ if ("unavailable" in argument) return argument;
+ if (matchStudioArtifactId("passage", argument.artifactId) === null) return unavailable(`${parsed.projectionKey} needs a passage id`);
+ const passage = state.artifacts.get(argument.artifactId);
+ if (passage === undefined) return { selector: text, entries: [] };
+ const entries: { id: string; digest: string }[] = [];
+ for (const shotId of strings(field(passage.content, "segments"))) {
+  const take = acceptedTake(state, shotId);
+  if ("unavailable" in take) return take;
+  entries.push(take);
+ }
+ return { selector: text, entries: sortEntries(entries) };
+}
+
+function passagePrevious(state: StudioBindingState, parsed: StudioSelector, params: Params, text: string): Outcome {
+ const argument = projectionArgument(parsed, params);
+ if ("unavailable" in argument) return argument;
+ const shotId = matchStudioArtifactId("shot-contract", argument.artifactId)?.shotId;
+ if (shotId === undefined) return unavailable(`${parsed.projectionKey} needs a shot contract`);
+ const passages = [...state.artifacts.values()].filter((item) => item.type === "passage"
+  && field(item.content, "construction") === "stitched" && strings(field(item.content, "segments")).includes(shotId));
+ if (passages.length > 1) return unavailable(`shot ${shotId} belongs to more than one stitched passage`);
+ const segments = strings(field(passages[0]?.content, "segments"));
+ const position = segments.indexOf(shotId);
+ if (position < 1) return { selector: text, entries: [] };
+ const take = acceptedTake(state, segments[position - 1]!);
+ return "unavailable" in take ? take : { selector: text, entries: [take] };
+}
+
 const PROJECTION_HANDLERS: Readonly<Record<string, (state: StudioBindingState, parsed: StudioSelector, params: Params, text: string) => Outcome>> = {
  "cast#present": castPresent,
+ "passage#takes": passageTakes,
+ "passage#previous": passagePrevious,
  "canon#refs": canonRefs,
  "voice-direction#cues": narrationCues,
  "script#line": (state, parsed, params, text) => documentLine(state, parsed, params, text, "id"),
@@ -486,7 +535,7 @@ function releaseSlots(release: StudioGateRelease, nodes: readonly StudioEvidence
  * moves no binding, and a release moves only the slots it names.
  */
 export function studioGateBinding(state: StudioBindingState, unit: StudioUnitRef, gate: EngineGate): StudioGateBindingResult {
- const nodes = GRAPH.evidence.filter((node) => node.unitKind === unit.kind && node.gate === gate);
+ const nodes = studioEvidenceNodes(state).filter((node) => node.unitKind === unit.kind && node.gate === gate);
  if (nodes.length === 0) return { ok: false, reasons: [`no evidence node for ${unit.kind} gate ${gate}`] };
  const station = UNIT_KIND_STATION[unit.kind];
  const record = state.policy.gates.find((item) => item.station === station && item.unitKind === unit.kind && item.gate === gate);
@@ -538,7 +587,7 @@ export function studioDecisionBinding(state: StudioBindingState, stage: string, 
  const node = GRAPH.decisions.find((item) => item.stage === stage && item.subject === subject.kind);
  if (node === undefined) return { ok: false, reasons: [`no decision node for stage ${stage} on ${subject.kind}`] };
  const params: Params = subject.kind === "shot" ? { shotId: subject.shotId } : {};
- const kind = subject.kind === "shot" ? "shot" : GRAPH.evidence.find((item) => item.gate === node.gate)?.unitKind;
+ const kind = subject.kind === "shot" ? "shot" : studioEvidenceNodes(state).find((item) => item.gate === node.gate)?.unitKind;
  if (kind === undefined) return { ok: false, reasons: [`no unit kind for decision gate ${node.gate}`] };
  const unitKind = kind as UnitKind;
  const station = UNIT_KIND_STATION[unitKind];

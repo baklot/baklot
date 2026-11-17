@@ -1,5 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { PARENT_ROOT_MARKER, type SandboxLaunch, type SandboxSession } from "./sandbox-launch.ts";
+import { PARENT_ROOT_MARKER, requireSandboxDeleted, type SandboxLaunch, type SandboxSession } from "./sandbox-launch.ts";
 
 export const SANDBOX_CONTROL_TIMEOUT_MS = 30_000;
 export const SANDBOX_READY_DEADLINE_MS = 5_000;
@@ -91,7 +91,7 @@ export class SandboxRun {
   try { await this.starting; } catch { /* Failed starts may still have created a sandbox. */ }
   if (this.state === "idle") return;
   const removed = await control(this.session.remove, this.spawnChild);
-  if (removed.error || !launcherSucceeded(removed.code, removed.signal)) throw new Error(`Sandbox removal failed: ${removed.error?.message ?? removed.stderr.toString().slice(-1024)}`);
+  requireSandboxDeleted(this.name, removed);
  }
 }
 

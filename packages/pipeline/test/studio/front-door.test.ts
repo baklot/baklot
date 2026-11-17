@@ -74,9 +74,19 @@ function recording(db: StateDatabase, counter: Counter): StateDatabase {
   };
 }
 
-/** The static import specifiers of a source file, relative ones resolved to absolute paths. Type imports count too. */
+const OTIO_CONTRACT_FILES = new Set([
+  resolve(dirname(FRONT_DOOR), "../../../../assembly/src/otio/schema.ts"),
+  resolve(dirname(FRONT_DOOR), "../../../../assembly/src/otio/convert.ts"),
+]);
+
+function withoutTypeImports(source: string): string {
+  return source.replace(/(?:import|export)\s+type\s+[\s\S]*?\s+from\s+["'][^"']+["']\s*;?/g, "");
+}
+
+/** Type imports count except in the two OTIO contracts, whose runtime boundary is checked separately. */
 function relativeImportsOf(file: string): string[] {
-  const source = readFileSync(file, "utf8");
+  const raw = readFileSync(file, "utf8");
+  const source = OTIO_CONTRACT_FILES.has(file) ? withoutTypeImports(raw) : raw;
   const specifiers = [...source.matchAll(/(?:import|export)\s[\s\S]*?from\s+["']([^"']+)["']/g)].map((match) => match[1]!);
   return specifiers.filter((specifier) => specifier.startsWith(".")).map((specifier) => resolve(dirname(file), specifier));
 }
@@ -103,12 +113,27 @@ describe("the facade's export list", () => {
 describe("the facade's import closure", () => {
   const closure = importClosure(FRONT_DOOR);
 
+  test("the timeline contract runtime imports stay in OTIO and core", () => {
+    for (const file of OTIO_CONTRACT_FILES) {
+      expect(closure.has(file)).toBe(true);
+      const source = withoutTypeImports(readFileSync(file, "utf8"));
+      expect(source).not.toMatch(/\b(?:import|require)\s*\(/);
+      const imports = [...source.matchAll(/(?:import|export)\s+(?:[\s\S]*?\s+from\s+)?["']([^"']+)["']/g)].map((match) => match[1]!);
+      for (const specifier of imports) {
+        expect(specifier.startsWith(".")).toBe(true);
+        const name = resolve(dirname(file), specifier).replace(/^.*\/packages\//, "packages/");
+        expect(name).toMatch(/^packages\/(?:assembly\/src\/otio|core)\//);
+      }
+    }
+  });
+
   test("contains none of the excluded files", () => {
-    const names = [...closure].map((file) => file.replace(/^.*\/packages\//, "packages/"));
-    for (const name of names) {
+    for (const file of closure) {
+      const name = file.replace(/^.*\/packages\//, "packages/");
       expect(name).not.toMatch(/\/studio\/generation\.ts$/);
       expect(name).not.toMatch(/transport/i);
-      expect(name).not.toMatch(/^packages\/(cli|providers|gates|assembly)\//);
+      expect(name).not.toMatch(/^packages\/(cli|providers|gates)\//);
+      if (name.startsWith("packages/assembly/")) expect(OTIO_CONTRACT_FILES.has(file)).toBe(true);
     }
   });
 

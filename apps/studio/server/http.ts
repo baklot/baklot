@@ -6,6 +6,9 @@ export const CONTENT_SECURITY_POLICY = "default-src 'self'; frame-ancestors 'non
 /** Revision section 4.3: JSON bodies are capped at 64 KiB; the MCP endpoint at 256 KiB. */
 export const JSON_BODY_LIMIT = 64 * 1024;
 export const MCP_BODY_LIMIT = 256 * 1024;
+/** An early response can discard at most this much additional input and cannot wait indefinitely. */
+const DISCARD_BODY_LIMIT = 2 * 1024 * 1024;
+const DISCARD_BODY_TIMEOUT_MS = 2_000;
 
 export type StudioMethod = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
 
@@ -48,6 +51,8 @@ export interface StudioContext {
   readonly url: URL;
   readonly params: Readonly<Record<string, string>>;
   readonly headers: IncomingHttpHeaders;
+  /** Aborts if the client disconnects before the response finishes. */
+  readonly signal: AbortSignal;
   /** The socket address of the connection, which a client cannot forge. Behind the https origin it is the platform's address. */
   readonly remoteAddress: string | undefined;
   /** The bounded request body. Empty for GET. */
@@ -93,6 +98,44 @@ export function assertHttpOnly(cookies: readonly string[]): void {
   }
 }
 
+/** Keep the response open while an unwanted body is discarded, then close the connection. */
+function discardBodyBeforeEnd(req: IncomingMessage, res: ServerResponse): void {
+  let discarded = 0;
+  let done = false;
+  const timer = setTimeout(finish, DISCARD_BODY_TIMEOUT_MS);
+  timer.unref();
+
+  function cleanup(): boolean {
+    if (done) return false;
+    done = true;
+    clearTimeout(timer);
+    req.off("data", onData);
+    req.off("end", finish);
+    res.off("close", onClose);
+    return true;
+  }
+  function finish(): void {
+    if (!cleanup()) return;
+    req.pause();
+    if (!res.destroyed) {
+      if (!req.complete) res.once("finish", () => req.socket.destroy());
+      res.end();
+    }
+  }
+  function onData(chunk: Buffer): void {
+    discarded += chunk.length;
+    if (discarded > DISCARD_BODY_LIMIT) finish();
+  }
+  function onClose(): void {
+    if (cleanup()) req.pause();
+  }
+  req.on("data", onData);
+  req.once("end", finish);
+  req.once("error", finish);
+  res.once("close", onClose);
+  req.resume();
+}
+
 /** Writes one response. The only place a status, headers and body reach the socket. */
 export function writeResponse(
   res: ServerResponse,
@@ -108,8 +151,21 @@ export function writeResponse(
   assertHttpOnly(setCookies);
   const merged: Record<string, string | string[]> = { ...headers };
   if (setCookies.length > 0) merged["set-cookie"] = setCookies;
-  res.writeHead(status, merged);
-  res.end(payload);
+  const req = res.req;
+  const hasBody = Number(req.headers["content-length"] ?? 0) > 0 || req.headers["transfer-encoding"] !== undefined;
+  if (hasBody && !req.readableEnded && !req.destroyed) {
+    for (const key of Object.keys(merged)) {
+      if (key.toLowerCase() === "connection") delete merged[key];
+    }
+    merged["connection"] = "close";
+    res.shouldKeepAlive = false;
+    res.writeHead(status, merged);
+    res.write(payload);
+    discardBodyBeforeEnd(req, res);
+  } else {
+    res.writeHead(status, merged);
+    res.end(payload);
+  }
 }
 
 export function sendJson(res: ServerResponse, status: number, value: unknown, headers: Readonly<Record<string, string>> = {}): void {
@@ -144,7 +200,7 @@ export function logRequestFailure(method: string, route: string, error: unknown)
   );
 }
 
-/** Reads at most `limit` bytes. Resolves null when the body is larger; the rest is drained so the client gets its answer. */
+/** Reads at most `limit` bytes. Resolves null when the body is larger; the response path bounds the discard. */
 export function readBounded(req: IncomingMessage, limit: number): Promise<Buffer | null> {
   const { promise, resolve, reject } = Promise.withResolvers<Buffer | null>();
   const chunks: Buffer[] = [];
@@ -155,6 +211,7 @@ export function readBounded(req: IncomingMessage, limit: number): Promise<Buffer
     size += chunk.length;
     if (size > limit) {
       settled = true;
+      chunks.length = 0;
       resolve(null);
       return;
     }
@@ -184,11 +241,28 @@ export interface ContextInput {
 
 export function createContext(input: ContextInput): StudioContext {
   const cookies: string[] = [];
+  const controller = new AbortController();
+  const cleanup = () => {
+    input.req.removeListener("aborted", disconnected);
+    input.req.socket.removeListener("close", disconnected);
+    input.res.removeListener("close", disconnected);
+    input.res.removeListener("finish", cleanup);
+  };
+  const disconnected = () => {
+    if (!input.res.writableFinished) controller.abort();
+    cleanup();
+  };
+  input.req.once("aborted", disconnected);
+  input.req.socket.once("close", disconnected);
+  input.res.once("close", disconnected);
+  input.res.once("finish", cleanup);
+  if (input.req.aborted || input.req.socket.destroyed || input.res.destroyed) disconnected();
   return {
     method: input.req.method ?? "GET",
     url: input.url,
     params: input.params,
     headers: input.req.headers,
+    signal: controller.signal,
     remoteAddress: input.req.socket.remoteAddress,
     body: input.body,
     deps: input.deps,
@@ -329,6 +403,7 @@ export async function dispatchRequest(req: IncomingMessage, res: ServerResponse,
   try {
     await match.route.handle(ctx);
   } catch (error) {
+    if (ctx.signal.aborted) return;
     if (!(error instanceof HttpError)) logRequestFailure(method, match.route.path, error);
     if (!res.headersSent) {
       if (error instanceof HttpError) sendJson(res, error.status, { error: error.code });
@@ -336,7 +411,7 @@ export async function dispatchRequest(req: IncomingMessage, res: ServerResponse,
     }
     return;
   }
-  if (!res.headersSent) {
+  if (!ctx.signal.aborted && !res.headersSent) {
     logRequestFailure(method, match.route.path, new Error("the route returned without a response"));
     sendJson(res, 500, { error: "no_response" });
   }

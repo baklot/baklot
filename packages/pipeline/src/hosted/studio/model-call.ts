@@ -13,6 +13,7 @@ import { currentHostedOperationId, hostedOperationPath, operationInputDigest, op
 import { prepareOperationIndexTransition, verifyPreparedActionOperationMembershipInTransaction, type PreparedActionOperationMembership } from "../operation-index.ts";
 import type { OperationLedgerLayer } from "../operation-ledger.ts";
 import { loadProviderCatalog, type ProviderCatalog } from "../provider-catalog.ts";
+import { canonicalStateJson } from "../state-values.ts";
 import { admitStudioRequest, capIn, loadStudioAdmissionFacts, selectionDraftOver, storedRoutingOf, studioReadmissionRemaining, StudioAdmissionHeld, StudioCatalogChanged, type StudioReadmissionBound, type StudioSelectionPlan, type StudioStateFence } from "./admission.ts";
 import { studioArtifactFence } from "./artifact-store.ts";
 import { assertStudioLease, type StudioAddress } from "./controller-core.ts";
@@ -21,11 +22,30 @@ import type { StudioGenerationClaim } from "./generation.ts";
 import { interpretationQuote, quoteRefusal, rateGeminiInterpretationReceipt, rateOpenAIInterpretationReceipt, type InterpretationFacts, type InterpretationMediaKind, type InterpretationUsageEvidence } from "./interpretation-pricing.ts";
 import { STUDIO_CHECKS_PRODUCTION_ID, STUDIO_LIBRARY_PRODUCTION_ID } from "./library.ts";
 import type { StudioReviewHead } from "./review.ts";
+import { studioReviewMediaFrom, type StudioReviewMediaRead } from "./review-media.ts";
 import { prepareStudioSettlementHold, studioModelUsageEvidencePath, type StudioModelUsageEvidence } from "./settlement.ts";
 
+export type StudioReviewRendition =
+ | { readonly role: "proxy"; readonly key: "DEFAULT_MEDIA" | "AS_CUT" | "GRADED" }
+ | { readonly role: "window"; readonly at: number }
+ | { readonly role: "preview" }
+ | { readonly role: "strip" };
+
+export interface StudioReviewRenditionRef {
+ readonly reviewMediaId: string;
+ readonly stageId: CreativeStation;
+ readonly version: number;
+ readonly rendition: StudioReviewRendition;
+ readonly digest: string;
+ readonly mediaType: string;
+ readonly bytes: number;
+}
+
+export type StudioModelInput = StudioInputRef | StudioReviewRenditionRef;
 export type StudioModelPart =
  | { readonly kind: "text"; readonly text: string }
- | { readonly kind: "image" | "video" | "audio"; readonly input: StudioInputRef };
+ | { readonly kind: "image" | "video" | "audio"; readonly input: StudioInputRef }
+ | { readonly kind: "image" | "video" | "audio"; readonly rendition: StudioReviewRenditionRef };
 
 export interface StudioModelCallRequest {
  readonly operationClass: OperationClass;
@@ -70,8 +90,8 @@ export interface StudioModelCallOptions {
  readonly logicalStepId: string;
  readonly expectedOrdinal?: number;
  readonly keys: (accountId: string, provider: string, credentialRevision: number) => Promise<string | null>;
- /** Resolves only content this address and action may use, including granted shared-library media. */
- readonly readInput: (address: StudioAddress, claim: StudioGenerationClaim, input: StudioInputRef) => Promise<Uint8Array>;
+ /** Reads a current artifact or rendition through this production's granted media store. */
+ readonly readInput: (address: StudioAddress, claim: StudioGenerationClaim, input: StudioModelInput) => Promise<Uint8Array>;
  /** Reads only through tx and throws if the caller's state moved before free work, admission or dispatch. */
  readonly callerGuard?: (tx: StateTransaction) => Promise<void>;
  readonly commercial?: boolean;
@@ -111,7 +131,7 @@ function parseModelReceipt(raw: Uint8Array, usageField: "usage" | "usageMetadata
  const parse = JSON.parse as (text: string, reviver: (this: object, key: string, value: unknown, context?: { readonly source?: string }) => unknown) => unknown;
  let root: unknown;
  try {
-  root = parse(new TextDecoder("utf-8", { fatal: true }).decode(raw), function (key, value, context) {
+  root = parse(new TextDecoder("utf-8", { fatal: true }).decode(raw), function(key, value, context) {
    const numberChanged = typeof value === "number" && (
     !Number.isFinite(value) || (Number.isInteger(value) && !Number.isSafeInteger(value)) || Object.is(value, -0) ||
     context?.source === undefined || decimalValue(context.source) !== decimalValue(JSON.stringify(value))
@@ -147,6 +167,73 @@ async function fenceOf(reader: Pick<StateTransaction, "get">, address: StudioAdd
 function readerDetail(parts: readonly StudioModelPart[]): string {
  const kind = parts.some((part) => part.kind === "video") ? "video" : parts.some((part) => part.kind === "audio") ? "sound" : "pictures";
  return `no model on your keys can read ${kind}`;
+}
+
+type StudioModelMediaPart = Exclude<StudioModelPart, { readonly kind: "text" }>;
+
+function mediaInputOf(part: StudioModelMediaPart): StudioModelInput {
+ if (("input" in part) === ("rendition" in part)) throw new StateConflict("invalid media input");
+ return "input" in part ? part.input : part.rendition;
+}
+
+function validateModelMediaPart(part: StudioModelMediaPart): void {
+ if (part.kind !== "image" && part.kind !== "video" && part.kind !== "audio") throw new StateConflict("invalid media input");
+ const input = mediaInputOf(part);
+ if (!input || typeof input !== "object" || typeof input.digest !== "string" || !/^sha256:[a-f0-9]{64}$/.test(input.digest) ||
+  typeof input.mediaType !== "string" || !input.mediaType.startsWith(`${part.kind}/`)) throw new StateConflict("invalid media input");
+ if ("input" in part) {
+  if (!("revision" in input) || !Number.isSafeInteger(input.revision) || input.revision < 1) throw new StateConflict("invalid media input");
+  return;
+ }
+ if (!("reviewMediaId" in input) || typeof input.reviewMediaId !== "string" || !/^rm_[a-f0-9]{40}$/.test(input.reviewMediaId) ||
+  !creativeStationSchema.safeParse(input.stageId).success || !Number.isSafeInteger(input.version) || input.version < 1 ||
+  !Number.isSafeInteger(input.bytes) || input.bytes < 1 || !input.rendition || typeof input.rendition !== "object") throw new StateConflict("invalid review rendition");
+ const rendition = input.rendition;
+ if (rendition.role === "proxy") {
+  if (!["DEFAULT_MEDIA", "AS_CUT", "GRADED"].includes(rendition.key) ||
+   !((part.kind === "video" && input.mediaType === "video/mp4") || (part.kind === "audio" && input.mediaType === "audio/mp4"))) throw new StateConflict("invalid review rendition");
+ } else if (rendition.role === "window") {
+  if (!Number.isSafeInteger(rendition.at) || rendition.at < 0 || part.kind !== "video" || input.mediaType !== "video/mp4") throw new StateConflict("invalid review rendition");
+ } else if (rendition.role === "preview" || rendition.role === "strip") {
+  if (part.kind !== "image" || input.mediaType !== "image/jpeg") throw new StateConflict("invalid review rendition");
+ } else throw new StateConflict("invalid review rendition");
+}
+
+function validateModelBytes(input: StudioModelInput, value: unknown): asserts value is Uint8Array {
+ if (!(value instanceof Uint8Array) || value.byteLength === 0 ||
+  ("reviewMediaId" in input && value.byteLength !== input.bytes) ||
+  `sha256:${createHash("sha256").update(value).digest("hex")}` !== input.digest) throw new StateConflict("the model input is missing or does not match its digest");
+}
+
+async function assertRenditionsCurrent(reader: Pick<StateTransaction, "get">, address: StudioAddress, inputs: readonly StudioReviewRenditionRef[]): Promise<void> {
+ const records = new Map<string, StudioReviewMediaRead | null>();
+ for (const input of inputs) {
+  const key = `${input.stageId}/${input.version}`;
+  let current = records.get(key);
+  if (current === undefined) {
+   current = await studioReviewMediaFrom(reader, address, input.stageId, input.version);
+   records.set(key, current);
+  }
+  if (!current || current.record.id !== input.reviewMediaId || current.state.state !== "finished" || !current.state.outputs) throw new StateConflict("the review rendition is no longer current");
+  const outputs = current.state.outputs;
+  const selection = input.rendition;
+  let file: { readonly digest: string; readonly bytes: number; readonly mediaType: string } | null = null;
+  if (selection.role === "proxy") {
+   const matches = outputs.proxies.filter((item) => item.key === selection.key);
+   if (matches.length === 1) file = matches[0]!;
+  } else if (selection.role === "window") {
+   const matches = outputs.windows.filter((item) => item.at === selection.at);
+   if (matches.length === 1) file = { ...matches[0]!, mediaType: "video/mp4" };
+  } else file = outputs[selection.role];
+  if (!file || file.digest !== input.digest || file.bytes !== input.bytes || file.mediaType !== input.mediaType) throw new StateConflict("the review rendition is no longer current");
+ }
+}
+
+function requestCarriesCredential(request: StudioModelCallRequest, bytes: Iterable<Uint8Array>, key: string): boolean {
+ if (responseContainsCredential(request.instructions, key) || responseContainsCredential(canonicalStateJson(request.schema), key)) return true;
+ for (const part of request.parts) if (part.kind === "text" && responseContainsCredential(part.text, key)) return true;
+ for (const value of bytes) if (responseContainsCredential(value, key)) return true;
+ return false;
 }
 
 /** One call on the account's key, admitted and settled by the operation repository. */
@@ -195,7 +282,7 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
   const production = await tx.get<Production>(hostedProductionPath(address.accountId, address.productionId));
   if (!production || production.status !== "active" || production.revision !== claim.expectedRevision) throw new StateConflict("production revision or status conflict");
   if (operation.productionId !== address.productionId || operation.parentActionId !== actionId || operation.logicalStepId !== options.logicalStepId ||
-      operation.inputBindingDigest !== operationInputDigest({ provider: operation.provider, model: operation.model, request } as unknown as Json)) {
+   operation.inputBindingDigest !== operationInputDigest({ provider: operation.provider, model: operation.model, request } as unknown as Json)) {
    throw new StateConflict("the model step request changed after its first admission");
   }
  };
@@ -217,7 +304,7 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
  let previous = await db.get<ProviderOperation>(operationPath);
  if (previous !== null) {
   if (previous.productionId !== address.productionId || previous.parentActionId !== actionId || previous.logicalStepId !== options.logicalStepId ||
-      previous.inputBindingDigest !== operationInputDigest({ provider: previous.provider, model: previous.model, request } as unknown as Json)) {
+   previous.inputBindingDigest !== operationInputDigest({ provider: previous.provider, model: previous.model, request } as unknown as Json)) {
    throw new StateConflict("the model step request changed after its first admission");
   }
   if (previous.state === "reserved" || (previous.state === "dispatching" && previous.dispatchConsumed === false)) {
@@ -226,8 +313,8 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
    } catch (error) {
     const current = await db.get<ProviderOperation>(operationPath);
     if (!current || (current.state !== "not_submitted" && current.state !== "unknown" &&
-        !(current.state === "dispatching" && current.dispatchConsumed !== false) &&
-        current.state !== "acknowledged" && current.state !== "result_ready" && current.state !== "settled")) throw error;
+     !(current.state === "dispatching" && current.dispatchConsumed !== false) &&
+     current.state !== "acknowledged" && current.state !== "result_ready" && current.state !== "settled")) throw error;
    }
    previous = await db.get<ProviderOperation>(operationPath);
    if (previous === null) throw new StateConflict("the recovered operation is missing");
@@ -257,10 +344,17 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
   readmissionBound = { ceilingMicros: first.maximumMicros, operationIds: stepOperations.map((operation) => operation.id) };
   expectedOrdinal = (previous.admissionOrdinal ?? 0) + 1;
  }
- const media = request.parts.filter((part): part is Extract<StudioModelPart, { input: StudioInputRef }> => part.kind !== "text");
+ const media: StudioModelMediaPart[] = [];
+ const renditions: StudioReviewRenditionRef[] = [];
  for (const part of request.parts) {
-  if (part.kind === "text" && (typeof part.text !== "string" || part.text.length === 0)) throw new StateConflict("an empty text part is not allowed");
-  if (part.kind !== "text" && (!part.input || !Number.isSafeInteger(part.input.revision) || part.input.revision < 1 || !/^sha256:[a-f0-9]{64}$/.test(part.input.digest) || !part.input.mediaType.startsWith(`${part.kind}/`))) throw new StateConflict("invalid media input");
+  if (part.kind === "text") {
+   if (typeof part.text !== "string" || part.text.length === 0) throw new StateConflict("an empty text part is not allowed");
+   continue;
+  }
+  validateModelMediaPart(part);
+  media.push(part);
+  const input = mediaInputOf(part);
+  if ("rendition" in part && "reviewMediaId" in input) renditions.push(input);
  }
  const modalities: InterpretationMediaKind[] = [...new Set(media.flatMap((part) => part.kind === "video" ? ["video", "image", "audio"] as InterpretationMediaKind[] : [part.kind]))];
  const required = [...new Set(media.map((part) => part.kind === "image" ? "readsImages" as const : part.kind === "video" ? "readsVideo" as const : "readsAudio" as const))];
@@ -299,35 +393,45 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
  const uploaded: { readonly name: string; readonly key: string }[] = [];
  let cleanupOperationId: string | undefined;
  try {
-  const bytes = new Map<StudioInputRef, Uint8Array>();
+  const bytes = new Map<StudioModelInput, Uint8Array>();
+  if (eligible.length > 0 && renditions.length > 0) await db.transaction((tx) => assertRenditionsCurrent(tx, address, renditions));
   if (eligible.length > 0) for (const part of media) {
-   if (bytes.has(part.input)) continue;
-   const value = await options.readInput(address, claim, part.input);
-   if (!(value instanceof Uint8Array) || value.byteLength === 0 || `sha256:${createHash("sha256").update(value).digest("hex")}` !== part.input.digest) throw new StateConflict("the model input is missing or does not match its digest");
-   bytes.set(part.input, value);
+   const input = mediaInputOf(part);
+   if (bytes.has(input)) continue;
+   const value = await options.readInput(address, claim, input);
+   validateModelBytes(input, value);
+   bytes.set(input, value);
   }
+  const assertNoCredential = (key: string): void => {
+   if (requestCarriesCredential(request, bytes.values(), key)) throw new StudioAdmissionHeld("prohibition", "The request contains a saved provider key, so nothing was sent.");
+  };
   const providerParts = new Map<string, readonly StudioModelWirePart[]>();
   for (const provider of [...new Set(eligible.map((item) => item.provider))]) {
    const credential = facts.credentials.get(provider);
    if (!credential) continue;
    const key = await options.keys(address.accountId, provider, credential.revision);
    if (!key) continue;
+   assertNoCredential(key);
    const current = async () => {
     await authorize();
-    if (options.callerGuard) await db.transaction(options.callerGuard);
+    if (options.callerGuard || renditions.length > 0) await db.transaction(async (tx) => {
+     if (options.callerGuard) await options.callerGuard(tx);
+     if (renditions.length > 0) await assertRenditionsCurrent(tx, address, renditions);
+    });
     const record = await db.get<{ schema: number; state: string; revision: number }>(`providerCredentials/${hostedCredentialDocumentId(address.accountId, provider)}`);
     if (!record || record.schema !== 1 || record.state !== "active" || record.revision !== credential.revision) throw new StateConflict("provider credential unavailable or changed");
    };
    const converted: StudioModelWirePart[] = [];
    for (const part of request.parts) {
     if (part.kind === "text") { converted.push(part); continue; }
-    const data = bytes.get(part.input);
+    const input = mediaInputOf(part);
+    const data = bytes.get(input);
     if (!data) throw new StateConflict("the model input is unavailable");
-    if (part.kind === "image") { converted.push({ kind: "image", mediaType: part.input.mediaType, base64: Buffer.from(data).toString("base64") }); continue; }
+    if (part.kind === "image") { converted.push({ kind: "image", mediaType: input.mediaType, base64: Buffer.from(data).toString("base64") }); continue; }
     if (provider !== "gemini") throw new StateConflict("this provider cannot read video or audio");
-    const file = await withHostedExecution(() => port.upload(data, part.input.mediaType, { apiKey: key, authorize: current }));
+    const file = await withHostedExecution(() => port.upload(data, input.mediaType, { apiKey: key, authorize: current }));
     uploaded.push({ name: file.name, key });
-    converted.push({ kind: part.kind, mediaType: part.input.mediaType, fileUri: file.uri });
+    converted.push({ kind: part.kind, mediaType: input.mediaType, fileUri: file.uri });
    }
    providerParts.set(provider, converted);
   }
@@ -351,11 +455,20 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
     if (!modelFacts || !credential) return null;
     const check = async () => {
      await authorize();
-     if (options.callerGuard) await db.transaction(options.callerGuard);
+     if (options.callerGuard || renditions.length > 0) await db.transaction(async (tx) => {
+      if (options.callerGuard) await options.callerGuard(tx);
+      if (renditions.length > 0) await assertRenditionsCurrent(tx, address, renditions);
+     });
      const current = await db.get<{ schema: number; state: string; revision: number }>(`providerCredentials/${hostedCredentialDocumentId(address.accountId, candidate.provider)}`);
      if (!current || current.schema !== 1 || current.state !== "active" || current.revision !== credential.revision) throw new StateConflict("provider credential unavailable or changed");
     };
-    const count = await withHostedExecution(() => port.count(call, { resolveCredential: () => options.keys(address.accountId, candidate.provider, credential.revision), authorize: check }));
+    const count = await withHostedExecution(() => port.count(call, {
+     resolveCredential: async () => {
+      const key = await options.keys(address.accountId, candidate.provider, credential.revision);
+      if (key) assertNoCredential(key);
+      return key;
+     }, authorize: check
+    }));
     if (!count.ok) return null;
     const maximum = interpretationQuote(modelFacts, { countedInput: count.inputTokens, today: facts.nowDate, outputCap: request.maxOutputTokens, modalities });
     if (maximum === null || maximum < 1) return null;
@@ -375,6 +488,7 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
    if (prepared.quote.readmissionBound && await studioReadmissionRemaining(tx, address, actionId, prepared.quote.readmissionBound) < prepared.quote.maximumMicros) throw new StateConflict("the original request ceiling is exceeded");
    const current = await fenceOf(tx, address);
    if (current.artifacts !== fence.artifacts || current.reviewSequence !== fence.reviewSequence) throw new StateConflict("studio artifacts or reviews moved after admission");
+   if (renditions.length > 0) await assertRenditionsCurrent(tx, address, renditions);
    if (options.callerGuard) await options.callerGuard(tx);
   };
   const authority: OperationAuthority = {
@@ -405,6 +519,13 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
   let key: string | null;
   try {
    key = await options.keys(address.accountId, operation.provider, operation.credentialRevision);
+   if (key) {
+    assertNoCredential(key);
+    for (const input of new Set(renditions)) {
+     validateModelBytes(input, bytes.get(input));
+     validateModelBytes(input, await options.readInput(address, claim, input));
+    }
+   }
   } catch (error) {
    try { await operations.cancelReservedOperation(operation.id, { guard }); } catch { reportCleanup("studio_model_reservation_release_failed", 1, operation.id); }
    throw error;

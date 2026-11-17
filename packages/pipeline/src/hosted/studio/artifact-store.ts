@@ -9,6 +9,7 @@
  * transactions and cannot run inside one. The transaction then verifies the published manifest, checks the base, and writes.
  */
 import { routingArtifactId, validateRoutingRecord } from "../../../../core/src/routing-record.ts";
+import type { ChangeRefusal } from "../../../../core/src/studio/change-proposal.ts";
 import { artifactTypeSchema, type ArtifactRef, type ArtifactType, type ChangeOrigin, type Principal } from "../../../../core/src/studio/common.ts";
 import { studioDocumentValidator } from "../../../../core/src/studio/documents/index.ts";
 import { validateStudioPointer, validateStudioRevision, type StudioPointer, type StudioRevision } from "../../../../core/src/studio/revision.ts";
@@ -53,6 +54,16 @@ export class StudioArtifactConflict extends StateConflict {
     this.name = "StudioArtifactConflict";
   }
 }
+/** A transaction guard refused an artifact write before its revision was created. */
+export class StudioArtifactGuardRefused extends Error {
+  constructor(readonly refusal: ChangeRefusal) {
+    super(refusal.detail);
+    this.name = "StudioArtifactGuardRefused";
+  }
+}
+
+export type StudioArtifactWriteGuard = (tx: Pick<StateTransaction, "get">) => Promise<ChangeRefusal | null>;
+
 
 export interface StudioArtifactWrite {
   readonly accountId: string;
@@ -123,7 +134,11 @@ function checkRoutingScope(artifactId: string, content: Json): void {
  * Writes one revision of an artifact. The base must be the artifact's current revision, or null for a new artifact.
  * Returns the revision record written.
  */
-export async function writeStudioArtifact(db: StateDatabase, write: StudioArtifactWrite, options: StudioStoreOptions = {}): Promise<StudioRevision> {
+export async function writeStudioArtifact(db: StateDatabase, write: StudioArtifactWrite, options: StudioStoreOptions = {}, guard?: StudioArtifactWriteGuard): Promise<StudioRevision> {
+  if (guard !== undefined) {
+    const guardRefusal = await db.transaction((tx) => guard(tx));
+    if (guardRefusal !== null) throw new StudioArtifactGuardRefused(guardRefusal);
+  }
   const { accountId, productionId, artifactId, type, content } = write;
   if (!artifactTypeSchema.safeParse(type).success) refuse(`unknown artifact type ${String(type)}`);
   if (content !== null && productionId === STUDIO_LIBRARY_PRODUCTION_ID && isStudioLibrary(await db.get<Production>(hostedProductionPath(accountId, productionId)))) throw new StateConflict("documents cannot be written to the shared library");
@@ -159,6 +174,8 @@ export async function writeStudioArtifact(db: StateDatabase, write: StudioArtifa
   return db.transaction(async (tx: StateTransaction) => {
     const production = await tx.get<Production>(productionPath);
     assertWritable(production, content === null);
+    const guardRefusal = await guard?.(tx);
+    if (guardRefusal !== undefined && guardRefusal !== null) throw new StudioArtifactGuardRefused(guardRefusal);
     const pointer = await tx.get<StudioPointer>(pointerPath);
     const index = await tx.get<StudioArtifactIndex>(indexPath);
     if (pointer !== null) {

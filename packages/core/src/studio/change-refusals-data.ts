@@ -31,7 +31,7 @@ export const CHANGE_REFUSALS: Record<RefusalCode, ChangeRefusalRow> = {
     ]
   },
   "out_of_scope": {
-    "message": "This station cannot change that field. It is changed on the named station",
+    "message": "This stage cannot change that field. It is changed on the named stage",
     "pointer": "the named station",
     "detectedBy": [
       {

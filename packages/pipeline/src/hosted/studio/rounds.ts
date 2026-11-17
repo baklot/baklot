@@ -1,0 +1,425 @@
+import type { HumanStage, Role } from "../../../../core/src/studio/common.ts";
+import type { StudioPolicySnapshot } from "../../../../core/src/studio/policy.ts";
+import type { StudioReviewOutcome, StudioReviewVersion } from "../../../../core/src/studio/review.ts";
+import type { Json, StateDatabase, StateTransaction } from "../production-state.ts";
+import { canonicalStateJson } from "../state-values.ts";
+import { assertStudioAccessCurrent, studioAccessFrom, StudioAccessRefused, type StudioAccess } from "./access.ts";
+import { studioAnchorShot } from "./anchors.ts";
+import { CUT_UNIT, DELIVER_UNIT, INTENT_UNIT, shotUnit, studioDigest, studioReviewConsumedPath, studioSubjectKey, studioUnitOf, type StudioAssertionVerifier, type StudioPerson, type StudioRuntime, type StudioSubject, type StudioUnitRef } from "./contract.ts";
+import { readStudioLiveReviewBindings, type StudioOpeningInput, type StudioProductionView } from "./controller.ts";
+import type { StudioAddress, StudioClockOptions } from "./controller-core.ts";
+import { resolveStudioSelector, studioDecisionBinding, studioGateBinding } from "./graph.ts";
+import { STUDIO_GATE_RELEASE } from "./release-data.ts";
+import { studioReviewMediaFor, studioViewingDigests, type StudioReviewMediaRead } from "./review-media.ts";
+import { HUMAN_CURRENCY_KEYS, prepareStudioDecision, readStudioReviewChallenge, recordStudioDecision, reviewTargetsOf, StudioDecisionRefused, studioCurrentVersion, studioEligibility, type PreparedStudioDecision, type StudioReviewState, type StudioReviewVersionRecord, type StudioVectorItem } from "./review.ts";
+import { assertStageNotesCanAccept, loadStageBindingSource, noteStates, readStageCalls, readStageCallsHead, readStageNoteSends, readStageNotes, readStageNotesHead, readStageSourceFence, StudioStageCallRefused, type StageId, type StudioDecisionCall, type StudioNoteState, type StudioStageCallsHead, type StudioStageNotesHead, type StudioStageSourceFence } from "./stage-calls.ts";
+import { STUDIO_DEPENDENCY_GRAPH } from "./dependency-graph.ts";
+import { loadStudioStageRegistry } from "./stage-registry.ts";
+import { studioVisibleStages } from "./scope.ts";
+import type { StudioLineLink } from "./stage-view.ts";
+import { studioShownDocuments } from "./shown-documents.ts";
+import type { StudioReads } from "./views.ts";
+
+export { STUDIO_SHOWN_DOCUMENTS, studioShownDocuments } from "./shown-documents.ts";
+
+export type StudioRoundOpener = (db: StateDatabase, address: StudioAddress, input: StudioOpeningInput, options: StudioClockOptions) => Promise<StudioReviewVersion>;
+export interface StudioRoundStage {
+  readonly stageId: StageId;
+  readonly humanStage: HumanStage;
+  readonly subject: StudioSubject;
+  readonly open: StudioRoundOpener;
+  readonly opensAtCall: boolean;
+  /** When the page shows another stage's timed media, name its stage and current version artifact. */
+  readonly reviewMedia?: { readonly stageId: StageId; readonly artifactId: string };
+}
+export interface StudioRoundView {
+  readonly ready: boolean;
+  readonly why: string | null;
+  readonly viewDigest: string;
+  readonly current: StudioDecisionCall | null;
+  readonly version: StudioReviewVersion | null;
+  readonly decided: { readonly count: number; readonly of: number; readonly line: string } | null;
+  readonly invite: StudioLineLink | null;
+}
+export class StudioRoundRefused extends Error {
+  constructor(readonly code: "not_found" | "not_ready" | "view_changed" | "note_required" | "note_unpinned" | "invalid_payload", message: string) {
+    super(message); this.name = "StudioRoundRefused";
+  }
+}
+
+/** Eligibility is the live policy's decision, including the exclusion of owners and approvers from screening. */
+export function studioEligibleReviewers(policy: StudioPolicySnapshot, humanStage: HumanStage, accountId: string): StudioReviewVersion["eligibleReviewersByRole"] {
+  const reviewers: Partial<Record<Role, StudioPerson[]>> = {};
+  for (const membership of policy.memberships) {
+    const person = membership.principal;
+    if (person.kind !== "person") continue;
+    const eligibility = studioEligibility(policy, person, humanStage, accountId);
+    if (eligibility === null || eligibility.role !== membership.role) continue;
+    const list = reviewers[eligibility.role] ?? [];
+    if (!list.some((item) => item.accountId === person.accountId)) list.push(person);
+    reviewers[eligibility.role] = list;
+  }
+  return reviewers;
+}
+
+export function studioStillVector(input: {
+  readonly currentShotIds: readonly string[];
+  readonly notes: readonly { readonly id: string; readonly body: string; readonly shotId: string | null; readonly open: boolean }[];
+  readonly call: "accept" | "send_back";
+}): { readonly vector: readonly StudioVectorItem[]; readonly sentNoteIds: readonly string[] } | { readonly refused: "note_unpinned" | "note_required" } {
+  const open = input.notes.filter((note) => note.open);
+  const ids = [...new Set(input.currentShotIds)].sort();
+  if (input.call === "accept") {
+    if (open.length !== 0) throw new StudioStageCallRefused("notes_open", "Each open note needs an answer, or withdraw it, before you accept.");
+    return { vector: ids.map((shotId) => ({ shotId, decision: "approve" })), sentNoteIds: [] };
+  }
+  if (open.length === 0) return { refused: "note_required" };
+  if (open.some((note) => note.shotId === null || !ids.includes(note.shotId))) return { refused: "note_unpinned" };
+  return {
+    vector: ids.map((shotId): StudioVectorItem => {
+      const notes = open.filter((note) => note.shotId === shotId);
+      return notes.length === 0 ? { shotId, decision: "approve" } : { shotId, decision: "reject", reason: notes.map((note) => note.body).join("\n\n") };
+    }),
+    sentNoteIds: open.map((note) => note.id),
+  };
+}
+
+function snapshotDatabase(tx: StateTransaction): StateDatabase {
+  return { get: tx.get.bind(tx), transaction: (body) => body(tx), listActions: async () => { throw new Error("actions are not read by a round"); } };
+}
+
+async function accessFor(tx: StateTransaction, address: StudioAddress, person: StudioPerson): Promise<StudioAccess> {
+  if (person.kind !== "person") throw new StudioAccessRefused();
+  const account = await tx.get<{ readonly format?: unknown; readonly email?: unknown }>(`studioAccounts/${person.accountId}`);
+  if (account?.format !== "studio-account-v1" || typeof account.email !== "string") throw new StudioAccessRefused();
+  const access = await studioAccessFrom(tx, { accountId: person.accountId, email: account.email }, address.productionId);
+  if (access.address.accountId !== address.accountId || access.address.productionId !== address.productionId) throw new StudioAccessRefused();
+  await assertStudioAccessCurrent(tx, access);
+  return access;
+}
+
+function canDecide(access: StudioAccess, policy: StudioPolicySnapshot, round: StudioRoundStage): boolean {
+  if (studioEligibility(policy, access.person, round.humanStage, access.address.accountId) === null) return false;
+  if (access.viewer.kind === "owner") return true;
+  if (access.viewer.role === "delegate") return false;
+  const direct = studioVisibleStages(loadStudioStageRegistry(), access.viewer, []);
+  return direct.has(round.stageId) && (access.viewer.role !== "screener" || round.humanStage === "screening");
+}
+
+function mediaTarget(round: StudioRoundStage): { readonly stageId: StageId; readonly artifactId: string } | null {
+  if (round.reviewMedia !== undefined) return round.reviewMedia;
+  if (round.humanStage === "screening") return { stageId: "animatic", artifactId: "animatic" };
+  if (round.humanStage === "take") return { stageId: "takes", artifactId: "reel/takes" };
+  if (round.humanStage === "cut") return { stageId: "cut", artifactId: "edit-decision" };
+  return null;
+}
+
+interface RoundMediaSnapshot {
+  readonly required: boolean;
+  readonly target: { readonly stageId: StageId; readonly version: number } | null;
+  readonly read: StudioReviewMediaRead | null;
+}
+async function mediaOf(db: StateDatabase, address: StudioAddress, round: StudioRoundStage, production: StudioProductionView): Promise<RoundMediaSnapshot> {
+  const target = mediaTarget(round);
+  if (target === null) return { required: false, target: null, read: null };
+  const artifact = production.state.artifacts.get(target.artifactId);
+  if (artifact === undefined) return { required: true, target: null, read: null };
+  const resolved = { stageId: target.stageId, version: artifact.revision };
+  return { required: true, target: resolved, read: await studioReviewMediaFor(db, address, resolved.stageId, resolved.version) };
+}
+
+function currentItems(review: StudioReviewState, record: StudioReviewVersionRecord): readonly string[] {
+  return record.version.round?.items.filter((item) => review.head?.current[studioSubjectKey(record.version.stage, { kind: "shot", shotId: item.shotId })] === record.version.version).map((item) => item.shotId) ?? [];
+}
+
+function currentRound(review: StudioReviewState, round: StudioRoundStage): StudioReviewVersionRecord | null {
+  if (round.humanStage !== "still" && round.humanStage !== "take") return studioCurrentVersion(review, round.humanStage, round.subject);
+  if (round.subject.kind === "shot") return studioCurrentVersion(review, round.humanStage, round.subject);
+  const candidates = review.versions.filter((record) => record.version.stage === round.humanStage && record.version.round !== undefined && currentItems(review, record).length > 0);
+  return candidates.find((record) => currentItems(review, record).some((shotId) => !record.decisions.some((decision) => decision.subject.kind === "shot" && decision.subject.shotId === shotId)))
+    ?? candidates.at(-1) ?? null;
+}
+
+/** The opener's binding and resolved inputs, including revisions when content bytes did not change. */
+function liveRoundInputs(production: StudioProductionView, round: StudioRoundStage, record: StudioReviewVersionRecord | null, items: readonly string[]) {
+  const state = production.state;
+  const targets: readonly StudioSubject[] = record?.version.round === undefined
+    ? [round.subject] : items.map((shotId) => ({ kind: "shot", shotId }));
+  return targets.map((subject) => {
+    const stage = round.humanStage;
+    let unit: StudioUnitRef | null = null;
+    let gate: "greenlight" | "screening" | "still" | "review" | "cut_lock" | "package" | null = null;
+    if (stage === "board" || stage === "plan") { unit = INTENT_UNIT; gate = "greenlight"; }
+    else if (stage === "screening") { unit = INTENT_UNIT; gate = "screening"; }
+    else if (stage === "cut") { unit = CUT_UNIT; gate = "cut_lock"; }
+    else if (stage === "package") { unit = DELIVER_UNIT; gate = "package"; }
+    else if ((stage === "still" || stage === "take") && subject.kind === "shot") {
+      unit = shotUnit(subject.shotId); gate = stage === "still" ? "still" : "review";
+    }
+    const binding = stage === "escalation" ? studioDecisionBinding(state, stage, subject)
+      : unit === null || gate === null ? null : studioGateBinding(state, unit, gate);
+    const selectors: string[] = stage === "escalation"
+      ? STUDIO_DEPENDENCY_GRAPH.decisions.filter((item) => item.stage === stage && item.subject === subject.kind)
+        .flatMap((item) => item.inputs.filter((input) => input.edge === "binds").map((input) => input.selector))
+      : STUDIO_DEPENDENCY_GRAPH.evidence.filter((item) => unit !== null && item.unitKind === unit.kind && item.gate === gate)
+        .flatMap((item) => item.inputs.filter((input) => input.edge === "binds").map((input) => input.selector));
+    const params = unit?.params ?? (subject.kind === "shot" ? { shotId: subject.shotId } : {});
+    const inputs = [...new Set(selectors)].sort().map((selector) => {
+      const resolved = resolveStudioSelector(state, selector, params);
+      if ("unavailable" in resolved) return { selector, unavailable: resolved.unavailable };
+      return { selector, entries: resolved.entries.map((entry) => ({
+        ...entry, revision: state.artifacts.get(entry.id)?.revision ?? state.series?.artifacts.get(entry.id)?.revision ?? null,
+      })) };
+    });
+    return { subject, binding: binding === null ? null : binding.ok ? binding.binding : { unavailable: binding.reasons }, inputs };
+  });
+}
+
+function currentBinding(production: StudioProductionView, record: StudioReviewVersionRecord, review: StudioReviewState): boolean {
+  const version = record.version;
+  if (version.round !== undefined) {
+    const current = new Set(currentItems(review, record));
+    if (current.size === 0) return false;
+    return version.round.items.filter((item) => current.has(item.shotId)).every((item) => {
+      const unit = studioUnitOf(`shot/${item.shotId}`);
+      if (unit === null) return false;
+      const live = studioGateBinding(production.state, unit, version.stage === "take" ? "review" : "still");
+      return live.ok && HUMAN_CURRENCY_KEYS.every((key) => live.binding[key] === item.binding[key]);
+    });
+  }
+  const target = reviewTargetsOf(version)[0];
+  if (target === undefined) {
+    const live = studioDecisionBinding(production.state, version.stage, version.subject);
+    return live.ok && HUMAN_CURRENCY_KEYS.every((key) => live.binding[key] === version.binding[key]);
+  }
+  const unit = studioUnitOf(target.unitId);
+  if (unit === null) return false;
+  const live = studioGateBinding(production.state, unit, target.gate as Parameters<typeof studioGateBinding>[2]);
+  return live.ok && HUMAN_CURRENCY_KEYS.every((key) => live.binding[key] === target.binding[key]);
+}
+
+interface RoundSnapshot {
+  readonly view: StudioRoundView;
+  readonly access: StudioAccess;
+  readonly eligible: boolean;
+  readonly notes: readonly StudioNoteState[];
+  readonly items: readonly string[];
+  readonly fence: string;
+  readonly source: StudioStageSourceFence;
+  readonly noteHead: StudioStageNotesHead | null;
+  readonly callHead: StudioStageCallsHead | null;
+  readonly stageId: StageId;
+  readonly media: RoundMediaSnapshot;
+}
+
+async function assertRoundFence(tx: StateTransaction, address: StudioAddress, source: StudioStageSourceFence, media: RoundMediaSnapshot): Promise<void> {
+  const current = await readStageSourceFence(tx, address, source.series?.id ?? null);
+  if (studioDigest(current) !== studioDigest(source)) throw new StudioRoundRefused("view_changed", "The review changed since it was shown.");
+  if (media.target !== null) {
+    const currentMedia = await studioReviewMediaFor(snapshotDatabase(tx), address, media.target.stageId, media.target.version);
+    if (studioDigest(currentMedia) !== studioDigest(media.read)) throw new StudioRoundRefused("view_changed", "The review copy changed since it was shown.");
+  }
+}
+
+async function assertRoundSnapshot(tx: StateTransaction, address: StudioAddress, snapshot: RoundSnapshot): Promise<void> {
+  await assertStudioAccessCurrent(tx, snapshot.access);
+  await assertRoundFence(tx, address, snapshot.source, snapshot.media);
+  const [notes, calls] = await Promise.all([readStageNotesHead(tx, address, snapshot.stageId), readStageCallsHead(tx, address, snapshot.stageId)]);
+  if (studioDigest(notes) !== studioDigest(snapshot.noteHead) || studioDigest(calls) !== studioDigest(snapshot.callHead)) {
+    throw new StudioRoundRefused("view_changed", "The notes changed since the review was shown.");
+  }
+}
+
+async function roundSnapshot(rt: StudioRuntime, address: StudioAddress, person: StudioPerson, round: StudioRoundStage, reads: StudioReads): Promise<RoundSnapshot> {
+  const db = rt.db;
+  const access = await db.transaction((tx) => accessFor(tx, address, person));
+  const loaded = await loadStageBindingSource(db, address, reads.release);
+  const production = await loaded.productionView();
+  const review = production.review;
+  const [noteHead, callHead, media] = await Promise.all([
+    readStageNotesHead(db, address, round.stageId), readStageCallsHead(db, address, round.stageId),
+    mediaOf(db, address, round, production),
+  ]);
+  const [records, calls] = await Promise.all([readStageNotes(db, address, round.stageId, noteHead), readStageCalls(db, address, round.stageId, callHead)]);
+  const notes = noteStates(records, await readStageNoteSends(db, address, round.stageId, calls));
+  const record = currentRound(review, round);
+  const items = record === null ? [] : currentItems(review, record);
+  const version = record?.version ?? null;
+  const eligible = canDecide(access, production.state.policy, round);
+  const eligibleScreeners = studioEligibleReviewers(production.state.policy, "screening", address.accountId).screener ?? [];
+  const decisions = record?.decisions.filter((decision) => decision.decision !== undefined
+    && (version?.round === undefined || decision.subject.kind === "shot" && items.includes(decision.subject.shotId))) ?? [];
+  const latestSequence = Math.max(0, ...decisions.map((decision) => decision.committedSequence));
+  const latest = decisions.filter((decision) => decision.committedSequence === latestSequence);
+  const last = latest.at(-1);
+  const own = decisions.filter((decision) => decision.actor.accountId === person.accountId);
+  const ownSequence = Math.max(0, ...own.map((decision) => decision.committedSequence));
+  const ownDecision = own.filter((decision) => decision.committedSequence === ownSequence);
+  const current: StudioDecisionCall | null = last === undefined ? null : {
+    outcome: latest.some((decision) => decision.decision === "reject") ? "sent_back" : "accepted",
+    by: last.actor.accountId === person.accountId ? "you" : "a person", at: last.createdAt,
+  };
+  const mediaDigests = media.read === null ? [] : studioViewingDigests(media.read);
+  const mediaReady = !media.required || mediaDigests.length > 0;
+  const versionCurrent = record !== null && currentBinding(production, record, review)
+    && (!media.required || canonicalStateJson(version!.viewingDigests) === canonicalStateJson(mediaDigests));
+  const currentCall = versionCurrent ? current : null;
+  const decidedCount = round.humanStage === "screening" && versionCurrent ? new Set((record?.decisions ?? []).filter((decision) =>
+    eligibleScreeners.some((screener) => screener.accountId === decision.actor.accountId)).map((decision) => decision.actor.accountId)).size : 0;
+  const decided = round.humanStage === "screening" ? { count: decidedCount, of: eligibleScreeners.length,
+    line: `${decidedCount} of ${eligibleScreeners.length} screeners have decided.` } : null;
+  const invite = round.humanStage === "screening" && access.viewer.kind === "owner" && eligibleScreeners.length === 0
+    ? { text: "Invite a screener", path: `/studio/${encodeURIComponent(address.productionId)}/invite?role=screener` } : null;
+  const why = !eligible ? (round.humanStage === "screening" && access.viewer.kind === "owner"
+    ? "A screener makes this call: someone who did not make the film. Invite one to watch it straight through." : "You are not asked to make this call.")
+    : !mediaReady ? "The review copy is still being prepared."
+    : !versionCurrent && !round.opensAtCall ? "Nothing is open for your call here yet." : null;
+  const openNoteIds = notes.filter((note) => note.state === "open" || note.state === "sent").map((note) => note.note.id).sort();
+  const digest = studioDigest({ person, authorization: access.authorization, eligible, version: version?.version ?? null,
+    binding: version?.binding ?? null, liveInputs: liveRoundInputs(production, round, record, items),
+    shownDocuments: !versionCurrent && round.opensAtCall ? studioShownDocuments(round.humanStage, [...production.state.artifacts.values()]) : version?.workingDocumentsShown ?? [],
+    currentItems: items, viewingDigests: version?.viewingDigests ?? [], mediaDigests, media,
+    openNoteIds, current: currentCall, ownDecision, decided });
+  const snapshot: RoundSnapshot = { access, eligible, notes, items, source: loaded.source, noteHead, callHead, stageId: round.stageId, media,
+    fence: studioDigest({ artifacts: loaded.source.artifacts, noteHead, callHead, policyVersion: production.state.policy.version, media }),
+    view: { ready: why === null, why, viewDigest: digest, current: currentCall, version: versionCurrent ? version : null, decided, invite } };
+  await db.transaction((tx) => assertRoundSnapshot(tx, address, snapshot));
+  return snapshot;
+}
+
+export async function studioRoundView(rt: StudioRuntime, address: StudioAddress, person: StudioPerson, round: StudioRoundStage, reads: StudioReads): Promise<StudioRoundView> {
+  return (await roundSnapshot(rt, address, person, round, reads)).view;
+}
+
+/** Opening is fenced to the artifacts, policy, review head and review copy it showed. */
+export async function openStudioRound(rt: StudioRuntime, address: StudioAddress, round: StudioRoundStage): Promise<StudioReviewVersion> {
+  const media: unknown = Reflect.get(rt, "media");
+  if (media === null || typeof media !== "object" || !("notify" in media) || typeof media.notify !== "function") {
+    throw new StudioRoundRefused("not_ready", "The review service is not available.");
+  }
+  const release = rt.release ?? STUDIO_GATE_RELEASE;
+  const loaded = await loadStageBindingSource(rt.db, address, release);
+  const production = await loaded.productionView();
+  const mediaRead = await mediaOf(rt.db, address, round, production);
+  const viewingDigests = mediaRead.read === null ? [] : studioViewingDigests(mediaRead.read);
+  if (mediaRead.required && viewingDigests.length === 0) throw new StudioRoundRefused("not_ready", "The review copy is still being prepared.");
+  const source = { policy: production.state.policy, viewingDigests,
+    documents: studioShownDocuments(round.humanStage, [...production.state.artifacts.values()]) };
+  const guarded: StateDatabase = {
+    get: rt.db.get.bind(rt.db), listActions: rt.db.listActions.bind(rt.db),
+    transaction: (body) => rt.db.transaction(async (tx) => {
+      await assertRoundFence(tx, address, loaded.source, mediaRead);
+      return body(tx);
+    }),
+  };
+  const version = await round.open(guarded, address, {
+    release, eligibleReviewersByRole: studioEligibleReviewers(source.policy, round.humanStage, address.accountId),
+    viewingDigests: source.viewingDigests, workingDocumentsShown: source.documents,
+  }, rt.clock === undefined ? {} : { clock: rt.clock });
+  if (version.stage !== round.humanStage || canonicalStateJson(version.subject) !== canonicalStateJson(round.subject)) {
+    throw new StudioRoundRefused("invalid_payload", "The opener returned a different review.");
+  }
+  await media.notify({ address, stageId: round.stageId, version });
+  return version;
+}
+
+function decisionParts(snapshot: RoundSnapshot, call: "accept" | "send_back", outcome?: StudioReviewOutcome): { readonly decision?: { readonly value: "approve" | "reject"; readonly reason?: string }; readonly vector?: readonly StudioVectorItem[]; readonly outcome?: StudioReviewOutcome } {
+  if (snapshot.view.version?.stage === "escalation") {
+    if (outcome === undefined) throw new StudioRoundRefused("invalid_payload", "The escalation needs an outcome.");
+    assertStageNotesCanAccept(snapshot.notes);
+    return { outcome };
+  }
+  if (outcome !== undefined) throw new StudioRoundRefused("invalid_payload", "Only an escalation takes an outcome.");
+  if (call === "accept") assertStageNotesCanAccept(snapshot.notes);
+  if (snapshot.view.version?.round !== undefined) {
+    const vector = studioStillVector({ currentShotIds: snapshot.items, call, notes: snapshot.notes.map(({ note, state }) => ({
+      id: note.id, body: note.body, shotId: note.anchor === null ? null : studioAnchorShot(note.anchor), open: state === "open",
+    })) });
+    if ("refused" in vector) throw new StudioRoundRefused(vector.refused, vector.refused === "note_required" ? "Add a pinned note first." : "Pin each note to a current shot.");
+    const accepted = new Set(vector.vector.filter((item) => item.decision === "approve").map((item) => item.shotId));
+    if (snapshot.notes.some(({ note, state }) => state === "sent" && (note.anchor === null || accepted.has(studioAnchorShot(note.anchor) ?? "")))) {
+      throw new StudioStageCallRefused("notes_open", "Each open note needs an answer, or withdraw it, before you accept.");
+    }
+    return { vector: vector.vector };
+  }
+  if (call === "accept") return { decision: { value: "approve" } };
+  const open = snapshot.notes.filter((note) => note.state === "open");
+  if (!open.some((note) => note.note.anchor !== null)) throw new StudioRoundRefused("note_required", "Add a pinned note first.");
+  return { decision: { value: "reject", reason: open.map((note) => note.note.body).join("\n\n") } };
+}
+
+export async function prepareStudioRoundCall(rt: StudioRuntime, address: StudioAddress, round: StudioRoundStage, input: {
+  readonly person: StudioPerson; readonly viewDigest: string; readonly call: "accept" | "send_back"; readonly reason: string | null; readonly outcome?: StudioReviewOutcome;
+}): Promise<PreparedStudioDecision> {
+  const reads: StudioReads = { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants: [] };
+  let snapshot = await roundSnapshot(rt, address, input.person, round, reads);
+  if (!snapshot.eligible) throw new StudioDecisionRefused("not_found", "the actor is not eligible to decide this stage");
+  if (snapshot.view.viewDigest !== input.viewDigest) throw new StudioRoundRefused("view_changed", "The review changed since it was shown.");
+  if (input.call === "accept" || round.humanStage === "escalation") assertStageNotesCanAccept(snapshot.notes);
+  else if (!snapshot.notes.some((note) => note.state === "open")) throw new StudioRoundRefused("note_required", "Add a pinned note first.");
+  if (!snapshot.view.ready) throw new StudioRoundRefused("not_ready", snapshot.view.why ?? "The review is not ready.");
+  if (snapshot.view.version === null) {
+    if (!round.opensAtCall) throw new StudioRoundRefused("not_ready", "Nothing is open for your call here yet.");
+    const fence = snapshot.fence;
+    const guardedOpening: StateDatabase = {
+      get: rt.db.get.bind(rt.db), listActions: rt.db.listActions.bind(rt.db),
+      transaction: (body) => rt.db.transaction(async (tx) => {
+        await assertRoundSnapshot(tx, address, snapshot);
+        return body(tx);
+      }),
+    };
+    await openStudioRound({ ...rt, db: guardedOpening }, address, round);
+    snapshot = await roundSnapshot(rt, address, input.person, round, reads);
+    if (snapshot.fence !== fence) throw new StudioRoundRefused("view_changed", "The review changed while it opened.");
+    if (!snapshot.view.ready || snapshot.view.version === null) throw new StudioRoundRefused("not_ready", snapshot.view.why ?? "The review is not ready.");
+  }
+  const parts = decisionParts(snapshot, input.call, input.outcome);
+  const expected = snapshot.view.viewDigest;
+  const guarded: StateDatabase = {
+    get: rt.db.get.bind(rt.db), listActions: rt.db.listActions.bind(rt.db),
+    transaction: (body) => rt.db.transaction(async (tx) => {
+      await assertRoundSnapshot(tx, address, snapshot);
+      decisionParts(snapshot, input.call, input.outcome);
+      return body(tx);
+    }),
+  };
+  const version = snapshot.view.version;
+  if (version === null) throw new StudioRoundRefused("not_ready", "Nothing is open for your call here yet.");
+  return prepareStudioDecision(guarded, address, { actor: input.person, version: version.version, ...parts, viewDigest: expected }, rt.clock === undefined ? {} : { clock: rt.clock });
+}
+
+export async function recordStudioRoundCall(rt: StudioRuntime, address: StudioAddress, round: StudioRoundStage, input: {
+  readonly person: StudioPerson; readonly challengeId: string; readonly response: Json;
+}, options: { readonly verifier: StudioAssertionVerifier }): Promise<{ readonly decisionIds: readonly string[] }> {
+  const challenge = await readStudioReviewChallenge(rt.db, address, input.challengeId);
+  if (challenge === null || challenge.challenge.stage !== round.humanStage || canonicalStateJson(challenge.actor) !== canonicalStateJson(input.person)) {
+    throw new StudioDecisionRefused("not_found", "no challenge of this actor has that id");
+  }
+  if (await rt.db.get(studioReviewConsumedPath(address.accountId, address.productionId, input.challengeId)) !== null) throw new StudioDecisionRefused("challenge_consumed", "the challenge was already consumed");
+  const reads: StudioReads = { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants: [] };
+  const live = await readStudioLiveReviewBindings(rt.db, address, reads.release, input.challengeId);
+  const snapshot = await roundSnapshot(rt, address, input.person, round, reads);
+  if (!snapshot.eligible) throw new StudioDecisionRefused("not_found", "the actor is not eligible to decide this stage");
+  if (!snapshot.view.ready || snapshot.view.version?.version !== challenge.challenge.version || challenge.viewDigest !== snapshot.view.viewDigest) {
+    throw new StudioRoundRefused("view_changed", "The review changed since it was shown.");
+  }
+  const call = challenge.challenge.vector?.some((item) => item.decision === "reject") || challenge.challenge.decision === "reject" ? "send_back" : "accept";
+  const parts = decisionParts(snapshot, call, challenge.challenge.outcome);
+  if (canonicalStateJson(parts.vector ?? null) !== canonicalStateJson(challenge.challenge.vector ?? null)
+    || canonicalStateJson(parts.decision?.value ?? null) !== canonicalStateJson(challenge.challenge.decision ?? null)
+    || canonicalStateJson(parts.decision?.reason ?? null) !== canonicalStateJson(challenge.reason ?? null)) {
+    throw new StudioRoundRefused("view_changed", "The notes changed since the call was prepared.");
+  }
+  const guarded: StateDatabase = {
+    get: rt.db.get.bind(rt.db), listActions: rt.db.listActions.bind(rt.db),
+    transaction: (body) => rt.db.transaction(async (tx) => {
+      if (await tx.get(studioReviewConsumedPath(address.accountId, address.productionId, input.challengeId)) !== null) {
+        throw new StudioDecisionRefused("challenge_consumed", "the challenge was already consumed");
+      }
+      await assertRoundSnapshot(tx, address, snapshot);
+      return body(tx);
+    }),
+  };
+  const decisions = await recordStudioDecision(guarded, address, { challengeId: input.challengeId, actor: input.person, response: input.response }, { verifier: options.verifier, live, ...(rt.clock === undefined ? {} : { clock: rt.clock }) });
+  return { decisionIds: decisions.map((decision) => decision.id) };
+}
