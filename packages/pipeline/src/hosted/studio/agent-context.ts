@@ -521,6 +521,8 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
         mediaParts.push({ kind: "image", input: { artifactId: ref.artifactId, revision: ref.revision, digest: ref.digest, mediaType: stored.mediaType, durationSeconds: null } });
         continue;
       }
+      // Until per-item renditions exist, a whole-program proxy cannot represent one timed item.
+      if ((kind === "video" || kind === "audio") && need.subject.kind === "revision" && need.subject.artifactId !== definition(need.stageId).artifacts.primary) return { kind: "held", reason: "binding_unavailable", detail: REVIEW_NOT_READY };
       if (!Number.isSafeInteger(review.version) || review.version < 1 || !/^rm_[a-f0-9]{40}$/.test(review.reviewMediaId) || !/^sha256:[a-f0-9]{64}$/.test(review.sourceDigest)) return { kind: "held", reason: "binding_unavailable", detail: REVIEW_NOT_READY };
       const record = await currentReview(rt, address, need.stageId, review.version);
       if (!record || record.record.id !== review.reviewMediaId || record.record.sourceDigest !== review.sourceDigest || record.state.state !== "finished" || !record.state.outputs) return { kind: "held", reason: "binding_unavailable", detail: REVIEW_NOT_READY };
