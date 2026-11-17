@@ -7,7 +7,7 @@ import type { StudioAgentTaskLookup } from "../../../packages/pipeline/src/hoste
 import { readAgentExecutor } from "../../../packages/pipeline/src/hosted/studio/agent-executor.ts";
 import type { StudioAgentOutput, StudioAgentRunContext, StudioAgentRunnerLease, StudioAgentWorkLease, StudioAgentWorkRecord } from "../../../packages/pipeline/src/hosted/studio/agent-ports.ts";
 import { effectiveAgentExecutor, readAgentWork, readAgentWorkIndex } from "../../../packages/pipeline/src/hosted/studio/agent-records.ts";
-import { claimAgentRunner, claimAgentWork, releaseAgentRunner } from "../../../packages/pipeline/src/hosted/studio/agent-work.ts";
+import { claimAgentRunner, claimAgentWork, releaseAgentRunner, workTaskEnabled } from "../../../packages/pipeline/src/hosted/studio/agent-work.ts";
 import type { StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import type { StudioAddress } from "../../../packages/pipeline/src/hosted/studio/controller-core.ts";
 import { studioRuntimeOf } from "./app.ts";
@@ -41,14 +41,6 @@ function nowOf(rt: StudioRuntime): number {
   return now;
 }
 
-function enabled(taskFor: StudioAgentTaskLookup, work: StudioAgentWorkRecord): boolean {
-  const stageId = work.kind === "revise" ? work.notesStageId ?? work.stageId : work.stageId;
-  const task = taskFor(stageId);
-  if (work.kind === "read") return task?.reads.some((read) => read.role === work.role && read.enabled) === true;
-  if (work.kind === "make") return task?.make?.enabled === true && task.make.role === work.role;
-  return task?.revise?.enabled === true && task.revise.role === work.role && (task.revise.at ?? stageId) === work.stageId;
-}
-
 /** Read the stored records, not index order, to preserve oldest-first execution. */
 async function claimable(rt: StudioRuntime, address: StudioAddress, taskFor: StudioAgentTaskLookup): Promise<StudioAgentWorkRecord[]> {
   const [index, choice] = await Promise.all([readAgentWorkIndex(rt.db, address), readAgentExecutor(rt.db, address.accountId)]);
@@ -57,7 +49,7 @@ async function claimable(rt: StudioRuntime, address: StudioAddress, taskFor: Stu
   const result: StudioAgentWorkRecord[] = [];
   for (const work of records) {
     if (work === null) throw new Error("agent work index names missing work");
-    if (effectiveAgentExecutor(work, choice.choice, now, rt.maxClockSkewMs) === "studio" && enabled(taskFor, work)) result.push(work);
+    if (effectiveAgentExecutor(work, choice.choice, now, rt.maxClockSkewMs) === "studio" && workTaskEnabled(taskFor, work)) result.push(work);
   }
   return result.sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt) || a.workId.localeCompare(b.workId));
 }

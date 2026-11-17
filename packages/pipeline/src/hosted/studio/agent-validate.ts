@@ -159,7 +159,9 @@ export function validateAgentRead(work: StudioAgentWorkRecord, answer: unknown, 
   if (manifestFailure) return manifestFailure;
   if ([...cleanText(value.text)].length > 2000) return invalid("text", "the read exceeds the limit after text normalization");
   const task = loadStudioAgentTasks()[work.stageId];
-  const isRead = work.kind === "read" ? task.reads.some((read) => read.role === work.role) : work.kind === "make" && task.make?.returns === "read" && task.make.role === work.role;
+  const isRead = work.kind === "read"
+    ? task.reads.some((read) => read.role === work.role) || (work.subject?.kind === "gate" && task.make?.returns === "read" && task.make.gate && task.make.role === work.role)
+    : work.kind === "make" && task.make?.returns === "read" && task.make.role === work.role;
   if (!isRead || work.subject === null) return invalid("work", "the task has no bound subject for this read");
   if (!context.items.some((item) => item.kind === "subject" || item.kind === "media")) return invalid("context", "the read subject was not in the material");
   for (const [index, evidence] of value.evidence.entries()) {
