@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { isAbsolute } from "node:path";
 import { digestSchema, recordIdSchema, type ArtifactRef } from "../../../../core/src/studio/common.ts";
 import { STUDIO_TECHNIQUE_RUN_FORMAT, validateStudioTechniqueRun, type StudioTechniqueRun } from "../../../../core/src/studio/technique-run.ts";
 import { hostedProductionPath, type StateDatabase } from "../production-state.ts";
@@ -10,6 +11,7 @@ import { resolveStudioSelector, studioArtifactInputDigest } from "./graph.ts";
 import { loadStageBindingSource } from "./stage-calls.ts";
 import { loadStudioStageRegistry } from "./stage-registry.ts";
 import { selectTechnique, studioGuaranteeStatus, studioTechniqueAskSchema, type StudioTechniqueAvailability, type StudioTechniqueBasePublication, type StudioTechniqueControls, type StudioTechniqueImplementation, type StudioTechniqueJob, type StudioTechniqueRegistry, type StudioTechniqueResult } from "./techniques.ts";
+import { studioMediaInputOptions, studioToolArgvWithInputOptions, studioToolInputCoder } from "./tools.ts";
 
 export interface StudioTechniqueRunJob extends StudioTechniqueJob {
   /** The service supplies these ports. They are never assembled from production text. */
@@ -49,10 +51,28 @@ function requireMeasurementEvidence(
   const command = registry.tools.commandsById[`${checker.tool}/${checker.command}`];
   const tool = registry.tools.byId[checker.tool];
   const argv = measurement.argv;
-  if (!command || !tool || argv.length !== command.argv.length ||
-      !command.argv.every((part, index) => typeof part === "string" ? part === argv[index] : typeof argv[index] === "string" && argv[index]!.length > 0) ||
-      !tools.some((record) => record.id === checker.tool && record.version === tool.version &&
-        record.argv.length === argv.length && record.argv.every((arg, index) => arg === argv[index]))) {
+  // A measurement record does not carry its input MIME; accept only an exact
+  // profile allowed for this command, without claiming the record binds the MIME.
+  const matchesCommand = command && ["image/png", "image/jpeg", "image/webp", "video/mp4", "audio/mp4", "audio/wav", "audio/x-wav", "audio/mpeg", "audio/flac", "audio/x-flac"].some(mediaType => {
+    let options: readonly string[] | null;
+    try { options = studioMediaInputOptions(command, "input", mediaType); }
+    catch { return false; }
+    const template = studioToolArgvWithInputOptions(command, options);
+    return argv.length === template.length && template.every((part, index) => {
+      const actual = argv[index];
+      if (typeof part === "string") return part === actual;
+      if (typeof actual !== "string" || actual.length === 0) return false;
+      if (command.tool === "ffmpeg" && command.id === "transcribe-audio" && part.param === "format") {
+        const whitelist = options?.indexOf("-format_whitelist") ?? -1;
+        return whitelist >= 0 && actual === options?.[whitelist + 1];
+      }
+      const coder = command.params[part.param]?.kind === "input" ? studioToolInputCoder(command, part.param) : "";
+      return coder === "" || (actual.startsWith(coder) && isAbsolute(actual.slice(coder.length)));
+    });
+  });
+  if (!command || !tool || !matchesCommand ||
+    !tools.some((record) => record.id === checker.tool && record.version === tool.version &&
+      record.argv.length === argv.length && record.argv.every((arg, index) => arg === argv[index]))) {
     throw new Error(`measurement execution missing or mismatched: ${measurement.guarantee}`);
   }
 }

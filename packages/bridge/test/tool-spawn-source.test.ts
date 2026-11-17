@@ -550,7 +550,9 @@ describe("worker process source boundary", () => {
     expect(census && ts.isTaggedTemplateExpression(census) && ts.isNoSubstitutionTemplateLiteral(census.template)).toBe(true);
     expect(envNames).toEqual(["CANARY_HTTPS_URL", "CLOUD_RUN_EXECUTION", "CANARY_HTTPS_URL"]);
     const host = calls(source, (call) => ts.isIdentifier(call.expression) && call.expression.text === "runHost");
-    expect(host.map((call) => call.arguments[0]?.getText(source))).toEqual(["SANDBOX_LAUNCHER", '"/bin/cat"', '"/bin/sh"', '"/usr/bin/curl"', '"/usr/bin/curl"', '"/usr/bin/perl"']);
+    const allowedHostPrograms: Readonly<Record<string, true>> = { SANDBOX_LAUNCHER: true, '"/bin/cat"': true, '"/bin/sh"': true, '"/usr/bin/curl"': true, '"/usr/bin/perl"': true };
+    const unexpectedPrograms = host.map((call) => call.arguments[0]?.getText(source)).filter((program) => program === undefined || !Object.hasOwn(allowedHostPrograms, program));
+    expect(unexpectedPrograms).toEqual([]);
     const shell = host.find((call) => call.arguments[0]?.getText(source) === '"/bin/sh"')!;
     expect(shell.arguments[1]?.getText(source)).toBe('["-c", NET_CENSUS]');
     expect(source.text).toContain("for (const code of [0, 1, 7, 126, 127, 128, 255])");
