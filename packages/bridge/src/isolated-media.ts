@@ -1,10 +1,10 @@
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { connect, constants, type ClientHttp2Session } from "node:http2";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Readable, Readable as NodeReadable } from "node:stream";
+import { Readable, Transform, Readable as NodeReadable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { GoogleAuth } from "google-auth-library";
 import {
@@ -13,7 +13,11 @@ import {
  writeFramedMediaStream,
  type ConstituentFile,
 } from "./media-framing.ts";
-import { ASSEMBLY_METADATA_LIMIT } from "./sandbox-launch.ts";
+import { ASSEMBLY_METADATA_LIMIT, DECODER_TIMEOUT_MS, REVIEW_MEDIA_TIMEOUT_MS } from "./sandbox-launch.ts";
+import { ReviewMediaError, type ReviewMediaFailureCode, type ReviewMediaOutcome, type ReviewMediaRequest } from "./inspection/review-media.ts";
+import { MEDIA_PROBE_TIMEOUT_MS, REVIEW_MAX_FRAMES, REVIEW_MAX_WINDOWS, REVIEW_MAX_WINDOW_FRAMES, reviewKeyframeInterval } from "./review-profile.ts";
+export type { ReviewImage, ReviewMediaFailureCode, ReviewMediaOutcome, ReviewMediaRequest, ReviewMediaResult } from "./inspection/review-media.ts";
+export { ReviewMediaError } from "./inspection/review-media.ts";
 import type { ArtifactDigest, ShotId } from "../../core/src/domain.ts";
 import type {
  ArtifactStore,
@@ -29,6 +33,7 @@ import type { SpeechSpan } from "../../core/src/speech.ts";
 
 const MAX_SOURCE_BYTES = 2 * 1024 * 1024 * 1024;
 const MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
+const MAX_REVIEW_RESPONSE_BYTES = 2 * 1024 * 1024 * 1024;
 const DIGEST_REGEX = /^sha256:[0-9a-f]{64}$/;
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 const MAX_TOTAL_IMAGES_BYTES = 64 * 1024 * 1024;
@@ -102,6 +107,8 @@ export interface IsolatedMediaClientOptions {
 }
 
 export interface IsolatedMediaPort {
+ reviewMedia(req: ReviewMediaRequest & { readonly sourceDigest: ArtifactDigest }, out: ArtifactStore): Promise<ReviewMediaOutcome>;
+ probeMedia(source: { readonly path: string }, mediaType: string): Promise<{ readonly durationSeconds: number }>;
  technicalGate(store: ArtifactStore): TechnicalGate;
  shotGates(req: { readonly sourceDigest: ArtifactDigest; readonly controlDigest: string; readonly medium: string; readonly expectation: TechnicalExpectation }): Promise<ShotGateMeasurement>;
  inspectTimelineArchive(req: TimelineInspectionRequest): Promise<{ readonly archiveDigest: ArtifactDigest; readonly contentDigest: ArtifactDigest; readonly verified: true }>;
@@ -282,6 +289,61 @@ function canonicalMeasurement(value: unknown): string {
 function measurementRecord(value: unknown): value is Record<string, unknown> {
  return !!value && typeof value === "object" && !Array.isArray(value);
 }
+
+function positiveInteger(value: unknown, max: number): value is number {
+ return typeof value === "number" && Number.isSafeInteger(value) && value >= 1 && value <= max;
+}
+function reviewFile(value: unknown): value is Record<string, unknown> & { digest: string; bytes: number } {
+ return measurementRecord(value) && typeof value.digest === "string" && DIGEST_REGEX.test(value.digest) && positiveInteger(value.bytes, MAX_REVIEW_RESPONSE_BYTES);
+}
+function reviewImage(value: unknown): boolean {
+ return reviewFile(value) && value.bytes <= 2 * 1024 * 1024 && value.mediaType === "image/jpeg" && positiveInteger(value.width, 1536) && positiveInteger(value.height, 1536);
+}
+function reviewFailure(value: unknown, sourceDigest: string, kind: string): void {
+ if (!measurementRecord(value) || value.kind !== kind) return;
+ const codes: readonly ReviewMediaFailureCode[] = ["invalid_source", "source_unreadable", "too_long", "worker_unavailable"];
+ if (value.sourceDigest !== sourceDigest || typeof value.code !== "string" || !codes.includes(value.code as ReviewMediaFailureCode)) throw new Error("Invalid isolated media failure");
+ if (value.detail !== undefined && (typeof value.detail !== "string" || value.detail.length > 1000)) throw new Error("Invalid isolated media failure detail");
+ throw new ReviewMediaError(value.code as ReviewMediaFailureCode, "The isolated media operation failed", value.detail);
+}
+function parseReviewOutcome(value: unknown, request: ReviewMediaRequest): ReviewMediaOutcome {
+ reviewFailure(value, request.sourceDigest, "review-media-error");
+ if (!measurementRecord(value) || value.kind !== "review-media" || value.sourceDigest !== request.sourceDigest ||
+  !measurementRecord(value.probe) || !reviewFile(value.copy) || !Array.isArray(value.windows) || !measurementRecord(value.tool)) throw new Error("Invalid review media outcome");
+ const probe = value.probe, copy = value.copy, picture = request.programMediaType === "video/mp4";
+ if (!positiveInteger(probe.frames, REVIEW_MAX_FRAMES) || !positiveInteger(probe.rate, 120) ||
+  (request.rate !== null && probe.rate !== request.rate) || typeof probe.audio !== "boolean" ||
+  typeof probe.durationSeconds !== "number" || !Number.isFinite(probe.durationSeconds) || probe.durationSeconds <= 0 ||
+  copy.mediaType !== (picture ? "video/mp4" : "audio/mp4") || copy.frames !== probe.frames ||
+  copy.keyframeInterval !== (picture ? reviewKeyframeInterval(probe.rate) : null) || copy.bFrames !== 0 || copy.moovFirst !== true ||
+  value.tool.name !== "ffmpeg" || typeof value.tool.version !== "string" || !value.tool.version || value.tool.version.length > 200) {
+  throw new Error("Invalid review media facts");
+ }
+ if (picture) {
+  if (!positiveInteger(probe.width, 1280) || !positiveInteger(probe.height, 8192) || value.windows.length !== request.windows.length ||
+   !reviewImage(value.preview) || !reviewImage(value.strip) || !measurementRecord(value.strip) || !Array.isArray(value.strip.frames) ||
+   value.strip.frames.length < 1 || value.strip.frames.length > 24) throw new Error("Invalid review picture outputs");
+  let previous = -1, minStep = Infinity, maxStep = 0;
+  for (const frame of value.strip.frames) {
+   if (!Number.isSafeInteger(frame) || frame <= previous || frame >= probe.frames) throw new Error("Invalid review strip frame");
+   if (previous >= 0) { const step = frame - previous; minStep = Math.min(minStep, step); maxStep = Math.max(maxStep, step); }
+   previous = frame;
+  }
+  if (maxStep && maxStep - minStep > 1) throw new Error("Uneven review strip frames");
+  for (let index = 0; index < value.windows.length; index++) {
+   const window: unknown = value.windows[index], expected = request.windows[index]!;
+   if (!reviewFile(window) || window.start !== expected.start || expected.start >= probe.frames ||
+    window.duration !== Math.min(expected.duration, probe.frames - expected.start)) throw new Error("Review window does not match its request");
+  }
+ } else if (probe.width !== null || probe.height !== null || !probe.audio || value.windows.length || value.preview !== null || value.strip !== null) {
+  throw new Error("Invalid review sound outputs");
+ }
+ return value as unknown as ReviewMediaOutcome;
+}
+
+export function isolatedStudioMediaProbe(client: IsolatedMediaPort): (source: { readonly path: string }, mediaType: string) => Promise<{ readonly durationSeconds: number }> {
+ return (source, mediaType) => client.probeMedia(source, mediaType);
+}
 const pngCrcTable = Uint32Array.from({ length: 256 }, (_, index) => {
  let crc = index;
  for (let i = 0; i < 8; i++) crc = (crc >>> 1) ^ (-(crc & 1) & 0xedb88320);
@@ -349,7 +411,8 @@ export class IsolatedMediaClient implements IsolatedMediaPort {
   operation: string,
   metadata: object,
   sourceStream: Readable,
-  sourceLength: number
+  sourceLength: number,
+  timeoutMs = DECODER_TIMEOUT_MS
  ): Promise<unknown> {
   if (this.options.localRunner) {
    const chunks: Buffer[] = [];
@@ -401,32 +464,154 @@ export class IsolatedMediaClient implements IsolatedMediaPort {
   const timer = setTimeout(() => {
    stream.close(constants.NGHTTP2_CANCEL);
    session.destroy();
-  }, 600_000);
+  }, timeoutMs);
 
-  const readResponse = async (): Promise<Buffer> => {
+  let totalSize = 0;
+  const meter = new Transform({
+   transform(chunk: Buffer, _encoding, callback) {
+    totalSize += chunk.length;
+    if (totalSize > MAX_RESPONSE_BYTES) return callback(new Error("Decoder response exceeds maximum allowed limit"));
+    callback(null, chunk);
+   },
+  });
+  // Attach the response consumer before upload, so a fast refusal cannot be lost.
+  const transfer = pipeline(stream, meter);
+  transfer.catch(() => { });
+  const responseBody = (async (): Promise<Buffer> => {
    const chunks: Buffer[] = [];
-   let totalSize = 0;
-   for await (const chunk of stream) {
-    const buf = Buffer.from(chunk);
-    totalSize += buf.length;
-    if (totalSize > MAX_RESPONSE_BYTES) {
-     throw new Error("Decoder response exceeds maximum allowed limit");
-    }
-    chunks.push(buf);
-   }
+   for await (const chunk of meter) chunks.push(Buffer.from(chunk));
    return Buffer.concat(chunks);
-  };
+  })();
+  responseBody.catch(() => { });
+  const upload = pipeline(framed?.stream ?? sourceStream, stream);
+  upload.catch(() => { });
 
   try {
-   const [, responseBuf] = await Promise.all([pipeline(framed?.stream ?? sourceStream, stream), readResponse()]);
+   const responseBuf = await responseBody;
    if (statusCode !== 200) {
     throw new Error(`Decoder request failed (${statusCode}): ${responseBuf.toString("utf8").slice(0, 1024)}`);
    }
-   return JSON.parse(responseBuf.toString("utf8"));
+   const parsed: unknown = JSON.parse(responseBuf.toString("utf8"));
+   // A probe refusal is authoritative even if the worker stopped reading the upload.
+   if (operation === "probe_media" && measurementRecord(parsed) && parsed.kind === "media-probe-error") return parsed;
+   await Promise.all([transfer, upload]);
+   return parsed;
   } finally {
    clearTimeout(timer);
+   sourceStream.destroy();
    stream.close();
    session.close();
+  }
+ }
+
+ async probeMedia(source: { readonly path: string }, mediaType: string): Promise<{ readonly durationSeconds: number }> {
+  const info = await stat(source.path).catch(() => null);
+  if (!info?.isFile() || info.size < 1 || info.size > MAX_SOURCE_BYTES) throw new ReviewMediaError("source_unreadable", "Media source is missing or has an invalid size");
+  const hash = createHash("sha256");
+  for await (const chunk of createReadStream(source.path)) hash.update(chunk as Buffer);
+  const sourceDigest = `sha256:${hash.digest("hex")}`;
+  const raw = await this.callDecoderStream("probe_media", { operation: "probe_media", sourceDigest, mediaType }, createReadStream(source.path), info.size, MEDIA_PROBE_TIMEOUT_MS);
+  reviewFailure(raw, sourceDigest, "media-probe-error");
+  if (!measurementRecord(raw) || raw.kind !== "media-probe" || raw.sourceDigest !== sourceDigest ||
+   typeof raw.durationSeconds !== "number" || !Number.isFinite(raw.durationSeconds) || raw.durationSeconds <= 0) throw new Error("Invalid isolated media duration");
+  return { durationSeconds: raw.durationSeconds };
+ }
+
+ async reviewMedia(request: ReviewMediaRequest & { readonly sourceDigest: ArtifactDigest }, out: ArtifactStore): Promise<ReviewMediaOutcome> {
+  if (!DIGEST_REGEX.test(request.sourceDigest) || !Array.isArray(request.windows) || request.windows.length > REVIEW_MAX_WINDOWS ||
+   request.windows.some(window => !window || !Number.isSafeInteger(window.start) || window.start < 0 || !positiveInteger(window.duration, REVIEW_MAX_WINDOW_FRAMES)) ||
+   (request.rate !== null && !positiveInteger(request.rate, 120)) ||
+   !["video/mp4", "audio/mp4", "audio/mpeg", "audio/wav"].includes(request.programMediaType)) {
+   throw new ReviewMediaError("invalid_source", "Invalid review media request");
+  }
+  const item = await this.store.get(request.sourceDigest);
+  if (!item || item.digest !== request.sourceDigest || !await this.store.verify(request.sourceDigest)) throw new ReviewMediaError("source_unreadable", "Review source is unavailable");
+  const info = await stat(item.path).catch(() => null);
+  if (!info?.isFile() || info.size < 1 || info.size > MAX_SOURCE_BYTES || info.size !== item.bytes) throw new ReviewMediaError("source_unreadable", "Review source has an invalid size");
+  const metadata = { operation: "review_media", sourceDigest: request.sourceDigest, programMediaType: request.programMediaType, rate: request.rate, windows: request.windows };
+  const workDir = await mkdtemp(join(tmpdir(), "backlot-review-client-"));
+  let session: ClientHttp2Session | undefined;
+  let timer: NodeJS.Timeout | undefined;
+  try {
+   let source: Readable;
+   let transfer: Promise<void> | undefined;
+   let upload: Promise<void> | undefined;
+   if (this.options.localRunner) {
+    const chunks: Buffer[] = [];
+    for await (const chunk of createReadStream(item.path)) chunks.push(Buffer.from(chunk));
+    const raw = await this.options.localRunner("review_media", metadata, Buffer.concat(chunks));
+    if (raw.length > MAX_REVIEW_RESPONSE_BYTES) throw new Error("Review response exceeds its limit");
+    source = Readable.from([raw]);
+   } else {
+    if (!this.options.decoderServiceUrl || !this.audience) throw new ReviewMediaError("worker_unavailable", "Isolated decoder service is not configured");
+    const token = await this.tokenProvider(this.audience);
+    if (!token || /[\r\n]/.test(token)) throw new ReviewMediaError("worker_unavailable", "Decoder IAM token issuance failed");
+    const framed = frameTimelineInspection(metadata, createReadStream(item.path));
+    session = this.dial(this.audience);
+    session.on("error", () => { });
+    const stream = session.request({
+     ":method": "POST", ":path": "/inspect", authorization: `Bearer ${token}`, "content-type": "application/octet-stream",
+     "content-length": String(info.size + framed.metadataBytes + 4), "x-backlot-inspection": "review-media-v1",
+    });
+    const response = Promise.withResolvers<{ status: number; contentType: string }>();
+    let received = false;
+    stream.once("response", headers => {
+     received = true;
+     response.resolve({ status: Number(headers[":status"]), contentType: String(headers["content-type"] ?? "") });
+    });
+    stream.once("error", error => response.reject(error));
+    stream.once("aborted", () => response.reject(new Error("Review response aborted")));
+    stream.once("close", () => { if (!received) response.reject(new Error("Review response closed before headers")); });
+    timer = setTimeout(() => { stream.close(constants.NGHTTP2_CANCEL); session?.destroy(); }, REVIEW_MEDIA_TIMEOUT_MS);
+    let total = 0;
+    const meter = new Transform({
+     transform(chunk: Buffer, _encoding, callback) {
+      total += chunk.length;
+      if (total > MAX_REVIEW_RESPONSE_BYTES) return callback(new Error("Review response exceeds its limit"));
+      callback(null, chunk);
+     },
+    });
+    // Begin receiving before the upload or response headers can complete.
+    transfer = pipeline(stream, meter);
+    transfer.catch(() => { });
+    source = meter;
+    upload = pipeline(framed.stream, stream);
+    upload.catch(() => { });
+    const headers = await response.promise;
+    if (headers.status !== 200 || !headers.contentType.startsWith("application/octet-stream")) throw new ReviewMediaError("worker_unavailable", `Decoder request failed (${headers.status})`);
+   }
+   const parser = new FramedMediaStreamParser(source);
+   const length = (await parser.getExactBytes(4)).readUInt32BE(0);
+   if (length < 1 || length > 1024 * 1024) throw new Error("Invalid review outcome length");
+   const outcome = parseReviewOutcome(JSON.parse((await parser.getExactBytes(length)).toString("utf8")), request);
+   const outputs = [
+    { digest: outcome.copy.digest, bytes: outcome.copy.bytes, mediaType: outcome.copy.mediaType },
+    ...outcome.windows.map(window => ({ digest: window.digest, bytes: window.bytes, mediaType: "video/mp4" })),
+    ...(outcome.preview ? [outcome.preview] : []),
+    ...(outcome.strip ? [outcome.strip] : []),
+   ];
+   const staged: Array<{ digest: ArtifactDigest; bytes: number; mediaType: string; path: string }> = [];
+   for (const [index, expected] of outputs.entries()) {
+    const outputDir = join(workDir, String(index));
+    await mkdir(outputDir);
+    const received = await parser.readFiles(outputDir, 1);
+    const path = received.get(expected.digest);
+    if (!path || (await stat(path)).size !== expected.bytes) throw new Error("Review frame does not match the outcome");
+    staged.push({ digest: expected.digest as ArtifactDigest, bytes: expected.bytes, mediaType: expected.mediaType, path });
+   }
+   parser.assertNoTrailingBytes();
+   for await (const chunk of source) if (Buffer.from(chunk).length) throw new Error("Unexpected trailing review data");
+   if (transfer) await transfer;
+   if (upload) await upload;
+   for (const file of staged) {
+    const saved = await out.put(file.path, file.mediaType);
+    if (saved.digest !== file.digest || saved.bytes !== file.bytes || !await out.verify(file.digest)) throw new Error("Review media persistence verification failed");
+   }
+   return outcome;
+  } finally {
+   clearTimeout(timer);
+   session?.destroy();
+   await rm(workDir, { recursive: true, force: true });
   }
  }
 

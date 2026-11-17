@@ -25,7 +25,7 @@ function scriptPage(block: PageBlock): HTMLElement {
           h(
             "div",
             { class: "page-text" },
-            h("p", { class: "line-text read read-lg" }, line.text),
+            h("p", { class: "line-text read read-lg", "data-line-path": line.path, "data-artifact": block.artifactId, "data-revision": block.revision }, line.text),
             line.hold === null ? null : h("p", { class: "hold" }, h("span", { class: "hold-frames" }, `Hold ${line.hold.frames} frames`), h("span", { class: "read" }, line.hold.intent)),
           ),
         ]),

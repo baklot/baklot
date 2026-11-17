@@ -13,15 +13,17 @@ export const stage: StudioStageModule = {
    madeBy,
    blocks: [{
     type: "page",
+    artifactId: primary.revision.artifactId,
+    revision: primary.revision.revision,
     note: primary.revision.proposalId === undefined ? primary.revision.summary : `Proposal ${primary.revision.proposalId}`,
     scenes: script.value.scenes.map((scene) => ({
      id: scene.id,
      heading: scene.heading,
      purpose: scene.argumentPurpose,
-     lines: script.value.lines.filter((line) => scene.beatIds.includes(line.beatId)).map((line) => ({
-      id: line.id, beatId: line.beatId, text: line.text,
+     lines: script.value.lines.flatMap((line, index) => scene.beatIds.includes(line.beatId) ? [{
+      id: line.id, beatId: line.beatId, text: line.text, path: `/lines/${index}/text`,
       hold: line.hold === undefined ? null : { frames: line.hold.frames, intent: line.hold.intent },
-     })),
+     }] : []),
     })),
    }],
   };
