@@ -134,6 +134,30 @@
         }
       }
     },
+    "media": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["audio"],
+      "properties": {
+        "audio": {
+          "type": "object",
+          "description": "Stage overrides are keyed by stage id; the registry validates every key.",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "kind": { "$ref": "https://backlot.local/contracts/studio/stage.schema.json#/properties/kind" },
+              "decision": { "$ref": "https://backlot.local/contracts/studio/stage.schema.json#/properties/decision" },
+              "artifacts": { "$ref": "https://backlot.local/contracts/studio/stage.schema.json#/properties/artifacts" },
+              "maker": { "$ref": "https://backlot.local/contracts/studio/stage.schema.json#/properties/maker" },
+              "readers": { "$ref": "https://backlot.local/contracts/studio/stage.schema.json#/properties/readers" },
+              "inputs": { "$ref": "https://backlot.local/contracts/studio/stage.schema.json#/properties/inputs" },
+              "change": { "$ref": "https://backlot.local/contracts/studio/stage.schema.json#/properties/change" }
+            }
+          }
+        }
+      }
+    },
     "notApplicable": {
       "type": "array",
       "items": {

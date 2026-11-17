@@ -17,8 +17,9 @@ import {
 import { StudioGreenlightRefused, studioWebAuthnChallenge } from "../../../../packages/pipeline/src/hosted/studio/greenlight.ts";
 import { STUDIO_GATE_RELEASE } from "../../../../packages/pipeline/src/hosted/studio/release-data.ts";
 import { StudioDecisionRefused } from "../../../../packages/pipeline/src/hosted/studio/review.ts";
-import { StudioStageCallRefused, type StageId } from "../../../../packages/pipeline/src/hosted/studio/stage-calls.ts";
-import type { StudioStageViewOptions } from "../../../../packages/pipeline/src/hosted/studio/stage-view.ts";
+import { assertStageCallReady, StudioStageCallRefused, type StageId } from "../../../../packages/pipeline/src/hosted/studio/stage-calls.ts";
+import { readStudioStageCallView, type StudioStageViewOptions } from "../../../../packages/pipeline/src/hosted/studio/stage-view.ts";
+import { STUDIO_STAGE_MODULES } from "../../../../packages/pipeline/src/hosted/studio/stages/index.ts";
 import { studioProductionOf, StudioViewRefused } from "../../../../packages/pipeline/src/hosted/studio/views.ts";
 import { HttpError, type StudioContext, type StudioRoute, type StudioRouteModule } from "../http.ts";
 import { listAgentGrants } from "../oauth.ts";
@@ -44,8 +45,10 @@ const REFUSAL_STATUS: Readonly<Record<string, number>> = {
   not_found: 404,
   not_studio: 404,
   binding_moved: 409,
+  choice_unavailable: 409,
   challenge_consumed: 409,
   conflict: 409,
+  model_not_eligible: 409,
   not_a_decision: 409,
   not_open: 409,
   not_ready: 409,
@@ -58,10 +61,14 @@ const REFUSAL_STATUS: Readonly<Record<string, number>> = {
   challenge_expired: 410,
 };
 
-async function guarded<T>(action: () => Promise<T>): Promise<T> {
+async function guarded<T>(action: () => Promise<T>, ctx?: StudioContext): Promise<T | void> {
   try {
     return await action();
   } catch (error) {
+    if (ctx !== undefined && error instanceof StudioStageCallRefused && error.code === "not_ready" && error.line !== undefined) {
+      ctx.json(409, { error: error.code, line: error.line });
+      return;
+    }
     if (error instanceof StudioStageCallRefused || error instanceof StudioViewRefused || error instanceof StudioGreenlightRefused || error instanceof StudioDecisionRefused) {
       const status = REFUSAL_STATUS[error.code];
       if (status !== undefined) throw new HttpError(status, error.code === "not_studio" ? "not_found" : error.code);
@@ -208,7 +215,7 @@ export function stageRoutes(rt: StudioRuntime): StudioRouteModule {
           const input = { person: personOf(session.accountId), stageId, viewDigest: viewDigestOf(body), call: callOf(body) };
           const options = await optionsOf(rt, session.accountId, timeZoneOf(body["tz"]));
           ctx.json(200, await studioStageCall(rt, address, input, options));
-        });
+        }, ctx);
       },
     },
     {
@@ -218,12 +225,18 @@ export function stageRoutes(rt: StudioRuntime): StudioRouteModule {
         const session = await requireSignedInWrite(ctx);
         await guarded(async () => {
           const address = await addressOf(rt, ctx, session.accountId);
-          const body = objectBody(ctx, ["viewDigest", "call", "tz"]);
+          const body = objectBody(ctx, ["viewDigest", "call", "tz", "choice"]);
+          // L-PROD's decision handler and front door validate choices when they ship.
+          if (body["call"] === "choose" || Object.hasOwn(body, "choice")) throw new HttpError(400, "invalid_body");
           const input = { person: personOf(session.accountId), stageId, viewDigest: viewDigestOf(body), call: callOf(body) };
           const options = await optionsOf(rt, session.accountId, timeZoneOf(body["tz"]));
+          if (STUDIO_STAGE_MODULES[stageId].callReadiness !== undefined) {
+            const view = await readStudioStageCallView(rt, address, input.person, stageId, options);
+            if (view.decisionStage && view.viewDigest === input.viewDigest) assertStageCallReady(view);
+          }
           const prepared = await studioPrepareStageDecision(rt, address, input, options);
           ctx.json(200, { challengeId: prepared.challengeId, webAuthnChallenge: studioWebAuthnChallenge(prepared.challenge) });
-        });
+        }, ctx);
       },
     },
     {
@@ -238,9 +251,15 @@ export function stageRoutes(rt: StudioRuntime): StudioRouteModule {
           if (typeof challengeId !== "string" || !CHALLENGE_ID.test(challengeId) || body["response"] === undefined) throw new HttpError(400, "invalid_body");
           const person = personOf(session.accountId);
           const verifier = createStudioAssertionVerifier({ db: rt.db, rp: relyingPartyOf(ctx.deps.config), person });
+          const module = STUDIO_STAGE_MODULES[stageId];
+          if (module.callReadiness !== undefined && module.decision !== undefined
+            && await module.decision.prepared(rt, address, challengeId) !== null) {
+            const options = await optionsOf(rt, session.accountId, "");
+            assertStageCallReady(await readStudioStageCallView(rt, address, person, stageId, options));
+          }
           const recorded = await studioRecordStageDecision(rt, address, { person, stageId, challengeId, response: body["response"] as Json }, { verifier });
           ctx.json(200, { callId: null, decisionIds: recorded.decisionIds });
-        });
+        }, ctx);
       },
     },
   ];

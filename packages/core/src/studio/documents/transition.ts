@@ -11,7 +11,7 @@ import {
 import { validateWithZod, type StudioValidationResult } from "../validation.ts";
 
 /** The sha256 of contracts/studio/documents/transition.schema.json. The mirror agreement test checks this pin. */
-export const TRANSITION_SCHEMA_SHA256 = "36fc2a18d12f7bfd6fafd7dd3d435bd3dca38569c20f9cb052ab741ed8828ca4";
+export const TRANSITION_SCHEMA_SHA256 = "6ae883333e3c8b2d120787b6130d5cabb73f10b44888e64165146e8dff9526f3";
 
 /**
  * A contract transition between two shots: a match or a generated bridge (phase 6, station 23).
@@ -28,6 +28,7 @@ export const transitionSchema = z
     frames: nonNegativeIntegerSchema,
     correspondence: correspondenceSchema.optional(),
     audioRelation: audioRelationSchema,
+    audioOverlapFrames: z.number().int().min(1).max(300).optional(),
     prompt: nonEmptyStringSchema.optional(),
   })
   .strict()

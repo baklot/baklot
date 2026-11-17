@@ -206,6 +206,7 @@ const transitionSchema = z
     frames: nonNegativeInteger,
     correspondence: correspondence.optional(),
     audioRelation,
+    audioOverlapFrames: z.number().int().min(1).max(300).optional(),
     prompt: nonEmptyString.optional(),
   })
   .strict();

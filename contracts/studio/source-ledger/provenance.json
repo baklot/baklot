@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "fixtures": {
+    "valid-two-kinds.json": { "class": "synthetic", "sources": ["contracts/studio/source-ledger.schema.json"], "assumptions": ["The production, model, provider, media files, digests, rights and check results are synthetic; the second file has a measured mismatch."], "dropped": [] },
+    "invalid-file-without-match.json": { "class": "synthetic", "sources": ["contracts/studio/source-ledger.schema.json"], "assumptions": ["The file has no recorded match result."], "dropped": [], "rejects": { "layer": "schema", "instancePath": "/files/0", "keyword": "required" } },
+    "invalid-file-unknown-field.json": { "class": "synthetic", "sources": ["contracts/studio/source-ledger.schema.json"], "assumptions": ["The file has an unknown field."], "dropped": [], "rejects": { "layer": "schema", "instancePath": "/files/0", "keyword": "additionalProperties" } },
+    "invalid-duplicate-maker.json": { "class": "synthetic", "sources": ["contracts/studio/source-ledger.schema.json"], "assumptions": ["A maker occurs twice in one row."], "dropped": [], "rejects": { "layer": "schema", "instancePath": "/rows/0/madeWith", "keyword": "uniqueItems" } }
+  }
+}

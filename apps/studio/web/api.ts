@@ -85,7 +85,7 @@ export const api = {
     postJson<{ noteId: string }>(`${stagePath(productionId, stageId)}/notes/${encodeURIComponent(noteId)}/withdraw`, {}, sessionToken),
   stageCall: (productionId: string, stageId: string, input: { viewDigest: string; call: "accept" | "send_back" }) =>
     postJson<{ callId: string }>(`${stagePath(productionId, stageId)}/calls`, { ...input, tz: timeZone() }, sessionToken),
-  prepareStageDecision: (productionId: string, stageId: string, input: { viewDigest: string; call: "accept" | "send_back" }) =>
+  prepareStageDecision: (productionId: string, stageId: string, input: { viewDigest: string } & ({ call: "accept" | "send_back" } | { call: "choose"; choice: string })) =>
     postJson<{ challengeId: string; webAuthnChallenge: string }>(`${stagePath(productionId, stageId)}/calls/prepare`, { ...input, tz: timeZone() }, sessionToken),
   recordStageDecision: (productionId: string, stageId: string, input: { challengeId: string; response: unknown }) =>
     postJson<{ callId: null; decisionIds: readonly string[] }>(`${stagePath(productionId, stageId)}/calls/record`, input, sessionToken),
@@ -124,6 +124,14 @@ let sessionToken: string | undefined;
 /** Records the session the page holds, so the stage calls carry its CSRF token. Null on sign-out. */
 export function useSession(session: SessionView | null): void {
   sessionToken = session?.csrfToken;
+}
+
+/** Sends recording bytes using the current session's CSRF token. */
+export async function uploadStudioRecording(path: string, bytes: ArrayBuffer, mediaType: string): Promise<{ revision: number }> {
+  const headers: Record<string, string> = { accept: "application/json", "content-type": mediaType };
+  if (sessionToken !== undefined) headers["x-csrf-token"] = sessionToken;
+  const response = await fetch(path, { method: "PUT", credentials: "same-origin", headers, body: bytes });
+  return answer<{ revision: number }>(response);
 }
 
 /** The person's IANA time zone, which the server uses only for the day and month in lines. */

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { existsSync } from "node:fs";
-import { ASSEMBLY_METADATA_LIMIT, DECODER_METADATA_LIMIT, SANDBOX_LAUNCHER, SANDBOX_LAUNCHER_ENV, SANDBOX_ROOTFS, assertConfined, confinedSandboxSession, deployedLauncherRefusal, exposureFileSession, exposureNetworkSession, sandboxChildEnv } from "../src/sandbox-launch.ts";
+import { ASSEMBLY_METADATA_LIMIT, DECODER_METADATA_LIMIT, SANDBOX_LAUNCHER, SANDBOX_LAUNCHER_ENV, SANDBOX_ROOTFS, assertConfined, confinedSandboxSession, deployedLauncherRefusal, exposureFileSession, exposureNetworkSession, requireSandboxDeleted, sandboxChildEnv } from "../src/sandbox-launch.ts";
+import canary from "./fixtures/sandbox-delete-canary.json";
 
 describe("sandbox session arguments (not deployed confinement proof)", () => {
  it("binds unique detached sessions to the isolated root and a credential-free environment", () => {
@@ -37,5 +38,40 @@ describe("sandbox session arguments (not deployed confinement proof)", () => {
   if (!existsSync(SANDBOX_LAUNCHER)) expect(deployedLauncherRefusal()).toContain("REFUSED");
   expect(DECODER_METADATA_LIMIT).toBe(4096);
   expect(ASSEMBLY_METADATA_LIMIT).toBe(16_384);
+ });
+});
+
+describe("sandbox delete result", () => {
+ const name = "backlot-missing-7a8ea33877f0d209fcc49f12";
+ const logged = canary.line.split("error=none ")[1]!;
+ const missing = { code: 1, signal: null, stderr: Buffer.from(`${logged}\n`) };
+
+ it("accepts exit zero and the exact deployed missing-sandbox response", () => {
+  expect(requireSandboxDeleted(name, { code: 0, signal: null, stderr: Buffer.alloc(0) })).toBe("deleted");
+  expect(requireSandboxDeleted(name, missing)).toBe("already absent");
+  expect(requireSandboxDeleted(name, { ...missing, stderr: Buffer.from(logged) })).toBe("already absent");
+  expect(requireSandboxDeleted(name, { ...missing, stderr: Buffer.from(`${logged}\r\n`) })).toBe("already absent");
+ });
+ it("accepts the recorded sentence as a trimmed whole line in launcher output", () => {
+  for (const output of [logged, `  ${logged} \t`, `warning\n${logged}\nmore output`, `\r\n \t${logged}\r\n`]) {
+   expect(requireSandboxDeleted(name, { ...missing, stderr: Buffer.from(output) })).toBe("already absent");
+  }
+ });
+ it("rejects other exit codes, errors, signals, and messages", () => {
+  for (const result of [
+   { ...missing, code: 2 },
+   { ...missing, stderr: Buffer.from("permission denied\n") },
+   { ...missing, stderr: Buffer.from(`${logged.replace(name, "another-sandbox")}\n`) },
+   { ...missing, stderr: Buffer.from(`prefix ${logged}\n`) },
+   { ...missing, stderr: Buffer.from(`resource not found: ${name}\n`) },
+   { ...missing, stderr: Buffer.from("sandbox is not running\n") },
+   { ...missing, signal: "SIGKILL" as const },
+   { ...missing, error: new Error("launcher timed out") },
+   { ...missing, code: 0, error: new Error("launcher failed") },
+  ]) {
+   expect(() => requireSandboxDeleted(name, result)).toThrow();
+  }
+  expect(() => requireSandboxDeleted(name, { ...missing, code: 2 })).toThrow(`code=2 signal=none error=none ${logged}`);
+  expect(() => requireSandboxDeleted(name, { ...missing, stderr: Buffer.from("permission denied\n") })).toThrow("code=1 signal=none error=none permission denied");
  });
 });

@@ -1,0 +1,1 @@
+{"schemaVersion":1,"fixtures":{"valid-synthetic.json":{"class":"synthetic","sources":[],"assumptions":["Synthetic recording set."],"dropped":[]},"invalid-missing-file.json":{"class":"synthetic","sources":[],"assumptions":["Synthetic item without file state."],"dropped":[],"rejects":{"layer":"schema","instancePath":"/items/0","keyword":"required"}}}}

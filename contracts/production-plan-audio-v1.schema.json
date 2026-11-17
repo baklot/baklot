@@ -1,0 +1,86 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backlot.local/contracts/production-plan-audio-v1.schema.json",
+  "title": "Audio production plan v1",
+  "type": "object", "additionalProperties": false,
+  "required": ["schemaVersion", "medium", "title", "brief", "canonVersion", "sampleRate", "durationEnvelope", "cast", "recordings", "lines", "prohibitions", "contractDocuments", "deliverables"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "medium": { "const": "audio" },
+    "title": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" },
+    "brief": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" },
+    "canonVersion": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest" },
+    "sampleRate": { "type": "integer", "minimum": 8000, "maximum": 192000 },
+    "durationEnvelope": {
+      "type": "object", "additionalProperties": false, "required": ["minSamples", "maxSamples"],
+      "properties": {
+        "minSamples": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger" },
+        "maxSamples": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger" }
+      }
+    },
+    "cast": { "type": "array", "minItems": 1, "items": { "$ref": "https://backlot.local/contracts/production-plan-audio-v1.schema.json#/$defs/castMember" } },
+    "recordings": { "type": "array", "minItems": 1, "maxItems": 200, "items": { "$ref": "https://backlot.local/contracts/production-plan-audio-v1.schema.json#/$defs/recording" } },
+    "lines": { "type": "array", "items": { "$ref": "https://backlot.local/contracts/production-plan-audio-v1.schema.json#/$defs/line" } },
+    "prohibitions": { "type": "array", "items": { "$ref": "https://backlot.local/contracts/production-plan-audio-v1.schema.json#/$defs/prohibition" } },
+    "contractDocuments": { "type": "array", "items": { "$ref": "https://backlot.local/contracts/production-plan-v3.schema.json#/$defs/planContractDocument" } },
+    "deliverables": { "type": "array", "items": { "$ref": "https://backlot.local/contracts/production-plan-audio-v1.schema.json#/$defs/deliverable" } }
+  },
+  "$defs": {
+    "prohibition": {
+      "type": "object", "additionalProperties": false, "required": ["kind", "scope", "detail"],
+      "properties": {
+        "kind": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/prohibitionKind" },
+        "scope": { "const": "production" },
+        "detail": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" }
+      }
+    },
+    "castMember": {
+      "oneOf": [
+        { "type": "object", "additionalProperties": false, "required": ["id", "name", "role", "voiceId"], "properties": {
+          "id": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/localId" },
+          "name": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" },
+          "role": { "const": "narrator" },
+          "voiceId": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" }
+        } },
+        { "type": "object", "additionalProperties": false, "required": ["id", "name", "role", "personId"], "properties": {
+          "id": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/localId" },
+          "name": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" },
+          "role": { "const": "known_person" },
+          "personId": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/localId" }
+        } }
+      ]
+    },
+    "recording": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "order", "segmentId", "where", "speakerIds", "lineIds", "targetSamples"],
+      "properties": {
+        "id": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/localId" },
+        "order": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger" },
+        "segmentId": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/localId" },
+        "where": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "speakerIds": { "type": "array", "minItems": 1, "maxItems": 12, "uniqueItems": true, "items": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/localId" } },
+        "lineIds": { "type": "array", "uniqueItems": true, "items": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/localId" } },
+        "targetSamples": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger" }
+      }
+    },
+    "line": {
+      "type": "object", "additionalProperties": false, "required": ["id", "recordingId", "speakerId", "text"],
+      "properties": {
+        "id": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/localId" },
+        "recordingId": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/localId" },
+        "speakerId": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/localId" },
+        "text": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" }
+      }
+    },
+    "deliverable": {
+      "type": "object", "additionalProperties": false, "required": ["id", "output"],
+      "properties": {
+        "id": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/artifactId" },
+        "output": { "type": "object", "additionalProperties": false, "required": ["kind", "mixTarget"], "properties": {
+          "kind": { "const": "sound" },
+          "mixTarget": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" }
+        } }
+      }
+    }
+  }
+}

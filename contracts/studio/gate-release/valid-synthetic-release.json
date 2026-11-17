@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "graphSha256": "ecb5d22095df9b0eff5f8cc283d755c760a22f6b0e6467324352788a03aa0703",
+  "graphSha256": "8753558b71df41d7d6ce841cb9f6e4aa1555011b935b1f963580af18aac4465a",
   "instruments": {
     "animatic-currency": {
       "implementationDigest": "sha256:3e721961a56fa69b7b1ebb08dce0c34f3c66a5bb27a5c9bea8ca487c73b9f55b",
@@ -50,6 +50,16 @@
         "image": "sha256:b6ec170fe357c6216da4661290765e6dd41db1935f2d663c6f410a7926359716",
         "audio": "sha256:2ffc3c4fb23c5c7948959e826ee953da0e17e2d4bf719bd173a01f833a419271",
         "document": "sha256:668e2c3419b8db62f6c6fa3cc1de06a2d5acae4c7b1864ee6793b846b7a40375"
+      }
+    },
+    "audio-plan-preflight": {
+      "implementationDigest": "sha256:143a0933c0cf793e55bead4d07afc09b99d1c714fa97fc319575208d0a0be4c6",
+      "controls": {
+        "cel_animation": "sha256:b634c17fae570dd99cc1d2d8befccbd480d67f11e47704430a0315ec980a8899",
+        "photoreal": "sha256:aeab36b4c466e6db56bc6509157370c6a22ac6f2de67927e9cbe30aa1bb23f5b",
+        "image": "sha256:1cc7e5ceaad704195a10c60984eb72d8fe83894e2e47336a05cf27f532778bd9",
+        "audio": "sha256:53a3330c8ac380fbf8aa282bad5d6003c192657fa2aa4012a0c33b13e5f00e7e",
+        "document": "sha256:4471f6e375c9644ebd1ba7ba1833afa8dd88dfead2485f28bae294175cfb2152"
       }
     },
     "audio-review": {
@@ -170,6 +180,16 @@
         "image": "sha256:c2e0294a731c80b02948decc05438f232ce3feef0c4ebef789766388bdd7c7f1",
         "audio": "sha256:8a632e7c796e1f1e881d4d74a79d6b116a471fe8239cfee44ab624ea67b90cfa",
         "document": "sha256:06a3b77f7511c05ef6b5d10f109379a3c2a17e9cee99d8d68f7e4ca51933c3c5"
+      }
+    },
+    "join-sound-timing": {
+      "implementationDigest": "sha256:af1716f71559dce7b25855ac10a6472aa9d8c920f62d974ce3afea1c4e77fb41",
+      "controls": {
+        "cel_animation": "sha256:b1bc482c9e1bb80488fcc26cd98f3bc946100d584d00019a2f8b92d291e99658",
+        "photoreal": "sha256:158013cc3fb964f3d30c194a4f558f37e7cbf7a80e2645bb32b1a769b8157a0a",
+        "image": "sha256:0069350417b34658f66fc64922209ad4bfa838f204105c2aeefc39872e7aa7d0",
+        "audio": "sha256:60c0b6195ef20e5c8df8e42beb0d3680ac1dd2115af2f924180f08e3b4afa79c",
+        "document": "sha256:186587d82f25ed36ba43d1ecdba112fccf517db6ac750a20d797165c2a75dea0"
       }
     },
     "loudness-measured": {
@@ -380,6 +400,16 @@
         "image": "sha256:78229167bfd7cd6a7d92b8874f19b6d3a4b55ea02bedf40ad3e7c3228bc86624",
         "audio": "sha256:a2600c0095f7f63b64f0a072ec4dabc0514e5cf42e9b540a319d85af0e175b71",
         "document": "sha256:60e771606237f0d87b085cd8d0e0b3f4971c4e9a26dff3bdccc1593b3c65cf6a"
+      }
+    },
+    "technique-starts-on-still": {
+      "implementationDigest": "sha256:aeffaa3f66bd84a3557c38f482b5597d638c22ca520cfffd64daf1942fbfb8e6",
+      "controls": {
+        "cel_animation": "sha256:e861086a2aa0bff78d8ddcf26a21b0c2c84ebbb26f97b3944ce92ce09fc52015",
+        "photoreal": "sha256:4d8db5e292f0699c46cd8d650aafba01e3e0295cd9fb59355a06d93758eb48cf",
+        "image": "sha256:fe3b1c07928ee992592c9c40b434173525cacabf48e83e2a1ec3025ec9356d32",
+        "audio": "sha256:05d5e529901156ae1626077d9df983f6da2cbaeff0e24ad46616693ac1e3edb1",
+        "document": "sha256:f94a4dd0a4af4a017b49e2a6b2e1585764d78a0cf77044ddc8ef843b4de4f814"
       }
     },
     "text-integrity-titled-windows": {

@@ -16,6 +16,7 @@ import type { OperationTransport, ProviderOperation } from "../operation-state.t
 import type { IsProvenPredicate } from "../../../../core/src/measurability.ts";
 import type { ChangeProposal, ChangeRefusal, ChangeRequest } from "../../../../core/src/studio/change-proposal.ts";
 import type { StudioHostedExecutor, StudioToolPort, StudioWorkDispatcher } from "./agent-ports.ts";
+import type { StudioProductionPort } from "./production-ports.ts";
 import {
   STUDIO_ADMISSION,
   STUDIO_ARTIFACT_INDEX_FORMAT,
@@ -663,6 +664,7 @@ export interface StudioRuntime {
   agentExecutor?: StudioHostedExecutor;
   workDispatcher?: StudioWorkDispatcher;
   tools?: StudioToolPort;
+  production?: StudioProductionPort;
 }
 
 export function studioProposalPath(accountId: AccountId, productionId: string, proposalId: string): string {
