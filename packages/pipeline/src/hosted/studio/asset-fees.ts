@@ -222,11 +222,12 @@ export async function verifyStudioFeeDispatchInTransaction(tx: StateTransaction,
 }
 
 /** Owner write-offs additionally prove the liability belongs to this approved fee and indexed action. */
-export async function verifyStudioFeeWriteOffInTransaction(tx: StateTransaction, accountId: string, input: { readonly operation: ProviderOperation; readonly membership: PreparedActionOperationMembership }): Promise<void> {
+export async function verifyStudioFeeWriteOffInTransaction(tx: StateTransaction, accountId: string, input: { readonly operationId: string; readonly operation: ProviderOperation; readonly membership: PreparedActionOperationMembership }): Promise<void> {
+ if (input.operation.id !== input.operationId) throw new StateConflict("asset fee operation identity mismatch");
  const fee = await readStudioAssetFee(tx, accountId, input.operation.parentActionId);
  if (fee === null) throw new StateConflict("asset fee is not approved");
  const approval = await verifyStudioAssetFeeApprovalInTransaction(tx, accountId, fee);
  verifyPricedOperation(fee, input.operation);
- if (!approval.operationIds.includes(input.operation.id)) throw new StateConflict("asset fee operation is not approved");
- if (await history(tx, accountId, fee, input.membership, "writeoff", input.operation.id) > approval.maximumMicros) throw new StateConflict("asset fee ceiling exceeded");
+ if (!approval.operationIds.includes(input.operationId)) throw new StateConflict("asset fee operation is not approved");
+ if (await history(tx, accountId, fee, input.membership, "writeoff", input.operationId) > approval.maximumMicros) throw new StateConflict("asset fee ceiling exceeded");
 }

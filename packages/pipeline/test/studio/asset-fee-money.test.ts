@@ -663,10 +663,11 @@ describe("fee authorization against real request and owner records", () => {
   const operation = await h.operations.getOperation(admitted.operation.id);
   if (!operation) throw new Error("operation missing");
   const membership = await prepareActionOperationMembership(h.db, ACCOUNT, LIBRARY, h.request.actionId);
-  await withoutBudgetAccess(h.db).transaction((tx) => verifyStudioFeeWriteOffInTransaction(tx, ACCOUNT, { operation, membership }));
-  await expect(withoutBudgetAccess(h.db).transaction((tx) => verifyStudioFeeWriteOffInTransaction(tx, ACCOUNT, { operation: { ...operation, parentActionId: "other" }, membership }))).rejects.toThrow();
+  await withoutBudgetAccess(h.db).transaction((tx) => verifyStudioFeeWriteOffInTransaction(tx, ACCOUNT, { operationId: operation.id, operation, membership }));
+  await expect(withoutBudgetAccess(h.db).transaction((tx) => verifyStudioFeeWriteOffInTransaction(tx, ACCOUNT, { operationId: "another-signed-operation", operation, membership }))).rejects.toThrow("asset fee operation identity mismatch");
+  await expect(withoutBudgetAccess(h.db).transaction((tx) => verifyStudioFeeWriteOffInTransaction(tx, ACCOUNT, { operationId: operation.id, operation: { ...operation, parentActionId: "other" }, membership }))).rejects.toThrow();
   await h.db.transaction(async (tx) => { tx.delete(ownerActConsumedPath(ACCOUNT, "approve_asset_fee-1")); });
-  await expect(withoutBudgetAccess(h.db).transaction((tx) => verifyStudioFeeWriteOffInTransaction(tx, ACCOUNT, { operation, membership }))).rejects.toThrow("asset fee owner decision unavailable");
+  await expect(withoutBudgetAccess(h.db).transaction((tx) => verifyStudioFeeWriteOffInTransaction(tx, ACCOUNT, { operationId: operation.id, operation, membership }))).rejects.toThrow("asset fee owner decision unavailable");
   expect(await h.db.get(reservationPath(ACCOUNT, admitted.operation.id))).toMatchObject({ status: "reserved", maximumMicros: 60 });
  });
 });

@@ -3,7 +3,7 @@ import { describe, expect, test } from "bun:test";
 import { BudgetRepository, productionBudgetPath, stationBudgetPath, type BudgetTarget } from "../src/hosted/budget-state.ts";
 import { MemoryStateDatabase } from "../src/hosted/memory-state.ts";
 import { computeAccountingTransition, validateAccountedOperation, type OperationAccounting } from "../src/hosted/operation-accounting.ts";
-import { emptyActionOperationIndex, hostedActionOperationIndexPath, OperationRepository, type TrustedQuote } from "../src/hosted/operation-state.ts";
+import { emptyActionOperationIndex, hostedActionOperationIndexPath, hostedOperationPath, OperationRepository, type TrustedQuote } from "../src/hosted/operation-state.ts";
 import { ProductionRepository, type Lease } from "../src/hosted/production-state.ts";
 
 const emptyBody = createHash("sha256").update("").digest("hex");
@@ -140,6 +140,35 @@ describe("hosted studio seams: owner write-off", () => {
     expect(settled?.state).toBe("settled");
     expect(settled?.actualMicros).toBe(60);
     expect(settled?.accounting).toEqual({ schema: 1, basis: "owner_write_off" });
+  });
+
+  test("single and batch write-offs reject a document whose ID differs from the requested key", async () => {
+    for (const batch of [false, true]) {
+      const s = await fixture({});
+      const first = (await s.operations.beginOperation({ ...s.binding, ...beginRequest })).operation;
+      const other = batch ? (await s.operations.beginOperation({ ...s.binding, ...beginRequest, logicalStepId: "shot-2" })).operation : null;
+      for (const operation of [first, ...(other ? [other] : [])]) {
+        const permit = await s.operations.authorizeDispatch({ ...s.binding, operationId: operation.id });
+        await s.operations.markUnknown(permit);
+      }
+      const target = other ?? first;
+      const original = await s.operations.getOperation(target.id);
+      if (!original) throw new Error("missing operation");
+      const path = hostedOperationPath("account", target.id);
+      await s.db.transaction(async (tx) => { tx.set(path, { ...original, id: "different-operation" }); });
+      const before = await s.budget.getProductionBudget("film");
+      const indexBefore = await s.db.get(hostedActionOperationIndexPath("account", "action"));
+      let guardRan = false;
+      const request = batch
+        ? s.operations.writeOffManyOperations({ items: [first, target].map((operation) => ({ operationId: operation.id, evidenceDigest: "owner" })), states: ["unknown"] })
+        : s.operations.writeOffOperation({ operationId: target.id, evidenceDigest: "owner", states: ["unknown"], guard: async () => { guardRan = true; } });
+      await expect(request).rejects.toThrow("operation identity mismatch");
+      expect(guardRan).toBe(false);
+      expect(await s.budget.getProductionBudget("film")).toEqual(before);
+      expect(await s.db.get(hostedActionOperationIndexPath("account", "action"))).toEqual(indexBefore);
+      expect(await s.db.get(path)).toMatchObject({ id: "different-operation", state: "unknown", actualMicros: null });
+      if (other) expect(await s.operations.getOperation(first.id)).toMatchObject({ state: "unknown", actualMicros: null });
+    }
   });
 
   test("a write-off of an acknowledged operation not in states writes nothing", async () => {

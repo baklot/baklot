@@ -588,6 +588,7 @@ export class OperationRepository {
   await this.db.transaction(async (tx) => {
    const operation = await tx.get<ProviderOperation>(path);
    if (!operation) throw new StateConflict("operation not found");
+   if (operation.id !== request.operationId) throw new StateConflict("operation identity mismatch");
    if (request.guard) await request.guard(tx, operation);
    if (!request.states.includes(operation.state)) throw new StateConflict("operation cannot be written off from its state");
    const transition = await prepareOperationIndexTransition(tx, this.accountId, operation, "settled");
@@ -615,6 +616,7 @@ export class OperationRepository {
    for (const item of request.items) {
     const operation = await tx.get<ProviderOperation>(hostedOperationPath(this.accountId, item.operationId));
     if (!operation) throw new StateConflict("operation not found");
+    if (operation.id !== item.operationId) throw new StateConflict("operation identity mismatch");
     if (!request.states.includes(operation.state)) throw new StateConflict("operation cannot be written off from its state");
     await prepareOperationIndexTransition(tx, this.accountId, operation, "settled");
     const path = hostedActionOperationIndexPath(this.accountId, operation.parentActionId);
