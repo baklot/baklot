@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { BudgetRepository, accountBudgetPath, productionBudgetPath, reservationPath, stationBudgetPath, type Budget, type Reservation } from "../../src/hosted/budget-state.ts";
+import { BudgetRepository, productionBudgetPath, reservationPath, stationBudgetPath, type Budget, type Reservation } from "../../src/hosted/budget-state.ts";
 import { hostedCredentialDocumentId } from "../../src/hosted/credential-identity.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { emptyActionOperationIndex, hostedActionOperationIndexPath, hostedOperationId, hostedOperationPath, OperationRepository } from "../../src/hosted/operation-state.ts";
@@ -30,7 +30,6 @@ const existing = 500_000;
 test("real admissions stay below the cap-based ceiling for narration longer than the reference job", async () => {
  const db = new MemoryStateDatabase();
  const budget = new BudgetRepository(db, accountId);
- await budget.createAccountBudget(1_000_000);
  await commissionStudioProduction(db, { accountId, productionId, budgetLimitMicros: 1_000_000, policy: f1Policy() }, { clock });
  await budget.createStationBudget(productionId, "voice", 1_000_000);
  const catalog = loadProviderCatalog();
@@ -74,7 +73,8 @@ test("real admissions stay below the cap-based ceiling for narration longer than
   const record = { schemaVersion: 1 as const, scope: { kind: "class" as const, operationClass: "final-voice" as const }, rules: { permitted: [candidate], mode: "cheapest_eligible" as const, fallback: false, estimates: false } };
   const plan = selectionDraftOver({ accountId, operationClass: "final-voice", facts, requirements: { generatorProhibited: false, capabilities: [], limits: {}, commercialUse: true }, routing: () => ({ classRecord: { record, revision: 1, digest: "routing" }, shotRecord: null }) });
   const request: StudioMediaRequest = { schemaVersion: 1, operationClass: "final-voice", provider: candidate.provider, model: candidate.model, kind: "speech", text: "a".repeat(characters), voice: { provider: "elevenLabs", id: "JBFqnCBsd6RMkjVDRZzb" }, languageCode: null, settings: null };
-  return admitStudioRequest({ db, address, actionId: lease.actionId, operationClass: "final-voice", payload: { logicalStepId }, facts, plan, fence, logicalStepId, expectedOrdinal: 0, clock, lease,
+  return admitStudioRequest({
+   db, address, actionId: lease.actionId, operationClass: "final-voice", payload: { logicalStepId }, facts, plan, fence, logicalStepId, expectedOrdinal: 0, clock, lease,
    requestShape: studioRequestShape, requestFor: () => request, prepare: (input, operationId) => transport.prepare(input, { operationId, publishInput: async () => { throw new Error("speech publishes no input"); } }),
    quote: ({ candidate: offer, request: input, prepared, authorize }) => quotes.quote({ accountId, productionId, actionId: lease.actionId, candidate: offer, operationClass: "final-voice", request: input, prepared, authorize }),
   });
@@ -99,7 +99,7 @@ test("real admissions stay below the cap-based ceiling for narration longer than
  }
  const total = maxima.reduce((sum, value) => sum + value, 0);
  expect(total).toBeLessThanOrEqual(ceiling.maximumMicros);
- for (const path of [accountBudgetPath(accountId), productionBudgetPath(accountId, productionId), stationBudgetPath(accountId, productionId, "voice")]) {
+ for (const path of [productionBudgetPath(accountId, productionId), stationBudgetPath(accountId, productionId, "voice")]) {
   const aggregate = await db.get<Budget>(path);
   expect(aggregate?.reservedMicros).toBe(existing + total);
   expect((aggregate?.spentMicros ?? 0) + (aggregate?.reservedMicros ?? 0) - existing).toBeLessThanOrEqual(ceiling.maximumMicros);

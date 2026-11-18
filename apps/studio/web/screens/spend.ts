@@ -39,7 +39,6 @@ export function spendScreen(frame: StudioProductionFrameView, view: StudioSpendP
         ruleRow("Reserved for work in progress", amount(view.amounts.reserved)),
         ruleRow("Budget", amount(view.amounts.budget)),
         ruleRow("Left", amount(view.amounts.left)),
-        ruleRow("Account cap", amount(view.amounts.accountBudget)),
         ruleRow(view.keysLabel, view.keysLine),
       ),
       h("p", null, "Generation runs on this account's own provider keys. There is no shared platform key."),

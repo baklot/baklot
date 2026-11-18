@@ -25,7 +25,7 @@ function scenario(entries: readonly CatalogEntry[], draft: StudioGenerationReque
  const models = entries.map(({ provider, model }) => ({ provider, model }));
  const scoped: ProviderCatalog = { revision: catalog.revision, entries, entry: (provider, model) => entries.find((item) => item.provider === provider && item.model === model), forClass: (operationClass) => entries.filter((item) => item.operationClasses.includes(operationClass)) };
  const funds = { availableMicroUsd: 1_000_000, breached: false };
- const facts: StudioAdmissionFacts = { accountId: ACCOUNT, productionId: "film", operationClass: draft.operationClass, stationId: "takes", catalog: scoped, nowDate: "2026-11-16", cap: { kind: "set", maxOperationMicroUsd: 1_000_000 }, credentials: new Map(models.map(({ provider }) => [provider, { revision: 1, state: "active" }])), budgets: { account: funds, production: funds } };
+ const facts: StudioAdmissionFacts = { accountId: ACCOUNT, productionId: "film", operationClass: draft.operationClass, stationId: "takes", catalog: scoped, nowDate: "2026-11-16", cap: { kind: "set", maxOperationMicroUsd: 1_000_000 }, credentials: new Map(models.map(({ provider }) => [provider, { revision: 1, state: "active" }])), budgets: { production: funds } };
  const rule: SelectionInput["rule"] = { mode: pin === undefined ? "cheapest_eligible" : "pinned", permitted: models, fallback: false, estimates: false, ...(pin === undefined ? {} : { pin }) };
  const plan: StudioSelectionPlan = { status: "ready", draft: { quoteCandidates: models, input: { accountId: ACCOUNT, candidates: models, rule, requirements: { generatorProhibited: false, capabilities: [], limits: {}, commercialUse: false }, catalog: { kind: "consulted", revision: scoped.revision, entries, nowDate: facts.nowDate }, credentials: models.map(({ provider }) => ({ provider, state: "active" })), maxOperationMicroUsd: 1_000_000, budgets: { kind: "not_consulted" } } } };
  const built: (StudioGenerationRequest | StudioMediaRequest)[] = [];
@@ -133,7 +133,7 @@ test("an unavailable cheaper result route is skipped before quote and the cheape
   ...s.input.plan, draft: {
    ...s.input.plan.draft, input: {
     ...s.input.plan.draft.input,
-    budgets: { kind: "consulted" as const, account: { availableMicroUsd: 15, breached: false }, production: { availableMicroUsd: 15, breached: false } },
+    budgets: { kind: "consulted" as const, production: { availableMicroUsd: 15, breached: false } },
    }
   },
  };

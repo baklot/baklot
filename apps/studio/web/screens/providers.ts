@@ -20,7 +20,7 @@ export function providersScreen(view: StudioProvidersView): HTMLElement {
     spendPane([
       ["Spent this month", view.spend.amounts.month],
       ["Reserved now", view.spend.amounts.reserved],
-      ["Account budget", view.spend.amounts.budget],
+      ["Spent in total", view.spend.amounts.spent],
     ], view.spend.note),
     h(
       "div",

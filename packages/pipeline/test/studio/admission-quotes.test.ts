@@ -260,7 +260,6 @@ async function harnessOf(state: StudioBindingState, clock: () => number, quoteFo
     ...(pricing === undefined ? {} : { pricing }),
   });
   const operations = new OperationRepository(db, ACCOUNT, { maxClockSkewMs: 0, clock, authority });
-  await budget.createAccountBudget(BIG);
   await productions.create(PRODUCTION, { hostedAdmission: STUDIO_ADMISSION, stateFormat: STUDIO_STATE_FORMAT, policyVersion: 1, engine: null });
   await budget.createProductionBudget(PRODUCTION, BIG);
   await budget.createStationBudget(PRODUCTION, "sources", BIG);

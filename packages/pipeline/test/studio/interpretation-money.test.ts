@@ -31,7 +31,7 @@ describe("change interpretation settlement (IN3)", () => {
     expect(op.actualMicros).toBeNull();
     expect(op.costEvidenceDigest).toBeNull();
     const budgets = await budgetsOf(db);
-    for (const budget of [budgets.account, budgets.production, budgets.station]) {
+    for (const budget of [budgets.production, budgets.station]) {
       expect(budget?.reservedMicros).toBe(op.maximumMicros);
       expect(budget?.spentMicros).toBe(0);
     }
@@ -52,8 +52,10 @@ describe("change interpretation settlement (IN3)", () => {
     expect(op.state).toBe("settled");
     expect(meteredMicrosOf(op)).toBeGreaterThan(op.maximumMicros);
     const budgets = await budgetsOf(db);
-    expect(budgets.account?.breached).toBe(true);
-    expect(budgets.account?.reservedMicros).toBe(0);
+    for (const budget of [budgets.production, budgets.station]) {
+      expect(budget?.breached).toBe(true);
+      expect(budget?.reservedMicros).toBe(0);
+    }
   });
 
   test("a Gemini model version other than the requested model is refused submission_unknown and never resent", async () => {

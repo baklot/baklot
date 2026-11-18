@@ -1741,7 +1741,7 @@ describe("catalog changes before generation dispatch", () => {
       }
     });
     await settlement.recordResultAndAccount({ operationId: replacementId, nonce: replacement.dispatchNonce }, replacement.resultDigest, "replacement-cost");
-    expect((await new BudgetRepository(w.db, ACCOUNT).getAccountBudget())?.reservedMicros).toBe(0);
+    expect((await new BudgetRepository(w.db, ACCOUNT).getProductionBudget(ADDRESS.productionId))?.reservedMicros).toBe(0);
     expect((await w.db.get<Action>(hostedActionPath(ACCOUNT, queued.actionId)))?.status).toBe("succeeded");
   });
 
@@ -1789,7 +1789,7 @@ describe("catalog changes before generation dispatch", () => {
     expect(finished.outcome).toMatchObject({ outcome: "not_submitted", reason: "spend_refused", notSubmittedReason: "catalog_changed" });
     expect((await w.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, first.operation.id)))?.state).toBe("not_submitted");
     expect(w.transport.sent).toHaveLength(0);
-    expect((await new BudgetRepository(w.db, ACCOUNT).getAccountBudget())?.reservedMicros).toBe(0);
+    expect((await new BudgetRepository(w.db, ACCOUNT).getProductionBudget(ADDRESS.productionId))?.reservedMicros).toBe(0);
   });
 
   test("a result arriving after a catalog change keeps the revision it was admitted under", async () => {

@@ -144,6 +144,8 @@
 /* Labels wrap to different lengths; each row of fields lines up on its inputs, the labels rising above them. */
 .limits-form { align-items: end; }
 .limits-form .limits-none { align-self: end; padding-bottom: 12px; }
+/* The production budget's hint sits beside its field, its last line level with the inputs' text, as .limits-none is. */
+.limits-form .limits-hint { align-self: end; padding-bottom: 12px; }
 .limits-form .limits-group { grid-column: 1 / -1; min-width: 0; margin: 0; padding: 16px 0 0; border: 0; border-top: 1px solid var(--hair); }
 .limits-form .limits-group legend { float: left; width: 100%; padding: 0; font-weight: 650; }
 .limits-form .limits-group legend + .hint { clear: both; padding-top: 4px; max-width: 72ch; }

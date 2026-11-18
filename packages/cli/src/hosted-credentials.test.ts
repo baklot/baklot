@@ -23,7 +23,7 @@ describe("hosted worker credential reader", () => {
   await vault.save("account", "kie", "account-secret"); await vault.save("other", "kie", "other-secret");
   const state = new MemoryStateDatabase(); const budget = new BudgetRepository(state, "account");
   const productions = new ProductionRepository(state, "account", { maxClockSkewMs: 0 });
-  await budget.createAccountBudget(100); await productions.create("film", null); await budget.createProductionBudget("film", 100);
+  await productions.create("film", null); await budget.createProductionBudget("film", 100);
   await productions.enqueue({ productionId: "film", expectedRevision: 0, nextStatus: "active", nextState: null, action: { id: "action", kind: "shot-generation", paid: false, payload: null } });
   await state.transaction(async (tx) => { const path = hostedActionOperationIndexPath("account", "action"); if (!await tx.get(path)) tx.create(path, emptyActionOperationIndex("film", "action")); });
   const lease = await productions.claim("film", "action", 1, "worker", "claim", 60_000); if (!lease) throw new Error("claim failed");
@@ -79,7 +79,7 @@ describe("hosted worker credential reader", () => {
   await vault.save("other", vaultProvider, "other-account-key");
   const state = new MemoryStateDatabase(), budget = new BudgetRepository(state, "account");
   const productions = new ProductionRepository(state, "account", { maxClockSkewMs: 0 });
-  await budget.createAccountBudget(100); await productions.create("film", null); await budget.createProductionBudget("film", 100);
+  await productions.create("film", null); await budget.createProductionBudget("film", 100);
   await productions.enqueue({ productionId: "film", expectedRevision: 0, nextStatus: "active", nextState: null, action: { id: "action", kind: "shot-generation", paid: false, payload: null } });
   await state.transaction(async (tx) => { const path = hostedActionOperationIndexPath("account", "action"); if (!await tx.get(path)) tx.create(path, emptyActionOperationIndex("film", "action")); });
   const lease = await productions.claim("film", "action", 1, "worker", "claim", 60_000);
@@ -104,7 +104,7 @@ describe("hosted worker credential reader", () => {
 
   const state = new MemoryStateDatabase(), budget = new BudgetRepository(state, "account");
   const productions = new ProductionRepository(state, "account", { maxClockSkewMs: 0 });
-  await budget.createAccountBudget(100); await productions.create("film", null); await budget.createProductionBudget("film", 100);
+  await productions.create("film", null); await budget.createProductionBudget("film", 100);
   await productions.enqueue({ productionId: "film", expectedRevision: 0, nextStatus: "active", nextState: null, action: { id: "action", kind: "shot-generation", paid: false, payload: null } });
   await state.transaction(async (tx) => {
    const path = hostedActionOperationIndexPath("account", "action");

@@ -1,13 +1,13 @@
 /**
- * The limits screen's read and form shape (L81). The view is read from one snapshot: the account budget, the shared
- * library, the selected production and its stage budgets, and the change caps. The server parses the form and the web
- * client renders the view; both import these types from here, so the web never imports from the server.
+ * The limits screen's read and form shape (L81). The view reads the selected production and its stage budgets and the
+ * change caps from one snapshot. The server parses the form and the web client renders the view; both import these types
+ * from here, so the web never imports from the server.
  */
 import { OPERATION_CLASSES, OPERATION_CLASS_IDS, type OperationClass } from "../../../../core/src/operation-classes.ts";
 import { operationCapFor, validateOperationClassSettings, type OperationClassSettings } from "../../../../core/src/operation-class-settings.ts";
 import type { CreativeStation } from "../../../../core/src/studio/common.ts";
 import { validateBrief } from "../../../../core/src/studio/documents/brief.ts";
-import { accountBudgetPath, productionBudgetPath, stationBudgetPath, type Budget } from "../budget-state.ts";
+import { productionBudgetPath, stationBudgetPath, type Budget } from "../budget-state.ts";
 import { operationClassSettingsPath } from "../operation-class-settings.ts";
 import { StateConflict, type StateDatabase } from "../production-state.ts";
 import { loadProviderCatalog } from "../provider-catalog.ts";
@@ -15,7 +15,6 @@ import { readStudioArtifact } from "./artifact-store.ts";
 import { readStudioCommission } from "./commission-store.ts";
 import { studioArtifactPointerPath, studioArtifactRevisionPath, studioDigest, studioProductionScope } from "./contract.ts";
 import { INTERPRETATION_CLASS } from "./interpretation-availability.ts";
-import { STUDIO_LIBRARY_PRODUCTION_ID } from "./library.ts";
 import { withStudioSpendRead } from "./spend.ts";
 import { effectiveStageDefinition, loadStudioStageRegistry } from "./stage-registry.ts";
 import { studioMoney } from "./stage-view.ts";
@@ -24,8 +23,6 @@ import { readStudioIndexNewestFirst, readStudioTitle, StudioViewRefused, studioP
 /** The limits form, in micro-USD. Null and omitted amounts leave that target unchanged. */
 export interface LimitsForm {
  readonly productionId: string | null;
- readonly accountBudgetMicros: number | null;
- readonly sharedLibraryBudgetMicros: number | null;
  readonly productionBudgetMicros: number | null;
  readonly stageBudgets: Readonly<Partial<Record<CreativeStation, number>>>;
  readonly caps: Readonly<Partial<Record<OperationClass, number>>>;
@@ -49,10 +46,8 @@ export interface StudioLimitsView {
  readonly productionId: string | null;
  readonly rows: readonly StudioLimitsRow[];
  readonly fields: {
-  readonly account: number | null;
-  readonly library: number | null;
   readonly production: number | null;
-  readonly amounts: { readonly account: string; readonly library: string; readonly production: string };
+  readonly amounts: { readonly production: string };
   readonly stages: readonly { readonly phase: string; readonly stages: readonly { readonly id: CreativeStation; readonly label: string; readonly fieldLabel: string; readonly limitMicros: number | null; readonly value: string }[] }[];
   readonly caps: readonly { readonly operationClass: OperationClass; readonly label: string; readonly fieldLabel: string; readonly maxMicros: number | null; readonly value: string }[];
  };
@@ -72,12 +67,12 @@ function inputValue(micros: number | null): string {
  return fraction === "" ? String(whole) : `${whole}.${fraction}`;
 }
 
-function budgetRow(label: string, budget: Budget | null): StudioLimitsRow {
+function budgetRow(label: string, budget: Budget | null, zeroIsUnset = false): StudioLimitsRow {
  if (budget !== null && (![budget.limitMicros, budget.spentMicros, budget.reservedMicros].every((v) => Number.isSafeInteger(v) && v >= 0)
   || typeof budget.breached !== "boolean")) throw new Error("invalid budget");
  return {
   label, kind: "budget", limitMicros: budget?.limitMicros ?? null, spentMicros: budget?.spentMicros ?? null,
-  reservedMicros: budget?.reservedMicros ?? null, limit: budget === null ? "Not set" : studioMoney(budget.limitMicros),
+  reservedMicros: budget?.reservedMicros ?? null, limit: budget === null || (zeroIsUnset && budget.limitMicros === 0) ? "Not set" : studioMoney(budget.limitMicros),
   spent: budget === null ? "Not set" : studioMoney(budget.spentMicros),
   reserved: budget === null ? "Not set" : studioMoney(budget.reservedMicros), breached: budget?.breached ?? false,
  };
@@ -105,11 +100,7 @@ export async function readStudioLimitsView(db: StateDatabase, accountId: string,
     }
     const selected = productionId ?? productions[0]?.id ?? null;
     if (selected !== preparedProduction) throw new LimitsViewMoved("production selection changed while reading limits");
-    const [account, library, settings] = await Promise.all([
-     snapshot.get<Budget>(accountBudgetPath(accountId)),
-     snapshot.get<Budget>(productionBudgetPath(accountId, STUDIO_LIBRARY_PRODUCTION_ID)),
-     snapshot.get<OperationClassSettings>(operationClassSettingsPath(accountId)),
-    ]);
+    const settings = await snapshot.get<OperationClassSettings>(operationClassSettingsPath(accountId));
     const checked = settings === null ? null : validateOperationClassSettings(settings);
     if (checked !== null && !checked.valid) throw new Error("operation class settings are invalid");
     const caps = OPERATION_CLASS_IDS.filter((operationClass) => catalog.forClass(operationClass).length > 0).map((operationClass) => {
@@ -118,7 +109,7 @@ export async function readStudioLimitsView(db: StateDatabase, accountId: string,
      const label = operationClass === INTERPRETATION_CLASS ? "Change cap per request" : `${OPERATION_CLASSES[operationClass].job} cap per request`;
      return { operationClass, label, fieldLabel: `${label} (USD)`, maxMicros, value: inputValue(maxMicros) };
     });
-    const rows: StudioLimitsRow[] = [budgetRow("Account budget", account), budgetRow("Shared library", library)];
+    const rows: StudioLimitsRow[] = [];
     let production: Budget | null = null;
     let stages: StudioLimitsView["fields"]["stages"] = [];
     if (selected !== null) {
@@ -136,7 +127,7 @@ export async function readStudioLimitsView(db: StateDatabase, accountId: string,
       Promise.all(registry.inPhaseOrder.map((stage) => snapshot.get<Budget>(stationBudgetPath(accountId, selected, stage.id)))),
      ]);
      production = productionBudget;
-     rows.push(budgetRow(`${title} · production`, productionBudget));
+     rows.push(budgetRow(`${title} · production`, productionBudget, true));
      const brief = preparedBrief?.content == null ? null : validateBrief(preparedBrief.content);
      const scope = { medium: commission?.medium ?? "picture", form: commission?.form ?? (brief?.valid ? brief.value.form : null), story: commission?.story ?? (brief?.valid ? brief.value.story : null) } as const;
      const byStage = new Map(registry.inPhaseOrder.map((stage, index) => [stage.id, stageBudgets[index] ?? null]));
@@ -162,8 +153,8 @@ export async function readStudioLimitsView(db: StateDatabase, accountId: string,
     return {
      emptyFormLine: EMPTY_FORM_LINE,
      productions, productionId: selected, rows, fields: {
-      account: account?.limitMicros ?? null, library: library?.limitMicros ?? null, production: production?.limitMicros ?? null,
-      amounts: { account: inputValue(account?.limitMicros ?? null), library: inputValue(library?.limitMicros ?? null), production: inputValue(production?.limitMicros ?? null) },
+      production: production?.limitMicros ?? null,
+      amounts: { production: inputValue(production === null || production.limitMicros === 0 ? null : production.limitMicros) },
       stages, caps,
      }
     };

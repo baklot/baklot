@@ -63,7 +63,6 @@ async function harness(prepare?: PrepareHook): Promise<Harness> {
   const clock = () => 1000;
   const productions = new ProductionRepository(db, ACCOUNT, { maxClockSkewMs: 0, clock });
   const operations = new OperationRepository(db, ACCOUNT, { maxClockSkewMs: 0, clock, authority });
-  await budget.createAccountBudget(10_000);
   return { db, budget, productions, operations };
 }
 

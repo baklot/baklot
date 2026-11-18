@@ -10,7 +10,7 @@ import type { ArtifactDigest } from "../../../core/src/domain.ts";
 import { owningStation, type OperationClass } from "../../../core/src/operation-classes.ts";
 import type { ArtifactStore, StoredArtifact } from "../../../core/src/ports.ts";
 import { createKieWireFake } from "../../../providers/test/wire-fakes/kie.ts";
-import { BudgetRepository, accountBudgetPath, productionBudgetPath, reservationPath, stationBudgetPath, type Budget, type Reservation } from "../../src/hosted/budget-state.ts";
+import { BudgetRepository, legacyAccountBudgetPath, productionBudgetPath, reservationPath, stationBudgetPath, type Budget, type Reservation } from "../../src/hosted/budget-state.ts";
 import { hostedCredentialDocumentId } from "../../src/hosted/credential-identity.ts";
 import { emptyActionOperationIndex, hostedActionOperationIndexPath, prepareOperationIndexAppend, readActionOperationIndexInTransaction, type ActionOperationIndex, type IndexedOperationState } from "../../src/hosted/operation-index.ts";
 import { appendOperationLedgerEntry } from "../../src/hosted/operation-ledger.ts";
@@ -125,7 +125,6 @@ async function world(): Promise<World> {
  const db = new MemoryStateDatabase();
  const seeded = await seedF4(db, { clock });
  const budget = new BudgetRepository(db, ACCOUNT);
- if ((await budget.getAccountBudget()) === null) await budget.createAccountBudget(BUDGET_LIMIT);
  if ((await budget.getProductionBudget(PRODUCTION)) === null) await budget.createProductionBudget(PRODUCTION, BUDGET_LIMIT);
  for (const stationId of [TAKES, STILLS]) {
   if ((await budget.getStationBudget(PRODUCTION, stationId)) === null) await budget.createStationBudget(PRODUCTION, stationId, BUDGET_LIMIT);
@@ -361,18 +360,31 @@ describe("E12: the read models behind the provider surfaces", () => {
 
  test("the budget panel shows breached takes with the settling operation as evidence", async () => {
   const w = await world();
-  await setLimit(w.db, accountBudgetPath(ACCOUNT), 600_000);
+  await w.db.transaction(async (tx) => { tx.set(legacyAccountBudgetPath(ACCOUNT), { limitMicros: 1, spentMicros: 1, reservedMicros: 0, breached: true }); });
   await setLimit(w.db, productionBudgetPath(ACCOUNT, PRODUCTION), 600_000);
   await setLimit(w.db, stationBudgetPath(ACCOUNT, PRODUCTION, TAKES), 600_000);
   const op = await settledKieTake(w, 143);
 
   const panel = await views.studioBudgetPanel(w.db, ADDRESS, { clock, stationIds: [TAKES, STILLS] });
   expect(panel.stations.find((row) => row.target.kind === "station" && row.target.stationId === TAKES)).toMatchObject({ breached: true, spentMicros: 715_000, evidence: [op.id] });
-  expect(panel.account).toMatchObject({ breached: true, evidence: [op.id] });
+  expect(Object.hasOwn(panel, "account")).toBe(false);
   expect(panel.production).toMatchObject({ breached: true, evidence: [op.id] });
 
   const holds = await views.studioHolds(w.db, ADDRESS, { clock, stationIds: [TAKES, STILLS] });
   expect(holds).toContainEqual(expect.objectContaining({ reason: "budget_breached", clearedBy: "clear_breach" }));
+  expect(holds.some((hold) => hold.reason === "budget_breached" && hold.subject === "account")).toBe(false);
+ });
+
+ test("obsolete library and checks budgets never appear as production rows or budget holds", async () => {
+  const w = await world();
+  for (const productionId of ["studio-library", "studio-checks"]) {
+   await w.db.transaction(async (tx) => {
+    tx.set(productionBudgetPath(ACCOUNT, productionId), { limitMicros: 1, spentMicros: 2, reservedMicros: 0, breached: true });
+   });
+   const address = { accountId: ACCOUNT, productionId };
+   expect(await views.studioBudgetPanel(w.db, address, { clock, stationIds: [TAKES] })).toEqual({ production: null, stations: [] });
+   expect((await views.studioHolds(w.db, address, { clock, stationIds: [TAKES] })).some((hold) => hold.reason === "budget_breached")).toBe(false);
+  }
  });
 
  test("the provider panel shows kie failing at revision 1", async () => {
@@ -419,7 +431,7 @@ describe("E12: the read models behind the provider surfaces", () => {
   expect(preview.selection.unpriced).not.toContain("oxen/kling-video-v4-0-image-to-video");
   expect(preview.excluded.length).toBeGreaterThan(0);
   expect(preview.excluded.every((row) => row.step < 7)).toBe(true);
-  expect(preview.budgets.account.breached).toBe(false);
+  expect(Object.hasOwn(preview.budgets, "account")).toBe(false);
  });
 
  test("an unset stage budget is null in both the admission preview and shot routing", async () => {
@@ -432,7 +444,6 @@ describe("E12: the read models behind the provider surfaces", () => {
   const withoutLimit = await views.studioAdmissionPreview(w.db, ADDRESS, "SH02", "shot-video", options);
   if (withoutLimit.status !== "previewed") throw new Error("preview held");
   expect(withoutLimit.budgets.station).toBeNull();
-  expect(withoutLimit.budgets.account).toEqual(withLimit.budgets.account);
   expect(withoutLimit.budgets.production).toEqual(withLimit.budgets.production);
   const routing = await views.studioShotRouting(w.db, ADDRESS, "SH02", options);
   const take = routing.previews?.["shot-video"];

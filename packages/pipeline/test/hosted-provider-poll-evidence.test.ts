@@ -20,7 +20,7 @@ describe("private provider poll evidence", () => {
   try {
    const db = new MemoryStateDatabase(), accountId = "account", budget = new BudgetRepository(db, accountId);
    const productions = new ProductionRepository(db, accountId, { maxClockSkewMs: 0 });
-   await budget.createAccountBudget(100); await productions.create("film", null); await budget.createProductionBudget("film", 100);
+   await productions.create("film", null); await budget.createProductionBudget("film", 100);
    await productions.enqueue({ productionId: "film", expectedRevision: 0, nextStatus: "active", nextState: null, action: { id: "action", kind: "shot-generation", paid: false, payload: null } });
    await db.transaction(async (tx) => { const path = hostedActionOperationIndexPath(accountId, "action"); if (!await tx.get(path)) tx.create(path, emptyActionOperationIndex("film", "action")); });
    const lease = await productions.claim("film", "action", 1, "worker", "claim", 60_000); if (!lease) throw new Error("claim failed");
@@ -35,7 +35,7 @@ describe("private provider poll evidence", () => {
    expect(await captureProviderPollEvidence(args)).toBe(first);
    await expect(captureProviderPollEvidence({ ...args, providerJobId: "other" })).rejects.toThrow("invalid provider poll evidence");
    await expect(captureProviderPollEvidence({ ...args, operation: { ...operation, credentialRevision: 2 } })).rejects.toThrow("operation changed");
-   expect((await budget.getAccountBudget())?.reservedMicros).toBe(50);
+   expect((await budget.getProductionBudget("film"))?.reservedMicros).toBe(50);
   } finally { await rm(dir, { recursive: true, force: true }); }
  });
 
@@ -44,7 +44,7 @@ describe("private provider poll evidence", () => {
   try {
    const db = new MemoryStateDatabase(), accountId = "account", budget = new BudgetRepository(db, accountId);
    const productions = new ProductionRepository(db, accountId, { maxClockSkewMs: 0 });
-   await budget.createAccountBudget(100); await productions.create("film", null); await budget.createProductionBudget("film", 100);
+   await productions.create("film", null); await budget.createProductionBudget("film", 100);
    await productions.enqueue({ productionId: "film", expectedRevision: 0, nextStatus: "active", nextState: null, action: { id: "action", kind: "shot-generation", paid: false, payload: null } });
    await db.transaction(async (tx) => { const path = hostedActionOperationIndexPath(accountId, "action"); if (!await tx.get(path)) tx.create(path, emptyActionOperationIndex("film", "action")); });
    const lease = await productions.claim("film", "action", 1, "worker", "claim", 60_000);
@@ -68,7 +68,7 @@ describe("private provider poll evidence", () => {
    await expect(captureProviderPollEvidence({ ...args, operation: { ...operation, endpointId: "atlas.image" } })).rejects.toThrow("operation changed");
    await expect(captureProviderPollEvidence({ ...args, providerJobId: "other" })).rejects.toThrow("invalid provider poll evidence");
    await expect(captureProviderPollEvidence({ ...args, responseBytes: new Uint8Array() })).rejects.toThrow("invalid provider poll evidence");
-   expect((await budget.getAccountBudget())?.reservedMicros).toBe(50);
+   expect((await budget.getProductionBudget("film"))?.reservedMicros).toBe(50);
   } finally { await rm(dir, { recursive: true, force: true }); }
  });
 
@@ -79,7 +79,7 @@ describe("private provider poll evidence", () => {
     const now = Date.UTC(2026, 10, 17), db = new MemoryStateDatabase(), accountId = "account";
     const budget = new BudgetRepository(db, accountId);
     const productions = new ProductionRepository(db, accountId, { maxClockSkewMs: 0, clock: () => now });
-    await budget.createAccountBudget(100); await productions.create("film", null); await budget.createProductionBudget("film", 100);
+    await productions.create("film", null); await budget.createProductionBudget("film", 100);
     await productions.enqueue({ productionId: "film", expectedRevision: 0, nextStatus: "active", nextState: null, action: { id: "action", kind: "studio.media", paid: false, payload: null } });
     await db.transaction(async (tx) => { const path = hostedActionOperationIndexPath(accountId, "action"); tx.create(path, emptyActionOperationIndex("film", "action")); });
     const lease = await productions.claim("film", "action", 1, "worker", "claim", 60_000);
@@ -128,7 +128,7 @@ describe("private provider poll evidence", () => {
     } else {
      expect(await db.get(hostedArtifactProductionGrantPath(accountId, digest, "film"))).not.toBeNull();
     }
-    expect((await budget.getAccountBudget())?.reservedMicros).toBe(50);
+    expect((await budget.getProductionBudget("film"))?.reservedMicros).toBe(50);
    } finally { await rm(dir, { recursive: true, force: true }); }
   });
  }

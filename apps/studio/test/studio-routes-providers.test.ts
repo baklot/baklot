@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import type { ArtifactDigest } from "../../../packages/core/src/domain.ts";
 import type { ArtifactStore, StoredArtifact } from "../../../packages/core/src/ports.ts";
-import { accountBudgetPath, BudgetRepository, productionBudgetPath, reservationPath, type Budget, type Reservation } from "../../../packages/pipeline/src/hosted/budget-state.ts";
+import { BudgetRepository, legacyAccountBudgetPath, productionBudgetPath, reservationPath, type Budget, type Reservation } from "../../../packages/pipeline/src/hosted/budget-state.ts";
 import { hostedCredentialDocumentId } from "../../../packages/pipeline/src/hosted/credential-identity.ts";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
 import { appendOperationLedgerEntry } from "../../../packages/pipeline/src/hosted/operation-ledger.ts";
@@ -68,7 +68,6 @@ async function world(): Promise<World> {
   });
  });
  const budgets = new BudgetRepository(db, ACCOUNT);
- await budgets.createAccountBudget(1_000_000);
  await budgets.createProductionBudget(FILM, 900_000);
  await budgets.createProductionBudget(SECOND_FILM, 900_000);
  const auth = new SoftwareAuthenticator();
@@ -174,7 +173,8 @@ test("provider pages, an encoded model segment, spend and activity return the P1
   const listView = parsed<StudioProvidersView>(list);
   expect(listView.category.id).toBe("video");
   expect(listView.categories.map((item) => item.id)).toEqual(["video", "images", "3d", "audio", "music", "language"]);
-  expect(listView.spend.amounts.reserved).toBe("$0.12");
+  expect(listView.spend.amounts).toEqual({ month: "$0.00", reserved: "$0.12", spent: "$0.00" });
+  expect(["accountBudgetMicros", "budget"].filter((key) => key in listView.spend || key in listView.spend.amounts)).toEqual([]);
   expect((await request(port, w, "GET", `${base}?category=wrong`, w.session)).status).toBe(400);
   for (const category of ["images", "3d", "audio", "music", "language"] as const) {
    const response = await request(port, w, "GET", `${base}?category=${category}`, w.session);
@@ -220,6 +220,8 @@ test("provider pages, an encoded model segment, spend and activity return the P1
   expect(spend.status).toBe(200);
   const spendView = parsed<StudioSpendPage>(spend);
   expect(spendView.amounts).toMatchObject({ spent: "$0.00", reserved: "$0.12", budget: "$0.90" });
+  expect(Object.keys(spendView.amounts).sort()).toEqual(["budget", "left", "reserved", "spent"]);
+  expect("accountBudgetMicros" in spendView).toBe(false);
   expect(spendView.toSettle.map((row) => row.operationId).sort()).toEqual([...ids].sort());
   expect(spendView.toSettle[0]?.whyLine).toBe("It may have reached the provider; nothing came back.");
   const activity = await request(port, w, "GET", `/api/studio/productions/${FILM}/activity`, w.session);
@@ -259,6 +261,8 @@ test("new reads require a real current owner and hide foreign or member targets"
   expect((await request(port, w, "POST", "/account/limits/options", w.member, { accountBudgetMicros: 10 })).status).toBe(404);
   expect((await request(port, w, "POST", "/account/limits/options", w.session, { accountBudgetMicros: 10 }, { origin: "https://wrong.example" })).status).toBe(403);
   expect((await request(port, w, "POST", "/account/limits/options", w.session, { accountBudgetMicros: 10 }, { "x-csrf-token": "wrong" })).status).toBe(403);
+  // Past the session's gates, the retired account budget field is refused before anything is prepared.
+  expect((await request(port, w, "POST", "/account/limits/options", w.session, { accountBudgetMicros: 10 })).status).toBe(400);
  });
 });
 
@@ -312,6 +316,7 @@ test("settlement binds the named production, all members and a passkey, and roll
   expect(parsed<{ kind: string; line: string }>(settled)).toMatchObject({ kind: "write_off_many", line: "Settled 2 runs." });
   expect(await w.budgets.getProductionBudget(FILM)).toMatchObject({ reservedMicros: 0, spentMicros: 120_000 });
   expect(await w.budgets.getProductionBudget(SECOND_FILM)).toMatchObject({ reservedMicros: 60_000, spentMicros: 0 });
+  expect(await w.db.get(legacyAccountBudgetPath(ACCOUNT))).toBeNull();
   expect((await request(port, w, "POST", path, w.session, { challengeId: prepared.challengeId, response: proof() })).status).toBe(409);
  });
 });
@@ -354,12 +359,9 @@ test("a newly saved stage budget adopts earlier spend and reservations and follo
 test("unindexed earlier spend is not presented as an empty history or assigned an invented date", async () => {
  const w = await world();
  await w.db.transaction(async (tx) => {
-  const accountPath = accountBudgetPath(ACCOUNT);
   const productionPath = productionBudgetPath(ACCOUNT, FILM);
-  const account = await tx.get<Budget>(accountPath);
   const production = await tx.get<Budget>(productionPath);
-  if (account === null || production === null) throw new Error("missing budget");
-  tx.set(accountPath, { ...account, spentMicros: 123_000 });
+  if (production === null) throw new Error("missing budget");
   tx.set(productionPath, { ...production, spentMicros: 123_000 });
  });
  await withServer(w.deps, [providerRoutes(w.deps)], async (port) => {
@@ -373,6 +375,10 @@ test("unindexed earlier spend is not presented as an empty history or assigned a
   const spendView = parsed<StudioSpendPage>(spend);
   expect(spendView.byStage).toMatchObject([{ label: "Earlier work", spentMicros: 123_000 }]);
   expect(spendView.note).toBe("Earlier work is counted in the total and is not listed here yet.");
+  // Spent in total on Providers counts the production's earlier work too, with no account budget record to read.
+  const providers = parsed<StudioProvidersView>(await request(port, w, "GET", "/api/studio/account/providers", w.session));
+  expect(providers.spend).toMatchObject({ spentMicros: 123_000, reservedMicros: 0, amounts: { spent: "$0.1230" }, note: "Earlier work is counted in the total and is not listed here yet." });
+  expect(await w.db.get(legacyAccountBudgetPath(ACCOUNT))).toBeNull();
  });
 });
 

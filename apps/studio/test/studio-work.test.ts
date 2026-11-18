@@ -12,7 +12,7 @@ import { validateStudioPolicySnapshot, type StudioPolicySnapshot } from "../../.
 import { MemoryGcsStorageDriver } from "../../../packages/core/src/gcs-driver.ts";
 import { ArtifactCacheCapacityError, GcsArtifactStore, holdArtifactScope, withArtifactScope } from "../../../packages/core/src/gcs-store.ts";
 import { OPERATION_CLASSES } from "../../../packages/core/src/operation-classes.ts";
-import { BudgetRepository } from "../../../packages/pipeline/src/hosted/budget-state.ts";
+import { BudgetRepository, legacyAccountBudgetPath, type Reservation } from "../../../packages/pipeline/src/hosted/budget-state.ts";
 import { operationClassSettingsPath } from "../../../packages/pipeline/src/hosted/operation-class-settings.ts";
 import { loadProviderCatalog } from "../../../packages/pipeline/src/hosted/provider-catalog.ts";
 import { readStudioArtifact } from "../../../packages/pipeline/src/hosted/studio/artifact-store.ts";
@@ -233,7 +233,6 @@ async function directAudioWorld(options: { cacheBytes?: number; spoolBytes?: num
  const catalog = loadProviderCatalog();
  const routing = defaultClassRoutingRecords({ productionId: target.productionId, catalog: catalog.entries, operationClasses: ["final-voice"] }).records;
  await commissionStudioProduction(db, { ...target, budgetLimitMicros: 10_000_000, policy: f3Policy(), classRouting: routing }, { clock });
- await new BudgetRepository(db, target.accountId).createAccountBudget(10_000_000);
  await db.transaction(async (tx) => {
   tx.create(operationClassSettingsPath(target.accountId), { schemaVersion: 1, revision: 1, classes: { "final-voice": { maxOperationMicroUsd: 1_000_000 } } });
  });
@@ -827,7 +826,6 @@ describe("studio work composition", () => {
    const otherRouting = defaultClassRoutingRecords({ productionId: other.productionId, catalog: catalog.entries, operationClasses: ["final-voice"] }).records;
    await commissionStudioProduction(db, { ...other, budgetLimitMicros: 10_000_000, policy: policyFor(other.productionId), classRouting: otherRouting }, { clock });
    expect((await readStudioPolicy(db, other)).productionId).toBe(other.productionId);
-   await new BudgetRepository(db, target.accountId).createAccountBudget(10_000_000);
    await db.transaction(async (tx) => {
     tx.create(operationClassSettingsPath(target.accountId), { schemaVersion: 1, revision: 1, classes: { "final-voice": { maxOperationMicroUsd: 1_000_000 } } });
    });
@@ -954,6 +952,15 @@ describe("studio work composition", () => {
    expect(otherAction?.status).toBe("succeeded");
    expect(otherAction?.result).toMatchObject({ outcome: "result" });
    expect(await readStudioArtifact(db, { ...other, artifactId: "voice/line-two/1" })).not.toBeNull();
+   // Each production holds its own run in its own budget, and neither the runs nor the limits made an account record.
+   const budgets = new BudgetRepository(db, target.accountId);
+   for (const [address, actionId] of [[target, queued.actionId], [other, otherQueued.actionId]] as const) {
+    const membership = await prepareActionOperationMembership(db, address.accountId, address.productionId, actionId);
+    const reservation = await db.get<Reservation>(reservationPath(address.accountId, membership.operationIds[0]!));
+    expect(reservation).toMatchObject({ productionId: address.productionId, status: "reserved", productionOnly: true });
+    expect(await budgets.getProductionBudget(address.productionId)).toMatchObject({ spentMicros: 0, reservedMicros: reservation!.maximumMicros });
+   }
+   expect(await db.get(legacyAccountBudgetPath(target.accountId))).toBeNull();
   } finally {
    release.resolve();
    persist.resolve();
@@ -993,7 +1000,8 @@ describe("direct-audio spool admission", () => {
    expect(await w.db.get(hostedOperationAdmissionPath(w.target.accountId, w.target.productionId, queued.payload.logicalStepId))).toBeNull();
    expect(await w.db.get(reservationPath(w.target.accountId, operationId))).toBeNull();
    expect(await w.index(queued.actionId)).toBeNull();
-   expect(await new BudgetRepository(w.db, w.target.accountId).getAccountBudget()).toMatchObject({ reservedMicros: 0, spentMicros: 0 });
+   expect(await new BudgetRepository(w.db, w.target.accountId).getProductionBudget(w.target.productionId)).toMatchObject({ reservedMicros: 0, spentMicros: 0 });
+   expect(await w.db.get(legacyAccountBudgetPath(w.target.accountId))).toBeNull();
    expect(w.fetches).toHaveLength(0);
    expect(w.spool.usedBytes).toBe(w.spool.maxBytes);
    expect(w.reserveSpy.mock.calls[0]?.[0]).toBe(w.spool.maxBytes);
@@ -1031,7 +1039,8 @@ describe("direct-audio spool admission", () => {
    expect(await w.db.get(hostedOperationAdmissionPath(w.target.accountId, w.target.productionId, queued.payload.logicalStepId))).toBeNull();
    expect(await w.db.get(reservationPath(w.target.accountId, operationId))).toBeNull();
    expect(await w.index(queued.actionId)).toBeNull();
-   expect(await new BudgetRepository(w.db, w.target.accountId).getAccountBudget()).toMatchObject({ reservedMicros: 0, spentMicros: 0 });
+   expect(await new BudgetRepository(w.db, w.target.accountId).getProductionBudget(w.target.productionId)).toMatchObject({ reservedMicros: 0, spentMicros: 0 });
+   expect(await w.db.get(legacyAccountBudgetPath(w.target.accountId))).toBeNull();
    expect(w.fetches).toHaveLength(0);
    expect(w.spool.usedBytes).toBe(0);
    expect(w.reserveSpy).not.toHaveBeenCalled();
@@ -1090,7 +1099,13 @@ describe("direct-audio spool admission", () => {
    expect(action).toMatchObject({ status: "succeeded", result: { outcome: "result", digest } });
    const membership = await prepareActionOperationMembership(w.db, w.target.accountId, w.target.productionId, queued.actionId);
    expect(membership.operationIds).toHaveLength(1);
-   expect(await w.db.get<ProviderOperation>(hostedOperationPath(w.target.accountId, membership.operationIds[0]!))).toMatchObject({ state: "result_ready", resultDigest: digest });
+   const operation = membership.operationIds[0]!;
+   expect(await w.db.get<ProviderOperation>(hostedOperationPath(w.target.accountId, operation))).toMatchObject({ state: "result_ready", resultDigest: digest });
+   // The run's most is held in the production's budget alone: no account record exists.
+   const reservation = await w.db.get<Reservation>(reservationPath(w.target.accountId, operation));
+   expect(reservation).toMatchObject({ status: "reserved", productionOnly: true });
+   expect(await new BudgetRepository(w.db, w.target.accountId).getProductionBudget(w.target.productionId)).toMatchObject({ spentMicros: 0, reservedMicros: reservation!.maximumMicros });
+   expect(await w.db.get(legacyAccountBudgetPath(w.target.accountId))).toBeNull();
    expect(w.fake.generations).toHaveLength(1);
    expect(existsSync(publishedFile)).toBe(false);
    expect(existsSync(w.reservations.at(-1)!.directory)).toBe(false);
@@ -1125,14 +1140,14 @@ describe("direct-audio spool admission", () => {
    expect(w.logs).toEqual(["studio direct audio spool removal failed"]);
    const second = await w.enqueue("leaked-second");
    const before = await w.action(second.actionId);
-   const budgetBefore = await new BudgetRepository(w.db, w.target.accountId).getAccountBudget();
+   const budgetBefore = await new BudgetRepository(w.db, w.target.accountId).getProductionBudget(w.target.productionId);
    const secondOperation = hostedOperationId(w.target.productionId, second.payload.logicalStepId, second.payload.expectedOrdinal);
    expect(await w.work.stepMedia(w.target, second.actionId, Date.now() + 500)).toBe("nothing");
    expect(await w.action(second.actionId)).toEqual(before);
    expect(await w.index(second.actionId)).toBeNull();
    expect(await w.db.get(hostedOperationPath(w.target.accountId, secondOperation))).toBeNull();
    expect(await w.db.get(reservationPath(w.target.accountId, secondOperation))).toBeNull();
-   expect(await new BudgetRepository(w.db, w.target.accountId).getAccountBudget()).toEqual(budgetBefore);
+   expect(await new BudgetRepository(w.db, w.target.accountId).getProductionBudget(w.target.productionId)).toEqual(budgetBefore);
    expect(w.fake.generations).toHaveLength(1);
    expect(w.logs).toEqual(["studio direct audio spool removal failed"]);
    removeWorks = true;
@@ -1187,7 +1202,8 @@ describe("direct-audio spool admission", () => {
    expect(await w.db.get(hostedOperationAdmissionPath(w.target.accountId, w.target.productionId, queued.payload.logicalStepId))).toBeNull();
    expect(await w.db.get(reservationPath(w.target.accountId, operationId))).toBeNull();
    expect(await w.index(queued.actionId)).toBeNull();
-   expect(await new BudgetRepository(w.db, w.target.accountId).getAccountBudget()).toMatchObject({ reservedMicros: 0, spentMicros: 0 });
+   expect(await new BudgetRepository(w.db, w.target.accountId).getProductionBudget(w.target.productionId)).toMatchObject({ reservedMicros: 0, spentMicros: 0 });
+   expect(await w.db.get(legacyAccountBudgetPath(w.target.accountId))).toBeNull();
    expect(w.fetches).toHaveLength(0);
    const reservation = w.reservations.at(-1)!;
    expect(removedContents.at(-1)).toEqual([]);
@@ -1276,7 +1292,8 @@ describe("direct-audio spool admission", () => {
    expect(await w.db.get(hostedOperationAdmissionPath(w.target.accountId, w.target.productionId, queued.payload.logicalStepId))).toBeNull();
    expect(await w.db.get(reservationPath(w.target.accountId, operationId))).toBeNull();
    expect(await w.index(queued.actionId)).toBeNull();
-   expect(await new BudgetRepository(w.db, w.target.accountId).getAccountBudget()).toMatchObject({ reservedMicros: 0, spentMicros: 0 });
+   expect(await new BudgetRepository(w.db, w.target.accountId).getProductionBudget(w.target.productionId)).toMatchObject({ reservedMicros: 0, spentMicros: 0 });
+   expect(await w.db.get(legacyAccountBudgetPath(w.target.accountId))).toBeNull();
    expect(w.fetches).toHaveLength(0);
    expect(w.reserveSpy).not.toHaveBeenCalled();
    expect(await w.work.stepMedia(w.target, queued.actionId, Date.now() + 5_000)).toBe("finished");

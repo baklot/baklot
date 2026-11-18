@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import type { Browser, Page } from "playwright";
+import { legacyAccountBudgetPath } from "../../../packages/pipeline/src/hosted/budget-state.ts";
 import type { StudioActivityView } from "../../../packages/pipeline/src/hosted/studio/activity.ts";
 import type { StudioLimitsView } from "../../../packages/pipeline/src/hosted/studio/limits-view.ts";
 import type { StudioModelPageView, StudioProviderPageView, StudioProvidersView } from "../../../packages/pipeline/src/hosted/studio/provider-pages.ts";
@@ -209,6 +210,8 @@ describe("the provider lane's screens on the local stack", () => {
     expect(await page.locator('#topbar nav[aria-label="Account"] a').allTextContents()).toEqual(["Passkey", "Providers", "Spending limits"]);
     expect(await page.getAttribute('#topbar nav[aria-label="Account"] a[href="/account/providers"]', "aria-current")).toBe("page");
     const providers = await view<StudioProvidersView>(page, "/api/studio/account/providers?category=video");
+    expect(await page.locator(".spend-pane .rule").evaluateAll((rows) => rows.map((row) => [row.querySelector("strong")?.textContent, row.querySelector(".num")?.textContent])))
+      .toEqual([["Spent this month", providers.spend.amounts.month], ["Reserved now", providers.spend.amounts.reserved], ["Spent in total", providers.spend.amounts.spent]]);
     expect(await page.locator('nav.rail-links[aria-label="Categories"] a').allTextContents()).toEqual(providers.categories.map((category) => category.label));
     expect(providers.categories).toHaveLength(6);
     expect(await page.locator('nav.rail-links[aria-label="Categories"] a[aria-current="page"]').getAttribute("data-category")).toBe("video");
@@ -304,8 +307,17 @@ describe("the provider lane's screens on the local stack", () => {
       throw new Error("the limits view lists no stage budget or no two caps to set");
     }
     await visit(page, limitsUrl, "limits");
-    await page.fill("#limits-account", "5");
-    await page.fill("#limits-library", "1");
+    // Production, its budget, its stage budgets in phase order, then the caps: no account or shared library budget.
+    expect(await page.locator("form.limits-form :is(input, select)").evaluateAll((items) => items.map((item) => item.id))).toEqual([
+      "limits-production", "limits-production-budget",
+      ...first.fields.stages.flatMap((phase) => phase.stages.map((entry) => `limits-stage-${entry.id}`)),
+      ...first.fields.caps.map((cap) => `limits-cap-${cap.operationClass}`),
+    ]);
+    // A new production's budget is not set: its field is blank, and 0 there changes nothing, so nothing is sent.
+    expect(first.fields).toMatchObject({ production: 0, amounts: { production: "" } });
+    expect(await page.inputValue("#limits-production-budget")).toBe("");
+    await page.fill("#limits-production-budget", "0");
+    await saveLimits(page, first.emptyFormLine);
     await page.fill("#limits-production-budget", "2");
     await openStage(page, stage.id);
     await page.fill(`#limits-stage-${stage.id}`, "1");
@@ -315,15 +327,25 @@ describe("the provider lane's screens on the local stack", () => {
     const saved = await view<StudioLimitsView>(page, apiUrl);
     const rows = await page.locator("table.limits-table tbody tr").evaluateAll((items) => items.map((row) => Array.from(row.querySelectorAll("th, td")).map((cell) => cell.textContent)));
     expect(rows).toEqual(saved.rows.map((row) => [row.label, row.breached ? `${row.limit}Breached` : row.limit, row.spent, row.reserved]));
-    expect(saved.fields.account).toBe(5_000_000);
-    expect(saved.fields.library).toBe(1_000_000);
     expect(saved.fields.production).toBe(2_000_000);
+    expect(await stack.deps.db.get(legacyAccountBudgetPath(accountId))).toBeNull();
+
+    // With nothing spent or reserved, 0 unsets the budget through the same passkey act; the field then reads blank.
+    await page.fill("#limits-production-budget", "0");
+    await saveLimits(page, "Limits saved.");
+    const unset = await view<StudioLimitsView>(page, apiUrl);
+    expect(unset.fields).toMatchObject({ production: 0, amounts: { production: "" } });
+    expect(unset.rows.find((row) => row.label.endsWith(" · production"))?.limit).toBe("Not set");
+    expect(await page.inputValue("#limits-production-budget")).toBe("");
+    await page.fill("#limits-production-budget", "2");
+    await saveLimits(page, "Limits saved.");
+    expect((await view<StudioLimitsView>(page, apiUrl)).fields.production).toBe(2_000_000);
 
     await saveLimits(page, saved.emptyFormLine);
     await page.fill("#limits-cap-change-interpretation", "0");
     await saveLimits(page, "Each cap must be more than $0.");
     await page.fill("#limits-cap-change-interpretation", "");
-    await page.fill("#limits-account", "1.0000001");
+    await page.fill("#limits-production-budget", "1.0000001");
     await saveLimits(page, DOLLARS);
 
     // A run reserved and unknown at a listed stage: its budget cannot go below what it already holds.
@@ -333,6 +355,12 @@ describe("the provider lane's screens on the local stack", () => {
     await openStage(page, "sources");
     await page.fill("#limits-stage-sources", "0.01");
     await saveLimits(page, "A budget cannot be below what it has already spent and reserved.");
+
+    // Once a run is reserved, 0 would sit below what the production holds: the server refuses it and keeps the budget.
+    await visit(page, limitsUrl, "limits");
+    await page.fill("#limits-production-budget", "0");
+    await saveLimits(page, "A budget cannot be below what it has already spent and reserved.");
+    expect((await view<StudioLimitsView>(page, apiUrl)).fields.production).toBe(2_000_000);
   }, BROWSER_TIMEOUT_MS);
 
   test("Keys & spend shows the reserved run, settles it with the passkey, and Activity records it", async () => {
@@ -350,6 +378,15 @@ describe("the provider lane's screens on the local stack", () => {
     expect(await page.locator("section.settle").count()).toBe(0);
     const settled = await view<StudioSpendPage>(page, `/api/studio/productions/${encodeURIComponent(productionId)}/spend`);
     expect(await page.locator("table.by-stage tfoot td").allTextContents()).toEqual([settled.amounts.spent, settled.amounts.reserved]);
+    expect(await page.locator(".page-list > .rules > .rule > strong").allTextContents()).toEqual(["Spent", "Reserved for work in progress", "Budget", "Left", settled.keysLabel]);
+
+    // Spent in total on Providers is this one production's settled spend; no account budget record was ever made.
+    await visit(page, `${stack.origin}/account/providers`, "providers");
+    const providers = await view<StudioProvidersView>(page, "/api/studio/account/providers");
+    expect(providers.spend.spentMicros).toBe(settled.headline.spentMicros);
+    expect(providers.spend.spentMicros).toBeGreaterThan(0);
+    expect(await page.locator(".spend-pane .rule .num").allTextContents()).toEqual([providers.spend.amounts.month, providers.spend.amounts.reserved, providers.spend.amounts.spent]);
+    expect(await stack.deps.db.get(legacyAccountBudgetPath(accountId))).toBeNull();
 
     await visit(page, `${root()}/operations`, "operations");
     const activity = await view<StudioActivityView>(page, `/api/studio/productions/${encodeURIComponent(productionId)}/activity`);

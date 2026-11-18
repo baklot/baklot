@@ -14,7 +14,7 @@ import { OPERATION_CLASSES, owningStation, type OperationClass } from "../../../
 import { studioRouteFor } from "../../../../core/src/provider-endpoints.ts";
 import { selectProvider, type BudgetView, type CandidateResult, type CredentialState, type SelectionInput, type SelectionQuote, type UnitRequirements } from "../../../../core/src/provider-selection.ts";
 import { BOUNDED_QUOTE_SOURCES, type ModelRef, type SpendHoldReason } from "../../../../core/src/provider-vocabulary.ts";
-import { BudgetRepository, reservationPath, type Budget, type Reservation } from "../budget-state.ts";
+import { BudgetRepository, reservationPath, validateReservationBudgetKind, type Budget, type Reservation } from "../budget-state.ts";
 import { hostedCredentialDocumentId } from "../credential-identity.ts";
 import { currentHostedOperationId, hostedOperationId, hostedOperationPath, nextStudioAdmissionOrdinal, operationInputDigest, operationTransportDigest, prepareActionOperationMembership, type OperationAuthority, type OperationTransport, type ProviderOperation, type TrustedQuote, type VerifiedAccountingObservation } from "../operation-state.ts";
 import { loadProviderCatalog, unitPrice, type ProviderCatalog } from "../provider-catalog.ts";
@@ -75,6 +75,7 @@ export async function studioReadmissionRemaining(reader: Pick<StateTransaction, 
   const operation = await reader.get<ProviderOperation>(hostedOperationPath(address.accountId, id));
   const reservation = await reader.get<Reservation>(reservationPath(address.accountId, id));
   if (!operation || !reservation || operation.id !== id || operation.productionId !== address.productionId || operation.parentActionId !== actionId || reservation.actionId !== id || reservation.productionId !== address.productionId || reservation.maximumMicros !== operation.maximumMicros) throw new StateConflict("request accounting unavailable");
+  validateReservationBudgetKind(reservation);
   if (operation.state !== "settled" && operation.state !== "not_submitted") throw new StateConflict("an earlier request may have been submitted");
   const amounts = ledgerAmounts(reservation);
   if (amounts.reservedMicros !== 0 || (operation.state === "not_submitted" && amounts.spentMicros !== 0)) throw new StateConflict("request accounting unavailable");
@@ -115,7 +116,7 @@ export interface StudioAdmissionFacts {
  readonly cap: OperationCap;
  /** Credential metadata for each provider of the class that holds a valid record. A provider without one is absent. */
  readonly credentials: ReadonlyMap<string, { readonly revision: number; readonly state: string }>;
- readonly budgets: { readonly account: BudgetView; readonly production: BudgetView; readonly station?: BudgetView };
+ readonly budgets: { readonly production: BudgetView; readonly station?: BudgetView };
 }
 
 function budgetView(budget: Budget | null): BudgetView {
@@ -139,7 +140,7 @@ export async function capIn(reader: Pick<StateTransaction, "get">, accountId: st
 
 /**
  * The facts an admission reads from storage: the production (which must be studio-v1), the class's cap, the credential
- * metadata of its providers with the state the latest probe implies (L53), and the account, production and owning-station
+ * metadata of its providers with the state the latest probe implies (L53), and the production and owning-station
  * budgets. The catalog is the one given, or the process catalog, and the date is the clock's.
  */
 export async function loadStudioAdmissionFacts(db: StateDatabase, address: StudioAddress, operationClass: OperationClass, clock: () => number = Date.now, catalog: ProviderCatalog = loadProviderCatalog(), requestingStation?: string | null): Promise<StudioAdmissionFacts> {
@@ -166,8 +167,7 @@ export async function loadStudioAdmissionFacts(db: StateDatabase, address: Studi
  }
  const budgets = new BudgetRepository(db, address.accountId);
  const stationId = library || checks ? null : owningStation(operationClass, requestingStation ?? undefined);
- const accountBudget = await budgets.getAccountBudget();
- const productionBudget = checks ? accountBudget : await budgets.getProductionBudget(address.productionId);
+ const productionBudget = await budgets.getProductionBudget(address.productionId);
  const stationBudget = stationId === null ? null : await budgets.getStationBudget(address.productionId, stationId);
  return {
   accountId: address.accountId,
@@ -179,7 +179,6 @@ export async function loadStudioAdmissionFacts(db: StateDatabase, address: Studi
   cap: await capIn(db, address.accountId, operationClass),
   credentials,
   budgets: {
-   account: budgetView(accountBudget),
    production: budgetView(productionBudget),
    ...(stationBudget === null ? {} : { station: budgetView(stationBudget) }),
   },
@@ -342,7 +341,7 @@ export function selectionDraftOver(input: {
   catalog: { kind: "consulted", revision: facts.catalog.revision, entries, nowDate: facts.nowDate },
   credentials: [...facts.credentials].map(([provider, record]) => ({ provider, state: credentialStateOf(record.state) })),
   maxOperationMicroUsd: cap.maxOperationMicroUsd,
-  budgets: { kind: "consulted", account: facts.budgets.account, production: facts.budgets.production, ...(facts.budgets.station === undefined ? {} : { station: facts.budgets.station }) },
+  budgets: { kind: "consulted", production: facts.budgets.production, ...(facts.budgets.station === undefined ? {} : { station: facts.budgets.station }) },
  };
  // Only permitted models are priced; a model the rule does not permit is excluded at its step without a quote.
  const quoteCandidates = candidates.filter((model) => rule.permitted.some((item) => item.provider === model.provider && item.model === model.model));

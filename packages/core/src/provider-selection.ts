@@ -65,7 +65,7 @@ export interface SelectionInput {
   readonly quotes: readonly SelectionQuote[];
   readonly maxOperationMicroUsd: number;
   readonly budgets:
-  | { readonly kind: "consulted"; readonly account: BudgetView; readonly production: BudgetView; readonly station?: BudgetView }
+  | { readonly kind: "consulted"; readonly production: BudgetView; readonly station?: BudgetView }
   | { readonly kind: "not_consulted" };
   readonly runCapMicroUsd?: number;
   readonly evidence?: SelectionEvidence;
@@ -230,8 +230,8 @@ function uniqueModels(refs: readonly ModelRef[]): ModelRef[] {
   return [...seen.values()].sort((a, b) => compareBytes(a.provider, b.provider) || compareBytes(a.model, b.model));
 }
 
-function namedBudgets(budgets: { readonly account: BudgetView; readonly production: BudgetView; readonly station?: BudgetView }): [string, BudgetView][] {
-  const named: [string, BudgetView][] = [["account", budgets.account], ["production", budgets.production]];
+function namedBudgets(budgets: { readonly production: BudgetView; readonly station?: BudgetView }): [string, BudgetView][] {
+  const named: [string, BudgetView][] = [["production", budgets.production]];
   if (budgets.station !== undefined) named.push(["station", budgets.station]);
   return named;
 }

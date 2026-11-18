@@ -7,6 +7,12 @@ import { signWithPasskey } from "../webauthn.ts";
 
 const MICROS_PER_USD = 1_000_000;
 
+/**
+ * The production budget's rule as the server keeps it: a blank field sends nothing, and 0 is a limit like any other, which
+ * the server reads as not set and accepts only while the production has spent and reserved nothing.
+ */
+const PRODUCTION_BUDGET_HINT = "Blank keeps the current budget. 0 unsets it if nothing is spent or reserved yet, and then nothing can be spent.";
+
 type StageField = StudioLimitsView["fields"]["stages"][number]["stages"][number];
 type CapField = StudioLimitsView["fields"]["caps"][number];
 
@@ -27,8 +33,6 @@ interface Field {
 
 /** The form as it is built: each target left null or absent is left as it is (L-PROV 8.5). */
 interface Draft {
-  accountBudgetMicros: number | null;
-  sharedLibraryBudgetMicros: number | null;
   productionBudgetMicros: number | null;
   stageBudgets: Partial<Record<StageField["id"], number>>;
   caps: Partial<Record<CapField["operationClass"], number>>;
@@ -36,9 +40,9 @@ interface Draft {
 
 /**
  * Spending limits (L-PROV 8.5). The ledger shows each budget and cap as the server states it: its limit, spent and
- * reserved, and a breached budget's stamp. The form saves the account, shared library, production and stage budgets
- * and the per-job caps as one owner act, confirmed by the owner's passkey. Only fields whose text was changed are sent.
- * Amounts are typed in dollars with up to six decimal places; every amount the page shows is the server's.
+ * reserved, and a breached budget's stamp. The form saves the production's budget, its stage budgets and the per-job caps
+ * as one owner act, confirmed by the owner's passkey. Only fields whose text was changed are sent, so a blank field keeps
+ * its limit. Amounts are typed in dollars with up to six decimal places; every amount the page shows is the server's.
  */
 export function limitsScreen(view: StudioLimitsView, session: SessionView, actions: LimitsActions, notice = ""): HTMLElement {
   return h(
@@ -73,10 +77,10 @@ function table(view: StudioLimitsView): HTMLElement {
 }
 
 function form(view: StudioLimitsView, session: SessionView, actions: LimitsActions, notice: string): HTMLElement {
-  const draft: Draft = { accountBudgetMicros: null, sharedLibraryBudgetMicros: null, productionBudgetMicros: null, stageBudgets: {}, caps: {} };
+  const draft: Draft = { productionBudgetMicros: null, stageBudgets: {}, caps: {} };
   const fields: Field[] = [];
-  const field = (id: string, label: string, current: string, currentMicros: number | null, cap: boolean, apply: (micros: number) => void): HTMLElement => {
-    const input = h("input", { id, name: id, type: "text", inputmode: "decimal", autocomplete: "off", spellcheck: "false", value: current });
+  const field = (id: string, label: string, current: string, currentMicros: number | null, cap: boolean, apply: (micros: number) => void, describedBy?: string): HTMLElement => {
+    const input = h("input", { id, name: id, type: "text", inputmode: "decimal", autocomplete: "off", spellcheck: "false", value: current, "aria-describedby": describedBy });
     fields.push({ input, current, currentMicros, cap, apply });
     return h("div", { class: "limits-field" }, h("label", { for: id }, label), input);
   };
@@ -95,9 +99,8 @@ function form(view: StudioLimitsView, session: SessionView, actions: LimitsActio
     select === null
       ? h("p", { class: "limits-none" }, "Create a production to set its budgets.")
       : h("div", { class: "limits-field" }, h("label", { for: "limits-production" }, "Production"), select),
-    field("limits-account", "Account budget (USD)", values.amounts.account, values.account, false, (micros) => { draft.accountBudgetMicros = micros; }),
-    field("limits-library", "Shared library budget (USD)", values.amounts.library, values.library, false, (micros) => { draft.sharedLibraryBudgetMicros = micros; }),
-    production === null ? null : field("limits-production-budget", "Production budget (USD)", values.amounts.production, values.production, false, (micros) => { draft.productionBudgetMicros = micros; }),
+    production === null ? null : field("limits-production-budget", "Production budget (USD)", values.amounts.production, values.production, false, (micros) => { draft.productionBudgetMicros = micros; }, "limits-production-hint"),
+    production === null ? null : h("p", { class: "hint limits-hint", id: "limits-production-hint" }, PRODUCTION_BUDGET_HINT),
     production === null || values.stages.length === 0 ? null : h(
       "fieldset",
       { class: "limits-group" },
@@ -128,8 +131,6 @@ function form(view: StudioLimitsView, session: SessionView, actions: LimitsActio
 }
 
 async function save(view: StudioLimitsView, draft: Draft, fields: readonly Field[], status: HTMLElement, session: SessionView, actions: LimitsActions): Promise<void> {
-  draft.accountBudgetMicros = null;
-  draft.sharedLibraryBudgetMicros = null;
   draft.productionBudgetMicros = null;
   draft.stageBudgets = {};
   draft.caps = {};
@@ -137,6 +138,7 @@ async function save(view: StudioLimitsView, draft: Draft, fields: readonly Field
   let changed = false;
   for (const field of fields) {
     const text = field.input.value.trim();
+    // A blank field keeps its limit: nothing is sent for it. An unchanged amount is not sent either.
     if (text === "" || text === field.current) continue;
     const micros = microsOf(text);
     if (micros === null) return refuse(field, status, "Enter each budget in dollars, with up to six decimal places.");

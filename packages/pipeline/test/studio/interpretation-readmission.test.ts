@@ -16,7 +16,7 @@ const pinned = { keys: ["openai"] as const, routing: { mode: "pinned" as const, 
 
 async function noReservation(db: MemoryStateDatabase): Promise<void> {
  const budgets = await budgetsOf(db);
- for (const budget of [budgets.account, budgets.production, budgets.station]) expect(budget?.reservedMicros).toBe(0);
+ for (const budget of [budgets.production, budgets.station]) expect(budget?.reservedMicros).toBe(0);
 }
 
 describe("quoted interpretation catalog readmission", () => {
@@ -35,7 +35,7 @@ describe("quoted interpretation catalog readmission", () => {
   expect(result.kind).toBe("proposal");
   expect(requestCounts(fakes)).toEqual({ counts: 2, paid: 1 });
   expect(storedOperations(db).map((operation) => operation.state)).toEqual(["settled"]);
-  expect((await budgetsOf(db)).account?.spentMicros).toBeLessThanOrEqual(100_000);
+  expect((await budgetsOf(db)).production?.spentMicros).toBeLessThanOrEqual(100_000);
   await noReservation(db);
  });
 
@@ -57,7 +57,7 @@ describe("quoted interpretation catalog readmission", () => {
   expect(operations[0]?.notSubmittedReason).toBe("catalog_changed");
   expect(operations[1]?.admissionOrdinal).toBe(1);
   expect(requestCounts(fakes).paid).toBe(1);
-  expect((await budgetsOf(db)).account?.spentMicros).toBe(meteredMicrosOf(operations[1]!));
+  expect((await budgetsOf(db)).production?.spentMicros).toBe(meteredMicrosOf(operations[1]!));
   await noReservation(db);
  });
 
@@ -92,7 +92,7 @@ describe("quoted interpretation catalog readmission", () => {
   expect(seen[1]?.length).toBeGreaterThan(0);
   expect(seen[2]).toEqual(seen[1]);
   const spent = storedOperations(db).filter((operation) => operation.state === "settled").reduce((sum, operation) => sum + meteredMicrosOf(operation), 0);
-  expect((await budgetsOf(db)).account?.spentMicros).toBe(spent);
+  expect((await budgetsOf(db)).production?.spentMicros).toBe(spent);
   expect(spent).toBeLessThanOrEqual(100_000);
   await noReservation(db);
  });
@@ -157,7 +157,7 @@ describe("quoted interpretation catalog readmission", () => {
   expect(result).toMatchObject({ kind: "held", reason: "spend_refused" });
   expect(requestCounts(fakes).paid).toBe(1);
   expect(storedOperations(db).map((operation) => operation.state).sort()).toEqual(["not_submitted", "settled"]);
-  expect((await budgetsOf(db)).account?.spentMicros).toBe(billedMicros);
+  expect((await budgetsOf(db)).production?.spentMicros).toBe(billedMicros);
   await noReservation(db);
  });
 

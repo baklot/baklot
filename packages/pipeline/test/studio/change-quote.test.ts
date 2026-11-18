@@ -84,7 +84,7 @@ describe("interpretation quote and ceiling", () => {
   const result = await interpreter.interpret({ ...input(), ceilingMicros: quote.maximumMicros });
   expect(result.kind).toBe("proposal");
   const budgets = await budgetsOf(db);
-  for (const budget of [budgets.account, budgets.production, budgets.station]) {
+  for (const budget of [budgets.production, budgets.station]) {
    expect((budget?.spentMicros ?? 0) + (budget?.reservedMicros ?? 0)).toBeLessThanOrEqual(quote.maximumMicros);
   }
   expect(requestCounts(fakes).paid).toBe(1);
