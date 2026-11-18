@@ -143,20 +143,18 @@ describe("studio work sweep", () => {
    await h.db.transaction((tx) => markStudioOpenWork(tx, a, h.clock()));
    const entry = (await readStudioOpenWork(h.db))[0];
    if (!entry || entry.revision !== 3) throw new Error("the fixture needs open-work revision 3");
-   let received: StudioAddress | null = null;
-   let inputRevision: number | null = null;
+   const reads: { target: StudioAddress; revision: number | null }[] = [];
    const rt = h.runtime({
     async stepMedia(target, id) {
-     received = target;
-     inputRevision = (await readStudioArtifact(h.db, { ...target, artifactId: "shot-still/input/1" }))?.pointer.revision ?? null;
+     const artifact = await readStudioArtifact(h.db, { ...target, artifactId: "shot-still/input/1" });
+     reads.push({ target, revision: artifact?.pointer.revision ?? null });
      await finishAction(h.db, target, id);
      return "held";
     },
    });
    if (mode === "sweep") await sweepStudioWork(rt, { budgetMs: 45_000 });
    else await nudgeStudioWork(rt, entry, { budgetMs: 45_000 });
-   expect(received).toEqual(a);
-   expect(inputRevision).toBe(1);
+   expect(reads).toEqual([{ target: a, revision: 1 }]);
    expect(h.calls).toContain(`after:${a.productionId}:edit`);
   }
  });
