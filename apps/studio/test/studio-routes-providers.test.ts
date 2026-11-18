@@ -286,7 +286,11 @@ test("settlement binds the named production, all members and a passkey, and roll
   expect(await w.budgets.getProductionBudget(FILM)).toMatchObject({ reservedMicros: 120_000, spentMicros: 0 });
   await w.db.transaction(async (tx) => { tx.delete(standingPath); });
   expect((await request(port, w, "POST", path, w.session, { challengeId: prepared.challengeId, response: {} })).status).toBe(403);
-  const actionPath = hostedActionPath(ACCOUNT, `action-${FILM}`);
+  const firstOperation = await w.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, ids[0]!));
+  const secondOperation = await w.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, ids[1]!));
+  if (firstOperation === null || secondOperation === null) throw new Error("missing operation");
+  expect(secondOperation.parentActionId).toBe(firstOperation.parentActionId);
+  const actionPath = hostedActionPath(ACCOUNT, firstOperation.parentActionId);
   const finishedAction = await w.db.get<Action>(actionPath);
   if (finishedAction === null) throw new Error("missing action");
   await w.db.transaction(async (tx) => { tx.set(actionPath, { ...finishedAction, status: "running" }); });
@@ -325,7 +329,9 @@ test("a newly saved stage budget adopts earlier spend and reservations and follo
    challengeId: firstChallenge.challengeId, response: sign(firstChallenge.webAuthnChallenge),
   })).status).toBe(200);
   const form = { productionId: FILM, stageBudgets: { sources: 119_999 } };
-  expect((await request(port, w, "POST", "/account/limits/options", w.session, form)).status).toBe(400);
+  const refused = await request(port, w, "POST", "/account/limits/options", w.session, form);
+  expect(refused.status).toBe(409);
+  expect(parsed(refused)).toEqual({ error: "below_committed" });
   expect(await w.budgets.getStationBudget(FILM, "sources")).toBeNull();
   const started = await request(port, w, "POST", "/account/limits/options", w.session, { productionId: FILM, stageBudgets: { sources: 120_000 } });
   expect(started.status).toBe(200);

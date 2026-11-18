@@ -26,6 +26,8 @@
 
 /* ---- Every link in a list or a table is a target the size of a fingertip ------------------------------------------- */
 :is(.spend-link, .provider-list, .model-table, .offer-table) a { display: inline-flex; align-items: center; min-height: 44px; min-width: 44px; }
+/* In a table a link's words start on the row's first line, level with the other cells; its target reaches down below them. */
+:is(.model-table, .offer-table, .spend-page .ledger) :is(th, td) a { align-items: flex-start; }
 /* A link inside a sentence keeps the sentence's spacing: its target reaches round it instead of pushing the words apart. */
 :is(.picked, .model .lead, .sources, .training .meta, .made-by) a, .detail-record dd > a[href^="/account/providers/"] { display: inline-block; padding: 11px 12px; margin: -11px -12px; }
 
@@ -139,6 +141,8 @@
 }
 
 /* ---- Spending limits: the form's groups run across it, each phase's stage budgets fold under the phase ------------- */
+/* Labels wrap to different lengths; each row of fields lines up on its inputs, the labels rising above them. */
+.limits-form { align-items: end; }
 .limits-form .limits-none { align-self: end; padding-bottom: 12px; }
 .limits-form .limits-group { grid-column: 1 / -1; min-width: 0; margin: 0; padding: 16px 0 0; border: 0; border-top: 1px solid var(--hair); }
 .limits-form .limits-group legend { float: left; width: 100%; padding: 0; font-weight: 650; }
@@ -146,7 +150,7 @@
 .limits-form .limits-phase { margin-top: 10px; border-top: 1px solid var(--hair); }
 .limits-form .limits-phase:first-of-type { border-top: 0; }
 .limits-form .limits-phase > summary { padding: 4px 0; }
-.limits-form .limits-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px 20px; padding: 6px 0 14px; }
+.limits-form .limits-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); align-items: end; gap: 14px 20px; padding: 6px 0 14px; }
 .limits-form .limits-group > .limits-fields { padding-top: 14px; }
 
 /* ---- Narrow widths ------------------------------------------------------------------------------------------------- */

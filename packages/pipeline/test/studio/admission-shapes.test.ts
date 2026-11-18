@@ -74,6 +74,31 @@ test("an identity pin chooses a compatible offer of that identity and no other m
  expect(s.published).toEqual(["kie"]);
 });
 
+test("same-model video admission compares both fitting offers and follows their quotes", async () => {
+ const offers = [entry("kie", "kling-3.0/video"), entry("atlasCloud", "kwaivgi/kling-v3.0-pro/image-to-video")];
+ const request = { ...take, frames: 120, durationSeconds: 5 };
+ // These are request-bound test quotes, not an inferred unit for Atlas's listed price.
+ for (const example of [
+  { kie: 377_500, atlas: 560_000, provider: "kie", model: "kling-3.0/video", maximum: 377_500 },
+  { kie: 600_000, atlas: 560_000, provider: "atlasCloud", model: "kwaivgi/kling-v3.0-pro/image-to-video", maximum: 560_000 },
+ ]) {
+  const s = scenario(offers, request, { identity: "kling-3.0" });
+  const quoted: string[] = [];
+  const prepared = await admitStudioRequest({
+   ...s.input,
+   quote: async ({ candidate }) => {
+    quoted.push(candidate.provider);
+    return { ...candidate, accountId: ACCOUNT, ref: `${candidate.provider}/${candidate.model}`, maximumMicroUsd: candidate.provider === "kie" ? example.kie : example.atlas, source: "provider_facts", current: true };
+   },
+  });
+  expect(quoted.sort()).toEqual(["atlasCloud", "kie"]);
+  expect(s.prepared.map((value) => value.provider).sort()).toEqual(quoted);
+  expect(prepared.chosen).toMatchObject({ provider: example.provider, model: example.model });
+  expect(prepared.request).toMatchObject({ provider: example.provider, model: example.model, frames: 120, durationSeconds: 5, startFrame: take.startFrame });
+  expect(prepared.quote.maximumMicros).toBe(example.maximum);
+ }
+});
+
 test("a pinned incompatible offer holds even if another route can serve the shot", async () => {
  const s = scenario([entry("kie", "kling-3.0/video"), entry("oxen", "wan-v3-0-video")], take, { provider: "kie", model: "kling-3.0/video" });
  try { await admitStudioRequest(s.input); throw new Error("pin unexpectedly selected"); }

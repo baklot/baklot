@@ -18,7 +18,8 @@ import { makeReviewFixture, type ReviewFixture } from "../proof/fixtures/review-
 import { measureStudioPage, STUDIO_VIEWPORTS, type StudioViewport } from "../proof/measure.ts";
 import { studioRuntimeOf } from "../server/app.ts";
 import type { StudioLocalStack } from "../server/local-stack.ts";
-import { createProduction, jsonOf, LISTED, send, signIn, startChangeStack, textOf, type Session } from "./integration-change-support.ts";
+import { createProduction, jsonOf, LISTED, signIn, startChangeStack, textOf, type Session } from "./integration-change-support.ts";
+import type { LoopbackResponse } from "./support.ts";
 
 /**
  * The player on real stage pages (L-F 6, 7.2): the local stack with its media runtime, real stage views, the media route,
@@ -44,6 +45,7 @@ const COMPARE_FRAME = 75;
 let dir = "";
 let stack: StudioLocalStack;
 let browser: BrowserSession;
+let apiPage: Page;
 let owner: Session;
 let fixture: ReviewFixture;
 /** The animatic at versions 1 and 2, both copies made, and a still on Sources. */
@@ -75,8 +77,24 @@ function browserOf(opened: BrowserSession): Browser {
   return found;
 }
 
+/** Issue owner requests from a separate page in the real browser session, without navigating the page under test. */
+async function ownerRequest(method: "GET" | "POST", requestPath: string, json?: unknown): Promise<LoopbackResponse> {
+  return apiPage.evaluate(async ({ method, requestPath, csrf, json }) => {
+    const headers: Record<string, string> = { accept: "application/json" };
+    if (json !== undefined) headers["content-type"] = "application/json";
+    if (method === "POST") headers["x-csrf-token"] = csrf;
+    const response = await fetch(requestPath, {
+      method, headers, credentials: "same-origin",
+      ...(json === undefined ? {} : { body: JSON.stringify(json) }),
+    });
+    const responseHeaders: Record<string, string> = {};
+    response.headers.forEach((value, name) => { responseHeaders[name] = value; });
+    return { status: response.status, headers: responseHeaders, body: await response.text() };
+  }, { method, requestPath, csrf: owner.csrf, json });
+}
+
 async function stageView(productionId: string, stageId: string): Promise<StudioStageView> {
-  const read = await send(stack, "GET", `${apiRoot(productionId)}/stages/${stageId}`, { cookie: owner.cookie });
+  const read = await ownerRequest("GET", `${apiRoot(productionId)}/stages/${stageId}`);
   expect(read.status).toBe(200);
   return JSON.parse(read.body) as StudioStageView;
 }
@@ -91,22 +109,26 @@ async function seedAnimatic(productionId: string, programs: readonly Uint8Array[
   const address = { accountId: owner.accountId, productionId };
   for (const [index, bytes] of programs.entries()) {
     const stored = await inRequestScope(() => mediaOf(stack).store.put({ ...address, unitId: "fixture", operation: `animatic-${index + 1}` }, bytes, "video/mp4"));
-    await writeStudioArtifact(stack.deps.db, { ...address, artifactId: "animatic", type: "animatic", baseRevision: index === 0 ? null : index,
-      content: null, digest: stored.digest, author: { kind: "person", accountId: owner.accountId }, origin: "human_edit", summary: `Version ${index + 1}.` });
+    await writeStudioArtifact(stack.deps.db, {
+      ...address, artifactId: "animatic", type: "animatic", baseRevision: index === 0 ? null : index,
+      content: null, digest: stored.digest, author: { kind: "person", accountId: owner.accountId }, origin: "human_edit", summary: `Version ${index + 1}.`
+    });
   }
 }
 
 async function seedStill(productionId: string): Promise<void> {
   const address = { accountId: owner.accountId, productionId };
   const stored = await inRequestScope(() => mediaOf(stack).store.put({ ...address, unitId: "fixture", operation: "still" }, fixture.still.bytes, "image/png"));
-  await writeStudioArtifact(stack.deps.db, { ...address, artifactId: "shot-still/SH001/1", type: "shot-still", baseRevision: null, content: null,
-    digest: stored.digest, author: { kind: "person", accountId: owner.accountId }, origin: "human_edit", summary: "Still." });
+  await writeStudioArtifact(stack.deps.db, {
+    ...address, artifactId: "shot-still/SH001/1", type: "shot-still", baseRevision: null, content: null,
+    digest: stored.digest, author: { kind: "person", accountId: owner.accountId }, origin: "human_edit", summary: "Still."
+  });
 }
 
 /** Asks for the stage's review copies through the review media route, as the page does. */
 async function requestCopies(productionId: string, stageId: string): Promise<readonly string[]> {
   const view = await stageView(productionId, stageId);
-  const asked = await send(stack, "POST", `${apiRoot(productionId)}/stages/${stageId}/review-media`, { ...owner, json: { viewDigest: view.viewDigest } });
+  const asked = await ownerRequest("POST", `${apiRoot(productionId)}/stages/${stageId}/review-media`, { viewDigest: view.viewDigest });
   expect(asked.status).toBe(200);
   const ids: unknown = Reflect.get(Object(jsonOf(asked)), "ids");
   if (!Array.isArray(ids) || !ids.every((id) => typeof id === "string")) throw new Error("the review request named no copies");
@@ -119,7 +141,7 @@ async function requestCopies(productionId: string, stageId: string): Promise<rea
  */
 async function settled(productionId: string, stageId: string, id: string): Promise<string> {
   for (let attempt = 0; attempt < 1200; attempt++) {
-    const read = await send(stack, "GET", `${apiRoot(productionId)}/stages/${stageId}/review-media/${id}`, { cookie: owner.cookie });
+    const read = await ownerRequest("GET", `${apiRoot(productionId)}/stages/${stageId}/review-media/${id}`);
     expect(read.status).toBe(200);
     const state = textOf(read, "state");
     if (state === "finished" || state === "failed") return state;
@@ -228,7 +250,7 @@ function requestsTo(page: Page, match: (request: Request) => boolean): Request[]
 /** Polls from the test process, so a page whose clock is installed is read without the page's own timers. */
 async function until<T>(read: () => Promise<T>, ok: (value: T) => boolean, what: string, ms = 30_000): Promise<T> {
   const started = Date.now();
-  for (;;) {
+  for (; ;) {
     const value = await read();
     if (ok(value)) return value;
     if (Date.now() - started > ms) throw new Error(`${what}: still ${JSON.stringify(value)}`);
@@ -254,6 +276,12 @@ beforeAll(async () => {
   whole = await createProduction(stack, owner, "player-whole");
   held = await createProduction(stack, owner, "player-held");
 
+  browser = await openBrowserSession();
+  await browser.context.addCookies([{ name: "baklot-studio", value: owner.cookie.slice("baklot-studio=".length), url: stack.origin }]);
+  apiPage = await browser.context.newPage();
+  const probe = await apiPage.goto(`${stack.origin}/probe`, { waitUntil: "load" });
+  expect(probe?.status()).toBe(200);
+
   await seedAnimatic(compared, [fixture.versions[0].bytes, fixture.versions[1].bytes]);
   await seedStill(compared);
   const copies = await requestCopies(compared, "animatic");
@@ -269,9 +297,6 @@ beforeAll(async () => {
   const heldPicture = await ntscPicture(dir);
   heldDigest = `sha256:${createHash("sha256").update(heldPicture).digest("hex")}`;
   await seedAnimatic(held, [heldPicture]);
-
-  browser = await openBrowserSession();
-  await browser.context.addCookies([{ name: "baklot-studio", value: owner.cookie.slice("baklot-studio=".length), url: stack.origin }]);
 }, BROWSER_TIMEOUT_MS);
 
 afterAll(async () => {
@@ -349,7 +374,8 @@ describe("the player on real stage pages", () => {
     await page.focus('.made-player input[name="pin"][value="moment"]');
     await page.keyboard.press("ArrowDown");
     expect({ stops: await stops(), focused: await page.evaluate(() => document.activeElement?.getAttribute("value")) }).toEqual({
-      stops: [["moment", false, -1], ["shot", true, 0], ["track", false, -1], ["none", false, -1]], focused: "shot" });
+      stops: [["moment", false, -1], ["shot", true, 0], ["track", false, -1], ["none", false, -1]], focused: "shot"
+    });
     await page.keyboard.press("ArrowUp");
     expect(await stops()).toEqual([["moment", true, 0], ["shot", false, -1], ["track", false, -1], ["none", false, -1]]);
     await page.fill(".made-player [data-note-field]", NOTE);
@@ -408,7 +434,7 @@ describe("the player on real stage pages", () => {
     await page.fill(".made-player [data-note-field]", KEPT);
     // The stage changes after the page read it: another note is pinned through the route.
     const before = await stageView(compared, "animatic");
-    const meanwhile = await send(stack, "POST", `${apiRoot(compared)}/stages/animatic/notes`, { ...owner, json: { viewDigest: before.viewDigest, body: MEANWHILE } });
+    const meanwhile = await ownerRequest("POST", `${apiRoot(compared)}/stages/animatic/notes`, { viewDigest: before.viewDigest, body: MEANWHILE });
     expect(meanwhile.status).toBe(200);
     const notes = `${apiRoot(compared)}/stages/animatic/notes`;
     const refused = page.waitForResponse((response) => response.url().endsWith(notes) && response.request().method() === "POST");

@@ -236,8 +236,8 @@ test("the production route table serves the limits view and retires the old read
   expect(removedKeys.status).toBe(404);
   expect(JSON.parse(removedKeys.body)).toEqual({ error: "not_found" });
   const removedStatus = await loopbackRequest(port, { method: "GET", path: `/account/limits?productionId=${PRODUCTION}`, headers: { cookie: session.cookie, accept: "application/json" } });
-  expect(removedStatus.status).toBe(404);
-  expect(JSON.parse(removedStatus.body)).toEqual({ error: "not_found" });
+  expect(removedStatus.status).toBe(405);
+  expect(JSON.parse(removedStatus.body)).toEqual({ error: "method_not_allowed" });
   const result = await loopbackRequest(port, { method: "GET", path: `/api/studio/account/limits?productionId=${PRODUCTION}`, headers: { cookie: session.cookie } });
   expect(result.status).toBe(200);
   const body = JSON.parse(result.body) as StudioLimitsView;

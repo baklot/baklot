@@ -34,12 +34,16 @@ export function studioProviderStanding(
  classes: readonly OperationClass[],
  commercial: boolean,
  nowDate: string,
- options: { readonly pin?: { readonly identity: string } | { readonly provider: string; readonly model: string }; readonly draft?: StudioMediaRequestDraft | StudioGenerationRequest | null } = {},
+ options: { readonly pin?: { readonly identity: string } | { readonly provider: string; readonly model: string }; readonly draft?: StudioMediaRequestDraft | StudioGenerationRequest | "any" | null } = {},
 ): readonly StudioClassStanding[] {
  return classes.map((operationClass) => {
   const entries = catalog.forClass(operationClass);
   const candidates = entries.map(({ provider, model }) => ({ provider, model }));
-  const permitted = entries.filter((entry) => studioRouteFor(entry.provider, operationClass) !== null && studioClassHold(operationClass) === null && studioRequestShape(entry, options.draft).usable).map(({ provider, model }) => ({ provider, model }));
+  const permitted = entries.filter((entry) => {
+   if (studioRouteFor(entry.provider, operationClass) === null || studioClassHold(operationClass) !== null) return false;
+   const shape = studioRequestShape(entry, options.draft === "any" ? undefined : options.draft);
+   return shape.usable || (options.draft === "any" && shape.reason === "depends_on_request");
+  }).map(({ provider, model }) => ({ provider, model }));
   const base: SelectionInput = {
    accountId: "listed-prices", candidates,
    rule: { mode: options.pin === undefined ? "cheapest_eligible" : "pinned", permitted, fallback: false, estimates: false, ...(options.pin === undefined ? {} : { pin: options.pin }) },
@@ -114,7 +118,7 @@ export interface StudioProviderPageView {
 }
 export interface StudioProviderPageOptions {
  readonly catalog?: ProviderCatalog; readonly now?: number; readonly commercial?: boolean; readonly timeZone?: string;
- readonly operationClass?: OperationClass; readonly draft?: StudioMediaRequestDraft | StudioGenerationRequest | null;
+ readonly operationClass?: OperationClass; readonly draft?: StudioMediaRequestDraft | StudioGenerationRequest | "any" | null;
  readonly pin?: { readonly identity: string } | { readonly provider: string; readonly model: string };
  readonly affiliates?: Readonly<Record<string, AffiliateLink | null>>;
 }
@@ -279,7 +283,7 @@ function jobStanding(entry: CatalogEntry, standing: StudioClassStanding, catalog
  const exclusion = considered?.excluded;
  let line: string;
  let stamp: StudioJobStanding["stamp"] = "pending";
- if (studioClassHold(cls) !== null) line = "Not picked: the studio cannot use it yet.";
+ if (studioClassHold(cls) !== null || studioRouteFor(entry.provider, cls) === null) line = "Not picked: the studio cannot use it yet.";
  else if (exclusion?.code === "credential_missing" || exclusion?.code === "credential_revoked") line = `Not picked: your ${providerName(entry.provider)} key is not saved.`;
  else if (exclusion?.code === "credential_failing") { stamp = "held"; line = `Not picked: your ${providerName(entry.provider)} key is not working.`; }
  else if (exclusion?.code === "removal_date_passed") line = "Not picked: retired.";
@@ -290,7 +294,8 @@ function jobStanding(entry: CatalogEntry, standing: StudioClassStanding, catalog
   line = exclusion.code === "capability_missing" ? `Not picked: it cannot ${phrase}.` : `Not picked: it is not confirmed that it can ${phrase}.`;
  } else if (exclusion !== undefined) line = "Not picked: the studio cannot use it yet.";
  else if (cls === "gate-instrument" && standing.selection === null) line = "Checks that hold a decision keep the model their controls were confirmed on. The studio does not swap it for a cheaper one.";
- else if (standing.selection?.status !== "selected") line = "Its listed price cannot be compared.";
+ else if (standing.selection?.status !== "selected") line = studioListedJobPrice(entry, cls).comparable
+  ? "The studio picks from the prices quoted when the work runs." : "Its listed price cannot be compared.";
  else {
   const chosen = standing.selection.chosen;
   const chosenName = catalog.entry(chosen.provider, chosen.model)?.name ?? chosen.model;
@@ -340,6 +345,7 @@ export async function studioModelPageView(
  db: StateDatabase, accountId: string, provider: string, model: string,
  options: StudioProviderPageOptions = {},
 ): Promise<StudioModelPageView | null> {
+ options = { ...options, draft: options.draft ?? "any" };
  const catalog = options.catalog ?? loadProviderCatalog();
  const entry = catalog.entry(provider, model);
  if (entry === undefined) return null;
@@ -361,24 +367,20 @@ export async function studioModelPageView(
  const chosen = selection?.status === "selected" ? selection.chosen : null;
  const selectedResult = selection?.status === "selected" ? selection.considered.find((item) =>
   item.provider === selection.chosen.provider && item.model === selection.chosen.model) : undefined;
- const comparableOffers = standing.eligibility.status === "refused" ? [] : standing.eligibility.considered.filter((candidate) => candidate.excluded === undefined);
- const comparisonUnavailable = OPERATION_CLASSES[operationClass].routedByPrice && comparableOffers.length > 1 && comparableOffers.some((candidate) => {
-  const offer = offers.find((item) => item.provider === candidate.provider && item.model === candidate.model);
-  return offer === undefined || !studioListedJobPrice(offer, operationClass).comparable;
- });
  const providerName = (id: string) => PROVIDER_RECORDS[id]?.name ?? id;
  const rows = offers.map((item): StudioModelOffer => {
   const key = credentials.find((state) => state.provider === item.provider)?.state ?? "missing";
   const eligible = standing.eligibility.status === "refused" ? undefined : standing.eligibility.considered.find((candidate) => candidate.provider === item.provider && candidate.model === item.model);
   let studio: string;
-  if (!item.operationClasses.includes(operationClass)) studio = "Not picked: the studio cannot use it yet.";
+  if (!item.operationClasses.includes(operationClass) || studioClassHold(operationClass) !== null || studioRouteFor(item.provider, operationClass) === null) studio = "Not picked: the studio cannot use it yet.";
   else if (eligible?.excluded?.code === "credential_missing" || eligible?.excluded?.code === "credential_revoked") studio = `Not picked: your ${providerName(item.provider)} key is not saved.`;
   else if (eligible?.excluded?.code === "credential_failing") studio = `Not picked: your ${providerName(item.provider)} key is not working.`;
   else if (eligible?.excluded?.code === "removal_date_passed") studio = "Not picked: retired.";
   else if (eligible?.excluded?.code === "licence_unknown" || eligible?.excluded?.code === "licence_prohibited") studio = "Not picked for commercial work: its terms do not say it may be used.";
   else if (eligible?.excluded !== undefined) studio = jobStanding(item, standing, subset).line;
   else if (chosen === null && !OPERATION_CLASSES[operationClass].routedByPrice) studio = "Checks that hold a decision keep the model their controls were confirmed on. The studio does not swap it for a cheaper one.";
-  else if (chosen === null) studio = "Its listed price cannot be compared.";
+  else if (chosen === null) studio = studioListedJobPrice(item, operationClass).comparable
+   ? "The studio picks from the prices quoted when the work runs." : "Its listed price cannot be compared.";
   else if (chosen.provider === item.provider && chosen.model === item.model) {
    const tied = selection?.status === "selected" && selection.considered.some((candidate) => candidate.excluded === undefined &&
     (candidate.provider !== item.provider || candidate.model !== item.model) && candidate.quote?.maximumMicroUsd === chosen.quote.maximumMicroUsd);
@@ -390,7 +392,7 @@ export async function studioModelPageView(
    studio = samePrice ? selectedResult?.tieBrokenBy ? `Not used: ${providerName(chosen.provider)} lists the same and can also ${CAPABILITY_WORDS[selectedResult.tieBrokenBy]}.` : `Not used: ${providerName(chosen.provider)} lists the same and comes first.` : `Not used: ${providerName(chosen.provider)} lists less for the same model.`;
   }
   const commercial = "value" in item.licence.commercialUse ? item.licence.commercialUse.value === "allowed" ? "Allowed" : "Not allowed" : "Not cleared";
-  const referenceMicros = comparisonUnavailable && eligible?.excluded === undefined ? null : studioListedJobPrice(item, operationClass).micros;
+  const referenceMicros = studioListedJobPrice(item, operationClass).micros;
   return {
    provider: item.provider, providerName: providerName(item.provider), model: item.model, path: `/account/providers/${encodeURIComponent(item.provider)}/models/${encodeURIComponent(item.model)}`, listed: listedRate(item),
    referenceMicros, reference: referenceMicros === null ? "Not comparable" : studioMoney(referenceMicros),
@@ -440,6 +442,7 @@ async function keyState(db: StateDatabase, accountId: string, provider: string, 
 }
 
 export async function studioProvidersView(db: StateDatabase, accountId: string, category: StudioCategoryId, options: StudioProviderPageOptions = {}): Promise<StudioProvidersView> {
+ options = { ...options, draft: options.draft ?? "any" };
  const catalog = options.catalog ?? loadProviderCatalog();
  const selected = PROVIDER_CATEGORIES.find((item) => item.id === category);
  if (selected === undefined) throw new Error("unknown provider category");
@@ -484,6 +487,7 @@ export async function studioProvidersView(db: StateDatabase, accountId: string, 
 }
 
 export async function studioProviderPageView(db: StateDatabase, accountId: string, provider: string, options: StudioProviderPageOptions = {}): Promise<StudioProviderPageView | null> {
+ options = { ...options, draft: options.draft ?? "any" };
  const record = PROVIDER_RECORDS[provider];
  if (record === undefined) return null;
  const catalog = options.catalog ?? loadProviderCatalog();

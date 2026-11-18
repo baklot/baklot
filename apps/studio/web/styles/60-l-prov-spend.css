@@ -36,5 +36,7 @@
   .spend-page :is(.by-stage, .by-category, .settle-table), .activity-page .activity { table-layout: auto; }
   .spend-page :is(.by-stage, .by-category, .settle-table) th, .activity-page .activity th { width: auto !important; }
   .spend-page .by-stage tfoot :is(th, td) { border-top: 0; }
+  /* identity.css stacks a ledger's body rows but not its footer, which would shrink to its words: Total spans the pane too. */
+  .spend-page .by-stage tfoot { display: block; }
   .spend-page .by-stage tfoot tr { border-top: 1px solid var(--edge); }
 }
