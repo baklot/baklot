@@ -666,9 +666,8 @@ dialog[open]::backdrop { opacity: 1; }
 /* The Bushido Collective's seal, its own artwork (assets/marks/bushido-seal.svg, provenance beside it),
    set by identity.js in the window's lower right, inside the safe area. It is etched in the glass:
    frosted where it is cut and brightest toward the projector, its top catching the lens coating and
-   the upper left edge of every stroke catching the light. An image with a name, never a control: it
-   takes no pointer, sits under drawers, tabs and dialogs, and rises clear of a bar along the window's
-   foot (identity.js sets --seal-lift). */
+   the upper left edge of every stroke catching the light. The link sits under drawers, tabs and dialogs
+   and rises clear of a bar along the window's foot (identity.js sets --seal-lift). */
 .maker-seal {
   --seal: url("assets/marks/bushido-seal.svg");
   --seal-size: 48px;
@@ -679,7 +678,6 @@ dialog[open]::backdrop { opacity: 1; }
   z-index: 5;
   width: var(--seal-size);
   height: var(--seal-size);
-  pointer-events: none;
   transform: translateY(calc(-1 * var(--seal-lift, 0px)));
   transition: transform var(--dur-2) var(--ease);
   filter: drop-shadow(0 1px 0.5px rgb(0 0 0 / 0.7)) drop-shadow(0 4px 10px rgb(0 0 0 / 0.45));

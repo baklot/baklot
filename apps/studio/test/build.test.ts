@@ -185,8 +185,10 @@ describe("studio client build", () => {
     for (const name of await outputsOf(first)) {
       if (!/\.(?:html|css|js|svg)$/.test(name)) continue;
       const text = await readFile(path.join(first, name), "utf8");
-      // The SVG namespace identifier names a namespace; it loads nothing. Any other address is a remote reference.
-      const loads = text.replaceAll("http://www.w3.org/2000/svg", "");
+      // Neither the SVG namespace nor the maker seal's outbound anchor loads a resource.
+      // Exempt only the anchor assignment, not other uses of the same URL.
+      const resources = text.replaceAll("http://www.w3.org/2000/svg", "");
+      const loads = name === "identity.js" ? resources.replace('seal.href = "https://withbushido.ai/";', "") : resources;
       expect({ name, remote: /https?:\/\//.test(loads) }).toEqual({ name, remote: false });
       expect({ name, bundlesEngine: text.includes("hostedAccounts") || text.includes("studioProductions") }).toEqual({ name, bundlesEngine: false });
     }
