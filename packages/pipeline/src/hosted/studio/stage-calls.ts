@@ -20,6 +20,7 @@ import { studioEvidenceNodes } from "./graph.ts";
 import { STUDIO_INSTRUMENTS, studioCheckOnStage, studioInstrumentOnStage } from "./instruments/index.ts";
 import { isStudioState, STUDIO_STAGE_CALL_HEAD_FORMAT, STUDIO_STAGE_NOTE_HEAD_FORMAT } from "./kind.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
+import { readStudioPlacement } from "./projects.ts";
 import { studioReviewMediaFrom, studioViewingDigests } from "./review-media.ts";
 import { HUMAN_CURRENCY_KEYS, loadStudioReviewState, studioReviewSequence, type PreparedStudioDecision } from "./review.ts";
 import { studioLayerArtifactIndexPath } from "./scope-store.ts";
@@ -296,7 +297,7 @@ export async function readStageSourceFence(reader: StudioReader, address: Studio
  const [productionResult, controllerResult, seriesResult, artifactsResult, reviewResult] = await Promise.allSettled([
   Promise.resolve().then(() => reader.get<Production>(hostedProductionPath(address.accountId, address.productionId))),
   Promise.resolve().then(() => readStudioHead(reader, address)),
-  Promise.resolve().then(() => seriesId === null ? null : reader.get<unknown>(studioLayerArtifactIndexPath(address.accountId, { kind: "series", seriesId }, "series-state"))),
+  Promise.resolve().then(() => seriesId === null ? null : reader.get<unknown>(studioLayerArtifactIndexPath(address.accountId, { kind: "project", projectId: seriesId }, "series-state"))),
   Promise.resolve().then(() => studioArtifactFence(reader, address)),
   Promise.resolve().then(() => studioReviewSequence(reader, address)),
  ] as const);
@@ -331,12 +332,15 @@ function bindingOf(artifacts: readonly ArtifactRef[], evidence: readonly { reado
 /** Loads one production view and shares its artifact snapshots and gate outcomes. */
 export async function loadStageBindingSource(db: StateDatabase, address: StudioAddress, release: StudioGateRelease = STUDIO_GATE_RELEASE): Promise<StudioStageBindingSource> {
  const before = await readStageSourceFence(db, address);
- const series = await readStudioArtifact(db, { ...address, artifactId: "series-state" });
- let seriesId: string | null = null;
- if (series?.content !== null && series?.content !== undefined) {
-  const checked = validateSeriesState(series.content);
-  if (!checked.valid) throw new StateValueIntegrityError("invalid production series-state");
-  if (checked.value.scope === "episode") seriesId = checked.value.seriesId;
+ const placement = await readStudioPlacement(db, address);
+ let seriesId = placement?.seriesId ?? null;
+ if (placement === null) {
+  const series = await readStudioArtifact(db, { ...address, artifactId: "series-state" });
+  if (series?.content !== null && series?.content !== undefined) {
+   const checked = validateSeriesState(series.content);
+   if (!checked.valid) throw new StateValueIntegrityError("invalid production series-state");
+   if (checked.value.scope === "episode") seriesId = checked.value.seriesId;
+  }
  }
  const source = await readStageSourceFence(db, address, seriesId);
  if (studioDigest({ ...before, series: null }) !== studioDigest({ ...source, series: null })) refuse("view_changed", "stage changed while its binding was read");

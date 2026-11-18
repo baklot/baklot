@@ -17,10 +17,7 @@
         "type": "object", "additionalProperties": false,
         "required": ["layer", "artifactId", "type", "revision", "digest"],
         "properties": {
-          "layer": { "oneOf": [
-            { "type": "object", "additionalProperties": false, "required": ["kind", "clientId"], "properties": { "kind": { "const": "client" }, "clientId": { "type": "string", "pattern": "^(?:own|c_[a-z2-7]{26})$" } } },
-            { "type": "object", "additionalProperties": false, "required": ["kind", "seriesId"], "properties": { "kind": { "const": "series" }, "seriesId": { "type": "string", "pattern": "^(?:s_[a-z2-7]{26}|[a-z][a-z0-9-]{0,63})$" } } }
-          ] },
+          "layer": { "type": "object", "additionalProperties": false, "required": ["kind", "projectId"], "properties": { "kind": { "const": "project" }, "projectId": { "$ref": "https://backlot.local/contracts/studio/projects.schema.json#/$defs/projectId" } } },
           "artifactId": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/artifactId" },
           "type": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/artifactType" },
           "revision": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger" },

@@ -20,15 +20,19 @@
   },
   "$defs": {
     "proposalId": { "type": "string", "pattern": "^prop_[a-f0-9]{32}$" },
-    "asset": { "type": "object", "additionalProperties": false, "required": ["clientId", "where", "type", "key"], "properties": {
-      "clientId": { "type": "string", "pattern": "^(?:own|c_[a-z2-7]{26})$" },
-      "where": { "type": "string", "pattern": "^(?:client|s_[a-z2-7]{26}|[a-z][a-z0-9-]{0,63})$" },
+    "asset": { "type": "object", "additionalProperties": false, "required": ["projectId", "type", "key"], "properties": {
+      "projectId": { "$ref": "https://backlot.local/contracts/studio/projects.schema.json#/$defs/projectId" },
       "type": { "enum": ["cast", "canon", "references", "direction-book", "brand", "product", "ident", "series-state", "rights"] },
       "key": { "type": "string", "minLength": 1, "maxLength": 500 }
     } },
+    "assetVersion": { "type": "object", "additionalProperties": false, "required": ["projectId", "type", "key", "version"], "properties": {
+      "projectId": { "$ref": "https://backlot.local/contracts/studio/projects.schema.json#/$defs/projectId" },
+      "type": { "enum": ["cast", "canon", "references", "direction-book", "brand", "product", "ident", "series-state", "rights"] },
+      "key": { "type": "string", "minLength": 1, "maxLength": 500 },
+      "version": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger" }
+    } },
     "layer": { "oneOf": [
-      { "type": "object", "additionalProperties": false, "required": ["kind", "clientId"], "properties": { "kind": { "const": "client" }, "clientId": { "type": "string", "pattern": "^(?:own|c_[a-z2-7]{26})$" } } },
-      { "type": "object", "additionalProperties": false, "required": ["kind", "seriesId"], "properties": { "kind": { "const": "series" }, "seriesId": { "type": "string", "pattern": "^(?:s_[a-z2-7]{26}|[a-z][a-z0-9-]{0,63})$" } } },
+      { "type": "object", "additionalProperties": false, "required": ["kind", "projectId"], "properties": { "kind": { "const": "project" }, "projectId": { "$ref": "https://backlot.local/contracts/studio/projects.schema.json#/$defs/projectId" } } },
       { "type": "object", "additionalProperties": false, "required": ["kind", "productionId"], "properties": { "kind": { "const": "production" }, "productionId": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/productionId" } } }
     ] },
     "write": { "oneOf": [

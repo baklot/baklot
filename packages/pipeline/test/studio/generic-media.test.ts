@@ -12,7 +12,7 @@ import { loadStudioBindingState } from "../../src/hosted/studio/controller.ts";
 import { createStudioProduction, type StudioRuntime } from "../../src/hosted/studio/front-door.ts";
 import { createStudioMediaStore } from "../../src/hosted/studio/media-store.ts";
 import { STUDIO_GATE_RELEASE } from "../../src/hosted/studio/release-data.ts";
-import { readStudioPlacement } from "../../src/hosted/studio/scopes.ts";
+import { readStudioPlacement } from "../../src/hosted/studio/projects.ts";
 import { loadStudioStageRegistry } from "../../src/hosted/studio/stage-registry.ts";
 import { readStudioStageCallView, readStudioStageView } from "../../src/hosted/studio/stage-view.ts";
 import { genericStage, type StudioStageContext } from "../../src/hosted/studio/stages/generic.ts";

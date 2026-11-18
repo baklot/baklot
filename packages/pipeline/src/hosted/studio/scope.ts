@@ -10,7 +10,7 @@ import { studioMediaUrl } from "./media-store.ts";
 import { studioReviewMediaFor, studioViewingDigests, type StudioReviewMediaRead } from "./review-media.ts";
 import { studioReviewTargetUrl } from "./review-timeline.ts";
 import { loadStudioReviewState, type StudioReviewState } from "./review.ts";
-import { readStudioPlacement } from "./scopes.ts";
+import { readStudioPlacement } from "./projects.ts";
 import {
   loadStageBindingSource, noteStates, readStageCalls, readStageCallsHead, readStageNotes, readStageNotesHead, readStageNoteSends,
   readStageSourceFence, stageBindingFrom, StudioStageCallRefused,
@@ -509,6 +509,9 @@ export function scopeStudioStageView(input: StudioMemberProjectionInput): Studio
   const currentShown = documentRefs.filter((ref) => binding.artifacts.some((current) =>
     current.artifactId === ref.artifactId && current.revision === ref.revision && current.digest === ref.digest));
   const decision = eligible(access.viewer, id) && registry.byId[id].decision !== null;
+  const maySeeInherited = access.viewer.role === "delegate" || decision || (binding.artifacts.length > 0
+    && binding.artifacts.every((ref) => currentShown.some((shownRef) =>
+      shownRef.artifactId === ref.artifactId && shownRef.revision === ref.revision && shownRef.digest === ref.digest)));
   const made = access.viewer.role === "delegate" || decision ? memberMade(stage.made, input, visible)
     : primary === null ? memberPatternMade(input, visible, currentShown)
       : currentShown.some((ref) => ref.artifactId === primary) ? memberMade(stage.made, input, visible) : studioNothingMade();
@@ -527,7 +530,7 @@ export function scopeStudioStageView(input: StudioMemberProjectionInput): Studio
     viewer: { kind: "member", role: access.viewer.role }, productionId: stage.productionId, productionTitle: stage.productionTitle,
     stage: stage.stage, status: memberStatus(input, visible), version: stage.version, call: memberCall(input, visible), made,
     madeWhen: made.kind === "nothing" || made.kind === "not_applicable" ? null : stage.madeWhen,
-    inherited: stage.inherited.flatMap((from) => {
+    inherited: (maySeeInherited ? stage.inherited : []).flatMap((from) => {
       if (from.links.length === 0) return [{ scope: from.scope, line: from.line, links: [], note: from.note }];
       if (from.links.some((link) => link.text !== "Change it there") || !from.line.endsWith(" Change it there.")) return [];
       return [{ scope: from.scope, line: from.line.slice(0, -" Change it there.".length), links: [], note: from.note }];

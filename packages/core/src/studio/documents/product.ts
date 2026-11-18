@@ -2,7 +2,7 @@ import { z } from "zod";
 import { digestSchema, localIdSchema, nonEmptyStringSchema } from "../common.ts";
 import { validateWithZod, type StudioValidationResult } from "../validation.ts";
 
-export const STUDIO_PRODUCT_SCHEMA_SHA256 = "aaab48e972ac651da4a99b31bf41ad7e0d65aafcb78c08edbe577de81b05ce50";
+export const STUDIO_PRODUCT_SCHEMA_SHA256 = "1ab684153b69fcbf3aa4a3af82d17420e6fd5f1d0d2331c8436a68bf2779feef";
 
 const dimensionsSchema = z.object({ widthMm: z.number().positive(), heightMm: z.number().positive(), depthMm: z.number().positive() }).strict();
 const modelSchema = z.object({
@@ -19,7 +19,7 @@ const modelSchema = z.object({
 
 export const productSchema = z.object({
   schemaVersion: z.literal(1),
-  scope: z.enum(["client", "campaign", "production"]),
+  scope: z.enum(["client", "campaign", "production", "project"]),
   id: localIdSchema,
   name: nonEmptyStringSchema,
   size: z.object({

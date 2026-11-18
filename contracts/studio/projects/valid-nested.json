@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "projects": [
+    { "projectId": "p_aaaaaaaaaaaaaaaaaaaaaaaaaa", "kind": "franchise", "title": "World", "label": null, "parentId": "own", "plannedEpisodes": null, "createdAt": "2026-11-16T12:00:00Z", "createdBy": { "kind": "person", "accountId": "owner" } },
+    { "projectId": "p_bbbbbbbbbbbbbbbbbbbbbbbbbb", "kind": "franchise", "title": "Cycle", "label": null, "parentId": "p_aaaaaaaaaaaaaaaaaaaaaaaaaa", "plannedEpisodes": null, "createdAt": "2026-11-16T12:00:00Z", "createdBy": { "kind": "person", "accountId": "owner" } },
+    { "projectId": "p_cccccccccccccccccccccccccc", "kind": "series", "title": "Outer series", "label": null, "parentId": "p_bbbbbbbbbbbbbbbbbbbbbbbbbb", "plannedEpisodes": 10, "createdAt": "2026-11-16T12:00:00Z", "createdBy": { "kind": "person", "accountId": "owner" } },
+    { "projectId": "p_dddddddddddddddddddddddddd", "kind": "series", "title": "Inner series", "label": null, "parentId": "p_cccccccccccccccccccccccccc", "plannedEpisodes": 3, "createdAt": "2026-11-16T12:00:00Z", "createdBy": { "kind": "person", "accountId": "owner" } },
+    { "projectId": "p_eeeeeeeeeeeeeeeeeeeeeeeeee", "kind": "season", "title": "Season one", "label": null, "parentId": "p_dddddddddddddddddddddddddd", "plannedEpisodes": null, "createdAt": "2026-11-16T12:00:00Z", "createdBy": { "kind": "person", "accountId": "owner" } },
+    { "projectId": "p_ffffffffffffffffffffffffff", "kind": "campaign", "title": "Launch", "label": null, "parentId": "p_cccccccccccccccccccccccccc", "plannedEpisodes": null, "createdAt": "2026-11-16T12:00:00Z", "createdBy": { "kind": "person", "accountId": "owner" } },
+    { "projectId": "p_gggggggggggggggggggggggggg", "kind": "other", "title": "Studies", "label": "Collection", "parentId": "own", "plannedEpisodes": null, "createdAt": "2026-11-16T12:00:00Z", "createdBy": { "kind": "person", "accountId": "owner" } }
+  ],
+  "placements": [
+    { "productionId": "studio-campaign", "projectId": "p_ffffffffffffffffffffffffff", "placedAt": "2026-11-16T12:00:00Z", "placedBy": { "kind": "person", "accountId": "owner" } },
+    { "productionId": "studio-episode", "projectId": "p_eeeeeeeeeeeeeeeeeeeeeeeeee", "placedAt": "2026-11-16T12:00:00Z", "placedBy": { "kind": "person", "accountId": "owner" } }
+  ]
+}

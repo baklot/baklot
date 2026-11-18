@@ -17,6 +17,8 @@
 import type { ArtifactRef, EngineGate, EngineStation, HumanStage, UnitKind } from "../../../../core/src/studio/common.ts";
 import type { StudioPolicySnapshot } from "../../../../core/src/studio/policy.ts";
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
+import type { ProductionPlanV3 } from "../../../../core/src/production-plan-v3.ts";
+import type { StudioConsumedSharedAsset } from "../../../../core/src/studio/revision.ts";
 import type { StudioReviewVersion } from "../../../../core/src/studio/review.ts";
 import { getDefaultPipelineSpec } from "../../gates.ts";
 import type { BacklotRunState, StationRunState } from "../../run.ts";
@@ -31,8 +33,8 @@ import { canonicalStateJson, loadJsonValueByDigest, publishJsonValue, verifyPubl
 import type { GatePolicy, UnitView, WorkflowBinding, WorkflowEvidence, WorkflowGraphView, WorkflowStatus } from "../workflow-graph.ts";
 import { loadStudioArtifacts, writeStudioArtifact } from "./artifact-store.ts";
 import { loadStudioSeriesLink } from "./scope-store.ts";
-import { effectiveStudioArtifacts, loadStudioLayers } from "./effective.ts";
-import { readStudioScopes, studioPlacementOf } from "./scopes.ts";
+import { effectiveStudioArtifacts, loadStudioLayers, studioAssetVersionRefs } from "./effective.ts";
+import { readStudioProjects, studioPlacementOf } from "./projects.ts";
 import { studioShotAttempts, type StudioShotAttempts } from "./attempts.ts";
 import { buildStudioBindingState } from "./binding-state.ts";
 import {
@@ -242,12 +244,12 @@ function hasGraphInputs(type: string): boolean {
  */
 export async function loadStudioBindingState(db: StateDatabase, address: StudioAddress, release: StudioGateRelease | null = null): Promise<StudioBindingState> {
  for (let attempt = 0; attempt < 5; attempt++) {
-  const placement = studioPlacementOf(await readStudioScopes(db, address.accountId), address.productionId);
+  const placement = studioPlacementOf(await readStudioProjects(db, address.accountId), address.productionId);
   if (placement === null) {
    const policy = await readStudioPolicy(db, address);
    const artifacts = await loadStudioArtifacts(db, address);
    const series = await loadStudioSeriesLink(db, address.accountId, artifacts);
-   if (studioPlacementOf(await readStudioScopes(db, address.accountId), address.productionId) !== null) continue;
+   if (studioPlacementOf(await readStudioProjects(db, address.accountId), address.productionId) !== null) continue;
    return buildStudioBindingState({ productionId: address.productionId, artifacts, policy, release, series });
   }
   const observed = new Map<string, string>();
@@ -279,12 +281,16 @@ export async function loadStudioBindingState(db: StateDatabase, address: StudioA
    const { artifacts, sources } = effectiveStudioArtifacts(own, layers);
    const series = layers.placement === null
     ? await loadStudioSeriesLink(reader, address.accountId, own)
-    : layers.series?.kind === "series" ? { seriesId: layers.series.seriesId, artifacts: layers.seriesState } : null;
+    : layers.series === null ? null : { seriesId: layers.series.seriesId, artifacts: layers.seriesState };
    result = buildStudioBindingState({
     productionId: address.productionId, artifacts, policy, release, series,
     ...(layers.placement === null ? {} : {
      layers: {
-      placement: layers.placement,
+      placement: {
+       ...layers.placement,
+       chain: layers.chain.map(({ projectId, kind }) => ({ projectId, kind })),
+       seriesId: layers.series?.seriesId ?? null,
+      },
       sources,
       freeze: layers.freeze,
       sourceSnapshots: [
@@ -322,6 +328,40 @@ function emptyQualified(): StudioQualifiedTable {
   ["accepted", empty],
   ["locked", empty],
  ]);
+}
+
+/** Only cast and canon explicitly named by an emitted shot or narration cue are proven uses. */
+function consumedByCompiledPlan(state: StudioBindingState, plan: ProductionPlanV3): readonly StudioConsumedSharedAsset[] | undefined {
+ const layers = state.layers;
+ if (layers === undefined) return undefined;
+ const castIds = new Set(plan.narration.map((cue) => cue.speakerId));
+ const canonKeys = new Set<string>();
+ for (const shot of plan.shots) {
+  if (shot.performance.characters.kind === "present") for (const id of shot.performance.characters.ids) castIds.add(id);
+  for (const ref of shot.canonRefs) canonKeys.add(ref.key);
+ }
+ const emittedCast = new Set(plan.cast.map((member) => member.id));
+ const result: StudioConsumedSharedAsset[] = [];
+ for (const source of layers.sources.get("cast") ?? []) {
+  for (const ref of studioAssetVersionRefs(source, "cast")) {
+   if (castIds.has(ref.key) && emittedCast.has(ref.key)) result.push({ ref, digest: source.digest });
+  }
+ }
+ for (const source of layers.sources.get("canon") ?? []) {
+  if (source.layer.kind !== "project" || source.keys === "whole") continue;
+  const projectId = source.layer.projectId;
+  const snapshot = layers.sourceSnapshots?.find((item) => item.layer.kind === "project" && item.layer.projectId === projectId
+   && item.artifactId === source.artifactId && item.revision === source.revision && item.digest === source.digest);
+  const content = snapshot?.content;
+  if (content === null || content === undefined || typeof content !== "object" || Array.isArray(content) || !Array.isArray(content.entries)) continue;
+  const sourceKeys = new Set(source.keys);
+  const usedDomains = new Set(content.entries.flatMap((entry) => entry !== null && typeof entry === "object" && !Array.isArray(entry)
+   && typeof entry.key === "string" && typeof entry.domain === "string" && sourceKeys.has(entry.key) && canonKeys.has(entry.key) ? [entry.domain] : []));
+  for (const ref of studioAssetVersionRefs(source, "canon")) {
+   if (usedDomains.has(ref.key)) result.push({ ref, digest: source.digest });
+  }
+ }
+ return result.length === 0 ? undefined : result;
 }
 
 /**
@@ -365,6 +405,8 @@ export async function recompileStudioPlan(db: StateDatabase, address: StudioAddr
     if (await studioArtifactFence(tx, address) !== fence) throw new StateConflict("the artifacts moved since the plan was compiled");
    },
   },
+  undefined,
+  consumedByCompiledPlan(state, compiled.plan),
  );
  return { changed: true, pointer: { revision: written.revision, digest: written.digest }, failures: [] };
 }

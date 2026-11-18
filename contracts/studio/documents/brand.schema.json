@@ -17,7 +17,7 @@
       "const": 1
     },
     "scope": {
-      "const": "client"
+      "enum": ["client", "project"]
     },
     "marks": {
       "type": "array",

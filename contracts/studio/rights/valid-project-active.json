@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "useId": "use_0021",
+  "kind": "source_licence",
+  "subject": "Stock clip pexels-2157812",
+  "scope": "project",
+  "scopeId": "p_aaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "evidenceDigest": "sha256:00ff00ff11ee11ee00ff00ff11ee11ee00ff00ff11ee11ee00ff00ff11ee11ee",
+  "terms": { "commercialUse": "allowed", "territory": "worldwide", "expires": "2027-06-30" },
+  "recordedBy": { "kind": "person", "accountId": "acct_jw" },
+  "recordedAt": "2026-11-08T10:00:00Z",
+  "status": "active", "withdrawnAt": null, "withdrawnBy": null, "cites": null
+}

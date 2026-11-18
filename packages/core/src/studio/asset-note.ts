@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { opaqueAccountIdSchema, principalSchema, timestampSchema } from "./common.ts";
-import { sharedProposalIdSchema, studioAssetRefSchema } from "./shared-proposal.ts";
+import { studioAssetRefSchema } from "./asset-ref.ts";
+import { sharedProposalIdSchema } from "./shared-proposal.ts";
 import { validateWithZod, type StudioValidationResult } from "./validation.ts";
 
 export const STUDIO_ASSET_NOTE_SCHEMA_SHA256 = "45a5ec8213add0e30093bd136f113cd7618675fe3dd3cca3d7d3bd9165ca0060";

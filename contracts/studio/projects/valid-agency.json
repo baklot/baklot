@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "projects": [
+    { "projectId": "p_aaaaaaaaaaaaaaaaaaaaaaaaaa", "kind": "client", "title": "Tellgarrow Lamps", "label": null, "parentId": null, "plannedEpisodes": null, "createdAt": "2026-11-16T12:00:00Z", "createdBy": { "kind": "person", "accountId": "owner" } },
+    { "projectId": "p_bbbbbbbbbbbbbbbbbbbbbbbbbb", "kind": "brand", "title": "Tellgarrow", "label": null, "parentId": "p_aaaaaaaaaaaaaaaaaaaaaaaaaa", "plannedEpisodes": null, "createdAt": "2026-11-16T12:00:00Z", "createdBy": { "kind": "person", "accountId": "owner" } },
+    { "projectId": "p_cccccccccccccccccccccccccc", "kind": "campaign", "title": "Desk Lamp Study", "label": null, "parentId": "p_bbbbbbbbbbbbbbbbbbbbbbbbbb", "plannedEpisodes": null, "createdAt": "2026-11-16T12:00:00Z", "createdBy": { "kind": "person", "accountId": "owner" } }
+  ],
+  "placements": [{ "productionId": "studio-lamp", "projectId": "p_cccccccccccccccccccccccccc", "placedAt": "2026-11-16T12:00:00Z", "placedBy": { "kind": "person", "accountId": "owner" } }]
+}

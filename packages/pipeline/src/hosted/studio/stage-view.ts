@@ -3,6 +3,8 @@ import { statusReasonCodeSchema, type ArtifactRef, type ControlMedium, type Crea
 import { validateBrief, type Brief } from "../../../../core/src/studio/documents/brief.ts";
 import { validateShotContract } from "../../../../core/src/studio/documents/shot-contract.ts";
 import type { StudioStageDefinition } from "../../../../core/src/studio/stage.ts";
+import type { StudioProjectKind } from "../../../../core/src/studio/projects.ts";
+import { sharedAssetDefinitionOf } from "../../../../core/src/studio/shared-assets.ts";
 import { validateStudioPointer, validateStudioRevision, type StudioPointer, type StudioRevision } from "../../../../core/src/studio/revision.ts";
 import { STUDIO_INSTRUMENTS, studioCheckOnStage, studioInstrumentOnStage } from "./instruments/index.ts";
 import type { StageNoteAnchor } from "../../../../core/src/studio/stage-note.ts";
@@ -10,7 +12,7 @@ import type { StageCall } from "../../../../core/src/studio/stage-call.ts";
 import { hostedArtifactProductionGrantPath, type ArtifactProductionGrant } from "../artifact-grants.ts";
 import { readOwnedArtifact } from "../artifact-registry-v2.ts";
 import { BudgetRepository } from "../budget-state.ts";
-import { hostedActionPath, type Action, type StateDatabase } from "../production-state.ts";
+import { hostedActionPath, type Action, type Json, type StateDatabase } from "../production-state.ts";
 import { canonicalStateJson, StateValueIntegrityError } from "../state-values.ts";
 import type { WorkflowBinding, WorkflowEvidence } from "../workflow-graph.ts";
 import type { StudioAgentWorkRecord } from "./agent-ports.ts";
@@ -21,6 +23,7 @@ import { studioArtifactPointerPath, studioArtifactRevisionPath, studioDigest, st
 import { outstandingStudioActions, type StudioAddress } from "./controller-core.ts";
 import { unitViewOf, type StudioProductionView } from "./controller.ts";
 import { STUDIO_UNCONFIRMED_READ, studioAuthorityDecides, studioAuthorityUnarmed, studioCheckArming, studioCheckStanding, studioInstrumentCost, studioSubjectMedia, type StudioConfirmedChecks, type StudioJudgeCatalogOffer } from "./control-standing.ts";
+import { studioAssetVersionRefs } from "./effective.ts";
 import { STUDIO_DEPENDENCY_GRAPH, type StudioEvidenceNode } from "./dependency-graph.ts";
 import { STUDIO_GATE_ACTION_KIND } from "./kind.ts";
 import { studioArtifactCurrency, studioDecisionBinding, studioEvidenceNodes } from "./graph.ts";
@@ -29,7 +32,7 @@ import { readStudioLedger, type LedgerReadout } from "./provider-views.ts";
 import { HUMAN_CURRENCY_KEYS, studioReviewSequence } from "./review.ts";
 import type { StudioPlayerSource } from "./review-media.ts";
 import { readStudioLayerArtifact } from "./scope-store.ts";
-import { readStudioPlacement, type StudioPlacementView } from "./scopes.ts";
+import { readStudioPlacement, type StudioPlacementView } from "./projects.ts";
 import {
   assertStageBindingSourceCurrent, loadStageBindingSource, stageBindingFrom, noteStates, readStageCalls,
   readStageCallsHead, readStageNotes, readStageNotesHead, readStageNoteSends, readStagePinsFence, stageCallFence, stageCallState, stageViewDigest,
@@ -87,7 +90,7 @@ export interface StudioProductionFrameView {
   }[];
 }
 export interface StudioFrom {
-  readonly scope: "client" | "series" | "campaign";
+  readonly scope: StudioProjectKind;
   readonly line: string;
   readonly links: readonly StudioLineLink[];
   readonly note: string | null;
@@ -390,9 +393,10 @@ function briefOf(production: StudioProductionView): Brief | null {
   return checked.value;
 }
 
-function scopeOf(brief: Brief | null, registry: StudioStageRegistry): string {
-  if (brief === null) return "";
-  return `${registry.frame.formWords[brief.form]} · ${registry.frame.storyWords[brief.story]}`;
+function scopeOf(brief: Brief | null, registry: StudioStageRegistry, placement: StudioPlacementView | null): string {
+  const project = placement?.chain[placement.chain.length - 1]?.title;
+  const description = brief === null ? "" : `${registry.frame.formWords[brief.form]} · ${registry.frame.storyWords[brief.story]}`;
+  return [project, description].filter(Boolean).join(" · ");
 }
 
 
@@ -531,7 +535,8 @@ async function projectOnce(rt: StudioRuntime, address: StudioAddress, person: St
   const boundPlacement = production.state.layers?.placement;
   if ((placement === null) !== (boundPlacement === undefined)
     || (placement !== null && boundPlacement !== undefined
-      && (placement.clientId !== boundPlacement.clientId || placement.seriesId !== boundPlacement.seriesId))) {
+      && (placement.projectId !== boundPlacement.projectId || placement.seriesId !== boundPlacement.seriesId
+        || studioDigest(placement.chain.map(({ projectId, kind }) => ({ projectId, kind }))) !== studioDigest(boundPlacement.chain)))) {
     throw new StudioStageCallRefused("view_changed", "the production placement changed while the stage was being read");
   }
   if (title === null) throw new StateValueIntegrityError("studio production has no title record");
@@ -665,7 +670,7 @@ function frameOf(projection: StudioProjection, address: StudioAddress, spend: St
   const waiting = ordered.find((stage) => stage.status.stamp === "waiting_human")
     ?? ordered.find((stage) => stage.status.stamp !== "passed" && stage.status.word !== "Not needed");
   return {
-    viewer: { kind: "owner" }, productionId: address.productionId, title: projection.title, scope: scopeOf(projection.brief, projection.registry),
+    viewer: { kind: "owner" }, productionId: address.productionId, title: projection.title, scope: scopeOf(projection.brief, projection.registry, projection.placement),
     waiting: waiting?.definition.id ?? "archive", spend,
     phases: projection.registry.frame.phases.map((phase, index) => ({
       id: phase.id, name: phase.name, number: String(index + 1).padStart(2, "0"),
@@ -1480,6 +1485,51 @@ function movedInputLine(projection: StudioProjection, artifacts: readonly Studio
   return "";
 }
 
+/** Show only the project revisions actually bound to this stage. */
+function inheritedOf(projection: StudioProjection, stage: StageProjection): StudioFrom[] {
+  const state = projection.production.state;
+  const layers = state.layers;
+  const placement = projection.placement;
+  if (layers === undefined || placement === null || stage.binding === null) return [];
+  const result: StudioFrom[] = [];
+  for (const ref of stage.binding.artifacts) {
+    const artifact = state.artifacts.get(ref.artifactId);
+    if (artifact === undefined) continue;
+    const definition = sharedAssetDefinitionOf(artifact.type);
+    if (definition === undefined) continue;
+    for (const source of layers.sources.get(ref.artifactId) ?? []) {
+      if (source.layer.kind !== "project") continue;
+      const projectId = source.layer.projectId;
+      const project = placement.chain.find((entry) => entry.projectId === projectId);
+      if (project === undefined) throw new StateValueIntegrityError("shared source is outside the production's project chain");
+      const snapshot = layers.sourceSnapshots?.find((item) => item.layer.kind === "project" && item.layer.projectId === projectId
+        && item.artifactId === source.artifactId && item.revision === source.revision && item.digest === source.digest);
+      if (snapshot === undefined || snapshot.content === null || typeof snapshot.content !== "object" || Array.isArray(snapshot.content)) {
+        throw new StateValueIntegrityError("shared source revision is unavailable");
+      }
+      const content = snapshot.content;
+      const collection = definition.collection === undefined ? undefined : content[definition.collection.slice(1)];
+      const items = Array.isArray(collection) ? collection.filter((item): item is { [key: string]: Json } =>
+        item !== null && typeof item === "object" && !Array.isArray(item)) : [];
+      const assets = studioAssetVersionRefs(source, artifact.type).map((asset) => {
+        if (definition.assets === "domain") return { ...asset, name: definition.domains?.[asset.key]?.name ?? asset.key };
+        if (definition.assets === "entry") {
+          const item = items.find((entry) => definition.key !== undefined && entry[definition.key] === asset.key);
+          return { ...asset, name: typeof item?.name === "string" ? item.name : asset.key };
+        }
+        return { ...asset, name: typeof content.name === "string" ? content.name : definition.name ?? asset.key };
+      });
+      const from = project.projectId === "own" ? "your own work" : project.title;
+      for (const asset of assets) result.push({
+        scope: project.kind, line: `From ${from}: ${asset.name}, version ${asset.version}. Change it there.`,
+        links: [{ text: "Change it there", path: `/projects/${encodeURIComponent(projectId)}/shared/${artifact.type}/${encodeURIComponent(asset.key)}` }],
+        note: null,
+      });
+    }
+  }
+  return result;
+}
+
 async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: StudioPerson, stageId: StageId,
   options: StudioStageViewOptions, projection: StudioProjection): Promise<StudioStageView> {
   const selected = requireStage(projection, stageId);
@@ -1583,7 +1633,7 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
       id: stageId, label: selected.definition.label, phase: { id: phase.id, name: phase.name, number: String(phaseIndex + 1).padStart(2, "0") },
       craft: selected.definition.craft, purpose: selected.definition.purpose, question: selected.definition.question, kind: selected.definition.kind
     },
-    status, version: selected.version, call, made: madeResult, inherited: [], share: null,
+    status, version: selected.version, call, made: madeResult, inherited: inheritedOf(projection, selected), share: null,
     madeWhen: madeResult.kind === "nothing" || madeResult.kind === "not_applicable" || madeResult.madeBy === null ? null : dayMonth(madeResult.madeBy.at, formatter),
     change, notes, tools: [...evidence.tools, ...extraMeasurements], agents: evidence.agents,
     empty: { tools: selected.definition.empty.tools ?? "No tool measures this stage.", agents: selected.definition.empty.agents ?? "No agent has read this stage." },

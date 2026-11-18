@@ -2,7 +2,7 @@ import { z } from "zod";
 import { digestSchema, localIdSchema, nonEmptyStringSchema, positiveIntegerSchema } from "../common.ts";
 import { validateWithZod, type StudioValidationResult } from "../validation.ts";
 
-export const STUDIO_BRAND_SCHEMA_SHA256 = "57909416248f839af5b8828db0a0ad8557d85b2e6a999297b1756f1ef6a6a9dc";
+export const STUDIO_BRAND_SCHEMA_SHA256 = "af3e648c543d4e3d4114d3863215eb44d1a6f4ed266573aa54f6b126424d4ab6";
 
 const hexSchema = z.string().regex(/^#[0-9A-F]{6}$/);
 const markSchema = z.object({
@@ -17,7 +17,7 @@ const markSchema = z.object({
 
 export const brandSchema = z.object({
   schemaVersion: z.literal(1),
-  scope: z.literal("client"),
+  scope: z.enum(["client", "project"]),
   marks: z.array(markSchema).min(1),
   palette: z.array(z.object({ name: nonEmptyStringSchema, hex: hexSchema, use: nonEmptyStringSchema }).strict()).min(1),
   type: z.array(z.object({ name: nonEmptyStringSchema, role: nonEmptyStringSchema, licenceEvidence: digestSchema }).strict()),

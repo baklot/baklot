@@ -1,21 +1,16 @@
 import { z } from "zod";
 import { artifactIdSchema, artifactTypeSchema, digestSchema, opaqueAccountIdSchema, positiveIntegerSchema, principalSchema, productionIdSchema, timestampSchema } from "./common.ts";
 import { changeOperationSchema } from "./change-proposal.ts";
+import { studioAssetRefSchema } from "./asset-ref.ts";
 import { studioLayerSchema } from "./shared-freeze.ts";
 import { validateWithZod, type StudioValidationResult } from "./validation.ts";
 
-export const STUDIO_SHARED_PROPOSAL_SCHEMA_SHA256 = "08122913d737b6caa894c0efc6f2d39890e557fdff9d880466cea0ac0129f725";
+export const STUDIO_SHARED_PROPOSAL_SCHEMA_SHA256 = "aa0cebda0fd27ad6bc591ddd380571cdcde640b01c5a8534b69be6428c7bb4b5";
 export const STUDIO_SHARED_PROPOSAL_DECISION_SCHEMA_SHA256 = "f9e464af850e397a2116075369d39ecf1cb01252f985ca266173b07bd967307d";
 
 export const sharedProposalIdSchema = z.string().regex(/^prop_[a-f0-9]{32}$/);
-export const studioAssetRefSchema = z.object({
-  clientId: z.string().regex(/^(?:own|c_[a-z2-7]{26})$/),
-  where: z.string().regex(/^(?:client|s_[a-z2-7]{26}|[a-z][a-z0-9-]{0,63})$/),
-  type: z.enum(["cast", "canon", "references", "direction-book", "brand", "product", "ident", "series-state", "rights"]),
-  key: z.string().min(1).refine((value) => [...value].length <= 500),
-}).strict();
-export type StudioAssetRef = z.infer<typeof studioAssetRefSchema>;
 export const studioWriteLayerSchema = z.union([studioLayerSchema, z.object({ kind: z.literal("production"), productionId: productionIdSchema }).strict()]);
+export type StudioWriteLayer = z.infer<typeof studioWriteLayerSchema>;
 const personSchema = z.object({ kind: z.literal("person"), accountId: opaqueAccountIdSchema }).strict();
 const text = z.string().min(1).refine((value) => [...value].length <= 2000);
 const writeSchema = z.union([

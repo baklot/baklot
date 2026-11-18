@@ -2,14 +2,14 @@ import { z } from "zod";
 import { artifactTypeSchema, creativeStationSchema, nonEmptyStringSchema, type ArtifactType, type CreativeStation } from "./common.ts";
 import { validateWithZod, type StudioValidationResult } from "./validation.ts";
 
-export const STUDIO_SHARED_ASSETS_SCHEMA_SHA256 = "1150cd0d1e2646f8519d95e49314aea90dc8ace41d29c2c3af9157299a1d451d";
+export const STUDIO_SHARED_ASSETS_SCHEMA_SHA256 = "a43d20bc2aa174595c34d05242e74aa8028265f85c8c13ff5d1011af8e03b250";
 
 const kindSchema = z.enum(["characters-voices", "brand", "intros-idents", "looks-rules", "music", "products", "sources-rights"]);
 const stagesSchema = z.array(creativeStationSchema).min(1).refine((items) => new Set(items).size === items.length, "stages must be unique");
 const assetSchema = z.object({ kind: kindSchema, stages: stagesSchema }).strict();
 const namedAssetSchema = z.object({ name: nonEmptyStringSchema, kind: kindSchema, stages: stagesSchema }).strict();
 const typeSchema = z.object({
-  layers: z.array(z.enum(["client", "series", "campaign", "production"])).min(1).refine((items) => new Set(items).size === items.length, "layers must be unique"),
+  layers: z.array(z.enum(["client", "brand", "franchise", "campaign", "series", "season", "other", "production"])).min(1).refine((items) => new Set(items).size === items.length, "layers must be unique"),
   merge: z.enum(["keyed_union", "one_layer"]),
   collection: z.string().regex(/^\/[A-Za-z][A-Za-z0-9_-]*$/).optional(),
   key: z.string().regex(/^[A-Za-z][A-Za-z0-9_-]*$/).optional(),
@@ -61,7 +61,7 @@ export const sharedAssetsSchema = z.object({
 export type StudioSharedAssets = z.infer<typeof sharedAssetsSchema>;
 export type StudioSharedAssetType = "cast" | "canon" | "references" | "direction-book" | "brand" | "product" | "ident";
 export interface StudioSharedAssetDefinition {
-  readonly layers: readonly ("client" | "series" | "campaign" | "production")[];
+  readonly layers: readonly ("client" | "brand" | "franchise" | "campaign" | "series" | "season" | "other" | "production")[];
   readonly merge: "keyed_union" | "one_layer";
   readonly collection?: string;
   readonly key?: string;
@@ -82,8 +82,8 @@ export const STUDIO_SHARED_ASSETS = {
     { id: "music", label: "Music" }, { id: "products", label: "Products" }, { id: "sources-rights", label: "Sources & rights" },
   ],
   types: {
-    cast: { layers: ["client", "series", "campaign", "production"], merge: "keyed_union", collection: "/members", key: "id", assets: "entry", kind: "characters-voices", stages: ["people", "voice"] },
-    canon: { layers: ["client", "series", "campaign", "production"], merge: "keyed_union", collection: "/entries", key: "key", assets: "domain", domains: {
+    cast: { layers: ["client", "brand", "franchise", "campaign", "series", "season", "other", "production"], merge: "keyed_union", collection: "/members", key: "id", assets: "entry", kind: "characters-voices", stages: ["people", "voice"] },
+    canon: { layers: ["client", "brand", "franchise", "campaign", "series", "season", "other", "production"], merge: "keyed_union", collection: "/entries", key: "key", assets: "domain", domains: {
       rule: { name: "Creative rules", kind: "looks-rules", stages: ["constitution"] },
       style: { name: "Recurring motifs", kind: "looks-rules", stages: ["storyboard"] },
       environment: { name: "Places", kind: "looks-rules", stages: ["constitution", "storyboard"] },
@@ -91,11 +91,11 @@ export const STUDIO_SHARED_ASSETS = {
       character: { name: "Characters", kind: "looks-rules", stages: ["constitution", "people"] },
       music: { name: "Music theme", kind: "music", stages: ["score"] },
     } },
-    references: { layers: ["series", "campaign", "production"], merge: "keyed_union", collection: "/entries", key: "id", assets: "whole", name: "Sources", kind: "sources-rights", stages: ["references", "claims"] },
-    "direction-book": { layers: ["client", "series", "campaign", "production"], merge: "one_layer", assets: "whole", name: "Look", craft: "Also called the direction book", kind: "looks-rules", stages: ["direction-book", "storyboard"] },
-    brand: { layers: ["client"], merge: "one_layer", assets: "whole", name: "Brand", kind: "brand", stages: ["sources", "takes", "picture", "master-spec"] },
-    product: { layers: ["client", "campaign", "production"], merge: "one_layer", assets: "whole", kind: "products", stages: ["people", "sources", "takes"] },
-    ident: { layers: ["client", "campaign"], merge: "one_layer", assets: "whole", kind: "intros-idents", stages: ["cut", "titles-captions"] },
+    references: { layers: ["brand", "franchise", "campaign", "series", "season", "other", "production"], merge: "keyed_union", collection: "/entries", key: "id", assets: "whole", name: "Sources", kind: "sources-rights", stages: ["references", "claims"] },
+    "direction-book": { layers: ["client", "brand", "franchise", "campaign", "series", "season", "other", "production"], merge: "one_layer", assets: "whole", name: "Look", craft: "Also called the direction book", kind: "looks-rules", stages: ["direction-book", "storyboard"] },
+    brand: { layers: ["client", "brand"], merge: "one_layer", assets: "whole", name: "Brand", kind: "brand", stages: ["sources", "takes", "picture", "master-spec"] },
+    product: { layers: ["client", "brand", "campaign", "production"], merge: "one_layer", assets: "whole", kind: "products", stages: ["people", "sources", "takes"] },
+    ident: { layers: ["client", "brand", "campaign"], merge: "one_layer", assets: "whole", kind: "intros-idents", stages: ["cut", "titles-captions"] },
   },
   intro: { name: "Intro", kind: "intros-idents", stages: ["series-memory", "cut"] },
   rights: { kind: "sources-rights", stages: ["sources", "voice", "score"] },

@@ -1,0 +1,8 @@
+{
+  "schemaVersion": 1,
+  "projects": [
+    { "projectId": "p_aaaaaaaaaaaaaaaaaaaaaaaaaa", "kind": "client", "title": "This client", "label": null, "parentId": null, "plannedEpisodes": null, "createdAt": "2026-11-16T12:00:00Z", "createdBy": { "kind": "person", "accountId": "owner" } },
+    { "projectId": "p_bbbbbbbbbbbbbbbbbbbbbbbbbb", "kind": "series", "title": "Foreign parent", "label": null, "parentId": "p_zzzzzzzzzzzzzzzzzzzzzzzzzz", "plannedEpisodes": null, "createdAt": "2026-11-16T12:00:00Z", "createdBy": { "kind": "person", "accountId": "owner" } }
+  ],
+  "placements": []
+}

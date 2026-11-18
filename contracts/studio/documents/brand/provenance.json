@@ -1,6 +1,19 @@
 {
   "schemaVersion": 1,
   "fixtures": {
+    "valid-project-brand.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/documents/brand/valid-tellgarrow-brand.json"],
+      "assumptions": ["A project can hold a brand without changing its contents."],
+      "dropped": []
+    },
+    "invalid-production-scope.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/documents/brand/valid-tellgarrow-brand.json"],
+      "assumptions": ["A brand cannot be stored at the production layer."],
+      "dropped": [],
+      "rejects": { "layer": "schema", "instancePath": "/scope", "keyword": "enum" }
+    },
     "valid-tellgarrow-brand.json": {
       "class": "synthetic",
       "sources": [],

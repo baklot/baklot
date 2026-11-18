@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import type { EngineGate } from "../../../core/src/studio/common.ts";
+import { studioProjectChain, type StudioProjects } from "../../../core/src/studio/projects.ts";
 import { validateStudioGateRelease, type StudioGateRelease } from "../../../core/src/studio/gate-release.ts";
 import { schemaIdOf, validatorFor } from "../../../core/test/contracts/harness.ts";
 import { buildStudioBindingState } from "../../src/hosted/studio/binding-state.ts";
@@ -277,18 +278,25 @@ describe("registry 8 re-binding", () => {
   const withSeries = (release: StudioGateRelease) => {
    const seriesId = STUDIO_STARTER.series.seriesId;
    const bible = STUDIO_STARTER.series.bible;
-   const canon = STUDIO_STARTER.series.canon;
+   const storedCanon = STUDIO_STARTER.series.canon;
+   if (storedCanon === null || typeof storedCanon !== "object" || Array.isArray(storedCanon)) throw new Error("missing starter canon");
+   const canon = { ...storedCanon, scope: "project" };
    const own: StudioArtifactSnapshot[] = STUDIO_STARTER.documents.map((doc) => ({
     artifactId: doc.artifactId, type: doc.type, revision: 1, digest: studioDigest(doc.content), content: doc.content, inputDigest: null,
    }));
-   const placement = { productionId: PRODUCTION, clientId: "own", seriesId, placedAt: POLICY.createdAt, placedBy: OWNER };
-   const shared = [{ layer: { kind: "series" as const, seriesId }, artifactId: "canon", type: "canon" as const, revision: 1, digest: studioDigest(canon), content: canon, inputDigest: null }];
-   const layers: StudioLayers = { placement, client: { clientId: "own", name: "Your own work" }, series: { seriesId, kind: "series", title: STUDIO_STARTER.series.title }, freeze: null, shared, seriesState: [] };
+   const placement = { productionId: PRODUCTION, projectId: seriesId, placedAt: POLICY.createdAt, placedBy: OWNER };
+   const projects: StudioProjects = { schemaVersion: 1, projects: [{
+    projectId: seriesId, kind: "series", title: STUDIO_STARTER.series.title, parentId: "own", label: null,
+    plannedEpisodes: STUDIO_STARTER.series.plannedEpisodes, createdAt: POLICY.createdAt, createdBy: OWNER,
+   }], placements: [placement] };
+   const chain = studioProjectChain(projects, seriesId);
+   const shared = [{ layer: { kind: "project" as const, projectId: seriesId }, artifactId: "canon", type: "canon" as const, revision: 1, digest: studioDigest(canon), content: canon, inputDigest: null }];
+   const layers: StudioLayers = { placement, chain, series: { seriesId, kind: "series", title: STUDIO_STARTER.series.title }, freeze: null, shared, seriesState: [] };
    const effective = effectiveStudioArtifacts(own, layers);
    return buildStudioBindingState({
     productionId: PRODUCTION, artifacts: effective.artifacts, policy: POLICY, release,
     series: { seriesId, artifacts: [{ artifactId: SERIES_BIBLE_ID, type: "series-state", revision: 1, digest: studioDigest(bible), content: bible, inputDigest: null }] },
-    layers: { placement, sources: effective.sources, sourceSnapshots: [...own.map((snapshot) => ({ ...snapshot, layer: { kind: "production" as const, productionId: PRODUCTION } })), ...shared], freeze: null },
+    layers: { placement: { ...placement, chain: chain.map(({ projectId, kind }) => ({ projectId, kind })), seriesId }, sources: effective.sources, sourceSnapshots: [...own.map((snapshot) => ({ ...snapshot, layer: { kind: "production" as const, productionId: PRODUCTION } })), ...shared], freeze: null },
    });
   };
   const observed = new Set<string>();

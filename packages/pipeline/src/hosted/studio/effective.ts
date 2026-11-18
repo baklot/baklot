@@ -1,5 +1,7 @@
 import type { ArtifactType } from "../../../../core/src/studio/common.ts";
 import { sharedAssetDefinitionOf } from "../../../../core/src/studio/shared-assets.ts";
+import { studioProjectChain, type StudioProjectKind, type StudioProjectNode } from "../../../../core/src/studio/projects.ts";
+import type { StudioAssetVersionRef } from "../../../../core/src/studio/asset-ref.ts";
 import type { StudioSharedFreeze } from "../../../../core/src/studio/shared-freeze.ts";
 import { validateStudioPointer, validateStudioRevision, type StudioPointer, type StudioRevision } from "../../../../core/src/studio/revision.ts";
 import type { Json, StateDatabase } from "../production-state.ts";
@@ -8,7 +10,7 @@ import { loadStudioArtifacts, readStudioArtifact, STUDIO_REMOVED_DIGEST, studioP
 import { studioDigest, type StudioArtifactIndex, type StudioArtifactSnapshot, type StudioEffectiveSource } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { STUDIO_ARTIFACT_INDEX_FORMAT } from "./kind.ts";
-import { readStudioScopes, studioClientName, studioPlacementOf, type StudioPlacementEntry, type StudioSeriesKind } from "./scopes.ts";
+import { readStudioProjects, studioNearestSeries, studioPlacementOf, type StudioPlacementEntry } from "./projects.ts";
 import { sharedLayerTypes, studioLayerArtifactIndexPath as sharedLayerIndexPath, studioLayerArtifactPointerPath as sharedLayerPointerPath, studioLayerArtifactRevisionPath, studioLayerStateScope as sharedLayerScope, type StudioLayer, type StudioWriteLayer } from "./scope-store.ts";
 import { readCurrentStudioSharedFreeze } from "./shared-freeze.ts";
 
@@ -17,8 +19,8 @@ export type { StudioEffectiveSource } from "./contract.ts";
 export interface StudioLayerSnapshot extends StudioArtifactSnapshot { readonly layer: StudioLayer }
 export interface StudioLayers {
   readonly placement: StudioPlacementEntry | null;
-  readonly client: { readonly clientId: string; readonly name: string } | null;
-  readonly series: { readonly seriesId: string; readonly kind: StudioSeriesKind; readonly title: string } | null;
+  readonly chain: readonly StudioProjectNode[];
+  readonly series: { readonly seriesId: string; readonly kind: "series"; readonly title: string } | null;
   readonly freeze: StudioSharedFreeze | null;
   readonly shared: readonly StudioLayerSnapshot[];
   readonly seriesState: readonly StudioArtifactSnapshot[];
@@ -27,20 +29,19 @@ export type StudioLayerOverride = { readonly writes: readonly (
   | { readonly layer: StudioWriteLayer; readonly artifactId: string; readonly type: ArtifactType; readonly content: Json; readonly remove?: never }
   | { readonly layer: { readonly kind: "production"; readonly productionId: string }; readonly artifactId: string; readonly type: ArtifactType; readonly remove: true; readonly content?: never }
 )[] };
-export type StudioLayerTitles = { readonly client: string; readonly series: string | null };
+export type StudioLayerTitles = ReadonlyMap<string, string>;
 
 function sameLayer(a: StudioWriteLayer, b: StudioWriteLayer): boolean {
-  if (a.kind === "client" && b.kind === "client") return a.clientId === b.clientId;
-  if (a.kind === "series" && b.kind === "series") return a.seriesId === b.seriesId;
+  if (a.kind === "project" && b.kind === "project") return a.projectId === b.projectId;
   return a.kind === "production" && b.kind === "production" && a.productionId === b.productionId;
 }
 function object(value: Json | null): value is { [key: string]: Json } {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-async function loadLayer(db: StateDatabase, accountId: string, layer: StudioLayer, kind: "client" | StudioSeriesKind, freeze: StudioSharedFreeze | null): Promise<StudioLayerSnapshot[]> {
+async function loadLayer(db: StateDatabase, accountId: string, layer: StudioLayer, kind: StudioProjectKind, freeze: StudioSharedFreeze | null, includeSeriesState: boolean): Promise<StudioLayerSnapshot[]> {
   const snapshots: StudioLayerSnapshot[] = [];
-  for (const type of sharedLayerTypes(kind)) {
+  for (const type of sharedLayerTypes(kind).filter((type) => type !== "series-state" || includeSeriesState)) {
     const index = await db.get<StudioArtifactIndex>(sharedLayerIndexPath(accountId, layer, type));
     if (index !== null && (index.format !== STUDIO_ARTIFACT_INDEX_FORMAT || index.type !== type || typeof index.entries !== "object" || index.entries === null || Array.isArray(index.entries))) {
       throw new StateValueIntegrityError("invalid shared artifact index");
@@ -75,10 +76,10 @@ function overrideShared(shared: readonly StudioLayerSnapshot[], layers: StudioLa
   const seen = new Set<string>();
   for (const write of override.writes) {
     if (write.remove === true || write.layer.kind === "production") continue;
-    const kind = write.layer.kind === "client" && layers.client?.clientId === write.layer.clientId ? "client"
-      : write.layer.kind === "series" && layers.series?.seriesId === write.layer.seriesId ? layers.series.kind : null;
-    if (kind === null || !sharedLayerTypes(kind).includes(write.type) || write.artifactId.split("/", 1)[0] !== write.type) throw new StateValueIntegrityError("override names a layer or artifact the production does not inherit");
-    const identity = JSON.stringify([write.layer.kind, write.layer.kind === "client" ? write.layer.clientId : write.layer.seriesId, write.artifactId]);
+    const projectId = write.layer.projectId;
+    const project = layers.chain.find((item) => item.projectId === projectId);
+    if (project === undefined || !sharedLayerTypes(project.kind).includes(write.type) || (write.type === "series-state" && layers.series?.seriesId !== project.projectId) || write.artifactId.split("/", 1)[0] !== write.type) throw new StateValueIntegrityError("override names a layer or artifact the production does not inherit");
+    const identity = JSON.stringify([write.layer.kind, projectId, write.artifactId]);
     if (seen.has(identity)) throw new StateValueIntegrityError("duplicate layer override");
     seen.add(identity);
     const index = result.findIndex((item) => sameLayer(item.layer, write.layer) && item.artifactId === write.artifactId);
@@ -89,32 +90,32 @@ function overrideShared(shared: readonly StudioLayerSnapshot[], layers: StudioLa
     const next: StudioLayerSnapshot = { layer: write.layer, artifactId: write.artifactId, type: write.type, revision: (before?.revision ?? 0) + 1, digest, content: write.content, inputDigest: before?.inputDigest ?? null };
     if (index < 0) result.push(next); else result[index] = next;
   }
-  result.sort((a, b) => a.layer.kind < b.layer.kind ? -1 : a.layer.kind > b.layer.kind ? 1 : a.artifactId < b.artifactId ? -1 : a.artifactId > b.artifactId ? 1 : 0);
+  result.sort((a, b) => layers.chain.findIndex((item) => item.projectId === a.layer.projectId) - layers.chain.findIndex((item) => item.projectId === b.layer.projectId) || a.artifactId.localeCompare(b.artifactId));
   return result;
 }
 
 /** Unplaced productions retain their own documents until the scope migration places them. */
 export async function loadStudioLayers(db: StateDatabase, address: StudioAddress, override?: StudioLayerOverride): Promise<StudioLayers> {
-  const scopes = await readStudioScopes(db, address.accountId);
-  const placement = studioPlacementOf(scopes, address.productionId);
-  if (placement === null) return { placement: null, client: null, series: null, freeze: null, shared: [], seriesState: [] };
-  const client = { clientId: placement.clientId, name: studioClientName(scopes, placement.clientId) };
-  const found = placement.seriesId === null ? undefined : scopes.series.find((item) => item.seriesId === placement.seriesId);
-  if (placement.seriesId !== null && found === undefined) throw new StateValueIntegrityError("placement names an unknown series");
-  const series = found === undefined ? null : { seriesId: found.seriesId, kind: found.kind, title: found.title };
+  const projects = await readStudioProjects(db, address.accountId);
+  const placement = studioPlacementOf(projects, address.productionId);
+  if (placement === null) return { placement: null, chain: [], series: null, freeze: null, shared: [], seriesState: [] };
+  const chain = studioProjectChain(projects, placement.projectId);
+  const nearestSeries = studioNearestSeries(chain);
+  const series = nearestSeries === null ? null : { seriesId: nearestSeries.projectId, kind: "series" as const, title: nearestSeries.title };
   const freeze = await readCurrentStudioSharedFreeze(db, address);
   if (freeze !== null) {
     for (const entry of freeze.layers) {
-      const allowed = entry.layer.kind === "client" ? entry.layer.clientId === client.clientId && sharedLayerTypes("client").includes(entry.type)
-        : series !== null && entry.layer.seriesId === series.seriesId && sharedLayerTypes(series.kind).includes(entry.type);
+      const project = chain.find((node) => node.projectId === entry.layer.projectId);
+      const allowed = project !== undefined && sharedLayerTypes(project.kind).includes(entry.type) && (entry.type !== "series-state" || project.projectId === series?.seriesId);
       if (!allowed) throw new StateValueIntegrityError("freeze names a layer or type the production does not inherit");
     }
   }
-  const clientLayer: StudioLayer = { kind: "client", clientId: client.clientId };
-  const clientArtifacts = await loadLayer(db, address.accountId, clientLayer, "client", freeze);
-  const seriesArtifacts = series === null ? [] : await loadLayer(db, address.accountId, { kind: "series", seriesId: series.seriesId }, series.kind, freeze);
-  const base: StudioLayers = { placement, client, series, freeze, shared: [...clientArtifacts, ...seriesArtifacts.filter((item) => item.type !== "series-state")], seriesState: seriesArtifacts.filter((item) => item.type === "series-state") };
-  const overridden = overrideShared([...base.shared, ...seriesArtifacts.filter((item) => item.type === "series-state")], base, override);
+  const inherited: StudioLayerSnapshot[] = [];
+  for (const project of chain) {
+    inherited.push(...await loadLayer(db, address.accountId, { kind: "project", projectId: project.projectId }, project.kind, freeze, project.projectId === series?.seriesId));
+  }
+  const base: StudioLayers = { placement, chain, series, freeze, shared: inherited.filter((item) => item.type !== "series-state"), seriesState: inherited.filter((item) => item.type === "series-state") };
+  const overridden = overrideShared(inherited, base, override);
   return { ...base, shared: overridden.filter((item) => item.type !== "series-state"), seriesState: overridden.filter((item) => item.type === "series-state") };
 }
 
@@ -211,7 +212,11 @@ export function effectiveStudioArtifacts(own: readonly StudioArtifactSnapshot[],
           seen.add(entry.key);
           entries.push(entry);
         }
-        sourceRows.push({ layer: holder.layer, artifactId: holder.snapshot.artifactId, revision: holder.snapshot.revision, digest: holder.snapshot.digest, keys: values.map((item) => item.key).sort() });
+        const domains = def.assets === "domain" ? [...new Set(values.map(({ value }) => {
+          if (!object(value) || typeof value.domain !== "string" || def.domains === undefined || !Object.hasOwn(def.domains, value.domain)) throw new StateValueIntegrityError("shared entry has an invalid asset domain");
+          return value.domain;
+        }))].sort() : undefined;
+        sourceRows.push({ layer: holder.layer, artifactId: holder.snapshot.artifactId, revision: holder.snapshot.revision, digest: holder.snapshot.digest, keys: values.map((item) => item.key).sort(), ...(domains === undefined ? {} : { domains }) });
       }
       entries.sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
       content[def.collection.slice(1)] = entries.map((entry) => entry.value);
@@ -227,13 +232,42 @@ export function effectiveStudioArtifacts(own: readonly StudioArtifactSnapshot[],
   return { artifacts: untouched, sources };
 }
 
+/** Exact owned versions, never inferred from matching content digests. */
+export function studioAssetVersionRefs(source: StudioEffectiveSource, type: ArtifactType): readonly StudioAssetVersionRef[] {
+  if (source.layer.kind !== "project" || !Number.isSafeInteger(source.revision) || source.revision < 1) return [];
+  if (type === "series-state") {
+    return source.artifactId === "series-state" && source.keys !== "whole" && source.keys.includes("intro")
+      ? [{ projectId: source.layer.projectId, type: "series-state", key: "intro", version: source.revision }]
+      : [];
+  }
+  const definition = sharedAssetDefinitionOf(type);
+  if (definition === undefined) return [];
+  let keys: readonly string[];
+  if (definition.assets === "entry") {
+    if (source.artifactId !== type || source.keys === "whole") return [];
+    keys = source.keys;
+  } else if (definition.assets === "domain") {
+    if (source.artifactId !== type || source.keys === "whole" || source.domains === undefined) return [];
+    keys = source.domains.filter((domain) => definition.domains !== undefined && Object.hasOwn(definition.domains, domain));
+  } else if (type === "product" || type === "ident") {
+    const prefix = `${type}/`;
+    if (!source.artifactId.startsWith(prefix) || source.artifactId.length === prefix.length || source.keys !== "whole") return [];
+    keys = [source.artifactId.slice(prefix.length)];
+  } else {
+    if (source.artifactId !== type) return [];
+    keys = [type];
+  }
+  const projectId = source.layer.projectId;
+  return [...new Set(keys)].sort().map((key) => ({ projectId, type: type as StudioAssetVersionRef["type"], key, version: source.revision }));
+}
+
 /** Names the inherited entries that would conflict with a write. Enforcement belongs to the layer store. */
 export function studioLayerConflicts(type: ArtifactType, content: Json, at: StudioWriteLayer, others: readonly StudioLayerSnapshot[], titles: StudioLayerTitles): StudioFailure[] {
   const def = sharedAssetDefinitionOf(type);
   if (def === undefined) return [];
   const failures: StudioFailure[] = [];
   const conflicts = others.filter((item) => item.type === type && !sameLayer(at, item.layer));
-  const title = (layer: StudioLayer) => layer.kind === "client" ? titles.client : (titles.series ?? layer.seriesId);
+  const title = (layer: StudioLayer) => titles.get(layer.projectId) ?? layer.projectId;
   if (def.merge === "keyed_union" && def.collection !== undefined && def.key !== undefined) {
     const values = entriesOf(content, def.collection, def.key);
     for (const other of conflicts) {

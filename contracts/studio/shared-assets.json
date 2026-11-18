@@ -10,8 +10,8 @@
     { "id": "sources-rights", "label": "Sources & rights" }
   ],
   "types": {
-    "cast": { "layers": ["client", "series", "campaign", "production"], "merge": "keyed_union", "collection": "/members", "key": "id", "assets": "entry", "kind": "characters-voices", "stages": ["people", "voice"] },
-    "canon": { "layers": ["client", "series", "campaign", "production"], "merge": "keyed_union", "collection": "/entries", "key": "key", "assets": "domain", "domains": {
+    "cast": { "layers": ["client", "brand", "franchise", "campaign", "series", "season", "other", "production"], "merge": "keyed_union", "collection": "/members", "key": "id", "assets": "entry", "kind": "characters-voices", "stages": ["people", "voice"] },
+    "canon": { "layers": ["client", "brand", "franchise", "campaign", "series", "season", "other", "production"], "merge": "keyed_union", "collection": "/entries", "key": "key", "assets": "domain", "domains": {
       "rule": { "name": "Creative rules", "kind": "looks-rules", "stages": ["constitution"] },
       "style": { "name": "Recurring motifs", "kind": "looks-rules", "stages": ["storyboard"] },
       "environment": { "name": "Places", "kind": "looks-rules", "stages": ["constitution", "storyboard"] },
@@ -19,11 +19,11 @@
       "character": { "name": "Characters", "kind": "looks-rules", "stages": ["constitution", "people"] },
       "music": { "name": "Music theme", "kind": "music", "stages": ["score"] }
     } },
-    "references": { "layers": ["series", "campaign", "production"], "merge": "keyed_union", "collection": "/entries", "key": "id", "assets": "whole", "name": "Sources", "kind": "sources-rights", "stages": ["references", "claims"] },
-    "direction-book": { "layers": ["client", "series", "campaign", "production"], "merge": "one_layer", "assets": "whole", "name": "Look", "craft": "Also called the direction book", "kind": "looks-rules", "stages": ["direction-book", "storyboard"] },
-    "brand": { "layers": ["client"], "merge": "one_layer", "assets": "whole", "name": "Brand", "kind": "brand", "stages": ["sources", "takes", "picture", "master-spec"] },
-    "product": { "layers": ["client", "campaign", "production"], "merge": "one_layer", "assets": "whole", "kind": "products", "stages": ["people", "sources", "takes"] },
-    "ident": { "layers": ["client", "campaign"], "merge": "one_layer", "assets": "whole", "kind": "intros-idents", "stages": ["cut", "titles-captions"] }
+    "references": { "layers": ["brand", "franchise", "campaign", "series", "season", "other", "production"], "merge": "keyed_union", "collection": "/entries", "key": "id", "assets": "whole", "name": "Sources", "kind": "sources-rights", "stages": ["references", "claims"] },
+    "direction-book": { "layers": ["client", "brand", "franchise", "campaign", "series", "season", "other", "production"], "merge": "one_layer", "assets": "whole", "name": "Look", "craft": "Also called the direction book", "kind": "looks-rules", "stages": ["direction-book", "storyboard"] },
+    "brand": { "layers": ["client", "brand"], "merge": "one_layer", "assets": "whole", "name": "Brand", "kind": "brand", "stages": ["sources", "takes", "picture", "master-spec"] },
+    "product": { "layers": ["client", "brand", "campaign", "production"], "merge": "one_layer", "assets": "whole", "kind": "products", "stages": ["people", "sources", "takes"] },
+    "ident": { "layers": ["client", "brand", "campaign"], "merge": "one_layer", "assets": "whole", "kind": "intros-idents", "stages": ["cut", "titles-captions"] }
   },
   "intro": { "name": "Intro", "kind": "intros-idents", "stages": ["series-memory", "cut"] },
   "rights": { "kind": "sources-rights", "stages": ["sources", "voice", "score"] }

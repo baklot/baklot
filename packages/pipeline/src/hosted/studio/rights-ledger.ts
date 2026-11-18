@@ -1,10 +1,10 @@
 import { recordIdSchema } from "../../../../core/src/studio/common.ts";
 import { validateRightsRecord, type RightsRecord } from "../../../../core/src/studio/rights.ts";
-import { STUDIO_OWN_CLIENT_ID, validateStudioScopes, type StudioScopes } from "../../../../core/src/studio/scopes.ts";
+import { studioProjectChain, type StudioProjects } from "../../../../core/src/studio/projects.ts";
 import { hostedProductionPath, StateConflict, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { assertStateMutationBudget, canonicalStateJson, StateValueIntegrityError } from "../state-values.ts";
 import { studioLayerRoot, type StudioWriteLayer } from "./scope-store.ts";
-import { studioScopesPath } from "./scopes.ts";
+import { checkedStudioProjects, studioProjectsPath } from "./projects.ts";
 
 export type RightsKind = RightsRecord["kind"];
 export type StudioRightsUse = {
@@ -142,28 +142,21 @@ export function studioRightsCover(records: readonly RightsRecord[], use: StudioR
  return matchingGrant(records, use);
 }
 
-function scopesOf(value: unknown): StudioScopes {
- if (value === null) return { schemaVersion: 1, clients: [], series: [], placements: [] };
- const parsed = validateStudioScopes(value);
- if (!parsed.valid) throw new StateValueIntegrityError(`invalid studio scopes: ${JSON.stringify(parsed.failures)}`);
- return parsed.value;
+function projectsOf(value: unknown): StudioProjects {
+ if (value === null) return { schemaVersion: 1, projects: [], placements: [] };
+ return checkedStudioProjects(value);
 }
 
-function checkLayer(scopes: StudioScopes, layer: StudioWriteLayer, record: RightsRecord): readonly StudioWriteLayer[] {
- if (layer.kind === "client") {
-  if ((layer.clientId !== STUDIO_OWN_CLIENT_ID && !scopes.clients.some((client) => client.clientId === layer.clientId)) || record.scope !== "client" || record.scopeId !== layer.clientId) throw new StateConflict("rights record does not match its client layer");
-  return [layer];
- }
- if (layer.kind === "series") {
-  const series = scopes.series.find((entry) => entry.seriesId === layer.seriesId);
-  if (!series || record.scope !== series.kind || record.scopeId !== layer.seriesId) throw new StateConflict("rights record does not match its series or campaign layer");
-  return [{ kind: "client", clientId: series.clientId }, layer];
- }
- const placement = scopes.placements.find((entry) => entry.productionId === layer.productionId);
- if (!placement || !(record.scope === "production" || record.scope === "shot" || record.scope === "cue") || (record.scope === "production" && record.scopeId !== undefined && record.scopeId !== layer.productionId)) throw new StateConflict("rights record does not match its production layer");
- const layers: StudioWriteLayer[] = [{ kind: "client", clientId: placement.clientId }];
- if (placement.seriesId !== null) layers.push({ kind: "series", seriesId: placement.seriesId });
- layers.push(layer);
+function checkLayer(projects: StudioProjects, layer: StudioWriteLayer, record: RightsRecord): readonly StudioWriteLayer[] {
+ const placement = layer.kind === "production" ? projects.placements.find((entry) => entry.productionId === layer.productionId) : null;
+ if (layer.kind === "production" && (!placement || !(record.scope === "production" || record.scope === "shot" || record.scope === "cue") || (record.scope === "production" && record.scopeId !== undefined && record.scopeId !== layer.productionId))) throw new StateConflict("rights record does not match its production layer");
+ const projectId = layer.kind === "project" ? layer.projectId : placement!.projectId;
+ if (layer.kind === "project" && (record.scope !== "project" || record.scopeId !== projectId)) throw new StateConflict("rights record does not match its project layer");
+ let chain: string[];
+ try { chain = studioProjectChain(projects, projectId).map((project) => project.projectId); }
+ catch { throw new StateConflict("rights project does not exist"); }
+ const layers: StudioWriteLayer[] = chain.map((id) => ({ kind: "project", projectId: id }));
+ if (layer.kind === "production") layers.push(layer);
  return layers;
 }
 
@@ -174,8 +167,8 @@ export async function recordStudioRights(db: StateDatabase, accountId: string, l
  if ((entry.recordedBy.kind === "person" && entry.recordedBy.accountId !== accountId) || (entry.recordedBy.kind === "agent" && entry.recordedBy.onBehalfOf !== accountId)) throw new StateConflict("rights record belongs to another account");
  if (entry.cites !== null && (layer.kind !== "production" || entry.cites === entry.useId)) throw new StateConflict("a rights use must cite a grant for its production");
  await db.transaction(async (tx) => {
-  const scopes = scopesOf(await tx.get<unknown>(studioScopesPath(accountId)));
-  const layers = checkLayer(scopes, layer, entry);
+  const projects = projectsOf(await tx.get<unknown>(studioProjectsPath(accountId)));
+  const layers = checkLayer(projects, layer, entry);
   if (layer.kind === "production" && await tx.get(hostedProductionPath(accountId, layer.productionId)) === null) throw new StateConflict("rights production does not exist");
   const indexPath = studioRightsIndexPath(accountId, layer);
   const indexValue = await tx.get<unknown>(indexPath);

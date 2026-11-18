@@ -90,8 +90,7 @@ const evidenceSchema = z.union([
 ]);
 const operationClassSchema = z.enum(OPERATION_CLASS_IDS as unknown as [OperationClass, ...OperationClass[]]);
 const rightsLayerSchema = z.union([
- z.object({ kind: z.literal("client"), clientId: nonEmpty }).strict(),
- z.object({ kind: z.literal("series"), seriesId: nonEmpty }).strict(),
+ z.object({ kind: z.literal("project"), projectId: nonEmpty }).strict(),
  z.object({ kind: z.literal("production"), productionId: nonEmpty }).strict(),
 ]);
 const actSchema = z.union([

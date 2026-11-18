@@ -1,11 +1,13 @@
 import type { ArtifactType } from "../../../../core/src/studio/common.ts";
 import { sharedAssetDefinitionOf } from "../../../../core/src/studio/shared-assets.ts";
 import { validateAssetNote, validateAssetNoteAnswer, validateAssetNoteWithdrawal } from "../../../../core/src/studio/asset-note.ts";
-import { validateSharedProposal, validateSharedProposalDecision, studioAssetRefSchema, type SharedProposalDecision, type StudioAssetRef } from "../../../../core/src/studio/shared-proposal.ts";
-import type { StudioRevision } from "../../../../core/src/studio/revision.ts";
+import { validateSharedProposal, validateSharedProposalDecision, type SharedProposalDecision } from "../../../../core/src/studio/shared-proposal.ts";
+import { studioAssetRefSchema, type StudioAssetRef } from "../../../../core/src/studio/asset-ref.ts";
+import type { StudioRevision, StudioRevisionCopySource } from "../../../../core/src/studio/revision.ts";
 import { type Json, type StateDatabase, type StateTransaction } from "../production-state.ts";
-import { canonicalStateJson, loadJsonValueByDigest, stateScopePath, StateValueIntegrityError, type StateScope } from "../state-values.ts";
+import { canonicalStateJson, loadJsonValueByDigest, stateScopePath, studioProjectStateScope, StateValueIntegrityError, type StateScope } from "../state-values.ts";
 import { studioDigest, studioProductionScope } from "./contract.ts";
+import { checkedStudioProjects, studioProjectUsers, studioProjectsPath } from "./projects.ts";
 import type { StudioLayerWrite, StudioWriteLayer } from "./scope-store.ts";
 
 export class SharedProposalWriteRefused extends Error {
@@ -94,7 +96,7 @@ export function bindStudioSharedAssets(asset: StudioAssetRef, shareUp: boolean, 
  if (asset.type === "rights") return { refused: "names" };
  const definition = sharedAssetDefinitionOf(asset.type);
  if (!studioAssetRefSchema.safeParse(asset).success || (asset.type === "series-state" ? asset.key !== "intro" : definition === undefined || (asset.type === "canon" ? definition.domains?.[asset.key] === undefined : asset.type !== "cast" && asset.type !== "product" && asset.type !== "ident" && asset.key !== asset.type))) return { refused: "names" };
- const layer = asset.where === "client" ? { kind: "client" as const, clientId: asset.clientId } : { kind: "series" as const, seriesId: asset.where };
+ const layer = { kind: "project" as const, projectId: asset.projectId };
  for (const item of items) {
   if (item.type !== asset.type || (item.layer.kind !== "production" && !same(item.layer, layer))) return { refused: "names" };
   if (item.delta.foreign) return { refused: "includes" };
@@ -121,7 +123,10 @@ export function bindStudioSharedAssets(asset: StudioAssetRef, shareUp: boolean, 
  return { refs };
 }
 
-export type StudioSharedWriteAuthorization = (tx: StateTransaction, revisions: readonly StudioRevision[]) => Promise<{ readonly path: string; readonly value: SharedProposalDecision }>;
+export interface StudioSharedWriteAuthorization {
+ readonly copiedFrom: StudioRevisionCopySource | null;
+ readonly authorize: (tx: StateTransaction, revisions: readonly StudioRevision[]) => Promise<{ readonly path: string; readonly value: SharedProposalDecision }>;
+}
 
 /** Derive the exact identities from verified immutable documents before the write transaction. */
 export async function prepareStudioSharedWriteAuthorization(db: StateDatabase, accountId: string, writes: readonly StudioLayerWrite[], asset: StudioAssetRef | undefined, removedDigest: string): Promise<StudioSharedWriteAuthorization | null> {
@@ -129,24 +134,44 @@ export async function prepareStudioSharedWriteAuthorization(db: StateDatabase, a
  if (named.length === 0) return null;
  const proposalId = named[0]!.proposalId!;
  if (named.length !== writes.length || named.some((write) => write.proposalId !== proposalId) || asset === undefined || !studioAssetRefSchema.safeParse(asset).success) throw new SharedProposalWriteRefused("not_found", "The stored shared proposal is required.");
- const layer: StateScope = asset.where === "client" ? { kind: "client", accountId, clientId: asset.clientId } : { kind: "series", accountId, seriesId: asset.where };
+ const layer: StateScope = studioProjectStateScope(accountId, asset.projectId);
  const root = stateScopePath(layer), proposalPath = `${root}/sharedProposals/${proposalId}`, decisionPath = `${root}/sharedProposalDecisions/${proposalId}`;
  const raw = await db.get(proposalPath), proposal = validateSharedProposal(raw);
  if (!proposal.valid || proposal.value.proposalId !== proposalId || !same(proposal.value.asset, asset)) throw new SharedProposalWriteRefused("not_found", "The stored shared proposal is required.");
  if (await db.get(decisionPath) !== null) throw new SharedProposalWriteRefused("not_waiting", "The proposal already has a decision.");
  if (proposal.value.writes.length !== writes.length) throw new SharedProposalWriteRefused("view_changed", "The proposed batch changed.");
+ const projectsPath = studioProjectsPath(accountId);
+ const projectsRaw = await db.get<unknown>(projectsPath);
+ const projects = projectsRaw === null ? { schemaVersion: 1 as const, projects: [], placements: [] } : checkedStudioProjects(projectsRaw);
+ let users: Set<string>;
+ try { users = new Set(studioProjectUsers(projects, asset.projectId).map((placement) => placement.productionId)); }
+ catch { throw new SharedProposalWriteRefused("not_found", "The stored shared proposal is required."); }
+ if (writes.some((write) => write.layer.kind === "production" && !users.has(write.layer.productionId))) throw new SharedProposalWriteRefused("invalid_document", "The change names an unrelated layer.");
  const items: { layer: StudioWriteLayer; type: ArtifactType; delta: StudioSharedAssetDelta }[] = [];
  for (let index = 0; index < writes.length; index++) {
   const write = writes[index]!, expected = proposal.value.writes[index]!;
-  if (!same(write.layer, expected.layer) || write.artifactId !== expected.artifactId || write.type !== expected.type || write.baseRevision !== expected.baseRevision || (write.remove === true) !== ("remove" in expected) || (write.remove !== true && ("remove" in expected || studioDigest(write.content) !== expected.after))) throw new SharedProposalWriteRefused("view_changed", "The proposed batch changed.");
-  const scope: StateScope = write.layer.kind === "production" ? studioProductionScope(accountId, write.layer.productionId) : write.layer.kind === "client" ? { kind: "client", accountId, clientId: write.layer.clientId } : { kind: "series", accountId, seriesId: write.layer.seriesId };
+  if (!same(write.layer, expected.layer) || write.artifactId !== expected.artifactId || write.type !== expected.type || write.baseRevision !== expected.baseRevision || (write.remove === true) !== ("remove" in expected) || (write.remove !== true && (write.origin !== "change_request" || "remove" in expected || studioDigest(write.content) !== expected.after))) throw new SharedProposalWriteRefused("view_changed", "The proposed batch changed.");
+  const scope: StateScope = write.layer.kind === "production" ? studioProductionScope(accountId, write.layer.productionId) : studioProjectStateScope(accountId, write.layer.projectId);
   const before = expected.baseDigest === null ? null : await loadJsonValueByDigest(db, scope, "studio-document", expected.baseDigest);
   items.push({ layer: write.layer, type: write.type, delta: studioSharedAssetDelta(write.type, write.artifactId, before, write.remove === true ? null : write.content) });
  }
  const bound = bindStudioSharedAssets(asset, proposal.value.maker.kind === "system", items);
  if ("refused" in bound) throw new SharedProposalWriteRefused("invalid_document", bound.refused === "names" ? "The change names a different asset." : "The change includes a different asset.");
+ let copiedFrom: StudioRevisionCopySource | null = null;
+ if (proposal.value.maker.kind === "system") {
+  const ownerIndexes = writes.flatMap((write, index) => write.layer.kind === "project" ? [index] : []);
+  const ownerIndex = ownerIndexes[0] ?? -1;
+  const sourceIndex = writes.findIndex((write) => write.layer.kind === "production");
+  const owner = writes[ownerIndex], source = writes[sourceIndex], expectedSource = proposal.value.writes[sourceIndex];
+  if (ownerIndexes.length !== 1 || owner === undefined || source === undefined || source.layer.kind !== "production" || expectedSource === undefined || expectedSource.baseRevision === null || expectedSource.baseDigest === null || source.artifactId !== owner.artifactId || source.type !== owner.type || items[ownerIndex]!.delta.keys.get(asset.key) !== "added" || items[sourceIndex]!.delta.keys.get(asset.key) !== "removed") {
+   throw new SharedProposalWriteRefused("invalid_document", "The share has no matching source revision.");
+  }
+  if (owner.remove === true || owner.inputs !== undefined || owner.inputDigest !== undefined) throw new SharedProposalWriteRefused("invalid_document", "The share source is derived from the accepted proposal.");
+  copiedFrom = { productionId: source.layer.productionId, artifactId: source.artifactId, revision: expectedSource.baseRevision, digest: expectedSource.baseDigest };
+ }
  const captured = canonicalStateJson(raw);
- return async (tx, revisions) => {
+ return { copiedFrom, authorize: async (tx, revisions) => {
+  if (canonicalStateJson(await tx.get(projectsPath)) !== canonicalStateJson(projectsRaw)) throw new SharedProposalWriteRefused("view_changed", "The production placement changed. Reload and try again.");
   if (canonicalStateJson(await tx.get(proposalPath)) !== captured) throw new SharedProposalWriteRefused("not_found", "The stored shared proposal is required.");
   const decided = await tx.get(decisionPath);
   if (decided !== null) {
@@ -163,7 +188,14 @@ export async function prepareStudioSharedWriteAuthorization(db: StateDatabase, a
     || (write.remove === true) !== ("remove" in expected) || revision.parentRevision !== expected.baseRevision || revision.baseDigest !== expected.baseDigest
     || revision.digest !== ("remove" in expected ? removedDigest : expected.after)
     || revision.artifactId !== expected.artifactId || revision.type !== expected.type || revision.revision !== (expected.baseRevision ?? 0) + 1
-    || revision.proposalId !== proposalId || !same(write.author, actor) || !same(revision.author, actor)) throw new SharedProposalWriteRefused("view_changed", "The proposed batch changed.");
+    || revision.proposalId !== proposalId || revision.origin !== "change_request" || (write.remove !== true && write.origin !== "change_request") || !same(write.author, actor) || !same(revision.author, actor)) throw new SharedProposalWriteRefused("view_changed", "The proposed batch changed.");
+   if (write.layer.kind === "project") {
+    const expectedCopy = copiedFrom === null ? undefined : copiedFrom;
+    const expectedInputs = expectedCopy === undefined ? undefined : [{ artifactId: expectedCopy.artifactId, revision: expectedCopy.revision, digest: expectedCopy.digest }];
+    if (!same(revision.copiedFrom ?? null, expectedCopy ?? null) || (expectedInputs !== undefined && !same(revision.inputs ?? null, expectedInputs))) throw new SharedProposalWriteRefused("view_changed", "The shared source changed. Reload and try again.");
+   } else if (revision.copiedFrom !== undefined) {
+    throw new SharedProposalWriteRefused("invalid_document", "A production revision cannot claim a shared copy source.");
+   }
    accepted.push({ layer: write.layer, artifactId: revision.artifactId, revision: revision.revision, digest: revision.digest });
   }
   for (const ref of bound.refs) {
@@ -183,5 +215,5 @@ export async function prepareStudioSharedWriteAuthorization(db: StateDatabase, a
   }
   const value: SharedProposalDecision = { schemaVersion: 1, proposalId, outcome: "accepted", actor, at: revisions[0]!.createdAt, revisions: accepted, noteIds: [] };
   return { path: decisionPath, value };
- };
+ } };
 }

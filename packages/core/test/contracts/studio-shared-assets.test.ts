@@ -13,6 +13,17 @@ describe("shared registry and freeze invariants", () => {
     expect(validateSharedAssets(STUDIO_SHARED_ASSETS).valid).toBe(true);
   });
 
+  test("each asset type admits only its specified project kinds", () => {
+    const all = ["client", "brand", "franchise", "campaign", "series", "season", "other", "production"] as const;
+    expect(STUDIO_SHARED_ASSETS.types.cast.layers).toEqual(all);
+    expect(STUDIO_SHARED_ASSETS.types.canon.layers).toEqual(all);
+    expect(STUDIO_SHARED_ASSETS.types["direction-book"].layers).toEqual(all);
+    expect(STUDIO_SHARED_ASSETS.types.references.layers).toEqual(["brand", "franchise", "campaign", "series", "season", "other", "production"]);
+    expect(STUDIO_SHARED_ASSETS.types.brand.layers).toEqual(["client", "brand"]);
+    expect(STUDIO_SHARED_ASSETS.types.product.layers).toEqual(["client", "brand", "campaign", "production"]);
+    expect(STUDIO_SHARED_ASSETS.types.ident.layers).toEqual(["client", "brand", "campaign"]);
+  });
+
   test("rejects unnamed whole assets, duplicate kinds and unlisted kinds", () => {
     const registry = structuredClone(STUDIO_SHARED_ASSETS) as unknown as { kinds: { id: string; label: string }[]; types: Record<string, { name?: string; kind?: string }> };
     delete registry.types.brand!.name;

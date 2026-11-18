@@ -79,6 +79,12 @@ export function buildStudioBindingState(input: {
       shotContracts.set(shotId, compiled);
     }
   }
+  if (input.layers !== undefined) {
+    if (input.layers.placement.productionId !== input.productionId) throw new StateValueIntegrityError("binding placement names another production");
+    if (input.series !== undefined && (input.series?.seriesId ?? null) !== input.layers.placement.seriesId) {
+      throw new StateValueIntegrityError("binding series differs from the nearest project continuity");
+    }
+  }
 
   const series = seriesOf(input.series);
   return { productionId: input.productionId, artifacts, policy: input.policy, release, plan, shotContracts, ...(series === undefined ? {} : { series }), ...(input.layers === undefined ? {} : { layers: input.layers }) };

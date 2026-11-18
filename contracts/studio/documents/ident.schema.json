@@ -22,7 +22,8 @@
     "scope": {
       "enum": [
         "client",
-        "campaign"
+        "campaign",
+        "project"
       ]
     },
     "id": {

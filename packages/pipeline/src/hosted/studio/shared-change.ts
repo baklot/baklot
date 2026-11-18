@@ -2,7 +2,9 @@ import { randomBytes } from "node:crypto";
 import type { ArtifactRef, ArtifactType, Principal } from "../../../../core/src/studio/common.ts";
 import { studioDocumentValidator } from "../../../../core/src/studio/documents/index.ts";
 import { sharedAssetDefinitionOf, STUDIO_SHARED_ASSETS } from "../../../../core/src/studio/shared-assets.ts";
-import { validateSharedProposal, validateSharedProposalDecision, studioAssetRefSchema, type SharedProposal, type SharedProposalDecision, type StudioAssetRef } from "../../../../core/src/studio/shared-proposal.ts";
+import { studioProjectChain } from "../../../../core/src/studio/projects.ts";
+import { validateSharedProposal, validateSharedProposalDecision, type SharedProposal, type SharedProposalDecision } from "../../../../core/src/studio/shared-proposal.ts";
+import { studioAssetRefSchema, type StudioAssetRef } from "../../../../core/src/studio/asset-ref.ts";
 import { validateAssetNote, validateAssetNoteAnswer, validateAssetNoteWithdrawal, type AssetNote, type AssetNoteAnswer, type AssetNoteWithdrawal } from "../../../../core/src/studio/asset-note.ts";
 import { hostedProductionPath, StateConflict, type Json, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { assertStateMutationBudget, canonicalStateJson, loadJsonValueByDigest, publishJsonValue, stateScopePath, StateValueIntegrityError, type StateScope } from "../state-values.ts";
@@ -18,13 +20,12 @@ import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { listStudioRights, studioRightsCover } from "./rights-ledger.ts";
 import { prepareStudioLayerRefusals, readStudioLayerArtifact, studioLayerArtifactIndexPath, studioLayerArtifactPointerPath, studioLayerRoot, studioLayerStateScope, writeStudioLayerArtifacts, type StudioLayer, type StudioLayerWrite, type StudioWriteLayer } from "./scope-store.ts";
 import { bindStudioSharedAssets, SharedProposalWriteRefused, studioSharedAssetDelta, type StudioSharedAssetDelta } from "./shared-proposal-write.ts";
-import { readStudioScopes, studioClientName, studioPlacementOf, studioScopeUsers } from "./scopes.ts";
+import { readStudioProjects, studioPlacementOf, studioProjectUsers, studioProjectsPath } from "./projects.ts";
 import { readStageCalls, type StageId } from "./stage-calls.ts";
 import { loadStudioStageRegistry } from "./stage-registry.ts";
 import { readStudioStageView, type StageLink } from "./stage-view.ts";
 import { parseStudioTitle, studioTitlePath } from "./title.ts";
 
-export type { StudioAssetRef } from "../../../../core/src/studio/shared-proposal.ts";
 export type StudioSharedRefusalCode = "not_found" | "view_changed" | "notes_open" | "note_required" | "not_waiting" | "blocked" | "too_many_productions" | "invalid_document" | "nothing_to_share" | "invalid_body" | "not_author" | "not_open";
 export class StudioSharedRefused extends Error {
  constructor(readonly code: StudioSharedRefusalCode, message: string) { super(message); this.name = "StudioSharedRefused"; }
@@ -34,7 +35,7 @@ const same = (a: unknown, b: unknown): boolean => canonicalStateJson(a) === cano
 const object = (value: unknown): value is Record<string, Json> => value !== null && typeof value === "object" && !Array.isArray(value);
 const id = (prefix: string): string => `${prefix}_${randomBytes(16).toString("hex")}`;
 const timestamp = (rt: Pick<StudioRuntime, "clock">): string => new Date((rt.clock ?? Date.now)()).toISOString();
-const layerOf = (asset: StudioAssetRef): StudioLayer => asset.where === "client" ? { kind: "client", clientId: asset.clientId } : { kind: "series", seriesId: asset.where };
+const layerOf = (asset: StudioAssetRef): StudioLayer => ({ kind: "project", projectId: asset.projectId });
 const keyOf = (asset: StudioAssetRef): string => b64(`${asset.type}/${asset.key}`);
 const noteIndex = (root: string, asset: StudioAssetRef): string => `${root}/assetNoteIndex/${keyOf(asset)}`;
 const proposalIndex = (root: string, asset: StudioAssetRef): string => `${root}/sharedProposalIndex/${keyOf(asset)}`;
@@ -48,13 +49,12 @@ const withdrawalPath = (root: string, noteId: string): string => `${root}/assetN
 export function studioAssetPath(asset: StudioAssetRef): string {
  const checked = studioAssetRefSchema.safeParse(asset);
  if (!checked.success) throw new StudioSharedRefused("not_found", "Asset not found.");
- return `/clients/${encodeURIComponent(asset.clientId)}/shared/${encodeURIComponent(asset.where)}/${asset.type}/${encodeURIComponent(asset.key)}`;
+ return `/projects/${encodeURIComponent(asset.projectId)}/shared/${asset.type}/${encodeURIComponent(asset.key)}`;
 }
 async function rootFor(db: Pick<StateDatabase, "get">, accountId: string, asset: StudioAssetRef): Promise<string> {
  if (!studioAssetRefSchema.safeParse(asset).success) throw new StudioSharedRefused("not_found", "Asset not found.");
- const scopes = await readStudioScopes(db as StateDatabase, accountId);
- try { studioClientName(scopes, asset.clientId); } catch { throw new StudioSharedRefused("not_found", "Asset not found."); }
- if (asset.where !== "client" && !scopes.series.some((series) => series.seriesId === asset.where && series.clientId === asset.clientId)) throw new StudioSharedRefused("not_found", "Asset not found.");
+ const projects = await readStudioProjects(db, accountId);
+ try { studioProjectChain(projects, asset.projectId); } catch { throw new StudioSharedRefused("not_found", "Asset not found."); }
  return studioLayerRoot(accountId, layerOf(asset));
 }
 function personOf(accountId: string, person: StudioPerson): void {
@@ -147,26 +147,26 @@ async function proposeSharedChange(rt: StudioRuntime, accountId: string, input: 
  const root = await rootFor(rt.db, accountId, input.asset);
  if (input.writes.length === 0) throw new StudioSharedRefused("invalid_document", "A proposal needs a change.");
  if (input.writes.length > 20) throw new StudioSharedRefused("too_many_productions", "This would change more than 20 productions in one step, which the studio cannot do yet.");
- const scopes = await readStudioScopes(rt.db, accountId);
+ const projects = await readStudioProjects(rt.db, accountId);
  const ownerLayer = layerOf(input.asset);
  const writes: SharedProposal["writes"] = [];
  const observed: { path: string; value: unknown }[] = [];
  const deltas: { layer: StudioWriteLayer; type: ArtifactType; delta: StudioSharedAssetDelta }[] = [];
  for (const write of input.writes) {
   const writeLayer = write.layer;
-  if (write.type !== input.asset.type || (writeLayer.kind === "production" ? !studioScopeUsers(scopes, ownerLayer).some((placement) => placement.productionId === writeLayer.productionId) : !same(writeLayer, ownerLayer))) throw new StudioSharedRefused("invalid_document", "The change names an unrelated layer.");
+  if (write.type !== input.asset.type || (writeLayer.kind === "production" ? !studioProjectUsers(projects, ownerLayer.projectId).some((placement) => placement.productionId === writeLayer.productionId) : !same(writeLayer, ownerLayer))) throw new StudioSharedRefused("invalid_document", "The change names an unrelated layer.");
   if (matchStudioArtifactId(write.type, write.artifactId) === null) throw new StudioSharedRefused("invalid_document", "The change names an invalid artifact.");
   if (write.remove !== true) {
    const validator = studioDocumentValidator(write.type);
    if (validator === undefined || !validator(write.content).valid) throw new StudioSharedRefused("invalid_document", "The changed document does not validate.");
    const definition = sharedAssetDefinitionOf(write.type);
-   const series = writeLayer.kind === "series" ? scopes.series.find((item) => item.seriesId === writeLayer.seriesId) : undefined;
-   const kind = writeLayer.kind === "series" ? series?.kind : writeLayer.kind;
+   const project = writeLayer.kind === "project" ? studioProjectChain(projects, writeLayer.projectId).at(-1) : undefined;
+   const kind = writeLayer.kind === "project" ? project?.kind : "production";
    if (write.type === "series-state") {
-    if (writeLayer.kind !== "series" || series?.kind !== "series" || !object(write.content) || write.content.seriesId !== writeLayer.seriesId) throw new StudioSharedRefused("invalid_document", "The series continuity belongs to its series.");
+    if (writeLayer.kind !== "project" || project?.kind !== "series" || !object(write.content) || write.content.seriesId !== writeLayer.projectId) throw new StudioSharedRefused("invalid_document", "The series continuity belongs to its series.");
    } else if (definition === undefined || kind === undefined || !definition.layers.includes(kind)) {
     throw new StudioSharedRefused("invalid_document", "This document does not belong to that layer.");
-   } else if (object(write.content) && (("scope" in write.content && write.content.scope !== kind) || (kind !== "production" && write.type !== "cast" && !("scope" in write.content)))) {
+   } else if (object(write.content) && (("scope" in write.content && write.content.scope !== (writeLayer.kind === "production" ? "production" : "project")) || (writeLayer.kind === "project" && write.type !== "cast" && !("scope" in write.content)))) {
     throw new StudioSharedRefused("invalid_document", "The document scope does not match its layer.");
    }
   }
@@ -190,9 +190,9 @@ async function proposeSharedChange(rt: StudioRuntime, accountId: string, input: 
  const proposalId = id("prop");
  const proposal = validateSharedProposal({ schemaVersion: 1, proposalId, asset: input.asset, maker: input.maker, summary: input.summary, writes, request: input.request, createdAt: timestamp(rt) });
  if (!proposal.valid) throw new StudioSharedRefused("invalid_document", "The proposal does not validate.");
- const scopePath = `hostedAccounts/${b64(accountId)}/studioScopes/index`;
+ const scopePath = studioProjectsPath(accountId);
  const scopesRaw = await rt.db.get(scopePath);
- if (scopesRaw !== null && !same(scopesRaw, scopes)) throw new StudioSharedRefused("view_changed", "The production placement changed. Reload and try again.");
+ if (scopesRaw !== null && !same(scopesRaw, projects)) throw new StudioSharedRefused("view_changed", "The production placement changed. Reload and try again.");
  await rt.db.transaction(async (tx) => {
   if (!same(await tx.get(scopePath), scopesRaw)) throw new StudioSharedRefused("view_changed", "The production placement changed. Reload and try again.");
   for (const expected of observed) if (!same(await tx.get(expected.path), expected.value)) throw new StudioSharedRefused("view_changed", "The document changed. Reload and try again.");
@@ -276,11 +276,11 @@ function overlaps(type: ArtifactType, shared: Json, own: Json): string[] {
  return left.filter(object).filter((entry) => keys.has(entry[definition.key!])).map((entry) => typeof entry.name === "string" && type === "cast" ? entry.name : String(entry[definition.key!]));
 }
 async function previewOf(rt: StudioRuntime, accountId: string, asset: StudioAssetRef, proposal: SharedProposal): Promise<StudioSharedPreview> {
- const scopes = await readStudioScopes(rt.db, accountId);
+ const projects = await readStudioProjects(rt.db, accountId);
  const layer = layerOf(asset);
  const author: StudioPerson = { kind: "person", accountId };
  const writes = await writeValues(rt.db, accountId, proposal, author);
- const users = new Set(studioScopeUsers(scopes, layer).map((placement) => placement.productionId));
+ const users = new Set(studioProjectUsers(projects, layer.projectId).map((placement) => placement.productionId));
  for (const write of writes) if (write.layer.kind === "production") users.add(write.layer.productionId);
  const productions: StudioSharedPreview["productions"][number][] = [];
  const released: StudioSharedPreview["released"][number][] = [];
@@ -306,8 +306,10 @@ async function previewOf(rt: StudioRuntime, accountId: string, asset: StudioAsse
   }
   if (production.status !== "active" && production.status !== "awaiting_review") continue;
   const own = await loadStudioArtifacts(rt.db, address);
-  const placement = studioPlacementOf(scopes, productionId);
-  const relevant = writes.filter((write) => write.layer.kind === "production" ? write.layer.productionId === productionId : write.layer.kind === "client" ? write.layer.clientId === placement?.clientId : write.layer.seriesId === placement?.seriesId);
+  const placement = studioPlacementOf(projects, productionId);
+  const chain = placement === null ? [] : studioProjectChain(projects, placement.projectId);
+  const ancestorIds = new Set(chain.map((project) => project.projectId));
+  const relevant = writes.filter((write) => write.layer.kind === "production" ? write.layer.productionId === productionId : ancestorIds.has(write.layer.projectId));
   for (const shared of relevant) {
    if (shared.remove === true || shared.layer.kind === "production") continue;
    for (const original of own.filter((entry) => entry.type === shared.type && entry.content !== null && (sharedAssetDefinitionOf(shared.type)?.merge !== "one_layer" || entry.artifactId === shared.artifactId))) {
@@ -335,7 +337,7 @@ async function previewOf(rt: StudioRuntime, accountId: string, asset: StudioAsse
   const withLayers = { ...before, ...(before.layers === undefined ? {} : { layers: { ...before.layers, sources: effective.sources, freeze: layers.freeze, sourceSnapshots: [...layers.shared, ...afterOwn.map((snapshot) => ({ ...snapshot, layer: { kind: "production" as const, productionId } }))] } }), ...(before.series === undefined || before.series === null ? {} : { series: { seriesId: before.series.seriesId, artifacts: new Map(layers.seriesState.map((item) => [item.artifactId, item])) } }) };
   const after = studioAfterChange(withLayers, replacements);
   if (!after.plan.ok) for (const failure of after.plan.failures) observations.push(`${title}: ${failure.reason}`);
-  const rightsLayers: StudioWriteLayer[] = [{ kind: "client", clientId: placement!.clientId }, ...(placement?.seriesId == null ? [] : [{ kind: "series" as const, seriesId: placement.seriesId }]), { kind: "production", productionId }];
+  const rightsLayers: StudioWriteLayer[] = [...chain.map((project): StudioWriteLayer => ({ kind: "project", projectId: project.projectId })), { kind: "production", productionId }];
   const rights = await listStudioRights(rt.db, accountId, rightsLayers);
   for (const kind of new Set(rights.filter((record) => record.subject === asset.key).map((record) => record.kind))) {
    const coverage = studioRightsCover(rights, { kind, subject: asset.key, at: timestamp(rt) });
@@ -368,7 +370,8 @@ async function previewOf(rt: StudioRuntime, accountId: string, asset: StudioAsse
  }
  const join = (values: readonly string[]): string => values.length < 2 ? (values[0] ?? "") : values.length === 2 ? `${values[0]} and ${values[1]}` : `${values.slice(0, -1).join(", ")} and ${values.at(-1)}`;
  const plural = asset.type === "canon" && asset.key !== "music";
- if (layer.kind === "client") lines.push(`Everything made for ${studioClientName(scopes, asset.clientId)} uses version ${version}.`);
+ const ownerProject = studioProjectChain(projects, layer.projectId).at(-1)!;
+ if (ownerProject.kind === "client") lines.push(`Everything made for ${ownerProject.title} uses version ${version}.`);
  for (const production of productions) {
   if (production.stale.length === 0) lines.push(`${production.title} takes version ${version}. Nothing it has made goes out of date.`);
   else {
@@ -378,7 +381,7 @@ async function previewOf(rt: StudioRuntime, accountId: string, asset: StudioAsse
    if (production.stages.length > 0) lines.push(`${join(production.stages.map((stage) => stage.label))} go out of date and are checked again.`);
   }
  }
- const series = layer.kind === "series" ? scopes.series.find((item) => item.seriesId === layer.seriesId) : undefined;
+ const series = ownerProject.kind === "series" || ownerProject.kind === "campaign" ? ownerProject : undefined;
  const source = proposal.maker.kind === "system" ? writes.find((write) => write.layer.kind === "production") : undefined;
  if (source !== undefined && source.layer.kind === "production" && series !== undefined) {
   const title = await productionTitle(rt.db, { accountId, productionId: source.layer.productionId });
@@ -433,8 +436,8 @@ function observePreview(db: StateDatabase): { readonly reader: StateDatabase; re
 }
 
 async function finishSharedPlans(rt: StudioRuntime, accountId: string, asset: StudioAssetRef, proposal: SharedProposal): Promise<void> {
- const scopes = await readStudioScopes(rt.db, accountId);
- const users = new Set(studioScopeUsers(scopes, layerOf(asset)).map((placement) => placement.productionId));
+ const projects = await readStudioProjects(rt.db, accountId);
+ const users = new Set(studioProjectUsers(projects, asset.projectId).map((placement) => placement.productionId));
  for (const write of proposal.writes) if (write.layer.kind === "production") users.add(write.layer.productionId);
  for (const productionId of users) {
   const address = { accountId, productionId };
@@ -559,8 +562,8 @@ export async function answerStudioAssetNote(db: StateDatabase, accountId: string
  });
 }
 
-/** Proposes moving a production's authored entries to its series or campaign. */
-export async function proposeStudioShareUp(rt: StudioRuntime, address: StudioAddress, person: StudioPerson, input: { readonly stageId: StageId; readonly viewDigest: string }): Promise<{ readonly proposalId: string; readonly assetPath: string }> {
+/** Proposes sharing an authored document with an eligible ancestor. */
+export async function proposeStudioShareUp(rt: StudioRuntime, address: StudioAddress, person: StudioPerson, input: { readonly stageId: StageId; readonly viewDigest: string; readonly projectId?: string }): Promise<{ readonly proposalId: string; readonly assetPath: string }> {
  personOf(address.accountId, person);
  const stage = loadStudioStageRegistry().byId[input.stageId];
  const artifactId = stage?.artifacts.primary;
@@ -568,15 +571,17 @@ export async function proposeStudioShareUp(rt: StudioRuntime, address: StudioAdd
  const observed = observePreview(rt.db);
  const view = await readStudioStageView({ ...rt, db: observed.reader }, address, person, input.stageId, { reads: { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants: [] }, hasPasskey: true, timeZone: "UTC" });
  if (view.viewDigest !== input.viewDigest) throw new StudioSharedRefused("view_changed", "This changed. Reload and try again.");
- const scopes = await readStudioScopes(rt.db, address.accountId);
- const placement = studioPlacementOf(scopes, address.productionId);
- const series = scopes.series.find((item) => item.seriesId === placement?.seriesId);
- if (placement === null || series === undefined) throw new StudioSharedRefused("nothing_to_share", "Everything here is already shared.");
+ const projects = await readStudioProjects(rt.db, address.accountId);
+ const placement = studioPlacementOf(projects, address.productionId);
+ if (placement === null) throw new StudioSharedRefused("nothing_to_share", "Everything here is already shared.");
  const own = await readStudioArtifact(rt.db, { ...address, artifactId });
  if (own === null || own.content === null || !object(own.content)) throw new StudioSharedRefused("nothing_to_share", "Everything here is already shared.");
  const definition = sharedAssetDefinitionOf(own.revision.type);
  if (definition === undefined) throw new StudioSharedRefused("nothing_to_share", "Everything here is already shared.");
- const layer: StudioLayer = { kind: "series", seriesId: series.seriesId };
+ const ancestors = studioProjectChain(projects, placement.projectId).reverse().filter((project) => definition.layers.includes(project.kind));
+ const project = input.projectId === undefined ? ancestors[0] : ancestors.find((candidate) => candidate.projectId === input.projectId);
+ if (project === undefined) throw new StudioSharedRefused("nothing_to_share", "No selected project can hold this document.");
+ const layer: StudioLayer = { kind: "project", projectId: project.projectId };
  const shared = await readStudioLayerArtifact(rt.db, address.accountId, layer, artifactId);
  const entries = definition.collection === undefined ? null : own.content[definition.collection.slice(1)];
  if (definition.merge === "keyed_union" && (!Array.isArray(entries) || entries.length === 0)) throw new StudioSharedRefused("nothing_to_share", "Everything here is already shared.");
@@ -594,15 +599,15 @@ export async function proposeStudioShareUp(rt: StudioRuntime, address: StudioAdd
   key = definition.assets === "domain" ? domain! : definition.assets === "whole" ? artifactId : firstKey;
   const previous = shared?.content;
   const old = object(previous) && Array.isArray(previous[definition.collection.slice(1)]) ? previous[definition.collection.slice(1)] as Json[] : [];
-  sharedContent = { ...(object(previous) ? previous : own.content), ...(artifactId === "cast" ? {} : { scope: series.kind }), [definition.collection.slice(1)]: [...old, ...moved] };
+  sharedContent = { ...(object(previous) ? previous : own.content), ...(artifactId === "cast" ? {} : { scope: "project" }), [definition.collection.slice(1)]: [...old, ...moved] };
  } else {
   moved = [own.content];
-  sharedContent = { ...own.content, scope: series.kind };
+  sharedContent = { ...own.content, scope: "project" };
   key = artifactId;
  }
- const asset = studioAssetRefSchema.parse({ clientId: placement.clientId, where: series.seriesId, type: artifactId, key });
+ const asset = studioAssetRefSchema.parse({ projectId: project.projectId, type: artifactId, key });
  const writes: SharedWriteInput[] = [{ layer, artifactId, type: own.revision.type, baseRevision: shared?.pointer.revision ?? null, content: sharedContent }];
- const users = [...studioScopeUsers(scopes, layer)].sort((left, right) => Number(right.productionId === address.productionId) - Number(left.productionId === address.productionId));
+ const users = [...studioProjectUsers(projects, layer.projectId)].sort((left, right) => Number(right.productionId === address.productionId) - Number(left.productionId === address.productionId));
  for (const user of users) {
   const userAddress = { accountId: address.accountId, productionId: user.productionId };
   const lifecycle = await observed.reader.get<Production>(hostedProductionPath(address.accountId, user.productionId));

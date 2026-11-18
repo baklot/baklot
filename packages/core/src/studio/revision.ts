@@ -13,10 +13,11 @@ import {
   recordIdSchema,
   timestampSchema,
 } from "./common.ts";
+import { studioAssetVersionRefSchema, type StudioAssetVersionRef } from "./asset-ref.ts";
 import { validateWithZod, type StudioValidationResult } from "./validation.ts";
 
 /** The sha256 of contracts/studio/revision.schema.json. The mirror agreement test checks this pin. */
-export const STUDIO_REVISION_SCHEMA_SHA256 = "0ea84f0c5bf8a028ce2cdd5e99bc5462f3dfebbc9b23b342a68b4d6d2e8c698b";
+export const STUDIO_REVISION_SCHEMA_SHA256 = "63608033b79896fd6e85985da963adb82a3ba3e35be7540c84c5db756d7ba348";
 
 const operationIdSchema = z.string().regex(/^operation-[a-f0-9]{64}$/);
 
@@ -36,6 +37,15 @@ const generatorSchema = z
     catalogRevision: digestSchema,
   })
   .strict();
+export const studioConsumedSharedAssetSchema = z.object({
+  ref: studioAssetVersionRefSchema,
+  digest: digestSchema,
+}).strict();
+
+export type StudioConsumedSharedAsset = {
+  readonly ref: StudioAssetVersionRef;
+  readonly digest: string;
+};
 
 const revisionFieldsSchema = z
   .object({
@@ -54,6 +64,7 @@ const revisionFieldsSchema = z
     generator: generatorSchema.optional(),
     inputDigest: digestSchema.optional(),
     inputs: z.array(artifactRefSchema).optional(),
+    consumedSharedAssets: z.array(studioConsumedSharedAssetSchema).optional(),
     copiedFrom: copySourceSchema.optional(),
     summary: nonEmptyStringSchema,
   })
@@ -82,13 +93,30 @@ export const studioRevisionSchema = revisionFieldsSchema.superRefine((revision, 
 
   const copySource = revision.copiedFrom;
   if (copySource !== undefined) {
-    if (revision.origin !== "transform") {
-      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["origin"], message: "a copy source is recorded only on a transform" });
-    } else if (!revision.inputs?.some((input) => input.artifactId === copySource.artifactId
-      && input.revision === copySource.revision && input.digest === copySource.digest)) {
-      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["copiedFrom"], message: "a copy source is one of the transform's inputs" });
+    if (revision.origin !== "transform" && revision.origin !== "change_request") {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["origin"], message: "a copy source requires a transform or accepted change request" });
+    } else {
+      requireField("inputs", "a copy source requires inputs");
+      if (!revision.inputs?.some((input) => input.artifactId === copySource.artifactId
+        && input.revision === copySource.revision && input.digest === copySource.digest)) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["copiedFrom"], message: "a copy source must match an input" });
+      }
     }
   }
+  const consumed = new Map<string, string>();
+  revision.consumedSharedAssets?.forEach(({ ref, digest }, index) => {
+    const identity = JSON.stringify([ref.projectId, ref.type, ref.key, ref.version]);
+    const previous = consumed.get(identity);
+    if (previous !== undefined) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["consumedSharedAssets", index, "ref"],
+        message: previous === digest ? "a shared asset revision is recorded once" : "a shared asset revision cannot have conflicting digests",
+      });
+    } else {
+      consumed.set(identity, digest);
+    }
+  });
 
   switch (revision.origin) {
     case "transform":
@@ -126,7 +154,10 @@ export const studioPointerSchema = z
   })
   .strict();
 
-export type StudioRevision = z.infer<typeof studioRevisionSchema>;
+export type StudioRevision = Omit<z.infer<typeof studioRevisionSchema>, "consumedSharedAssets"> & {
+  /** Proven positive citations, not a complete inventory. Uncited uses may exist; absence means unknown lineage. */
+  readonly consumedSharedAssets?: readonly StudioConsumedSharedAsset[] | undefined;
+};
 export type StudioRevisionCopySource = z.infer<typeof copySourceSchema>;
 export type StudioPointer = z.infer<typeof studioPointerSchema>;
 

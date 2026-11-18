@@ -7,10 +7,10 @@ import { StateConflict, type Json, type StateDatabase, type StateTransaction } f
 import { publishJsonValue, StateValueIntegrityError } from "../../src/hosted/state-values.ts";
 import { prepareStudioArtifactRevision, prepareStudioArtifactWrite, readStudioArtifact, writePreparedStudioArtifactRevisions } from "../../src/hosted/studio/artifact-store.ts";
 import { studioDigest, studioReviewDecisionPath, studioReviewHeadPath, studioReviewVersionPath, studioReviewVersionStatePath, studioSubjectKey, type StudioArtifactIndex, type StudioArtifactSnapshot } from "../../src/hosted/studio/contract.ts";
-import { effectiveStudioArtifacts, loadStudioLayers, readStudioEffectiveDocument, studioLayerConflicts, type StudioLayerOverride, type StudioLayerSnapshot, type StudioLayers } from "../../src/hosted/studio/effective.ts";
-import { studioLayerArtifactIndexPath as sharedLayerIndexPath, studioLayerArtifactPointerPath as sharedLayerPointerPath, studioLayerStateScope as sharedLayerScope } from "../../src/hosted/studio/scope-store.ts";
+import { effectiveStudioArtifacts, loadStudioLayers, readStudioEffectiveDocument, studioAssetVersionRefs, studioLayerConflicts, type StudioLayerOverride, type StudioLayerSnapshot, type StudioLayers } from "../../src/hosted/studio/effective.ts";
+import { readStudioLayerArtifact, studioLayerArtifactIndexPath as sharedLayerIndexPath, studioLayerArtifactPointerPath as sharedLayerPointerPath, studioLayerStateScope as sharedLayerScope } from "../../src/hosted/studio/scope-store.ts";
 import { STUDIO_ARTIFACT_INDEX_FORMAT, STUDIO_REVIEW_HEAD_FORMAT, STUDIO_REVIEW_VERSION_STATE_FORMAT } from "../../src/hosted/studio/kind.ts";
-import { placeStudioProduction } from "../../src/hosted/studio/scopes.ts";
+import { placeStudioProduction } from "../../src/hosted/studio/projects.ts";
 import { prepareStudioSharedFreeze, readCurrentStudioSharedFreeze, studioSharedFreezePath, writeStudioSharedFreeze } from "../../src/hosted/studio/shared-freeze.ts";
 import { seedLegacyStarter } from "./fixtures/legacy-starter.ts";
 
@@ -19,14 +19,14 @@ const address = { accountId, productionId: "assets-production" };
 const person = { kind: "person", accountId } as const;
 const at = "2026-11-16T12:00:00.000Z";
 const clock = () => Date.parse(at);
-const client: StudioLayer = { kind: "client", clientId: "own" };
-const series: StudioLayer = { kind: "series", seriesId: "test-series" };
-const placement = { productionId: address.productionId, clientId: "own", seriesId: "test-series", placedAt: at, placedBy: person };
+const client: StudioLayer = { kind: "project", projectId: "own" };
+const series: StudioLayer = { kind: "project", projectId: "test-series" };
+const placement = { productionId: address.productionId, projectId: "test-series", placedAt: at, placedBy: person };
 const entry = (key: string, description = key): Json => ({ key, domain: "style", body: { description } });
-const canon = (scope: "production" | "series" | "client", entries: Json[]): Json => ({ schemaVersion: 1, scope, entries });
+const canon = (scope: "production" | "series" | "client", entries: Json[]): Json => ({ schemaVersion: 1, scope: scope === "production" ? scope : "project", entries });
 const snapshot = (artifactId: string, type: ArtifactType, content: Json, revision = 1): StudioArtifactSnapshot => ({ artifactId, type, content, revision, digest: studioDigest(content), inputDigest: null });
 const shared = (layer: StudioLayer, artifactId: string, type: ArtifactType, content: Json, revision = 1): StudioLayerSnapshot => ({ ...snapshot(artifactId, type, content, revision), layer });
-const layers = (items: StudioLayerSnapshot[]): StudioLayers => ({ placement, client: { clientId: "own", name: "Your own work" }, series: { seriesId: "test-series", kind: "series", title: "Test series" }, freeze: null, shared: items, seriesState: [] });
+const layers = (items: StudioLayerSnapshot[]): StudioLayers => ({ placement, chain: [{ projectId: "own", kind: "client", title: "Your own work", parentId: null, label: null, plannedEpisodes: null, createdAt: null, createdBy: null }, { projectId: "test-series", kind: "series", title: "Test series", parentId: "own", label: null, plannedEpisodes: null, createdAt: at, createdBy: person }], series: { seriesId: "test-series", kind: "series", title: "Test series" }, freeze: null, shared: items, seriesState: [] });
 
 /** Writes the persisted layer layout that S3's layer store will produce. */
 async function putLayer(db: StateDatabase, layer: StudioLayer, artifactId: string, type: ArtifactType, content: Json): Promise<StudioRevision> {
@@ -48,8 +48,8 @@ async function putLayer(db: StateDatabase, layer: StudioLayer, artifactId: strin
 }
 
 async function placed(db: StateDatabase, kind: "series" | "campaign" = "series"): Promise<StudioLayer> {
-  const result = await placeStudioProduction(db, address, person, { client: { clientId: "own" }, part: { newSeries: { kind, title: "A shared project" } } }, null, { clock });
-  return { kind: "series", seriesId: result.seriesId! };
+  const result = await placeStudioProduction(db, address, person, { client: { projectId: "own" }, part: { newProject: { parent: "client", kind, title: "A shared project" } } }, null, { clock });
+  return { kind: "project", projectId: result.projectId };
 }
 
 const binding = {
@@ -193,10 +193,10 @@ describe("shared effective documents", () => {
   test("a campaign inherits only registered campaign and client types, not a series bible", async () => {
     const db = new MemoryStateDatabase();
     const campaign = await placed(db, "campaign");
-    await putLayer(db, campaign, "canon", "canon", { schemaVersion: 1, scope: "campaign", entries: [entry("style:campaign")] });
-    await putLayer(db, campaign, "series-state", "series-state", { schemaVersion: 1, scope: "series", seriesId: campaign.kind === "series" ? campaign.seriesId : "", elements: [] });
+    await putLayer(db, campaign, "canon", "canon", { schemaVersion: 1, scope: "project", entries: [entry("style:campaign")] });
+    await putLayer(db, campaign, "series-state", "series-state", { schemaVersion: 1, scope: "series", seriesId: campaign.projectId, elements: [] });
     const loaded = await loadStudioLayers(db, address);
-    expect(loaded.series?.kind).toBe("campaign");
+    expect(loaded.series).toBeNull();
     expect(loaded.shared.map((item) => item.artifactId)).toEqual(["canon"]);
     expect(loaded.seriesState).toEqual([]);
     expect((await readStudioEffectiveDocument(db, address, "canon"))?.content).toEqual(canon("production", [entry("style:campaign")]));
@@ -229,10 +229,39 @@ describe("shared effective documents", () => {
     expect((await readStudioEffectiveDocument(db, address, "canon"))?.content).toEqual(canon("production", [entry("style:old")]));
   });
 
+  test("owned version references name the layer, asset domain and immutable revision", async () => {
+    const db = new MemoryStateDatabase();
+    const layer = await placed(db);
+    const original = canon("series", [entry("style:old"), { key: "rule:one", domain: "rule", body: { description: "Rule" } }]);
+    await putLayer(db, layer, "canon", "canon", original);
+    const effective = await readStudioEffectiveDocument(db, address, "canon");
+    const source = effective?.sources[0];
+    if (source === undefined) throw new Error("missing canon source");
+    expect(studioAssetVersionRefs(source, "canon")).toEqual([
+      { projectId: layer.projectId, type: "canon", key: "rule", version: 1 },
+      { projectId: layer.projectId, type: "canon", key: "style", version: 1 },
+    ]);
+    expect(studioAssetVersionRefs({ ...source, layer: { kind: "production", productionId: address.productionId } }, "canon")).toEqual([]);
+    const { domains: _domains, ...withoutDomains } = source;
+    expect(studioAssetVersionRefs(withoutDomains, "canon")).toEqual([]);
+    await putLayer(db, layer, "canon", "canon", canon("series", [entry("style:new")]));
+    expect((await readStudioLayerArtifact(db, accountId, layer, "canon", 1))?.content).toEqual(original);
+    expect((await readStudioLayerArtifact(db, accountId, layer, "canon", 2))?.content).not.toEqual(original);
+  });
+
+  test("whole assets and an explicitly bound intro retain their owning version", () => {
+    const base = { layer: series, revision: 3, digest: studioDigest("shared") };
+    expect(studioAssetVersionRefs({ ...base, artifactId: "product/lamp", keys: "whole" }, "product")).toEqual([{ projectId: "test-series", type: "product", key: "lamp", version: 3 }]);
+    expect(studioAssetVersionRefs({ ...base, artifactId: "references", keys: ["source-one"] }, "references")).toEqual([{ projectId: "test-series", type: "references", key: "references", version: 3 }]);
+    expect(studioAssetVersionRefs({ ...base, artifactId: "series-state", keys: ["intro"] }, "series-state")).toEqual([{ projectId: "test-series", type: "series-state", key: "intro", version: 3 }]);
+    expect(studioAssetVersionRefs({ ...base, artifactId: "series-state", keys: "whole" }, "series-state")).toEqual([]);
+    expect(studioAssetVersionRefs({ ...base, artifactId: "product/other", keys: "whole" }, "ident")).toEqual([]);
+  });
+
   test("a series bible override stays in series state when effective documents are recomputed", async () => {
     const db = new MemoryStateDatabase();
     const layer = await placed(db);
-    const bible: Json = { schemaVersion: 1, scope: "series", seriesId: layer.kind === "series" ? layer.seriesId : "", elements: [] };
+    const bible: Json = { schemaVersion: 1, scope: "series", seriesId: layer.projectId, elements: [] };
     const next: Json = { ...bible as Record<string, Json>, elements: [{ key: "theme:one", role: "fixed", description: "Keep this" }] };
     await putLayer(db, layer, "series-state", "series-state", bible);
     const override: StudioLayerOverride = { writes: [{ layer, artifactId: "series-state", type: "series-state", content: next }] };
@@ -245,15 +274,15 @@ describe("shared effective documents", () => {
     const content = canon("series", [entry("style:new")]);
     const override: StudioLayerOverride = {
       writes: [
-        { layer: { kind: "series", seriesId: "test-series" }, artifactId: "canon", type: "canon", content },
-        { layer: { seriesId: "test-series", kind: "series" }, artifactId: "canon", type: "canon", content },
+        { layer: { kind: "project", projectId: "test-series" }, artifactId: "canon", type: "canon", content },
+        { layer: { projectId: "test-series", kind: "project" }, artifactId: "canon", type: "canon", content },
       ]
     };
     expect(() => effectiveStudioArtifacts([], layers([]), override)).toThrow(StateValueIntegrityError);
   });
 
   test("reports each inherited key with its owning layer", () => {
-    const failures = studioLayerConflicts("canon", canon("production", [entry("style:a"), entry("style:b")]), { kind: "production", productionId: address.productionId }, [shared(series, "canon", "canon", canon("series", [entry("style:b")])), shared(client, "canon", "canon", canon("client", [entry("style:a")]))], { client: "your own work", series: "Test series" });
+    const failures = studioLayerConflicts("canon", canon("production", [entry("style:a"), entry("style:b")]), { kind: "production", productionId: address.productionId }, [shared(series, "canon", "canon", canon("series", [entry("style:b")])), shared(client, "canon", "canon", canon("client", [entry("style:a")]))], new Map([["own", "your own work"], ["test-series", "Test series"]]));
     expect(failures).toEqual([{ field: "/entries/style:b", reason: "style:b is set by Test series. Change it there." }, { field: "/entries/style:a", reason: "style:a is set by your own work. Change it there." }]);
   });
 });
@@ -264,7 +293,7 @@ describe("shared release freeze", () => {
     const layer = await placed(db);
     const old = canon("series", [entry("style:one", "original")]);
     const next = canon("series", [entry("style:one", "revised")]);
-    const oldBible: Json = { schemaVersion: 1, scope: "series", seriesId: layer.kind === "series" ? layer.seriesId : "", elements: [] };
+    const oldBible: Json = { schemaVersion: 1, scope: "series", seriesId: layer.projectId, elements: [] };
     const newBible: Json = { ...oldBible as Record<string, Json>, elements: [{ key: "theme:one", role: "fixed", description: "Keep this" }] };
     await putLayer(db, layer, "canon", "canon", old);
     await putLayer(db, layer, "series-state", "series-state", oldBible);
@@ -273,7 +302,10 @@ describe("shared release freeze", () => {
     await putLayer(db, layer, "canon", "canon", next);
     await putLayer(db, layer, "series-state", "series-state", newBible);
     await putLayer(db, layer, "cast", "cast", { schemaVersion: 1, members: [{ id: "late" }] });
-    expect((await readStudioEffectiveDocument(db, address, "canon"))?.content).toEqual(canon("production", [entry("style:one", "original")]));
+    const frozen = await readStudioEffectiveDocument(db, address, "canon");
+    expect(frozen?.content).toEqual(canon("production", [entry("style:one", "original")]));
+    if (frozen === null) throw new Error("missing frozen canon");
+    expect(frozen.sources.flatMap((source) => studioAssetVersionRefs(source, "canon"))).toEqual([{ projectId: layer.projectId, type: "canon", key: "style", version: 1 }]);
     expect(await readStudioEffectiveDocument(db, address, "cast")).toBeNull();
     expect((await loadStudioLayers(db, address)).seriesState[0]?.content).toEqual(oldBible);
     await db.transaction(async (tx) => {

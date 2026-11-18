@@ -287,7 +287,8 @@ function documentField(state: StudioBindingState, document: string, key: string,
 function sharedLayers(state: StudioBindingState, _parsed: StudioSelector, _params: Params, text: string): Outcome {
  const layers = state.layers;
  const placement = layers === undefined ? null : {
-  productionId: layers.placement.productionId, clientId: layers.placement.clientId, seriesId: layers.placement.seriesId,
+  productionId: layers.placement.productionId, projectId: layers.placement.projectId,
+  chain: layers.placement.chain, seriesId: layers.placement.seriesId,
  };
  const documents = layers === undefined ? [] : [...layers.sources].map(([artifactId, entries]) => ({
   artifactId,

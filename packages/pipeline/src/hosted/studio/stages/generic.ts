@@ -11,7 +11,7 @@ import type { StudioAgentWorkRecord } from "../agent-ports.ts";
 import type { StudioArtifactRead } from "../artifact-store.ts";
 import type { StudioBindingState, StudioPerson, StudioRuntime } from "../contract.ts";
 import type { StudioAddress } from "../controller-core.ts";
-import type { StudioPlacementView } from "../scopes.ts";
+import type { StudioPlacementView } from "../projects.ts";
 import type { StageId, StudioStageDecisionHandler } from "../stage-calls.ts";
 import type { StudioMakerAvailability } from "../stage-executor.ts";
 import { studioNothingMade, type StudioBlock, type StudioLineLink, type StudioMadeBy, type StudioStageMade, type StudioStageMeasurement } from "../stage-view.ts";

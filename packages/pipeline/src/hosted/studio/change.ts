@@ -21,7 +21,7 @@ import { studioDocumentValidator } from "../../../../core/src/studio/documents/i
 import { sharedAssetDefinitionOf, STUDIO_SHARED_ASSETS } from "../../../../core/src/studio/shared-assets.ts";
 import { hostedOperationPath, type ProviderOperation } from "../operation-state.ts";
 import type { Json, StateDatabase, StateTransaction } from "../production-state.ts";
-import { canonicalStateJson } from "../state-values.ts";
+import { canonicalStateJson, StateValueIntegrityError } from "../state-values.ts";
 import { loadStudioArtifacts, readStudioArtifact, studioArtifactFence, StudioArtifactConflict, StudioArtifactGuardRefused, writeStudioArtifact } from "./artifact-store.ts";
 import { buildStudioBindingState } from "./binding-state.ts";
 import { changeScopeOf, isEditablePath, touchesProhibition, type StudioChangeScope } from "./change-scope.ts";
@@ -30,7 +30,7 @@ import { studioChangeRules, type StudioChangeReads, type StudioChangeRuleInput }
 import { PLAN_ARTIFACT, asJson, iso, loadStudioRun, nowOf, readStudioHead, studioProduction, type StudioAddress, type StudioClockOptions } from "./controller-core.ts";
 import { loadStudioBindingState, recompileStudioPlan } from "./controller.ts";
 import { readStudioEffectiveDocument } from "./effective.ts";
-import { readStudioPlacement } from "./scopes.ts";
+import { readStudioPlacement } from "./projects.ts";
 import { studioInstrumentCost } from "./control-standing.ts";
 import { STUDIO_INSTRUMENTS } from "./instruments/index.ts";
 import { studioArtifactCurrency, studioArtifactInputDigest, studioDecisionBinding, studioEvidenceNodes, studioGateBinding } from "./graph.ts";
@@ -571,10 +571,11 @@ async function inheritedItems(db: StateDatabase, address: StudioAddress, artifac
  const entries = definition.collection === undefined ? [] : content[definition.collection.slice(1)];
  const result: InheritedItem[] = [];
  for (const source of document.sources) {
-  if (source.layer.kind === "production") continue;
-  const from = source.layer.kind === "client" ? (source.layer.clientId === "own" ? "your own work" : placement.clientName) : placement.seriesTitle;
-  if (from === null) continue;
-  const where = source.layer.kind === "client" ? "client" : source.layer.seriesId;
+  const sourceLayer = source.layer;
+  if (sourceLayer.kind === "production") continue;
+  const project = placement.chain.find((item) => item.projectId === sourceLayer.projectId);
+  if (project === undefined) throw new StateValueIntegrityError("shared source is outside the production's project chain");
+  const from = project.projectId === "own" ? "your own work" : project.title;
   const keys = source.keys === "whole" ? [artifactId] : source.keys;
   for (const key of keys) {
    const entry = Array.isArray(entries) && definition.key !== undefined
@@ -583,7 +584,7 @@ async function inheritedItems(db: StateDatabase, address: StudioAddress, artifac
    const assetKey = domain ?? (type === "references" ? "references" : key);
    const name = domain === null ? (isRecord(entry) && typeof entry.name === "string" ? entry.name : definition.name ?? key)
     : STUDIO_SHARED_ASSETS.types.canon.domains[domain as keyof typeof STUDIO_SHARED_ASSETS.types.canon.domains]?.name ?? domain;
-   result.push({ key, name, from, href: `/clients/${encodeURIComponent(placement.clientId)}/shared/${encodeURIComponent(where)}/${type}/${encodeURIComponent(assetKey)}` });
+   result.push({ key, name, from, href: `/projects/${encodeURIComponent(project.projectId)}/shared/${type}/${encodeURIComponent(assetKey)}` });
   }
  }
  return result;

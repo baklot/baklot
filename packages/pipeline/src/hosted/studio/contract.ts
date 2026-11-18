@@ -3,6 +3,7 @@ import type { ProductionPlanShotV3, ProductionPlanV3 } from "../../../../core/sr
 import type { ArtifactRef, ArtifactType, AspectRatio, AudioMode, ControlMedium, CreativeStation, EngineGate, EngineStation, HumanStage, ModelCapability, OperationClass, Principal, UnitKind } from "../../../../core/src/studio/common.ts";
 import type { StudioPolicySnapshot } from "../../../../core/src/studio/policy.ts";
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
+import type { StudioProjectKind } from "../../../../core/src/studio/projects.ts";
 import type { BacklotRunState } from "../../run.ts";
 import { hostedProductionPath, type AccountId, type Json, type StateDatabase } from "../production-state.ts";
 import type { HistoryHead } from "../state-history.ts";
@@ -154,9 +155,7 @@ export type StudioArtifactSnapshot = {
   readonly inputDigest: string | null;
 };
 
-type StudioBindingLayer =
-  | { readonly kind: "client"; readonly clientId: string }
-  | { readonly kind: "series"; readonly seriesId: string };
+type StudioBindingLayer = { readonly kind: "project"; readonly projectId: string };
 
 type StudioBindingFreeze = {
   readonly schemaVersion: 1;
@@ -179,6 +178,8 @@ export interface StudioEffectiveSource {
   readonly revision: number;
   readonly digest: string;
   readonly keys: readonly string[] | "whole";
+  /** Canon domains present in this particular source revision, for versioned asset provenance. */
+  readonly domains?: readonly string[];
 }
 
 /** The original content of one source included in a bound effective document. */
@@ -225,7 +226,8 @@ export interface StudioBindingState {
   readonly layers?: {
     readonly placement: {
       readonly productionId: string;
-      readonly clientId: string;
+      readonly projectId: string;
+      readonly chain: readonly { readonly projectId: string; readonly kind: StudioProjectKind }[];
       readonly seriesId: string | null;
       readonly placedAt: string;
       readonly placedBy: Principal;

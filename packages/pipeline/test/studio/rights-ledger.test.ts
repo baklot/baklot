@@ -1,14 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import type { Principal } from "../../../core/src/studio/common.ts";
 import { validateRightsRecord, type RightsRecord } from "../../../core/src/studio/rights.ts";
-import { validateStudioScopes } from "../../../core/src/studio/scopes.ts";
+import { validateStudioProjects } from "../../../core/src/studio/projects.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { hostedProductionPath, StateConflict, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
 import type { StudioAssertionVerifier } from "../../src/hosted/studio/contract.ts";
 import { ownerActConsumedPath, ownerActId, ownerActPath, personAccountAuthority, prepareOwnerAct, recordOwnerAct, StudioOwnerActRefused } from "../../src/hosted/studio/owner-acts.ts";
 import { listStudioRights, recordStudioRights, studioRightsCover, studioRightsHistoryPath, studioRightsIndexPath, studioRightsPath, type StudioRightsUse } from "../../src/hosted/studio/rights-ledger.ts";
 import type { StudioWriteLayer } from "../../src/hosted/studio/scope-store.ts";
-import { studioScopesPath } from "../../src/hosted/studio/scopes.ts";
+import { studioProjectsPath } from "../../src/hosted/studio/projects.ts";
 import { STAGE_REASON_LINES } from "../../src/hosted/studio/stage-view.ts";
 
 const accountId = "rights-owner";
@@ -17,11 +17,12 @@ const other = { kind: "person", accountId: "other-owner" } as const;
 const agent = { kind: "agent", clientId: "assistant", onBehalfOf: accountId } as const;
 const at = "2026-11-15T10:00:00.000Z";
 const now = Date.parse("2026-11-16T12:00:00.000Z");
-const own = { kind: "client", clientId: "own" } as const;
-const clientId = "c_aaaaaaaaaaaaaaaaaaaaaaaaaa";
-const client = { kind: "client", clientId } as const;
-const series = { kind: "series", seriesId: "series-a" } as const;
-const campaign = { kind: "series", seriesId: "campaign-a" } as const;
+const own = { kind: "project", projectId: "own" } as const;
+const clientId = "p_aaaaaaaaaaaaaaaaaaaaaaaaaa";
+const campaignId = "p_bbbbbbbbbbbbbbbbbbbbbbbbbb";
+const client = { kind: "project", projectId: clientId } as const;
+const series = { kind: "project", projectId: "series-a" } as const;
+const campaign = { kind: "project", projectId: campaignId } as const;
 const production = { kind: "production", productionId: "film-a" } as const;
 const otherProduction = { kind: "production", productionId: "film-b" } as const;
 const verifier: StudioAssertionVerifier = {
@@ -39,7 +40,7 @@ function grant(overrides: Partial<RightsRecord> = {}): RightsRecord {
   useId: "grant_a",
   kind: "likeness",
   subject: "Presenter",
-  scope: "client",
+  scope: "project",
   scopeId: "own",
   evidenceDigest: `sha256:${"a".repeat(64)}`,
   terms: { commercialUse: "allowed", territory: "worldwide", expires: "2028-01-01" },
@@ -61,19 +62,19 @@ async function fixture(): Promise<MemoryStateDatabase> {
  const db = new MemoryStateDatabase();
  const scopes = {
   schemaVersion: 1,
-  clients: [{ clientId, name: "A client", createdAt: at, createdBy: person }],
-  series: [
-   { seriesId: "series-a", kind: "series", clientId: "own", title: "Series", plannedEpisodes: null, createdAt: at, createdBy: person },
-   { seriesId: "campaign-a", kind: "campaign", clientId, title: "Campaign", plannedEpisodes: null, createdAt: at, createdBy: person },
+  projects: [
+   { projectId: clientId, kind: "client", parentId: null, label: null, title: "A client", plannedEpisodes: null, createdAt: at, createdBy: person },
+   { projectId: "series-a", kind: "series", parentId: "own", label: null, title: "Series", plannedEpisodes: null, createdAt: at, createdBy: person },
+   { projectId: campaignId, kind: "campaign", parentId: clientId, label: null, title: "Campaign", plannedEpisodes: null, createdAt: at, createdBy: person },
   ],
   placements: [
-   { productionId: "film-a", clientId: "own", seriesId: "series-a", placedAt: at, placedBy: person },
-   { productionId: "film-b", clientId, seriesId: "campaign-a", placedAt: at, placedBy: person },
+   { productionId: "film-a", projectId: "series-a", placedAt: at, placedBy: person },
+   { productionId: "film-b", projectId: campaignId, placedAt: at, placedBy: person },
   ],
  };
- if (!validateStudioScopes(scopes).valid) throw new Error("invalid test scopes");
+ if (!validateStudioProjects(scopes).valid) throw new Error("invalid test projects");
  await db.transaction(async (tx) => {
-  tx.create(studioScopesPath(accountId), scopes);
+  tx.create(studioProjectsPath(accountId), scopes);
   tx.create(hostedProductionPath(accountId, "film-a"), { productionId: "film-a" });
   tx.create(hostedProductionPath(accountId, "film-b"), { productionId: "film-b" });
  });
@@ -210,12 +211,15 @@ describe("rights ledger", () => {
  test("a production use cites one active matching grant from its own inherited layers", async () => {
   const db = await fixture();
   await recordStudioRights(db, accountId, own, grant());
-  await recordStudioRights(db, accountId, series, grant({ useId: "series_grant", scope: "series", scopeId: "series-a" }));
+  await recordStudioRights(db, accountId, series, grant({ useId: "series_grant", scope: "project", scopeId: "series-a" }));
   await recordStudioRights(db, accountId, client, grant({ useId: "other_client", scopeId: clientId }));
-  await recordStudioRights(db, accountId, campaign, grant({ useId: "campaign_grant", scope: "campaign", scopeId: "campaign-a" }));
+  await recordStudioRights(db, accountId, campaign, grant({ useId: "campaign_grant", scope: "project", scopeId: campaignId }));
   await recordStudioRights(db, accountId, production, use());
   await recordStudioRights(db, accountId, production, use({ useId: "use_series", cites: "series_grant", scope: "cue", scopeId: "C01" }));
   await recordStudioRights(db, accountId, otherProduction, use({ useId: "use_campaign", cites: "campaign_grant" }));
+  await recordStudioRights(db, accountId, otherProduction, use({ useId: "use_client", cites: "other_client" }));
+  await expect(recordStudioRights(db, accountId, otherProduction, use({ useId: "foreign_root", cites: "grant_a" }))).rejects.toBeInstanceOf(StateConflict);
+  expect(await db.get(studioRightsPath(accountId, otherProduction, "foreign_root"))).toBeNull();
   const beforeIndex = await db.get(studioRightsIndexPath(accountId, production));
   for (const entry of [
    use({ useId: "missing", cites: "no_grant" }),
@@ -240,7 +244,7 @@ describe("rights ledger", () => {
   await recordStudioRights(db, accountId, production, use({ useId: "right_shot", cites: "shot_grant" }));
   await expect(recordStudioRights(db, accountId, production, use({ useId: "wrong_shot", cites: "shot_grant", scopeId: "SH02" }))).rejects.toBeInstanceOf(StateConflict);
   await recordStudioRights(db, accountId, own, grant({ useId: "duplicate" }));
-  await recordStudioRights(db, accountId, series, grant({ useId: "duplicate", scope: "series", scopeId: "series-a", subject: "Someone else" }));
+  await recordStudioRights(db, accountId, series, grant({ useId: "duplicate", scope: "project", scopeId: "series-a", subject: "Someone else" }));
   await expect(recordStudioRights(db, accountId, production, use({ useId: "ambiguous", cites: "duplicate" }))).rejects.toBeInstanceOf(StateConflict);
   expect(await db.get(studioRightsPath(accountId, production, "wrong_shot"))).toBeNull();
   expect(await db.get(studioRightsPath(accountId, production, "ambiguous"))).toBeNull();

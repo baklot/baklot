@@ -11,7 +11,7 @@ import { STUDIO_STARTER, studioStarterPolicy } from "../../../src/hosted/studio/
 export async function seedLegacyStarter(db: StateDatabase, address: { accountId: string; productionId: string }, clock: () => number): Promise<void> {
  const actor = { kind: "person", accountId: address.accountId } as const;
  const at = new Date(clock()).toISOString();
- const layer = { kind: "series", seriesId: STUDIO_STARTER.series.seriesId } as const;
+ const layer = { kind: "project", projectId: STUDIO_STARTER.series.seriesId } as const;
  const content = STUDIO_STARTER.series.bible;
  const digest = studioDigest(content);
  await commissionStudioProduction(db, { ...address, budgetLimitMicros: 0, policy: studioStarterPolicy(address.productionId, actor, at) }, { clock });

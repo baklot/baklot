@@ -21,7 +21,7 @@ function campaignRows(ctx: StudioStageContext): readonly (readonly [string, stri
  const carried: string[] = [];
  const otherShared = new Set<string>();
  const additions: string[] = [];
- let brand = false;
+ let brand: string | null = null;
  const products: string[] = [];
  for (const [id, artifact] of ctx.binding.artifacts) {
   const sources = layers.sources.get(id);
@@ -31,7 +31,13 @@ function campaignRows(ctx: StudioStageContext): readonly (readonly [string, stri
   const inherited = inheritedSources.length > 0;
   const inheritedKeys = new Set(inheritedSources.flatMap((source) => source.keys === "whole" ? [] : source.keys));
   const ownKeys = new Set(own.flatMap((source) => source.keys === "whole" ? [] : source.keys));
-  if (artifact.type === "brand" && inherited) brand = true;
+  if (artifact.type === "brand" && inherited) {
+   const source = inheritedSources.length === 1 ? inheritedSources[0] : undefined;
+   const ownerId = source?.layer.kind === "project" ? source.layer.projectId : null;
+   const owner = placement.chain.find((project) => project.projectId === ownerId);
+   if (owner === undefined) throw new StateValueIntegrityError("brand has no owning project in the placement");
+   brand = owner.title;
+  }
   if (artifact.type === "product") {
    const parsed = validateProduct(artifact.content);
    if (!parsed.valid) throw new StateValueIntegrityError("invalid bound product");
@@ -65,12 +71,12 @@ function campaignRows(ctx: StudioStageContext): readonly (readonly [string, stri
    additions.push(...parsed.value.entries.filter((entry) => ownKeys.has(entry.id)).map((entry) => entry.id));
   }
  }
- if (brand) carried.push(`${placement.clientName}${placement.clientName.endsWith("s") ? "'" : "'s"} brand`);
+ if (brand !== null) carried.push(`${brand}${brand.endsWith("s") ? "'" : "'s"} brand`);
  carried.push(...products.sort());
  carried.push(...[...otherShared].sort());
  additions.sort();
  return [
-  ["Carried", carried.length === 0 ? "Nothing is shared with every piece yet." : `Every piece in this campaign uses ${joinNames(carried)}.`],
+  ["Carried", carried.length === 0 ? "Nothing is shared with this piece yet." : `This piece carries ${joinNames(carried)}.`],
   ["This piece adds", additions.length === 0 ? "Nothing yet." : joinNames(additions)],
  ];
 }
@@ -78,16 +84,18 @@ function campaignRows(ctx: StudioStageContext): readonly (readonly [string, stri
 export const stage: StudioStageModule = {
  async made(ctx) {
   if (ctx.placement === null) return genericStage.made(ctx);
-  if (ctx.placement.seriesKind === "campaign") {
+  if (ctx.placement.continuity === "campaign") {
    return { kind: "document", madeBy: ctx.madeBy, blocks: [{ type: "rows", rows: campaignRows(ctx) }] };
   }
-  if (ctx.placement.seriesKind !== "series") return studioNothingMade();
+  if (ctx.placement.continuity !== "series") return studioNothingMade();
   const bible = ctx.binding.series?.artifacts.get("series-state")?.content;
   const episode = ctx.binding.artifacts.get("series-state")?.content;
   const parsedBible = bible == null ? null : validateSeriesState(bible);
   const parsedEpisode = episode == null ? null : validateSeriesState(episode);
   if (parsedBible !== null && (!parsedBible.valid || parsedBible.value.scope !== "series")) throw new StateValueIntegrityError("invalid bound series bible");
   if (parsedEpisode !== null && !parsedEpisode.valid) throw new StateValueIntegrityError("invalid bound episode state");
+  if (parsedBible?.valid && parsedBible.value.scope === "series" && parsedBible.value.seriesId !== ctx.placement.seriesId) throw new StateValueIntegrityError("bound bible is not the nearest series");
+  if (parsedEpisode?.valid && parsedEpisode.value.scope === "episode" && parsedEpisode.value.seriesId !== ctx.placement.seriesId) throw new StateValueIntegrityError("episode is not in the nearest series");
   const fixed = parsedBible?.valid && parsedBible.value.scope === "series" && parsedBible.value.elements.some((element) => element.role === "fixed");
   const description = parsedEpisode?.valid && parsedEpisode.value.scope === "episode" ? parsedEpisode.value.description : "Nothing yet.";
   return {

@@ -10,10 +10,12 @@
  */
 import { routingArtifactId, validateRoutingRecord } from "../../../../core/src/routing-record.ts";
 import type { ChangeRefusal } from "../../../../core/src/studio/change-proposal.ts";
+import type { StudioAssetVersionRef } from "../../../../core/src/studio/asset-ref.ts";
 import { artifactTypeSchema, type ArtifactRef, type ArtifactType, type ChangeOrigin, type Principal } from "../../../../core/src/studio/common.ts";
 import { studioDocumentValidator } from "../../../../core/src/studio/documents/index.ts";
-import { validateStudioPointer, validateStudioRevision, type StudioPointer, type StudioRevision } from "../../../../core/src/studio/revision.ts";
-import { validateStudioScopes } from "../../../../core/src/studio/scopes.ts";
+import { studioConsumedSharedAssetSchema, validateStudioPointer, validateStudioRevision, type StudioConsumedSharedAsset, type StudioPointer, type StudioRevision } from "../../../../core/src/studio/revision.ts";
+import { studioProjectChain, validateStudioProjects } from "../../../../core/src/studio/projects.ts";
+import { sharedAssetDefinitionOf } from "../../../../core/src/studio/shared-assets.ts";
 import { hasArtifactProductionGrant, hostedArtifactPath } from "../artifact-grants.ts";
 import type { OwnedArtifact } from "../artifact-registry-v2.ts";
 import { hostedProductionPath, StateConflict, type Json, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
@@ -39,8 +41,9 @@ import {
   type StudioArtifactSnapshot,
 } from "./contract.ts";
 import { STUDIO_ARTIFACT_INDEX_FORMAT, isStudioState } from "./kind.ts";
-import { assertStudioLayerRefusalsCurrent, prepareStudioLayerRefusals, sharedLayerTypes, studioLayerArtifactIndexPath } from "./scope-store.ts";
-import { studioScopesPath } from "./scopes.ts";
+import { assertStudioLayerRefusalsCurrent, prepareStudioLayerRefusals, readStudioLayerArtifact, sharedLayerTypes, studioLayerArtifactIndexPath, studioLayerArtifactPointerPath, studioLayerArtifactRevisionPath, studioLayerStateScope } from "./scope-store.ts";
+import { studioProjectsPath } from "./projects.ts";
+import { readStudioRightsRecord } from "./rights-ledger.ts";
 import { studioSharedFreezePath } from "./shared-freeze.ts";
 import type { StudioReviewHead, StudioReviewVersionState } from "./review.ts";
 import { isStudioLibrary, STUDIO_LIBRARY_PRODUCTION_ID } from "./library.ts";
@@ -126,6 +129,102 @@ function refuse(message: string, failures: readonly StudioFailure[] = [{ field: 
   throw new StudioArtifactRefused(message, failures);
 }
 
+function sharedArtifactId(ref: StudioAssetVersionRef): string {
+  return ref.type === "product" || ref.type === "ident" ? `${ref.type}/${ref.key}` : ref.type;
+}
+
+function sharedAssetKeys(ref: StudioAssetVersionRef, content: Json | null): ReadonlySet<string> {
+  const keys = new Set<string>();
+  if (content === null || typeof content !== "object" || Array.isArray(content)) return keys;
+  if (ref.type === "cast" && Array.isArray(content.members)) {
+    for (const item of content.members) if (item !== null && typeof item === "object" && !Array.isArray(item) && typeof item.id === "string") keys.add(item.id);
+  } else if (ref.type === "canon" && Array.isArray(content.entries)) {
+    const domains = sharedAssetDefinitionOf("canon")?.domains;
+    for (const item of content.entries) if (item !== null && typeof item === "object" && !Array.isArray(item)
+      && typeof item.domain === "string" && domains?.[item.domain] !== undefined) keys.add(item.domain);
+  } else if ((ref.type === "product" || ref.type === "ident") && typeof content.id === "string") keys.add(content.id);
+  else if (ref.type === "series-state" && content.scope === "series" && content.seriesId === ref.projectId && content.intro !== undefined) keys.add("intro");
+  else if (ref.type !== "rights" && ref.type !== "cast" && ref.type !== "canon" && ref.type !== "series-state" && ref.type !== "product" && ref.type !== "ident") keys.add(ref.type);
+  return keys;
+}
+
+async function assertConsumedRight(reader: Pick<StateTransaction, "get">, accountId: string, asset: StudioConsumedSharedAsset): Promise<void> {
+  const { ref, digest } = asset;
+  if (ref.version !== 1) refuse("a rights grant has only version 1");
+  const grant = await readStudioRightsRecord(reader, accountId, { kind: "project", projectId: ref.projectId }, ref.key);
+  if (grant === null || grant.status !== "active" || grant.cites !== null || grant.scope !== "project"
+    || grant.scopeId !== ref.projectId || studioDigest(grant) !== digest) refuse("the cited rights grant is unavailable or has changed");
+}
+
+/** Hydrate and inspect the cited immutable versions before entering the commit transaction. */
+async function prepareConsumedSharedAssets(db: StateDatabase, accountId: string, values?: readonly StudioConsumedSharedAsset[]): Promise<readonly StudioConsumedSharedAsset[] | undefined> {
+  if (values === undefined) return undefined;
+  const unique = new Map<string, StudioConsumedSharedAsset>();
+  const sources = new Map<string, { readonly source: StudioArtifactRead; readonly keys: ReadonlySet<string> }>();
+  for (const value of values) {
+    const parsed = studioConsumedSharedAssetSchema.safeParse(value);
+    if (!parsed.success) refuse("a consumed shared asset citation is invalid");
+    const asset = parsed.data;
+    const { ref, digest } = asset;
+    const key = JSON.stringify([ref.projectId, ref.type, ref.key, ref.version]);
+    const existing = unique.get(key);
+    if (existing !== undefined) {
+      if (existing.digest !== digest) refuse("a consumed shared asset has conflicting digests");
+      continue;
+    }
+    if (ref.type === "rights") await assertConsumedRight(db, accountId, asset);
+    else {
+      const sourceKey = JSON.stringify([ref.projectId, sharedArtifactId(ref), ref.version]);
+      let cached = sources.get(sourceKey);
+      if (cached === undefined) {
+        const source = await readStudioLayerArtifact(db, accountId, { kind: "project", projectId: ref.projectId }, sharedArtifactId(ref), ref.version);
+        if (source === null) refuse("the cited shared asset version is unavailable");
+        cached = { source, keys: sharedAssetKeys(ref, source.content) };
+        sources.set(sourceKey, cached);
+      }
+      if (cached.source.revision.type !== ref.type || cached.source.revision.digest !== digest || !cached.keys.has(ref.key)) {
+        refuse("the cited shared asset version is unavailable or does not contain that asset");
+      }
+    }
+    unique.set(key, asset);
+  }
+  return [...unique.entries()].sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0).map(([, asset]) => asset);
+}
+
+/** Recheck the chain, immutable revisions and published value manifests in the output's commit transaction. */
+async function assertConsumedSharedAssetsCurrent(tx: StateTransaction, accountId: string, productionId: string, assets: readonly StudioConsumedSharedAsset[]): Promise<void> {
+  if (assets.length === 0) return;
+  const checked = validateStudioProjects(await tx.get<unknown>(studioProjectsPath(accountId)));
+  if (!checked.valid) refuse("a consumed shared asset needs a valid project placement");
+  const placement = checked.value.placements.find((entry) => entry.productionId === productionId);
+  if (placement === undefined) refuse("a consumed shared asset needs a project placement");
+  const chain = studioProjectChain(checked.value, placement.projectId);
+  const checkedVersions = new Set<string>();
+  for (const asset of assets) {
+    const { ref, digest } = asset;
+    const project = chain.find((entry) => entry.projectId === ref.projectId);
+    if (project === undefined) refuse("a consumed shared asset is outside the production's project chain");
+    if (ref.type === "rights") {
+      await assertConsumedRight(tx, accountId, asset);
+      continue;
+    }
+    if (!sharedLayerTypes(project.kind).includes(ref.type)) refuse("the project cannot hold the cited asset type");
+    const layer = { kind: "project" as const, projectId: ref.projectId };
+    const artifactId = sharedArtifactId(ref);
+    const versionKey = JSON.stringify([ref.projectId, artifactId, ref.version, digest]);
+    if (checkedVersions.has(versionKey)) continue;
+    const pointer = await tx.get<StudioPointer>(studioLayerArtifactPointerPath(accountId, layer, artifactId));
+    const source = await tx.get<StudioRevision>(studioLayerArtifactRevisionPath(accountId, layer, artifactId, ref.version));
+    if (pointer === null || !validateStudioPointer(pointer).valid || pointer.artifactId !== artifactId || pointer.type !== ref.type || pointer.revision < ref.version
+      || source === null || !validateStudioRevision(source).valid || source.artifactId !== artifactId || source.type !== ref.type
+      || source.revision !== ref.version || source.digest !== digest || (pointer.revision === ref.version && pointer.digest !== digest)) {
+      refuse("the cited shared asset version moved or is unavailable");
+    }
+    await verifyPublishedJsonValueByDigest(tx, studioLayerStateScope(accountId, layer), "studio-document", digest);
+    checkedVersions.add(versionKey);
+  }
+}
+
 function assertWritable(production: Production | null, media: boolean): asserts production is Production {
   if (production === null) throw new StateConflict("production not found");
   if (!isStudioState(production.state) && !(media && isStudioLibrary(production))) throw new StateConflict("production is not studio-v1");
@@ -154,6 +253,9 @@ export interface StudioPreparedArtifactWrite {
   readonly removed?: true;
 }
 
+// The caller's write payload cannot carry lineage. Only the preparer can attach verified citations.
+const preparedCitations = new WeakMap<StudioPreparedArtifactWrite, readonly StudioConsumedSharedAsset[]>();
+
 export interface StudioPreparedArtifactRevision {
   readonly record: StudioRevision;
   readonly revisionPath: string;
@@ -165,9 +267,10 @@ export interface StudioPreparedArtifactRevision {
 }
 
 /** Validate and publish outside the transaction; publication alone never advances an artifact. */
-export async function prepareStudioArtifactWrite(db: StateDatabase, write: StudioArtifactWrite): Promise<StudioPreparedArtifactWrite> {
+export async function prepareStudioArtifactWrite(db: StateDatabase, write: StudioArtifactWrite, consumedSharedAssets?: readonly StudioConsumedSharedAsset[]): Promise<StudioPreparedArtifactWrite> {
   const { accountId, productionId, artifactId, type, content } = write;
   if (!artifactTypeSchema.safeParse(type).success) refuse(`unknown artifact type ${String(type)}`);
+  const consumed = await prepareConsumedSharedAssets(db, accountId, consumedSharedAssets);
   if (content !== null && productionId === STUDIO_LIBRARY_PRODUCTION_ID && isStudioLibrary(await db.get<Production>(hostedProductionPath(accountId, productionId)))) throw new StateConflict("documents cannot be written to the shared library");
   const scope = studioProductionScope(accountId, productionId);
   const validator = studioDocumentValidator(type);
@@ -193,12 +296,15 @@ export async function prepareStudioArtifactWrite(db: StateDatabase, write: Studi
     digest = write.digest;
     schemaVersion = null;
   }
-  return { write, digest, schemaVersion };
+  const prepared: StudioPreparedArtifactWrite = { write, digest, schemaVersion };
+  if (consumed !== undefined) preparedCitations.set(prepared, consumed);
+  return prepared;
 }
 
 /** Read and validate a revision without writing, so several revisions can share one transaction. */
 export async function prepareStudioArtifactRevision(tx: StateTransaction, prepared: StudioPreparedArtifactWrite, createdAt: string): Promise<StudioPreparedArtifactRevision> {
   const { write, digest, schemaVersion } = prepared;
+  const consumed = preparedCitations.get(prepared);
   const { accountId, productionId, artifactId, type, content } = write;
   const scope = studioProductionScope(accountId, productionId);
   const production = await tx.get<Production>(hostedProductionPath(accountId, productionId));
@@ -232,6 +338,7 @@ export async function prepareStudioArtifactRevision(tx: StateTransaction, prepar
     const granted = await hasArtifactProductionGrant(tx, accountId, digest, productionId);
     if (owned === null || owned.digest !== digest || !granted) refuse("a media revision needs its owned-artifact record and this production's grant");
   }
+  if (consumed !== undefined) await assertConsumedSharedAssetsCurrent(tx, accountId, productionId, consumed);
   const revision = pointer === null ? 1 : pointer.revision + 1;
   const candidate: Record<string, unknown> = {
     artifactId, type, revision, digest, parentRevision: currentRevision,
@@ -243,6 +350,7 @@ export async function prepareStudioArtifactRevision(tx: StateTransaction, prepar
   if (write.generator !== undefined) candidate.generator = write.generator;
   if (write.inputs !== undefined) candidate.inputs = [...write.inputs];
   if (write.inputDigest !== undefined) candidate.inputDigest = write.inputDigest;
+  if (consumed !== undefined) candidate.consumedSharedAssets = [...consumed];
   const checked = validateStudioRevision(candidate);
   if (!checked.valid) refuse("revision record is not valid", checked.failures);
   return {
@@ -298,13 +406,13 @@ export function writePreparedStudioArtifactRevisions(tx: StateTransaction, revis
   }
 }
 
-/** Checks the refusal guard before publication and first in the commit; the throwing guard runs before installation. */
-export async function writeStudioArtifact(db: StateDatabase, write: StudioArtifactWrite, options: StudioStoreOptions = {}, guard?: StudioArtifactWriteGuard): Promise<StudioRevision> {
+/** Runs guards before installation. The final argument is internal producer evidence, never request-supplied data. */
+export async function writeStudioArtifact(db: StateDatabase, write: StudioArtifactWrite, options: StudioStoreOptions = {}, guard?: StudioArtifactWriteGuard, consumedSharedAssets?: readonly StudioConsumedSharedAsset[]): Promise<StudioRevision> {
   if (guard !== undefined) {
     const guardRefusal = await db.transaction((tx) => guard(tx));
     if (guardRefusal !== null) throw new StudioArtifactGuardRefused(guardRefusal);
   }
-  const prepared = await prepareStudioArtifactWrite(db, write);
+  const prepared = await prepareStudioArtifactWrite(db, write, consumedSharedAssets);
   const fences = await prepareStudioLayerRefusals(db, write.accountId, write.content === null ? [] : [{
     layer: { kind: "production", productionId: write.productionId }, artifactId: write.artifactId, type: write.type,
     baseRevision: write.baseRevision, content: write.content, author: write.author, origin: write.origin, summary: write.summary,
@@ -394,20 +502,17 @@ export async function studioArtifactFence(reader: Pick<StateTransaction, "get">,
     if (result.status === "rejected") throw result.reason;
     if (result.value !== null) entries[types[i]!] = result.value.entries;
   }
-  const storedScopes = await reader.get<unknown>(studioScopesPath(address.accountId));
-  if (storedScopes === null) return studioDigest(entries);
-  const checked = validateStudioScopes(storedScopes);
-  if (!checked.valid) throw new StateValueIntegrityError("invalid studio scopes");
-  const scopes = checked.value;
-  const placement = scopes.placements.find((item) => item.productionId === address.productionId);
+  const storedProjects = await reader.get<unknown>(studioProjectsPath(address.accountId));
+  if (storedProjects === null) return studioDigest(entries);
+  const checked = validateStudioProjects(storedProjects);
+  if (!checked.valid) throw new StateValueIntegrityError("invalid studio projects");
+  const projects = checked.value;
+  const placement = projects.placements.find((item) => item.productionId === address.productionId);
   if (placement === undefined) return studioDigest(entries);
-  const client = scopes.clients.find((item) => item.clientId === placement.clientId) ?? null;
-  const series = scopes.series.find((item) => item.seriesId === placement.seriesId) ?? null;
-  if (placement.seriesId !== null && series === null) throw new StateValueIntegrityError("placement names an unknown series");
-  const layers = [
-    { layer: { kind: "client" as const, clientId: placement.clientId }, kind: "client" as const },
-    ...(series === null ? [] : [{ layer: { kind: "series" as const, seriesId: series.seriesId }, kind: series.kind }]),
-  ];
+  const chain = studioProjectChain(projects, placement.projectId);
+  const layers = chain.map((project) => ({
+    layer: { kind: "project" as const, projectId: project.projectId }, kind: project.kind,
+  }));
   const shared = await Promise.all(layers.flatMap(({ layer, kind }) => sharedLayerTypes(kind).map(async (type) => ({
     layer, type, index: await reader.get<StudioArtifactIndex>(studioLayerArtifactIndexPath(address.accountId, layer, type)),
   }))));
@@ -426,5 +531,5 @@ export async function studioArtifactFence(reader: Pick<StateTransaction, "get">,
       approval = { current, version, state, decisions };
     }
   }
-  return studioDigest({ entries, placement, client, series, shared, freeze, approval });
+  return studioDigest({ entries, placement, chain, shared, freeze, approval });
 }
