@@ -24,6 +24,7 @@ import * as views from "../../src/hosted/studio/provider-views.ts";
 import { studioProvidersView, studioProviderPageView } from "../../src/hosted/studio/provider-pages.ts";
 import { STUDIO_GENERATE_ACTION_FORMAT, STUDIO_GENERATE_ACTION_KIND } from "../../src/hosted/studio/kind.ts";
 import { recordStudioPollEvidence, settleStudioOperation, type StudioSettlementOptions } from "../../src/hosted/studio/settlement.ts";
+import { studioQuoteDigest } from "../../src/hosted/studio/quotes.ts";
 import { F3_ACCOUNT_ID, F3_PRODUCTION_ID } from "./fixtures/produce-production.ts";
 import { seedF4, TEST_TARIFF_TRUSTED_KEYS, type F4Seeded } from "./fixtures/take-production.ts";
 
@@ -47,7 +48,6 @@ const PRICING: StudioPricing = { trustedTariffKeys: TEST_TARIFF_TRUSTED_KEYS, qu
 const QUOTE_CALL_IN_A_VIEW = false;
 
 const FAL = { endpointId: "fal.flux", provider: "fal", model: "fal-ai/flux/dev" };
-const ATLAS = { endpointId: "atlas.video", provider: "atlasCloud", model: "kwaivgi/kling-v3.0-pro/image-to-video" };
 const KIE = { endpointId: "kie.video", provider: "kie", model: "kling-3.0/video" };
 const OXEN = { endpointId: "oxen.video", provider: "oxen", model: "kling-video-v4-0-image-to-video" };
 
@@ -167,7 +167,7 @@ async function enqueueStep(db: StateDatabase, step: string, shotId: string, arti
 
 interface OperationSpec {
  readonly step: string;
- readonly route: typeof FAL | typeof ATLAS | typeof KIE | typeof OXEN;
+ readonly route: typeof FAL | typeof KIE | typeof OXEN;
  readonly maximumMicros: number;
  readonly state: IndexedOperationState;
  readonly quoteSource: "attested" | "provider_quote";
@@ -265,19 +265,22 @@ function settleOptions(w: World): StudioSettlementOptions {
  return { store: w.store, readBytes: (digest) => w.store.read(digest), resolveCredential: async () => null, clock };
 }
 
-function atlasResponse(price: number): unknown {
- return { code: 200, msg: "success", data: { id: "atlas-pred-1", status: "completed", outputs: ["https://atlas-media.example/out.mp4"], price } };
-}
-
-/** Admits the take of SH02 on Atlas, completes its poll and settles it at `price` dollars. */
-async function settledAtlasTake(w: World, price: number, stepN = 1): Promise<ProviderOperation> {
+/** Admits the take of SH02 on KIE and settles its reported credits at the rate bound by the quote. */
+async function settledKieTake(w: World, creditsConsumed: number, stepN = 1): Promise<ProviderOperation> {
  const step = stepOf("SH02", "take", stepN);
  const actionId = await enqueueStep(w.db, step, "SH02", "take", "shot-video");
- const op = operationOf({ step, route: ATLAS, maximumMicros: 530_000, state: "acknowledged", quoteSource: "provider_quote", jobId: "atlas-pred-1", parentActionId: actionId, stationId: TAKES });
+ const operation = operationOf({ step, route: KIE, maximumMicros: 530_000, state: "acknowledged", quoteSource: "attested", jobId: "kie-task-1", parentActionId: actionId, stationId: TAKES });
+ const fields = {
+  provider: operation.provider, model: operation.model, endpointId: operation.endpointId!,
+  quoteSource: "provider_facts" as const, quoteRef: "quoted-source", maximumMicros: operation.maximumMicros,
+  catalogRevision: "quoted-catalog", requestDigest: operation.requestDigest, transportDigest: operation.transportDigest!,
+  scope: null, settlementRate: { kind: "kie-credit" as const, amountMicros: 5000 },
+ };
+ const op = { ...operation, ...fields, quoteDigest: studioQuoteDigest(fields) };
  await admit(w.db, w.budget, op, TAKES);
- await completePoll(w, op, atlasResponse(price));
+ await completePoll(w, op, { code: 200, msg: "success", data: { taskId: "kie-task-1", state: "success", resultJson: "{}", failCode: null, failMsg: null, creditsConsumed } });
  const outcome = await settleStudioOperation(w.db, ADDRESS, op.id, settleOptions(w));
- if (outcome.status !== "settled") throw new Error(`the settlement waits: ${outcome.reason}`);
+ expect(outcome).toMatchObject({ status: "settled", basis: "metered_list_price", micros: creditsConsumed * fields.settlementRate.amountMicros });
  return op;
 }
 
@@ -328,7 +331,7 @@ describe("E12: the read models behind the provider surfaces", () => {
   const still = operationOf({ step: stepOf("SH02", "shot-still"), route: FAL, maximumMicros: 50_000, state: "result_ready", quoteSource: "attested", jobId: null, parentActionId: stillActionId, stationId: STILLS });
   await admit(w.db, w.budget, still, STILLS);
 
-  const atlas = await settledAtlasTake(w, 0.476);
+  const kie = await settledKieTake(w, 100);
 
   const oxenActionId = await enqueueStep(w.db, stepOf("SH03", "take"), "SH03", "take", "shot-video");
   const oxen = operationOf({ step: stepOf("SH03", "take"), route: OXEN, maximumMicros: 900_000, state: "result_ready", quoteSource: "attested", jobId: "oxen-job-1", parentActionId: oxenActionId, stationId: TAKES });
@@ -339,7 +342,7 @@ describe("E12: the read models behind the provider surfaces", () => {
   const byId = new Map(rows.map((row) => [row.operationId, row]));
 
   expect(byId.get(still.id)).toMatchObject({ shotId: "SH02", artifact: "shot-still", endpointId: "fal.flux", state: "result_ready", quoteSource: "attested", maximumMicros: 50_000, settledMicros: null, basis: "pending", hold: null });
-  expect(byId.get(atlas.id)).toMatchObject({ shotId: "SH02", artifact: "take", endpointId: "atlas.video", state: "settled", quoteSource: "provider_quote", maximumMicros: 530_000, settledMicros: 476_000, basis: "provisional", overrun: false, hold: null });
+  expect(byId.get(kie.id)).toMatchObject({ shotId: "SH02", artifact: "take", endpointId: "kie.video", state: "settled", quoteSource: "provider_facts", maximumMicros: 530_000, settledMicros: 500_000, basis: "provisional", overrun: false, hold: null });
   expect(byId.get(oxen.id)).toMatchObject({ shotId: "SH03", endpointId: "oxen.video", state: "result_ready", quoteSource: "attested", maximumMicros: 900_000, settledMicros: null, basis: "pending", hold: null });
  });
 
@@ -358,18 +361,13 @@ describe("E12: the read models behind the provider surfaces", () => {
 
  test("the budget panel shows breached takes with the settling operation as evidence", async () => {
   const w = await world();
-  const step = stepOf("SH02", "take");
-  const actionId = await enqueueStep(w.db, step, "SH02", "take", "shot-video");
-  const op = operationOf({ step, route: ATLAS, maximumMicros: 530_000, state: "acknowledged", quoteSource: "provider_quote", jobId: "atlas-pred-1", parentActionId: actionId, stationId: TAKES });
-  await admit(w.db, w.budget, op, TAKES);
-  await completePoll(w, op, atlasResponse(0.714));
   await setLimit(w.db, accountBudgetPath(ACCOUNT), 600_000);
   await setLimit(w.db, productionBudgetPath(ACCOUNT, PRODUCTION), 600_000);
   await setLimit(w.db, stationBudgetPath(ACCOUNT, PRODUCTION, TAKES), 600_000);
-  expect(await settleStudioOperation(w.db, ADDRESS, op.id, settleOptions(w))).toMatchObject({ status: "settled", micros: 714_000 });
+  const op = await settledKieTake(w, 143);
 
   const panel = await views.studioBudgetPanel(w.db, ADDRESS, { clock, stationIds: [TAKES, STILLS] });
-  expect(panel.stations.find((row) => row.target.kind === "station" && row.target.stationId === TAKES)).toMatchObject({ breached: true, spentMicros: 714_000, evidence: [op.id] });
+  expect(panel.stations.find((row) => row.target.kind === "station" && row.target.stationId === TAKES)).toMatchObject({ breached: true, spentMicros: 715_000, evidence: [op.id] });
   expect(panel.account).toMatchObject({ breached: true, evidence: [op.id] });
   expect(panel.production).toMatchObject({ breached: true, evidence: [op.id] });
 

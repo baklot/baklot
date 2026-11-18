@@ -1233,7 +1233,7 @@ describe("recovery, retries and fences: a provider answer is never lost or resen
     const fast = await executeStudioGeneration(w.db, ADDRESS, lease, w.runtime);
     expect(fast.outcome).toMatchObject({ outcome: "result", artifactId: "shot-still/SH01/1", revision: 1 });
     open();
-    await expect(slow).rejects.toThrow("production revision moved since the claim");
+    await expect(slow).rejects.toBeInstanceOf(StateConflict);
     const artifact = await readStudioArtifact(w.db, { accountId: ACCOUNT, productionId: PRODUCTION, artifactId: "shot-still/SH01/1" });
     expect(artifact!.revision.revision).toBe(1);
     expect(fast.outcome).toMatchObject({ digest: artifact!.pointer.digest });

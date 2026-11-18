@@ -213,7 +213,8 @@ test("an identity pin skips its unavailable offer but never falls through to a d
   });
  } catch (error) { held = error; }
  expect(held).toBeInstanceOf(StudioAdmissionHeld);
- expect(held).toMatchObject({ reason: "route_unavailable", detail: expect.stringContaining("fal/a-unavailable: route_unavailable:") });
+ expect((held as StudioAdmissionHeld).reason).toBe("route_unavailable");
+ expect((held as StudioAdmissionHeld).detail).toContain("fal/a-unavailable: route_unavailable:");
  expect((held as StudioAdmissionHeld).detail).toContain("fal/b-available: route_unavailable:");
  expect(heldAttempts).toEqual(["a-unavailable", "b-available"]);
  expect(heldCase.quoted).toEqual([]);
@@ -252,7 +253,8 @@ test("a remaining quote failure keeps its hold reason and also names the unavail
   });
  } catch (error) { held = error; }
  expect(held).toBeInstanceOf(StudioAdmissionHeld);
- expect(held).toMatchObject({ reason: "quote_unavailable", detail: expect.stringContaining("fal/b-unquoted no_quote") });
+ expect((held as StudioAdmissionHeld).reason).toBe("quote_unavailable");
+ expect((held as StudioAdmissionHeld).detail).toContain("fal/b-unquoted no_quote");
  expect((held as StudioAdmissionHeld).detail).toContain(`fal/a-unavailable: route_unavailable: ${policyDetail}`);
 });
 
