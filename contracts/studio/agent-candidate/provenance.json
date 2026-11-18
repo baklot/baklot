@@ -1,6 +1,19 @@
 {
   "schemaVersion": 1,
   "fixtures": {
+    "valid-answer-digest.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/agent-candidate.schema.json"],
+      "assumptions": ["A new result records a synthetic pre-normalization answer digest."],
+      "dropped": []
+    },
+    "invalid-answer-digest.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/agent-candidate.schema.json"],
+      "assumptions": ["The recorded answer digest is malformed."],
+      "dropped": [],
+      "rejects": { "layer": "schema", "instancePath": "/answerDigest", "keyword": "pattern" }
+    },
     "valid-made.json": {
       "class": "synthetic",
       "sources": [

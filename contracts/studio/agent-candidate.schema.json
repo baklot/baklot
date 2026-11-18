@@ -267,6 +267,10 @@
     "instructionsDigest": {
       "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
     },
+    "answerDigest": {
+      "description": "Canonical digest of the received answer payload before normalization. Absent only on legacy records; never reconstructed from normalized content.",
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+    },
     "context": {
       "type": "object",
       "additionalProperties": false,

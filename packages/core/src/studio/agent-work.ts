@@ -11,8 +11,8 @@ import { validateWithZod, type StudioValidationResult } from "./validation.ts";
 
 /** SHA-256 pins for the three persisted record schemas. */
 export const AGENT_WORK_SCHEMA_SHA256 = "a4046d053513eeea1db960a4c6e9a4f1efd3ba139e74505e3f06bf78bc2bccdc";
-export const AGENT_CANDIDATE_SCHEMA_SHA256 = "b51b8b02438f3be9e5d2f0e50044a70f1e0ed27b98c2d6f9187c3c85c6192d37";
-export const AGENT_READ_SCHEMA_SHA256 = "80bd5eae3420274e96e7414b1571bfaf69363f9e6e01c5512b2ea394c48675df";
+export const AGENT_CANDIDATE_SCHEMA_SHA256 = "4224b77d361f0227b0a1cd1ffa694c7f2ca47024597eac3a7cfbc3fe5523d31d";
+export const AGENT_READ_SCHEMA_SHA256 = "47a3a97d1bcdb73f7120b7f87a7a328c27d06102a4e0086cd29a513ba7bad69e";
 
 export const STUDIO_AGENT_WORK_FORMAT = "studio-agent-work-v1";
 export const STUDIO_AGENT_WORK_INDEX_FORMAT = "studio-agent-work-index-v1";
@@ -123,6 +123,8 @@ export const studioAgentCandidateSchema = z.object({
   answers: z.array(agentAnswerSchema),
   executor: candidateExecutorSchema,
   instructionsDigest: digestSchema,
+  /** Absent only on legacy results whose received answer was not recorded. */
+  answerDigest: digestSchema.optional(),
   context: studioAgentContextSchema,
   preview: z.object({ goesOutOfDate: z.array(nonEmptyStringSchema) }).strict(),
   operationIds: z.array(nonEmptyStringSchema),
@@ -159,6 +161,8 @@ export const studioAgentReadSchema = z.object({
   gate: z.object({ actionId: nonEmptyStringSchema, result: z.enum(["pass", "fail", "env_blocked"]) }).strict().nullable(),
   instructionsDigest: digestSchema.nullable(),
   assessmentDigest: digestSchema.nullable(),
+  /** Absent only on legacy results whose received answer was not recorded. */
+  answerDigest: digestSchema.optional(),
   executor: z.object({ kind: z.enum(["hosted", "connected"]), provider: nonEmptyStringSchema.nullable(), model: nonEmptyStringSchema.nullable(), clientId: nonEmptyStringSchema.nullable(), promptDigest: digestSchema.nullable() }).strict(),
   operationIds: z.array(nonEmptyStringSchema),
   createdAt: timestampSchema,

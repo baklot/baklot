@@ -7,6 +7,8 @@ import type { StudioAddress } from "./controller-core.ts";
 
 export interface StudioAgentOutput {
   readonly workId: string;
+  /** Canonical digest of the received answer payload, before validation normalization. */
+  readonly answerDigest: string;
   readonly kind: "made" | "generation_request" | "read";
   readonly made?: { readonly documents: readonly { readonly artifactId: string; readonly operations: readonly ChangeOperation[] }[]; readonly expectedEffects: readonly string[] };
   readonly generation?: { readonly unit: string; readonly steeringNote: string; readonly requirements: readonly { readonly guarantee: string; readonly reason: string }[] };
