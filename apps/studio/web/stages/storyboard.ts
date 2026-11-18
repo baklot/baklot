@@ -19,7 +19,7 @@ function boardCard(card: BoardCard, index: number): HTMLElement {
     { class: "text-card", "aria-labelledby": id, "data-text-only": card.textOnly },
     h("p", { class: "card-head" }, h("span", { id, class: "card-shot" }, card.shotId), card.label === "" ? null : h("span", null, card.label), h("span", null, `${card.frames} frames`)),
     card.textOnly ? flag(TEXT_ONLY) : null,
-    card.sketch === null || card.textOnly ? null : h("img", { class: "card-sketch", src: card.sketch.url, alt: `Sketch of ${card.shotId}` }),
+    card.sketch === null || card.textOnly ? null : h("img", { class: "card-sketch", src: card.sketch.url, alt: `Sketch of ${card.shotId}`, "data-anchor-artifact": card.sketch.artifactId, "data-anchor-revision": card.sketch.revision, "data-anchor-digest": card.sketch.digest }),
     card.clauses.length === 0 ? null : h("ul", { class: "clauses read" }, card.clauses.map((clause) => h("li", null, clause))),
     card.line === "" ? null : h("p", { class: "card-line read" }, card.line),
   );

@@ -1,6 +1,11 @@
 import type { OperationClass } from "../../../../../core/src/operation-classes.ts";
 import type { StudioStageDefinition } from "../../../../../core/src/studio/stage.ts";
 import type { StudioReviewSource } from "../../../../../core/src/studio/review-media.ts";
+import { creativeStationSchema } from "../../../../../core/src/studio/common.ts";
+import { studioMediaRef } from "../media-store.ts";
+import { studioPlayerMade, type StudioReviewRuntime } from "../review-media.ts";
+import { readStudioArtifact } from "../artifact-store.ts";
+import { loadStudioStageRegistry } from "../stage-registry.ts";
 import type { Json } from "../../production-state.ts";
 import type { StudioAgentWorkRecord } from "../agent-ports.ts";
 import type { StudioArtifactRead } from "../artifact-store.ts";
@@ -8,7 +13,7 @@ import type { StudioPerson, StudioRuntime } from "../contract.ts";
 import type { StudioAddress } from "../controller-core.ts";
 import type { StageId, StudioStageDecisionHandler } from "../stage-calls.ts";
 import type { StudioMakerAvailability } from "../stage-executor.ts";
-import { studioNothingMade, type StudioLineLink, type StudioMadeBy, type StudioStageMade, type StudioStageMeasurement } from "../stage-view.ts";
+import { studioNothingMade, type StudioBlock, type StudioLineLink, type StudioMadeBy, type StudioStageMade, type StudioStageMeasurement } from "../stage-view.ts";
 import type { StudioReads } from "../views.ts";
 
 export interface StudioStageContext {
@@ -39,7 +44,7 @@ export interface StudioStageModule {
   readonly callReadiness?: (ctx: StudioStageContext) => Promise<{ readonly ready: true } | { readonly ready: false; readonly line: string }>;
   readonly requiresRenderedGateInputs?: boolean;
   readonly waitingLine?: (ctx: StudioStageContext) => string | null;
-  readonly reviewSource?: (rt: StudioRuntime, address: StudioAddress, version: number) => Promise<StudioReviewSource | null>;
+  readonly reviewSource?: (rt: StudioRuntime, address: StudioAddress, version: number, stageId: StudioStageDefinition["id"]) => Promise<StudioReviewSource | null>;
   readonly starts?: (ctx: StudioStageContext, call: "accept" | "send_back" | "choose", choice: string | null) => Promise<readonly StudioStartsItem[]>;
   readonly agentContext?: (rt: StudioRuntime, address: StudioAddress, work: StudioAgentWorkRecord) => Promise<{ readonly kind: string; readonly value: Json } | null>;
   readonly checkCandidate?: (rt: StudioRuntime, address: StudioAddress, input: {
@@ -53,8 +58,67 @@ export interface StudioStageModule {
 }
 
 export const genericStage: StudioStageModule = {
+  async reviewSource(rt, address, version, stageId) {
+    if (!creativeStationSchema.safeParse(stageId).success || !("media" in rt) || !rt.media) return null;
+    const definition = loadStudioStageRegistry().byId[stageId];
+    const primary = definition.artifacts.primary;
+    if (primary === null) return null;
+    const artifact = await readStudioArtifact(rt.db, { ...address, artifactId: primary, revision: version });
+    if (artifact === null) return null;
+    const media = await (rt as StudioReviewRuntime).media.store.stat(address, artifact.revision.digest);
+    if (media === null || !(media.mediaType.startsWith("video/") || media.mediaType.startsWith("audio/"))) return null;
+    const picture = media.mediaType.startsWith("video/");
+    return {
+      schemaVersion: 1, productionId: address.productionId, stageId, version, label: `Version ${version}`, title: definition.label,
+      rate: null, frames: null, programs: [{ key: "DEFAULT_MEDIA", digest: media.digest, mediaType: media.mediaType }],
+      tracks: [{
+        id: picture ? "V1" : "A1", kind: picture ? "Video" : "Audio", label: picture ? "Picture" : "Sound",
+        items: [{ id: primary, label: definition.label, description: null, start: 0, duration: 1, source: null }]
+      }],
+      markers: [], joins: null,
+    };
+  },
   async made(ctx) {
     if (ctx.artifacts.length === 0 || ctx.madeBy === null) return studioNothingMade();
+    if ("media" in ctx.rt && ctx.rt.media) {
+      const store = (ctx.rt as StudioReviewRuntime).media.store;
+      const owned = await Promise.all(ctx.artifacts.map((artifact) =>
+        artifact.content === null ? store.stat(ctx.address, artifact.revision.digest) : Promise.resolve(null)));
+      const primaryIndex = ctx.primary === null ? -1 : ctx.artifacts.findIndex((artifact) =>
+        artifact.revision.artifactId === ctx.primary!.revision.artifactId && artifact.revision.revision === ctx.primary!.revision.revision
+        && artifact.revision.digest === ctx.primary!.revision.digest);
+      const primaryMedia = primaryIndex < 0 ? null : owned[primaryIndex] ?? null;
+      if (ctx.primary !== null && ctx.primary.revision.artifactId === ctx.definition.artifacts.primary
+        && (primaryMedia?.mediaType.startsWith("video/") || primaryMedia?.mediaType.startsWith("audio/"))) {
+        const revision = ctx.primary.revision;
+        return studioPlayerMade(ctx.rt as StudioReviewRuntime, ctx.address, {
+          stageId: ctx.definition.id, madeBy: ctx.madeBy, title: ctx.definition.label,
+          focus: primaryMedia.mediaType.startsWith("video/") ? "picture" : "sound",
+          versions: revision.revision > 1 ? [revision.revision - 1, revision.revision] : [revision.revision],
+        });
+      }
+      const sketches: Extract<StudioBlock, { readonly type: "sketch" }>[] = [];
+      const other: string[] = [];
+      for (const [index, { revision }] of ctx.artifacts.entries()) {
+        const label = revision.artifactId === ctx.definition.artifacts.primary ? ctx.definition.label : revision.artifactId;
+        if (!owned[index]?.mediaType.startsWith("image/")) {
+          other.push(`${label}, version ${revision.revision}`);
+          continue;
+        }
+        const shot = /^shot-still\/([A-Za-z0-9][A-Za-z0-9._~-]*)\/[1-9][0-9]*$/.exec(revision.artifactId)?.[1];
+        const media = studioMediaRef({
+          productionId: ctx.address.productionId, stageId: ctx.definition.id,
+          artifactId: revision.artifactId, revision: revision.revision, digest: revision.digest, kind: "image"
+        });
+        const caption = revision.artifactId === ctx.definition.artifacts.primary
+          ? label : `${shot === undefined ? label : `The still for ${shot}`}, version ${revision.revision}`;
+        sketches.push({ type: "sketch", shotId: shot ?? revision.artifactId, media, caption });
+      }
+      if (sketches.length > 0) return {
+        kind: "document", madeBy: ctx.madeBy,
+        blocks: [...(other.length === 0 ? [] : [{ type: "list" as const, items: other }]), ...sketches]
+      };
+    }
     return {
       kind: "document",
       madeBy: ctx.madeBy,

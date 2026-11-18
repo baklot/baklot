@@ -7,4 +7,7 @@ export interface StudioAuxLink {
   readonly for: "everyone" | "owner" | "owner-and-delegate";
 }
 
-export const STUDIO_AUX_LINKS: readonly StudioAuxLink[] = [];
+export const STUDIO_AUX_LINKS: readonly StudioAuxLink[] = [
+  { id: "notes", group: "notes", order: 20, label: "Notes & calls", path: "notes", for: "everyone" },
+  { id: "history", group: "workspace", order: 10, label: "History", path: "history", for: "owner-and-delegate" },
+];

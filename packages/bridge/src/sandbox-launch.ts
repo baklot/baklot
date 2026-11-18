@@ -71,6 +71,7 @@ export function sandboxChildEnv(profile: SandboxProfile): readonly string[] {
 
 export const SANDBOX_LAUNCHER_ENV = Object.freeze({ PATH: "/usr/bin:/bin" });
 export const DECODER_TIMEOUT_MS = 600_000;
+export const REVIEW_MEDIA_TIMEOUT_MS = 1_800_000;
 export const ASSEMBLY_TIMEOUT_MS = 1_800_000;
 export const PARENT_ROOT_MARKER = "parent-root";
 

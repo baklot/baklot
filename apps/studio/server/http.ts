@@ -51,6 +51,8 @@ export interface StudioContext {
   readonly url: URL;
   readonly params: Readonly<Record<string, string>>;
   readonly headers: IncomingHttpHeaders;
+  /** Aborts if the client disconnects before the response finishes. */
+  readonly signal: AbortSignal;
   /** The socket address of the connection, which a client cannot forge. Behind the https origin it is the platform's address. */
   readonly remoteAddress: string | undefined;
   /** The bounded request body. Empty for GET. */
@@ -239,11 +241,28 @@ export interface ContextInput {
 
 export function createContext(input: ContextInput): StudioContext {
   const cookies: string[] = [];
+  const controller = new AbortController();
+  const cleanup = () => {
+    input.req.removeListener("aborted", disconnected);
+    input.req.socket.removeListener("close", disconnected);
+    input.res.removeListener("close", disconnected);
+    input.res.removeListener("finish", cleanup);
+  };
+  const disconnected = () => {
+    if (!input.res.writableFinished) controller.abort();
+    cleanup();
+  };
+  input.req.once("aborted", disconnected);
+  input.req.socket.once("close", disconnected);
+  input.res.once("close", disconnected);
+  input.res.once("finish", cleanup);
+  if (input.req.aborted || input.req.socket.destroyed || input.res.destroyed) disconnected();
   return {
     method: input.req.method ?? "GET",
     url: input.url,
     params: input.params,
     headers: input.req.headers,
+    signal: controller.signal,
     remoteAddress: input.req.socket.remoteAddress,
     body: input.body,
     deps: input.deps,
@@ -384,6 +403,7 @@ export async function dispatchRequest(req: IncomingMessage, res: ServerResponse,
   try {
     await match.route.handle(ctx);
   } catch (error) {
+    if (ctx.signal.aborted) return;
     if (!(error instanceof HttpError)) logRequestFailure(method, match.route.path, error);
     if (!res.headersSent) {
       if (error instanceof HttpError) sendJson(res, error.status, { error: error.code });
@@ -391,7 +411,7 @@ export async function dispatchRequest(req: IncomingMessage, res: ServerResponse,
     }
     return;
   }
-  if (!res.headersSent) {
+  if (!ctx.signal.aborted && !res.headersSent) {
     logRequestFailure(method, match.route.path, new Error("the route returned without a response"));
     sendJson(res, 500, { error: "no_response" });
   }

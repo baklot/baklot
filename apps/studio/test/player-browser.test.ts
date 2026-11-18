@@ -1,0 +1,622 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { execFile } from "node:child_process";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { promisify } from "node:util";
+import type { Browser, Page, Request } from "playwright";
+import type { StudioReviewSource } from "../../../packages/core/src/studio/review-media.ts";
+import type { StudioMediaRuntime, StudioReviewRuntime } from "../../../packages/pipeline/src/hosted/studio/review-media.ts";
+import { requestStudioReviewMedia } from "../../../packages/pipeline/src/hosted/studio/review-media.ts";
+import { writeStudioArtifact } from "../../../packages/pipeline/src/hosted/studio/artifact-store.ts";
+import type { StudioStageView } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
+import { openBrowserSession, type BrowserSession } from "../proof/browser.ts";
+import { makeReviewFixture, type ReviewFixture } from "../proof/fixtures/review-media.ts";
+import { measureStudioPage, STUDIO_VIEWPORTS, type StudioViewport } from "../proof/measure.ts";
+import { studioRuntimeOf } from "../server/app.ts";
+import type { StudioLocalStack } from "../server/local-stack.ts";
+import { createProduction, jsonOf, LISTED, send, signIn, startChangeStack, textOf, type Session } from "./integration-change-support.ts";
+
+/**
+ * The player on real stage pages (L-F 6, 7.2): the local stack with its media runtime, real stage views, the media route,
+ * review copies made by the local media jobs from media stored through `deps.media`, and notes pinned and answered through
+ * the stage's routes by the page. Nothing is stubbed. One production is held while its copy is made: the real media tool
+ * waits at a gate until the test lets it run, so the waiting state can be looked at. Set STUDIO_SCREENS_DIR to keep, for
+ * every state at the five viewports, a full-page screenshot, one of the window at What was made, and the measurement.
+ */
+
+const exec = promisify(execFile);
+const BROWSER_TIMEOUT_MS = 900_000;
+const SCREENS = process.env["STUDIO_SCREENS_DIR"] ?? null;
+const DESKTOP: StudioViewport = { width: 1440, height: 900 };
+const PREPARING = "Preparing this for review.";
+const TAKING_LONGER = "This is taking longer than expected. Reload to check again.";
+const NOTE = "Hold the second shot a beat longer before the cut.";
+const ANSWER = "Version 2 holds it for twelve more frames.";
+const KEPT = "The magenta ground on the second shot is too loud.";
+const MEANWHILE = "Check the sound under the second shot.";
+/** Frame 75 lies in the second item, where the two versions differ (green in version 1, magenta in version 2). */
+const COMPARE_FRAME = 75;
+
+let dir = "";
+let stack: StudioLocalStack;
+let browser: BrowserSession;
+let owner: Session;
+let fixture: ReviewFixture;
+/** The animatic at versions 1 and 2, both copies made, and a still on Sources. */
+let compared = "";
+/** The animatic at version 1, its copy made from a review source with no tracks. */
+let whole = "";
+/** The animatic at version 1, a picture at 30000/1001 frames a second, its copy held at the media tool's gate. */
+let held = "";
+let holding = true;
+let gate = Promise.withResolvers<void>();
+const measured: Record<string, unknown>[] = [];
+
+const apiRoot = (productionId: string): string => `/api/studio/productions/${encodeURIComponent(productionId)}`;
+
+function mediaOf(local: StudioLocalStack): StudioMediaRuntime {
+  const media = local.deps.media;
+  if (media === undefined || media.tool === null) throw new Error("the local media runtime is missing");
+  return media;
+}
+
+function browserOf(opened: BrowserSession): Browser {
+  const found = opened.context.browser();
+  if (found === null) throw new Error("the headless browser is unavailable");
+  return found;
+}
+
+async function stageView(productionId: string, stageId: string): Promise<StudioStageView> {
+  const read = await send(stack, "GET", `${apiRoot(productionId)}/stages/${stageId}`, { cookie: owner.cookie });
+  expect(read.status).toBe(200);
+  return JSON.parse(read.body) as StudioStageView;
+}
+
+function playerOf(view: StudioStageView) {
+  if (view.made.kind !== "player") throw new Error(`${view.stage.id} shows no player`);
+  return view.made.player;
+}
+
+/** Writes the animatic's versions, each a picture stored through the media store. */
+async function seedAnimatic(productionId: string, programs: readonly Uint8Array[]): Promise<void> {
+  const address = { accountId: owner.accountId, productionId };
+  for (const [index, bytes] of programs.entries()) {
+    const stored = await mediaOf(stack).store.put({ ...address, unitId: "fixture", operation: `animatic-${index + 1}` }, bytes, "video/mp4");
+    await writeStudioArtifact(stack.deps.db, { ...address, artifactId: "animatic", type: "animatic", baseRevision: index === 0 ? null : index,
+      content: null, digest: stored.digest, author: { kind: "person", accountId: owner.accountId }, origin: "human_edit", summary: `Version ${index + 1}.` });
+  }
+}
+
+async function seedStill(productionId: string): Promise<void> {
+  const address = { accountId: owner.accountId, productionId };
+  const stored = await mediaOf(stack).store.put({ ...address, unitId: "fixture", operation: "still" }, fixture.still.bytes, "image/png");
+  await writeStudioArtifact(stack.deps.db, { ...address, artifactId: "shot-still/SH001/1", type: "shot-still", baseRevision: null, content: null,
+    digest: stored.digest, author: { kind: "person", accountId: owner.accountId }, origin: "human_edit", summary: "Still." });
+}
+
+/** Asks for the stage's review copies through the review media route, as the page does. */
+async function requestCopies(productionId: string, stageId: string): Promise<readonly string[]> {
+  const view = await stageView(productionId, stageId);
+  const asked = await send(stack, "POST", `${apiRoot(productionId)}/stages/${stageId}/review-media`, { ...owner, json: { viewDigest: view.viewDigest } });
+  expect(asked.status).toBe(200);
+  const ids: unknown = Reflect.get(Object(jsonOf(asked)), "ids");
+  if (!Array.isArray(ids) || !ids.every((id) => typeof id === "string")) throw new Error("the review request named no copies");
+  return ids;
+}
+
+/**
+ * Reads a copy's state through the route the page polls until it is finished or failed. The copy is made by a job in
+ * this process that offers nothing to await, so the route is read again after a short real wait, as the page does.
+ */
+async function settled(productionId: string, stageId: string, id: string): Promise<string> {
+  for (let attempt = 0; attempt < 1200; attempt++) {
+    const read = await send(stack, "GET", `${apiRoot(productionId)}/stages/${stageId}/review-media/${id}`, { cookie: owner.cookie });
+    expect(read.status).toBe(200);
+    const state = textOf(read, "state");
+    if (state === "finished" || state === "failed") return state;
+    await Bun.sleep(100);
+  }
+  throw new Error(`the copy ${id} did not settle`);
+}
+
+/** A picture whose rate is not a whole number of frames a second: its review copy cannot be made. */
+async function ntscPicture(directory: string): Promise<Uint8Array> {
+  const file = path.join(directory, "ntsc.mp4");
+  await exec("ffmpeg", ["-nostdin", "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=0x404040:s=320x180:r=30000/1001:d=2",
+    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=2", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", "-f", "mp4", file]);
+  return readFile(file);
+}
+
+async function visit(page: Page, productionId: string, stageId: string): Promise<void> {
+  await page.goto(`${stack.origin}/studio/${encodeURIComponent(productionId)}/${stageId}`, { waitUntil: "load" });
+  await page.waitForSelector(`main[data-screen="${stageId}"][data-ready="true"]`, { timeout: 30_000 });
+}
+
+/** The player has its picture: the media element holds the frame asked for and the state rests. */
+async function pictureSettled(page: Page): Promise<void> {
+  await page.waitForFunction(() => {
+    const video = document.querySelector<HTMLVideoElement>(".made-player video.frame");
+    const state = document.querySelector(".made-player section.player")?.getAttribute("data-state");
+    return video !== null && video.readyState >= 2 && !video.seeking && (state === "ready" || state === "paused");
+  }, null, { timeout: 30_000 });
+}
+
+async function seekTo(page: Page, frame: number): Promise<void> {
+  await page.evaluate((target) => {
+    const scrub = document.querySelector<HTMLInputElement>(".made-player input.player-scrub");
+    if (scrub === null) throw new Error("the player has no position slider");
+    scrub.value = String(target);
+    scrub.dispatchEvent(new Event("input", { bubbles: true }));
+  }, frame);
+  await pictureSettled(page);
+}
+
+/** The colour of the picture's ground at the top left of the frame shown, read from a canvas the page draws it into. */
+async function groundColour(page: Page): Promise<readonly number[]> {
+  return page.evaluate(() => {
+    const video = document.querySelector<HTMLVideoElement>(".made-player video.frame");
+    if (video === null) throw new Error("no picture");
+    const canvas = document.createElement("canvas");
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+    const context = canvas.getContext("2d");
+    if (context === null) throw new Error("no canvas");
+    context.drawImage(video, 0, 0);
+    return Array.from(context.getImageData(20, 20, 1, 1).data.slice(0, 3));
+  });
+}
+
+/** Fonts, images, pictures and running animations are in; the page is shown from its top with nothing focused. */
+async function settle(page: Page): Promise<void> {
+  await page.evaluate(async () => {
+    await document.fonts.ready;
+    for (const image of Array.from(document.images)) {
+      if (image.complete) continue;
+      const loaded = Promise.withResolvers<void>();
+      image.addEventListener("load", () => loaded.resolve(), { once: true });
+      image.addEventListener("error", () => loaded.resolve(), { once: true });
+      await loaded.promise;
+    }
+    if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+    for (const animation of document.getAnimations()) {
+      // An animation without end cannot be finished; it is left running.
+      if (Number.isFinite(animation.effect?.getComputedTiming().endTime ?? Number.POSITIVE_INFINITY)) animation.finish();
+    }
+    window.scrollTo(0, 0);
+  });
+  await page.waitForFunction(() => Array.from(document.querySelectorAll("video")).every((video) => video.readyState >= 2 || video.getAttribute("src") === null || video.error !== null), null, { timeout: 30_000 });
+}
+
+/**
+ * When STUDIO_SCREENS_DIR is set, a full-page screenshot of the state and one of the window scrolled to What was made (a
+ * small window's fixed Stage and Details bar sits over the full-page one); then the measurement of 13 section 7 with the
+ * keyboard check.
+ */
+async function capture(page: Page, state: string, viewport: StudioViewport, mock: string): Promise<readonly string[]> {
+  await settle(page);
+  const name = `${state}-${viewport.width}x${viewport.height}`;
+  if (SCREENS !== null) {
+    await mkdir(SCREENS, { recursive: true });
+    await page.screenshot({ path: path.join(SCREENS, `${name}.png`), fullPage: true });
+    await page.evaluate(() => document.querySelector(".stage-made")?.scrollIntoView({ block: "start" }));
+    await page.screenshot({ path: path.join(SCREENS, `${name}-view.png`) });
+    await page.evaluate(() => window.scrollTo(0, 0));
+  }
+  const result = await measureStudioPage(page, { primary: true, keyboard: true });
+  measured.push({ state, viewport: `${viewport.width}x${viewport.height}`, mock, screen: result.screen, failures: result.failures, minima: result.minima, counts: result.counts });
+  return result.failures.map((failure) => `${name}: ${failure}`);
+}
+
+/** Every request the page makes to a path that matches, from now on. */
+function requestsTo(page: Page, match: (request: Request) => boolean): Request[] {
+  const seen: Request[] = [];
+  page.on("request", (request) => {
+    if (match(request)) seen.push(request);
+  });
+  return seen;
+}
+
+/** Polls from the test process, so a page whose clock is installed is read without the page's own timers. */
+async function until<T>(read: () => Promise<T>, ok: (value: T) => boolean, what: string, ms = 30_000): Promise<T> {
+  const started = Date.now();
+  for (;;) {
+    const value = await read();
+    if (ok(value)) return value;
+    if (Date.now() - started > ms) throw new Error(`${what}: still ${JSON.stringify(value)}`);
+    await Bun.sleep(50);
+  }
+}
+
+beforeAll(async () => {
+  dir = await mkdtemp(path.join(tmpdir(), "studio-player-browser-"));
+  fixture = await makeReviewFixture(dir);
+  stack = await startChangeStack({ accounts: [LISTED] });
+  owner = await signIn(stack, LISTED);
+  const tool = mediaOf(stack).tool;
+  if (tool === null) throw new Error("the local media tool is missing");
+  const derive = tool.derive.bind(tool);
+  // The held production's copy waits here until the test opens the gate; the real tool then makes it.
+  Object.defineProperty(tool, "derive", {
+    value: async (input: Parameters<typeof derive>[0]) => {
+      if (input.owner.productionId === held && holding) await gate.promise;
+      return derive(input);
+    },
+  });
+  compared = await createProduction(stack, owner, "player-compared");
+  whole = await createProduction(stack, owner, "player-whole");
+  held = await createProduction(stack, owner, "player-held");
+
+  await seedAnimatic(compared, [fixture.versions[0].bytes, fixture.versions[1].bytes]);
+  await seedStill(compared);
+  const copies = await requestCopies(compared, "animatic");
+  expect(copies).toHaveLength(2);
+  for (const id of copies) expect(await settled(compared, "animatic", id)).toBe("finished");
+
+  await seedAnimatic(whole, [fixture.versions[0].bytes]);
+  const runtime = studioRuntimeOf(stack.deps) as StudioReviewRuntime;
+  const empty: StudioReviewSource = { ...fixture.versions[0].source(whole), tracks: [], markers: [] };
+  const requested = await requestStudioReviewMedia(runtime, { accountId: owner.accountId, productionId: whole }, empty, null);
+  expect(await settled(whole, "animatic", requested.id)).toBe("finished");
+
+  await seedAnimatic(held, [await ntscPicture(dir)]);
+
+  browser = await openBrowserSession();
+  await browser.context.addCookies([{ name: "baklot-studio", value: owner.cookie.slice("baklot-studio=".length), url: stack.origin }]);
+}, BROWSER_TIMEOUT_MS);
+
+afterAll(async () => {
+  holding = false;
+  gate.resolve();
+  try {
+    if (SCREENS !== null) await writeFile(path.join(SCREENS, "measurements.json"), `${JSON.stringify(measured, null, 2)}\n`);
+    await browser?.close();
+  } finally {
+    await stack?.close();
+    if (dir !== "") await rm(dir, { recursive: true, force: true });
+  }
+});
+
+describe("the player on real stage pages", () => {
+  test("the animatic at versions 1 and 2: compared, a note pinned to a moment and answered, at five viewports", async () => {
+    const page = browser.page;
+    const misses: string[] = [];
+    const ready = playerOf(await stageView(compared, "animatic"));
+    expect({ state: ready.state, current: ready.current, versions: ready.timelines.map((timeline) => timeline.version) }).toEqual({ state: "ready", current: 2, versions: [1, 2] });
+
+    for (const viewport of STUDIO_VIEWPORTS) {
+      await page.setViewportSize(viewport);
+      await visit(page, compared, "animatic");
+      await pictureSettled(page);
+      await seekTo(page, COMPARE_FRAME);
+      expect(await page.locator(".made-player .player-versions button").allInnerTexts()).toEqual(["Version 1", "Version 2"]);
+      expect(await page.getAttribute('.made-player .player-versions button[data-version="2"]', "aria-pressed")).toBe("true");
+      expect(await page.locator(".made-player output.player-tc").innerText()).toBe("00:00:02:15");
+      misses.push(...await capture(page, "animatic-ready", viewport, "animatic-scrubbed"));
+    }
+
+    for (const viewport of STUDIO_VIEWPORTS) {
+      await page.setViewportSize(viewport);
+      await visit(page, compared, "animatic");
+      await pictureSettled(page);
+      await seekTo(page, COMPARE_FRAME);
+      const second = await groundColour(page);
+      await page.click('.made-player .player-versions button[data-version="1"]');
+      await page.waitForSelector(".made-player .player-comparing:not([hidden])");
+      await pictureSettled(page);
+      expect(await page.locator(".made-player .player-comparing span").innerText()).toBe("Showing version 1");
+      expect(await page.locator('.made-player .player-comparing [data-player="back"]').innerText()).toBe("Back to version 2");
+      expect(await page.locator(".made-player output.player-tc").innerText()).toBe("00:00:02:15");
+      const first = await groundColour(page);
+      // Version 2's ground is magenta here and version 1's green: the frame is kept and the picture is version 1's.
+      expect({ secondRedOverGreen: (second[0] ?? 0) > (second[1] ?? 0) + 40, firstGreenOverRed: (first[1] ?? 0) > (first[0] ?? 0) + 40 }).toEqual({ secondRedOverGreen: true, firstGreenOverRed: true });
+      misses.push(...await capture(page, "animatic-compare", viewport, "cut-review-compare"));
+    }
+
+    for (const viewport of STUDIO_VIEWPORTS) {
+      await page.setViewportSize(viewport);
+      await visit(page, compared, "animatic");
+      await pictureSettled(page);
+      await seekTo(page, COMPARE_FRAME);
+      await page.click('.made-player [data-player="note"]');
+      await page.waitForSelector(".made-player form.player-note-form:not([hidden])");
+      expect(await page.isChecked('.made-player input[name="pin"][value="moment"]')).toBe(true);
+      const moment = page.locator(".made-player .pin-choice").first();
+      expect([await moment.locator(".pin-choice-name").innerText(), await moment.locator(".pin-choice-detail").innerText()]).toEqual(["This moment", "00:00:02:15"]);
+      await page.fill(".made-player [data-note-field]", NOTE);
+      misses.push(...await capture(page, "animatic-note-form", viewport, "animatic-note"));
+    }
+
+    await page.setViewportSize(DESKTOP);
+    await visit(page, compared, "animatic");
+    await pictureSettled(page);
+    await seekTo(page, COMPARE_FRAME);
+    await page.click('.made-player [data-player="note"]');
+    // The choices are one Tab stop, the chosen one; the arrow keys move the choice and the stop with it.
+    const stops = (): Promise<readonly (readonly [string, boolean, number])[]> => page.$$eval('.made-player input[name="pin"]', (radios) =>
+      radios.map((radio) => [radio.getAttribute("value") ?? "", radio instanceof HTMLInputElement && radio.checked, radio instanceof HTMLElement ? radio.tabIndex : 0] as const));
+    expect(await stops()).toEqual([["moment", true, 0], ["shot", false, -1], ["track", false, -1], ["none", false, -1]]);
+    await page.focus('.made-player input[name="pin"][value="moment"]');
+    await page.keyboard.press("ArrowDown");
+    expect({ stops: await stops(), focused: await page.evaluate(() => document.activeElement?.getAttribute("value")) }).toEqual({
+      stops: [["moment", false, -1], ["shot", true, 0], ["track", false, -1], ["none", false, -1]], focused: "shot" });
+    await page.keyboard.press("ArrowUp");
+    expect(await stops()).toEqual([["moment", true, 0], ["shot", false, -1], ["track", false, -1], ["none", false, -1]]);
+    await page.fill(".made-player [data-note-field]", NOTE);
+    const pinned = page.waitForResponse((response) => response.url().endsWith(`${apiRoot(compared)}/stages/animatic/notes`) && response.request().method() === "POST");
+    await page.click('.made-player [data-player="pin"]');
+    expect((await pinned).status()).toBe(200);
+    await page.waitForSelector('.stage-notes .note[data-note-state="open"]');
+    const open = await stageView(compared, "animatic");
+    const note = open.notes.find((entry) => entry.body === NOTE);
+    expect(note?.anchor).toMatchObject({ kind: "timeline", start: COMPARE_FRAME, duration: 1, rate: 30 });
+    expect(note?.mayAnswer).toBe(true);
+    if (note === undefined) throw new Error("the note was not recorded");
+    expect(await page.locator(`.note[data-note="${note.id}"] .note-anchor`).innerText()).toBe(note.anchorWords);
+    expect(await page.locator(`.note[data-note="${note.id}"] [data-action="note-go"]`).innerText()).toBe("Go to 00:00:02:15");
+    expect(await page.locator(".made-player .pin").count()).toBeGreaterThan(0);
+
+    for (const viewport of STUDIO_VIEWPORTS) {
+      await page.setViewportSize(viewport);
+      await visit(page, compared, "animatic");
+      await pictureSettled(page);
+      misses.push(...await capture(page, "animatic-note-pinned", viewport, "cut-review-note"));
+    }
+
+    await page.setViewportSize(DESKTOP);
+    await visit(page, compared, "animatic");
+    await pictureSettled(page);
+    await page.click(`.note[data-note="${note.id}"] [data-action="note-answer"]`);
+    await page.fill(`#answer-${note.id}-field`, ANSWER);
+    const answered = page.waitForResponse((response) => response.url().includes(`/notes/${note.id}/answer`) && response.request().method() === "POST");
+    await page.click(`.note[data-note="${note.id}"] [data-action="answer-send"]`);
+    expect((await answered).status()).toBe(200);
+    await page.waitForSelector(`.note[data-note="${note.id}"] .note-reply`);
+    const after = (await stageView(compared, "animatic")).notes.find((entry) => entry.id === note.id);
+    expect({ state: after?.state, answer: after?.answer?.body }).toEqual({ state: "answered", answer: ANSWER });
+    expect(await page.locator(`.note[data-note="${note.id}"] .note-reply .read`).innerText()).toBe(ANSWER);
+    expect(await page.locator(`.note[data-note="${note.id}"] .stamp`).innerText()).toBe("Answered");
+
+    for (const viewport of STUDIO_VIEWPORTS) {
+      await page.setViewportSize(viewport);
+      await visit(page, compared, "animatic");
+      await pictureSettled(page);
+      misses.push(...await capture(page, "animatic-note-answered", viewport, "cut-review-v2"));
+    }
+
+    expect(misses).toEqual([]);
+    expect(browser.nonLoopbackRequests()).toEqual([]);
+  }, BROWSER_TIMEOUT_MS);
+
+  test("a pin made while the stage changed: view_changed, the stage is read again and what was typed is still there", async () => {
+    const page = browser.page;
+    await page.setViewportSize(DESKTOP);
+    await visit(page, compared, "animatic");
+    await pictureSettled(page);
+    await seekTo(page, COMPARE_FRAME);
+    await page.click('.made-player [data-player="note"]');
+    await page.fill(".made-player [data-note-field]", KEPT);
+    // The stage changes after the page read it: another note is pinned through the route.
+    const before = await stageView(compared, "animatic");
+    const meanwhile = await send(stack, "POST", `${apiRoot(compared)}/stages/animatic/notes`, { ...owner, json: { viewDigest: before.viewDigest, body: MEANWHILE } });
+    expect(meanwhile.status).toBe(200);
+    const notes = `${apiRoot(compared)}/stages/animatic/notes`;
+    const refused = page.waitForResponse((response) => response.url().endsWith(notes) && response.request().method() === "POST");
+    const reread = page.waitForResponse((response) => new URL(response.url()).pathname === `${apiRoot(compared)}/stages/animatic` && response.request().method() === "GET");
+    await page.click('.made-player [data-player="pin"]');
+    const refusal = await refused;
+    expect({ status: refusal.status(), body: await refusal.json() }).toEqual({ status: 409, body: { error: "view_changed" } });
+    expect((await reread).status()).toBe(200);
+    await page.waitForSelector(`.stage-notes .note .note-body >> text=${MEANWHILE}`);
+    await page.waitForSelector(".made-player form.player-note-form:not([hidden])");
+    expect(await page.inputValue(".made-player [data-note-field]")).toBe(KEPT);
+    expect(await page.isChecked('.made-player input[name="pin"][value="moment"]')).toBe(true);
+    expect((await stageView(compared, "animatic")).notes.some((entry) => entry.body === KEPT)).toBe(false);
+    // What was kept pins as it is once the page holds the stage as it now stands.
+    const pinned = page.waitForResponse((response) => response.url().endsWith(notes) && response.request().method() === "POST");
+    await page.click('.made-player [data-player="pin"]');
+    expect((await pinned).status()).toBe(200);
+    await page.waitForSelector(`.stage-notes .note .note-body >> text=${KEPT}`);
+    expect((await stageView(compared, "animatic")).notes.find((entry) => entry.body === KEPT)?.anchor).toMatchObject({ kind: "timeline", start: COMPARE_FRAME });
+    expect(browser.nonLoopbackRequests()).toEqual([]);
+  }, BROWSER_TIMEOUT_MS);
+
+  test("the still on Sources: its region picker at five viewports, and Escape leaves no box, no pending region and no request", async () => {
+    const page = browser.page;
+    const misses: string[] = [];
+    for (const viewport of STUDIO_VIEWPORTS) {
+      await page.setViewportSize(viewport);
+      await visit(page, compared, "sources");
+      expect(await page.locator('img[data-anchor-artifact="shot-still/SH001/1"]').count()).toBe(1);
+      misses.push(...await capture(page, "sources-still", viewport, "sources"));
+      await page.click('[data-action="region-start"]');
+      await page.waitForSelector(".region-pick .region-surface .region-box");
+      expect(await page.locator(".region-pick .region-hint").innerText()).toBe("Drag over the part your note is about. With a keyboard: arrows move the box, Shift and arrows resize it, Enter pins it.");
+      misses.push(...await capture(page, "sources-region", viewport, "storyboard-shot"));
+    }
+
+    await page.setViewportSize(DESKTOP);
+    await visit(page, compared, "sources");
+    const writes = requestsTo(page, (request) => request.method() !== "GET");
+    const start = page.locator('[data-action="region-start"]');
+    expect(await start.innerText()).toBe("Pin a note to part of this picture");
+    await start.click();
+    await page.waitForSelector(".region-surface .region-box");
+    expect(await start.getAttribute("aria-pressed")).toBe("true");
+    expect(await page.evaluate(() => document.activeElement?.classList.contains("region-surface") === true)).toBe(true);
+    const box = page.locator(".region-box");
+    const placed = await box.evaluate((node) => (node instanceof HTMLElement ? node.style.left : ""));
+    await page.keyboard.press("ArrowRight");
+    await page.keyboard.press("Shift+ArrowDown");
+    expect(await box.evaluate((node) => (node instanceof HTMLElement ? node.style.left : ""))).not.toBe(placed);
+    await page.keyboard.press("Escape");
+    expect({
+      surface: await page.locator(".region-surface").count(),
+      box: await page.locator(".region-box").count(),
+      hint: await page.locator(".region-hint").count(),
+      clear: await page.locator('[data-action="region-clear"]').count(),
+      pressed: await start.getAttribute("aria-pressed"),
+      focusOnStart: await page.evaluate(() => document.activeElement?.getAttribute("data-action") === "region-start"),
+      composer: await page.locator("[data-composer]").count(),
+      writes: writes.map((request) => `${request.method()} ${new URL(request.url()).pathname}`),
+    }).toEqual({ surface: 0, box: 0, hint: 0, clear: 0, pressed: "false", focusOnStart: true, composer: 0, writes: [] });
+
+    // The same box pinned with Enter leaves a pending region in the composer: Escape is what took it away.
+    await start.click();
+    await page.waitForSelector(".region-surface .region-box");
+    await page.keyboard.press("Enter");
+    await page.waitForSelector("[data-composer] select");
+    expect(await page.locator("[data-composer] select option:checked").innerText()).toBe("Part of the still for SH001");
+    expect(await page.locator(".region-surface.is-pinned .region-box").count()).toBe(1);
+    expect(writes).toEqual([]);
+    await page.click('[data-composer] [data-action="note-cancel"]');
+    await page.click('[data-action="region-clear"]');
+    expect(await page.locator(".region-box").count()).toBe(0);
+
+    expect(misses).toEqual([]);
+    expect(browser.nonLoopbackRequests()).toEqual([]);
+  }, BROWSER_TIMEOUT_MS);
+
+  test("a review source with no tracks plays its whole programme: media time advances and decoded bytes rise", async () => {
+    const page = browser.page;
+    const view = await stageView(whole, "animatic");
+    const player = playerOf(view);
+    const copy = Object.values(player.timelines[0]?.media ?? {})[0];
+    expect({ state: player.state, versions: player.timelines.map((timeline) => timeline.version), kind: copy?.kind }).toEqual({ state: "ready", versions: [1], kind: "video" });
+    const misses: string[] = [];
+    for (const viewport of STUDIO_VIEWPORTS) {
+      await page.setViewportSize(viewport);
+      await visit(page, whole, "animatic");
+      await pictureSettled(page);
+      misses.push(...await capture(page, "animatic-whole", viewport, "animatic"));
+    }
+    expect(misses).toEqual([]);
+    await page.setViewportSize(DESKTOP);
+    await visit(page, whole, "animatic");
+    await pictureSettled(page);
+    expect(await page.locator(".made-player .player-track").count()).toBe(0);
+    expect(await page.locator(".made-player video.frame").first().getAttribute("src")).toBe(copy?.url ?? "");
+    await page.click('.made-player [data-player="play"]');
+    // Media plays on the real clock, so the page reads it every 100 ms of real time for five seconds from the press.
+    const samples = await page.evaluate(async () => {
+      const video = document.querySelector(".made-player video.frame");
+      const section = document.querySelector(".made-player section.player");
+      if (!(video instanceof HTMLVideoElement) || section === null) throw new Error("no player");
+      const out: { at: number; state: string | null; paused: boolean; time: number; picture: number; sound: number; frameTime: number | null; presented: number; readyState: number; seeking: boolean }[] = [];
+      let frameTime: number | null = null;
+      let presented = 0;
+      const onFrame = (_now: number, metadata: VideoFrameCallbackMetadata): void => {
+        frameTime = metadata.mediaTime;
+        presented = metadata.presentedFrames;
+        callback = video.requestVideoFrameCallback(onFrame);
+      };
+      let callback = video.requestVideoFrameCallback(onFrame);
+      const started = performance.now();
+      while (performance.now() - started < 5_000) {
+        out.push({
+          at: Math.round(performance.now() - started), state: section.getAttribute("data-state"), paused: video.paused, time: video.currentTime,
+          picture: Number(Reflect.get(video, "webkitVideoDecodedByteCount")), sound: Number(Reflect.get(video, "webkitAudioDecodedByteCount")),
+          frameTime, presented, readyState: video.readyState, seeking: video.seeking
+        });
+        const tick = Promise.withResolvers<void>();
+        setTimeout(() => tick.resolve(), 100);
+        await tick.promise;
+      }
+      video.cancelVideoFrameCallback(callback);
+      return out;
+    });
+    const first = samples[0];
+    const last = samples.at(-1);
+    const firstPresented = samples.find((sample) => sample.frameTime !== null);
+    if (first === undefined || last === undefined) throw new Error("no samples");
+    // currentTime is an approximate clock, not a frame-presented signal. Check non-regression at each poll
+    // and require both the native clock and presented picture to advance across the observed interval.
+    const broken = samples.flatMap((sample, index) => {
+      const before = samples[index - 1];
+      if (sample.state !== "playing") return [];
+      if (sample.paused) return [`paused at ${sample.at} ms`];
+      return before !== undefined && before.state === "playing" && sample.time < before.time
+        ? [`media time regressed: ${JSON.stringify({ before, sample })}`] : [];
+    });
+    expect({
+      reachedPlaying: samples.some((sample) => sample.state === "playing"),
+      advancedOneSecond: last.time - first.time >= 1,
+      presentedOneSecond: firstPresented?.frameTime != null && last.frameTime !== null && last.frameTime - firstPresented.frameTime >= 1 && last.presented > firstPresented.presented,
+      pictureBytesRose: last.picture > first.picture,
+      soundBytesRose: last.sound > first.sound,
+      broken,
+    }).toEqual({ reachedPlaying: true, advancedOneSecond: true, presentedOneSecond: true, pictureBytesRose: true, soundBytesRose: true, broken: [] });
+    await page.click('.made-player [data-player="play"]');
+    expect(browser.nonLoopbackRequests()).toEqual([]);
+  }, BROWSER_TIMEOUT_MS);
+
+  test("while the copy is made the page waits and stops at 20 minutes; a failed copy offers Try again, at five viewports", async () => {
+    const page = browser.page;
+    const misses: string[] = [];
+    for (const viewport of STUDIO_VIEWPORTS) {
+      await page.setViewportSize(viewport);
+      await visit(page, held, "animatic");
+      await page.waitForSelector(`.made-player .made-wait p[role="status"] >> text=${PREPARING}`);
+      misses.push(...await capture(page, "animatic-preparing", viewport, "animatic"));
+    }
+    const preparing = playerOf(await stageView(held, "animatic"));
+    expect({ state: preparing.state, line: preparing.line, records: preparing.records.length }).toEqual({ state: "preparing", line: PREPARING, records: 1 });
+    const record = preparing.records[0] ?? "";
+
+    // The 20-minute stop, on the browser's own clock.
+    const context = await browserOf(browser).newContext();
+    try {
+      await context.addCookies([{ name: "baklot-studio", value: owner.cookie.slice("baklot-studio=".length), url: stack.origin }]);
+      const clocked = await context.newPage();
+      await clocked.clock.install();
+      const asked = requestsTo(clocked, (request) => new URL(request.url()).pathname.startsWith(`${apiRoot(held)}/stages/animatic/review-media`));
+      await clocked.goto(`${stack.origin}/studio/${encodeURIComponent(held)}/animatic`, { waitUntil: "load" });
+      const line = (): Promise<string | null> => clocked.locator('.made-player .made-wait p[role="status"]').textContent({ timeout: 1_000 }).catch(() => null);
+      await until(line, (text) => text === PREPARING, "the waiting line");
+      await until(async () => asked.map((request) => request.method()), (methods) => methods.includes("POST") && methods.includes("GET"), "the page asking and polling");
+      await clocked.clock.fastForward("20:00");
+      await until(line, (text) => text === TAKING_LONGER, "the 20-minute line");
+      const atStop = asked.length;
+      // Thirty more minutes on the page's clock: a page still asking would send at least one request in each jump. The
+      // browser reports a request to the test over its debugging connection, so each jump is given half a real second.
+      await clocked.clock.fastForward("10:00");
+      await Bun.sleep(500);
+      await clocked.clock.fastForward("20:00");
+      await Bun.sleep(500);
+      expect({ line: await line(), afterStop: asked.slice(atStop).map((request) => `${request.method()} ${new URL(request.url()).pathname}`) }).toEqual({ line: TAKING_LONGER, afterStop: [] });
+    } finally {
+      await context.close();
+    }
+
+    holding = false;
+    gate.resolve();
+    expect(await settled(held, "animatic", record)).toBe("failed");
+    const failed = playerOf(await stageView(held, "animatic"));
+    expect(failed.state).toBe("failed");
+    expect(failed.line.startsWith("The review copy could not be made. ")).toBe(true);
+    for (const viewport of STUDIO_VIEWPORTS) {
+      await page.setViewportSize(viewport);
+      await visit(page, held, "animatic");
+      expect(await page.locator('.made-player .made-error p[role="alert"]').innerText()).toBe(failed.line);
+      expect(await page.locator('.made-player .made-error [data-action="review-again"]').innerText()).toBe("Try again");
+      misses.push(...await capture(page, "animatic-failed", viewport, "animatic"));
+    }
+
+    // Try again asks for the copy again; the page then waits for it.
+    holding = true;
+    gate = Promise.withResolvers<void>();
+    await page.setViewportSize(DESKTOP);
+    await visit(page, held, "animatic");
+    const again = page.waitForResponse((response) => new URL(response.url()).pathname === `${apiRoot(held)}/stages/animatic/review-media` && response.request().method() === "POST");
+    await page.click('.made-player [data-action="review-again"]');
+    const reply = await again;
+    expect({ status: reply.status(), body: await reply.json() }).toEqual({ status: 200, body: { ids: [record], started: true } });
+    await page.waitForSelector(`.made-player .made-wait p[role="status"] >> text=${PREPARING}`);
+    holding = false;
+    gate.resolve();
+    expect(await settled(held, "animatic", record)).toBe("failed");
+
+    expect(misses).toEqual([]);
+    expect(browser.nonLoopbackRequests()).toEqual([]);
+  }, BROWSER_TIMEOUT_MS);
+});

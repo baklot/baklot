@@ -13,18 +13,6 @@
 .script .page-text { grid-column: 2; min-width: 0; max-width: 70ch; }
 .script .slug { font-weight: 600; letter-spacing: 0.01em; }
 .script .purpose { margin-top: 10px; font-style: italic; color: var(--ink-2); }
-.script .hold { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 12px; margin-top: 8px; color: var(--ink-2); }
-.script .hold-frames { font-size: var(--size-small); font-weight: 650; font-variant-numeric: tabular-nums; }
-
-/* ---- The script and its Change form: one work area, the form beside the script when the work area has room (the mock's
-   two columns of `.pages`), so at desktop width both are in the first viewport under the stage head. The work area's own
-   width decides, so Details open beside it stacks them again. */
-.script-work { container-type: inline-size; min-width: 0; }
-.script-work-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px 24px; align-items: start; }
-.script-work-grid > * { min-width: 0; }
-@container (min-width: 900px) {
-  .script-work-grid { grid-template-columns: minmax(0, 1fr) 360px; }
-}
 
 /* ---- The Change form ----------------------------------------------------------------------------------------- */
 .change { padding: 18px 22px 22px; }

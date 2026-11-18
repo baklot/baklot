@@ -120,11 +120,11 @@ async function currentSession(ctx: StudioContext): Promise<void> {
   const token = sessionTokenOf(ctx.headers, sessionCookieName(ctx.deps.config));
   const session = token === undefined ? null : await loadSession(ctx.deps, token, ctx.deps.clock.now());
   if (session === null) throw new HttpError(401, "unauthenticated");
-  ctx.json(200, { accountId: session.accountId, email: session.email, fresh: session.fresh, csrfToken: csrfTokenFor(session.token) });
+  ctx.json(200, { accountId: session.accountId, email: session.email, standing: session.standing, fresh: session.fresh, csrfToken: csrfTokenFor(session.token) });
 }
 
 async function signOut(ctx: StudioContext): Promise<void> {
-  const session = await requireSignedInWrite(ctx);
+  const session = await requireSignedInWrite(ctx, { members: true });
   await revokeSession(ctx.deps, session.token, ctx.deps.clock.now());
   ctx.setCookie(sessionCookieName(ctx.deps.config), session.token, sessionCookieOptions(ctx.deps.config, 0));
   ctx.json(200, { status: "signed_out" });

@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { anchorSchema } from "../../src/studio/common.ts";
 import { STUDIO_STAGE_CALL_SCHEMA_SHA256, studioStageCallDefValidators, validateStageCall } from "../../src/studio/stage-call.ts";
 import { STUDIO_STAGE_NOTE_SCHEMA_SHA256, studioStageNoteDefValidators, validateStageNote } from "../../src/studio/stage-note.ts";
-import { readJson } from "./harness.ts";
+import { readJson, schemaIdOf, validatorFor } from "./harness.ts";
 import { runMirrorAgreement, zodMirror } from "./mirror-agreement.ts";
 
 runMirrorAgreement("contracts/studio/stage-call.schema.json", zodMirror(validateStageCall, studioStageCallDefValidators), STUDIO_STAGE_CALL_SCHEMA_SHA256);
@@ -24,6 +24,25 @@ describe("stage calls and notes", () => {
       expect(validateStageNote({ ...note, anchor }).valid).toBe(true);
     }
     expect(anchorSchema.safeParse({ kind: "region", frame: 0, x: 0, y: 0, width: 0, height: 1 }).success).toBe(false);
+  });
+
+  test("review source ids round-trip through the schema and note mirror without narrowing old ids", () => {
+    const schema = validatorFor(`${schemaIdOf("contracts/studio/common.schema.json")}#/$defs/anchor`);
+    const anchor = { kind: "timeline", start: 0, duration: 60, rate: 30, track: "Picture 1", trackLabel: "Picture",
+      item: "shot/1", itemLabel: "Shot 1" };
+    const note = readJson("contracts/studio/stage-note/valid-note.json") as Record<string, unknown>;
+    for (const value of [anchor, { ...anchor, track: "V1", item: "SH001" },
+      { ...anchor, track: "A".repeat(501), item: "B".repeat(501) },
+      { ...anchor, track: "\u{1D11E}".repeat(500), item: "\u{1D11E}".repeat(500) }]) {
+      expect(schema(value)).toBe(true);
+      expect(anchorSchema.safeParse(value).success).toBe(true);
+      expect(validateStageNote({ ...note, anchor: value }).valid).toBe(true);
+    }
+    for (const value of [{ ...anchor, track: "" }, { ...anchor, item: "" },
+      { ...anchor, item: `${"a".repeat(500)}/` }, { ...anchor, track: "\u{1D11E}".repeat(501) }]) {
+      expect(schema(value)).toBe(false);
+      expect(anchorSchema.safeParse(value).success).toBe(false);
+    }
   });
 
   test("binding references must be sorted and unique by id", () => {

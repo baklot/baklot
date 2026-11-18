@@ -228,8 +228,14 @@ function measureInPage(options: MeasureOptions): PageMeasurement {
   }
   if (!reducedMotion) failures.push("Motion does not honour prefers-reduced-motion");
 
-  // No dash characters in what the person reads (the house style, copy rule).
-  if (/[\u2013\u2014]/.test(document.body.innerText)) failures.push("Dash character in rendered text");
+  // No dash characters in what the person reads (the house style, copy rule). The one exception is a source's supporting
+  // passage (`data-source-passage`): the source's own words, quoted verbatim, keep every dash the source printed, because
+  // rewriting them would misquote it. Only the dashes inside a passage that is shown are set aside; any other dash fails.
+  const dashes = (text: string): number => text.match(/[\u2013\u2014]/g)?.length ?? 0;
+  const quoted = Array.from(document.querySelectorAll<HTMLElement>("[data-source-passage]"))
+    .filter((passage) => !passage.parentElement?.closest("[data-source-passage]") && shown(passage))
+    .reduce((count, passage) => count + dashes(passage.innerText), 0);
+  if (dashes(document.body.innerText) > quoted) failures.push("Dash character in rendered text");
 
   const rounded: Record<string, number | null> = {};
   for (const key of ["text", "controlText", "readingPx", "readingLeading", "contrast", "boundary", "targetWidth", "targetHeight"]) {
@@ -272,7 +278,7 @@ function measureInPage(options: MeasureOptions): PageMeasurement {
  */
 async function checkKeyboard(page: Page): Promise<string[]> {
   const controls = await page.evaluate(() => {
-    const selector = "a[href], button, input:not([type=hidden]), textarea, select, summary";
+    const selector = "a[href], button, input:not([type=hidden]), textarea, select, summary, [tabindex]";
     const visible = (element: Element): boolean => {
       if (element.closest("[hidden], [inert], dialog:not([open])") !== null || (element as HTMLButtonElement).disabled) return false;
       if ((element as HTMLElement).tabIndex < 0 || element.getClientRects().length === 0) return false;

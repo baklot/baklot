@@ -94,14 +94,20 @@ export function genericBlock(block: StudioBlock): HTMLElement | null {
         ),
       );
     case "source":
+      // A supporting passage is the source's own words, quoted verbatim: it carries `data-source-passage`, so the dash rule
+      // of the page measure (proof/measure.ts) sets aside the dashes the source printed there, and only there.
       return h("div", { class: "rules" }, block.entries.map((entry) => [
-        entry.id === null ? null : ruleRow("Source", entry.id),
+        entry.id === null ? null : ruleRow("Source", h("span", { class: "id" }, entry.id)),
         ruleRow("Claim", entry.claim),
-        entry.supportingPassage === null ? null : ruleRow("Supporting passage", h("p", { class: "read" }, entry.supportingPassage)),
+        entry.supportingPassage === null ? null : ruleRow("Supporting passage", h("p", { class: "read", "data-source-passage": true }, entry.supportingPassage)),
         entry.useLimit === null ? null : ruleRow("Use limit", entry.useLimit),
         entry.published === null ? null : ruleRow("Published", entry.published),
         entry.note === null ? null : h("p", { class: "read" }, entry.note),
       ]));
+    case "sketch":
+      return h("figure", { class: "viewer" },
+        h("img", { src: block.media.url, alt: block.caption, "data-anchor-artifact": block.media.artifactId, "data-anchor-revision": block.media.revision, "data-anchor-digest": block.media.digest }),
+        h("figcaption", { class: "viewer-caption" }, block.caption));
     case "mark":
       // The mark on its own ground in the grading surround, as a still is, its caption beneath. With no picture yet, the
       // caption alone: no empty frame.
