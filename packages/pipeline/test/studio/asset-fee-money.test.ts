@@ -2,11 +2,19 @@ import { createHash } from "node:crypto";
 import { describe, expect, test } from "bun:test";
 import { BudgetRepository, legacyAccountBudgetPath, productionBudgetPath, reservationPath, stationBudgetPath, type Budget, type Reservation } from "../../src/hosted/budget-state.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
-import { appendOperationLedgerEntry, ledgerAmounts } from "../../src/hosted/operation-ledger.ts";
-import { hostedOperationPath, reviewEstimateConsentDigest, verifyPendingMediaResultInTransaction, verifyPendingReviewResultInTransaction, type MediaEstimateConsent, type ProviderOperation, type ReviewEstimateConsent } from "../../src/hosted/operation-state.ts";
-import { hostedAccountKey, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
+import { appendOperationLedgerEntry, ledgerAmounts, type OperationLedgerLayer } from "../../src/hosted/operation-ledger.ts";
+import { hostedOperationPath, hostedOperationId, operationInputDigest, operationTransportDigest, OperationRepository, reviewEstimateConsentDigest, verifyPendingMediaResultInTransaction, verifyPendingReviewResultInTransaction, type MediaEstimateConsent, type OperationAuthority, type OperationTransport, type ProviderOperation, type ReviewEstimateConsent } from "../../src/hosted/operation-state.ts";
+import { hostedAccountKey, hostedActionPath, type Action, type Json, type Lease, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
 import { STUDIO_LIBRARY_PRODUCTION_ID } from "../../src/hosted/studio/library.ts";
 import { readStudioLedger } from "../../src/hosted/studio/provider-views.ts";
+import { operationClassSettingsPath } from "../../src/hosted/operation-class-settings.ts";
+import { emptyActionOperationIndex, hostedActionOperationIndexPath, prepareActionOperationMembership } from "../../src/hosted/operation-index.ts";
+import { prepareStudioAssetGenerationRequestInTransaction, studioAssetGenerationSlotPath, type StudioAssetGenerationRequest, type StudioAssetGenerationRequestInput } from "../../src/hosted/studio/asset-generation-request.ts";
+import { readStudioAssetFee, studioAssetFeePath, verifyStudioAssetFeeDeclineInTransaction, type StudioAssetFee, type StudioAssetFeeQuote } from "../../src/hosted/studio/asset-fee-record.ts";
+import { prepareStudioAssetFeeApprovalInTransaction, prepareStudioAssetFeeDeclineInTransaction, prepareStudioAssetFeeQuoteInTransaction, prepareStudioFeeReservationInTransaction, verifyStudioAssetFeeHistoryInTransaction, verifyStudioFeeWriteOffInTransaction } from "../../src/hosted/studio/asset-fees.ts";
+import { STUDIO_MEDIA_ACTION_FORMAT, STUDIO_MEDIA_ACTION_KIND } from "../../src/hosted/studio/kind.ts";
+import { ensureStudioLibrary } from "../../src/hosted/studio/library.ts";
+import { ownerActChallengePath, ownerActConsumedPath, ownerActId, ownerActPath } from "../../src/hosted/studio/owner-act-paths.ts";
 
 const ACCOUNT = "fee-owner";
 const LIBRARY = STUDIO_LIBRARY_PRODUCTION_ID;
@@ -190,5 +198,475 @@ describe("pending result fee reservations", () => {
   await withoutBudgetAccess(db).transaction((tx: StateTransaction) => verifyPendingReviewResultInTransaction(tx, input));
   await db.transaction(async (tx) => { tx.set(reservationPath(ACCOUNT, id), { ...feeReservation(id, 60), feeApproval: { actionId: "other", revision: 1 } }); });
   await expect(withoutBudgetAccess(db).transaction((tx) => verifyPendingReviewResultInTransaction(tx, input))).rejects.toThrow("pending review reservation unavailable");
+ });
+});
+
+const FEE_NOW = 1_000_000;
+const FEE_OWNER = { kind: "person", accountId: ACCOUNT } as const;
+
+interface FeeHarness {
+ readonly db: MemoryStateDatabase;
+ readonly request: StudioAssetGenerationRequest;
+ readonly quote: StudioAssetFeeQuote;
+ readonly transport: OperationTransport;
+ readonly operations: OperationRepository;
+ readonly lease: Lease;
+ readonly operationId: string;
+ setQuote(value: StudioAssetFeeQuote): void;
+ setScope(value: OperationLedgerLayer): void;
+ setCostBasis(value: "provider_billed" | "metered_list_price"): void;
+ dispatchChecks(): number;
+}
+
+async function feeWorld(): Promise<FeeHarness> {
+ const db = new MemoryStateDatabase();
+ await ensureStudioLibrary(db, ACCOUNT);
+ await db.transaction(async (tx) => {
+  tx.create("test-owner/current", { accountId: ACCOUNT, owner: true });
+  tx.create(operationClassSettingsPath(ACCOUNT), { schemaVersion: 1, revision: 1, classes: { "still-edit": { maxOperationMicroUsd: 100 } } });
+ });
+ const input: StudioAssetGenerationRequestInput = {
+  actor: FEE_OWNER, createToken: "fee-request", asset: { projectId: "own", type: "cast", key: "host" }, mode: "create", expectedBase: null, baseContent: null,
+  content: {
+   character: { role: "character", id: "host", name: "Host", visualIdentity: "A host in a blue coat." },
+   view: "front", draft: { kind: "image_edit", base: { artifactId: "source/reference/1", revision: 1, digest: `sha256:${"a".repeat(64)}`, mediaType: "image/png", durationSeconds: null }, instruction: "Change the light.", area: null },
+   pin: null, requiredCapabilities: [], result: { summary: "Character reference", inputs: [] },
+  }, attempt: 1, nowMs: FEE_NOW,
+ };
+ const request = await db.transaction(async (tx) => {
+  const prepared = await prepareStudioAssetGenerationRequestInTransaction(tx, ACCOUNT, input, async (reader, accountId, actor) => {
+   const standing = await reader.get<{ accountId: string; owner: boolean }>("test-owner/current");
+   return standing?.owner === true && standing.accountId === accountId && actor.accountId === accountId;
+  });
+  const value = prepared.request;
+  const payload = {
+   format: STUDIO_MEDIA_ACTION_FORMAT, assetGenerationRequestId: value.requestId, assetRef: value.assetRef,
+   scope: { kind: "project", id: value.assetRef.projectId }, unit: { kind: "asset", id: value.requestId }, stationId: null,
+   operationClass: "still-edit", logicalStepId: value.logicalStepId, inputDigest: value.inputDigest, attempt: value.attempt, expectedOrdinal: 0,
+   technique: "edit-by-note", draft: value.content.draft, pin: value.content.pin, requiredCapabilities: value.content.requiredCapabilities,
+   result: { artifactId: value.resultArtifactId, type: "shot-still", ...value.content.result },
+  };
+  const action: Action = { id: value.actionId, productionId: LIBRARY, kind: STUDIO_MEDIA_ACTION_KIND, paid: false, payload: payload as unknown as Json, fingerprint: "fixture", status: "running", epoch: 1, owner: "worker", claimId: "claim", expiresAtMs: FEE_NOW + 100_000, createdAtMs: FEE_NOW, updatedAtMs: FEE_NOW, result: null };
+  prepared.commit();
+  tx.create(hostedActionPath(ACCOUNT, value.actionId), action);
+  tx.create(hostedActionOperationIndexPath(ACCOUNT, value.actionId), emptyActionOperationIndex(LIBRARY, value.actionId));
+  return value;
+ });
+ const transport = { endpointId: "fal.queue", url: "https://queue.fal.run/fal-ai/flux-pro/kontext", method: "POST", bodyDigest: "a".repeat(64) };
+ const quote: StudioAssetFeeQuote = { operationClass: "still-edit", provider: "fal", model: "fal-ai/flux-pro/kontext", endpointId: transport.endpointId, requestDigest: operationInputDigest({ requestId: request.requestId, operation: "fixture" }), transportDigest: operationTransportDigest(transport), maximumMicros: 60, capMicros: 100, quoteSource: "provider_facts", catalogRevision: "catalog", quotedAtMs: FEE_NOW };
+ let nextQuote = quote, dispatchChecks = 0;
+ let nextScope: OperationLedgerLayer = { kind: "project", id: request.assetRef.projectId };
+ let costBasis: "provider_billed" | "metered_list_price" = "provider_billed";
+ const authority: OperationAuthority = {
+  quote: async () => ({ ...nextQuote, credentialRevision: 1, quoteDigest: "trusted-quote", quoteKind: "bounded", scope: nextScope }),
+  dispatch: async () => { dispatchChecks++; },
+  cost: async (_tx, _operation, evidenceDigest) => ({ basis: costBasis, micros: 40, evidenceDigest }),
+ };
+ const operations = new OperationRepository(withoutBudgetAccess(db), ACCOUNT, { maxClockSkewMs: 0, clock: () => FEE_NOW, authority });
+ const lease: Lease = { actionId: request.actionId, productionId: LIBRARY, owner: "worker", claimId: "claim", epoch: 1, expiresAtMs: FEE_NOW + 100_000 };
+ const operationId = hostedOperationId(LIBRARY, request.logicalStepId, 0);
+ return { db, request, quote, transport, operations, lease, operationId, setQuote(value: StudioAssetFeeQuote) { nextQuote = value; }, setScope(value: OperationLedgerLayer) { nextScope = value; }, setCostBasis(value: "provider_billed" | "metered_list_price") { costBasis = value; }, dispatchChecks: () => dispatchChecks };
+}
+
+async function saveQuote(h: FeeHarness, quote = h.quote, expectedRevision: number | null = null): Promise<StudioAssetFee> {
+ const previous = await readStudioAssetFee(h.db, ACCOUNT, h.request.actionId);
+ const membership = previous && previous.historyOperationIds.length > 0 ? await prepareActionOperationMembership(h.db, ACCOUNT, LIBRARY, h.request.actionId) : undefined;
+ return h.db.transaction(async (tx) => {
+  const prepared = await prepareStudioAssetFeeQuoteInTransaction(tx, ACCOUNT, { requestId: h.request.requestId, quote, expectedRevision, ...(membership === undefined ? {} : { membership }) });
+  prepared.commit();
+  return prepared.fee;
+ });
+}
+
+/** Writes only test fixtures for the passkey record; S6 exercises the real owner-act writer. */
+async function decideFee(h: FeeHarness, fee: StudioAssetFee, kind: "approve_asset_fee" | "decline_asset_fee", receipt = true): Promise<StudioAssetFee> {
+ const challengeId = `${kind}-${fee.revision}`, actId = ownerActId(challengeId);
+ const membership = fee.historyOperationIds.length > 0 ? await prepareActionOperationMembership(h.db, ACCOUNT, LIBRARY, h.request.actionId) : undefined;
+ const input = { actionId: h.request.actionId, revision: fee.revision, maximumMicros: fee.quote.maximumMicros, actId, atMs: FEE_NOW, ...(membership === undefined ? {} : { membership }) };
+ return h.db.transaction(async (tx) => {
+  const prepared = kind === "approve_asset_fee"
+   ? await prepareStudioAssetFeeApprovalInTransaction(tx, ACCOUNT, input)
+   : await prepareStudioAssetFeeDeclineInTransaction(tx, ACCOUNT, input);
+  if (receipt) {
+   const subject = { actionId: input.actionId, revision: input.revision, maximumMicros: input.maximumMicros };
+   const act = { kind, ...subject };
+   const boundState = { kind: "asset_fee", identity: fee.identity, revision: fee.revision, quote: fee.quote, approval: fee.approval, declined: fee.declined };
+   tx.create(ownerActChallengePath(ACCOUNT, challengeId), { format: "owner-act-challenge-v1", actor: FEE_OWNER, act, boundState, createdAt: FEE_NOW - 1, expiresAt: FEE_NOW + 100_000 });
+   tx.create(ownerActPath(ACCOUNT, actId), { format: "owner-act-v1", kind, actor: FEE_OWNER, credentialId: "test-passkey", challengeId, at: FEE_NOW, subject, before: boundState, after: { approval: prepared.fee.approval, declined: prepared.fee.declined }, evidence: null });
+   tx.create(ownerActConsumedPath(ACCOUNT, challengeId), { consumedAt: FEE_NOW, credentialId: "test-passkey", actId });
+  }
+  prepared.commit();
+  return prepared.fee;
+ });
+}
+
+function beginFee(h: FeeHarness) {
+ return h.operations.beginOperation({ productionId: LIBRARY, expectedRevision: 0, lease: h.lease, logicalStepId: h.request.logicalStepId, inputBindingDigest: h.quote.requestDigest });
+}
+
+describe("fee authorization against real request and owner records", () => {
+ test("an approval-shaped fee without the consumed owner act cannot reserve", async () => {
+  const h = await feeWorld(), fee = await saveQuote(h);
+  await decideFee(h, fee, "approve_asset_fee", false);
+  await expect(beginFee(h)).rejects.toThrow("asset fee owner decision unavailable");
+  expect(await h.operations.getOperation(h.operationId)).toBeNull();
+  expect(await h.db.get(reservationPath(ACCOUNT, h.operationId))).toBeNull();
+  expect((await readStudioLedger(withoutBudgetAccess(h.db), { accountId: ACCOUNT, productionId: LIBRARY })).rows).toEqual([]);
+ });
+
+ test("forged owner acts, challenges or consumptions cannot authorize a fee", async () => {
+  for (const change of ["actor", "subject", "consumed", "challenge-actor", "challenge-bound", "act-before", "act-after"] as const) {
+   const h = await feeWorld(), fee = await saveQuote(h);
+   await decideFee(h, fee, "approve_asset_fee");
+   const challengeId = `approve_asset_fee-${fee.revision}`, actId = ownerActId(challengeId);
+   await h.db.transaction(async (tx) => {
+    const actPath = ownerActPath(ACCOUNT, actId), consumedPath = ownerActConsumedPath(ACCOUNT, challengeId), challengePath = ownerActChallengePath(ACCOUNT, challengeId);
+    const act = await tx.get<Record<string, unknown>>(actPath);
+    const consumed = await tx.get<Record<string, unknown>>(consumedPath);
+    const challenge = await tx.get<Record<string, unknown>>(challengePath);
+    if (!act || !consumed || !challenge) throw new Error("owner receipt missing");
+    if (change === "actor") tx.set(actPath, { ...act, actor: { kind: "person", accountId: "other" } });
+    if (change === "subject") tx.set(actPath, { ...act, subject: { actionId: h.request.actionId, revision: fee.revision, maximumMicros: 1 } });
+    if (change === "act-before") tx.set(actPath, { ...act, before: { kind: "asset_fee", revision: fee.revision } });
+    if (change === "act-after") tx.set(actPath, { ...act, after: { approval: null, declined: null } });
+    if (change === "consumed") tx.set(consumedPath, { ...consumed, credentialId: "different" });
+    if (change === "challenge-actor") tx.set(challengePath, { ...challenge, actor: { kind: "person", accountId: "other" } });
+    if (change === "challenge-bound") tx.set(challengePath, { ...challenge, boundState: { kind: "asset_fee", identity: fee.identity, revision: fee.revision, quote: { ...fee.quote, model: "other" } } });
+   });
+   await expect(beginFee(h)).rejects.toThrow("asset fee owner decision unavailable");
+   expect(await h.db.get(reservationPath(ACCOUNT, h.operationId))).toBeNull();
+  }
+ });
+
+ test("a genuine request and consumed owner decision reserve and consume exactly once without budgets", async () => {
+  const h = await feeWorld(), fee = await saveQuote(h);
+  await decideFee(h, fee, "approve_asset_fee");
+  const first = await beginFee(h), replay = await beginFee(h);
+  expect(replay.operation.id).toBe(first.operation.id);
+  expect(first.disposition).toBe("send");
+  expect(await h.db.get(reservationPath(ACCOUNT, first.operation.id))).toMatchObject({ productionId: LIBRARY, maximumMicros: 60, feeApproval: { actionId: h.request.actionId, revision: 1 } });
+  expect(await readStudioAssetFee(h.db, ACCOUNT, h.request.actionId)).toMatchObject({ historyOperationIds: [first.operation.id], approval: { operationIds: [first.operation.id] } });
+  const permit = await h.operations.authorizeDispatch({ operationId: first.operation.id, productionId: LIBRARY, expectedRevision: 0, lease: h.lease });
+  await h.operations.consumeDispatch({ permit, productionId: LIBRARY, expectedRevision: 0, lease: h.lease, transport: h.transport });
+  await expect(h.operations.consumeDispatch({ permit, productionId: LIBRARY, expectedRevision: 0, lease: h.lease, transport: h.transport })).rejects.toThrow("dispatch permit unavailable");
+  expect((await h.operations.getOperation(first.operation.id))?.dispatchConsumed).toBe(true);
+  expect(h.dispatchChecks()).toBe(2);
+  expect(await h.db.get(legacyAccountBudgetPath(ACCOUNT))).toBeNull();
+  expect(await h.db.get(productionBudgetPath(ACCOUNT, LIBRARY))).toBeNull();
+ });
+
+ test("concurrent admissions for the same approved action cannot reserve twice", async () => {
+  const h = await feeWorld(), quoted = await saveQuote(h);
+  await decideFee(h, quoted, "approve_asset_fee");
+  const results = await Promise.allSettled([beginFee(h), beginFee(h)]);
+  expect(results.some((result) => result.status === "fulfilled")).toBe(true);
+  const successes = results.filter((result) => result.status === "fulfilled");
+  expect(successes.every((result) => result.value.operation.id === h.operationId)).toBe(true);
+  expect(await h.db.get(reservationPath(ACCOUNT, h.operationId))).toMatchObject({ status: "reserved", maximumMicros: 60 });
+  expect(await readStudioAssetFee(h.db, ACCOUNT, h.request.actionId)).toMatchObject({ historyOperationIds: [h.operationId], approval: { operationIds: [h.operationId] } });
+  expect((await readStudioLedger(withoutBudgetAccess(h.db), { accountId: ACCOUNT, productionId: LIBRARY })).rows).toHaveLength(1);
+ });
+
+ test("an indexed operation missing from its approval cannot be dispatched", async () => {
+  const h = await feeWorld(), quoted = await saveQuote(h);
+  await decideFee(h, quoted, "approve_asset_fee");
+  const admitted = await beginFee(h);
+  const valid = await readStudioAssetFee(h.db, ACCOUNT, h.request.actionId);
+  expect(valid).toMatchObject({ historyOperationIds: [admitted.operation.id], approval: { operationIds: [admitted.operation.id] } });
+  await h.db.transaction(async (tx) => {
+   const path = studioAssetFeePath(ACCOUNT, h.request.actionId), fee = await tx.get<StudioAssetFee>(path);
+   if (!fee?.approval) throw new Error("fee missing");
+   tx.set(path, { ...fee, approval: { ...fee.approval, operationIds: [] } });
+  });
+  const membership = await prepareActionOperationMembership(h.db, ACCOUNT, LIBRARY, h.request.actionId);
+  await expect(h.db.transaction((tx) => verifyStudioAssetFeeHistoryInTransaction(tx, ACCOUNT, { actionId: h.request.actionId, membership }))).rejects.toThrow("asset fee reservation mismatch");
+  await expect(h.operations.authorizeDispatch({ operationId: admitted.operation.id, productionId: LIBRARY, expectedRevision: 0, lease: h.lease })).rejects.toThrow("asset fee operation is not approved");
+  expect((await h.operations.getOperation(admitted.operation.id))?.state).toBe("reserved");
+  expect(await h.db.get(reservationPath(ACCOUNT, admitted.operation.id))).toMatchObject({ status: "reserved", maximumMicros: 60 });
+  expect(await h.operations.getOperation(hostedOperationId(LIBRARY, h.request.logicalStepId, 1))).toBeNull();
+  expect(await h.db.get(reservationPath(ACCOUNT, hostedOperationId(LIBRARY, h.request.logicalStepId, 1)))).toBeNull();
+  expect(h.dispatchChecks()).toBe(0);
+ });
+
+ test("omitted indexed history cannot hide an approved unknown liability or trigger a resend", async () => {
+  const h = await feeWorld(), quoted = await saveQuote(h);
+  await decideFee(h, quoted, "approve_asset_fee");
+  h.setQuote({ ...h.quote, maximumMicros: 40 });
+  const first = await beginFee(h);
+  await h.operations.cancelReservedOperation(first.operation.id, { reason: "catalog_changed" });
+  await h.db.transaction(async (tx) => {
+   const path = hostedActionPath(ACCOUNT, h.request.actionId), action = await tx.get<Action>(path);
+   const payload = action?.payload;
+   if (!action || !payload || typeof payload !== "object" || Array.isArray(payload)) throw new Error("media action missing");
+   tx.set(path, { ...action, payload: { ...payload, expectedOrdinal: 1 } });
+  });
+  h.setQuote(h.quote);
+  const admitted = await beginFee(h);
+  const permit = await h.operations.authorizeDispatch({ operationId: admitted.operation.id, productionId: LIBRARY, expectedRevision: 0, lease: h.lease });
+  await h.operations.consumeDispatch({ permit, productionId: LIBRARY, expectedRevision: 0, lease: h.lease, transport: h.transport });
+  await h.operations.markUnknown(permit);
+  const valid = await readStudioAssetFee(h.db, ACCOUNT, h.request.actionId);
+  expect(valid).toMatchObject({ historyOperationIds: [first.operation.id, admitted.operation.id], approval: { operationIds: [first.operation.id, admitted.operation.id] } });
+  const membership = await prepareActionOperationMembership(h.db, ACCOUNT, LIBRARY, h.request.actionId);
+  await expect(h.db.transaction((tx) => verifyStudioAssetFeeHistoryInTransaction(tx, ACCOUNT, { actionId: h.request.actionId }))).rejects.toThrow("asset fee operation history unavailable");
+  await expect(h.db.transaction((tx) => verifyStudioAssetFeeHistoryInTransaction(tx, ACCOUNT, { actionId: h.request.actionId, membership }))).rejects.toThrow("an earlier request may have been submitted");
+  await h.db.transaction(async (tx) => {
+   const path = studioAssetFeePath(ACCOUNT, h.request.actionId), fee = await tx.get<StudioAssetFee>(path);
+   if (!fee?.approval) throw new Error("fee missing");
+   tx.set(path, { ...fee, historyOperationIds: [admitted.operation.id], approval: { ...fee.approval, operationIds: [admitted.operation.id] } });
+  });
+  expect(await readStudioAssetFee(h.db, ACCOUNT, h.request.actionId)).toMatchObject({ approval: { operationIds: [admitted.operation.id] } });
+  await expect(h.db.transaction((tx) => verifyStudioAssetFeeHistoryInTransaction(tx, ACCOUNT, { actionId: h.request.actionId, membership }))).rejects.toThrow("asset fee operation history moved");
+  expect((await beginFee(h)).disposition).toBe("held");
+  expect(await h.operations.getOperation(admitted.operation.id)).toMatchObject({ state: "unknown", dispatchConsumed: true });
+  expect(await h.db.get(reservationPath(ACCOUNT, admitted.operation.id))).toMatchObject({ status: "reserved", maximumMicros: 60 });
+  const nextId = hostedOperationId(LIBRARY, h.request.logicalStepId, 2);
+  expect(await h.operations.getOperation(nextId)).toBeNull();
+  expect(await h.db.get(reservationPath(ACCOUNT, nextId))).toBeNull();
+  expect((await readStudioLedger(withoutBudgetAccess(h.db), { accountId: ACCOUNT, productionId: LIBRARY })).rows).toHaveLength(2);
+  expect(h.dispatchChecks()).toBe(2);
+ });
+
+ test("changed priced identity or a higher maximum is refused before reservation", async () => {
+  for (const changed of [
+   { provider: "other" }, { model: "other" }, { endpointId: "other.endpoint" },
+   { requestDigest: "b".repeat(64) }, { transportDigest: "c".repeat(64) },
+   { quoteSource: "provider_quote" as const }, { catalogRevision: "other" }, { maximumMicros: 61 },
+  ]) {
+   const h = await feeWorld(), fee = await saveQuote(h);
+   await decideFee(h, fee, "approve_asset_fee");
+   h.setQuote({ ...h.quote, ...changed });
+   await expect(beginFee(h)).rejects.toThrow("asset fee priced request changed");
+   expect(await h.operations.getOperation(h.operationId)).toBeNull();
+   expect(await h.db.get(reservationPath(ACCOUNT, h.operationId))).toBeNull();
+   expect(h.dispatchChecks()).toBe(0);
+  }
+ });
+
+ test("a quote cannot attribute an approved asset to another project", async () => {
+  const h = await feeWorld(), fee = await saveQuote(h);
+  await decideFee(h, fee, "approve_asset_fee");
+  h.setScope({ kind: "project", id: "other" });
+  await expect(beginFee(h)).rejects.toThrow("asset fee priced request changed");
+  expect(await h.db.get(reservationPath(ACCOUNT, h.operationId))).toBeNull();
+  expect((await readStudioLedger(withoutBudgetAccess(h.db), { accountId: ACCOUNT, productionId: LIBRARY })).rows).toEqual([]);
+ });
+
+ test("a lower quote under the same approved identity is admitted under the existing ceiling", async () => {
+  const h = await feeWorld(), fee = await saveQuote(h);
+  await decideFee(h, fee, "approve_asset_fee");
+  h.setQuote({ ...h.quote, maximumMicros: 40 });
+  const admitted = await beginFee(h);
+  expect(admitted.operation.maximumMicros).toBe(40);
+  expect(await readStudioAssetFee(h.db, ACCOUNT, h.request.actionId)).toMatchObject({ revision: 1, approval: { maximumMicros: 60 } });
+ });
+
+ test("a proven non-submission can re-admit once under the same approval and preserves history", async () => {
+  const h = await feeWorld(), fee = await saveQuote(h);
+  await decideFee(h, fee, "approve_asset_fee");
+  h.setQuote({ ...h.quote, maximumMicros: 40 });
+  const first = await beginFee(h);
+  await h.operations.cancelReservedOperation(first.operation.id, { reason: "catalog_changed" });
+  await h.db.transaction(async (tx) => {
+   const path = hostedActionPath(ACCOUNT, h.request.actionId), action = await tx.get<Action>(path);
+   const payload = action?.payload;
+   if (!action || !payload || typeof payload !== "object" || Array.isArray(payload)) throw new Error("media action missing");
+   tx.set(path, { ...action, payload: { ...payload, expectedOrdinal: 1 } });
+  });
+  h.setQuote(h.quote);
+  const second = await beginFee(h);
+  expect(second.operation.id).toBe(hostedOperationId(LIBRARY, h.request.logicalStepId, 1));
+  expect(second.operation.maximumMicros).toBe(60);
+  expect(await readStudioAssetFee(h.db, ACCOUNT, h.request.actionId)).toMatchObject({ revision: 1, historyOperationIds: [first.operation.id, second.operation.id], approval: { maximumMicros: 60, operationIds: [first.operation.id, second.operation.id] } });
+  expect(await h.db.get(reservationPath(ACCOUNT, first.operation.id))).toMatchObject({ status: "settled", actualMicros: 0 });
+  expect(await h.db.get(reservationPath(ACCOUNT, second.operation.id))).toMatchObject({ status: "reserved", maximumMicros: 60 });
+ });
+
+ test("a finalized earlier charge reduces the same approval's remaining ceiling", async () => {
+  const h = await feeWorld(), fee = await saveQuote(h);
+  await decideFee(h, fee, "approve_asset_fee");
+  const first = await beginFee(h);
+  const permit = await h.operations.authorizeDispatch({ operationId: first.operation.id, productionId: LIBRARY, expectedRevision: 0, lease: h.lease });
+  await h.operations.consumeDispatch({ permit, productionId: LIBRARY, expectedRevision: 0, lease: h.lease, transport: h.transport });
+  await h.operations.recordResultAndAccount(permit, "result", "verified-bill");
+  await h.db.transaction(async (tx) => {
+   const path = hostedActionPath(ACCOUNT, h.request.actionId), action = await tx.get<Action>(path);
+   const payload = action?.payload;
+   if (!action || !payload || typeof payload !== "object" || Array.isArray(payload)) throw new Error("media action missing");
+   tx.set(path, { ...action, payload: { ...payload, expectedOrdinal: 1 } });
+  });
+  const membership = await prepareActionOperationMembership(h.db, ACCOUNT, LIBRARY, h.request.actionId);
+  const next = { ...first.operation, id: hostedOperationId(LIBRARY, h.request.logicalStepId, 1), indexOrdinal: 1, admissionOrdinal: 1, maximumMicros: 21 };
+  await expect(withoutBudgetAccess(h.db).transaction((tx) => prepareStudioFeeReservationInTransaction(tx, ACCOUNT, { requestId: h.request.requestId, operation: next, membership }))).rejects.toThrow("asset fee ceiling exceeded");
+  const reservation = await withoutBudgetAccess(h.db).transaction(async (tx) => (await prepareStudioFeeReservationInTransaction(tx, ACCOUNT, { requestId: h.request.requestId, operation: { ...next, maximumMicros: 20 }, membership })).reservation);
+  expect(reservation).toMatchObject({ maximumMicros: 20, feeApproval: { actionId: h.request.actionId, revision: 1 } });
+  expect(await h.db.get(reservationPath(ACCOUNT, next.id))).toBeNull();
+ });
+
+ test("changing the approved quote in storage cannot reuse its signed challenge", async () => {
+  const h = await feeWorld(), fee = await saveQuote(h);
+  await decideFee(h, fee, "approve_asset_fee");
+  await h.db.transaction(async (tx) => {
+   const path = studioAssetFeePath(ACCOUNT, h.request.actionId), stored = await tx.get<StudioAssetFee>(path);
+   if (!stored) throw new Error("fee missing");
+   tx.set(path, { ...stored, quote: { ...stored.quote, model: "other" } });
+  });
+  await expect(beginFee(h)).rejects.toThrow("asset fee owner decision unavailable");
+  expect(await h.db.get(reservationPath(ACCOUNT, h.operationId))).toBeNull();
+ });
+
+ test("an asset request, version or project changed after approval cannot reuse the fee", async () => {
+  for (const change of ["request", "version", "project"] as const) {
+   const h = await feeWorld(), fee = await saveQuote(h);
+   await decideFee(h, fee, "approve_asset_fee");
+   await h.db.transaction(async (tx) => {
+    const path = studioAssetFeePath(ACCOUNT, h.request.actionId), stored = await tx.get<StudioAssetFee>(path);
+    if (!stored) throw new Error("fee missing");
+    const identity = change === "request"
+     ? { ...stored.identity, requestId: `asset-request-${"f".repeat(64)}` }
+     : change === "version"
+      ? { ...stored.identity, assetRef: { ...stored.identity.assetRef, version: stored.identity.assetRef.version + 1 } }
+      : { ...stored.identity, scope: { kind: "project" as const, id: "other" }, assetRef: { ...stored.identity.assetRef, projectId: "other" } };
+    tx.set(path, { ...stored, identity });
+   });
+   await expect(beginFee(h)).rejects.toThrow("asset fee is not approved");
+   expect(await h.db.get(reservationPath(ACCOUNT, h.operationId))).toBeNull();
+  }
+ });
+
+ test("a reduced per-request cap refuses an otherwise approved quote", async () => {
+  const h = await feeWorld(), fee = await saveQuote(h);
+  await decideFee(h, fee, "approve_asset_fee");
+  await h.db.transaction(async (tx) => { tx.set(operationClassSettingsPath(ACCOUNT), { schemaVersion: 1, revision: 2, classes: { "still-edit": { maxOperationMicroUsd: 50 } } }); });
+  await expect(beginFee(h)).rejects.toThrow("operation cap unavailable or changed");
+  expect(await h.db.get(reservationPath(ACCOUNT, h.operationId))).toBeNull();
+ });
+
+ test("a moved project slot blocks admission even with an approved fee", async () => {
+  const h = await feeWorld(), fee = await saveQuote(h);
+  await decideFee(h, fee, "approve_asset_fee");
+  await h.db.transaction(async (tx) => { tx.delete(studioAssetGenerationSlotPath(ACCOUNT, { kind: "project", projectId: "own" }, "cast")); });
+  await expect(beginFee(h)).rejects.toThrow("asset generation slot is unavailable");
+  expect(await h.db.get(reservationPath(ACCOUNT, h.operationId))).toBeNull();
+ });
+
+ test("a changed action admission ordinal cannot reserve against the old request", async () => {
+  const h = await feeWorld(), fee = await saveQuote(h);
+  await decideFee(h, fee, "approve_asset_fee");
+  await h.db.transaction(async (tx) => {
+   const path = hostedActionPath(ACCOUNT, h.request.actionId), action = await tx.get<Action>(path);
+   const payload = action?.payload;
+   if (!action || !payload || typeof payload !== "object" || Array.isArray(payload)) throw new Error("media action missing");
+   tx.set(path, { ...action, payload: { ...payload, expectedOrdinal: 1 } });
+  });
+  await expect(beginFee(h)).rejects.toThrow("asset fee admission ordinal moved");
+  expect(await h.operations.getOperation(h.operationId)).toBeNull();
+  expect(await h.db.get(reservationPath(ACCOUNT, h.operationId))).toBeNull();
+ });
+
+ test("declining a quote permanently blocks reapproval and requoting for that request", async () => {
+  const h = await feeWorld(), quote = await saveQuote(h);
+  await decideFee(h, quote, "decline_asset_fee");
+  await expect(saveQuote(h, { ...h.quote, quotedAtMs: FEE_NOW + 1 }, quote.revision)).rejects.toThrow("asset fee request moved or declined");
+  await expect(beginFee(h)).rejects.toThrow("asset fee is not approved");
+  const fee = await readStudioAssetFee(h.db, ACCOUNT, h.request.actionId);
+  if (!fee) throw new Error("fee missing");
+  await expect(decideFee(h, fee, "approve_asset_fee")).rejects.toThrow("asset fee approval moved");
+  expect(await h.operations.getOperation(h.operationId)).toBeNull();
+  expect(await h.db.get(reservationPath(ACCOUNT, h.operationId))).toBeNull();
+ });
+
+ test("declining a reserved fee blocks replay and authorization without releasing it", async () => {
+  const h = await feeWorld(), quoted = await saveQuote(h);
+  await decideFee(h, quoted, "approve_asset_fee");
+  const admitted = await beginFee(h);
+  const before = await readStudioAssetFee(h.db, ACCOUNT, h.request.actionId);
+  if (!before) throw new Error("fee missing");
+  await decideFee(h, before, "decline_asset_fee");
+  await expect(beginFee(h)).rejects.toThrow("asset fee is not approved");
+  await expect(h.operations.authorizeDispatch({ operationId: admitted.operation.id, productionId: LIBRARY, expectedRevision: 0, lease: h.lease })).rejects.toThrow("asset fee is not approved");
+  expect(await h.db.get(reservationPath(ACCOUNT, admitted.operation.id))).toMatchObject({ status: "reserved", maximumMicros: 60 });
+  await h.operations.cancelReservedOperation(admitted.operation.id);
+  expect(await h.db.get(reservationPath(ACCOUNT, admitted.operation.id))).toMatchObject({ status: "settled", actualMicros: 0 });
+ });
+
+ test("a signed decline before permit consumption blocks the send and retains the hold", async () => {
+  const h = await feeWorld(), quoted = await saveQuote(h);
+  await decideFee(h, quoted, "approve_asset_fee");
+  const admitted = await beginFee(h);
+  const permit = await h.operations.authorizeDispatch({ operationId: admitted.operation.id, productionId: LIBRARY, expectedRevision: 0, lease: h.lease });
+  const before = await readStudioAssetFee(h.db, ACCOUNT, h.request.actionId);
+  if (!before) throw new Error("fee missing");
+  await decideFee(h, before, "decline_asset_fee");
+  await h.db.transaction((tx) => verifyStudioAssetFeeDeclineInTransaction(tx, ACCOUNT, { actionId: h.request.actionId, requestId: h.request.requestId }));
+  await expect(h.operations.consumeDispatch({ permit, productionId: LIBRARY, expectedRevision: 0, lease: h.lease, transport: h.transport })).rejects.toThrow("asset fee is not approved");
+  expect((await h.operations.getOperation(admitted.operation.id))?.dispatchConsumed).toBe(false);
+  expect(await h.db.get(reservationPath(ACCOUNT, admitted.operation.id))).toMatchObject({ status: "reserved", maximumMicros: 60 });
+  expect(h.dispatchChecks()).toBe(1);
+  await h.operations.cancelReservedOperation(admitted.operation.id, { unconsumedDispatch: true });
+  expect(await h.db.get(reservationPath(ACCOUNT, admitted.operation.id))).toMatchObject({ status: "settled", actualMicros: 0 });
+ });
+
+ test("decline and permit consumption serialize so only one can succeed", async () => {
+  const h = await feeWorld(), quoted = await saveQuote(h);
+  await decideFee(h, quoted, "approve_asset_fee");
+  const admitted = await beginFee(h);
+  const permit = await h.operations.authorizeDispatch({ operationId: admitted.operation.id, productionId: LIBRARY, expectedRevision: 0, lease: h.lease });
+  const before = await readStudioAssetFee(h.db, ACCOUNT, h.request.actionId);
+  if (!before) throw new Error("fee missing");
+  const results = await Promise.allSettled([
+   decideFee(h, before, "decline_asset_fee"),
+   h.operations.consumeDispatch({ permit, productionId: LIBRARY, expectedRevision: 0, lease: h.lease, transport: h.transport }),
+  ]);
+  expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+  const operation = await h.operations.getOperation(admitted.operation.id);
+  const fee = await readStudioAssetFee(h.db, ACCOUNT, h.request.actionId);
+  expect(operation?.dispatchConsumed === true).toBe(fee?.declined === null);
+  expect(await h.db.get(reservationPath(ACCOUNT, admitted.operation.id))).toMatchObject({ status: "reserved", maximumMicros: 60 });
+ });
+
+ test("a consumed operation cannot be declined or requoted as if it never sent", async () => {
+  const h = await feeWorld(), quoted = await saveQuote(h);
+  await decideFee(h, quoted, "approve_asset_fee");
+  const admitted = await beginFee(h);
+  const permit = await h.operations.authorizeDispatch({ operationId: admitted.operation.id, productionId: LIBRARY, expectedRevision: 0, lease: h.lease });
+  await h.operations.consumeDispatch({ permit, productionId: LIBRARY, expectedRevision: 0, lease: h.lease, transport: h.transport });
+  const before = await readStudioAssetFee(h.db, ACCOUNT, h.request.actionId);
+  if (!before) throw new Error("fee missing");
+  await expect(decideFee(h, before, "decline_asset_fee")).rejects.toThrow("an earlier request may have been submitted");
+  await expect(saveQuote(h, { ...h.quote, maximumMicros: 70 }, before.revision)).rejects.toThrow("an earlier request may have been submitted");
+  expect(await readStudioAssetFee(h.db, ACCOUNT, h.request.actionId)).toEqual(before);
+  expect(await h.db.get(reservationPath(ACCOUNT, admitted.operation.id))).toMatchObject({ status: "reserved", maximumMicros: 60 });
+ });
+
+ test("a provisional fee debit blocks requoting until the final provider charge is known", async () => {
+  const h = await feeWorld(), quoted = await saveQuote(h);
+  await decideFee(h, quoted, "approve_asset_fee");
+  const admitted = await beginFee(h);
+  const permit = await h.operations.authorizeDispatch({ operationId: admitted.operation.id, productionId: LIBRARY, expectedRevision: 0, lease: h.lease });
+  await h.operations.consumeDispatch({ permit, productionId: LIBRARY, expectedRevision: 0, lease: h.lease, transport: h.transport });
+  h.setCostBasis("metered_list_price");
+  await h.operations.recordResultAndAccount(permit, "result", "usage");
+  expect(await h.db.get(reservationPath(ACCOUNT, admitted.operation.id))).toMatchObject({ status: "settled", actualMicros: null, accounting: { basis: "metered_list_price", provisionalMicros: 40 } });
+  const membership = await prepareActionOperationMembership(h.db, ACCOUNT, LIBRARY, h.request.actionId);
+  await expect(h.db.transaction((tx) => verifyStudioAssetFeeHistoryInTransaction(tx, ACCOUNT, { actionId: h.request.actionId, membership }))).rejects.toThrow("an earlier request may have been submitted");
+  await expect(saveQuote(h, { ...h.quote, maximumMicros: 70 }, 1)).rejects.toThrow("an earlier request may have been submitted");
+ });
+
+ test("fee write-off verification requires the original approval and the complete action membership", async () => {
+  const h = await feeWorld(), quoted = await saveQuote(h);
+  await decideFee(h, quoted, "approve_asset_fee");
+  const admitted = await beginFee(h);
+  const permit = await h.operations.authorizeDispatch({ operationId: admitted.operation.id, productionId: LIBRARY, expectedRevision: 0, lease: h.lease });
+  await h.operations.consumeDispatch({ permit, productionId: LIBRARY, expectedRevision: 0, lease: h.lease, transport: h.transport });
+  await h.operations.markUnknown(permit);
+  const operation = await h.operations.getOperation(admitted.operation.id);
+  if (!operation) throw new Error("operation missing");
+  const membership = await prepareActionOperationMembership(h.db, ACCOUNT, LIBRARY, h.request.actionId);
+  await withoutBudgetAccess(h.db).transaction((tx) => verifyStudioFeeWriteOffInTransaction(tx, ACCOUNT, { operation, membership }));
+  await expect(withoutBudgetAccess(h.db).transaction((tx) => verifyStudioFeeWriteOffInTransaction(tx, ACCOUNT, { operation: { ...operation, parentActionId: "other" }, membership }))).rejects.toThrow();
+  await h.db.transaction(async (tx) => { tx.delete(ownerActConsumedPath(ACCOUNT, "approve_asset_fee-1")); });
+  await expect(withoutBudgetAccess(h.db).transaction((tx) => verifyStudioFeeWriteOffInTransaction(tx, ACCOUNT, { operation, membership }))).rejects.toThrow("asset fee owner decision unavailable");
+  expect(await h.db.get(reservationPath(ACCOUNT, admitted.operation.id))).toMatchObject({ status: "reserved", maximumMicros: 60 });
  });
 });

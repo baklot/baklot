@@ -37,6 +37,16 @@ export function moneyWriteReasons(relativePath: string, source: string): string[
   return reasons;
 }
 
+/** Fence access to the fee decision preparers and the canonical fee-record path. */
+function feeDecisionReasons(relativePath: string, source: string): string[] {
+  const reasons: string[] = [];
+  const feeModule = relativePath === "pipeline/src/hosted/studio/asset-fees.ts";
+  const feePathModule = relativePath === "pipeline/src/hosted/studio/asset-fee-record.ts";
+  if (!feeModule && relativePath !== "pipeline/src/hosted/studio/owner-acts.ts" && /\bprepareStudioAssetFee(?:Approval|Decline)InTransaction\b/.test(source)) reasons.push("accesses a fee decision preparer");
+  if (!feeModule && !feePathModule && /\bstudioAssetFeePath\b/.test(source)) reasons.push("accesses the fee record path");
+  return reasons;
+}
+
 function sourceFiles(directory: string): string[] {
   return readdirSync(directory).flatMap((entry) => {
     const path = join(directory, entry);
@@ -75,5 +85,14 @@ describe("money writers: source guard", () => {
   test("the commission creates its budget but may not set one", () => {
     expect(moneyWriteReasons("pipeline/src/hosted/studio/production.ts", "const budget: Budget = { limitMicros: budgetLimitMicros };\ntx.create(budgetPath, budget);")).toEqual([]);
     expect(moneyWriteReasons("pipeline/src/hosted/studio/production.ts", "tx.set(budgetPath, { limitMicros: 1 });")).toEqual(["writes limitMicros"]);
+  });
+
+  test("only owner acts invoke the fee decision preparers and only fee modules address fee records", () => {
+    const files = packageSources();
+    const flagged = files.flatMap((file) => feeDecisionReasons(file, readFileSync(join(PACKAGES, file), "utf8")).map((reason) => `${file}: ${reason}`));
+    expect(flagged).toEqual([]);
+    expect(feeDecisionReasons("pipeline/src/hosted/rogue.ts", 'import { prepareStudioAssetFeeApprovalInTransaction as approve } from "./studio/asset-fees.ts";')).toEqual(["accesses a fee decision preparer"]);
+    expect(feeDecisionReasons("pipeline/src/hosted/rogue.ts", "tx.set(studioAssetFeePath(accountId, actionId), forged);")).toEqual(["accesses the fee record path"]);
+    expect(feeDecisionReasons("pipeline/src/hosted/studio/owner-acts.ts", "prepareStudioAssetFeeDeclineInTransaction(tx, accountId, decision);")).toEqual([]);
   });
 });

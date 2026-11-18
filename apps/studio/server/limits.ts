@@ -5,7 +5,8 @@ import type { Json } from "../../../packages/pipeline/src/hosted/production-stat
 import type { StudioPerson } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { studioWebAuthnChallenge } from "../../../packages/pipeline/src/hosted/studio/greenlight.ts";
 import type { LimitsForm } from "../../../packages/pipeline/src/hosted/studio/limits-view.ts";
-import { ownerActChallengePath, personAccountAuthority, prepareOwnerAct, recordOwnerAct, StudioOwnerActRefused, type OwnerAct, type OwnerActChallengeRecord, type OwnerActOptions, type OwnerActRecord, type OwnerLimitEntry, type PreparedOwnerAct } from "../../../packages/pipeline/src/hosted/studio/owner-acts.ts";
+import { ownerActChallengePath } from "../../../packages/pipeline/src/hosted/studio/owner-act-paths.ts";
+import { personAccountAuthority, prepareOwnerAct, recordOwnerAct, StudioOwnerActRefused, type OwnerAct, type OwnerActChallengeRecord, type OwnerActOptions, type OwnerActRecord, type OwnerLimitEntry, type PreparedOwnerAct } from "../../../packages/pipeline/src/hosted/studio/owner-acts.ts";
 import { studioProductionOf } from "../../../packages/pipeline/src/hosted/studio/views.ts";
 import type { StudioServerDeps } from "./deps.ts";
 import { accountPath, type StudioAccountRecord } from "./identity.ts";

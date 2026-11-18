@@ -17,11 +17,8 @@ import { studioQuoteDigest } from "../../src/hosted/studio/quotes.ts";
 import type { StudioMediaStore } from "../../src/hosted/studio/media-store.ts";
 import { studioSpendPage } from "../../src/hosted/studio/spend.ts";
 import { STUDIO_ADMISSION, STUDIO_STATE_FORMAT } from "../../src/hosted/studio/kind.ts";
+import { ownerActConsumedPath, ownerActChallengePath, ownerActId, ownerActPath } from "../../src/hosted/studio/owner-act-paths.ts";
 import {
-  ownerActConsumedPath,
-  ownerActChallengePath,
-  ownerActId,
-  ownerActPath,
   personAccountAuthority,
   prepareOwnerAct,
   recordOwnerAct,

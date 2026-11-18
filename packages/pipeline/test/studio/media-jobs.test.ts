@@ -349,7 +349,7 @@ describe("studio media jobs", () => {
   expect((await w.budget.getProductionBudget(ADDRESS.productionId))?.reservedMicros).toBe(0);
  });
 
- test("staging accepts an owned library source, but a production source is not an editable shot still", async () => {
+ test("legacy library staging is refused, and a production source is not an editable shot still", async () => {
   for (const library of [false, true]) {
    const address = library ? LIBRARY : ADDRESS;
    const w = await world("still-edit", ["fal"], { library });
@@ -362,9 +362,7 @@ describe("studio media jobs", () => {
    const base: StudioInputRef = { artifactId, revision: 1, digest: stored.digest, mediaType: "image/png", durationSeconds: null };
    const job: StudioMediaJobInput = { ...input, draft: { ...input.draft, base }, technique: "stage-real-product" };
    if (library) {
-    const queued = await enqueueStudioMediaJob(w.db, address, job);
-    expect((await advanceStudioMediaJob(w.db, address, queued.actionId, w.runtime)).kind).toBe("held");
-    expect((await readStudioMediaJob(w.db, address, queued.actionId)).outcome).toMatchObject({ outcome: "held", reason: "spend_refused", detail: expect.stringContaining("budget_exceeded") });
+    await expect(enqueueStudioMediaJob(w.db, address, job)).rejects.toThrow("verified asset generation request");
     expect(w.sent).toEqual([]);
    } else {
     await expect(enqueueStudioMediaJob(w.db, address, job)).rejects.toMatchObject({ reason: "prohibition" });
@@ -375,7 +373,7 @@ describe("studio media jobs", () => {
   }
  });
 
- test("technique images run on a production and remain held at shared-library addresses", async () => {
+ test("technique images run on a production and unbound library jobs are refused", async () => {
   for (const technique of ["composite-real-product", "place-the-mark"] as const) {
    for (const scope of ["production", "client", "series"] as const) {
     const library = scope !== "production";
@@ -384,16 +382,15 @@ describe("studio media jobs", () => {
     const { runtime, fake } = falImageRuntime(w);
     const input = techniqueImage(technique, library);
     const request: StudioMediaJobInput = scope === "series" ? { ...input, scope: { kind: "series", id: "series-1" } } : input;
-    const expected = library ? `${scope}/${scope === "client" ? "client-1" : "series-1"}/${request.result.artifactId}` : request.result.artifactId;
-    const queued = await enqueueStudioMediaJob(w.db, address, request);
-    expect(queued.payload.result.artifactId).toBe(expected);
+    const expected = request.result.artifactId;
     if (library) {
-     expect((await advanceStudioMediaJob(w.db, address, queued.actionId, runtime)).kind).toBe("held");
-     expect((await readStudioMediaJob(w.db, address, queued.actionId)).outcome).toMatchObject({ outcome: "held", reason: "spend_refused", detail: expect.stringContaining("budget_exceeded") });
+     await expect(enqueueStudioMediaJob(w.db, address, request)).rejects.toThrow("verified asset generation request");
      expect(fake.requests.filter((item) => item.method === "POST")).toHaveLength(0);
      expect(await readOperationLedger(w.db, ACCOUNT, address.productionId)).toEqual([]);
      continue;
     }
+    const queued = await enqueueStudioMediaJob(w.db, address, request);
+    expect(queued.payload.result.artifactId).toBe(expected);
     expect((await advanceStudioMediaJob(w.db, address, queued.actionId, runtime)).kind).toBe("finished");
     expect((await readStudioMediaJob(w.db, address, queued.actionId)).outcome).toMatchObject({ outcome: "result", artifactId: expected });
     expect((await readStudioArtifact(w.db, { ...address, artifactId: expected }))?.pointer.type).toBe("source");
@@ -414,15 +411,14 @@ describe("studio media jobs", () => {
     const fetcher = mountStudioWireFakes({ atlasCloud: fake });
     const still = createStudioStillTransport({ atlas: { apiKey: key, fetch: fetcher } });
     const runtime: StudioMediaRuntime = { ...w.runtime, transport: createStudioTransport({ still, video: w.runtime.transport }), credentials: { forOperation: async () => key, forRead: async () => key } };
-    const queued = await enqueueStudioMediaJob(w.db, address, techniqueImage(technique, library));
     if (library) {
-     expect((await advanceStudioMediaJob(w.db, address, queued.actionId, runtime)).kind).toBe("held");
-     expect((await readStudioMediaJob(w.db, address, queued.actionId)).outcome).toMatchObject({ outcome: "held", reason: "spend_refused", detail: expect.stringContaining("budget_exceeded") });
+     await expect(enqueueStudioMediaJob(w.db, address, techniqueImage(technique, library))).rejects.toThrow("verified asset generation request");
      expect(fake.requests.filter((item) => item.method === "POST")).toHaveLength(0);
      expect(fake.jobs).toHaveLength(0);
      expect(await readOperationLedger(w.db, ACCOUNT, address.productionId)).toEqual([]);
      continue;
     }
+    const queued = await enqueueStudioMediaJob(w.db, address, techniqueImage(technique, library));
     expect((await advanceStudioMediaJob(w.db, address, queued.actionId, runtime)).kind).toBe("sent");
     expect(fake.requests.filter((item) => item.method === "POST")).toHaveLength(1);
     expect(fake.jobs).toHaveLength(1);
@@ -475,6 +471,10 @@ describe("studio media jobs", () => {
   for (const library of [false, true]) {
    const address = library ? LIBRARY : ADDRESS;
    const w = await world("shot-still", ["fal"], { library });
+   if (library) {
+    await expect(enqueueStudioMediaJob(w.db, address, techniqueImage("place-the-mark", library))).rejects.toThrow("verified asset generation request");
+    continue;
+   }
    const queued = await enqueueStudioMediaJob(w.db, address, techniqueImage("place-the-mark", library));
    const path = hostedActionPath(ACCOUNT, queued.actionId);
    await w.db.transaction(async (tx) => {
@@ -874,7 +874,7 @@ describe("studio media jobs", () => {
   expect((await w.budget.getProductionBudget(ADDRESS.productionId))?.reservedMicros).toBe(0);
  });
 
- test("library logical steps are scoped, idempotent within a layer, and reject missing or forged scopes", async () => {
+ test("unbound library logical steps and forged scopes refuse before reserving or sending", async () => {
   const w = await world("temp-score", ["kie"], { library: true });
   const input = await inputFor(w, "temp-score", LIBRARY);
   await expect(enqueueStudioMediaJob(w.db, LIBRARY, { ...input, scope: null })).rejects.toThrow(/not permitted/);
@@ -882,18 +882,8 @@ describe("studio media jobs", () => {
   await expect(enqueueStudioMediaJob(w.db, LIBRARY, { ...input, unit: { kind: "test", id: "one/other" } })).rejects.toThrow(/invalid media job/);
   expect(await w.db.listActions(hostedAccountKey(ACCOUNT), LIBRARY.productionId)).toEqual([]);
   expect(await readStudioOpenWork(w.db)).toEqual([]);
-  const first = await enqueueStudioMediaJob(w.db, LIBRARY, input);
-  expect(first.payload.logicalStepId).toBe("media/client/client-1/test/one/temp-score/1");
-  const replay = await enqueueStudioMediaJob(w.db, LIBRARY, input);
-  expect(replay.actionId).toBe(first.actionId);
-  await advanceStudioMediaJob(w.db, LIBRARY, first.actionId, w.runtime);
-  const second = await enqueueStudioMediaJob(w.db, LIBRARY, { ...input, scope: { kind: "client", id: "client-2" } });
-  expect(second.actionId).not.toBe(first.actionId);
-  expect(second.payload.logicalStepId).toBe("media/client/client-2/test/one/temp-score/1");
-  await advanceStudioMediaJob(w.db, LIBRARY, second.actionId, w.runtime);
+  await expect(enqueueStudioMediaJob(w.db, LIBRARY, input)).rejects.toThrow("verified asset generation request");
   expect(await readOperationLedger(w.db, ACCOUNT, LIBRARY.productionId)).toEqual([]);
-  expect((await readStudioMediaJob(w.db, LIBRARY, first.actionId)).outcome).toMatchObject({ outcome: "held", reason: "spend_refused", detail: expect.stringContaining("budget_exceeded") });
-  expect((await readStudioMediaJob(w.db, LIBRARY, second.actionId)).outcome).toMatchObject({ outcome: "held", reason: "spend_refused", detail: expect.stringContaining("budget_exceeded") });
   expect(await w.budget.getProductionBudget(LIBRARY.productionId)).toBeNull();
   expect(w.sent).toEqual([]);
  });

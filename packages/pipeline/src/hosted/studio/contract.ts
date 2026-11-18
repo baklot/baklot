@@ -4,8 +4,10 @@ import type { ArtifactRef, ArtifactType, AspectRatio, AudioMode, ControlMedium, 
 import type { StudioPolicySnapshot } from "../../../../core/src/studio/policy.ts";
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
 import type { StudioProjectKind } from "../../../../core/src/studio/projects.ts";
+import type { StudioAssetVersionRef } from "../../../../core/src/studio/asset-ref.ts";
 import type { BacklotRunState } from "../../run.ts";
 import { hostedProductionPath, type AccountId, type Json, type StateDatabase } from "../production-state.ts";
+import type { OperationLedgerLayer } from "../operation-ledger.ts";
 import type { HistoryHead } from "../state-history.ts";
 import { canonicalStateJson, type JsonValueRef, type StateScope } from "../state-values.ts";
 import type { WorkflowBinding, WorkflowEvidence } from "../workflow-graph.ts";
@@ -403,7 +405,10 @@ export interface StudioMediaActionPayload {
   readonly operationClass: OperationClass;
   readonly unit: { readonly kind: string; readonly id: string };
   readonly stationId: CreativeStation | null;
-  readonly scope: null | { readonly kind: "client" | "series"; readonly id: string };
+  readonly scope: OperationLedgerLayer | null;
+  /** Present only on freeform work issued under a durable project asset request. */
+  readonly assetGenerationRequestId?: string;
+  readonly assetRef?: StudioAssetVersionRef;
   readonly draft: StudioMediaRequestDraft;
   readonly technique: string | null;
   readonly pin: null | { readonly provider: string; readonly model: string };
@@ -424,10 +429,11 @@ export type StudioMediaOutcome =
 
 export interface StudioMediaJobView {
   readonly actionId: string;
-  readonly state: "queued" | "running" | "done" | "held" | "failed";
+  readonly state: "queued" | "running" | "waiting_approval" | "done" | "held" | "failed";
   readonly outcome: StudioMediaOutcome | null;
   readonly operationId: string | null;
   readonly quotedMicros: number | null;
+  readonly fee?: null | { readonly revision: number; readonly maximumMicros: number; readonly provider: string; readonly model: string; readonly status: "waiting_approval" | "approved" | "declined" };
 }
 
 /** A transport prepared for one class: the wire request the adapter will send, and the handle its send needs. */

@@ -4,13 +4,16 @@ import type { OperationAccounting, VerifiedAccountingObservation } from "./opera
 export type { OperationAccounting, VerifiedAccountingObservation };
 import { hostedAccountKey, hostedActionPath, hostedProductionPath, StateConflict } from "./production-state.ts";
 import type { Action, Json, Lease, Production, StateDatabase, StateTransaction } from "./production-state.ts";
-import { hostedActionOperationIndexPath, prepareOperationIndexAppend, prepareOperationIndexTransition, readActionOperationIndexInTransaction, type ActionOperationIndex } from "./operation-index.ts";
+import { hostedActionOperationIndexPath, prepareActionOperationMembership, prepareOperationIndexAppend, prepareOperationIndexTransition, readActionOperationIndexInTransaction, type ActionOperationIndex } from "./operation-index.ts";
+import { hostedOperationPath } from "./operation-paths.ts";
 import { parseOpenAIReviewReceipt } from "./review-receipt.ts";
-import { STUDIO_ADMISSION } from "./studio/kind.ts";
+import { STUDIO_ADMISSION, STUDIO_MEDIA_ACTION_KIND } from "./studio/kind.ts";
 import { OPERATION_CLASSES, OPERATION_CLASS_IDS, type OperationClass } from "../../../core/src/operation-classes.ts";
 import { atlasPollRoute } from "../../../core/src/atlas-poll-route.ts";
 import { appendOperationLedgerEntry, type OperationLedgerLayer } from "./operation-ledger.ts";
-import { isStudioChecks, isStudioLibrary } from "./studio/library.ts";
+import { isStudioChecks, isStudioLibrary, STUDIO_LIBRARY_PRODUCTION_ID } from "./studio/library.ts";
+import { prepareStudioFeeReservationInTransaction, verifyStudioFeeDispatchInTransaction } from "./studio/asset-fees.ts";
+export { hostedOperationPath } from "./operation-paths.ts";
 export { emptyActionOperationIndex, hostedActionOperationIndexPath, prepareActionOperationMembership, readActionOperationIndexInTransaction, verifyPreparedActionOperationMembershipInTransaction } from "./operation-index.ts";
 export type { ActionOperationIndex, PreparedActionOperationMembership } from "./operation-index.ts";
 
@@ -25,6 +28,13 @@ function canonical(value: Json): string {
 export function operationInputDigest(value: Json): string { return createHash("sha256").update(canonical(value)).digest("hex"); }
 function required(value: string, name: string): void {
  if (typeof value !== "string" || !value.trim() || Buffer.byteLength(value, "utf8") > 500) throw new Error(`invalid ${name}`);
+}
+function assetGenerationRequestIdOf(action: OperationContext["action"]): string {
+ const payload = action.payload;
+ if (action.kind !== STUDIO_MEDIA_ACTION_KIND || typeof payload !== "object" || payload === null || Array.isArray(payload) || typeof payload["assetGenerationRequestId"] !== "string") {
+  throw new StateConflict("asset generation request is unavailable");
+ }
+ return payload["assetGenerationRequestId"];
 }
 /** Ordinal 0 is the id every production has always had. Ordinal n of at least 1 is a studio-v1 re-admission
  * of the same logical step, with its own id. */
@@ -74,10 +84,6 @@ export async function currentHostedOperationId(reader: Pick<StateTransaction, "g
 export async function nextStudioAdmissionOrdinal(reader: Pick<StateTransaction, "get">, accountId: string, request: Pick<BeginOperationRequest, "productionId" | "logicalStepId" | "inputBindingDigest">): Promise<number> {
  const admission = admissionRecord(await reader.get<OperationAdmission>(hostedOperationAdmissionPath(accountId, request.productionId, request.logicalStepId)), request);
  return studioAdmissionOrdinal(reader, accountId, request, admission);
-}
-export function hostedOperationPath(accountId: string, id: string): string {
- required(id, "operation id");
- return `hostedAccounts/${hostedAccountKey(accountId)}/operations/${Buffer.from(id).toString("base64url")}`;
 }
 /** Evidence captured by the trusted quote authority at admission, not inferred
  * from the current settings when a result is consumed. */
@@ -310,6 +316,7 @@ export class OperationRepository {
   const ordinal = studio ? await studioAdmissionOrdinal(this.db, this.accountId, request, admission) : 0;
   const id = hostedOperationId(request.productionId, request.logicalStepId, ordinal), path = hostedOperationPath(this.accountId, id);
   const observed = this.options.authority.prepare ? await this.db.get<ProviderOperation>(path) : null;
+  const feeMembership = request.productionId === STUDIO_LIBRARY_PRODUCTION_ID ? await prepareActionOperationMembership(this.db, this.accountId, request.productionId, request.lease.actionId) : undefined;
   const prepared = await this.options.authority.prepare?.({ productionId: request.productionId, operationId: id, expectedRevision: request.expectedRevision, lease: request.lease, phase: observed ? "observe" : "begin" });
   return this.db.transaction(async (tx) => {
    const context = await this.context(tx, request.productionId, request.expectedRevision, request.lease, prepared);
@@ -321,6 +328,10 @@ export class OperationRepository {
    if (existing) {
     await prepareOperationIndexTransition(tx, this.accountId, existing, existing.state);
     if (existing.productionId !== request.productionId || existing.logicalStepId !== request.logicalStepId || existing.parentActionId !== context.action.id || existing.inputBindingDigest !== request.inputBindingDigest) throw new StateConflict("operation binding conflict");
+    if (request.productionId === STUDIO_LIBRARY_PRODUCTION_ID && existing.state === "reserved") {
+     if (!feeMembership || !isStudioLibrary(context.production)) throw new StateConflict("asset generation library is unavailable");
+     await verifyStudioFeeDispatchInTransaction(tx, this.accountId, { requestId: assetGenerationRequestIdOf(context.action), operation: existing, membership: feeMembership });
+    }
     if (context.action.kind === "model_review") await this.options.authority.dispatch(tx, { ...context, operation: existing, phase: "replay" });
     return { disposition: disposition(existing), operation: existing };
    }
@@ -349,7 +360,11 @@ export class OperationRepository {
     ...(scope === undefined ? {} : { scope }),
    });
    if (!ledger.appended) throw new StateConflict("operation already exists in ledger");
-   await this.budget.reserveInTransaction(tx, request.productionId, id, quote.maximumMicros, quote.stationId === undefined ? undefined : { stationId: quote.stationId, ...(studio ? { optional: true as const } : {}) });
+   if (request.productionId === STUDIO_LIBRARY_PRODUCTION_ID) {
+    if (!feeMembership || !isStudioLibrary(context.production)) throw new StateConflict("asset generation library is unavailable");
+    const fee = await prepareStudioFeeReservationInTransaction(tx, this.accountId, { requestId: assetGenerationRequestIdOf(context.action), operation, membership: feeMembership });
+    fee.commit();
+   } else await this.budget.reserveInTransaction(tx, request.productionId, id, quote.maximumMicros, quote.stationId === undefined ? undefined : { stationId: quote.stationId, ...(studio ? { optional: true as const } : {}) });
    tx.create(path, operation);
    if (admissionPath) {
     const record: OperationAdmission = { format: "operation-admission-v1", productionId: request.productionId, logicalStepId: request.logicalStepId, ordinal, operationId: id };
@@ -365,11 +380,16 @@ export class OperationRepository {
  async authorizeDispatch(request: { operationId: string; productionId: string; expectedRevision: number; lease: Lease }): Promise<DispatchPermit> {
   const nonce = randomUUID(), path = hostedOperationPath(this.accountId, request.operationId);
   const prepared = await this.options.authority.prepare?.({ productionId: request.productionId, operationId: request.operationId, expectedRevision: request.expectedRevision, lease: request.lease, phase: "dispatch" });
+  const feeMembership = request.productionId === STUDIO_LIBRARY_PRODUCTION_ID ? await prepareActionOperationMembership(this.db, this.accountId, request.productionId, request.lease.actionId) : undefined;
   return this.db.transaction(async (tx) => {
    const context = await this.context(tx, request.productionId, request.expectedRevision, request.lease, prepared);
    const operation = await tx.get<ProviderOperation>(path);
    if (!operation || operation.id !== request.operationId || operation.productionId !== request.productionId || operation.parentActionId !== context.action.id || operation.state !== "reserved") throw new StateConflict("operation not dispatchable");
    const transition = await prepareOperationIndexTransition(tx, this.accountId, operation, "dispatching");
+   if (request.productionId === STUDIO_LIBRARY_PRODUCTION_ID) {
+    if (!feeMembership || !isStudioLibrary(context.production)) throw new StateConflict("asset generation library is unavailable");
+    await verifyStudioFeeDispatchInTransaction(tx, this.accountId, { requestId: assetGenerationRequestIdOf(context.action), operation, membership: feeMembership });
+   }
    await this.options.authority.dispatch(tx, { ...context, operation, phase: "dispatch" });
    tx.set(path, { ...operation, state: "dispatching", dispatchNonce: nonce, dispatchConsumed: false } satisfies ProviderOperation);
    transition();
@@ -381,12 +401,17 @@ export class OperationRepository {
  async consumeDispatch(request: { permit: DispatchPermit; productionId: string; expectedRevision: number; lease: Lease; transport: OperationTransport }): Promise<void> {
   const path = hostedOperationPath(this.accountId, request.permit.operationId);
   const prepared = await this.options.authority.prepare?.({ productionId: request.productionId, operationId: request.permit.operationId, expectedRevision: request.expectedRevision, lease: request.lease, phase: "dispatch" });
+  const feeMembership = request.productionId === STUDIO_LIBRARY_PRODUCTION_ID ? await prepareActionOperationMembership(this.db, this.accountId, request.productionId, request.lease.actionId) : undefined;
   await this.db.transaction(async (tx) => {
    const context = await this.context(tx, request.productionId, request.expectedRevision, request.lease, prepared);
    const operation = await this.observation(tx, request.permit);
    if (operation.productionId !== request.productionId || operation.parentActionId !== context.action.id || operation.state !== "dispatching" || operation.dispatchConsumed !== false) throw new StateConflict("dispatch permit unavailable");
    if (!operation.transportDigest || operation.transportDigest !== operationTransportDigest(request.transport)) throw new StateConflict("dispatch transport binding conflict");
    const transition = await prepareOperationIndexTransition(tx, this.accountId, operation, "dispatching");
+   if (request.productionId === STUDIO_LIBRARY_PRODUCTION_ID) {
+    if (!feeMembership || !isStudioLibrary(context.production)) throw new StateConflict("asset generation library is unavailable");
+    await verifyStudioFeeDispatchInTransaction(tx, this.accountId, { requestId: assetGenerationRequestIdOf(context.action), operation, membership: feeMembership });
+   }
    await this.options.authority.dispatch(tx, { ...context, operation, phase: "dispatch" });
    tx.set(path, { ...operation, dispatchConsumed: true } satisfies ProviderOperation);
    transition();

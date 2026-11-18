@@ -503,7 +503,7 @@ describe("studio admission and lasting operation ledger", () => {
   let refusal: unknown;
   try { await begin(library, 0); } catch (error) { refusal = error; }
   expect(refusal).toBeInstanceOf(StateConflict);
-  expect((refusal as StateConflict).message).toBe("shared-library work requires fee approval");
+  expect((refusal as StateConflict).message).toBe("asset generation request is unavailable");
   const operationId = hostedOperationId("studio-library", "step-0", 0);
   expect(await library.operations.getOperation(operationId)).toBeNull();
   expect(await library.budget.getReservation(operationId)).toBeNull();

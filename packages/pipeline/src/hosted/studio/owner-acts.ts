@@ -20,18 +20,24 @@ import { OPERATION_CLASS_IDS, type OperationClass } from "../../../../core/src/o
 import { BudgetRepository, productionBudgetPath, reservationPath, stationBudgetPath, validateReservationBudgetKind, type Budget, type BudgetTarget, type Reservation } from "../budget-state.ts";
 import { ledgerAmounts, readOperationLedger } from "../operation-ledger.ts";
 import { validateAccountedOperation } from "../operation-accounting.ts";
+import { hostedActionOperationIndexPath, prepareActionOperationMembership, type ActionOperationIndex, type PreparedActionOperationMembership } from "../operation-index.ts";
 import { operationClassSettingsPath, readOperationClassSettingsInTransaction } from "../operation-class-settings.ts";
 import { hostedOperationPath, OperationRepository, type OperationAuthority, type ProviderOperation } from "../operation-state.ts";
-import { hostedAccountKey, hostedActionPath, hostedProductionPath, StateConflict, type Action, type ActionStatus, type Json, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
+import { hostedActionPath, hostedProductionPath, StateConflict, type Action, type ActionStatus, type Json, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { canonicalStateJson } from "../state-values.ts";
+import { assertStudioAssetGenerationRequestCurrent } from "./asset-generation-request.ts";
+import { readStudioAssetFee, type StudioAssetFee } from "./asset-fee-record.ts";
+import { prepareStudioAssetFeeApprovalInTransaction, prepareStudioAssetFeeDeclineInTransaction, verifyStudioFeeWriteOffInTransaction } from "./asset-fees.ts";
 import { studioDigest, type StudioAccountAuthority, type StudioAssertionVerifier } from "./contract.ts";
 import { nowOf, type StudioClockOptions } from "./controller-core.ts";
 import { isStudioState, STUDIO_ADMISSION } from "./kind.ts";
 import { isStudioChecks, isStudioLibrary, STUDIO_CHECKS_PRODUCTION_ID, STUDIO_LIBRARY_PRODUCTION_ID } from "./library.ts";
+import { ownerActChallengePath, ownerActConsumedPath, ownerActId, ownerActPath } from "./owner-act-paths.ts";
 import { STUDIO_CHALLENGE_LIFETIME_MS } from "./review.ts";
 import { readStudioRightsRecord, studioRightsHistoryPath, studioRightsPath } from "./rights-ledger.ts";
 import type { StudioWriteLayer } from "./scope-store.ts";
 import { readStudioSettlementHold, studioProviderFailureSnapshotDigest, verifyStudioProviderFailureInTransaction, type StudioProviderFailureSnapshot, type StudioSettlementHold } from "./settlement.ts";
+import { markStudioOpenWork } from "./work-index.ts";
 
 export const OWNER_ACT_CHALLENGE_FORMAT = "owner-act-challenge-v1" as const;
 export const OWNER_ACT_FORMAT = "owner-act-v1" as const;
@@ -74,6 +80,7 @@ export type OwnerAct =
  | { readonly kind: "write_off_many"; readonly operationIds: readonly string[]; readonly productionId?: string }
  | { readonly kind: "clear_breach"; readonly target: BudgetTarget; readonly limitMicros: number; readonly evidence: OwnerBreachEvidence }
  | { readonly kind: "withdraw_rights_grant"; readonly layer: StudioWriteLayer; readonly recordId: string }
+ | { readonly kind: "approve_asset_fee" | "decline_asset_fee"; readonly actionId: string; readonly revision: number; readonly maximumMicros: number }
  | { readonly kind: "set_limit"; readonly targets: readonly OwnerLimitEntry[]; readonly studioOnly?: true }
  | ({ readonly kind: "set_limit" } & OwnerClassCap);
 
@@ -98,6 +105,7 @@ const actSchema = z.union([
  z.object({ kind: z.literal("write_off_many"), operationIds: z.array(nonEmpty).min(1).max(50), productionId: nonEmpty.optional() }).strict(),
  z.object({ kind: z.literal("clear_breach"), target: budgetTargetSchema, limitMicros: money, evidence: evidenceSchema }).strict(),
  z.object({ kind: z.literal("withdraw_rights_grant"), layer: rightsLayerSchema, recordId: recordIdSchema }).strict(),
+ z.object({ kind: z.enum(["approve_asset_fee", "decline_asset_fee"]), actionId: nonEmpty, revision: z.number().int().positive().safe(), maximumMicros: z.number().int().positive().safe() }).strict(),
  z.object({ kind: z.literal("set_limit"), targets: z.array(z.union([z.object({ target: budgetTargetSchema, limitMicros: money }).strict(), z.object({ operationClass: operationClassSchema, maxOperationMicroUsd: z.number().int().safe().min(1) }).strict()])).min(1), studioOnly: z.literal(true).optional() }).strict(),
  z.object({ kind: z.literal("set_limit"), operationClass: operationClassSchema, maxOperationMicroUsd: z.number().int().safe().min(1) }).strict(),
 ]);
@@ -149,6 +157,7 @@ export type OwnerBound =
  | { readonly kind: "write_off_many"; readonly production?: { readonly id: string; readonly revision: number; readonly status: Production["status"]; readonly studio: boolean } | null; readonly operations: readonly { readonly operation: OwnerOperationState | null; readonly studio: boolean; readonly scope?: { readonly id: string | null; readonly actionId: string | null; readonly parentActionId: string | null; readonly actionProductionId: string | null; readonly reservation: Reservation | null; readonly hold: StudioSettlementHold | null; readonly accounted: boolean; readonly providerFailure?: string | null; readonly failureProductionTerminal?: boolean } }[] }
  | { readonly kind: "clear_breach"; readonly budget: OwnerBudgetState | null; readonly evidence: readonly (OwnerOperationState | null)[] }
  | { readonly kind: "withdraw_rights_grant"; readonly record: RightsRecord | null }
+ | { readonly kind: "asset_fee"; readonly identity: StudioAssetFee["identity"]; readonly revision: number; readonly quote: StudioAssetFee["quote"]; readonly approval: Pick<NonNullable<StudioAssetFee["approval"]>, "revision" | "maximumMicros" | "actId" | "atMs"> | null; readonly declined: StudioAssetFee["declined"] }
  | { readonly kind: "set_limit_entries"; readonly entries: readonly OwnerLimitBound[] }
  | { readonly kind: "set_limit_cap"; readonly revision: number; readonly cap: OperationCap };
 
@@ -183,22 +192,6 @@ export const personAccountAuthority: StudioAccountAuthority = {
  },
 };
 
-export function ownerActChallengePath(accountId: string, challengeId: string): string {
- return `hostedAccounts/${hostedAccountKey(accountId)}/ownerActChallenges/${Buffer.from(challengeId, "utf8").toString("base64url")}`;
-}
-
-/** The consumption of a challenge: written once, in the same transaction as its act. */
-export function ownerActConsumedPath(accountId: string, challengeId: string): string {
- return `${ownerActChallengePath(accountId, challengeId)}/consumed/current`;
-}
-
-export function ownerActId(challengeId: string): string {
- return `owner-act-${studioDigest({ challengeId })}`;
-}
-
-export function ownerActPath(accountId: string, actId: string): string {
- return `hostedAccounts/${hostedAccountKey(accountId)}/ownerActs/${Buffer.from(actId, "utf8").toString("base64url")}`;
-}
 
 function budgetPathOf(accountId: string, target: BudgetTarget): string {
  if (target.kind === "production") return productionBudgetPath(accountId, target.productionId);
@@ -241,6 +234,7 @@ async function isStudioProduction(tx: StateTransaction, accountId: string, produ
 }
 
 type FailureSnapshots = ReadonlyMap<string, StudioProviderFailureSnapshot>;
+type FeeMemberships = ReadonlyMap<string, PreparedActionOperationMembership>;
 
 async function failureDigestInTransaction(tx: StateTransaction, accountId: string, operationId: string, snapshots: FailureSnapshots): Promise<{ readonly digest: string; readonly productionTerminal: boolean } | null> {
  const snapshot = snapshots.get(operationId);
@@ -250,9 +244,15 @@ async function failureDigestInTransaction(tx: StateTransaction, accountId: strin
  return { digest: studioProviderFailureSnapshotDigest(snapshot), productionTerminal: snapshot.parentTerminal === "production_terminal" };
 }
 
-async function readBound(tx: StateTransaction, accountId: string, act: OwnerAct, previous?: OwnerBound, snapshots: FailureSnapshots = new Map()): Promise<OwnerBound> {
+async function readBound(tx: StateTransaction, accountId: string, act: OwnerAct, previous?: OwnerBound, snapshots: FailureSnapshots = new Map(), feeMemberships: FeeMemberships = new Map()): Promise<OwnerBound> {
  if (act.kind === "write_off") {
   const operation = await readOperation(tx, accountId, act.operationId);
+  if (operation?.productionId === STUDIO_LIBRARY_PRODUCTION_ID) {
+   const record = await tx.get<ProviderOperation>(hostedOperationPath(accountId, act.operationId));
+   const membership = record === null ? undefined : feeMemberships.get(record.parentActionId);
+   if (record === null || membership === undefined) refuse("invalid_payload", "the fee operation history is unavailable");
+   await verifyStudioFeeWriteOffInTransaction(tx, accountId, { operation: record, membership });
+  }
   const studio = operation === null ? false : await isStudioProduction(tx, accountId, operation.productionId);
   const hold = operation?.state === "result_ready" ? { hold: await readStudioSettlementHold(tx, accountId, act.operationId) } : {};
   const failure = operation?.state === "acknowledged" ? await failureDigestInTransaction(tx, accountId, act.operationId, snapshots) : null;
@@ -264,11 +264,18 @@ async function readBound(tx: StateTransaction, accountId: string, act: OwnerAct,
   const productionRecord = act.productionId === undefined ? null : await tx.get<Production>(hostedProductionPath(accountId, act.productionId));
   const production = act.productionId === undefined ? {} : {
    production: productionRecord === null ? null : {
-    id: productionRecord.id, revision: productionRecord.revision, status: productionRecord.status, studio: isStudioState(productionRecord.state),
+    id: productionRecord.id, revision: productionRecord.revision, status: productionRecord.status,
+    studio: isStudioState(productionRecord.state) || isStudioLibrary(productionRecord),
    }
   };
   for (const id of act.operationIds) {
    const operation = await readOperation(tx, accountId, id);
+   if (operation?.productionId === STUDIO_LIBRARY_PRODUCTION_ID) {
+    const record = await tx.get<ProviderOperation>(hostedOperationPath(accountId, id));
+    const membership = record === null ? undefined : feeMemberships.get(record.parentActionId);
+    if (record === null || membership === undefined) refuse("invalid_payload", "the fee operation history is unavailable");
+    await verifyStudioFeeWriteOffInTransaction(tx, accountId, { operation: record, membership });
+   }
    const studio = operation === null ? false : await isStudioProduction(tx, accountId, operation.productionId);
    if (act.productionId === undefined && operation?.state !== "acknowledged" && operation?.state !== "result_ready") {
     operations.push({ operation, studio });
@@ -300,6 +307,14 @@ async function readBound(tx: StateTransaction, accountId: string, act: OwnerAct,
  }
  if (act.kind === "withdraw_rights_grant") {
   return { kind: "withdraw_rights_grant", record: await readStudioRightsRecord(tx, accountId, act.layer, act.recordId) };
+ }
+ if (act.kind === "approve_asset_fee" || act.kind === "decline_asset_fee") {
+  const fee = await readStudioAssetFee(tx, accountId, act.actionId);
+  if (fee === null) refuse("not_found", "the asset fee does not exist");
+  const request = await assertStudioAssetGenerationRequestCurrent(tx, accountId, fee.identity.requestId);
+  if (request.actionId !== act.actionId || fee.identity.actionId !== act.actionId) refuse("invalid_payload", "the asset fee does not match the request");
+  const approval = fee.approval === null ? null : { revision: fee.approval.revision, maximumMicros: fee.approval.maximumMicros, actId: fee.approval.actId, atMs: fee.approval.atMs };
+  return { kind: "asset_fee", identity: fee.identity, revision: fee.revision, quote: fee.quote, approval, declined: fee.declined };
  }
  if ("targets" in act) {
   const hasCaps = act.targets.some((entry) => "operationClass" in entry);
@@ -352,6 +367,7 @@ async function readBound(tx: StateTransaction, accountId: string, act: OwnerAct,
   }
   return { kind: "set_limit_entries", entries };
  }
+ if (act.kind !== "set_limit" || !("operationClass" in act)) throw new StateConflict("owner act does not name a class cap");
  const settings = await readOperationClassSettingsInTransaction(tx, accountId);
  return { kind: "set_limit_cap", revision: settings?.revision ?? 0, cap: operationCapFor(settings, act.operationClass) };
 }
@@ -395,6 +411,11 @@ async function validateAct(act: OwnerAct, bound: OwnerBound): Promise<void> {
     refuse("invalid_payload", "the operation is not eligible for settlement");
    }
   }
+  return;
+ }
+ if ((act.kind === "approve_asset_fee" || act.kind === "decline_asset_fee") && bound.kind === "asset_fee") {
+  if (bound.revision !== act.revision || bound.quote.maximumMicros !== act.maximumMicros) refuse("invalid_payload", "the asset fee revision or amount changed");
+  if (bound.declined !== null || (act.kind === "approve_asset_fee" && bound.approval !== null)) refuse("invalid_payload", "the asset fee already has that disposition");
   return;
  }
  if (act.kind === "withdraw_rights_grant" && bound.kind === "withdraw_rights_grant") {
@@ -455,7 +476,15 @@ function mismatch(): never {
 }
 
 /** Applies an act's writes from the bound reads confirmed current in this transaction. */
-async function applyAct(db: StateDatabase, tx: StateTransaction, accountId: string, act: OwnerAct, bound: OwnerBound, actor: Principal, at: number): Promise<Effect> {
+async function applyAct(db: StateDatabase, tx: StateTransaction, accountId: string, act: OwnerAct, bound: OwnerBound, actor: Principal, at: number, challengeId: string, feeMemberships: FeeMemberships): Promise<Effect> {
+ if (act.kind === "approve_asset_fee" || act.kind === "decline_asset_fee") {
+  if (bound.kind !== "asset_fee" || actor.kind !== "person") mismatch();
+  const input = { actionId: act.actionId, revision: act.revision, maximumMicros: act.maximumMicros, actId: ownerActId(challengeId), atMs: at, ...(feeMemberships.has(act.actionId) ? { membership: feeMemberships.get(act.actionId)! } : {}) };
+  const prepared = act.kind === "approve_asset_fee" ? await prepareStudioAssetFeeApprovalInTransaction(tx, accountId, input) : await prepareStudioAssetFeeDeclineInTransaction(tx, accountId, input);
+  await markStudioOpenWork(tx, { accountId, productionId: STUDIO_LIBRARY_PRODUCTION_ID }, at);
+  prepared.commit();
+  return { subject: jsonOf({ actionId: act.actionId, revision: act.revision, maximumMicros: act.maximumMicros }), after: jsonOf({ approval: prepared.fee.approval, declined: prepared.fee.declined }), evidence: jsonOf({}) };
+ }
  if (act.kind === "withdraw_rights_grant") {
   if (bound.kind !== "withdraw_rights_grant" || bound.record === null || actor.kind !== "person") mismatch();
   const withdrawnAt = new Date(at).toISOString();
@@ -568,6 +597,22 @@ export interface RecordOwnerActInput {
  readonly actor: Principal;
  readonly response: Json;
 }
+async function prepareFeeMemberships(db: StateDatabase, accountId: string, act: OwnerAct): Promise<Map<string, PreparedActionOperationMembership>> {
+ const actionIds = new Set<string>();
+ if (act.kind === "approve_asset_fee" || act.kind === "decline_asset_fee") actionIds.add(act.actionId);
+ const operationIds = act.kind === "write_off" ? [act.operationId] : act.kind === "write_off_many" ? act.operationIds : [];
+ for (const id of operationIds) {
+  const operation = await db.get<ProviderOperation>(hostedOperationPath(accountId, id));
+  if (operation?.productionId === STUDIO_LIBRARY_PRODUCTION_ID) actionIds.add(operation.parentActionId);
+ }
+ const result = new Map<string, PreparedActionOperationMembership>();
+ for (const actionId of actionIds) {
+  const head = await db.get<ActionOperationIndex>(hostedActionOperationIndexPath(accountId, actionId));
+  if (head !== null && head.count > 0) result.set(actionId, await prepareActionOperationMembership(db, accountId, STUDIO_LIBRARY_PRODUCTION_ID, actionId));
+ }
+ return result;
+}
+
 
 async function prepareFailureSnapshots(db: StateDatabase, accountId: string, act: OwnerAct, options: OwnerActOptions, expected?: Readonly<Record<string, string>>): Promise<Map<string, StudioProviderFailureSnapshot>> {
  const ids = act.kind === "write_off" ? [act.operationId] : act.kind === "write_off_many" ? act.operationIds : [];
@@ -604,11 +649,12 @@ export async function prepareOwnerAct(db: StateDatabase, accountId: string, inpu
  const act = parseAct(input.act);
  if (!(await options.authority.isAccountOwner(accountId, input.actor))) refuse("not_owner", "the person does not own this account");
  const failures = await prepareFailureSnapshots(db, accountId, act, options);
+ const feeMemberships = await prepareFeeMemberships(db, accountId, act);
  const failureDigests = Object.fromEntries([...failures].map(([id, snapshot]) => [id, studioProviderFailureSnapshotDigest(snapshot)]));
  return db.transaction(async (tx) => {
   const now = nowOf(options);
   await requireOwner(tx, options, accountId, input.actor);
-  const bound = await readBound(tx, accountId, act, undefined, failures);
+  const bound = await readBound(tx, accountId, act, undefined, failures, feeMemberships);
   await validateAct(act, bound);
   const challenge: OwnerActChallengeRecord = {
    format: OWNER_ACT_CHALLENGE_FORMAT,
@@ -645,6 +691,8 @@ interface CommitInput {
  readonly credentialId: string;
  readonly options: RecordOwnerActOptions;
  readonly failures: FailureSnapshots;
+ readonly feeMemberships: FeeMemberships;
+ readonly verifiedChallenge: OwnerActChallengeRecord;
 }
 
 /** What an act's checks established, read in the same transaction as its writes. */
@@ -662,16 +710,17 @@ async function checkInTransaction(tx: StateTransaction, input: CommitInput): Pro
  const { accountId, challengeId, options } = input;
  const challenge = await tx.get<OwnerActChallengeRecord>(ownerActChallengePath(accountId, challengeId));
  if (challenge === null) refuse("not_found", "no owner act has that challenge");
+ const act = parseAct(challenge.act);
+ if (canonicalStateJson(jsonOf(challenge)) !== canonicalStateJson(jsonOf(input.verifiedChallenge))) refuse("moved", "the owner act changed after passkey verification");
  if ((await tx.get(ownerActConsumedPath(accountId, challengeId))) !== null) refuse("consumed", "the challenge was already consumed");
  const at = nowOf(options);
  if (at >= challenge.expiresAt) refuse("expired", "the challenge expired");
  requirePerson(challenge.actor);
  await requireOwner(tx, options, accountId, challenge.actor);
- const act = parseAct(challenge.act);
  const failureDigests = Object.fromEntries([...input.failures].map(([id, snapshot]) => [id, studioProviderFailureSnapshotDigest(snapshot)]));
  if (canonicalStateJson(jsonOf(failureDigests)) !== canonicalStateJson(jsonOf(challenge.providerFailureDigests ?? {}))) refuse("moved", "the provider failure evidence moved");
  let bound: OwnerBound;
- try { bound = await readBound(tx, accountId, act, challenge.boundState, input.failures); }
+ try { bound = await readBound(tx, accountId, act, challenge.boundState, input.failures, input.feeMemberships); }
  catch (error) {
   if (error instanceof StateConflict && input.failures.size > 0) refuse("moved", "the provider failure evidence moved");
   throw error;
@@ -706,7 +755,7 @@ function actRecord(input: CommitInput, checked: Checked, effect: Effect): OwnerA
 /** Every act except a write-off: its checks, its effect, then the act record and the consumption, in one transaction. */
 async function commitInTransaction(db: StateDatabase, tx: StateTransaction, input: CommitInput): Promise<OwnerActRecord> {
  const checked = await checkInTransaction(tx, input);
- const effect = await applyAct(db, tx, input.accountId, checked.challenge.act, checked.bound, checked.challenge.actor, checked.at);
+ const effect = await applyAct(db, tx, input.accountId, checked.challenge.act, checked.bound, checked.challenge.actor, checked.at, input.challengeId, input.feeMemberships);
  const record = actRecord(input, checked, effect);
  writeActRecord(tx, input.accountId, record);
  return record;
@@ -808,7 +857,8 @@ export async function recordOwnerAct(db: StateDatabase, accountId: string, input
  const act = parseAct(stored.act);
  const credentialId = await verifyAssertion(options.verifier, stored, input.response);
  const failures = await prepareFailureSnapshots(db, accountId, act, options, stored.providerFailureDigests ?? {});
- const commit: CommitInput = { accountId, challengeId: input.challengeId, credentialId, options, failures };
+ const feeMemberships = await prepareFeeMemberships(db, accountId, act);
+ const commit: CommitInput = { accountId, challengeId: input.challengeId, credentialId, options, failures, feeMemberships, verifiedChallenge: stored };
  if (stored.act.kind === "write_off") return recordWriteOff(db, commit, stored);
  if (stored.act.kind === "write_off_many") return recordWriteOffMany(db, commit, stored);
  return db.transaction((tx) => commitInTransaction(db, tx, commit));
