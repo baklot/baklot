@@ -38,6 +38,7 @@ import {
  outstandingStudioActions,
  PLAN_ARTIFACT,
  productionPathOf,
+ readStudioHead,
  readStudioPlanPointer,
  sameStudioCommitFence,
  studioCommitFence,

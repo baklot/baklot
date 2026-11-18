@@ -14,6 +14,7 @@ class BaseProbe implements StateDatabase {
    get: tx.get.bind(tx),
    create: (path, value) => { this.writes++; tx.create(path, value); },
    set: (path, value) => { this.writes++; tx.set(path, value); },
+   delete: (path) => { this.writes++; tx.delete(path); },
   }));
  }
 }
