@@ -364,7 +364,7 @@ describe("studio media jobs", () => {
    if (library) {
     const queued = await enqueueStudioMediaJob(w.db, address, job);
     expect((await advanceStudioMediaJob(w.db, address, queued.actionId, w.runtime)).kind).toBe("held");
-    expect((await readStudioMediaJob(w.db, address, queued.actionId)).outcome).toMatchObject({ outcome: "held", reason: "budget_exceeded" });
+    expect((await readStudioMediaJob(w.db, address, queued.actionId)).outcome).toMatchObject({ outcome: "held", reason: "spend_refused", detail: expect.stringContaining("budget_exceeded") });
     expect(w.sent).toEqual([]);
    } else {
     await expect(enqueueStudioMediaJob(w.db, address, job)).rejects.toMatchObject({ reason: "prohibition" });
@@ -389,7 +389,7 @@ describe("studio media jobs", () => {
     expect(queued.payload.result.artifactId).toBe(expected);
     if (library) {
      expect((await advanceStudioMediaJob(w.db, address, queued.actionId, runtime)).kind).toBe("held");
-     expect((await readStudioMediaJob(w.db, address, queued.actionId)).outcome).toMatchObject({ outcome: "held", reason: "budget_exceeded" });
+     expect((await readStudioMediaJob(w.db, address, queued.actionId)).outcome).toMatchObject({ outcome: "held", reason: "spend_refused", detail: expect.stringContaining("budget_exceeded") });
      expect(fake.requests.filter((item) => item.method === "POST")).toHaveLength(0);
      expect(await readOperationLedger(w.db, ACCOUNT, address.productionId)).toEqual([]);
      continue;
@@ -417,7 +417,7 @@ describe("studio media jobs", () => {
     const queued = await enqueueStudioMediaJob(w.db, address, techniqueImage(technique, library));
     if (library) {
      expect((await advanceStudioMediaJob(w.db, address, queued.actionId, runtime)).kind).toBe("held");
-     expect((await readStudioMediaJob(w.db, address, queued.actionId)).outcome).toMatchObject({ outcome: "held", reason: "budget_exceeded" });
+     expect((await readStudioMediaJob(w.db, address, queued.actionId)).outcome).toMatchObject({ outcome: "held", reason: "spend_refused", detail: expect.stringContaining("budget_exceeded") });
      expect(fake.requests.filter((item) => item.method === "POST")).toHaveLength(0);
      expect(fake.jobs).toHaveLength(0);
      expect(await readOperationLedger(w.db, ACCOUNT, address.productionId)).toEqual([]);
@@ -892,8 +892,8 @@ describe("studio media jobs", () => {
   expect(second.payload.logicalStepId).toBe("media/client/client-2/test/one/temp-score/1");
   await advanceStudioMediaJob(w.db, LIBRARY, second.actionId, w.runtime);
   expect(await readOperationLedger(w.db, ACCOUNT, LIBRARY.productionId)).toEqual([]);
-  expect((await readStudioMediaJob(w.db, LIBRARY, first.actionId)).outcome).toMatchObject({ outcome: "held", reason: "budget_exceeded" });
-  expect((await readStudioMediaJob(w.db, LIBRARY, second.actionId)).outcome).toMatchObject({ outcome: "held", reason: "budget_exceeded" });
+  expect((await readStudioMediaJob(w.db, LIBRARY, first.actionId)).outcome).toMatchObject({ outcome: "held", reason: "spend_refused", detail: expect.stringContaining("budget_exceeded") });
+  expect((await readStudioMediaJob(w.db, LIBRARY, second.actionId)).outcome).toMatchObject({ outcome: "held", reason: "spend_refused", detail: expect.stringContaining("budget_exceeded") });
   expect(await w.budget.getProductionBudget(LIBRARY.productionId)).toBeNull();
   expect(w.sent).toEqual([]);
  });
