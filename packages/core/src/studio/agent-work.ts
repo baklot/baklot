@@ -10,7 +10,7 @@ import {
 import { validateWithZod, type StudioValidationResult } from "./validation.ts";
 
 /** SHA-256 pins for the three persisted record schemas. */
-export const AGENT_WORK_SCHEMA_SHA256 = "a4046d053513eeea1db960a4c6e9a4f1efd3ba139e74505e3f06bf78bc2bccdc";
+export const AGENT_WORK_SCHEMA_SHA256 = "a89919245786f2399ccee5d3831241e1b2247369207398659ddc655506f6412d";
 export const AGENT_CANDIDATE_SCHEMA_SHA256 = "4224b77d361f0227b0a1cd1ffa694c7f2ca47024597eac3a7cfbc3fe5523d31d";
 export const AGENT_READ_SCHEMA_SHA256 = "47a3a97d1bcdb73f7120b7f87a7a328c27d06102a4e0086cd29a513ba7bad69e";
 
@@ -52,6 +52,7 @@ export const studioAgentWorkRecordSchema = z.object({
     person: principalSchema,
   }).strict(),
   attempt: positiveIntegerSchema,
+  connectedFailures: z.union([z.literal(1), z.literal(2)]).optional(),
   bases: z.array(artifactRefSchema),
   from: z.object({ candidateId: studioAgentCandidateIdSchema }).strict().nullable(),
   subject: z.discriminatedUnion("kind", [candidateSubjectSchema, revisionSubjectSchema, workGateSubjectSchema]).nullable(),
@@ -69,6 +70,7 @@ export const studioAgentWorkRecordSchema = z.object({
   createdAt: timestampSchema,
   updatedAt: timestampSchema,
 }).strict().superRefine((work, ctx) => {
+  if (work.connectedFailures === 2 && work.state !== "unusable" && work.state !== "superseded") ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["state"], message: "two connected failures require unusable or superseded work" });
   if (work.state === "queued" && (work.executor !== null || work.lease !== null)) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["executor"], message: "queued work is unclaimed" });
   if (work.state === "running" && (work.executor === null || work.lease === null)) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["lease"], message: "running work names its claimant" });
   if (work.state === "done" && work.resultId === null) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["resultId"], message: "done work names its result" });

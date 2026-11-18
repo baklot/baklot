@@ -267,11 +267,12 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
   const schemaFiles = new Set<string>();
   const pendingSchemas: string[] = [];
   for (const target of targets) {
+    // Media reads use bound renditions, not schemas from an unbuilt authoring task.
+    if (isRead && mediaKind !== undefined && mediaKind !== "text") continue;
+    if (tasks[work.stageId].make?.returns !== "document" && (work.kind !== "revise" || tasks[work.notesStageId ?? work.stageId].revise?.returns !== "document")) continue;
     const type = typeOfId(target);
     if (types.has(type)) continue;
     types.add(type);
-    // A generation stage's patterns are media, not authoring schemas.
-    if (tasks[work.stageId].make?.returns !== "document" && (work.kind !== "revise" || tasks[work.notesStageId ?? work.stageId].revise?.returns !== "document")) continue;
     const path = `studio/documents/${type}.schema.json`;
     const schema = schemaOf(path);
     schemaFiles.add(path);

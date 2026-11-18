@@ -103,6 +103,9 @@
     "attempt": {
       "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger"
     },
+    "connectedFailures": {
+      "enum": [1, 2]
+    },
     "bases": {
       "type": "array",
       "items": {
@@ -363,6 +366,10 @@
     }
   },
   "allOf": [
+    {
+      "if": { "required": ["connectedFailures"], "properties": { "connectedFailures": { "const": 2 } } },
+      "then": { "type": "object", "additionalProperties": true, "description": "The root schema governs the other fields.", "properties": { "state": { "enum": ["unusable", "superseded"] } } }
+    },
     {
       "if": { "properties": { "state": { "const": "queued" } } },
       "then": { "type": "object", "additionalProperties": true, "description": "The root schema governs the other fields.", "properties": { "executor": { "type": "null" }, "lease": { "type": "null" } } }

@@ -6,8 +6,8 @@ import type { StudioServerDeps } from "./deps.ts";
 import { HttpError } from "./http.ts";
 import { digestOf } from "./identity.ts";
 
-/** The only scope an agent can hold (L88). */
-export const AGENT_SCOPE = "studio:assess";
+/** The only scope newly granted to an agent. Older grants keep their recorded scope. */
+export const AGENT_SCOPE = "studio:work";
 export const ACCESS_TOKEN_TTL_MS = 60 * 60 * 1000;
 export const ACCESS_TOKEN_TTL_SECONDS = ACCESS_TOKEN_TTL_MS / 1000;
 export const REFRESH_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000;
@@ -489,14 +489,14 @@ interface IssuedTokens {
   readonly refresh: string;
 }
 
-type TokenOutcome = { readonly ok: true; readonly tokens: IssuedTokens } | { readonly ok: false; readonly error: OAuthErrorCode };
+type TokenOutcome = { readonly ok: true; readonly tokens: IssuedTokens; readonly scope: string } | { readonly ok: false; readonly error: OAuthErrorCode };
 
 function refused(error: OAuthErrorCode): TokenOutcome {
   return { ok: false, error };
 }
 
-function tokenBody(tokens: IssuedTokens): TokenResponseBody {
-  return { access_token: tokens.access, token_type: "Bearer", expires_in: ACCESS_TOKEN_TTL_SECONDS, refresh_token: tokens.refresh, scope: AGENT_SCOPE };
+function tokenBody(tokens: IssuedTokens, scope: string): TokenResponseBody {
+  return { access_token: tokens.access, token_type: "Bearer", expires_in: ACCESS_TOKEN_TTL_SECONDS, refresh_token: tokens.refresh, scope };
 }
 
 /** Writes one access and one refresh token. Their records hold digests only. Call it after every read in the transaction. */
@@ -542,17 +542,16 @@ async function exchangeCode(deps: StudioServerDeps, form: URLSearchParams): Prom
       format: "studio-agent-grant-index-v1",
       grantIds: [...(index?.grantIds ?? []), grantId],
     });
-    return { ok: true, tokens: issueTokens(tx, { grantId, clientId, accountId: record.accountId, now }) };
+    return { ok: true, tokens: issueTokens(tx, { grantId, clientId, accountId: record.accountId, now }), scope: record.scope };
   });
   if (!outcome.ok) throw new OAuthRefused(outcome.error);
-  return tokenBody(outcome.tokens);
+  return tokenBody(outcome.tokens, outcome.scope);
 }
 
 async function refreshTokens(deps: StudioServerDeps, form: URLSearchParams): Promise<TokenResponseBody> {
   const clientId = clientIdOf(requiredField(form, "client_id"));
   const token = requiredField(form, "refresh_token");
   const scope = form.get("scope");
-  if (scope !== null && scope !== "" && scope !== AGENT_SCOPE) throw new OAuthRefused("invalid_scope");
   const now = deps.clock.now();
   const outcome = await deps.db.transaction(async (tx): Promise<TokenOutcome> => {
     const record = await tx.get<TokenRecord>(tokenPath(token));
@@ -569,12 +568,13 @@ async function refreshTokens(deps: StudioServerDeps, form: URLSearchParams): Pro
     }
     const grant = await tx.get<AgentGrantRecord>(grantPath(record.grantId));
     if (grant === null || grant.revokedAt !== null) return refused("invalid_grant");
+    if (scope !== null && scope !== "" && scope !== grant.scope) return refused("invalid_scope");
     // Rotation: the presented refresh token is spent, and the new pair replaces it.
     tx.set<TokenRecord>(tokenPath(token), { ...record, rotatedAt: now });
-    return { ok: true, tokens: issueTokens(tx, { grantId: record.grantId, clientId, accountId: record.accountId, now }) };
+    return { ok: true, tokens: issueTokens(tx, { grantId: record.grantId, clientId, accountId: record.accountId, now }), scope: grant.scope };
   });
   if (!outcome.ok) throw new OAuthRefused(outcome.error);
-  return tokenBody(outcome.tokens);
+  return tokenBody(outcome.tokens, outcome.scope);
 }
 
 /** The token endpoint (RFC 6749 section 4.1.3 and 6). Only the authorization_code and refresh_token grants exist. */
@@ -608,6 +608,7 @@ export interface AgentAccess {
   readonly accountId: string;
   readonly clientId: string;
   readonly grantId: string;
+  readonly scope: string;
   readonly expiresAt: number;
 }
 
@@ -617,7 +618,7 @@ export async function verifyAccessToken(deps: StudioServerDeps, token: string): 
   if (record === null || record.kind !== "access" || deps.clock.now() >= record.expiresAt) return null;
   const grant = await deps.db.get<AgentGrantRecord>(grantPath(record.grantId));
   if (grant === null || grant.revokedAt !== null) return null;
-  return { token, accountId: record.accountId, clientId: record.clientId, grantId: record.grantId, expiresAt: record.expiresAt };
+  return { token, accountId: record.accountId, clientId: record.clientId, grantId: record.grantId, scope: grant.scope, expiresAt: record.expiresAt };
 }
 
 export interface AgentGrantView {

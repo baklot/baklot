@@ -2,7 +2,8 @@ import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import type { StudioServerDeps } from "../server/deps.ts";
 import { oauthRoutes } from "../server/routes/oauth.ts";
-import { tokenPath, verifyAccessToken } from "../server/oauth.ts";
+import { tokenPath, verifyAccessToken, type AgentGrantRecord } from "../server/oauth.ts";
+import { digestOf } from "../server/identity.ts";
 import {
   ACCOUNT,
   CLIENT_REDIRECT,
@@ -331,10 +332,66 @@ describe("agent OAuth surface (L88)", () => {
     const { deps } = countingDeps();
     await withServer(deps, [oauthRoutes], async (port) => {
       const resource = parse(await loopbackRequest(port, { method: "GET", path: "/.well-known/oauth-protected-resource" }));
+      expect(member(resource, "scopes_supported")).toEqual(["studio:work"]);
       expect(fieldOf(resource, "resource")).toBe(`${deps.config.publicOrigin}/mcp`);
       const server = parse(await loopbackRequest(port, { method: "GET", path: "/.well-known/oauth-authorization-server" }));
       expect(member(server, "code_challenge_methods_supported")).toEqual(["S256"]);
-      expect(member(server, "scopes_supported")).toEqual(["studio:assess"]);
+      expect(member(server, "scopes_supported")).toEqual(["studio:work"]);
+    });
+  });
+
+  test("legacy scope cannot be newly authorized and an old code exchange reports its stored scope", async () => {
+    const { deps } = countingDeps();
+    await withServer(deps, [oauthRoutes], async (port) => {
+      const session = await signIn(deps, ACCOUNT);
+      const clientId = await registeredClient(port);
+      const verifier = verifierOf();
+      const refusal = await loopbackRequest(port, {
+        method: "GET", path: authorizePath(clientId, verifier, { scope: "studio:assess" }), headers: { cookie: session.cookie },
+      });
+      expect(refusal.status).toBe(302);
+      expect(new URL(refusal.headers.location ?? "").searchParams.get("error")).toBe("invalid_scope");
+
+      // A code already issued before the scope cutover still exchanges for its original scope.
+      const code = await issueCode(port, deps, session, clientId, verifier);
+      await deps.db.transaction(async (tx) => {
+        const path = `studioAgentCodes/${digestOf(code)}`;
+        const record = await tx.get<{ readonly scope: string }>(path);
+        if (record === null) throw new Error("missing code");
+        tx.set(path, { ...record, scope: "studio:assess" });
+      });
+      const exchanged = await exchange(port, clientId, code, verifier);
+      expect(exchanged.status).toBe(200);
+      expect(fieldOf(parse(exchanged), "scope")).toBe("studio:assess");
+      const access = await verifyAccessToken(deps, fieldOf(parse(exchanged), "access_token"));
+      expect(access?.scope).toBe("studio:assess");
+    });
+  });
+
+  test("refresh retains the stored legacy scope and cannot upgrade it", async () => {
+    const { deps } = countingDeps();
+    await withServer(deps, [oauthRoutes], async (port) => {
+      const session = await signIn(deps, ACCOUNT);
+      const clientId = await registeredClient(port);
+      const tokens = await connectAgent(port, deps, session, clientId, verifierOf());
+      const access = await verifyAccessToken(deps, tokens.access);
+      if (access === null) throw new Error("missing grant");
+      await deps.db.transaction(async (tx) => {
+        const path = `studioAgentGrants/${access.grantId}`;
+        const grant = await tx.get<AgentGrantRecord>(path);
+        if (grant === null) throw new Error("missing grant");
+        tx.set(path, { ...grant, scope: "studio:assess" });
+      });
+      const widened = await loopbackRequest(port, {
+        method: "POST", path: "/oauth/token", headers: { "content-type": TOKEN_FORM },
+        body: form({ grant_type: "refresh_token", refresh_token: tokens.refresh, client_id: clientId, scope: "studio:work" }),
+      });
+      expect(widened.status).toBe(400);
+      expect(parse(widened)).toEqual({ error: "invalid_scope" });
+      const rotated = await refresh(port, clientId, tokens.refresh);
+      expect(rotated.status).toBe(200);
+      expect(fieldOf(parse(rotated), "scope")).toBe("studio:assess");
+      expect((await verifyAccessToken(deps, fieldOf(parse(rotated), "access_token")))?.scope).toBe("studio:assess");
     });
   });
 });

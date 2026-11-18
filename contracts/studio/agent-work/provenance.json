@@ -33,6 +33,26 @@
       "assumptions": ["A claim binds the executor and lease."],
       "dropped": []
     },
+    "valid-running-connected-failure.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/agent-work.schema.json"],
+      "assumptions": ["A single semantic failure leaves a claim running."],
+      "dropped": []
+    },
+    "invalid-running-two-connected-failures.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/agent-work.schema.json"],
+      "assumptions": ["Two semantic failures require unusable or superseded work."],
+      "dropped": [],
+      "rejects": { "layer": "schema", "instancePath": "/state", "keyword": "enum" }
+    },
+    "invalid-three-connected-failures.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/agent-work.schema.json"],
+      "assumptions": ["Only one retry is permitted."],
+      "dropped": [],
+      "rejects": { "layer": "schema", "instancePath": "/connectedFailures", "keyword": "enum" }
+    },
     "invalid-running-executor.json": {
       "class": "synthetic",
       "sources": ["contracts/studio/agent-work.schema.json"],

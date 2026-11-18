@@ -11,7 +11,7 @@ import { instructionsFor, type StudioAgentSubjectMaker } from "./agent-instructi
 import { agentRowMakers } from "./agent-makers.ts";
 import type { StudioAgentOutput, StudioAgentWorkRecord, StudioHostedExecutor } from "./agent-ports.ts";
 import { readAgentWork, readStageAgentState } from "./agent-records.ts";
-import { AGENT_STUDIO_LEASE_MS, assertAgentWorkFenceInTransaction, holdAgentWork, prepareAgentWorkFence, recordAgentWorkSend, releaseAgentWorkClaim, supersedeAgentWork, type AgentWorkLease, type AgentRunnerLease, type StudioAgentReviewSourcePort } from "./agent-work.ts";
+import { AGENT_STUDIO_LEASE_MS, assertAgentWorkFenceInTransaction, fenceAgentReviewMedia, holdAgentWork, prepareAgentWorkFence, recordAgentWorkOperation, recordAgentWorkSend, releaseAgentWorkClaim, supersedeAgentWork, type AgentWorkLease, type AgentRunnerLease, type StudioAgentReviewSourcePort } from "./agent-work.ts";
 import { validateAgentGeneration, validateAgentMade, validateAgentRead } from "./agent-validate.ts";
 import { studioArtifactPointerPath, studioDigest, type StudioGateActionPayload, type StudioRuntime } from "./contract.ts";
 import { asJson, outstandingStudioActions, studioProduction, type StudioAddress } from "./controller-core.ts";
@@ -204,18 +204,19 @@ export function createHostedAgentExecutor(options: StudioHostedAgentExecutorOpti
           const sent = previous.filter(submitted);
           if (sent.length > 0) {
             if (work.instructionsDigest !== null && work.context !== null) {
-              for (const operation of previous) await recordAgentWorkSend(rt, address, { ...transition, instructionsDigest: work.instructionsDigest, context: work.context, operationId: operation.id });
+              for (const operation of previous) await recordAgentWorkOperation(rt, address, { ...transition, instructionsDigest: work.instructionsDigest, contextDigest: work.context.digest, operationId: operation.id });
             }
             return hold("submission_unknown", "The earlier result is unavailable and will not be sent again.");
           }
-          const fence = await prepareAgentWorkFence(rt, address, work.workId);
+          const inputFence = await prepareAgentWorkFence(rt, address, work.workId);
           const maker = await subjectMaker(rt.db, address, work);
           const instructions = instructionsFor(work, maker === undefined ? {} : { subjectMaker: maker });
           const assembled = await assembleAgentContext(rt, address, work, options.reviewSource === undefined ? {} : { reviewSource: options.reviewSource });
           if (assembled.kind === "held") return hold(assembled.reason, assembled.detail);
-          if (studioDigest(assembled.sourceFence) !== studioDigest(fence.source)) return moved();
+          if (studioDigest(assembled.sourceFence) !== studioDigest(inputFence.source)) return moved();
+          const fence = await fenceAgentReviewMedia(rt, address, inputFence, assembled.parts);
           await rt.db.transaction(async (tx) => { await assertAgentWorkFenceInTransaction(tx, rt, address, fence, lease, context.runner); await subjectMaker(tx, address, work); });
-          await recordAgentWorkSend(rt, address, { ...transition, instructionsDigest: instructions.digest, context: assembled.context });
+          await recordAgentWorkSend(rt, address, { ...transition, instructionsDigest: instructions.digest, context: assembled.context, fence });
           const policy = await readStudioPolicy(rt.db, address);
           const pin = gate && options.gateReadPin ? await options.gateReadPin(rt, address, action.payload as unknown as StudioGateActionPayload) : null;
           const baseRequest: StudioModelCallRequest = { operationClass, stationId: work.stageId, pin, instructions: instructions.text, parts: assembled.parts, schema: asJson(instructions.answerSchema), maxOutputTokens: instructions.maxOutputTokens };
@@ -244,7 +245,7 @@ export function createHostedAgentExecutor(options: StudioHostedAgentExecutorOpti
               answerDigest = studioDigest(answer.answer);
             } catch (error) {
               const observed = await operationsOf(rt, address, actionId, work);
-              for (const operation of observed) await recordAgentWorkSend(rt, address, { ...transition, instructionsDigest: instructions.digest, context: assembled.context, operationId: operation.id });
+              for (const operation of observed) await recordAgentWorkOperation(rt, address, { ...transition, instructionsDigest: instructions.digest, contextDigest: assembled.context.digest, operationId: operation.id });
               if (error instanceof StudioModelCallRefused) {
                 if (!observed.some((operation) => operation.id === error.operationId)) throw new StateConflict("the refused model operation is not in the action");
                 if (error.code !== "invalid_answer") return hold("submission_unknown", error.message);
@@ -257,7 +258,7 @@ export function createHostedAgentExecutor(options: StudioHostedAgentExecutorOpti
               else throw error;
             }
             const members = await operationsOf(rt, address, actionId, work);
-            for (const operation of members) await recordAgentWorkSend(rt, address, { ...transition, instructionsDigest: instructions.digest, context: assembled.context, operationId: operation.id });
+            for (const operation of members) await recordAgentWorkOperation(rt, address, { ...transition, instructionsDigest: instructions.digest, contextDigest: assembled.context.digest, operationId: operation.id });
             const paid = members.filter(submitted);
             const paidSteps = new Set(paid.map((operation) => operation.logicalStepId));
             if (paid.length !== attempt || paidSteps.size !== paid.length || !paidSteps.has(stepOf(work, attempt))) throw new StateConflict("agent paid attempt membership changed");

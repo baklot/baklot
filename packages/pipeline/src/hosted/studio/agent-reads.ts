@@ -166,11 +166,11 @@ export async function completeStudioAgentOutput(
   address: StudioAddress,
   claimed: StudioAgentWorkRecord,
   output: StudioAgentOutput,
-  leases: { readonly runner: StudioAgentRunnerLease; readonly work: StudioAgentWorkLease },
+  leases: { readonly runner?: StudioAgentRunnerLease; readonly work: StudioAgentWorkLease },
   ports?: StudioAgentWorkPorts,
 ): Promise<void> {
   if (output.workId !== claimed.workId) throw new StateConflict("output names different work");
-  const input: StudioAgentCompletionInput = { output, lease: leases.work, runner: leases.runner, ...(ports === undefined ? {} : { ports }) };
+  const input: StudioAgentCompletionInput = { output, lease: leases.work, ...(leases.runner === undefined ? {} : { runner: leases.runner }), ...(ports === undefined ? {} : { ports }) };
   if (output.kind === "read") await completeAgentRead(rt, address, input);
   else await completeAgentCandidate(rt, address, input);
 }

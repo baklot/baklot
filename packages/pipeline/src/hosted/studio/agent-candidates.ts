@@ -14,7 +14,7 @@ import { instructionsFor, type StudioAgentInstructions } from "./agent-instructi
 import type { StudioAgentOutput } from "./agent-ports.ts";
 import { agentCandidateHeadPath, agentCandidatePath, readAgentWork } from "./agent-records.ts";
 import { validateAgentGeneration, validateAgentMade } from "./agent-validate.ts";
-import { assertAgentWorkFenceInTransaction, finishAgentWorkInTransaction, prepareAgentWorkFence, type AgentWorkLease, type AgentRunnerLease, type StudioAgentInputFence, type StudioAgentWorkPorts } from "./agent-work.ts";
+import { agentWorkChallenge, assertAgentWorkFenceInTransaction, fenceAgentReviewMedia, finishAgentWorkInTransaction, prepareAgentWorkFence, type AgentWorkLease, type AgentRunnerLease, type StudioAgentInputFence, type StudioAgentWorkPorts } from "./agent-work.ts";
 import { prepareStudioArtifactRevision, prepareStudioArtifactWrite, readStudioArtifact, StudioArtifactConflict, writePreparedStudioArtifactRevisions, type StudioArtifactWrite } from "./artifact-store.ts";
 import { applyOperations, studioAfterChange, studioStaleOf } from "./change.ts";
 import { studioDigest, studioProductionScope, type StudioPerson, type StudioRuntime } from "./contract.ts";
@@ -52,7 +52,7 @@ export async function prepareAgentCompletion(rt: StudioRuntime, address: StudioA
   if (work.executor === "studio") {
     if (executor.kind !== "hosted" || input.lease.owner !== "studio-work" || !executor.provider || !executor.model || executor.clientId !== null || work.operationIds.length === 0) throw new StateConflict("executor does not match the work claim");
   } else if (work.executor === "assistant") {
-    if (executor.kind !== "connected" || !executor.clientId || input.lease.owner !== `assistant:${executor.clientId}`) throw new StateConflict("executor does not match the work claim");
+    if (executor.kind !== "connected" || !executor.clientId || input.lease.owner !== `assistant:${executor.clientId}` || executor.promptDigest !== agentWorkChallenge(work)) throw new StateConflict("executor does not match the work claim");
   } else throw new StateConflict("work has no executor");
   if (new Set(work.operationIds).size !== work.operationIds.length) throw new StateConflict("invalid operation membership");
   const storedOperations = await Promise.all(work.operationIds.map((id) => rt.db.get<ProviderOperation>(hostedOperationPath(address.accountId, id))));
@@ -67,7 +67,7 @@ export async function prepareAgentCompletion(rt: StudioRuntime, address: StudioA
   const fence = await prepareAgentWorkFence(rt, address, work.workId);
   const served = await assembleAgentContext(rt, address, work, input.ports);
   if (served.kind !== "ready" || canonicalStateJson(served.context) !== canonicalStateJson(work.context) || studioDigest(served.sourceFence) !== studioDigest(fence.source)) throw new StateConflict("binding_moved");
-  return { work, fence, instructions, operations };
+  return { work, fence: await fenceAgentReviewMedia(rt, address, fence, served.parts), instructions, operations };
 }
 
 export async function assertAgentCompletion(tx: StateTransaction, rt: StudioRuntime, address: StudioAddress, input: StudioAgentCompletionInput, prepared: PreparedAgentCompletion): Promise<void> {
