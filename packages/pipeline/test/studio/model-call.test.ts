@@ -19,6 +19,7 @@ import { readOperationLedger } from "../../src/hosted/operation-ledger.ts";
 import { emptyActionOperationIndex, hostedActionOperationIndexPath, hostedOperationId, hostedOperationPath, operationInputDigest, operationTransportDigest, OperationRepository, type OperationAuthority, type OperationTransport, type ProviderOperation } from "../../src/hosted/operation-state.ts";
 import { hostedAccountKey, hostedActionPath, hostedProductionPath, type Action, type Json, type Lease, type Production, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
 import { loadProviderCatalog, type ProviderCatalog } from "../../src/hosted/provider-catalog.ts";
+import { publishJsonValue } from "../../src/hosted/state-values.ts";
 import { StudioAdmissionHeld } from "../../src/hosted/studio/admission.ts";
 import { assertStudioLease } from "../../src/hosted/studio/controller-core.ts";
 import { interpretationQuote } from "../../src/hosted/studio/interpretation-pricing.ts";
@@ -304,6 +305,27 @@ describe("hosted studio model calls", () => {
   }
  });
 
+ test("a paged per-item rendition is sent only when its index and file match", async () => {
+  for (const mismatch of [false, true]) {
+   const h = await harness({ keys: ["gemini"], models: [GEMINI] });
+   const review = await reviewFixture(h);
+   const entries = [{ track: "V1", id: "SH1", source: { artifactId: "take/SH1/1", revision: 1, digest: review.ref.digest }, digest: review.ref.digest, bytes: review.ref.bytes, mediaType: "video/mp4", frames: 30, rate: 30, preview: null, strip: null }];
+   const ref = await publishJsonValue(h.db, { kind: "production", ...h.address }, "review-media-items", entries);
+   await h.db.transaction(async (tx) => tx.set(review.statePath, { ...review.state, outputs: { ...review.state.outputs!, items: ref } }));
+   const rendition: StudioReviewRenditionRef = { ...review.ref, rendition: { role: "item", track: "V1", id: "SH1", index: ref.digest }, bytes: review.ref.bytes + (mismatch ? 1 : 0) };
+   const request: StudioModelCallRequest = { ...h.request, parts: [{ kind: "video", rendition }] };
+   if (mismatch) {
+    await expect(callStudioModel(h.db, h.address, h.claim, request, h.port, { ...h.options, readInput: review.readInput })).rejects.toThrow("review rendition");
+    expect(h.gemini.generations).toHaveLength(0);
+   } else {
+    const result = await callStudioModel(h.db, h.address, h.claim, request, h.port, { ...h.options, readInput: review.readInput });
+    expect(result.answer).toEqual(ANSWER);
+    expect(h.gemini.generations).toHaveLength(1);
+   }
+   expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(0);
+  }
+ });
+
  test("a stale review index is refused before the owned media is read", async () => {
   const h = await harness({ keys: ["gemini"], models: [GEMINI] });
   const review = await reviewFixture(h);
@@ -424,6 +446,8 @@ describe("hosted studio model calls", () => {
    { kind: "audio", rendition: review.ref },
    { kind: "video", rendition: { ...review.ref, rendition: { role: "window", at: -1 } } },
    { kind: "video", rendition: { ...review.ref, rendition: { role: "preview" } } },
+   { kind: "image", rendition: { ...review.ref, mediaType: "image/jpeg", rendition: { role: "item-strip", track: "V1", id: "shot", index: `sha256:${"a".repeat(64)}` } } },
+   { kind: "audio", rendition: { ...review.ref, mediaType: "audio/mp4", rendition: { role: "speech" } } },
    { kind: "video", input: MEDIA_REF, rendition: review.ref },
   ];
   for (const part of bad) {

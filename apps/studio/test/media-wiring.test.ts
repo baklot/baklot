@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { StudioReviewSource } from "../../../packages/core/src/studio/review-media.ts";
 import { MemoryGcsStorageDriver } from "../../../packages/core/src/gcs-driver.ts";
+import { withArtifactScope } from "../../../packages/core/src/gcs-store.ts";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
 import { hostedProductionPath, type Production } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { createStudioMediaStore } from "../../../packages/pipeline/src/hosted/studio/media-store.ts";
@@ -41,17 +42,20 @@ async function world() {
   let beforeDerive: (() => Promise<void>) | undefined;
   const rt: StudioReviewRuntime = {
     db, clock: () => now, leaseMs: 30_000, maxClockSkewMs: 1000, isProven: () => false, interpreter: null,
-    media: { store, jobs: { async start() { return true; } }, async notify() {}, tool: {
-      async derive(input) {
-        await beforeDerive?.();
-        const copy = await store.put(input.owner, Buffer.from("copy"), "video/mp4", input.guard);
-        const windows = await Promise.all(input.windows.map(async (window, index) => {
-          const media = await store.put(input.owner, Buffer.from(`window-${index}`), "video/mp4", input.guard);
-          return { digest: media.digest, bytes: media.bytes, start: window.start, duration: window.duration };
-        }));
-        return { kind: "review-media", sourceDigest: input.program.digest, probe: { frames: 180, rate: 30, width: 320, height: 180, audio: true, durationSeconds: 6 }, copy: { digest: copy.digest, bytes: copy.bytes, mediaType: "video/mp4", frames: 180, keyframeInterval: 15, bFrames: 0, moovFirst: true }, windows, preview: null, strip: null, tool: { name: "ffmpeg", version: "fixture" } };
-      },
-    } },
+    media: {
+      store, jobs: { async start() { return true; } }, async notify() { }, tool: {
+        async derive(input) {
+          await beforeDerive?.();
+          const copy = await store.put(input.owner, Buffer.from("copy"), "video/mp4", input.guard);
+          const windows = await Promise.all(input.windows.map(async (window, index) => {
+            const media = await store.put(input.owner, Buffer.from(`window-${index}`), "video/mp4", input.guard);
+            return { digest: media.digest, bytes: media.bytes, start: window.start, duration: window.duration };
+          }));
+          return { kind: "review-media", sourceDigest: input.program.digest, probe: { frames: 180, rate: 30, width: 320, height: 180, audio: false, durationSeconds: 6 }, sound: null, copy: { digest: copy.digest, bytes: copy.bytes, mediaType: "video/mp4", frames: 180, keyframeInterval: 15, bFrames: 0, moovFirst: true }, windows, preview: null, strip: null, tool: { name: "ffmpeg", version: "fixture" } };
+        },
+        async transcribe() { throw new Error("No audio to transcribe"); },
+      }
+    },
   };
   const fixture = JSON.parse(readFileSync(new URL("../../../contracts/studio/review-media/valid-source-cut.json", import.meta.url), "utf8")) as StudioReviewSource;
   const requested = await requestStudioReviewMedia(rt, address, { ...fixture, joins: null, programs: [{ key: "DEFAULT_MEDIA", digest: program.digest, mediaType: "video/mp4" }] }, null);
@@ -159,11 +163,14 @@ test("the stage requests a copy on opening, reuses its job on reload, then serve
     } });
     const start = media.jobs.start.bind(media.jobs);
     let starts = 0;
-    Object.defineProperty(media.jobs, "start", { value: async (target: Parameters<typeof start>[0]) => {
-      starts++;
-      return start(target);
-    } });
-    const file = await store.put({ ...target, unitId: "fixture", operation: "animatic" }, fixture.versions[0].bytes, "video/mp4");
+    Object.defineProperty(media.jobs, "start", {
+      value: async (target: Parameters<typeof start>[0]) => {
+        starts++;
+        return start(target);
+      }
+    });
+    const file = await withArtifactScope({ untilMs: Date.now() + 60_000 }, () =>
+      store.put({ ...target, unitId: "fixture", operation: "animatic" }, fixture.versions[0].bytes, "video/mp4"));
     await writeStudioArtifact(db, { ...target, artifactId: "animatic", type: "animatic", baseRevision: null, content: null, digest: file.digest, author: { kind: "person", accountId: session.accountId }, origin: "human_edit", summary: "Made." });
     const base = `/api/studio/productions/${productionId}/stages/animatic`;
     const initial = await send(stack, "GET", base, session);

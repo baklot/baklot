@@ -9,7 +9,7 @@ import { validateContainer } from "./container.ts";
 
 export const TRANSCRIBE_MAX_SOURCE_BYTES = 2 * 1024 * 1024 * 1024;
 export const TRANSCRIBE_MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
-const MAX_WAV_BYTES = 512 * 1024 * 1024;
+export const TRANSCRIBE_MAX_WAV_BYTES = 512 * 1024 * 1024;
 // whisper.cpp's full JSON offsets are centiseconds, multiplied by 10 for milliseconds.
 const WORD_TIME_RESOLUTION_MS = 10;
 // AAC can decode one padded 1024-sample frame beyond its probed duration.
@@ -21,7 +21,7 @@ const MAX_WORDS = 200_000;
 const MAX_TEXT = 2_000_000;
 const DIGEST = /^sha256:[0-9a-f]{64}$/;
 const AUDIO_FORMATS: Readonly<Record<string, string>> = {
- "audio/wav": "wav", "audio/x-wav": "wav", "audio/mpeg": "mp3", "audio/mp4": "mov", "audio/flac": "flac", "audio/x-flac": "flac",
+ "audio/wav": "wav", "audio/x-wav": "wav", "audio/mpeg": "mp3", "audio/mp4": "mov", "video/mp4": "mov", "audio/flac": "flac", "audio/x-flac": "flac",
 };
 const MODEL = "/opt/whisper/ggml-large-v3-turbo-q5_0.bin";
 const VAD_MODEL = "/opt/whisper/ggml-silero-v5.1.2.bin";
@@ -113,7 +113,8 @@ function record(value: unknown): value is Record<string, unknown> {
 function speechSegments(output: string): Array<{ start: number; end: number }> {
  const count = output.match(/Detected (\d+) speech segments:/);
  if (!count) throw new TranscribeError("worker_unavailable", "Voice detection returned an invalid result");
- const found = [...output.matchAll(/Speech segment \d+: start = ([0-9.]+), end = ([0-9.]+)/g)].map(match => ({ start: Number(match[1]), end: Number(match[2]) }));
+ // The VAD CLI emits centiseconds; word timestamps below are milliseconds.
+ const found = [...output.matchAll(/Speech segment \d+: start = ([0-9.]+), end = ([0-9.]+)/g)].map(match => ({ start: Number(match[1]) / 100, end: Number(match[2]) / 100 }));
  if (found.length !== Number(count[1]) || found.some(segment => !Number.isFinite(segment.start) || !Number.isFinite(segment.end) || segment.start < 0 || segment.end < segment.start)) {
   throw new TranscribeError("worker_unavailable", "Voice detection returned invalid segments");
  }
@@ -227,12 +228,12 @@ export async function runTranscription(path: string, request: TranscribeRequest,
  const dir = await mkdtemp(join(tmpdir(), "backlot-transcribe-"));
  let complete = false;
  try {
-  if (request.mediaType === "audio/mp4") await validateContainer(path, info.size);
+  if (request.mediaType === "audio/mp4" || request.mediaType === "video/mp4") await validateContainer(path, info.size);
   const wav = join(dir, "audio.wav"), native = join(dir, "native"), transcriptPath = join(dir, "transcript.json");
-  await runTranscribeTool("ffmpeg", ["-nostdin", "-v", "error", "-protocol_whitelist", "file,pipe", "-f", AUDIO_FORMATS[request.mediaType]!, "-i", path, "-map", "0:a:0", "-vn", "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", "-fs", String(MAX_WAV_BYTES), "-f", "wav", "-y", wav], remaining());
+  await runTranscribeTool("ffmpeg", ["-nostdin", "-v", "error", "-protocol_whitelist", "file,pipe", "-f", AUDIO_FORMATS[request.mediaType]!, "-i", path, "-map", "0:a:0", "-vn", "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", "-fs", String(TRANSCRIBE_MAX_WAV_BYTES), "-f", "wav", "-y", wav], remaining());
   const wavSize = (await stat(wav)).size;
   if (wavSize < 45) throw new TranscribeError("source_unreadable", "Decoded audio is empty");
-  if (wavSize >= MAX_WAV_BYTES) throw new TranscribeError("too_long", "Decoded audio exceeds its limit");
+  if (wavSize >= TRANSCRIBE_MAX_WAV_BYTES) throw new TranscribeError("too_long", "Decoded audio exceeds its limit");
   const durationMs = await decodedDurationMs(wav, wavSize);
   const versionOutput = await runTranscribeTool("whisper-cli", ["--version"], remaining());
   const version = `${versionOutput.stdout}\n${versionOutput.stderr}`.match(/whisper\.cpp version:\s*([^\s]+)/)?.[1];
@@ -276,7 +277,7 @@ export async function readTranscriptionResponse(source: Readable, sourceDigest: 
   throw new TranscribeError(value.code as TranscribeFailureCode, "The isolated transcription failed", value.detail as string | undefined);
  }
  if (!record(value) || value.kind !== "transcription" || value.sourceDigest !== sourceDigest || !record(value.transcript) || !record(value.tool) ||
-  typeof value.durationMs !== "number" || !Number.isSafeInteger(value.durationMs * 16) || value.durationMs <= 0 || value.durationMs > MAX_WAV_BYTES / 32 ||
+  typeof value.durationMs !== "number" || !Number.isSafeInteger(value.durationMs * 16) || value.durationMs <= 0 || value.durationMs > TRANSCRIBE_MAX_WAV_BYTES / 32 ||
   typeof value.transcript.digest !== "string" || !DIGEST.test(value.transcript.digest) || !Number.isSafeInteger(value.transcript.bytes) ||
   Number(value.transcript.bytes) < 1 || Number(value.transcript.bytes) > TRANSCRIBE_MAX_RESPONSE_BYTES - 4096 || value.transcript.mediaType !== "application/json" ||
   value.tool.name !== "whisper.cpp" || typeof value.tool.version !== "string" || !value.tool.version || value.tool.version.length > 100) throw new Error("Invalid transcription outcome");

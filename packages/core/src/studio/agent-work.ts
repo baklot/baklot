@@ -2,6 +2,7 @@ import { z } from "zod";
 import { studioAgentRoleIdSchema } from "./agent-charter.ts";
 import { studioAgentExecutorChoiceSchema } from "./agent-executor.ts";
 import { agentBoundedText } from "./agent-rules.ts";
+import { REVIEW_MEDIA_PERMANENT_CODES } from "./review-media.ts";
 import {
   artifactIdSchema, artifactRefSchema, creativeStationSchema, digestSchema, engineGateSchema,
   nonEmptyStringSchema, nonNegativeIntegerSchema, positiveIntegerSchema, principalSchema,
@@ -10,7 +11,7 @@ import {
 import { validateWithZod, type StudioValidationResult } from "./validation.ts";
 
 /** SHA-256 pins for the three persisted record schemas. */
-export const AGENT_WORK_SCHEMA_SHA256 = "a89919245786f2399ccee5d3831241e1b2247369207398659ddc655506f6412d";
+export const AGENT_WORK_SCHEMA_SHA256 = "3fc949715afa092e0b413800c48c1c19743bace41e3d617fcdfe1170bf5d5bdd";
 export const AGENT_CANDIDATE_SCHEMA_SHA256 = "4224b77d361f0227b0a1cd1ffa694c7f2ca47024597eac3a7cfbc3fe5523d31d";
 export const AGENT_READ_SCHEMA_SHA256 = "47a3a97d1bcdb73f7120b7f87a7a328c27d06102a4e0086cd29a513ba7bad69e";
 
@@ -63,7 +64,12 @@ export const studioAgentWorkRecordSchema = z.object({
   contextDigest: digestSchema.nullable(),
   context: studioAgentContextSchema.nullable(),
   state: studioAgentWorkStateSchema,
-  hold: z.object({ reason: statusReasonCodeSchema, detail: z.string() }).strict().nullable(),
+  hold: z.object({
+    reason: statusReasonCodeSchema, detail: z.string(), media: z.object({
+      stageId: creativeStationSchema, version: positiveIntegerSchema.nullable(),
+      failure: z.object({ scope: z.enum(["copy", "speech"]), code: z.enum(REVIEW_MEDIA_PERMANENT_CODES) }).strict().nullable(),
+    }).strict().optional()
+  }).strict().nullable(),
   lease: z.object({ owner: nonEmptyStringSchema, claimId: nonEmptyStringSchema, epoch: nonNegativeIntegerSchema, expiresAtMs: nonNegativeIntegerSchema }).strict().nullable(),
   operationIds: z.array(nonEmptyStringSchema),
   resultId: nonEmptyStringSchema.nullable(),
@@ -191,6 +197,7 @@ export const studioAgentReadHeadSchema = z.object({
 });
 
 export type StudioAgentWorkRecord = z.infer<typeof studioAgentWorkRecordSchema>;
+export type StudioAgentHoldMedia = NonNullable<NonNullable<StudioAgentWorkRecord["hold"]>["media"]>;
 export type StudioAgentWorkIndex = z.infer<typeof studioAgentWorkIndexSchema>;
 export type StudioAgentWorkOpen = z.infer<typeof studioAgentWorkOpenSchema>;
 export type StudioAgentCandidate = z.infer<typeof studioAgentCandidateSchema>;

@@ -8,7 +8,7 @@ import type { ReviewMediaRecord, ReviewMediaState } from "../../../core/src/stud
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { hostedProductionPath, type StateTransaction } from "../../src/hosted/production-state.ts";
 import { createStudioMediaStore, parseStudioReviewStagingName, studioReviewStagingObjectName, STUDIO_MEDIA_PREFIX, type StudioMediaOwner } from "../../src/hosted/studio/media-store.ts";
-import { reclaimStudioReviewStaging, studioReviewMediaFor, studioReviewRecordDigests, type StudioReviewReclaimRuntime } from "../../src/hosted/studio/review-media.ts";
+import { reclaimStudioReviewStaging, studioReviewMediaFor, studioReviewRecordFiles, type StudioReviewReclaimRuntime } from "../../src/hosted/studio/review-media.ts";
 
 const BUCKET = "orphan-test";
 const NOW = Date.UTC(2026, 10, 15, 12);
@@ -67,7 +67,7 @@ describe("review staging and metadata-only reclamation", () => {
   test("guarded derivatives stay outside store-v2 before commit; a live lease protects staging", async () => {
     const w = await world(); const object = await w.stage();
     expect(await w.driver.stat(BUCKET, objectOf(w.digest))).toBeNull();
-    expect(await w.store.staging!.promote(w.owner, w.digest, { generation: object.generation, bytes: w.bytes.length, mediaType: "image/png" }, false)).toBeNull();
+    expect(await w.store.staging!.promote(w.owner, w.digest, { generation: object.generation, bytes: w.bytes.length, mediaType: "image/png" }, false, null)).toBeNull();
     expect(await w.driver.stat(BUCKET, objectOf(w.digest))).toBeNull();
     await expect(w.store.staging!.remove(w.name, object.generation)).rejects.toThrow("review staging removal is not fenced");
     expect(w.driver.deletes).toEqual([]);
@@ -168,7 +168,7 @@ describe("review staging and metadata-only reclamation", () => {
     for (const expected of records) {
       const read = await studioReviewMediaFor(w.db, ADDRESS, "animatic", expected.record.version);
       expect(read?.record.id).toBe(expected.record.id);
-      const digests = studioReviewRecordDigests(read!);
+      const digests = await studioReviewRecordFiles(w.db, ADDRESS, read!);
       expect(digests).toContain(sharedDigest);
       for (const digest of digests) {
         const metadata = await w.store.stat(ADDRESS, digest);
@@ -188,7 +188,7 @@ describe("review staging and metadata-only reclamation", () => {
     const output = { rate: 30, frames: 1, timeline: { digest: w.digest, bytes: w.bytes.length }, proxies: [{ key: "DEFAULT_MEDIA", digest: w.digest, mediaType: "video/mp4", bytes: w.bytes.length, frames: 1, width: 1, height: 1, audio: false, keyframeInterval: 1, bFrames: 0, moovFirst: true }], windows: [], tool: { name: "ffmpeg", version: "test" }, preview: null, strip: null };
     await w.db.transaction(async (tx) => { tx.set(claimPath, { schemaVersion: 1, generation: 1, committed: { outputs: output, sources: { [w.digest]: source } } }); });
     await writeFile(artifact.path, "changed");
-    expect(await w.store.staging!.promote(w.owner, w.digest, source, false)).not.toBeNull();
+    expect(await w.store.staging!.promote(w.owner, w.digest, source, false, null)).not.toBeNull();
     const stored = await w.driver.download(BUCKET, objectOf(w.digest));
     expect(Buffer.from(stored!.bytes)).toEqual(w.bytes);
     expect(stored!.metadata.metadata).toEqual({ digest: w.digest, bytes: String(w.bytes.length), mediaType: "image/png" });
@@ -202,7 +202,7 @@ describe("review staging and metadata-only reclamation", () => {
       await w.db.transaction(async (tx) => { tx.set(claimPath, { schemaVersion: 1, generation: 1, committed: { outputs: output, sources: { [w.digest]: source } } }); });
       if (failure === "poisoned") await w.driver.upload(BUCKET, objectOf(w.digest), "not-the-digest");
       else await w.driver.upload(BUCKET, w.name, "replacement");
-      expect(await w.store.staging!.promote(w.owner, w.digest, source, true)).toBeNull();
+      expect(await w.store.staging!.promote(w.owner, w.digest, source, true, null)).toBeNull();
       if (failure === "poisoned") expect(Buffer.from((await w.driver.download(BUCKET, objectOf(w.digest)))!.bytes).toString()).toBe("not-the-digest");
       else expect(await w.driver.stat(BUCKET, objectOf(w.digest))).toBeNull();
     }

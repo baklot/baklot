@@ -67,7 +67,7 @@ export async function prepareAgentCompletion(rt: StudioRuntime, address: StudioA
   const fence = await prepareAgentWorkFence(rt, address, work.workId);
   const served = await assembleAgentContext(rt, address, work, input.ports);
   if (served.kind !== "ready" || canonicalStateJson(served.context) !== canonicalStateJson(work.context) || studioDigest(served.sourceFence) !== studioDigest(fence.source)) throw new StateConflict("binding_moved");
-  return { work, fence: await fenceAgentReviewMedia(rt, address, fence, served.parts), instructions, operations };
+  return { work, fence: await fenceAgentReviewMedia(rt, address, fence, served.parts, served.evidence, served.items), instructions, operations };
 }
 
 export async function assertAgentCompletion(tx: StateTransaction, rt: StudioRuntime, address: StudioAddress, input: StudioAgentCompletionInput, prepared: PreparedAgentCompletion): Promise<void> {
