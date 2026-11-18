@@ -28,7 +28,7 @@ export function noteStamp(note: StudioStageNote): HTMLElement {
   return h("span", { class: "stamp", "data-status": status }, word);
 }
 
-function noteCard(view: StudioStageView, note: StudioStageNote, actions: StageScreenActions): HTMLElement {
+export function noteCard(view: StudioStageView, note: StudioStageNote, actions: StageScreenActions): HTMLElement {
   const alert = h("p", { class: "call-alert", role: "alert", hidden: true });
   const withdraw = note.mayWithdraw ? h("button", { type: "button", class: "quiet", "data-action": "note-withdraw", "data-note-id": note.id }, "Withdraw") : null;
   if (withdraw !== null) {

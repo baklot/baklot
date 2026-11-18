@@ -10,7 +10,7 @@ import {
 import { validateWithZod, type StudioValidationResult } from "./validation.ts";
 
 /** SHA-256 pins for the three persisted record schemas. */
-export const AGENT_WORK_SCHEMA_SHA256 = "a89919245786f2399ccee5d3831241e1b2247369207398659ddc655506f6412d";
+export const AGENT_WORK_SCHEMA_SHA256 = "72ee796e2e69da0a8e7f5542cda99b3d687ad113dcb418f15fa6fa1cc46d6a98";
 export const AGENT_CANDIDATE_SCHEMA_SHA256 = "4224b77d361f0227b0a1cd1ffa694c7f2ca47024597eac3a7cfbc3fe5523d31d";
 export const AGENT_READ_SCHEMA_SHA256 = "47a3a97d1bcdb73f7120b7f87a7a328c27d06102a4e0086cd29a513ba7bad69e";
 
@@ -87,6 +87,12 @@ export const studioAgentWorkIndexSchema = z.object({
     if (entry.state === "running" && entry.executor === null) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["executor"], message: "running work names its executor" });
   })),
   runner: z.object({ executionNonce: nonEmptyStringSchema, expiresAtMs: nonNegativeIntegerSchema }).strict().nullable(),
+  launch: z.object({
+    attemptId: z.string().regex(/^[a-f0-9]{32}$/),
+    state: z.enum(["starting", "requested", "failed"]),
+    at: z.string().regex(/^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z$/)
+      .refine((value) => Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value, "must be a canonical UTC timestamp"),
+  }).strict().optional(),
 }).strict();
 export const studioAgentWorkOpenSchema = z.object({
   schemaVersion: z.literal(1),

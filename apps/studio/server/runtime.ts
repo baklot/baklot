@@ -36,7 +36,7 @@ import { publishStudioStartFrame } from "../../../packages/pipeline/src/hosted/s
 import { STUDIO_GATE_RELEASE } from "../../../packages/pipeline/src/hosted/studio/release-data.ts";
 import { afterStudioAct } from "../../../packages/pipeline/src/hosted/studio/after-act.ts";
 import { reclaimStudioReviewStaging } from "../../../packages/pipeline/src/hosted/studio/review-media.ts";
-import { parseStudioIndex, studioIndexPath } from "../../../packages/pipeline/src/hosted/studio/views.ts";
+import { parseStudioIndex, studioIndexPath } from "../../../packages/pipeline/src/hosted/studio/production-index.ts";
 import { sweepStudioWork, type StudioOxenReconcileState, type StudioReconcileResult, type StudioRefreshChecksPort, type StudioWorkRuntime } from "../../../packages/pipeline/src/hosted/studio/work-index.ts";
 import type { StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/front-door.ts";
 import { studioModelPortOf } from "./model-port.ts";

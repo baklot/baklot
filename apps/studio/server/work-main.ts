@@ -1,6 +1,12 @@
 import { Firestore } from "@google-cloud/firestore";
 import { SecretManagerServiceClient } from "@google-cloud/secret-manager";
 import { createCloudRunJobDispatcher } from "../../../packages/bridge/src/cloud-run-job.ts";
+import type { GcsStorageDriver } from "../../../packages/core/src/gcs-driver.ts";
+import { createHostedAgentExecutor } from "../../../packages/pipeline/src/hosted/studio/agent-hosted.ts";
+import { loadStudioAgentTasks } from "../../../packages/pipeline/src/hosted/studio/agent-instructions.ts";
+import { requestAgentWorkDispatch } from "../../../packages/pipeline/src/hosted/studio/agent-dispatch.ts";
+import { afterStudioAct } from "../../../packages/pipeline/src/hosted/studio/after-act.ts";
+import { completeStudioAgentOutput } from "../../../packages/pipeline/src/hosted/studio/agent-reads.ts";
 import { FirestoreStateDatabase } from "../../../packages/pipeline/src/hosted/firestore-state.ts";
 import type { StateDatabase } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import type { StudioAgentTaskLookup } from "../../../packages/pipeline/src/hosted/studio/agent-availability.ts";
@@ -14,6 +20,10 @@ import type { StudioAddress } from "../../../packages/pipeline/src/hosted/studio
 import { studioRuntimeOf } from "./app.ts";
 import { readDeployedConfig, type DeployedEnvironment } from "./config.ts";
 import type { StudioClock, StudioSecretReader, StudioServerDeps, VendorFetch } from "./deps.ts";
+import { deployedStudioMediaRuntime } from "./media-runtime.ts";
+import { studioModelPortOf } from "./model-port.ts";
+import { studioAgentReviewSource } from "./agent-review-source.ts";
+import { studioVault } from "./vault.ts";
 
 const WORK_BUDGET_MS = 12 * 60_000;
 const WORK_RENEW_MS = 60_000;
@@ -192,7 +202,8 @@ export async function runProductionWork(rt: StudioRuntime, address: StudioAddres
       });
       if (needsSuccessor) {
         if (rt.workDispatcher === undefined) throw new Error("agent work dispatcher is required for the successor");
-        await rt.workDispatcher.dispatch(address);
+        const launch = await requestAgentWorkDispatch(rt, address);
+        if (!launch.ok) throw launch.error;
       }
     }
   } catch (error) {
@@ -214,8 +225,45 @@ export interface DeployedWorkInjection {
   readonly secrets: StudioSecretReader;
   readonly clock?: StudioClock;
   readonly vendorFetch?: VendorFetch;
+  readonly mediaDriver?: GcsStorageDriver;
+  readonly mediaToken?: () => Promise<string>;
+  readonly workToken?: () => Promise<string | null>;
+  readonly workApiOrigin?: string;
   /** The wiring binds the hosted executor and the fenced result recorder here. */
   readonly bind?: (runtime: StudioRuntime, deps: StudioServerDeps, environment: DeployedEnvironment) => { readonly runtime: StudioRuntime; readonly options: RunProductionWorkOptions };
+}
+
+function bindDeployedAgentWork(runtime: StudioRuntime, deps: StudioServerDeps): { readonly runtime: StudioRuntime; readonly options: RunProductionWorkOptions } {
+  const vault = studioVault(deps);
+  const executor = createHostedAgentExecutor({
+    port: studioModelPortOf(deps.vendorFetch),
+    keys: async (accountId, provider, revision) => {
+      if (provider !== "openai" && provider !== "gemini") return null;
+      return vault.retrieveForWorker({ accountId }, provider, revision);
+    },
+    readInput: async (address, _claim, input) => {
+      const store = deps.media?.store;
+      if (store === undefined) throw new Error("studio media is unavailable");
+      const file = await store.stat(address, input.digest);
+      if (file === null || file.bytes < 1 || file.mediaType !== input.mediaType || ("bytes" in input && file.bytes !== input.bytes)) {
+        throw new Error("studio media is unavailable");
+      }
+      const bytes = await store.readRange(address, input.digest, { start: 0, end: file.bytes - 1 });
+      if (bytes === null) throw new Error("studio media is unavailable");
+      return bytes;
+    },
+    reviewSource: studioAgentReviewSource,
+  });
+  return {
+    runtime: { ...runtime, agentExecutor: executor },
+    options: {
+      taskFor: (stageId) => loadStudioAgentTasks()[stageId],
+      complete: async (rt, address, work, output, leases) => {
+        await completeStudioAgentOutput(rt, address, work, output, leases, { reviewSource: studioAgentReviewSource });
+        await afterStudioAct(rt, address, { kind: "work_finished", workId: output.workId });
+      },
+    },
+  };
 }
 
 /** Validates the job configuration before opening the store or reading the vault key. */
@@ -225,16 +273,32 @@ export async function startDeployedWork(env: Readonly<Record<string, string | un
   if (environment.work === undefined) throw new Error("STUDIO_WORK_JOB and STUDIO_RENDER_URL are required for studio-work");
   const vaultMaster = await injected.secrets.access(environment.vaultMasterSecret);
   if (vaultMaster.byteLength !== VAULT_MASTER_BYTES) throw new Error("the STUDIO_VAULT_MASTER_SECRET payload must be 32 bytes");
-  const deps: StudioServerDeps = {
+  const dispatcher = createCloudRunJobDispatcher({
+    job: environment.work.job, fetch: injected.vendorFetch ?? fetch,
+    ...(injected.workToken === undefined ? {} : { getAccessToken: injected.workToken }),
+    ...(injected.workApiOrigin === undefined ? {} : { apiOrigin: injected.workApiOrigin }),
+  });
+  const baseDeps: StudioServerDeps = {
     config: environment.config,
     db: injected.openDatabase(environment.gcpProject, environment.firestoreDatabase),
     clock: injected.clock ?? { now: () => Date.now() },
     vendorFetch: injected.vendorFetch ?? ((input, init) => fetch(input, init)),
     vaultMaster,
+    pricing: environment.pricing,
+    workDispatcher: dispatcher,
+    renderUrl: environment.work.renderUrl,
   };
-  const runtime: StudioRuntime = { ...studioRuntimeOf(deps), workDispatcher: createCloudRunJobDispatcher({ job: environment.work.job }) };
-  const bound = injected.bind?.(runtime, deps, environment);
-  await runProductionWork(bound?.runtime ?? runtime, address, bound?.options);
+  const deps: StudioServerDeps = environment.media === undefined ? baseDeps : {
+    ...baseDeps,
+    media: deployedStudioMediaRuntime(baseDeps, environment.media, {
+      project: environment.gcpProject,
+      ...(injected.mediaDriver === undefined ? {} : { driver: injected.mediaDriver }),
+      ...(injected.mediaToken === undefined ? {} : { token: injected.mediaToken }),
+    }),
+  };
+  const runtime: StudioRuntime = studioRuntimeOf(deps);
+  const bound = injected.bind?.(runtime, deps, environment) ?? bindDeployedAgentWork(runtime, deps);
+  await runProductionWork(bound.runtime, address, bound.options);
 }
 
 export async function main(env: Readonly<Record<string, string | undefined>> = process.env, args: readonly string[] = process.argv.slice(2)): Promise<void> {

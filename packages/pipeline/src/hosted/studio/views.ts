@@ -1,5 +1,5 @@
 /** Read models for production creation, account settings and change proposals. */
-import { hostedAccountKey, hostedProductionPath, type Json, type Production, type StateDatabase } from "../production-state.ts";
+import { hostedProductionPath, type Json, type Production, type StateDatabase } from "../production-state.ts";
 import type { StudioPerson, StudioProposalRecord } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { isStudioState } from "./kind.ts";
@@ -19,9 +19,8 @@ import { readStudioArtifact } from "./artifact-store.ts";
 import { changeScopeOf } from "./change-scope.ts";
 import { loadStudioStageRegistry } from "./stage-registry.ts";
 import { studioDayMonth, studioMoney, type StudioLineLink } from "./stage-view.ts";
+import { readStudioListedProductions } from "./production-listing.ts";
 
-/** `format` of an account's production index at `hostedAccounts/<acct>/studioProductions/index`, oldest first. */
-export const STUDIO_PRODUCTION_INDEX_FORMAT = "studio-production-index-v1";
 
 const SCRIPT_ARTIFACT = "script";
 
@@ -147,28 +146,6 @@ export interface StudioNewView {
 }
 
 
-/** One account production index entry. */
-export interface StudioIndexEntry {
- /** The production's id. */
- readonly productionId: string;
- /** When the production was created, as an ISO timestamp. */
- readonly createdAt: string;
-}
-
-/** The path of an account's production index. */
-export function studioIndexPath(accountId: string): string {
- return `hostedAccounts/${hostedAccountKey(accountId)}/studioProductions/index`;
-}
-
-/** Reads an account's production index, checking its format, oldest first. Throws on any other value. */
-export function parseStudioIndex(value: unknown): readonly StudioIndexEntry[] {
- const fields = objectOf(value, "production index");
- if (fields.format !== STUDIO_PRODUCTION_INDEX_FORMAT) throw new Error("production index has an unknown format");
- return listOf(fields.productions, "productions").map((entry) => {
-  const record = objectOf(entry, "production index entry");
-  return { productionId: textOf(record.productionId, "productionId"), createdAt: textOf(record.createdAt, "createdAt") };
- });
-}
 
 /** Reads a production and refuses anything that is not a studio production. Other accounts get the same answer as a miss. */
 export async function studioProductionOf(db: StateDatabase, address: StudioAddress): Promise<Production> {
@@ -184,11 +161,6 @@ export async function readStudioTitle(db: StateDatabase, address: StudioAddress)
  return stored === null ? null : parseStudioTitle(stored);
 }
 
-/** The account's productions, newest first. */
-export async function readStudioIndexNewestFirst(db: StateDatabase, accountId: string): Promise<readonly StudioIndexEntry[]> {
- const stored = await db.get<Json>(studioIndexPath(accountId));
- return stored === null ? [] : [...parseStudioIndex(stored)].reverse();
-}
 
 
 /** The new production screen: the starter, read from the committed starter content. Reads nothing from the store. */
@@ -471,7 +443,7 @@ async function readChangeCap(db: StateDatabase, accountId: string): Promise<numb
 export async function readStudioLimitsView(db: StateDatabase, accountId: string): Promise<StudioLimitsView> {
  const budgets = new BudgetRepository(db, accountId);
  const productions: StudioLimitsProduction[] = [];
- for (const entry of await readStudioIndexNewestFirst(db, accountId)) {
+ for (const entry of await readStudioListedProductions(db, accountId)) {
   const address = { accountId, productionId: entry.productionId };
   productions.push({
    productionId: entry.productionId,

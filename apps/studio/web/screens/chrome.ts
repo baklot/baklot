@@ -3,7 +3,7 @@ import { h, replaceChildren } from "../dom.ts";
 import { spendBlock } from "./studio.ts";
 
 /** The page the person is on, for `aria-current`. The studio's own link is current on Productions only. */
-export type ChromePlace = "studio" | "passkey" | "keys" | "limits" | null;
+export type ChromePlace = "studio" | "passkey" | "keys" | "limits" | "agents" | "tools" | null;
 
 export interface ChromeOptions {
   /** The email of the signed-in person, or null when signed out. */
@@ -64,6 +64,8 @@ export function renderChrome(topbar: Element, options: ChromeOptions): void {
         h("a", { href: "/account/passkey", "aria-current": current(options.place === "passkey") }, "Passkey"),
         options.standing === "member" ? null : [
           h("a", { href: "/account/keys", "aria-current": current(options.place === "keys") }, "Keys"),
+          h("a", { href: "/tools", "aria-current": current(options.place === "tools") }, "Tools"),
+          h("a", { href: "/account/agents", "aria-current": current(options.place === "agents") }, "Connected agents"),
           h("a", { href: "/account/limits", "aria-current": current(options.place === "limits") }, "Spending limits"),
         ],
       )

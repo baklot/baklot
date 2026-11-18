@@ -1,13 +1,16 @@
 import { studioAgentExecutorChoiceSchema, type StudioAgentExecutorChoice } from "../../../../packages/core/src/studio/agent-executor.ts";
 import { creativeStationSchema, type CreativeStation } from "../../../../packages/core/src/studio/common.ts";
 import { StateConflict } from "../../../../packages/pipeline/src/hosted/production-state.ts";
-import { setAgentExecutor } from "../../../../packages/pipeline/src/hosted/studio/agent-executor.ts";
+import { afterStudioAct } from "../../../../packages/pipeline/src/hosted/studio/after-act.ts";
+import { requestAgentWorkDispatch } from "../../../../packages/pipeline/src/hosted/studio/agent-dispatch.ts";
+import { readAgentExecutor, setAgentExecutor } from "../../../../packages/pipeline/src/hosted/studio/agent-executor.ts";
+import { readAgentWorkIndex, readStageAgentState } from "../../../../packages/pipeline/src/hosted/studio/agent-records.ts";
 import { queueMakeAgain, type StudioMakeAgainResult } from "../../../../packages/pipeline/src/hosted/studio/agent-work.ts";
 import type { StudioPerson } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
 import type { StudioAddress } from "../../../../packages/pipeline/src/hosted/studio/controller-core.ts";
 import type { StudioRuntime } from "../../../../packages/pipeline/src/hosted/studio/front-door.ts";
 import { STUDIO_GATE_RELEASE } from "../../../../packages/pipeline/src/hosted/studio/release-data.ts";
-import type { StudioStageViewOptions } from "../../../../packages/pipeline/src/hosted/studio/stage-view.ts";
+import { readStudioStageCallView, type StudioStageViewOptions } from "../../../../packages/pipeline/src/hosted/studio/stage-view.ts";
 import { studioProductionOf, StudioViewRefused, type StudioViewRefusalCode } from "../../../../packages/pipeline/src/hosted/studio/views.ts";
 import { HttpError, type StudioContext, type StudioRoute, type StudioRouteModule } from "../http.ts";
 import { listAgentGrants } from "../oauth.ts";
@@ -19,7 +22,6 @@ const MAKE_AGAIN_PATH = "/api/studio/productions/:id/stages/:stageId/work/again"
 const PRODUCTION_ID = /^[A-Za-z0-9_-]{1,100}$/;
 const TIME_ZONE = /^[A-Za-z0-9_+\-/]{1,64}$/;
 const DIGEST_MAX_LENGTH = 2000;
-const LOG_MESSAGE_LIMIT = 500;
 
 /** Status and code only, as the stage routes answer a view refusal: nothing about another account's records is disclosed. */
 const VIEW_REFUSAL_STATUS: Readonly<Record<StudioViewRefusalCode, number>> = {
@@ -60,7 +62,7 @@ export function agentWorkRoutes(rt: StudioRuntime): StudioRouteModule {
         const body = executorBodyOf(ctx);
         const person: StudioPerson = { kind: "person", accountId: session.accountId };
         const saved = await executorChanged(() => setAgentExecutor(rt, { accountId: session.accountId }, { person, ...body }));
-        await startRunners(rt, session.accountId, saved.queuedProductionIds, EXECUTOR_PATH);
+        await Promise.all(saved.queuedProductionIds.map((productionId) => requestAgentWorkDispatch(rt, { accountId: session.accountId, productionId })));
         ctx.json(200, { revision: saved.revision });
       },
     },
@@ -79,9 +81,20 @@ export function agentWorkRoutes(rt: StudioRuntime): StudioRouteModule {
           const zone = body["tz"];
           const options = await optionsOf(rt, session.accountId, typeof zone === "string" && TIME_ZONE.test(zone) ? zone : "");
           const person: StudioPerson = { kind: "person", accountId: session.accountId };
+          const [state, index, choice, view] = await Promise.all([
+            readStageAgentState(rt.db, address, stageId), readAgentWorkIndex(rt.db, address),
+            readAgentExecutor(rt.db, address.accountId), readStudioStageCallView(rt, address, person, stageId, options),
+          ]);
+          if (view.viewDigest !== viewDigest) throw new StateConflict("view_changed");
+          const now = (rt.clock ?? Date.now)();
+          const runnerActive = index.runner !== null && index.runner.expiresAtMs > now + rt.maxClockSkewMs;
+          const queued = state.work.find((work) => work.state === "queued");
+          if (queued !== undefined && choice.choice === "studio" && rt.workDispatcher !== undefined && !runnerActive && index.launch?.state === "failed") {
+            return { address, queued: { workId: queued.workId, dispatch: true } };
+          }
           return { address, queued: await queueMakeAgain(rt, address, { person, stageId, viewDigest, options }) };
         });
-        if (result.queued.dispatch) await startRunners(rt, session.accountId, [result.address.productionId], MAKE_AGAIN_PATH);
+        if (result.queued.workId !== null) await afterStudioAct(rt, result.address, { kind: "make_again", stageId, workId: result.queued.workId });
         ctx.json(200, makeAgainAnswerOf(result.queued));
       },
     },
@@ -132,31 +145,6 @@ function makeAgainAnswerOf(result: StudioMakeAgainResult): StudioMakeAgainAnswer
   throw new Error("Make again queued nothing and gave no reason");
 }
 
-/**
- * Starts the runner of each production through the dispatcher port, after the act has committed. With no dispatcher bound
- * the work stays queued and the next act in that production starts it. A failed start is logged, without ids, and never
- * fails the act: the work it would have run is still queued.
- */
-async function startRunners(rt: StudioRuntime, accountId: string, productionIds: readonly string[], route: string): Promise<void> {
-  const dispatcher = rt.workDispatcher;
-  if (dispatcher === undefined || productionIds.length === 0) return;
-  const started = await Promise.allSettled(productionIds.map(async (productionId) => dispatcher.dispatch({ accountId, productionId })));
-  for (const outcome of started) {
-    if (outcome.status === "rejected") logStartFailure(route, outcome.reason);
-  }
-}
-
-function logStartFailure(route: string, error: unknown): void {
-  console.log(
-    JSON.stringify({
-      severity: "ERROR",
-      event: "work_start_failed",
-      route,
-      name: error instanceof Error ? error.name : typeof error,
-      message: (error instanceof Error ? error.message : String(error)).slice(0, LOG_MESSAGE_LIMIT),
-    }),
-  );
-}
 
 function stageOf(ctx: StudioContext): CreativeStation {
   const result = creativeStationSchema.safeParse(ctx.params["stageId"]);

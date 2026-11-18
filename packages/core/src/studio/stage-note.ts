@@ -3,7 +3,7 @@ import { anchorSchema, creativeStationSchema, digestSchema, opaqueAccountIdSchem
 import { validateWithZod, type StudioValidationResult } from "./validation.ts";
 
 /** SHA-256 of contracts/studio/stage-note.schema.json. */
-export const STUDIO_STAGE_NOTE_SCHEMA_SHA256 = "375fef96d14f7ac89e9a577a7a6bfdbb5afec2e0c7a84379fe11be59161bd866";
+export const STUDIO_STAGE_NOTE_SCHEMA_SHA256 = "57029236b752eab50a6a735a8e051498d16eedff620d1e346d4da7c59b2deabd";
 
 const personSchema = z.object({ kind: z.literal("person"), accountId: opaqueAccountIdSchema }).strict();
 const bodySchema = z.string().min(1).refine((body) => [...body].length <= 2000, "must be at most 2000 characters");
@@ -16,10 +16,18 @@ export const stageNoteSchema = z.object({
   stageId: creativeStationSchema,
   madeOn: z.object({ version: positiveIntegerSchema.nullable(), bindingDigest: digestSchema }).strict(),
   anchor: anchorSchema.nullable(),
+  target: z.object({ kind: z.literal("candidate"), candidateId: z.string().regex(/^cand_[a-f0-9]{32}$/), digest: digestSchema }).strict().optional(),
   author: personSchema,
   body: bodySchema,
   createdAt: timestampSchema,
-}).strict();
+}).strict().superRefine((note, ctx) => {
+  if (note.target !== undefined && (note.madeOn.version !== null || note.madeOn.bindingDigest !== note.target.digest)) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["madeOn"], message: "a candidate note binds its candidate digest and no ordinary revision" });
+  }
+  if (note.target !== undefined && note.anchor !== null) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["anchor"], message: "a candidate-wide note has no ordinary-version anchor" });
+  }
+});
 
 export const stageNoteAnswerSchema = z.object({
   author: answerAuthorSchema,

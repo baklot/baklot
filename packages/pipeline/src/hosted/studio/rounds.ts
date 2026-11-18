@@ -241,7 +241,7 @@ async function roundSnapshot(rt: StudioRuntime, address: StudioAddress, person: 
     mediaOf(db, address, round, production),
   ]);
   const [records, calls] = await Promise.all([readStageNotes(db, address, round.stageId, noteHead), readStageCalls(db, address, round.stageId, callHead)]);
-  const notes = noteStates(records, await readStageNoteSends(db, address, round.stageId, calls));
+  const notes = noteStates(records.filter(({ note }) => note.target === undefined), await readStageNoteSends(db, address, round.stageId, calls));
   const record = currentRound(review, round);
   const items = record === null ? [] : currentItems(review, record);
   const version = record?.version ?? null;

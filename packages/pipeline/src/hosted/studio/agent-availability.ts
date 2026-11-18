@@ -2,12 +2,17 @@ import { STUDIO_AGENT_ROLES } from "../../../../core/src/studio/agent-roles.ts";
 import { studioAgentTaskSchema, type StudioAgentTask } from "../../../../core/src/studio/agent-task.ts";
 import type { CreativeStation, StatusReasonCode } from "../../../../core/src/studio/common.ts";
 import type { OperationClass } from "../../../../core/src/operation-classes.ts";
+import { lookupTextModelFacts } from "../../../../providers/src/text-model-facts.ts";
+import { loadProviderCatalog } from "../provider-catalog.ts";
 import { hostedProductionPath, type Production } from "../production-state.ts";
 import { StateValueIntegrityError } from "../state-values.ts";
 import type { StudioRuntime } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { readAgentExecutor } from "./agent-executor.ts";
-import { agentWorkOpenHasRoom, readAgentWorkOpen, readStageAgentState } from "./agent-records.ts";
+import { agentWorkOpenHasRoom, readAgentWorkIndex, readAgentWorkOpen, readStageAgentState } from "./agent-records.ts";
+import { studioClassReadiness } from "./class-readiness.ts";
+import { quoteRefusal, type InterpretationMediaKind } from "./interpretation-pricing.ts";
+import { readStudioPolicy } from "./production.ts";
 import { STAGE_REASON_LINES, type StudioLineLink } from "./stage-view.ts";
 
 /** C2 supplies validated, shipped task data through this lookup. */
@@ -31,6 +36,30 @@ export interface StudioAgentAvailability {
   readonly reason: StatusReasonCode | null;
   readonly capacity?: { readonly openWork: number };
 }
+
+/** Check sourced models and saved keys without sending, reserving or inventing a quote. */
+export const studioAgentReadiness: StudioAgentReadinessPort = async (rt, address, input) => {
+  const catalog = loadProviderCatalog();
+  const policy = await readStudioPolicy(rt.db, address);
+  const now = (rt.clock ?? Date.now)();
+  const available = await studioClassReadiness(rt.db, address.accountId, input.operationClass, {
+    commercial: policy.nonCommercial !== true, pin: null, draft: "any", catalog, now,
+  });
+  if (available.kind === "no_cap") return { state: "held", reason: "spend_refused", cause: "cap_unset" };
+  if (available.kind === "needs_key") return { state: "held", reason: "credential_unavailable", cause: "key_missing" };
+  if (available.kind !== "ready") return { state: "held", reason: "route_unavailable", cause: "model_unavailable" };
+  const capability = input.medium === "image" ? "readsImages" : input.medium === "video" ? "readsVideo" : input.medium === "audio" ? "readsAudio" : null;
+  const modalities: InterpretationMediaKind[] = input.medium === "video" ? ["video", "image", "audio"] : input.medium === "text" ? [] : [input.medium];
+  const eligible = available.candidates.some(({ provider, model }) => {
+    if (provider !== "openai" && provider !== "gemini") return false;
+    const entry = catalog.entry(provider, model);
+    const fact = capability === null ? null : entry?.capabilities[capability];
+    if (capability !== null && (fact === undefined || fact === null || !("value" in fact) || fact.value !== true)) return false;
+    const facts = lookupTextModelFacts(provider, model);
+    return facts.ok && quoteRefusal(facts.facts, new Date(now).toISOString().slice(0, 10), { outputCap: input.maxOutputTokens, modalities }) === null;
+  });
+  return eligible ? { state: "ready" } : { state: "held", reason: "route_unavailable", cause: "model_unavailable" };
+};
 
 export async function agentWorkAvailability(rt: StudioRuntime, address: StudioAddress, stageId: CreativeStation, kind: "make" | "revise" | "read", options: {
   readonly taskFor: StudioAgentTaskLookup;
@@ -71,6 +100,17 @@ export async function agentWorkAvailability(rt: StudioRuntime, address: StudioAd
       return { state: "needs_executor", line: `This stage is made by the ${role}. Connect an assistant, or choose the studio, to have it made.`, links: [{ text: "Connect an assistant", path: "/account/agents" }], reason: "route_unavailable" };
     }
     return { state: "ready", line: `Waiting for ${connected.clientName} to ${kind === "read" ? "read" : "make"} it.`, links: [], reason: null };
+  }
+  const index = await readAgentWorkIndex(rt.db, address);
+  const now = (rt.clock ?? Date.now)();
+  const runnerActive = index.runner !== null && index.runner.expiresAtMs > now + rt.maxClockSkewMs;
+  if (state.work.some((work) => work.kind === kind && work.role === selected.role && work.state === "queued") &&
+    !runnerActive && (rt.workDispatcher === undefined || index.launch?.state === "failed")) {
+    return {
+      state: "held", line: rt.workDispatcher === undefined
+        ? "The studio cannot start this work yet. It remains queued."
+        : "This stage could not start. Make again starts it.", links: [], reason: "route_unavailable"
+    };
   }
   const medium = kind === "read" && "medium" in selected ? selected.medium : "text";
   const readiness = await options.readiness(rt, address, { stageId, operationClass: kind === "read" ? "model-review" : "agent-authoring", medium, maxOutputTokens: selected.maxOutputTokens });

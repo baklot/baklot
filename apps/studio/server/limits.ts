@@ -16,7 +16,8 @@ import { ownerActChallengePath, personAccountAuthority, prepareOwnerAct, recordO
 import { withStudioSpendRead } from "../../../packages/pipeline/src/hosted/studio/spend.ts";
 import { effectiveStageDefinition, loadStudioStageRegistry } from "../../../packages/pipeline/src/hosted/studio/stage-registry.ts";
 import { studioMoney } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
-import { readStudioIndexNewestFirst, readStudioTitle, StudioViewRefused, studioProductionOf } from "../../../packages/pipeline/src/hosted/studio/views.ts";
+import { readStudioTitle, StudioViewRefused, studioProductionOf } from "../../../packages/pipeline/src/hosted/studio/views.ts";
+import { readStudioListedProductions } from "../../../packages/pipeline/src/hosted/studio/production-listing.ts";
 import type { StudioServerDeps } from "./deps.ts";
 import { accountPath, type StudioAccountRecord } from "./identity.ts";
 import { FormRefused, microsOf, objectOf, stringOf } from "./forms.ts";
@@ -217,7 +218,7 @@ export async function readStudioLimitsView(db: StateDatabase, accountId: string,
  if (productionId !== null && !PRODUCTION_ID.test(productionId)) throw new StudioViewRefused("not_found", "production not found");
  return withStudioSpendRead(db, async (snapshot) => {
   const registry = loadStudioStageRegistry();
-  const index = await readStudioIndexNewestFirst(snapshot, accountId);
+  const index = await readStudioListedProductions(snapshot, accountId);
   const productions = await Promise.all(index.map(async ({ productionId: id }) => {
    const address = { accountId, productionId: id };
    await studioProductionOf(snapshot, address);

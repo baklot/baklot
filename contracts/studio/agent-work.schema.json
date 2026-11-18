@@ -483,6 +483,24 @@
               "type": "null"
             }
           ]
+        },
+        "launch": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["attemptId", "state", "at"],
+          "properties": {
+            "attemptId": { "type": "string", "pattern": "^[a-f0-9]{32}$" },
+            "state": { "enum": ["starting", "requested", "failed"] },
+            "at": {
+              "type": "string",
+              "pattern": "^[0-9]{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]\\.[0-9]{3}Z$",
+              "allOf": [
+                { "not": { "pattern": "^[0-9]{4}-(?:04|06|09|11)-31T" } },
+                { "not": { "pattern": "^[0-9]{4}-02-(?:30|31)T" } },
+                { "if": { "pattern": "^[0-9]{4}-02-29T" }, "then": { "pattern": "^(?:[0-9]{2}(?:0[48]|[2468][048]|[13579][26])|(?:0[48]|[2468][048]|[13579][26]|00)00)-02-29T" } }
+              ]
+            }
+          }
         }
       }
     },

@@ -2,6 +2,8 @@ import { afterEach, describe, expect, test } from "bun:test";
 import workFixture from "../../../contracts/studio/agent-work/valid-queued.json";
 import { studioAgentWorkRecordSchema, type StudioAgentWorkRecord } from "../../../packages/core/src/studio/agent-work.ts";
 import type { CreativeStation } from "../../../packages/core/src/studio/common.ts";
+import { hostedProductionPath, type Production } from "../../../packages/pipeline/src/hosted/production-state.ts";
+import { parseStudioIndex, STUDIO_PRODUCTION_INDEX_FORMAT, studioIndexPath } from "../../../packages/pipeline/src/hosted/studio/production-index.ts";
 import {
   agentWorkIndexPath, agentWorkOpenFits, agentWorkOpenPath, agentWorkPath, emptyAgentWorkIndex, emptyAgentWorkOpen, readAgentWork,
 } from "../../../packages/pipeline/src/hosted/studio/agent-records.ts";
@@ -110,6 +112,34 @@ async function readOfCurrentScript(world: World, address: StudioAddress): Promis
 }
 
 describe("who does the agent work (L-AGENTS 3.4, 5.4)", () => {
+  test("the connected-agents count excludes an incomplete production until its listing commits", async () => {
+    const w = await world();
+    const listed = await createProduction(w.stack, w.owner, "agent-listing-complete");
+    const partial = "partial-production";
+    const path = studioIndexPath(w.owner.accountId);
+    const production = await w.rt.db.get<Production>(hostedProductionPath(w.owner.accountId, listed));
+    const index = parseStudioIndex(await w.rt.db.get(path));
+    if (production === null) throw new Error("production missing");
+    await w.rt.db.transaction(async (tx) => {
+      tx.set(hostedProductionPath(w.owner.accountId, partial), { ...production, id: partial });
+      tx.set(agentWorkOpenPath(w.owner.accountId), {
+        ...emptyAgentWorkOpen(), items: [
+          { productionId: listed, workId: `work_${"1".repeat(64)}` },
+          { productionId: partial, workId: `work_${"2".repeat(64)}` },
+        ]
+      });
+    });
+    const count = async () => {
+      const response = await send(w.stack, "GET", "/api/studio/account/agents", { cookie: w.owner.cookie });
+      expect(response.status).toBe(200);
+      return member(member(jsonOf(response), "openWork"), "count");
+    };
+    expect(await count()).toBe(1);
+    await w.rt.db.transaction(async (tx) => {
+      tx.set(path, { format: STUDIO_PRODUCTION_INDEX_FORMAT, productions: [...index, { productionId: partial, createdAt: new Date().toISOString() }] });
+    });
+    expect(await count()).toBe(2);
+  });
   test("with nothing set the assistant does it; saving the studio returns the next revision and the view reads it back", async () => {
     const w = await world();
     expect(await executorOf(w, w.owner)).toEqual({ choice: "assistant", revision: 0 });
@@ -212,6 +242,26 @@ describe("Make again (L-AGENTS 3.4 item 4, addenda 81 and 84)", () => {
     expect([queued?.state, queued?.attempt, queued?.kind, queued?.startedBy.kind, queued?.startedBy.stageId]).toEqual(["queued", 2, "make", "make_again", PAGES]);
     expect((await readAgentWork(w.rt.db, address, held.workId))?.state).toBe("superseded");
     expect(dispatcher.started).toEqual([address]);
+  });
+
+  test("a failed launch retries the existing queued work on Make again", async () => {
+    const w = await world();
+    const productionId = await createProduction(w.stack, w.owner, "agent-work-start-retry");
+    const address = { accountId: w.owner.accountId, productionId };
+    await heldWork(w, address);
+    expect((await saveExecutor(w, w.owner, { executor: "studio", expectedRevision: 0 })).status).toBe(200);
+    let attempts = 0;
+    w.rt.workDispatcher = { async dispatch() { if (++attempts === 1) throw new Error("launch failed"); } };
+    const first = await send(w.stack, "POST", againPath(productionId, PAGES), { ...w.owner, json: { viewDigest: await viewDigestOf(w, w.owner, productionId) } });
+    expect(first.status).toBe(200);
+    const workId = member(jsonOf(first), "workId");
+    if (typeof workId !== "string") throw new Error("queued work id missing");
+    expect((await readAgentWork(w.rt.db, address, workId))?.state).toBe("queued");
+    const second = await send(w.stack, "POST", againPath(productionId, PAGES), { ...w.owner, json: { viewDigest: await viewDigestOf(w, w.owner, productionId) } });
+    expect(second.status).toBe(200);
+    expect(member(jsonOf(second), "workId")).toBe(workId);
+    expect((await readAgentWork(w.rt.db, address, workId))?.attempt).toBe(2);
+    expect(attempts).toBe(2);
   });
 
   test("on a held read of the current version it queues the read again; with the assistant choosing, no runner is started", async () => {

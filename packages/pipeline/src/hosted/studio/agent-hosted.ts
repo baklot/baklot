@@ -11,13 +11,14 @@ import { instructionsFor, type StudioAgentSubjectMaker } from "./agent-instructi
 import { agentRowMakers } from "./agent-makers.ts";
 import type { StudioAgentOutput, StudioAgentWorkRecord, StudioHostedExecutor } from "./agent-ports.ts";
 import { readAgentWork, readStageAgentState } from "./agent-records.ts";
-import { AGENT_STUDIO_LEASE_MS, assertAgentWorkFenceInTransaction, fenceAgentReviewMedia, holdAgentWork, prepareAgentWorkFence, recordAgentWorkOperation, recordAgentWorkSend, releaseAgentWorkClaim, supersedeAgentWork, type AgentWorkLease, type AgentRunnerLease, type StudioAgentReviewSourcePort } from "./agent-work.ts";
+import { AGENT_STUDIO_LEASE_MS, assertAgentWorkFenceInTransaction, fenceAgentReviewMedia, holdAgentWork, prepareAgentWorkFence, recordAgentWorkOperation, recordAgentWorkSend, releaseAgentWorkClaim, supersedeAgentWork, type AgentWorkLease, type AgentRunnerLease, type StudioAgentInputFence, type StudioAgentReviewSourcePort } from "./agent-work.ts";
 import { validateAgentGeneration, validateAgentMade, validateAgentRead } from "./agent-validate.ts";
 import { studioArtifactPointerPath, studioDigest, type StudioGateActionPayload, type StudioRuntime } from "./contract.ts";
 import { asJson, outstandingStudioActions, studioProduction, type StudioAddress } from "./controller-core.ts";
 import { STUDIO_AGENT_WORK_ACTION_FORMAT, STUDIO_AGENT_WORK_ACTION_KIND, STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND } from "./kind.ts";
 import { callStudioModel, StudioModelCallRefused, type StudioModelCallOptions, type StudioModelCallRequest, type StudioModelCallResult, type StudioModelPort } from "./model-call.ts";
 import { readStudioPolicy } from "./production.ts";
+import { studioReviewMediaFor } from "./review-media.ts";
 import { markStudioOpenWork } from "./work-index.ts";
 
 export interface StudioHostedAgentExecutorOptions {
@@ -41,6 +42,40 @@ type Transition = { readonly workId: string; readonly lease: AgentWorkLease; rea
 class AgentMediaUnavailable extends Error { }
 const stepOf = (work: StudioAgentWorkRecord, attempt: number): string => `agent/${work.stageId}/${work.kind}/${work.role}/${work.workId}/${work.attempt}/${attempt}`;
 const actionIdOf = (address: StudioAddress, work: StudioAgentWorkRecord, ordinal: number): string => hostedActionId(address.productionId, `agent-work/${work.workId}/${ordinal}`, work.inputBindingDigest);
+
+/** Only a new, finished and granted copy permits a free pre-admission retry. */
+async function replacementReviewReady(rt: StudioRuntime, address: StudioAddress, fence: StudioAgentInputFence): Promise<boolean> {
+  if (rt.media === undefined || !fence.reviewMedia?.length) return false;
+  let replaced = false;
+  for (const { ref } of fence.reviewMedia) {
+    let current;
+    try { current = await studioReviewMediaFor(rt.db, address, ref.stageId, ref.version); }
+    catch (error) { if (error instanceof StateConflict) return false; throw error; }
+    if (!current || current.state.state !== "finished" || !current.state.outputs) return false;
+    const outputs = current.state.outputs, selected = ref.rendition;
+    let file: { readonly digest: string; readonly bytes: number; readonly mediaType: string } | null = null;
+    if (selected.role === "proxy") {
+      const matches = outputs.proxies.filter((item) => item.key === selected.key);
+      if (matches.length === 1) file = matches[0]!;
+    } else if (selected.role === "window") {
+      const matches = outputs.windows.filter((item) => item.at === selected.at);
+      if (matches.length === 1) file = { ...matches[0]!, mediaType: "video/mp4" };
+    } else file = outputs[selected.role];
+    if (!file || !Number.isSafeInteger(file.bytes) || file.bytes < 1 || file.mediaType !== ref.mediaType) return false;
+    let stored;
+    try { stored = await rt.media.store.stat(address, file.digest); } catch { return false; }
+    if (!stored || stored.digest !== file.digest || stored.bytes !== file.bytes || stored.mediaType !== file.mediaType) return false;
+    // readRange verifies the stored object's generation and digest before returning even one byte.
+    try {
+      const firstByte = await rt.media.store.readRange(address, file.digest, { start: 0, end: 0 });
+      if (!firstByte || firstByte.byteLength !== 1) return false;
+    } catch { return false; }
+    if (current.record.id === ref.reviewMediaId) {
+      if (file.digest !== ref.digest || file.bytes !== ref.bytes) return false;
+    } else replaced = true;
+  }
+  return replaced;
+}
 
 /** Read subject provenance again at admission and dispatch, not only when it was queued. */
 async function subjectMaker(reader: Pick<StateTransaction, "get">, address: StudioAddress, work: StudioAgentWorkRecord): Promise<StudioAgentSubjectMaker | undefined> {
@@ -133,7 +168,7 @@ export function createHostedAgentExecutor(options: StudioHostedAgentExecutorOpti
           await holdAgentWork(rt, address, { ...transition, reason, detail, ...(unusable ? { unusable: true } : {}) });
           return null;
         };
-        const moved = async (): Promise<null> => {
+        const moved = async (finishFreeAction = false): Promise<null> => {
           let subjectMoved = false;
           try {
             await prepareAgentWorkFence(rt, address, work.workId);
@@ -142,7 +177,7 @@ export function createHostedAgentExecutor(options: StudioHostedAgentExecutorOpti
             if (!(error instanceof StateConflict) || error.message !== "binding_moved") throw error;
             subjectMoved = true;
           }
-          await close("binding_moved", !subjectMoved);
+          await close("binding_moved", !subjectMoved && !finishFreeAction);
           if (subjectMoved) await supersedeAgentWork(rt, address, transition);
           else await releaseAgentWorkClaim(rt, address, transition);
           return null;
@@ -254,8 +289,12 @@ export function createHostedAgentExecutor(options: StudioHostedAgentExecutorOpti
                 failure = error.failure?.kind === "parse" ? "The answer was not valid JSON."
                   : error.failure?.kind === "schema" ? `Schema ${error.failure.schemaPath} failed ${error.failure.keyword}.` : error.message;
               } else if (error instanceof StudioAdmissionHeld) return hold(error.reason, error.detail);
-              else if (error instanceof AgentMediaUnavailable || (error instanceof StateConflict && (error.message === "the model input is missing or does not match its digest" || error.message === "the review rendition is no longer current"))) return hold("binding_unavailable", STUDIO_AGENT_REVIEW_NOT_READY);
-              else throw error;
+              else if (error instanceof StateConflict && error.message === "the review rendition is no longer current") {
+                if (observed.length === 0 && work.operationIds.length === 0 && await replacementReviewReady(rt, address, fence)) return moved(!gate);
+                return hold("binding_unavailable", STUDIO_AGENT_REVIEW_NOT_READY);
+              } else if (error instanceof AgentMediaUnavailable || (error instanceof StateConflict && error.message === "the model input is missing or does not match its digest")) {
+                return hold("binding_unavailable", STUDIO_AGENT_REVIEW_NOT_READY);
+              } else throw error;
             }
             const members = await operationsOf(rt, address, actionId, work);
             for (const operation of members) await recordAgentWorkOperation(rt, address, { ...transition, instructionsDigest: instructions.digest, contextDigest: assembled.context.digest, operationId: operation.id });

@@ -1,5 +1,5 @@
 import { STUDIO_AGENT_ROLES } from "../../../../core/src/studio/agent-roles.ts";
-import { studioAgentReadSchema, type StudioAgentRead } from "../../../../core/src/studio/agent-work.ts";
+import { studioAgentReadSchema, type StudioAgentCandidate, type StudioAgentRead } from "../../../../core/src/studio/agent-work.ts";
 import { statusReasonCodeSchema, type ArtifactRef, type ControlMedium, type CreativeStation, type Principal, type StatusReasonCode, type WorkflowStatus } from "../../../../core/src/studio/common.ts";
 import { validateBrief, type Brief } from "../../../../core/src/studio/documents/brief.ts";
 import { validateShotContract } from "../../../../core/src/studio/documents/shot-contract.ts";
@@ -11,15 +11,18 @@ import type { StageCall } from "../../../../core/src/studio/stage-call.ts";
 import { hostedArtifactProductionGrantPath, type ArtifactProductionGrant } from "../artifact-grants.ts";
 import { readOwnedArtifact } from "../artifact-registry-v2.ts";
 import { BudgetRepository } from "../budget-state.ts";
-import { hostedActionPath, type Action, type StateDatabase } from "../production-state.ts";
-import { canonicalStateJson, StateValueIntegrityError } from "../state-values.ts";
+import { hostedActionPath, type Action, type Json, type StateDatabase } from "../production-state.ts";
+import { canonicalStateJson, loadJsonValue, StateValueIntegrityError } from "../state-values.ts";
 import type { WorkflowBinding, WorkflowEvidence } from "../workflow-graph.ts";
 import type { StudioAgentWorkRecord } from "./agent-ports.ts";
 import { agentReadPath, readAgentWork, readStageAgentState } from "./agent-records.ts";
+import { agentWorkAvailability, studioAgentReadiness } from "./agent-availability.ts";
+import { loadStudioAgentTasks } from "./agent-instructions.ts";
+import { readStudioAgentCandidateView } from "./agent-candidates.ts";
 import { readStudioArtifact, type StudioArtifactRead } from "./artifact-store.ts";
 import { studioAnchorPointsAt, studioAnchorWords, textAt } from "./anchors.ts";
 import { readStudioCommission } from "./commission-store.ts";
-import { studioArtifactPointerPath, studioArtifactRevisionPath, studioDigest, studioSubjectKey, type StudioArtifactSnapshot, type StudioBindingState, type StudioCheckRead, type StudioEffectiveSource, type StudioPerson, type StudioRuntime, type StudioSubject } from "./contract.ts";
+import { studioArtifactPointerPath, studioArtifactRevisionPath, studioDigest, studioProductionScope, studioSubjectKey, type StudioArtifactSnapshot, type StudioBindingState, type StudioCheckRead, type StudioEffectiveSource, type StudioPerson, type StudioRuntime, type StudioSubject } from "./contract.ts";
 import { outstandingStudioActions, type StudioAddress } from "./controller-core.ts";
 import { unitViewOf, type StudioProductionView } from "./controller.ts";
 import { STUDIO_UNCONFIRMED_READ, studioAuthorityDecides, studioAuthorityUnarmed, studioCheckArming, studioCheckStanding, studioInstrumentCost, studioSubjectMedia, type StudioConfirmedChecks, type StudioJudgeCatalogOffer } from "./control-standing.ts";
@@ -41,7 +44,8 @@ import {
 import { makerAvailability } from "./stage-executor.ts";
 import { effectiveStageDefinition, loadStudioStageRegistry, studioEvidenceStation, type StudioStageRegistry, type StudioStageScope } from "./stage-registry.ts";
 import { STUDIO_STAGE_MODULES } from "./stages/index.ts";
-import { readStudioIndexNewestFirst, readStudioTitle, STUDIO_COPY, STUDIO_NO_KEY_TEXT, StudioViewRefused, type StudioReads } from "./views.ts";
+import { readStudioTitle, STUDIO_COPY, STUDIO_NO_KEY_TEXT, StudioViewRefused, type StudioReads } from "./views.ts";
+import { readStudioListedProductions } from "./production-listing.ts";
 
 export type StageId = CreativeStation;
 export type StageStamp = "passed" | "held" | "failed" | "stale" | "waiting_human" | "pending";
@@ -99,6 +103,22 @@ export interface StudioShareOffer {
   readonly button: string;
   readonly names: readonly string[];
 }
+export type StudioCandidatePreview = {
+  readonly candidateId: string;
+  readonly viewDigest: string;
+  readonly targetDigest: string;
+  readonly notes: readonly StudioStageNote[];
+  readonly role: StudioAgentCandidate["role"];
+  readonly executor: StudioAgentCandidate["executor"];
+  readonly createdAt: string;
+  readonly answers: StudioAgentCandidate["answers"];
+  readonly expectedEffects: readonly string[];
+  readonly goesOutOfDate: readonly string[];
+  readonly checks: { readonly state: "validated"; readonly line: string };
+} & (
+    | { readonly kind: "made"; readonly documents: readonly { readonly artifactId: string; readonly base: { readonly revision: number; readonly digest: string } | null; readonly digest: string; readonly content: Json }[] }
+    | { readonly kind: "generation_request"; readonly generation: NonNullable<StudioAgentCandidate["generation"]> }
+  );
 export interface StudioStageView {
   readonly viewer: StudioViewer;
   readonly productionId: string;
@@ -112,6 +132,7 @@ export interface StudioStageView {
   readonly version: number | null;
   readonly call: StudioStageCall;
   readonly made: StudioStageMade;
+  readonly candidate?: StudioCandidatePreview | null;
   readonly madeWhen: string | null;
   readonly inherited: readonly StudioFrom[];
   readonly share: StudioShareOffer | null;
@@ -158,7 +179,7 @@ export type StudioStageCall = (
   }
   | { readonly kind: "made"; readonly outcome: "accepted" | "sent_back"; readonly by: string; readonly at: string; readonly line: string; readonly passkey: boolean; readonly question: string | null; readonly next: StageLink | null }
   | { readonly kind: "running"; readonly line: string; readonly question: string | null; readonly target: StageLink | null }
-  | { readonly kind: "waiting"; readonly line: string; readonly question: string | null; readonly target: StageLink | null; readonly invite: StudioLineLink | null }
+  | { readonly kind: "waiting"; readonly line: string; readonly question: string | null; readonly target: StageLink | null; readonly invite: StudioLineLink | null; readonly retry?: boolean }
 ) & { readonly links: readonly StudioLineLink[] };
 export type StudioStageMade =
   | { readonly kind: "not_applicable"; readonly text: string }
@@ -313,7 +334,7 @@ export const STAGE_REASON_LINES: Readonly<Record<StatusReasonCode, string>> = {
   no_technique: "Nothing the studio can use can do this yet.",
 };
 
-export interface StudioStageViewOptions { readonly reads: StudioReads; readonly hasPasskey: boolean; readonly timeZone: string }
+export interface StudioStageViewOptions { readonly reads: StudioReads; readonly hasPasskey: boolean; readonly timeZone: string; readonly includeCandidate?: boolean }
 
 interface DecisionView {
   readonly ready: boolean;
@@ -569,7 +590,7 @@ async function projectOnce(rt: StudioRuntime, address: StudioAddress, person: St
     const engine = decisionRecord?.call.outcome === "sent_back"
       ? stageEngine(definition, production, decisionRecord.subjectKey, relocationScope) : initialEngine;
     const sends = records.length > 0 ? await readStageNoteSends(db, address, definition.id, calls, scope) : [];
-    const notes = noteStates(records, sends);
+    const notes = noteStates(records.filter(({ note }) => note.target === undefined), sends);
     const version = definition.artifacts.primary === null ? null
       : binding.artifacts.find((item) => item.artifactId === definition.artifacts.primary)?.revision ?? null;
     // Placed checks bind existing work but are not, by themselves, a stage's work to accept.
@@ -687,7 +708,7 @@ export async function readStudioProductionFrame(rt: StudioRuntime, address: Stud
 export async function readStudioHomeView(rt: StudioRuntime, accountId: string, person: StudioPerson,
   options: StudioStageViewOptions): Promise<StudioHomeView> {
   if (person.kind !== "person" || person.accountId !== accountId) throw new StudioViewRefused("not_found", "studio production not found");
-  const index = await readStudioIndexNewestFirst(rt.db, accountId);
+  const index = await readStudioListedProductions(rt.db, accountId);
   const items = await Promise.all(index.map(async ({ productionId }) => {
     const address = { accountId, productionId };
     return withProjection(rt, address, person, options, null, true, async (projection) => {
@@ -1615,15 +1636,14 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
     if (!availability.ok) call = { ...call, line: availability.line, links: availability.links };
   }
   if (call.kind === "waiting" && call.line === "" && selected.status.word === "Not started") {
-    const availability = await makerAvailability(rt, address, selected.definition);
-    if (availability === "ready") call = { ...call, line: "This stage is being made." };
-    else if (availability === "not_built") call = { ...call, line: "The studio cannot make this stage yet." };
-    else if (availability === "needs_executor" && selected.definition.maker.kind === "agent") {
-      const role = STUDIO_AGENT_ROLES[selected.definition.maker.role].label.toLowerCase();
-      call = {
-        ...call, line: `This stage is made by the ${role}. Save a model key or connect an assistant to have it made.`,
-        links: [{ text: "model key", path: "/account/keys" }, { text: "connect an assistant", path: "/account/agents" }]
-      };
+    if (selected.definition.maker.kind === "agent") {
+      const available = await agentWorkAvailability(rt, address, stageId, "make", {
+        taskFor: (id) => loadStudioAgentTasks()[id], readiness: studioAgentReadiness,
+      });
+      if (available.state !== "ready") call = { ...call, line: available.line, links: available.links };
+    } else {
+      const availability = await makerAvailability(rt, address, selected.definition);
+      if (availability === "not_built") call = { ...call, line: "The studio cannot make this stage yet." };
     }
   }
   const phaseIndex = projection.registry.frame.phases.findIndex((phase) => phase.stages.includes(stageId));
@@ -1643,6 +1663,59 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
     const line = studioEditorialStaleLine(stageId, lockedVersion, projection.scope.medium);
     if (line !== null) status = { ...status, line };
   }
+  let candidatePreview: StudioCandidatePreview | null = null;
+  if (selected.notApplicable === null) {
+    const agent = await readStageAgentState(rt.db, address, stageId);
+    if (agent.candidate?.state === "current" && options.includeCandidate !== false) {
+      const ports = rt.agentReviewSource === undefined ? undefined : { reviewSource: rt.agentReviewSource };
+      const candidateView = await readStudioAgentCandidateView(rt, address, {
+        person, candidateId: agent.candidate.candidateId, ...(ports === undefined ? {} : { ports }),
+      });
+      const candidate = candidateView.candidate;
+      const shared = {
+        candidateId: candidate.candidateId, viewDigest: candidateView.viewDigest, targetDigest: candidateView.targetDigest,
+        notes: await noteViews(rt, address, person, options.reads, { ...selected, notes: candidateView.notes, version: null }, formatter, made),
+        role: candidate.role,
+        executor: candidate.executor, createdAt: candidate.createdAt, answers: candidate.answers,
+        expectedEffects: candidate.expectedEffects, goesOutOfDate: candidate.preview.goesOutOfDate,
+        checks: {
+          state: "validated" as const, line: candidate.kind === "made"
+            ? "The candidate passed validation. Previous-version results are separate."
+            : "The request passed validation. Previous-version results are separate."
+        },
+      };
+      candidatePreview = candidate.kind === "made" ? {
+        ...shared, kind: "made",
+        documents: await Promise.all(candidate.documents.map(async (document) => ({
+          artifactId: document.artifactId, base: document.base, digest: document.content.digest,
+          content: await loadJsonValue(rt.db, studioProductionScope(address.accountId, address.productionId), document.content),
+        }))),
+      } : { ...shared, kind: "generation_request", generation: candidate.generation! };
+      status = { ...status, stamp: "waiting_human", word: "Waiting for you", line: "A candidate is waiting for you.", links: [], engine: null };
+      call = await callOf(rt, person, projection, { ...selected, status, notes: candidateView.notes }, options, formatter);
+      if (candidate.kind === "generation_request" && call.kind === "decide") {
+        call = { ...call, accept: { ...call.accept, enabled: false, why: "A generation request is not a document to accept." } };
+      }
+    }
+    const pending = [...agent.work].filter((work) => work.kind !== "read" &&
+      (work.state === "queued" || work.state === "running" || work.state === "held" || work.state === "unusable"))
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
+    if (pending !== undefined && agent.candidate?.state !== "current") {
+      const availability = await agentWorkAvailability(rt, address, stageId, pending.kind, {
+        taskFor: (id) => loadStudioAgentTasks()[id], readiness: studioAgentReadiness,
+      });
+      const active = pending.state === "running";
+      const line = active ? (pending.executor === "assistant"
+        ? `Waiting for ${options.reads.agentGrants.find((grant) => pending.lease?.owner === `assistant:${grant.clientId}`)?.clientName ?? "your assistant"} to make it.`
+        : "This stage is being made.")
+        : availability.state === "ready" ? availability.line || "This stage is being made." : availability.line;
+      const held = !active && availability.state !== "ready";
+      const retry = pending.state === "held" || pending.state === "unusable" ||
+        (pending.state === "queued" && line === "This stage could not start. Make again starts it.");
+      status = { ...status, stamp: held ? "held" : "pending", word: held ? "Held" : "In progress", line, links: availability.links };
+      call = { kind: "waiting", line, question: selected.definition.question, target: null, invite: null, links: availability.links, ...(retry ? { retry: true } : {}) };
+    }
+  }
   const callView = currentCallView(selected, madeResult, sourceFence);
   const cost = stageCosts(ledger, stageId);
   const listedSpent = cost.reduce((sum, row) => sum + (row.exact.spentMicros ?? 0), 0);
@@ -1654,7 +1727,7 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
       id: stageId, label: selected.definition.label, phase: { id: phase.id, name: phase.name, number: String(phaseIndex + 1).padStart(2, "0") },
       craft: selected.definition.craft, purpose: selected.definition.purpose, question: selected.definition.question, kind: selected.definition.kind
     },
-    status, version: selected.version, call, made: madeResult, inherited: [], share: null,
+    status, version: selected.version, call, made: madeResult, candidate: candidatePreview, inherited: [], share: null,
     madeWhen: madeResult.kind === "nothing" || madeResult.kind === "not_applicable" || madeResult.madeBy === null ? null : dayMonth(madeResult.madeBy.at, formatter),
     change, notes, tools: [...evidence.tools, ...extraMeasurements], agents: evidence.agents,
     empty: { tools: selected.definition.empty.tools ?? "No tool measures this stage.", agents: selected.definition.empty.agents ?? "No agent has read this stage." },

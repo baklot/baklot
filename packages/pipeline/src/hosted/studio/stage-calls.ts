@@ -21,7 +21,7 @@ import { STUDIO_INSTRUMENTS, studioCheckOnStage, studioInstrumentOnStage } from 
 import { isStudioState, STUDIO_STAGE_CALL_HEAD_FORMAT, STUDIO_STAGE_NOTE_HEAD_FORMAT } from "./kind.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { studioReviewMediaFrom, studioViewingDigests } from "./review-media.ts";
-import { HUMAN_CURRENCY_KEYS, loadStudioReviewState, studioReviewSequence, type PreparedStudioDecision, type StudioDecisionWritePreparation } from "./review.ts";
+import { HUMAN_CURRENCY_KEYS, loadStudioReviewState, readStudioReviewChallenge, studioReviewSequence, type PreparedStudioDecision, type StudioDecisionWritePreparation } from "./review.ts";
 import { studioLayerArtifactIndexPath } from "./scope-store.ts";
 import { effectiveStageDefinition, loadStudioStageRegistry, studioEvidenceStation, type StudioStageScope } from "./stage-registry.ts";
 import type { StudioEscalationChoice, StudioLineLink } from "./stage-view.ts";
@@ -40,7 +40,7 @@ export interface StudioDecisionCall {
 export interface StudioStageDecisionHandler {
  readonly id: "greenlight" | "screening" | "still" | "escalation" | "cut-lock" | "release";
  view(rt: StudioRuntime, address: StudioAddress, person: StudioPerson, reads: StudioReads): Promise<{ readonly ready: boolean; readonly why: string | null; readonly viewDigest: string; readonly current: StudioDecisionCall | null; readonly invite?: StudioLineLink | null; readonly heading?: string | null; readonly note?: string | null; readonly choices?: readonly StudioEscalationChoice[] | null }>;
- prepare(rt: StudioRuntime, address: StudioAddress, input: { person: StudioPerson; viewDigest: string; call: "accept" | "send_back"; reason: string | null; choice?: string | null }): Promise<PreparedStudioDecision>;
+ prepare(rt: StudioRuntime, address: StudioAddress, input: { person: StudioPerson; viewDigest: string; call: "accept" | "send_back"; reason: string | null; choice?: string | null; candidateBinding?: { readonly stageId: CreativeStation; readonly candidateId: string; readonly viewDigest: string } }): Promise<PreparedStudioDecision>;
  /** The call a prepared challenge was made for, or null when the challenge is unknown, expired or consumed. Reads only. */
  prepared(rt: StudioRuntime, address: StudioAddress, challengeId: string): Promise<{ readonly call: "accept" | "send_back" } | null>;
  record(rt: StudioRuntime, address: StudioAddress, input: { person: StudioPerson; challengeId: string; response: Json }, options: { verifier: StudioAssertionVerifier; prepareWrites?: StudioDecisionWritePreparation }): Promise<{ readonly decisionIds: readonly string[] }>;
@@ -76,7 +76,7 @@ export interface StudioStageNoteRecord {
 }
 export type StudioNoteSend =
  | { readonly kind: "stage_call"; readonly callId: string; readonly noteIds: readonly string[]; readonly at: string }
- | { readonly kind: "decision"; readonly decisionId: string; readonly at: string; readonly shotId?: string | null };
+ | { readonly kind: "decision"; readonly decisionId: string; readonly at: string; readonly shotId?: string | null; readonly candidateId?: string | null };
 export type StudioNoteState = StudioStageNoteRecord & { readonly state: "open" | "sent" | "answered" | "withdrawn" };
 
 /** Source pointers read around a binding projection and rechecked in the write transaction. */
@@ -228,6 +228,7 @@ export function noteStates(records: readonly StudioStageNoteRecord[], sends: rea
   if (record.answer !== null) return { ...record, state: "answered" };
   const sent = sends.some((send) => {
    if (send.kind === "stage_call") return send.noteIds.includes(record.note.id);
+   if ((record.note.target?.candidateId ?? null) !== (send.candidateId ?? null)) return false;
    if (Date.parse(send.at) <= Date.parse(record.note.createdAt)) return false;
    return send.shotId == null || (record.note.anchor !== null && studioAnchorShot(record.note.anchor) === send.shotId);
   });
@@ -242,10 +243,14 @@ export async function readStageNoteSends(reader: StudioReader, address: StudioAd
  const stage = effectiveStageDefinition(loadStudioStageRegistry(), stageId, actualScope).definition;
  if (stage.decision !== null) {
   const review = await loadStudioReviewState(reader, address);
-  for (const record of review.versions) for (const decision of record.decisions) {
-   if (decision.stage !== stage.decision.humanStage || decision.decision !== "reject") continue;
-   const shotId = record.version.round !== undefined && decision.subject.kind === "shot" ? decision.subject.shotId : null;
-   sends.push({ kind: "decision", decisionId: decision.id, at: decision.createdAt, ...(shotId === null ? {} : { shotId }) });
+  const decisions = review.versions.flatMap((record) => record.decisions
+   .filter((decision) => decision.stage === stage.decision!.humanStage && decision.decision === "reject")
+   .map((decision) => ({ decision, shotId: record.version.round !== undefined && decision.subject.kind === "shot" ? decision.subject.shotId : null })));
+  for (const { decision, shotId, candidateId } of await Promise.all(decisions.map(async ({ decision, shotId }) => {
+   const challenge = await readStudioReviewChallenge(reader, address, decision.challengeId);
+   return { decision, shotId, candidateId: challenge?.candidateBinding?.candidateId ?? null };
+  }))) {
+   sends.push({ kind: "decision", decisionId: decision.id, at: decision.createdAt, ...(candidateId === null ? {} : { candidateId }), ...(shotId === null ? {} : { shotId }) });
   }
  }
  return sends;
@@ -455,7 +460,7 @@ async function stageContext(reader: StudioReader, address: StudioAddress, view: 
  const calls = settledValue(callsResult);
  const records = settledValue(recordsResult);
  const sends = await readStageNoteSends(reader, address, view.stageId, calls);
- return { callsHead, notesHead, calls, notes: noteStates(records, sends) };
+ return { callsHead, notesHead, calls, notes: noteStates(records.filter(({ note }) => note.target === undefined), sends) };
 }
 async function checkView(reader: StudioReader, address: StudioAddress, person: StudioPerson, clientViewDigest: string, view: StudioStageCallView, access?: StudioAccess): Promise<StudioStageDefinition> {
  if (person.kind !== "person" || (person.accountId !== address.accountId && (access?.viewer.kind !== "member"
@@ -505,11 +510,12 @@ export async function assertStageCallReviewMediaCurrent(
 }
 function nextId(prefix: "call" | "note"): string { return `${prefix}_${randomBytes(16).toString("hex")}`; }
 
-export async function recordStageCall(rt: StudioRuntime, address: StudioAddress, input: { readonly person: StudioPerson; readonly call: "accept" | "send_back"; readonly clientViewDigest: string; readonly view: StudioStageCallView }): Promise<{ readonly callId: string }> {
+export async function recordStageCall(rt: StudioRuntime, address: StudioAddress, input: { readonly person: StudioPerson; readonly call: "accept" | "send_back"; readonly clientViewDigest: string; readonly view: StudioStageCallView; readonly guard?: (tx: StateTransaction) => Promise<void> }): Promise<{ readonly callId: string }> {
  await checkView(rt.db, address, input.person, input.clientViewDigest, input.view);
  if (input.view.decisionStage) refuse("passkey_required", "this stage needs a passkey decision");
  const callId = nextId("call"); const createdAt = iso(nowOf(rt));
  return rt.db.transaction(async function recordStageCallMutation(tx) {
+  if (input.guard !== undefined) await input.guard(tx);
   const current = await stageContext(tx, address, input.view);
   checkWaiting(input.view, current.calls);
   await assertStageCallReviewMediaCurrent(tx, address, input.view);
@@ -528,6 +534,7 @@ export async function recordStageCall(rt: StudioRuntime, address: StudioAddress,
 export async function pinStageNote(rt: StudioRuntime, address: StudioAddress, input: {
  readonly person: StudioPerson; readonly clientViewDigest: string; readonly view: StudioStageCallView; readonly body: string;
  readonly anchor?: StageNoteAnchor | null; readonly access?: StudioAccess; readonly targets?: StudioAnchorTargets;
+ readonly candidateTarget?: NonNullable<StageNote["target"]>;
  readonly authorize?: (tx: StateTransaction) => Promise<void>;
 }): Promise<{ readonly noteId: string }> {
  await checkView(rt.db, address, input.person, input.clientViewDigest, input.view, input.access);
@@ -535,7 +542,10 @@ export async function pinStageNote(rt: StudioRuntime, address: StudioAddress, in
  const noteId = nextId("note"); const createdAt = iso(nowOf(rt));
  const candidate = {
   schemaVersion: 1, id: noteId, productionId: address.productionId, stageId: input.view.stageId,
-  madeOn: { version: input.view.version, bindingDigest: input.view.binding.digest }, anchor: input.anchor ?? null,
+  madeOn: input.candidateTarget === undefined
+   ? { version: input.view.version, bindingDigest: input.view.binding.digest }
+   : { version: null, bindingDigest: input.candidateTarget.digest },
+  anchor: input.anchor ?? null, ...(input.candidateTarget === undefined ? {} : { target: input.candidateTarget }),
   author: input.person, body: input.body, createdAt
  };
  const checked = validateStageNote(candidate);
@@ -544,7 +554,8 @@ export async function pinStageNote(rt: StudioRuntime, address: StudioAddress, in
   if (input.access !== undefined) await assertStudioAccessCurrent(tx, input.access);
   if (input.authorize !== undefined) await input.authorize(tx);
   const current = await stageContext(tx, address, input.view);
-  checkWaiting(input.view, current.calls);
+  if (input.candidateTarget === undefined) checkWaiting(input.view, current.calls);
+  else if (input.authorize === undefined) refuse("not_eligible", "the candidate must be checked in this transaction");
   const targets = input.targets ?? { stageId: input.view.stageId, version: input.view.version, source: null, images: [], documents: [] };
   let anchor: StageNoteAnchor | null;
   try { anchor = await validateStudioAnchor(tx, address, input.view.binding, input.anchor ?? null, targets); }

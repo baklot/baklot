@@ -9,6 +9,7 @@ import { assertStateMutationBudget, StateValueIntegrityError } from "../state-va
 import type { StudioPerson, StudioRuntime } from "./contract.ts";
 import type { StudioAddress, StudioReader } from "./controller-core.ts";
 import { agentExecutorPath, effectiveAgentExecutor, readAgentWork, readAgentWorkOpen } from "./agent-records.ts";
+import { readStudioListedProductions } from "./production-listing.ts";
 
 export interface AgentExecutorChoice {
   readonly choice: StudioAgentExecutorChoice;
@@ -28,16 +29,20 @@ export async function listAgentWorkForExecutor(rt: StudioRuntime, accountId: str
   return rt.db.transaction(async (tx) => {
     const now = (rt.clock ?? Date.now)();
     if (!Number.isSafeInteger(now) || now < 0 || !Number.isSafeInteger(rt.maxClockSkewMs) || rt.maxClockSkewMs < 0) throw new StateValueIntegrityError("invalid work clock");
-    const [choice, open] = await Promise.all([readAgentExecutor(tx, accountId), readAgentWorkOpen(tx, accountId)]);
-    const ids = [...new Set(open.items.map((item) => item.productionId))];
+    const [choice, open, listing] = await Promise.all([
+      readAgentExecutor(tx, accountId), readAgentWorkOpen(tx, accountId), readStudioListedProductions(tx, accountId),
+    ]);
+    const listed = new Set(listing.map((entry) => entry.productionId));
+    const items = open.items.filter((item) => listed.has(item.productionId));
+    const ids = [...new Set(items.map((item) => item.productionId))];
     const [records, productions] = await Promise.all([
-      Promise.all(open.items.map((item) => readAgentWork(tx, { accountId, productionId: item.productionId }, item.workId))),
+      Promise.all(items.map((item) => readAgentWork(tx, { accountId, productionId: item.productionId }, item.workId))),
       Promise.all(ids.map((id) => tx.get<Production>(hostedProductionPath(accountId, id)))),
     ]);
     const terminal = new Set(ids.filter((_, i) => productions[i] === null || productions[i]?.status === "cancelled" || productions[i]?.status === "completed"));
     const visible: StudioAgentWorkRecord[] = [];
     for (let i = 0; i < records.length; i++) {
-      if (terminal.has(open.items[i]!.productionId)) continue;
+      if (terminal.has(items[i]!.productionId)) continue;
       const work = records[i];
       if (!work) throw new StateValueIntegrityError("account work index names a missing record");
       if (effectiveAgentExecutor(work, choice.choice, now, rt.maxClockSkewMs) === executor) visible.push(work);

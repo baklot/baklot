@@ -44,6 +44,7 @@ export const decision: StudioStageDecisionHandler = {
   return prepareStudioGreenlight(rt.db, address, {
    actor: input.person, release: (rt as StudioFacadeRuntime).release ?? STUDIO_GATE_RELEASE, viewingDigest: input.viewDigest,
    decision: input.call === "accept" ? { value: "approve" } : { value: "reject", ...(input.reason === null ? {} : { reason: input.reason }) },
+   ...(input.candidateBinding === undefined ? {} : { candidateBinding: input.candidateBinding }),
   }, rt.clock === undefined ? {} : { clock: rt.clock });
  },
  async prepared(rt, address, challengeId) {

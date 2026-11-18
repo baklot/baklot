@@ -433,6 +433,20 @@ describe("ordinary stage calls and immutable notes", () => {
   expect(openNoteBodies(states)).toEqual(["Also change this."]);
  });
 
+ test("a passkey rejection sends only notes for its own candidate or ordinary stage", () => {
+  const digest = studioDigest("candidate content");
+  const note = { schemaVersion: 1 as const, id: "note_stage", productionId: ADDRESS.productionId, stageId: "brief" as const, madeOn: { version: 1, bindingDigest: digest }, anchor: null, author: OWNER, body: "Change this.", createdAt: "2026-11-15T12:00:00.000Z" };
+  const candidateId = `cand_${"1".repeat(32)}`;
+  const records = [
+   { note, answer: null, withdrawal: null },
+   { note: { ...note, id: "note_candidate", madeOn: { version: null, bindingDigest: digest }, target: { kind: "candidate" as const, candidateId, digest } }, answer: null, withdrawal: null },
+   { note: { ...note, id: "note_other", madeOn: { version: null, bindingDigest: digest }, target: { kind: "candidate" as const, candidateId: `cand_${"2".repeat(32)}`, digest } }, answer: null, withdrawal: null },
+  ];
+  const at = "2026-11-15T12:01:00.000Z";
+  expect(noteStates(records, [{ kind: "decision", decisionId: "ordinary", at }]).map((item) => item.state)).toEqual(["sent", "open", "open"]);
+  expect(noteStates(records, [{ kind: "decision", decisionId: "candidate", candidateId, at }]).map((item) => item.state)).toEqual(["open", "sent", "open"]);
+ });
+
  test("every record and head path is a Firestore document path", () => {
   const paths = [studioStageCallsHeadPath(ADDRESS, "brief"), studioStageCallPath(ADDRESS, "brief", "call_example"), studioStageNotesHeadPath(ADDRESS, "brief"), studioStageNotePath(ADDRESS, "brief", "note_example"), studioStageNoteAnswerPath(ADDRESS, "brief", "note_example"), studioStageNoteWithdrawalPath(ADDRESS, "brief", "note_example")];
   for (const path of paths) expect(path.split("/").length % 2).toBe(0);

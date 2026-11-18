@@ -4,6 +4,7 @@ import type { StudioAddress } from "../../../../packages/pipeline/src/hosted/stu
 import { hostedProductionPath, type Production } from "../../../../packages/pipeline/src/hosted/production-state.ts";
 import { readAgentExecutor } from "../../../../packages/pipeline/src/hosted/studio/agent-executor.ts";
 import { readAgentWorkOpen } from "../../../../packages/pipeline/src/hosted/studio/agent-records.ts";
+import { readStudioListedProductions } from "../../../../packages/pipeline/src/hosted/studio/production-listing.ts";
 import { loadStudioProposal, StudioChangeRefused } from "../../../../packages/pipeline/src/hosted/studio/change.ts";
 import { quoteStudioChange, sendStudioChange, studioChangeRequestView } from "../../../../packages/pipeline/src/hosted/studio/change-quote.ts";
 import {
@@ -70,11 +71,15 @@ export function studioRoutes(rt: StudioRuntime): StudioRouteModule {
      grantsOf(rt, session.accountId),
      studioKeysView(rt, person),
      rt.db.transaction(async (tx) => {
-      const [executor, open] = await Promise.all([readAgentExecutor(tx, session.accountId), readAgentWorkOpen(tx, session.accountId)]);
-      const ids = [...new Set(open.items.map((item) => item.productionId))];
+      const [executor, open, listing] = await Promise.all([
+       readAgentExecutor(tx, session.accountId), readAgentWorkOpen(tx, session.accountId), readStudioListedProductions(tx, session.accountId),
+      ]);
+      const listed = new Set(listing.map((entry) => entry.productionId));
+      const items = open.items.filter((item) => listed.has(item.productionId));
+      const ids = [...new Set(items.map((item) => item.productionId))];
       const productions = await Promise.all(ids.map((id) => tx.get<Production>(hostedProductionPath(session.accountId, id))));
       const active = new Set(ids.filter((_, i) => productions[i] !== null && productions[i]?.status !== "completed" && productions[i]?.status !== "cancelled"));
-      return { executor, openWorkCount: open.items.filter((item) => active.has(item.productionId)).length };
+      return { executor, openWorkCount: items.filter((item) => active.has(item.productionId)).length };
      }),
     ]);
     ctx.json(200, studioAgentsView(person, grants, {

@@ -36,7 +36,7 @@ describe("the connected proof agent", () => {
       expect(result.summary).toContain(PROOF_AGENT_SUMMARY);
       expect(result.summary).toContain(PROOF_AGENT_CLIENT_NAME);
       expect(result.summary).toContain(result.evidence[0]!.digest);
-      const principal = { kind: "agent", clientId: result.clientId, onBehalfOf: ACCOUNT };
+      const principal = { kind: "agent" as const, clientId: result.clientId, onBehalfOf: ACCOUNT };
       expect(port.listCalls).toEqual([{ principal, productionId: "prod_0001" }]);
       expect(port.readCalls).toEqual([{ principal, workId: result.workId }]);
       expect(port.readSubmissions).toEqual([{

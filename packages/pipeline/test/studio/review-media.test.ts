@@ -105,6 +105,21 @@ describe("studio review media engine", () => {
     expect((await requestStudioReviewMedia(w.rt, ADDRESS, w.source, null)).started).toBe(false);
   });
 
+  test("a system request checks its current-source fence before creating or starting a copy", async () => {
+    const w = await world();
+    const marker = `${hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId)}/fixture/current`;
+    await w.db.transaction(async (tx) => { tx.set(marker, { revision: 2 }); });
+    const sourceDigest = `sha256:${createHash("sha256").update(canonicalStateJson(w.source)).digest("hex")}`;
+    const id = `rm_${createHash("sha256").update(`review-h264-v1\n${sourceDigest}`).digest("hex").slice(0, 40)}`;
+    await expect(requestStudioReviewMedia(w.rt, ADDRESS, w.source, null, async (tx) => {
+      const current = await tx.get<{ revision: number }>(marker);
+      if (current?.revision !== 1) throw new Error("source moved");
+    })).rejects.toThrow("source moved");
+    expect(await studioReviewMediaFor(w.db, ADDRESS, w.source.stageId, w.source.version)).toBeNull();
+    expect(await w.db.get(`${hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId)}/reviewMedia/${id}`)).toBeNull();
+    expect(w.starts).toEqual([]);
+  });
+
   test("a committed attempt survives promotion failure and resumes without a new claim", async () => {
     const w = await world();
     const staging = w.store.staging!;

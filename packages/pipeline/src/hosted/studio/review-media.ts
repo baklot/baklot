@@ -259,7 +259,7 @@ export interface StudioReviewMediaRequestResult {
   readonly state: StudioReviewMediaState;
   readonly started: boolean;
 }
-export function requestStudioReviewMedia(rt: StudioReviewRuntime, address: StudioAddress, source: StudioReviewSource, by: null): Promise<StudioReviewMediaRequestResult>;
+export function requestStudioReviewMedia(rt: StudioReviewRuntime, address: StudioAddress, source: StudioReviewSource, by: null, authorize?: StudioReviewRequestAuthorization): Promise<StudioReviewMediaRequestResult>;
 export function requestStudioReviewMedia(rt: StudioReviewRuntime, address: StudioAddress, source: StudioReviewSource, by: StudioPerson, authorize: StudioReviewRequestAuthorization): Promise<StudioReviewMediaRequestResult>;
 export async function requestStudioReviewMedia(rt: StudioReviewRuntime, address: StudioAddress, source: StudioReviewSource, by: StudioPerson | null, authorize?: StudioReviewRequestAuthorization): Promise<StudioReviewMediaRequestResult> {
   if (by !== null && typeof authorize !== "function") throw new StudioReviewMediaRefused("not_found", "Production not found");
@@ -276,7 +276,7 @@ export async function requestStudioReviewMedia(rt: StudioReviewRuntime, address:
       tx.get<Production>(hostedProductionPath(address.accountId, address.productionId)), tx.get<unknown>(path), tx.get<unknown>(stateDoc), tx.get<unknown>(index), tx.get<unknown>(claimDoc),
     ]);
     requireWritableProduction(production, address);
-    if (by !== null) await authorize!(tx);
+    if (authorize !== undefined) await authorize(tx);
     let state: StudioReviewMediaState;
     let start = false;
     if (existingRecord === null) {

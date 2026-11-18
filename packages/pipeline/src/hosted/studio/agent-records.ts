@@ -11,11 +11,17 @@ import { creativeStationSchema, type CreativeStation } from "../../../../core/sr
 import { encodeFirestoreDocument } from "../firestore-codec.ts";
 import { hostedAccountKey, hostedProductionPath, type Production } from "../production-state.ts";
 import { assertStateMutationBudget, StateValueIntegrityError } from "../state-values.ts";
-import type { StudioRuntime } from "./contract.ts";
+import { studioDigest, type StudioRuntime } from "./contract.ts";
 import type { StudioAddress, StudioReader } from "./controller-core.ts";
 
 function encoded(id: string): string { return Buffer.from(id, "utf8").toString("base64url"); }
 function stage(id: CreativeStation): string { return creativeStationSchema.parse(id); }
+
+/** Stable across lifecycle transitions; note targets bind the immutable candidate content. */
+export function studioCandidateTargetDigest(candidate: StudioAgentCandidate): string {
+  const { state: _state, ...content } = candidate;
+  return studioDigest(content);
+}
 export function agentWorkPath(address: StudioAddress, workId: string): string {
   return `${hostedProductionPath(address.accountId, address.productionId)}/agentWork/${encoded(studioAgentWorkIdSchema.parse(workId))}`;
 }

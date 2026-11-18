@@ -146,6 +146,34 @@
       "dropped": [],
       "target": "#/$defs/index"
     },
+    "valid-launch-index.json": {
+      "class": "synthetic", "sources": ["contracts/studio/agent-work.schema.json"],
+      "assumptions": ["A launch failure is persisted on the production index."], "dropped": [], "target": "#/$defs/index"
+    },
+    "valid-launch-leap-day.json": {
+      "class": "synthetic", "sources": ["contracts/studio/agent-work.schema.json"],
+      "assumptions": ["A real leap day is a canonical launch time."], "dropped": [], "target": "#/$defs/index"
+    },
+    "invalid-launch-non-leap-day.json": {
+      "class": "synthetic", "sources": ["contracts/studio/agent-work.schema.json"],
+      "assumptions": ["A non-leap-year February 29 is invalid."], "dropped": [],
+      "rejects": { "layer": "schema", "instancePath": "/launch/at", "keyword": "pattern" }, "target": "#/$defs/index"
+    },
+    "invalid-launch-id.json": {
+      "class": "synthetic", "sources": ["contracts/studio/agent-work.schema.json"],
+      "assumptions": ["A launch attempt has a bounded nonce."], "dropped": [],
+      "rejects": { "layer": "schema", "instancePath": "/launch/attemptId", "keyword": "pattern" }, "target": "#/$defs/index"
+    },
+    "invalid-launch-time.json": {
+      "class": "synthetic", "sources": ["contracts/studio/agent-work.schema.json"],
+      "assumptions": ["Launch times use canonical UTC milliseconds."], "dropped": [],
+      "rejects": { "layer": "schema", "instancePath": "/launch/at", "keyword": "pattern" }, "target": "#/$defs/index"
+    },
+    "invalid-launch-state.json": {
+      "class": "synthetic", "sources": ["contracts/studio/agent-work.schema.json"],
+      "assumptions": ["A launch state describes a request, not a runner."], "dropped": [],
+      "rejects": { "layer": "schema", "instancePath": "/launch/state", "keyword": "enum" }, "target": "#/$defs/index"
+    },
     "valid-running-index.json": {
       "class": "synthetic",
       "sources": ["contracts/studio/agent-work.schema.json"],

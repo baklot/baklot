@@ -47,14 +47,44 @@
   lens.style.setProperty("--lens-h", `${box.h}px`);
  }
 
- function place(rail, link) {
+ // A box from an earlier layout, moved inside the rail as it is now: a rail that has narrowed since never holds the
+ // lens past its edge.
+ function inside(box, rail) {
+  const rr = rail.getBoundingClientRect();
+  return { ...box, x: Math.max(0, Math.min(box.x, Math.round(rr.width) - box.w)), y: Math.max(0, Math.min(box.y, Math.round(rr.height) - box.h)) };
+ }
+
+ // Puts the lens on a box at once, without travelling.
+ function jump(lens, box) {
+  lens.style.transition = "none";
+  set(lens, box);
+  lens.getBoundingClientRect();
+  lens.style.removeProperty("transition");
+ }
+
+ // With no link to rest on, the lens fades where it is and then keeps no box, so a rail that narrows later never holds
+ // an unseen lens past its edge; shown again, it starts from where it was last seen. `travel` is false when the layout
+ // changed under the lens rather than a person pointing or focusing: then it moves at once.
+ function place(rail, link, travel = true) {
   const lens = rail.querySelector(":scope > .rail-lens");
   if (!lens) return;
-  if (!link) { lens.style.opacity = "0"; return; }
+  if (!link) {
+   lens.style.opacity = "0";
+   const park = () => { if (lens.style.opacity === "0") { jump(lens, { x: 0, y: 0, w: 0, h: 0 }); lens.dataset.parked = ""; } };
+   if (travel) Promise.all(lens.getAnimations().map((animation) => animation.finished)).then(park, () => {});
+   else park();
+   return;
+  }
+  if (lens.hasAttribute("data-parked")) {
+   lens.removeAttribute("data-parked");
+   const before = memory.get(keyOf(rail));
+   if (before) jump(lens, inside(before, rail));
+  }
   const rr = rail.getBoundingClientRect();
   const lr = link.getBoundingClientRect();
   const box = { x: Math.round(lr.left - rr.left), y: Math.round(lr.top - rr.top + 4), w: Math.round(lr.width), h: Math.max(0, Math.round(lr.height - 8)) };
-  set(lens, box);
+  if (travel) set(lens, box);
+  else jump(lens, box);
   lens.style.opacity = "1";
   memory.set(keyOf(rail), box);
  }
@@ -69,7 +99,7 @@
   const before = memory.get(keyOf(rail));
   if (before) {
    lens.style.transition = "none";
-   set(lens, before);
+   set(lens, inside(before, rail));
    lens.style.opacity = "1";
    lens.getBoundingClientRect();
    lens.style.removeProperty("transition");
@@ -85,6 +115,6 @@
  let scan = 0;
  const scanAll = () => { scan = 0; for (const rail of document.querySelectorAll(".rail-links")) setup(rail); };
  new MutationObserver(() => { if (!scan) scan = requestAnimationFrame(scanAll); }).observe(document.documentElement, { childList: true, subtree: true });
- addEventListener("resize", () => { for (const rail of document.querySelectorAll(".rail-links.has-lens")) place(rail, home(rail)); });
+ addEventListener("resize", () => { for (const rail of document.querySelectorAll(".rail-links.has-lens")) place(rail, home(rail), false); });
  scanAll();
 })();

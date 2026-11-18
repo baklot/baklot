@@ -84,12 +84,26 @@ function callRegion(view: StudioStageView, actions: StageScreenActions, hooks: C
     case "running":
     case "waiting": {
       const invite = call.kind === "waiting" && call.invite !== null ? inviteLink(call.invite) : null;
+      const retry = call.kind === "waiting" && call.retry === true && view.viewer.kind === "owner"
+        ? h("button", { type: "button", class: "lit", "data-action": "make-again" }, "Make again") : null;
+      const alert = retry === null ? null : h("p", { class: "call-alert", role: "alert", hidden: true });
+      retry?.addEventListener("click", () => {
+        retry.disabled = true;
+        void api.makeAgentWorkAgain(view.productionId, view.stage.id, view.viewDigest).then(async (result) => {
+          if (result.line !== undefined && alert !== null) { alert.textContent = result.line; alert.hidden = false; retry.disabled = false; }
+          else await actions.reload();
+        }).catch((error: unknown) => {
+          if (alert !== null) { alert.textContent = stageRefusal(error); alert.hidden = false; }
+          retry.disabled = false;
+        });
+      });
       return h(
         "div",
         { class: "stage-call" },
         h("p", { class: "call-question" }, linkedLine(call.line, call.links)),
         then("When it is ready, you will be asked: ", call.question),
-        call.target === null && invite === null ? null : toolbar(call.target === null ? null : lit({ path: stagePath(view.productionId, call.target.id) }, `Go to ${call.target.label}`), invite),
+        call.target === null && invite === null && retry === null ? null : toolbar(call.target === null ? null : lit({ path: stagePath(view.productionId, call.target.id) }, `Go to ${call.target.label}`), invite, retry),
+        alert,
       );
     }
   }
@@ -122,6 +136,8 @@ function decideRegion(view: StudioStageView, call: DecideCall, actions: StageScr
     alert.hidden = false;
   };
   type Action = { readonly call: "accept" | "send_back"; readonly passkey: boolean } | { readonly call: "choose"; readonly choice: string; readonly passkey: true };
+  const preview = view.viewer.kind === "owner" && "candidate" in view ? view.candidate ?? null : null;
+  const candidate = preview === null ? undefined : { candidateId: preview.candidateId, viewDigest: preview.viewDigest };
   const run = async (action: Action): Promise<void> => {
     const disabled = buttons.map((button) => button.disabled);
     for (const button of buttons) button.disabled = true;
@@ -129,13 +145,16 @@ function decideRegion(view: StudioStageView, call: DecideCall, actions: StageScr
     try {
       if (action.passkey) {
         const input = action.call === "choose"
-          ? { viewDigest: view.viewDigest, call: action.call, choice: action.choice }
-          : { viewDigest: view.viewDigest, call: action.call };
+          ? { viewDigest: view.viewDigest, call: action.call, choice: action.choice, ...(candidate === undefined ? {} : { candidate }) }
+          : { viewDigest: view.viewDigest, call: action.call, ...(candidate === undefined ? {} : { candidate }) };
         const prepared = await api.prepareStageDecision(view.productionId, view.stage.id, input);
+        if (candidate !== undefined && prepared.candidate === undefined) throw new Error("the prepared decision did not name the candidate");
         const response = await signWithPasskey(prepared.webAuthnChallenge);
-        await api.recordStageDecision(view.productionId, view.stage.id, { challengeId: prepared.challengeId, response });
+        await api.recordStageDecision(view.productionId, view.stage.id, {
+          challengeId: prepared.challengeId, response, ...(prepared.candidate === undefined ? {} : { candidate: prepared.candidate }),
+        });
       } else {
-        await api.stageCall(view.productionId, view.stage.id, { viewDigest: view.viewDigest, call: action.call });
+        await api.stageCall(view.productionId, view.stage.id, { viewDigest: view.viewDigest, call: action.call, ...(candidate === undefined ? {} : { candidate }) });
       }
       await actions.reload();
     } catch (error) {
@@ -146,7 +165,7 @@ function decideRegion(view: StudioStageView, call: DecideCall, actions: StageScr
   };
   accept.addEventListener("click", () => void run({ call: "accept", passkey: call.accept.passkey }));
   sendBack.addEventListener("click", () => {
-    if (!view.notes.some((note) => note.state === "open")) {
+    if (!(preview?.notes ?? view.notes).some((note) => note.state === "open")) {
       hooks.openComposer(NOTE_REQUIRED);
       return;
     }

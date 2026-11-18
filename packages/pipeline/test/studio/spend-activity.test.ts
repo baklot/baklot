@@ -9,7 +9,7 @@ import { formatStudioActivityRuns, studioActivity } from "../../src/hosted/studi
 import { STUDIO_ADMISSION, STUDIO_GENERATE_ACTION_FORMAT, STUDIO_STATE_FORMAT } from "../../src/hosted/studio/kind.ts";
 import { readStudioLedger } from "../../src/hosted/studio/provider-views.ts";
 import { readStudioSharedLibraryBudget, readStudioSharedLibrarySpend, studioAccountSpend, studioClassCeiling, studioSpendPage, studioSpendTotals, studioStageSpend } from "../../src/hosted/studio/spend.ts";
-import { STUDIO_PRODUCTION_INDEX_FORMAT, studioIndexPath } from "../../src/hosted/studio/views.ts";
+import { STUDIO_PRODUCTION_INDEX_FORMAT, studioIndexPath } from "../../src/hosted/studio/production-index.ts";
 import { studioDigest, studioPolicyPath } from "../../src/hosted/studio/contract.ts";
 import { studioModelUsageEvidencePath, STUDIO_SETTLEMENT_HOLD_LINES } from "../../src/hosted/studio/settlement.ts";
 import { loadProviderCatalog } from "../../src/hosted/provider-catalog.ts";

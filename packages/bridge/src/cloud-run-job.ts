@@ -8,7 +8,7 @@ export interface StudioCloudRunJobConfig {
   /** A loopback API origin and token source are available for local tests. */
   readonly apiOrigin?: string;
   readonly getAccessToken?: () => Promise<string | null>;
-  readonly fetch?: typeof fetch;
+  readonly fetch?: (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 }
 
 /** Starts one job execution. Refusals do not include credentials or response bodies. */

@@ -22,6 +22,7 @@ import { loadProviderCatalog } from "../provider-catalog.ts";
 import { canonicalStateJson } from "../state-values.ts";
 import type { WorkflowBinding, WorkflowEvidence } from "../workflow-graph.ts";
 import { assertStudioAccessCurrent, StudioAccessRefused, type StudioAccess } from "./access.ts";
+import { candidateNotes, readStudioAgentCandidate } from "./agent-candidates.ts";
 import { loadStudioArtifacts, studioArtifactFence } from "./artifact-store.ts";
 import { INTENT_UNIT, studioDigest, studioReviewConsumedPath, studioSubjectKey, type StudioAssertionVerifier, type StudioRunValue } from "./contract.ts";
 import { loadStudioBindingState, openStudioIntentReview, readStudioLiveReviewBindings, readStudioProductionView, type StudioBindingState } from "./controller.ts";
@@ -45,6 +46,7 @@ import {
  studioCurrentVersion,
  studioEligibility,
  type StudioDecisionWritePreparation,
+ type StudioCandidateDecisionBinding,
 } from "./review.ts";
 
 /** The gates the greenlight reads: each must have evidence on its live binding before prepare (L55). */
@@ -111,6 +113,7 @@ export interface PrepareStudioGreenlightInput {
  readonly viewingDigest: string;
  /** Approve by default. A reject carries its reason. */
  readonly decision?: { readonly value: DecisionValue; readonly reason?: string };
+ readonly candidateBinding?: StudioCandidateDecisionBinding;
 }
 
 export interface PreparedStudioGreenlight {
@@ -297,27 +300,32 @@ async function greenlightVersion(
 }
 
 /** A send-back signs the actual open pinned notes; acceptance waits for every unanswered note. */
-async function assertGreenlightNotes(reader: StudioReader, address: StudioAddress, decision: { readonly value: DecisionValue; readonly reason?: string }): Promise<void> {
+async function assertGreenlightNotes(reader: StudioReader, address: StudioAddress, decision: { readonly value: DecisionValue; readonly reason?: string }, binding?: StudioCandidateDecisionBinding): Promise<void> {
  const records = await readStageNotes(reader, address, "storyboard");
- const states = noteStates(records, await readStageNoteSends(reader, address, "storyboard"));
+ const candidate = binding === undefined ? null : await readStudioAgentCandidate(reader, address, binding.candidateId);
+ if (binding !== undefined && (candidate === null || candidate.stageId !== "storyboard" || binding.stageId !== "storyboard")) {
+  throw new StudioStageCallRefused("view_changed", "the candidate changed");
+ }
+ const scoped = candidate === null ? records.filter(({ note }) => note.target === undefined) : candidateNotes(records, candidate);
+ const states = noteStates(scoped, await readStageNoteSends(reader, address, "storyboard"));
  if (decision.value === "approve") {
   assertStageNotesCanAccept(states);
   return;
  }
  const open = states.filter((item) => item.state === "open");
- if (!open.some((item) => item.note.anchor !== null)) throw new StudioStageCallRefused("note_required", "Add a pinned note first.");
+ if (binding === undefined ? !open.some((item) => item.note.anchor !== null) : open.length === 0) throw new StudioStageCallRefused("note_required", binding === undefined ? "Add a pinned note first." : "Add a candidate note first.");
  if (decision.reason !== open.map((item) => item.note.body).join("\n\n")) {
   throw new StudioGreenlightRefused("view_changed", "the notes changed since the greenlight was shown");
  }
 }
 
-function withGreenlightNoteGuard(db: StateDatabase, address: StudioAddress, decision: { readonly value: DecisionValue; readonly reason?: string }, access: StudioAccess | null): StateDatabase {
+function withGreenlightNoteGuard(db: StateDatabase, address: StudioAddress, decision: { readonly value: DecisionValue; readonly reason?: string }, access: StudioAccess | null, binding?: StudioCandidateDecisionBinding): StateDatabase {
  return {
   get: db.get.bind(db),
   listActions: db.listActions.bind(db),
   transaction: (body) => db.transaction(async (tx) => {
    if (access !== null) await assertStudioAccessCurrent(tx, access);
-   await assertGreenlightNotes(tx, address, decision);
+   await assertGreenlightNotes(tx, address, decision, binding);
    return body(tx);
   }),
  };
@@ -352,11 +360,11 @@ export async function prepareStudioGreenlight(db: StateDatabase, address: Studio
  const read = await readStudioGreenlightView(db, address, input.release);
  if (!read.ok) throw new StudioGreenlightRefused("not_ready", "the greenlight waits for the plan and board gates to have evidence", read.reasons);
  if (read.digest !== input.viewingDigest) throw new StudioGreenlightRefused("view_changed", "the greenlight changed since the view was shown");
- await assertGreenlightNotes(db, address, decision);
+ await assertGreenlightNotes(db, address, decision, input.candidateBinding);
 
  const version = await greenlightVersion(db, address, { release: input.release, digest: read.digest, eligibleReviewersByRole, binding: read.view.greenlight, access }, options);
  const decisionInput = decision.reason === undefined ? { value: decision.value } : { value: decision.value, reason: decision.reason };
- const prepared = await prepareStudioDecision(withGreenlightNoteGuard(db, address, decisionInput, access), address, { actor: input.actor, version: version.version, decision: decisionInput, viewDigest: read.digest }, options);
+ const prepared = await prepareStudioDecision(withGreenlightNoteGuard(db, address, decisionInput, access, input.candidateBinding), address, { actor: input.actor, version: version.version, decision: decisionInput, viewDigest: read.digest, ...(input.candidateBinding === undefined ? {} : { candidateBinding: input.candidateBinding }) }, options);
  return {
   challengeId: prepared.challengeId,
   challenge: prepared.challenge,
@@ -405,7 +413,7 @@ export async function recordStudioGreenlight(db: StateDatabase, address: StudioA
  if (challenge.challenge.decision === undefined) throw new StudioDecisionRefused("invalid_payload", "a greenlight needs a decision");
  const decision = challenge.reason === undefined ? { value: challenge.challenge.decision } : { value: challenge.challenge.decision, reason: challenge.reason };
  return recordStudioDecision(
-  withGreenlightNoteGuard(db, address, decision, access),
+  withGreenlightNoteGuard(db, address, decision, access, challenge.candidateBinding),
   address,
   { challengeId: input.challengeId, actor: input.actor, response: input.response },
   {

@@ -5,7 +5,6 @@ import { loadStudioTechniqueRegistry } from "../../../packages/pipeline/src/host
 import { studioTechniqueView, studioToolsView, studioToolView } from "../../../packages/pipeline/src/hosted/studio/tool-views.ts";
 import { createStudioServer } from "../server/app.ts";
 import { accountPath } from "../server/identity.ts";
-import { toolsRoutes } from "../server/routes/tools.ts";
 import { openSession } from "../server/session.ts";
 import { storedText } from "./browser-acts.ts";
 import { closeServer, listenLoopback, loopbackRequest, testDeps } from "./support.ts";
@@ -28,7 +27,7 @@ beforeEach(async () => {
     other = `baklot-studio=${openSession(tx, { accountId: "other", email: "other@example.com", origin: "email_code", now, fresh: true })}`;
     missingAccount = `baklot-studio=${openSession(tx, { accountId: "missing", email: "missing@example.com", origin: "email_code", now, fresh: true })}`;
   });
-  server = createStudioServer(testDeps({ db }), [toolsRoutes()]);
+  server = createStudioServer(testDeps({ db }));
   port = await listenLoopback(server);
 });
 afterEach(async () => { if (server) await closeServer(server); });
