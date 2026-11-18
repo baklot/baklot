@@ -17,10 +17,10 @@ import { ASSEMBLY_METADATA_LIMIT, DECODER_TIMEOUT_MS, REVIEW_MEDIA_TIMEOUT_MS, T
 import { ReviewMediaError, type ReviewMediaFailureCode, type ReviewMediaOutcome, type ReviewMediaRequest } from "./inspection/review-media.ts";
 import { readTranscriptionResponse, TRANSCRIBE_MAX_RESPONSE_BYTES, validMeasuredSourceDuration, validTranscribeRequest, TranscribeError, type MeasuredTranscribeRequest, type TranscribeOutcome, type Transcription } from "./inspection/transcribe.ts";
 import { MEDIA_PROBE_TIMEOUT_MS, REVIEW_MAX_FRAMES, REVIEW_MAX_WINDOWS, REVIEW_MAX_WINDOW_FRAMES, reviewKeyframeInterval } from "./review-profile.ts";
-export type { ReviewImage, ReviewMediaFailureCode, ReviewMediaOutcome, ReviewMediaRequest, ReviewMediaResult } from "./inspection/review-media.ts";
+export type { ReviewImage, ReviewSound, ReviewMediaFailureCode, ReviewMediaOutcome, ReviewMediaRequest, ReviewMediaResult } from "./inspection/review-media.ts";
 export { ReviewMediaError } from "./inspection/review-media.ts";
 export type { MeasuredTranscribeRequest, TranscribeOutcome, TranscribeRequest, Transcription, TranscribedWord } from "./inspection/transcribe.ts";
-export { TranscribeError } from "./inspection/transcribe.ts";
+export { TranscribeError, TRANSCRIBE_MAX_WAV_BYTES } from "./inspection/transcribe.ts";
 import type { ArtifactDigest, ShotId } from "../../core/src/domain.ts";
 import type {
  ArtifactStore,
@@ -305,7 +305,7 @@ function reviewImage(value: unknown): boolean {
 }
 function reviewFailure(value: unknown, sourceDigest: string, kind: string): void {
  if (!measurementRecord(value) || value.kind !== kind) return;
- const codes: readonly ReviewMediaFailureCode[] = ["invalid_source", "source_unreadable", "too_long", "worker_unavailable"];
+ const codes: readonly ReviewMediaFailureCode[] = ["invalid_source", "source_missing", "source_unreadable", "too_long", "worker_unavailable"];
  if (value.sourceDigest !== sourceDigest || typeof value.code !== "string" || !codes.includes(value.code as ReviewMediaFailureCode)) throw new Error("Invalid isolated media failure");
  if (value.detail !== undefined && (typeof value.detail !== "string" || value.detail.length > 1000)) throw new Error("Invalid isolated media failure detail");
  throw new ReviewMediaError(value.code as ReviewMediaFailureCode, "The isolated media operation failed", value.detail);
@@ -322,6 +322,23 @@ function parseReviewOutcome(value: unknown, request: ReviewMediaRequest): Review
   copy.keyframeInterval !== (picture ? reviewKeyframeInterval(probe.rate) : null) || copy.bFrames !== 0 || copy.moovFirst !== true ||
   value.tool.name !== "ffmpeg" || typeof value.tool.version !== "string" || !value.tool.version || value.tool.version.length > 200) {
   throw new Error("Invalid review media facts");
+ }
+ if (!probe.audio) {
+  if (value.sound !== null) throw new Error("Invalid review sound facts");
+ } else {
+  const sound = value.sound;
+  if (!measurementRecord(sound) || Object.keys(sound).length !== 2 || !positiveInteger(sound.durationUs, Number.MAX_SAFE_INTEGER)) throw new Error("Invalid review sound facts");
+  if (picture) {
+   if (sound.loudness !== null) throw new Error("Invalid review picture loudness");
+  } else {
+   const loudness = sound.loudness;
+   if (sound.durationUs !== Math.round(probe.durationSeconds * 1_000_000) || !measurementRecord(loudness) || Object.keys(loudness).length !== 3 ||
+    (loudness.integratedLufs !== null && (typeof loudness.integratedLufs !== "number" || !Number.isFinite(loudness.integratedLufs) || loudness.integratedLufs <= -70)) ||
+    typeof loudness.loudnessRangeLu !== "number" || !Number.isFinite(loudness.loudnessRangeLu) || loudness.loudnessRangeLu < 0 ||
+    (loudness.truePeakDbtp !== null && (typeof loudness.truePeakDbtp !== "number" || !Number.isFinite(loudness.truePeakDbtp)))) {
+    throw new Error("Invalid review loudness facts");
+   }
+  }
  }
  if (picture) {
   if (!positiveInteger(probe.width, 1280) || !positiveInteger(probe.height, 8192) || value.windows.length !== request.windows.length ||
@@ -522,16 +539,19 @@ export class IsolatedMediaClient implements IsolatedMediaPort {
  }
 
  async reviewMedia(request: ReviewMediaRequest & { readonly sourceDigest: ArtifactDigest }, out: ArtifactStore): Promise<ReviewMediaOutcome> {
-  if (!DIGEST_REGEX.test(request.sourceDigest) || !Array.isArray(request.windows) || request.windows.length > REVIEW_MAX_WINDOWS ||
+  if (!request || typeof request.sourceDigest !== "string" || !DIGEST_REGEX.test(request.sourceDigest) || !Array.isArray(request.windows) || request.windows.length > REVIEW_MAX_WINDOWS ||
    request.windows.some(window => !window || !Number.isSafeInteger(window.start) || window.start < 0 || !positiveInteger(window.duration, REVIEW_MAX_WINDOW_FRAMES)) ||
    (request.rate !== null && !positiveInteger(request.rate, 120)) ||
    !["video/mp4", "audio/mp4", "audio/mpeg", "audio/wav"].includes(request.programMediaType)) {
    throw new ReviewMediaError("invalid_source", "Invalid review media request");
   }
-  const item = await this.store.get(request.sourceDigest);
-  if (!item || item.digest !== request.sourceDigest || !await this.store.verify(request.sourceDigest)) throw new ReviewMediaError("source_unreadable", "Review source is unavailable");
+  const item = await this.store.get(request.sourceDigest).catch(() => { throw new ReviewMediaError("worker_unavailable", "Review source could not be read"); });
+  if (!item) throw new ReviewMediaError("source_missing", "Review source is missing");
   const info = await stat(item.path).catch(() => null);
-  if (!info?.isFile() || info.size < 1 || info.size > MAX_SOURCE_BYTES || info.size !== item.bytes) throw new ReviewMediaError("source_unreadable", "Review source has an invalid size");
+  if (info?.isFile() && info.size > MAX_SOURCE_BYTES) throw new ReviewMediaError("too_long", "Review source exceeds the media limit");
+  if (!info?.isFile() || info.size < 1 || info.size !== item.bytes) throw new ReviewMediaError("worker_unavailable", "Review source has an invalid size");
+  const verified = item.digest === request.sourceDigest && await this.store.verify(request.sourceDigest).catch(() => false);
+  if (!verified) throw new ReviewMediaError("worker_unavailable", "Review source could not be verified");
   const metadata = { operation: "review_media", sourceDigest: request.sourceDigest, programMediaType: request.programMediaType, rate: request.rate, windows: request.windows };
   const workDir = await mkdtemp(join(tmpdir(), "backlot-review-client-"));
   let session: ClientHttp2Session | undefined;
@@ -622,10 +642,13 @@ export class IsolatedMediaClient implements IsolatedMediaPort {
  async transcribe(request: MeasuredTranscribeRequest & { readonly sourceDigest: ArtifactDigest }, out: ArtifactStore): Promise<{ readonly outcome: TranscribeOutcome; readonly transcription: Transcription }> {
   if (!request || !validMeasuredSourceDuration(request.measuredSourceDurationMs)) throw new TranscribeError("duration_unavailable", "Measured source duration is unavailable");
   if (!validTranscribeRequest(request)) throw new TranscribeError("invalid_source", "Invalid transcription request");
-  const item = await this.store.get(request.sourceDigest);
-  if (!item || item.digest !== request.sourceDigest || !await this.store.verify(request.sourceDigest)) throw new TranscribeError("source_unreadable", "Transcription source is unavailable");
+  const item = await this.store.get(request.sourceDigest).catch(() => { throw new TranscribeError("worker_unavailable", "Transcription source could not be read"); });
+  if (!item) throw new TranscribeError("worker_unavailable", "Transcription source is unavailable");
   const info = await stat(item.path).catch(() => null);
-  if (!info?.isFile() || info.size < 1 || info.size > MAX_SOURCE_BYTES || info.size !== item.bytes) throw new TranscribeError("source_unreadable", "Transcription source has an invalid size");
+  if (info?.isFile() && info.size > MAX_SOURCE_BYTES) throw new TranscribeError("too_long", "Transcription source exceeds the media limit");
+  if (!info?.isFile() || info.size < 1 || info.size !== item.bytes) throw new TranscribeError("worker_unavailable", "Transcription source has an invalid size");
+  const verified = item.digest === request.sourceDigest && await this.store.verify(request.sourceDigest).catch(() => false);
+  if (!verified) throw new TranscribeError("worker_unavailable", "Transcription source is unavailable");
   const metadata = { operation: "transcribe", sourceDigest: request.sourceDigest, mediaType: request.mediaType };
   let session: ClientHttp2Session | undefined;
   let timer: NodeJS.Timeout | undefined;

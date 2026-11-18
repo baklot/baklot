@@ -1,6 +1,7 @@
 import type { StudioAgentWorkIndex, StudioAgentWorkRecord } from "../../../../core/src/studio/agent-work.ts";
 export type { StudioAgentWorkRecord } from "../../../../core/src/studio/agent-work.ts";
 import type { ChangeOperation } from "../../../../core/src/studio/change-proposal.ts";
+import type { StudioReviewPermanentCode } from "../../../../core/src/studio/review-media.ts";
 import type { Json } from "../production-state.ts";
 import type { StudioRuntime } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
@@ -9,7 +10,7 @@ export type StudioAgentReviewSourcePort = (rt: StudioRuntime, address: StudioAdd
   readonly stageId: StudioAgentWorkRecord["stageId"];
   readonly subject: Extract<NonNullable<StudioAgentWorkRecord["subject"]>, { readonly kind: "candidate" | "revision" }>;
   readonly version: number | null;
-}) => Promise<{ readonly kind: "no_source" } | { readonly kind: "waiting" } | { readonly kind: "ready"; readonly version: number; readonly reviewMediaId: string; readonly sourceDigest: string }>;
+}) => Promise<{ readonly kind: "no_source" } | { readonly kind: "waiting" } | { readonly kind: "failed"; readonly version: number; readonly reviewMediaId: string; readonly code: StudioReviewPermanentCode } | { readonly kind: "ready"; readonly version: number; readonly reviewMediaId: string; readonly sourceDigest: string }>;
 
 
 export interface StudioAgentOutput {

@@ -1,0 +1,11 @@
+{
+  "format": "studio-review-sound-v1", "recordId": "rm_3911675d553028b76d62a4bfaf291cc6ce3a3df5",
+  "entries": [{
+    "target": { "kind": "program", "key": "DEFAULT_MEDIA" }, "source": { "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "mediaType": "video/mp4" },
+    "audio": true, "durationUs": 6000000, "loudness": null,
+    "speech": { "state": "measured", "tool": { "name": "whisper.cpp", "version": "1.7.5" }, "transcript": { "digest": "sha256:9999999999999999999999999999999999999999999999999999999999999999", "bytes": 123 }, "decodedMs": 6000, "text": "there hello", "words": [
+      { "text": "there", "startMs": 620, "endMs": 1000, "probability": null, "voiced": true },
+      { "text": "hello", "startMs": 100, "endMs": 600, "probability": 0.9, "voiced": true }
+    ] }
+  }]
+}

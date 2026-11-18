@@ -2,6 +2,8 @@ import { createHash } from "node:crypto";
 import Ajv2020 from "ajv/dist/2020";
 import type { ValidateFunction } from "ajv";
 import { creativeStationSchema, type CreativeStation } from "../../../../core/src/studio/common.ts";
+import { studioReviewRenditionFile, studioReviewRenditionSchema, type StudioReviewItems, type StudioReviewRenditionRef } from "../../../../core/src/studio/review-media.ts";
+export type { StudioReviewRendition, StudioReviewRenditionRef } from "../../../../core/src/studio/review-media.ts";
 import { OPERATION_CLASSES, type OperationClass } from "../../../../core/src/operation-classes.ts";
 import { selectProvider, type SelectionInput, type SelectionQuote, type UnitRequirements } from "../../../../core/src/provider-selection.ts";
 import type { ModelRef } from "../../../../core/src/provider-vocabulary.ts";
@@ -23,24 +25,9 @@ import type { StudioGenerationClaim } from "./generation.ts";
 import { interpretationQuote, quoteRefusal, rateGeminiInterpretationReceipt, rateOpenAIInterpretationReceipt, type InterpretationFacts, type InterpretationMediaKind, type InterpretationUsageEvidence } from "./interpretation-pricing.ts";
 import { STUDIO_CHECKS_PRODUCTION_ID, STUDIO_LIBRARY_PRODUCTION_ID } from "./library.ts";
 import type { StudioReviewHead } from "./review.ts";
-import { studioReviewMediaFrom, type StudioReviewMediaRead } from "./review-media.ts";
+import { loadStudioReviewItems, studioReviewMediaFor, studioReviewMediaFrom, type StudioReviewMediaRead } from "./review-media.ts";
 import { prepareStudioSettlementHold, studioModelUsageEvidencePath, type StudioModelUsageEvidence } from "./settlement.ts";
 
-export type StudioReviewRendition =
- | { readonly role: "proxy"; readonly key: "DEFAULT_MEDIA" | "AS_CUT" | "GRADED" }
- | { readonly role: "window"; readonly at: number }
- | { readonly role: "preview" }
- | { readonly role: "strip" };
-
-export interface StudioReviewRenditionRef {
- readonly reviewMediaId: string;
- readonly stageId: CreativeStation;
- readonly version: number;
- readonly rendition: StudioReviewRendition;
- readonly digest: string;
- readonly mediaType: string;
- readonly bytes: number;
-}
 
 export type StudioModelInput = StudioInputRef | StudioReviewRenditionRef;
 export type StudioModelPart =
@@ -193,10 +180,11 @@ function validateModelMediaPart(part: StudioModelMediaPart): void {
  if (!("reviewMediaId" in input) || typeof input.reviewMediaId !== "string" || !/^rm_[a-f0-9]{40}$/.test(input.reviewMediaId) ||
   !creativeStationSchema.safeParse(input.stageId).success || !Number.isSafeInteger(input.version) || input.version < 1 ||
   !Number.isSafeInteger(input.bytes) || input.bytes < 1 || !input.rendition || typeof input.rendition !== "object") throw new StateConflict("invalid review rendition");
- const rendition = input.rendition;
- if (rendition.role === "proxy") {
-  if (!["DEFAULT_MEDIA", "AS_CUT", "GRADED"].includes(rendition.key) ||
-   !((part.kind === "video" && input.mediaType === "video/mp4") || (part.kind === "audio" && input.mediaType === "audio/mp4"))) throw new StateConflict("invalid review rendition");
+ const parsed = studioReviewRenditionSchema.safeParse(input.rendition);
+ if (!parsed.success) throw new StateConflict("invalid review rendition");
+ const rendition = parsed.data;
+ if (rendition.role === "proxy" || rendition.role === "item") {
+  if (!((part.kind === "video" && input.mediaType === "video/mp4") || (part.kind === "audio" && input.mediaType === "audio/mp4"))) throw new StateConflict("invalid review rendition");
  } else if (rendition.role === "window") {
   if (!Number.isSafeInteger(rendition.at) || rendition.at < 0 || part.kind !== "video" || input.mediaType !== "video/mp4") throw new StateConflict("invalid review rendition");
  } else if (rendition.role === "preview" || rendition.role === "strip") {
@@ -210,7 +198,7 @@ function validateModelBytes(input: StudioModelInput, value: unknown): asserts va
   `sha256:${createHash("sha256").update(value).digest("hex")}` !== input.digest) throw new StateConflict("the model input is missing or does not match its digest");
 }
 
-async function assertRenditionsCurrent(reader: Pick<StateTransaction, "get">, address: StudioAddress, inputs: readonly StudioReviewRenditionRef[]): Promise<void> {
+async function assertRenditionsCurrent(reader: Pick<StateTransaction, "get">, address: StudioAddress, inputs: readonly StudioReviewRenditionRef[], items: ReadonlyMap<string, StudioReviewItems>): Promise<void> {
  const records = new Map<string, StudioReviewMediaRead | null>();
  for (const input of inputs) {
   const key = `${input.stageId}/${input.version}`;
@@ -222,14 +210,7 @@ async function assertRenditionsCurrent(reader: Pick<StateTransaction, "get">, ad
   if (!current || current.record.id !== input.reviewMediaId || current.state.state !== "finished" || !current.state.outputs) throw new StateConflict("the review rendition is no longer current");
   const outputs = current.state.outputs;
   const selection = input.rendition;
-  let file: { readonly digest: string; readonly bytes: number; readonly mediaType: string } | null = null;
-  if (selection.role === "proxy") {
-   const matches = outputs.proxies.filter((item) => item.key === selection.key);
-   if (matches.length === 1) file = matches[0]!;
-  } else if (selection.role === "window") {
-   const matches = outputs.windows.filter((item) => item.at === selection.at);
-   if (matches.length === 1) file = { ...matches[0]!, mediaType: "video/mp4" };
-  } else file = outputs[selection.role];
+  const file = studioReviewRenditionFile(outputs, selection, selection.role === "item" ? items.get(selection.index) ?? null : null);
   if (!file || file.digest !== input.digest || file.bytes !== input.bytes || file.mediaType !== input.mediaType) throw new StateConflict("the review rendition is no longer current");
  }
 }
@@ -361,6 +342,14 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
   const input = mediaInputOf(part);
   if ("rendition" in part && "reviewMediaId" in input) renditions.push(input);
  }
+ const renditionItems = new Map<string, StudioReviewItems>();
+ for (const input of renditions) if (input.rendition.role === "item" && !renditionItems.has(input.rendition.index)) {
+  const record = await studioReviewMediaFor(db, address, input.stageId, input.version);
+  if (!record || record.record.id !== input.reviewMediaId || record.state.state !== "finished" || !record.state.outputs) throw new StateConflict("the review rendition is no longer current");
+  const items = await loadStudioReviewItems(db, address, record.state.outputs);
+  if (!items || items.ref.digest !== input.rendition.index) throw new StateConflict("the review rendition is no longer current");
+  renditionItems.set(items.ref.digest, items);
+ }
  const modalities: InterpretationMediaKind[] = [...new Set(media.flatMap((part) => part.kind === "video" ? ["video", "image", "audio"] as InterpretationMediaKind[] : [part.kind]))];
  const required = [...new Set(media.map((part) => part.kind === "image" ? "readsImages" as const : part.kind === "video" ? "readsVideo" as const : "readsAudio" as const))];
  const fence = await fenceOf(db, address);
@@ -399,7 +388,7 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
  let cleanupOperationId: string | undefined;
  try {
   const bytes = new Map<StudioModelInput, Uint8Array>();
-  if (eligible.length > 0 && renditions.length > 0) await db.transaction((tx) => assertRenditionsCurrent(tx, address, renditions));
+  if (eligible.length > 0 && renditions.length > 0) await db.transaction((tx) => assertRenditionsCurrent(tx, address, renditions, renditionItems));
   if (eligible.length > 0) for (const part of media) {
    const input = mediaInputOf(part);
    if (bytes.has(input)) continue;
@@ -421,7 +410,7 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
     await authorize();
     if (options.callerGuard || renditions.length > 0) await db.transaction(async (tx) => {
      if (options.callerGuard) await options.callerGuard(tx);
-     if (renditions.length > 0) await assertRenditionsCurrent(tx, address, renditions);
+     if (renditions.length > 0) await assertRenditionsCurrent(tx, address, renditions, renditionItems);
     });
     const record = await db.get<{ schema: number; state: string; revision: number }>(`providerCredentials/${hostedCredentialDocumentId(address.accountId, provider)}`);
     if (!record || record.schema !== 1 || record.state !== "active" || record.revision !== credential.revision) throw new StateConflict("provider credential unavailable or changed");
@@ -462,7 +451,7 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
      await authorize();
      if (options.callerGuard || renditions.length > 0) await db.transaction(async (tx) => {
       if (options.callerGuard) await options.callerGuard(tx);
-      if (renditions.length > 0) await assertRenditionsCurrent(tx, address, renditions);
+      if (renditions.length > 0) await assertRenditionsCurrent(tx, address, renditions, renditionItems);
      });
      const current = await db.get<{ schema: number; state: string; revision: number }>(`providerCredentials/${hostedCredentialDocumentId(address.accountId, candidate.provider)}`);
      if (!current || current.schema !== 1 || current.state !== "active" || current.revision !== credential.revision) throw new StateConflict("provider credential unavailable or changed");
@@ -493,7 +482,7 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
    if (prepared.quote.readmissionBound && await studioReadmissionRemaining(tx, address, actionId, prepared.quote.readmissionBound) < prepared.quote.maximumMicros) throw new StateConflict("the original request ceiling is exceeded");
    const current = await fenceOf(tx, address);
    if (current.artifacts !== fence.artifacts || current.reviewSequence !== fence.reviewSequence) throw new StateConflict("studio artifacts or reviews moved after admission");
-   if (renditions.length > 0) await assertRenditionsCurrent(tx, address, renditions);
+   if (renditions.length > 0) await assertRenditionsCurrent(tx, address, renditions, renditionItems);
    if (options.callerGuard) await options.callerGuard(tx);
   };
   const authority: OperationAuthority = {
