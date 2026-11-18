@@ -1,7 +1,8 @@
 import type { StudioInvitedRole } from "../../../packages/core/src/studio/invitation.ts";
 import type { StudioHistoryView, StudioNotesCallsView } from "../../../packages/pipeline/src/hosted/studio/review-pages.ts";
 import type { StudioMemberFrameView, StudioMemberStageView, StudioScopedHomeView } from "../../../packages/pipeline/src/hosted/studio/scope.ts";
-import type { StudioAgentsView, StudioKeysView, StudioLimitsView, StudioNewView, StudioProposalPageView } from "../../../packages/pipeline/src/hosted/studio/views.ts";
+import type { StudioAgentsView, StudioKeysView, StudioLimitsView, StudioProposalPageView } from "../../../packages/pipeline/src/hosted/studio/views.ts";
+import type { StudioCommissionCreateBody, StudioNewProductionChoices } from "./commission-contract.ts";
 import type { StudioChangeQuoteResult, StudioChangeRequestView, StudioChangeSendResult } from "../../../packages/pipeline/src/hosted/studio/change-quote.ts";
 import type { StageId, StudioNoteAnchor, StudioProductionFrameView as StudioOwnerFrameView, StudioStageView as StudioOwnerStageView } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
 
@@ -25,6 +26,15 @@ export type StudioStageView = StudioOwnerStageView | StudioMemberStageView;
 
 /** The change request answers, as the server's types: a quote or a hold, the quote screen's view, and what Send answers. */
 export type { StudioChangeQuoteResult, StudioChangeRequestView, StudioChangeSendResult } from "../../../packages/pipeline/src/hosted/studio/change-quote.ts";
+
+/**
+ * New production's contract (commission-contract.ts, the server's own types): the clients and their project trees the
+ * person may place a production in, the create body with its placement choice, and the codes a refused create answers.
+ */
+export type {
+  StudioCommissionCreateBody, StudioCreateRefusalCode, StudioMedium, StudioNewProductionChoices, StudioPlacementChoice,
+  StudioProductionForm, StudioProductionStory, StudioProjectKind,
+} from "./commission-contract.ts";
 
 /** The session the server reports to the page. `csrfToken` is the value of the x-csrf-token header on every write (L69). */
 export interface SessionView {
@@ -116,8 +126,8 @@ export const api = {
     postJson<{ invitationId: string }>(`${productionPath(productionId)}/invitations`, input.role === null ? { email: input.email } : input, sessionToken),
   passkeyOptions: (csrfToken: string) => postJson<{ challengeId: string; options: Readonly<Record<string, unknown>> }>("/account/passkeys/options", {}, csrfToken),
   passkeyVerify: (csrfToken: string, challengeId: string, response: unknown) => postJson<{ credentialId: string; createdAt: string }>("/account/passkeys/verify", { challengeId, response }, csrfToken),
-  newView: () => getJson<StudioNewView>("/api/studio/new"),
-  createProduction: (csrfToken: string, title: string, createToken: string) => postJson<{ productionId: string }>("/api/studio/productions", { title, createToken }, csrfToken),
+  newProductionChoices: () => getJson<StudioNewProductionChoices>("/api/studio/new"),
+  createProduction: (csrfToken: string, body: StudioCommissionCreateBody) => postJson<{ productionId: string }>("/api/studio/productions", body, csrfToken),
   signOut: (csrfToken: string) => postJson<{ status: string }>("/auth/sign-out", {}, csrfToken),
   keys: () => getJson<StudioKeysView>(KEYS_PATH),
   keySaveOptions: (csrfToken: string, provider: string, keyDigest: string) => postJson<PasskeyStepView>("/account/keys/save/options", { provider, keyDigest }, csrfToken),

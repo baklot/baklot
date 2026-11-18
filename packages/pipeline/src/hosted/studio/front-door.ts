@@ -4,20 +4,17 @@
  */
 import type { IsProvenPredicate } from "../../../../core/src/measurability.ts";
 import { creativeStationSchema, type ArtifactRef } from "../../../../core/src/studio/common.ts";
+import type { CatalogEntry } from "../../../../core/src/provider-catalog-entry.ts";
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
 import type { StageNoteAnchor } from "../../../../core/src/studio/stage-note.ts";
-import { hostedProductionPath, type Json, type Production, type StateDatabase } from "../production-state.ts";
+import type { Json, StateDatabase } from "../production-state.ts";
 import { studioDigest, type StudioAssertionVerifier, type StudioChangeInterpreter, type StudioPerson } from "./contract.ts";
 import type { StudioHostedExecutor, StudioToolPort, StudioWorkDispatcher } from "./agent-ports.ts";
 import { readStudioArtifact } from "./artifact-store.ts";
 import { changeScopeOf } from "./change-scope.ts";
-import { createStudioCommission, ensureStudioIndexEntry, ensureStudioTitle, studioProductionIdOf, type CreateStudioCommissionInput } from "./commission.ts";
-import { readStudioCommission } from "./commission-store.ts";
+import { createStudioCommission, type CreateStudioCommissionInput } from "./commission.ts";
 import { afterStudioAct } from "./after-act.ts";
 import type { StudioAddress } from "./controller-core.ts";
-import { recompileStudioPlan } from "./controller.ts";
-import { isStudioState } from "./kind.ts";
-import { seedStudioStarter } from "./starter.ts";
 import { acceptStudioProposal, loadStudioProposal, rejectStudioProposal, requestStudioChange, studioProposalPreview, type DecideStudioProposalInput, type RequestStudioChangeInput, type RequestStudioChangeResult } from "./change.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { assertStudioAccessCurrent, type StudioAccess } from "./access.ts";
@@ -33,15 +30,12 @@ import { STUDIO_STAGE_MODULES } from "./stages/index.ts";
 import type { PreparedStudioDecision } from "./review.ts";
 import type { StudioMediaRuntime } from "./review-media.ts";
 import {
- 
- parseStudioTitle,
  readStudioKeysView,
  readStudioLimitsView,
  studioAgentsViewOf,
  studioProductionOf,
  StudioViewRefused,
  studioProposalViewOf,
- studioTitlePath,
  type StudioAgentGrant,
  type StudioAgentsView,
  type StudioKeysView,
@@ -49,9 +43,8 @@ import {
  type StudioProposalView,
 } from "./views.ts";
 
-export { studioNewView } from "./views.ts";
-export { studioProductionIdOf } from "./commission.ts";
-export type { StudioAgentGrant, StudioAgentsView, StudioKeysView, StudioLimitsView, StudioNewView, StudioProposalView } from "./views.ts";
+export { studioNewProductionChoices, studioProductionIdOf } from "./commission.ts";
+export type { StudioAgentGrant, StudioAgentsView, StudioKeysView, StudioLimitsView, StudioProposalView } from "./views.ts";
 export type { StageId, StudioHomeView, StudioProductionFrameView, StudioStageView, StudioStageViewOptions } from "./stage-view.ts";
 export type { PreparedStudioDecision } from "./review.ts";
 
@@ -70,6 +63,7 @@ export interface StudioRuntime {
  readonly interpreter: StudioChangeInterpreter | null;
  /** The gate release the bindings read. Absent: the generated release (release-data.ts). */
  readonly release?: StudioGateRelease;
+ readonly catalog?: readonly CatalogEntry[];
  readonly agentExecutor?: StudioHostedExecutor;
  readonly workDispatcher?: StudioWorkDispatcher;
  readonly tools?: StudioToolPort;
@@ -77,39 +71,12 @@ export interface StudioRuntime {
 }
 
 
-export type CreateStudioProductionInput = {
- readonly accountId: string;
- readonly person: StudioPerson;
- readonly title: string;
- readonly createToken: string;
-} & ({ readonly from?: "example" } | ({ readonly from: "brief" } & Pick<CreateStudioCommissionInput, "form" | "medium" | "story" | "ask">));
+export type CreateStudioProductionInput = CreateStudioCommissionInput & { readonly from: "brief" };
 
-/**
- * Creates the studio production from the starter (L42 to L46), or replays a create with the same account and token. Writes
- * the starter, then the title and the account's index entry; a replay writes nothing it has already written. Refuses an
- * outbox-v2 production with the same id, a title that differs from the stored one, and a person outside the account.
- */
+/** Creates a production from the person's commission. */
 export async function createStudioProduction(rt: StudioRuntime, input: CreateStudioProductionInput): Promise<{ readonly productionId: string }> {
- if (input.from === "brief") return createStudioCommission(rt, input);
- const title = input.title.trim();
- if (!boundedText(title)) throw new StudioViewRefused("invalid_input", "a title is 1 to 200 bytes");
- if (!boundedText(input.createToken)) throw new StudioViewRefused("invalid_input", "a create token is 1 to 200 bytes");
- if (input.person.accountId !== input.accountId) throw new StudioViewRefused("forbidden", "only the account's own person creates its productions");
- const productionId = studioProductionIdOf(input.accountId, input.createToken);
- const address: StudioAddress = { accountId: input.accountId, productionId };
- const existing = await rt.db.get<Production>(hostedProductionPath(input.accountId, productionId));
- if (existing !== null && !isStudioState(existing.state)) throw new StudioViewRefused("not_studio", "the production id belongs to another kind of production");
- if (await readStudioCommission(rt.db, address) !== null) throw new StudioViewRefused("conflict", "the create token already names a commission");
- const storedTitle = await rt.db.get<Json>(studioTitlePath(input.accountId, productionId));
- if (storedTitle !== null && parseStudioTitle(storedTitle) !== title) throw new StudioViewRefused("conflict", "the production already has a different title");
- const clock = rt.clock ?? Date.now;
- await seedStudioStarter(rt.db, address, input.person, { clock });
- const compiled = await recompileStudioPlan(rt.db, address, { clock });
- if (compiled.failures.length > 0) throw new StudioViewRefused("conflict", "the starter does not compile");
- await ensureStudioTitle(rt.db, address, title);
- await ensureStudioIndexEntry(rt.db, input.accountId, productionId, new Date(clock()).toISOString());
- await afterStudioAct(rt, address, { kind: "commission" });
- return { productionId };
+ if (input.from !== "brief") throw new StudioViewRefused("invalid_input", "a commission is required");
+ return createStudioCommission(rt, input);
 }
 
 export function studioHomeView(rt: StudioRuntime, accountId: string, person: StudioPerson, options: StudioStageViewOptions): Promise<StudioHomeView> {
@@ -231,9 +198,6 @@ export async function studioWithdrawStageNote(rt: StudioRuntime, address: Studio
 }
 
 
-function boundedText(value: string): boolean {
- return value.length > 0 && Buffer.byteLength(value, "utf8") <= 200;
-}
 
 
 /** Requests a change to the script at a revision the person saw (L78 to L82). A held interpretation returns its hold and writes nothing. */

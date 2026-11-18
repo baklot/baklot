@@ -82,8 +82,12 @@ function call(h: SignInHarness, input: Call): Promise<LoopbackResponse> {
   return h.request({ method: input.method, path: input.path, headers, ...(input.json === undefined ? {} : { json: input.json }) });
 }
 
+function createBody(title: string, createToken: string) {
+  return { from: "brief", title, createToken, form: "film", medium: "picture", story: "factual essay", ask: `Make a film about ${title}.`, choice: { client: { projectId: "own" }, part: null } };
+}
+
 function create(h: SignInHarness, session: Session, title: string, createToken: string): Promise<LoopbackResponse> {
-  return call(h, { method: "POST", path: "/api/studio/productions", session, csrf: true, json: { title, createToken } });
+  return call(h, { method: "POST", path: "/api/studio/productions", session, csrf: true, json: createBody(title, createToken) });
 }
 
 function home(h: SignInHarness, session: Session): Promise<LoopbackResponse> {
@@ -113,8 +117,8 @@ describe("the studio routes need a session", () => {
   });
 });
 
-describe("a production is created from the starter and read back", () => {
-  test("a create writes the starter; home lists it and the production frame reads it back", async () => {
+describe("a production is created from a commission and read back", () => {
+  test("a create writes the commission; home lists it and the production frame reads it back", async () => {
     const h = await harness();
     const owner = await signIn(h, LISTED);
 
@@ -123,14 +127,15 @@ describe("a production is created from the starter and read back", () => {
     const productionId = textOf(created, "productionId");
     expect(productionId).toMatch(/^studio-[a-z2-7]{26}$/);
 
-    expect(jsonOf(await home(h, owner))).toEqual({ items: [expect.objectContaining({ productionId })], canCreate: true });
+    expect(jsonOf(await home(h, owner))).toMatchObject({ items: [expect.objectContaining({ productionId })], canCreate: true });
 
     const frame = await call(h, { method: "GET", path: `/api/studio/productions/${productionId}`, session: owner });
     expect(frame.status).toBe(200);
     expect(jsonOf(frame)).toMatchObject({ productionId, title: TITLE });
 
-    const starter = await call(h, { method: "GET", path: "/api/studio/new", session: owner });
-    expect(starter.status).toBe(200);
+    const choices = await call(h, { method: "GET", path: "/api/studio/new", session: owner });
+    expect(choices.status).toBe(200);
+    expect(jsonOf(choices)).toMatchObject({ clients: [{ projectId: "own", title: "Your own work" }] });
   });
 
   test("a replayed create with the same token names the same production and lists it once", async () => {
@@ -139,7 +144,7 @@ describe("a production is created from the starter and read back", () => {
     const first = textOf(await create(h, owner, TITLE, "replay-1"), "productionId");
     const second = textOf(await create(h, owner, TITLE, "replay-1"), "productionId");
     expect(second).toBe(first);
-    expect(jsonOf(await home(h, owner))).toEqual({ items: [expect.objectContaining({ productionId: first })], canCreate: true });
+    expect(jsonOf(await home(h, owner))).toMatchObject({ items: [expect.objectContaining({ productionId: first })], canCreate: true });
   });
 
   test("a production id outside the id shape answers 404 before any read", async () => {
@@ -222,7 +227,8 @@ describe("state-changing requests are checked before anything is written", () =>
       { json: [], status: 400, error: "invalid_body" },
       { json: { title: 5, createToken: "number-title" }, status: 400, error: "invalid_body" },
       { json: { title: TITLE }, status: 400, error: "invalid_body" },
-      { json: { title: "   ", createToken: "blank-title" }, status: 400, error: "invalid_input" },
+      { json: createBody("   ", "blank-title"), status: 400, error: "invalid_input" },
+      { json: { title: TITLE, createToken: "title-only" }, status: 400, error: "invalid_body" },
     ];
     for (const body of bodies) {
       const res = await call(h, { method: "POST", path: "/api/studio/productions", session: owner, csrf: true, json: body.json });

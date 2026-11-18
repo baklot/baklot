@@ -1,4 +1,4 @@
-import { api, ApiError, useSession, type SessionView, type StudioProductionFrameView } from "./api.ts";
+import { api, ApiError, useSession, type SessionView, type StudioCommissionCreateBody, type StudioProductionFrameView } from "./api.ts";
 import { h, replaceChildren } from "./dom.ts";
 import { openAbout } from "./frame/dialogs.ts";
 import { bindPhasesToggle, frameShell } from "./frame/rail.ts";
@@ -234,17 +234,34 @@ async function renderStudio(): Promise<void> {
   show("studio", "Productions", [studioScreen(view)]);
 }
 
-async function renderNew(): Promise<void> {
-  const view = await api.newView();
+/**
+ * New production is the owner's: an invited member is told so without the choices being read. A link may preselect the
+ * client, the place, the form and the title (`?client=&part=&form=&title=`); the screen ignores what the choices lack.
+ */
+async function renderNew(context: RouteContext, signedIn: SessionView): Promise<void> {
   drawChrome({ place: null });
-  show("new", "New production", [newProductionScreen(view, createProduction)]);
+  if (signedIn.standing === "member") return showMessage(NOT_AN_OWNER);
+  const choices = await api.newProductionChoices();
+  const preset = { client: context.query.get("client"), part: context.query.get("part"), form: context.query.get("form"), title: context.query.get("title") };
+  show("new", "New production", [newProductionScreen(choices, preset, createProduction)]);
 }
 
-async function createProduction(title: string, createToken: string): Promise<void> {
+/**
+ * Sends a create and opens the new production on its brief. A lapsed session goes to sign-in and an invited member is
+ * told the page is the owner's; both leave the page, so the screen hears nothing back. Any other failure is the screen's
+ * to say, and its next send of the same request carries the same token.
+ */
+async function createProduction(body: StudioCommissionCreateBody): Promise<void> {
   const current = await currentSession();
-  if (current === null || current === "unreachable") throw new ApiError(401, "unauthenticated", {});
-  const created = await api.createProduction(current.csrfToken, title, createToken);
-  router.navigate(productionPath(created.productionId));
+  if (current === "unreachable") throw new ApiError(0, "unreachable", {});
+  if (current === null) return router.navigate(`/signin?next=${encodeURIComponent("/studio/new")}`, { replace: true });
+  try {
+    const created = await api.createProduction(current.csrfToken, body);
+    router.navigate(productionPath(created.productionId));
+  } catch (error) {
+    if (error instanceof ApiError && (error.status === 401 || (error.status === 403 && error.code === "not_an_owner"))) return failed(error);
+    throw error;
+  }
 }
 
 /** A production's own address opens it on the stage that waits. */
