@@ -71,8 +71,8 @@ function validDocument(content: Json | null): Record<string, Json> {
  return content;
 }
 
-function recordingWrites(db: StateDatabase): { readonly db: StateDatabase; readonly writes: { readonly op: "create" | "set"; readonly path: string }[] } {
- const writes: { op: "create" | "set"; path: string }[] = [];
+function recordingWrites(db: StateDatabase): { readonly db: StateDatabase; readonly writes: { readonly op: "create" | "set" | "delete"; readonly path: string }[] } {
+ const writes: { op: "create" | "set" | "delete"; path: string }[] = [];
  const recorded: StateDatabase = {
   get: <T>(path: string) => db.get<T>(path),
   listActions: (accountId, productionId) => db.listActions(accountId, productionId),
@@ -81,6 +81,7 @@ function recordingWrites(db: StateDatabase): { readonly db: StateDatabase; reado
     get: <V>(path: string) => tx.get<V>(path),
     create: <V>(path: string, value: V) => { writes.push({ op: "create", path }); tx.create(path, value); },
     set: <V>(path: string, value: V) => { writes.push({ op: "set", path }); tx.set(path, value); },
+    delete: (path: string) => { writes.push({ op: "delete", path }); tx.delete(path); },
    }));
   },
  };

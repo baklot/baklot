@@ -70,6 +70,10 @@ export function recordingDb(inner: StateDatabase): RecordingDb {
               pending.push({ transaction: id, path, value });
               tx.set<V>(path, value);
             },
+            delete: (path: string) => {
+              pending.push({ transaction: id, path, value: null });
+              tx.delete(path);
+            },
           }),
         )
         .then((result) => {

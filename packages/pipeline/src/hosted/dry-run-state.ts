@@ -6,7 +6,7 @@ import { assertOutsideStateTransaction } from "./state-transaction-guard.ts";
 export class DryRunStateDatabase implements StateDatabase {
  private readonly values = new Map<string, unknown>();
  private readonly written = new Set<string>();
- constructor(private readonly base: StateDatabase) {}
+ constructor(private readonly base: StateDatabase) { }
 
  async get<T>(path: string): Promise<T | null> {
   assertOutsideStateTransaction();
@@ -18,7 +18,7 @@ export class DryRunStateDatabase implements StateDatabase {
   assertOutsideStateTransaction();
   const committed = await this.base.transaction(async (baseTx) => {
    const reads = new Map<string, unknown>();
-   const staged = new Map<string, { value: unknown; create: boolean }>();
+   const staged = new Map<string, { value: unknown; create: boolean; remove: boolean }>();
    let wrote = false;
    const read = async <V>(path: string): Promise<V | null> => {
     if (wrote) throw new Error("Firestore transactions require all reads before writes");
@@ -32,13 +32,18 @@ export class DryRunStateDatabase implements StateDatabase {
      if (staged.has(path) || (this.values.has(path) && this.values.get(path) !== null) || (reads.has(path) && reads.get(path) !== null)) throw new Error("document already exists");
      const checked = decodeFirestoreDocument(encodeFirestoreDocument(value));
      wrote = true;
-     staged.set(path, { value: checked, create: true });
+     staged.set(path, { value: checked, create: true, remove: false });
     },
     set: (path, value) => {
      const checked = decodeFirestoreDocument(encodeFirestoreDocument(value));
      const create = staged.get(path)?.create ?? false;
      wrote = true;
-     staged.set(path, { value: checked, create });
+     staged.set(path, { value: checked, create, remove: false });
+    },
+    delete: (path) => {
+     const create = staged.get(path)?.create ?? false;
+     wrote = true;
+     staged.set(path, { value: null, create, remove: true });
     },
    };
    const result = await body(tx);
@@ -51,7 +56,7 @@ export class DryRunStateDatabase implements StateDatabase {
    return { result, reads: [...reads], staged: [...staged] };
   });
   for (const [path, value] of committed.reads) if (!this.values.has(path)) this.values.set(path, structuredClone(value));
-  for (const [path, item] of committed.staged) { this.values.set(path, structuredClone(item.value)); this.written.add(path); }
+  for (const [path, item] of committed.staged) { this.values.set(path, item.remove ? null : structuredClone(item.value)); this.written.add(path); }
   return committed.result;
  }
 

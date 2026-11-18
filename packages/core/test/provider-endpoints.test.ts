@@ -83,11 +83,23 @@ describe("studio route table", () => {
     expect(studioRouteFor("kie", "poc-study")).toBeNull();
   });
 
-  test("routes expose only configured key providers and defer unsourced edit and 3D routes", () => {
+  test("routes expose the configured key providers and the sourced edit and 3D launch routes", () => {
     expect(STUDIO_KEY_PROVIDERS).toEqual(["atlasCloud", "elevenLabs", "fal", "gemini", "kie", "openai", "oxen"]);
-    expect(studioRouteFor("fal", "still-edit")).toBeNull();
-    expect(studioRouteFor("kie", "shot-edit")).toBeNull();
-    expect(studioRouteFor("atlasCloud", "model-3d")).toBeNull();
+    expect([
+      studioRouteFor("fal", "still-edit"),
+      studioRouteFor("atlasCloud", "still-edit"),
+      studioRouteFor("kie", "shot-edit"),
+      studioRouteFor("atlasCloud", "shot-edit"),
+      studioRouteFor("fal", "model-3d"),
+      studioRouteFor("atlasCloud", "model-3d"),
+    ]).toEqual([
+      { provider: "fal", operationClass: "still-edit", endpointId: "fal.queue", pollEndpointId: "fal.queue", mode: "asynchronous", transport: "edit", quote: "provider_facts", settles: "fal-billing-event-v1" },
+      { provider: "atlasCloud", operationClass: "still-edit", endpointId: "atlas.image", pollEndpointId: "atlas.image", mode: "asynchronous", transport: "edit", quote: "provider_quote", settles: "atlas-prediction-price-v1" },
+      { provider: "kie", operationClass: "shot-edit", endpointId: "kie.video", pollEndpointId: "kie.video", mode: "asynchronous", transport: "edit", quote: "provider_facts", settles: "kie-credits-v1" },
+      { provider: "atlasCloud", operationClass: "shot-edit", endpointId: "atlas.video", pollEndpointId: "atlas.video", mode: "asynchronous", transport: "edit", quote: "provider_quote", settles: "atlas-prediction-price-v1" },
+      { provider: "fal", operationClass: "model-3d", endpointId: "fal.queue", pollEndpointId: "fal.queue", mode: "asynchronous", transport: "mesh", quote: "provider_facts", settles: "fal-billing-event-v1" },
+      { provider: "atlasCloud", operationClass: "model-3d", endpointId: "atlas.3d", pollEndpointId: "atlas.3d", mode: "asynchronous", transport: "mesh", quote: "provider_quote", settles: "atlas-prediction-price-v1" },
+    ]);
   });
 
   test("provider quotes have a quote read and only oxen uses attested quotes", () => {

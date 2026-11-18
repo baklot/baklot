@@ -81,7 +81,7 @@ async function sendProbe(db: StateDatabase, accountId: string, destination: Prob
      authorized = true;
     },
     async () => {
-     const response = await paidFetch(destination.endpointId, destination.url, { method: "GET", headers: probeHeaders(destination, key), signal: AbortSignal.timeout(options.timeoutMs ?? PROBE_TIMEOUT_MS) }, options.fetch);
+     const response = await paidFetch(destination.endpointId, destination.url, { method: "GET", headers: probeHeaders(destination, key), redirect: "error", signal: AbortSignal.timeout(options.timeoutMs ?? PROBE_TIMEOUT_MS) }, options.fetch);
      return { status: response.status, body: await jsonOf(response) };
     },
    ),

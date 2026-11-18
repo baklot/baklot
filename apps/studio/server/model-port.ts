@@ -1,0 +1,54 @@
+import type { FetchImpl } from "../../../packages/core/src/spend-authority.ts";
+import type { StudioPreparedTransport } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
+import type { StudioModelPort } from "../../../packages/pipeline/src/hosted/studio/model-call.ts";
+import { deleteGeminiFile, uploadGeminiFile } from "../../../packages/providers/src/gemini-files.ts";
+import { countTextInput, prepareTextRequest, sendTextRequest, type PreparedTextRequest } from "../../../packages/providers/src/text-interpretation.ts";
+import { lookupTextModelFacts, type TextProvider } from "../../../packages/providers/src/text-model-facts.ts";
+
+function textProvider(provider: string): provider is TextProvider {
+ return provider === "openai" || provider === "gemini";
+}
+
+function preparedOf(call: StudioPreparedTransport): PreparedTextRequest {
+ const handle = call.handle;
+ if (typeof handle !== "object" || handle === null || typeof Reflect.get(handle, "transportDigest") !== "string" || typeof Reflect.get(handle, "countBody") !== "string") throw new Error("the model call was not prepared by the studio model port");
+ const prepared = handle as PreparedTextRequest;
+ if (prepared.endpointId !== call.transport.endpointId || prepared.url !== call.transport.url || prepared.method !== call.transport.method || prepared.bodyDigest !== call.transport.bodyDigest) throw new Error("the model call's transport changed");
+ return prepared;
+}
+
+/** The same provider request builder used by Change, plus the free Files API for media. */
+export function studioModelPortOf(vendorFetch: FetchImpl): StudioModelPort {
+ return {
+  factsOf(provider, model) {
+   if (!textProvider(provider)) return null;
+   const result = lookupTextModelFacts(provider, model);
+   return result.ok ? result.facts : null;
+  },
+  prepare(model, operationClass, request) {
+   if (!textProvider(model.provider)) throw new Error(`no model transport for ${model.provider}`);
+   const facts = lookupTextModelFacts(model.provider, model.model);
+   if (!facts.ok) throw new Error(facts.reason);
+   if (typeof request.schema !== "object" || request.schema === null || Array.isArray(request.schema)) throw new Error("the answer schema must be an object");
+   const prepared = prepareTextRequest(facts.facts, {
+    instructions: request.instructions, userMessage: "", schemaName: "studio_model_result", schema: request.schema,
+    parts: request.parts, maxOutputTokens: request.maxOutputTokens,
+   });
+   return { operationClass, transport: { endpointId: prepared.endpointId, url: prepared.url, method: prepared.method, bodyDigest: prepared.bodyDigest }, handle: prepared };
+  },
+  async count(call, options) {
+   const result = await countTextInput(preparedOf(call), { ...options, fetchImpl: vendorFetch });
+   return result.ok ? { ok: true, inputTokens: result.evidence.inputTokens, evidenceDigest: result.evidence.evidenceDigest } : { ok: false, status: result.status };
+  },
+  async send(call, options) {
+   const result = await sendTextRequest(preparedOf(call), { apiKey: options.apiKey, fetchImpl: vendorFetch });
+   return result.ok ? { ok: true, ...result.response } : { ok: false, status: result.status };
+  },
+  upload(bytes, mediaType, options) {
+   return uploadGeminiFile(bytes, mediaType, { ...options, fetchImpl: vendorFetch });
+  },
+  delete(name, apiKey) {
+   return deleteGeminiFile(name, { apiKey, fetchImpl: vendorFetch });
+  },
+ };
+}

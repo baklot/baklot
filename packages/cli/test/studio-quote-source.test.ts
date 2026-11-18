@@ -156,30 +156,36 @@ describe("Atlas calculate prices a prepared take through its recorded input (L43
 });
 
 describe("attested routes price from their signed tariff (L43)", () => {
-  const kie = TAKE_TARIFF_SPECS.find((spec) => spec.endpointId === "kie.video")!;
-  const kieRequest: StudioQuoteInput = {
+  const oxen = TAKE_TARIFF_SPECS.find((spec) => spec.endpointId === "oxen.video")!;
+  const oxenRequest: StudioQuoteInput = {
     accountId: ACCOUNT,
     productionId: PRODUCTION,
     actionId: ACTION,
-    candidate: { provider: "kie", model: kie.model },
+    candidate: { provider: "oxen", model: oxen.model },
     operationClass: "shot-video",
-    request: requestOf(kie.model),
-    prepared: { operationClass: "shot-video", transport: { endpointId: "kie.video", url: "https://api.kie.ai/api/v1/jobs/createTask", method: "POST", bodyDigest: "0".repeat(64) }, handle: {} },
+    request: { ...requestOf(oxen.model), provider: "oxen" },
+    prepared: { operationClass: "shot-video", transport: { endpointId: "oxen.video", url: "https://hub.oxen.ai/api/ai/queue", method: "POST", bodyDigest: "0".repeat(64) }, handle: {} },
     authorize: async () => { },
   };
   const noWire = { fetch: async () => new Response("unused") };
 
   async function seededTariff(db: StateDatabase) {
-    const tariff = signTakeTariff(takeTariffStatement(kie));
+    const tariff = signTakeTariff(takeTariffStatement(oxen));
     await new TariffRepository(db, ACCOUNT, TEST_TARIFF_TRUSTED_KEYS, clock).install(tariff, 0);
     return tariff;
   }
 
-  test("a KIE tariff signed by TEST_TARIFF_KEY quotes attested for kling-3.0/video, bounded by its maximum", async () => {
+  test("an Oxen tariff signed by TEST_TARIFF_KEY quotes its signed maximum", async () => {
     const db = new MemoryStateDatabase();
     const tariff = await seededTariff(db);
     const source = createStudioQuoteSource({ db, accountId: ACCOUNT, store: new MemoryArtifacts(), tariffs: new TariffRepository(db, ACCOUNT, TEST_TARIFF_TRUSTED_KEYS, clock), credentials, atlas: noWire, clock });
-    expect(await source.quote(kieRequest)).toEqual({ provider: "kie", model: kie.model, ref: tariffDigest(tariff), accountId: ACCOUNT, maximumMicroUsd: kie.maximumMicros, source: "attested", current: true });
+    expect(await source.quote(oxenRequest)).toEqual({ provider: "oxen", model: oxen.model, ref: tariffDigest(tariff), accountId: ACCOUNT, maximumMicroUsd: oxen.maximumMicros, source: "attested", current: true });
+  });
+
+  test("Oxen without an installed signed tariff returns no quote", async () => {
+    const db = new MemoryStateDatabase();
+    const source = createStudioQuoteSource({ db, accountId: ACCOUNT, store: new MemoryArtifacts(), tariffs: new TariffRepository(db, ACCOUNT, TEST_TARIFF_TRUSTED_KEYS, clock), credentials, atlas: noWire, clock });
+    expect(await source.quote(oxenRequest)).toBeNull();
   });
 
   test("an expired tariff yields no quote", async () => {
@@ -187,7 +193,7 @@ describe("attested routes price from their signed tariff (L43)", () => {
     await seededTariff(db);
     const afterWindow = () => Date.UTC(2101, 0, 1);
     const source = createStudioQuoteSource({ db, accountId: ACCOUNT, store: new MemoryArtifacts(), tariffs: new TariffRepository(db, ACCOUNT, TEST_TARIFF_TRUSTED_KEYS, afterWindow), credentials, atlas: noWire, clock: afterWindow });
-    expect(await source.quote(kieRequest)).toBeNull();
+    expect(await source.quote(oxenRequest)).toBeNull();
   });
 
   test("a tariff signed by an untrusted key yields no quote", async () => {
@@ -195,7 +201,7 @@ describe("attested routes price from their signed tariff (L43)", () => {
     await seededTariff(db);
     const other = generateKeyPairSync("ed25519").publicKey;
     const source = createStudioQuoteSource({ db, accountId: ACCOUNT, store: new MemoryArtifacts(), tariffs: new TariffRepository(db, ACCOUNT, { "f4-test-tariff-signer": other }, clock), credentials, atlas: noWire, clock });
-    expect(await source.quote(kieRequest)).toBeNull();
+    expect(await source.quote(oxenRequest)).toBeNull();
   });
 });
 
@@ -238,5 +244,37 @@ describe("Atlas answers beyond a video price (L43)", () => {
     expect(quote).toMatchObject({ provider: "atlasCloud", source: "provider_estimate", maximumMicroUsd: 530_000 });
     const path = `hostedAccounts/${hostedAccountKey(ACCOUNT)}/studioQuoteEvidence/${Buffer.from(quote?.ref ?? "", "utf8").toString("base64url")}`;
     expect(await db.get<{ estimated: boolean }>(path)).toMatchObject({ estimated: true });
+  });
+
+  test("every new Atlas class calculates from its prepared body and preserves its pricing fields", async () => {
+    const db = new MemoryStateDatabase();
+    await seedCredential(db);
+    const calls: unknown[] = [];
+    const source = atlasSource(db, async (_input, init) => {
+      calls.push(JSON.parse(String(init?.body)));
+      return new Response(JSON.stringify({ data: { price: 0.000001, estimated: false, token_billed: false } }));
+    });
+    const cases = [
+      { operationClass: "poc-study", endpointId: "atlas.image", body: { model: "image-model", resolution: "1k" } },
+      { operationClass: "board-study", endpointId: "atlas.image", body: { model: "image-model", resolution: "1k" } },
+      { operationClass: "still-edit", endpointId: "atlas.image", body: { model: "edit-model", prompt: "change", images: ["https://example.invalid/image"] } },
+      { operationClass: "shot-edit", endpointId: "atlas.video", body: { model: "edit-model", prompt: "change", video_clips: [{ url: "https://example.invalid/video", start: 0, ends: 5 }] } },
+      { operationClass: "model-3d", endpointId: "atlas.3d", body: { model: "mesh-model", image: "https://example.invalid/image", should_texture: true, format: "GLB" } },
+      { operationClass: "scratch-narration", endpointId: "atlas.audio", body: { model: "voice-model", text: "hello", voice: "one", stability: 0.5, apply_text_normalization: "auto" } },
+      { operationClass: "final-voice", endpointId: "atlas.audio", body: { model: "voice-model", text: "hello", voice: "one", stability: 0.5, apply_text_normalization: "auto" } },
+      { operationClass: "temp-score", endpointId: "atlas.audio", body: { model: "music-model", custom: true, instrumental: true, style: "quiet", negative_tags: "", title: "Score", duration: 10, variety: "off" } },
+      { operationClass: "score", endpointId: "atlas.audio", body: { model: "music-model", custom: true, instrumental: true, style: "quiet", negative_tags: "", title: "Score", duration: 10, variety: "off" } },
+    ] as const;
+    for (const item of cases) {
+      const request: StudioQuoteInput = {
+        accountId: ACCOUNT, productionId: PRODUCTION, actionId: ACTION,
+        candidate: { provider: "atlasCloud", model: item.body.model }, operationClass: item.operationClass,
+        request: { ...requestOf(item.body.model), operationClass: item.operationClass },
+        prepared: { operationClass: item.operationClass, transport: { endpointId: item.endpointId, url: "https://api.atlascloud.ai/submit", method: "POST", bodyDigest: "0".repeat(64) }, handle: item.operationClass === "poc-study" || item.operationClass === "board-study" ? { prepared: { atlasModel: item.body.model, shape: { resolution: "1k" } } } : { body: JSON.stringify(item.body) } },
+        authorize: async () => {},
+      };
+      expect(await source.quote(request)).toMatchObject({ source: "provider_quote", maximumMicroUsd: 10_000 });
+      expect(calls.at(-1)).toEqual(item.body);
+    }
   });
 });

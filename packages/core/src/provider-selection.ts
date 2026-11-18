@@ -10,7 +10,8 @@ import type { CatalogEntry, Fact, ModelCapability, Resolution } from "./provider
 export interface SelectionRule {
   readonly mode: SelectionMode;
   readonly permitted: readonly ModelRef[];
-  readonly pin?: ModelRef;
+  /** An identity pin selects among its providers; a model reference pins one specific provider. */
+  readonly pin?: ModelRef | { readonly identity: string };
   readonly fallback: boolean;
   readonly estimates: boolean;
 }
@@ -104,6 +105,8 @@ export interface CandidateResult extends ModelRef {
   readonly quote?: SelectionQuote;
   /** Limits the request depends on that the catalog leaves unknown. The model stays eligible. */
   readonly limitsUnknown: readonly string[];
+  /** The capability that orders this offer against an adjacent equal-priced offer, if any. */
+  readonly tieBrokenBy: ModelCapability | null;
 }
 
 export interface Choice extends ModelRef {
@@ -136,6 +139,25 @@ export type FallbackDecision =
   | { readonly status: "use"; readonly choice: Choice }
   | { readonly status: "refused"; readonly reason: "submission_unknown" | "not_proven_not_submitted" | "fallback_disabled" | "no_fallback" };
 
+export const CAPABILITY_TIE_ORDER: readonly ModelCapability[] = [
+  "startFrame",
+  "endFrame",
+  "imageToVideo",
+  "videoEdit",
+  "imageEdit",
+  "imageTo3d",
+  "structuredOutput",
+  "readsVideo",
+  "readsAudio",
+  "readsImages",
+  "referenceImage",
+  "referenceVideo",
+  "nativeAudio",
+  "lipSync",
+  "seedControl",
+  "deterministic",
+];
+
 const WILSON_Z = 1.959964;
 const OUTCOME_FLOOR = 10;
 /** Quote problems in order of specificity: the most specific code seen names the exclusion. */
@@ -157,9 +179,29 @@ export function compareBytes(a: string, b: string): number {
 const isAmount = (value: number): boolean => Number.isSafeInteger(value) && value >= 0;
 const sameModel = (a: ModelRef, b: ModelRef): boolean => a.provider === b.provider && a.model === b.model;
 const modelKey = (model: ModelRef): string => JSON.stringify([model.provider, model.model]);
-/** The cheapest order: lowest maximum, then model, then provider, then quote ref, all bytewise. */
-const compareOffer = (a: Choice, b: Choice): number =>
-  a.quote.maximumMicroUsd - b.quote.maximumMicroUsd || compareBytes(a.model, b.model) || compareBytes(a.provider, b.provider) || compareBytes(a.quote.ref, b.quote.ref);
+/** A capability counts only when the catalog explicitly sources it as true. */
+function supports(entry: CatalogEntry | undefined, capability: ModelCapability): boolean {
+  const fact = sourcedValue(entry?.capabilities[capability]);
+  return fact.known && fact.value === true;
+}
+
+function differingCapability(a: CatalogEntry | undefined, b: CatalogEntry | undefined): ModelCapability | null {
+  for (const capability of CAPABILITY_TIE_ORDER) {
+    if (supports(a, capability) !== supports(b, capability)) return capability;
+  }
+  return null;
+}
+
+/** Price first, sourced capability facts only on a tie, then model, provider and quote ref. */
+function compareOffer(a: Choice, b: Choice, entries: ReadonlyMap<string, CatalogEntry>): number {
+  const price = a.quote.maximumMicroUsd - b.quote.maximumMicroUsd;
+  if (price !== 0) return price;
+  const left = entries.get(modelKey(a));
+  const right = entries.get(modelKey(b));
+  const capability = differingCapability(left, right);
+  if (capability !== null) return supports(left, capability) ? -1 : 1;
+  return compareBytes(a.model, b.model) || compareBytes(a.provider, b.provider) || compareBytes(a.quote.ref, b.quote.ref);
+}
 
 type Sourced<T> = { readonly known: true; readonly value: T } | { readonly known: false };
 
@@ -201,7 +243,11 @@ function validate(input: SelectionInput): string | undefined {
   if (rule.mode === "pinned") {
     const pin = rule.pin;
     if (pin === undefined) return "pinned mode has no pin";
-    if (!rule.permitted.some((item) => sameModel(item, pin))) return `the pin ${pin.provider}/${pin.model} is outside permitted`;
+    if ("identity" in pin) {
+      if (typeof pin.identity !== "string" || pin.identity.trim().length === 0) return "the identity pin is empty";
+    } else if (!rule.permitted.some((item) => sameModel(item, pin))) {
+      return `the pin ${pin.provider}/${pin.model} is outside permitted`;
+    }
   }
   if (rule.mode === "comparison_run" && input.runCapMicroUsd === undefined) return "comparison_run needs runCapMicroUsd";
   if (input.budgets.kind === "consulted") {
@@ -433,22 +479,51 @@ export function selectProvider(input: SelectionInput): ProviderSelection {
   if (problem !== undefined) return { status: "refused", reason: "invalid_input", detail: problem };
 
   const { rule } = input;
-  const evaluations = uniqueModels(input.candidates).map((model) => evaluate(model, input));
+  const identityPin = rule.mode === "pinned" && rule.pin !== undefined && "identity" in rule.pin ? rule.pin.identity : null;
+  const entries = new Map<string, CatalogEntry>();
+  if (input.catalog.kind === "consulted") {
+    for (const entry of input.catalog.entries) entries.set(modelKey(entry), entry);
+  }
+  const candidates = uniqueModels(input.candidates).filter((candidate) => {
+    if (identityPin === null) return true;
+    const identity = entries.get(modelKey(candidate))?.identity;
+    return identity !== undefined && "value" in identity && (identity.source?.kind === "price_index" || identity.source?.kind === "provider_api") && identity.value.id === identityPin;
+  });
+  const evaluations = candidates.map((model) => evaluate(model, input));
+  const offers: Choice[] = evaluations
+    .flatMap((item) => (item.quote === undefined ? [] : [{ provider: item.model.provider, model: item.model.model, quote: item.quote }]))
+    .sort((a, b) => compareOffer(a, b, entries));
+  const tieBreaks = new Map<string, ModelCapability>();
+  if (rule.mode !== "pinned" || identityPin !== null) {
+    for (let i = 1; i < offers.length; i += 1) {
+      const previous = offers[i - 1]!;
+      const current = offers[i]!;
+      if (previous.quote.maximumMicroUsd !== current.quote.maximumMicroUsd) continue;
+      const capability = differingCapability(entries.get(modelKey(previous)), entries.get(modelKey(current)));
+      if (capability === null) continue;
+      if (!tieBreaks.has(modelKey(previous))) tieBreaks.set(modelKey(previous), capability);
+      if (!tieBreaks.has(modelKey(current))) tieBreaks.set(modelKey(current), capability);
+    }
+  }
   const considered: CandidateResult[] = evaluations.map((evaluation) => ({
     provider: evaluation.model.provider,
     model: evaluation.model.model,
     ...(evaluation.exclusion === undefined ? {} : { excluded: evaluation.exclusion }),
     ...(evaluation.quote === undefined ? {} : { quote: evaluation.quote }),
     limitsUnknown: evaluation.limitsUnknown,
+    tieBrokenBy: tieBreaks.get(modelKey(evaluation.model)) ?? null,
   }));
-  const offers: Choice[] = evaluations
-    .flatMap((item) => (item.quote === undefined ? [] : [{ provider: item.model.provider, model: item.model.model, quote: item.quote }]))
-    .sort(compareOffer);
   const held = (reason: SpendHoldReason): ProviderSelection => ({ status: "held", reason, considered });
 
   if (rule.mode === "pinned") {
     const pin = rule.pin;
     if (pin === undefined) return { status: "refused", reason: "invalid_input", detail: "pinned mode has no pin" };
+    if ("identity" in pin) {
+      const chosen = offers[0];
+      return chosen === undefined
+        ? held(worstReason(evaluations))
+        : { status: "selected", mode: "pinned", effectiveMode: "pinned", chosen, fallbacks: [], fallbackEnabled: false, considered };
+    }
     const pinned = evaluations.find((item) => sameModel(item.model, pin));
     if (pinned === undefined) return held("route_unavailable");
     if (pinned.quote !== undefined) {
@@ -489,7 +564,7 @@ export function selectProvider(input: SelectionInput): ProviderSelection {
     const left = BigInt(a.accepted) * BigInt(b.attempted);
     const right = BigInt(b.accepted) * BigInt(a.attempted);
     if (left !== right) return left > right ? -1 : 1;
-    return compareOffer(a.choice, b.choice);
+    return compareOffer(a.choice, b.choice, entries);
   });
   const best = ranked[0];
   const cheapestCounts = attemptedOf(cheapest);

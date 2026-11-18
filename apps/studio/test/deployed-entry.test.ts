@@ -1,5 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import { createServer } from "node:http";
+import { createHash } from "node:crypto";
+import { Readable } from "node:stream";
+import type { Storage } from "@google-cloud/storage";
+import type { ArtifactDigest } from "../../../packages/core/src/domain.ts";
+import { MemoryGcsStorageDriver } from "../../../packages/core/src/gcs-driver.ts";
+import { GcsArtifactStore } from "../../../packages/core/src/gcs-store.ts";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
 import type { StateDatabase } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { createStudioServer } from "../server/app.ts";
@@ -64,6 +70,168 @@ async function deployedWith(env: Env, secrets: FakeSecrets, firestore: FakeFires
 }
 
 describe("studio deployed entry", () => {
+  test("builds provider I/O only for configured media and broker, without a network call", async () => {
+    let fetches = 0;
+    const env = deployedEnv({
+      PORT: String(await freePort()),
+      STUDIO_BUNDLE_DIR: await BUNDLE,
+      STUDIO_MEDIA_BUCKET: "studio-test-media",
+      STUDIO_INSPECTION_URL: "https://inspection.example",
+      STUDIO_MEDIA_JOB: "us-central1/studio-media",
+      STUDIO_MEDIA_FETCH_URL: "https://broker.example",
+      STUDIO_SWEEPER_EMAIL: "sweeper@example.com",
+      STUDIO_QUOTE_MAX_AGE_MS: "600000",
+    });
+    const studio = await startDeployedStudio(env, {
+      openDatabase: fakeFirestore().openDatabase,
+      secrets: fakeSecrets({ [MASTER]: MASTER_BYTES }),
+      mediaDriver: new MemoryGcsStorageDriver(),
+      providerToken: async (audience) => {
+        expect(audience).toBe("https://broker.example");
+        return "fake-token";
+      },
+      vendorFetch: async (url, init) => {
+        fetches++;
+        expect(String(url)).toBe("https://broker.example/fetch");
+        expect(init?.redirect).toBe("error");
+        expect(new Headers(init?.headers).get("authorization")).toBe("Bearer fake-token");
+        expect(init?.body).toBe(JSON.stringify({ provider: "studio.fal.image", url: "https://fal.media/result" }));
+        const bytes = new Uint8Array([1, 2, 3]);
+        return new Response(bytes, {
+          headers: {
+            "content-type": "image/png",
+            "x-backlot-digest": `sha256:${createHash("sha256").update(bytes).digest("hex")}`,
+          }
+        });
+      },
+    });
+    try {
+      expect(studio.deps.media).toBeDefined();
+      expect(studio.deps.providerIo).toBeDefined();
+      expect(studio.deps.providerIo?.content).toBeInstanceOf(GcsArtifactStore);
+      expect(studio.deps.providerIo?.content).toMatchObject({ bucket: "studio-test-media", prefix: "store-v2" });
+      expect(studio.deps.sweeperEmail).toBe("sweeper@example.com");
+      expect(studio.deps.pricing).toEqual({ quoteMaxAgeMs: 600000, trustedTariffKeys: {} });
+      expect(fetches).toBe(0);
+      const result = await studio.deps.providerIo!.fetch("studio.fal.image", "https://fal.media/result", ["image/png"], () => { });
+      expect([...result.bytes]).toEqual([1, 2, 3]);
+      expect(result.mediaType).toBe("image/png");
+      expect(fetches).toBe(1);
+    } finally {
+      await studio.close();
+    }
+  });
+
+  test("an injected vendor fetch cannot fall through to live token acquisition", async () => {
+    let fetches = 0;
+    const studio = await startDeployedStudio(deployedEnv({
+      PORT: String(await freePort()),
+      STUDIO_BUNDLE_DIR: await BUNDLE,
+      STUDIO_MEDIA_BUCKET: "studio-test-media",
+      STUDIO_INSPECTION_URL: "https://inspection.example",
+      STUDIO_MEDIA_JOB: "us-central1/studio-media",
+      STUDIO_MEDIA_FETCH_URL: "https://broker.example",
+    }), {
+      openDatabase: fakeFirestore().openDatabase,
+      secrets: fakeSecrets({ [MASTER]: MASTER_BYTES }),
+      mediaDriver: new MemoryGcsStorageDriver(),
+      vendorFetch: async () => { fetches++; throw new Error("network refused"); },
+    });
+    try {
+      await expect(studio.deps.providerIo!.fetch("studio.fal.image", "https://fal.media/result", ["image/png"], () => { }))
+        .rejects.toThrow("Injected vendor fetch requires a broker token provider");
+      expect(fetches).toBe(0);
+    } finally {
+      await studio.close();
+    }
+  });
+
+  test("honors injected provider I/O without replacing the review media runtime", async () => {
+    const driver = new MemoryGcsStorageDriver();
+    const providerIo = {
+      content: new GcsArtifactStore({ bucket: "studio-test-media", storageDriver: driver, prefix: "store-v2", immutableWrites: true }),
+      sign: async () => ({ url: "https://example.test/signed", expiresAtMs: 123 }),
+      fetch: async () => ({ bytes: new Uint8Array([1]), mediaType: "image/png" }),
+    };
+    const studio = await startDeployedStudio(deployedEnv({
+      PORT: String(await freePort()),
+      STUDIO_BUNDLE_DIR: await BUNDLE,
+      STUDIO_MEDIA_BUCKET: "studio-test-media",
+      STUDIO_INSPECTION_URL: "https://inspection.example",
+      STUDIO_MEDIA_JOB: "us-central1/studio-media",
+      STUDIO_MEDIA_FETCH_URL: "https://broker.example",
+    }), {
+      openDatabase: fakeFirestore().openDatabase,
+      secrets: fakeSecrets({ [MASTER]: MASTER_BYTES }),
+      mediaDriver: driver,
+      providerIo,
+    });
+    try {
+      expect(studio.deps.providerIo).toBe(providerIo);
+      expect(studio.deps.media?.store).toBeDefined();
+    } finally {
+      await studio.close();
+    }
+  });
+
+  test("provider input signing verifies bytes, pins generation and honors the lease", async () => {
+    const bytes = Buffer.from("fake input bytes");
+    const digest = `sha256:${createHash("sha256").update(bytes).digest("hex")}` as ArtifactDigest;
+    const expectedPath = `store-v2/sha256/${digest.slice(7, 9)}/${digest.slice(7)}`;
+    const files: Array<{ path: string; generation?: string }> = [];
+    let signed = 0;
+    const file = {
+      getMetadata: async () => [{ generation: "42", size: String(bytes.length) }],
+      createReadStream: () => Readable.from([bytes]),
+      getSignedUrl: async (options: { expires: number; queryParams: { generation: string } }) => {
+        expect(options.expires).toBe(11_000);
+        expect(options.queryParams.generation).toBe("42");
+        signed++;
+        return ["https://storage.googleapis.com/studio-test-media/signed"];
+      },
+    };
+    // The signer uses only bucket, file, metadata, stream and signing methods of Storage.
+    const providerStorage = {
+      bucket: (bucket: string) => {
+        expect(bucket).toBe("studio-test-media");
+        return {
+          file: (path: string, options?: { generation: string }) => {
+            files.push({ path, ...(options === undefined ? {} : { generation: options.generation }) });
+            return file;
+          }
+        };
+      },
+    } as unknown as Storage;
+    const studio = await startDeployedStudio(deployedEnv({
+      PORT: String(await freePort()),
+      STUDIO_BUNDLE_DIR: await BUNDLE,
+      STUDIO_MEDIA_BUCKET: "studio-test-media",
+      STUDIO_INSPECTION_URL: "https://inspection.example",
+      STUDIO_MEDIA_JOB: "us-central1/studio-media",
+      STUDIO_MEDIA_FETCH_URL: "https://broker.example",
+    }), {
+      openDatabase: fakeFirestore().openDatabase,
+      secrets: fakeSecrets({ [MASTER]: MASTER_BYTES }),
+      mediaDriver: new MemoryGcsStorageDriver(),
+      providerStorage,
+      clock: { now: () => 10_000 },
+    });
+    try {
+      let checks = 0;
+      const artifact = { digest, bytes: bytes.length, mediaType: "image/png", path: "/unused" };
+      const output = await studio.deps.providerIo!.sign(artifact, 1_000, () => { checks++; });
+      expect(output.expiresAtMs).toBe(11_000);
+      expect(files).toEqual([{ path: expectedPath }, { path: expectedPath, generation: "42" }]);
+      expect(signed).toBe(1);
+      expect(checks).toBeGreaterThan(2);
+      await expect(studio.deps.providerIo!.sign(artifact, 1_000, () => { throw new Error("lease lost"); })).rejects.toThrow("lease lost");
+      expect(signed).toBe(1);
+      expect(files).toHaveLength(2);
+    } finally {
+      await studio.close();
+    }
+  });
+
   test("with injected Firestore and Secret Manager fakes it reads the master once", async () => {
     const secrets = fakeSecrets({ [MASTER]: MASTER_BYTES });
     const firestore = fakeFirestore();
@@ -71,6 +239,7 @@ describe("studio deployed entry", () => {
     try {
       expect(secrets.accessed.filter((name) => name === MASTER)).toEqual([MASTER]);
       expect(Buffer.from(studio.deps.vaultMaster).equals(MASTER_BYTES)).toBe(true);
+      expect(studio.deps.providerIo).toBeUndefined();
       expect(firestore.opened).toEqual([{ projectId: "backlot-studio", databaseId: "studio" }]);
     } finally {
       await studio.close();

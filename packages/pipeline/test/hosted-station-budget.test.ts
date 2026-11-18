@@ -167,6 +167,7 @@ function cases(name: string, database: () => StateDatabase): void {
             get: <T>(path: string) => { reads.push(path); return tx.get<T>(path); },
             create: tx.create,
             set: tx.set,
+            delete: tx.delete,
           };
           return budget.reserveInTransaction(spy, FILM, "one", 60, { stationId });
         })).rejects.toThrow("invalid station id");

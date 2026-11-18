@@ -10,14 +10,15 @@ import { describe, expect, test } from "bun:test";
 import type { ArtifactDigest } from "../../../core/src/domain.ts";
 import type { ArtifactStore, StoredArtifact } from "../../../core/src/ports.ts";
 import { syntheticPng } from "../../../providers/test/wire-fakes/png.ts";
-import { createOwnedArtifactStore } from "../../src/hosted/artifact-registry-v2.ts";
+import { createOwnedArtifactStore, hostedArtifactProductionGrantPath } from "../../src/hosted/artifact-registry-v2.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { hostedProductionPath, type Json, ProductionRepository, StateConflict } from "../../src/hosted/production-state.ts";
-import { type StudioBindingState, shotUnit, type StudioStartFrame } from "../../src/hosted/studio/contract.ts";
+import { writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
+import { type StudioBindingState, shotUnit, studioDigest, type StudioStartFrame } from "../../src/hosted/studio/contract.ts";
 import type { StudioAddress } from "../../src/hosted/studio/controller-core.ts";
 import type { StudioGenerationClaim } from "../../src/hosted/studio/generation.ts";
 import { STUDIO_GENERATE_ACTION_FORMAT, STUDIO_GENERATE_ACTION_KIND } from "../../src/hosted/studio/kind.ts";
-import { publishStudioStartFrame, readStudioStartFrame, type StudioArtifactSigner, type StudioStartFrameOptions } from "../../src/hosted/studio/provider-asset.ts";
+import { publishStudioStartFrame, type StudioArtifactSigner, type StudioStartFrameOptions } from "../../src/hosted/studio/provider-asset.ts";
 import { F3_ACCOUNT_ID, F3_PRODUCTION_ID, seedF3 } from "./fixtures/produce-production.ts";
 
 const ACCOUNT = F3_ACCOUNT_ID;
@@ -76,6 +77,7 @@ async function world(): Promise<World> {
     store,
   });
   const still = await owned.put(syntheticPng(320, 180, "gradient"), "image/png");
+  await writeStudioArtifact(db, { ...ADDRESS, artifactId: `shot-still/${SHOT}/1`, type: "shot-still", baseRevision: null, content: null, digest: still.digest, author: { kind: "system", component: "test" }, origin: "transform", summary: "Approved still", inputs: [], inputDigest: studioDigest({ still: true }) }, { clock });
 
   const repository = new ProductionRepository(db, ACCOUNT, { maxClockSkewMs: 0, clock });
   const production = await db.get<{ readonly revision: number; readonly state: Json }>(hostedProductionPath(ACCOUNT, PRODUCTION));
@@ -106,12 +108,12 @@ function readStateWith(digest: string): () => Promise<{ readonly state: StudioBi
 }
 
 function optionsFor(digest: string): StudioStartFrameOptions {
-  return { clock, maxClockSkewMs: SKEW_MS, minValidityMs: MIN_VALIDITY_MS, allowedHosts: [HOST], readState: readStateWith(digest) };
+  return { clock, maxClockSkewMs: SKEW_MS, minValidityMs: MIN_VALIDITY_MS, maxValidityMs: TTL_MS, allowedHosts: [HOST], readState: readStateWith(digest) };
 }
 
 /** A signer that counts its calls and returns a fresh URL each time, valid for the full time to live. */
-function countingSigner(): { readonly calls: StoredArtifact[]; readonly sign: StudioArtifactSigner } {
-  const calls: StoredArtifact[] = [];
+function countingSigner(): { readonly calls: Pick<StoredArtifact, "digest" | "bytes" | "mediaType">[]; readonly sign: StudioArtifactSigner } {
+  const calls: Pick<StoredArtifact, "digest" | "bytes" | "mediaType">[] = [];
   const sign: StudioArtifactSigner = async (artifact) => {
     calls.push(artifact);
     return { url: `https://${HOST}/private-signed/${calls.length}?X-Goog-Expires=120`, expiresAtMs: now + TTL_MS };
@@ -123,19 +125,76 @@ function startFrameOf(w: World): StudioStartFrame {
   return { artifactId: `shot-still/${SHOT}/1`, digest: w.still.digest };
 }
 
+function startFrameHeadPath(digest: string): string {
+  const key = createHash("sha256").update(JSON.stringify([TAKE_ACTION, digest])).digest("hex");
+  return `${hostedProductionPath(ACCOUNT, PRODUCTION)}/studioProviderAssets/${key}`;
+}
+
+async function replaceStill(w: World): Promise<void> {
+  const owned = createOwnedArtifactStore({ accountId: ACCOUNT, source: { productionId: PRODUCTION, unitId: "replacement", operation: "fixture" }, state: w.db, store: w.store });
+  const next = await owned.put(syntheticPng(320, 180, "blank"), "image/png");
+  await writeStudioArtifact(w.db, { ...ADDRESS, artifactId: `shot-still/${SHOT}/1`, type: "shot-still", baseRevision: 1, content: null, digest: next.digest, author: { kind: "system", component: "test" }, origin: "transform", summary: "Replacement still", inputs: [], inputDigest: studioDigest({ replacement: true }) }, { clock });
+}
+
 describe("studio start-frame publication", () => {
   test("the URL is signed once per action and digest; a second publish under the claim reuses it with no signer call", async () => {
     const w = await world();
     const { calls, sign } = countingSigner();
     const options = optionsFor(w.still.digest);
 
-    const first = await publishStudioStartFrame(w.db, ADDRESS, w.claim, startFrameOf(w), w.store, sign, options);
-    const second = await publishStudioStartFrame(w.db, ADDRESS, w.claim, startFrameOf(w), w.store, sign, options);
+    const first = await publishStudioStartFrame(w.db, ADDRESS, w.claim, startFrameOf(w), sign, options);
+    const second = await publishStudioStartFrame(w.db, ADDRESS, w.claim, startFrameOf(w), sign, options);
 
     expect(second).toEqual(first);
     expect(calls.length).toBe(1);
     expect(first).toMatchObject({ accountId: ACCOUNT, productionId: PRODUCTION, actionId: TAKE_ACTION, artifactDigest: w.still.digest });
-    expect(await readStudioStartFrame(w.db, ADDRESS, TAKE_ACTION, w.still.digest, options)).toEqual(first);
+    expect(await w.db.get(startFrameHeadPath(w.still.digest))).not.toBeNull();
+  });
+
+  for (const changed of ["pointer", "grant"] as const) {
+    test(`a cached start frame is refused after its ${changed} changes`, async () => {
+      const w = await world();
+      const { calls, sign } = countingSigner();
+      const options = optionsFor(w.still.digest);
+      await publishStudioStartFrame(w.db, ADDRESS, w.claim, startFrameOf(w), sign, options);
+      if (changed === "pointer") await replaceStill(w);
+      else await w.db.transaction(async (tx) => tx.delete(hostedArtifactProductionGrantPath(ACCOUNT, w.still.digest, PRODUCTION)));
+      await expect(publishStudioStartFrame(w.db, ADDRESS, w.claim, startFrameOf(w), sign, options)).rejects.toThrow();
+      expect(calls).toHaveLength(1);
+    });
+
+    test(`a start frame ${changed} changed during signing cannot be published`, async () => {
+      const w = await world();
+      const entered = Promise.withResolvers<void>();
+      const resume = Promise.withResolvers<void>();
+      const sign: StudioArtifactSigner = async () => {
+        entered.resolve();
+        await resume.promise;
+        return { url: `https://${HOST}/private-signed/1`, expiresAtMs: now + TTL_MS };
+      };
+      const options = optionsFor(w.still.digest);
+      const publishing = publishStudioStartFrame(w.db, ADDRESS, w.claim, startFrameOf(w), sign, options);
+      await entered.promise;
+      if (changed === "pointer") await replaceStill(w);
+      else await w.db.transaction(async (tx) => tx.delete(hostedArtifactProductionGrantPath(ACCOUNT, w.still.digest, PRODUCTION)));
+      resume.resolve();
+      await expect(publishing).rejects.toThrow();
+      expect(await w.db.get(startFrameHeadPath(w.still.digest))).toBeNull();
+    });
+  }
+
+  test("a cached start frame cannot be reused after the claim expires", async () => {
+    const w = await world();
+    const { calls, sign } = countingSigner();
+    const options = optionsFor(w.still.digest);
+    await publishStudioStartFrame(w.db, ADDRESS, w.claim, startFrameOf(w), sign, options);
+    now += LEASE_MS + 1;
+    try {
+      await expect(publishStudioStartFrame(w.db, ADDRESS, w.claim, startFrameOf(w), sign, options)).rejects.toThrow(/lease/);
+      expect(calls).toHaveLength(1);
+    } finally {
+      now -= LEASE_MS + 1;
+    }
   });
 
   test("a digest that is not the action's approved still is refused with no signer call", async () => {
@@ -143,8 +202,8 @@ describe("studio start-frame publication", () => {
     const { calls, sign } = countingSigner();
     const wrong: StudioStartFrame = { artifactId: `shot-still/${SHOT}/1`, digest: `sha256:${"e".repeat(64)}` };
 
-    await expect(publishStudioStartFrame(w.db, ADDRESS, w.claim, wrong, w.store, sign, optionsFor(w.still.digest))).rejects.toBeInstanceOf(StateConflict);
-    await expect(publishStudioStartFrame(w.db, ADDRESS, w.claim, wrong, w.store, sign, optionsFor(w.still.digest))).rejects.toThrow(/not the take's approved still/);
+    await expect(publishStudioStartFrame(w.db, ADDRESS, w.claim, wrong, sign, optionsFor(w.still.digest))).rejects.toBeInstanceOf(StateConflict);
+    await expect(publishStudioStartFrame(w.db, ADDRESS, w.claim, wrong, sign, optionsFor(w.still.digest))).rejects.toThrow(/not the take's approved still/);
     expect(calls.length).toBe(0);
   });
 
@@ -153,7 +212,7 @@ describe("studio start-frame publication", () => {
     const { calls, sign } = countingSigner();
     const stale: StudioGenerationClaim = { lease: { ...w.claim.lease, actionId: "not-a-running-action" }, expectedRevision: w.claim.expectedRevision };
 
-    await expect(publishStudioStartFrame(w.db, ADDRESS, stale, startFrameOf(w), w.store, sign, optionsFor(w.still.digest))).rejects.toThrow();
+    await expect(publishStudioStartFrame(w.db, ADDRESS, stale, startFrameOf(w), sign, optionsFor(w.still.digest))).rejects.toThrow();
     expect(calls.length).toBe(0);
   });
 
@@ -161,15 +220,16 @@ describe("studio start-frame publication", () => {
     const w = await world();
     const { calls, sign } = countingSigner();
     const options = optionsFor(w.still.digest);
-    const first = await publishStudioStartFrame(w.db, ADDRESS, w.claim, startFrameOf(w), w.store, sign, options);
+    const first = await publishStudioStartFrame(w.db, ADDRESS, w.claim, startFrameOf(w), sign, options);
 
     const advance = TTL_MS - MIN_VALIDITY_MS - SKEW_MS + 1;
     now += advance;
     try {
-      const second = await publishStudioStartFrame(w.db, ADDRESS, w.claim, startFrameOf(w), w.store, sign, options);
+      const second = await publishStudioStartFrame(w.db, ADDRESS, w.claim, startFrameOf(w), sign, options);
       expect(calls.length).toBe(2);
       expect(second.url).not.toBe(first.url);
-      expect(await readStudioStartFrame(w.db, ADDRESS, TAKE_ACTION, w.still.digest, options)).toEqual(second);
+      expect(await publishStudioStartFrame(w.db, ADDRESS, w.claim, startFrameOf(w), sign, options)).toEqual(second);
+      expect(calls.length).toBe(2);
     } finally {
       now -= advance;
     }
@@ -180,14 +240,14 @@ describe("studio start-frame publication", () => {
     const sign: StudioArtifactSigner = async () => ({ url: "https://evil.invalid/private-signed/1", expiresAtMs: now + TTL_MS });
     const options = optionsFor(w.still.digest);
 
-    await expect(publishStudioStartFrame(w.db, ADDRESS, w.claim, startFrameOf(w), w.store, sign, options)).rejects.toThrow(/expired or not authorized/);
-    expect(await readStudioStartFrame(w.db, ADDRESS, TAKE_ACTION, w.still.digest, options)).toBeNull();
+    await expect(publishStudioStartFrame(w.db, ADDRESS, w.claim, startFrameOf(w), sign, options)).rejects.toThrow(/expired or not authorized/);
+    expect(await w.db.get(startFrameHeadPath(w.still.digest))).toBeNull();
   });
 
   test("an expiry inside minValidityMs plus skew is refused", async () => {
     const w = await world();
     const sign: StudioArtifactSigner = async () => ({ url: `https://${HOST}/private-signed/1`, expiresAtMs: now + MIN_VALIDITY_MS });
 
-    await expect(publishStudioStartFrame(w.db, ADDRESS, w.claim, startFrameOf(w), w.store, sign, optionsFor(w.still.digest))).rejects.toThrow(/expired or not authorized/);
+    await expect(publishStudioStartFrame(w.db, ADDRESS, w.claim, startFrameOf(w), sign, optionsFor(w.still.digest))).rejects.toThrow(/expired or not authorized/);
   });
 });

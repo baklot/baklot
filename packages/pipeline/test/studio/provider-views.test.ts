@@ -13,6 +13,7 @@ import { createKieWireFake } from "../../../providers/test/wire-fakes/kie.ts";
 import { BudgetRepository, accountBudgetPath, productionBudgetPath, reservationPath, stationBudgetPath, type Budget, type Reservation } from "../../src/hosted/budget-state.ts";
 import { hostedCredentialDocumentId } from "../../src/hosted/credential-identity.ts";
 import { emptyActionOperationIndex, hostedActionOperationIndexPath, prepareOperationIndexAppend, readActionOperationIndexInTransaction, type ActionOperationIndex, type IndexedOperationState } from "../../src/hosted/operation-index.ts";
+import { appendOperationLedgerEntry } from "../../src/hosted/operation-ledger.ts";
 import { hostedOperationId, hostedOperationPath, OperationRepository, type ProviderOperation } from "../../src/hosted/operation-state.ts";
 import { captureProviderPollEvidence } from "../../src/hosted/provider-poll-evidence.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
@@ -20,6 +21,7 @@ import { hostedActionPath, type Action, type Json, type StateDatabase, type Stat
 import { shotUnit, type StudioPricing } from "../../src/hosted/studio/contract.ts";
 import { runProviderProbe, type ProbeCredentialReader } from "../../src/hosted/studio/probes.ts";
 import * as views from "../../src/hosted/studio/provider-views.ts";
+import { studioProvidersView, studioProviderPageView } from "../../src/hosted/studio/provider-pages.ts";
 import { STUDIO_GENERATE_ACTION_FORMAT, STUDIO_GENERATE_ACTION_KIND } from "../../src/hosted/studio/kind.ts";
 import { recordStudioPollEvidence, settleStudioOperation, type StudioSettlementOptions } from "../../src/hosted/studio/settlement.ts";
 import { F3_ACCOUNT_ID, F3_PRODUCTION_ID } from "./fixtures/produce-production.ts";
@@ -101,6 +103,10 @@ class CountingDb implements StateDatabase {
     set: (path, value) => {
      this.writes += 1;
      tx.set(path, value);
+    },
+    delete: (path) => {
+     this.writes += 1;
+     tx.delete(path);
     },
    }),
   );
@@ -213,9 +219,14 @@ async function admit(db: MemoryStateDatabase, budget: BudgetRepository, operatio
  await db.transaction(async (tx) => {
   const head = await readActionOperationIndexInTransaction(tx, ACCOUNT, PRODUCTION, operation.parentActionId);
   const append = await prepareOperationIndexAppend(tx, ACCOUNT, head, operation.id);
+  const ledger = await appendOperationLedgerEntry(tx, ACCOUNT, PRODUCTION, {
+   operationId: operation.id, actionId: operation.parentActionId,
+   operationClass: stationId === STILLS ? "shot-still" : "shot-video", stationId, createdAtMs: operation.createdAtMs!,
+  });
   await budget.reserveInTransaction(tx, PRODUCTION, operation.id, operation.maximumMicros, { stationId });
   tx.create(hostedOperationPath(ACCOUNT, operation.id), { ...operation, indexOrdinal: append.ordinal });
   append.commit();
+  ledger.commit();
  });
  await db.transaction(async (tx) => {
   const head = await readActionOperationIndexInTransaction(tx, ACCOUNT, PRODUCTION, operation.parentActionId);
@@ -289,8 +300,8 @@ async function quoteCallInAView(): Promise<void> {
 /** Every view of the surfaces, run once against the same database. */
 async function runEveryView(db: StateDatabase, release: F4Seeded["release"]): Promise<void> {
  const options = { clock, release, pricing: PRICING };
- await views.studioProviderPanel(db, ADDRESS, { clock });
- views.studioModelCatalog({ clock });
+ await studioProvidersView(db, ACCOUNT, "video", { now: clock() });
+ await studioProviderPageView(db, ACCOUNT, "kie", { now: clock() });
  await views.studioBudgetPanel(db, ADDRESS, { clock, stationIds: [TAKES, STILLS] });
  await views.studioOperationLedger(db, ADDRESS);
  await views.studioHolds(db, ADDRESS, { clock, stationIds: [TAKES, STILLS] });
@@ -328,7 +339,7 @@ describe("E12: the read models behind the provider surfaces", () => {
   const byId = new Map(rows.map((row) => [row.operationId, row]));
 
   expect(byId.get(still.id)).toMatchObject({ shotId: "SH02", artifact: "shot-still", endpointId: "fal.flux", state: "result_ready", quoteSource: "attested", maximumMicros: 50_000, settledMicros: null, basis: "pending", hold: null });
-  expect(byId.get(atlas.id)).toMatchObject({ shotId: "SH02", artifact: "take", endpointId: "atlas.video", state: "settled", quoteSource: "provider_quote", maximumMicros: 530_000, settledMicros: 476_000, basis: "metered_list_price", overrun: false, hold: null });
+  expect(byId.get(atlas.id)).toMatchObject({ shotId: "SH02", artifact: "take", endpointId: "atlas.video", state: "settled", quoteSource: "provider_quote", maximumMicros: 530_000, settledMicros: 476_000, basis: "provisional", overrun: false, hold: null });
   expect(byId.get(oxen.id)).toMatchObject({ shotId: "SH03", endpointId: "oxen.video", state: "result_ready", quoteSource: "attested", maximumMicros: 900_000, settledMicros: null, basis: "pending", hold: null });
  });
 
@@ -372,9 +383,10 @@ describe("E12: the read models behind the provider surfaces", () => {
   const run = await runProviderProbe(w.db, ACCOUNT, "kie", { credentials: readerFor(w.db, { kie: "kie-revoked-key" }), fetch: kie.fetch, clock });
   expect(run).toMatchObject({ status: "recorded", record: { provider: "kie", credentialRevision: 1, result: "unauthorized" } });
 
-  const panel = await views.studioProviderPanel(w.db, ADDRESS, { clock });
-  expect(panel.find((row) => row.provider === "kie")).toMatchObject({ credential: { state: "failing", revision: 1 }, probeState: "failing", probe: { result: "unauthorized", credentialRevision: 1 } });
-  expect(panel.find((row) => row.provider === "atlasCloud")).toMatchObject({ credential: { state: "active" }, probeState: "unprobed" });
+  const page = await studioProviderPageView(w.db, ACCOUNT, "kie", { now: clock() });
+  expect(page?.key.stamp).toBe("Not working");
+  const atlas = await studioProviderPageView(w.db, ACCOUNT, "atlasCloud", { now: clock() });
+  expect(atlas?.key.stamp).toBe("Saved");
  });
 
  test("no view writes (the write count is unchanged) and none fetches (the fetch guard is set)", async () => {
@@ -412,16 +424,22 @@ describe("E12: the read models behind the provider surfaces", () => {
   expect(preview.budgets.account.breached).toBe(false);
  });
 
- test("the surface table maps every mock surface to an exported view, and Evidence and Comparison wait", () => {
-  expect(Object.keys(views.PROVIDER_SURFACE_VIEWS).sort()).toEqual(["Admission preview (stills and takes)", "Budgets", "Holds", "Model catalog", "Operations", "Providers", "Shot contracts: routing"]);
-  for (const name of Object.values(views.PROVIDER_SURFACE_VIEWS)) expect(typeof Reflect.get(views, name)).toBe("function");
-  expect(Object.keys(views.PROVIDER_SURFACE_VIEWS).some((surface) => /Evidence|Comparison/.test(surface))).toBe(false);
+ test("an unset stage budget is null in both the admission preview and shot routing", async () => {
+  const w = await world();
+  const options = { clock, release: w.seeded.release, pricing: PRICING };
+  const withLimit = await views.studioAdmissionPreview(w.db, ADDRESS, "SH02", "shot-video", options);
+  if (withLimit.status !== "previewed") throw new Error("preview held");
+  expect(withLimit.budgets.station).not.toBeNull();
+  await w.db.transaction(async (tx) => { tx.delete(stationBudgetPath(ACCOUNT, PRODUCTION, TAKES)); });
+  const withoutLimit = await views.studioAdmissionPreview(w.db, ADDRESS, "SH02", "shot-video", options);
+  if (withoutLimit.status !== "previewed") throw new Error("preview held");
+  expect(withoutLimit.budgets.station).toBeNull();
+  expect(withoutLimit.budgets.account).toEqual(withLimit.budgets.account);
+  expect(withoutLimit.budgets.production).toEqual(withLimit.budgets.production);
+  const routing = await views.studioShotRouting(w.db, ADDRESS, "SH02", options);
+  const take = routing.previews?.["shot-video"];
+  if (take?.status !== "previewed") throw new Error("routing preview held");
+  expect(take.budgets.station).toBeNull();
  });
 
- test("the model catalog lists every studio model with its facts as the catalog holds them", () => {
-  const rows = views.studioModelCatalog({ clock });
-  const kie = rows.find((row) => row.provider === "kie" && row.model === "kling-3.0/video");
-  expect(kie).toMatchObject({ provider: "kie", operationClasses: ["shot-video"] });
-  expect(rows.some((row) => row.provider === "fal" && row.operationClasses.includes("shot-still"))).toBe(true);
- });
 });

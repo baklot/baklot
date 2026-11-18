@@ -18,7 +18,7 @@ import { installGlobalFetch, type RecordedRequest } from "../../providers/test/w
 import { MemoryStateDatabase } from "../../pipeline/src/hosted/memory-state.ts";
 import { reservationPath, type Reservation } from "../../pipeline/src/hosted/budget-state.ts";
 import { ProductionRepository, type Json, type Lease, type StateDatabase } from "../../pipeline/src/hosted/production-state.ts";
-import { currentHostedOperationId, hostedOperationPath, type ProviderOperation } from "../../pipeline/src/hosted/operation-state.ts";
+import { currentHostedOperationId, hostedOperationId, hostedOperationPath, type ProviderOperation } from "../../pipeline/src/hosted/operation-state.ts";
 import { TariffRepository } from "../../pipeline/src/hosted/tariff-state.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../pipeline/src/hosted/studio/artifact-store.ts";
 import { loadStudioBindingState, openStudioStillRound, readStudioLiveReviewBindings } from "../../pipeline/src/hosted/studio/controller.ts";
@@ -318,14 +318,15 @@ function transportFor(w: World, wires: Wires, claim: StudioGenerationClaim | nul
   };
   const publish = async (startFrame: StudioStartFrame): Promise<{ readonly url: string }> => {
     if (claim === null) return { url: SIGNED };
-    const startOptions: Parameters<typeof publishStudioStartFrame>[6] = {
+    const startOptions: Parameters<typeof publishStudioStartFrame>[5] = {
       clock,
       maxClockSkewMs: 0,
       minValidityMs: 60_000,
+      maxValidityMs: 600_000,
       allowedHosts: ["storage.googleapis.com"],
       readState: async () => ({ state: (await loadStudioGenerationContext(w.db, ADDRESS, w.seeded.release)).state }),
     };
-    const binding = await publishStudioStartFrame(w.db, ADDRESS, claim, startFrame, w.artifacts, signer, startOptions);
+    const binding = await publishStudioStartFrame(w.db, ADDRESS, claim, startFrame, signer, startOptions);
     return { url: binding.url };
   };
   const video = createStudioVideoTransport({
@@ -495,9 +496,9 @@ describe("T1: one generated take end to end through the real studio transports",
     expect(run.outcomes).toEqual(["waiting_provider", "result"]);
 
     const operation = await operationOf(w.db, TAKE_STEP);
-    expect(operation).toMatchObject({ provider: "kie", model: "kling-3.0/video", endpointId: "kie.video", quoteSource: "attested", maximumMicros: 800_000, state: "result_ready" });
+    expect(operation).toMatchObject({ provider: "kie", model: "kling-3.0/video", endpointId: "kie.video", quoteSource: "provider_facts", maximumMicros: 1_887_500, state: "result_ready" });
     const reservation = await w.db.get<Reservation>(reservationPath(ACCOUNT, operation.id));
-    expect(reservation).toMatchObject({ status: "reserved", maximumMicros: 800_000 });
+    expect(reservation).toMatchObject({ status: "reserved", maximumMicros: 1_887_500 });
 
     const submits = postsTo(wires.kie.requests, "/api/v1/jobs/createTask");
     expect(submits).toHaveLength(1);
@@ -525,7 +526,7 @@ describe("T1: one generated take end to end through the real studio transports",
     expect(wires.oxen.generations).toHaveLength(1);
   });
 
-  test("the three candidates quote on F4's tariffs and the Atlas calculate: Atlas 530 000 under KIE 800 000 and Oxen 900 000", async () => {
+  test("the candidates quote KIE's sourced rate, Oxen's tariff and Atlas calculate: Atlas is cheapest", async () => {
     const wires = newWires();
     const w = await seedWorld(null);
     const quotes = quotesFor(w, wires);
@@ -552,12 +553,18 @@ describe("T1: one generated take end to end through the real studio transports",
         startFrame,
         seed: null,
       } as unknown as StudioGenerationRequest;
-      const prepared = await transport.prepare(request);
+      const operationId = hostedOperationId(PRODUCTION, TAKE_STEP, 0);
+      const prepared = await transport.prepare(request, { operationId, async publishInput() { throw new Error("take preparation does not publish media job inputs"); } });
+      if (candidate.provider === "oxen") {
+        if (typeof prepared.handle !== "object" || prepared.handle === null || !("body" in prepared.handle) || typeof prepared.handle.body !== "string") throw new Error("missing prepared body");
+        expect(JSON.parse(prepared.handle.body).target_directory).toBe(`studio-op/${operationId}`);
+        expect(postsTo(wires.oxen.requests, "/api/ai/queue")).toHaveLength(0);
+      }
       const quote = await withKieFetch(wires.kie, () =>
         quotes.quote({ accountId: ACCOUNT, productionId: PRODUCTION, actionId: "action-quote-three", candidate, operationClass: "shot-video", request, prepared, authorize: async () => { } }),
       );
       maxima[candidate.provider] = quote?.maximumMicroUsd;
     }
-    expect(maxima).toEqual({ kie: 800_000, oxen: 900_000, atlasCloud: 530_000 });
+    expect(maxima).toEqual({ kie: 1_887_500, oxen: 900_000, atlasCloud: 530_000 });
   });
 });

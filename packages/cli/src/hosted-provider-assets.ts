@@ -8,17 +8,24 @@ import type { Lease, StateDatabase } from "../../pipeline/src/hosted/production-
 
 /** Byte/signature primitive only. Caller must first prove account ownership and
  * bind the artifact to the current authorized action. */
-export async function signHostedProviderArtifact(input: { artifact: StoredArtifact; bucket: string; storage: Storage; clock: () => number; ttlMs: number; assertLeaseActive: () => void }): Promise<{ url: string; expiresAtMs: number }> {
+export async function signHostedProviderArtifact(input: { artifact: Pick<StoredArtifact, "digest" | "bytes" | "mediaType">; bucket: string; storage: Storage; clock: () => number; ttlMs: number; assertLeaseActive: () => void }): Promise<{ url: string; expiresAtMs: number }> {
  const { artifact, bucket, storage, clock, ttlMs, assertLeaseActive } = input;
  if (!bucket || !/^sha256:[a-f0-9]{64}$/.test(artifact.digest) || !Number.isSafeInteger(artifact.bytes) || artifact.bytes < 1 || !Number.isSafeInteger(ttlMs) || ttlMs < 1) throw new Error("Invalid provider artifact");
  const hex = artifact.digest.slice(7);
  const path = `store-v2/sha256/${hex.slice(0, 2)}/${hex}`;
  assertLeaseActive();
- const [metadata] = await storage.bucket(bucket).file(path).getMetadata();
- const generation = String(metadata.generation ?? "");
- if (!/^\d+$/.test(generation) || Number(metadata.size) !== artifact.bytes) throw new Error("Provider asset metadata mismatch");
+ const [head] = await storage.bucket(bucket).file(path).getMetadata();
+ const generation = String(head.generation ?? "");
+ if (!/^\d+$/.test(generation)) throw new Error("Provider asset metadata mismatch");
  assertLeaseActive();
  const file = storage.bucket(bucket).file(path, { generation });
+ const [metadata] = await file.getMetadata();
+ if (String(metadata.generation ?? "") !== generation) throw new Error("Provider asset metadata mismatch");
+ if (metadata.contentType !== artifact.mediaType) throw new Error("Provider asset content type mismatch");
+ const expected = { digest: artifact.digest, mediaType: artifact.mediaType, bytes: String(artifact.bytes) };
+ if (!metadata.metadata || Object.keys(metadata.metadata).length !== 3 || Object.entries(expected).some(([key, value]) => metadata.metadata?.[key] !== value)) throw new Error("Provider asset metadata mismatch");
+ if (Number(metadata.size) !== artifact.bytes) throw new Error("Provider asset metadata mismatch");
+ assertLeaseActive();
  const hash = createHash("sha256"); let bytes = 0;
  for await (const chunk of file.createReadStream()) {
   assertLeaseActive(); bytes += (chunk as Buffer).length;

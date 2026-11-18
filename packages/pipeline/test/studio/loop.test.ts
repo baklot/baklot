@@ -55,6 +55,10 @@ function recording(db: StateDatabase, writes: string[]): StateDatabase {
             writes.push(`set ${path}`);
             tx.set(path, value);
           },
+          delete: (path: string) => {
+            writes.push(`delete ${path}`);
+            tx.delete(path);
+          },
         }),
       ),
   };

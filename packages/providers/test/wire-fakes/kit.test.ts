@@ -151,6 +151,41 @@ describe("wire fake kit", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("recordings follow entry identities through reordering and reject missing or ambiguous entries", () => {
+    const dir = mkdtempSync(join(tmpdir(), "wire-identity-"));
+    try {
+      const sourcePath = join(dir, "source.json");
+      const recordingPath = join(dir, "vendor.recordings.json");
+      const entry = { provider: "openai", model: "one", price: 12 };
+      const other = { provider: "openai", model: "two", price: 99 };
+      const source = { path: sourcePath, select: [{ array: "/entries", match: { provider: "openai", model: "one" } }], pointer: "/price" };
+      writeFileSync(recordingPath, JSON.stringify({ schemaVersion: 1, vendor: "test", values: [{ id: "recorded-price", value: 12, class: "index", source }], unproven: [] }));
+      writeFileSync(sourcePath, JSON.stringify({ entries: [entry, other] }));
+      expect(verifyRecordings(recordingPath)).toEqual([{ id: "recorded-price", ok: true, actual: 12 }]);
+      writeFileSync(sourcePath, JSON.stringify({ entries: [other, entry] }));
+      expect(verifyRecordings(recordingPath)).toEqual([{ id: "recorded-price", ok: true, actual: 12 }]);
+      writeFileSync(sourcePath, JSON.stringify({ entries: [other] }));
+      expect(() => verifyRecordings(recordingPath)).toThrow("recorded-price: selector /entries matched 0 entries");
+      writeFileSync(sourcePath, JSON.stringify({ entries: [entry, entry] }));
+      expect(() => verifyRecordings(recordingPath)).toThrow("recorded-price: selector /entries matched 2 entries");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("recording pointers cannot select an array position", () => {
+    const dir = mkdtempSync(join(tmpdir(), "wire-position-"));
+    try {
+      const sourcePath = join(dir, "source.json");
+      const recordingPath = join(dir, "vendor.recordings.json");
+      writeFileSync(sourcePath, JSON.stringify({ entries: [{ model: "first" }] }));
+      writeFileSync(recordingPath, JSON.stringify({ schemaVersion: 1, vendor: "test", values: [{ id: "positioned-model", value: "first", class: "index", source: { path: sourcePath, pointer: "/entries/0/model" } }], unproven: [] }));
+      expect(() => verifyRecordings(recordingPath)).toThrow("positioned-model: positional array access is forbidden");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("wire fake kit: guards", () => {

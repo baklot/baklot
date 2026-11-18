@@ -63,7 +63,7 @@ describe("KieMusicGenerator", () => {
     expect(auth).toEqual(["Bearer key-a", "Bearer key-a", "Bearer key-b"]);
     expect(events.indexOf("ack:job-1")).toBeLessThan(events.indexOf("poll"));
     const lost = new KieMusicGenerator({ credentialMode: "hosted", apiKey: "lost", operation: operation("lost"), callbackUrl, downloadMedia });
-    await expect(lost.submit(req)).rejects.toThrow("response lost");
+    await expect(lost.submit(req)).rejects.toThrow("KIE response cannot be retained safely");
     expect(events).toContain("unknown:op-lost");
     expect(events).not.toContain("ack:undefined");
     process.env.KIE_API_KEY = "ambient";
@@ -91,6 +91,16 @@ describe("KieMusicGenerator", () => {
     expect(requests.map(r => [r.method, new URL(r.url).pathname])).toEqual([["POST", "/api/v1/jobs/createTask"], ["GET", "/api/v1/jobs/recordInfo"]]);
   });
 
+
+  it("KIE escaped provider credential never reaches music poll evidence", async () => {
+    const key = "credential-private-key";
+    const raw = `{"code":200,"data":{"taskId":"task","state":"fail","failMsg":"\\u0063${key.slice(1)}"}}`;
+    const evidence: Uint8Array[] = [];
+    globalThis.fetch = createMockFetch(async () => new Response(raw, { status: 200 }));
+    const client = new KieMusicGenerator({ apiKey: key, recordPollEvidence: async (item) => { evidence.push(item.responseBytes); } });
+    await expect(withSpendGrant(grantTestSpend(), () => client.poll("task", "suno/v6"))).rejects.toThrow("KIE poll response cannot be retained safely");
+    expect(evidence).toEqual([]);
+  });
   it("prepares immutable music bytes and dispatches them only with the configured callback", async () => {
     const callbackUrl = "https://callbacks.example/kie";
     const req: MusicRequest = { prompt: "Instrumental score", seconds: 30, instrumental: true, model: "suno/v6" };

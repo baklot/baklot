@@ -65,7 +65,14 @@ export interface Recording {
   id: string;
   value: unknown;
   class: "ledger" | "index";
-  source: { path: string; pointer: string };
+  source: {
+    path: string;
+    pointer: string;
+    select?: readonly (
+      | { readonly array: string; readonly match: Readonly<Record<string, unknown>> }
+      | { readonly array: string; readonly equals: unknown }
+    )[];
+  };
 }
 
 export interface RecordingFile {
@@ -143,16 +150,36 @@ export function installGlobalFetch(handler: FetchHandler): () => void {
 }
 
 /**
- * Checks each recording against the repository file its source names. A recording is ok when the value at its JSON
- * pointer deep-equals the recorded value. `actual` is what the file holds there, or undefined when nothing is there.
+ * Checks each recording against the repository file its source names. Selectors identify array entries by their own keys,
+ * then the pointer reads the selected value. A recording is ok when that value deep-equals the recorded value.
  */
 export function verifyRecordings(path: string): RecordingCheck[] {
   // Trusted boundary: the recordings file is committed in this repository and read only by the suite.
   const file = JSON.parse(readFileSync(path, "utf8")) as RecordingFile;
   if (file.schemaVersion !== 1) throw new Error(`${path}: schemaVersion must be 1`);
   return file.values.map((recording) => {
-    const source: unknown = JSON.parse(readFileSync(resolve(REPOSITORY_ROOT, recording.source.path), "utf8"));
-    const actual = valueAt(source, recording.source.pointer);
+    let source: unknown = JSON.parse(readFileSync(resolve(REPOSITORY_ROOT, recording.source.path), "utf8"));
+    for (const selector of recording.source.select ?? []) {
+      const list = valueAt(source, selector.array, recording.id);
+      if (!Array.isArray(list)) throw new Error(`${recording.id}: selector ${selector.array} does not name an array`);
+      const hasMatch = "match" in selector;
+      const hasEquals = "equals" in selector;
+      if (hasMatch === hasEquals) throw new Error(`${recording.id}: selector ${selector.array} needs exactly one identity`);
+      let matches: unknown[];
+      if ("match" in selector) {
+        const match = selector.match;
+        if (typeof match !== "object" || match === null || Array.isArray(match) || Object.keys(match).length === 0) {
+          throw new Error(`${recording.id}: selector ${selector.array} needs a nonempty identity`);
+        }
+        matches = list.filter((item: unknown) => typeof item === "object" && item !== null && !Array.isArray(item) &&
+          Object.entries(match).every(([key, value]) => Object.hasOwn(item, key) && isDeepStrictEqual(Reflect.get(item, key), value)));
+      } else {
+        matches = list.filter((item: unknown) => isDeepStrictEqual(item, selector.equals));
+      }
+      if (matches.length !== 1) throw new Error(`${recording.id}: selector ${selector.array} matched ${matches.length} entries`);
+      source = matches[0];
+    }
+    const actual = valueAt(source, recording.source.pointer, recording.id);
     const found = actual !== MISSING;
     return { id: recording.id, ok: found && isDeepStrictEqual(actual, recording.value), actual: found ? actual : undefined };
   });
@@ -281,15 +308,14 @@ function headerRecord(headers: Headers): Record<string, string> {
 }
 
 /** RFC 6901 pointer lookup. Returns MISSING when the pointer names nothing in the document. */
-function valueAt(document: unknown, pointer: string): unknown {
+function valueAt(document: unknown, pointer: string, recordingId: string): unknown {
   if (pointer === "") return document;
-  if (!pointer.startsWith("/")) throw new Error(`invalid JSON pointer ${pointer}`);
+  if (!pointer.startsWith("/")) throw new Error(`${recordingId}: invalid JSON pointer ${pointer}`);
   let current: unknown = document;
   for (const segment of pointer.slice(1).split("/")) {
     const key = segment.replaceAll("~1", "/").replaceAll("~0", "~");
     if (Array.isArray(current)) {
-      if (!/^(0|[1-9][0-9]*)$/.test(key) || Number(key) >= current.length) return MISSING;
-      current = current[Number(key)];
+      throw new Error(`${recordingId}: positional array access is forbidden in pointer ${pointer}`);
     } else if (typeof current === "object" && current !== null && Object.hasOwn(current, key)) {
       current = Reflect.get(current, key);
     } else {

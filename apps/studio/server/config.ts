@@ -4,6 +4,7 @@
  */
 import { createPublicKey } from "node:crypto";
 import { isIP } from "node:net";
+import type { StudioPricing } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 
 export interface StudioConfig {
   /** The origin the browser sees, for example https://studio.example or http://localhost:8080. */
@@ -61,6 +62,9 @@ export interface DeployedEnvironment {
   readonly proof?: StudioProofEnvironment;
   readonly work?: StudioWorkEnvironment;
   readonly media?: { readonly bucket: string; readonly inspectionUrl: string; readonly region: string; readonly job: string };
+  readonly sweeperEmail?: string;
+  readonly pricing: StudioPricing;
+  readonly mediaFetchUrl?: string;
 }
 
 type Env = Readonly<Record<string, string | undefined>>;
@@ -135,6 +139,39 @@ export function readDeployedConfig(env: Env): DeployedEnvironment {
     media = { bucket, inspectionUrl: parseInspectionOrigin(mediaValues[1]!), region: match[1]!, job: match[2]! };
   }
 
+  const sweeperValue = optional(env, "STUDIO_SWEEPER_EMAIL");
+  const sweeperEmail = sweeperValue === undefined ? undefined : parseEmail(sweeperValue, "STUDIO_SWEEPER_EMAIL");
+  const ageValue = optional(env, "STUDIO_QUOTE_MAX_AGE_MS");
+  const quoteMaxAgeMs = ageValue === undefined ? null : Number(ageValue);
+  if (ageValue !== undefined && (!/^\d+$/.test(ageValue) || !Number.isSafeInteger(quoteMaxAgeMs) || quoteMaxAgeMs! < 1)) {
+    throw new Error("STUDIO_QUOTE_MAX_AGE_MS must be a positive safe integer");
+  }
+  const tariffValue = optional(env, "STUDIO_TARIFF_PUBLIC_KEY");
+  let tariffKey: string | undefined;
+  if (tariffValue !== undefined) {
+    try {
+      tariffKey = parsePublicKey(tariffValue);
+      if (createPublicKey(tariffKey).asymmetricKeyType !== "ed25519") throw new Error("not Ed25519");
+    } catch {
+      throw new Error("STUDIO_TARIFF_PUBLIC_KEY must be an Ed25519 PEM public key (SPKI)");
+    }
+  }
+  const pricing: StudioPricing = {
+    trustedTariffKeys: tariffKey === undefined ? {} : { "baklot-operator-1": tariffKey },
+    quoteMaxAgeMs,
+  };
+  const fetchValue = optional(env, "STUDIO_MEDIA_FETCH_URL");
+  let mediaFetchUrl: string | undefined;
+  if (fetchValue !== undefined) {
+    let url: URL;
+    try { url = new URL(fetchValue); } catch { throw new Error("STUDIO_MEDIA_FETCH_URL must be an https origin"); }
+    if (url.protocol !== "https:" || url.pathname !== "/" || url.search || url.hash || url.username || url.password) {
+      throw new Error("STUDIO_MEDIA_FETCH_URL must be an https origin");
+    }
+    if (media === undefined) throw new Error("STUDIO_MEDIA_FETCH_URL requires media configuration");
+    mediaFetchUrl = url.origin;
+  }
+
   return {
     config: {
       publicOrigin: origin.origin,
@@ -153,6 +190,9 @@ export function readDeployedConfig(env: Env): DeployedEnvironment {
     ...(proof === undefined ? {} : { proof }),
     ...(work === undefined ? {} : { work }),
     ...(media === undefined ? {} : { media }),
+    ...(sweeperEmail === undefined ? {} : { sweeperEmail }),
+    pricing,
+    ...(mediaFetchUrl === undefined ? {} : { mediaFetchUrl }),
   };
 }
 

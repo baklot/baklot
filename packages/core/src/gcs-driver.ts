@@ -26,6 +26,16 @@ export interface GcsDeleteOptions {
  } | undefined;
 }
 
+export interface GcsListOptions {
+ readonly prefix: string;
+ readonly startAfter?: string;
+ readonly limit: number;
+}
+export interface GcsListedObject {
+ readonly name: string;
+ readonly generation: number;
+}
+
 export interface GcsStorageDriver {
  download(bucket: string, objectPath: string): Promise<{ bytes: Uint8Array; metadata: GcsObjectMetadata } | null>;
  /** Reads an inclusive range from one object generation, or null if it is absent. */
@@ -33,6 +43,7 @@ export interface GcsStorageDriver {
  downloadToFile(bucket: string, objectPath: string, localPath: string): Promise<GcsObjectMetadata | null>;
  upload(bucket: string, objectPath: string, data: Uint8Array | string, options?: GcsUploadOptions): Promise<{ generation: number }>;
  uploadFile(bucket: string, objectPath: string, localFilePath: string, options?: GcsUploadOptions): Promise<{ generation: number }>;
+ list?(bucket: string, options: GcsListOptions): Promise<readonly GcsListedObject[]>;
  stat(bucket: string, objectPath: string): Promise<GcsObjectMetadata | null>;
  delete(bucket: string, objectPath: string, options?: GcsDeleteOptions): Promise<boolean>;
 }
@@ -58,6 +69,15 @@ function assertRange(range: { readonly start: number; readonly end: number }): v
  if (!Number.isSafeInteger(range.start) || !Number.isSafeInteger(range.end) || range.start < 0 || range.end < range.start) {
   throw new RangeError("Invalid object range");
  }
+}
+
+function assertListOptions(options: GcsListOptions): void {
+ if (typeof options.prefix !== "string" || (options.startAfter !== undefined && typeof options.startAfter !== "string") ||
+  !Number.isSafeInteger(options.limit) || options.limit < 1 || options.limit > 1000) throw new RangeError("Invalid object listing");
+}
+
+function compareObjectNames(left: string, right: string): number {
+ return Buffer.compare(Buffer.from(left, "utf8"), Buffer.from(right, "utf8"));
 }
 
 function fileMetadata(stat: fs.BigIntStats): GcsObjectMetadata {
@@ -142,6 +162,27 @@ export class MemoryGcsStorageDriver implements GcsStorageDriver {
   return this.upload(bucket, objectPath, bytes, options);
  }
 
+ async list(bucket: string, options: GcsListOptions): Promise<readonly GcsListedObject[]> {
+  assertListOptions(options);
+  const root = `${bucket}/`, prefix = options.prefix.replace(/^\/+/, "");
+  const after = options.startAfter?.replace(/^\/+/, "");
+  const entries: GcsListedObject[] = [];
+  for (const [key, value] of this.store) {
+   if (!key.startsWith(root)) continue;
+   const name = key.slice(root.length);
+   if (!name.startsWith(prefix) || (after !== undefined && compareObjectNames(name, after) <= 0)) continue;
+   let low = 0, high = entries.length;
+   while (low < high) {
+    const middle = Math.floor((low + high) / 2);
+    if (compareObjectNames(entries[middle]!.name, name) < 0) low = middle + 1; else high = middle;
+   }
+   if (low >= options.limit) continue;
+   entries.splice(low, 0, { name, generation: value.metadata.generation });
+   if (entries.length > options.limit) entries.pop();
+  }
+  return entries;
+ }
+
  async stat(bucket: string, objectPath: string): Promise<GcsObjectMetadata | null> {
   const cleanPath = objectPath.replace(/^\/+/, "");
   const entry = this.store.get(`${bucket}/${cleanPath}`);
@@ -153,16 +194,14 @@ export class MemoryGcsStorageDriver implements GcsStorageDriver {
   const k = `${bucket}/${cleanPath}`;
   const existing = this.store.get(k);
 
-  if (options?.precondition?.ifGenerationMatch !== undefined) {
-   const expected = options.precondition.ifGenerationMatch;
-   if (!existing || existing.metadata.generation !== expected) {
-    const actual = existing ? existing.metadata.generation : 0;
-    throw new GcsPreconditionError(`Precondition failed on delete: object ${k} expected generation ${expected} but found ${actual}`);
-   }
-  }
-
   if (!existing) {
    return false;
+  }
+  if (options?.precondition?.ifGenerationMatch !== undefined) {
+   const expected = options.precondition.ifGenerationMatch;
+   if (existing.metadata.generation !== expected) {
+    throw new GcsPreconditionError(`Precondition failed on delete: object ${k} expected generation ${expected} but found ${existing.metadata.generation}`);
+   }
   }
   this.store.delete(k);
   return true;
@@ -272,7 +311,10 @@ export class FileSystemGcsStorageDriver implements GcsStorageDriver {
   }
  }
 
- async delete(bucket: string, objectPath: string): Promise<boolean> {
+ async delete(bucket: string, objectPath: string, options?: GcsDeleteOptions): Promise<boolean> {
+  if (options?.precondition?.ifGenerationMatch !== undefined) {
+   throw new GcsPreconditionError("Filesystem delete cannot enforce a generation precondition");
+  }
   const localPath = path.join(this.baseDir, bucket, objectPath.replace(/^\/+/, ""));
   try {
    await fs.promises.unlink(localPath);
@@ -430,6 +472,33 @@ export class CloudGcsStorageDriver implements GcsStorageDriver {
   }
  }
 
+ async list(bucket: string, options: GcsListOptions): Promise<readonly GcsListedObject[]> {
+  assertListOptions(options);
+  const prefix = options.prefix.replace(/^\/+/, ""), after = options.startAfter?.replace(/^\/+/, "");
+  const result: GcsListedObject[] = [];
+  const remote = this.storage.bucket(bucket);
+  let pageToken: string | undefined;
+  for (let pages = 0; pages < 4; pages++) {
+   const [files, next] = await remote.getFiles({
+    prefix, autoPaginate: false, maxResults: Math.min(options.limit + (after === undefined ? 0 : 1), 1000),
+    ...(after === undefined ? {} : { startOffset: after }),
+    ...(pageToken === undefined ? {} : { pageToken }),
+   });
+   for (const file of files) {
+    if (!file.name.startsWith(prefix) || (after !== undefined && compareObjectNames(file.name, after) <= 0)) continue;
+    const generation = Number(file.metadata.generation ?? 0);
+    if (!Number.isSafeInteger(generation) || generation < 1) throw new GcsPreconditionError("Object listing returned an inexact generation");
+    result.push({ name: file.name, generation });
+    if (result.length === options.limit) return result;
+   }
+   const nextToken = next?.pageToken;
+   if (!nextToken) return result;
+   if (nextToken === pageToken) throw new Error("Object listing did not advance");
+   pageToken = nextToken;
+  }
+  throw new Error("Object listing could not complete a bounded page");
+ }
+
  async stat(bucket: string, objectPath: string): Promise<GcsObjectMetadata | null> {
   const file = this.storage.bucket(bucket).file(objectPath.replace(/^\/+/, ""));
   try {
@@ -455,7 +524,9 @@ export class CloudGcsStorageDriver implements GcsStorageDriver {
   const file = this.storage.bucket(bucket).file(objectPath.replace(/^\/+/, ""));
   const deleteOpts: { ifGenerationMatch?: number } = {};
   if (options?.precondition?.ifGenerationMatch !== undefined) {
-   deleteOpts.ifGenerationMatch = options.precondition.ifGenerationMatch;
+   const generation = options.precondition.ifGenerationMatch;
+   if (!Number.isSafeInteger(generation) || generation < 0) throw new GcsPreconditionError("Invalid GCS delete generation");
+   deleteOpts.ifGenerationMatch = generation;
   }
   try {
    await file.delete(deleteOpts);

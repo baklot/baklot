@@ -1,11 +1,13 @@
 import { describe, expect, spyOn, test } from "bun:test";
 import { request } from "node:http";
+import { EventEmitter } from "node:events";
+import type { IncomingMessage, ServerResponse } from "node:http";
 import { connect } from "node:net";
 import type { StateDatabase, StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
 import { createStudioServer } from "../server/app.ts";
 import { EgressRefused, createVendorFetchGuard } from "../server/deps.ts";
-import { HttpError, JSON_BODY_LIMIT, MCP_BODY_LIMIT, type SetCookieOptions, type StudioRouteModule } from "../server/http.ts";
+import { compileRoutes, dispatchRequest, HttpError, JSON_BODY_LIMIT, MCP_BODY_LIMIT, type SetCookieOptions, type StudioRouteModule } from "../server/http.ts";
 import { closeServer, listenLoopback, loopbackRequest, testDeps } from "./support.ts";
 
 const CSP = "default-src 'self'; frame-ancestors 'none'; base-uri 'none'";
@@ -455,5 +457,59 @@ describe("studio HTTP server", () => {
     expect(networkCalls).toBe(1);
 
     expect(() => createVendorFetchGuard([{ host: "localhost", fetch: async () => new Response("") }])).toThrow("loopback");
+  });
+});
+
+describe("HTTP artifact scope lifetime", () => {
+  function fakeExchange() {
+    const socket = Object.assign(new EventEmitter(), { destroyed: false });
+    const req = Object.assign(new EventEmitter(), {
+      method: "GET", url: "/scope", headers: {}, socket,
+      aborted: false, destroyed: false, complete: true, readableEnded: true,
+    });
+    const res = Object.assign(new EventEmitter(), {
+      req, destroyed: false, writableFinished: false, headersSent: false,
+      writeHead(this: { headersSent: boolean }) { this.headersSent = true; },
+      end() { },
+    });
+    return { req, res };
+  }
+
+  test("a returned handler retains its scope until the response finishes", async () => {
+    const { req, res } = fakeExchange();
+    const entered = Promise.withResolvers<void>();
+    let done = false;
+    const routes = compileRoutes([[{
+      method: "GET", path: "/scope",
+      handle(ctx) { ctx.send(200, {}, "ok"); entered.resolve(); },
+    }]]);
+    const dispatch = dispatchRequest(req as unknown as IncomingMessage, res as unknown as ServerResponse, testDeps(), routes).then(() => { done = true; });
+    await entered.promise;
+    await Promise.resolve();
+    expect(done).toBe(false);
+    res.writableFinished = true;
+    res.emit("finish");
+    await dispatch;
+    expect(done).toBe(true);
+  });
+
+  test("a disconnect does not release the scope while the handler is still working", async () => {
+    const { req, res } = fakeExchange();
+    const entered = Promise.withResolvers<void>();
+    const finishWork = Promise.withResolvers<void>();
+    let done = false;
+    const routes = compileRoutes([[{
+      method: "GET", path: "/scope",
+      async handle() { entered.resolve(); await finishWork.promise; },
+    }]]);
+    const dispatch = dispatchRequest(req as unknown as IncomingMessage, res as unknown as ServerResponse, testDeps(), routes).then(() => { done = true; });
+    await entered.promise;
+    res.destroyed = true;
+    res.emit("close");
+    await Promise.resolve();
+    expect(done).toBe(false);
+    finishWork.resolve();
+    await dispatch;
+    expect(done).toBe(true);
   });
 });

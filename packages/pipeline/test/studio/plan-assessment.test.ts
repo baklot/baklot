@@ -66,6 +66,10 @@ function recording(db: StateDatabase, writes: string[]): StateDatabase {
             writes.push(`set ${path}`);
             tx.set(path, value);
           },
+          delete: (path: string) => {
+            writes.push(`delete ${path}`);
+            tx.delete(path);
+          },
         }),
       ),
   };
@@ -371,6 +375,7 @@ describe("completeStudioPlanAssessment: the recorded verdict (L87)", () => {
           if (path === hostedActionPath(ACCOUNT, action.id) && typeof value === "object" && value !== null && "status" in value && value.status === "succeeded") finished = true;
           tx.set(path, value);
         },
+        delete: tx.delete.bind(tx),
       })),
     };
     await completeStudioPlanAssessment(traced, ADDRESS, completion(action.id, bound.challengeId), { ...COMPLETE_OPTIONS, loop: RUNTIME });

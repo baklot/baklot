@@ -8,12 +8,10 @@
  * Document content is published as a content-addressed value before the transaction: publication writes pages in bounded
  * transactions and cannot run inside one. The transaction then verifies the published manifest, checks the base, and writes.
  */
-import { planRequirementCapabilitySchema } from "../../../../core/src/production-plan-v3.ts";
 import { routingArtifactId, validateRoutingRecord } from "../../../../core/src/routing-record.ts";
 import type { ChangeRefusal } from "../../../../core/src/studio/change-proposal.ts";
 import { artifactTypeSchema, type ArtifactRef, type ArtifactType, type ChangeOrigin, type Principal } from "../../../../core/src/studio/common.ts";
 import { studioDocumentValidator } from "../../../../core/src/studio/documents/index.ts";
-import type { ShotContract } from "../../../../core/src/studio/documents/shot-contract.ts";
 import { validateStudioPointer, validateStudioRevision, type StudioPointer, type StudioRevision } from "../../../../core/src/studio/revision.ts";
 import { validateStudioScopes } from "../../../../core/src/studio/scopes.ts";
 import { hasArtifactProductionGrant, hostedArtifactPath } from "../artifact-grants.ts";
@@ -45,6 +43,7 @@ import { assertStudioLayerRefusalsCurrent, prepareStudioLayerRefusals, sharedLay
 import { studioScopesPath } from "./scopes.ts";
 import { studioSharedFreezePath } from "./shared-freeze.ts";
 import type { StudioReviewHead, StudioReviewVersionState } from "./review.ts";
+import { isStudioLibrary, STUDIO_LIBRARY_PRODUCTION_ID } from "./library.ts";
 
 export type StudioGenerator = NonNullable<StudioRevision["generator"]>;
 
@@ -127,9 +126,9 @@ function refuse(message: string, failures: readonly StudioFailure[] = [{ field: 
   throw new StudioArtifactRefused(message, failures);
 }
 
-function assertWritable(production: Production | null): asserts production is Production {
+function assertWritable(production: Production | null, media: boolean): asserts production is Production {
   if (production === null) throw new StateConflict("production not found");
-  if (!isStudioState(production.state)) throw new StateConflict("production is not studio-v1");
+  if (!isStudioState(production.state) && !(media && isStudioLibrary(production))) throw new StateConflict("production is not studio-v1");
   if (production.status === "cancelled" || production.status === "completed") throw new StateConflict("production is terminal");
 }
 
@@ -169,6 +168,7 @@ export interface StudioPreparedArtifactRevision {
 export async function prepareStudioArtifactWrite(db: StateDatabase, write: StudioArtifactWrite): Promise<StudioPreparedArtifactWrite> {
   const { accountId, productionId, artifactId, type, content } = write;
   if (!artifactTypeSchema.safeParse(type).success) refuse(`unknown artifact type ${String(type)}`);
+  if (content !== null && productionId === STUDIO_LIBRARY_PRODUCTION_ID && isStudioLibrary(await db.get<Production>(hostedProductionPath(accountId, productionId)))) throw new StateConflict("documents cannot be written to the shared library");
   const scope = studioProductionScope(accountId, productionId);
   const validator = studioDocumentValidator(type);
   let digest: string;
@@ -180,18 +180,6 @@ export async function prepareStudioArtifactWrite(db: StateDatabase, write: Studi
     if (type === "product") {
       const product = checked.value as { readonly id: string };
       if (artifactId !== `product/${product.id}`) refuse(`${artifactId} does not name this product`);
-    }
-    if (type === "shot-contract") {
-      // L-PROV P4 removes this guard after widening the production plan schema and mirror.
-      const shot = checked.value as unknown as ShotContract;
-      const failures = shot.requirements.capabilities.flatMap((capability, index) => {
-        const result = planRequirementCapabilitySchema.safeParse(capability);
-        return result.success ? [] : result.error.issues.map((issue) => ({
-          field: `requirements.capabilities[${index}]`,
-          reason: issue.message,
-        }));
-      });
-      if (failures.length > 0) refuse(`${type} does not match its schema`, failures);
     }
     digest = studioDigest(content);
     if (write.digest !== undefined && write.digest !== digest) refuse("digest does not match the content");
@@ -214,7 +202,7 @@ export async function prepareStudioArtifactRevision(tx: StateTransaction, prepar
   const { accountId, productionId, artifactId, type, content } = write;
   const scope = studioProductionScope(accountId, productionId);
   const production = await tx.get<Production>(hostedProductionPath(accountId, productionId));
-  assertWritable(production);
+  assertWritable(production, content === null);
   const pointerPath = studioArtifactPointerPath(accountId, productionId, artifactId);
   const indexPath = studioArtifactIndexPath(accountId, productionId, type);
   const pointer = await tx.get<StudioPointer>(pointerPath);
@@ -269,7 +257,7 @@ export async function prepareStudioArtifactRevision(tx: StateTransaction, prepar
 }
 
 /** Merge same-type index updates before applying the complete, bounded transaction. */
-export function writePreparedStudioArtifactRevisions(tx: StateTransaction, revisions: readonly StudioPreparedArtifactRevision[], extra: readonly { readonly path: string; readonly value: unknown; readonly create: boolean }[] = []): void {
+export function writePreparedStudioArtifactRevisions(tx: StateTransaction, revisions: readonly StudioPreparedArtifactRevision[], extra: readonly { readonly path: string; readonly value: unknown; readonly create: boolean; readonly remove?: true }[] = []): void {
   const indexes = new Map<string, { previous: StudioArtifactIndex | null; next: StudioArtifactIndex }>();
   const paths = new Set<string>();
   for (const item of revisions) {
@@ -304,7 +292,9 @@ export function writePreparedStudioArtifactRevisions(tx: StateTransaction, revis
     if (item.previous === null) tx.create(path, item.next); else tx.set(path, item.next);
   }
   for (const item of extra) {
-    if (item.create) tx.create(item.path, item.value); else tx.set(item.path, item.value);
+    if (item.remove === true) tx.delete(item.path);
+    else if (item.create) tx.create(item.path, item.value);
+    else tx.set(item.path, item.value);
   }
 }
 

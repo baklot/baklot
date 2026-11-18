@@ -6,7 +6,7 @@ import { hostedActionPath, hostedProductionPath, type Action, type Json, type Pr
 import { hostedActionOperationIndexPath, hostedOperationAdmissionPath, hostedOperationId, hostedOperationPath, readActionOperationIndexInTransaction, type ActionOperationIndex, type OperationAdmission, type ProviderOperation } from "../operation-state.ts";
 import { assertStateMutationBudget, StateValueIntegrityError } from "../state-values.ts";
 import { assertPerson, assembleContext, currentOf, fillProposal, interpretOnce, loadStudioChangeReads, manifestOf, StudioChangeRefused, targetAt, unanswered, validateProposal, withInheritedRefusal } from "./change.ts";
-import { studioArtifactPointerPath, studioChangeSendPath, studioDigest, studioProposalPath, type StudioChangeSendMarker, type StudioChangeSentResult, type StudioInterpretationQuote, type StudioPerson, type StudioProposalRecord } from "./contract.ts";
+import { studioArtifactPointerPath, studioChangeSendPath, studioDigest, studioProposalPath, type StudioChangeSendMarker, type StudioChangeSentResult, type StudioInterpretation, type StudioInterpretationQuote, type StudioPerson, type StudioProposalRecord } from "./contract.ts";
 import { outstandingStudioActions, studioProduction, type StudioAddress } from "./controller-core.ts";
 import type { StudioRuntime } from "./front-door.ts";
 import { STUDIO_CHANGE_REQUEST_FORMAT, STUDIO_CHANGE_REQUEST_SENT_FORMAT, STUDIO_INTERPRET_ACTION_FORMAT, STUDIO_INTERPRET_ACTION_KIND, STUDIO_PROPOSAL_FORMAT } from "./kind.ts";
@@ -21,7 +21,7 @@ export interface StudioChangeRequestRecord {
  readonly quote: StudioQuotedChange;
  readonly supersedes: string | null;
 }
-export type StudioChangeHeld = Extract<StudioInterpretationQuote, { readonly kind: "held" }> & {
+export type StudioChangeHeld = Extract<StudioInterpretation, { readonly kind: "held" }> & {
  readonly line: string;
  readonly links: readonly StudioLineLink[];
 };
@@ -100,9 +100,9 @@ const HOLD_LINKS: Readonly<Partial<Record<StudioChangeHeld["reason"], StudioLine
  budget_breached: { text: "spending limit", path: "/account/limits" },
 };
 
-function presentHold(hold: Extract<StudioInterpretationQuote, { readonly kind: "held" }>): StudioChangeHeld {
+function presentHold(hold: Extract<StudioInterpretation, { readonly kind: "held" }>): StudioChangeHeld {
  const link = HOLD_LINKS[hold.reason];
- return { ...hold, line: STAGE_REASON_LINES[hold.reason], links: link === undefined ? [] : [link] };
+ return { ...hold, line: hold.reason === "catalog_changed" ? hold.detail : STAGE_REASON_LINES[hold.reason], links: link === undefined ? [] : [link] };
 }
 
 const IN_PROGRESS: StudioChangeInProgress = { kind: "in_progress", line: "This request is being interpreted.", links: [] };
@@ -313,7 +313,7 @@ async function sendClaimedChange(rt: StudioRuntime, address: StudioAddress, inpu
    proposal = unanswered(record.request, "expired", digest, cause);
    context = { items: manifestOf(assembled), digest };
    validation = { ok: false, refusal: cause };
-   operationIds = interpreted.kind === "proposal" ? interpreted.operationIds : [];
+   operationIds = interpreted.kind === "over_quote" ? [] : interpreted.operationIds ?? [];
   } else if (interpreted.kind === "held") {
    return presentHold(interpreted);
   } else if (interpreted.kind === "over_quote") {

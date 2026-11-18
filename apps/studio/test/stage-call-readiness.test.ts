@@ -77,6 +77,10 @@ async function world(token: string): Promise<World> {
           if (path.includes("/stageCalls/animatic")) callWrites.push(path);
           tx.set(path, value);
         },
+        delete: (path: string) => {
+          if (path.includes("/stageCalls/animatic")) callWrites.push(path);
+          tx.delete(path);
+        },
       }));
       for (const [path, signal] of watchers) {
         const state = await actual.get<{ readonly state: string }>(path);

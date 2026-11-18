@@ -88,6 +88,7 @@ test("accepting an alternate script id uses its type's stage and still advances 
     if (path === decisionPath) committed = true;
    },
    set: tx.set.bind(tx),
+   delete: tx.delete.bind(tx),
   })),
  };
  const acceptanceRuntime = { ...rt, db: guarded };

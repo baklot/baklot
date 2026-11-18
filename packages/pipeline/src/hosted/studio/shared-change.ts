@@ -421,13 +421,15 @@ function observePreview(db: StateDatabase): { readonly reader: StateDatabase; re
   listActions: db.listActions.bind(db),
   transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => db.transaction((tx) => body({
    get: async <V>(path: string) => record(path, await tx.get<V>(path)),
-   create: tx.create.bind(tx), set: tx.set.bind(tx),
+   create: tx.create.bind(tx), set: tx.set.bind(tx), delete: tx.delete.bind(tx),
   })),
  };
- return { reader, assertCurrent: async (tx) => {
-  if (moved) throw new StudioSharedRefused("view_changed", "This changed. Reload and try again.");
-  for (const [path, expected] of values) if (canonicalStateJson(await tx.get(path)) !== expected) throw new StudioSharedRefused("view_changed", "This changed. Reload and try again.");
- } };
+ return {
+  reader, assertCurrent: async (tx) => {
+   if (moved) throw new StudioSharedRefused("view_changed", "This changed. Reload and try again.");
+   for (const [path, expected] of values) if (canonicalStateJson(await tx.get(path)) !== expected) throw new StudioSharedRefused("view_changed", "This changed. Reload and try again.");
+  }
+ };
 }
 
 async function finishSharedPlans(rt: StudioRuntime, accountId: string, asset: StudioAssetRef, proposal: SharedProposal): Promise<void> {
@@ -465,15 +467,17 @@ export async function acceptStudioSharedProposal(rt: StudioRuntime, accountId: s
  const rootIndex = await rt.db.get(proposalIndex(root, input.asset));
  const rootNotes = await rt.db.get(noteIndex(root, input.asset));
  try {
-  const revisions = await writeStudioLayerArtifacts(rt.db, accountId, writes, { ...(rt.clock === undefined ? {} : { clock: rt.clock }), sharedAsset: input.asset, within: async (tx) => {
-   if (!same(await tx.get(proposalIndex(root, input.asset)), rootIndex) || !same(await tx.get(noteIndex(root, input.asset)), rootNotes)) throw new StudioSharedRefused("view_changed", "This changed. Reload and try again.");
-   await observed.assertCurrent(tx);
-   const decision = await tx.get(decisionPath(root, input.proposalId));
-   if (decision !== null) throw new StateConflict("the proposal was decided");
-   for (const note of state.notes) {
-    if (!same(await tx.get(notePath(root, note.note.id)), note.note) || !same(await tx.get(answerPath(root, note.note.id)), note.answer) || !same(await tx.get(withdrawalPath(root, note.note.id)), note.withdrawal)) throw new StudioSharedRefused("view_changed", "The notes changed. Reload and try again.");
+  const revisions = await writeStudioLayerArtifacts(rt.db, accountId, writes, {
+   ...(rt.clock === undefined ? {} : { clock: rt.clock }), sharedAsset: input.asset, within: async (tx) => {
+    if (!same(await tx.get(proposalIndex(root, input.asset)), rootIndex) || !same(await tx.get(noteIndex(root, input.asset)), rootNotes)) throw new StudioSharedRefused("view_changed", "This changed. Reload and try again.");
+    await observed.assertCurrent(tx);
+    const decision = await tx.get(decisionPath(root, input.proposalId));
+    if (decision !== null) throw new StateConflict("the proposal was decided");
+    for (const note of state.notes) {
+     if (!same(await tx.get(notePath(root, note.note.id)), note.note) || !same(await tx.get(answerPath(root, note.note.id)), note.answer) || !same(await tx.get(withdrawalPath(root, note.note.id)), note.withdrawal)) throw new StudioSharedRefused("view_changed", "The notes changed. Reload and try again.");
+    }
    }
-  } });
+  });
   await finishSharedPlans(rt, accountId, input.asset, state.pending);
   return { revisions: revisions.map(({ artifactId, revision, digest }) => ({ artifactId, revision, digest })) };
  } catch (error) {
