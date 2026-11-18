@@ -25,7 +25,13 @@
   "readers": [
     "story-editor"
   ],
-  "change": null,
+  "change": {
+    "artifactType": "beats",
+    "editablePaths": ["/beats/*/purpose"],
+    "maxOperations": 8,
+    "maxChangedBytes": 2000,
+    "context": ["synopsis", "script"]
+  },
   "flow": {
     "waitsForLock": false,
     "gate": null,

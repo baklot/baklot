@@ -1,1 +1,1 @@
-export { genericStage as stage } from "./generic.ts";
+export { authoringDocumentStage as stage } from "../l-auth/blocks.ts";

@@ -423,12 +423,14 @@ function memberPlayer(made: Extract<StudioStageMade, { kind: "player" }>, input:
 
 function memberMade(made: StudioStageMade, input: StudioMemberProjectionInput, visible: ReadonlySet<StageId>): StudioStageMade {
   if (made.kind === "nothing" || made.kind === "not_applicable") return made;
-  const maker = made.madeBy.maker.kind === "person"
-    ? { kind: "person" as const, name: personName(input.madeAuthor, input) }
-    : made.madeBy.maker.kind === "agent"
-      ? { ...made.madeBy.maker, label: memberAgentLabel(made.madeBy.maker.label), client: null }
-      : made.madeBy.maker.kind === "generation" ? { ...made.madeBy.maker, link: false } : made.madeBy.maker;
-  const madeBy = { maker, at: made.madeBy.at };
+  const madeBy = made.madeBy.at === null ? made.madeBy : {
+    maker: made.madeBy.maker.kind === "person"
+      ? { kind: "person" as const, name: personName(input.madeAuthor, input) }
+      : made.madeBy.maker.kind === "agent"
+        ? { ...made.madeBy.maker, label: memberAgentLabel(made.madeBy.maker.label), client: null }
+        : made.madeBy.maker.kind === "generation" ? { ...made.madeBy.maker, link: false } : made.madeBy.maker,
+    at: made.madeBy.at,
+  };
   switch (made.kind) {
     case "document":
     case "table":
@@ -436,8 +438,12 @@ function memberMade(made: StudioStageMade, input: StudioMemberProjectionInput, v
       const current = input.stage.versions.find((version) => version.version === input.stage.version);
       const note = current === undefined ? "Script." : current.origin === "change_request"
         ? "Changed as requested." : current.proposalId !== null ? "Updated." : null;
-      const blocks = input.stage.stage.id === "pages" && note !== null
-        ? made.blocks.map((block) => block.type === "page" ? { ...block, note } : block)
+      const blocks = input.stage.stage.id === "pages"
+        ? made.blocks.map((block) => {
+          if (block.type !== "page") return block;
+          if (block.artifactId === null || block.revision === null) return { ...block, note: "" };
+          return note === null ? block : { ...block, note };
+        })
         : made.blocks;
       return { kind: made.kind, madeBy, blocks };
     }
@@ -515,7 +521,7 @@ export function scopeStudioStageView(input: StudioMemberProjectionInput): Studio
   const result: Omit<StudioMemberStageView, "viewDigest"> = {
     viewer: { kind: "member", role: access.viewer.role }, productionId: stage.productionId, productionTitle: stage.productionTitle,
     stage: stage.stage, status: memberStatus(input, visible), version: stage.version, call: memberCall(input, visible), made,
-    madeWhen: made.kind === "nothing" || made.kind === "not_applicable" ? null : stage.madeWhen,
+    madeWhen: made.kind === "nothing" || made.kind === "not_applicable" || made.madeBy.at === null ? null : stage.madeWhen,
     inherited: stage.inherited.flatMap((from) => {
       if (from.links.length === 0) return [{ scope: from.scope, line: from.line, links: [], note: from.note }];
       if (from.links.some((link) => link.text !== "Change it there") || !from.line.endsWith(" Change it there.")) return [];

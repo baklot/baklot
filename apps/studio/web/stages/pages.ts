@@ -7,13 +7,15 @@ type PageBlock = Extract<StudioBlock, { readonly type: "page" }>;
 
 /**
  * The script as a page: each scene's id in the margin, its heading and purpose, then each line with its line and beat ids
- * in the margin. Every word is the script's, drawn as text. The revision note says where this revision came from.
+ * in the margin. Every word is the script's, drawn as text. Lines carry source attributes only when the server identifies
+ * the stored revision they come from. A line with a pause is followed by the server's pause sentence and the pause's intent.
  */
 function scriptPage(block: PageBlock): HTMLElement {
+  const anchored = typeof block.artifactId === "string" && typeof block.revision === "number";
   return h(
     "article",
     { class: "script glass-page", "data-artifact": true, "aria-labelledby": "script-title" },
-    h("header", { class: "sheet-head" }, h("h3", { id: "script-title", class: "artifact-line" }, "Script"), h("p", { class: "rev-note" }, block.note)),
+    h("header", { class: "sheet-head" }, h("h3", { id: "script-title", class: "artifact-line" }, "Script"), block.note === "" ? null : h("p", { class: "rev-note" }, block.note)),
     block.scenes.map((scene) =>
       h(
         "div",
@@ -25,8 +27,8 @@ function scriptPage(block: PageBlock): HTMLElement {
           h(
             "div",
             { class: "page-text" },
-            h("p", { class: "line-text read read-lg", "data-line-path": line.path, "data-artifact": block.artifactId, "data-revision": block.revision }, line.text),
-            line.hold === null ? null : h("p", { class: "hold" }, h("span", { class: "hold-frames" }, `Hold ${line.hold.frames} frames`), h("span", { class: "read" }, line.hold.intent)),
+            h("p", { class: "line-text read read-lg", "data-line-path": anchored ? line.path : null, "data-artifact": anchored ? block.artifactId : null, "data-revision": anchored ? block.revision : null }, line.text),
+            line.hold === null ? null : h("div", { class: "script-pause" }, h("p", { class: "pause-line" }, line.hold.line), h("p", { class: "read" }, line.hold.intent)),
           ),
         ]),
       ),
