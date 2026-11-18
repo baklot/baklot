@@ -182,7 +182,7 @@ describe("studio deployed entry", () => {
     const files: Array<{ path: string; generation?: string }> = [];
     let signed = 0;
     const file = {
-      getMetadata: async () => [{ generation: "42", size: String(bytes.length), contentType: "image/png" }],
+      getMetadata: async () => [{ generation: "42", size: String(bytes.length), contentType: "image/png", metadata: { digest, bytes: String(bytes.length), mediaType: "image/png" } }],
       createReadStream: () => Readable.from([bytes]),
       getSignedUrl: async (options: { expires: number; queryParams: { generation: string } }) => {
         expect(options.expires).toBe(11_000);
