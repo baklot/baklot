@@ -34,6 +34,7 @@ const DELEGATE = "delegate@example.com";
 const KIE_KEY = "kie-issued-key";
 const ATLAS_KEY = "atlas-issued-key";
 const FAL_KEY = "fal-issued-key";
+const FAL_REFERRAL = "https://example.invalid/fal-affiliate";
 const SCREENS = process.env["STUDIO_SCREENS_DIR"] ?? null;
 const DOLLARS = "Enter each budget in dollars, with up to six decimal places.";
 
@@ -63,7 +64,7 @@ const root = (): string => `${stack.origin}/studio/${encodeURIComponent(producti
 
 beforeAll(async () => {
   const wireFakes = (Object.keys(fakes) as (keyof typeof fakes)[]).flatMap((provider) => STUDIO_FAKE_HOSTS[provider].map((host) => ({ host, fetch: fakes[provider].fetch })));
-  stack = await startStudioLocalStack({ bundleDir: await testBundleDirectory(), accounts: [OWNER], wireFakes });
+  stack = await startStudioLocalStack({ bundleDir: await testBundleDirectory(), accounts: [OWNER], wireFakes, providerAffiliates: { fal: { link: FAL_REFERRAL, program: "fixture", enrolledOn: "2026-11-18" } } });
   session = await openBrowserSession();
   // The owner's page is the session's own: it holds the virtual authenticator the passkey steps sign with.
   const errors: string[] = [];
@@ -259,7 +260,24 @@ describe("the provider lane's screens on the local stack", () => {
     expect(owner.errors).toEqual([]);
   }, BROWSER_TIMEOUT_MS);
 
-  test("Kling on KIE and Atlas Cloud: the model's offers are the server's rows, one of them the one the studio uses", async () => {
+  test("the enrolled referral is disclosed only until the routed provider's key is saved", async () => {
+    const page = owner.page;
+    await visit(page, `${stack.origin}/account/providers/fal`, "provider");
+    const before = await view<StudioProviderPageView>(page, "/api/studio/account/providers/fal");
+    if (before.signUp === null || before.signUp.disclosure === null) throw new Error("the enrolled referral has no disclosure");
+    expect(before.signUp).toMatchObject({ href: FAL_REFERRAL, referral: true });
+    expect(await page.getAttribute(".key-signup a[data-action=\"sign-up\"]", "href")).toBe(FAL_REFERRAL);
+    expect(await page.textContent(".key-signup .disclosure")).toBe(before.signUp.disclosure);
+    expect(before.signUp.disclosure).toContain("referral fee");
+    const saved = await saveKey(page, "fal", FAL_KEY);
+    expect(saved.key.stamp).toBe("Saved");
+    expect(saved.signUp).toBeNull();
+    expect(await page.locator(".key-signup, .disclosure").count()).toBe(0);
+    await visit(page, `${stack.origin}/account/providers/twelveLabs`, "provider");
+    expect(await page.locator("a[data-action=\"sign-up\"], .disclosure").count()).toBe(0);
+  }, BROWSER_TIMEOUT_MS);
+
+  test("Kling on KIE and Atlas Cloud: the displayed offers have no listed-price winner", async () => {
     const page = owner.page;
     const kie = await view<StudioProviderPageView>(page, "/api/studio/account/providers/kie");
     const video = kie.categories.find((category) => category.id === "video")?.models ?? [];

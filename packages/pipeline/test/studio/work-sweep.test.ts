@@ -1,12 +1,16 @@
 import { randomUUID } from "node:crypto";
 import { describe, expect, test } from "bun:test";
 import { holdArtifactScope } from "../../../core/src/gcs-store.ts";
+import { hostedArtifactPath, hostedArtifactProductionGrantPath } from "../../src/hosted/artifact-grants.ts";
 import { BudgetRepository, reservationPath, type Reservation } from "../../src/hosted/budget-state.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
-import { readOperationLedger } from "../../src/hosted/operation-ledger.ts";
+import { appendOperationLedgerEntry, readOperationLedger } from "../../src/hosted/operation-ledger.ts";
 import { emptyActionOperationIndex, hostedActionOperationIndexPath, hostedOperationPath, operationTransportDigest, OperationRepository, type OperationAuthority, type OperationTransport, type ProviderOperation } from "../../src/hosted/operation-state.ts";
 import { hostedAccountKey, hostedActionPath, hostedProductionPath, ProductionRepository, type Action, type Json, type Lease, type Production, type StateDatabase } from "../../src/hosted/production-state.ts";
 import { STUDIO_ADMISSION, STUDIO_STATE_FORMAT } from "../../src/hosted/studio/kind.ts";
+import { afterStudioAct } from "../../src/hosted/studio/after-act.ts";
+import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
+import { ensureStudioLibrary, studioLibraryAddress } from "../../src/hosted/studio/library.ts";
 import { readStudioRendererWait, studioRendererWaitPath, type StudioRendererWaitEntry } from "../../src/hosted/studio/renderer-wait.ts";
 import { clearStudioOpenWork, markStudioOpenWork, nudgeStudioWork, readStudioOpenWork, refreshStudioReleases, sweepStudioWork, type StudioWorkRuntime } from "../../src/hosted/studio/work-index.ts";
 import type { StudioAddress } from "../../src/hosted/studio/controller-core.ts";
@@ -125,6 +129,77 @@ const operation = (h: Harness, a: StudioAddress, id: string) => h.db.get<Provide
 const reservation = (h: Harness, a: StudioAddress, id: string) => h.db.get<Reservation>(reservationPath(a.accountId, id));
 
 describe("studio work sweep", () => {
+ test("open-work index revisions cannot become artifact revision selectors", async () => {
+  for (const mode of ["sweep", "nudge"] as const) {
+   const h = harness(), a = address(`artifact-${mode}`), digest = `sha256:${"a".repeat(64)}`;
+   await production(h, a);
+   await h.db.transaction(async (tx) => {
+    tx.create(hostedArtifactPath(a.accountId, digest), { digest, mediaType: "image/png", bytes: 1, verifiedAtMs: INITIAL });
+    tx.create(hostedArtifactProductionGrantPath(a.accountId, digest, a.productionId), { digest, productionId: a.productionId });
+   });
+   await writeStudioArtifact(h.db, { ...a, artifactId: "shot-still/input/1", type: "shot-still", baseRevision: null, content: null, digest, author: { kind: "system", component: "sweep-test" }, origin: "transform", summary: "sweep input", inputs: [], inputDigest: digest }, { clock: h.clock });
+   await enqueue(h, a, [action(a, "edit", "studio.media")]);
+   await h.db.transaction((tx) => markStudioOpenWork(tx, a, h.clock()));
+   await h.db.transaction((tx) => markStudioOpenWork(tx, a, h.clock()));
+   const entry = (await readStudioOpenWork(h.db))[0];
+   if (!entry || entry.revision !== 3) throw new Error("the fixture needs open-work revision 3");
+   let received: StudioAddress | null = null;
+   let inputRevision: number | null = null;
+   const rt = h.runtime({
+    async stepMedia(target, id) {
+     received = target;
+     inputRevision = (await readStudioArtifact(h.db, { ...target, artifactId: "shot-still/input/1" }))?.pointer.revision ?? null;
+     await finishAction(h.db, target, id);
+     return "held";
+    },
+   });
+   if (mode === "sweep") await sweepStudioWork(rt, { budgetMs: 45_000 });
+   else await nudgeStudioWork(rt, entry, { budgetMs: 45_000 });
+   expect(received).toEqual(a);
+   expect(inputRevision).toBe(1);
+   expect(h.calls).toContain(`after:${a.productionId}:edit`);
+  }
+ });
+
+ test("a held library job completes after-work once, while any unknown liability remains indexed", async () => {
+  for (const uncertain of [false, true]) {
+   const h = harness(), a = studioLibraryAddress(`library-${uncertain}`);
+   await ensureStudioLibrary(h.db, a.accountId);
+   await enqueue(h, a, [action(a, "library-job", "studio.media")]);
+   const op: ProviderOperation = {
+    id: "library-unknown", productionId: a.productionId, parentActionId: "library-job", logicalStepId: "library/unknown",
+    inputBindingDigest: "binding", state: "unknown", dispatchNonce: "nonce", providerJobId: null,
+    acknowledgementDigest: null, resultDigest: null, costEvidenceDigest: null, actualMicros: null,
+    provider: "fal", model: "fal-ai/flux/dev", credentialRevision: 1, requestDigest: "request", quoteDigest: "quote", maximumMicros: 100,
+   };
+   if (uncertain) await h.db.transaction(async (tx) => {
+    const entry = await appendOperationLedgerEntry(tx, a.accountId, a.productionId, { operationId: op.id, actionId: op.parentActionId, operationClass: "shot-still", stationId: null, createdAtMs: h.clock(), scope: { kind: "client", id: "client-one" } });
+    tx.create(hostedOperationPath(a.accountId, op.id), op);
+    tx.create(reservationPath(a.accountId, op.id), { actionId: op.id, productionId: a.productionId, maximumMicros: 100, status: "reserved", actualMicros: null, settlementEvidence: null });
+    entry.commit();
+   });
+   let after = 0, steps = 0, settlements = 0;
+   const runtime = h.runtime({
+    async stepMedia(target, id) { steps++; await finishAction(h.db, target, id); return "held"; },
+    async afterWork(target, id) {
+     await afterStudioAct({ db: h.db, clock: h.clock, leaseMs: 300_000, maxClockSkewMs: 0, isProven: () => false, interpreter: null }, target, { kind: "action_finished", actionId: id });
+     after++;
+    },
+    async settle() { settlements++; return 0; },
+   });
+   await nudgeStudioWork(runtime, a, { budgetMs: 45_000 });
+   expect({ steps, after, settlements }).toEqual({ steps: 1, after: 1, settlements: 1 });
+   expect(await h.db.get(`${hostedProductionPath(a.accountId, a.productionId)}/studioWork/afterWork`)).toBeNull();
+   expect((await readStudioOpenWork(h.db)).some((entry) => entry.productionId === a.productionId)).toBe(uncertain);
+   if (uncertain) {
+    expect((await operation(h, a, op.id))?.state).toBe("unknown");
+    expect(await reservation(h, a, op.id)).toMatchObject({ status: "reserved", maximumMicros: 100 });
+   }
+   await nudgeStudioWork(runtime, a, { budgetMs: 45_000 });
+   expect({ steps, after }).toEqual({ steps: 1, after: 1 });
+  }
+ });
+
  test("oldest indexed production and action first, at most ten steps, and no unqueued work", async () => {
   const h = harness(), first = address("first"), second = address("second"), untouched = address("not-indexed");
   for (const a of [first, second, untouched]) await production(h, a);

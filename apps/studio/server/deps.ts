@@ -4,6 +4,7 @@ import type { StudioPlanAssessmentPort } from "./plan-assessment-port.ts";
 import type { StudioMediaRuntime } from "../../../packages/pipeline/src/hosted/studio/review-media.ts";
 import type { ArtifactStore, StoredArtifact } from "../../../packages/core/src/ports.ts";
 import type { StudioPricing } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
+import type { AffiliateLink } from "../../../packages/core/src/affiliate-links.ts";
 
 /** The fetch vendor clients use. Locally it is the guard below; deployed it is the platform fetch. */
 export type VendorFetch = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
@@ -48,6 +49,8 @@ export interface StudioServerDeps {
   readonly sweeperEmail?: string;
   readonly pricing?: StudioPricing;
   readonly providerIo?: StudioProviderIo;
+  /** Optional in-process registry for local proof; production uses the catalog's affiliate registry. */
+  readonly providerAffiliates?: Readonly<Record<string, AffiliateLink | null>>;
   /** Reads one bounded page of persisted studio account document IDs. */
   readonly studioAccountsPage?: (after: string | null, limit: number) => Promise<readonly string[]>;
 }

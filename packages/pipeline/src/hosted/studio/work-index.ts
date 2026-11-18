@@ -822,6 +822,8 @@ interface WorkCounts {
 }
 
 async function workProduction(rt: StudioWorkRuntime, address: StudioAddress, untilMs: number, counts: WorkCounts): Promise<void> {
+ // Index entries also carry their own revision; it must never select an artifact revision.
+ address = { accountId: address.accountId, productionId: address.productionId };
  counts.productions++;
  let failed = false;
  const reportFailure = () => { failed = true; rt.log(`studio work failed: ${address.productionId}`); };
