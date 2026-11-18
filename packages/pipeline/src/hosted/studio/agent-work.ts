@@ -3,7 +3,7 @@ import { studioAgentItemPatterns, studioAgentTaskSchema, type StudioAgentTask } 
 import type { StudioStageDefinition } from "../../../../core/src/studio/stage.ts";
 import {
   STUDIO_AGENT_WORK_FORMAT, studioAgentWorkIdSchema, studioAgentWorkIndexSchema, studioAgentWorkOpenSchema,
-  studioAgentWorkRecordSchema, type StudioAgentWorkIndex, type StudioAgentWorkRecord
+  studioAgentWorkRecordSchema, type StudioAgentContext, type StudioAgentWorkIndex, type StudioAgentWorkRecord
 } from "../../../../core/src/studio/agent-work.ts";
 import { engineGateSchema, type CreativeStation, type StatusReasonCode } from "../../../../core/src/studio/common.ts";
 import type { StageCall } from "../../../../core/src/studio/stage-call.ts";
@@ -1033,7 +1033,9 @@ export async function claimAgentWork(rt: StudioRuntime, address: StudioAddress, 
       }
     }
     const epoch = renewing ? work.lease!.epoch : (work.lease?.epoch ?? 0) + 1;
-    const lease = { owner: input.owner, claimId: `${input.owner}:${work.workId}:${epoch}`, epoch, expiresAtMs: now + (assistant ? AGENT_ASSISTANT_LEASE_MS : AGENT_STUDIO_LEASE_MS) };
+    // Release clears the lease, so a new claim needs an identity even when its epoch and clock repeat.
+    const claimId = renewing ? work.lease!.claimId : `${input.owner}:${work.workId}:${epoch}:${randomBytes(16).toString("hex")}`;
+    const lease = { owner: input.owner, claimId, epoch, expiresAtMs: now + (assistant ? AGENT_ASSISTANT_LEASE_MS : AGENT_STUDIO_LEASE_MS) };
     const next = checkedWork({ ...work, state: "running", executor: requested, lease, updatedAt: new Date(now).toISOString() });
     const nextIndex = studioAgentWorkIndexSchema.parse({ ...index, open: index.open.map((item) => item.workId === work.workId ? workEntry(next) : item) });
     assertStateMutationBudget([next, nextIndex]); tx.set(agentWorkPath(address, work.workId), next); tx.set(agentWorkIndexPath(address), nextIndex); return next;
@@ -1147,4 +1149,40 @@ export async function queueMakeAgain(rt: StudioRuntime, address: StudioAddress, 
   let result = await queueMakeAgainOnce(rt, address, input);
   if (result.capacity !== undefined && await pruneTerminalAgentWork(rt, address.accountId) > 0) result = await queueMakeAgainOnce(rt, address, input);
   return result;
+}
+
+/** Persist the served manifest and operation identity under the current work claim. */
+export async function recordAgentWorkSend(rt: StudioRuntime, address: StudioAddress, input: AgentWorkTransition & { readonly instructionsDigest: string; readonly context: StudioAgentContext; readonly operationId?: string }): Promise<StudioAgentWorkRecord> {
+  return rt.db.transaction(async (tx) => {
+    const now = nowOf(rt);
+    const [work, index] = await Promise.all([readAgentWork(tx, address, input.workId), readAgentWorkIndex(tx, address), activeProduction(tx, address)]);
+    if (!work) throw new StateConflict("work not found");
+    assertLease(work, input.lease, now, rt.maxClockSkewMs);
+    if (work.executor === "studio") assertRunner(index, input.runner, now, rt.maxClockSkewMs);
+    if (!index.open.some((item) => item.workId === work.workId)) throw new StateValueIntegrityError("work is not indexed");
+    const operationIds = input.operationId === undefined || work.operationIds.includes(input.operationId)
+      ? work.operationIds : [...work.operationIds, input.operationId];
+    const next = checkedWork({ ...work, instructionsDigest: input.instructionsDigest, contextDigest: input.context.digest, context: input.context, operationIds, updatedAt: new Date(now).toISOString() });
+    assertStateMutationBudget([next]);
+    tx.set(agentWorkPath(address, work.workId), next);
+    return next;
+  });
+}
+
+/** Release without retiring work: the account's open entry remains available to the next claimant. */
+export async function releaseAgentWorkClaim(rt: StudioRuntime, address: StudioAddress, input: AgentWorkTransition): Promise<StudioAgentWorkRecord> {
+  return rt.db.transaction(async (tx) => {
+    const now = nowOf(rt);
+    const [work, index] = await Promise.all([readAgentWork(tx, address, input.workId), readAgentWorkIndex(tx, address), activeProduction(tx, address)]);
+    if (!work) throw new StateConflict("work not found");
+    assertLease(work, input.lease, now, rt.maxClockSkewMs);
+    if (work.executor === "studio") assertRunner(index, input.runner, now, rt.maxClockSkewMs);
+    if (!index.open.some((item) => item.workId === work.workId)) throw new StateValueIntegrityError("work is not indexed");
+    const next = checkedWork({ ...work, state: "queued", executor: null, lease: null, hold: null, updatedAt: new Date(now).toISOString() });
+    const nextIndex = studioAgentWorkIndexSchema.parse({ ...index, open: index.open.map((item) => item.workId === work.workId ? workEntry(next) : item) });
+    assertStateMutationBudget([next, nextIndex]);
+    tx.set(agentWorkPath(address, work.workId), next);
+    tx.set(agentWorkIndexPath(address), nextIndex);
+    return next;
+  });
 }
