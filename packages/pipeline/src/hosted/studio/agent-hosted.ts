@@ -1,6 +1,7 @@
 import type { ModelRef } from "../../../../core/src/provider-vocabulary.ts";
 import { validateStudioPointer, type StudioPointer } from "../../../../core/src/studio/revision.ts";
 import type { StatusReasonCode } from "../../../../core/src/studio/common.ts";
+import type { StudioAgentHoldMedia } from "../../../../core/src/studio/agent-work.ts";
 import { hostedActionId } from "../controller.ts";
 import { emptyActionOperationIndex, hostedActionOperationIndexPath, hostedOperationPath, prepareActionOperationMembership, type ProviderOperation } from "../operation-state.ts";
 import { hostedActionPath, ProductionRepository, StateConflict, type Action, type Lease, type StateTransaction } from "../production-state.ts";
@@ -128,9 +129,9 @@ export function createHostedAgentExecutor(options: StudioHostedAgentExecutorOpti
             actionClosed = true;
           }
         };
-        const hold = async (reason: StatusReasonCode, detail: string, unusable = false): Promise<null> => {
+        const hold = async (reason: StatusReasonCode, detail: string, fields: { media?: StudioAgentHoldMedia; unusable?: boolean } = {}): Promise<null> => {
           await close(reason);
-          await holdAgentWork(rt, address, { ...transition, reason, detail, ...(unusable ? { unusable: true } : {}) });
+          await holdAgentWork(rt, address, { ...transition, reason, detail, ...fields });
           return null;
         };
         const moved = async (): Promise<null> => {
@@ -212,9 +213,9 @@ export function createHostedAgentExecutor(options: StudioHostedAgentExecutorOpti
           const maker = await subjectMaker(rt.db, address, work);
           const instructions = instructionsFor(work, maker === undefined ? {} : { subjectMaker: maker });
           const assembled = await assembleAgentContext(rt, address, work, options.reviewSource === undefined ? {} : { reviewSource: options.reviewSource });
-          if (assembled.kind === "held") return hold(assembled.reason, assembled.detail);
+          if (assembled.kind === "held") return hold(assembled.reason, assembled.detail, assembled.media ? { media: assembled.media } : {});
           if (studioDigest(assembled.sourceFence) !== studioDigest(inputFence.source)) return moved();
-          const fence = await fenceAgentReviewMedia(rt, address, inputFence, assembled.parts);
+          const fence = await fenceAgentReviewMedia(rt, address, inputFence, assembled.parts, assembled.evidence, assembled.items);
           await rt.db.transaction(async (tx) => { await assertAgentWorkFenceInTransaction(tx, rt, address, fence, lease, context.runner); await subjectMaker(tx, address, work); });
           await recordAgentWorkSend(rt, address, { ...transition, instructionsDigest: instructions.digest, context: assembled.context, fence });
           const policy = await readStudioPolicy(rt.db, address);
@@ -280,7 +281,7 @@ export function createHostedAgentExecutor(options: StudioHostedAgentExecutorOpti
               }
               failure = checked.failures.map((item) => `${item.field}: ${item.reason}`).join("; ");
             }
-            if (paidAttempts === AGENT_WORK_ATTEMPT_LIMIT) return hold("work_unusable", failure ?? "The answer could not be read.", true);
+            if (paidAttempts === AGENT_WORK_ATTEMPT_LIMIT) return hold("work_unusable", failure ?? "The answer could not be read.", { unusable: true });
             steering = failure ?? "The answer did not match the requested schema.";
           }
           throw new StateConflict("agent attempt limit is invalid");
