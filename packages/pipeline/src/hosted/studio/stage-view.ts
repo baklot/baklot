@@ -15,7 +15,6 @@ import { readOwnedArtifact } from "../artifact-registry-v2.ts";
 import { BudgetRepository, type Budget } from "../budget-state.ts";
 import { loadProviderCatalog } from "../provider-catalog.ts";
 import { hostedActionPath, StateConflict, type Action, type Json, type StateDatabase } from "../production-state.ts";
-import { canonicalStateJson, StateValueIntegrityError } from "../state-values.ts";
 import type { WorkflowBinding, WorkflowEvidence } from "../workflow-graph.ts";
 import type { StudioAgentWorkRecord } from "./agent-ports.ts";
 import { readStudioArtifact, type StudioArtifactRead } from "./artifact-store.ts";
@@ -1215,7 +1214,7 @@ async function confirmedSets(db: StateDatabase, person: StudioPerson, node: Stud
 }
 
 async function evidenceOf(db: StateDatabase, address: StudioAddress, person: StudioPerson, projection: StudioProjection, stage: StageProjection,
-  reads: StudioReads, formatter: Intl.DateTimeFormat, scope?: StudioStageScope): Promise<{ tools: StudioStageMeasurement[]; agents: StudioStageRead[] }> {
+  reads: StudioReads, formatter: Intl.DateTimeFormat, scope: StudioStageScope | undefined, includeCandidate: boolean): Promise<{ tools: StudioStageMeasurement[]; agents: StudioStageRead[] }> {
   const evaluation = projection.production.evaluation;
   const stationOf = (station: string) => scope === undefined ? station : studioEvidenceStation(projection.registry, station, scope);
   if (evaluation === null || projection.production.run === null) return { tools: [], agents: [] };
@@ -1579,7 +1578,7 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
     ? Promise.resolve([]) : context.then((ctx) => module.measurements!(ctx));
   const [notes, change, evidence, files, versions, ledger, initialMade, initialCall, extraMeasurements] = await Promise.all([
     noteViews(rt, address, person, options.reads, selected, formatter, made), changeOf(rt, address, selected, projection.placement),
-    evidenceOf(rt.db, address, person, projection, selected, options.reads, formatter, projection.scope.medium === "audio" ? projection.scope : undefined), filesOf(rt.db, address, artifacts),
+    evidenceOf(rt.db, address, person, projection, selected, options.reads, formatter, projection.scope.medium === "audio" ? projection.scope : undefined, options.includeCandidate !== false), filesOf(rt.db, address, artifacts),
     versionsOf(rt.db, address, person, options.reads, primary, formatter), readStudioLedger(rt.db, address), made,
     callOf(rt, person, projection, selected, options, formatter), measurements,
   ]);
@@ -1598,7 +1597,7 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
         readStageNotes(rt.db, address, sourceStage.definition.id, notesHead), readStageCalls(rt.db, address, sourceStage.definition.id, callsHead),
       ]);
       const sends = await readStageNoteSends(rt.db, address, sourceStage.definition.id, calls);
-      const sourceNotes = noteStates(records, sends).filter((entry) => entry.note.anchor?.kind === "timeline");
+      const sourceNotes = noteStates(records.filter(({ note }) => note.target === undefined), sends).filter((entry) => entry.note.anchor?.kind === "timeline");
       const sourcePins = await noteViews(rt, address, person, options.reads, { ...sourceStage, notes: sourceNotes },
         formatter, Promise.resolve(madeResult));
       pins = [...sourcePins, ...pagePins];
@@ -1637,16 +1636,26 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
   }
   if (!makeRefused && call.kind === "waiting" && selected.status.word === "Not started") {
     const override = module.makerAvailability === undefined ? null : await module.makerAvailability(await context);
-    const availability = override ?? (call.line === "" ? await makerAvailability(rt, address, selected.definition) : null);
-    if (call.line === "" || override === "not_built") {
-      if (availability === "ready") call = { ...call, line: "This stage is being made." };
-      else if (availability === "not_built") call = { ...call, line: "The studio cannot make this stage yet." };
-      else if (availability === "needs_executor" && selected.definition.maker.kind === "agent") {
+    if (override === "not_built") {
+      call = { ...call, line: "The studio cannot make this stage yet." };
+    } else if (call.line === "") {
+      if (override === "ready") {
+        call = { ...call, line: "This stage is being made." };
+      } else if (override === "needs_executor" && selected.definition.maker.kind === "agent") {
         const role = STUDIO_AGENT_ROLES[selected.definition.maker.role].label.toLowerCase();
         call = {
           ...call, line: `This stage is made by the ${role}. Save a model key or connect an assistant to have it made.`,
           links: [{ text: "model key", path: "/account/keys" }, { text: "connect an assistant", path: "/account/agents" }]
         };
+      } else if (override === null && selected.definition.maker.kind === "agent" && options.includeCandidate !== false) {
+        const available = await agentWorkAvailability(rt, address, stageId, "make", {
+          taskFor: (id) => loadStudioAgentTasks()[id], readiness: studioAgentReadiness,
+        });
+        if (available.state !== "ready") call = { ...call, line: available.line, links: available.links };
+      } else if (override === null) {
+        const availability = await makerAvailability(rt, address, selected.definition);
+        if (availability === "ready") call = { ...call, line: "This stage is being made." };
+        else if (availability === "not_built") call = { ...call, line: "The studio cannot make this stage yet." };
       }
     }
   }

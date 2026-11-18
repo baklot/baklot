@@ -24,7 +24,8 @@ import { calculateStudioPlacement, parseStudioPlacementChoice, placeStudioProduc
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { studioStarterPolicy } from "./starter.ts";
 import { parseStudioTitle, STUDIO_TITLE_FORMAT, studioTitlePath } from "./title.ts";
-import { parseStudioIndex, STUDIO_PRODUCTION_INDEX_FORMAT, studioIndexPath, StudioViewRefused } from "./views.ts";
+import { parseStudioIndex, STUDIO_PRODUCTION_INDEX_FORMAT, studioIndexPath } from "./production-index.ts";
+import { StudioViewRefused } from "./views.ts";
 
 export interface CreateStudioCommissionInput {
  readonly accountId: string;

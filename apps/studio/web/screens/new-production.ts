@@ -168,7 +168,7 @@ export function newProductionScreen(choices: Choices, preset: NewProductionPrese
   let forms: readonly StudioProductionForm[] = fbc.none;
   const firstPart = preset.part !== null && byId.has(preset.part) ? `${PROJECT}${preset.part}` : ON_ITS_OWN;
 
-  const radios = (): HTMLInputElement[] => [...tree.querySelectorAll<HTMLInputElement>('input[name="new-part"]')];
+  const radios = (): HTMLInputElement[] => Array.from(tree.querySelectorAll<HTMLInputElement>('input[name="new-part"]'));
   const chosenPart = (): string => radios().find((radio) => radio.checked)?.value ?? ON_ITS_OWN;
   const clientTitle = (forValue: string): string =>
     forValue === NEW_CLIENT ? clientName.value.trim() || "the new client" : choices.clients.find((client) => client.projectId === forValue)?.title ?? "";

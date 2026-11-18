@@ -34,7 +34,7 @@ import { refreshStudioReleases } from "../../../packages/pipeline/src/hosted/stu
 import type { StudioOxenReconcileState, StudioWorkStep } from "../../../packages/pipeline/src/hosted/studio/work-index.ts";
 import { studioProviderFailurePath } from "../../../packages/pipeline/src/hosted/studio/settlement.ts";
 import type { StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/front-door.ts";
-import type { StudioMediaStore } from "../../../packages/pipeline/src/hosted/studio/media-store.ts";
+import type { StudioMediaStore } from "../../../packages/pipeline/src/hosted/studio/media-ports.ts";
 import type { StudioMediaRequest, StudioPrepareContext, StudioSpoolReservation } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { readStudioConfig } from "../server/config.ts";
 import { readStudioAccountsPage } from "../server/main.ts";

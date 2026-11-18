@@ -514,7 +514,7 @@
  if (document.body) watchBody();
  else document.addEventListener("DOMContentLoaded", watchBody, { once: true });
  addEventListener("resize", () => {
-  for (const rail of document.querySelectorAll(".rail-links.has-lens")) place(rail, home(rail));
+  for (const rail of document.querySelectorAll(".rail-links.has-lens")) place(rail, home(rail), false);
   bars = [];
   settle();
  });

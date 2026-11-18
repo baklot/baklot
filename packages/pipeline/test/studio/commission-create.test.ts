@@ -15,7 +15,7 @@ import { studioProduceConfirmations } from "../../src/hosted/studio/commission.t
 import { createStudioProduction, studioProductionIdOf, type CreateStudioProductionInput, type StudioRuntime } from "../../src/hosted/studio/front-door.ts";
 import { readStudioPolicy } from "../../src/hosted/studio/production.ts";
 import { STUDIO_COMMISSION_FORMAT } from "../../src/hosted/studio/kind.ts";
-import { studioIndexPath } from "../../src/hosted/studio/views.ts";
+import { studioIndexPath } from "../../src/hosted/studio/production-index.ts";
 import { STUDIO_AUDIO_INTENT_GATE_RECORDS } from "../../src/hosted/studio/audio/policy.ts";
 import { studioStarterPolicy } from "../../src/hosted/studio/starter.ts";
 import { STUDIO_PRODUCE_STILL_ATTEMPT_BUDGET, studioProducePolicyGates } from "../../src/hosted/studio/production-policy.ts";

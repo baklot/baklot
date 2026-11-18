@@ -10,13 +10,14 @@ import { hostedProductionPath, type Production } from "../../../packages/pipelin
 import { studioAccessOf, studioInvitationPath, studioInvitationWithdrawalPath, studioMemberIndexPath, type StudioAccess } from "../../../packages/pipeline/src/hosted/studio/access.ts";
 import { studioPolicyPath, type StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { createStudioProduction } from "../../../packages/pipeline/src/hosted/studio/front-door.ts";
+import { seedStarterFixture } from "../../../packages/pipeline/test/studio/fixtures/starter-production.ts";
 import { planStudioInvitation } from "../../../packages/pipeline/src/hosted/studio/invitations.ts";
-import { createStudioMediaStore, studioMediaRef, type StudioMediaOwner, type StudioMediaStore } from "../../../packages/pipeline/src/hosted/studio/media-store.ts";
+import { createStudioMediaStore, studioMediaRef } from "../../../packages/pipeline/src/hosted/studio/media-store.ts";
+import type { StudioMediaOwner, StudioMediaStore, StudioMediaRuntime } from "../../../packages/pipeline/src/hosted/studio/media-ports.ts";
 import { STUDIO_GATE_RELEASE } from "../../../packages/pipeline/src/hosted/studio/release-data.ts";
 import { studioViewMediaDigests } from "../../../packages/pipeline/src/hosted/studio/review-media.ts";
 import { readScopedStudioStageView } from "../../../packages/pipeline/src/hosted/studio/scope.ts";
 import type { StageId, StudioBlock, StudioMediaRef, StudioStageMade } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
-import type { StudioMediaRuntime } from "../../../packages/pipeline/src/hosted/studio/review-media.ts";
 import { STUDIO_STAGE_MODULES } from "../../../packages/pipeline/src/hosted/studio/stages/index.ts";
 import { createStudioRequestListener, studioRuntimeOf } from "../server/app.ts";
 import type { StudioServerDeps } from "../server/deps.ts";
@@ -24,7 +25,7 @@ import { MEDIA_RANGE_CAP } from "../server/media-range.ts";
 import { studioMediaRoutes } from "../server/routes/media.ts";
 import { revokeSession } from "../server/session.ts";
 import { signIn, withServer, type SignedIn } from "./agent-support.ts";
-import { closeServer, listenLoopback, testDeps } from "./support.ts";
+import { closeServer, commissionBody, listenLoopback, testDeps } from "./support.ts";
 
 const OWNER = "acct_media_owner";
 const SCREENER = "acct_media_screener";
@@ -135,9 +136,7 @@ async function makeWorld(): Promise<MediaWorld> {
   const deps = testDeps({ db, clock: { now: () => NOW } });
   const owner = await signIn(deps, OWNER);
   const baseRuntime = studioRuntimeOf(deps);
-  const { productionId } = await createStudioProduction(baseRuntime, {
-    accountId: OWNER, person: PERSON, title: "Media route", createToken: "media-route",
-  });
+  const productionId = await seedStarterFixture(baseRuntime, OWNER, "Media route", "media-route");
   const address = { accountId: OWNER, productionId };
   const driver = new ReplacingDriver();
   const underlying = createStudioMediaStore({ db, bucket: BUCKET, driver, cacheDir: dir, probe: async () => ({ durationSeconds: 6 }) });
@@ -232,7 +231,8 @@ describe("studio media route", () => {
       w.show("brief", [w.ref("brief", still.digest), w.ref("brief", video.digest, "video"), w.ref("brief", html.digest)]);
       w.show("audience", [w.ref("audience", other.digest)]);
       const stranger = await signIn(w.deps, STRANGER);
-      const second = await createStudioProduction(w.rt, { accountId: OWNER, person: PERSON, title: "Other", createToken: "other-media" });
+      // A second production in the same account, a real commission: an account holds one starter.
+      const second = await createStudioProduction(w.rt, { accountId: OWNER, person: PERSON, ...commissionBody("Other", "other-media") });
       await withServer(w.deps, [studioMediaRoutes(w.rt)], async (port) => {
         const stillResult = await request(port, w.path("brief", still.digest), w.owner);
         expect(stillResult.status).toBe(200);

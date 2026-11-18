@@ -149,8 +149,8 @@ function textOf(value: unknown, what: string): string {
 
 
 
-/** The copy the disabled Change control shows when no OpenAI or Gemini key is saved (L80), verbatim. */
-export const STUDIO_NO_KEY_TEXT = "No key is saved for OpenAI or Gemini.";
+/** Shown when no supported language-model provider key is saved. */
+export const STUDIO_NO_KEY_TEXT = "No language-model provider key is saved.";
 
 /** A proposal's status as the proposal screen shows it: the change pipeline's status, or the decision once one is made. */
 export type StudioProposalStatus = ChangeProposal["status"] | "accepted" | "rejected";

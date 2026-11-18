@@ -29,7 +29,6 @@ import { readStudioCommission, studioCommissionPath } from "./commission-store.t
 import { studioChangeRules, type StudioChangeReads, type StudioChangeRuleInput } from "./change-rules/index.ts";
 import { PLAN_ARTIFACT, asJson, iso, loadStudioRun, nowOf, readStudioHead, studioProduction, type StudioAddress, type StudioClockOptions } from "./controller-core.ts";
 import { loadStudioBindingState, recompileStudioPlan } from "./controller.ts";
-import { readStudioEffectiveDocument } from "./effective.ts";
 import { readStudioPlacement } from "./projects.ts";
 import { studioInstrumentCost } from "./control-standing.ts";
 import { STUDIO_INSTRUMENTS } from "./instruments/index.ts";

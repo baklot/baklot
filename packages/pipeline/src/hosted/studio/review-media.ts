@@ -5,34 +5,17 @@ import { ReviewMediaError, type ReviewMediaOutcome } from "../../../../bridge/sr
 import { REVIEW_MAX_FRAMES, REVIEW_MAX_WINDOWS, REVIEW_PROFILE_ID } from "../../../../bridge/src/review-profile.ts";
 import { reviewMediaOutputsSchema, validateReviewMediaRecord, validateReviewMediaState, validateReviewSource, type ReviewMediaFailure, type ReviewMediaOutputs, type ReviewMediaRecord, type ReviewMediaState, type StudioReviewSource } from "../../../../core/src/studio/review-media.ts";
 import { GcsPreconditionError, type GcsObjectMetadata } from "../../../../core/src/gcs-driver.ts";
-import type { StudioReviewVersion } from "../../../../core/src/studio/review.ts";
 import { hostedProductionPath, StateConflict, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { canonicalStateJson } from "../state-values.ts";
 import type { StudioPerson, StudioRuntime } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
-import { parseStudioReviewStagingName, studioMediaRef, studioReviewStagingObjectName, type StudioMediaOwner, type StudioMediaStore, type StudioReviewPromotionProof, type StudioStagedReviewFile, type StudioStagedReviewSource, type StudioStoredMedia } from "./media-store.ts";
+import { parseStudioReviewStagingName, studioMediaRef, studioReviewStagingObjectName } from "./media-store.ts";
+import type { StudioMediaOwner, StudioMediaRuntime, StudioMediaStore, StudioReviewMediaTool, StudioReviewPromotionProof, StudioStagedReviewFile, StudioStagedReviewSource } from "./media-ports.ts";
 import { buildStudioReviewTimeline, studioReviewTargetUrl } from "./review-timeline.ts";
 import type { StageId, StudioMadeBy, StudioMediaRef, StudioStageNote, StudioStageView } from "./stage-view.ts";
 
 export type StudioReviewMediaState = ReviewMediaState;
 export type StudioDerivedReviewMedia = ReviewMediaOutcome;
-export interface StudioReviewMediaTool {
-  derive(input: { readonly owner: StudioMediaOwner; readonly program: StudioStoredMedia; readonly rate: number | null; readonly windows: readonly { readonly start: number; readonly duration: number }[]; readonly guard: (tx: StateTransaction) => Promise<void> }): Promise<StudioDerivedReviewMedia>;
-}
-export interface StudioMediaJobs {
-  start(target: { readonly accountId: string; readonly productionId: string; readonly id: string }): Promise<boolean>;
-}
-export interface StudioReviewOpened {
-  readonly address: StudioAddress;
-  readonly stageId: StageId;
-  readonly version: StudioReviewVersion;
-}
-export interface StudioMediaRuntime {
-  readonly store: StudioMediaStore;
-  readonly tool: StudioReviewMediaTool | null;
-  readonly jobs: StudioMediaJobs;
-  readonly notify: (event: StudioReviewOpened) => Promise<void>;
-}
 /** The wiring slice adds this field to the shared runtime. */
 export type StudioReviewRuntime = StudioRuntime & { readonly media: StudioMediaRuntime };
 export type StudioReviewJobRuntime = Pick<StudioRuntime, "db" | "clock"> & {

@@ -4,6 +4,13 @@ import type { StudioAgentRoleId } from "../../../../core/src/studio/agent-roles.
 import type { Json } from "../production-state.ts";
 import type { StudioRuntime } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
+/** Reads the stored review copy for this exact subject and, when given, version. */
+export type StudioAgentReviewSourcePort = (rt: StudioRuntime, address: StudioAddress, input: {
+  readonly stageId: StudioAgentWorkRecord["stageId"];
+  readonly subject: Extract<NonNullable<StudioAgentWorkRecord["subject"]>, { readonly kind: "candidate" | "revision" }>;
+  readonly version: number | null;
+}) => Promise<{ readonly kind: "no_source" } | { readonly kind: "waiting" } | { readonly kind: "ready"; readonly version: number; readonly reviewMediaId: string; readonly sourceDigest: string }>;
+
 
 export interface StudioAgentOutput {
   readonly workId: string;

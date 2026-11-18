@@ -2,7 +2,7 @@ import type { StateDatabase } from "../../../packages/pipeline/src/hosted/produc
 import type { StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { isLoopbackHost, type StudioConfig, type StudioProofEnvironment } from "./config.ts";
 import type { StudioPlanAssessmentPort } from "./plan-assessment-port.ts";
-import type { StudioMediaRuntime } from "../../../packages/pipeline/src/hosted/studio/review-media.ts";
+import type { StudioMediaRuntime } from "../../../packages/pipeline/src/hosted/studio/media-ports.ts";
 import type { ArtifactStore, StoredArtifact } from "../../../packages/core/src/ports.ts";
 import type { StudioPricing } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 

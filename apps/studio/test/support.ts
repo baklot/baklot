@@ -3,6 +3,7 @@ import { request, type IncomingHttpHeaders, type Server } from "node:http";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
 import { readStudioConfig } from "../server/config.ts";
 import { createVendorFetchGuard, type StudioServerDeps } from "../server/deps.ts";
+import type { CreateStudioProductionInput } from "../../../packages/pipeline/src/hosted/studio/front-door.ts";
 
 /**
  * The deterministic suite replaces globalThis.fetch with a guard that throws (packages/core/test/setup.ts). These
@@ -17,6 +18,15 @@ export function testDeps(overrides: Partial<StudioServerDeps> = {}): StudioServe
     vaultMaster: randomBytes(32),
     ...overrides,
   };
+}
+
+/**
+ * A real commission's create fields, as New production sends them: a film on its own in the person's own work. For the
+ * HTTP body as it is, and in process with the account and person added. Tests that need the starter episode's records
+ * seed the starter instead (proof/local-starter.ts, packages/pipeline/test/studio/fixtures/starter-production.ts).
+ */
+export function commissionBody(title: string, createToken: string): Omit<CreateStudioProductionInput, "accountId" | "person"> {
+  return { from: "brief", title, createToken, form: "film", medium: "picture", story: "factual essay", ask: `Make a film about ${title}.`, choice: { client: { projectId: "own" }, part: null } };
 }
 
 export interface LoopbackResponse {

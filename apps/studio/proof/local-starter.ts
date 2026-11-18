@@ -7,6 +7,6 @@ import type { StudioLocalStack } from "../server/local-stack.ts";
  * fixture writer. It takes the stack started in this process, so it reaches no deployed stack and no route a person could
  * call. Ordinary creation is the New production form and its own proof, never this.
  */
-export function seedLocalStarterProduction(stack: StudioLocalStack, accountId: string, title: string): Promise<string> {
-  return seedStarterFixture(studioRuntimeOf(stack.deps), accountId, title);
+export function seedLocalStarterProduction(stack: StudioLocalStack, accountId: string, title: string, createToken?: string): Promise<string> {
+  return seedStarterFixture(studioRuntimeOf(stack.deps), accountId, title, createToken);
 }

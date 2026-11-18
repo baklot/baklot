@@ -7,7 +7,8 @@ import { MemoryGcsStorageDriver, type GcsDeleteOptions } from "../../../core/src
 import type { ReviewMediaRecord, ReviewMediaState } from "../../../core/src/studio/review-media.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { hostedProductionPath, type StateTransaction } from "../../src/hosted/production-state.ts";
-import { createStudioMediaStore, parseStudioReviewStagingName, studioReviewStagingObjectName, STUDIO_MEDIA_PREFIX, type StudioMediaOwner } from "../../src/hosted/studio/media-store.ts";
+import { createStudioMediaStore, parseStudioReviewStagingName, studioReviewStagingObjectName, STUDIO_MEDIA_PREFIX } from "../../src/hosted/studio/media-store.ts";
+import type { StudioMediaOwner } from "../../src/hosted/studio/media-ports.ts";
 import { reclaimStudioReviewStaging, studioReviewMediaFor, studioReviewRecordDigests, type StudioReviewReclaimRuntime } from "../../src/hosted/studio/review-media.ts";
 
 const BUCKET = "orphan-test";

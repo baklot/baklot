@@ -13,7 +13,9 @@ import { createCapturedResend } from "../server/mail.ts";
 import { csrfTokenFor, sessionCookieName } from "../server/session.ts";
 import { withServer } from "./agent-support.ts";
 import { MAIL_FROM, MAIL_KEY, sessionSetCookie, tokenOf } from "./sign-in-harness.ts";
-import { loopbackRequest, testDeps } from "./support.ts";
+import { commissionBody, loopbackRequest, testDeps } from "./support.ts";
+import { studioRuntimeOf } from "../server/app.ts";
+import { seedStarterFixture } from "../../../packages/pipeline/test/studio/fixtures/starter-production.ts";
 import { assessPlan, assertionFor, greenlightOf, prepareWith, preparedOf, recordWith } from "./greenlight-support.ts";
 import { createProduction, enrollPasskey, LISTED, send, signIn, startChangeStack } from "./integration-change-support.ts";
 import { SoftwareAuthenticator } from "./software-authenticator.ts";
@@ -84,11 +86,10 @@ test("real invited sessions are members and owner-only routes refuse them", asyn
     };
     const ownerSession = await login(owner);
     expect(JSON.parse((await request("GET", "/auth/session", ownerSession)).body).standing).toBe("owner");
-    const created = await request("POST", "/api/studio/productions", ownerSession, { title: "Member review", createToken: "members-test" });
-    expect(created.status).toBe(200);
-    const productionId = JSON.parse(created.body).productionId as string;
+    // The member checks read the starter episode's stages, so the production is the starter, seeded into the same store.
+    const productionId = await seedStarterFixture(studioRuntimeOf(testDeps({ db })), ownerSession.accountId, "Member review", "members-test");
     const otherOwner = await login("other-owner@example.com");
-    const otherProduction = await request("POST", "/api/studio/productions", otherOwner, { title: "Another owner", createToken: "other-owner" });
+    const otherProduction = await request("POST", "/api/studio/productions", otherOwner, commissionBody("Another owner", "other-owner"));
     expect(otherProduction.status).toBe(200);
     const otherId = JSON.parse(otherProduction.body).productionId as string;
     const invitations = `/api/studio/productions/${productionId}/invitations`;
@@ -116,7 +117,7 @@ test("real invited sessions are members and owner-only routes refuse them", asyn
         expect(JSON.parse(response.body)).toEqual({ error: "not_found" });
       }
       for (const [path, body] of [
-        ["/api/studio/productions", { title: "Forbidden", createToken: "forbidden" }],
+        ["/api/studio/productions", commissionBody("Forbidden", "forbidden")],
         [`/api/studio/productions/${productionId}/stages/storyboard/calls`, {}],
         [invitations, { email: "another@example.com", role: "delegate" }],
         [`${invitations}/${JSON.parse(invitation.body).invitationId}/withdraw`, {}],
@@ -256,7 +257,7 @@ test("an unlisted operator proof account owns its production and can manage invi
       });
     };
     expect(JSON.parse((await request("GET", "/auth/session")).body).standing).toBe("owner");
-    const created = await request("POST", "/api/studio/productions", { title: "Proof owner", createToken: "proof-owner" });
+    const created = await request("POST", "/api/studio/productions", commissionBody("Proof owner", "proof-owner"));
     expect(created.status).toBe(200);
     const path = `/api/studio/productions/${JSON.parse(created.body).productionId}/invitations`;
     const invite = await request("POST", path, { email: "reviewer@example.com", role: "delegate" });

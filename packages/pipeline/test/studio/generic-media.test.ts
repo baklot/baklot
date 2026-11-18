@@ -9,7 +9,7 @@ import type { StudioStageDefinition } from "../../../core/src/studio/stage.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { readStudioArtifact, writeStudioArtifact, type StudioArtifactRead } from "../../src/hosted/studio/artifact-store.ts";
 import { loadStudioBindingState } from "../../src/hosted/studio/controller.ts";
-import { createStudioProduction, type StudioRuntime } from "../../src/hosted/studio/front-door.ts";
+import type { StudioRuntime } from "../../src/hosted/studio/front-door.ts";
 import { createStudioMediaStore } from "../../src/hosted/studio/media-store.ts";
 import { STUDIO_GATE_RELEASE } from "../../src/hosted/studio/release-data.ts";
 import { readStudioPlacement } from "../../src/hosted/studio/projects.ts";
@@ -17,6 +17,7 @@ import { loadStudioStageRegistry } from "../../src/hosted/studio/stage-registry.
 import { readStudioStageCallView, readStudioStageView } from "../../src/hosted/studio/stage-view.ts";
 import { genericStage, type StudioStageContext } from "../../src/hosted/studio/stages/generic.ts";
 import { STUDIO_STAGE_MODULES } from "../../src/hosted/studio/stages/index.ts";
+import { seedStarterFixture } from "./fixtures/starter-production.ts";
 
 const dirs: string[] = [];
 afterEach(async () => { for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true }); });
@@ -28,7 +29,7 @@ async function world() {
   const dir = await mkdtemp(join(tmpdir(), "studio-generic-media-")); dirs.push(dir);
   const db = new MemoryStateDatabase();
   const plain: StudioRuntime = { db, leaseMs: 30_000, maxClockSkewMs: 1_000, isProven: createIsProvenFromRegistry(loadControlsRegistry()), interpreter: null };
-  const { productionId } = await createStudioProduction(plain, { accountId, person, title: "Generic media", createToken: "generic-media" });
+  const productionId = await seedStarterFixture(plain, accountId, "Generic media", "generic-media");
   const address = { accountId, productionId };
   const store = createStudioMediaStore({ db, bucket: "generic-media", driver: new MemoryGcsStorageDriver(), cacheDir: dir, probe: async () => ({ durationSeconds: 6 }) });
   const rt: StudioRuntime = { ...plain, media: { store, tool: null, jobs: { async start() { return true; } }, async notify() { } } };

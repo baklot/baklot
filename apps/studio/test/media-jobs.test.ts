@@ -13,7 +13,8 @@ import type { StudioReviewSource } from "../../../packages/core/src/studio/revie
 import { hostedArtifactPath, hostedArtifactProductionGrantPath, hostedArtifactSourceGrantPath } from "../../../packages/pipeline/src/hosted/artifact-grants.ts";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
 import { hostedProductionPath, StateConflict, type Production } from "../../../packages/pipeline/src/hosted/production-state.ts";
-import { createStudioMediaStore, studioReviewStagingObjectName, STUDIO_MEDIA_PREFIX, type StudioMediaOwner, type StudioMediaStore } from "../../../packages/pipeline/src/hosted/studio/media-store.ts";
+import { createStudioMediaStore, studioReviewStagingObjectName, STUDIO_MEDIA_PREFIX } from "../../../packages/pipeline/src/hosted/studio/media-store.ts";
+import type { StudioMediaOwner, StudioMediaStore } from "../../../packages/pipeline/src/hosted/studio/media-ports.ts";
 import { reclaimStudioReviewStaging, requestStudioReviewMedia, type StudioReviewMediaState, type StudioReviewRuntime } from "../../../packages/pipeline/src/hosted/studio/review-media.ts";
 import { executeStudioMediaJob, readStudioMediaJobArguments, readStudioMediaJobEnvironment } from "../server/media-job.ts";
 import { cloudRunMediaJobs, localMediaJobs } from "../server/media-jobs.ts";

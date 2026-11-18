@@ -18,7 +18,7 @@ import { JSON_BODY_LIMIT } from "../server/http.ts";
 import { storedText } from "./browser-acts.ts";
 import { assessPlan, assertionFor, greenlightOf, prepareWith, preparedOf, recordWith, STALE_VIEW_DIGEST } from "./greenlight-support.ts";
 import { createProduction, enrollPasskey, jsonOf, LISTED, OTHER_LISTED, send, signIn, startChangeStack, textOf, type Session } from "./integration-change-support.ts";
-import type { LoopbackResponse } from "./support.ts";
+import { commissionBody, type LoopbackResponse } from "./support.ts";
 
 const started: StudioLocalStack[] = [];
 afterEach(async () => {
@@ -107,7 +107,10 @@ describe("studio stage routes", () => {
 
   test("home, frame and stages read real records with the same budget lines", async () => {
     const { db, stack, session, productionId } = await world("stage-routes-home");
-    const noLimitId = await createProduction(stack, session, "stage-routes-no-limit");
+    // A second production in the account is a real commission: an account holds one starter.
+    const noLimit = await send(stack, "POST", "/api/studio/productions", { ...session, json: commissionBody("No limit card", "stage-routes-no-limit") });
+    expect(noLimit.status).toBe(200);
+    const noLimitId = textOf(noLimit, "productionId");
     await db.transaction(async (tx) => {
       tx.set(productionBudgetPath(session.accountId, productionId), { limitMicros: 50_000_000, spentMicros: 12_400_000, reservedMicros: 1_200_000, breached: false });
     });

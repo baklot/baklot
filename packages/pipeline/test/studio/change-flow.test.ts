@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { StudioChangeRefused, requestStudioChange, studioProposalPreview } from "../../src/hosted/studio/change.ts";
-import { createStudioProduction, studioAcceptProposal, studioProposalView } from "../../src/hosted/studio/front-door.ts";
+import { studioAcceptProposal, studioProposalView } from "../../src/hosted/studio/front-door.ts";
 import { studioArtifactRevisionPath, studioProposalDecisionPath, studioProposalPath, type StudioChangeInterpreter, type StudioInterpretation } from "../../src/hosted/studio/contract.ts";
 import { StudioInterpretationRefused } from "../../src/hosted/studio/interpretation.ts";
 import { hostedOperationPath, type OperationAccounting } from "../../src/hosted/operation-state.ts";
@@ -13,6 +13,7 @@ import { STUDIO_GATE_RELEASE } from "../../src/hosted/studio/release-data.ts";
 import { createIsProvenFromRegistry, loadControlsRegistry } from "../../../core/src/measurability.ts";
 import { ACCOUNT, ADDRESS, OWNER, PRODUCTION, clock, releaseForTests, runtimeOver, STARTER_SCRIPT, countingWrites, startedProduction } from "./fixtures/change-harness.ts";
 import { literalReplace, prose, scriptedInterpreter } from "./fixtures/scripted-interpreter.ts";
+import { seedStarterFixture } from "./fixtures/starter-production.ts";
 
 /**
  * Phase D slice B7 seam and B10/B11 at milestone M2. The interpreter's unresolved send is refused by name, and nothing is
@@ -236,8 +237,8 @@ describe("the proposal view (screen 8) reads its interpreter line from the propo
   const db = new MemoryStateDatabase();
   const answered = scriptedInterpreter(() => literalReplace(TEXT, STARTER_SCRIPT));
   const rt = { ...runtimeOver(db, answered), isProven: createIsProvenFromRegistry(loadControlsRegistry()) };
-  const created = await createStudioProduction(rt, { accountId: ACCOUNT, person: OWNER, title: "Starter", createToken: "preview-evidence" });
-  const address = { accountId: ACCOUNT, productionId: created.productionId };
+  const productionId = await seedStarterFixture(rt, ACCOUNT, "Starter", "preview-evidence");
+  const address = { accountId: ACCOUNT, productionId };
   const head = await readStudioHead(db, address);
   if (head === null) throw new Error("expected an intent run");
   const run = await loadStudioRun(db, address, head);

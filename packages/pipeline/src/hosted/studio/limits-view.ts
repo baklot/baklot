@@ -18,7 +18,8 @@ import { INTERPRETATION_CLASS } from "./interpretation-availability.ts";
 import { withStudioSpendRead } from "./spend.ts";
 import { effectiveStageDefinition, loadStudioStageRegistry } from "./stage-registry.ts";
 import { studioMoney } from "./stage-view.ts";
-import { readStudioIndexNewestFirst, readStudioTitle, StudioViewRefused, studioProductionOf } from "./views.ts";
+import { readStudioTitle, StudioViewRefused, studioProductionOf } from "./views.ts";
+import { readStudioListedProductions } from "./production-listing.ts";
 
 /** The limits form, in micro-USD. Null and omitted amounts leave that target unchanged. */
 export interface LimitsForm {
@@ -82,13 +83,13 @@ function budgetRow(label: string, budget: Budget | null, zeroIsUnset = false): S
 export async function readStudioLimitsView(db: StateDatabase, accountId: string, productionId: string | null = null): Promise<StudioLimitsView> {
  if (productionId !== null && !PRODUCTION_ID.test(productionId)) throw new StudioViewRefused("not_found", "production not found");
  for (let attempt = 0; attempt < 3; attempt++) {
-  const preparedProduction = productionId ?? (await readStudioIndexNewestFirst(db, accountId))[0]?.productionId ?? null;
+  const preparedProduction = productionId ?? (await readStudioListedProductions(db, accountId))[0]?.productionId ?? null;
   const preparedBrief = preparedProduction === null ? null : await readStudioArtifact(db, { accountId, productionId: preparedProduction, artifactId: "brief" });
   try {
    return await withStudioSpendRead(db, async (snapshot, verify) => {
     const registry = loadStudioStageRegistry();
     const catalog = loadProviderCatalog();
-    const index = await readStudioIndexNewestFirst(snapshot, accountId);
+    const index = await readStudioListedProductions(snapshot, accountId);
     const productions = await Promise.all(index.map(async ({ productionId: id }) => {
      const address = { accountId, productionId: id };
      await studioProductionOf(snapshot, address);

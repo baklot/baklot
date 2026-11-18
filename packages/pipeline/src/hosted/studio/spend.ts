@@ -10,7 +10,6 @@ import { readStudioLedger, type LedgerReadout, type LedgerRow } from "./provider
 import { readStudioSettlementHold, STUDIO_SETTLEMENT_HOLD_LINES, verifyStudioProviderFailureInTransaction, type StudioProviderFailureSnapshot } from "./settlement.ts";
 import { loadStudioStageRegistry } from "./stage-registry.ts";
 import { readStudioProductionSpend, studioMoney, studioStageFigures, type StageId, type StageLink, type StudioSpendView } from "./stage-view.ts";
-import { readStudioIndexNewestFirst } from "./views.ts";
 import type { StatusReasonCode } from "../../../../core/src/studio/common.ts";
 import { loadProviderCatalog } from "../provider-catalog.ts";
 import { capIn } from "./admission.ts";

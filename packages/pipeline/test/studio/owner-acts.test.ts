@@ -14,7 +14,7 @@ import { hostedActionPath, hostedProductionPath, ProductionRepository, type Acti
 import type { StudioAccountAuthority, StudioAssertionVerifier } from "../../src/hosted/studio/contract.ts";
 import { prepareStudioProviderFailure, readStudioPollResponse, readStudioUnknownFailureResponse, recordStudioPollEvidence, recordStudioProviderFailure, settleStudioOperation, studioPollEvidencePointerPath, studioProviderFailurePath, studioProviderFailureSnapshotDigest, type StudioProviderFailureRecord, type StudioSettlementOptions } from "../../src/hosted/studio/settlement.ts";
 import { studioQuoteDigest } from "../../src/hosted/studio/quotes.ts";
-import type { StudioMediaStore } from "../../src/hosted/studio/media-store.ts";
+import type { StudioMediaStore } from "../../src/hosted/studio/media-ports.ts";
 import { studioSpendPage } from "../../src/hosted/studio/spend.ts";
 import { STUDIO_ADMISSION, STUDIO_STATE_FORMAT } from "../../src/hosted/studio/kind.ts";
 import {

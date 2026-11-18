@@ -67,7 +67,6 @@ export interface PasskeyStepView {
   readonly webAuthnChallenge: string;
 }
 
-/** The consent screen's view of a connection request (the server's ConsentView, routes/oauth.ts). `expiresAt` is epoch milliseconds. */
 export interface ConsentView {
   readonly clientName: string;
   readonly redirectOrigin: string;

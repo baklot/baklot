@@ -109,7 +109,7 @@ describe("the studio routes need a session", () => {
       method: "POST",
       path: "/api/studio/productions",
       headers: { "x-csrf-token": "0".repeat(64) },
-      json: { title: TITLE, createToken: "unsigned" },
+      json: createBody(TITLE, "unsigned"),
     });
     expect(unsigned.status).toBe(401);
     expect(jsonOf(unsigned)).toEqual({ error: "unauthenticated" });
@@ -189,7 +189,7 @@ describe("state-changing requests are checked before anything is written", () =>
     const transactions = h.store.transactions();
     const writes = h.store.writes().length;
 
-    const withoutToken = await call(h, { method: "POST", path: "/api/studio/productions", session: owner, json: { title: TITLE, createToken: "no-csrf" } });
+    const withoutToken = await call(h, { method: "POST", path: "/api/studio/productions", session: owner, json: createBody(TITLE, "no-csrf") });
     expect(withoutToken.status).toBe(403);
     expect(jsonOf(withoutToken)).toEqual({ error: "csrf_refused" });
 
@@ -198,7 +198,7 @@ describe("state-changing requests are checked before anything is written", () =>
       path: "/api/studio/productions",
       session: owner,
       headers: { "x-csrf-token": "0".repeat(64) },
-      json: { title: TITLE, createToken: "wrong-csrf" },
+      json: createBody(TITLE, "wrong-csrf"),
     });
     expect(wrongToken.status).toBe(403);
     expect(jsonOf(wrongToken)).toEqual({ error: "csrf_refused" });
@@ -208,7 +208,7 @@ describe("state-changing requests are checked before anything is written", () =>
       path: "/api/studio/productions",
       session: owner,
       headers: { origin: "https://evil.example", "x-csrf-token": owner.csrf },
-      json: { title: TITLE, createToken: "foreign-origin" },
+      json: createBody(TITLE, "foreign-origin"),
     });
     expect(foreign.status).toBe(403);
     expect(jsonOf(foreign)).toEqual({ error: "origin_refused" });

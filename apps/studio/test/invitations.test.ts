@@ -18,7 +18,7 @@ import { requestSignInCode, verifySignInCode } from "../server/sign-in.ts";
 import { studioStandingOf } from "../server/standing.ts";
 import { withServer } from "./agent-support.ts";
 import { MAIL_FROM, MAIL_KEY, sessionSetCookie, tokenOf } from "./sign-in-harness.ts";
-import { loopbackRequest, testDeps, type LoopbackResponse } from "./support.ts";
+import { commissionBody, loopbackRequest, testDeps, type LoopbackResponse } from "./support.ts";
 
 const ORIGIN = "http://localhost:4317";
 const OWNER = "owner@example.com";
@@ -137,7 +137,7 @@ async function signedIn(w: World, port: number, email: string): Promise<Session>
 }
 
 async function production(port: number, owner: Session): Promise<string> {
-  const response = await request(port, "POST", "/api/studio/productions", owner, { title: TITLE, createToken: "invitation-test" });
+  const response = await request(port, "POST", "/api/studio/productions", owner, commissionBody(TITLE, "invitation-test"));
   expect(response.status).toBe(200);
   return field(response, "productionId");
 }

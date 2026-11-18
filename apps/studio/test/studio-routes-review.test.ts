@@ -25,7 +25,8 @@ import { studioRuntimeOf } from "../server/app.ts";
 import { listAgentGrants } from "../server/oauth.ts";
 import { studioReviewRoutes } from "../server/routes/review.ts";
 import { signIn, withServer, type SignedIn } from "./agent-support.ts";
-import { loopbackRequest, testDeps, type LoopbackResponse } from "./support.ts";
+import { commissionBody, loopbackRequest, testDeps, type LoopbackResponse } from "./support.ts";
+import { seedStarterFixture } from "../../../packages/pipeline/test/studio/fixtures/starter-production.ts";
 
 const OWNER = "acct_review_owner";
 const DELEGATE = "acct_review_delegate";
@@ -59,7 +60,7 @@ async function world() {
   const deps = testDeps({ db, clock: { now: () => NOW } });
   const owner = await signIn(deps, OWNER);
   const rt = studioRuntimeOf(deps);
-  const { productionId } = await createStudioProduction(rt, { accountId: OWNER, person: PERSON, title: "Review test", createToken: "review-routes" });
+  const productionId = await seedStarterFixture(rt, OWNER, "Review test", "review-routes");
   const address = { accountId: OWNER, productionId };
   async function member(accountId: string, role: "delegate" | "approver" | "screener") {
     const session = await signIn(deps, accountId);
@@ -175,7 +176,7 @@ describe("review routes", () => {
       const pages = await readStudioStageView(w.rt, w.address, PERSON, "pages", options);
       expectError(await request(port, "POST", `${baseOf(w.productionId, "pages")}/notes/${noteId}/answer`, w.owner,
         { viewDigest: pages.viewDigest, body: "Wrong stage." }), 404, "not_found");
-      const other = await createStudioProduction(w.rt, { accountId: OWNER, person: PERSON, title: "Other", createToken: "review-other" });
+      const other = await createStudioProduction(w.rt, { accountId: OWNER, person: PERSON, ...commissionBody("Other", "review-other") });
       const otherAddress = { accountId: OWNER, productionId: other.productionId };
       const otherView = await readStudioStageView(w.rt, otherAddress, PERSON, "brief", options);
       expectError(await request(port, "POST", `${baseOf(other.productionId)}/notes/${noteId}/answer`, w.owner,

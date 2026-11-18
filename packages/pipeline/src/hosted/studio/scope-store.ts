@@ -469,10 +469,6 @@ export async function writeStudioLayerArtifacts(db: StateDatabase, accountId: st
           if (path.includes("/sharedProposalDecisions/")) throw new StateValueIntegrityError("shared proposal decisions are written only by the shared proposal authorizer");
           extra.push({ path, value, create: false });
         },
-        delete: (path) => {
-          if (path.includes("/sharedProposalDecisions/")) throw new StateValueIntegrityError("shared proposal decisions are written only by the shared proposal authorizer");
-          extra.push({ path, value: null, create: false, remove: true });
-        },
       });
     }
     if (sharedDecision !== null) extra.push({ ...sharedDecision, create: true });

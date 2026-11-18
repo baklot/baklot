@@ -8,7 +8,8 @@ import { IsolatedMediaClient } from "../../../packages/bridge/src/isolated-media
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
 import { hostedProductionPath, type StateDatabase, type StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { writeStudioArtifact } from "../../../packages/pipeline/src/hosted/studio/artifact-store.ts";
-import { studioReviewMediaFor, studioViewingDigests, type StudioMediaRuntime, type StudioReviewMediaRead } from "../../../packages/pipeline/src/hosted/studio/review-media.ts";
+import { studioReviewMediaFor, studioViewingDigests, type StudioReviewMediaRead } from "../../../packages/pipeline/src/hosted/studio/review-media.ts";
+import type { StudioMediaRuntime } from "../../../packages/pipeline/src/hosted/studio/media-ports.ts";
 import { STUDIO_GATE_RELEASE } from "../../../packages/pipeline/src/hosted/studio/release-data.ts";
 import { readStageCalls, readStageCallsHead, readStageNotesHead, readStageSourceFence, STUDIO_PLAYER_CALL_NOT_READY, type StudioStageCallView } from "../../../packages/pipeline/src/hosted/studio/stage-calls.ts";
 import { readStudioStageCallView, type StudioStageView } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";

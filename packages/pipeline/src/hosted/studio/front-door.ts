@@ -14,7 +14,6 @@ import { readStudioArtifact } from "./artifact-store.ts";
 import { changeScopeOf } from "./change-scope.ts";
 import { createStudioCommission, type CreateStudioCommissionInput } from "./commission.ts";
 import { afterStudioAct } from "./after-act.ts";
-import type { StudioAddress } from "./controller-core.ts";
 import { acceptStudioProposal, loadStudioProposal, rejectStudioProposal, requestStudioChange, studioProposalPreview, type DecideStudioProposalInput, type RequestStudioChangeInput, type RequestStudioChangeResult } from "./change.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { assertStudioAccessCurrent, type StudioAccess } from "./access.ts";
@@ -27,8 +26,7 @@ import { assertStageNotesCanAccept, assertStageNotesCanSendBack, noteStates, ope
 import { loadStudioStageRegistry } from "./stage-registry.ts";
 import { readStudioHomeView, readStudioProductionFrame, readStudioStageCallView, readStudioStageView, type StageId, type StudioHomeView, type StudioProductionFrameView, type StudioStageView, type StudioStageViewOptions } from "./stage-view.ts";
 import { STUDIO_STAGE_MODULES } from "./stages/index.ts";
-import type { PreparedStudioDecision } from "./review.ts";
-import type { StudioMediaRuntime } from "./review-media.ts";
+import type { StudioMediaRuntime } from "./media-ports.ts";
 import {
  studioAgentsViewOf,
  studioProductionOf,

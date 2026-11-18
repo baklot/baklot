@@ -2,6 +2,7 @@ import { readdir } from "node:fs/promises";
 import type { BrowserSession } from "./browser.ts";
 import { openBrowserSession } from "./browser.ts";
 import { startStudioLocalStack, type StudioLocalStack } from "../server/local-stack.ts";
+import { seedLocalStarterProduction } from "./local-starter.ts";
 
 const PERSON = "reader@example.com";
 
@@ -42,12 +43,10 @@ async function main(): Promise<void> {
       if (typeof body.accountId !== "string") throw new Error("session has no account id");
       return body.accountId;
     });
-    await page.goto(`${local.origin}/studio/new`, { waitUntil: "load" });
-    await page.waitForSelector('main[data-screen="new"][data-ready="true"]');
-    await page.click('form[data-action="create"] button[type="submit"]');
-    await page.waitForURL(/\/studio\/[^/]+\/brief$/, { timeout: 30_000 });
-    const productionId = decodeURIComponent(new URL(page.url()).pathname.split("/")[2] ?? "");
-    if (productionId === "") throw new Error("create returned no production id");
+    // The lanes read the starter episode's records, so the shared production is the starter, seeded into this stack's store.
+    const productionId = await seedLocalStarterProduction(local, accountId, "Battery storage card");
+    await page.goto(`${local.origin}/studio/${encodeURIComponent(productionId)}/brief`, { waitUntil: "load" });
+    await page.waitForSelector('main[data-screen="brief"][data-ready="true"]');
     const stack: LaneStack = { local, session, accountId, productionId };
     const directory = new URL("./lanes/", import.meta.url);
     const files = (await readdir(directory)).filter((file) => file.endsWith(".ts")).sort();

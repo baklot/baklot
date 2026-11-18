@@ -3,7 +3,7 @@ import type { StudioMeasurePort } from "../../../packages/pipeline/src/hosted/st
 import { loadProviderCatalog } from "../../../packages/pipeline/src/hosted/provider-catalog.ts";
 import { afterStudioAct } from "../../../packages/pipeline/src/hosted/studio/after-act.ts";
 import { studioDigest } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
-import { createStudioProduction } from "../../../packages/pipeline/src/hosted/studio/front-door.ts";
+import { seedStarterFixture } from "../../../packages/pipeline/test/studio/fixtures/starter-production.ts";
 import { STUDIO_INSTRUMENTS, type StudioInstrumentEntry } from "../../../packages/pipeline/src/hosted/studio/instruments/index.ts";
 import { STUDIO_GATE_RELEASE } from "../../../packages/pipeline/src/hosted/studio/release-data.ts";
 import { ACCOUNT, connectAgent, fieldOf, json, member, parse, registeredClient, signIn, verifierOf, withServer } from "./agent-support.ts";
@@ -46,7 +46,8 @@ test("front door, server MCP adapter and after-act each pass catalog and measure
  } };
  try {
   const person = { kind: "person" as const, accountId: ACCOUNT };
-  const { productionId } = await createStudioProduction(runtime, { accountId: ACCOUNT, person, title: "Dispatch proof", createToken: "dispatch-proof" });
+  // The dispatch reads the starter episode's brief, constraints and script, so the production is the starter, seeded.
+  const productionId = await seedStarterFixture(runtime, ACCOUNT, "Dispatch proof", "dispatch-proof");
   expect(measurements).toBe(1);
   expect(observed.at(-1)).toBe(catalog);
   await withServer(deps, [], async (port) => {

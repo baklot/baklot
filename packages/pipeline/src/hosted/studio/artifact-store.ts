@@ -308,7 +308,6 @@ export async function prepareStudioArtifactRevision(tx: StateTransaction, prepar
   const { accountId, productionId, artifactId, type, content } = write;
   const scope = studioProductionScope(accountId, productionId);
   const production = await tx.get<Production>(hostedProductionPath(accountId, productionId));
-  assertWritable(production, content === null);
   const pointerPath = studioArtifactPointerPath(accountId, productionId, artifactId);
   const indexPath = studioArtifactIndexPath(accountId, productionId, type);
   const pointer = await tx.get<StudioPointer>(pointerPath);

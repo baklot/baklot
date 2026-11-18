@@ -466,7 +466,6 @@ async function applyAct(db: StateDatabase, tx: StateTransaction, accountId: stri
   tx.set(studioRightsPath(accountId, act.layer, act.recordId), next.value);
   return { subject: jsonOf({ kind: "rights_grant", layer: act.layer, recordId: act.recordId }), after: jsonOf(next.value), evidence: jsonOf({}) };
  }
-
  if (act.kind === "clear_breach") {
   if (bound.kind !== "clear_breach" || bound.budget === null) mismatch();
   await new BudgetRepository(db, accountId).clearBreachInTransaction(tx, act.target, { revision: bound.budget.revision, limitMicros: act.limitMicros });

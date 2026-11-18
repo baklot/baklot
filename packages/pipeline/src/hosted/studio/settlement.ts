@@ -23,7 +23,7 @@ import type { ProviderPollEvidence } from "../provider-poll-evidence.ts";
 import type { ProviderCatalog } from "../provider-catalog.ts";
 import { studioDigest, type StudioRunValue, type StudioSynchronousReceipt } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
-import type { StudioMediaStore } from "./media-store.ts";
+import type { StudioMediaStore } from "./media-ports.ts";
 import { studioQuoteDigest, type StudioQuoteBinding, type StudioQuotedSettlementRate } from "./quotes.ts";
 
 export const STUDIO_COST_EVIDENCE_FORMAT = "studio-cost-evidence-v1";
