@@ -15,9 +15,11 @@
  *
  * How to apply it
  *   Link this file first and your page's own layout file second; add identity.js for the liquid
- *   behaviour (the navigation lens and the pointer's light). Without the script everything still
- *   works and reads, it is just still. Bare elements (headings, text, links, buttons, inputs,
- *   selects, tables, dialogs, disclosures) take the system on their own. Put text only on glass.
+ *   behaviour: the navigation lens, the pointer's light, dust drifting in the projector's beam,
+ *   the maker's seal in the window's lower right, and the fade that keeps the room's plate from
+ *   showing an edge. Without the script everything still works and reads, it is just still. Bare
+ *   elements (headings, text, links, buttons, inputs, selects, tables, dialogs, disclosures) take
+ *   the system on their own. Put text only on glass.
  *
  * Materials. Each guarantees 4.5:1 for --ink and --ink-2 over a backdrop at the ceiling.
  *   .glass-rail   ND 0.6, half diffusion.     Bars and navigation.
@@ -75,11 +77,14 @@
 :root {
   /* The room behind the glass. Pages may set --room-image (and its x, y and size). */
   --room: #05070b;
-  --room-image: url("assets/images/room-beam-1536.webp");
-  --room-image-tall: url("assets/images/room-beam-tall-1024.webp");
+  --room-image: url("assets/images/room-beam-1536.webp?v=3afc9a0d41cb");
+  --room-image-tall: url("assets/images/room-beam-tall-1024.webp?v=4d66338311c6");
   --room-x: 0%;
   --room-y: 0%;
   --room-size: cover;
+  /* How far an edge of the plate that falls inside the window fades into the room. identity.js sets it
+     from the plate's height, with --room-top and --room-left where those edges are (section 3). */
+  --room-feather: 24px;
   /* The brightest anything behind glass may be: relative luminance 0.20. */
   --ceiling: #7c7c7c;
 
@@ -171,9 +176,12 @@
   --r-patch: 4px;
   --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
   --ease-liquid: cubic-bezier(0.34, 1.32, 0.5, 1);
+  /* Light coming to rest: it leaves gently, then settles, so even a long way back reads as a glide. */
+  --ease-drift: cubic-bezier(0.45, 0, 0.2, 1);
   --dur-1: 140ms;
   --dur-2: 260ms;
   --dur-3: 520ms;
+  --dur-drift: 900ms;
 
   color-scheme: dark;
   interpolate-size: allow-keywords;
@@ -192,18 +200,33 @@ body {
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
 }
-/* The room: fixed behind everything, so glass always has light to hold. */
+/* The room: fixed behind everything, so glass always has light to hold. A page may set its plate lower
+   than the window's top or in from its left (--room-y, --room-x); identity.js then sets --room-top and
+   --room-left to where those edges fall, and each fades into the room over --room-feather. The glass
+   lenses the same layers in the same window coordinates (section 5), so no pane, and no bar, ever
+   shows the plate begin. */
 body::before {
+  --room-plate: var(--room-image);
   content: "";
   position: fixed;
   inset: 0;
   z-index: -1;
-  background: var(--room) var(--room-image) var(--room-x) var(--room-y) / var(--room-size) no-repeat;
+  background-color: var(--room);
+  background-image:
+    linear-gradient(to bottom, var(--room) var(--room-top, -100vh), transparent calc(var(--room-top, -100vh) + var(--room-feather))),
+    linear-gradient(to right, var(--room) var(--room-left, -100vw), transparent calc(var(--room-left, -100vw) + var(--room-feather))),
+    var(--room-plate);
+  background-position: 0 0, 0 0, var(--room-x) var(--room-y);
+  background-size: 100% 100%, 100% 100%, var(--room-size);
+  background-repeat: no-repeat;
   pointer-events: none;
 }
 @media (max-aspect-ratio: 4 / 5) {
-  body::before { background-image: var(--room-image-tall); }
+  body::before { --room-plate: var(--room-image-tall); }
 }
+/* The dust in the projector's beam: identity.js draws it here, over the room and under everything else,
+   lit only where the plate's own light falls. */
+.room-dust { position: fixed; inset: 0; z-index: -1; display: block; width: 100%; height: 100%; pointer-events: none; }
 
 h1, h2, h3, h4 { margin: 0; font-family: var(--face-ui); color: var(--ink); text-wrap: balance; }
 h1 { font-size: var(--size-h1); line-height: 1.15; font-weight: 720; letter-spacing: -0.015em; }
@@ -260,6 +283,10 @@ ins { color: var(--ink); background: rgb(127 203 132 / 0.12); text-decoration-li
 del + ins { margin-left: 0.3em; }
 
 /* ---- 5. Materials -------------------------------------------------------------------------- */
+/* Where the light strikes is a length, so it can travel: identity.js moves it to the pointer, and when
+   the pointer leaves, the light glides back to where the projector puts it instead of jumping there. */
+@property --px { syntax: "<length-percentage>"; inherits: true; initial-value: 18%; }
+@property --py { syntax: "<length-percentage>"; inherits: true; initial-value: 0%; }
 :is(.glass-rail, .glass-pane, .glass-page, .glass-veil) {
   --fill: var(--pane-fill);
   --solid: var(--pane-solid);
@@ -276,26 +303,43 @@ del + ins { margin-left: 0.3em; }
   backdrop-filter: blur(var(--diffusion)) saturate(var(--glass-saturate));
   border-radius: var(--r-glass);
   box-shadow: var(--edge-shadow), inset 0 1px 0 var(--lip), inset 0 22px 26px -22px var(--inner-light), inset 0 -24px 30px -24px var(--inner-shade), var(--cast);
+  transition: --px var(--dur-drift) var(--ease-drift), --py var(--dur-drift) var(--ease-drift);
 }
+/* Under the pointer the light keeps up with it. */
+:is(.glass-rail, .glass-pane, .glass-page, .glass-veil)[data-light] { transition-duration: 80ms, 80ms; transition-timing-function: var(--ease), var(--ease); }
 /* Lensing: along each edge the pane shows the room shifted, sharper, brighter and more saturated,
-   the way the thick edge of real glass bends light; strongest where the edge crosses the beam. */
+   the way the thick edge of real glass bends light; strongest where the edge crosses the beam. It is
+   the room's own layers in the window's coordinates (fixed), the plate's fades included, all shifted
+   7px: one continuous room behind every pane and bar, never a crop of its own. */
 :is(.glass-rail, .glass-pane, .glass-page, .glass-veil)::before {
+  --room-plate: var(--room-image);
   content: "";
   position: absolute;
   inset: 0;
   z-index: -1;
   border-radius: inherit;
   pointer-events: none;
-  background: var(--room-image) no-repeat fixed;
-  background-position: calc(var(--room-x) + 0px) calc(var(--room-y) + 7px);
-  background-size: var(--room-size);
+  background-image:
+    linear-gradient(to bottom, var(--room) var(--room-top, -100vh), transparent calc(var(--room-top, -100vh) + var(--room-feather))),
+    linear-gradient(to right, var(--room) var(--room-left, -100vw), transparent calc(var(--room-left, -100vw) + var(--room-feather))),
+    var(--room-plate);
+  background-attachment: fixed;
+  background-position: 0 7px, 0 7px, calc(var(--room-x) + 0px) calc(var(--room-y) + 7px);
+  background-size: 100% 100%, 100% 100%, var(--room-size);
+  background-repeat: no-repeat;
   filter: blur(1.5px) saturate(1.9) brightness(1.08);
   -webkit-mask-image: linear-gradient(to bottom, #000, transparent 15px), linear-gradient(to top, #000, transparent 12px), linear-gradient(to right, #000, transparent 12px), linear-gradient(to left, #000, transparent 12px);
   mask-image: linear-gradient(to bottom, #000, transparent 15px), linear-gradient(to top, #000, transparent 12px), linear-gradient(to right, #000, transparent 12px), linear-gradient(to left, #000, transparent 12px);
   opacity: 0.6;
 }
 @media (max-aspect-ratio: 4 / 5) {
-  :is(.glass-rail, .glass-pane, .glass-page, .glass-veil)::before { background-image: var(--room-image-tall); }
+  :is(.glass-rail, .glass-pane, .glass-page, .glass-veil)::before { --room-plate: var(--room-image-tall); }
+}
+/* WebKit on iPhone and iPad draws a fixed background as if it scrolled with the glass, which would start
+   a different crop of the room in every edge. There the edges go without lensing; the glass still
+   blurs the one room behind it. */
+@supports (-webkit-touch-callout: none) {
+  :is(.glass-rail, .glass-pane, .glass-page, .glass-veil)::before { display: none; }
 }
 /* The rim: a specular edge brightest where the light strikes, the lens coating along the top. */
 :is(.glass-rail, .glass-pane, .glass-page, .glass-veil)::after {
@@ -453,14 +497,16 @@ button, .button {
 }
 :is(button, .button) svg { flex: none; }
 
-/* Fields: wells cut into the glass, darker than the pane around them. */
+/* Fields: wells cut into the glass, darker than the pane around them. Their margin reset carries no
+   weight, so `label + field` below spaces a label from every kind of field alike. Inside the field
+   rule the reset outranked it for an input, which then sat 8px higher than a select beside it. */
+:where(input:not([type="checkbox"], [type="radio"], [type="hidden"], [type="range"], [type="color"]), textarea, select) { margin: 0; }
 input:not([type="checkbox"], [type="radio"], [type="hidden"], [type="range"], [type="color"]), textarea, select {
   -webkit-appearance: none;
   appearance: none;
   display: block;
   width: 100%;
   min-height: 48px;
-  margin: 0;
   padding: 11px 14px;
   font: 400 var(--size-body)/1.5 var(--face-ui);
   color: var(--ink);
@@ -616,7 +662,52 @@ dialog[open]::backdrop { opacity: 1; }
 [data-transparency="reduce"] dialog { background-color: var(--veil-solid); background-image: none; -webkit-backdrop-filter: none; backdrop-filter: none; }
 @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) { dialog { background-color: var(--veil-solid); } }
 
-/* ---- 12. Motion and forced colours ------------------------------------------------------------ */
+/* ---- 12. The maker's seal ----------------------------------------------------------------------- */
+/* The Bushido Collective's seal, its own artwork (assets/marks/bushido-seal.svg, provenance beside it),
+   set by identity.js in the window's lower right, inside the safe area. It is etched in the glass:
+   frosted where it is cut and brightest toward the projector, its top catching the lens coating and
+   the upper left edge of every stroke catching the light. An image with a name, never a control: it
+   takes no pointer, sits under drawers, tabs and dialogs, and rises clear of a bar along the window's
+   foot (identity.js sets --seal-lift). */
+.maker-seal {
+  --seal: url("assets/marks/bushido-seal.svg");
+  --seal-size: 48px;
+  --seal-inset: 14px;
+  position: fixed;
+  right: calc(var(--seal-inset) + env(safe-area-inset-right, 0px));
+  bottom: calc(var(--seal-inset) + env(safe-area-inset-bottom, 0px));
+  z-index: 5;
+  width: var(--seal-size);
+  height: var(--seal-size);
+  pointer-events: none;
+  transform: translateY(calc(-1 * var(--seal-lift, 0px)));
+  transition: transform var(--dur-2) var(--ease);
+  filter: drop-shadow(0 1px 0.5px rgb(0 0 0 / 0.7)) drop-shadow(0 4px 10px rgb(0 0 0 / 0.45));
+}
+@media (min-width: 700px) { .maker-seal { --seal-size: 56px; --seal-inset: 18px; } }
+@media (min-width: 1100px) { .maker-seal { --seal-size: 64px; --seal-inset: 22px; } }
+.maker-seal::before, .maker-seal::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  -webkit-mask: var(--seal) center / contain no-repeat;
+  mask: var(--seal) center / contain no-repeat;
+}
+.maker-seal::before {
+  background:
+    linear-gradient(90deg, transparent 16%, rgb(242 166 90 / 0.5) 32%, rgb(219 100 200 / 0.42) 50%, rgb(86 200 222 / 0.5) 68%, transparent 84%) top / 100% 26% no-repeat,
+    linear-gradient(150deg, rgb(238 234 227 / 0.62), rgb(238 234 227 / 0.3) 48%, rgb(238 234 227 / 0.2) 70%, rgb(238 234 227 / 0.32));
+}
+/* The glint: the seal less itself moved down and right by a hair leaves each stroke's upper left edge. */
+.maker-seal::after {
+  background: linear-gradient(150deg, rgb(255 255 255 / 0.95), rgb(255 255 255 / 0.4) 55%, rgb(255 255 255 / 0.15));
+  -webkit-mask: var(--seal) center / contain no-repeat, var(--seal) calc(50% + 0.75px) calc(50% + 0.75px) / contain no-repeat;
+  -webkit-mask-composite: source-out;
+  mask: var(--seal) center / contain no-repeat, var(--seal) calc(50% + 0.75px) calc(50% + 0.75px) / contain no-repeat;
+  mask-composite: subtract;
+}
+
+/* ---- 13. Motion and forced colours ------------------------------------------------------------ */
 /* Reduced motion: nothing moves, and nothing is left half-way. Dialogs and disclosures open whole. */
 @media (prefers-reduced-motion: reduce) {
   /* Separate rules, so a browser without ::details-content still drops none of them. */
@@ -637,4 +728,7 @@ dialog[open]::backdrop { opacity: 1; }
   :is(.glass-rail, .glass-pane, .glass-page, .glass-veil)::before { display: none; }
   .stamp::before { forced-color-adjust: none; border: 1px solid CanvasText; }
   :is(button, .button):is(:disabled, [aria-disabled="true"]) { color: GrayText; border-color: GrayText; }
+  .maker-seal { filter: none; }
+  .maker-seal::before { forced-color-adjust: none; background: CanvasText; }
+  .maker-seal::after, .room-dust { display: none; }
 }
