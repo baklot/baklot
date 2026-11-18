@@ -278,7 +278,7 @@ function measureInPage(options: MeasureOptions): PageMeasurement {
  */
 async function checkKeyboard(page: Page): Promise<string[]> {
   const controls = await page.evaluate(() => {
-    const selector = "a[href], button, input:not([type=hidden]), textarea, select, summary";
+    const selector = "a[href], button, input:not([type=hidden]), textarea, select, summary, [tabindex]";
     const visible = (element: Element): boolean => {
       if (element.closest("[hidden], [inert], dialog:not([open])") !== null || (element as HTMLButtonElement).disabled) return false;
       if ((element as HTMLElement).tabIndex < 0 || element.getClientRects().length === 0) return false;

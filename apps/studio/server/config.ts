@@ -60,6 +60,7 @@ export interface DeployedEnvironment {
   readonly mail?: StudioMailEnvironment;
   readonly proof?: StudioProofEnvironment;
   readonly work?: StudioWorkEnvironment;
+  readonly media?: { readonly bucket: string; readonly inspectionUrl: string; readonly region: string; readonly job: string };
 }
 
 type Env = Readonly<Record<string, string | undefined>>;
@@ -122,6 +123,17 @@ export function readDeployedConfig(env: Env): DeployedEnvironment {
     job: parseWorkJob(workPair[0]),
     renderUrl: parseRenderOrigin(workPair[1]),
   };
+  const mediaNames = ["STUDIO_MEDIA_BUCKET", "STUDIO_INSPECTION_URL", "STUDIO_MEDIA_JOB"] as const;
+  const mediaValues = mediaNames.map((name) => optional(env, name));
+  let media: DeployedEnvironment["media"];
+  if (mediaValues.some((value) => value !== undefined)) {
+    for (let i = 0; i < mediaNames.length; i++) if (mediaValues[i] === undefined) throw new Error(`${mediaNames[i]} is required when media is configured`);
+    const bucket = mediaValues[0]!;
+    if (!/^[a-z0-9][a-z0-9._-]{1,220}[a-z0-9]$/.test(bucket)) throw new Error("STUDIO_MEDIA_BUCKET must be a Cloud Storage bucket name");
+    const match = /^([a-z0-9]+(?:-[a-z0-9]+)*)\/([a-z](?:[a-z0-9-]{0,61}[a-z0-9])?)$/.exec(mediaValues[2]!);
+    if (!match) throw new Error("STUDIO_MEDIA_JOB must be a region and job name");
+    media = { bucket, inspectionUrl: parseInspectionOrigin(mediaValues[1]!), region: match[1]!, job: match[2]! };
+  }
 
   return {
     config: {
@@ -140,6 +152,7 @@ export function readDeployedConfig(env: Env): DeployedEnvironment {
     ...(mail === undefined ? {} : { mail }),
     ...(proof === undefined ? {} : { proof }),
     ...(work === undefined ? {} : { work }),
+    ...(media === undefined ? {} : { media }),
   };
 }
 
@@ -193,6 +206,13 @@ function parseRenderOrigin(value: string): string {
   if (url.protocol !== "https:" || url.pathname !== "/" || url.search !== "" || url.hash !== "" || url.username !== "" || url.password !== "") {
     throw new Error("STUDIO_RENDER_URL must be an https origin");
   }
+  return url.origin;
+}
+
+function parseInspectionOrigin(value: string): string {
+  let url: URL;
+  try { url = new URL(value); } catch { throw new Error("STUDIO_INSPECTION_URL must be an https origin"); }
+  if (url.protocol !== "https:" || url.pathname !== "/" || url.search || url.hash || url.username || url.password) throw new Error("STUDIO_INSPECTION_URL must be an https origin");
   return url.origin;
 }
 

@@ -5,6 +5,7 @@ import type { StudioConfig } from "./config.ts";
 import type { StudioServerDeps } from "./deps.ts";
 import { HttpError, type SetCookieOptions, type StudioContext } from "./http.ts";
 import { accountPath, digestOf, type StudioAccountRecord } from "./identity.ts";
+import { studioStandingOf } from "./standing.ts";
 
 export const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 export const SESSION_TTL_SECONDS = SESSION_TTL_MS / 1000;
@@ -37,6 +38,7 @@ export interface LiveSession {
   readonly token: string;
   readonly accountId: string;
   readonly email: string;
+  readonly standing: "owner" | "member";
   readonly fresh: boolean;
   /** Epoch milliseconds the fresh window closes; 0 when the sign-in was never fresh. */
   readonly freshUntil: number;
@@ -103,6 +105,7 @@ export async function loadSession(deps: StudioServerDeps, token: string, now: nu
     token,
     accountId: record.accountId,
     email: account.email,
+    standing: await studioStandingOf(deps.config, deps.db, account.email),
     fresh: record.freshUntil !== undefined && now < record.freshUntil,
     freshUntil: record.freshUntil ?? 0,
     operatorIssued: record.origin === "operator",
@@ -112,6 +115,8 @@ export async function loadSession(deps: StudioServerDeps, token: string, now: nu
 /** The browser session a route acts for: its account, its fresh window, whether an operator issued it, and its CSRF token (D-L61). */
 export interface BrowserSession {
   readonly accountId: string;
+  readonly email: string;
+  readonly standing: "owner" | "member";
   /** Epoch milliseconds the fresh window closes; 0 when the sign-in was never fresh. */
   readonly freshUntil: number;
   readonly operatorIssued: boolean;
@@ -119,16 +124,17 @@ export interface BrowserSession {
 }
 
 /** The browser session of the request, or null. The one reader the passkey and studio routes share (SV1's session). */
-export async function browserSessionOf(ctx: StudioContext): Promise<BrowserSession | null> {
+export async function browserSessionOf(ctx: StudioContext, options?: { readonly members?: boolean }): Promise<BrowserSession | null> {
   const token = sessionTokenOf(ctx.headers, sessionCookieName(ctx.deps.config));
   const session = token === undefined ? null : await loadSession(ctx.deps, token, ctx.deps.clock.now());
   if (session === null) return null;
-  return { accountId: session.accountId, freshUntil: session.freshUntil, operatorIssued: session.operatorIssued, csrfToken: csrfTokenFor(session.token) };
+  if (session.standing === "member" && !options?.members) throw new HttpError(403, "not_an_owner");
+  return { accountId: session.accountId, email: session.email, standing: session.standing, freshUntil: session.freshUntil, operatorIssued: session.operatorIssued, csrfToken: csrfTokenFor(session.token) };
 }
 
 /** The browser session a read acts for: 401 when there is none. */
-export async function requireBrowserSession(ctx: StudioContext): Promise<BrowserSession> {
-  const session = await browserSessionOf(ctx);
+export async function requireBrowserSession(ctx: StudioContext, options?: { readonly members?: boolean }): Promise<BrowserSession> {
+  const session = await browserSessionOf(ctx, options);
   if (session === null) throw new HttpError(401, "unauthenticated");
   return session;
 }
@@ -145,13 +151,14 @@ export function requireOrigin(ctx: StudioContext): void {
 }
 
 /** A signed-in state-changing request: the exact Origin, a live session, and the CSRF token of that session. */
-export async function requireSignedInWrite(ctx: StudioContext): Promise<LiveSession> {
+export async function requireSignedInWrite(ctx: StudioContext, options?: { readonly members?: boolean }): Promise<LiveSession> {
   requireOrigin(ctx);
   const token = sessionTokenOf(ctx.headers, sessionCookieName(ctx.deps.config));
   const session = token === undefined ? null : await loadSession(ctx.deps, token, ctx.deps.clock.now());
   if (session === null) throw new HttpError(401, "unauthenticated");
   const sent = ctx.headers["x-csrf-token"];
   if (typeof sent !== "string" || !sameText(sent, csrfTokenFor(session.token))) throw new HttpError(403, "csrf_refused");
+  if (session.standing === "member" && !options?.members) throw new HttpError(403, "not_an_owner");
   return session;
 }
 
