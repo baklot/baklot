@@ -135,6 +135,25 @@ export function revokeRefusal(error: unknown): string {
   return UNREACHABLE;
 }
 
+/** Why an archive is refused while work runs (production-archive.ts STUDIO_ARCHIVE_BUSY), said when the answer has no words. */
+export const ARCHIVE_BUSY = "Work is running on this production. Archive it once that work has finished.";
+
+/**
+ * What a refused archive or restore says. Busy prints the sentence the server sent with it; a production the person's
+ * studio no longer holds, a refused token or origin, and a failure with no answer each have one line.
+ */
+export function archiveRefusal(error: unknown): string {
+  if (error instanceof ApiError) {
+    if (error.status === 409 && error.code === "busy") {
+      const message = typeof error.body["message"] === "string" ? error.body["message"].trim() : "";
+      return message === "" ? ARCHIVE_BUSY : message;
+    }
+    if (error.status === 404) return "This production is not in your studio.";
+    if (error.code === "csrf_refused" || error.code === "origin_refused") return "The studio refused this change. Reload the page and try again.";
+  }
+  return UNREACHABLE;
+}
+
 /** What a create says when it fails for any reason the server did not put into words. */
 export const CREATE_FAILED = "The production could not be created. Try again.";
 

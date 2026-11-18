@@ -1,0 +1,42 @@
+/* Archive (full-studio.css: the productions home's Archive production, its confirmation, Archived productions and an
+   archived production's own page). Page layout only: material, type, controls, statuses and focus come from identity.css;
+   the home's rows and the dialog around the confirmation from 10-frame.css. */
+
+/* ---- The productions home: what has been archived, counted in the head, and Archive production under a row ------------ */
+.studio-head .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+/* Archive production is housekeeping: it sits at the row's right end, under where the production stands. */
+.row-limits { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 18px; }
+.row-limits > button { margin-left: auto; white-space: nowrap; }
+
+/* ---- The confirmation: its two buttons, and a refusal said under them ------------------------------------------------- */
+.dialog-body .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.dialog-body .dialog-actions { margin-top: 22px; }
+:is(.dialog-body, .archived-rows) .call-alert { margin-top: 12px; font-weight: 650; color: var(--ink); overflow-wrap: anywhere; padding: 10px 14px; border-radius: var(--r-control); background: rgb(var(--nd-tint) / 0.34); box-shadow: inset 4px 0 0 var(--held), inset 0 0 0 1px var(--hair); }
+
+/* ---- Archived productions and an archived production's own page --------------------------------------------------------- */
+/* Where the page sits, as links back up. */
+.crumbs { display: flex; flex-wrap: wrap; align-items: center; column-gap: 2px; font-size: var(--size-meta); font-weight: 600; }
+.crumbs a { display: inline-flex; align-items: center; min-height: 44px; min-width: 44px; }
+.crumbs .sep { padding: 0 6px; color: var(--ink-2); }
+.studio-head .crumbs + h1 { overflow-wrap: anywhere; }
+.studio-head .spend { margin-top: 12px; }
+/* Each archived production with what it spent, and Restore beside it. */
+.archived-rows > li { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 12px 24px; padding: 16px 0; }
+.archived-rows > li:first-child { padding-top: 0; }
+.archived-rows > li:last-child { padding-bottom: 0; }
+.archived-rows h2 { font-size: var(--size-h3); overflow-wrap: anywhere; }
+.archived-rows :is(.project-form, .meta) { margin-top: 4px; }
+.archived-rows .spend { margin-top: 10px; }
+.archived-rows > li > .call-alert { grid-column: 1 / -1; margin-top: 0; }
+/* What an archive or a restore just did, or why a restore was refused, in a line under the page's head. */
+.page-notice { padding: 16px 24px; font-weight: 600; overflow-wrap: anywhere; }
+.page-notice a { display: inline-flex; align-items: center; min-height: 44px; min-width: 44px; }
+
+/* ---- Narrow widths -------------------------------------------------------------------------------------------------------- */
+@media (max-width: 700px) {
+  /* Archive production keeps its words on one line, from the row's own edge, with the 16px every text keeps. */
+  .row-limits:has(button) { padding-left: 16px; }
+  .archived-rows > li { grid-template-columns: minmax(0, 1fr); }
+  .archived-rows > li > button { justify-self: start; }
+  .page-notice { padding: 16px 18px; }
+}

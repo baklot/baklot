@@ -1,4 +1,4 @@
-import { api, ApiError, useSession, type SessionView, type StudioCommissionCreateBody, type StudioProductionFrameView } from "./api.ts";
+import { api, ApiError, archivedFrameOf, useSession, type SessionView, type StudioArchivedFrame, type StudioCommissionCreateBody, type StudioProductionFrameView } from "./api.ts";
 import { h, replaceChildren } from "./dom.ts";
 import { openAbout } from "./frame/dialogs.ts";
 import { bindPhasesToggle, frameShell } from "./frame/rail.ts";
@@ -11,6 +11,7 @@ import { notesCallsScreen } from "./review/notes-calls.ts";
 import { Router, type RouteContext, type RouteHandler } from "./router.ts";
 import { renderChrome, type ChromePlace } from "./screens/chrome.ts";
 import { activityScreen } from "./screens/activity.ts";
+import { archivedProductionScreen, archivedScreen } from "./screens/archived.ts";
 import { agentsScreen } from "./screens/agents.ts";
 import { consentScreen, consentUnavailable } from "./screens/consent.ts";
 import { limitsScreen } from "./screens/limits.ts";
@@ -24,7 +25,7 @@ import { quoteScreen } from "./screens/quote.ts";
 import { signInScreen } from "./screens/sign-in.ts";
 import { spendScreen } from "./screens/spend.ts";
 import { stageScreen } from "./screens/stage.ts";
-import { studioScreen } from "./screens/studio.ts";
+import { studioScreen, type StudioNotice } from "./screens/studio.ts";
 import { toolsScreen } from "./screens/tools.ts";
 import { toolScreen } from "./screens/tool.ts";
 import { techniqueScreen } from "./screens/technique.ts";
@@ -58,6 +59,7 @@ const HANDLERS: Readonly<Record<(typeof STUDIO_CLIENT_PATHS)[number], RouteHandl
   "/techniques/:technique": (context) => guarded(context, renderTechnique),
   "/studio": (context) => guarded(context, renderStudio),
   "/studio/new": (context) => guarded(context, renderNew),
+  "/studio/archived": (context) => guarded(context, renderArchived),
   "/studio/:productionId": (context) => guarded(context, openProduction),
   "/studio/:productionId/notes": (context) => guarded(context, renderNotesCalls),
   "/studio/:productionId/history": (context) => guarded(context, renderHistory),
@@ -69,7 +71,8 @@ const HANDLERS: Readonly<Record<(typeof STUDIO_CLIENT_PATHS)[number], RouteHandl
   "/studio/:productionId/:stageId/proposals/:proposalId": (context) => guarded(context, renderProposal),
 };
 
-// In the order of `paths.ts`: `/studio/new` comes before `/studio/:productionId`, and the workspace pages before a stage.
+// In the order of `paths.ts`: `/studio/new` and `/studio/archived` come before `/studio/:productionId`, and the workspace
+// pages before a stage.
 const router: Router = new Router(STUDIO_CLIENT_PATHS.map((pattern) => ({ pattern, handle: HANDLERS[pattern] })), renderNotFound);
 
 router.start();
@@ -116,6 +119,9 @@ function pathWithQuery(context: RouteContext): string {
 }
 
 async function failed(error: unknown): Promise<void> {
+  // An owner who opens a production they archived reads its archived page, with Restore: that answer is not a failure.
+  const archived = archivedFrameOf(error);
+  if (archived !== null && session !== null) return showArchivedProduction(archived, session);
   console.error("studio screen failed:", error);
   if (error instanceof ApiError && error.status === 401) {
     session = null;
@@ -307,10 +313,51 @@ async function renderConsent(context: RouteContext, signedIn: SessionView): Prom
   }
 }
 
-async function renderStudio(): Promise<void> {
+/**
+ * Productions. After an archive the home is read again from the server, so the row leaves and the count is the server's;
+ * the notice says what was done, under the head, and the keyboard starts on the heading.
+ */
+async function renderStudio(context: RouteContext, signedIn: SessionView, notice: StudioNotice | null = null): Promise<void> {
   const view = await api.studioHome();
+  if (context.signal.aborted) return;
   drawChrome({ place: "studio" });
-  show("studio", "Productions", [studioScreen(view)]);
+  show("studio", "Productions", [studioScreen(view, signedIn, {
+    refresh: (next) => void renderStudio(context, signedIn, next).catch(failed),
+    leave: (error) => void failed(error),
+  }, notice)]);
+  if (notice !== null) main.querySelector<HTMLElement>("h1")?.focus({ preventScroll: true });
+}
+
+/**
+ * Archived productions: the owner's page. An invited member has none, so the address is not found for them and nothing is
+ * read; so it is for anyone the server answers 404. After a restore the page is read again from the server.
+ */
+async function renderArchived(context: RouteContext, signedIn: SessionView, notice: StudioNotice | null = null): Promise<void> {
+  if (signedIn.standing === "member") return renderNotFound();
+  const view = await api.archived().catch(unlessNotFound);
+  if (context.signal.aborted) return;
+  if (view === null) return renderNotFound();
+  drawChrome({ place: null });
+  show("archived", "Archived productions", [archivedScreen(view, signedIn, {
+    refresh: (next) => void renderArchived(context, signedIn, next).catch(failed),
+    leave: (error) => void failed(error),
+  }, notice)]);
+  if (notice !== null) main.querySelector<HTMLElement>("h1")?.focus({ preventScroll: true });
+}
+
+/**
+ * A production its owner archived, at any of its addresses (the frame route's 409 `archived`): its archived page, with
+ * Restore. Restored, the same address opens again, so the page that was asked for opens on the production as it was.
+ */
+function showArchivedProduction(frame: StudioArchivedFrame, signedIn: SessionView): void {
+  const here = `${location.pathname}${location.search}`;
+  drawChrome({ place: null });
+  show("archived-production", `${frame.title} · Archived productions`, [archivedProductionScreen(frame, signedIn, {
+    restored: () => {
+      if (`${location.pathname}${location.search}` === here) router.navigate(here, { replace: true });
+    },
+    leave: (error) => void failed(error),
+  })]);
 }
 
 /**
@@ -395,6 +442,17 @@ function showStageNotFound(frame: StudioProductionFrameView): void {
 }
 
 /**
+ * A production's frame read together with one of its pages. When both fail, the frame's answer is the one reported: for a
+ * production its owner archived the frame answers 409 with it, where the page's own read answers only 404.
+ */
+async function withFrame<T>(productionId: string, read: Promise<T>): Promise<readonly [StudioProductionFrameView, T]> {
+  const [frame, page] = await Promise.allSettled([api.productionFrame(productionId), read]);
+  if (frame.status === "rejected") throw frame.reason;
+  if (page.status === "rejected") throw page.reason;
+  return [frame.value, page.value];
+}
+
+/**
  * A change request's quote, inside the production's frame. A request already sent goes on to what Send answered: its
  * proposal, or the quote that replaced it. A request path under any stage but the one the change was asked on (a stage with
  * no change scope among them) is not found, as is a request this production does not have.
@@ -403,13 +461,10 @@ async function renderQuote(context: RouteContext, signedIn: SessionView): Promis
   const productionId = context.params.productionId ?? "";
   const stageId = context.params.stageId ?? "";
   const requestId = context.params.requestId ?? "";
-  const [frame, view] = await Promise.all([
-    api.productionFrame(productionId),
-    api.changeRequest(productionId, requestId).catch((error: unknown) => {
-      if (error instanceof ApiError && error.status === 404) return null;
-      throw error;
-    }),
-  ]);
+  const [frame, view] = await withFrame(productionId, api.changeRequest(productionId, requestId).catch((error: unknown) => {
+    if (error instanceof ApiError && error.status === 404) return null;
+    throw error;
+  }));
   if (context.signal.aborted) return;
   if (view === null || view.stageId !== stageId) return renderNotFound();
   if (view.sent !== null) {
@@ -425,7 +480,7 @@ async function renderProposal(context: RouteContext, signedIn: SessionView): Pro
   const productionId = context.params.productionId ?? "";
   const stageId = context.params.stageId ?? "";
   const proposalId = context.params.proposalId ?? "";
-  const [frame, view] = await Promise.all([api.productionFrame(productionId), api.proposal(productionId, proposalId)]);
+  const [frame, view] = await withFrame(productionId, api.proposal(productionId, proposalId));
   if (view.stageId !== stageId) return renderNotFound();
   const stage = frame.phases.flatMap((phase) => phase.stages).find((candidate) => candidate.id === stageId);
   if (stage === undefined) return showStageNotFound(frame);
@@ -445,7 +500,7 @@ async function renderProposal(context: RouteContext, signedIn: SessionView): Pro
 /** Notes & calls: every note and every call on the stages the person may see, newest first, in the production's frame. */
 async function renderNotesCalls(context: RouteContext): Promise<void> {
   const productionId = context.params.productionId ?? "";
-  const [frame, view] = await Promise.all([api.productionFrame(productionId), api.notesCalls(productionId)]);
+  const [frame, view] = await withFrame(productionId, api.notesCalls(productionId));
   drawChrome({ place: null, frame });
   show("notes-calls", `Notes & calls · ${frame.title}`, [frameShell(frame, null, notesCallsScreen(frame, view))]);
 }

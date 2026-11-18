@@ -4,8 +4,9 @@ import type { StudioMemberFrameView, StudioMemberStageView, StudioScopedHomeView
 import type { StudioAgentsView, StudioProposalPageView } from "../../../packages/pipeline/src/hosted/studio/views.ts";
 import type { StudioCommissionCreateBody, StudioNewProductionChoices } from "./commission-contract.ts";
 import type { StudioChangeQuoteResult, StudioChangeRequestView, StudioChangeSendResult } from "../../../packages/pipeline/src/hosted/studio/change-quote.ts";
-import type { StageId, StudioNoteAnchor, StudioProductionFrameView as StudioOwnerFrameView, StudioStageView as StudioOwnerStageView } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
+import type { StageId, StudioNoteAnchor, StudioProductionFrameView as StudioOwnerFrameView, StudioSpendView, StudioStageView as StudioOwnerStageView } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
 import type { StudioToolsView, StudioToolView, StudioTechniqueView } from "../../../packages/pipeline/src/hosted/studio/tool-views.ts";
+import type { StudioArchivedItem, StudioArchivedView } from "../../../packages/pipeline/src/hosted/studio/production-archive.ts";
 
 /** The stage views, as the server's types (type-only: no server code reaches the client). */
 export type {
@@ -27,6 +28,26 @@ export type StudioStageView = StudioOwnerStageView | StudioMemberStageView;
 
 /** The change request answers, as the server's types: a quote or a hold, the quote screen's view, and what Send answers. */
 export type { StudioChangeQuoteResult, StudioChangeRequestView, StudioChangeSendResult } from "../../../packages/pipeline/src/hosted/studio/change-quote.ts";
+
+/** Archived productions (production-archive.ts): each with its form, when it was archived and what it spent, newest first. */
+export type { StudioArchivedItem, StudioArchivedView };
+
+/**
+ * What the frame route answers the owner of a production they archived (409 `archived`): its title, when it was archived
+ * and what it spent. Its stages open once it is restored; every other read of it answers 404.
+ */
+export interface StudioArchivedFrame {
+  readonly productionId: string;
+  readonly title: string;
+  readonly archivedAt: string;
+  readonly spend: StudioSpendView;
+}
+
+/** What archive and restore answer: the production, and whether it is archived now. */
+export interface StudioArchiveReply {
+  readonly productionId: string;
+  readonly archived: boolean;
+}
 
 /**
  * New production's contract (commission-contract.ts, the server's own types): the clients and their project trees the
@@ -60,6 +81,22 @@ export class ApiError extends Error {
     this.code = code;
     this.body = body;
   }
+}
+
+/** The archived production a refusal carries: the frame route's 409 `archived`, whole. Anything else is null. */
+export function archivedFrameOf(error: unknown): StudioArchivedFrame | null {
+  if (!(error instanceof ApiError) || error.status !== 409 || error.code !== "archived") return null;
+  const { productionId, title, archivedAt, spend } = error.body;
+  if (typeof productionId !== "string" || productionId === "" || typeof title !== "string" || typeof archivedAt !== "string" || !isSpendView(spend)) return null;
+  return { productionId, title, archivedAt, spend };
+}
+
+function isSpendView(value: unknown): value is StudioSpendView {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const spend = value as Readonly<Record<string, unknown>>;
+  const amount = (micros: unknown): boolean => typeof micros === "number" && Number.isSafeInteger(micros);
+  return amount(spend["spentMicros"]) && amount(spend["reservedMicros"]) && (spend["budgetMicros"] === null || amount(spend["budgetMicros"]))
+    && (spend["leftMicros"] === null || amount(spend["leftMicros"])) && typeof spend["line"] === "string";
 }
 
 /** A prepared passkey step for a key save or removal: the id to post back and the WebAuthn challenge the browser signs. */
@@ -128,6 +165,10 @@ export const api = {
   passkeyVerify: (csrfToken: string, challengeId: string, response: unknown) => postJson<{ credentialId: string; createdAt: string }>("/account/passkeys/verify", { challengeId, response }, csrfToken),
   newProductionChoices: () => getJson<StudioNewProductionChoices>("/api/studio/new"),
   createProduction: (csrfToken: string, body: StudioCommissionCreateBody) => postJson<{ productionId: string }>("/api/studio/productions", body, csrfToken),
+  /** Archived productions, the owner's alone: an invited member is answered 404. */
+  archived: () => getJson<StudioArchivedView>("/api/studio/archived"),
+  archiveProduction: (csrfToken: string, productionId: string) => postJson<StudioArchiveReply>(`${productionPath(productionId)}/archive`, {}, csrfToken),
+  restoreProduction: (csrfToken: string, productionId: string) => postJson<StudioArchiveReply>(`${productionPath(productionId)}/restore`, {}, csrfToken),
   signOut: (csrfToken: string) => postJson<{ status: string }>("/auth/sign-out", {}, csrfToken),
   keySaveOptions: (csrfToken: string, provider: string, keyDigest: string) => postJson<PasskeyStepView>("/account/keys/save/options", { provider, keyDigest }, csrfToken),
   keySave: (csrfToken: string, provider: string, key: string, stepId: string, response: unknown) =>

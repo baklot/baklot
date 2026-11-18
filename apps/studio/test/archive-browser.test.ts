@@ -1,0 +1,607 @@
+import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import type { Server } from "node:http";
+import os from "node:os";
+import path from "node:path";
+import type { Page } from "playwright";
+import type { StudioSpendView, StudioStageView } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
+import { buildStudioBundle } from "../build.ts";
+import { openBrowserSession, type BrowserSession } from "../proof/browser.ts";
+import { measureStudioPage, STUDIO_VIEWPORTS } from "../proof/measure.ts";
+import { createStudioServer } from "../server/app.ts";
+import type { StudioContext, StudioRouteModule } from "../server/http.ts";
+import { loadStudioBundle, studioStaticRoutes } from "../server/static.ts";
+import type { StudioArchivedView, StudioHomeView, StudioProductionFrameView } from "../web/api.ts";
+import { closeServer, listenLoopback, testDeps } from "./support.ts";
+
+/**
+ * Archive in an isolated headless browser: the built client against a stub server that keeps which productions are
+ * archived and records every archive and restore it is sent. This is acceptance of the screens against the archive
+ * routes' shapes (POST archive and restore, GET /api/studio/archived, the frame's 409 `archived`), not proof of the
+ * routes: the server's own tests are that.
+ */
+
+const TIMEOUT_MS = 600_000;
+const CSRF = "csrf-archive";
+const BUSY = "Work is running on this production. Archive it once that work has finished.";
+const NOT_YOURS = "This production is not in your studio.";
+const REFUSED = "The studio refused this change. Reload the page and try again.";
+const UNREACHABLE = "The studio could not be reached. Try again.";
+/** When the stub archives a production it is sent: the day and time the page prints it at, in UTC. */
+const ARCHIVED_NOW = "2026-11-18T10:30:00.000Z";
+const NO_LIMIT: StudioSpendView = { spentMicros: 0, reservedMicros: 0, budgetMicros: null, leftMicros: null, line: "No spending limit set. Nothing can be spent until you set one." };
+const LIMITED: StudioSpendView = { spentMicros: 400_000, reservedMicros: 100_000, budgetMicros: 5_000_000, leftMicros: 4_500_000, line: "$0.40 spent and $0.10 reserved of a $5.00 limit." };
+
+interface Production {
+  readonly productionId: string;
+  readonly title: string;
+  readonly formWord: string;
+  readonly scope: string;
+  readonly spend: StudioSpendView;
+  /** The signed-in owner's own production, or another studio's shared with them. */
+  readonly own: boolean;
+  archivedAt: string | null;
+}
+
+/** Two of the owner's own productions, one with a spending limit, and one another studio shares with them. */
+function freshProductions(): Map<string, Production> {
+  const list: Production[] = [
+    { productionId: "prod_night", title: "Overnight, Episode 2", formWord: "Episode", scope: "Episode · Overnight", spend: NO_LIMIT, own: true, archivedAt: null },
+    { productionId: "prod_lamp", title: "Desk lamp, six seconds", formWord: "Commercial", scope: "Commercial · Harbor Lamps", spend: LIMITED, own: true, archivedAt: null },
+    { productionId: "prod_harbor", title: "Harbor at night", formWord: "Film", scope: "Film · Harbor Lamps", spend: NO_LIMIT, own: false, archivedAt: null },
+  ];
+  return new Map(list.map((production) => [production.productionId, production]));
+}
+
+const state = {
+  standing: "owner" as "owner" | "member",
+  productions: freshProductions(),
+  /** Answered, in order, by the next archives and restores instead of doing them. */
+  refusals: [] as { readonly status: number; readonly body: unknown }[],
+  /** Holds the next archive or restore until the test releases it, so it is still being sent while the page is driven. */
+  gate: null as Promise<void> | null,
+  /** Holds every frame answer this long, so a page's own read answers first. */
+  frameDelayMs: 0,
+  posts: [] as { readonly path: string; readonly body: unknown; readonly csrf: unknown }[],
+  reads: { home: 0, archived: 0 },
+};
+
+function production(productionId: string): Production {
+  const found = state.productions.get(productionId);
+  if (found === undefined) throw new Error(`the stub has no ${productionId}`);
+  return found;
+}
+
+const BRIEF = { id: "brief", label: "Brief", purpose: "What was asked for.", stamp: "waiting_human", word: "Waiting for you" } as const;
+
+/** The home as the server sends it: the owner's listed productions with their spend and the archived count; a member's without either. */
+function homeView(): StudioHomeView {
+  const listed = [...state.productions.values()].filter((entry) => entry.archivedAt === null);
+  const row = (entry: Production) => ({
+    productionId: entry.productionId, title: entry.title, form: null, formWord: entry.formWord, scope: entry.scope,
+    waiting: { id: BRIEF.id, label: BRIEF.label, stamp: BRIEF.stamp, word: BRIEF.word },
+  });
+  const shared = listed.filter((entry) => !entry.own).map(row);
+  if (state.standing === "member") return { canCreate: false, items: shared };
+  const archived = [...state.productions.values()].filter((entry) => entry.own && entry.archivedAt !== null).length;
+  return { canCreate: true, archived, items: [...listed.filter((entry) => entry.own).map((entry) => ({ ...row(entry), spend: entry.spend })), ...shared] };
+}
+
+/** Archived productions as the server sends them: newest archived first. */
+function archivedView(): StudioArchivedView {
+  const archived = [...state.productions.values()].filter((entry) => entry.own && entry.archivedAt !== null);
+  archived.sort((a, b) => (b.archivedAt ?? "").localeCompare(a.archivedAt ?? ""));
+  return { items: archived.map((entry) => ({ productionId: entry.productionId, title: entry.title, formWord: entry.formWord, archivedAt: entry.archivedAt ?? "", spend: entry.spend })) };
+}
+
+function frameView(entry: Production): StudioProductionFrameView {
+  const phases = [{ id: "development", name: "Development", number: "01", stages: [BRIEF] }];
+  return state.standing === "member"
+    ? { viewer: { kind: "member", role: "approver" }, productionId: entry.productionId, title: entry.title, scope: entry.scope, waiting: BRIEF.id, phases }
+    : { viewer: { kind: "owner" }, productionId: entry.productionId, title: entry.title, scope: entry.scope, waiting: BRIEF.id, spend: entry.spend, phases };
+}
+
+/** Brief, waiting on the owner: what the production opens on once it is back. */
+function briefView(entry: Production): StudioStageView {
+  return {
+    viewer: { kind: "owner" }, productionId: entry.productionId, productionTitle: entry.title,
+    stage: { id: BRIEF.id, label: BRIEF.label, phase: { id: "development", name: "Development", number: "01" }, craft: null, purpose: BRIEF.purpose, question: "Is this what you asked for?", kind: "authoring" },
+    status: { stamp: BRIEF.stamp, word: BRIEF.word, line: "", links: [], engine: null },
+    version: 1,
+    call: {
+      kind: "decide", question: "Is this what you asked for?", starts: null,
+      accept: { label: "Accept", enabled: true, why: null, whyLinks: [], passkey: false, hasPasskey: true }, sendBack: { enabled: true, passkey: false }, invite: null, links: [],
+    },
+    made: { kind: "document", madeBy: { maker: { kind: "person", name: "you" }, at: "2026-11-16T09:00:00.000Z" }, blocks: [{ type: "rows", rows: [["Title", entry.title], ["Form", entry.formWord]] }] },
+    madeWhen: "16 November", inherited: [], share: null, change: null, notes: [], tools: [], agents: [],
+    empty: { tools: "No tool measures this stage.", agents: "No agent has read this stage." },
+    versions: [{ version: 1, date: "2026-11-16T09:00:00.000Z", when: "16 November", summary: "The brief", by: "you", origin: "human_edit", proposalId: null }],
+    inputs: [], feeds: [], spend: entry.spend, costNote: null, costEmpty: "No generation at this stage.", cost: [], files: [], detailsNote: [], next: null,
+    viewDigest: "sha256:brief",
+  };
+}
+
+/** An archive or a restore: recorded, held while the test holds it, then refused as queued, or done. */
+async function act(ctx: StudioContext, kind: "archive" | "restore"): Promise<void> {
+  const productionId = ctx.params["id"] ?? "";
+  state.posts.push({ path: `/api/studio/productions/${productionId}/${kind}`, body: ctx.readJson(), csrf: ctx.headers["x-csrf-token"] });
+  const gate = state.gate;
+  state.gate = null;
+  if (gate !== null) await gate;
+  const refusal = state.refusals.shift();
+  if (refusal !== undefined) return ctx.json(refusal.status, refusal.body);
+  const entry = state.productions.get(productionId);
+  if (entry === undefined || !entry.own || state.standing === "member") return ctx.json(404, { error: "not_found" });
+  entry.archivedAt = kind === "archive" ? entry.archivedAt ?? ARCHIVED_NOW : null;
+  ctx.json(200, { productionId, archived: kind === "archive" });
+}
+
+function stub(): StudioRouteModule {
+  return [
+    { method: "GET", path: "/auth/session", handle: (ctx: StudioContext) => ctx.json(200, { accountId: "acct_archive", email: "owner@example.test", standing: state.standing, fresh: true, csrfToken: CSRF }) },
+    {
+      method: "GET",
+      path: "/api/studio/home",
+      handle: (ctx: StudioContext) => {
+        state.reads.home += 1;
+        ctx.json(200, homeView());
+      },
+    },
+    {
+      method: "GET",
+      path: "/api/studio/archived",
+      handle: (ctx: StudioContext) => {
+        state.reads.archived += 1;
+        if (state.standing === "member") return ctx.json(404, { error: "not_found" });
+        ctx.json(200, archivedView());
+      },
+    },
+    { method: "POST", path: "/api/studio/productions/:id/archive", handle: (ctx: StudioContext) => act(ctx, "archive") },
+    { method: "POST", path: "/api/studio/productions/:id/restore", handle: (ctx: StudioContext) => act(ctx, "restore") },
+    {
+      method: "GET",
+      path: "/api/studio/productions/:id",
+      handle: async (ctx: StudioContext) => {
+        if (state.frameDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, state.frameDelayMs));
+        const entry = state.productions.get(ctx.params["id"] ?? "");
+        if (entry === undefined || (state.standing === "member" && (entry.own || entry.archivedAt !== null))) return ctx.json(404, { error: "not_found" });
+        if (entry.archivedAt !== null) return ctx.json(409, { error: "archived", productionId: entry.productionId, title: entry.title, archivedAt: entry.archivedAt, spend: entry.spend });
+        ctx.json(200, frameView(entry));
+      },
+    },
+    {
+      method: "GET",
+      path: "/api/studio/productions/:id/stages/:stageId",
+      handle: (ctx: StudioContext) => {
+        const entry = state.productions.get(ctx.params["id"] ?? "");
+        if (entry === undefined || entry.archivedAt !== null || ctx.params["stageId"] !== BRIEF.id) return ctx.json(404, { error: "not_found" });
+        ctx.json(200, briefView(entry));
+      },
+    },
+    // Every other read of an archived production answers 404, and quickly, ahead of the held frame.
+    { method: "GET", path: "/api/studio/productions/:id/notes-calls", handle: (ctx: StudioContext) => ctx.json(404, { error: "not_found" }) },
+  ];
+}
+
+let bundleDir = "";
+let server: Server;
+let origin = "";
+let session: BrowserSession;
+
+beforeAll(async () => {
+  bundleDir = await mkdtemp(path.join(os.tmpdir(), "studio-archive-"));
+  await buildStudioBundle({ outDir: bundleDir });
+  server = createStudioServer(testDeps(), [studioStaticRoutes(await loadStudioBundle(bundleDir)), stub()]);
+  origin = `http://127.0.0.1:${await listenLoopback(server)}`;
+  session = await openBrowserSession({});
+}, TIMEOUT_MS);
+
+afterAll(async () => {
+  try {
+    await session?.close();
+  } finally {
+    await closeServer(server);
+    await rm(bundleDir, { recursive: true, force: true });
+  }
+});
+
+beforeEach(() => {
+  state.standing = "owner";
+  state.productions = freshProductions();
+  state.refusals = [];
+  state.gate = null;
+  state.frameDelayMs = 0;
+  state.posts = [];
+});
+
+async function open(page: Page, address: string, screen: string): Promise<void> {
+  await page.goto(`${origin}${address}`, { waitUntil: "load" });
+  await page.waitForSelector(`main[data-screen="${screen}"][data-ready="true"]`, { timeout: 10_000 });
+}
+
+const rowTitles = (page: Page): Promise<(string | null)[]> => page.$$eval("main .project-row h2", (titles) => titles.map((title) => title.textContent));
+const focusedId = (page: Page): Promise<string> => page.evaluate(() => document.activeElement?.id ?? "");
+const dialogOpen = (page: Page): Promise<boolean> => page.evaluate(() => document.querySelector("dialog")?.open === true);
+const archivedRows = (page: Page) => page.$$eval("main .archived-rows > li", (rows) => rows.map((row) => ({
+  title: row.querySelector("h2")?.textContent ?? null,
+  form: row.querySelector(".project-form")?.textContent ?? null,
+  when: row.querySelector(".meta")?.textContent ?? null,
+  spend: row.querySelector(".spend-line")?.textContent ?? null,
+  restore: row.querySelector("button")?.textContent ?? null,
+})));
+
+/** Every control under a production's row that meets the row's content, another control, or the edge of the window. */
+function rowOverlaps(page: Page): Promise<string[]> {
+  return page.evaluate(() => {
+    const meets = (a: DOMRect, b: DOMRect): boolean => a.left < b.right - 0.5 && b.left < a.right - 0.5 && a.top < b.bottom - 0.5 && b.top < a.bottom - 0.5;
+    const found: string[] = [];
+    for (const limits of Array.from(document.querySelectorAll("main .row-limits"))) {
+      const row = limits.previousElementSibling;
+      const content = row === null ? [] : Array.from(row.querySelectorAll(".project-thumb, h2, .project-form, .spend-line, .spend-meter, .project-stage > *"));
+      const controls = Array.from(limits.children);
+      for (const control of controls) {
+        const box = control.getBoundingClientRect();
+        const name = control.textContent ?? "";
+        if (box.left < -0.5 || box.right > innerWidth + 0.5) found.push(`${name}: outside the window`);
+        // Archive production keeps its words on one line.
+        if (box.height > 60) found.push(`${name}: ${Math.round(box.height)}px tall`);
+        for (const part of content) if (meets(box, part.getBoundingClientRect())) found.push(`${name}: over ${part.className || part.tagName}`);
+        for (const other of controls) if (other !== control && meets(box, other.getBoundingClientRect())) found.push(`${name}: over ${other.textContent ?? ""}`);
+      }
+    }
+    return found;
+  });
+}
+
+/** Every part of the open dialog that leaves it, or meets another part. */
+function dialogOverlaps(page: Page): Promise<string[]> {
+  return page.evaluate(() => {
+    const meets = (a: DOMRect, b: DOMRect): boolean => a.left < b.right - 0.5 && b.left < a.right - 0.5 && a.top < b.bottom - 0.5 && b.top < a.bottom - 0.5;
+    const dialog = document.querySelector("dialog[open]");
+    if (dialog === null) return ["no open dialog"];
+    const frame = dialog.getBoundingClientRect();
+    const found: string[] = [];
+    if (frame.left < -0.5 || frame.right > innerWidth + 0.5 || frame.top < -0.5 || frame.bottom > innerHeight + 0.5) found.push("the dialog leaves the window");
+    const parts = Array.from(dialog.querySelectorAll("h2, .dialog-body > p, button"));
+    for (const part of parts) {
+      const box = part.getBoundingClientRect();
+      if (box.left < frame.left - 0.5 || box.right > frame.right + 0.5) found.push(`${part.textContent ?? ""}: outside the dialog`);
+      for (const other of parts) if (other !== part && meets(box, other.getBoundingClientRect())) found.push(`${part.textContent ?? ""}: over ${other.textContent ?? ""}`);
+    }
+    return found;
+  });
+}
+
+/** Every Restore that meets its row's words or leaves the window. */
+function archivedOverlaps(page: Page): Promise<string[]> {
+  return page.evaluate(() => {
+    const meets = (a: DOMRect, b: DOMRect): boolean => a.left < b.right - 0.5 && b.left < a.right - 0.5 && a.top < b.bottom - 0.5 && b.top < a.bottom - 0.5;
+    const found: string[] = [];
+    for (const row of Array.from(document.querySelectorAll("main .archived-rows > li"))) {
+      const button = row.querySelector(":scope > button");
+      if (button === null) continue;
+      const box = button.getBoundingClientRect();
+      if (box.left < -0.5 || box.right > innerWidth + 0.5) found.push(`${row.querySelector("h2")?.textContent ?? ""}: Restore outside the window`);
+      for (const part of Array.from(row.querySelectorAll(":scope > div > *"))) {
+        if (meets(box, part.getBoundingClientRect())) found.push(`${row.querySelector("h2")?.textContent ?? ""}: Restore over ${part.className || part.tagName}`);
+      }
+    }
+    return found;
+  });
+}
+
+describe("Archive in the browser", () => {
+  test("the owner's own rows carry Archive production, each named for its production; a shared row carries none, and no count shows with nothing archived", async () => {
+    const page = session.page;
+    await open(page, "/studio", "studio");
+    expect(await rowTitles(page)).toEqual(["Overnight, Episode 2", "Desk lamp, six seconds", "Harbor at night"]);
+    // Under each of the owner's rows: Spending limits where no limit is set, then Archive production. The shared row has nothing.
+    expect(await page.$$eval("main .project-list > *", (children) => children.map((child) => child.classList.contains("row-limits") ? Array.from(child.children, (control) => control.textContent) : child.querySelector("h2")?.textContent))).toEqual([
+      "Overnight, Episode 2", ["Spending limits", "Archive production"], "Desk lamp, six seconds", ["Archive production"], "Harbor at night",
+    ]);
+    for (const title of ["Overnight, Episode 2", "Desk lamp, six seconds"]) {
+      expect(await page.getByRole("button", { name: `Archive production ${title}`, exact: true }).count()).toBe(1);
+    }
+    expect(await page.locator('main a[href="/studio/archived"]').count()).toBe(0);
+    expect(await page.locator("main [data-action='archive']").count()).toBe(2);
+  }, TIMEOUT_MS);
+
+  test("Keep it, Close and Escape archive nothing and give the keyboard back to the row's button", async () => {
+    const page = session.page;
+    await open(page, "/studio", "studio");
+    await page.click("#production-0-archive");
+    expect(await page.evaluate(() => {
+      const dialog = document.querySelector("dialog");
+      return {
+        open: dialog?.open === true,
+        title: dialog?.querySelector(".dialog-head h2")?.textContent ?? null,
+        body: dialog?.querySelector(".dialog-body > p")?.textContent ?? null,
+        buttons: Array.from(dialog?.querySelectorAll("button") ?? [], (button) => button.textContent ?? ""),
+        lit: Array.from(dialog?.querySelectorAll("button.lit") ?? [], (button) => button.textContent ?? ""),
+      };
+    })).toEqual({
+      open: true,
+      title: "Archive this production?",
+      body: "Overnight, Episode 2 leaves your productions. Its files, versions and spending are kept, and you can restore it from Archived productions.",
+      buttons: ["Close", "Archive production", "Keep it"],
+      lit: ["Archive production"],
+    });
+    await page.click('dialog[open] button[data-action="keep"]');
+    await page.waitForFunction(() => document.querySelector("dialog")?.open === false && document.activeElement?.id === "production-0-archive");
+
+    // From the keyboard: Enter opens it, Escape closes it.
+    await page.keyboard.press("Enter");
+    await page.waitForSelector("dialog[open]");
+    await page.keyboard.press("Escape");
+    await page.waitForFunction(() => document.querySelector("dialog")?.open === false && document.activeElement?.id === "production-0-archive");
+
+    // Close, in the dialog's head.
+    await page.keyboard.press("Enter");
+    await page.waitForSelector("dialog[open]");
+    await page.click("dialog[open] .dialog-head button");
+    await page.waitForFunction(() => document.querySelector("dialog")?.open === false && document.activeElement?.id === "production-0-archive");
+
+    // Tab reaches Archive production, then Keep it; Enter on Keep it closes the dialog.
+    await page.keyboard.press("Enter");
+    await page.waitForSelector("dialog[open]");
+    const reached: string[] = [];
+    for (let step = 0; step < 4 && reached.at(-1) !== "Keep it"; step += 1) {
+      await page.keyboard.press("Tab");
+      reached.push(await page.evaluate(() => document.activeElement?.textContent ?? ""));
+    }
+    expect(reached.slice(-2)).toEqual(["Archive production", "Keep it"]);
+    await page.keyboard.press("Enter");
+    await page.waitForFunction(() => document.querySelector("dialog")?.open === false && document.activeElement?.id === "production-0-archive");
+
+    expect(state.posts).toEqual([]);
+    expect(await rowTitles(page)).toEqual(["Overnight, Episode 2", "Desk lamp, six seconds", "Harbor at night"]);
+    expect(await page.locator("main .page-notice").count()).toBe(0);
+  }, TIMEOUT_MS);
+
+  test("a confirmed archive is sent once and holds the dialog; the home is then drawn from the server's answer", async () => {
+    const page = session.page;
+    await open(page, "/studio", "studio");
+    const reads = state.reads.home;
+    const { promise: held, resolve: release } = Promise.withResolvers<void>();
+    state.gate = held;
+    await page.click("#production-0-archive");
+    const sent = page.waitForRequest((request) => request.method() === "POST" && request.url().endsWith("/api/studio/productions/prod_night/archive"));
+    await page.dblclick('dialog[open] button[data-action="archive-confirm"]');
+    await sent;
+    expect(await page.evaluate(() => ({
+      confirm: document.querySelector('dialog button[data-action="archive-confirm"]')?.getAttribute("aria-disabled") ?? null,
+      keep: document.querySelector<HTMLButtonElement>('dialog button[data-action="keep"]')?.disabled ?? null,
+      close: document.querySelector<HTMLButtonElement>("dialog .dialog-head button")?.disabled ?? null,
+      focus: document.activeElement?.getAttribute("data-action") ?? null,
+    }))).toEqual({ confirm: "true", keep: true, close: true, focus: "archive-confirm" });
+    // While it is sent, Escape does not take the dialog away.
+    await page.keyboard.press("Escape");
+    expect(await dialogOpen(page)).toBe(true);
+    release();
+    await page.waitForSelector("main .page-notice");
+    expect(await dialogOpen(page)).toBe(false);
+    expect(await page.evaluate(() => ({
+      notice: document.querySelector("main .page-notice")?.textContent ?? null,
+      role: document.querySelector("main .page-notice")?.getAttribute("role") ?? null,
+      link: document.querySelector("main .page-notice a")?.getAttribute("href") ?? null,
+      count: document.querySelector('main .studio-head a[href="/studio/archived"]')?.textContent ?? null,
+      focus: document.activeElement?.tagName ?? null,
+    }))).toEqual({ notice: "Overnight, Episode 2 is archived. Archived productions", role: "status", link: "/studio/archived", count: "Archived productions (1)", focus: "H1" });
+    expect(await rowTitles(page)).toEqual(["Desk lamp, six seconds", "Harbor at night"]);
+    expect(state.reads.home).toBe(reads + 1);
+    expect(state.posts).toEqual([{ path: "/api/studio/productions/prod_night/archive", body: {}, csrf: CSRF }]);
+  }, TIMEOUT_MS);
+
+  test("busy and every other refusal are said in the dialog, one at a time, and nothing is shown as done", async () => {
+    const page = session.page;
+    await open(page, "/studio", "studio");
+    const reads = state.reads.home;
+    state.refusals = [
+      { status: 409, body: { error: "busy", message: BUSY } },
+      { status: 409, body: { error: "busy" } },
+      { status: 404, body: { error: "not_found" } },
+      { status: 403, body: { error: "csrf_refused" } },
+      { status: 500, body: { error: "internal" } },
+    ];
+    await page.click("#production-1-archive");
+    for (const words of [BUSY, BUSY, NOT_YOURS, REFUSED, UNREACHABLE]) {
+      const answered = state.posts.length + 1;
+      await page.click('dialog[open] button[data-action="archive-confirm"]');
+      await page.waitForFunction((text) => document.querySelector("dialog .call-alert")?.textContent === text, words);
+      expect(state.posts.length).toBe(answered);
+      expect(await page.evaluate(() => ({
+        alerts: Array.from(document.querySelectorAll("dialog .call-alert"), (alert) => alert.getAttribute("role")),
+        open: document.querySelector("dialog")?.open === true,
+        held: document.querySelector('dialog button[data-action="archive-confirm"]')?.getAttribute("aria-disabled") ?? null,
+        keep: document.querySelector<HTMLButtonElement>('dialog button[data-action="keep"]')?.disabled ?? null,
+      }))).toEqual({ alerts: ["alert"], open: true, held: null, keep: false });
+    }
+    await page.click('dialog[open] button[data-action="keep"]');
+    await page.waitForFunction(() => document.querySelector("dialog")?.open === false);
+    expect(await rowTitles(page)).toEqual(["Overnight, Episode 2", "Desk lamp, six seconds", "Harbor at night"]);
+    expect(await page.locator("main .page-notice").count()).toBe(0);
+    expect(await page.locator('main a[href="/studio/archived"]').count()).toBe(0);
+    expect(state.reads.home).toBe(reads);
+    expect(production("prod_lamp").archivedAt).toBeNull();
+  }, TIMEOUT_MS);
+
+  test("a session that ends while archiving leaves for sign-in, with the dialog closed", async () => {
+    const page = session.page;
+    await open(page, "/studio", "studio");
+    state.refusals = [{ status: 401, body: { error: "unauthenticated" } }];
+    await page.click("#production-0-archive");
+    await page.click('dialog[open] button[data-action="archive-confirm"]');
+    await page.waitForURL(`${origin}/signin`);
+    expect(await dialogOpen(page)).toBe(false);
+  }, TIMEOUT_MS);
+
+  test("Archived productions lists what was archived, newest first, with what each spent; Restore brings one back from the server's answer", async () => {
+    const page = session.page;
+    production("prod_night").archivedAt = "2026-11-18T09:14:00.000Z";
+    production("prod_lamp").archivedAt = "2026-11-17T16:05:00.000Z";
+    await open(page, "/studio", "studio");
+    expect(await page.textContent('main .studio-head a[href="/studio/archived"]')).toBe("Archived productions (2)");
+    await page.click('main .studio-head a[href="/studio/archived"]');
+    await page.waitForSelector('main[data-screen="archived"][data-ready="true"]');
+    expect(await page.title()).toBe("Archived productions · Baklot");
+    expect(await page.$$eval("main .crumbs a", (links) => links.map((link) => [link.textContent, link.getAttribute("href")]))).toEqual([["Productions", "/studio"]]);
+    expect(await archivedRows(page)).toEqual([
+      { title: "Overnight, Episode 2", form: "Episode", when: "Archived by you, 18 November 2026, 09:14 UTC", spend: NO_LIMIT.line, restore: "Restore" },
+      { title: "Desk lamp, six seconds", form: "Commercial", when: "Archived by you, 17 November 2026, 16:05 UTC", spend: LIMITED.line, restore: "Restore" },
+    ]);
+    // The spend under a limit draws its meter, as on the home; the words say what it is.
+    expect(await page.locator("main .archived-rows .spend-meter").count()).toBe(1);
+    for (const title of ["Overnight, Episode 2", "Desk lamp, six seconds"]) {
+      expect(await page.getByRole("button", { name: `Restore ${title}`, exact: true }).count()).toBe(1);
+    }
+
+    // Restore holds while it is sent, so a second press sends nothing.
+    const { promise: held, resolve: release } = Promise.withResolvers<void>();
+    state.gate = held;
+    const sent = page.waitForRequest((request) => request.method() === "POST" && request.url().endsWith("/api/studio/productions/prod_night/restore"));
+    await page.dblclick("#archived-0-restore");
+    await sent;
+    expect([await page.getAttribute("#archived-0-restore", "aria-disabled"), await focusedId(page)]).toEqual(["true", "archived-0-restore"]);
+    release();
+    await page.waitForSelector("main .page-notice");
+    expect(await page.evaluate(() => ({
+      notice: document.querySelector("main .page-notice")?.textContent ?? null,
+      link: document.querySelector("main .page-notice a")?.getAttribute("href") ?? null,
+      focus: document.activeElement?.tagName ?? null,
+    }))).toEqual({ notice: "Overnight, Episode 2 is back in your productions. Open it", link: "/studio/prod_night", focus: "H1" });
+    expect((await archivedRows(page)).map((row) => row.title)).toEqual(["Desk lamp, six seconds"]);
+    expect(state.posts).toEqual([{ path: "/api/studio/productions/prod_night/restore", body: {}, csrf: CSRF }]);
+
+    // Open it: the production opens on Brief, where it stood.
+    await page.click("main .page-notice a");
+    await page.waitForURL(`${origin}/studio/prod_night/brief`);
+    await page.waitForSelector('main[data-screen="brief"][data-ready="true"]');
+
+    // Home: the production is listed again, and the count is the server's.
+    await open(page, "/studio", "studio");
+    expect(await rowTitles(page)).toEqual(["Overnight, Episode 2", "Harbor at night"]);
+    expect(await page.textContent('main .studio-head a[href="/studio/archived"]')).toBe("Archived productions (1)");
+
+    // The last one restored: nothing is archived, and the home carries no count.
+    await open(page, "/studio/archived", "archived");
+    await page.click("#archived-0-restore");
+    await page.waitForFunction(() => document.querySelector("main .page-list .empty")?.textContent === "Nothing is archived.");
+    await open(page, "/studio", "studio");
+    expect(await page.locator('main a[href="/studio/archived"]').count()).toBe(0);
+    expect(await rowTitles(page)).toEqual(["Overnight, Episode 2", "Desk lamp, six seconds", "Harbor at night"]);
+  }, TIMEOUT_MS);
+
+  test("a refused restore is said on its row, and the row stays", async () => {
+    const page = session.page;
+    production("prod_lamp").archivedAt = "2026-11-17T16:05:00.000Z";
+    await open(page, "/studio/archived", "archived");
+    state.refusals = [{ status: 404, body: { error: "not_found" } }];
+    await page.click("#archived-0-restore");
+    await page.waitForFunction((text) => document.querySelector("main .archived-rows > li > .call-alert")?.textContent === text, NOT_YOURS);
+    expect(await page.evaluate(() => ({
+      role: document.querySelector("main .archived-rows .call-alert")?.getAttribute("role") ?? null,
+      held: document.getElementById("archived-0-restore")?.getAttribute("aria-disabled") ?? null,
+      notices: document.querySelectorAll("main .page-notice").length,
+    }))).toEqual({ role: "alert", held: null, notices: 0 });
+    expect((await archivedRows(page)).map((row) => row.title)).toEqual(["Desk lamp, six seconds"]);
+    expect(production("prod_lamp").archivedAt).not.toBeNull();
+  }, TIMEOUT_MS);
+
+  test("an archived production's addresses show its owner the archived page, and Restore opens the address that was asked for", async () => {
+    const page = session.page;
+    production("prod_night").archivedAt = "2026-11-18T09:14:00.000Z";
+    await open(page, "/studio/prod_night/invite", "archived-production");
+    expect(await page.evaluate(() => ({
+      title: document.title,
+      crumbs: Array.from(document.querySelectorAll("main .crumbs a"), (link) => [link.textContent, link.getAttribute("href")]),
+      heading: document.querySelector("main h1")?.textContent ?? null,
+      lead: document.querySelector("main .lead")?.textContent ?? null,
+      spend: document.querySelector("main .spend-line")?.textContent ?? null,
+      primary: Array.from(document.querySelectorAll("main [data-primary]"), (control) => control.textContent),
+      rail: document.querySelectorAll("#rail").length,
+      stages: document.querySelectorAll('main a[href^="/studio/prod_night/"]').length,
+    }))).toEqual({
+      title: "Overnight, Episode 2 · Archived productions · Baklot",
+      crumbs: [["Productions", "/studio"], ["Archived productions", "/studio/archived"]],
+      heading: "Overnight, Episode 2",
+      lead: "Archived by you, 18 November 2026, 09:14 UTC. Its files, versions and spending are kept.",
+      spend: NO_LIMIT.line,
+      primary: ["Restore"],
+      rail: 0,
+      stages: 0,
+    });
+    await page.click('main button[data-action="restore"]');
+    await page.waitForSelector('main[data-screen="invite"][data-ready="true"]');
+    expect(new URL(page.url()).pathname).toBe("/studio/prod_night/invite");
+    expect(state.posts).toEqual([{ path: "/api/studio/productions/prod_night/restore", body: {}, csrf: CSRF }]);
+
+    // Its own address, archived again: once restored it opens on the stage that waits.
+    production("prod_night").archivedAt = "2026-11-18T09:14:00.000Z";
+    await open(page, "/studio/prod_night", "archived-production");
+    await page.click('main button[data-action="restore"]');
+    await page.waitForURL(`${origin}/studio/prod_night/brief`);
+    await page.waitForSelector('main[data-screen="brief"][data-ready="true"]');
+
+    // A page read beside the frame answers 404 first; the frame's answer is still the one shown.
+    production("prod_night").archivedAt = "2026-11-18T09:14:00.000Z";
+    state.frameDelayMs = 300;
+    await open(page, "/studio/prod_night/notes", "archived-production");
+    state.frameDelayMs = 0;
+
+    // A refused restore is said under the head, and Restore can be pressed again.
+    state.refusals = [{ status: 404, body: { error: "not_found" } }];
+    await page.click('main button[data-action="restore"]');
+    await page.waitForFunction((text) => document.querySelector("main .page-notice")?.textContent === text, NOT_YOURS);
+    expect(await page.evaluate(() => ({
+      role: document.querySelector("main .page-notice")?.getAttribute("role") ?? null,
+      held: document.querySelector('main button[data-action="restore"]')?.getAttribute("aria-disabled") ?? null,
+      path: location.pathname,
+    }))).toEqual({ role: "alert", held: null, path: "/studio/prod_night/notes" });
+  }, TIMEOUT_MS);
+
+  test("an invited member sees no count, no Archive production, no Archived productions page and no archived production", async () => {
+    const page = session.page;
+    state.standing = "member";
+    production("prod_night").archivedAt = "2026-11-18T09:14:00.000Z";
+    await open(page, "/studio", "studio");
+    expect(await page.evaluate(() => ({
+      rows: Array.from(document.querySelectorAll("main .project-row h2"), (title) => title.textContent),
+      archive: document.querySelectorAll('main [data-action="archive"]').length,
+      count: document.querySelectorAll('main a[href="/studio/archived"]').length,
+      money: document.querySelectorAll("main .spend, main .row-limits").length,
+      words: (document.querySelector("main")?.textContent ?? "").includes("rchive"),
+    }))).toEqual({ rows: ["Harbor at night"], archive: 0, count: 0, money: 0, words: false });
+
+    const reads = state.reads.archived;
+    await open(page, "/studio/archived", "not-found");
+    expect(state.reads.archived).toBe(reads);
+    expect((await page.textContent("main")) ?? "").not.toContain("rchive");
+
+    // The shared production, archived by its owner, is no longer in the member's studio.
+    production("prod_harbor").archivedAt = "2026-11-18T09:14:00.000Z";
+    await open(page, "/studio/prod_harbor", "message");
+    expect(await page.textContent("main")).toBe(NOT_YOURS);
+  }, TIMEOUT_MS);
+
+  test("at every studio viewport the home, the confirmation, Archived productions and an archived production measure clean, nothing overlapping", async () => {
+    const page = session.page;
+    state.productions.set("prod_card", { productionId: "prod_card", title: "Battery storage card", formWord: "Episode", scope: "Episode · factual essay", spend: LIMITED, own: true, archivedAt: "2026-11-16T12:00:00.000Z" });
+    try {
+      for (const viewport of STUDIO_VIEWPORTS) {
+        await page.setViewportSize(viewport);
+        await open(page, "/studio", "studio");
+        expect({ viewport, failures: (await measureStudioPage(page, { primary: true, keyboard: true })).failures, overlaps: await rowOverlaps(page) }).toEqual({ viewport, failures: [], overlaps: [] });
+        await page.click("#production-1-archive");
+        expect({ viewport, failures: (await measureStudioPage(page)).failures, overlaps: await dialogOverlaps(page) }).toEqual({ viewport, failures: [], overlaps: [] });
+        await page.click('dialog[open] button[data-action="keep"]');
+        await open(page, "/studio/archived", "archived");
+        expect({ viewport, failures: (await measureStudioPage(page, { keyboard: true })).failures, overlaps: await archivedOverlaps(page) }).toEqual({ viewport, failures: [], overlaps: [] });
+        await open(page, "/studio/prod_card", "archived-production");
+        expect({ viewport, failures: (await measureStudioPage(page, { primary: true, keyboard: true })).failures }).toEqual({ viewport, failures: [] });
+      }
+    } finally {
+      await page.setViewportSize({ width: 1440, height: 900 });
+    }
+    expect(state.posts).toEqual([]);
+  }, TIMEOUT_MS);
+});
