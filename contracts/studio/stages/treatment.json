@@ -25,7 +25,13 @@
   "readers": [
     "story-editor"
   ],
-  "change": null,
+  "change": {
+    "artifactType": "treatment",
+    "editablePaths": ["/text"],
+    "maxOperations": 8,
+    "maxChangedBytes": 4000,
+    "context": ["beats"]
+  },
   "flow": {
     "waitsForLock": false,
     "gate": null,

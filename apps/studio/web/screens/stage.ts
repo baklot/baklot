@@ -25,6 +25,8 @@ export interface StageScreenActions {
 function madeByLine(madeBy: StudioMadeBy): Child[] {
   const maker = madeBy.maker;
   switch (maker.kind) {
+    case "unknown":
+      return [maker.label];
     case "person":
       return [`Made by ${maker.name}`];
     case "generation":
@@ -57,7 +59,7 @@ function madeSection(view: StudioStageView, session: SessionView, actions: Stage
   return h(
     "section",
     { class: "stage-made", "aria-labelledby": "made-h" },
-    h("div", { class: "made-head glass-pane" }, h("h2", { id: "made-h" }, "What was made"), by === null ? null : h("p", { class: "made-by" }, view.madeWhen === null || made.kind === "not_applicable" || made.kind === "nothing" ? by : [...by, `, ${view.madeWhen}`])),
+    h("div", { class: "made-head glass-pane" }, h("h2", { id: "made-h" }, "What was made"), by === null ? null : h("p", { class: "made-by" }, view.madeWhen === null || made.kind === "not_applicable" || made.kind === "nothing" || made.madeBy === null || made.madeBy.at === null ? by : [...by, `, ${view.madeWhen}`])),
     content,
     made.kind === "player" ? made.blocks.map(genericBlock) : null,
   );

@@ -93,6 +93,17 @@ export function genericBlock(block: StudioBlock): HTMLElement | null {
           h("tbody", null, block.rows.map((row) => h("tr", null, row.map((cell, index) => h("td", { "data-label": block.head[index] ?? "" }, cell))))),
         ),
       );
+    case "source":
+      // A supporting passage is the source's own words, quoted verbatim: it carries `data-source-passage`, so the dash rule
+      // of the page measure (proof/measure.ts) sets aside the dashes the source printed there, and only there.
+      return h("div", { class: "rules" }, block.entries.map((entry) => [
+        entry.id === null ? null : ruleRow("Source", h("span", { class: "id" }, entry.id)),
+        ruleRow("Claim", entry.claim),
+        entry.supportingPassage === null ? null : ruleRow("Supporting passage", h("p", { class: "read", "data-source-passage": true }, entry.supportingPassage)),
+        entry.useLimit === null ? null : ruleRow("Use limit", entry.useLimit),
+        entry.published === null ? null : ruleRow("Published", entry.published),
+        entry.note === null ? null : h("p", { class: "read" }, entry.note),
+      ]));
     case "sketch":
       return h("figure", { class: "viewer" },
         h("img", { src: block.media.url, alt: block.caption, "data-anchor-artifact": block.media.artifactId, "data-anchor-revision": block.media.revision, "data-anchor-digest": block.media.digest }),
