@@ -464,12 +464,10 @@
  document.addEventListener("visibilitychange", () => (document.hidden ? pause() : start()));
 
  // ---- the maker's seal ----------------------------------------------------------------------------
- // The Bushido Collective's seal in the window's lower right (identity.css section 12). It is an image
- // with a name and never a control, and it rises clear of any bar along the window's foot: a bar fixed
- // there, or a page's last bar as it scrolls into view.
- const seal = document.createElement("div");
+ // The maker's link rises clear of fixed bars and the page footer.
+ const seal = document.createElement("a");
  seal.className = "maker-seal";
- seal.setAttribute("role", "img");
+ seal.href = "https://withbushido.ai/";
  seal.setAttribute("aria-label", "Forged by The Bushido Collective");
  const lifts = new Map();
  const foot = "IntersectionObserver" in window
