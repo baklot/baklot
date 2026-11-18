@@ -9,6 +9,7 @@ import type { StudioAgentOutput, StudioAgentRunContext, StudioAgentRunnerLease, 
 import { effectiveAgentExecutor, readAgentWork, readAgentWorkIndex } from "../../../packages/pipeline/src/hosted/studio/agent-records.ts";
 import { claimAgentRunner, claimAgentWork, releaseAgentRunner, workTaskEnabled } from "../../../packages/pipeline/src/hosted/studio/agent-work.ts";
 import type { StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
+import { outstandingStudioActions } from "../../../packages/pipeline/src/hosted/studio/controller-core.ts";
 import type { StudioAddress } from "../../../packages/pipeline/src/hosted/studio/controller-core.ts";
 import { studioRuntimeOf } from "./app.ts";
 import { readDeployedConfig, type DeployedEnvironment } from "./config.ts";
@@ -62,7 +63,7 @@ async function executeClaim(
   taskFor: StudioAgentTaskLookup,
   complete: StudioWorkCompletion,
   scheduleRenewal?: RunProductionWorkOptions["scheduleRenewal"],
-): Promise<void> {
+): Promise<"released" | "terminal"> {
   if (claimed.lease === null || rt.agentExecutor === undefined) throw new Error("agent work claim is missing its executor or lease");
   let lease = claimed.lease;
   let completed = false;
@@ -119,7 +120,12 @@ async function executeClaim(
     await tail;
     if (renewalFailed) throw renewalError;
     const after = await readAgentWork(rt.db, address, claimed.workId);
-    if (after === null || after.state === "queued" || after.state === "running") throw new Error("agent executor returned with work still running");
+    if (after === null || after.state === "running") throw new Error("agent executor returned with work still running");
+    if (after.state === "queued") {
+      if (completed || after.lease !== null || after.executor !== null) throw new Error("agent executor returned without releasing its claim");
+      return "released";
+    }
+    return "terminal";
   } finally {
     stop();
     await tail;
@@ -144,10 +150,11 @@ export async function runProductionWork(rt: StudioRuntime, address: StudioAddres
   const started = nowOf(rt);
   let failure: { readonly error: unknown } | undefined;
   const refused = new Set<string>();
+  const released = new Set<string>();
   let failedWorkId: string | undefined;
   try {
     while (nowOf(rt) - started < budget) {
-      const candidates = await claimable(rt, address, taskFor);
+      const candidates = (await claimable(rt, address, taskFor)).filter((work) => !released.has(work.workId));
       let claimed: StudioAgentWorkRecord | null = null;
       for (const candidate of candidates) {
         claimed = await claimAgentWork(rt, address, { workId: candidate.workId, owner: "studio-work", runner, taskFor });
@@ -157,7 +164,7 @@ export async function runProductionWork(rt: StudioRuntime, address: StudioAddres
       if (claimed === null) break;
       failedWorkId = claimed.workId;
       refused.clear();
-      await executeClaim(rt, address, claimed, runner, taskFor, complete, options.scheduleRenewal);
+      if (await executeClaim(rt, address, claimed, runner, taskFor, complete, options.scheduleRenewal) === "released") released.add(claimed.workId);
       failedWorkId = undefined;
     }
   } catch (error) {
@@ -177,8 +184,12 @@ export async function runProductionWork(rt: StudioRuntime, address: StudioAddres
       : null;
     const terminalFailure = failed !== null && (failed.state === "superseded" || failed.state === "done" || failed.state === "held" || failed.state === "unusable");
     if (failure === undefined || terminalFailure) {
-      const remaining = await claimable(rt, address, taskFor);
-      const needsSuccessor = remaining.some((work) => !refused.has(work.workId) && (failure === undefined || (work.state === "queued" && work.workId !== failedWorkId)));
+      const [remaining, outstanding] = await Promise.all([claimable(rt, address, taskFor), outstandingStudioActions(rt.db, address)]);
+      const needsSuccessor = remaining.some((work) => {
+        if (refused.has(work.workId) || (failure !== undefined && (work.state !== "queued" || work.workId === failedWorkId))) return false;
+        if (released.has(work.workId)) return outstanding.length === 0;
+        return outstanding.every((action) => work.subject?.kind === "gate" && work.subject.actionId === action.id);
+      });
       if (needsSuccessor) {
         if (rt.workDispatcher === undefined) throw new Error("agent work dispatcher is required for the successor");
         await rt.workDispatcher.dispatch(address);

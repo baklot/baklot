@@ -8,6 +8,7 @@ import { gateStatusOf, loadStudioBindingState, readStudioWorkflow } from "../../
 import { loadStudioRun, outstandingStudioActions, readStudioHead } from "../../src/hosted/studio/controller-core.ts";
 import { prepareStudioDecision, studioEligibility } from "../../src/hosted/studio/review.ts";
 import { advanceStudio, type StudioAdvanceRuntime } from "../../src/hosted/studio/loop.ts";
+import { readStudioAgentReadDetails } from "../../src/hosted/studio/agent-reads.ts";
 import { completeStudioPlanAssessment, readStudioPlanBound, StudioPlanRefusal, type StudioAgentPrincipal, type StudioPlanCompleteRequest } from "../../src/hosted/studio/plan-assessment.ts";
 import { STUDIO_AFTER_ACT_STEPS, type StudioAct } from "../../src/hosted/studio/after-act.ts";
 import { readStudioPolicy } from "../../src/hosted/studio/production.ts";
@@ -205,7 +206,20 @@ describe("completeStudioPlanAssessment: the recorded verdict (L87)", () => {
     expect(stored.evidenceId).toBe(action.id);
     expect(stored.instrumentAvailable).toBe(true);
     expect(stored.actor).toEqual({ kind: "agent", clientId: AGENT.clientId, onBehalfOf: ACCOUNT });
-    expect(stored.detail).toMatch(/digest sha256:[0-9a-f]{64}$/);
+    expect(stored.detail).toMatch(/^agent read read_[0-9a-f]{32}$/);
+    const readId = stored.detail.slice("agent read ".length);
+    const details = await readStudioAgentReadDetails(db, ADDRESS, readId);
+    expect(details?.work).toBeNull();
+    expect(details?.read).toMatchObject({
+      workId: null, text: completion(action.id, bound.challengeId).summary,
+      answerDigest: studioDigest({ outcome: "pass", summary: completion(action.id, bound.challengeId).summary, evidence: completion(action.id, bound.challengeId).evidence }),
+      assessmentDigest: studioDigest({
+        schema: "studio-plan-assessment-v1", actionId: action.id, challengeId: bound.challengeId,
+        outcome: "pass", summary: completion(action.id, bound.challengeId).summary,
+        evidence: completion(action.id, bound.challengeId).evidence, principal: AGENT,
+      }),
+      executor: { kind: "connected", clientId: AGENT.clientId },
+    });
 
     const recorded = (await runOf(db)).evidence.filter((item) => item.gate === "plan" && item.authority === "agent");
     expect(recorded.length).toBe(1);
@@ -214,6 +228,19 @@ describe("completeStudioPlanAssessment: the recorded verdict (L87)", () => {
     expect(recorded[0]!.instrumentAvailable).toBe(true);
     expect(recorded[0]!.decides).toBe(false);
     expect(await planGateStatus(db)).toBe("passed");
+  });
+
+  test("legacy completion hashes the received summary before text normalization", async () => {
+    const db = await starterWithPendingAssessment();
+    const { action } = await pendingAssessment(db);
+    const bound = await readStudioPlanBound(db, ADDRESS, { productionId: PRODUCTION, principal: AGENT });
+    const request = completion(action.id, bound.challengeId, { summary: "One\u2014two." });
+    await completeStudioPlanAssessment(db, ADDRESS, request, COMPLETE_OPTIONS);
+    const id = resultOf(await actionOf(db, action.id)).detail.slice("agent read ".length);
+    const details = await readStudioAgentReadDetails(db, ADDRESS, id);
+    expect(details?.read.text).toBe("One, two.");
+    expect(details?.read.answerDigest).toBe(studioDigest({ outcome: request.outcome, summary: request.summary, evidence: request.evidence }));
+    expect(details?.work).toBeNull();
   });
 
   test("a connected rejection is recorded as advice and does not fail the plan gate", async () => {
@@ -257,7 +284,8 @@ describe("completeStudioPlanAssessment: the recorded verdict (L87)", () => {
       const view = await readStudioStageView({ db, isProven, clock, leaseMs: LEASE_MS, maxClockSkewMs: SKEW_MS, interpreter: null }, ADDRESS, PERSON, "script-review",
         { reads: { release: STUDIO_GATE_RELEASE, agentGrants: [] }, hasPasskey: false, timeZone: "UTC" });
       expect(view.agents[0]?.status).toBe("pending");
-      expect(view.agents[0]?.read).toBe(`${outcome === "pass" ? "No concerns." : "Raised a concern."} Its written read was not kept for this version. This check does not decide yet: it has no confirmed examples. A person is the check here.`);
+      expect(view.agents[0]?.read).toBe(`${outcome === "pass" ? "No concerns." : "Raised a concern."} ${completion(action.id, bound.challengeId).summary} This check does not decide yet: it has no confirmed examples. A person is the check here.`);
+      expect(view.agents[0]?.detail.source).toContain(`plan-check (${EVIDENCE_DIGEST})`);
     }
   });
 

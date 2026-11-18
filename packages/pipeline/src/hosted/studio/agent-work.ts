@@ -20,7 +20,7 @@ import { readStudioArtifact } from "./artifact-store.ts";
 import { studioArtifactPointerPath, studioDigest, studioSubjectKey, type StudioGateActionPayload, type StudioPerson, type StudioRuntime, type StudioUnitRef } from "./contract.ts";
 import { assertActive, outstandingStudioActions, type StudioAddress, type StudioReader } from "./controller-core.ts";
 import { studioInstrumentCost } from "./control-standing.ts";
-import { parseStudioSelector, resolveStudioSelector, studioArtifactCurrency, studioDecisionBinding, studioEvidenceNodes, studioGateBinding } from "./graph.ts";
+import { parseStudioSelector, resolveStudioSelector, studioArtifactCurrency, studioDecisionBinding, studioEntrySnapshot, studioEvidenceNodes, studioGateBinding } from "./graph.ts";
 import { STUDIO_INSTRUMENTS } from "./instruments/index.ts";
 import { isStudioState, STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND } from "./kind.ts";
 import { HUMAN_CURRENCY_KEYS } from "./review.ts";
@@ -315,7 +315,8 @@ async function gateSourceRows(
       continue;
     }
     for (const entry of resolved.entries) {
-      const artifact = env.source.snapshots.find((item) => item.artifactId === entry.id && item.digest === entry.digest);
+      const bound = studioEntrySnapshot(view.state, entry);
+      const artifact = bound === undefined ? undefined : env.source.snapshots.find((item) => item.artifactId === bound.artifactId && item.revision === bound.revision && item.digest === bound.digest);
       if (!artifact) throw new StateValueIntegrityError("gate maker artifact has no bound source");
       const sources = await effectiveSources(rt, address, env.source, artifact);
       if (sources.length > 0) rows.push(...sources);
@@ -781,7 +782,8 @@ async function gateReviewSourcesReady(rt: StudioRuntime, address: StudioAddress,
     const resolved = resolveStudioSelector(view.state, input.selector, gate.unit.params);
     if ("unavailable" in resolved) return false;
     for (const entry of resolved.entries) {
-      const artifact = env.source.snapshots.find((item) => item.artifactId === entry.id && item.digest === entry.digest);
+      const bound = studioEntrySnapshot(view.state, entry);
+      const artifact = bound === undefined ? undefined : env.source.snapshots.find((item) => item.artifactId === bound.artifactId && item.revision === bound.revision && item.digest === bound.digest);
       if (artifact === undefined) return false;
       if (artifact.content !== null) continue;
       needsMedia = true;

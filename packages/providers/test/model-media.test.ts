@@ -27,7 +27,11 @@ describe("language model media wires", () => {
   const google = JSON.parse(prepareTextRequest(gemini.facts, { ...request, parts: [image, video, audio] }).body);
   expect(google.systemInstruction.parts).toEqual([{ text: "Read the data." }]);
   expect(google.contents[0].parts).toEqual([{ inline_data: { mime_type: "image/png", data: "aGVsbG8=" } }, { file_data: { mime_type: "video/mp4", file_uri: video.fileUri } }, { file_data: { mime_type: "audio/wav", file_uri: audio.fileUri } }]);
-  expect(() => prepareTextRequest(gemini.facts, { ...request, maxOutputTokens: 8193 })).toThrow("output cap is invalid");
+  const fullCap = JSON.parse(prepareTextRequest(gemini.facts, { ...request, maxOutputTokens: 16384 }).body);
+  expect(fullCap.generationConfig.maxOutputTokens).toBe(16384);
+  expect(() => prepareTextRequest(gemini.facts, { ...request, maxOutputTokens: 16385 })).toThrow("output cap is invalid");
+  const smallerModel = { ...gemini.facts, limits: { ...gemini.facts.limits, maxOutputTokens: 8192 } };
+  expect(() => prepareTextRequest(smallerModel, { ...request, maxOutputTokens: 16384 })).toThrow("output cap is invalid");
  });
 
  test("Gemini's fake receives the documented upload fields and deletes the uploaded resource", async () => {
@@ -51,10 +55,13 @@ describe("language model media wires", () => {
   const fake = createOpenAIWireFake();
   const headers = { authorization: `Bearer ${OPENAI_FAKE_API_KEY}`, "content-type": "application/json" };
   const base = { model: "gpt-5.6-terra", instructions: "Read data", text: { format: { type: "json_schema", name: "answer", strict: true, schema } }, store: false, max_output_tokens: 8192 };
-  const send = (part: unknown) => fake.fetch("https://api.openai.com/v1/responses", { method: "POST", headers, body: JSON.stringify({ ...base, input: [{ role: "user", content: [part] }] }) });
-  expect((await send({ type: "input_image", image_url: "data:image/png;base64,aGVsbG8=" })).status).toBe(200);
+  const send = (part: unknown, cap = base.max_output_tokens) => fake.fetch("https://api.openai.com/v1/responses", { method: "POST", headers, body: JSON.stringify({ ...base, max_output_tokens: cap, input: [{ role: "user", content: [part] }] }) });
+  const image = { type: "input_image", image_url: "data:image/png;base64,aGVsbG8=" };
+  expect((await send(image)).status).toBe(200);
+  expect((await send(image, 16384)).status).toBe(200);
+  expect((await send(image, 16385)).status).toBe(400);
   expect((await send({ type: "input_video", video_url: "data:video/mp4;base64,aGVsbG8=" })).status).toBe(400);
-  expect(fake.generations).toHaveLength(1);
+  expect(fake.generations).toHaveLength(2);
  });
 
  test("an upload failure remains visible if deleting its file also fails", async () => {

@@ -28,6 +28,9 @@ export const STUDIO_MEDIA_ACTION_FORMAT = "studio-media-action-v1";
 export const STUDIO_INTERPRET_ACTION_KIND = "studio.interpret";
 /** `payload.format` of a studio interpretation action. */
 export const STUDIO_INTERPRET_ACTION_FORMAT = "studio-interpret-action-v1";
+/** The short-lived action enclosing a hosted agent model call. */
+export const STUDIO_AGENT_WORK_ACTION_KIND = "studio.agent-work";
+export const STUDIO_AGENT_WORK_ACTION_FORMAT = "studio-agent-work-action-v1";
 /** `format` of the review head at `<production>/review/head`. */
 export const STUDIO_REVIEW_HEAD_FORMAT = "studio-review-v1";
 /** `format` of a review version's state at `<production>/reviewVersionStates/<version>`. */

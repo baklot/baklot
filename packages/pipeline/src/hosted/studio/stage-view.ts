@@ -1,4 +1,5 @@
 import { STUDIO_AGENT_ROLES } from "../../../../core/src/studio/agent-roles.ts";
+import { studioAgentReadSchema, type StudioAgentRead } from "../../../../core/src/studio/agent-work.ts";
 import { statusReasonCodeSchema, type ArtifactRef, type ControlMedium, type CreativeStation, type Principal, type StatusReasonCode, type WorkflowStatus } from "../../../../core/src/studio/common.ts";
 import { validateBrief, type Brief } from "../../../../core/src/studio/documents/brief.ts";
 import { validateShotContract } from "../../../../core/src/studio/documents/shot-contract.ts";
@@ -14,6 +15,7 @@ import { hostedActionPath, type Action, type StateDatabase } from "../production
 import { canonicalStateJson, StateValueIntegrityError } from "../state-values.ts";
 import type { WorkflowBinding, WorkflowEvidence } from "../workflow-graph.ts";
 import type { StudioAgentWorkRecord } from "./agent-ports.ts";
+import { agentReadPath, readAgentWork, readStageAgentState } from "./agent-records.ts";
 import { readStudioArtifact, type StudioArtifactRead } from "./artifact-store.ts";
 import { studioAnchorPointsAt, studioAnchorWords, textAt } from "./anchors.ts";
 import { readStudioCommission } from "./commission-store.ts";
@@ -1177,11 +1179,49 @@ async function confirmedSets(db: StateDatabase, person: StudioPerson, node: Stud
   return confirmations;
 }
 
+/** Reads of stage versions do not depend on a controller gate or a running plan. */
+async function recordedStageReads(db: StateDatabase, address: StudioAddress, projection: StudioProjection, stage: StageProjection, reads: StudioReads): Promise<StudioStageRead[]> {
+  const state = await readStageAgentState(db, address, stage.definition.id);
+  const result: StudioStageRead[] = [];
+  for (const read of state.reads) {
+    if (read.subject.kind === "gate") continue;
+    if (read.subject.kind === "candidate") {
+      if (!state.candidate || state.candidate.candidateId !== read.subject.candidateId || state.candidate.state !== "current") continue;
+      if (state.candidate.role === read.role) throw new StateValueIntegrityError("an agent read its own candidate");
+    } else {
+      const artifact = projection.production.state.artifacts.get(read.subject.artifactId);
+      if (!artifact || artifact.revision !== read.subject.revision || artifact.digest !== read.subject.digest) continue;
+    }
+    if (read.workId === null) throw new StateValueIntegrityError("stage read has no work provenance");
+    const work = await readAgentWork(db, address, read.workId);
+    if (!work || work.state !== "done" || work.resultId !== read.readId || work.role !== read.role || work.stageId !== read.stageId
+      || canonicalStateJson(work.subject) !== canonicalStateJson(read.subject) || work.context === null
+      || work.contextDigest !== work.context.digest || work.context.digest !== studioDigest(work.context.items)
+      || work.instructionsDigest !== read.instructionsDigest || canonicalStateJson(work.operationIds) !== canonicalStateJson(read.operationIds)
+      || read.evidence.some((item) => !work.context!.items.some((entry) => entry.id === item.id && entry.digest === item.digest))) {
+      throw new StateValueIntegrityError("stage read provenance is unavailable");
+    }
+    const citations = read.evidence.map((item) => `${item.id} (${item.digest})`).join(", ");
+    const source = citations === "" ? read.source : `${read.source === null ? "" : `${read.source}. `}Cited: ${citations}`;
+    const client = read.executor.clientId === null ? null
+      : reads.agentGrants.find((grant) => grant.clientId === read.executor.clientId)?.clientName ?? read.executor.clientId;
+    result.push({
+      role: STUDIO_AGENT_ROLES[read.role].label,
+      read: read.outcome === "inconclusive" ? `${read.text} A read came back without an answer.` : read.text,
+      status: read.outcome === "no_concerns" ? "passed" : "held", answered: null,
+      detail: { watched: read.watched, source, executor: read.executor.kind, model: read.executor.model, client, decides: false },
+      waiting: null,
+    });
+  }
+  return result;
+}
+
 async function evidenceOf(db: StateDatabase, address: StudioAddress, person: StudioPerson, projection: StudioProjection, stage: StageProjection,
   reads: StudioReads, formatter: Intl.DateTimeFormat, scope?: StudioStageScope): Promise<{ tools: StudioStageMeasurement[]; agents: StudioStageRead[] }> {
   const evaluation = projection.production.evaluation;
   const stationOf = (station: string) => scope === undefined ? station : studioEvidenceStation(projection.registry, station, scope);
-  if (evaluation === null || projection.production.run === null) return { tools: [], agents: [] };
+  const stageReads = await recordedStageReads(db, address, projection, stage, reads);
+  if (evaluation === null || projection.production.run === null) return { tools: [], agents: stageReads };
   const latest = new Map<string, WorkflowEvidence>();
   for (const evidence of projection.production.run.evidence) {
     const unit = evaluation.units.find((item) => item.unit.id === evidence.unitId);
@@ -1199,7 +1239,7 @@ async function evidenceOf(db: StateDatabase, address: StudioAddress, person: Stu
     latest.set(`${evidence.unitId}\u0000${evidence.gate}\u0000${evidence.authority}\u0000${evidence.cost ?? "legacy"}`, evidence);
   }
   const tools: StudioStageMeasurement[] = [];
-  const agents: StudioStageRead[] = [];
+  const agents: StudioStageRead[] = [...stageReads];
   const represented = new Set<string>();
   const confirmationCache = new Map<string, Promise<StudioStageConfirmation[]>>();
   const confirmationsOf = (node: StudioEvidenceNode): Promise<StudioStageConfirmation[]> => {
@@ -1320,14 +1360,45 @@ async function evidenceOf(db: StateDatabase, address: StudioAddress, person: Stu
         const media = mediaOf(node);
         return media === null ? [] : (await confirmationsOf(node)).filter((item) => media.includes(item.medium));
       }))).flat();
+      let recorded: StudioAgentRead | null = null;
+      if (typeof outcome.detail === "string" && outcome.detail.startsWith("agent read ")) {
+        const match = /^agent read (read_[a-f0-9]{32})$/.exec(outcome.detail);
+        if (match === null) throw new StateValueIntegrityError("invalid agent read reference");
+        const parsed = studioAgentReadSchema.safeParse(await db.get(agentReadPath(address, match[1]!)));
+        if (!parsed.success) throw new StateValueIntegrityError("agent read record is missing or invalid");
+        recorded = parsed.data;
+        const expectedResult = recorded.outcome === "no_concerns" ? "pass" : recorded.outcome === "concern" ? "fail" : "env_blocked";
+        const expectedClient = recorded.executor.kind === "hosted" ? "studio-hosted" : recorded.executor.clientId;
+        if (recorded.readId !== match[1] || recorded.productionId !== address.productionId || recorded.subject.kind !== "gate"
+          || recorded.subject.actionId !== action.id || recorded.subject.unitId !== evidence.unitId || recorded.subject.gate !== evidence.gate
+          || recorded.gate === null || recorded.gate.actionId !== action.id || recorded.gate.result !== expectedResult || expectedResult !== evidence.result
+          || outcome.result !== expectedResult || actor.onBehalfOf !== address.accountId || actor.clientId !== expectedClient) {
+          throw new StateValueIntegrityError("agent read does not match its gate evidence");
+        }
+        if (recorded.workId !== null) {
+          const work = await readAgentWork(db, address, recorded.workId);
+          if (!work || work.state !== "done" || work.resultId !== recorded.readId || work.role !== recorded.role
+            || work.stageId !== recorded.stageId || work.subject?.kind !== "gate" || work.subject.actionId !== action.id
+            || work.context === null || work.contextDigest !== work.context.digest || work.context.digest !== studioDigest(work.context.items)
+            || work.instructionsDigest !== recorded.instructionsDigest || canonicalStateJson(work.operationIds) !== canonicalStateJson(recorded.operationIds)
+            || recorded.evidence.some((item) => !work.context!.items.some((entry) => entry.id === item.id && entry.digest === item.digest))) {
+            throw new StateValueIntegrityError("agent read provenance is unavailable");
+          }
+        } else if (recorded.executor.kind !== "connected" || recorded.assessmentDigest === null) {
+          throw new StateValueIntegrityError("legacy agent read provenance is unavailable");
+        }
+      }
+      const citations = recorded?.evidence.map((item) => `${item.id} (${item.digest})`).join(", ") ?? "";
+      const readSource = recorded === null ? (typeof outcome.detail === "string" ? outcome.detail : null)
+        : citations === "" ? recorded.source : `${recorded.source === null ? "" : `${recorded.source}. `}Cited: ${citations}`;
       const words = evidence.result === "pass" ? "No concerns." : evidence.result === "fail" ? "Raised a concern." : "Could not give an answer.";
       agents.push({
-        role: role === undefined ? client : STUDIO_AGENT_ROLES[role].label,
-        read: `${words} Its written read was not kept for this version. ${nodes.length === 0 ? NEVER_READ : standing ? STUDIO_UNCONFIRMED_READ : UNCONFIRMED_CHECK}${confirmations.length === 0 ? "" : ` ${confirmations.map((item) => item.line).join(" ")}`}`,
+        role: recorded === null ? (role === undefined ? client : STUDIO_AGENT_ROLES[role].label) : STUDIO_AGENT_ROLES[recorded.role].label,
+        read: `${words} ${recorded === null ? "Its written read was not kept for this version." : recorded.text} ${nodes.length === 0 ? NEVER_READ : standing ? STUDIO_UNCONFIRMED_READ : UNCONFIRMED_CHECK}${confirmations.length === 0 ? "" : ` ${confirmations.map((item) => item.line).join(" ")}`}`,
         status: "pending", answered: null,
         detail: {
-          watched: evidence.unitId, source: typeof outcome.detail === "string" ? outcome.detail : null,
-          executor: "connected", model: null, client, decides: false,
+          watched: recorded?.watched ?? evidence.unitId, source: readSource,
+          executor: recorded?.executor.kind ?? "connected", model: recorded?.executor.model ?? null, client: recorded?.executor.kind === "hosted" ? null : client, decides: false,
           ...(confirmations.length > 0 ? { confirmations } : {}),
         },
         waiting: null,

@@ -380,6 +380,17 @@ function currentDigest(state: StudioBindingState, type: string, artifactId: stri
  return { digest: snapshot.digest };
 }
 
+/** The stored source of a resolution entry. A shot contract contributes its compiled digest (L5). */
+export function studioEntrySnapshot(state: StudioBindingState, entry: { readonly id: string; readonly digest: string | null }): StudioArtifactSnapshot | undefined {
+ if (entry.digest === null) return undefined;
+ const stored = state.artifacts.get(entry.id);
+ if (stored === undefined) return undefined;
+ if (stored.digest === entry.digest) return stored;
+ if (stored.type !== "shot-contract") return undefined;
+ const compiled = state.shotContracts.get(matchStudioArtifactId("shot-contract", entry.id)?.shotId ?? "");
+ return compiled !== undefined && !("unavailable" in compiled) && compiled.digest === entry.digest ? stored : undefined;
+}
+
 /** An artifact-sourced selector: the current revisions of the type's artifacts that its pattern matches. */
 function resolveArtifactSelector(state: StudioBindingState, parsed: StudioSelector, params: Params, text: string): Outcome {
  if (artifactTypeNode(parsed.type) === undefined) return unavailable(`${parsed.type} is not an artifact type`);

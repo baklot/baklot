@@ -16,7 +16,7 @@ import { readStudioCommission } from "./commission-store.ts";
 import { shotUnit, studioDigest, studioProductionScope, studioSubjectKey, studioUnitOf, type StudioArtifactSnapshot, type StudioBindingState, type StudioEffectiveSource, type StudioGateActionPayload, type StudioRuntime } from "./contract.ts";
 import { readStudioEffectiveDocument } from "./effective.ts";
 import { studioProduction, type StudioAddress } from "./controller-core.ts";
-import { parseStudioSelector, resolveStudioSelector, studioDecisionBinding, studioEvidenceNodes, studioGateBinding } from "./graph.ts";
+import { parseStudioSelector, resolveStudioSelector, studioDecisionBinding, studioEntrySnapshot, studioEvidenceNodes, studioGateBinding } from "./graph.ts";
 import { STUDIO_DEPENDENCY_GRAPH } from "./dependency-graph.ts";
 import { STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND } from "./kind.ts";
 import type { StudioMediaStore } from "./media-store.ts";
@@ -367,7 +367,8 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
       const resolved = resolveStudioSelector(view.state, input.selector, unit.params);
       if ("unavailable" in resolved) fail(`gate input is unavailable: ${resolved.unavailable}`);
       for (const entry of resolved.entries) {
-        const artifact = source.snapshots.find((item) => item.artifactId === entry.id && item.digest === entry.digest);
+        const bound = studioEntrySnapshot(view.state, entry);
+        const artifact = bound === undefined ? undefined : source.snapshots.find((item) => item.artifactId === bound.artifactId && item.revision === bound.revision && item.digest === bound.digest);
         if (!artifact) fail(`gate input ${entry.id} has no bound artifact`);
         if (artifact.content === null) {
           gateNeedsMedia = true;

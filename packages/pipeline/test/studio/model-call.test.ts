@@ -17,7 +17,7 @@ import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { operationClassSettingsPath } from "../../src/hosted/operation-class-settings.ts";
 import { readOperationLedger } from "../../src/hosted/operation-ledger.ts";
 import { emptyActionOperationIndex, hostedActionOperationIndexPath, hostedOperationId, hostedOperationPath, operationInputDigest, operationTransportDigest, OperationRepository, type OperationAuthority, type OperationTransport, type ProviderOperation } from "../../src/hosted/operation-state.ts";
-import { hostedAccountKey, hostedActionPath, hostedProductionPath, type Action, type Json, type Lease, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
+import { hostedAccountKey, hostedActionPath, hostedProductionPath, type Action, type Json, type Lease, type Production, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
 import { loadProviderCatalog, type ProviderCatalog } from "../../src/hosted/provider-catalog.ts";
 import { StudioAdmissionHeld } from "../../src/hosted/studio/admission.ts";
 import { assertStudioLease } from "../../src/hosted/studio/controller-core.ts";
@@ -252,15 +252,32 @@ async function seedOrphan(h: { db: StateDatabase; address: { accountId: string; 
  return begun.operation;
 }
 
-async function reclaim(h: { db: StateDatabase; address: { accountId: string }; claim: { lease: Lease; expectedRevision: number } }) {
- const lease = { ...h.claim.lease, owner: "replacement-worker", claimId: "replacement-claim", epoch: 2 };
+async function reclaim(h: { db: StateDatabase; address: { accountId: string }; claim: { lease: Lease; expectedRevision: number } }, expiresAtMs = h.claim.lease.expiresAtMs) {
+ const lease = { ...h.claim.lease, owner: "replacement-worker", claimId: "replacement-claim", epoch: 2, expiresAtMs };
  await h.db.transaction(async (tx) => {
   const path = hostedActionPath(h.address.accountId, lease.actionId);
   const action = await tx.get<Action>(path);
   if (!action) throw new Error("missing action");
-  tx.set(path, { ...action, owner: lease.owner, claimId: lease.claimId, epoch: lease.epoch });
+  tx.set(path, { ...action, owner: lease.owner, claimId: lease.claimId, epoch: lease.epoch, expiresAtMs });
  });
  return { lease, expectedRevision: h.claim.expectedRevision };
+}
+
+async function bumpRevision(h: { db: StateDatabase; address: { accountId: string; productionId: string } }): Promise<void> {
+ await h.db.transaction(async (tx) => {
+  const path = hostedProductionPath(h.address.accountId, h.address.productionId);
+  const production = await tx.get<Production>(path);
+  if (!production) throw new Error("missing production");
+  tx.set(path, { ...production, revision: production.revision + 1 });
+ });
+}
+
+async function firstOperation(h: { db: StateDatabase; address: { accountId: string; productionId: string } }): Promise<ProviderOperation> {
+ const entries = await readOperationLedger(h.db, h.address.accountId, h.address.productionId);
+ if (!entries[0]) throw new Error("missing operation ledger entry");
+ const operation = await h.db.get<ProviderOperation>(hostedOperationPath(h.address.accountId, entries[0].operationId));
+ if (!operation) throw new Error("missing operation");
+ return operation;
 }
 
 describe("hosted studio model calls", () => {
@@ -659,12 +676,26 @@ describe("hosted studio model calls", () => {
    let caught: unknown;
    try { await callStudioModel(h.db, h.address, h.claim, video(h.request), h.port, h.options); } catch (error) { caught = error; }
    expect(caught).toMatchObject({ code: "invalid_answer" });
+   expect(caught).toMatchObject({ failure: answerText === "not JSON" ? { kind: "parse" } : { kind: "schema", keyword: "required", schemaPath: "#/required" } });
    expect(h.gemini.files).toEqual([]);
    const id = (caught as StudioModelCallRefused).operationId;
    expect((await h.db.get<{ state: string }>(hostedOperationPath(h.address.accountId, id)))?.state).toBe("settled");
    expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(0);
    expect((await h.budget.getAccountBudget())?.spentMicros).toBeGreaterThan(0);
   }
+ });
+
+ test("invalid-answer diagnostics never copy a provider's values or extra property names", async () => {
+  const secretName = "untrustedExtraPropertyName";
+  const secretValue = "untrustedResponseValue";
+  const h = await harness({ keys: ["gemini"], models: [GEMINI], answerText: JSON.stringify({ ...ANSWER, [secretName]: secretValue }) });
+  let caught: unknown;
+  try { await callStudioModel(h.db, h.address, h.claim, h.request, h.port, h.options); } catch (error) { caught = error; }
+  expect(caught).toMatchObject({ code: "invalid_answer", failure: { kind: "schema", keyword: "additionalProperties", schemaPath: "#/additionalProperties" } });
+  const diagnostic = JSON.stringify(caught);
+  expect(diagnostic).not.toContain(secretName);
+  expect(diagnostic).not.toContain(secretValue);
+  expect((await firstOperation(h)).state).toBe("settled");
  });
 
  test("a request with no sourced sound rate is refused before any upload or reservation", async () => {
@@ -765,20 +796,29 @@ describe("hosted studio model calls", () => {
   }
  });
 
- test("a cap over 4096 is bound to the sent request and the reserved quote", async () => {
+ test("the requested 8192 and 16384 output caps reach the priced reservation and wire", async () => {
+  for (const cap of [8192, 16384]) {
+   const h = await harness({ address: "library", keys: ["gemini"], models: [GEMINI] });
+   let counted = -1;
+   let reserved = -1;
+   const port: StudioModelPort = { ...h.port, async count(call, options) { const out = await h.port.count(call, options); if (out.ok) counted = out.inputTokens; return out; }, async send(call, options) { reserved = (await h.budget.getAccountBudget())?.reservedMicros ?? -1; return h.port.send(call, options); } };
+   const result = await callStudioModel(h.db, h.address, h.claim, { ...h.request, maxOutputTokens: cap }, port, h.options);
+   const facts = h.port.factsOf(result.provider, result.model)!;
+   const expected = interpretationQuote(facts, { countedInput: counted, today: "2026-11-12", outputCap: cap });
+   const old = interpretationQuote(facts, { countedInput: counted, today: "2026-11-12", outputCap: 4096 });
+   if (expected === null || old === null) throw new Error("the model's source facts must price both output caps");
+   expect(reserved).toBe(expected);
+   expect(reserved).toBeGreaterThan(old);
+   expect((h.gemini.generations[0]?.body as { generationConfig: { maxOutputTokens: number } }).generationConfig.maxOutputTokens).toBe(cap);
+  }
+ });
+
+ test("a cap above 16384 refuses before quotation, reservation or send", async () => {
   const h = await harness({ address: "library", keys: ["gemini"], models: [GEMINI] });
-  let counted = -1;
-  let reserved = -1;
-  const port: StudioModelPort = { ...h.port, async count(call, options) { const out = await h.port.count(call, options); if (out.ok) counted = out.inputTokens; return out; }, async send(call, options) { reserved = (await h.budget.getAccountBudget())?.reservedMicros ?? -1; return h.port.send(call, options); } };
-  const request = { ...h.request, maxOutputTokens: 8192 };
-  const result = await callStudioModel(h.db, h.address, h.claim, request, port, h.options);
-  const facts = h.port.factsOf(result.provider, result.model)!;
-  const expected = interpretationQuote(facts, { countedInput: counted, today: "2026-11-12", outputCap: 8192 });
-  const old = interpretationQuote(facts, { countedInput: counted, today: "2026-11-12", outputCap: 4096 });
-  if (expected === null || old === null) throw new Error("the model's source facts must price both output caps");
-  expect(reserved).toBe(expected);
-  expect(reserved).toBeGreaterThan(old);
-  expect((h.gemini.generations[0]?.body as { generationConfig: { maxOutputTokens: number } }).generationConfig.maxOutputTokens).toBe(8192);
+  await expect(callStudioModel(h.db, h.address, h.claim, { ...h.request, maxOutputTokens: 16385 }, h.port, h.options)).rejects.toThrow("the output cap must be from 1 to 16384");
+  expect(h.gemini.requests).toHaveLength(0);
+  expect(await readOperationLedger(h.db, h.address.accountId, h.address.productionId)).toHaveLength(0);
+  expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(0);
  });
 
  test("a catalog-change readmission cannot exceed the first reservation's ceiling", async () => {
@@ -837,7 +877,7 @@ describe("hosted studio model calls", () => {
   const h = await harness({ address: "checks", keys: ["gemini"], models: [GEMINI] });
   await expect(callStudioModel(h.db, h.address, h.claim, { ...h.request, pin: null }, h.port, h.options)).rejects.toThrow("requires a model pin");
   await expect(callStudioModel(h.db, h.address, h.claim, { ...h.request, operationClass: "shot-still" }, h.port, h.options)).rejects.toThrow("not a hosted model call");
-  await expect(callStudioModel(h.db, h.address, h.claim, { ...h.request, maxOutputTokens: 8193 }, h.port, h.options)).rejects.toThrow("output cap");
+  await expect(callStudioModel(h.db, h.address, h.claim, { ...h.request, maxOutputTokens: 16385 }, h.port, h.options)).rejects.toThrow("output cap");
   await expect(callStudioModel(h.db, h.address, h.claim, { ...h.request, schema: { ...SCHEMA, $async: true } }, h.port, h.options)).rejects.toThrow("asynchronous answer schemas");
   const invalid = video({ ...h.request, parts: [{ kind: "video", input: { ...MEDIA_REF, digest: `sha256:${"0".repeat(64)}` } }] });
   await expect(callStudioModel(h.db, h.address, h.claim, invalid, h.port, h.options)).rejects.toThrow("does not match its digest");
@@ -925,6 +965,222 @@ describe("hosted studio model calls", () => {
    const result = await callStudioModel(h.db, h.address, h.claim, h.request, h.port, h.options);
    expect(result.settledMicros).toBeGreaterThan(0);
    expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(0);
+  } finally { warning.mockRestore(); }
+ });
+
+ test("a key error or missing key releases its own reservation after lease or revision movement", async () => {
+  for (const movement of ["lease", "revision"] as const) for (const outcome of ["throws", "no-key"] as const) {
+   const h = await harness({ address: "library", keys: ["gemini"], models: [GEMINI] });
+   let now = NOW_MS, reads = 0;
+   const options = {
+    ...h.options, clock: () => now,
+    keys: async (account: string, provider: string) => {
+     if (++reads === 3) {
+      if (movement === "lease") now = h.claim.lease.expiresAtMs;
+      else await bumpRevision(h);
+      if (outcome === "throws") throw new Error("vault unavailable");
+      return null;
+     }
+     return h.options.keys(account, provider);
+    },
+   };
+   const warning = spyOn(console, "warn").mockImplementation(() => { });
+   try {
+    const call = callStudioModel(h.db, h.address, h.claim, h.request, h.port, options);
+    if (outcome === "throws") await expect(call).rejects.toThrow("vault unavailable");
+    else await expect(call).rejects.toMatchObject({ reason: "credential_unavailable" });
+    expect(await firstOperation(h)).toMatchObject({ state: "not_submitted", dispatchNonce: null, actualMicros: 0, costEvidenceDigest: "hosted:cancelled-before-dispatch", accounting: { basis: "proven_not_submitted" } });
+    expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(0);
+    expect((await h.budget.getProductionBudget(h.address.productionId))?.reservedMicros).toBe(0);
+    expect(warning.mock.calls).toEqual([]);
+    expect(h.gemini.generations).toHaveLength(0);
+   } finally { warning.mockRestore(); }
+  }
+ });
+
+ test("dispatch rejection after a revision or lease move releases and permits one later send", async () => {
+  for (const movement of ["revision", "lease"] as const) {
+   const h = await harness({ address: "library", keys: ["gemini"], models: [GEMINI] });
+   let now = NOW_MS, reads = 0, admitted = false, moved = false;
+   const options = {
+    ...h.options, clock: () => now,
+    keys: async (account: string, provider: string) => {
+     if (++reads === 3) {
+      admitted = true;
+      if (movement === "revision") await bumpRevision(h);
+     }
+     return h.options.keys(account, provider);
+    },
+    callerGuard: async () => {
+     if (movement === "lease" && admitted && !moved) { moved = true; now = h.claim.lease.expiresAtMs; }
+    },
+   };
+   const warning = spyOn(console, "warn").mockImplementation(() => { });
+   try {
+    await expect(callStudioModel(h.db, h.address, h.claim, h.request, h.port, options)).rejects.toThrow(movement === "revision" ? "production revision or status conflict" : "stale or expired lease");
+    const first = await firstOperation(h);
+    expect(first).toMatchObject({ state: "not_submitted", actualMicros: 0 });
+    if (movement === "revision") expect(first.dispatchNonce).toBeNull();
+    else expect(first).toMatchObject({ dispatchConsumed: false, dispatchNonce: expect.any(String) });
+    expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(0);
+    expect((await h.budget.getProductionBudget(h.address.productionId))?.reservedMicros).toBe(0);
+    expect(warning.mock.calls).toEqual([]);
+    expect(h.gemini.generations).toHaveLength(0);
+    const claim = movement === "revision" ? { lease: h.claim.lease, expectedRevision: 1 } : await reclaim(h, now + 300_000);
+    await callStudioModel(h.db, h.address, claim, h.request, h.port, { ...h.options, clock: () => now });
+    const entries = await readOperationLedger(h.db, h.address.accountId, h.address.productionId);
+    expect(entries).toHaveLength(2);
+    expect((await h.db.get<ProviderOperation>(hostedOperationPath(h.address.accountId, entries[1]!.operationId)))?.state).toBe("settled");
+    expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(0);
+    expect(h.gemini.generations).toHaveLength(1);
+   } finally { warning.mockRestore(); }
+  }
+ });
+
+ test("a consumed permit is never zero-settled even when a stale read says unconsumed", async () => {
+  const h = await harness({ address: "library", keys: ["gemini"], models: [GEMINI] });
+  let now = NOW_MS, stale = false, lost = false;
+  const db: StateDatabase = {
+   async get<T>(path: string): Promise<T | null> {
+    const value = await h.db.get<T>(path);
+    if (stale && path.includes("/operations/") && value !== null && typeof value === "object") {
+     stale = false;
+     return { ...value, dispatchConsumed: false };
+    }
+    return value;
+   },
+   listActions: (accountKey, productionId) => h.db.listActions(accountKey, productionId),
+   async transaction<T>(body: (tx: StateTransaction) => Promise<T>): Promise<T> {
+    let consumed = false;
+    const value = await h.db.transaction((tx) => body({
+     get: <V>(path: string) => tx.get<V>(path),
+     create: (path, data) => tx.create(path, data),
+     set: (path, data) => {
+      if (path.includes("/operations/") && data !== null && typeof data === "object" && "state" in data && data.state === "dispatching" && "dispatchConsumed" in data && data.dispatchConsumed === true) consumed = true;
+      tx.set(path, data);
+     },
+     delete: (path) => tx.delete(path),
+    }));
+    if (consumed && !lost) { lost = true; stale = true; now = h.claim.lease.expiresAtMs; throw new Error("the consume acknowledgement was lost"); }
+    return value;
+   },
+  };
+  const warning = spyOn(console, "warn").mockImplementation(() => { });
+  try {
+   await expect(callStudioModel(db, h.address, h.claim, h.request, h.port, { ...h.options, clock: () => now })).rejects.toThrow("the consume acknowledgement was lost");
+   const operation = await firstOperation(h);
+   expect(operation).toMatchObject({ state: "dispatching", dispatchConsumed: true });
+   expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(operation.maximumMicros);
+   expect(warning.mock.calls).toEqual([[JSON.stringify({ event: "studio_model_reservation_release_failed", count: 1, operationId: operation.id })]]);
+   expect(h.gemini.generations).toHaveLength(0);
+   const next = await reclaim(h, now + 300_000);
+   await expect(callStudioModel(h.db, h.address, next, h.request, h.port, { ...h.options, clock: () => now })).rejects.toMatchObject({ code: "submission_unknown", operationId: operation.id });
+   expect((await firstOperation(h)).state).toBe("unknown");
+   expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(operation.maximumMicros);
+   expect(h.gemini.generations).toHaveLength(0);
+  } finally { warning.mockRestore(); }
+ });
+
+ test("a release refuses a foreign permit issued after its stale reserved read", async () => {
+  const h = await harness({ address: "library", keys: ["gemini"], models: [GEMINI] });
+  let reads = 0, admitted = false, armed = false;
+  const authority: OperationAuthority = {
+   quote: async () => { throw new Error("not used"); },
+   dispatch: async () => { },
+   cost: async () => { throw new Error("not used"); },
+  };
+  const foreign = new OperationRepository(h.db, h.address.accountId, { clock: () => NOW_MS, maxClockSkewMs: 0, authority });
+  const db: StateDatabase = {
+   async get<T>(path: string): Promise<T | null> {
+    const snapshot = await h.db.get<T>(path);
+    if (armed && path.includes("/operations/") && snapshot !== null) {
+     armed = false;
+     const operation = await firstOperation(h);
+     await foreign.authorizeDispatch({ operationId: operation.id, productionId: h.address.productionId, expectedRevision: h.claim.expectedRevision, lease: h.claim.lease });
+    }
+    return snapshot;
+   },
+   listActions: (accountKey, productionId) => h.db.listActions(accountKey, productionId),
+   transaction: (body) => h.db.transaction(body),
+  };
+  const options = {
+   ...h.options,
+   keys: async (account: string, provider: string) => { if (++reads === 3) admitted = true; return h.options.keys(account, provider); },
+   callerGuard: async () => { if (admitted) { armed = true; throw new Error("the caller moved"); } },
+  };
+  const warning = spyOn(console, "warn").mockImplementation(() => { });
+  try {
+   await expect(callStudioModel(db, h.address, h.claim, h.request, h.port, options)).rejects.toThrow("the caller moved");
+   const operation = await firstOperation(h);
+   expect(operation).toMatchObject({ state: "dispatching", dispatchConsumed: false, dispatchNonce: expect.any(String) });
+   expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(operation.maximumMicros);
+   expect(warning.mock.calls).toEqual([[JSON.stringify({ event: "studio_model_reservation_release_failed", count: 1, operationId: operation.id })]]);
+   expect(h.gemini.generations).toHaveLength(0);
+  } finally { warning.mockRestore(); }
+ });
+
+ test("a release refuses changed admitted terms and preserves the key error", async () => {
+  for (const field of ["quoteDigest", "transportDigest", "credentialRevision"] as const) {
+   const h = await harness({ address: "library", keys: ["gemini"], models: [GEMINI] });
+   let reads = 0;
+   const options = {
+    ...h.options, keys: async (account: string, provider: string) => {
+     if (++reads === 3) {
+      const operation = await firstOperation(h);
+      const changed = field === "credentialRevision" ? { ...operation, credentialRevision: operation.credentialRevision + 1 }
+       : { ...operation, [field]: `${operation[field]}-changed` };
+      await h.db.transaction(async (tx) => { tx.set(hostedOperationPath(h.address.accountId, operation.id), changed); });
+      throw new Error("vault unavailable");
+     }
+     return h.options.keys(account, provider);
+    },
+   };
+   const warning = spyOn(console, "warn").mockImplementation(() => { });
+   try {
+    await expect(callStudioModel(h.db, h.address, h.claim, h.request, h.port, options)).rejects.toThrow("vault unavailable");
+    const operation = await firstOperation(h);
+    expect(operation.state).toBe("reserved");
+    expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(operation.maximumMicros);
+    expect(warning.mock.calls).toEqual([[JSON.stringify({ event: "studio_model_reservation_release_failed", count: 1, operationId: operation.id })]]);
+    expect(h.gemini.generations).toHaveLength(0);
+   } finally { warning.mockRestore(); }
+  }
+ });
+
+ test("an unacknowledged permit stays held for recovery and is not released by this call", async () => {
+  const h = await harness({ address: "library", keys: ["gemini"], models: [GEMINI] });
+  let lost = false;
+  const db: StateDatabase = {
+   get: <T>(path: string) => h.db.get<T>(path),
+   listActions: (accountKey, productionId) => h.db.listActions(accountKey, productionId),
+   async transaction<T>(body: (tx: StateTransaction) => Promise<T>): Promise<T> {
+    let issued = false;
+    const value = await h.db.transaction((tx) => body({
+     get: <V>(path: string) => tx.get<V>(path),
+     create: (path, data) => tx.create(path, data),
+     set: (path, data) => {
+      if (path.includes("/operations/") && data !== null && typeof data === "object" && "state" in data && data.state === "dispatching" && "dispatchConsumed" in data && data.dispatchConsumed === false) issued = true;
+      tx.set(path, data);
+     },
+     delete: (path) => tx.delete(path),
+    }));
+    if (issued && !lost) { lost = true; throw new Error("the permit acknowledgement was lost"); }
+    return value;
+   },
+  };
+  const warning = spyOn(console, "warn").mockImplementation(() => { });
+  try {
+   await expect(callStudioModel(db, h.address, h.claim, h.request, h.port, h.options)).rejects.toThrow("the permit acknowledgement was lost");
+   const operation = await firstOperation(h);
+   expect(operation).toMatchObject({ state: "dispatching", dispatchConsumed: false, dispatchNonce: expect.any(String) });
+   expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(operation.maximumMicros);
+   expect(warning.mock.calls).toEqual([]);
+   expect(h.gemini.generations).toHaveLength(0);
+   const claim = await reclaim(h);
+   await callStudioModel(h.db, h.address, claim, h.request, h.port, h.options);
+   expect((await firstOperation(h)).state).toBe("not_submitted");
+   expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(0);
+   expect(h.gemini.generations).toHaveLength(1);
   } finally { warning.mockRestore(); }
  });
 
