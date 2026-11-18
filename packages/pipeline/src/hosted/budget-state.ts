@@ -1,6 +1,7 @@
 import { hostedAccountKey, hostedProductionPath, StateConflict } from "./production-state.ts";
 import type { Action, PaidReservation, Production, StateDatabase, StateTransaction } from "./production-state.ts";
 import type { ProviderOperation } from "./operation-state.ts";
+import { STUDIO_LIBRARY_PRODUCTION_ID } from "./studio/library.ts";
 import {
  applyAccountingBudgetChange,
  computeAccountingTransition,
@@ -32,6 +33,8 @@ export interface Reservation {
  accounting?: OperationAccounting;
  /** Absent on legacy reservations, which also hold funds in the legacy account budget. */
  productionOnly?: true;
+ /** Freeform asset work is bounded by this action's owner approval and holds no budget. */
+ feeApproval?: { readonly actionId: string; readonly revision: number };
  stationId?: string;
 }
 /** The resolver must use trusted pricing/configuration and must not trust a
@@ -57,9 +60,20 @@ function checkedStationId(stationId: string): string {
  return stationId;
 }
 function money(value: number): boolean { return Number.isSafeInteger(value) && value >= 0; }
-/** A present classification must be exactly true; malformed records are not legacy authority. */
+/** A malformed or ambiguous classification must never be interpreted as legacy authority. */
 export function validateReservationBudgetKind(reservation: Reservation): void {
- if ("productionOnly" in reservation && reservation.productionOnly !== true) throw new StateConflict("invalid reservation budget classification");
+ if (typeof reservation !== "object" || reservation === null || Array.isArray(reservation)) throw new StateConflict("invalid reservation budget classification");
+ if (("productionOnly" in reservation && reservation.productionOnly !== true) ||
+  (reservation.productionOnly === true && reservation.productionId === STUDIO_LIBRARY_PRODUCTION_ID)) throw new StateConflict("invalid reservation budget classification");
+ if ("feeApproval" in reservation) {
+  const approval = reservation.feeApproval;
+  if ("productionOnly" in reservation || typeof approval !== "object" || approval === null || Array.isArray(approval) ||
+   Object.keys(approval).length !== 2 || typeof approval.actionId !== "string" || !approval.actionId.trim() ||
+   Buffer.byteLength(approval.actionId, "utf8") > 500 || !Number.isSafeInteger(approval.revision) || approval.revision < 1 ||
+   reservation.productionId !== STUDIO_LIBRARY_PRODUCTION_ID || reservation.stationId !== undefined) {
+   throw new StateConflict("invalid reservation budget classification");
+  }
+ }
 }
 function validBudget(budget: Budget | null): asserts budget is Budget {
  if (!budget || !money(budget.limitMicros) || !money(budget.reservedMicros) || !money(budget.spentMicros) || (budget.revision !== undefined && !money(budget.revision)) || typeof budget.breached !== "boolean" || !Number.isSafeInteger(budget.reservedMicros + budget.spentMicros)) throw new StateConflict("missing or invalid budget");
@@ -111,6 +125,7 @@ export class BudgetRepository {
  /** Reserve against the production and optional station caps in the caller's transaction. Call only after all
   * other transaction reads, including trusted price and authority reads. */
  async reserveInTransaction(tx: StateTransaction, productionId: string, reservationId: string, maximumMicros: number, scope?: { stationId: string; optional?: true }): Promise<Reservation> {
+  if (productionId === STUDIO_LIBRARY_PRODUCTION_ID) throw new StateConflict("shared-library work requires fee approval");
   const stationPath = scope === undefined ? null : stationBudgetPath(this.accountId, productionId, scope.stationId);
   const productionPath = productionBudgetPath(this.accountId, productionId);
   const path = reservationPath(this.accountId, reservationId);
@@ -153,6 +168,7 @@ export class BudgetRepository {
   expectedOperation?: {
    id: string;
    productionId: string;
+   parentActionId?: string;
    maximumMicros: number;
    state: string;
    actualMicros: number | null;
@@ -167,11 +183,12 @@ export class BudgetRepository {
   if (reservation.accounting === undefined || (expectedOperation && expectedOperation.accounting === undefined)) {
    throw new StateConflict("accounting_legacy_unclassified");
   }
-  const filmPath = productionBudgetPath(this.accountId, reservation.productionId);
+  const feeOnly = reservation.feeApproval !== undefined;
+  const filmPath = feeOnly ? null : productionBudgetPath(this.accountId, reservation.productionId);
   const stationPath = reservation.stationId === undefined ? null : stationBudgetPath(this.accountId, reservation.productionId, reservation.stationId);
-  const accountPath = reservation.productionOnly === true ? null : legacyAccountBudgetPath(this.accountId);
+  const accountPath = feeOnly || reservation.productionOnly === true ? null : legacyAccountBudgetPath(this.accountId);
   const account = accountPath === null ? null : checkedBudget(await tx.get<Budget>(accountPath));
-  const film = checkedBudget(await tx.get<Budget>(filmPath));
+  const film = filmPath === null ? null : checkedBudget(await tx.get<Budget>(filmPath));
   const stationRead = stationPath === null ? null : await tx.get<Budget>(stationPath);
   const station = stationPath === null ? null : { path: stationPath, budget: checkedBudget(stationRead) };
   if (!money(reservation.maximumMicros) || reservation.maximumMicros === 0) throw new StateConflict("invalid reservation");
@@ -179,7 +196,8 @@ export class BudgetRepository {
    if (
     reservation.actionId !== expectedOperation.id ||
     reservation.productionId !== expectedOperation.productionId ||
-    reservation.maximumMicros !== expectedOperation.maximumMicros
+    reservation.maximumMicros !== expectedOperation.maximumMicros ||
+    (reservation.feeApproval !== undefined && reservation.feeApproval.actionId !== expectedOperation.parentActionId)
    ) {
     throw new StateConflict("reservation does not match operation identity");
    }
@@ -209,7 +227,7 @@ export class BudgetRepository {
 
   const deltaReserved = transition.releaseReservation ? -reservation.maximumMicros : 0;
   if (transition.releaseReservation) {
-   if (reservation.status !== "reserved" || (account !== null && account.reservedMicros < reservation.maximumMicros) || film.reservedMicros < reservation.maximumMicros || (station !== null && station.budget.reservedMicros < reservation.maximumMicros)) {
+   if (reservation.status !== "reserved" || (account !== null && account.reservedMicros < reservation.maximumMicros) || (film !== null && film.reservedMicros < reservation.maximumMicros) || (station !== null && station.budget.reservedMicros < reservation.maximumMicros)) {
     throw new StateConflict("invalid reservation");
    }
   }
@@ -222,7 +240,7 @@ export class BudgetRepository {
    reservation.maximumMicros,
    transition.provisionalDebitToCover,
   );
-  const nextFilm = applyAccountingBudgetChange(
+  const nextFilm = film === null ? null : applyAccountingBudgetChange(
    film,
    transition.deltaUsed,
    deltaReserved,
@@ -243,7 +261,7 @@ export class BudgetRepository {
   };
 
   if (accountPath !== null && nextAccount !== null) tx.set(accountPath, nextAccount);
-  tx.set(filmPath, nextFilm);
+  if (filmPath !== null && nextFilm !== null) tx.set(filmPath, nextFilm);
   if (stationNext !== null) tx.set(stationNext.path, stationNext.budget);
   tx.set(path, updated);
   return updated;
@@ -263,16 +281,21 @@ export class BudgetRepository {
   for (const { operation, evidenceDigest } of items) {
    const path = reservationPath(this.accountId, operation.id);
    const reservation = await tx.get<Reservation>(path);
-   if (!reservation || reservation.accounting === undefined || operation.accounting === undefined) throw new StateConflict("accounting_legacy_unclassified");
+   if (!reservation) throw new StateConflict("accounting_legacy_unclassified");
    validateReservationBudgetKind(reservation);
-   if (reservation.actionId !== operation.id || reservation.productionId !== operation.productionId || reservation.maximumMicros !== operation.maximumMicros) throw new StateConflict("reservation does not match operation identity");
+   if (reservation.accounting === undefined || operation.accounting === undefined) throw new StateConflict("accounting_legacy_unclassified");
+   if (reservation.actionId !== operation.id || reservation.productionId !== operation.productionId || reservation.maximumMicros !== operation.maximumMicros ||
+    (reservation.feeApproval !== undefined && reservation.feeApproval.actionId !== operation.parentActionId)) throw new StateConflict("reservation does not match operation identity");
    validateAccountedOperation(operation, reservation);
    const observation: VerifiedAccountingObservation = { basis: "owner_write_off", micros: operation.maximumMicros, evidenceDigest };
    const transition = computeAccountingTransition(reservation.accounting, reservation.status, reservation.actualMicros, reservation.settlementEvidence, observation, reservation.maximumMicros);
    if (!transition.releaseReservation || reservation.status !== "reserved") throw new StateConflict("invalid reservation");
-   const paths = [productionBudgetPath(this.accountId, reservation.productionId)];
-   if (reservation.productionOnly !== true) paths.push(legacyAccountBudgetPath(this.accountId));
-   if (reservation.stationId !== undefined) paths.push(stationBudgetPath(this.accountId, reservation.productionId, reservation.stationId));
+   const paths: string[] = [];
+   if (reservation.feeApproval === undefined) {
+    paths.push(productionBudgetPath(this.accountId, reservation.productionId));
+    if (reservation.productionOnly !== true) paths.push(legacyAccountBudgetPath(this.accountId));
+    if (reservation.stationId !== undefined) paths.push(stationBudgetPath(this.accountId, reservation.productionId, reservation.stationId));
+   }
    for (const budgetPath of paths) {
     const budget = await readBudget(budgetPath);
     if (budget.reservedMicros < reservation.maximumMicros) throw new StateConflict("invalid reservation");

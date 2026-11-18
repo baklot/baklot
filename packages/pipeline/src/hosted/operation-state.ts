@@ -232,12 +232,15 @@ export async function verifyPendingMediaResultInTransaction(tx: StateTransaction
   !operation.dispatchNonce || operation.dispatchConsumed !== true || operation.resultDigest !== input.outputDigest || (!operation.providerJobId && !["elevenlabs.tts", "fal.flux"].includes(operation.provider)) ||
   !validMediaEstimateConsent(input.accountId, operation, input.unitType)) throw new StateConflict("pending media operation not authorized");
  const reservation = await tx.get<Reservation>(reservationPath(input.accountId, operation.id));
- const production = await tx.get<Budget>(productionBudgetPath(input.accountId, input.productionId));
  if (!reservation || reservation.actionId !== operation.id || reservation.productionId !== input.productionId || reservation.status !== "reserved" ||
-  reservation.maximumMicros !== operation.maximumMicros || reservation.actualMicros !== null || reservation.settlementEvidence !== null ||
-  !production || !Number.isSafeInteger(production.reservedMicros) ||
-  production.reservedMicros < operation.maximumMicros) throw new StateConflict("pending media reservation unavailable");
+  reservation.maximumMicros !== operation.maximumMicros || reservation.actualMicros !== null || reservation.settlementEvidence !== null) throw new StateConflict("pending media reservation unavailable");
  validateReservationBudgetKind(reservation);
+ if (reservation.feeApproval !== undefined) {
+  if (reservation.feeApproval.actionId !== input.actionId) throw new StateConflict("pending media reservation unavailable");
+ } else {
+  const production = await tx.get<Budget>(productionBudgetPath(input.accountId, input.productionId));
+  if (!production || !Number.isSafeInteger(production.reservedMicros) || production.reservedMicros < operation.maximumMicros) throw new StateConflict("pending media reservation unavailable");
+ }
  return operation;
 }
 
@@ -264,12 +267,15 @@ export async function verifyPendingReviewResultInTransaction(tx: StateTransactio
   if (receipt.id !== operation.providerJobId || receipt.model !== operation.model || receipt.status !== "completed" || receipt.body !== saved.response.body) throw new Error("receipt mismatch");
  } catch { throw new StateConflict("pending review response receipt invalid"); }
  const reservation = await tx.get<Reservation>(reservationPath(input.accountId, operation.id));
- const production = await tx.get<Budget>(productionBudgetPath(input.accountId, input.productionId));
  if (!reservation || reservation.actionId !== operation.id || reservation.productionId !== input.productionId || reservation.status !== "reserved" ||
-  reservation.maximumMicros !== operation.maximumMicros || reservation.actualMicros !== null || reservation.settlementEvidence !== null ||
-  !production || !Number.isSafeInteger(production.reservedMicros) ||
-  production.reservedMicros < operation.maximumMicros) throw new StateConflict("pending review reservation unavailable");
+  reservation.maximumMicros !== operation.maximumMicros || reservation.actualMicros !== null || reservation.settlementEvidence !== null) throw new StateConflict("pending review reservation unavailable");
  validateReservationBudgetKind(reservation);
+ if (reservation.feeApproval !== undefined) {
+  if (reservation.feeApproval.actionId !== input.actionId) throw new StateConflict("pending review reservation unavailable");
+ } else {
+  const production = await tx.get<Budget>(productionBudgetPath(input.accountId, input.productionId));
+  if (!production || !Number.isSafeInteger(production.reservedMicros) || production.reservedMicros < operation.maximumMicros) throw new StateConflict("pending review reservation unavailable");
+ }
  return operation;
 }
 
