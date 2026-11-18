@@ -7,8 +7,6 @@ import {
  createStudioProduction,
  studioAcceptProposal,
  studioAgentsView,
- studioKeysView,
- studioLimitsView,
  studioNewView,
  studioProposalView,
  studioRejectProposal,
@@ -41,22 +39,6 @@ const REFUSAL_STATUS: Record<StudioViewRefusalCode, number> = {
  */
 export function studioRoutes(rt: StudioRuntime): StudioRouteModule {
  const routes: readonly StudioRoute[] = [
-  {
-   method: "GET",
-   path: "/api/studio/account/keys",
-   handle: async (ctx) => {
-    const session = await requireBrowserSession(ctx);
-    ctx.json(200, await studioKeysView(rt, { kind: "person", accountId: session.accountId }));
-   },
-  },
-  {
-   method: "GET",
-   path: "/api/studio/account/limits",
-   handle: async (ctx) => {
-    const session = await requireBrowserSession(ctx);
-    ctx.json(200, await studioLimitsView(rt, { kind: "person", accountId: session.accountId }));
-   },
-  },
   {
    method: "GET",
    path: "/api/studio/account/agents",

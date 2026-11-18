@@ -26,6 +26,8 @@ const OWNER_ACT_STATUS: Record<StudioOwnerActRefusalCode, number> = {
  moved: 409,
  invalid_payload: 400,
  verifier_refused: 403,
+ below_committed: 409,
+ too_many_runs: 409,
 };
 
 const FORM_STATUS: Record<FormRefusalCode, number> = {

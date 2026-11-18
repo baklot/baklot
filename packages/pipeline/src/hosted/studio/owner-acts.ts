@@ -36,7 +36,7 @@ export const OWNER_ACT_FORMAT = "owner-act-v1" as const;
 /** The states a write-off settles from: submitted, with no settlement evidence (L54, 02 section 9.2). */
 const WRITE_OFF_STATES: readonly ProviderOperation["state"][] = ["dispatching", "acknowledged", "result_ready", "unknown"];
 
-export type StudioOwnerActRefusalCode = "not_found" | "not_owner" | "expired" | "consumed" | "moved" | "invalid_payload" | "verifier_refused";
+export type StudioOwnerActRefusalCode = "not_found" | "not_owner" | "expired" | "consumed" | "moved" | "invalid_payload" | "verifier_refused" | "below_committed" | "too_many_runs";
 
 export class StudioOwnerActRefused extends Error {
  constructor(readonly code: StudioOwnerActRefusalCode, message: string) {
@@ -345,7 +345,7 @@ async function readBound(tx: StateTransaction, accountId: string, act: OwnerAct,
     // Provisional debits may later be replaced by an invoice or billing event.
     if (target.kind === "station" && (reservation.status === "reserved" || reservation.accounting?.basis === "metered_list_price")) {
      open.push({ operationId: row.operationId, reservation });
-     if (++adoptionWrites > 400) refuse("invalid_payload", "too many runs are in progress on this stage to add a budget now");
+     if (++adoptionWrites > 400) refuse("too_many_runs", "too many runs are in progress on this stage to add a budget now");
      if (++commitWrites > 500) refuse("invalid_payload", "too many limits to save at once");
     }
    }
@@ -379,15 +379,16 @@ async function validateAct(act: OwnerAct, bound: OwnerBound): Promise<void> {
    refuse("not_found", "the production does not exist");
   }
   for (const [index, item] of bound.operations.entries()) {
-   await validateAct({ kind: "write_off", operationId: "" }, { kind: "write_off", operation: item.operation, studio: item.studio, hold: item.scope?.hold ?? null, providerFailure: item.scope?.providerFailure ?? null, failureProductionTerminal: item.scope?.failureProductionTerminal ?? false });
-   if (act.productionId === undefined && item.scope === undefined) continue;
-   const operation = item.operation!;
+   const operation = item.operation;
+   if (operation === null) refuse("not_found", "no operation has that id");
    const scope = item.scope;
    const productionId = act.productionId ?? operation.productionId;
-   if (scope === undefined || operation.productionId !== productionId || scope.id !== act.operationIds[index] ||
-    scope.actionId === null || scope.actionId !== scope.parentActionId || scope.actionProductionId !== productionId) {
+   if ((act.productionId !== undefined || scope !== undefined) && (scope === undefined || operation.productionId !== productionId || scope.id !== act.operationIds[index] ||
+    scope.actionId === null || scope.actionId !== scope.parentActionId || scope.actionProductionId !== productionId)) {
     refuse("not_found", "the operation is not in this production");
    }
+   await validateAct({ kind: "write_off", operationId: "" }, { kind: "write_off", operation, studio: item.studio, hold: scope?.hold ?? null, providerFailure: scope?.providerFailure ?? null, failureProductionTerminal: scope?.failureProductionTerminal ?? false });
+   if (scope === undefined) continue;
    const reservation = scope.reservation;
    if (((operation.parentActionStatus !== "succeeded" && operation.parentActionStatus !== "failed") && !(operation.state === "acknowledged" && scope.providerFailure != null && scope.failureProductionTerminal === true)) || !scope.accounted ||
     reservation === null || reservation.actionId !== act.operationIds[index] || reservation.productionId !== productionId ||
@@ -434,7 +435,7 @@ async function validateAct(act: OwnerAct, bound: OwnerBound): Promise<void> {
     refuse("not_found", "the production does not exist");
    }
    const figures = current.budget ?? current.adoption;
-   if (figures !== undefined && figures !== null && entry.limitMicros < figures.spentMicros + figures.reservedMicros) refuse("invalid_payload", "the limit is below spent plus reserved");
+   if (figures !== undefined && figures !== null && entry.limitMicros < figures.spentMicros + figures.reservedMicros) refuse("below_committed", "the limit is below spent plus reserved");
   }
  }
 }

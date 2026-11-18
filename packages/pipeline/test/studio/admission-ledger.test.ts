@@ -248,7 +248,8 @@ describe("studio admission and lasting operation ledger", () => {
    await operations.beginOperation({ productionId: FILM, expectedRevision: 0, lease: h.leases[0]!, logicalStepId: "step", inputBindingDigest: "binding" });
   } catch (error) { held = error; }
   expect(held).toBeInstanceOf(StudioAdmissionHeld);
-  expect(held).toMatchObject({ reason: "route_unavailable", detail: expect.stringContaining("gemini/first: route_unavailable: result route unavailable for first") });
+  expect(held).toMatchObject({ reason: "route_unavailable" });
+  expect((held as StudioAdmissionHeld).detail).toContain("gemini/first: route_unavailable: result route unavailable for first");
   expect((held as StudioAdmissionHeld).detail).toContain("gemini/second: route_unavailable: result route unavailable for second");
   expect(attempted).toEqual(["first", "second"]);
   expect(quotes).toBe(0);
@@ -312,7 +313,7 @@ describe("studio admission and lasting operation ledger", () => {
   const actor = { kind: "person", accountId: ACCOUNT } as const;
   const act = (limitMicros: number) => ({ kind: "set_limit", targets: [{ target: { kind: "station", productionId: FILM, stationId: STAGE }, limitMicros }] });
   const options = { authority: personAccountAuthority, clock: () => NOW };
-  await expect(prepareOwnerAct(h.db, ACCOUNT, { actor, act: act(79) }, options)).rejects.toMatchObject({ code: "invalid_payload" });
+  await expect(prepareOwnerAct(h.db, ACCOUNT, { actor, act: act(79) }, options)).rejects.toMatchObject({ code: "below_committed" });
   const prepared = await prepareOwnerAct(h.db, ACCOUNT, { actor, act: act(80) }, options);
   await recordOwnerAct(h.db, ACCOUNT, { actor, challengeId: prepared.challengeId, response: null }, { ...options, verifier: { verify: async () => ({ credentialId: "key" }) } });
   expect(await h.budget.getStationBudget(FILM, STAGE)).toMatchObject({ limitMicros: 80, spentMicros: 30, reservedMicros: 50 });
@@ -331,7 +332,7 @@ describe("studio admission and lasting operation ledger", () => {
     append.commit();
    });
   }
-  await expect(prepareOwnerAct(h.db, ACCOUNT, { actor: { kind: "person", accountId: ACCOUNT }, act: { kind: "set_limit", targets: [{ target: { kind: "station", productionId: FILM, stationId: STAGE }, limitMicros: 1000 }] } }, { authority: personAccountAuthority, clock: () => NOW })).rejects.toMatchObject({ code: "invalid_payload", message: "too many runs are in progress on this stage to add a budget now" });
+  await expect(prepareOwnerAct(h.db, ACCOUNT, { actor: { kind: "person", accountId: ACCOUNT }, act: { kind: "set_limit", targets: [{ target: { kind: "station", productionId: FILM, stationId: STAGE }, limitMicros: 1000 }] } }, { authority: personAccountAuthority, clock: () => NOW })).rejects.toMatchObject({ code: "too_many_runs", message: "too many runs are in progress on this stage to add a budget now" });
   expect(await h.budget.getStationBudget(FILM, STAGE)).toBeNull();
  });
 

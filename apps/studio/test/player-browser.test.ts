@@ -1,11 +1,14 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { Browser, Page, Request } from "playwright";
 import type { StudioReviewSource } from "../../../packages/core/src/studio/review-media.ts";
+import { IsolatedMediaClient } from "../../../packages/bridge/src/isolated-media.ts";
+import { withArtifactScope } from "../../../packages/core/src/gcs-store.ts";
 import type { StudioMediaRuntime, StudioReviewRuntime } from "../../../packages/pipeline/src/hosted/studio/review-media.ts";
 import { requestStudioReviewMedia } from "../../../packages/pipeline/src/hosted/studio/review-media.ts";
 import { writeStudioArtifact } from "../../../packages/pipeline/src/hosted/studio/artifact-store.ts";
@@ -51,9 +54,14 @@ let whole = "";
 let held = "";
 let holding = true;
 let gate = Promise.withResolvers<void>();
+let heldDigest = "";
+let restoreDecoder: (() => void) | null = null;
 const measured: Record<string, unknown>[] = [];
 
 const apiRoot = (productionId: string): string => `/api/studio/productions/${encodeURIComponent(productionId)}`;
+
+// Fixture media is published inside the scope a request gives it: the bounded local cache refuses writes without one.
+const inRequestScope = <T>(run: () => Promise<T>): Promise<T> => withArtifactScope({ untilMs: Date.now() + 60_000 }, run);
 
 function mediaOf(local: StudioLocalStack): StudioMediaRuntime {
   const media = local.deps.media;
@@ -82,7 +90,7 @@ function playerOf(view: StudioStageView) {
 async function seedAnimatic(productionId: string, programs: readonly Uint8Array[]): Promise<void> {
   const address = { accountId: owner.accountId, productionId };
   for (const [index, bytes] of programs.entries()) {
-    const stored = await mediaOf(stack).store.put({ ...address, unitId: "fixture", operation: `animatic-${index + 1}` }, bytes, "video/mp4");
+    const stored = await inRequestScope(() => mediaOf(stack).store.put({ ...address, unitId: "fixture", operation: `animatic-${index + 1}` }, bytes, "video/mp4"));
     await writeStudioArtifact(stack.deps.db, { ...address, artifactId: "animatic", type: "animatic", baseRevision: index === 0 ? null : index,
       content: null, digest: stored.digest, author: { kind: "person", accountId: owner.accountId }, origin: "human_edit", summary: `Version ${index + 1}.` });
   }
@@ -90,7 +98,7 @@ async function seedAnimatic(productionId: string, programs: readonly Uint8Array[
 
 async function seedStill(productionId: string): Promise<void> {
   const address = { accountId: owner.accountId, productionId };
-  const stored = await mediaOf(stack).store.put({ ...address, unitId: "fixture", operation: "still" }, fixture.still.bytes, "image/png");
+  const stored = await inRequestScope(() => mediaOf(stack).store.put({ ...address, unitId: "fixture", operation: "still" }, fixture.still.bytes, "image/png"));
   await writeStudioArtifact(stack.deps.db, { ...address, artifactId: "shot-still/SH001/1", type: "shot-still", baseRevision: null, content: null,
     digest: stored.digest, author: { kind: "person", accountId: owner.accountId }, origin: "human_edit", summary: "Still." });
 }
@@ -233,16 +241,15 @@ beforeAll(async () => {
   fixture = await makeReviewFixture(dir);
   stack = await startChangeStack({ accounts: [LISTED] });
   owner = await signIn(stack, LISTED);
-  const tool = mediaOf(stack).tool;
-  if (tool === null) throw new Error("the local media tool is missing");
-  const derive = tool.derive.bind(tool);
-  // The held production's copy waits here until the test opens the gate; the real tool then makes it.
-  Object.defineProperty(tool, "derive", {
-    value: async (input: Parameters<typeof derive>[0]) => {
-      if (input.owner.productionId === held && holding) await gate.promise;
-      return derive(input);
-    },
-  });
+  if (mediaOf(stack).tool === null) throw new Error("the local media tool is missing");
+  const decoder = IsolatedMediaClient.prototype;
+  const decodeOriginal = decoder.reviewMedia;
+  // The held production's copy waits at its decoder call until the test opens the gate; the real decoder then makes it.
+  decoder.reviewMedia = async function(this: IsolatedMediaClient, ...args: Parameters<IsolatedMediaClient["reviewMedia"]>) {
+    if (holding && args[0].sourceDigest === heldDigest) await gate.promise;
+    return decodeOriginal.apply(this, args);
+  };
+  restoreDecoder = () => { decoder.reviewMedia = decodeOriginal; };
   compared = await createProduction(stack, owner, "player-compared");
   whole = await createProduction(stack, owner, "player-whole");
   held = await createProduction(stack, owner, "player-held");
@@ -256,10 +263,12 @@ beforeAll(async () => {
   await seedAnimatic(whole, [fixture.versions[0].bytes]);
   const runtime = studioRuntimeOf(stack.deps) as StudioReviewRuntime;
   const empty: StudioReviewSource = { ...fixture.versions[0].source(whole), tracks: [], markers: [] };
-  const requested = await requestStudioReviewMedia(runtime, { accountId: owner.accountId, productionId: whole }, empty, null);
+  const requested = await inRequestScope(() => requestStudioReviewMedia(runtime, { accountId: owner.accountId, productionId: whole }, empty, null));
   expect(await settled(whole, "animatic", requested.id)).toBe("finished");
 
-  await seedAnimatic(held, [await ntscPicture(dir)]);
+  const heldPicture = await ntscPicture(dir);
+  heldDigest = `sha256:${createHash("sha256").update(heldPicture).digest("hex")}`;
+  await seedAnimatic(held, [heldPicture]);
 
   browser = await openBrowserSession();
   await browser.context.addCookies([{ name: "baklot-studio", value: owner.cookie.slice("baklot-studio=".length), url: stack.origin }]);
@@ -268,6 +277,7 @@ beforeAll(async () => {
 afterAll(async () => {
   holding = false;
   gate.resolve();
+  restoreDecoder?.();
   try {
     if (SCREENS !== null) await writeFile(path.join(SCREENS, "measurements.json"), `${JSON.stringify(measured, null, 2)}\n`);
     await browser?.close();

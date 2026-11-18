@@ -3,6 +3,8 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { StageNoteAnchor } from "../../../packages/core/src/studio/stage-note.ts";
+import { withArtifactScope } from "../../../packages/core/src/gcs-store.ts";
+import { IsolatedMediaClient } from "../../../packages/bridge/src/isolated-media.ts";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
 import { hostedProductionPath, type Json, type StateDatabase, type StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../../packages/pipeline/src/hosted/studio/artifact-store.ts";
@@ -31,6 +33,35 @@ function refusal(response: LoopbackResponse, status: number, code: string): void
   expect(JSON.parse(response.body)).toEqual({ error: code });
 }
 
+// Fixture media is published inside the scope a request gives it: the bounded local cache refuses writes without one.
+const inRequestScope = <T>(run: () => Promise<T>): Promise<T> => withArtifactScope({ untilMs: Date.now() + 60_000 }, run);
+
+interface DecoderHold {
+  readonly entered: Promise<void>;
+  release(): void;
+  restore(): void;
+}
+
+// Holds the copy of one program at its decoder call, which sits inside the claim and its lease renewal. A local job derives with
+// its own tool, so a gate on the stack's tool never reaches it. The hold is filtered by source digest and restores the saved method.
+function holdDecoder(sourceDigest: string): DecoderHold {
+  const decoder = IsolatedMediaClient.prototype;
+  const original = decoder.reviewMedia;
+  const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  decoder.reviewMedia = async function(this: IsolatedMediaClient, ...args: Parameters<IsolatedMediaClient["reviewMedia"]>) {
+    if (args[0].sourceDigest === sourceDigest) {
+      entered.resolve();
+      await release.promise;
+    }
+    return original.apply(this, args);
+  };
+  return {
+    entered: entered.promise,
+    release: () => release.resolve(),
+    restore: () => { decoder.reviewMedia = original; },
+  };
+}
+
 test("real routes pin only shown targets and fence a withdrawn member", async () => {
   const dir = await mkdtemp(join(tmpdir(), "studio-note-routes-"));
   const actual = new MemoryStateDatabase();
@@ -39,8 +70,7 @@ test("real routes pin only shown targets and fence a withdrawn member", async ()
   let trackGrants = false;
   const grantReads: string[] = [];
   const mediaSettled = Promise.withResolvers<void>();
-  const mediaEntered = Promise.withResolvers<void>();
-  const releaseMedia = Promise.withResolvers<void>();
+  let decode: DecoderHold | undefined;
   const db: StateDatabase = {
     get: async <T>(path: string): Promise<T | null> => {
       if (trackGrants && path.startsWith("studioAccountAgentGrants/")) grantReads.push(path);
@@ -105,13 +135,9 @@ test("real routes pin only shown targets and fence a withdrawn member", async ()
 
     const media = stack.deps.media;
     if (media === undefined || media.tool === null) throw new Error("local media runtime missing");
-    const derive = media.tool.derive.bind(media.tool);
-    Object.defineProperty(media.tool, "derive", { value: async (input: Parameters<typeof derive>[0]) => {
-      mediaEntered.resolve();
-      await releaseMedia.promise;
-      return derive(input);
-    } });
-    const video = await media.store.put({ ...address, unitId: "fixture", operation: "animatic" }, fixture.versions[0].bytes, "video/mp4");
+    const hold = holdDecoder(fixture.versions[0].digest);
+    decode = hold;
+    const video = await inRequestScope(() => media.store.put({ ...address, unitId: "fixture", operation: "animatic" }, fixture.versions[0].bytes, "video/mp4"));
     await writeStudioArtifact(db, { ...address, artifactId: "animatic", type: "animatic", baseRevision: null, content: null,
       digest: video.digest, author: principal, origin: "human_edit", summary: "Animatic." });
     const mediaView = await stage(owner, "animatic");
@@ -121,11 +147,11 @@ test("real routes pin only shown targets and fence a withdrawn member", async ()
     if (typeof payload !== "object" || payload === null || !("ids" in payload) || !Array.isArray(payload.ids) || typeof payload.ids[0] !== "string") throw new Error("review request has no record");
     mediaStatePath = `${hostedProductionPath(address.accountId, productionId)}/reviewMedia/${payload.ids[0]}/state/current`;
     const copyStatePath = mediaStatePath;
-    await mediaEntered.promise;
+    await hold.entered;
     const preparing = await stage(owner, "animatic");
     if (preparing.made.kind !== "player") throw new Error("animatic player missing");
     expect(preparing.made.player.state).toBe("preparing");
-    releaseMedia.resolve();
+    hold.release();
     let copy = await studioReviewMediaFor(db, address, "animatic", 1);
     if (copy?.state.state !== "finished" && copy?.state.state !== "failed") {
       await mediaSettled.promise;
@@ -287,7 +313,7 @@ test("real routes pin only shown targets and fence a withdrawn member", async ()
     expect((await send(stack, "POST", `${root}/stages/animatic/calls`, { ...owner,
       json: { viewDigest: readyCall.viewDigest, call: "accept" } })).status).toBe(200);
 
-    const first = await media.store.put({ ...address, unitId: "fixture", operation: "still-one" }, fixture.still.bytes, "image/png");
+    const first = await inRequestScope(() => media.store.put({ ...address, unitId: "fixture", operation: "still-one" }, fixture.still.bytes, "image/png"));
     const stillRef = { artifactId: "shot-still/SH001/1", revision: 1, digest: first.digest };
     await writeStudioArtifact(db, { ...address, artifactId: stillRef.artifactId, digest: stillRef.digest, type: "shot-still", baseRevision: null, content: null,
       author: principal, origin: "human_edit", summary: "Still." });
@@ -297,8 +323,8 @@ test("real routes pin only shown targets and fence a withdrawn member", async ()
     const stillUrl = stillView.made.blocks.find((block) => block.type === "sketch" && block.media.artifactId === stillRef.artifactId);
     if (stillUrl?.type !== "sketch") throw new Error("still not shown");
     expect((await send(stack, "GET", stillUrl.media.url, { cookie: approver.cookie })).status).toBe(200);
-    const hidden = await media.store.put({ ...address, unitId: "fixture", operation: "unbound-still" },
-      encodePng(1, 1, new Uint8Array([255, 0, 0, 255])), "image/png");
+    const hidden = await inRequestScope(() => media.store.put({ ...address, unitId: "fixture", operation: "unbound-still" },
+      encodePng(1, 1, new Uint8Array([255, 0, 0, 255])), "image/png"));
     expect((await send(stack, "GET", `${root}/stages/sources/media/${hidden.digest.slice(7)}`, { cookie: approver.cookie })).status).toBe(404);
     const region: StageNoteAnchor = { kind: "region", frame: 0, x: 0.1, y: 0.2, width: 0.3, height: 0.4, artifact: stillRef };
     expect((await pin(owner, "sources", region)).status).toBe(200);
@@ -309,7 +335,7 @@ test("real routes pin only shown targets and fence a withdrawn member", async ()
     expect((await pin(owner, "sources", { kind: "object", objectId: "SH001", digest: first.digest })).status).toBe(200);
     await invalid("sources", { ...region, x: 0.9, width: 0.2 });
     await invalid("sources", { ...region, artifact: { ...stillRef, artifactId: "shot-still/SH999/1" } });
-    const second = await media.store.put({ ...address, unitId: "fixture", operation: "still-two" }, fixture.still.bytes, "image/png");
+    const second = await inRequestScope(() => media.store.put({ ...address, unitId: "fixture", operation: "still-two" }, fixture.still.bytes, "image/png"));
     await writeStudioArtifact(db, { ...address, artifactId: "shot-still/SH002/1", type: "shot-still", baseRevision: null,
       content: null, digest: second.digest, author: principal, origin: "human_edit", summary: "Another still." });
     await invalid("sources", { kind: "region", frame: 0, x: 0.1, y: 0.1, width: 0.2, height: 0.2 });
@@ -349,7 +375,8 @@ test("real routes pin only shown targets and fence a withdrawn member", async ()
     expect(await readStageNotesHead(db, address, "pages")).toEqual(before);
     expect(stack.vendor.refused()).toBe(0);
   } finally {
-    releaseMedia.resolve();
+    decode?.release();
+    decode?.restore();
     await stack.close();
     await rm(dir, { recursive: true, force: true });
   }

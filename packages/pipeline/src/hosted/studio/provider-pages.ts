@@ -53,7 +53,7 @@ export function studioProviderStanding(
   const eligible = eligibility.considered.filter((item) => item.excluded === undefined);
   const offers = eligible.map((item) => ({ item, price: studioListedJobPrice(entries.find((entry) => entry.provider === item.provider && entry.model === item.model)!, operationClass) }));
   if ((!OPERATION_CLASSES[operationClass].routedByPrice && options.pin === undefined) || offers.length === 0 ||
-      offers.some(({ price }) => !price.comparable || price.micros === null || price.micros >= Number.MAX_SAFE_INTEGER)) return { operationClass, eligibility, selection: null };
+   offers.some(({ price }) => !price.comparable || price.micros === null || price.micros >= Number.MAX_SAFE_INTEGER)) return { operationClass, eligibility, selection: null };
   const quotes: SelectionInput["quotes"] = offers.map(({ item, price }, index) => ({
    provider: item.provider, model: item.model, ref: `listed-${index}`, accountId: "listed-prices",
    maximumMicroUsd: price.micros! + 1, source: "provider_facts", current: true,
@@ -80,17 +80,19 @@ export interface StudioJobStanding { readonly operationClass: OperationClass; re
 export interface StudioModelRow {
  readonly provider: string; readonly providerName: string; readonly model: string; readonly name: string;
  readonly path: string;
- readonly category: StudioCategoryId; readonly status: string;
+ readonly category: StudioCategoryId; readonly status: string; readonly statusStamp: "passed" | "held" | "pending" | "stale";
  readonly facts: readonly { readonly phrase: string; readonly value: "Yes" | "No" | "Not confirmed" }[];
  readonly listed: string; readonly referenceMicros: number | null;
  readonly commercial: "Allowed" | "Not cleared" | "Not allowed";
  readonly standing: readonly StudioJobStanding[];
  readonly language: null | { readonly formats: string; readonly context: string; readonly longestAnswer: string };
  readonly alsoOfferedBy: readonly { readonly provider: string; readonly providerName: string }[];
+ readonly alsoOfferedByLine: string | null;
 }
 
 export interface StudioKeyState {
  readonly routed: boolean; readonly stamp: "Working" | "Not working" | "Not checked" | "Saved" | "Not saved" | null;
+ readonly label: string; readonly savedNotice: string | null; readonly removedNotice: string | null; readonly stampStatus: "passed" | "failed" | "held" | "pending" | null;
  readonly line: string; readonly testable: boolean; readonly testNotice: string | null; readonly revision: number | null; readonly savedAt: string | null; readonly checkedAt: string | null;
 }
 export interface StudioProvidersView {
@@ -103,9 +105,9 @@ export interface StudioProvidersView {
 }
 export interface StudioProviderPageView {
  readonly id: string; readonly name: string; readonly summary: string; readonly key: StudioKeyState;
- readonly signUp: null | { readonly href: string; readonly referral: boolean; readonly disclosure: string | null; readonly attribution: string | null };
+ readonly signUp: null | { readonly href: string; readonly referral: boolean; readonly disclosure: string | null; readonly attribution: string | null; readonly question: string; readonly text: string };
  readonly training: null | { readonly line: string; readonly source: string; readonly sourceHref: string | null };
- readonly spend: { readonly monthMicros: number; readonly reservedMicros: number; readonly month: string; readonly reserved: string };
+ readonly spend: { readonly monthMicros: number; readonly reservedMicros: number; readonly month: string; readonly reserved: string; readonly monthLabel: string };
  readonly categories: readonly { readonly id: StudioCategoryId; readonly label: string; readonly models: readonly StudioModelRow[] }[];
  readonly sources: readonly string[];
  readonly sourceLinks: readonly { readonly line: string; readonly href: string }[];
@@ -189,10 +191,10 @@ export function studioModelLimits(entry: CatalogEntry, category: StudioCategoryI
  }
  const duration = "value" in limits.durationSeconds ? `${limits.durationSeconds.value.min} to ${limits.durationSeconds.value.max} seconds` : "Not confirmed";
  return [[category === "video" ? "Shot length" : "Length", duration],
-  ["Shapes", "value" in limits.aspectRatios ? limits.aspectRatios.value.join(", ") : "Not confirmed"],
-  ["Sizes", "value" in limits.resolutions ? limits.resolutions.value.map((size) => `${size.width} by ${size.height}`).join(", ") : "Not confirmed"],
-  ["Largest input", "value" in limits.inputBytes ? `${limits.inputBytes.value} bytes` : "Not confirmed"],
-  ["Longest prompt", "value" in limits.promptChars ? `${limits.promptChars.value} characters` : "Not confirmed"]];
+ ["Shapes", "value" in limits.aspectRatios ? limits.aspectRatios.value.join(", ") : "Not confirmed"],
+ ["Sizes", "value" in limits.resolutions ? limits.resolutions.value.map((size) => `${size.width} by ${size.height}`).join(", ") : "Not confirmed"],
+ ["Largest input", "value" in limits.inputBytes ? `${limits.inputBytes.value} bytes` : "Not confirmed"],
+ ["Longest prompt", "value" in limits.promptChars ? `${limits.promptChars.value} characters` : "Not confirmed"]];
 }
 
 async function credentialsFor(db: StateDatabase, accountId: string, providers: readonly string[]): Promise<CredentialState[]> {
@@ -299,11 +301,17 @@ function jobStanding(entry: CatalogEntry, standing: StudioClassStanding, catalog
    const tied = other?.quote?.maximumMicroUsd === chosen.quote.maximumMicroUsd;
    line = tied && chosenRow?.tieBrokenBy ? `Not picked: ${chosenName} on ${providerName(chosen.provider)} lists the same and can also ${CAPABILITY_WORDS[chosenRow.tieBrokenBy]}.`
     : tied ? `Not picked: ${chosenName} on ${providerName(chosen.provider)} lists the same and comes first.`
-    : `Not picked: ${chosenName} on ${providerName(chosen.provider)} lists less.`;
+     : `Not picked: ${chosenName} on ${providerName(chosen.provider)} lists less.`;
   }
  }
  return { operationClass: cls, job, stamp, line };
 }
+function alsoOfferedByLineOf(names: readonly string[]): string | null {
+ if (names.length === 0) return null;
+ if (names.length === 1) return `Also offered by ${names[0]}`;
+ return `Also offered by ${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
+}
+
 function modelRow(entry: CatalogEntry, catalog: ProviderCatalog, credentials: readonly CredentialState[], options: StudioProviderPageOptions): StudioModelRow {
  const cls = options.operationClass && entry.operationClasses.includes(options.operationClass) ? options.operationClass : entry.operationClasses[0]!;
  const category = categoryOfClass(cls);
@@ -313,14 +321,18 @@ function modelRow(entry: CatalogEntry, catalog: ProviderCatalog, credentials: re
  const capable = entry.operationClasses.some((item) => OPERATION_CLASSES[item].requiredCapabilities.every((cap) => "value" in entry.capabilities[cap] && entry.capabilities[cap].value));
  const retired = "value" in entry.deprecation && entry.deprecation.value.status === "removed";
  let status = retired ? "Retired." : !routed ? "Listed. The studio cannot use it yet." : !capable ? "Listed. What it can do is not confirmed." : commercialOf(entry) !== "Allowed" ? "The studio uses this for work marked non-commercial only." : "The studio uses this.";
+ const statusStamp = retired ? "stale" : !routed || !capable ? "pending" : commercialOf(entry) !== "Allowed" ? "held" : "passed";
  if ("value" in entry.deprecation && entry.deprecation.value.status === "deprecated" && entry.deprecation.value.date !== undefined) status += ` Retiring on ${studioDayMonth(entry.deprecation.value.date, options.timeZone ?? "UTC")}.`;
  const identity = identityOf(entry);
- return { provider: entry.provider, providerName: providerName(entry.provider), model: entry.model, name: entry.name, path: `/account/providers/${encodeURIComponent(entry.provider)}/models/${encodeURIComponent(entry.model)}`, category, status,
+ const alsoOfferedBy = identity === null ? [] : catalog.entries.filter((other) => identityOf(other) === identity && other.provider !== entry.provider).map((other) => ({ provider: other.provider, providerName: providerName(other.provider) }));
+ return {
+  provider: entry.provider, providerName: providerName(entry.provider), model: entry.model, name: entry.name, path: `/account/providers/${encodeURIComponent(entry.provider)}/models/${encodeURIComponent(entry.model)}`, category, status, statusStamp,
   facts: categoryRecord.facts.map((cap) => ({ phrase: CAPABILITY_LABELS[cap], value: !("value" in entry.capabilities[cap]) ? "Not confirmed" : entry.capabilities[cap].value ? "Yes" : "No" })),
   listed: listedRate(entry), referenceMicros: studioListedJobPrice(entry, cls).micros, commercial: commercialOf(entry),
   standing: stands.map((stand) => jobStanding(entry, stand, catalog)),
   language: category === "language" ? languageSummary(entry) : null,
-  alsoOfferedBy: identity === null ? [] : catalog.entries.filter((other) => identityOf(other) === identity && other.provider !== entry.provider).map((other) => ({ provider: other.provider, providerName: providerName(other.provider) })) };
+  alsoOfferedBy, alsoOfferedByLine: alsoOfferedByLineOf(alsoOfferedBy.map((item) => item.providerName))
+ };
 }
 
 /** One model identity, with each offering compared on the same class and reference job. */
@@ -379,10 +391,12 @@ export async function studioModelPageView(
   }
   const commercial = "value" in item.licence.commercialUse ? item.licence.commercialUse.value === "allowed" ? "Allowed" : "Not allowed" : "Not cleared";
   const referenceMicros = comparisonUnavailable && eligible?.excluded === undefined ? null : studioListedJobPrice(item, operationClass).micros;
-  return { provider: item.provider, providerName: providerName(item.provider), model: item.model, path: `/account/providers/${encodeURIComponent(item.provider)}/models/${encodeURIComponent(item.model)}`, listed: listedRate(item),
+  return {
+   provider: item.provider, providerName: providerName(item.provider), model: item.model, path: `/account/providers/${encodeURIComponent(item.provider)}/models/${encodeURIComponent(item.model)}`, listed: listedRate(item),
    referenceMicros, reference: referenceMicros === null ? "Not comparable" : studioMoney(referenceMicros),
    commercial, key: key === "active" ? "Saved" : key === "failing" ? "Not working" : "Not saved", studio,
-   current: item.provider === provider && item.model === model };
+   current: item.provider === provider && item.model === model
+  };
  });
  const categoryWord = categoryId === "3d" ? "3D" : category.label.toLowerCase();
  const allCredentials = await credentialsFor(db, accountId, catalog.entries.map((item) => item.provider));
@@ -391,34 +405,38 @@ export async function studioModelPageView(
  const amount = studioListedJobPrice(entry, operationClass).micros;
  const price = !("value" in source) ? "No listed price. The studio compares it on the price quoted when the work runs."
   : source.value.unit === "unstated" ? "Its listed price cannot be compared: the record does not say what the price is for."
-  : `${listedRate(entry)}, listed ${studioDayMonth(source.source.observedAt, options.timeZone ?? "UTC")}. ${category.referenceWords[0]?.toUpperCase()}${category.referenceWords.slice(1)}: ${amount === null ? "Not comparable" : studioMoney(amount)}.`;
- return { provider, model, name: entry.name, category: categoryId, lead: `A ${categoryWord} model on ${providerName(provider)}.`,
+   : `${listedRate(entry)}, listed ${studioDayMonth(source.source.observedAt, options.timeZone ?? "UTC")}. ${category.referenceWords[0]?.toUpperCase()}${category.referenceWords.slice(1)}: ${amount === null ? "Not comparable" : studioMoney(amount)}.`;
+ return {
+  provider, model, name: entry.name, category: categoryId, lead: `A ${categoryWord} model on ${providerName(provider)}.`,
   leadLinks: [{ text: providerName(provider), path: `/account/providers/${encodeURIComponent(provider)}` }], row,
   neverLine: "value" in entry.capabilities.textToVideo && entry.capabilities.textToVideo.value ? "The studio never makes video from words alone. Every shot starts from a still you approve."
    : "value" in entry.capabilities.textTo3d && entry.capabilities.textTo3d.value ? "The studio never makes a 3D model from words alone. Every 3D model starts from pictures." : null,
   limits: studioModelLimits(entry, categoryId),
   price, commercialLine: commercialLine(entry), jobs: row.standing, comparison: comparisonLine(categoryId), ...sourceDetails([entry], options.timeZone ?? "UTC"),
-  offeredBy: offers.length < 2 ? null : { lead: `The same model from every provider that offers it. Listed prices are compared on ${category.referenceWords}.`, rows } };
+  offeredBy: offers.length < 2 ? null : { lead: `The same model from every provider that offers it. Listed prices are compared on ${category.referenceWords}.`, rows }
+ };
 }
 
 async function keyState(db: StateDatabase, accountId: string, provider: string, timeZone: string): Promise<StudioKeyState> {
  const routed = STUDIO_KEY_PROVIDERS.includes(provider);
- if (!routed) return { routed, stamp: null, line: `The studio cannot use ${providerName(provider)}'s models yet, so it does not take a key for it.`, testable: false, testNotice: null, revision: null, savedAt: null, checkedAt: null };
+ if (!routed) return { routed, label: `${providerName(provider)} key`, savedNotice: null, removedNotice: null, stampStatus: null, stamp: null, line: `The studio cannot use ${providerName(provider)}'s models yet, so it does not take a key for it.`, testable: false, testNotice: null, revision: null, savedAt: null, checkedAt: null };
  const testable = probeDestinationOf(provider) !== null;
  const testNotice = testable ? null : `No documented free key test is available for ${providerName(provider)}. The studio checks it the first time it uses it.`;
+ const notices = { label: `${providerName(provider)} key`, savedNotice: `${providerName(provider)} key saved.`, removedNotice: `${providerName(provider)} key removed.` };
  const stored = await db.get<{ schema: number; revision: number; state: string; savedAt?: string }>(`providerCredentials/${hostedCredentialDocumentId(accountId, provider)}`);
- if (stored === null || stored.schema !== 1 || stored.state !== "active" || !Number.isSafeInteger(stored.revision) || stored.revision < 1) return { routed, stamp: "Not saved", line: "No key is saved for this provider.", testable, testNotice, revision: null, savedAt: null, checkedAt: null };
+ if (stored === null || stored.schema !== 1 || stored.state !== "active" || !Number.isSafeInteger(stored.revision) || stored.revision < 1) return { routed, ...notices, stampStatus: "pending", stamp: "Not saved", line: "No key is saved for this provider.", testable, testNotice, revision: null, savedAt: null, checkedAt: null };
  const probe = await readProviderProbe(db, accountId, provider);
  const state = probeCredentialState(probe, stored.revision);
  const savedAt = typeof stored.savedAt === "string" ? studioDayMonth(stored.savedAt, timeZone) : null;
  const checkedAt = state === "unprobed" || probe === null ? null : studioDayMonth(new Date(probe.checkedAt).toISOString(), timeZone);
  const stamp = state === "ok" ? "Working" : state === "failing" ? "Not working" : state === "unreachable" ? "Not checked" : "Saved";
+ const stampStatus = state === "ok" ? "passed" : state === "failing" ? "failed" : state === "unreachable" ? "held" : "pending";
  const saved = `Saved at revision ${stored.revision}${savedAt === null ? "" : `, ${savedAt}`}.`;
  const line = state === "ok" ? `${saved} Checked ${checkedAt}: it works.`
   : state === "failing" ? `Checked ${checkedAt}: ${providerName(provider)} refused this key. Save a new one.`
-  : state === "unreachable" ? `Checked ${checkedAt}: ${providerName(provider)} did not answer. The key may still work.`
-  : `${saved} The studio checks it the first time it uses it.`;
- return { routed, stamp, line, testable, testNotice, revision: stored.revision, savedAt, checkedAt };
+   : state === "unreachable" ? `Checked ${checkedAt}: ${providerName(provider)} did not answer. The key may still work.`
+    : `${saved} The studio checks it the first time it uses it.`;
+ return { routed, ...notices, stampStatus, stamp, line, testable, testNotice, revision: stored.revision, savedAt, checkedAt };
 }
 
 export async function studioProvidersView(db: StateDatabase, accountId: string, category: StudioCategoryId, options: StudioProviderPageOptions = {}): Promise<StudioProvidersView> {
@@ -448,7 +466,7 @@ export async function studioProvidersView(db: StateDatabase, accountId: string, 
   const used = models.filter((row) => row.status.startsWith("The studio uses this")).length;
   const noun = ({ video: "video", images: "image", "3d": "3D", audio: "audio", music: "music", language: "language" } as const)[category];
   const count = `${models.length} ${noun} model${models.length === 1 ? "" : "s"}`;
-  let use = retired === models.length ? `Lists ${count}. All ${retired} are retired.` : used === 0 ? `Lists ${count}. The studio cannot use them yet.` : `Uses ${used} of ${count}`;
+  let use = retired === models.length ? `Lists ${count}. ${retired === 1 ? "It is retired." : `All ${retired} are retired.`}` : used === 0 ? `Lists ${count}. The studio cannot use ${models.length === 1 ? "it" : "them"} yet.` : `Uses ${used} of ${count}.`;
   if (retired > 0 && retired !== models.length) use += ` ${retired} ${retired === 1 ? "is" : "are"} retired.`;
   if (used > 0 && models.filter((row) => row.status.startsWith("The studio uses this")).every((row) => row.referenceMicros === null)) use += used === 1 ? " Its listed price cannot be compared." : " Their listed prices cannot be compared.";
   return { id, name: record?.name ?? id, path: `/account/providers/${encodeURIComponent(id)}`, summary: record?.summary ?? "", key: await keyState(db, accountId, id, options.timeZone ?? "UTC"), use, ...sourceDetails(entries.filter((entry) => entry.provider === id), options.timeZone ?? "UTC") };
@@ -459,8 +477,10 @@ export async function studioProvidersView(db: StateDatabase, accountId: string, 
   const entry = catalog.entry(result.chosen.provider, result.chosen.model)!;
   return { line, links: [{ text: entry.name, path: `/account/providers/${encodeURIComponent(entry.provider)}/models/${encodeURIComponent(entry.model)}` }, { text: providerName(entry.provider), path: `/account/providers/${encodeURIComponent(entry.provider)}` }] };
  });
- return { spend: await studioAccountSpend(db, accountId, options.now ?? Date.now(), options.timeZone), categories: PROVIDER_CATEGORIES.map(({ id, label }) => ({ id, label })),
-  category: { id: selected.id, label: selected.label, sentence: selected.sentence, referenceJob: selected.referenceWords }, picks, pickLines, comparison: comparisonLine(category), providers };
+ return {
+  spend: await studioAccountSpend(db, accountId, options.now ?? Date.now(), options.timeZone), categories: PROVIDER_CATEGORIES.map(({ id, label }) => ({ id, label })),
+  category: { id: selected.id, label: selected.label, sentence: selected.sentence, referenceJob: selected.referenceWords }, picks, pickLines, comparison: comparisonLine(category), providers
+ };
 }
 
 export async function studioProviderPageView(db: StateDatabase, accountId: string, provider: string, options: StudioProviderPageOptions = {}): Promise<StudioProviderPageView | null> {
@@ -472,7 +492,7 @@ export async function studioProviderPageView(db: StateDatabase, accountId: strin
  const key = await keyState(db, accountId, provider, options.timeZone ?? "UTC");
  const affiliate = (options.affiliates ?? AFFILIATE_LINKS)[provider];
  const href = affiliate?.link ?? ("value" in record.signUp ? record.signUp.value : null);
- const signUp = key.routed && key.stamp === "Not saved" && href !== null ? { href, referral: affiliate != null, disclosure: affiliate == null ? null : "Baklot may earn a referral fee if you sign up through this link. It never changes which model the studio picks.", attribution: affiliate?.attribution ?? null } : null;
+ const signUp = key.routed && key.stamp === "Not saved" && href !== null ? { href, referral: affiliate != null, disclosure: affiliate == null ? null : "Baklot may earn a referral fee if you sign up through this link. It never changes which model the studio picks.", attribution: affiliate?.attribution ?? null, question: `No ${record.name} account yet?`, text: `Get a key from ${record.name}` } : null;
  const trainingFact = entries.map((entry) => entry.licence.inputTraining).find((fact) => fact !== undefined && "value" in fact);
  const training = trainingFact !== undefined && "value" in trainingFact ? {
   line: trainingFact.value === "not_used" ? `${record.name}'s terms say it does not train on what you send.` : trainingFact.value === "used" ? `${record.name} may use what you send to train its models.` : `${record.name} may use what you send to train its models unless you opt out in your ${record.name} account settings.`,
@@ -481,11 +501,14 @@ export async function studioProviderPageView(db: StateDatabase, accountId: strin
  } : null;
  const spend = await studioAccountSpend(db, accountId, options.now ?? Date.now(), options.timeZone);
  const providerSpend = spend.byProvider.find((row) => row.provider === provider);
- return { id: provider, name: record.name, summary: record.summary, key, signUp, training,
-  spend: providerSpend ?? { monthMicros: 0, reservedMicros: 0, month: studioMoney(0), reserved: studioMoney(0) },
+ const monthSpend = providerSpend ?? { monthMicros: 0, reservedMicros: 0, month: studioMoney(0), reserved: studioMoney(0) };
+ return {
+  id: provider, name: record.name, summary: record.summary, key, signUp, training,
+  spend: { ...monthSpend, monthLabel: `Spent with ${record.name} this month` },
   categories: PROVIDER_CATEGORIES.flatMap(({ id, label }) => {
    const models = entries.filter((entry) => entry.operationClasses.some((cls) => categoryOfClass(cls) === id)).map((entry) => modelRow(entry, catalog, credentials, { ...options, operationClass: entry.operationClasses.find((cls) => categoryOfClass(cls) === id)! }));
    return models.length === 0 ? [] : [{ id, label, models }];
-  }), ...sourceDetails(entries, options.timeZone ?? "UTC") };
+  }), ...sourceDetails(entries, options.timeZone ?? "UTC")
+ };
 }
 

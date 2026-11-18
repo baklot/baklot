@@ -1,8 +1,16 @@
 import { z } from "zod";
 import { hostedProductionPath, StateConflict, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { assertStateMutationBudget } from "../state-values.ts";
-import type { StudioAddress } from "./controller-core.ts";
+import { StudioControllerRefused, type StudioAddress } from "./controller-core.ts";
 
+/** A queued transform waits for a renderer-capable worker to resume it. */
+export class StudioRendererWaiting extends StudioControllerRefused {
+ readonly kind = "renderer_wait";
+ constructor(readonly logicalStepId: string) {
+  super("the renderer wait resumes this step", ["renderer_wait", logicalStepId]);
+  this.name = "StudioRendererWaiting";
+ }
+}
 export const STUDIO_RENDERER_WAIT_FORMAT = "studio-renderer-wait-v1";
 
 export interface StudioRendererWaitEntry {

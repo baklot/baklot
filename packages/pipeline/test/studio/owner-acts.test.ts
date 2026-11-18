@@ -393,7 +393,7 @@ describe("owner acts: set limit", () => {
       });
     }
     const act = prepareSetLimit(s, [{ target: SHOT_1, limitMicros: 1000 }, { target: SHOT_2, limitMicros: 1000 }]);
-    await expect(act).rejects.toMatchObject({ code: "invalid_payload", message: "too many runs are in progress on this stage to add a budget now" });
+    await expect(act).rejects.toMatchObject({ code: "too_many_runs", message: "too many runs are in progress on this stage to add a budget now" });
     expect(await s.budget.getStationBudget("film", "shot-1")).toBeNull();
     expect(await s.budget.getStationBudget("film", "shot-2")).toBeNull();
     expect((await s.budget.getReservation("prior-0"))?.stationId).toBeUndefined();
@@ -433,7 +433,7 @@ describe("owner acts: set limit", () => {
     });
     await accounting.recordResultAndAccount(first.permit, "result-a", "metered");
     await s.db.transaction(async (tx) => { tx.delete(productionBudgetPath(ACCOUNT, "film")); });
-    await expect(prepareSetLimit(s, [{ target: PRODUCTION, limitMicros: 129 }])).rejects.toMatchObject({ code: "invalid_payload", message: "the limit is below spent plus reserved" });
+    await expect(prepareSetLimit(s, [{ target: PRODUCTION, limitMicros: 129 }])).rejects.toMatchObject({ code: "below_committed", message: "the limit is below spent plus reserved" });
     const prepared = await prepareSetLimit(s, [{ target: PRODUCTION, limitMicros: 130 }]);
     await recordFor(s, prepared.challengeId);
     expect(await s.budget.getProductionBudget("film")).toMatchObject({ spentMicros: 30, reservedMicros: 100 });
@@ -454,13 +454,15 @@ describe("owner acts: set limit", () => {
       tx.create(hostedActionPath(ACCOUNT, lease.actionId), { id: lease.actionId, productionId: lease.productionId, kind: "studio.media", paid: false, payload: { operationClass: "shot-still" }, fingerprint: "library", status: "running", epoch: 1, owner: lease.owner, claimId: lease.claimId, expiresAtMs: lease.expiresAtMs, createdAtMs: 1000, updatedAtMs: 1000, result: null });
       tx.create(hostedActionOperationIndexPath(ACCOUNT, lease.actionId), emptyActionOperationIndex(lease.productionId, lease.actionId));
     });
-    const operations = new OperationRepository(db, ACCOUNT, { clock: () => 1000, maxClockSkewMs: 0, authority: {
-      quote: async () => ({ provider: "fal", model: "model", credentialRevision: 1, requestDigest: "request", quoteDigest: "quote", maximumMicros: 100, operationClass: "shot-still", scope: { kind: "client", id: "client-1" } }),
-      dispatch: async () => {},
-      cost: async (_tx, _operation, digest) => digest === "metered"
-        ? { basis: "metered_list_price", micros: 30, evidenceDigest: digest }
-        : { basis: "operator_invoice", micros: 90, evidenceDigest: digest },
-    } });
+    const operations = new OperationRepository(db, ACCOUNT, {
+      clock: () => 1000, maxClockSkewMs: 0, authority: {
+        quote: async () => ({ provider: "fal", model: "model", credentialRevision: 1, requestDigest: "request", quoteDigest: "quote", maximumMicros: 100, operationClass: "shot-still", scope: { kind: "client", id: "client-1" } }),
+        dispatch: async () => { },
+        cost: async (_tx, _operation, digest) => digest === "metered"
+          ? { basis: "metered_list_price", micros: 30, evidenceDigest: digest }
+          : { basis: "operator_invoice", micros: 90, evidenceDigest: digest },
+      }
+    });
     const request = { productionId: lease.productionId, expectedRevision: 0, lease };
     const first = await operations.beginOperation({ ...request, logicalStepId: "library-first", inputBindingDigest: "first" });
     const second = await operations.beginOperation({ ...request, logicalStepId: "library-second", inputBindingDigest: "second" });
@@ -539,7 +541,7 @@ describe("owner acts: set limit", () => {
     await unknown(s);
     expect(await refusal(prepareSetLimit(s, []))).toBe("invalid_payload");
     expect(await refusal(prepareSetLimit(s, [{ target: SHOT_1, limitMicros: 600 }, { target: SHOT_1, limitMicros: 700 }]))).toBe("invalid_payload");
-    expect(await refusal(prepareSetLimit(s, [{ target: SHOT_1, limitMicros: 50 }]))).toBe("invalid_payload");
+    expect(await refusal(prepareSetLimit(s, [{ target: SHOT_1, limitMicros: 50 }]))).toBe("below_committed");
   });
 
   test("an act that names a production which does not exist is refused as not_found and writes nothing", async () => {

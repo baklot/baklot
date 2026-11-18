@@ -32,8 +32,6 @@ const M4_EXPORTS = [
   "studioWithdrawStageNote",
   "studioPrepareStageDecision",
   "studioRecordStageDecision",
-  "studioKeysView",
-  "studioLimitsView",
   "studioNewView",
   "studioProductionIdOf",
   "studioProposalView",

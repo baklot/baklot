@@ -1,7 +1,7 @@
 import type { StudioInvitedRole } from "../../../packages/core/src/studio/invitation.ts";
 import type { StudioHistoryView, StudioNotesCallsView } from "../../../packages/pipeline/src/hosted/studio/review-pages.ts";
 import type { StudioMemberFrameView, StudioMemberStageView, StudioScopedHomeView } from "../../../packages/pipeline/src/hosted/studio/scope.ts";
-import type { StudioAgentsView, StudioKeysView, StudioLimitsView, StudioNewView, StudioProposalPageView } from "../../../packages/pipeline/src/hosted/studio/views.ts";
+import type { StudioAgentsView, StudioNewView, StudioProposalPageView } from "../../../packages/pipeline/src/hosted/studio/views.ts";
 import type { StudioChangeQuoteResult, StudioChangeRequestView, StudioChangeSendResult } from "../../../packages/pipeline/src/hosted/studio/change-quote.ts";
 import type { StageId, StudioNoteAnchor, StudioProductionFrameView as StudioOwnerFrameView, StudioStageView as StudioOwnerStageView } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
 
@@ -57,15 +57,6 @@ export interface PasskeyStepView {
   readonly webAuthnChallenge: string;
 }
 
-/** The four values of the limits form, in micro-USD (E9's one act with four targets). */
-export interface LimitsForm {
-  readonly productionId: string;
-  readonly accountBudgetMicros: number;
-  readonly productionBudgetMicros: number;
-  readonly pagesBudgetMicros: number;
-  readonly changeInterpretationCapMicroUsd: number;
-}
-
 /** The consent screen's view of a connection request (the server's ConsentView, routes/oauth.ts). `expiresAt` is epoch milliseconds. */
 export interface ConsentView {
   readonly clientName: string;
@@ -81,11 +72,9 @@ export interface ConsentReply {
 
 
 /**
- * The keys, limits and agents views the server computes. They sit under /api/studio: the same paths as the screens (section 7)
- * would be a second GET route on a shell path, and the server refuses a duplicate route at start.
+ * The agents view the server computes. It sits under /api/studio: the same path as the screen (section 7) would be a
+ * second GET route on a shell path, and the server refuses a duplicate route at start.
  */
-const KEYS_PATH = "/api/studio/account/keys";
-const LIMITS_PATH = "/api/studio/account/limits";
 const AGENTS_PATH = "/api/studio/account/agents";
 
 /** The calls the page makes to the server. Every write passes the CSRF token the session reported (L69). */
@@ -119,14 +108,11 @@ export const api = {
   newView: () => getJson<StudioNewView>("/api/studio/new"),
   createProduction: (csrfToken: string, title: string, createToken: string) => postJson<{ productionId: string }>("/api/studio/productions", { title, createToken }, csrfToken),
   signOut: (csrfToken: string) => postJson<{ status: string }>("/auth/sign-out", {}, csrfToken),
-  keys: () => getJson<StudioKeysView>(KEYS_PATH),
   keySaveOptions: (csrfToken: string, provider: string, keyDigest: string) => postJson<PasskeyStepView>("/account/keys/save/options", { provider, keyDigest }, csrfToken),
-  keySave: (csrfToken: string, provider: string, key: string, stepId: string, response: unknown) => postJson<{ provider: string; revision: number }>("/account/keys/save", { provider, key, stepId, response }, csrfToken),
+  keySave: (csrfToken: string, provider: string, key: string, stepId: string, response: unknown) =>
+    postJson<{ readonly provider: string; readonly revision: number; readonly probe: unknown }>("/account/keys/save", { provider, key, stepId, response }, csrfToken),
   keyRemoveOptions: (csrfToken: string, provider: string) => postJson<PasskeyStepView>("/account/keys/remove/options", { provider }, csrfToken),
   keyRemove: (csrfToken: string, provider: string, stepId: string, response: unknown) => postJson<{ provider: string; revision: number }>("/account/keys/remove", { provider, stepId, response }, csrfToken),
-  limits: () => getJson<StudioLimitsView>(LIMITS_PATH),
-  limitsOptions: (csrfToken: string, form: LimitsForm) => postJson<{ challengeId: string; webAuthnChallenge: string }>("/account/limits/options", form, csrfToken),
-  limitsSave: (csrfToken: string, challengeId: string, response: unknown) => postJson<unknown>("/account/limits", { challengeId, response }, csrfToken),
   quoteChange: (csrfToken: string, productionId: string, change: { readonly stageId: StageId; readonly artifactId: string; readonly baseRevision: number; readonly text: string }) =>
     postJson<StudioChangeQuoteResult>(`${productionPath(productionId)}/changes`, change, csrfToken),
   changeRequest: (productionId: string, requestId: string) => getJson<StudioChangeRequestView>(changeRequestPath(productionId, requestId)),
@@ -162,7 +148,7 @@ export async function uploadStudioRecording(path: string, bytes: ArrayBuffer, me
 }
 
 /** The person's IANA time zone, which the server uses only for the day and month in lines. */
-function timeZone(): string {
+export function timeZone(): string {
   return Intl.DateTimeFormat().resolvedOptions().timeZone;
 }
 
@@ -190,12 +176,12 @@ function consentPath(requestId: string): string {
   return `/oauth/consent/${encodeURIComponent(requestId)}`;
 }
 
-async function getJson<T>(path: string): Promise<T> {
+export async function getJson<T>(path: string): Promise<T> {
   const response = await fetch(path, { headers: { accept: "application/json" }, credentials: "same-origin" });
   return answer<T>(response);
 }
 
-async function postJson<T>(path: string, body: unknown, csrfToken?: string): Promise<T> {
+export async function postJson<T>(path: string, body: unknown, csrfToken?: string): Promise<T> {
   const headers: Record<string, string> = { accept: "application/json", "content-type": "application/json" };
   if (csrfToken !== undefined) headers["x-csrf-token"] = csrfToken;
   const response = await fetch(path, { method: "POST", headers, body: JSON.stringify(body), credentials: "same-origin" });

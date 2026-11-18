@@ -5,6 +5,7 @@ import type { ArtifactStore, StoredArtifact } from "../../../packages/core/src/p
 import { accountBudgetPath, BudgetRepository, productionBudgetPath, reservationPath, type Budget, type Reservation } from "../../../packages/pipeline/src/hosted/budget-state.ts";
 import { hostedCredentialDocumentId } from "../../../packages/pipeline/src/hosted/credential-identity.ts";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
+import { appendOperationLedgerEntry } from "../../../packages/pipeline/src/hosted/operation-ledger.ts";
 import { emptyActionOperationIndex, hostedActionOperationIndexPath, hostedOperationPath, OperationRepository, type ProviderOperation } from "../../../packages/pipeline/src/hosted/operation-state.ts";
 import { hostedActionPath, hostedProductionPath, type Action, type Lease } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { loadProviderCatalog } from "../../../packages/pipeline/src/hosted/provider-catalog.ts";
@@ -26,6 +27,7 @@ import { ACCOUNT, OTHER_ACCOUNT, signIn, withServer, type SignedIn } from "./age
 import { enroll, manualClock, wire, type ManualClock } from "./browser-acts.ts";
 import { SoftwareAuthenticator } from "./software-authenticator.ts";
 import { loopbackRequest, testDeps, type LoopbackResponse } from "./support.ts";
+import { addUnknownRuns } from "./ledger-support.ts";
 
 const NOW = 1_700_000_000_000;
 const FILM = "film_provider_routes";
@@ -72,36 +74,6 @@ async function world(): Promise<World> {
  const auth = new SoftwareAuthenticator();
  await enroll(db, relyingPartyOf(deps.config), auth, ACCOUNT, clock);
  return { db, clock, deps, session, other, member, budgets, auth };
-}
-
-async function addUnknownRuns(w: World, productionId: string, count: number): Promise<string[]> {
- const actionId = `action-${productionId}`;
- const lease: Lease = { actionId, productionId, owner: "worker", claimId: "claim", epoch: 1, expiresAtMs: NOW + 100_000 };
- const action: Action = {
-  id: actionId, productionId, kind: "studio.media", paid: false, payload: { operationClass: "shot-still" },
-  fingerprint: "fixture", status: "running", epoch: 1, owner: lease.owner, claimId: lease.claimId, expiresAtMs: lease.expiresAtMs,
-  createdAtMs: NOW, updatedAtMs: NOW, result: null
- };
- await w.db.transaction(async (tx) => {
-  tx.create(hostedActionPath(ACCOUNT, actionId), action);
-  tx.create(hostedActionOperationIndexPath(ACCOUNT, actionId), emptyActionOperationIndex(productionId, actionId));
- });
- const operations = new OperationRepository(w.db, ACCOUNT, {
-  clock: () => NOW, maxClockSkewMs: 0, authority: {
-   quote: async () => ({ provider: "fal", model: "fal-ai/flux/dev", credentialRevision: 1, requestDigest: "request", quoteDigest: "quote", maximumMicros: 60_000, stationId: "sources", operationClass: "shot-still" }),
-   dispatch: async () => { }, cost: async () => ({ basis: "proven_not_submitted", micros: 0, evidenceDigest: "none" }),
-  }
- });
- const ids: string[] = [];
- for (let i = 0; i < count; i++) {
-  const binding = { productionId, expectedRevision: 0, lease };
-  const { operation } = await operations.beginOperation({ ...binding, logicalStepId: `shot-${i}`, inputBindingDigest: `binding-${i}` });
-  const permit = await operations.authorizeDispatch({ ...binding, operationId: operation.id });
-  await operations.markUnknown(permit);
-  ids.push(operation.id);
- }
- await w.db.transaction(async (tx) => { tx.set(hostedActionPath(ACCOUNT, actionId), { ...action, status: "failed" }); });
- return ids;
 }
 
 function fakeProviderMedia() {
@@ -191,7 +163,7 @@ function parsed<T = unknown>(response: LoopbackResponse): T { return JSON.parse(
 
 test("provider pages, an encoded model segment, spend and activity return the P12a views", async () => {
  const w = await world();
- const ids = await addUnknownRuns(w, FILM, 2);
+ const ids = await addUnknownRuns(w.db, { accountId: ACCOUNT, productionId: FILM, count: 2, now: NOW });
  await w.db.transaction(async (tx) => {
   tx.create(`providerCredentials/${hostedCredentialDocumentId(ACCOUNT, "fal")}`, { schema: 1, state: "active", revision: 1 });
  });
@@ -292,8 +264,8 @@ test("new reads require a real current owner and hide foreign or member targets"
 
 test("settlement binds the named production, all members and a passkey, and rolls back on a changed reservation", async () => {
  const w = await world();
- const ids = await addUnknownRuns(w, FILM, 2);
- const otherIds = await addUnknownRuns(w, SECOND_FILM, 1);
+ const ids = await addUnknownRuns(w.db, { accountId: ACCOUNT, productionId: FILM, count: 2, now: NOW });
+ const otherIds = await addUnknownRuns(w.db, { accountId: ACCOUNT, productionId: SECOND_FILM, count: 1, now: NOW });
  const path = `/api/studio/productions/${FILM}/spend/settle`;
  await withServer(w.deps, [providerRoutes(w.deps)], async (port) => {
   for (const bad of [[], [ids[0], ids[0]], Array.from({ length: 51 }, (_, index) => `op-${index}`)]) {
@@ -333,7 +305,7 @@ test("settlement binds the named production, all members and a passkey, and roll
   await w.db.transaction(async (tx) => { tx.set(reservationPath(ACCOUNT, ids[1]!), reservation); });
   const settled = await request(port, w, "POST", path, w.session, { challengeId: prepared.challengeId, response: proof() });
   expect(settled.status).toBe(200);
-  expect(parsed<{ kind: string }>(settled).kind).toBe("write_off_many");
+  expect(parsed<{ kind: string; line: string }>(settled)).toMatchObject({ kind: "write_off_many", line: "Settled 2 runs." });
   expect(await w.budgets.getProductionBudget(FILM)).toMatchObject({ reservedMicros: 0, spentMicros: 120_000 });
   expect(await w.budgets.getProductionBudget(SECOND_FILM)).toMatchObject({ reservedMicros: 60_000, spentMicros: 0 });
   expect((await request(port, w, "POST", path, w.session, { challengeId: prepared.challengeId, response: proof() })).status).toBe(409);
@@ -342,7 +314,7 @@ test("settlement binds the named production, all members and a passkey, and roll
 
 test("a newly saved stage budget adopts earlier spend and reservations and follows later settlement", async () => {
  const w = await world();
- const ids = await addUnknownRuns(w, FILM, 2);
+ const ids = await addUnknownRuns(w.db, { accountId: ACCOUNT, productionId: FILM, count: 2, now: NOW });
  await withServer(w.deps, [providerRoutes(w.deps)], async (port) => {
   const settlement = `/api/studio/productions/${FILM}/spend/settle`;
   const sign = (challenge: string) => wire(w.auth.assert({ challenge, rpId: w.deps.config.relyingPartyId, origin: w.deps.config.publicOrigin }));
@@ -444,8 +416,33 @@ test("the owner sees a verified Oxen failure and settles it only while the store
   media.setReadable(true);
   const settled = await request(port, w, "POST", `${path}/settle`, w.session, { challengeId: prepared.challengeId, response: proof() });
   expect(settled.status).toBe(200);
+  expect(parsed<{ line: string }>(settled).line).toBe("Settled 1 run.");
   expect(await w.budgets.getProductionBudget(FILM)).toMatchObject({ spentMicros: 60_000, reservedMicros: 0 });
   expect(parsed<StudioSpendPage>(await request(port, w, "GET", path, w.session)).toSettle).toEqual([]);
   expect(media.rangeReads()).toBeGreaterThanOrEqual(3);
  });
 });
+
+test("an owner act refused on the committed spend answers 409 with only its code", async () => {
+ const low = await world();
+ await addUnknownRuns(low.db, { accountId: ACCOUNT, productionId: FILM, count: 2, now: NOW });
+ await withServer(low.deps, [providerRoutes(low.deps), [studioLimitsViewRoute]], async (port) => {
+  const refused = await request(port, low, "POST", "/account/limits/options", low.session, { productionId: FILM, productionBudgetMicros: 100_000 });
+  expect(refused.status).toBe(409);
+  expect(parsed(refused)).toEqual({ error: "below_committed" });
+ });
+ const crowded = await world();
+ for (let n = 0; n < 401; n++) {
+  const id = `open-${n}`;
+  await crowded.db.transaction(async (tx) => {
+   const append = await appendOperationLedgerEntry(tx, ACCOUNT, FILM, { operationId: id, actionId: "old-action", operationClass: "shot-still", stationId: "sources", createdAtMs: n });
+   tx.create(reservationPath(ACCOUNT, id), { actionId: id, productionId: FILM, maximumMicros: 1, status: "reserved", actualMicros: null, settlementEvidence: null, accounting: { schema: 1, basis: "pending" } });
+   append.commit();
+  });
+ }
+ await withServer(crowded.deps, [providerRoutes(crowded.deps), [studioLimitsViewRoute]], async (port) => {
+  const refused = await request(port, crowded, "POST", "/account/limits/options", crowded.session, { productionId: FILM, stageBudgets: { sources: 1_000 } });
+  expect(refused.status).toBe(409);
+  expect(parsed(refused)).toEqual({ error: "too_many_runs" });
+ });
+}, 120_000);

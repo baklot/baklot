@@ -50,7 +50,7 @@ import {
 import { studioArtifactInputDigest, studioGateBinding } from "../../src/hosted/studio/graph.ts";
 import { afterStudioAct } from "../../src/hosted/studio/after-act.ts";
 import { StudioMediaFetchRefused, type StudioMediaFetchBinding } from "../../src/hosted/studio/media-fetch.ts";
-import { readStudioRendererWait, studioRendererWaitPath, STUDIO_RENDERER_WAIT_FORMAT } from "../../src/hosted/studio/renderer-wait.ts";
+import { readStudioRendererWait, StudioRendererWaiting, studioRendererWaitPath, STUDIO_RENDERER_WAIT_FORMAT } from "../../src/hosted/studio/renderer-wait.ts";
 import { loadStudioReviewState, openStudioReviewVersion, prepareStudioDecision, recordStudioDecision } from "../../src/hosted/studio/review.ts";
 import {
   beginStudioGeneration,
@@ -59,7 +59,6 @@ import {
   executeStudioGeneration,
   loadStudioGenerationContext,
   resumeStudioRendererWait,
-  StudioRendererWaiting,
   type StudioGenerationClaim,
   type StudioGenerationContext,
   type StudioGenerationRuntime,

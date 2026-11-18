@@ -29,7 +29,7 @@ import { recordStudioQuoteEvidence, STUDIO_QUOTE_EVIDENCE_FORMAT, type StudioQuo
 type StudioQuoteInput = Parameters<StudioQuoteSource["quote"]>[0];
 
 /** The provider's service capability for each class: a tariff whose capability differs does not price the class. */
-const SERVICE_CAPABILITY: Partial<Record<OperationClass, string>> = {
+export const SERVICE_CAPABILITY: Partial<Record<OperationClass, string>> = {
   "shot-still": "image",
   "poc-study": "image",
   "board-study": "image",

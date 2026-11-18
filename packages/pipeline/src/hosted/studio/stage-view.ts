@@ -1,5 +1,6 @@
 import { STUDIO_AGENT_ROLES } from "../../../../core/src/studio/agent-roles.ts";
 import { statusReasonCodeSchema, type ArtifactRef, type ControlMedium, type CreativeStation, type Principal, type StatusReasonCode, type WorkflowStatus } from "../../../../core/src/studio/common.ts";
+import { PROVIDER_RECORDS } from "../../../../core/src/provider-records.ts";
 import { validateBrief, type Brief } from "../../../../core/src/studio/documents/brief.ts";
 import { validateShotContract } from "../../../../core/src/studio/documents/shot-contract.ts";
 import type { StudioStageDefinition } from "../../../../core/src/studio/stage.ts";
@@ -9,8 +10,9 @@ import type { StageNoteAnchor } from "../../../../core/src/studio/stage-note.ts"
 import type { StageCall } from "../../../../core/src/studio/stage-call.ts";
 import { hostedArtifactProductionGrantPath, type ArtifactProductionGrant } from "../artifact-grants.ts";
 import { readOwnedArtifact } from "../artifact-registry-v2.ts";
-import { BudgetRepository } from "../budget-state.ts";
-import { hostedActionPath, type Action, type StateDatabase } from "../production-state.ts";
+import { BudgetRepository, type Budget } from "../budget-state.ts";
+import { loadProviderCatalog } from "../provider-catalog.ts";
+import { hostedActionPath, StateConflict, type Action, type StateDatabase } from "../production-state.ts";
 import { canonicalStateJson, StateValueIntegrityError } from "../state-values.ts";
 import type { WorkflowBinding, WorkflowEvidence } from "../workflow-graph.ts";
 import type { StudioAgentWorkRecord } from "./agent-ports.ts";
@@ -23,7 +25,7 @@ import { unitViewOf, type StudioProductionView } from "./controller.ts";
 import { STUDIO_DEPENDENCY_GRAPH, type StudioEvidenceNode } from "./dependency-graph.ts";
 import { studioArtifactCurrency, studioDecisionBinding, studioEvidenceNodes } from "./graph.ts";
 import { studioInterpretationAvailability } from "./interpretation-availability.ts";
-import { readStudioLedger, type LedgerReadout } from "./provider-views.ts";
+import { readStudioLedger, type LedgerReadout, type LedgerRow } from "./provider-views.ts";
 import { HUMAN_CURRENCY_KEYS, studioReviewSequence } from "./review.ts";
 import type { StudioPlayerSource } from "./review-media.ts";
 import {
@@ -167,7 +169,7 @@ export function studioNothingMade(): Extract<StudioStageMade, { readonly kind: "
 export interface StudioMadeBy {
   readonly maker: { readonly kind: "person"; readonly name: string }
   | { readonly kind: "agent"; readonly role: string; readonly label: string; readonly executor: "hosted" | "connected"; readonly model: string | null; readonly client: string | null }
-  | { readonly kind: "generation"; readonly provider: string; readonly model: string; readonly technique: string | null }
+  | { readonly kind: "generation"; readonly provider: string; readonly model: string; readonly technique: string | null; readonly providerName: string; readonly modelName: string; readonly link: boolean }
   | { readonly kind: "tool"; readonly tool: string; readonly label: string; readonly version: string | null }
   | { readonly kind: "system"; readonly label: string };
   readonly at: string;
@@ -269,7 +271,7 @@ export interface StudioStageRead {
   readonly waiting: { readonly state: "waiting" | "connect"; readonly text: string; readonly links: readonly StudioLineLink[] } | null;
 }
 export interface StudioStageVersion { readonly version: number; readonly date: string; readonly when: string; readonly summary: string; readonly by: string; readonly origin: string; readonly proposalId: string | null }
-export interface StudioStageCost { readonly provider: string; readonly model: string; readonly quoted: string; readonly reserved: string; readonly hasReservation: boolean; readonly spent: string | null; readonly provisional: boolean; readonly record: string; readonly exact: { readonly quotedMicros: number; readonly reservedMicros: number; readonly spentMicros: number | null } }
+export interface StudioStageCost { readonly provider: string; readonly model: string; readonly providerName: string; readonly modelName: string; readonly link: boolean; readonly quoted: string; readonly reserved: string; readonly hasReservation: boolean; readonly spent: string | null; readonly provisional: boolean; readonly record: string; readonly exact: { readonly quotedMicros: number; readonly reservedMicros: number; readonly spentMicros: number | null } }
 export interface StudioStageFile { readonly name: string; readonly bytes: number; readonly sha256: string }
 
 const UNCONFIRMED_CHECK = "This check does not decide yet: it has no confirmed examples. A person is the check here.";
@@ -629,8 +631,10 @@ async function spendOf(db: StateDatabase, address: StudioAddress, stageId?: Stag
     .every((value) => Number.isSafeInteger(value) && value >= 0)) {
     throw new StateValueIntegrityError("the budget is invalid");
   }
-  const spentMicros = budget?.spentMicros ?? 0;
-  const reservedMicros = budget?.reservedMicros ?? 0;
+  // A stage's spend is its ledger rows or its station record, whichever is larger. The production total is its budget record.
+  const figures = stageId === undefined ? { spentMicros: budget?.spentMicros ?? 0, reservedMicros: budget?.reservedMicros ?? 0 }
+    : studioStageFigures((await readStudioLedger(db, address)).rows, stageId, budget);
+  const { spentMicros, reservedMicros } = figures;
   const budgetMicros = budget !== null && budget.limitMicros > 0 ? budget.limitMicros : null;
   const leftMicros = budgetMicros === null ? null : Math.max(0, budgetMicros - spentMicros - reservedMicros);
   const reserved = reservedMicros > 0 ? ` · ${studioMoney(reservedMicros)} reserved for work in progress` : "";
@@ -640,6 +644,26 @@ async function spendOf(db: StateDatabase, address: StudioAddress, stageId?: Stag
     : `${budgetMicros !== null ? `${studioMoney(spentMicros)} spent of ${studioMoney(budgetMicros)} on this stage`
       : spentMicros === 0 && reservedMicros === 0 ? "Nothing spent on this stage." : `${studioMoney(spentMicros)} spent on this stage`}${reserved}`;
   return { spentMicros, reservedMicros, budgetMicros, leftMicros, line };
+}
+
+/**
+ * A stage's spend and reservation: its ledger rows or its station budget record, whichever is larger, so earlier work
+ * recorded before the ledger still counts. spend.ts reads a stage through this function too, so the two never disagree.
+ */
+export function studioStageFigures(rows: readonly LedgerRow[], stageId: StageId, budget: Budget | null): { readonly spentMicros: number; readonly reservedMicros: number; readonly limitMicros: number | null } {
+  let listedSpent = 0;
+  let listedReserved = 0;
+  for (const row of rows) {
+    if (row.stationId !== stageId) continue;
+    listedSpent += row.spentMicros;
+    listedReserved += row.reservedMicros;
+  }
+  if (!Number.isSafeInteger(listedSpent) || !Number.isSafeInteger(listedReserved)) throw new StateConflict("spend amount overflow");
+  return {
+    spentMicros: Math.max(listedSpent, budget?.spentMicros ?? 0),
+    reservedMicros: Math.max(listedReserved, budget?.reservedMicros ?? 0),
+    limitMicros: budget?.limitMicros ?? null,
+  };
 }
 
 export function readStudioProductionSpend(db: StateDatabase, address: StudioAddress): Promise<StudioSpendView> {
@@ -820,7 +844,7 @@ async function madeByOf(db: StateDatabase, person: StudioPerson, stage: StudioSt
   const latest = [...artifacts].sort((a, b) => b.revision.createdAt.localeCompare(a.revision.createdAt))[0]?.revision;
   if (latest === undefined) return null;
   if (latest.generator !== undefined) {
-    return { maker: { kind: "generation", provider: latest.generator.provider, model: latest.generator.model, technique: null }, at: latest.createdAt };
+    return { maker: { kind: "generation", provider: latest.generator.provider, model: latest.generator.model, technique: null, ...generationNames(latest.generator.provider, latest.generator.model), link: true }, at: latest.createdAt };
   }
   if (latest.author.kind === "person") {
     return { maker: { kind: "person", name: await principalName(db, person, latest.author, reads.agentGrants) }, at: latest.createdAt };
@@ -1384,13 +1408,19 @@ async function versionsOf(db: StateDatabase, address: StudioAddress, person: Stu
   }));
 }
 
+/** The names an owner sees on a generation: the provider record's name and the catalog entry's name, each falling back to its id. */
+export function generationNames(provider: string, model: string): { readonly providerName: string; readonly modelName: string } {
+  const record = Object.hasOwn(PROVIDER_RECORDS, provider) ? PROVIDER_RECORDS[provider] : undefined;
+  return { providerName: record?.name ?? provider, modelName: loadProviderCatalog().entry(provider, model)?.name ?? model };
+}
+
 function stageCosts(ledger: LedgerReadout, stageId: StageId): StudioStageCost[] {
   return ledger.rows.filter((row) => row.stationId === stageId).map((row) => {
     const record = ledger.operations.get(row.operationId);
     if (record === undefined) throw new StateValueIntegrityError("an operation is missing from its ledger");
     const reservedMicros = record.reservation?.status === "reserved" ? record.reservation.maximumMicros : 0;
     return {
-      provider: row.provider, model: row.model, quoted: studioMoney(row.maximumMicros),
+      provider: row.provider, model: row.model, ...generationNames(row.provider, row.model), link: true, quoted: studioMoney(row.maximumMicros),
       reserved: studioMoney(reservedMicros), hasReservation: reservedMicros > 0,
       spent: row.settledMicros === null ? null : studioMoney(row.settledMicros),
       provisional: row.basis === "provisional", record: row.operationId,
