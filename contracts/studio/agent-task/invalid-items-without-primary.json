@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "stage": "takes",
+  "make": null,
+  "revise": null,
+  "reads": [
+    {
+      "role": "picture-reviewer",
+      "medium": "video",
+      "subjects": "items",
+      "task": "Read the current takes.",
+      "maxOutputTokens": 1024,
+      "enabled": true,
+      "gate": false
+    }
+  ]
+}

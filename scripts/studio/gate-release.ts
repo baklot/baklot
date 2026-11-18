@@ -18,6 +18,7 @@ import { dirname, posix, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createIsProvenFromRegistry, loadControlsRegistry } from "../../packages/core/src/measurability.ts";
 import { validateStudioGateRelease, type StudioGateRelease } from "../../packages/core/src/studio/gate-release.ts";
+import { validateStudioTechnique } from "../../packages/core/src/studio/technique.ts";
 import { loadProviderCatalog } from "../../packages/pipeline/src/hosted/provider-catalog.ts";
 import { studioDigest } from "../../packages/pipeline/src/hosted/studio/contract.ts";
 import { STUDIO_DEPENDENCY_GRAPH, STUDIO_DEPENDENCY_GRAPH_SHA256 } from "../../packages/pipeline/src/hosted/studio/dependency-graph.ts";
@@ -61,6 +62,7 @@ export type GateReleaseInput = {
  readonly graphInstruments: readonly string[];
  /** Every manifest under manifests/studio-controls/, as repository paths and bytes. */
  readonly controls: readonly { readonly file: string; readonly bytes: Uint8Array }[];
+ readonly techniques: readonly string[];
  readonly read: SourceReader;
  readonly deps: StudioInstrumentDeps;
 };
@@ -99,6 +101,29 @@ export function implementationDigest(module: string, read: SourceReader): string
  for (const path of Object.keys(closure).sort()) sorted[path] = closure[path]!;
  if (Object.hasOwn(sorted, DATA_PATH)) throw new Error(`the closure of ${module} reaches ${DATA_PATH}, which the closure would then digest`);
  return studioDigest(sorted);
+}
+
+export const TECHNIQUES_DIR = "contracts/studio/techniques";
+const TECHNIQUE_INDEX = "packages/pipeline/src/hosted/studio/techniques/index.ts";
+
+/** Bind each declared implementation's local import closure and the trusted implementation map. */
+export function techniqueImplementationDigests(read: SourceReader, manifests: readonly string[]): Readonly<Record<string, string>> {
+ const result: Record<string, string> = {};
+ const indexDigest = createHash("sha256").update(read(TECHNIQUE_INDEX)).digest("hex");
+ for (const file of [...manifests].sort()) {
+  const parsed = validateStudioTechnique(parseJson(read(file)));
+  if (!parsed.valid || file !== `${TECHNIQUES_DIR}/${parsed.value.id}.json`) throw new Error(`invalid technique manifest: ${file}`);
+  if (parsed.value.implementation === null) continue;
+  const relative = parsed.value.implementation.module;
+  if (!/^techniques\/[a-z][a-z0-9-]*\.ts$/.test(relative)) throw new Error(`invalid technique module: ${relative}`);
+  const module = `packages/pipeline/src/hosted/studio/${relative}`;
+  const closure = importClosure(module, read);
+  closure[TECHNIQUE_INDEX] = indexDigest;
+  if (Object.hasOwn(closure, DATA_PATH)) throw new Error(`the closure of ${module} reaches ${DATA_PATH}, which the closure would then digest`);
+  if (Object.hasOwn(result, parsed.value.id)) throw new Error(`duplicate technique: ${parsed.value.id}`);
+  result[parsed.value.id] = studioDigest(Object.fromEntries(Object.entries(closure).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)));
+ }
+ return result;
 }
 
 function parseJson(bytes: Uint8Array): unknown {
@@ -147,7 +172,9 @@ const HEADER = [
 /** Pure: the exact text of the generated module for the given inputs. One-space indentation, as hosted/studio files use. */
 export function renderGateRelease(input: GateReleaseInput): string {
  const release = buildGateRelease(input);
- return [...HEADER, `export const STUDIO_GATE_RELEASE: StudioGateRelease = ${JSON.stringify(release, null, 1)};`, ""].join("\n");
+ return [...HEADER, `export const STUDIO_GATE_RELEASE: StudioGateRelease = ${JSON.stringify(release, null, 1)};`, "",
+  "/** Import-closure digests of the shipped technique implementations. */",
+ `export const STUDIO_TECHNIQUE_IMPLEMENTATION_DIGESTS: Readonly<Record<string, string>> = ${JSON.stringify(techniqueImplementationDigests(input.read, input.techniques), null, 1)};`, ""].join("\n");
 }
 
 /** The reader over the repository on disk. */
@@ -164,6 +191,7 @@ export function repoInput(): GateReleaseInput {
   graphSha256: STUDIO_DEPENDENCY_GRAPH_SHA256,
   graphInstruments,
   controls,
+  techniques: readdirSync(resolve(REPO_ROOT, TECHNIQUES_DIR)).filter((name) => name.endsWith(".json")).sort().map((name) => `${TECHNIQUES_DIR}/${name}`),
   read: readRepo,
   deps: { isProven: createIsProvenFromRegistry(loadControlsRegistry()), catalog: loadProviderCatalog().entries },
  };

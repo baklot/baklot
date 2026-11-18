@@ -1,0 +1,374 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backlot.local/contracts/studio/agent-candidate.schema.json",
+  "title": "Agent candidate record",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "format",
+    "candidateId",
+    "workId",
+    "productionId",
+    "stageId",
+    "role",
+    "kind",
+    "documents",
+    "generation",
+    "expectedEffects",
+    "answers",
+    "executor",
+    "instructionsDigest",
+    "context",
+    "preview",
+    "operationIds",
+    "state",
+    "createdAt"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "format": {
+      "const": "studio-agent-candidate-v1"
+    },
+    "candidateId": {
+      "type": "string",
+      "pattern": "^cand_[a-f0-9]{32}$"
+    },
+    "workId": {
+      "type": "string",
+      "pattern": "^work_[a-f0-9]{64}$"
+    },
+    "productionId": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/productionId"
+    },
+    "stageId": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/creativeStation"
+    },
+    "role": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+    },
+    "kind": {
+      "enum": [
+        "made",
+        "generation_request"
+      ]
+    },
+    "documents": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "artifactId",
+          "base",
+          "content"
+        ],
+        "properties": {
+          "artifactId": {
+            "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/artifactId"
+          },
+          "base": {
+            "anyOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "revision",
+                  "digest"
+                ],
+                "properties": {
+                  "revision": {
+                    "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger"
+                  },
+                  "digest": {
+                    "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+                  }
+                }
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "content": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "format",
+              "kind",
+              "digest",
+              "bytes",
+              "pageCount"
+            ],
+            "properties": {
+              "format": {
+                "const": "json-pages-v1"
+              },
+              "kind": {
+                "const": "studio-document"
+              },
+              "digest": {
+                "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+              },
+              "bytes": {
+                "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger"
+              },
+              "pageCount": {
+                "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger"
+              }
+            },
+            "description": "pageCount must equal ceil(bytes / 65536)."
+          }
+        }
+      }
+    },
+    "generation": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "unit",
+            "steeringNote",
+            "requirements"
+          ],
+          "properties": {
+            "unit": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+            },
+            "steeringNote": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 500
+            },
+            "requirements": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "guarantee",
+                  "reason"
+                ],
+                "properties": {
+                  "guarantee": {
+                    "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+                  },
+                  "reason": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 300
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "expectedEffects": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 300
+      },
+      "maxItems": 8
+    },
+    "answers": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "noteId",
+          "body"
+        ],
+        "properties": {
+          "noteId": {
+            "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+          },
+          "body": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 600
+          }
+        }
+      }
+    },
+    "executor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "provider",
+        "model",
+        "clientId",
+        "parametersDigest",
+        "promptDigest"
+      ],
+      "properties": {
+        "kind": {
+          "enum": [
+            "hosted",
+            "connected"
+          ]
+        },
+        "provider": {
+          "anyOf": [
+            {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "model": {
+          "anyOf": [
+            {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "clientId": {
+          "anyOf": [
+            {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "parametersDigest": {
+          "anyOf": [
+            {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "promptDigest": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+        }
+      }
+    },
+    "instructionsDigest": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+    },
+    "answerDigest": {
+      "description": "Canonical digest of the received answer payload before normalization. Absent only on legacy records; never reconstructed from normalized content.",
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+    },
+    "context": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "items",
+        "digest"
+      ],
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "kind",
+              "id",
+              "digest"
+            ],
+            "properties": {
+              "kind": {
+                "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+              },
+              "id": {
+                "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+              },
+              "digest": {
+                "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+              }
+            }
+          }
+        },
+        "digest": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+        }
+      }
+    },
+    "preview": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "goesOutOfDate"
+      ],
+      "properties": {
+        "goesOutOfDate": {
+          "type": "array",
+          "items": {
+            "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+          }
+        }
+      }
+    },
+    "operationIds": {
+      "type": "array",
+      "items": {
+        "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+      }
+    },
+    "state": {
+      "enum": [
+        "current",
+        "accepted",
+        "sent_back",
+        "superseded"
+      ]
+    },
+    "createdAt": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/timestamp"
+    }
+  },
+  "$defs": {
+    "head": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "format",
+        "candidateId"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 1
+        },
+        "format": {
+          "const": "studio-agent-candidate-head-v1"
+        },
+        "candidateId": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^cand_[a-f0-9]{32}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    }
+  },
+  "description": "Made candidates contain documents and effects; generation requests contain their request. Published document page counts match their byte counts."
+}

@@ -1,6 +1,6 @@
-import type { CreativeStation, Principal, StatusReasonCode } from "../../../../core/src/studio/common.ts";
+import type { StudioAgentWorkIndex, StudioAgentWorkRecord } from "../../../../core/src/studio/agent-work.ts";
+export type { StudioAgentWorkRecord } from "../../../../core/src/studio/agent-work.ts";
 import type { ChangeOperation } from "../../../../core/src/studio/change-proposal.ts";
-import type { StudioAgentRoleId } from "../../../../core/src/studio/agent-roles.ts";
 import type { Json } from "../production-state.ts";
 import type { StudioRuntime } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
@@ -14,6 +14,8 @@ export type StudioAgentReviewSourcePort = (rt: StudioRuntime, address: StudioAdd
 
 export interface StudioAgentOutput {
   readonly workId: string;
+  /** Canonical digest of the received answer payload, before validation normalization. */
+  readonly answerDigest: string;
   readonly kind: "made" | "generation_request" | "read";
   readonly made?: { readonly documents: readonly { readonly artifactId: string; readonly operations: readonly ChangeOperation[] }[]; readonly expectedEffects: readonly string[] };
   readonly generation?: { readonly unit: string; readonly steeringNote: string; readonly requirements: readonly { readonly guarantee: string; readonly reason: string }[] };
@@ -22,38 +24,21 @@ export interface StudioAgentOutput {
   readonly executor: { readonly kind: "hosted" | "connected"; readonly provider: string | null; readonly model: string | null; readonly clientId: string | null; readonly promptDigest: string };
 }
 
-export interface StudioHostedExecutor {
-  run(rt: StudioRuntime, address: StudioAddress, work: StudioAgentWorkRecord): Promise<StudioAgentOutput>;
+export type StudioAgentRunnerLease = NonNullable<StudioAgentWorkIndex["runner"]>;
+export type StudioAgentWorkLease = NonNullable<StudioAgentWorkRecord["lease"]>;
+
+/** Admission, dispatch and completion fence their writes with both current leases. */
+export interface StudioAgentRunContext {
+  readonly runner: StudioAgentRunnerLease;
+  currentWorkLease(): StudioAgentWorkLease;
+  withWorkLease<T>(operation: (lease: StudioAgentWorkLease) => Promise<T>): Promise<T>;
+  complete(output: StudioAgentOutput): Promise<void>;
 }
 
-/** Slice C1 replaces this interface with the inferred agent-work mirror type. */
-export interface StudioAgentWorkRecord {
-  readonly format: "studio-agent-work-v1";
-  readonly schemaVersion: 1;
-  readonly workId: string;
-  readonly productionId: string;
-  readonly stageId: CreativeStation;
-  readonly role: StudioAgentRoleId;
-  readonly kind: "make" | "revise" | "read";
-  readonly executor: "assistant" | "studio";
-  readonly startedBy: { readonly kind: "commission" | "stage_call" | "decision" | "version" | "make_again"; readonly id: string; readonly at: string; readonly person: Principal };
-  readonly attempt: number;
-  readonly bases: readonly { readonly artifactId: string; readonly revision: number; readonly digest: string }[];
-  readonly from: { readonly candidateId: string } | null;
-  readonly subject: { readonly kind: "candidate"; readonly candidateId: string } | { readonly kind: "revision"; readonly artifactId: string; readonly revision: number; readonly digest: string } | { readonly kind: "gate"; readonly actionId: string } | null;
-  readonly noteIds: readonly string[];
-  readonly inputBindingDigest: string;
-  readonly instructionsDigest: string | null;
-  readonly contextDigest: string | null;
-  readonly context: { readonly items: readonly { readonly kind: string; readonly id: string; readonly digest: string }[]; readonly digest: string } | null;
-  readonly state: "queued" | "running" | "done" | "held" | "unusable" | "superseded";
-  readonly hold: { readonly reason: StatusReasonCode; readonly detail: string } | null;
-  readonly lease: { readonly owner: string; readonly claimId: string; readonly epoch: number; readonly expiresAtMs: number } | null;
-  readonly operationIds: readonly string[];
-  readonly resultId: string | null;
-  readonly createdAt: string;
-  readonly updatedAt: string;
+export interface StudioHostedExecutor {
+  run(rt: StudioRuntime, address: StudioAddress, work: StudioAgentWorkRecord, context: StudioAgentRunContext): Promise<void>;
 }
+
 
 export interface StudioWorkDispatcher {
   dispatch(address: StudioAddress): Promise<void>;
@@ -80,6 +65,10 @@ export interface StudioRenderOutcome {
   readonly wallMs: number;
 }
 
+export interface StudioToolOutputOwner {
+  readonly unitId: string;
+  readonly operation: string;
+}
 export interface StudioToolPort {
-  run(address: StudioAddress, job: StudioRenderJob): Promise<StudioRenderOutcome>;
+  run(address: StudioAddress, job: StudioRenderJob, owner: StudioToolOutputOwner): Promise<StudioRenderOutcome>;
 }

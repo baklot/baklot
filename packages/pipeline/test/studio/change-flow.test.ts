@@ -1,14 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import { StudioChangeRefused, requestStudioChange, studioProposalPreview } from "../../src/hosted/studio/change.ts";
 import { studioAcceptProposal, studioProposalView } from "../../src/hosted/studio/front-door.ts";
-import { studioArtifactRevisionPath, studioProposalDecisionPath, studioProposalPath, type StudioChangeInterpreter, type StudioInterpretation } from "../../src/hosted/studio/contract.ts";
+import { studioArtifactPointerPath, studioArtifactRevisionPath, studioProposalDecisionPath, studioProposalPath, type StudioChangeInterpreter, type StudioInterpretation, type StudioProposalRecord } from "../../src/hosted/studio/contract.ts";
 import { StudioInterpretationRefused } from "../../src/hosted/studio/interpretation.ts";
 import { hostedOperationPath, type OperationAccounting } from "../../src/hosted/operation-state.ts";
 import type { Json, StateDatabase, StateTransaction } from "../../src/hosted/production-state.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { STUDIO_AFTER_ACT_STEPS, type StudioAct } from "../../src/hosted/studio/after-act.ts";
-import { loadStudioRun, readStudioHead } from "../../src/hosted/studio/controller-core.ts";
+import { loadStudioRun, outstandingStudioActions, readStudioHead } from "../../src/hosted/studio/controller-core.ts";
 import { STUDIO_GATE_RELEASE } from "../../src/hosted/studio/release-data.ts";
 import { createIsProvenFromRegistry, loadControlsRegistry } from "../../../core/src/measurability.ts";
 import { ACCOUNT, ADDRESS, OWNER, PRODUCTION, clock, releaseForTests, runtimeOver, STARTER_SCRIPT, countingWrites, startedProduction } from "./fixtures/change-harness.ts";
@@ -144,6 +144,52 @@ test("replaying an accepted change uses its recorded stage when the historical b
    { kind: "version", stageId: "pages", artifactId: "script-alt", revision: 2 },
   ]);
  } finally {
+  steps.pop();
+ }
+});
+
+test("an accepted proposal without a resolvable stage wakes the loop without an agent work event", async () => {
+ const db = await startedProduction();
+ const rt = runtimeOver(db, scriptedInterpreter(() => literalReplace(TEXT, STARTER_SCRIPT)));
+ const request = await requestStudioChange(rt, ADDRESS, REQUEST);
+ if (request.kind !== "proposal") throw new Error("expected a proposal");
+ const path = studioProposalPath(ACCOUNT, PRODUCTION, request.proposalId);
+ const proposal = await db.get<StudioProposalRecord>(path);
+ if (proposal === null) throw new Error("proposal missing");
+ await db.transaction(async (tx) => tx.set(path, { ...proposal, context: { ...proposal.context, items: proposal.context.items.filter((item) => item.kind !== "station-scope") } }));
+ const pointerPath = studioArtifactPointerPath(ACCOUNT, PRODUCTION, "script");
+ let hidePointer = true;
+ const withoutStage: StateDatabase = {
+  get: <T>(key: string) => {
+   if (key === pointerPath && hidePointer) { hidePointer = false; return Promise.resolve(null); }
+   return db.get<T>(key);
+  },
+  listActions: db.listActions.bind(db),
+  transaction: db.transaction.bind(db),
+ };
+ const acts: StudioAct[] = [];
+ const agentActs: StudioAct[] = [];
+ const steps = STUDIO_AFTER_ACT_STEPS as unknown as Array<(typeof STUDIO_AFTER_ACT_STEPS)[number]>;
+ steps.push({ name: "agent", run: async (_rt, _address, act) => { agentActs.push(act); } });
+ steps.push({ name: "production", run: async (_rt, _address, act) => { acts.push(act); } });
+ try {
+  const accepted = await studioAcceptProposal({ ...rt, db: withoutStage }, ADDRESS, { person: OWNER, proposalId: request.proposalId });
+  expect(accepted).toEqual({ revision: 2 });
+  expect(acts).toEqual([{ kind: "proposal_accepted", proposalId: request.proposalId }]);
+  expect(agentActs).toEqual([]);
+  expect(await readStudioHead(db, ADDRESS)).not.toBeNull();
+  const outstanding = await outstandingStudioActions(db, ADDRESS);
+  expect(outstanding.length).toBeGreaterThan(0);
+  hidePointer = true;
+  expect(await studioAcceptProposal({ ...rt, db: withoutStage }, ADDRESS, { person: OWNER, proposalId: request.proposalId })).toEqual(accepted);
+  expect(await outstandingStudioActions(db, ADDRESS)).toEqual(outstanding);
+  expect(acts).toEqual([
+   { kind: "proposal_accepted", proposalId: request.proposalId },
+   { kind: "proposal_accepted", proposalId: request.proposalId },
+  ]);
+  expect(agentActs).toEqual([]);
+ } finally {
+  steps.pop();
   steps.pop();
  }
 });

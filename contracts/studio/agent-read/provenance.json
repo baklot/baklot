@@ -1,0 +1,184 @@
+{
+  "schemaVersion": 1,
+  "fixtures": {
+    "valid-head-multiple-items.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/agent-read.schema.json"],
+      "assumptions": ["One role can keep reads of separate logical subjects."],
+      "dropped": [],
+      "target": "#/$defs/head"
+    },
+    "invalid-head-duplicate-read.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/agent-read.schema.json"],
+      "assumptions": ["A read id cannot occupy two head entries."],
+      "dropped": [],
+      "rejects": { "layer": "mirror", "field": "current" },
+      "target": "#/$defs/head"
+    },
+    "valid-answer-digest.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/agent-read.schema.json"],
+      "assumptions": ["A new result records a synthetic pre-normalization answer digest."],
+      "dropped": []
+    },
+    "invalid-answer-digest.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/agent-read.schema.json"],
+      "assumptions": ["The recorded answer digest is malformed."],
+      "dropped": [],
+      "rejects": { "layer": "schema", "instancePath": "/answerDigest", "keyword": "pattern" }
+    },
+    "invalid-gate-unit.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/agent-read.schema.json"],
+      "assumptions": ["A gate subject lacks its unit id."],
+      "dropped": [],
+      "rejects": { "layer": "schema", "instancePath": "/subject/unitId", "keyword": "type" }
+    },
+    "valid-hosted.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/agent-read.schema.json"],
+      "assumptions": ["A hosted read retains both digests."],
+      "dropped": []
+    },
+    "valid-earlier-assessment.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/agent-read.schema.json"],
+      "assumptions": ["An earlier gate assessment has no served instructions or assistant prompt digest."],
+      "dropped": []
+    },
+    "invalid-hosted-instructions.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/agent-read.schema.json"],
+      "assumptions": ["A hosted read lacks its instructions digest."],
+      "dropped": [],
+      "rejects": { "layer": "mirror", "field": "instructionsDigest" }
+    },
+    "invalid-hosted-prompt.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/agent-read.schema.json"],
+      "assumptions": ["A hosted read lacks its prompt digest."],
+      "dropped": [],
+      "rejects": { "layer": "mirror", "field": "executor.promptDigest" }
+    },
+    "valid-revision.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/agent-read.schema.json"
+      ],
+      "assumptions": [
+        "Record and identifiers are synthetic."
+      ],
+      "dropped": []
+    },
+    "valid-gate.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/agent-read.schema.json"
+      ],
+      "assumptions": [
+        "Record and identifiers are synthetic."
+      ],
+      "dropped": []
+    },
+    "invalid-text.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/agent-read.schema.json"
+      ],
+      "assumptions": [
+        "One contract rule is violated."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "schema",
+        "instancePath": "/text",
+        "keyword": "minLength"
+      }
+    },
+    "invalid-missing-gate.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/agent-read.schema.json"
+      ],
+      "assumptions": [
+        "One contract rule is violated."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "mirror",
+        "field": "gate"
+      }
+    },
+    "invalid-unexpected-gate.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/agent-read.schema.json"
+      ],
+      "assumptions": [
+        "One contract rule is violated."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "mirror",
+        "field": "gate"
+      }
+    },
+    "invalid-gate-result.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/agent-read.schema.json"
+      ],
+      "assumptions": [
+        "One contract rule is violated."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "mirror",
+        "field": "gate.result"
+      }
+    },
+    "invalid-gate-action.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/agent-read.schema.json"
+      ],
+      "assumptions": [
+        "One contract rule is violated."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "mirror",
+        "field": "gate.actionId"
+      }
+    },
+    "valid-head.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/agent-read.schema.json"
+      ],
+      "assumptions": [
+        "Record and identifiers are synthetic."
+      ],
+      "dropped": [],
+      "target": "#/$defs/head"
+    },
+    "invalid-head-id.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/agent-read.schema.json"
+      ],
+      "assumptions": [
+        "One contract rule is violated."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "schema",
+        "instancePath": "/current/0/readId",
+        "keyword": "pattern"
+      },
+      "target": "#/$defs/head"
+    }
+  }
+}

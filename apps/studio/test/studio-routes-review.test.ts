@@ -288,6 +288,25 @@ describe("review routes", () => {
     }
   });
 
+  test("candidate notes are not shown or answerable by members without candidate access", async () => {
+    const w = await world();
+    const delegate = await w.member(DELEGATE, "delegate");
+    await w.addNote("brief", "note_candidate_private", OWNER, "Private candidate feedback.");
+    const digest = studioDigest("candidate");
+    await w.db.transaction(async (tx) => {
+      const path = studioStageNotePath(w.address, "brief", "note_candidate_private");
+      const note = (await tx.get<StageNote>(path))!;
+      tx.set(path, { ...note, madeOn: { version: null, bindingDigest: digest }, target: { kind: "candidate", candidateId: `cand_${"1".repeat(32)}`, digest } });
+    });
+    const memberView = await readScopedStudioStageView(w.rt, delegate.access, "brief", options, async () => []);
+    expect(memberView.notes.map((note) => note.id)).not.toContain("note_candidate_private");
+    const ownerCall = await readStudioStageCallView(w.rt, w.address, PERSON, "brief", options);
+    await expect(w.db.transaction((tx) => writeStudioNoteAnswer(tx, delegate.access, {
+      stageId: "brief", noteId: "note_candidate_private", body: "Answer.", at: new Date(NOW).toISOString(), view: ownerCall,
+    }))).rejects.toMatchObject({ code: "not_found" });
+    expect(await w.db.get(studioStageNoteAnswerPath(w.address, "brief", "note_candidate_private"))).toBeNull();
+  });
+
   test("the answer and withdrawal transactions recheck revocation and only the author can withdraw", async () => {
     const w = await world();
     const delegate = await w.member(DELEGATE, "delegate");

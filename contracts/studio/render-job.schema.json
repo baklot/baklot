@@ -1,0 +1,191 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backlot.local/contracts/studio/render-job.schema.json",
+  "title": "Studio render job",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "jobId",
+    "command",
+    "params",
+    "inputs",
+    "deadlineMs"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "jobId": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/recordId"
+    },
+    "command": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]*/[a-z][a-z0-9-]*$"
+    },
+    "params": {
+      "type": "object",
+      "description": "Parameter names and values are closed against the named command by its mirror.",
+      "additionalProperties": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "number"
+          }
+        ]
+      }
+    },
+    "inputs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "digest",
+          "bytes",
+          "mediaType"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "digest": {
+            "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+          },
+          "bytes": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 536870912
+          },
+          "mediaType": {
+            "enum": [
+              "model/gltf-binary",
+              "image/png",
+              "image/jpeg",
+              "image/webp",
+              "image/svg+xml",
+              "video/mp4",
+              "audio/mp4"
+            ]
+          }
+        }
+      },
+      "maxItems": 16,
+      "description": "Every input is at most 512 MiB and all inputs together are at most 1 GiB."
+    },
+    "deadlineMs": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 600000
+    }
+  },
+  "$defs": {
+    "outcome": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "jobId",
+        "status",
+        "reason",
+        "outputs",
+        "values",
+        "tool",
+        "argv",
+        "wallMs"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 1
+        },
+        "jobId": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/recordId"
+        },
+        "status": {
+          "enum": [
+            "ok",
+            "refused",
+            "failed"
+          ]
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "outputs": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "name",
+              "digest",
+              "bytes",
+              "mediaType"
+            ],
+            "properties": {
+              "name": {
+                "type": "string",
+                "minLength": 1
+              },
+              "digest": {
+                "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+              },
+              "bytes": {
+                "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger"
+              },
+              "mediaType": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        },
+        "values": {
+          "type": "object",
+          "description": "The command produces JSON measurement values.",
+          "additionalProperties": true
+        },
+        "tool": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "id",
+            "version"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9-]*$"
+            },
+            "version": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        "argv": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "wallMs": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonNegativeInteger"
+        }
+      }
+    }
+  }
+}

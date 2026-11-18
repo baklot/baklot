@@ -25,7 +25,7 @@ export function cloudRunMediaJobs(input: {
       try {
         await startStudioCloudRunJob({
           taskTimeoutSeconds: MEDIA_JOB_TIMEOUT_SECONDS,
-          fetch: input.fetch as typeof fetch,
+          fetch: input.fetch,
           ...(input.token === undefined ? {} : { getAccessToken: input.token }),
           ...(input.apiOrigin === undefined ? {} : { apiOrigin: input.apiOrigin }),
         }, job, ["--account", target.accountId, "--production", target.productionId, "--record", target.id]);

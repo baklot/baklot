@@ -13,11 +13,14 @@ import {
  writeFramedMediaStream,
  type ConstituentFile,
 } from "./media-framing.ts";
-import { ASSEMBLY_METADATA_LIMIT, DECODER_TIMEOUT_MS, REVIEW_MEDIA_TIMEOUT_MS } from "./sandbox-launch.ts";
+import { ASSEMBLY_METADATA_LIMIT, DECODER_TIMEOUT_MS, REVIEW_MEDIA_TIMEOUT_MS, TRANSCRIBE_TIMEOUT_MS } from "./sandbox-launch.ts";
 import { ReviewMediaError, type ReviewMediaFailureCode, type ReviewMediaOutcome, type ReviewMediaRequest } from "./inspection/review-media.ts";
+import { readTranscriptionResponse, TRANSCRIBE_MAX_RESPONSE_BYTES, validMeasuredSourceDuration, validTranscribeRequest, TranscribeError, type MeasuredTranscribeRequest, type TranscribeOutcome, type Transcription } from "./inspection/transcribe.ts";
 import { MEDIA_PROBE_TIMEOUT_MS, REVIEW_MAX_FRAMES, REVIEW_MAX_WINDOWS, REVIEW_MAX_WINDOW_FRAMES, reviewKeyframeInterval } from "./review-profile.ts";
 export type { ReviewImage, ReviewMediaFailureCode, ReviewMediaOutcome, ReviewMediaRequest, ReviewMediaResult } from "./inspection/review-media.ts";
 export { ReviewMediaError } from "./inspection/review-media.ts";
+export type { MeasuredTranscribeRequest, TranscribeOutcome, TranscribeRequest, Transcription, TranscribedWord } from "./inspection/transcribe.ts";
+export { TranscribeError } from "./inspection/transcribe.ts";
 import type { ArtifactDigest, ShotId } from "../../core/src/domain.ts";
 import type {
  ArtifactStore,
@@ -108,6 +111,7 @@ export interface IsolatedMediaClientOptions {
 
 export interface IsolatedMediaPort {
  reviewMedia(req: ReviewMediaRequest & { readonly sourceDigest: ArtifactDigest }, out: ArtifactStore): Promise<ReviewMediaOutcome>;
+ transcribe(req: MeasuredTranscribeRequest & { readonly sourceDigest: ArtifactDigest }, out: ArtifactStore): Promise<{ readonly outcome: TranscribeOutcome; readonly transcription: Transcription }>;
  probeMedia(source: { readonly path: string }, mediaType: string): Promise<{ readonly durationSeconds: number }>;
  technicalGate(store: ArtifactStore): TechnicalGate;
  shotGates(req: { readonly sourceDigest: ArtifactDigest; readonly controlDigest: string; readonly medium: string; readonly expectation: TechnicalExpectation }): Promise<ShotGateMeasurement>;
@@ -612,6 +616,75 @@ export class IsolatedMediaClient implements IsolatedMediaPort {
    clearTimeout(timer);
    session?.destroy();
    await rm(workDir, { recursive: true, force: true });
+  }
+ }
+
+ async transcribe(request: MeasuredTranscribeRequest & { readonly sourceDigest: ArtifactDigest }, out: ArtifactStore): Promise<{ readonly outcome: TranscribeOutcome; readonly transcription: Transcription }> {
+  if (!request || !validMeasuredSourceDuration(request.measuredSourceDurationMs)) throw new TranscribeError("duration_unavailable", "Measured source duration is unavailable");
+  if (!validTranscribeRequest(request)) throw new TranscribeError("invalid_source", "Invalid transcription request");
+  const item = await this.store.get(request.sourceDigest);
+  if (!item || item.digest !== request.sourceDigest || !await this.store.verify(request.sourceDigest)) throw new TranscribeError("source_unreadable", "Transcription source is unavailable");
+  const info = await stat(item.path).catch(() => null);
+  if (!info?.isFile() || info.size < 1 || info.size > MAX_SOURCE_BYTES || info.size !== item.bytes) throw new TranscribeError("source_unreadable", "Transcription source has an invalid size");
+  const metadata = { operation: "transcribe", sourceDigest: request.sourceDigest, mediaType: request.mediaType };
+  let session: ClientHttp2Session | undefined;
+  let timer: NodeJS.Timeout | undefined;
+  try {
+   let source: Readable;
+   let transfer: Promise<void> | undefined;
+   let upload: Promise<void> | undefined;
+   if (this.options.localRunner) {
+    const chunks: Buffer[] = [];
+    for await (const chunk of createReadStream(item.path)) chunks.push(Buffer.from(chunk));
+    const raw = await this.options.localRunner("transcribe", metadata, Buffer.concat(chunks));
+    if (raw.length > TRANSCRIBE_MAX_RESPONSE_BYTES) throw new Error("Transcription response exceeds its limit");
+    source = Readable.from([raw]);
+   } else {
+    if (!this.options.decoderServiceUrl || !this.audience) throw new TranscribeError("worker_unavailable", "Isolated decoder service is not configured");
+    const token = await this.tokenProvider(this.audience);
+    if (!token || /[\r\n]/.test(token)) throw new TranscribeError("worker_unavailable", "Decoder IAM token issuance failed");
+    const encoded = Buffer.from(JSON.stringify(metadata), "utf8").toString("base64url");
+    session = this.dial(this.audience);
+    session.on("error", () => { });
+    const stream = session.request({
+     ":method": "POST", ":path": "/inspect", authorization: `Bearer ${token}`, "content-type": "application/octet-stream",
+     "content-length": String(info.size), "x-backlot-inspection": encoded,
+    });
+    const response = Promise.withResolvers<{ status: number; contentType: string }>();
+    let received = false;
+    stream.once("response", headers => {
+     received = true;
+     response.resolve({ status: Number(headers[":status"]), contentType: String(headers["content-type"] ?? "") });
+    });
+    stream.once("error", error => response.reject(error));
+    stream.once("aborted", () => response.reject(new Error("Transcription response aborted")));
+    stream.once("close", () => { if (!received) response.reject(new Error("Transcription response closed before headers")); });
+    timer = setTimeout(() => { stream.close(constants.NGHTTP2_CANCEL); session?.destroy(); }, TRANSCRIBE_TIMEOUT_MS);
+    let total = 0;
+    const meter = new Transform({
+     transform(chunk: Buffer, _encoding, callback) {
+      total += chunk.length;
+      if (total > TRANSCRIBE_MAX_RESPONSE_BYTES) return callback(new Error("Transcription response exceeds its limit"));
+      callback(null, chunk);
+     },
+    });
+    transfer = pipeline(stream, meter);
+    transfer.catch(() => { });
+    upload = pipeline(createReadStream(item.path), stream);
+    upload.catch(() => { });
+    const headers = await response.promise;
+    if (headers.status !== 200 || !headers.contentType.startsWith("application/octet-stream")) throw new TranscribeError("worker_unavailable", `Decoder request failed (${headers.status})`);
+    source = meter;
+   }
+   const result = await readTranscriptionResponse(source, request.sourceDigest, request.measuredSourceDurationMs);
+   if (transfer) await transfer;
+   if (upload) await upload;
+   const saved = await out.put(result.bytes, "application/json");
+   if (saved.digest !== result.outcome.transcript.digest || saved.bytes !== result.outcome.transcript.bytes || !await out.verify(saved.digest)) throw new Error("Transcription persistence verification failed");
+   return { outcome: result.outcome, transcription: result.transcription };
+  } finally {
+   clearTimeout(timer);
+   session?.destroy();
   }
  }
 

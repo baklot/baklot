@@ -29,6 +29,9 @@ const at = "2026-11-16T12:00:00.000Z";
 const clock = () => Date.parse(at);
 const canon = (scope: "production" | "series", keys: readonly string[]): Json => ({ schemaVersion: 1, scope: scope === "series" ? "project" : scope, entries: keys.map((key) => ({ key, domain: "style", body: { description: key } })) });
 const proposalContent = canon("series", ["motif:shared"]);
+const referenceAsset: StudioAssetRef = { projectId: seriesId, type: "references", key: "references" };
+const referenceContent: Json = { schemaVersion: 1, scope: "project", seriesId, entries: [{ id: "source-one", claim: "A source", classification: "external_fact", location: "A location", revisionOrDigest: "Version 1", supportingPassage: "A passage", sourceAccess: "opened", useLimit: "Use with attribution" }] };
+const referenceWrites = [{ layer, artifactId: "references", type: "references" as const, baseRevision: null, content: referenceContent }];
 const ids = ["episode-a", "episode-b"];
 const production = (productionId: string) => ({ accountId, productionId });
 
@@ -108,6 +111,40 @@ class AfterPreflight implements StateDatabase {
 }
 
 const product = (id: string, scope: "client" | "production"): Json => ({ schemaVersion: 1, scope: scope === "client" ? "project" : scope, id, name: id, size: { widthMm: 120, heightMm: 400, depthMm: 160, tolerancePercent: 5, source: "Measured" }, model: null, photos: [], finishes: [], mustShow: [], neverShow: [] });
+
+test("an unknown agent role is refused before the proposal index is written", async () => {
+ const { db, rt } = await setup();
+ const existing = await proposeStudioSharedChange(rt, accountId, { asset: referenceAsset, maker: { kind: "person" }, summary: "Add a reference", writes: referenceWrites, request: null });
+ const indexPath = `${studioLayerRoot(accountId, layer)}/sharedProposalIndex/${Buffer.from("references/references", "utf8").toString("base64url")}`;
+ const before = await db.get(indexPath);
+ expect(before).toEqual({ proposalIds: [existing.proposalId] });
+ let indexWrites = 0;
+ const probe: StateDatabase = {
+  get: db.get.bind(db),
+  listActions: db.listActions.bind(db),
+  transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => db.transaction((tx) => body({
+   get: tx.get.bind(tx),
+   create: (path, value) => { if (path === indexPath) indexWrites++; tx.create(path, value); },
+   set: (path, value) => { if (path === indexPath) indexWrites++; tx.set(path, value); },
+   delete: (path) => { if (path === indexPath) indexWrites++; tx.delete(path); },
+  })),
+ };
+ await expect(proposeStudioSharedChange({ ...rt, db: probe }, accountId, { asset: referenceAsset, maker: { kind: "agent", role: "not-a-role" as never, executor: "hosted", model: null, clientId: null }, summary: "Add a reference", writes: referenceWrites, request: null })).rejects.toMatchObject({ code: "invalid_document" });
+ expect(indexWrites).toBe(0);
+ expect(await db.get(indexPath)).toEqual(before);
+ expect((await readStudioAssetState(db, accountId, referenceAsset)).pending?.proposalId).toBe(existing.proposalId);
+});
+
+test("a registered agent maker role round-trips through the shared proposal", async () => {
+ const { db, rt } = await setup();
+ const maker = { kind: "agent", role: "fact-checker", executor: "hosted", model: null, clientId: null } as const;
+ const result = await proposeStudioSharedChange(rt, accountId, { asset: referenceAsset, maker, summary: "Add a reference", writes: referenceWrites, request: null });
+ const root = studioLayerRoot(accountId, layer);
+ expect(await db.get(`${root}/sharedProposals/${result.proposalId}`)).toMatchObject({ proposalId: result.proposalId, maker });
+ const pending = (await readStudioAssetState(db, accountId, referenceAsset)).pending;
+ expect(pending?.proposalId).toBe(result.proposalId);
+ expect(pending?.maker).toEqual(maker);
+});
 
 test("proposal identity cannot authorize another product or a second cast member", async () => {
  const { db, rt } = await setup();

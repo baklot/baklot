@@ -1,0 +1,335 @@
+import type { ModelRef } from "../../../../core/src/provider-vocabulary.ts";
+import { validateStudioPointer, type StudioPointer } from "../../../../core/src/studio/revision.ts";
+import type { StatusReasonCode } from "../../../../core/src/studio/common.ts";
+import { hostedActionId } from "../controller.ts";
+import { emptyActionOperationIndex, hostedActionOperationIndexPath, hostedOperationPath, prepareActionOperationMembership, type ProviderOperation } from "../operation-state.ts";
+import { hostedActionPath, ProductionRepository, StateConflict, type Action, type Lease, type StateTransaction } from "../production-state.ts";
+import { StudioAdmissionHeld } from "./admission.ts";
+import { AGENT_WORK_ATTEMPT_LIMIT } from "./agent-answers.ts";
+import { assembleAgentContext, STUDIO_AGENT_REVIEW_NOT_READY } from "./agent-context.ts";
+import { instructionsFor, type StudioAgentSubjectMaker } from "./agent-instructions.ts";
+import { agentRowMakers } from "./agent-makers.ts";
+import type { StudioAgentOutput, StudioAgentReviewSourcePort, StudioAgentWorkRecord, StudioHostedExecutor } from "./agent-ports.ts";
+import { readAgentWork, readStageAgentState } from "./agent-records.ts";
+import { AGENT_STUDIO_LEASE_MS, assertAgentWorkFenceInTransaction, fenceAgentReviewMedia, holdAgentWork, prepareAgentWorkFence, recordAgentWorkOperation, recordAgentWorkSend, releaseAgentWorkClaim, supersedeAgentWork, type AgentWorkLease, type AgentRunnerLease, type StudioAgentInputFence } from "./agent-work.ts";
+import { validateAgentGeneration, validateAgentMade, validateAgentRead } from "./agent-validate.ts";
+import { studioArtifactPointerPath, studioDigest, type StudioGateActionPayload, type StudioRuntime } from "./contract.ts";
+import { asJson, outstandingStudioActions, studioProduction, type StudioAddress } from "./controller-core.ts";
+import { STUDIO_AGENT_WORK_ACTION_FORMAT, STUDIO_AGENT_WORK_ACTION_KIND, STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND } from "./kind.ts";
+import { callStudioModel, StudioModelCallRefused, type StudioModelCallOptions, type StudioModelCallRequest, type StudioModelCallResult, type StudioModelPort } from "./model-call.ts";
+import { readStudioPolicy } from "./production.ts";
+import { studioReviewMediaFor } from "./review-media.ts";
+import { markStudioOpenWork } from "./work-index.ts";
+
+export interface StudioHostedAgentExecutorOptions {
+  readonly port: StudioModelPort;
+  readonly keys: StudioModelCallOptions["keys"];
+  readonly readInput: StudioModelCallOptions["readInput"];
+  readonly reviewSource?: StudioAgentReviewSourcePort;
+  readonly catalog?: StudioModelCallOptions["catalog"];
+  readonly gateReadPin?: (rt: StudioRuntime, address: StudioAddress, payload: StudioGateActionPayload) => Promise<null | ModelRef | { readonly identity: string }>;
+}
+
+interface AgentActionPayload {
+  readonly format: typeof STUDIO_AGENT_WORK_ACTION_FORMAT;
+  readonly workId: string;
+  readonly logicalStepId: string;
+  readonly operationClass: "agent-authoring" | "model-review";
+  readonly stationId: StudioAgentWorkRecord["stageId"];
+}
+
+type Transition = { readonly workId: string; readonly lease: AgentWorkLease; readonly runner: AgentRunnerLease };
+class AgentMediaUnavailable extends Error { }
+const stepOf = (work: StudioAgentWorkRecord, attempt: number): string => `agent/${work.stageId}/${work.kind}/${work.role}/${work.workId}/${work.attempt}/${attempt}`;
+const actionIdOf = (address: StudioAddress, work: StudioAgentWorkRecord, ordinal: number): string => hostedActionId(address.productionId, `agent-work/${work.workId}/${ordinal}`, work.inputBindingDigest);
+
+/** Only a new, finished and granted copy permits a free pre-admission retry. */
+async function replacementReviewReady(rt: StudioRuntime, address: StudioAddress, fence: StudioAgentInputFence): Promise<boolean> {
+  if (rt.media === undefined || !fence.reviewMedia?.length) return false;
+  let replaced = false;
+  for (const { ref } of fence.reviewMedia) {
+    let current;
+    try { current = await studioReviewMediaFor(rt.db, address, ref.stageId, ref.version); }
+    catch (error) { if (error instanceof StateConflict) return false; throw error; }
+    if (!current || current.state.state !== "finished" || !current.state.outputs) return false;
+    const outputs = current.state.outputs, selected = ref.rendition;
+    let file: { readonly digest: string; readonly bytes: number; readonly mediaType: string } | null = null;
+    if (selected.role === "proxy") {
+      const matches = outputs.proxies.filter((item) => item.key === selected.key);
+      if (matches.length === 1) file = matches[0]!;
+    } else if (selected.role === "window") {
+      const matches = outputs.windows.filter((item) => item.at === selected.at);
+      if (matches.length === 1) file = { ...matches[0]!, mediaType: "video/mp4" };
+    } else file = outputs[selected.role];
+    if (!file || !Number.isSafeInteger(file.bytes) || file.bytes < 1 || file.mediaType !== ref.mediaType) return false;
+    let stored;
+    try { stored = await rt.media.store.stat(address, file.digest); } catch { return false; }
+    if (!stored || stored.digest !== file.digest || stored.bytes !== file.bytes || stored.mediaType !== file.mediaType) return false;
+    // readRange verifies the stored object's generation and digest before returning even one byte.
+    try {
+      const firstByte = await rt.media.store.readRange(address, file.digest, { start: 0, end: 0 });
+      if (!firstByte || firstByte.byteLength !== 1) return false;
+    } catch { return false; }
+    if (current.record.id === ref.reviewMediaId) {
+      if (file.digest !== ref.digest || file.bytes !== ref.bytes) return false;
+    } else replaced = true;
+  }
+  return replaced;
+}
+
+/** Read subject provenance again at admission and dispatch, not only when it was queued. */
+async function subjectMaker(reader: Pick<StateTransaction, "get">, address: StudioAddress, work: StudioAgentWorkRecord): Promise<StudioAgentSubjectMaker | undefined> {
+  if (work.kind !== "read") return undefined;
+  const subject = work.subject;
+  if (subject === null) throw new StateConflict("binding_moved");
+  if (subject.kind === "gate") {
+    // prepareAgentWorkFence has checked every bound gate input and its maker fences.
+    return { kind: "person" };
+  }
+  if (subject.kind === "candidate") {
+    const state = await readStageAgentState(reader, address, work.stageId);
+    const candidate = state.candidate;
+    if (!candidate || candidate.candidateId !== subject.candidateId || candidate.state !== "current") throw new StateConflict("binding_moved");
+    const maker = await readAgentWork(reader, address, candidate.workId);
+    if (!maker || maker.state !== "done" || maker.resultId !== candidate.candidateId || maker.role !== candidate.role || maker.kind === "read") throw new StateConflict("binding_moved");
+    if (candidate.role === work.role) throw new StateConflict("binding_moved");
+    return { kind: "agent", role: candidate.role };
+  }
+  const pointer = await reader.get<StudioPointer>(studioArtifactPointerPath(address.accountId, address.productionId, subject.artifactId));
+  if (!pointer || !validateStudioPointer(pointer).valid || pointer.artifactId !== subject.artifactId || pointer.revision !== subject.revision || pointer.digest !== subject.digest) throw new StateConflict("binding_moved");
+  const makers = await agentRowMakers(reader, address.accountId, { layer: { kind: "production", productionId: address.productionId }, artifactId: subject.artifactId, revision: subject.revision, digest: subject.digest });
+  if (makers.unknown !== null || makers.roles.has(work.role)) throw new StateConflict("binding_moved");
+  const role = makers.roles.values().next().value;
+  return role === undefined ? { kind: "person" } : { kind: "agent", role };
+}
+
+/** Release or finish the short-lived action without restoring an older production state. */
+async function closeAction(rt: StudioRuntime, address: StudioAddress, repo: ProductionRepository, lease: Lease, gate: boolean, outcome: string): Promise<void> {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const production = await studioProduction(rt.db, address);
+    try {
+      if (gate) await repo.release(address.productionId, production.revision, lease);
+      else await repo.finish({ productionId: address.productionId, expectedRevision: production.revision, lease, outcome: "succeeded", result: { outcome }, nextStatus: "active", nextState: production.state });
+      return;
+    } catch (error) {
+      if (error instanceof StateConflict && error.message === "stale or expired lease") return;
+      if (!(error instanceof StateConflict) || error.message !== "production revision conflict" || attempt === 2) throw error;
+    }
+  }
+}
+
+async function operationsOf(rt: StudioRuntime, address: StudioAddress, actionId: string, work: StudioAgentWorkRecord): Promise<ProviderOperation[]> {
+  const membership = await prepareActionOperationMembership(rt.db, address.accountId, address.productionId, actionId);
+  const prefix = `agent/${work.stageId}/${work.kind}/${work.role}/${work.workId}/${work.attempt}/`;
+  const steps = new Set(Array.from({ length: AGENT_WORK_ATTEMPT_LIMIT }, (_, i) => stepOf(work, i + 1)));
+  const operations: ProviderOperation[] = [];
+  for (const id of membership.operationIds) {
+    const operation = await rt.db.get<ProviderOperation>(hostedOperationPath(address.accountId, id));
+    if (!operation || operation.id !== id || operation.parentActionId !== actionId || operation.productionId !== address.productionId) throw new StateConflict("agent operation membership is invalid");
+    if (operation.logicalStepId.startsWith(prefix) && !steps.has(operation.logicalStepId)) throw new StateConflict("agent operation exceeds the attempt limit");
+    if (steps.has(operation.logicalStepId)) operations.push(operation);
+  }
+  return operations;
+}
+
+function submitted(operation: ProviderOperation): boolean {
+  return operation.state !== "not_submitted" && operation.state !== "reserved"
+    && !(operation.state === "dispatching" && operation.dispatchConsumed === false);
+}
+
+/** P8 owns model selection, quotation, admission, dispatch and settlement. */
+export function createHostedAgentExecutor(options: StudioHostedAgentExecutorOptions): StudioHostedExecutor {
+  return {
+    async run(rt, address, work, context) {
+      const output = await context.withWorkLease(async (lease): Promise<StudioAgentOutput | null> => {
+        if (work.startedBy.person.kind !== "person") throw new StateConflict("agent work was not started by a person");
+        const transition: Transition = { workId: work.workId, lease, runner: context.runner };
+        const gate = work.kind === "read" && work.subject?.kind === "gate";
+        const gateId = gate && work.subject?.kind === "gate" ? work.subject.actionId : null;
+        let actionId = gateId ?? actionIdOf(address, work, 0);
+        const repository = new ProductionRepository(rt.db, address.accountId, { ...(rt.clock ? { clock: rt.clock } : {}), maxClockSkewMs: rt.maxClockSkewMs });
+        const operationClass = work.kind === "read" ? "model-review" : "agent-authoring";
+        let actionLease: Lease | null = null;
+        let actionClosed = false;
+        let createdAction = false;
+        const close = async (outcome: string, release = false): Promise<void> => {
+          if (createdAction && actionLease === null) {
+            const production = await studioProduction(rt.db, address);
+            actionLease = await repository.claim(address.productionId, actionId, production.revision, lease.owner, lease.claimId, AGENT_STUDIO_LEASE_MS);
+            if (actionLease === null) throw new StateConflict("agent action claim was lost");
+          }
+          if (actionLease !== null && !actionClosed) {
+            await closeAction(rt, address, repository, actionLease, gate || release, outcome);
+            actionClosed = true;
+          }
+        };
+        const hold = async (reason: StatusReasonCode, detail: string, unusable = false): Promise<null> => {
+          await close(reason);
+          await holdAgentWork(rt, address, { ...transition, reason, detail, ...(unusable ? { unusable: true } : {}) });
+          return null;
+        };
+        const moved = async (finishFreeAction = false): Promise<null> => {
+          let subjectMoved = false;
+          try {
+            await prepareAgentWorkFence(rt, address, work.workId);
+            await subjectMaker(rt.db, address, work);
+          } catch (error) {
+            if (!(error instanceof StateConflict) || error.message !== "binding_moved") throw error;
+            subjectMoved = true;
+          }
+          await close("binding_moved", !subjectMoved && !finishFreeAction);
+          if (subjectMoved) await supersedeAgentWork(rt, address, transition);
+          else await releaseAgentWorkClaim(rt, address, transition);
+          return null;
+        };
+        try {
+          let action = await rt.db.get<Action>(hostedActionPath(address.accountId, actionId));
+          if (!gate) {
+            let ordinal = 0;
+            while (action !== null && (action.status === "succeeded" || action.status === "failed")) {
+              const payload = action.payload as unknown as AgentActionPayload;
+              if (action.kind !== STUDIO_AGENT_WORK_ACTION_KIND || action.productionId !== address.productionId || payload?.format !== STUDIO_AGENT_WORK_ACTION_FORMAT || payload.workId !== work.workId) throw new StateConflict("agent action identity conflict");
+              const index = await rt.db.get(hostedActionOperationIndexPath(address.accountId, actionId));
+              const members = index === null ? [] : await operationsOf(rt, address, actionId, work);
+              if (members.some((operation) => operation.state !== "not_submitted")) return hold("submission_unknown", "The earlier result is unavailable and will not be sent again.");
+              actionId = actionIdOf(address, work, ++ordinal);
+              action = await rt.db.get<Action>(hostedActionPath(address.accountId, actionId));
+            }
+          }
+          const outstanding = await outstandingStudioActions(rt.db, address);
+          if (outstanding.some((action) => action.id !== actionId)) {
+            await releaseAgentWorkClaim(rt, address, transition);
+            return null;
+          }
+          let production = await studioProduction(rt.db, address);
+          if (!gate && action === null) {
+            const preEnqueueFence = await prepareAgentWorkFence(rt, address, work.workId);
+            const payload: AgentActionPayload = { format: STUDIO_AGENT_WORK_ACTION_FORMAT, workId: work.workId, logicalStepId: stepOf(work, 1), operationClass, stationId: work.stageId };
+            const enqueued = await repository.enqueue({
+              productionId: address.productionId, expectedRevision: production.revision,
+              nextStatus: "active", nextState: production.state,
+              guard: async (tx) => { await assertAgentWorkFenceInTransaction(tx, rt, address, preEnqueueFence, lease, context.runner); await subjectMaker(tx, address, work); await markStudioOpenWork(tx, address, (rt.clock ?? Date.now)()); },
+              action: { id: actionId, kind: STUDIO_AGENT_WORK_ACTION_KIND, paid: false, payload: asJson(payload) },
+            });
+            createdAction = true;
+            production = enqueued.production;
+            action = enqueued.action;
+          }
+          if (!action || action.productionId !== address.productionId || action.paid) throw new StateConflict("agent action is unavailable");
+          if (gate) {
+            const payload = action.payload as unknown as StudioGateActionPayload;
+            if (action.kind !== STUDIO_GATE_ACTION_KIND || payload?.format !== STUDIO_GATE_ACTION_FORMAT || payload.authority !== "agent") throw new StateConflict("binding_moved");
+          } else {
+            const payload = action.payload as unknown as AgentActionPayload;
+            if (action.kind !== STUDIO_AGENT_WORK_ACTION_KIND || payload?.format !== STUDIO_AGENT_WORK_ACTION_FORMAT || payload.workId !== work.workId || payload.logicalStepId !== stepOf(work, 1) || payload.operationClass !== operationClass || payload.stationId !== work.stageId) throw new StateConflict("agent action identity conflict");
+          }
+          if (action.status === "succeeded" || action.status === "failed") return moved();
+          actionLease = await repository.claim(address.productionId, actionId, production.revision, lease.owner, lease.claimId, AGENT_STUDIO_LEASE_MS);
+          if (actionLease === null) {
+            await releaseAgentWorkClaim(rt, address, transition);
+            return null;
+          }
+          await rt.db.transaction(async (tx) => {
+            const path = hostedActionOperationIndexPath(address.accountId, actionId);
+            const index = await tx.get(path);
+            if (gate) await markStudioOpenWork(tx, address, (rt.clock ?? Date.now)());
+            if (index === null) tx.create(path, emptyActionOperationIndex(address.productionId, actionId));
+          });
+          const previous = await operationsOf(rt, address, actionId, work);
+          const sent = previous.filter(submitted);
+          if (sent.length > 0) {
+            if (work.instructionsDigest !== null && work.context !== null) {
+              for (const operation of previous) await recordAgentWorkOperation(rt, address, { ...transition, instructionsDigest: work.instructionsDigest, contextDigest: work.context.digest, operationId: operation.id });
+            }
+            return hold("submission_unknown", "The earlier result is unavailable and will not be sent again.");
+          }
+          const inputFence = await prepareAgentWorkFence(rt, address, work.workId);
+          const maker = await subjectMaker(rt.db, address, work);
+          const instructions = instructionsFor(work, maker === undefined ? {} : { subjectMaker: maker });
+          const assembled = await assembleAgentContext(rt, address, work, options.reviewSource === undefined ? {} : { reviewSource: options.reviewSource });
+          if (assembled.kind === "held") return hold(assembled.reason, assembled.detail);
+          if (studioDigest(assembled.sourceFence) !== studioDigest(inputFence.source)) return moved();
+          const fence = await fenceAgentReviewMedia(rt, address, inputFence, assembled.parts);
+          await rt.db.transaction(async (tx) => { await assertAgentWorkFenceInTransaction(tx, rt, address, fence, lease, context.runner); await subjectMaker(tx, address, work); });
+          await recordAgentWorkSend(rt, address, { ...transition, instructionsDigest: instructions.digest, context: assembled.context, fence });
+          const policy = await readStudioPolicy(rt.db, address);
+          const pin = gate && options.gateReadPin ? await options.gateReadPin(rt, address, action.payload as unknown as StudioGateActionPayload) : null;
+          const baseRequest: StudioModelCallRequest = { operationClass, stationId: work.stageId, pin, instructions: instructions.text, parts: assembled.parts, schema: asJson(instructions.answerSchema), maxOutputTokens: instructions.maxOutputTokens };
+          const readInput: StudioModelCallOptions["readInput"] = async (...args) => {
+            try { return await options.readInput(...args); }
+            catch (error) {
+              if (error instanceof StateConflict && (error.message.includes("lease") || error.message.includes("revision") || error.message === "binding_moved")) throw error;
+              throw new AgentMediaUnavailable(STUDIO_AGENT_REVIEW_NOT_READY);
+            }
+          };
+          let steering: string | null = null;
+          let paidAttempts = 0;
+          while (paidAttempts < AGENT_WORK_ATTEMPT_LIMIT) {
+            const attempt = paidAttempts + 1;
+            if (gate) actionLease = await repository.renew(address.productionId, production.revision, actionLease, AGENT_STUDIO_LEASE_MS);
+            const request = steering === null ? baseRequest : { ...baseRequest, parts: [...baseRequest.parts, { kind: "text" as const, text: JSON.stringify({ validationFailure: steering }) }] };
+            let answer: StudioModelCallResult | null = null;
+            let answerDigest: string | null = null;
+            let failure: string | null = null;
+            try {
+              answer = await callStudioModel(rt.db, address, { lease: actionLease, expectedRevision: production.revision }, request, options.port, {
+                logicalStepId: stepOf(work, attempt), keys: options.keys, readInput, ...(options.catalog ? { catalog: options.catalog } : {}),
+                commercial: policy.nonCommercial !== true, ...(rt.clock ? { clock: rt.clock } : {}), maxClockSkewMs: rt.maxClockSkewMs,
+                callerGuard: async (tx) => { await assertAgentWorkFenceInTransaction(tx, rt, address, fence, lease, context.runner); await subjectMaker(tx, address, work); },
+              });
+              answerDigest = studioDigest(answer.answer);
+            } catch (error) {
+              const observed = await operationsOf(rt, address, actionId, work);
+              for (const operation of observed) await recordAgentWorkOperation(rt, address, { ...transition, instructionsDigest: instructions.digest, contextDigest: assembled.context.digest, operationId: operation.id });
+              if (error instanceof StudioModelCallRefused) {
+                if (!observed.some((operation) => operation.id === error.operationId)) throw new StateConflict("the refused model operation is not in the action");
+                if (error.code !== "invalid_answer") return hold("submission_unknown", error.message);
+                const operation = await rt.db.get<ProviderOperation>(hostedOperationPath(address.accountId, error.operationId));
+                if (!operation || operation.state !== "settled") return hold("submission_unknown", "The earlier result has not settled.");
+                failure = error.failure?.kind === "parse" ? "The answer was not valid JSON."
+                  : error.failure?.kind === "schema" ? `Schema ${error.failure.schemaPath} failed ${error.failure.keyword}.` : error.message;
+              } else if (error instanceof StudioAdmissionHeld) return hold(error.reason, error.detail);
+              else if (error instanceof StateConflict && error.message === "the review rendition is no longer current") {
+                if (observed.length === 0 && work.operationIds.length === 0 && await replacementReviewReady(rt, address, fence)) return moved(!gate);
+                return hold("binding_unavailable", STUDIO_AGENT_REVIEW_NOT_READY);
+              } else if (error instanceof AgentMediaUnavailable || (error instanceof StateConflict && error.message === "the model input is missing or does not match its digest")) {
+                return hold("binding_unavailable", STUDIO_AGENT_REVIEW_NOT_READY);
+              } else throw error;
+            }
+            const members = await operationsOf(rt, address, actionId, work);
+            for (const operation of members) await recordAgentWorkOperation(rt, address, { ...transition, instructionsDigest: instructions.digest, contextDigest: assembled.context.digest, operationId: operation.id });
+            const paid = members.filter(submitted);
+            const paidSteps = new Set(paid.map((operation) => operation.logicalStepId));
+            if (paid.length !== attempt || paidSteps.size !== paid.length || !paidSteps.has(stepOf(work, attempt))) throw new StateConflict("agent paid attempt membership changed");
+            paidAttempts = paid.length;
+            if (answer !== null) {
+              if (answerDigest === null) throw new StateConflict("the agent answer digest is missing");
+              const operation = members.find((item) => item.id === answer!.operationId);
+              if (!operation || operation.state !== "settled" || operation.logicalStepId !== stepOf(work, attempt)) throw new StateConflict("the agent result is not settled");
+              const checked = instructions.answerSchemaName === "agent_read" ? validateAgentRead(work, answer.answer, assembled.context)
+                : instructions.answerSchemaName === "agent_generation" ? validateAgentGeneration(work, answer.answer, assembled.context)
+                  : await validateAgentMade(rt, address, work, answer.answer, assembled.context);
+              if (checked.valid) {
+                await rt.db.transaction(async (tx) => { await assertAgentWorkFenceInTransaction(tx, rt, address, fence, lease, context.runner); await subjectMaker(tx, address, work); });
+                const executor = { kind: "hosted" as const, provider: answer.provider, model: answer.model, clientId: null, promptDigest: `sha256:${operation.requestDigest}` };
+                const result = { workId: work.workId, kind: instructions.answerSchemaName === "agent_read" ? "read" as const : instructions.answerSchemaName === "agent_generation" ? "generation_request" as const : "made" as const, ...checked.value, answerDigest, executor } satisfies StudioAgentOutput;
+                if (gate) actionLease = await repository.renew(address.productionId, production.revision, actionLease, AGENT_STUDIO_LEASE_MS);
+                else await close("completed");
+                return result;
+              }
+              failure = checked.failures.map((item) => `${item.field}: ${item.reason}`).join("; ");
+            }
+            if (paidAttempts === AGENT_WORK_ATTEMPT_LIMIT) return hold("work_unusable", failure ?? "The answer could not be read.", true);
+            steering = failure ?? "The answer did not match the requested schema.";
+          }
+          throw new StateConflict("agent attempt limit is invalid");
+        } catch (error) {
+          if (error instanceof StateConflict && (error.message === "binding_moved" || error.message === "production revision conflict" || error.message === "view_changed" || error.message === "production revision or status conflict" || error.message === "studio artifacts or reviews moved during admission" || error.message === "studio artifacts or reviews moved after admission")) return moved();
+          await close("error");
+          throw error;
+        }
+      });
+      if (output !== null) await context.complete(output);
+    },
+  };
+}

@@ -15,6 +15,7 @@ import { STUDIO_ADMISSION, STUDIO_STATE_FORMAT } from "../../../packages/pipelin
 import { studioInviteeIndexPath } from "../../../packages/pipeline/src/hosted/studio/invitations.ts";
 import { ownerActConsumedPath } from "../../../packages/pipeline/src/hosted/studio/owner-acts.ts";
 import { readStudioPollResponse, recordStudioProviderFailure } from "../../../packages/pipeline/src/hosted/studio/settlement.ts";
+import { STUDIO_PRODUCTION_INDEX_FORMAT, studioIndexPath } from "../../../packages/pipeline/src/hosted/studio/production-index.ts";
 import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../../packages/pipeline/src/hosted/studio/title.ts";
 import type { StudioActivityView } from "../../../packages/pipeline/src/hosted/studio/activity.ts";
 import { studioModelPageView, type StudioModelPageView, type StudioProviderPageView, type StudioProvidersView } from "../../../packages/pipeline/src/hosted/studio/provider-pages.ts";

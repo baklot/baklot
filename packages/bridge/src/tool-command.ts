@@ -1,0 +1,267 @@
+import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { createReadStream } from "node:fs";
+import { lstat, open, readFile, readdir, realpath } from "node:fs/promises";
+import { basename, isAbsolute, join, relative, sep } from "node:path";
+import { isSafeStudioToolFileName } from "../../core/src/studio/render-job.ts";
+import { validateStudioToolCommandReferences, type StudioToolCommand } from "../../core/src/studio/tool-command.ts";
+import { isSafeStudioCommandText, studioMediaInputOptions, studioToolArgvWithInputOptions, studioToolInputCoder, studioToolOutputSuffix, validateStudioCommandSafety, type StudioToolRegistry } from "../../pipeline/src/hosted/studio/tools.ts";
+import { validateContainer } from "./inspection/container.ts";
+import { assertSafeSvgMark, SVG_MARK_LIMIT } from "./svg-mark.ts";
+
+export interface StudioCommandWorkspace {
+  /** Private per-job directory created by the worker, not supplied by a request. */
+  readonly directory: string;
+  /** The worker binds input names to authorized stored digests and local copies. */
+  readonly resolveInput: (name: string) => Promise<StudioCommandInput | null>;
+  readonly deadlineMs?: number;
+}
+export type StudioCommandInput = { readonly path: string; readonly digest: string; readonly mediaType?: string } | { readonly sequence: readonly { readonly path: string; readonly digest: string; readonly mediaType?: string }[] };
+export interface StudioCommandResult {
+  readonly tool: { readonly id: string; readonly version: string };
+  readonly argv: readonly string[];
+  readonly stdout: Buffer;
+  readonly stderr: Buffer;
+  readonly exitCode: number;
+  readonly outputs: Readonly<Record<string, string>>;
+}
+const internalTurntableWorkspaces = new WeakSet<StudioCommandWorkspace>();
+const DIGEST = /^sha256:[0-9a-f]{64}$/;
+// Dynamic filters use only these closed grammars; no expression can name a file or protocol.
+const SAFE_FILTER = /^scale=\d+:\d+:force_original_aspect_ratio=decrease,pad=\d+:\d+:\(ow-iw\)\/2:\(oh-ih\)\/2(?:,tile=\d+x\d+)?$/;
+const SPEED_FACTOR = /^(?:0\.[5-9][0-9]{0,5}|1(?:\.[0-9]{1,6})?|2(?:\.0{1,6})?)$/;
+function safeFilter(command: string, name: string, value: string): boolean {
+  if (command === "speed") {
+    const prefix = name === "video-filter" ? "setpts=PTS/" : name === "audio-filter" ? "atempo=" : null;
+    return prefix !== null && value.startsWith(prefix) && SPEED_FACTOR.test(value.slice(prefix.length));
+  }
+  if (command === "crop" || command === "reframe") {
+    if (name !== "filter") return false;
+    const match = /^crop=([1-9]\d{0,3}):([1-9]\d{0,3}):(0|[1-9]\d{0,3}):(0|[1-9]\d{0,3}):exact=1(?:,scale=([1-9]\d{0,3}):([1-9]\d{0,3}))?$/.exec(value);
+    if (!match || (command === "crop") !== (match[5] === undefined)) return false;
+    return match.slice(1).every((part) => part === undefined || Number(part) <= 8192);
+  }
+  if (command === "colour") {
+    if (name !== "filter") return false;
+    const match = /^eq=brightness=(-?(?:0(?:\.\d{1,6})?|1(?:\.0{1,6})?)):contrast=((?:[01](?:\.\d{1,6})?|2(?:\.0{1,6})?)):saturation=((?:[0-2](?:\.\d{1,6})?|3(?:\.0{1,6})?))$/.exec(value);
+    return match !== null && Number(match[1]) >= -1 && Number(match[1]) <= 1 &&
+      Number(match[2]) >= 0 && Number(match[2]) <= 2 && Number(match[3]) >= 0 && Number(match[3]) <= 3;
+  }
+  if (command === "shared-mark-scale") {
+    const match = name === "scale" ? /^scale=([1-9]\d{0,3}):([1-9]\d{0,3}):flags=lanczos$/.exec(value) : null;
+    return match !== null && Number(match[1]) <= 8192 && Number(match[2]) <= 8192;
+  }
+  if (command === "shared-picture-frame") return name === "frame" && /^select=eq\(n\\,(?:0|[1-9]\d{0,6})\)$/.test(value);
+  if (command === "shared-product-samples") {
+    const match = name === "sampling" ? /^(?:fps=([1-9]\d{0,2}\.\d{4}),)?scale=160:90$/.exec(value) : null;
+    return match !== null && (match[1] === undefined || Number(match[1]) <= 240);
+  }
+  return SAFE_FILTER.test(value);
+}
+const MAX_OUTPUT = 4 * 1024 * 1024;
+
+async function verifiedFile(input: { readonly path: string; readonly digest: string }, directory: string): Promise<string> {
+  if (!DIGEST.test(input.digest)) throw new Error("input is not authorized for this job");
+  const info = await lstat(input.path);
+  if (!info.isFile()) throw new Error("input is not a regular file");
+  const path = await realpath(input.path);
+  const within = relative(directory, path);
+  if (!within || within === ".." || within.startsWith(`..${sep}`) || isAbsolute(within)) throw new Error("input is outside the job directory");
+  const hash = createHash("sha256");
+  for await (const chunk of createReadStream(path)) hash.update(chunk as Buffer);
+  if (`sha256:${hash.digest("hex")}` !== input.digest) throw new Error("input digest mismatch");
+  return path;
+}
+
+async function verifiedInput(name: string, directory: string, workspace: StudioCommandWorkspace, command: StudioToolCommand, exactSequenceLength?: number): Promise<{ path: string; mediaType: string | undefined; sequence: boolean }> {
+  if (!isSafeStudioToolFileName(name) || Buffer.byteLength(name) > 255) throw new Error("invalid input name");
+  const input = await workspace.resolveInput(name);
+  if (input === null) throw new Error("input is not authorized for this job");
+  if ("path" in input) {
+    if (exactSequenceLength !== undefined) throw new Error("turntable needs a verified sequence");
+    if (name.includes("%")) throw new Error("a file name cannot select a sequence");
+    return { path: await verifiedFile(input, directory), mediaType: input.mediaType, sequence: false };
+  }
+  const parts = /^([^%]*)%d([^%]*)$/.exec(name);
+  if (!parts || (exactSequenceLength === undefined
+    ? input.sequence.length < 1 || input.sequence.length > 16
+    : input.sequence.length !== exactSequenceLength || new Set(input.sequence.map(item => item.path)).size !== exactSequenceLength)) throw new Error("invalid input sequence");
+  if (command.tool !== "ffmpeg" || !["contact-sheet", "encode-turntable"].includes(command.id)) throw new Error("input sequence is not allowed");
+  const mediaType = exactSequenceLength === undefined ? input.sequence[0]!.mediaType : "image/png";
+  if (!mediaType || (exactSequenceLength === undefined && input.sequence.some(item => item.mediaType !== mediaType))) throw new Error("input sequence media types differ");
+  studioMediaInputOptions(command, "input", mediaType);
+  const expected = input.sequence.map((_, index) => `${parts[1]}${index}${parts[2]}`);
+  const matching = (await readdir(directory)).filter((entry) => {
+    const prefix = parts[1]!, suffix = parts[2]!;
+    if (!entry.startsWith(prefix) || !entry.endsWith(suffix)) return false;
+    const middle = entry.slice(prefix.length, suffix ? -suffix.length : undefined);
+    return exactSequenceLength !== undefined ? middle.length > 0 : /^(0|[1-9][0-9]*)$/.test(middle);
+  });
+  if (matching.length !== expected.length || matching.some((entry) => !expected.includes(entry))) throw new Error("input sequence is not the bound set");
+  for (const [index, item] of input.sequence.entries()) {
+    const path = await verifiedFile(item, directory);
+    if (basename(path) !== expected[index] || relative(directory, path) !== expected[index]) throw new Error("input sequence is not the bound set");
+    if (exactSequenceLength !== undefined) {
+      const file = await open(path, "r");
+      try {
+        const header = Buffer.alloc(24);
+        const { bytesRead } = await file.read(header, 0, header.length, 0);
+        if (bytesRead !== 24 || !header.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])) ||
+            header.subarray(12, 16).toString("ascii") !== "IHDR" || header.readUInt32BE(16) !== 768 ||
+            header.readUInt32BE(20) !== 768) throw new Error("invalid turntable frame");
+      } finally { await file.close(); }
+    } else {
+      await validateMediaContent(path, mediaType);
+    }
+  }
+  return { path: join(directory, name), mediaType, sequence: true };
+}
+
+async function validateMediaContent(path: string, mediaType: string): Promise<void> {
+  if (mediaType === "video/mp4" || mediaType === "audio/mp4") {
+    await validateContainer(path, (await lstat(path)).size);
+    return;
+  }
+  const file = await open(path, "r");
+  try {
+    const header = Buffer.alloc(24);
+    const { bytesRead } = await file.read(header, 0, header.length, 0);
+    let matches = false;
+    switch (mediaType) {
+      case "image/png":
+        matches = bytesRead >= 24 && header.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])) && header.toString("ascii", 12, 16) === "IHDR";
+        break;
+      case "image/jpeg": matches = bytesRead >= 3 && header[0] === 0xff && header[1] === 0xd8 && header[2] === 0xff; break;
+      case "image/webp": matches = bytesRead >= 12 && header.toString("ascii", 0, 4) === "RIFF" && header.toString("ascii", 8, 12) === "WEBP"; break;
+      case "audio/wav":
+      case "audio/x-wav": matches = bytesRead >= 12 && header.toString("ascii", 0, 4) === "RIFF" && header.toString("ascii", 8, 12) === "WAVE"; break;
+      case "audio/mpeg": matches = bytesRead >= 3 && (header.toString("ascii", 0, 3) === "ID3" || (header[0] === 0xff && (header[1]! & 0xe0) === 0xe0)); break;
+      case "audio/flac":
+      case "audio/x-flac": matches = bytesRead >= 4 && header.toString("ascii", 0, 4) === "fLaC"; break;
+    }
+    if (!matches) throw new Error("media content does not match its type");
+  } finally { await file.close(); }
+}
+
+/** Expands only registered positions; paths come from authorized digests or the private job directory. */
+export async function buildToolCommand(registry: StudioToolRegistry, toolId: string, commandId: string, params: Readonly<Record<string, string | number>>, workspace: StudioCommandWorkspace): Promise<{ readonly command: StudioToolCommand; readonly argv: readonly string[]; readonly outputs: Readonly<Record<string, string>> }> {
+  const tool = registry.byId[toolId];
+  const declared = registry.commandsById[`${toolId}/${commandId}`];
+  if (!tool || !declared || declared.tool !== toolId || declared.id !== commandId) throw new Error("unknown tool command");
+  const references = validateStudioToolCommandReferences({ schemaVersion: 1, lane: "job", commands: [declared] }, [tool]);
+  if (!references.valid) throw new Error(`invalid tool command: ${JSON.stringify(references.failures)}`);
+  const command = references.value.commands[0]!;
+  validateStudioCommandSafety(command);
+  const internalTurntable = toolId === "ffmpeg" && commandId === "encode-turntable";
+  const markRaster = toolId === "imagemagick" && commandId === "shared-mark-raster";
+  if (internalTurntable && !internalTurntableWorkspaces.has(workspace)) throw new Error("turntable encoding is internal only");
+  if (!params || typeof params !== "object" || Array.isArray(params)) throw new Error("invalid command parameters");
+  for (const key of Object.keys(params)) if (!Object.hasOwn(command.params, key)) throw new Error(`undeclared command parameter: ${key}`);
+  const dirInfo = await lstat(workspace.directory);
+  if (!dirInfo.isDirectory() || (dirInfo.mode & 0o077) !== 0) throw new Error("job directory must be private");
+  const directory = await realpath(workspace.directory);
+  const values: Record<string, string> = Object.create(null) as Record<string, string>;
+  const outputs: Record<string, string> = Object.create(null) as Record<string, string>;
+  const outputNames = new Set<string>();
+  let inputOptions: readonly string[] | null = null;
+  for (const [name, rule] of Object.entries(command.params)) {
+    if (!Object.hasOwn(params, name)) throw new Error(`missing command parameter: ${name}`);
+    const value = params[name];
+    if (rule.kind === "number") {
+      if (typeof value !== "number" || !Number.isFinite(value) || (rule.min !== null && value < rule.min) || (rule.max !== null && value > rule.max)) throw new Error(`invalid number: ${name}`);
+    } else if (typeof value !== "string" || value.length === 0 || value.length > 4096 || /[\x00-\x1f\x7f]/.test(value)) throw new Error(`invalid parameter: ${name}`);
+    const text = String(value);
+    if (rule.pattern !== null && !new RegExp(`^(?:${rule.pattern})$`).test(text)) throw new Error(`parameter does not match its pattern: ${name}`);
+    if (rule.kind === "input") {
+      const input = await verifiedInput(text, directory, workspace, command, internalTurntable ? 24 : undefined);
+      if (markRaster) {
+        if ((await lstat(input.path)).size > SVG_MARK_LIMIT) throw new Error("mark is too large");
+        assertSafeSvgMark(await readFile(input.path));
+      }
+      inputOptions = studioMediaInputOptions(command, name, input.mediaType, typeof params.format === "string" ? params.format : undefined);
+      if (inputOptions !== null && !input.sequence) await validateMediaContent(input.path, input.mediaType!);
+      values[name] = studioToolInputCoder(command, name) + input.path;
+    }
+    else if (rule.kind === "output") {
+      const suffix = studioToolOutputSuffix(command, name);
+      const actualName = text + suffix;
+      if (!isSafeStudioToolFileName(text) || text.includes("%") || Buffer.byteLength(actualName) > 255 || outputNames.has(text) || outputNames.has(actualName)) throw new Error(`invalid output name: ${name}`);
+      outputNames.add(text); outputNames.add(actualName);
+      const target = join(directory, text), actual = join(directory, actualName);
+      for (const path of new Set([target, actual])) {
+        try { await lstat(path); throw new Error(`output already exists: ${name}`); }
+        catch (error) { if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error; }
+      }
+      values[name] = target;
+      outputs[name] = actual;
+    } else {
+      if (rule.kind === "text" && !isSafeStudioCommandText(command, text)) throw new Error(`unsafe text parameter: ${name}`);
+      if (rule.kind === "filter" && (rule.pattern === null || !safeFilter(commandId, name, text))) throw new Error(`unsafe filter parameter: ${name}`);
+      if (rule.kind === "time" && !/^\d+(?::[0-5]\d){0,2}(?:\.\d+)?$/.test(text)) throw new Error(`invalid time parameter: ${name}`);
+      values[name] = text;
+    }
+  }
+  if (toolId === "ffmpeg" && commandId === "speed") {
+    const video = values["video-filter"], audio = values["audio-filter"];
+    if (!video || !audio || !safeFilter(commandId, "video-filter", video) || !safeFilter(commandId, "audio-filter", audio) ||
+      video.slice("setpts=PTS/".length) !== audio.slice("atempo=".length)) throw new Error("video and audio speed must match");
+  }
+  const argv = studioToolArgvWithInputOptions(command, inputOptions).map((part) => typeof part === "string" ? part : values[part.param]!);
+  return { command, argv, outputs };
+}
+
+/** Runs one declared command without a shell or inherited credentials. */
+export async function runToolCommand(registry: StudioToolRegistry, toolId: string, commandId: string, params: Readonly<Record<string, string | number>>, workspace: StudioCommandWorkspace): Promise<StudioCommandResult> {
+  const built = await buildToolCommand(registry, toolId, commandId, params, workspace);
+  const deadline = workspace.deadlineMs ?? built.command.timeoutMs;
+  if (!Number.isFinite(deadline) || deadline <= 0) throw new Error("command deadline expired");
+  const executable = built.argv[0]!;
+  const child = spawn(executable, built.argv.slice(1), {
+    cwd: workspace.directory, shell: false, detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"],
+    env: { PATH: "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin", HOME: workspace.directory, TMPDIR: workspace.directory, LANG: "C" },
+  });
+  const stdout: Buffer[] = [], stderr: Buffer[] = [];
+  let size = 0;
+  let failure: Error | undefined;
+  const stop = (error: Error) => {
+    failure ??= error;
+    if (process.platform !== "win32" && child.pid !== undefined) {
+      try { process.kill(-child.pid, "SIGKILL"); return; } catch { /* It may already have exited. */ }
+    }
+    child.kill("SIGKILL");
+  };
+  const timer = setTimeout(() => stop(new Error("tool command timed out")), Math.min(deadline, built.command.timeoutMs));
+  const collect = (target: Buffer[]) => (chunk: Buffer) => {
+    size += chunk.length;
+    if (size > MAX_OUTPUT) stop(new Error("tool command output exceeded its limit"));
+    else target.push(chunk);
+  };
+  child.stdout.on("data", collect(stdout));
+  child.stderr.on("data", collect(stderr));
+  const { promise, resolve, reject } = Promise.withResolvers<number>();
+  child.once("error", (error) => { failure ??= error; });
+  child.once("close", (code) => { clearTimeout(timer); if (failure) reject(failure); else resolve(code ?? -1); });
+  const exitCode = await promise;
+  return { tool: { id: toolId, version: registry.byId[toolId]!.version }, argv: built.argv, stdout: Buffer.concat(stdout), stderr: Buffer.concat(stderr), exitCode, outputs: built.outputs };
+}
+
+/** Only the worker's private, digest-bound frame sequence may use this encoder. */
+export async function runTurntableEncoder(
+  registry: StudioToolRegistry,
+  directory: string,
+  output: string,
+  sequence: readonly { readonly path: string; readonly digest: string }[],
+  deadlineMs: number,
+): Promise<StudioCommandResult> {
+  const workspace: StudioCommandWorkspace = {
+    directory, deadlineMs,
+    resolveInput: async name => name === "turntable-frame-%d.png" ? { sequence } : null,
+  };
+  internalTurntableWorkspaces.add(workspace);
+  try {
+    return await runToolCommand(registry, "ffmpeg", "encode-turntable",
+      { input: "turntable-frame-%d.png", output }, workspace);
+  } finally {
+    internalTurntableWorkspaces.delete(workspace);
+  }
+}

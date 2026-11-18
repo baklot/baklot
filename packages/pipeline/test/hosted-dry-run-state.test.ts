@@ -45,6 +45,23 @@ describe("dry run state", () => {
   expect(base.writes).toBe(0);
  });
 
+ test("deletes and recreates only overlay records, and rolls a deletion back on refusal", async () => {
+  const inner = new MemoryStateDatabase();
+  await inner.transaction(async (tx) => tx.create("a/b", { value: 1 }));
+  const base = new BaseProbe(inner);
+  const dry = new DryRunStateDatabase(base);
+  await dry.transaction(async (tx) => tx.delete("a/b"));
+  expect(await dry.get("a/b")).toBeNull();
+  expect(await base.get("a/b")).toEqual({ value: 1 });
+  await dry.transaction(async (tx) => tx.create("a/b", { value: 2 }));
+  await expect(dry.transaction(async (tx) => { tx.delete("a/b"); throw new Error("abort"); })).rejects.toThrow("abort");
+  expect(await dry.get("a/b")).toEqual({ value: 2 });
+  await expect(dry.transaction(async (tx) => { tx.delete("a/b"); await tx.get("a/b"); })).rejects.toThrow("all reads before writes");
+  expect(await dry.get("a/b")).toEqual({ value: 2 });
+  expect(await base.get("a/b")).toEqual({ value: 1 });
+  expect(base.writes).toBe(0);
+ });
+
  test("refuses unread existing creates, read-after-write, codec errors and rolls back", async () => {
   const base = new MemoryStateDatabase();
   await base.transaction(async (tx) => tx.create("existing/doc", { value: 1 }));

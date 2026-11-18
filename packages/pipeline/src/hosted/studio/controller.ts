@@ -26,10 +26,10 @@ import type { PipelineSpec, StationSlug } from "../../schema.ts";
 import { hostedActionId } from "../controller.ts";
 import { studioArtifactFence } from "./artifact-store.ts";
 import { sameStudioCommitFence, studioCommitFence, type StudioCommitFence } from "./controller-core.ts";
-import { ProductionRepository, StateConflict, hostedActionPath, type Action, type Json, type Lease, type Production, type StateDatabase } from "../production-state.ts";
+import { ProductionRepository, StateConflict, hostedActionPath, type Action, type Json, type Lease, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { loadProviderCatalog } from "../provider-catalog.ts";
 import { prepareHistoryAppend, type HistoryHead } from "../state-history.ts";
-import { canonicalStateJson, loadJsonValueByDigest, publishJsonValue, verifyPublishedJsonValueByDigest } from "../state-values.ts";
+import { assertStateMutationBudget, canonicalStateJson, loadJsonValueByDigest, publishJsonValue, verifyPublishedJsonValueByDigest } from "../state-values.ts";
 import type { GatePolicy, UnitView, WorkflowBinding, WorkflowEvidence, WorkflowGraphView, WorkflowStatus } from "../workflow-graph.ts";
 import { loadStudioArtifacts, writeStudioArtifact } from "./artifact-store.ts";
 import { loadStudioSeriesLink } from "./scope-store.ts";
@@ -713,7 +713,7 @@ function gatePayloadOf(action: Action, productionId: string): StudioGateActionPa
  * before anything is published, so it writes nothing. The transaction re-checks the production revision, the lease and the
  * head's run, and re-plans when the pointer moved.
  */
-export async function finishStudioGateAction(db: StateDatabase, address: StudioAddress, finish: StudioGateFinish, options: StudioLeaseOptions & { readonly fence?: StudioCommitFence }): Promise<StudioGateFinished> {
+export async function finishStudioGateAction(db: StateDatabase, address: StudioAddress, finish: StudioGateFinish, options: StudioLeaseOptions & { readonly fence?: StudioCommitFence; readonly within?: (tx: StateTransaction) => Promise<void> }): Promise<StudioGateFinished> {
  const { lease, expectedRevision, outcome } = finish;
  const { productionId } = address;
  const scope = scopeOf(address);
@@ -762,7 +762,17 @@ export async function finishStudioGateAction(db: StateDatabase, address: StudioA
  };
  const published = await publishJsonValue(db, scope, "studio-run", asJson(nextRun));
 
- return db.transaction(async (tx) => {
+ return db.transaction(async (store) => {
+  const writes: ({ readonly kind: "create" | "set"; readonly path: string; readonly value: unknown } | { readonly kind: "delete"; readonly path: string })[] = [];
+  const tx: StateTransaction = {
+   get: <T>(path: string): Promise<T | null> => {
+    if (writes.length !== 0) throw new Error("Firestore transactions require all reads before writes");
+    return store.get<T>(path);
+   },
+   create: (path, value) => { writes.push({ kind: "create", path, value }); },
+   set: (path, value) => { writes.push({ kind: "set", path, value }); },
+   delete: (path) => { writes.push({ kind: "delete", path }); },
+  };
   const production = await tx.get<Production>(productionPath);
   if (!production || !isStudioState(production.state)) throw new StateConflict("studio production not found");
   if (production.revision !== expectedRevision) throw new StateConflict("production revision moved since the claim");
@@ -797,9 +807,16 @@ export async function finishStudioGateAction(db: StateDatabase, address: StudioA
   const doneAction: Action = { ...action, status: "succeeded", result: asJson(outcome), owner: null, claimId: null, expiresAtMs: null, updatedAtMs: at };
   const nextProduction: Production = { ...production, revision, state: stateWithEngine(production, engine), updatedAtMs: at };
   const nextHead: StudioControllerHead = { ...current, productionRevision: revision, planRevision: pointer.revision, planDigest: pointer.digest, runRef };
+  if (options.within !== undefined) await options.within(tx);
   tx.set(productionPath, nextProduction);
   tx.set(actionPath, doneAction);
   prepared.commit({ productionRevision: revision, planRevision: pointer.revision, planDigest: pointer.digest, runRef: asJson(runRef) });
+  assertStateMutationBudget(writes.map((write) => write.kind === "delete" ? null : write.value));
+  for (const write of writes) {
+   if (write.kind === "create") store.create(write.path, write.value);
+   else if (write.kind === "set") store.set(write.path, write.value);
+   else store.delete(write.path);
+  }
   return { production: nextProduction, action: doneAction, head: nextHead, evidence, replanned };
  });
 }

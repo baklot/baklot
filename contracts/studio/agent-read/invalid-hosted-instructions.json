@@ -1,0 +1,37 @@
+{
+  "schemaVersion": 1,
+  "format": "studio-agent-read-v1",
+  "readId": "read_33333333333333333333333333333333",
+  "workId": "work_1111111111111111111111111111111111111111111111111111111111111111",
+  "productionId": "production-example",
+  "stageId": "pages",
+  "role": "story-editor",
+  "subject": {
+    "kind": "revision",
+    "artifactId": "script",
+    "revision": 1,
+    "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "outcome": "no_concerns",
+  "text": "The script is coherent.",
+  "evidence": [
+    {
+      "id": "script",
+      "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  ],
+  "watched": "Script, version 1",
+  "source": "Script",
+  "gate": null,
+  "assessmentDigest": null,
+  "executor": {
+    "kind": "hosted",
+    "provider": "openai",
+    "model": "example",
+    "clientId": null,
+    "promptDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "operationIds": [],
+  "createdAt": "2026-11-15T12:00:00Z",
+  "instructionsDigest": null
+}

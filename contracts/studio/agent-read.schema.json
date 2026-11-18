@@ -1,0 +1,334 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backlot.local/contracts/studio/agent-read.schema.json",
+  "title": "Agent read record",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "format",
+    "readId",
+    "workId",
+    "productionId",
+    "stageId",
+    "role",
+    "subject",
+    "outcome",
+    "text",
+    "evidence",
+    "watched",
+    "source",
+    "gate",
+    "instructionsDigest",
+    "assessmentDigest",
+    "executor",
+    "operationIds",
+    "createdAt"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "format": {
+      "const": "studio-agent-read-v1"
+    },
+    "readId": {
+      "type": "string",
+      "pattern": "^read_[a-f0-9]{32}$"
+    },
+    "workId": {
+      "anyOf": [
+        {
+          "type": "string",
+          "pattern": "^work_[a-f0-9]{64}$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "productionId": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/productionId"
+    },
+    "stageId": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/creativeStation"
+    },
+    "role": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+    },
+    "subject": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "candidateId"
+          ],
+          "properties": {
+            "kind": {
+              "const": "candidate"
+            },
+            "candidateId": {
+              "type": "string",
+              "pattern": "^cand_[a-f0-9]{32}$"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "artifactId",
+            "revision",
+            "digest"
+          ],
+          "properties": {
+            "kind": {
+              "const": "revision"
+            },
+            "artifactId": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/artifactId"
+            },
+            "revision": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger"
+            },
+            "digest": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "actionId",
+            "gate",
+            "unitId"
+          ],
+          "properties": {
+            "kind": {
+              "const": "gate"
+            },
+            "actionId": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+            },
+            "gate": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/engineGate"
+            },
+            "unitId": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+            }
+          }
+        }
+      ]
+    },
+    "outcome": {
+      "enum": [
+        "no_concerns",
+        "concern",
+        "inconclusive"
+      ]
+    },
+    "text": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2000
+    },
+    "evidence": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "digest"
+        ],
+        "properties": {
+          "id": {
+            "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+          },
+          "digest": {
+            "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+          }
+        }
+      },
+      "maxItems": 50
+    },
+    "watched": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+    },
+    "source": {
+      "anyOf": [
+        {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "gate": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "actionId",
+            "result"
+          ],
+          "properties": {
+            "actionId": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+            },
+            "result": {
+              "enum": [
+                "pass",
+                "fail",
+                "env_blocked"
+              ]
+            }
+          }
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "instructionsDigest": {
+      "description": "The served instructions digest, or null only for an earlier gate assessment. Hosted reads require this and their prompt digest.",
+      "anyOf": [
+        {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "assessmentDigest": {
+      "anyOf": [
+        {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "answerDigest": {
+      "description": "Canonical digest of the received answer payload before normalization. Absent only on legacy records; never reconstructed from normalized content.",
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+    },
+    "executor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "provider",
+        "model",
+        "clientId",
+        "promptDigest"
+      ],
+      "properties": {
+        "kind": {
+          "enum": [
+            "hosted",
+            "connected"
+          ]
+        },
+        "provider": {
+          "anyOf": [
+            {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "model": {
+          "anyOf": [
+            {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "clientId": {
+          "anyOf": [
+            {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "promptDigest": {
+          "anyOf": [
+            {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "operationIds": {
+      "type": "array",
+      "items": {
+        "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+      }
+    },
+    "createdAt": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/timestamp"
+    }
+  },
+  "$defs": {
+    "head": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "format",
+        "current"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 1
+        },
+        "format": {
+          "const": "studio-agent-read-head-v1"
+        },
+        "current": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "role",
+              "readId"
+            ],
+            "properties": {
+              "role": {
+                "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+              },
+              "readId": {
+                "type": "string",
+                "pattern": "^read_[a-f0-9]{32}$"
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "description": "A gate subject has a matching gate outcome and action, with the result mapped from the read outcome."
+}

@@ -8,7 +8,7 @@ export interface StudioCloudRunJobConfig {
   /** A loopback API origin and token source are available for local tests. */
   readonly apiOrigin?: string;
   readonly getAccessToken?: () => Promise<string | null>;
-  readonly fetch?: typeof fetch;
+  readonly fetch?: (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 }
 
 /** Starts one job execution. Refusals do not include credentials or response bodies. */
@@ -55,4 +55,20 @@ export async function startStudioCloudRunJob(config: StudioCloudRunJobConfig, jo
     // The response status already determines whether the job request was accepted.
   }
   if (!response.ok) throw new Error(`Cloud Run job refused (${response.status})`);
+}
+
+/** Dispatches only the work already queued by an act or an executor switch. */
+export function createCloudRunJobDispatcher(
+  options: Omit<StudioCloudRunJobConfig, "taskTimeoutSeconds"> & { readonly job: string },
+): { dispatch(address: { readonly accountId: string; readonly productionId: string }): Promise<void> } {
+  const { job, ...config } = options;
+  return {
+    dispatch(address) {
+      return startStudioCloudRunJob(
+        { ...config, taskTimeoutSeconds: 900 },
+        job,
+        ["--account", address.accountId, "--production", address.productionId],
+      );
+    },
+  };
 }

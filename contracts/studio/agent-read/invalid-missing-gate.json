@@ -1,0 +1,37 @@
+{
+  "schemaVersion": 1,
+  "format": "studio-agent-read-v1",
+  "readId": "read_33333333333333333333333333333333",
+  "workId": "work_1111111111111111111111111111111111111111111111111111111111111111",
+  "productionId": "production-example",
+  "stageId": "pages",
+  "role": "story-editor",
+  "subject": {
+    "kind": "gate",
+    "actionId": "action-1",
+    "gate": "plan",
+    "unitId": "intent"
+  },
+  "outcome": "no_concerns",
+  "text": "The script is coherent.",
+  "evidence": [
+    {
+      "id": "script",
+      "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  ],
+  "watched": "Script, version 1",
+  "source": "Script",
+  "gate": null,
+  "instructionsDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "assessmentDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "executor": {
+    "kind": "connected",
+    "provider": null,
+    "model": null,
+    "clientId": "assistant",
+    "promptDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "operationIds": [],
+  "createdAt": "2026-11-15T12:00:00Z"
+}

@@ -75,7 +75,7 @@ describe("afterStudioAct", () => {
         expect(seen).toEqual([]);
       }
       await expect(afterStudioAct(runtime, address, { kind: "action_finished", actionId: "missing" })).rejects.toThrow("finished action unavailable");
-      await afterStudioAct(runtime, address, { kind: "work_finished" });
+      await afterStudioAct(runtime, address, { kind: "work_finished", workId: "finished-work" });
       expect(seen).toEqual(["intent", "agent", "production"]);
     } finally {
       steps.splice(0, steps.length, ...before);
@@ -112,7 +112,7 @@ describe("afterStudioAct", () => {
       await expect(afterStudioAct(runtime, address, { kind: "action_finished", actionId: finished.id })).rejects.toThrow("renderer_wait");
       expect(seen.splice(0)).toEqual(["production"]);
       failure = new StudioRendererWaiting("step-id");
-      await expect(afterStudioAct(runtime, address, { kind: "work_finished" })).rejects.toThrow("the renderer wait resumes this step");
+      await expect(afterStudioAct(runtime, address, { kind: "work_finished", workId: "finished-work" })).rejects.toThrow("the renderer wait resumes this step");
       expect(seen).toEqual(["production"]);
     } finally {
       steps.splice(0, steps.length, ...before);

@@ -1,6 +1,7 @@
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Firestore } from "@google-cloud/firestore";
+import { createCloudRunJobDispatcher } from "../../../packages/bridge/src/cloud-run-job.ts";
 import { IsolatedMediaClient, isolatedStudioMediaProbe } from "../../../packages/bridge/src/isolated-media.ts";
 import { createIsProvenFromRegistry, loadControlsRegistry, type IsProvenPredicate } from "../../../packages/core/src/measurability.ts";
 import { validateReviewMediaRecord, validateReviewMediaState } from "../../../packages/core/src/studio/review-media.ts";
@@ -15,6 +16,8 @@ import type { StudioAddress } from "../../../packages/pipeline/src/hosted/studio
 import { createStudioMediaStore, STUDIO_MEDIA_PREFIX } from "../../../packages/pipeline/src/hosted/studio/media-store.ts";
 import { runStudioReviewMedia, type StudioReviewJobDisposition, type StudioReviewJobRuntime } from "../../../packages/pipeline/src/hosted/studio/review-media.ts";
 import { isolatedReviewMediaTool } from "./media-tool.ts";
+import { studioAgentReviewSource } from "./agent-review-source.ts";
+import { cloudRunMediaJobs } from "./media-jobs.ts";
 
 export interface StudioMediaJobEnvironment {
   readonly project: string;
@@ -22,6 +25,8 @@ export interface StudioMediaJobEnvironment {
   readonly bucket: string;
   readonly inspectionUrl: string;
   readonly runner: string;
+  readonly workJob?: string;
+  readonly mediaJob?: { readonly region: string; readonly job: string };
 }
 
 /** Validate the whole environment before opening Firestore or Cloud Storage. */
@@ -43,7 +48,13 @@ export function readStudioMediaJobEnvironment(env: Readonly<Record<string, strin
   if (url.protocol !== "https:" || url.pathname !== "/" || url.search || url.hash || url.username || url.password) throw new Error("STUDIO_INSPECTION_URL must be an https origin");
   const runner = required("CLOUD_RUN_EXECUTION");
   if (Buffer.byteLength(runner, "utf8") > 500) throw new Error("CLOUD_RUN_EXECUTION is too long");
-  return { project, database, bucket, inspectionUrl: url.origin, runner };
+  const workJob = env["STUDIO_WORK_JOB"]?.trim();
+  if (workJob && !/^projects\/(?:[a-z][a-z0-9-]{4,28}[a-z0-9]|[0-9]+)\/locations\/[a-z0-9]+(?:-[a-z0-9]+)*\/jobs\/[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(workJob)) throw new Error("STUDIO_WORK_JOB must be a Cloud Run job resource name");
+  const mediaJobValue = env["STUDIO_MEDIA_JOB"]?.trim();
+  const match = mediaJobValue ? /^([a-z0-9]+(?:-[a-z0-9]+)*)\/([a-z](?:[a-z0-9-]{0,61}[a-z0-9])?)$/.exec(mediaJobValue) : null;
+  if (mediaJobValue && match === null) throw new Error("STUDIO_MEDIA_JOB must be a region and job name");
+  const mediaJob = match === null ? undefined : { region: match[1]!, job: match[2]! };
+  return { project, database, bucket, inspectionUrl: url.origin, runner, ...(workJob ? { workJob } : {}), ...(mediaJob === undefined ? {} : { mediaJob }) };
 }
 
 export function readStudioMediaJobArguments(args: readonly string[]): { readonly address: StudioAddress; readonly id: string } {
@@ -104,10 +115,18 @@ export async function main(env: Readonly<Record<string, string | undefined>> = p
     const client = new IsolatedMediaClient(source, { decoderServiceUrl: settings.inspectionUrl });
     const store = createStudioMediaStore({ db, bucket: settings.bucket, driver, cacheDir, probe: isolatedStudioMediaProbe(client) });
     let predicate: IsProvenPredicate | undefined;
-    return await executeStudioMediaJob({ db, leaseMs: 30_000, maxClockSkewMs: 1_000, isProven: (gate, kind, medium) => {
-      predicate ??= createIsProvenFromRegistry(loadControlsRegistry());
-      return predicate(gate, kind, medium);
-    }, interpreter: null, media: { store, tool: isolatedReviewMediaTool(client, store) } }, address, id, settings.runner);
+    return await executeStudioMediaJob({
+      db, leaseMs: 30_000, maxClockSkewMs: 1_000, isProven: (gate, kind, medium) => {
+        predicate ??= createIsProvenFromRegistry(loadControlsRegistry());
+        return predicate(gate, kind, medium);
+      }, interpreter: null, media: {
+        store, tool: isolatedReviewMediaTool(client, store),
+        jobs: settings.mediaJob === undefined ? { async start() { return false; } } : cloudRunMediaJobs({ project: settings.project, ...settings.mediaJob, fetch }),
+        async notify() { throw new Error("review notifications are not available in the media worker"); },
+      },
+      agentReviewSource: studioAgentReviewSource,
+      ...(settings.workJob === undefined ? {} : { workDispatcher: createCloudRunJobDispatcher({ job: settings.workJob }) }),
+    }, address, id, settings.runner);
   } finally {
     await firestore.terminate();
   }

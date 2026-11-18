@@ -67,6 +67,7 @@ const OPERATION_SCHEMA = {
   value: { type: VALUE_TYPES },
  },
 };
+export { OPERATION_SCHEMA as CHANGE_OPERATION_ANSWER_SCHEMA };
 
 /** The strict schema the answer must match (the model part of ChangeProposal; the server fills the ids, target and interpreter). */
 export const MODEL_ANSWER_SCHEMA: Record<string, unknown> = {

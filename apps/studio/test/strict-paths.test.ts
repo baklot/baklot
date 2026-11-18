@@ -109,7 +109,7 @@ describe("studio document paths on a store that validates them (SR1-SERVER-005)"
       const access = fieldOf(parse(rotated), "access_token");
       const listed = await mcpCall(port, access, "tools/list", {});
       expect(listed.status).toBe(200);
-      const called = await mcpCall(port, access, "tools/call", { name: "studio_plan_read_bound", arguments: { productionId: "prod_0001" } });
+      const called = await mcpCall(port, access, "tools/call", { name: "studio_work_list", arguments: { productionId: "prod_0001" } });
       expect(called.status).toBe(200);
       expect(called.body).not.toContain(SDK_MESSAGE);
 

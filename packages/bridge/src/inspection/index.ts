@@ -29,7 +29,8 @@ const MAX_LOG = 1024 * 1024;
 // whitelist: the file protocol is needed for seekable local video input.
 const INPUT_OPTIONS = ["-protocol_whitelist", "file", "-format_whitelist", "mov", "-f", "mov", "-enable_drefs", "0", "-use_absolute_path", "0"];
 
-async function run(command: string, args: string[]): Promise<{ stdout: Buffer; stderr: string }> {
+async function run(command: "ffmpeg" | "ffprobe", args: string[]): Promise<{ stdout: Buffer; stderr: string }> {
+ if (command !== "ffmpeg" && command !== "ffprobe") throw new Error("Unsupported inspection tool");
  const { promise, resolve, reject } = Promise.withResolvers<{ stdout: Buffer; stderr: string }>();
  const child = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"] });
  const stdout: Buffer[] = [];

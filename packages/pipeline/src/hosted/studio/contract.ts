@@ -16,7 +16,8 @@ import type { ModelRef } from "../../../../core/src/provider-vocabulary.ts";
 import type { OperationTransport, ProviderOperation } from "../operation-state.ts";
 import type { IsProvenPredicate } from "../../../../core/src/measurability.ts";
 import type { ChangeProposal, ChangeRefusal, ChangeRequest } from "../../../../core/src/studio/change-proposal.ts";
-import type { StudioHostedExecutor, StudioToolPort, StudioWorkDispatcher } from "./agent-ports.ts";
+import type { StudioAgentReviewSourcePort, StudioHostedExecutor, StudioToolPort, StudioWorkDispatcher } from "./agent-ports.ts";
+import type { StudioMediaRuntime } from "./media-ports.ts";
 import type { StudioMeasurePort } from "./instruments/media/port.ts";
 import type { StudioProductionPort } from "./production-ports.ts";
 import {
@@ -770,6 +771,8 @@ export interface StudioRuntime {
   catalog?: readonly CatalogEntry[];
   agentExecutor?: StudioHostedExecutor;
   workDispatcher?: StudioWorkDispatcher;
+  agentReviewSource?: StudioAgentReviewSourcePort;
+  media?: StudioMediaRuntime;
   measure?: StudioMeasurePort;
   tools?: StudioToolPort;
   production?: StudioProductionPort;

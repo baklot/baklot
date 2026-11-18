@@ -1,0 +1,50 @@
+{
+  "schemaVersion": 1,
+  "id": "imagemagick",
+  "name": "ImageMagick",
+  "does": "Fits a flat mark into a picture in perspective, and measures marks.",
+  "kind": "installed",
+  "executables": ["magick"],
+  "runsOn": [
+    "render"
+  ],
+  "runsOnWords": "On the studio's servers",
+  "version": "8:7.1.1.43+dfsg1-1+deb13u14",
+  "versionWords": "8:7.1.1.43+dfsg1-1+deb13u14",
+  "versionCheck": null,
+  "versionSource": {
+    "url": "https://packages.debian.org/trixie/imagemagick",
+    "read": "2026-11-16",
+    "quote": "8:7.1.1.43+dfsg1-1+deb13u14",
+    "record": "docs/plans/studio-application/research/tools/imagemagick.md",
+    "digest": "sha256:867b9c23a5f487b8e15d0e61758641f5091ab27f8c004e93572d0cb5d8e3506c"
+  },
+  "artifacts": [],
+  "licence": {
+    "spdx": "ImageMagick",
+    "words": "ImageMagick License; package includes separately licensed material",
+    "source": {
+      "url": "https://metadata.ftp-master.debian.org/changelogs//main/i/imagemagick/imagemagick_7.1.1.43+dfsg1-1+deb13u14_copyright",
+      "read": "2026-11-16",
+      "quote": "License: ImageMagick",
+      "record": "docs/plans/studio-application/research/tools/imagemagick.md",
+      "digest": "sha256:e4eff8f0229086e91c835c07055ce58e3314287e2362cfd8a4793100139f2308"
+    }
+  },
+  "commercialUse": {
+    "value": "allowed",
+    "condition": null,
+    "met": null,
+    "source": "docs/plans/studio-application/research/tools/imagemagick.md"
+  },
+  "dependencies": [],
+  "usedFor": [
+    "Fits a flat mark into a picture in perspective, and measures marks."
+  ],
+  "neverFor": [],
+  "howItRuns": null,
+  "stages": [
+    "sources"
+  ],
+  "sharedLibrary": false
+}

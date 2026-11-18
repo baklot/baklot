@@ -4,6 +4,10 @@ import { briefSchema } from "../../../../packages/core/src/studio/documents/brie
 import type { StudioCommissionCreateBody, StudioNewProductionChoices } from "../../web/commission-contract.ts";
 import type { StudioPerson } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
 import type { StudioAddress } from "../../../../packages/pipeline/src/hosted/studio/controller-core.ts";
+import { hostedProductionPath, type Production } from "../../../../packages/pipeline/src/hosted/production-state.ts";
+import { readAgentExecutor } from "../../../../packages/pipeline/src/hosted/studio/agent-executor.ts";
+import { readAgentWorkOpen } from "../../../../packages/pipeline/src/hosted/studio/agent-records.ts";
+import { readStudioListedProductions } from "../../../../packages/pipeline/src/hosted/studio/production-listing.ts";
 import { loadStudioProposal, StudioChangeRefused } from "../../../../packages/pipeline/src/hosted/studio/change.ts";
 import { quoteStudioChange, sendStudioChange, studioChangeRequestView } from "../../../../packages/pipeline/src/hosted/studio/change-quote.ts";
 import { StudioCommissionMismatch } from "../../../../packages/pipeline/src/hosted/studio/commission.ts";
@@ -59,7 +63,27 @@ export function studioRoutes(rt: StudioRuntime): StudioRouteModule {
    handle: async (ctx) => {
     const session = await requireBrowserSession(ctx);
     const person: StudioPerson = { kind: "person", accountId: session.accountId };
-    ctx.json(200, studioAgentsView(person, await grantsOf(rt, session.accountId)));
+    const [grants, keys, work] = await Promise.all([
+     grantsOf(rt, session.accountId),
+     keyStatuses(ctx.deps, session.accountId),
+     rt.db.transaction(async (tx) => {
+      const [executor, open, listing] = await Promise.all([
+       readAgentExecutor(tx, session.accountId), readAgentWorkOpen(tx, session.accountId), readStudioListedProductions(tx, session.accountId),
+      ]);
+      const listed = new Set(listing.map((entry) => entry.productionId));
+      const items = open.items.filter((item) => listed.has(item.productionId));
+      const ids = [...new Set(items.map((item) => item.productionId))];
+      const productions = await Promise.all(ids.map((id) => tx.get<Production>(hostedProductionPath(session.accountId, id))));
+      const active = new Set(ids.filter((_, i) => productions[i] !== null && productions[i]?.status !== "completed" && productions[i]?.status !== "cancelled"));
+      return { executor, openWorkCount: items.filter((item) => active.has(item.productionId)).length };
+     }),
+    ]);
+    ctx.json(200, studioAgentsView(person, grants, {
+     ...work,
+     hasModelKey: keys.some((key) => key.state === "active" &&
+      (studioRouteFor(key.provider, "agent-authoring") !== null || studioRouteFor(key.provider, "model-review") !== null)),
+     timeZone: ctx.url.searchParams.get("tz") ?? "",
+    }));
    },
   },
   {

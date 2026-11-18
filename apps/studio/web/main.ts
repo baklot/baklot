@@ -25,6 +25,9 @@ import { signInScreen } from "./screens/sign-in.ts";
 import { spendScreen } from "./screens/spend.ts";
 import { stageScreen } from "./screens/stage.ts";
 import { studioScreen } from "./screens/studio.ts";
+import { toolsScreen } from "./screens/tools.ts";
+import { toolScreen } from "./screens/tool.ts";
+import { techniqueScreen } from "./screens/technique.ts";
 import { stagePath } from "./stage/head.ts";
 
 const topbar = requireElement("topbar");
@@ -50,6 +53,9 @@ const HANDLERS: Readonly<Record<(typeof STUDIO_CLIENT_PATHS)[number], RouteHandl
   "/account/limits": (context) => guarded(context, (_context, signedIn) => renderLimits(context, signedIn)),
   "/account/agents": (context) => guarded(context, (_context, signedIn) => renderAgents(signedIn)),
   "/connect-agent": (context) => guarded(context, renderConsent),
+  "/tools": (context) => guarded(context, renderTools),
+  "/tools/:tool": (context) => guarded(context, renderTool),
+  "/techniques/:technique": (context) => guarded(context, renderTechnique),
   "/studio": (context) => guarded(context, renderStudio),
   "/studio/new": (context) => guarded(context, renderNew),
   "/studio/:productionId": (context) => guarded(context, openProduction),
@@ -263,8 +269,26 @@ async function renderLimits(context: RouteContext, signedIn: SessionView, notice
 
 async function renderAgents(signedIn: SessionView, notice = ""): Promise<void> {
   const view = await api.agents();
-  drawChrome({ place: null });
+  drawChrome({ place: "agents" });
   show("agents", "Connected agents", [agentsScreen(view, signedIn, (message) => void renderAgents(signedIn, message).catch(failed), notice)]);
+}
+
+async function renderTools(): Promise<void> {
+  const view = await api.tools();
+  drawChrome({ place: "tools" });
+  show("tools", "Tools", [toolsScreen(view)]);
+}
+
+async function renderTool(context: RouteContext): Promise<void> {
+  const view = await api.tool(context.params.tool ?? "");
+  drawChrome({ place: "tools" });
+  show("tool", view.title, [toolScreen(view)]);
+}
+
+async function renderTechnique(context: RouteContext): Promise<void> {
+  const view = await api.technique(context.params.technique ?? "");
+  drawChrome({ place: "tools" });
+  show("technique", view.title, [techniqueScreen(view)]);
 }
 
 /** The consent screen of a connection request, named by its `request` query. A missing or unknown request says so. */

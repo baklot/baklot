@@ -26,6 +26,22 @@ describe("stage calls and notes", () => {
     expect(anchorSchema.safeParse({ kind: "region", frame: 0, x: 0, y: 0, width: 0, height: 1 }).success).toBe(false);
   });
 
+  test("a candidate note names only that candidate and never borrows an ordinary revision or anchor", () => {
+    const note = readJson("contracts/studio/stage-note/valid-candidate-note.json") as Record<string, unknown>;
+    const schema = validatorFor(schemaIdOf("contracts/studio/stage-note.schema.json"));
+    expect(schema(note)).toBe(true);
+    expect(validateStageNote(note).valid).toBe(true);
+    for (const invalid of [
+      { ...note, madeOn: { ...(note.madeOn as object), version: 1 } },
+      { ...note, anchor: { kind: "frame", frame: 0 } },
+      { ...note, target: { ...(note.target as object), candidateId: "cand_wrong" } },
+    ]) {
+      expect(schema(invalid)).toBe(false);
+      expect(validateStageNote(invalid).valid).toBe(false);
+    }
+    expect(validateStageNote({ ...note, madeOn: { version: null, bindingDigest: `sha256:${"0".repeat(64)}` } }).valid).toBe(false);
+  });
+
   test("review source ids round-trip through the schema and note mirror without narrowing old ids", () => {
     const schema = validatorFor(`${schemaIdOf("contracts/studio/common.schema.json")}#/$defs/anchor`);
     const anchor = { kind: "timeline", start: 0, duration: 60, rate: 30, track: "Picture 1", trackLabel: "Picture",

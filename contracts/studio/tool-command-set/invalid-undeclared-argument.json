@@ -1,0 +1,320 @@
+{
+  "schemaVersion": 1,
+  "lane": "l-agents",
+  "commands": [
+    {
+      "tool": "ffmpeg",
+      "id": "transcribe-audio",
+      "argv": [
+        "ffmpeg",
+        "-nostdin",
+        "-v",
+        "error",
+        "-protocol_whitelist",
+        "file,pipe",
+        "-f",
+        {
+          "param": "format"
+        },
+        "-i",
+        {
+          "param": "input"
+        },
+        "-map",
+        "0:a:0",
+        "-vn",
+        "-ar",
+        "16000",
+        "-ac",
+        "1",
+        "-c:a",
+        "pcm_s16le",
+        "-fs",
+        "536870912",
+        "-f",
+        "wav",
+        "-y",
+        {
+          "param": "output"
+        },
+        {
+          "param": "unknown"
+        }
+      ],
+      "params": {
+        "format": {
+          "kind": "text",
+          "pattern": "^(wav|mp3|mov|flac)$",
+          "min": null,
+          "max": null
+        },
+        "input": {
+          "kind": "input",
+          "pattern": null,
+          "min": null,
+          "max": null
+        },
+        "output": {
+          "kind": "output",
+          "pattern": null,
+          "min": null,
+          "max": null
+        }
+      },
+      "does": "Decodes sound as 16 kHz mono PCM for speech recognition.",
+      "timeoutMs": 600000
+    },
+    {
+      "tool": "whisper",
+      "id": "version",
+      "argv": [
+        "whisper-cli",
+        "--version"
+      ],
+      "params": {},
+      "does": "Reads the speech recognition version.",
+      "timeoutMs": 600000
+    },
+    {
+      "tool": "whisper",
+      "id": "transcribe",
+      "argv": [
+        "whisper-cli",
+        "-m",
+        "/opt/whisper/ggml-large-v3-turbo-q5_0.bin",
+        "-f",
+        {
+          "param": "input"
+        },
+        "-ojf",
+        "-of",
+        {
+          "param": "output"
+        },
+        "-np",
+        "--suppress-nst",
+        "-mc",
+        "0",
+        "-l",
+        "auto"
+      ],
+      "params": {
+        "input": {
+          "kind": "input",
+          "pattern": null,
+          "min": null,
+          "max": null
+        },
+        "output": {
+          "kind": "output",
+          "pattern": null,
+          "min": null,
+          "max": null
+        }
+      },
+      "does": "Transcribes the decoded sound with word timing.",
+      "timeoutMs": 600000
+    },
+    {
+      "tool": "whisper",
+      "id": "vad-speech-segments",
+      "argv": [
+        "whisper-vad-speech-segments",
+        "-vm",
+        "/opt/whisper/ggml-silero-v5.1.2.bin",
+        "-f",
+        {
+          "param": "input"
+        },
+        "-np"
+      ],
+      "params": {
+        "input": {
+          "kind": "input",
+          "pattern": null,
+          "min": null,
+          "max": null
+        }
+      },
+      "does": "Finds the voiced segments in the decoded sound.",
+      "timeoutMs": 600000
+    },
+    {
+      "tool": "ffprobe",
+      "id": "audio-duration",
+      "argv": [
+        "ffprobe",
+        "-v",
+        "error",
+        "-show_entries",
+        "stream=codec_type,duration:format=duration",
+        "-of",
+        "json",
+        {
+          "param": "input"
+        }
+      ],
+      "params": {
+        "input": {
+          "kind": "input",
+          "pattern": null,
+          "min": null,
+          "max": null
+        }
+      },
+      "does": "Reads the duration of the sound.",
+      "timeoutMs": 600000
+    },
+    {
+      "tool": "ffprobe",
+      "id": "streams",
+      "argv": [
+        "ffprobe",
+        "-v",
+        "error",
+        "-show_streams",
+        "-show_format",
+        "-of",
+        "json",
+        {
+          "param": "input"
+        }
+      ],
+      "params": {
+        "input": {
+          "kind": "input",
+          "pattern": null,
+          "min": null,
+          "max": null
+        }
+      },
+      "does": "Reads stream properties before and after a change.",
+      "timeoutMs": 600000
+    },
+    {
+      "tool": "ffmpeg",
+      "id": "contact-sheet",
+      "argv": [
+        "ffmpeg",
+        "-nostdin",
+        "-v",
+        "error",
+        "-f",
+        "image2",
+        "-pattern_type",
+        "sequence",
+        "-framerate",
+        "1",
+        "-i",
+        {
+          "param": "input"
+        },
+        "-filter_complex",
+        {
+          "param": "filter"
+        },
+        "-frames:v",
+        "1",
+        "-y",
+        {
+          "param": "output"
+        }
+      ],
+      "params": {
+        "input": {
+          "kind": "input",
+          "pattern": null,
+          "min": null,
+          "max": null
+        },
+        "filter": {
+          "kind": "filter",
+          "pattern": "^scale=320:180:force_original_aspect_ratio=decrease,pad=320:180:\\(ow-iw\\)/2:\\(oh-ih\\)/2,tile=[0-9]+x[0-9]+$",
+          "min": null,
+          "max": null
+        },
+        "output": {
+          "kind": "output",
+          "pattern": null,
+          "min": null,
+          "max": null
+        }
+      },
+      "does": "Makes a contact sheet from the source frames.",
+      "timeoutMs": 600000
+    },
+    {
+      "tool": "ffmpeg",
+      "id": "image-to-video",
+      "argv": [
+        "ffmpeg",
+        "-nostdin",
+        "-v",
+        "error",
+        "-protocol_whitelist",
+        "file,pipe",
+        "-loop",
+        "1",
+        "-framerate",
+        {
+          "param": "fps"
+        },
+        "-i",
+        {
+          "param": "input"
+        },
+        "-vf",
+        {
+          "param": "filter"
+        },
+        "-frames:v",
+        {
+          "param": "frames"
+        },
+        "-an",
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        "-y",
+        {
+          "param": "output"
+        }
+      ],
+      "params": {
+        "fps": {
+          "kind": "number",
+          "pattern": null,
+          "min": 1,
+          "max": 240
+        },
+        "input": {
+          "kind": "input",
+          "pattern": null,
+          "min": null,
+          "max": null
+        },
+        "filter": {
+          "kind": "filter",
+          "pattern": "^scale=[0-9]+:[0-9]+:force_original_aspect_ratio=decrease,pad=[0-9]+:[0-9]+:\\(ow-iw\\)/2:\\(oh-ih\\)/2$",
+          "min": null,
+          "max": null
+        },
+        "frames": {
+          "kind": "number",
+          "pattern": null,
+          "min": 1,
+          "max": 1000000
+        },
+        "output": {
+          "kind": "output",
+          "pattern": null,
+          "min": null,
+          "max": null
+        }
+      },
+      "does": "Makes a timed picture from a still.",
+      "timeoutMs": 600000
+    }
+  ]
+}

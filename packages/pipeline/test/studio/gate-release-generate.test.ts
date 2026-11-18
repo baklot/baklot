@@ -244,6 +244,16 @@ describe("the shared implementation files (B5, lead decision)", () => {
    }
   });
  }
+
+ test("the agent work mirror is in all five instrument closures", () => {
+  const work = "packages/core/src/studio/agent-work.ts";
+  const moved = buildGateRelease(withChangedByte(work, "three persisted record schemas"));
+  for (const id of IMPLEMENTED) {
+   expect(Object.keys(importClosure(INSTRUMENT_MODULES[id]!, readRepo))).toContain(work);
+   expect(moved.instruments[id]!.implementationDigest).not.toBe(BASE.instruments[id]!.implementationDigest);
+   expect(moved.instruments[id]!.controls).toEqual(BASE.instruments[id]!.controls);
+  }
+ });
 });
 
 describe("registry 8 re-binding", () => {

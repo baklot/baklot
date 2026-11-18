@@ -1,20 +1,19 @@
 /** Read models for production creation, account settings and change proposals. */
-import { hostedAccountKey, hostedProductionPath, type Json, type Production, type StateDatabase } from "../production-state.ts";
+import { hostedProductionPath, type Json, type Production, type StateDatabase } from "../production-state.ts";
 import type { StudioPerson, StudioProposalRecord } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { isStudioState } from "./kind.ts";
 import type { ChangeProposal } from "../../../../core/src/studio/change-proposal.ts";
 import type { StudioProposalPreview } from "./change.ts";
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
+import type { AgentExecutorChoice } from "./agent-executor.ts";
 import { parseStudioTitle, studioTitlePath } from "./title.ts";
 import type { CreativeStation } from "../../../../core/src/studio/common.ts";
 import { readStudioArtifact } from "./artifact-store.ts";
 import { changeScopeOf } from "./change-scope.ts";
 import { loadStudioStageRegistry } from "./stage-registry.ts";
-import { studioMoney } from "./stage-view.ts";
+import { studioDayMonth, studioMoney, type StudioLineLink } from "./stage-view.ts";
 
-/** `format` of an account's production index at `hostedAccounts/<acct>/studioProductions/index`, oldest first. */
-export const STUDIO_PRODUCTION_INDEX_FORMAT = "studio-production-index-v1";
 
 
 /** The copy the M1 screens show that does not come from a document. */
@@ -53,6 +52,8 @@ export interface StudioAgentGrant {
  readonly clientId: string;
  /** The client's registered name. */
  readonly clientName: string;
+ /** The scope recorded when the person granted access. */
+ readonly scope: string;
  /** When the grant was made, as epoch milliseconds. */
  readonly createdAt: number;
  /** When the grant was revoked, as epoch milliseconds, or null while it is connected. */
@@ -73,6 +74,9 @@ export interface StudioAgentView {
  readonly client: string;
  /** When the grant was made, as an ISO timestamp. */
  readonly grantedAt: string;
+ /** The grant date in the reader's time zone. */
+ readonly granted: string;
+ readonly scope: "studio:work" | "studio:assess";
  readonly status: "connected" | "revoked";
  /** The revoke control's request, or null when the grant is already revoked. */
  readonly revoke: { readonly method: "POST"; readonly path: string } | null;
@@ -81,33 +85,22 @@ export interface StudioAgentView {
 /** The Connected agents screen (screen 10): every grant of the account, in the order the server supplies them. */
 export interface StudioAgentsView {
  readonly agents: readonly StudioAgentView[];
+ readonly executor: AgentExecutorChoice;
+ readonly openWork: { readonly count: number; readonly line: string };
+ readonly keyNotice: { readonly line: string; readonly links: readonly StudioLineLink[] } | null;
+}
+
+/** Inputs read by the server for the Connected agents screen. */
+export interface StudioAgentsViewInput {
+ readonly executor: AgentExecutorChoice;
+ readonly openWorkCount: number;
+ readonly hasModelKey: boolean;
+ readonly timeZone: string;
 }
 
 
 
 
-/** One account production index entry. */
-export interface StudioIndexEntry {
- /** The production's id. */
- readonly productionId: string;
- /** When the production was created, as an ISO timestamp. */
- readonly createdAt: string;
-}
-
-/** The path of an account's production index. */
-export function studioIndexPath(accountId: string): string {
- return `hostedAccounts/${hostedAccountKey(accountId)}/studioProductions/index`;
-}
-
-/** Reads an account's production index, checking its format, oldest first. Throws on any other value. */
-export function parseStudioIndex(value: unknown): readonly StudioIndexEntry[] {
- const fields = objectOf(value, "production index");
- if (fields.format !== STUDIO_PRODUCTION_INDEX_FORMAT) throw new Error("production index has an unknown format");
- return listOf(fields.productions, "productions").map((entry) => {
-  const record = objectOf(entry, "production index entry");
-  return { productionId: textOf(record.productionId, "productionId"), createdAt: textOf(record.createdAt, "createdAt") };
- });
-}
 
 /** Reads a production and refuses anything that is not a studio production. Other accounts get the same answer as a miss. */
 export async function studioProductionOf(db: StateDatabase, address: StudioAddress): Promise<Production> {
@@ -123,11 +116,6 @@ export async function readStudioTitle(db: StateDatabase, address: StudioAddress)
  return stored === null ? null : parseStudioTitle(stored);
 }
 
-/** The account's productions, newest first. */
-export async function readStudioIndexNewestFirst(db: StateDatabase, accountId: string): Promise<readonly StudioIndexEntry[]> {
- const stored = await db.get<Json>(studioIndexPath(accountId));
- return stored === null ? [] : [...parseStudioIndex(stored)].reverse();
-}
 
 
 
@@ -295,16 +283,29 @@ export function studioProposalViewOf(preview: StudioProposalPreview, record: Stu
  };
 }
 
-/** The Connected agents screen (screen 10), built from the account's grants. Pure: the server reads the grants. */
-export function studioAgentsViewOf(grants: readonly StudioAgentGrant[]): StudioAgentsView {
+/** The Connected agents screen, built from records the server has read. */
+export function studioAgentsViewOf(grants: readonly StudioAgentGrant[], input: StudioAgentsViewInput): StudioAgentsView {
+ const count = input.openWorkCount;
+ const line = count === 0 ? "No agent work is open."
+  : count === 1 ? "1 piece of agent work is open."
+   : `${count.toLocaleString("en-US")} pieces of agent work are open.`;
  return {
+  executor: input.executor,
+  openWork: { count, line },
+  keyNotice: input.executor.choice === "studio" && !input.hasModelKey
+   ? { line: STUDIO_NO_KEY_TEXT, links: [{ text: "Providers", path: "/account/providers" }] }
+   : null,
   agents: grants.map((grant): StudioAgentView => {
    const connected = grant.revokedAt === null;
+   if (grant.scope !== "studio:work" && grant.scope !== "studio:assess") throw new Error("invalid agent grant scope");
+   const grantedAt = new Date(grant.createdAt).toISOString();
    return {
     grantId: grant.grantId,
     clientId: grant.clientId,
     client: grant.clientName,
-    grantedAt: new Date(grant.createdAt).toISOString(),
+    grantedAt,
+    granted: studioDayMonth(grantedAt, input.timeZone),
+    scope: grant.scope,
     status: connected ? "connected" : "revoked",
     revoke: connected ? { method: "POST", path: `/account/agents/${encodeURIComponent(grant.grantId)}/revoke` } : null,
    };

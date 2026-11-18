@@ -682,7 +682,7 @@ async function memberStage(rt: StudioRuntime, access: StudioAccess & { readonly 
   stageId: StageId, personOptions: StudioStageViewOptions, ownerAgentGrants: StudioOwnerAgentGrants): Promise<{ readonly view: StudioMemberStageView; readonly handlerDigest: string | null }> {
   await checkAccess(rt, access);
   const agentGrants = await ownerAgentGrants(access.address.accountId);
-  const options = { ...personOptions, reads: { ...personOptions.reads, agentGrants } };
+  const options = { ...personOptions, includeCandidate: false, reads: { ...personOptions.reads, agentGrants } };
   const address = access.address;
   const registry = loadStudioStageRegistry();
   const definition = registry.byId[stageId];
@@ -706,7 +706,7 @@ async function memberStage(rt: StudioRuntime, access: StudioAccess & { readonly 
   const [records, calls] = await Promise.all([
     readStageNotes(rt.db, address, stageId, notesHead), readStageCalls(rt.db, address, stageId),
   ]);
-  const notes = noteStates(records, await readStageNoteSends(rt.db, address, stageId, calls));
+  const notes = noteStates(records.filter(({ note }) => note.target === undefined), await readStageNoteSends(rt.db, address, stageId, calls));
   const heads = new Map<StageId, unknown>([[stageId, notesHead]]);
   const callHeads = new Map<StageId, unknown>([[stageId, callsHead]]);
   const mediaFences: { stageId: StageId; version: number; read: StudioReviewMediaRead | null }[] = [];
@@ -735,7 +735,7 @@ async function memberStage(rt: StudioRuntime, access: StudioAccess & { readonly 
       callHeads.set(sourceStage, sourceCallsHead);
       const sourceRecords = sourceStage === stageId ? records : await readStageNotes(rt.db, address, sourceStage, sourceHead);
       const sourceCalls = sourceStage === stageId ? calls : await readStageCalls(rt.db, address, sourceStage);
-      const sourceNotes = noteStates(sourceRecords, await readStageNoteSends(rt.db, address, sourceStage, sourceCalls));
+      const sourceNotes = noteStates(sourceRecords.filter(({ note }) => note.target === undefined), await readStageNoteSends(rt.db, address, sourceStage, sourceCalls));
       const player = stage.made.player;
       const numbers = new Set([player.current, ...player.timelines.map((timeline) => timeline.version)]);
       for (let offset = 1; offset < 5 && player.current - offset > 0; offset++) numbers.add(player.current - offset);
