@@ -77,8 +77,8 @@
 :root {
   /* The room behind the glass. Pages may set --room-image (and its x, y and size). */
   --room: #05070b;
-  --room-image: url("assets/images/room-beam-1536.webp");
-  --room-image-tall: url("assets/images/room-beam-tall-1024.webp");
+  --room-image: url("assets/images/room-beam-1536.webp?v=3afc9a0d41cb");
+  --room-image-tall: url("assets/images/room-beam-tall-1024.webp?v=4d66338311c6");
   --room-x: 0%;
   --room-y: 0%;
   --room-size: cover;
