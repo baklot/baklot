@@ -25,7 +25,13 @@
   "readers": [
     "casting"
   ],
-  "change": null,
+  "change": {
+    "artifactType": "cast",
+    "editablePaths": ["/members/*", "/members/-"],
+    "maxOperations": 8,
+    "maxChangedBytes": 2000,
+    "context": ["canon"]
+  },
   "flow": {
     "waitsForLock": false,
     "gate": null,

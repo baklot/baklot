@@ -26,7 +26,13 @@
   "readers": [
     "fact-checker"
   ],
-  "change": null,
+  "change": {
+    "artifactType": "claims",
+    "editablePaths": ["/claims/*/assertion"],
+    "maxOperations": 8,
+    "maxChangedBytes": 2000,
+    "context": ["script", "references"]
+  },
   "flow": {
     "waitsForLock": false,
     "gate": null,

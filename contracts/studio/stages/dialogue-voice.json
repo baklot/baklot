@@ -26,7 +26,13 @@
   "readers": [
     "voice-director"
   ],
-  "change": null,
+  "change": {
+    "artifactType": "voice-direction",
+    "editablePaths": ["/lines/*/delivery", "/lines/*/pauses"],
+    "maxOperations": 8,
+    "maxChangedBytes": 2000,
+    "context": ["script", "cast"]
+  },
   "flow": {
     "waitsForLock": false,
     "gate": null,

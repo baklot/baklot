@@ -175,7 +175,8 @@ export async function studioPinStageNote(rt: StudioRuntime, address: StudioAddre
  for (const block of blocks) {
   if (imageAnchor && block.type === "sketch") addImage(block.media, block.shotId);
   if (imageAnchor && block.type === "board") for (const card of block.board.cards) if (!card.textOnly && card.sketch !== null) addImage(card.sketch, card.shotId);
-  if (lineAnchor !== null && block.type === "page" && block.artifactId === lineAnchor.artifactId && block.revision === lineAnchor.revision
+  if (lineAnchor !== null && block.type === "page" && block.artifactId !== null && block.revision !== null
+   && block.artifactId === lineAnchor.artifactId && block.revision === lineAnchor.revision
    && block.scenes.some((scene) => scene.lines.some((line) => line.path === lineAnchor.path))) {
    const ref = before.binding.artifacts.find((item) => item.artifactId === block.artifactId && item.revision === block.revision);
    if (ref !== undefined) pageRefs.push(ref);

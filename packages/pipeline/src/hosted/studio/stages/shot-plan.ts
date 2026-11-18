@@ -3,10 +3,20 @@ import { validateScript } from "../../../../../core/src/studio/documents/script.
 import { validateShotContract } from "../../../../../core/src/studio/documents/shot-contract.ts";
 import { StateValueIntegrityError } from "../../state-values.ts";
 import { readStudioArtifact } from "../artifact-store.ts";
+import { readStudioCommission } from "../commission-store.ts";
 import { studioNothingMade } from "../stage-view.ts";
 import type { StudioStageModule } from "./generic.ts";
 
 export const stage: StudioStageModule = {
+ async makerAvailability({ rt, address }) {
+  const commission = await readStudioCommission(rt.db, address);
+  if (commission !== null) return commission.medium === "audio" ? "not_built" : null;
+  const artifact = await readStudioArtifact(rt.db, { ...address, artifactId: "constraints" });
+  if (artifact?.content == null) return null;
+  const constraints = validateConstraints(artifact.content);
+  if (!constraints.valid) throw new StateValueIntegrityError("the constraints do not match their document schema");
+  return constraints.value.timebase.kind === "audio" ? "not_built" : null;
+ },
  async made({ rt, address, artifacts, madeBy }) {
   if (artifacts.length === 0 || madeBy === null) return studioNothingMade();
   const [scriptArtifact, constraintsArtifact] = await Promise.all([
