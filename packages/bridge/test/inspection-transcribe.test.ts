@@ -12,6 +12,7 @@ import { Readable } from "node:stream";
 import { FileSystemArtifactStore } from "../../core/src/store.ts";
 import type { ArtifactDigest } from "../../core/src/domain.ts";
 import { IsolatedMediaClient } from "../src/isolated-media.ts";
+import { localInspectionRunner } from "../src/local-inspection.ts";
 import { readTranscriptionResponse, runTranscribeTool, runTranscription, TRANSCRIBE_DURATION_TOLERANCE_MS, TRANSCRIBE_MAX_RESPONSE_BYTES, TRANSCRIBE_MAX_SOURCE_BYTES, type MeasuredTranscribeRequest } from "../src/inspection/transcribe.ts";
 import { probeMediaDuration } from "../src/inspection/review-media.ts";
 import { createInspectionServer, isServerHttp2Stream } from "../inspection-worker/server.ts";
@@ -559,6 +560,47 @@ setInterval(() => {}, 60000);
   expect(shorter.outcome.durationMs).toBe(900);
   await expect(readTranscriptionResponse(Readable.from([frame(source, payload(900, 911), 900)]), source, 1000)).rejects.toThrow("Invalid transcription contents");
  });
+
+ it("refuses the local model selector in the production decoder", async () => {
+  const bytes = Buffer.from("owned media"), sourceDigest = digest(bytes);
+  const metadata = Buffer.from(JSON.stringify({ operation: "transcribe", sourceDigest, mediaType: "audio/wav" })).toString("base64url");
+  const result = spawnSync(process.execPath, ["run", decoder, metadata, "--local-models"], {
+   input: bytes, env: { ...process.env, NODE_ENV: "production" }, maxBuffer: 1024 * 1024,
+  });
+  expect(result.status).not.toBe(0);
+  expect(result.stdout.length).toBe(0);
+  expect(result.stderr.toString("utf8")).toContain("isolated decoder operation failed");
+ });
+
+ it.skipIf(!hasRealSpeech)("transcribes source-bound local media with the installed models and no wrappers", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "transcribe-local-models-"));
+  try {
+   expect(await fileDigest(model)).toBe("394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2");
+   expect(await fileDigest(vadModel)).toBe("29940d98d42b91fbd05ce489f3ecf7c72f0a42f027e4875919a28fb4c04ea2cf");
+   const spoken = join(dir, "spoken.aiff"), wav = join(dir, "spoken.wav");
+   command("/usr/bin/say", ["-o", spoken, "Hello, this is a test."]);
+   command("ffmpeg", ["-nostdin", "-v", "error", "-i", spoken, "-ar", "16000", "-ac", "1", "-y", wav]);
+   const bytes = await readFile(wav), input = new FileSystemArtifactStore(join(dir, "input")), output = new FileSystemArtifactStore(join(dir, "output"));
+   const source = await input.put(bytes, "audio/wav");
+   const client = new IsolatedMediaClient(input, { localRunner: localInspectionRunner() });
+   const result = await client.transcribe({ sourceDigest: source.digest, mediaType: "audio/wav", measuredSourceDurationMs: (await probeMediaDuration(wav, "audio/wav")) * 1000 }, output);
+   expect(result.outcome.sourceDigest).toBe(digest(bytes));
+   expect(result.transcription.words.some(word => word.voiced && word.text.toLowerCase().includes("hello"))).toBe(true);
+   expect(await output.verify(result.outcome.transcript.digest as ArtifactDigest)).toBe(true);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+ }, 180_000);
+
+ it.skipIf(!hasRealSpeech || existsSync("/opt/whisper/ggml-large-v3-turbo-q5_0.bin"))("keeps production decoder model selection independent of request metadata", async () => {
+  const wav = command("ffmpeg", ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono", "-t", "1", "-f", "wav", "pipe:1"]);
+  const metadata = Buffer.from(JSON.stringify({ operation: "transcribe", sourceDigest: digest(wav), mediaType: "audio/wav", modelSource: "local" })).toString("base64url");
+  const result = spawnSync(process.execPath, ["run", decoder, metadata], {
+   input: wav, env: { ...process.env, NODE_ENV: "production" }, maxBuffer: 1024 * 1024,
+  });
+  expect(result.status).toBe(0);
+  const length = result.stdout.readUInt32BE(0);
+  const outcome = JSON.parse(result.stdout.subarray(4, 4 + length).toString("utf8"));
+  expect(outcome).toMatchObject({ kind: "transcription-error", code: "worker_unavailable", detail: "whisper-cli failed" });
+ }, 60_000);
 
  it.skipIf(!hasRealSpeech)("recognizes real speech in audio and MP4 and measures silence and tone without words", async () => {
   const dir = await mkdtemp(join(tmpdir(), "transcribe-real-"));

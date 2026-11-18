@@ -154,13 +154,6 @@ test("the stage requests a copy on opening, reuses its job on reload, then serve
     const media = stack.deps.media;
     if (!media || !media.tool) throw new Error("local media runtime missing");
     const store = media.store;
-    const entered = Promise.withResolvers<void>();
-    const derive = media.tool.derive.bind(media.tool);
-    Object.defineProperty(media.tool, "derive", { value: async (input: Parameters<typeof derive>[0]) => {
-      entered.resolve();
-      await release.promise;
-      return derive(input);
-    } });
     const start = media.jobs.start.bind(media.jobs);
     let starts = 0;
     Object.defineProperty(media.jobs, "start", {
@@ -180,13 +173,45 @@ test("the stage requests a copy on opening, reuses its job on reload, then serve
     if (view.made.kind !== "player") throw new Error("animatic player missing");
     expect(view.made.player.state).toBe("missing");
     expect(view.made.player.line).toBe("Preparing this for review.");
+    const entered = Promise.withResolvers<string>();
     const settled = Promise.withResolvers<void>();
     const transact = db.transaction.bind(db);
-    let root = "";
+    const reviewPrefix = `${hostedProductionPath(target.accountId, target.productionId)}/reviewMedia/`;
+    let root = "", paused = false;
     db.transaction = async (body) => {
-      const result = await transact(body);
+      const claim: { path: string | null } = { path: null };
+      const result = await transact(async (tx) => body({
+        get: (path) => tx.get(path),
+        create: (path, value) => tx.create(path, value),
+        delete: (path) => tx.delete(path),
+        set(path, value) {
+          if (!paused && path.startsWith(reviewPrefix) && /^rm_[a-f0-9]{40}\/state\/current$/.test(path.slice(reviewPrefix.length)) &&
+            value !== null && typeof value === "object" && "state" in value && value.state === "running") claim.path = path;
+          tx.set(path, value);
+        },
+      }));
+      // Pause only after the winning claim has committed, not inside the database transaction.
+      if (claim.path && !paused) {
+        paused = true;
+        root = claim.path.slice(0, -"/state/current".length);
+        entered.resolve(root);
+        await release.promise;
+      }
       if (root && ["finished", "failed"].includes((await db.get<StudioReviewMediaState>(`${root}/state/current`))?.state ?? "")) settled.resolve();
       return result;
+    };
+    const waitFor = async <T>(promise: Promise<T>, label: string, timeoutMs: number): Promise<T> => {
+      const timeout = Promise.withResolvers<never>();
+      // This real integration runs a browser and a worker, so a wall-clock timeout bounds a broken barrier.
+      const timer = setTimeout(() => timeout.reject(new Error(`${label} timed out; root=${root || "(unclaimed)"}`)), timeoutMs);
+      try {
+        return await Promise.race([promise, timeout.promise]);
+      } catch (error) {
+        const state = root ? await db.get<StudioReviewMediaState>(`${root}/state/current`) : null;
+        throw new Error(`${label} failed; state=${JSON.stringify(state)}; starts=${starts}`, { cause: error });
+      } finally {
+        clearTimeout(timer);
+      }
     };
     await browser.context.addCookies([{ name: "baklot-studio", value: session.cookie.slice("baklot-studio=".length), url: stack.origin }]);
     const browserErrors: string[] = [];
@@ -196,7 +221,9 @@ test("the stage requests a copy on opening, reuses its job on reload, then serve
     const requested = await firstRequest.catch(async (error: unknown) => { throw new Error(`No review request at ${browser.page.url()}: ${await browser.page.locator("body").innerText()}; browser errors: ${browserErrors.join("; ")}`, { cause: error }); });
     expect(requested.status()).toBe(200);
     const payload: { ids: string[] } = await requested.json();
-    await entered.promise;
+    const claimedRoot = await waitFor(entered.promise, "Review claim", 15_000);
+    const record = payload.ids[0]!;
+    expect(claimedRoot).toBe(`${reviewPrefix}${record}`);
     const preparing: StudioStageView = JSON.parse((await send(stack, "GET", base, session)).body);
     if (preparing.made.kind !== "player") throw new Error("preparing player missing");
     expect(preparing.made.player.state).toBe("preparing");
@@ -206,9 +233,7 @@ test("the stage requests a copy on opening, reuses its job on reload, then serve
     expect((await secondRequest).status()).toBe(200);
     expect(starts).toBe(1);
     release.resolve();
-    const record = payload.ids[0]!;
-    root = `${hostedProductionPath(target.accountId, target.productionId)}/reviewMedia/${record}`;
-    if (!["finished", "failed"].includes((await db.get<StudioReviewMediaState>(`${root}/state/current`))?.state ?? "")) await settled.promise;
+    if (!["finished", "failed"].includes((await db.get<StudioReviewMediaState>(`${root}/state/current`))?.state ?? "")) await waitFor(settled.promise, "Review completion", 60_000);
     const status = await send(stack, "GET", `${base}/review-media/${record}`, session);
     const statusBody: { state: string } = JSON.parse(status.body);
     expect(statusBody.state).toBe("finished");

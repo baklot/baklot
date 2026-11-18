@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdtemp, open, readFile, rm, stat, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import { FramedMediaStreamParser, type ConstituentFile } from "../media-framing.ts";
@@ -214,7 +214,12 @@ function wordsFromWhisper(value: unknown, voiced: readonly { start: number; end:
 }
 
 /** The decoder has already checked the source bytes against sourceDigest. */
-export async function runTranscription(path: string, request: TranscribeRequest, timeoutMs: number): Promise<TranscribeResult> {
+export async function runTranscription(path: string, request: TranscribeRequest, timeoutMs: number, modelSource: "sandbox" | "local" = "sandbox"): Promise<TranscribeResult> {
+ if ((modelSource !== "sandbox" && modelSource !== "local") || (modelSource === "local" && process.env.NODE_ENV === "production")) {
+  throw new TranscribeError("worker_unavailable", "Local speech models are unavailable");
+ }
+ const model = modelSource === "local" ? join(homedir(), ".cache/whisper-models/ggml-large-v3-turbo-q5_0.bin") : MODEL;
+ const vadModel = modelSource === "local" ? join(homedir(), ".cache/whisper/ggml-silero-v5.1.2.bin") : VAD_MODEL;
  if (!validTranscribeRequest(request)) throw new TranscribeError("invalid_source", "Invalid transcription request");
  const info = await stat(path).catch(() => null);
  if (!info?.isFile() || info.size < 1) throw new TranscribeError("source_unreadable", "Source is missing or empty");
@@ -238,8 +243,8 @@ export async function runTranscription(path: string, request: TranscribeRequest,
   const versionOutput = await runTranscribeTool("whisper-cli", ["--version"], remaining());
   const version = `${versionOutput.stdout}\n${versionOutput.stderr}`.match(/whisper\.cpp version:\s*([^\s]+)/)?.[1];
   if (!version || version.length > 100) throw new TranscribeError("worker_unavailable", "Speech recognition version is unavailable");
-  await runTranscribeTool("whisper-cli", ["-m", MODEL, "-f", wav, "-ojf", "-of", native, "-np", "--suppress-nst", "-mc", "0", "-l", "auto"], remaining());
-  const vad = await runTranscribeTool("whisper-vad-speech-segments", ["-vm", VAD_MODEL, "-f", wav, "-np"], remaining());
+  await runTranscribeTool("whisper-cli", ["-m", model, "-f", wav, "-ojf", "-of", native, "-np", "--suppress-nst", "-mc", "0", "-l", "auto"], remaining());
+  const vad = await runTranscribeTool("whisper-vad-speech-segments", ["-vm", vadModel, "-f", wav, "-np"], remaining());
   const nativePath = `${native}.json`, nativeInfo = await stat(nativePath).catch(() => null);
   if (!nativeInfo?.isFile() || nativeInfo.size < 1 || nativeInfo.size > MAX_NATIVE_JSON_BYTES) throw new TranscribeError("source_unreadable", "Speech recognition output has an invalid size");
   let parsed: unknown;
