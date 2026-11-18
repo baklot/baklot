@@ -4,7 +4,7 @@ import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { hostedActionPath, type Action } from "../../src/hosted/production-state.ts";
 import { STUDIO_AFTER_ACT_ORDER, STUDIO_AFTER_ACT_STEPS, afterStudioAct } from "../../src/hosted/studio/after-act.ts";
 import { outstandingStudioActions, readStudioHead, StudioControllerRefused } from "../../src/hosted/studio/controller-core.ts";
-import { StudioRendererWaiting } from "../../src/hosted/studio/generation.ts";
+import { StudioRendererWaiting } from "../../src/hosted/studio/renderer-wait.ts";
 import { advanceStudio } from "../../src/hosted/studio/loop.ts";
 import { seedStudioStarter } from "../../src/hosted/studio/starter.ts";
 

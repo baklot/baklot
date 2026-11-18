@@ -242,7 +242,7 @@ describe("fal poll authorization", () => {
     const db = new MemoryStateDatabase();
     const production = new ProductionRepository(db, "account", { clock: () => 1000, maxClockSkewMs: 0 });
     const budget = new BudgetRepository(db, "account");
-    await budget.createAccountBudget(1000); await production.create("film", null); await budget.createProductionBudget("film", 1000);
+    await production.create("film", null); await budget.createProductionBudget("film", 1000);
     await production.enqueue({ productionId: "film", expectedRevision: 0, nextStatus: "active", nextState: null, action: { id: "action", kind: "generate", paid: false, payload: null } });
     await db.transaction(async (tx) => tx.create(hostedActionOperationIndexPath("account", "action"), emptyActionOperationIndex("film", "action")));
     const lease = await production.claim("film", "action", 1, "worker", "claim", 1000);

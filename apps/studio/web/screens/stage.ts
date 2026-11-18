@@ -1,5 +1,6 @@
 import type { SessionView, StudioMadeBy, StudioStageView } from "../api.ts";
-import { h } from "../dom.ts";
+import { type Child, h } from "../dom.ts";
+import { providerPath } from "../paths.ts";
 import { stagePlayerOf } from "../player/mount.ts";
 import { attachRegionPickers, takeComposerDraft, type ComposerDraft, type PendingRegion } from "../review/anchors.ts";
 import { changeWork } from "../stage/change.ts";
@@ -17,17 +18,21 @@ export interface StageScreenActions {
   go(path: string): void;
 }
 
-function madeByText(madeBy: StudioMadeBy): string {
+/**
+ * The Made by words. A generation names its model on its provider (L-PROV 8.8); the provider's name opens the provider's
+ * page only when the server says the viewer may follow it (the owner), and is plain text for anyone else.
+ */
+function madeByLine(madeBy: StudioMadeBy): Child[] {
   const maker = madeBy.maker;
   switch (maker.kind) {
     case "person":
-      return `Made by ${maker.name}`;
+      return [`Made by ${maker.name}`];
     case "generation":
-      return `Made by ${maker.model}`;
+      return [`Made by ${maker.modelName} on `, maker.link ? h("a", { href: providerPath(maker.provider) }, maker.providerName) : maker.providerName];
     case "agent":
     case "tool":
     case "system":
-      return `Made by ${maker.label}`;
+      return [`Made by ${maker.label}`];
   }
 }
 
@@ -47,12 +52,12 @@ function inheritedLines(view: StudioStageView): HTMLElement | null {
 /** What was made: its head with the Made by line, then the stage module's content. */
 function madeSection(view: StudioStageView, session: SessionView, actions: StageScreenActions): HTMLElement {
   const made = view.made;
-  const by = made.kind === "not_applicable" || made.kind === "nothing" ? made.text : made.madeBy === null ? null : madeByText(made.madeBy);
+  const by: Child[] | null = made.kind === "not_applicable" || made.kind === "nothing" ? [made.text] : made.madeBy === null ? null : madeByLine(made.madeBy);
   const content = changeWork(view, session, actions, STUDIO_CLIENT_STAGE_MODULES[view.stage.id].made({ view, session, actions }));
   return h(
     "section",
     { class: "stage-made", "aria-labelledby": "made-h" },
-    h("div", { class: "made-head glass-pane" }, h("h2", { id: "made-h" }, "What was made"), by === null ? null : h("p", { class: "made-by" }, view.madeWhen === null || made.kind === "not_applicable" || made.kind === "nothing" ? by : `${by}, ${view.madeWhen}`)),
+    h("div", { class: "made-head glass-pane" }, h("h2", { id: "made-h" }, "What was made"), by === null ? null : h("p", { class: "made-by" }, view.madeWhen === null || made.kind === "not_applicable" || made.kind === "nothing" ? by : [...by, `, ${view.madeWhen}`])),
     content,
     made.kind === "player" ? made.blocks.map(genericBlock) : null,
   );

@@ -104,8 +104,7 @@ async function world(operationClass: OperationClass, providers: readonly string[
  const routing = defaultClassRoutingRecords({ productionId: ADDRESS.productionId, catalog: entries }).records;
  await commissionStudioProduction(db, { ...ADDRESS, budgetLimitMicros: 100_000, policy: f3Policy(), ...(options.routing === false ? {} : { classRouting: routing }) }, { clock: () => NOW });
  const budget = new BudgetRepository(db, ACCOUNT);
- await budget.createAccountBudget(100_000);
- if (options.library) { await ensureStudioLibrary(db, ACCOUNT); await budget.createProductionBudget(LIBRARY.productionId, 100_000); }
+ if (options.library) await ensureStudioLibrary(db, ACCOUNT);
  await db.transaction(async (tx) => {
   tx.create(operationClassSettingsPath(ACCOUNT), { schemaVersion: 1, revision: 1, classes: { [operationClass]: { maxOperationMicroUsd: 1000 } } });
   for (const provider of providers) tx.create(`providerCredentials/${hostedCredentialDocumentId(ACCOUNT, provider)}`, { schema: 1, revision: 1, state: "active" });
@@ -335,7 +334,7 @@ describe("studio media jobs", () => {
    });
    expect(await readOperationLedger(w.db, ACCOUNT, ADDRESS.productionId)).toEqual([]);
    expect(w.sent).toEqual([]);
-   expect((await w.budget.getAccountBudget())?.reservedMicros).toBe(0);
+   expect((await w.budget.getProductionBudget(ADDRESS.productionId))?.reservedMicros).toBe(0);
   }
  });
 
@@ -347,7 +346,7 @@ describe("studio media jobs", () => {
   await expect(enqueueStudioMediaJob(w.db, ADDRESS, { ...input, draft, technique: "stage-real-product" })).rejects.toMatchObject({ reason: "prohibition" });
   expect(w.sent).toEqual([]);
   expect(await readOperationLedger(w.db, ACCOUNT, ADDRESS.productionId)).toEqual([]);
-  expect((await w.budget.getAccountBudget())?.reservedMicros).toBe(0);
+  expect((await w.budget.getProductionBudget(ADDRESS.productionId))?.reservedMicros).toBe(0);
  });
 
  test("staging accepts an owned library source, but a production source is not an editable shot still", async () => {
@@ -364,18 +363,19 @@ describe("studio media jobs", () => {
    const job: StudioMediaJobInput = { ...input, draft: { ...input.draft, base }, technique: "stage-real-product" };
    if (library) {
     const queued = await enqueueStudioMediaJob(w.db, address, job);
-    expect((await advanceStudioMediaJob(w.db, address, queued.actionId, w.runtime)).kind).toBe("finished");
-    expect(w.sent).toHaveLength(1);
+    expect((await advanceStudioMediaJob(w.db, address, queued.actionId, w.runtime)).kind).toBe("held");
+    expect((await readStudioMediaJob(w.db, address, queued.actionId)).outcome).toMatchObject({ outcome: "held", reason: "spend_refused", detail: expect.stringContaining("budget_exceeded") });
+    expect(w.sent).toEqual([]);
    } else {
     await expect(enqueueStudioMediaJob(w.db, address, job)).rejects.toMatchObject({ reason: "prohibition" });
     expect(w.sent).toEqual([]);
     expect(await readOperationLedger(w.db, ACCOUNT, address.productionId)).toEqual([]);
-    expect((await w.budget.getAccountBudget())?.reservedMicros).toBe(0);
+    expect((await w.budget.getProductionBudget(ADDRESS.productionId))?.reservedMicros).toBe(0);
    }
   }
  });
 
- test("both technique images use the existing still wire once at production and shared-library addresses", async () => {
+ test("technique images run on a production and remain held at shared-library addresses", async () => {
   for (const technique of ["composite-real-product", "place-the-mark"] as const) {
    for (const scope of ["production", "client", "series"] as const) {
     const library = scope !== "production";
@@ -387,17 +387,24 @@ describe("studio media jobs", () => {
     const expected = library ? `${scope}/${scope === "client" ? "client-1" : "series-1"}/${request.result.artifactId}` : request.result.artifactId;
     const queued = await enqueueStudioMediaJob(w.db, address, request);
     expect(queued.payload.result.artifactId).toBe(expected);
+    if (library) {
+     expect((await advanceStudioMediaJob(w.db, address, queued.actionId, runtime)).kind).toBe("held");
+     expect((await readStudioMediaJob(w.db, address, queued.actionId)).outcome).toMatchObject({ outcome: "held", reason: "spend_refused", detail: expect.stringContaining("budget_exceeded") });
+     expect(fake.requests.filter((item) => item.method === "POST")).toHaveLength(0);
+     expect(await readOperationLedger(w.db, ACCOUNT, address.productionId)).toEqual([]);
+     continue;
+    }
     expect((await advanceStudioMediaJob(w.db, address, queued.actionId, runtime)).kind).toBe("finished");
     expect((await readStudioMediaJob(w.db, address, queued.actionId)).outcome).toMatchObject({ outcome: "result", artifactId: expected });
     expect((await readStudioArtifact(w.db, { ...address, artifactId: expected }))?.pointer.type).toBe("source");
     expect(fake.requests.filter((item) => item.method === "POST")).toHaveLength(1);
     expect((await readOperationLedger(w.db, ACCOUNT, address.productionId))).toHaveLength(1);
-    expect((await w.budget.getAccountBudget())?.reservedMicros).toBe(100);
+    expect((await w.budget.getProductionBudget(ADDRESS.productionId))?.reservedMicros).toBe(100);
    }
   }
  });
 
- test("both technique images also submit through the Atlas still wire at both address kinds", async () => {
+ test("technique images submit through the Atlas still wire only for a production", async () => {
   for (const technique of ["composite-real-product", "place-the-mark"] as const) {
    for (const library of [false, true]) {
     const address = library ? LIBRARY : ADDRESS;
@@ -408,12 +415,20 @@ describe("studio media jobs", () => {
     const still = createStudioStillTransport({ atlas: { apiKey: key, fetch: fetcher } });
     const runtime: StudioMediaRuntime = { ...w.runtime, transport: createStudioTransport({ still, video: w.runtime.transport }), credentials: { forOperation: async () => key, forRead: async () => key } };
     const queued = await enqueueStudioMediaJob(w.db, address, techniqueImage(technique, library));
+    if (library) {
+     expect((await advanceStudioMediaJob(w.db, address, queued.actionId, runtime)).kind).toBe("held");
+     expect((await readStudioMediaJob(w.db, address, queued.actionId)).outcome).toMatchObject({ outcome: "held", reason: "spend_refused", detail: expect.stringContaining("budget_exceeded") });
+     expect(fake.requests.filter((item) => item.method === "POST")).toHaveLength(0);
+     expect(fake.jobs).toHaveLength(0);
+     expect(await readOperationLedger(w.db, ACCOUNT, address.productionId)).toEqual([]);
+     continue;
+    }
     expect((await advanceStudioMediaJob(w.db, address, queued.actionId, runtime)).kind).toBe("sent");
     expect(fake.requests.filter((item) => item.method === "POST")).toHaveLength(1);
     expect(fake.jobs).toHaveLength(1);
     expect(fake.jobs[0]?.kind).toBe("image");
     expect((await readOperationLedger(w.db, ACCOUNT, address.productionId))).toHaveLength(1);
-    expect((await w.budget.getAccountBudget())?.reservedMicros).toBe(100);
+    expect((await w.budget.getProductionBudget(ADDRESS.productionId))?.reservedMicros).toBe(100);
    }
   }
  });
@@ -451,7 +466,7 @@ describe("studio media jobs", () => {
    for (const input of invalid) await expect(enqueueStudioMediaJob(w.db, address, input)).rejects.toThrow();
    expect(await w.db.listActions(hostedAccountKey(ACCOUNT), address.productionId)).toEqual([]);
    expect(await readOperationLedger(w.db, ACCOUNT, address.productionId)).toEqual([]);
-   expect((await w.budget.getAccountBudget())?.reservedMicros).toBe(0);
+   expect((await w.budget.getProductionBudget(ADDRESS.productionId))?.reservedMicros).toBe(0);
    expect(w.sent).toEqual([]);
   }
  });
@@ -469,7 +484,7 @@ describe("studio media jobs", () => {
    });
    await expect(advanceStudioMediaJob(w.db, address, queued.actionId, w.runtime)).rejects.toThrow("invalid technique image job");
    expect(await readOperationLedger(w.db, ACCOUNT, address.productionId)).toEqual([]);
-   expect((await w.budget.getAccountBudget())?.reservedMicros).toBe(0);
+   expect((await w.budget.getProductionBudget(ADDRESS.productionId))?.reservedMicros).toBe(0);
    expect(w.sent).toEqual([]);
   }
  });
@@ -522,7 +537,7 @@ describe("studio media jobs", () => {
    expect(result?.pointer.digest).toBe(view.outcome.digest);
    expect(await w.store.verify(view.outcome.digest as never)).toBe(true);
    expect((await readOperationLedger(w.db, ACCOUNT, ADDRESS.productionId)).map((item) => [item.operationClass, item.stationId])).toEqual([[operationClass, input.stationId]]);
-   expect((await w.budget.getAccountBudget())?.reservedMicros).toBe(100);
+   expect((await w.budget.getProductionBudget(ADDRESS.productionId))?.reservedMicros).toBe(100);
    expect((await w.budget.getProductionBudget(ADDRESS.productionId))?.reservedMicros).toBe(100);
    expect((await w.db.get<Reservation>(reservationPath(ACCOUNT, view.operationId!)))?.stationId).toBeUndefined();
   }
@@ -558,7 +573,7 @@ describe("studio media jobs", () => {
   expect((await w.db.get<Action>(actionPath))?.status).toBe("pending");
   expect((await w.db.get<Action>(actionPath))?.epoch).toBe(0);
   expect(await readOperationLedger(w.db, ACCOUNT, ADDRESS.productionId)).toEqual([]);
-  expect((await w.budget.getAccountBudget())?.reservedMicros).toBe(0);
+  expect((await w.budget.getProductionBudget(ADDRESS.productionId))?.reservedMicros).toBe(0);
   expect(w.sent).toEqual([]);
  });
 
@@ -661,7 +676,7 @@ describe("studio media jobs", () => {
   expect(w.quoted).toEqual([]);
   expect(w.sent).toEqual([]);
   expect(await readOperationLedger(w.db, ACCOUNT, ADDRESS.productionId)).toEqual([]);
-  expect((await w.budget.getAccountBudget())?.reservedMicros).toBe(0);
+  expect((await w.budget.getProductionBudget(ADDRESS.productionId))?.reservedMicros).toBe(0);
  });
 
  test("input signing uses the candidate's exact route and an unavailable policy reserves and sends nothing", async () => {
@@ -688,13 +703,13 @@ describe("studio media jobs", () => {
    expect(routes).toEqual([{ endpointId: "fal.queue", operationClass: "still-edit", provider: "fal", model: "fal-ai/flux-pro/kontext" }]);
    if (available) {
     expect(w.sent).toHaveLength(1);
-    expect((await w.budget.getAccountBudget())?.reservedMicros).toBe(100);
+    expect((await w.budget.getProductionBudget(ADDRESS.productionId))?.reservedMicros).toBe(100);
    } else {
     expect((await readStudioMediaJob(w.db, ADDRESS, queued.actionId)).outcome).toMatchObject({ outcome: "held", reason: "route_unavailable" });
     expect(w.quoted).toEqual([]);
     expect(w.sent).toEqual([]);
     expect(await readOperationLedger(w.db, ACCOUNT, ADDRESS.productionId)).toEqual([]);
-    expect((await w.budget.getAccountBudget())?.reservedMicros).toBe(0);
+    expect((await w.budget.getProductionBudget(ADDRESS.productionId))?.reservedMicros).toBe(0);
    }
   }
  });
@@ -856,7 +871,7 @@ describe("studio media jobs", () => {
   const input = await inputFor(w, "board-study");
   await expect(enqueueStudioMediaJob(w.db, LIBRARY, { ...input, stationId: null, scope: { kind: "client", id: "client-1" } })).rejects.toThrow(/not permitted/);
   expect(await w.db.listActions(hostedAccountKey(ACCOUNT), LIBRARY.productionId)).toEqual([]);
-  expect((await w.budget.getAccountBudget())?.reservedMicros).toBe(0);
+  expect((await w.budget.getProductionBudget(ADDRESS.productionId))?.reservedMicros).toBe(0);
  });
 
  test("library logical steps are scoped, idempotent within a layer, and reject missing or forged scopes", async () => {
@@ -876,40 +891,28 @@ describe("studio media jobs", () => {
   expect(second.actionId).not.toBe(first.actionId);
   expect(second.payload.logicalStepId).toBe("media/client/client-2/test/one/temp-score/1");
   await advanceStudioMediaJob(w.db, LIBRARY, second.actionId, w.runtime);
-  expect((await readOperationLedger(w.db, ACCOUNT, LIBRARY.productionId)).map((entry) => entry.scope)).toEqual([
-   { kind: "client", id: "client-1" },
-   { kind: "client", id: "client-2" },
-  ]);
-  const firstView = await readStudioMediaJob(w.db, LIBRARY, first.actionId);
-  const secondView = await readStudioMediaJob(w.db, LIBRARY, second.actionId);
-  if (firstView.outcome?.outcome !== "result" || secondView.outcome?.outcome !== "result") throw new Error("library results missing");
-  expect(firstView.outcome.artifactId).toBe("client/client-1/score-take/output/1");
-  expect(secondView.outcome.artifactId).toBe("client/client-2/score-take/output/1");
-  expect([firstView.outcome.revision, secondView.outcome.revision]).toEqual([1, 1]);
-  expect((await readStudioArtifact(w.db, { ...LIBRARY, artifactId: firstView.outcome.artifactId }))?.pointer.revision).toBe(1);
-  expect((await readStudioArtifact(w.db, { ...LIBRARY, artifactId: secondView.outcome.artifactId }))?.pointer.revision).toBe(1);
-  const third = await enqueueStudioMediaJob(w.db, LIBRARY, { ...input, attempt: 2 });
-  await advanceStudioMediaJob(w.db, LIBRARY, third.actionId, w.runtime);
-  const thirdView = await readStudioMediaJob(w.db, LIBRARY, third.actionId);
-  expect(thirdView.outcome).toMatchObject({ outcome: "result", artifactId: firstView.outcome.artifactId, revision: 2 });
+  expect(await readOperationLedger(w.db, ACCOUNT, LIBRARY.productionId)).toEqual([]);
+  expect((await readStudioMediaJob(w.db, LIBRARY, first.actionId)).outcome).toMatchObject({ outcome: "held", reason: "spend_refused", detail: expect.stringContaining("budget_exceeded") });
+  expect((await readStudioMediaJob(w.db, LIBRARY, second.actionId)).outcome).toMatchObject({ outcome: "held", reason: "spend_refused", detail: expect.stringContaining("budget_exceeded") });
+  expect(await w.budget.getProductionBudget(LIBRARY.productionId)).toBeNull();
+  expect(w.sent).toEqual([]);
  });
 
- test("the shared library picks the cheapest eligible offer and honors a pin", async () => {
+ test("a production picks the cheapest eligible offer and honors a pin", async () => {
   for (const pin of [null, { provider: "atlasCloud", model: "suno/chirp-v6" }]) {
-   const w = await world("temp-score", ["atlasCloud", "kie"], { library: true, prices: { atlasCloud: 200, kie: 100 } });
-   const input = { ...await inputFor(w, "temp-score", LIBRARY), pin };
-   const queued = await enqueueStudioMediaJob(w.db, LIBRARY, input);
-   await advanceStudioMediaJob(w.db, LIBRARY, queued.actionId, w.runtime);
-   const view = await readStudioMediaJob(w.db, LIBRARY, queued.actionId);
+   const w = await world("temp-score", ["atlasCloud", "kie"], { prices: { atlasCloud: 200, kie: 100 } });
+   const input = { ...await inputFor(w, "temp-score"), pin };
+   const queued = await enqueueStudioMediaJob(w.db, ADDRESS, input);
+   await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, w.runtime);
+   const view = await readStudioMediaJob(w.db, ADDRESS, queued.actionId);
    expect(view.outcome?.outcome).toBe("result");
-   if (view.outcome?.outcome !== "result") throw new Error("library result missing");
+   if (view.outcome?.outcome !== "result") throw new Error("production result missing");
    expect(view.outcome.provider).toBe(pin === null ? "kie" : "atlasCloud");
-   expect(view.outcome.artifactId).toBe(`client/client-1/${input.result.artifactId}`);
-   expect((await readStudioArtifact(w.db, { ...LIBRARY, artifactId: view.outcome.artifactId }))?.pointer.digest).toBe(view.outcome.digest);
+   expect(view.outcome.artifactId).toBe(input.result.artifactId);
+   expect((await readStudioArtifact(w.db, { ...ADDRESS, artifactId: view.outcome.artifactId }))?.pointer.digest).toBe(view.outcome.digest);
    expect(await w.store.verify(view.outcome.digest as never)).toBe(true);
-   expect((await w.budget.getAccountBudget())?.reservedMicros).toBe(pin === null ? 100 : 200);
-   expect((await w.budget.getProductionBudget(LIBRARY.productionId))?.reservedMicros).toBe(pin === null ? 100 : 200);
-   expect((await readOperationLedger(w.db, ACCOUNT, LIBRARY.productionId))[0]?.stationId).toBeNull();
+   expect((await w.budget.getProductionBudget(ADDRESS.productionId))?.reservedMicros).toBe(pin === null ? 100 : 200);
+   expect((await readOperationLedger(w.db, ACCOUNT, ADDRESS.productionId))[0]?.stationId).toBe(input.stationId);
   }
  });
 
@@ -992,7 +995,7 @@ describe("studio media jobs", () => {
     const operation = await w.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, view.operationId!));
     expect(JSON.stringify(await w.db.get<Action>(hostedActionPath(ACCOUNT, queued.actionId)))).not.toContain(path);
     expect(JSON.stringify(operation)).not.toContain(path);
-    expect((await w.budget.getAccountBudget())?.reservedMicros).toBe(100);
+    expect((await w.budget.getProductionBudget(ADDRESS.productionId))?.reservedMicros).toBe(100);
     if (branch === "success") {
      expect(view.outcome?.outcome).toBe("result");
      expect(operation?.state).toBe("result_ready");
@@ -1068,7 +1071,7 @@ describe("studio media jobs", () => {
    const edit: StudioMediaJobInput = { ...input, operationClass: "still-edit", stationId: "sources", draft: { kind: "image_edit", base: ref, instruction: "change", area: null }, technique: "edit-by-note" };
    await expect(enqueueStudioMediaJob(w.db, ADDRESS, edit)).rejects.toThrow(/prohibition/);
    expect(await w.db.listActions(hostedAccountKey(ACCOUNT), ADDRESS.productionId)).toEqual([]);
-   expect((await w.budget.getAccountBudget())?.reservedMicros).toBe(0);
+   expect((await w.budget.getProductionBudget(ADDRESS.productionId))?.reservedMicros).toBe(0);
   }
  });
 
@@ -1080,7 +1083,7 @@ describe("studio media jobs", () => {
   await advanceStudioMediaJob(w.db, ADDRESS, first.actionId, w.runtime);
   expect((await readStudioMediaJob(w.db, ADDRESS, first.actionId)).outcome).toEqual({ outcome: "held", reason: "prohibition", detail: "The input's measured duration is unavailable. Nothing was sent or reserved." });
   expect(w.quoted).toEqual([]);
-  expect((await w.budget.getAccountBudget())?.reservedMicros).toBe(0);
+  expect((await w.budget.getProductionBudget(ADDRESS.productionId))?.reservedMicros).toBe(0);
   w.setDuration(8);
   const second = await enqueueStudioMediaJob(w.db, ADDRESS, { ...input, attempt: 2 });
   await advanceStudioMediaJob(w.db, ADDRESS, second.actionId, w.runtime);
@@ -1100,7 +1103,7 @@ describe("studio media jobs", () => {
    expect(w.quoted).toEqual([]);
    expect(w.sent).toEqual([]);
    expect(await readOperationLedger(w.db, ACCOUNT, ADDRESS.productionId)).toEqual([]);
-   expect((await w.budget.getAccountBudget())?.reservedMicros).toBe(0);
+   expect((await w.budget.getProductionBudget(ADDRESS.productionId))?.reservedMicros).toBe(0);
   }
  });
 
@@ -1112,7 +1115,7 @@ describe("studio media jobs", () => {
   const view = await readStudioMediaJob(w.db, ADDRESS, queued.actionId);
   expect(view.outcome).toMatchObject({ outcome: "held", reason: "submission_unknown" });
   expect((await w.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, view.operationId!)))?.state).toBe("unknown");
-  expect((await w.budget.getAccountBudget())?.reservedMicros).toBe(100);
+  expect((await w.budget.getProductionBudget(ADDRESS.productionId))?.reservedMicros).toBe(100);
   await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, w.runtime);
   expect(w.sent).toHaveLength(1);
   expect(await clearStudioOpenWork(w.db, ADDRESS)).toBe(false);
@@ -1145,7 +1148,7 @@ describe("studio media jobs", () => {
   const operation = await w.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, view.operationId!));
   expect(operation?.state).toBe("unknown");
   expect(operation?.resultDigest).toBeNull();
-  expect((await w.budget.getAccountBudget())?.reservedMicros).toBe(100);
+  expect((await w.budget.getProductionBudget(ADDRESS.productionId))?.reservedMicros).toBe(100);
   expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, runtime)).kind).toBe("nothing");
   expect(sends).toBe(1);
  });
@@ -1175,7 +1178,7 @@ describe("studio media jobs", () => {
   const view = await readStudioMediaJob(w.db, ADDRESS, queued.actionId);
   expect(view.outcome).toMatchObject({ outcome: "held", reason: "submission_unknown" });
   expect((await w.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, view.operationId!)))?.state).toBe("unknown");
-  expect((await w.budget.getAccountBudget())?.reservedMicros).toBe(100);
+  expect((await w.budget.getProductionBudget(ADDRESS.productionId))?.reservedMicros).toBe(100);
  });
 
  test("a late provider acknowledgement cannot move an unknown hold after the claim expires", async () => {
@@ -1204,7 +1207,7 @@ describe("studio media jobs", () => {
   const operation = await w.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, held.operationId!));
   expect(operation?.state).toBe("unknown");
   expect(operation?.providerJobId).toBeNull();
-  expect((await w.budget.getAccountBudget())?.reservedMicros).toBe(100);
+  expect((await w.budget.getProductionBudget(ADDRESS.productionId))?.reservedMicros).toBe(100);
   expect(sends).toBe(1);
  });
 
@@ -1246,7 +1249,7 @@ describe("studio media jobs", () => {
    expect(await readStudioArtifact(w.db, { ...ADDRESS, artifactId: input.result.artifactId })).toBeNull();
    expect(operation?.state).toBe("unknown");
    expect(operation?.resultDigest).toBeNull();
-   expect((await w.budget.getAccountBudget())?.reservedMicros).toBe(100);
+   expect((await w.budget.getProductionBudget(ADDRESS.productionId))?.reservedMicros).toBe(100);
    expect(w.sent).toHaveLength(1);
   });
  }
@@ -1285,7 +1288,7 @@ describe("studio media jobs", () => {
   expect(operationReads).toBe(2);
   expect(await readStudioArtifact(w.db, { ...ADDRESS, artifactId: input.result.artifactId })).toBeNull();
   expect(operation?.resultDigest).toBeNull();
-  expect((await w.budget.getAccountBudget())?.reservedMicros).toBe(100);
+  expect((await w.budget.getProductionBudget(ADDRESS.productionId))?.reservedMicros).toBe(100);
  });
 
  test("a stored synchronous result survives a lost operation update without another submit", async () => {
@@ -1362,7 +1365,7 @@ describe("studio media jobs", () => {
   const view = await readStudioMediaJob(w.db, ADDRESS, queued.actionId);
   expect((await w.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, view.operationId!)))?.state).toBe("acknowledged");
   expect(await w.store.get(responseDigest as never)).toBeNull();
-  expect((await w.budget.getAccountBudget())?.reservedMicros).toBe(100);
+  expect((await w.budget.getProductionBudget(ADDRESS.productionId))?.reservedMicros).toBe(100);
  });
 
  for (const wrongEndpoint of [false, true]) {
@@ -1392,7 +1395,7 @@ describe("studio media jobs", () => {
    const view = await readStudioMediaJob(w.db, ADDRESS, queued.actionId);
    expect(view.outcome).toMatchObject({ outcome: "held", reason: "route_unavailable" });
    expect(await w.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, view.operationId!))).toMatchObject({ state: "acknowledged", resultDigest: null });
-   expect((await w.budget.getAccountBudget())?.reservedMicros).toBe(100);
+   expect((await w.budget.getProductionBudget(ADDRESS.productionId))?.reservedMicros).toBe(100);
    expect(w.sent).toHaveLength(1);
    if (wrongEndpoint) expect(bindings).toEqual([]);
    else expect(bindings).toEqual([{ operationId: view.operationId!, operationClass: "temp-score", provider: "kie", model: "suno/v6", leaseExpiresAtMs: NOW + 1000 }]);
@@ -1455,7 +1458,7 @@ describe("studio media jobs", () => {
     expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, runtime)).kind).toBe("held");
     expect((await readStudioMediaJob(w.db, ADDRESS, queued.actionId)).outcome).toMatchObject({ outcome: "held", reason: "submission_unknown" });
     await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, { ...runtime, transport: makeTransport() });
-    expect((await w.budget.getAccountBudget())?.reservedMicros).toBe(100);
+    expect((await w.budget.getProductionBudget(ADDRESS.productionId))?.reservedMicros).toBe(100);
    } else {
     expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, runtime)).kind).toBe("sent");
     expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, { ...runtime, transport: makeTransport() })).kind).toBe("polled");
@@ -1541,7 +1544,7 @@ describe("studio media jobs", () => {
   const queued = await enqueueStudioMediaJob(w.db, ADDRESS, await inputFor(w, "poc-study"));
   expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, w.runtime)).kind).toBe("sent");
   await expect(cancelStudioMediaJob(w.db, ADDRESS, queued.actionId, w.runtime)).rejects.toThrow(/dispatched/);
-  expect((await w.budget.getAccountBudget())?.reservedMicros).toBe(100);
+  expect((await w.budget.getProductionBudget(ADDRESS.productionId))?.reservedMicros).toBe(100);
  });
 
  test("an unsent reservation can be cancelled after its worker lease expires", async () => {
@@ -1552,13 +1555,13 @@ describe("studio media jobs", () => {
   const queued = await enqueueStudioMediaJob(w.db, ADDRESS, await inputFor(w, "poc-study"));
   const advance = advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, runtime);
   await started.promise;
-  expect((await w.budget.getAccountBudget())?.reservedMicros).toBe(100);
+  expect((await w.budget.getProductionBudget(ADDRESS.productionId))?.reservedMicros).toBe(100);
   w.setNow(NOW + 1001);
   const cancelled = await cancelStudioMediaJob(w.db, ADDRESS, queued.actionId, w.runtime);
   unblock.resolve();
   await expect(advance).rejects.toThrow();
   expect(cancelled.outcome).toMatchObject({ outcome: "not_submitted" });
-  expect((await w.budget.getAccountBudget())?.reservedMicros).toBe(0);
+  expect((await w.budget.getProductionBudget(ADDRESS.productionId))?.reservedMicros).toBe(0);
   expect(w.sent).toEqual([]);
  });
 

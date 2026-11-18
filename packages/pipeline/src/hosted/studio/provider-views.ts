@@ -24,6 +24,7 @@ import { loadStudioBindingState } from "./controller.ts";
 import { studioProduction, type StudioAddress } from "./controller-core.ts";
 import { type StudioBindingState, type StudioGenerateActionPayload, type StudioPricing, type StudioStartFrame } from "./contract.ts";
 import { STUDIO_GENERATE_ACTION_FORMAT, STUDIO_GENERATE_ACTION_KIND } from "./kind.ts";
+import { STUDIO_CHECKS_PRODUCTION_ID, STUDIO_LIBRARY_PRODUCTION_ID } from "./library.ts";
 import { probeCredentialState, readProviderProbe } from "./probe-record.ts";
 import { studioQuoteEvidencePath, type StudioQuoteEvidence } from "./quotes.ts";
 
@@ -58,7 +59,6 @@ export interface BudgetRow {
 }
 
 export interface BudgetPanel {
- readonly account: BudgetRow | null;
  readonly production: BudgetRow | null;
  readonly stations: readonly BudgetRow[];
 }
@@ -124,7 +124,7 @@ export type StudioAdmissionPreview =
   readonly candidates: readonly PreviewCandidate[];
   readonly excluded: readonly PreviewExclusion[];
   readonly selection: PreviewSelection;
-  readonly budgets: { readonly account: PreviewBudget; readonly production: PreviewBudget; readonly station: PreviewBudget | null };
+  readonly budgets: { readonly production: PreviewBudget; readonly station: PreviewBudget | null };
  };
 
 export interface StudioHold {
@@ -195,8 +195,8 @@ export async function readStudioLedger(db: StateDatabase, address: StudioAddress
   const amounts = reservation === null ? { spentMicros: 0, reservedMicros: 0 } : ledgerAmounts(reservation);
   const basis: LedgerRow["basis"] = reservation === null ? null
    : reservation.status === "reserved" ? "pending"
-   : reservation.accounting?.basis === "metered_list_price" ? "provisional"
-   : reservation.accounting?.basis === "owner_write_off" ? "write_off" : "actual";
+    : reservation.accounting?.basis === "metered_list_price" ? "provisional"
+     : reservation.accounting?.basis === "owner_write_off" ? "write_off" : "actual";
   const studio: StudioOperationRecord = op;
   const settled = settledMicrosOf(op, reservation);
   const row: LedgerRow = {
@@ -236,10 +236,13 @@ function budgetRow(target: BudgetTarget, budget: Budget | null, evidence: readon
 }
 
 /**
- * The Budgets surface: the account, production and station budgets from integer micro-USD, and a breached budget with the
- * settled operations that drew on it above their reserved maximum (the evidence the owner's clearance reads).
+ * The Budgets surface: production and station budgets from integer micro-USD, and a breached budget with the settled
+ * operations that drew on it above their reserved maximum (the evidence the owner's clearance reads).
  */
 export async function studioBudgetPanel(db: StateDatabase, address: StudioAddress, options: BudgetViewOptions): Promise<BudgetPanel> {
+ if (address.productionId === STUDIO_LIBRARY_PRODUCTION_ID || address.productionId === STUDIO_CHECKS_PRODUCTION_ID) {
+  return { production: null, stations: [] };
+ }
  const budgets = new BudgetRepository(db, address.accountId);
  const overruns = (await readStudioLedger(db, address)).rows.filter((row) => row.overrun);
  const stations: BudgetRow[] = [];
@@ -253,7 +256,6 @@ export async function studioBudgetPanel(db: StateDatabase, address: StudioAddres
  }
  const every = overruns.map((item) => item.operationId);
  return {
-  account: budgetRow({ kind: "account" }, await budgets.getAccountBudget(), every),
   production: budgetRow({ kind: "production", productionId: address.productionId }, await budgets.getProductionBudget(address.productionId), every),
   stations,
  };
@@ -270,7 +272,7 @@ export async function studioHolds(db: StateDatabase, address: StudioAddress, opt
   holds.push({ reason: row.hold.reason, shotId: row.shotId, subject: row.operationId, detail: `${row.provider}/${row.model} submission is unknown and is never sent again`, clearedBy: row.hold.clearedBy });
  }
  const budgets = await studioBudgetPanel(db, address, options);
- for (const budget of [budgets.account, budgets.production, ...budgets.stations]) {
+ for (const budget of [budgets.production, ...budgets.stations]) {
   if (budget === null || !budget.breached) continue;
   const subject = budget.target.kind === "station" ? `station ${budget.target.stationId}` : budget.target.kind;
   holds.push({ reason: "budget_breached", shotId: null, subject, detail: `breached by ${budget.evidence.length} settled operation(s)`, clearedBy: "clear_breach" });
@@ -371,7 +373,6 @@ export async function studioAdmissionPreview(db: StateDatabase, address: StudioA
   excluded,
   selection: awaiting.length === 0 ? selectProvider({ ...plan.draft.input, quotes }) : { status: "priced_at_admission", unpriced: awaiting },
   budgets: {
-   account: { availableMicroUsd: facts.budgets.account.availableMicroUsd, breached: facts.budgets.account.breached },
    production: { availableMicroUsd: facts.budgets.production.availableMicroUsd, breached: facts.budgets.production.breached },
    station: facts.budgets.station === undefined ? null : { availableMicroUsd: facts.budgets.station.availableMicroUsd, breached: facts.budgets.station.breached },
   },

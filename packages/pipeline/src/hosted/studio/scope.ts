@@ -427,7 +427,7 @@ function memberMadeBy(madeBy: StudioMadeBy, input: StudioMemberProjectionInput):
     ? { kind: "person" as const, name: personName(input.madeAuthor, input) }
     : madeBy.maker.kind === "agent"
       ? { ...madeBy.maker, label: memberAgentLabel(madeBy.maker.label), client: null }
-      : madeBy.maker;
+      : madeBy.maker.kind === "generation" ? { ...madeBy.maker, link: false } : madeBy.maker;
   return { maker, at: madeBy.at };
 }
 

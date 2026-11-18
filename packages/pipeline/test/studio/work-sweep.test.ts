@@ -86,7 +86,6 @@ interface AdmissionFixture {
 
 async function admission(h: Harness, a: StudioAddress, id: string, kind: string, dispatch: "reserved" | "unconsumed" | "consumed" | "unknown" = "reserved", provider = "fal"): Promise<AdmissionFixture> {
  const budget = new BudgetRepository(h.db, a.accountId);
- if (!(await budget.getAccountBudget())) await budget.createAccountBudget(10_000);
  if (!(await h.db.get<Production>(hostedProductionPath(a.accountId, a.productionId)))) await production(h, a);
  if (!(await budget.getProductionBudget(a.productionId))) await budget.createProductionBudget(a.productionId, 10_000);
  const lease: Lease = { actionId: id, productionId: a.productionId, owner: "old-worker", claimId: `claim-${id}`, epoch: 1, expiresAtMs: h.clock() + 100_000 };

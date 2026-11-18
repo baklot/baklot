@@ -2,8 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { StateConflict } from "../../src/hosted/production-state.ts";
 import { StudioControllerRefused } from "../../src/hosted/studio/controller-core.ts";
-import { StudioRendererWaiting } from "../../src/hosted/studio/generation.ts";
-import { deferStudioRendererWait, dropStudioRendererWait, readStudioRendererWait, readStudioRendererWaitDocument, studioRendererWaitPath, withStudioRendererWait, writeStudioRendererWait, type StudioRendererWaitEntry } from "../../src/hosted/studio/renderer-wait.ts";
+import { deferStudioRendererWait, dropStudioRendererWait, readStudioRendererWait, readStudioRendererWaitDocument, StudioRendererWaiting, studioRendererWaitPath, withStudioRendererWait, writeStudioRendererWait, type StudioRendererWaitEntry } from "../../src/hosted/studio/renderer-wait.ts";
 
 const address = { accountId: "renderer-account", productionId: "renderer-production" };
 const entry: StudioRendererWaitEntry = { logicalStepId: "shot/SH01/still/1", unitId: "shot/SH01", shotId: "SH01", artifact: "shot-still", attempt: 1, inputDigest: `sha256:${"a".repeat(64)}`, actionId: "action-1", heldAtMs: 10, nextAtMs: 0 };

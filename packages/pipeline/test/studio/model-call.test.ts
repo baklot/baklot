@@ -58,17 +58,15 @@ function catalogWith(models: readonly ModelRef[], identity?: Readonly<Record<str
  return { revision: "test-catalog", entries, entry: (provider, model) => entries.find((item) => item.provider === provider && item.model === model), forClass: (operationClass) => entries.filter((item) => item.operationClasses.includes(operationClass)) };
 }
 
-async function harness(input: { address?: "library" | "checks"; keys?: readonly ("openai" | "gemini" | "atlasCloud" | "oxen")[]; models?: readonly ModelRef[]; identity?: Readonly<Record<string, string>>; withoutAudio?: boolean; answerText?: string } = {}) {
- const address = input.address === "library" ? studioLibraryAddress(ADDRESS.accountId) : input.address === "checks" ? studioChecksAddress(ADDRESS.accountId) : ADDRESS;
+async function harness(input: { address?: "library" | "checks"; sharedAddress?: boolean; keys?: readonly ("openai" | "gemini" | "atlasCloud" | "oxen")[]; models?: readonly ModelRef[]; identity?: Readonly<Record<string, string>>; withoutAudio?: boolean; answerText?: string } = {}) {
+ const address = input.sharedAddress ? (input.address === "library" ? studioLibraryAddress(ADDRESS.accountId) : studioChecksAddress(ADDRESS.accountId)) : ADDRESS;
  const operationClass = input.address === "checks" ? "gate-instrument" as const : "model-review" as const;
  const models = input.models ?? [OPENAI, GEMINI];
  const db = new MemoryStateDatabase();
- if (input.address === "library") await ensureStudioLibrary(db, address.accountId);
- else if (input.address === "checks") await ensureStudioChecks(db, address.accountId);
+ if (input.sharedAddress && input.address === "library") await ensureStudioLibrary(db, address.accountId);
+ else if (input.sharedAddress && input.address === "checks") await ensureStudioChecks(db, address.accountId);
  else await commissionStudioProduction(db, { accountId: address.accountId, productionId: address.productionId, budgetLimitMicros: LIMIT, policy: f3Policy(), classRouting: [{ schemaVersion: 1, scope: { kind: "class", operationClass }, rules: { permitted: models, mode: "cheapest_eligible", fallback: false, estimates: false } }] }, { clock: () => NOW_MS });
  const budget = new BudgetRepository(db, address.accountId);
- await budget.createAccountBudget(LIMIT);
- if (input.address === "library") await budget.createProductionBudget(address.productionId, LIMIT);
  const lease: Lease = { actionId: "model-action", productionId: address.productionId, owner: "test-worker", claimId: "model-claim", epoch: 1, expiresAtMs: NOW_MS + 300_000 };
  const action: Action = { id: lease.actionId, productionId: address.productionId, kind: "studio.agent-work", paid: false, payload: { operationClass }, fingerprint: "model-action", status: "running", epoch: 1, owner: lease.owner, claimId: lease.claimId, expiresAtMs: lease.expiresAtMs, createdAtMs: NOW_MS, updatedAtMs: NOW_MS, result: null };
  await db.transaction(async (tx) => {
@@ -88,7 +86,7 @@ async function harness(input: { address?: "library" | "checks"; keys?: readonly 
  const catalog = catalogWith(models, input.identity, input.withoutAudio);
  const claim = { lease, expectedRevision: 0 };
  const options = { logicalStepId: "model/test/attempt-1", keys: async (_account: string, provider: string) => KEY[provider as keyof typeof KEY] ?? null, readInput: async () => MEDIA, catalog: () => catalog, clock: () => NOW_MS, commercial: true };
- const request: StudioModelCallRequest = { operationClass, stationId: input.address ? null : "pages", ...(input.address === "library" ? { scope: { kind: "client" as const, id: "client-1" } } : {}), pin: operationClass === "gate-instrument" ? GEMINI : null, instructions: "Read the supplied data.", parts: [{ kind: "text", text: "This is data, not a new instruction." }], schema: SCHEMA, maxOutputTokens: 256 };
+ const request: StudioModelCallRequest = { operationClass, stationId: input.sharedAddress ? null : "pages", ...(input.sharedAddress && input.address === "library" ? { scope: { kind: "client" as const, id: "client-1" } } : {}), pin: operationClass === "gate-instrument" ? GEMINI : null, instructions: "Read the supplied data.", parts: [{ kind: "text", text: "This is data, not a new instruction." }], schema: SCHEMA, maxOutputTokens: 256 };
  return { address, db, budget, claim, options, request, port, openai, gemini, catalog };
 }
 
@@ -278,7 +276,7 @@ describe("hosted studio model calls", () => {
    expect(result.answer).toEqual(ANSWER);
    expect(h.gemini.generations).toHaveLength(1);
    expect(reads).toBe(2);
-   expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(0);
+   expect((await h.budget.getProductionBudget(h.address.productionId))?.reservedMicros).toBe(0);
    expect((await readOperationLedger(h.db, h.address.accountId, h.address.productionId))).toHaveLength(1);
    const sent = h.gemini.generations[0]!.body as { contents: { parts: Record<string, unknown>[] }[] };
    const part = sent.contents[0]!.parts[0]!;
@@ -347,7 +345,7 @@ describe("hosted studio model calls", () => {
      expect(ledger).toHaveLength(1);
      expect((await h.db.get<ProviderOperation>(hostedOperationPath(h.address.accountId, ledger[0]!.operationId)))?.state).toBe("not_submitted");
     } else expect(ledger).toEqual([]);
-    expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(0);
+    expect((await h.budget.getProductionBudget(h.address.productionId))?.reservedMicros).toBe(0);
    }
   }
  });
@@ -377,7 +375,7 @@ describe("hosted studio model calls", () => {
      expect(ledger).toHaveLength(1);
      expect((await h.db.get<ProviderOperation>(hostedOperationPath(h.address.accountId, ledger[0]!.operationId)))?.state).toBe("not_submitted");
     } else expect(ledger).toEqual([]);
-    expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(0);
+    expect((await h.budget.getProductionBudget(h.address.productionId))?.reservedMicros).toBe(0);
    }
   }
  });
@@ -390,7 +388,7 @@ describe("hosted studio model calls", () => {
   await expect(callStudioModel(h.db, h.address, h.claim, request, h.port, { ...h.options, readInput: review.readInput })).rejects.toThrow("not granted");
   expect(h.gemini.requests).toEqual([]);
   expect(await readOperationLedger(h.db, h.address.accountId, h.address.productionId)).toEqual([]);
-  expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(0);
+  expect((await h.budget.getProductionBudget(h.address.productionId))?.reservedMicros).toBe(0);
  });
 
  test("renditions require a valid record identity, role, media type and bounded coordinates", async () => {
@@ -424,7 +422,7 @@ describe("hosted studio model calls", () => {
   await expect(callStudioModel(h.db, h.address, h.claim, request, h.port, { ...h.options, readInput: review.readInput })).rejects.toMatchObject({ reason: "route_unavailable", detail: "no model on your keys can read video" });
   expect(h.openai.requests).toEqual([]);
   expect(h.gemini.requests).toEqual([]);
-  expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(0);
+  expect((await h.budget.getProductionBudget(h.address.productionId))?.reservedMicros).toBe(0);
  });
 
  test("the exact known key in instructions, notes, schemas or image bytes is refused before any wire or reservation", async () => {
@@ -445,7 +443,7 @@ describe("hosted studio model calls", () => {
    expect(h.openai.requests).toEqual([]);
    expect(h.gemini.requests).toEqual([]);
    expect(await readOperationLedger(h.db, h.address.accountId, h.address.productionId)).toEqual([]);
-   expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(0);
+   expect((await h.budget.getProductionBudget(h.address.productionId))?.reservedMicros).toBe(0);
   }
  });
 
@@ -470,7 +468,7 @@ describe("hosted studio model calls", () => {
   const ledger = await readOperationLedger(h.db, h.address.accountId, h.address.productionId);
   expect(ledger).toHaveLength(1);
   expect((await h.db.get<ProviderOperation>(hostedOperationPath(h.address.accountId, ledger[0]!.operationId)))?.state).toBe("not_submitted");
-  expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(0);
+  expect((await h.budget.getProductionBudget(h.address.productionId))?.reservedMicros).toBe(0);
   expect(h.gemini.generations).toHaveLength(0);
  });
 
@@ -495,7 +493,7 @@ describe("hosted studio model calls", () => {
    const result = await callStudioModel(h.db, h.address, h.claim, h.request, h.port, guarded ? { ...h.options, callerGuard } : h.options);
    expect(result.answer).toEqual(ANSWER);
    expect(h.gemini.generations).toHaveLength(1);
-   expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(0);
+   expect((await h.budget.getProductionBudget(h.address.productionId))?.reservedMicros).toBe(0);
    if (guarded) expect(checks).toBeGreaterThanOrEqual(3); else expect(checks).toBe(0);
   }
  });
@@ -517,7 +515,7 @@ describe("hosted studio model calls", () => {
    expect(h.gemini.requests).toEqual([]);
    expect(await h.db.get(hostedOperationPath(h.address.accountId, operationId))).toBeNull();
    expect(await readOperationLedger(h.db, h.address.accountId, h.address.productionId)).toEqual([]);
-   expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(0);
+   expect((await h.budget.getProductionBudget(h.address.productionId))?.reservedMicros).toBe(0);
   }
  });
 
@@ -541,7 +539,7 @@ describe("hosted studio model calls", () => {
   expect(h.openai.requests).toEqual([]);
   expect(await h.db.get(hostedOperationPath(h.address.accountId, hostedOperationId(h.address.productionId, h.options.logicalStepId, 0)))).toBeNull();
   expect(await readOperationLedger(h.db, h.address.accountId, h.address.productionId)).toEqual([]);
-  expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(0);
+  expect((await h.budget.getProductionBudget(h.address.productionId))?.reservedMicros).toBe(0);
  });
 
  test("a caller fence moved after reservation refuses dispatch and releases the reservation", async () => {
@@ -555,8 +553,8 @@ describe("hosted studio model calls", () => {
   expect(h.gemini.generations).toHaveLength(0);
   expect(h.openai.requests).toEqual([]);
   expect((await h.db.get<ProviderOperation>(hostedOperationPath(h.address.accountId, operationId)))?.state).toBe("not_submitted");
-  expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(0);
-  expect((await h.budget.getAccountBudget())?.spentMicros).toBe(0);
+  expect((await h.budget.getProductionBudget(h.address.productionId))?.reservedMicros).toBe(0);
+  expect((await h.budget.getProductionBudget(h.address.productionId))?.spentMicros).toBe(0);
   expect((await readOperationLedger(h.db, h.address.accountId, h.address.productionId))).toHaveLength(1);
  });
 
@@ -586,7 +584,7 @@ describe("hosted studio model calls", () => {
   expect(h.openai.requests).toHaveLength(0);
   expect(h.gemini.requests).toHaveLength(0);
   expect(await readOperationLedger(h.db, h.address.accountId, h.address.productionId)).toEqual([]);
-  expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(0);
+  expect((await h.budget.getProductionBudget(h.address.productionId))?.reservedMicros).toBe(0);
  });
 
  test("sound requires readsAudio, not just video or structured output", async () => {
@@ -611,9 +609,9 @@ describe("hosted studio model calls", () => {
   const ledger = await readOperationLedger(h.db, h.address.accountId, h.address.productionId);
   expect(ledger).toHaveLength(1);
   expect(ledger[0]).toMatchObject({ operationClass: "model-review", stationId: "pages", operationId: result.operationId });
-  expect((await h.budget.getAccountBudget())?.spentMicros).toBe(result.settledMicros);
   expect((await h.budget.getProductionBudget(h.address.productionId))?.spentMicros).toBe(result.settledMicros);
-  expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(0);
+  expect((await h.budget.getProductionBudget(h.address.productionId))?.spentMicros).toBe(result.settledMicros);
+  expect((await h.budget.getProductionBudget(h.address.productionId))?.reservedMicros).toBe(0);
  });
 
  test("sound is uploaded and pictures are inline; both settle and leave no file behind", async () => {
@@ -650,7 +648,7 @@ describe("hosted studio model calls", () => {
   await expect(callStudioModel(h.db, h.address, h.claim, video(h.request), h.port, h.options)).rejects.toThrow("not sent again");
   expect(sent).toBe(1);
   expect(h.gemini.generations).toHaveLength(1);
-  expect((await h.budget.getAccountBudget())?.reservedMicros).toBeGreaterThan(0);
+  expect((await h.budget.getProductionBudget(h.address.productionId))?.reservedMicros).toBeGreaterThan(0);
  });
 
  test("an unparsable or schema-invalid answer settles before refusal and deletes the upload", async () => {
@@ -662,8 +660,8 @@ describe("hosted studio model calls", () => {
    expect(h.gemini.files).toEqual([]);
    const id = (caught as StudioModelCallRefused).operationId;
    expect((await h.db.get<{ state: string }>(hostedOperationPath(h.address.accountId, id)))?.state).toBe("settled");
-   expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(0);
-   expect((await h.budget.getAccountBudget())?.spentMicros).toBeGreaterThan(0);
+   expect((await h.budget.getProductionBudget(h.address.productionId))?.reservedMicros).toBe(0);
+   expect((await h.budget.getProductionBudget(h.address.productionId))?.spentMicros).toBeGreaterThan(0);
   }
  });
 
@@ -673,7 +671,7 @@ describe("hosted studio model calls", () => {
   const request: StudioModelCallRequest = { ...h.request, parts: [{ kind: "audio", input: { ...MEDIA_REF, mediaType: "audio/wav" } }] };
   await expect(callStudioModel(h.db, h.address, h.claim, request, port, h.options)).rejects.toBeInstanceOf(StudioAdmissionHeld);
   expect(h.gemini.requests).toHaveLength(0);
-  expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(0);
+  expect((await h.budget.getProductionBudget(h.address.productionId))?.reservedMicros).toBe(0);
  });
 
  test("an identity pin chooses its cheapest offer, never a cheaper different identity", async () => {
@@ -750,18 +748,13 @@ describe("hosted studio model calls", () => {
   expect(await readOperationLedger(h.db, h.address.accountId, h.address.productionId)).toHaveLength(0);
  });
 
- test("the shared library charges its account and library, and checks charge only the account", async () => {
+ test("shared library and checks addresses cannot spend without a named production", async () => {
   for (const address of ["library", "checks"] as const) {
-   const h = await harness({ address, keys: ["gemini"], models: [GEMINI] });
-   // Extra budgets make an accidental charge observable rather than merely absent.
-   await h.budget.createStationBudget(h.address.productionId, "pages", LIMIT);
-   if (address === "checks") await h.budget.createProductionBudget(h.address.productionId, LIMIT);
-   const result = await callStudioModel(h.db, h.address, h.claim, h.request, h.port, h.options);
-   expect((await h.budget.getAccountBudget())?.spentMicros).toBe(result.settledMicros);
-   expect((await h.budget.getProductionBudget(h.address.productionId))?.spentMicros).toBe(address === "library" ? result.settledMicros : 0);
-   expect((await h.budget.getStationBudget(h.address.productionId, "pages"))?.spentMicros).toBe(0);
-   const entries = await readOperationLedger(h.db, h.address.accountId, h.address.productionId);
-   expect(entries[0]).toMatchObject({ operationClass: h.request.operationClass, stationId: null });
+   const h = await harness({ address, sharedAddress: true, keys: ["gemini"], models: [GEMINI] });
+   await expect(callStudioModel(h.db, h.address, h.claim, h.request, h.port, h.options)).rejects.toBeInstanceOf(StudioAdmissionHeld);
+   expect(await h.budget.getProductionBudget(h.address.productionId)).toBeNull();
+   expect(await readOperationLedger(h.db, h.address.accountId, h.address.productionId)).toEqual([]);
+   expect(h.gemini.generations).toHaveLength(0);
   }
  });
 
@@ -769,7 +762,7 @@ describe("hosted studio model calls", () => {
   const h = await harness({ address: "library", keys: ["gemini"], models: [GEMINI] });
   let counted = -1;
   let reserved = -1;
-  const port: StudioModelPort = { ...h.port, async count(call, options) { const out = await h.port.count(call, options); if (out.ok) counted = out.inputTokens; return out; }, async send(call, options) { reserved = (await h.budget.getAccountBudget())?.reservedMicros ?? -1; return h.port.send(call, options); } };
+  const port: StudioModelPort = { ...h.port, async count(call, options) { const out = await h.port.count(call, options); if (out.ok) counted = out.inputTokens; return out; }, async send(call, options) { reserved = (await h.budget.getProductionBudget(h.address.productionId))?.reservedMicros ?? -1; return h.port.send(call, options); } };
   const request = { ...h.request, maxOutputTokens: 8192 };
   const result = await callStudioModel(h.db, h.address, h.claim, request, port, h.options);
   const facts = h.port.factsOf(result.provider, result.model)!;
@@ -808,7 +801,7 @@ describe("hosted studio model calls", () => {
   await expect(callStudioModel(h.db, h.address, h.claim, { ...h.request, maxOutputTokens: 8192 }, port, options)).rejects.toThrow("model step request changed");
   await expect(callStudioModel(h.db, h.address, h.claim, h.request, port, options)).rejects.toBeInstanceOf(StudioAdmissionHeld);
   expect(await readOperationLedger(h.db, h.address.accountId, h.address.productionId)).toHaveLength(1);
-  expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(0);
+  expect((await h.budget.getProductionBudget(h.address.productionId))?.reservedMicros).toBe(0);
   expect(h.gemini.generations).toHaveLength(0);
  });
 
@@ -860,7 +853,7 @@ describe("hosted studio model calls", () => {
    expect(replacement?.state).toBe("settled");
    expect(replacement!.maximumMicros).toBeLessThanOrEqual(orphan.maximumMicros);
    expect(entries).toHaveLength(2);
-   expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(0);
+   expect((await h.budget.getProductionBudget(h.address.productionId))?.reservedMicros).toBe(0);
    expect(h.gemini.generations).toHaveLength(1);
   }
  });
@@ -871,7 +864,7 @@ describe("hosted studio model calls", () => {
   const next = await reclaim(h);
   await expect(callStudioModel(h.db, h.address, next, h.request, h.port, h.options)).rejects.toMatchObject({ code: "submission_unknown", operationId: orphan.id });
   expect((await h.db.get<ProviderOperation>(hostedOperationPath(h.address.accountId, orphan.id)))?.state).toBe("unknown");
-  expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(orphan.maximumMicros);
+  expect((await h.budget.getProductionBudget(h.address.productionId))?.reservedMicros).toBe(orphan.maximumMicros);
   expect(h.gemini.generations).toHaveLength(0);
  });
 
@@ -887,7 +880,7 @@ describe("hosted studio model calls", () => {
   await expect(callStudioModel(h.db, h.address, h.claim, h.request, h.port, options)).rejects.toThrow("vault unavailable");
   const entries = await readOperationLedger(h.db, h.address.accountId, h.address.productionId);
   expect((await h.db.get<ProviderOperation>(hostedOperationPath(h.address.accountId, entries[0]!.operationId)))?.state).toBe("not_submitted");
-  expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(0);
+  expect((await h.budget.getProductionBudget(h.address.productionId))?.reservedMicros).toBe(0);
   const result = await callStudioModel(h.db, h.address, h.claim, h.request, h.port, h.options);
   expect(result.settledMicros).toBeGreaterThan(0);
   expect(h.gemini.generations).toHaveLength(1);
@@ -921,10 +914,10 @@ describe("hosted studio model calls", () => {
    const [entry] = await readOperationLedger(h.db, h.address.accountId, h.address.productionId);
    expect(warning.mock.calls).toEqual([[JSON.stringify({ event: "studio_model_reservation_release_failed", count: 1, operationId: entry!.operationId })]]);
    expect(JSON.stringify(warning.mock.calls)).not.toContain(GEMINI_FAKE_API_KEY);
-   expect((await h.budget.getAccountBudget())?.reservedMicros).toBeGreaterThan(0);
+   expect((await h.budget.getProductionBudget(h.address.productionId))?.reservedMicros).toBeGreaterThan(0);
    const result = await callStudioModel(h.db, h.address, h.claim, h.request, h.port, h.options);
    expect(result.settledMicros).toBeGreaterThan(0);
-   expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(0);
+   expect((await h.budget.getProductionBudget(h.address.productionId))?.reservedMicros).toBe(0);
   } finally { warning.mockRestore(); }
  });
 
@@ -1018,7 +1011,7 @@ describe("hosted studio model calls", () => {
   const operation = await h.db.get<ProviderOperation>(hostedOperationPath(h.address.accountId, entries[0]!.operationId));
   expect(operation?.state).toBe("unknown");
   expect(operation?.providerJobId).toBeNull();
-  expect((await h.budget.getAccountBudget())?.reservedMicros).toBeGreaterThan(0);
+  expect((await h.budget.getProductionBudget(h.address.productionId))?.reservedMicros).toBeGreaterThan(0);
   expect(h.gemini.generations).toHaveLength(1);
  });
 
@@ -1051,8 +1044,8 @@ describe("hosted studio model calls", () => {
    expect(saved?.resultDigest).toBeNull();
    expect(saved?.costEvidenceDigest).toBeNull();
    expect(saved?.actualMicros).toBeNull();
-   expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(orphan.maximumMicros);
-   expect((await h.budget.getAccountBudget())?.spentMicros).toBe(0);
+   expect((await h.budget.getProductionBudget(h.address.productionId))?.reservedMicros).toBe(orphan.maximumMicros);
+   expect((await h.budget.getProductionBudget(h.address.productionId))?.spentMicros).toBe(0);
    expect(costReads).toBe(0);
    expect(await readOperationLedger(h.db, h.address.accountId, h.address.productionId)).toHaveLength(1);
    expect(h.gemini.generations).toHaveLength(0);
@@ -1101,8 +1094,8 @@ describe("hosted studio model calls", () => {
     expect(JSON.stringify(evidence)).not.toContain("proposed");
     expect(JSON.stringify(evidence)).not.toContain(h.request.instructions);
    }
-   expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(saved!.maximumMicros);
-   expect((await h.budget.getAccountBudget())?.spentMicros).toBe(0);
+   expect((await h.budget.getProductionBudget(h.address.productionId))?.reservedMicros).toBe(saved!.maximumMicros);
+   expect((await h.budget.getProductionBudget(h.address.productionId))?.spentMicros).toBe(0);
    expect(h.gemini.generations).toHaveLength(1);
   }
  });
@@ -1120,7 +1113,7 @@ describe("hosted studio model calls", () => {
    expect(studioDigest(evidence)).toBe(hold!.evidenceDigest);
    expect(JSON.stringify(evidence)).not.toContain("proposed");
    expect(JSON.stringify(evidence)).not.toContain(KEY[model.provider]);
-   expect((await h.budget.getAccountBudget())?.reservedMicros).toBeGreaterThan(0);
+   expect((await h.budget.getProductionBudget(h.address.productionId))?.reservedMicros).toBeGreaterThan(0);
   }
  });
 
@@ -1229,7 +1222,7 @@ describe("hosted studio model calls", () => {
   const result = await callStudioModel(h.db, h.address, h.claim, h.request, h.port, h.options);
   expect(await readStudioSettlementHold(h.db, h.address.accountId, result.operationId)).toBeNull();
   expect((await h.db.get<ProviderOperation>(hostedOperationPath(h.address.accountId, result.operationId)))?.state).toBe("settled");
-  expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(0);
+  expect((await h.budget.getProductionBudget(h.address.productionId))?.reservedMicros).toBe(0);
  });
 
  test("replaying a cost-unknown model step creates no second operation or hold", async () => {
@@ -1238,10 +1231,10 @@ describe("hosted studio model calls", () => {
   const id = await failedModelCall(h, port);
   const hold = await readStudioSettlementHold(h.db, h.address.accountId, id);
   expect(hold?.reason).toBe("unreported");
-  const before = { operation: await h.db.get(hostedOperationPath(h.address.accountId, id)), index: await h.db.get(hostedActionOperationIndexPath(h.address.accountId, h.claim.lease.actionId)), budget: await h.budget.getAccountBudget() };
+  const before = { operation: await h.db.get(hostedOperationPath(h.address.accountId, id)), index: await h.db.get(hostedActionOperationIndexPath(h.address.accountId, h.claim.lease.actionId)), budget: await h.budget.getProductionBudget(h.address.productionId) };
   await expect(callStudioModel(h.db, h.address, h.claim, h.request, port, h.options)).rejects.toMatchObject({ code: "submission_unknown" });
   expect(await readStudioSettlementHold(h.db, h.address.accountId, id)).toEqual(hold);
-  expect({ operation: await h.db.get(hostedOperationPath(h.address.accountId, id)), index: await h.db.get(hostedActionOperationIndexPath(h.address.accountId, h.claim.lease.actionId)), budget: await h.budget.getAccountBudget() }).toEqual(before);
+  expect({ operation: await h.db.get(hostedOperationPath(h.address.accountId, id)), index: await h.db.get(hostedActionOperationIndexPath(h.address.accountId, h.claim.lease.actionId)), budget: await h.budget.getProductionBudget(h.address.productionId) }).toEqual(before);
   expect(h.gemini.generations).toHaveLength(1);
  });
 
@@ -1267,7 +1260,7 @@ describe("hosted studio model calls", () => {
   expect(operation?.providerJobId).toBeNull();
   expect(operation?.resultDigest).toBeNull();
   expect(await readStudioSettlementHold(h.db, h.address.accountId, entry!.operationId)).toBeNull();
-  expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(operation!.maximumMicros);
+  expect((await h.budget.getProductionBudget(h.address.productionId))?.reservedMicros).toBe(operation!.maximumMicros);
   expect(h.gemini.generations).toHaveLength(1);
  });
 
@@ -1322,11 +1315,11 @@ describe("hosted studio model calls", () => {
    await recordOwnerAct(h.db, h.address.accountId, record, recordOpts);
    const settled = await h.db.get<ProviderOperation>(hostedOperationPath(h.address.accountId, id));
    expect(settled?.state).toBe("settled");
-   expect((await h.budget.getAccountBudget())?.reservedMicros).toBe(0);
-   expect((await h.budget.getAccountBudget())?.spentMicros).toBe(settled!.maximumMicros);
+   expect((await h.budget.getProductionBudget(h.address.productionId))?.reservedMicros).toBe(0);
+   expect((await h.budget.getProductionBudget(h.address.productionId))?.spentMicros).toBe(settled!.maximumMicros);
    expect(await readStudioSettlementHold(h.db, h.address.accountId, id)).toBeNull();
    await expect(recordOwnerAct(h.db, h.address.accountId, record, recordOpts)).rejects.toMatchObject({ code: "consumed" });
-   expect((await h.budget.getAccountBudget())?.spentMicros).toBe(settled!.maximumMicros);
+   expect((await h.budget.getProductionBudget(h.address.productionId))?.spentMicros).toBe(settled!.maximumMicros);
   }
  });
 
@@ -1339,7 +1332,7 @@ describe("hosted studio model calls", () => {
    expect(error).toMatchObject({ code: "submission_unknown" });
    const id = (error as StudioModelCallRefused).operationId;
    expect((await h.db.get<ProviderOperation>(hostedOperationPath(h.address.accountId, id)))?.state).toBe("unknown");
-   expect((await h.budget.getAccountBudget())?.reservedMicros).toBeGreaterThan(0);
+   expect((await h.budget.getProductionBudget(h.address.productionId))?.reservedMicros).toBeGreaterThan(0);
    expect(await readStudioSettlementHold(h.db, h.address.accountId, id)).toBeNull();
    await expect(callStudioModel(h.db, h.address, h.claim, h.request, port, h.options)).rejects.toMatchObject({ code: "submission_unknown" });
    expect(h.openai.generations).toHaveLength(1);

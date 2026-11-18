@@ -3,6 +3,8 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { validateReviewMediaState } from "../../../packages/core/src/studio/review-media.ts";
+import { withArtifactScope } from "../../../packages/core/src/gcs-store.ts";
+import { IsolatedMediaClient } from "../../../packages/bridge/src/isolated-media.ts";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
 import { hostedProductionPath, type StateDatabase, type StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { writeStudioArtifact } from "../../../packages/pipeline/src/hosted/studio/artifact-store.ts";
@@ -100,7 +102,8 @@ async function world(token: string): Promise<World> {
     const root = `/api/studio/productions/${productionId}/stages/animatic`;
     const statePath = (id: string) => `${hostedProductionPath(address.accountId, productionId)}/reviewMedia/${id}/state/current`;
     const seed = async (version: 1 | 2) => {
-      const stored = await media.store.put({ ...address, unitId: "call-readiness", operation: `animatic-${version}` }, fixture.versions[version - 1]!.bytes, "video/mp4");
+      // Fixture media is published inside an artifact scope, as a request publishes it: the bounded local cache requires one.
+      const stored = await withArtifactScope({ untilMs: Date.now() + 60_000 }, () => media.store.put({ ...address, unitId: "call-readiness", operation: `animatic-${version}` }, fixture.versions[version - 1]!.bytes, "video/mp4"));
       await writeStudioArtifact(db, {
         ...address, artifactId: "animatic", type: "animatic", baseRevision: version === 1 ? null : 1,
         content: null, digest: stored.digest, author: person, origin: "human_edit", summary: `Animatic version ${version}.`
@@ -195,23 +198,30 @@ async function readyCopy(w: World) {
   return copy;
 }
 
-function holdDerivation(w: World, digest?: string) {
-  const tool = w.media.tool;
-  if (tool === null) throw new Error("local media tool missing");
-  const descriptor = Object.getOwnPropertyDescriptor(tool, "derive");
-  if (descriptor === undefined) throw new Error("local media derive missing");
-  const derive = tool.derive.bind(tool);
-  const entered = Promise.withResolvers<void>();
-  const release = Promise.withResolvers<void>();
-  Object.defineProperty(tool, "derive", {
-    ...descriptor, value: async (input: Parameters<typeof derive>[0]) => {
-      if (digest !== undefined && input.program.digest !== digest) return derive(input);
+interface DerivationHold {
+  readonly entered: Promise<void>;
+  release(): void;
+  restore(): void;
+}
+
+// Holds the copy of one program at its decoder call, which sits inside the claim and its lease renewal. A local job derives with
+// its own tool, so a gate on the stack's tool never reaches it. The hold is filtered by source digest and restores the saved method.
+function holdDerivation(sourceDigest: string): DerivationHold {
+  const decoder = IsolatedMediaClient.prototype;
+  const original = decoder.reviewMedia;
+  const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  decoder.reviewMedia = async function(this: IsolatedMediaClient, ...args: Parameters<IsolatedMediaClient["reviewMedia"]>) {
+    if (args[0].sourceDigest === sourceDigest) {
       entered.resolve();
       await release.promise;
-      return derive(input);
     }
-  });
-  return { entered: entered.promise, release: () => release.resolve(), restore: () => Object.defineProperty(tool, "derive", descriptor) };
+    return original.apply(this, args);
+  };
+  return {
+    entered: entered.promise,
+    release: () => release.resolve(),
+    restore: () => { decoder.reviewMedia = original; },
+  };
 }
 
 function disableWorker(w: World): () => void {
@@ -243,7 +253,7 @@ test("a missing generic review copy refuses both calls", async () => {
 test("a preparing generic review copy refuses both calls", async () => {
   for (const call of ["accept", "send_back"] as const) {
     await withWorld(`preparing-${call}`, async (w) => {
-      const hold = holdDerivation(w);
+      const hold = holdDerivation(fixture.versions[0].digest);
       let id: string | undefined;
       try {
         id = await w.requestCopy();
@@ -316,7 +326,7 @@ test("a finished current copy releases only the media hold", async () => {
       await readyCopy(w);
       await w.seed(2);
       let id: string | undefined;
-      const hold = state === "preparing" ? holdDerivation(w) : null;
+      const hold = state === "preparing" ? holdDerivation(fixture.versions[1].digest) : null;
       const restore = state === "failed" ? disableWorker(w) : null;
       try {
         if (state !== "missing") id = await w.requestCopy();
@@ -340,7 +350,7 @@ test("a finished current copy releases only the media hold", async () => {
 test("a ready current copy does not wait for an unshown older copy", async () => {
   await withWorld("ready-with-unshown-history", async (w) => {
     await w.seed(2);
-    const hold = holdDerivation(w, fixture.versions[0].digest);
+    const hold = holdDerivation(fixture.versions[0].digest);
     let olderId: string | undefined;
     try {
       const currentId = await w.requestCopy();
@@ -419,8 +429,8 @@ test("media changed after the view refuses the mutation transaction", async () =
       if (outputs === null) throw new Error("finished copy has no outputs");
       const bytes = await w.media.store.readRange(w.address, outputs.timeline.digest, { start: 0, end: outputs.timeline.bytes - 1 });
       if (bytes === null) throw new Error("finished timeline is not stored");
-      const alternate = await w.media.store.put({ ...w.address, unitId: "call-readiness", operation: "alternate-timeline" },
-        Buffer.concat([Buffer.from(bytes), Buffer.from("\n")]), "application/json");
+      const alternate = await withArtifactScope({ untilMs: Date.now() + 60_000 }, () => w.media.store.put({ ...w.address, unitId: "call-readiness", operation: "alternate-timeline" },
+        Buffer.concat([Buffer.from(bytes), Buffer.from("\n")]), "application/json"));
       expect(alternate.digest).not.toBe(outputs.timeline.digest);
       const page = await w.page();
       if (page.made.kind !== "player") throw new Error("ready player missing");

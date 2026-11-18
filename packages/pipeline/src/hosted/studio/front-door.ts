@@ -35,8 +35,6 @@ import { parseStudioTitle, STUDIO_TITLE_FORMAT, studioTitlePath } from "./title.
 import type { StudioMediaRuntime } from "./review-media.ts";
 import {
  parseStudioIndex,
- readStudioKeysView,
- readStudioLimitsView,
  studioAgentsViewOf,
  studioProductionOf,
  StudioViewRefused,
@@ -45,13 +43,11 @@ import {
  studioProposalViewOf,
  type StudioAgentGrant,
  type StudioAgentsView,
- type StudioKeysView,
- type StudioLimitsView,
  type StudioProposalView,
 } from "./views.ts";
 
 export { studioNewView } from "./views.ts";
-export type { StudioAgentGrant, StudioAgentsView, StudioKeysView, StudioLimitsView, StudioNewView, StudioProposalView } from "./views.ts";
+export type { StudioAgentGrant, StudioAgentsView, StudioNewView, StudioProposalView } from "./views.ts";
 export type { StageId, StudioHomeView, StudioProductionFrameView, StudioStageView, StudioStageViewOptions } from "./stage-view.ts";
 export type { PreparedStudioDecision } from "./review.ts";
 
@@ -325,16 +321,6 @@ export async function studioAcceptProposal(rt: StudioRuntime, address: StudioAdd
 /** Rejects a proposal. It writes only the decision marker. */
 export async function studioRejectProposal(rt: StudioRuntime, address: StudioAddress, input: DecideStudioProposalInput & { readonly reason?: string }): Promise<void> {
  return rejectStudioProposal(rt, address, input);
-}
-
-/** The keys screen of a signed-in person's account. Records only: no key, no digest of a key, no write. */
-export async function studioKeysView(rt: StudioRuntime, person: StudioPerson): Promise<StudioKeysView> {
- return readStudioKeysView(rt.db, accountOf(person));
-}
-
-/** The limits screen of a signed-in person's account. Records only: no write. */
-export async function studioLimitsView(rt: StudioRuntime, person: StudioPerson): Promise<StudioLimitsView> {
- return readStudioLimitsView(rt.db, accountOf(person));
 }
 
 /** The Connected agents screen (screen 10) of a signed-in person's account. Reads nothing: the server passes the account's grants. */

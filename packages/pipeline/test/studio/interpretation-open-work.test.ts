@@ -103,7 +103,7 @@ describe("interpretation open-work indexing", () => {
     expect(await studioProduction(db, ADDRESS)).toEqual(initial);
     expect(storedOperations(db)).toEqual([]);
     const budgets = await budgetsOf(db);
-    for (const budget of [budgets.account, budgets.production, budgets.station]) expect(budget?.reservedMicros).toBe(0);
+    for (const budget of [budgets.production, budgets.station]) expect(budget?.reservedMicros).toBe(0);
     expect(requestCounts(fakes).paid).toBe(0);
   });
 

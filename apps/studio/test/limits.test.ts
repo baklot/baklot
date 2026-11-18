@@ -1,17 +1,19 @@
 import { describe, expect, test } from "bun:test";
-import { BudgetRepository } from "../../../packages/pipeline/src/hosted/budget-state.ts";
+import { BudgetRepository, legacyAccountBudgetPath, type Budget } from "../../../packages/pipeline/src/hosted/budget-state.ts";
 import { operationClassSettingsPath } from "../../../packages/pipeline/src/hosted/operation-class-settings.ts";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
 import { hostedProductionPath, type StateDatabase } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { INTERPRETATION_CLASS, PAGES_STATION } from "../../../packages/pipeline/src/hosted/studio/interpretation-availability.ts";
 import { STUDIO_ADMISSION, STUDIO_STATE_FORMAT } from "../../../packages/pipeline/src/hosted/studio/kind.ts";
-import { STUDIO_LIBRARY_PRODUCTION_ID } from "../../../packages/pipeline/src/hosted/studio/library.ts";
-import { ownerActConsumedPath, prepareOwnerAct, recordOwnerAct } from "../../../packages/pipeline/src/hosted/studio/owner-acts.ts";
+import { createStudioLibraryInTransaction, STUDIO_CHECKS_PRODUCTION_ID, STUDIO_LIBRARY_PRODUCTION_ID } from "../../../packages/pipeline/src/hosted/studio/library.ts";
+import { ownerActChallengePath, ownerActConsumedPath, prepareOwnerAct, recordOwnerAct } from "../../../packages/pipeline/src/hosted/studio/owner-acts.ts";
 import { STUDIO_PRODUCTION_INDEX_FORMAT, studioIndexPath } from "../../../packages/pipeline/src/hosted/studio/views.ts";
 import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../../packages/pipeline/src/hosted/studio/title.ts";
 import { OPERATION_CLASS_IDS } from "../../../packages/core/src/operation-classes.ts";
 import { accountPath } from "../server/identity.ts";
-import { studioOwnerActOptions, type StudioLimitsView } from "../server/limits.ts";
+import { parseLimitsForm, studioOwnerActOptions } from "../server/limits.ts";
+import type { StudioLimitsView } from "../../../packages/pipeline/src/hosted/studio/limits-view.ts";
+import { loadProviderCatalog } from "../../../packages/pipeline/src/hosted/provider-catalog.ts";
 import { createStudioServer } from "../server/app.ts";
 import { relyingPartyOf } from "../server/passkeys.ts";
 import { sessionPath } from "../server/session.ts";
@@ -28,10 +30,9 @@ const START = 1_700_000_000_000;
 
 const FORM = {
  productionId: PRODUCTION,
- accountBudgetMicros: 1000,
  productionBudgetMicros: 900,
- pagesBudgetMicros: 500,
- changeInterpretationCapMicroUsd: 200,
+ stageBudgets: { pages: 500 },
+ caps: { "change-interpretation": 200 },
 };
 
 interface Prepared {
@@ -67,7 +68,7 @@ async function record(client: BrowserClient, auth: SoftwareAuthenticator, rp: { 
 }
 
 describe("limits (L81)", () => {
- test("the limits act sets all four limits in one transaction, or none", async () => {
+ test("the limits act sets the production, stage and cap limits in one transaction, or none, and no account budget", async () => {
   const db = new MemoryStateDatabase();
   const clock = manualClock(START);
   const deps = testDeps({ db, clock });
@@ -86,24 +87,20 @@ describe("limits (L81)", () => {
    const refused = await record(client, auth, rp, moved.body);
    expect(refused.status).toBe(409);
    expect(refused.body).toEqual({ error: "moved" });
-   expect(await budgets.getAccountBudget()).toBeNull();
+   expect(await db.get(legacyAccountBudgetPath(ACCOUNT))).toBeNull();
    expect(await budgets.getProductionBudget(PRODUCTION)).toBeNull();
    expect(await budgets.getStationBudget(PRODUCTION, PAGES_STATION)).toEqual({ limitMicros: 100, reservedMicros: 0, spentMicros: 0, breached: false, revision: 0 });
    expect(await db.get(operationClassSettingsPath(ACCOUNT))).toBeNull();
 
-   // Prepared again against the current state, all four targets apply together.
+   // Prepared again against the current state, all three targets apply together.
    const fresh = await prepare(client, FORM);
    const applied = await record(client, auth, rp, fresh.body);
    expect(applied.status).toBe(200);
    expect(applied.body).toMatchObject({ kind: "set_limit" });
-   expect(await budgets.getAccountBudget()).toEqual({ limitMicros: 1000, reservedMicros: 0, spentMicros: 0, breached: false, revision: 1 });
+   expect(await db.get(legacyAccountBudgetPath(ACCOUNT))).toBeNull();
    expect(await budgets.getProductionBudget(PRODUCTION)).toEqual({ limitMicros: 900, reservedMicros: 0, spentMicros: 0, breached: false, revision: 1 });
    expect(await budgets.getStationBudget(PRODUCTION, PAGES_STATION)).toEqual({ limitMicros: 500, reservedMicros: 0, spentMicros: 0, breached: false, revision: 1 });
    expect(await db.get(operationClassSettingsPath(ACCOUNT))).toEqual({ schemaVersion: 1, revision: 1, classes: { [INTERPRETATION_CLASS]: { maxOperationMicroUsd: 200 } } });
-
-   const status = await get<{ account: unknown; pages: unknown; changeInterpretationCapMicroUsd: number | null }>(client, `/account/limits?productionId=${PRODUCTION}`);
-   expect(status.status).toBe(200);
-   expect(status.body).toMatchObject({ changeInterpretationCapMicroUsd: 200, account: { limitMicros: 1000, revision: 1 }, pages: { limitMicros: 500, revision: 1 } });
   });
  });
 
@@ -116,7 +113,6 @@ describe("limits (L81)", () => {
   await commissionProduction(db);
   const session = browserSession(ACCOUNT, clock.now());
   const routes: readonly { method: string; path: string; body?: unknown }[] = [
-   { method: "GET", path: `/account/limits?productionId=${PRODUCTION}` },
    { method: "POST", path: "/account/limits/options", body: FORM },
    { method: "POST", path: "/account/limits", body: { challengeId: "unknown", response: {} } },
   ];
@@ -132,7 +128,7 @@ describe("limits (L81)", () => {
     expect(JSON.parse(res.body)).toEqual({ error: "bearer_refused" });
    }
   });
-  expect(await new BudgetRepository(db, ACCOUNT).getAccountBudget()).toBeNull();
+  expect(await db.get(legacyAccountBudgetPath(ACCOUNT))).toBeNull();
   expect(await db.get(operationClassSettingsPath(ACCOUNT))).toBeNull();
   expect(pathsWithPrefix(db, `hostedAccounts/`).filter((path) => path.includes("ownerAct"))).toEqual([]);
  });
@@ -146,17 +142,42 @@ describe("limits (L81)", () => {
   await commissionProduction(db);
   await withLimitsRoutes(deps, () => browserSession(ACCOUNT, clock.now()), async (client) => {
    for (const bad of [
-    { ...FORM, accountBudgetMicros: 1.5 },
-    { ...FORM, pagesBudgetMicros: -1 },
-    { ...FORM, changeInterpretationCapMicroUsd: 0 },
-    { ...FORM, changeInterpretationCapMicroUsd: "200" },
+    { ...FORM, productionBudgetMicros: 1.5 },
+    { ...FORM, stageBudgets: { pages: -1 } },
+    { ...FORM, caps: { "change-interpretation": 0 } },
+    { ...FORM, caps: { "change-interpretation": "200" } },
    ]) {
     const reply = await post<{ error: string }>(client, "/account/limits/options", bad);
     expect(reply.status).toBe(400);
     expect(reply.body).toEqual({ error: "invalid_payload" });
    }
   });
-  expect(await new BudgetRepository(db, ACCOUNT).getAccountBudget()).toBeNull();
+  expect(await db.get(legacyAccountBudgetPath(ACCOUNT))).toBeNull();
+ });
+
+ test("the retired account and shared library budgets, like any unknown field, are refused before a challenge", async () => {
+  for (const field of ["accountBudgetMicros", "sharedLibraryBudgetMicros", "accountBudget"]) {
+   for (const value of [1000, null]) expect(() => parseLimitsForm({ ...FORM, [field]: value })).toThrow(`unknown field ${field}`);
+  }
+  const db = new MemoryStateDatabase();
+  const clock = manualClock(START);
+  const deps = testDeps({ db, clock });
+  await enroll(db, relyingPartyOf(deps.config), new SoftwareAuthenticator(), ACCOUNT, clock);
+  await commissionProduction(db);
+  await withLimitsRoutes(deps, () => browserSession(ACCOUNT, clock.now()), async (client) => {
+   for (const form of [
+    { ...FORM, accountBudgetMicros: 1000 }, { ...FORM, accountBudgetMicros: null }, { productionId: null, accountBudgetMicros: 1000 },
+    { ...FORM, sharedLibraryBudgetMicros: 500 }, { productionId: null, sharedLibraryBudgetMicros: null, caps: { "shot-still": 10 } },
+    { caps: { "shot-still": 10 }, budgetMicros: 10 },
+   ]) {
+    const reply = await post<{ error: string }>(client, "/account/limits/options", form);
+    expect({ form, status: reply.status, body: reply.body }).toEqual({ form, status: 400, body: { error: "invalid_payload" } });
+   }
+  });
+  expect(pathsWithPrefix(db, "hostedAccounts/").filter((path) => path.includes("ownerActChallenge"))).toEqual([]);
+  expect(await db.get(legacyAccountBudgetPath(ACCOUNT))).toBeNull();
+  expect(await db.get(hostedProductionPath(ACCOUNT, STUDIO_LIBRARY_PRODUCTION_ID))).toBeNull();
+  expect(await db.get(operationClassSettingsPath(ACCOUNT))).toBeNull();
  });
 });
 
@@ -170,32 +191,27 @@ test("null or absent limits leave the other targets alone, including without a p
  await commissionProduction(db);
  await withLimitsRoutes(deps, () => browserSession(ACCOUNT, clock.now()), async (client) => {
   const started = await prepare(client, {
-   productionId: null, accountBudgetMicros: 2_000_000, sharedLibraryBudgetMicros: 750_000,
-   productionBudgetMicros: null, stageBudgets: { pages: null }, caps: { "shot-still": 250_000, "shot-video": null }
+   productionId: null, productionBudgetMicros: null, stageBudgets: { pages: null }, caps: { "shot-still": 250_000, "shot-video": null }
   });
   expect(started.status).toBe(200);
-  expect(await db.get(hostedProductionPath(ACCOUNT, STUDIO_LIBRARY_PRODUCTION_ID))).toBeNull();
-  expect(await new BudgetRepository(db, ACCOUNT).getAccountBudget()).toBeNull();
   const bad = await post<{ error: string }>(client, "/account/limits", { challengeId: started.body.challengeId, response: {} });
   expect(bad.status).toBe(403);
-  expect(await db.get(hostedProductionPath(ACCOUNT, STUDIO_LIBRARY_PRODUCTION_ID))).toBeNull();
   expect(await db.get(ownerActConsumedPath(ACCOUNT, started.body.challengeId))).toBeNull();
   const applied = await record(client, auth, rp, started.body);
   expect(applied.status).toBe(200);
-  expect(await new BudgetRepository(db, ACCOUNT).getAccountBudget()).toMatchObject({ limitMicros: 2_000_000 });
-  expect(await new BudgetRepository(db, ACCOUNT).getProductionBudget(STUDIO_LIBRARY_PRODUCTION_ID)).toMatchObject({ limitMicros: 750_000 });
   expect(await new BudgetRepository(db, ACCOUNT).getProductionBudget(PRODUCTION)).toBeNull();
   expect(await db.get(operationClassSettingsPath(ACCOUNT))).toEqual({ schemaVersion: 1, revision: 1, classes: { "shot-still": { maxOperationMicroUsd: 250_000 } } });
-  expect(await db.get(hostedProductionPath(ACCOUNT, STUDIO_LIBRARY_PRODUCTION_ID))).toMatchObject({ state: { format: "studio-library-v1" } });
-  const second = await prepare(client, { accountBudgetMicros: null, caps: { "shot-video": 12 } });
+  const second = await prepare(client, { caps: { "shot-video": 12 } });
   expect(second.status).toBe(200);
   expect((await record(client, auth, rp, second.body)).status).toBe(200);
-  expect(await new BudgetRepository(db, ACCOUNT).getAccountBudget()).toMatchObject({ limitMicros: 2_000_000 });
   expect(await db.get(operationClassSettingsPath(ACCOUNT))).toEqual({
    schemaVersion: 1, revision: 2, classes: {
     "shot-still": { maxOperationMicroUsd: 250_000 }, "shot-video": { maxOperationMicroUsd: 12 },
    }
   });
+  // Caps alone set no budget anywhere: no account record, and the shared library address is never made.
+  expect(await db.get(legacyAccountBudgetPath(ACCOUNT))).toBeNull();
+  expect(await db.get(hostedProductionPath(ACCOUNT, STUDIO_LIBRARY_PRODUCTION_ID))).toBeNull();
  });
 });
 
@@ -207,10 +223,11 @@ test("optional form rejects empty, invalid, unknown and productionless targets b
  await commissionProduction(db);
  await withLimitsRoutes(deps, () => browserSession(ACCOUNT, clock.now()), async (client) => {
   for (const form of [
-   {}, { productionId: null, accountBudgetMicros: null, stageBudgets: { pages: null } },
+   {}, { productionId: null, productionBudgetMicros: null, stageBudgets: { pages: null } },
    { productionBudgetMicros: 10 }, { stageBudgets: { pages: 10 } },
-   { accountBudgetMicros: -1 }, { accountBudgetMicros: 0.5 }, { accountBudgetMicros: Number.MAX_SAFE_INTEGER + 1 },
-   { sharedLibraryBudgetMicros: "10" }, { caps: { "shot-still": 0 } }, { caps: { bogus: 10 } },
+   { productionId: PRODUCTION, productionBudgetMicros: -1 }, { productionId: PRODUCTION, productionBudgetMicros: 0.5 },
+   { productionId: PRODUCTION, productionBudgetMicros: Number.MAX_SAFE_INTEGER + 1 }, { productionId: PRODUCTION, productionBudgetMicros: "10" },
+   { caps: { "shot-still": 0 } }, { caps: { bogus: 10 } },
    { productionId: PRODUCTION, stageBudgets: { bogus: 10 } }, { productionId: PRODUCTION, stageBudgets: { pages: -1 } },
   ]) {
    const reply = await post<{ error: string }>(client, "/account/limits/options", form);
@@ -222,7 +239,7 @@ test("optional form rejects empty, invalid, unknown and productionless targets b
  expect(await db.get(hostedProductionPath(ACCOUNT, STUDIO_LIBRARY_PRODUCTION_ID))).toBeNull();
 });
 
-test("injected new limits view keeps the old mounted route separate and prints exact money fields", async () => {
+test("the production route table serves the limits view and retires the old reads", async () => {
  const db = new MemoryStateDatabase();
  const deps = testDeps({ db, clock: manualClock(START) });
  await commissionProduction(db);
@@ -232,33 +249,37 @@ test("injected new limits view keeps the old mounted route separate and prints e
   tx.create(studioTitlePath(ACCOUNT, PRODUCTION), { format: STUDIO_TITLE_FORMAT, title: "A real production" });
  });
  const budget = new BudgetRepository(db, ACCOUNT);
- await budget.createAccountBudget(1_000_000);
+ // An account budget record from before budgets were per production: the view ignores it.
+ await db.transaction(async (tx) => {
+  tx.create(legacyAccountBudgetPath(ACCOUNT), { limitMicros: 1_000_000, reservedMicros: 0, spentMicros: 0, breached: false, revision: 0 } satisfies Budget);
+ });
  await budget.createProductionBudget(PRODUCTION, 900_000);
  await budget.createStationBudget(PRODUCTION, "pages", 100_001);
  await withServer(deps, [], async (port) => {
-  const old = await loopbackRequest(port, { method: "GET", path: "/api/studio/account/limits", headers: { cookie: session.cookie } });
-  expect(old.status).toBe(200);
-  expect(JSON.parse(old.body).changeCapMicros).toBeNull();
-  expect(JSON.parse(old.body).rows).toBeUndefined();
- });
- await withServer(deps, [[studioLimitsViewRoute]], async (port) => {
+  const removedKeys = await loopbackRequest(port, { method: "GET", path: "/api/studio/account/keys", headers: { cookie: session.cookie } });
+  expect(removedKeys.status).toBe(404);
+  expect(JSON.parse(removedKeys.body)).toEqual({ error: "not_found" });
+  const removedStatus = await loopbackRequest(port, { method: "GET", path: `/account/limits?productionId=${PRODUCTION}`, headers: { cookie: session.cookie, accept: "application/json" } });
+  expect(removedStatus.status).toBe(405);
+  expect(JSON.parse(removedStatus.body)).toEqual({ error: "method_not_allowed" });
   const result = await loopbackRequest(port, { method: "GET", path: `/api/studio/account/limits?productionId=${PRODUCTION}`, headers: { cookie: session.cookie } });
   expect(result.status).toBe(200);
-  const body = JSON.parse(result.body);
-  expect(body.emptyFormLine).toBe("set at least one limit");
+  const body = JSON.parse(result.body) as StudioLimitsView;
+  expect(body.emptyFormLine).toBe("Set at least one limit.");
   expect(body.productionId).toBe(PRODUCTION);
   expect(body.productions).toEqual([{ id: PRODUCTION, title: "A real production" }]);
-  expect(body.rows.find((row: { label: string }) => row.label === "A real production · Script")).toMatchObject({ limitMicros: 100_001, limit: "$0.1000", spent: "$0.00", reserved: "$0.00" });
-  expect(body.rows.find((row: { label: string }) => row.label === "Shared library").limit).toBe("Not set");
-  expect(body.fields.caps).toHaveLength(OPERATION_CLASS_IDS.length);
-  expect(body.fields.amounts).toEqual({ account: "1", library: "", production: "0.9" });
+  expect(body.rows.find((row) => row.label === "A real production · Script")).toMatchObject({ limitMicros: 100_001, limit: "$0.1000", spent: "$0.00", reserved: "$0.00" });
+  expect(body.rows.filter((row) => row.kind === "budget").map((row) => row.label)).toEqual(["A real production · production", "A real production · Script"]);
+  expect(body.fields.caps).toHaveLength(OPERATION_CLASS_IDS.filter((operationClass) => loadProviderCatalog().forClass(operationClass).length > 0).length);
+  expect(body.fields.amounts).toEqual({ production: "0.9" });
+  expect(["account", "library"].filter((key) => key in body.fields)).toEqual([]);
   const missing = await loopbackRequest(port, { method: "GET", path: "/api/studio/account/limits?productionId=foreign", headers: { cookie: session.cookie } });
   expect(missing.status).toBe(404);
   expect(JSON.parse(missing.body)).toEqual({ error: "not_found" });
  });
 });
 
-test("a new owner with no productions gets account, library and per-job limit fields", async () => {
+test("a new owner with no productions gets the per-job cap fields and no account or library budget", async () => {
  const db = new MemoryStateDatabase();
  const deps = testDeps({ db, clock: manualClock(START) });
  const session = await signIn(deps, "acct_no_productions");
@@ -269,11 +290,10 @@ test("a new owner with no productions gets account, library and per-job limit fi
   expect(view.productions).toEqual([]);
   expect(view.productionId).toBeNull();
   expect(view.fields.stages).toEqual([]);
-  expect(view.fields.caps).toHaveLength(OPERATION_CLASS_IDS.length);
-  expect(view.rows.slice(0, 2).map((row) => [row.label, row.limit, row.spent, row.reserved])).toEqual([
-   ["Account budget", "Not set", "Not set", "Not set"],
-   ["Shared library", "Not set", "Not set", "Not set"],
-  ]);
+  expect(view.fields.caps).toHaveLength(OPERATION_CLASS_IDS.filter((operationClass) => loadProviderCatalog().forClass(operationClass).length > 0).length);
+  expect(view.fields.production).toBeNull();
+  expect(view.fields.amounts).toEqual({ production: "" });
+  expect(view.rows.map((row) => [row.kind, row.label])).toEqual(view.fields.caps.map((cap) => ["cap", cap.label]));
  });
 });
 
@@ -285,7 +305,7 @@ test("a session revoked during passkey verification cannot commit or consume the
  const options = studioOwnerActOptions(deps, session.token);
  const prepared = await prepareOwnerAct(db, ACCOUNT, {
   actor, act: {
-   kind: "set_limit", targets: [{ target: { kind: "account" }, limitMicros: 1000 }],
+   kind: "set_limit", targets: [{ operationClass: INTERPRETATION_CLASS, maxOperationMicroUsd: 1000 }],
   }
  }, options);
  const verifier = {
@@ -296,11 +316,11 @@ test("a session revoked during passkey verification cannot commit or consume the
  };
  await expect(recordOwnerAct(db, ACCOUNT, { actor, challengeId: prepared.challengeId, response: null }, { ...options, verifier }))
   .rejects.toMatchObject({ code: "not_owner" });
- expect(await new BudgetRepository(db, ACCOUNT).getAccountBudget()).toBeNull();
+ expect(await db.get(operationClassSettingsPath(ACCOUNT))).toBeNull();
  expect(await db.get(ownerActConsumedPath(ACCOUNT, prepared.challengeId))).toBeNull();
 });
 
-test("account, library, production, stages and multiple caps are one fenced passkey act", async () => {
+test("production, stages and multiple caps are one fenced passkey act", async () => {
  const db = new MemoryStateDatabase();
  const clock = manualClock(START);
  const deps = testDeps({ db, clock });
@@ -310,8 +330,7 @@ test("account, library, production, stages and multiple caps are one fenced pass
  await commissionProduction(db);
  const budgets = new BudgetRepository(db, ACCOUNT);
  const form = {
-  productionId: PRODUCTION, accountBudgetMicros: 1_000_000, sharedLibraryBudgetMicros: 500_000,
-  productionBudgetMicros: 400_000, stageBudgets: { pages: 200_000, sources: 100_000 },
+  productionId: PRODUCTION, productionBudgetMicros: 400_000, stageBudgets: { pages: 200_000, sources: 100_000 },
   caps: { "shot-still": 20_000, "model-review": 30_000 }
  };
  await withLimitsRoutes(deps, () => browserSession(ACCOUNT, clock.now()), async (client) => {
@@ -319,17 +338,15 @@ test("account, library, production, stages and multiple caps are one fenced pass
   expect(first.status).toBe(200);
   await budgets.createStationBudget(PRODUCTION, "sources", 250);
   expect((await record(client, auth, rp, first.body)).status).toBe(409);
-  expect(await budgets.getAccountBudget()).toBeNull();
   expect(await budgets.getProductionBudget(PRODUCTION)).toBeNull();
   expect(await budgets.getStationBudget(PRODUCTION, "pages")).toBeNull();
-  expect(await db.get(hostedProductionPath(ACCOUNT, STUDIO_LIBRARY_PRODUCTION_ID))).toBeNull();
   expect(await db.get(operationClassSettingsPath(ACCOUNT))).toBeNull();
   expect(await db.get(ownerActConsumedPath(ACCOUNT, first.body.challengeId))).toBeNull();
   const second = await prepare(client, form);
   expect(second.status).toBe(200);
   expect((await record(client, auth, rp, second.body)).status).toBe(200);
-  expect(await budgets.getAccountBudget()).toMatchObject({ limitMicros: 1_000_000 });
-  expect(await budgets.getProductionBudget(STUDIO_LIBRARY_PRODUCTION_ID)).toMatchObject({ limitMicros: 500_000 });
+  expect(await db.get(legacyAccountBudgetPath(ACCOUNT))).toBeNull();
+  expect(await db.get(hostedProductionPath(ACCOUNT, STUDIO_LIBRARY_PRODUCTION_ID))).toBeNull();
   expect(await budgets.getProductionBudget(PRODUCTION)).toMatchObject({ limitMicros: 400_000 });
   expect(await budgets.getStationBudget(PRODUCTION, "pages")).toMatchObject({ limitMicros: 200_000 });
   expect(await budgets.getStationBudget(PRODUCTION, "sources")).toMatchObject({ limitMicros: 100_000 });
@@ -339,4 +356,58 @@ test("account, library, production, stages and multiple caps are one fenced pass
    }
   });
  });
+});
+
+test("a limits challenge stored before budgets were per production, naming the account, is refused and writes nothing", async () => {
+ const db = new MemoryStateDatabase();
+ const clock = manualClock(START);
+ const deps = testDeps({ db, clock });
+ const auth = new SoftwareAuthenticator();
+ const rp = relyingPartyOf(deps.config);
+ await enroll(db, rp, auth, ACCOUNT, clock);
+ await commissionProduction(db);
+ await withLimitsRoutes(deps, () => browserSession(ACCOUNT, clock.now()), async (client) => {
+  const started = await prepare(client, { caps: { "change-interpretation": 200 } });
+  expect(started.status).toBe(200);
+  // The earlier studio stored its account target in the challenge; the passkey signs the stored challenge as it did then.
+  const path = ownerActChallengePath(ACCOUNT, started.body.challengeId);
+  const stored = await db.get<Record<string, unknown>>(path);
+  if (stored === null) throw new Error("the limits challenge was not stored");
+  const act = { kind: "set_limit", targets: [{ target: { kind: "account" }, limitMicros: 1000 }, { operationClass: INTERPRETATION_CLASS, maxOperationMicroUsd: 200 }], studioOnly: true };
+  await db.transaction(async (tx) => { tx.set(path, { ...stored, act }); });
+  const refused = await record(client, auth, rp, started.body);
+  expect(refused.status).toBe(400);
+  expect(refused.body).toEqual({ error: "invalid_payload" });
+  expect(await db.get(ownerActConsumedPath(ACCOUNT, started.body.challengeId))).toBeNull();
+ });
+ expect(await db.get(legacyAccountBudgetPath(ACCOUNT))).toBeNull();
+ expect(await db.get(operationClassSettingsPath(ACCOUNT))).toBeNull();
+});
+
+test("the form sets no budget on the shared library or checks address, whether or not the address was made", async () => {
+ const db = new MemoryStateDatabase();
+ const clock = manualClock(START);
+ const deps = testDeps({ db, clock });
+ await enroll(db, relyingPartyOf(deps.config), new SoftwareAuthenticator(), ACCOUNT, clock);
+ await commissionProduction(db);
+ await withLimitsRoutes(deps, () => browserSession(ACCOUNT, clock.now()), async (client) => {
+  const refusedEach = async () => {
+   for (const productionId of [STUDIO_LIBRARY_PRODUCTION_ID, STUDIO_CHECKS_PRODUCTION_ID]) {
+    for (const form of [{ productionId, productionBudgetMicros: 10 }, { productionId, stageBudgets: { pages: 10 } }]) {
+     const reply = await post<{ error: string }>(client, "/account/limits/options", form);
+     expect({ form, status: reply.status, body: reply.body }).toEqual({ form, status: 404, body: { error: "not_found" } });
+    }
+   }
+  };
+  await refusedEach();
+  // An account that set a shared library budget before budgets were per production still holds the library's record.
+  await db.transaction(async (tx) => {
+   createStudioLibraryInTransaction(tx, ACCOUNT, START);
+   tx.create(hostedProductionPath(ACCOUNT, STUDIO_CHECKS_PRODUCTION_ID), { id: STUDIO_CHECKS_PRODUCTION_ID, revision: 0, status: "active", state: { format: "studio-checks-v1" }, updatedAtMs: START });
+  });
+  await refusedEach();
+ });
+ expect(pathsWithPrefix(db, "hostedAccounts/").filter((path) => path.includes("ownerActChallenge"))).toEqual([]);
+ expect(await new BudgetRepository(db, ACCOUNT).getProductionBudget(STUDIO_LIBRARY_PRODUCTION_ID)).toBeNull();
+ expect(await new BudgetRepository(db, ACCOUNT).getProductionBudget(STUDIO_CHECKS_PRODUCTION_ID)).toBeNull();
 });

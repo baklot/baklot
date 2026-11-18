@@ -1,11 +1,14 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { Browser, Page, Request } from "playwright";
 import type { StudioReviewSource } from "../../../packages/core/src/studio/review-media.ts";
+import { IsolatedMediaClient } from "../../../packages/bridge/src/isolated-media.ts";
+import { withArtifactScope } from "../../../packages/core/src/gcs-store.ts";
 import type { StudioMediaRuntime, StudioReviewRuntime } from "../../../packages/pipeline/src/hosted/studio/review-media.ts";
 import { requestStudioReviewMedia } from "../../../packages/pipeline/src/hosted/studio/review-media.ts";
 import { writeStudioArtifact } from "../../../packages/pipeline/src/hosted/studio/artifact-store.ts";
@@ -15,7 +18,8 @@ import { makeReviewFixture, type ReviewFixture } from "../proof/fixtures/review-
 import { measureStudioPage, STUDIO_VIEWPORTS, type StudioViewport } from "../proof/measure.ts";
 import { studioRuntimeOf } from "../server/app.ts";
 import type { StudioLocalStack } from "../server/local-stack.ts";
-import { createProduction, jsonOf, LISTED, send, signIn, startChangeStack, textOf, type Session } from "./integration-change-support.ts";
+import { createProduction, jsonOf, LISTED, signIn, startChangeStack, textOf, type Session } from "./integration-change-support.ts";
+import type { LoopbackResponse } from "./support.ts";
 
 /**
  * The player on real stage pages (L-F 6, 7.2): the local stack with its media runtime, real stage views, the media route,
@@ -41,6 +45,7 @@ const COMPARE_FRAME = 75;
 let dir = "";
 let stack: StudioLocalStack;
 let browser: BrowserSession;
+let apiPage: Page;
 let owner: Session;
 let fixture: ReviewFixture;
 /** The animatic at versions 1 and 2, both copies made, and a still on Sources. */
@@ -51,9 +56,14 @@ let whole = "";
 let held = "";
 let holding = true;
 let gate = Promise.withResolvers<void>();
+let heldDigest = "";
+let restoreDecoder: (() => void) | null = null;
 const measured: Record<string, unknown>[] = [];
 
 const apiRoot = (productionId: string): string => `/api/studio/productions/${encodeURIComponent(productionId)}`;
+
+// Fixture media is published inside the scope a request gives it: the bounded local cache refuses writes without one.
+const inRequestScope = <T>(run: () => Promise<T>): Promise<T> => withArtifactScope({ untilMs: Date.now() + 60_000 }, run);
 
 function mediaOf(local: StudioLocalStack): StudioMediaRuntime {
   const media = local.deps.media;
@@ -67,8 +77,24 @@ function browserOf(opened: BrowserSession): Browser {
   return found;
 }
 
+/** Issue owner requests from a separate page in the real browser session, without navigating the page under test. */
+async function ownerRequest(method: "GET" | "POST", requestPath: string, json?: unknown): Promise<LoopbackResponse> {
+  return apiPage.evaluate(async ({ method, requestPath, csrf, json }) => {
+    const headers: Record<string, string> = { accept: "application/json" };
+    if (json !== undefined) headers["content-type"] = "application/json";
+    if (method === "POST") headers["x-csrf-token"] = csrf;
+    const response = await fetch(requestPath, {
+      method, headers, credentials: "same-origin",
+      ...(json === undefined ? {} : { body: JSON.stringify(json) }),
+    });
+    const responseHeaders: Record<string, string> = {};
+    response.headers.forEach((value, name) => { responseHeaders[name] = value; });
+    return { status: response.status, headers: responseHeaders, body: await response.text() };
+  }, { method, requestPath, csrf: owner.csrf, json });
+}
+
 async function stageView(productionId: string, stageId: string): Promise<StudioStageView> {
-  const read = await send(stack, "GET", `${apiRoot(productionId)}/stages/${stageId}`, { cookie: owner.cookie });
+  const read = await ownerRequest("GET", `${apiRoot(productionId)}/stages/${stageId}`);
   expect(read.status).toBe(200);
   return JSON.parse(read.body) as StudioStageView;
 }
@@ -82,23 +108,27 @@ function playerOf(view: StudioStageView) {
 async function seedAnimatic(productionId: string, programs: readonly Uint8Array[]): Promise<void> {
   const address = { accountId: owner.accountId, productionId };
   for (const [index, bytes] of programs.entries()) {
-    const stored = await mediaOf(stack).store.put({ ...address, unitId: "fixture", operation: `animatic-${index + 1}` }, bytes, "video/mp4");
-    await writeStudioArtifact(stack.deps.db, { ...address, artifactId: "animatic", type: "animatic", baseRevision: index === 0 ? null : index,
-      content: null, digest: stored.digest, author: { kind: "person", accountId: owner.accountId }, origin: "human_edit", summary: `Version ${index + 1}.` });
+    const stored = await inRequestScope(() => mediaOf(stack).store.put({ ...address, unitId: "fixture", operation: `animatic-${index + 1}` }, bytes, "video/mp4"));
+    await writeStudioArtifact(stack.deps.db, {
+      ...address, artifactId: "animatic", type: "animatic", baseRevision: index === 0 ? null : index,
+      content: null, digest: stored.digest, author: { kind: "person", accountId: owner.accountId }, origin: "human_edit", summary: `Version ${index + 1}.`
+    });
   }
 }
 
 async function seedStill(productionId: string): Promise<void> {
   const address = { accountId: owner.accountId, productionId };
-  const stored = await mediaOf(stack).store.put({ ...address, unitId: "fixture", operation: "still" }, fixture.still.bytes, "image/png");
-  await writeStudioArtifact(stack.deps.db, { ...address, artifactId: "shot-still/SH001/1", type: "shot-still", baseRevision: null, content: null,
-    digest: stored.digest, author: { kind: "person", accountId: owner.accountId }, origin: "human_edit", summary: "Still." });
+  const stored = await inRequestScope(() => mediaOf(stack).store.put({ ...address, unitId: "fixture", operation: "still" }, fixture.still.bytes, "image/png"));
+  await writeStudioArtifact(stack.deps.db, {
+    ...address, artifactId: "shot-still/SH001/1", type: "shot-still", baseRevision: null, content: null,
+    digest: stored.digest, author: { kind: "person", accountId: owner.accountId }, origin: "human_edit", summary: "Still."
+  });
 }
 
 /** Asks for the stage's review copies through the review media route, as the page does. */
 async function requestCopies(productionId: string, stageId: string): Promise<readonly string[]> {
   const view = await stageView(productionId, stageId);
-  const asked = await send(stack, "POST", `${apiRoot(productionId)}/stages/${stageId}/review-media`, { ...owner, json: { viewDigest: view.viewDigest } });
+  const asked = await ownerRequest("POST", `${apiRoot(productionId)}/stages/${stageId}/review-media`, { viewDigest: view.viewDigest });
   expect(asked.status).toBe(200);
   const ids: unknown = Reflect.get(Object(jsonOf(asked)), "ids");
   if (!Array.isArray(ids) || !ids.every((id) => typeof id === "string")) throw new Error("the review request named no copies");
@@ -111,7 +141,7 @@ async function requestCopies(productionId: string, stageId: string): Promise<rea
  */
 async function settled(productionId: string, stageId: string, id: string): Promise<string> {
   for (let attempt = 0; attempt < 1200; attempt++) {
-    const read = await send(stack, "GET", `${apiRoot(productionId)}/stages/${stageId}/review-media/${id}`, { cookie: owner.cookie });
+    const read = await ownerRequest("GET", `${apiRoot(productionId)}/stages/${stageId}/review-media/${id}`);
     expect(read.status).toBe(200);
     const state = textOf(read, "state");
     if (state === "finished" || state === "failed") return state;
@@ -220,7 +250,7 @@ function requestsTo(page: Page, match: (request: Request) => boolean): Request[]
 /** Polls from the test process, so a page whose clock is installed is read without the page's own timers. */
 async function until<T>(read: () => Promise<T>, ok: (value: T) => boolean, what: string, ms = 30_000): Promise<T> {
   const started = Date.now();
-  for (;;) {
+  for (; ;) {
     const value = await read();
     if (ok(value)) return value;
     if (Date.now() - started > ms) throw new Error(`${what}: still ${JSON.stringify(value)}`);
@@ -233,19 +263,24 @@ beforeAll(async () => {
   fixture = await makeReviewFixture(dir);
   stack = await startChangeStack({ accounts: [LISTED] });
   owner = await signIn(stack, LISTED);
-  const tool = mediaOf(stack).tool;
-  if (tool === null) throw new Error("the local media tool is missing");
-  const derive = tool.derive.bind(tool);
-  // The held production's copy waits here until the test opens the gate; the real tool then makes it.
-  Object.defineProperty(tool, "derive", {
-    value: async (input: Parameters<typeof derive>[0]) => {
-      if (input.owner.productionId === held && holding) await gate.promise;
-      return derive(input);
-    },
-  });
+  if (mediaOf(stack).tool === null) throw new Error("the local media tool is missing");
+  const decoder = IsolatedMediaClient.prototype;
+  const decodeOriginal = decoder.reviewMedia;
+  // The held production's copy waits at its decoder call until the test opens the gate; the real decoder then makes it.
+  decoder.reviewMedia = async function(this: IsolatedMediaClient, ...args: Parameters<IsolatedMediaClient["reviewMedia"]>) {
+    if (holding && args[0].sourceDigest === heldDigest) await gate.promise;
+    return decodeOriginal.apply(this, args);
+  };
+  restoreDecoder = () => { decoder.reviewMedia = decodeOriginal; };
   compared = await createProduction(stack, owner, "player-compared");
   whole = await createProduction(stack, owner, "player-whole");
   held = await createProduction(stack, owner, "player-held");
+
+  browser = await openBrowserSession();
+  await browser.context.addCookies([{ name: "baklot-studio", value: owner.cookie.slice("baklot-studio=".length), url: stack.origin }]);
+  apiPage = await browser.context.newPage();
+  const probe = await apiPage.goto(`${stack.origin}/probe`, { waitUntil: "load" });
+  expect(probe?.status()).toBe(200);
 
   await seedAnimatic(compared, [fixture.versions[0].bytes, fixture.versions[1].bytes]);
   await seedStill(compared);
@@ -256,18 +291,18 @@ beforeAll(async () => {
   await seedAnimatic(whole, [fixture.versions[0].bytes]);
   const runtime = studioRuntimeOf(stack.deps) as StudioReviewRuntime;
   const empty: StudioReviewSource = { ...fixture.versions[0].source(whole), tracks: [], markers: [] };
-  const requested = await requestStudioReviewMedia(runtime, { accountId: owner.accountId, productionId: whole }, empty, null);
+  const requested = await inRequestScope(() => requestStudioReviewMedia(runtime, { accountId: owner.accountId, productionId: whole }, empty, null));
   expect(await settled(whole, "animatic", requested.id)).toBe("finished");
 
-  await seedAnimatic(held, [await ntscPicture(dir)]);
-
-  browser = await openBrowserSession();
-  await browser.context.addCookies([{ name: "baklot-studio", value: owner.cookie.slice("baklot-studio=".length), url: stack.origin }]);
+  const heldPicture = await ntscPicture(dir);
+  heldDigest = `sha256:${createHash("sha256").update(heldPicture).digest("hex")}`;
+  await seedAnimatic(held, [heldPicture]);
 }, BROWSER_TIMEOUT_MS);
 
 afterAll(async () => {
   holding = false;
   gate.resolve();
+  restoreDecoder?.();
   try {
     if (SCREENS !== null) await writeFile(path.join(SCREENS, "measurements.json"), `${JSON.stringify(measured, null, 2)}\n`);
     await browser?.close();
@@ -339,7 +374,8 @@ describe("the player on real stage pages", () => {
     await page.focus('.made-player input[name="pin"][value="moment"]');
     await page.keyboard.press("ArrowDown");
     expect({ stops: await stops(), focused: await page.evaluate(() => document.activeElement?.getAttribute("value")) }).toEqual({
-      stops: [["moment", false, -1], ["shot", true, 0], ["track", false, -1], ["none", false, -1]], focused: "shot" });
+      stops: [["moment", false, -1], ["shot", true, 0], ["track", false, -1], ["none", false, -1]], focused: "shot"
+    });
     await page.keyboard.press("ArrowUp");
     expect(await stops()).toEqual([["moment", true, 0], ["shot", false, -1], ["track", false, -1], ["none", false, -1]]);
     await page.fill(".made-player [data-note-field]", NOTE);
@@ -398,7 +434,7 @@ describe("the player on real stage pages", () => {
     await page.fill(".made-player [data-note-field]", KEPT);
     // The stage changes after the page read it: another note is pinned through the route.
     const before = await stageView(compared, "animatic");
-    const meanwhile = await send(stack, "POST", `${apiRoot(compared)}/stages/animatic/notes`, { ...owner, json: { viewDigest: before.viewDigest, body: MEANWHILE } });
+    const meanwhile = await ownerRequest("POST", `${apiRoot(compared)}/stages/animatic/notes`, { viewDigest: before.viewDigest, body: MEANWHILE });
     expect(meanwhile.status).toBe(200);
     const notes = `${apiRoot(compared)}/stages/animatic/notes`;
     const refused = page.waitForResponse((response) => response.url().endsWith(notes) && response.request().method() === "POST");

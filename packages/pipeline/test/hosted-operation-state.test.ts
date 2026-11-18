@@ -10,7 +10,7 @@ import type { StateDatabase } from "../src/hosted/production-state.ts";
 
 function cases(name: string, database: () => StateDatabase): void {
  describe(name, () => {
-  async function setup(accountLimit = 100, productionLimit = 100) {
+  async function setup(productionLimit = 100) {
    const db = database(); const budget = new BudgetRepository(db, "account");
    let now = 1000; let dispatchAllowed = true; let actual = 40; let quotes = 0;
    let reviewBinding = operationInputDigest(["start", "end"]);
@@ -34,7 +34,6 @@ function cases(name: string, database: () => StateDatabase): void {
    };
    const productions = new ProductionRepository(db, "account", { maxClockSkewMs: 0, clock: () => now });
    const operations = new OperationRepository(db, "account", { maxClockSkewMs: 0, clock: () => now, authority });
-   await budget.createAccountBudget(accountLimit);
    async function create(id: string, kind = "generate", status: "active" | "awaiting_review" = "active") {
     await productions.create(id, null); await budget.createProductionBudget(id, productionLimit);
     await productions.enqueue({ productionId: id, expectedRevision: 0, nextStatus: status, nextState: null, action: { id: `action-${id}`, kind, paid: false, payload: null } });
@@ -46,7 +45,7 @@ function cases(name: string, database: () => StateDatabase): void {
    return { db, budget, productions, operations, create, setNow: (n: number) => { now = n; }, revoke: () => { dispatchAllowed = false; }, setReviewBinding: (value: string) => { reviewBinding = value; }, setActual: (n: number) => { actual = n; }, setCost: (fn: (evidence: string, kind: "result" | "not_submitted") => VerifiedAccountingObservation) => { customCost = fn; }, quotes: () => quotes };
   }
   test("awaiting review permits only bound model-review operations", async () => {
-   const s = await setup(1000, 1000);
+   const s = await setup(1000);
    const generation = await s.create("generation", "generate", "awaiting_review");
    const humanReview = await s.create("human", "review", "awaiting_review");
    const wrongStage = await s.create("wrong-stage", "model_review", "active");
@@ -66,27 +65,29 @@ function cases(name: string, database: () => StateDatabase): void {
    await expect(s.operations.beginOperation(review)).rejects.toThrow("review binding stale");
    await expect(s.operations.authorizeDispatch({ ...review, operationId: admitted.operation.id })).rejects.toThrow("review binding stale");
    await expect(s.operations.beginOperation(review2)).rejects.toThrow("review binding stale");
-   expect((await s.budget.getAccountBudget())?.reservedMicros).toBe(120);
+   expect((await s.budget.getProductionBudget("review"))?.reservedMicros).toBe(60);
+   expect((await s.budget.getProductionBudget("review2"))?.reservedMicros).toBe(60);
   });
-  test("concurrent admissions serialize account and production caps", async () => {
+  test("concurrent admissions serialize only within a production", async () => {
    const s = await setup(); const a = await s.create("one"), b = await s.create("two");
    const result = await Promise.allSettled([s.operations.beginOperation(a), s.operations.beginOperation(b)]);
-   expect(result.filter((r) => r.status === "fulfilled")).toHaveLength(1);
-   expect((await s.budget.getAccountBudget())?.reservedMicros).toBe(60);
-   const t = await setup(1000, 100); const c = await t.create("film");
+   expect(result.filter((r) => r.status === "fulfilled")).toHaveLength(2);
+   expect((await s.budget.getProductionBudget("one"))?.reservedMicros).toBe(60);
+   expect((await s.budget.getProductionBudget("two"))?.reservedMicros).toBe(60);
+   const t = await setup(100); const c = await t.create("film");
    const pair = await Promise.allSettled([t.operations.beginOperation(c), t.operations.beginOperation({ ...c, logicalStepId: "shot/2" })]);
    expect(pair.filter((r) => r.status === "fulfilled")).toHaveLength(1);
    expect((await t.budget.getProductionBudget("film"))?.reservedMicros).toBe(60);
   });
   test("concurrent admissions append distinct operations to the parent index exactly once", async () => {
-   const s = await setup(1000, 1000); const request = await s.create("film");
+   const s = await setup(1000); const request = await s.create("film");
    const [a, b, retry] = await Promise.all([s.operations.beginOperation(request), s.operations.beginOperation({ ...request, logicalStepId: "shot/2" }), s.operations.beginOperation(request)]);
    const prepared = await prepareActionOperationMembership(s.db, "account", "film", request.lease.actionId);
    expect(prepared.head.productionId).toBe("film"); expect(prepared.head.actionId).toBe(request.lease.actionId);
    expect(a.operation.id).toBe(retry.operation.id);
    expect(prepared.operationIds).toHaveLength(2);
    expect(new Set(prepared.operationIds)).toEqual(new Set([a.operation.id, b.operation.id]));
-   expect((await s.budget.getAccountBudget())?.reservedMicros).toBe(120);
+   expect((await s.budget.getProductionBudget("film"))?.reservedMicros).toBe(120);
   });
   test("resume inspection requires current authenticated membership and preserves ambiguous state", async () => {
    const s = await setup(); const request = await s.create("film");
@@ -108,7 +109,7 @@ function cases(name: string, database: () => StateDatabase): void {
    const s = await setup(); const request = await s.create("film");
    const [a, b] = await Promise.all([s.operations.beginOperation(request), s.operations.beginOperation(request)]);
    expect(a.operation.id).toBe(b.operation.id); expect(s.quotes()).toBeGreaterThanOrEqual(1);
-   expect((await s.budget.getAccountBudget())?.reservedMicros).toBe(60);
+   expect((await s.budget.getProductionBudget("film"))?.reservedMicros).toBe(60);
    expect(operationInputDigest(["start", "end"])).not.toBe(operationInputDigest(["end", "start"]));
    await expect(s.operations.beginOperation({ ...request, inputBindingDigest: operationInputDigest(["end", "start"]) })).rejects.toThrow("binding conflict");
    const before = s.quotes(); await s.operations.beginOperation(request); expect(s.quotes()).toBe(before);
@@ -116,7 +117,7 @@ function cases(name: string, database: () => StateDatabase): void {
   test("authority prepares outside the transaction and rechecks its snapshot inside", async () => {
    const db = database(), budget = new BudgetRepository(db, "account");
    const productions = new ProductionRepository(db, "account", { maxClockSkewMs: 0 });
-   await budget.createAccountBudget(100); await productions.create("film", null); await budget.createProductionBudget("film", 100);
+   await productions.create("film", null); await budget.createProductionBudget("film", 100);
    await productions.enqueue({ productionId: "film", expectedRevision: 0, nextStatus: "active", nextState: null, action: { id: "action", kind: "generate", paid: false, payload: null } });
    await db.transaction(async (tx) => { const path = hostedActionOperationIndexPath("account", "action"); if (!await tx.get(path)) tx.create(path, emptyActionOperationIndex("film", "action")); tx.create("preparation/test", { revision: 1 }); });
    const lease = await productions.claim("film", "action", 1, "worker", "claim", 10_000); if (!lease) throw new Error("missing lease");
@@ -134,7 +135,7 @@ function cases(name: string, database: () => StateDatabase): void {
    expect(preparations).toBe(2);
   });
   test("dispatch is single-use, lease fenced and rechecks authority", async () => {
-   const s = await setup(1000, 1000); const request = await s.create("film");
+   const s = await setup(1000); const request = await s.create("film");
    const first = await s.operations.beginOperation(request);
    s.revoke(); await expect(s.operations.authorizeDispatch({ ...request, operationId: first.operation.id })).rejects.toThrow("revoked");
    expect((await s.operations.getOperation(first.operation.id))?.state).toBe("reserved");
@@ -145,10 +146,10 @@ function cases(name: string, database: () => StateDatabase): void {
    expect((await t.operations.beginOperation(r)).disposition).toBe("held");
   });
   test("acknowledgement resumes polling, and lost response remains held", async () => {
-   const s = await setup(1000, 1000); const request = await s.create("film");
+   const s = await setup(1000); const request = await s.create("film");
    const op = await s.operations.beginOperation(request); const permit = await s.operations.authorizeDispatch({ ...request, operationId: op.operation.id });
    await s.operations.markUnknown(permit); expect((await s.operations.beginOperation(request)).disposition).toBe("held");
-   expect((await s.budget.getAccountBudget())?.reservedMicros).toBe(60);
+   expect((await s.budget.getProductionBudget("film"))?.reservedMicros).toBe(60);
    await expect(s.operations.recordAcknowledgement({ ...permit, nonce: "wrong" }, "job", "ack")).rejects.toThrow("nonce");
    await s.operations.recordAcknowledgement(permit, "job", "ack"); await s.operations.recordAcknowledgement(permit, "job", "ack");
    const resumed = await s.operations.beginOperation(request); expect(resumed.disposition).toBe("poll"); expect(resumed.operation.providerJobId).toBe("job");
@@ -160,18 +161,18 @@ function cases(name: string, database: () => StateDatabase): void {
    await s.operations.recordResultPendingCost(permit, "cas-result");
    expect((await s.operations.beginOperation(request)).disposition).toBe("held");
    await expect(s.operations.recordResultAndAccount(permit, "cas-result", "untrusted")).rejects.toThrow("untrusted");
-   expect((await s.budget.getAccountBudget())?.reservedMicros).toBe(60);
+   expect((await s.budget.getProductionBudget("film"))?.reservedMicros).toBe(60);
    await s.operations.recordResultAndAccount(permit, "cas-result", "verified");
    const settledHead = await s.db.transaction((tx) => readActionOperationIndexInTransaction(tx, "account", "film", request.lease.actionId));
    expect(settledHead.stateCounts.settled).toBe(1); expect(settledHead.stateCounts.result_ready).toBe(0);
    await s.operations.recordResultAndAccount(permit, "cas-result", "verified");
    expect((await s.db.transaction((tx) => readActionOperationIndexInTransaction(tx, "account", "film", request.lease.actionId))).revision).toBe(settledHead.revision);
    await expect(s.operations.recordResultAndAccount(permit, "different", "verified")).rejects.toThrow("conflict");
-   expect(await s.budget.getAccountBudget()).toEqual({ limitMicros: 100, reservedMicros: 0, spentMicros: 40, breached: false, revision: 2 });
+   expect(await s.budget.getProductionBudget("film")).toEqual({ limitMicros: 100, reservedMicros: 0, spentMicros: 40, breached: false, revision: 2 });
    expect((await s.operations.beginOperation(request)).disposition).toBe("reuse");
   });
   test("cancellation blocks dispatch but late observations can settle without advancing production", async () => {
-   const s = await setup(1000, 1000); const request = await s.create("film");
+   const s = await setup(1000); const request = await s.create("film");
    const first = await s.operations.beginOperation(request); const pending = await s.operations.beginOperation({ ...request, logicalStepId: "other" });
    const permit = await s.operations.authorizeDispatch({ ...request, operationId: first.operation.id });
    await s.productions.cancel("film", 1);
@@ -179,31 +180,31 @@ function cases(name: string, database: () => StateDatabase): void {
    await s.operations.recordAcknowledgement(permit, "job", "ack"); await s.operations.recordResultAndAccount(permit, "result", "verified");
    expect((await s.productions.getProduction("film"))?.status).toBe("cancelled");
    expect((await s.productions.getProduction("film"))?.revision).toBe(2);
-   expect((await s.budget.getAccountBudget())?.reservedMicros).toBe(60);
+   expect((await s.budget.getProductionBudget("film"))?.reservedMicros).toBe(60);
   });
   test("cancelling an undispatched reservation releases it without racing a permit", async () => {
    const s = await setup(); const request = await s.create("film");
    const op = await s.operations.beginOperation(request);
    await s.operations.cancelReservedOperation(op.operation.id); await s.operations.cancelReservedOperation(op.operation.id);
-   expect((await s.budget.getAccountBudget())?.reservedMicros).toBe(0);
+   expect((await s.budget.getProductionBudget("film"))?.reservedMicros).toBe(0);
    await expect(s.operations.authorizeDispatch({ ...request, operationId: op.operation.id })).rejects.toThrow("not dispatchable");
   });
-  test("evidence-backed non-submission releases exactly once; overage breaches both caps", async () => {
-   const s = await setup(1000, 1000); const request = await s.create("film");
+  test("evidence-backed non-submission releases exactly once; overage breaches the production cap", async () => {
+   const s = await setup(1000); const request = await s.create("film");
    const op = await s.operations.beginOperation(request); const permit = await s.operations.authorizeDispatch({ ...request, operationId: op.operation.id });
    await s.operations.markUnknown(permit);
    await expect(s.operations.reconcileOperation(permit, "untrusted")).rejects.toThrow("untrusted");
    await s.operations.reconcileOperation(permit, "verified"); await s.operations.reconcileOperation(permit, "verified");
-   expect((await s.budget.getAccountBudget())?.reservedMicros).toBe(0);
+   expect((await s.budget.getProductionBudget("film"))?.reservedMicros).toBe(0);
    expect((await s.operations.beginOperation(request)).disposition).toBe("held");
    const other = await s.operations.beginOperation({ ...request, logicalStepId: "second" });
    const permit2 = await s.operations.authorizeDispatch({ ...request, operationId: other.operation.id });
    s.setActual(61); await s.operations.recordResultAndAccount(permit2, "result", "verified");
-   expect((await s.budget.getAccountBudget())?.breached).toBe(true); expect((await s.budget.getProductionBudget("film"))?.breached).toBe(true);
+   expect((await s.budget.getProductionBudget("film"))?.breached).toBe(true);
    await expect(s.operations.beginOperation({ ...request, logicalStepId: "third" })).rejects.toThrow("budget breached");
   });
   test("provisional metered operation consumes budget with actualMicros null and transitions to billed with delta", async () => {
-   const s = await setup(1000, 1000);
+   const s = await setup(1000);
    const request = await s.create("film");
    const op = await s.operations.beginOperation(request);
    const permit = await s.operations.authorizeDispatch({ ...request, operationId: op.operation.id });
@@ -231,14 +232,14 @@ function cases(name: string, database: () => StateDatabase): void {
     provisionalMicros: 35,
    });
 
-   const acctBudget = await s.budget.getAccountBudget();
+   const acctBudget = await s.budget.getProductionBudget("film");
    expect(acctBudget?.spentMicros).toBe(35);
    expect(acctBudget?.reservedMicros).toBe(0);
    const indexRev1 = (await s.db.transaction((tx) => readActionOperationIndexInTransaction(tx, "account", "film", request.lease.actionId))).revision;
 
    // 2. Idempotent replay: changes no counter, no reservation, no index revision
    await s.operations.recordResultAndAccount(permit, "result-1", "sha256:metered-evidence");
-   expect((await s.budget.getAccountBudget())?.spentMicros).toBe(35);
+   expect((await s.budget.getProductionBudget("film"))?.spentMicros).toBe(35);
    expect((await s.db.transaction((tx) => readActionOperationIndexInTransaction(tx, "account", "film", request.lease.actionId))).revision).toBe(indexRev1);
 
    // 3. Late bill replaces debit once: delta (B - M = 45 - 35 = 10)
@@ -260,7 +261,7 @@ function cases(name: string, database: () => StateDatabase): void {
    expect(billedRes?.settlementEvidence).toBe("sha256:late-bill");
    expect(billedRes?.accounting).toEqual(billedOp?.accounting);
 
-   const billedAcct = await s.budget.getAccountBudget();
+   const billedAcct = await s.budget.getProductionBudget("film");
    expect(billedAcct?.spentMicros).toBe(45);
    // Index revision did not change on metered -> billed transition
    expect((await s.db.transaction((tx) => readActionOperationIndexInTransaction(tx, "account", "film", request.lease.actionId))).revision).toBe(indexRev1);
@@ -270,7 +271,7 @@ function cases(name: string, database: () => StateDatabase): void {
    await expect(s.operations.recordResultAndAccount(permit, "result-1", "sha256:conflict-bill")).rejects.toThrow("billed accounting conflict");
   });
   test("recordResultAndAccount rejects when reservation does not match operation identity or basis mirror", async () => {
-   const s = await setup(1000, 1000);
+   const s = await setup(1000);
    const request = await s.create("film");
    const op = await s.operations.beginOperation(request);
    const permit = await s.operations.authorizeDispatch({ ...request, operationId: op.operation.id });

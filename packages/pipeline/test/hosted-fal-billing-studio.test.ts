@@ -43,14 +43,13 @@ const UNUSED_STORE: ArtifactStore = {
  verify: async () => false,
 };
 
-/** A studio-v1 production whose still parent action has finished, with its three budgets. */
+/** A studio-v1 production whose still parent action has finished, with production and station budgets. */
 async function seed(db: StateDatabase): Promise<BudgetRepository> {
  await db.transaction(async (tx) => {
   tx.create(hostedProductionPath(ACCOUNT, PRODUCTION), { id: PRODUCTION, revision: 1, status: "active", state: { hostedAdmission: STUDIO_ADMISSION }, updatedAtMs: CLOCK_MS } as unknown as Json);
   tx.create(hostedActionPath(ACCOUNT, PARENT), { id: PARENT, productionId: PRODUCTION, kind: "studio.generate", paid: false, status: "succeeded", createdAtMs: CLOCK_MS } as unknown as Json);
  });
  const budget = new BudgetRepository(db, ACCOUNT);
- await budget.createAccountBudget(2_000_000);
  await budget.createProductionBudget(PRODUCTION, 2_000_000);
  await budget.createStationBudget(PRODUCTION, STATION, 2_000_000);
  return budget;
@@ -170,7 +169,7 @@ describe("E11b: a studio fal still settles from its billing event or its operato
   expect(result).toMatchObject({ status: "settled", operationId: op.id, actualMicros: 35_000 });
   expect(await db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, op.id))).toMatchObject({ state: "settled", accounting: { basis: "provider_billed" } });
   expect(await db.get<Reservation>(reservationPath(ACCOUNT, op.id))).toMatchObject({ status: "settled", actualMicros: 35_000, accounting: { basis: "provider_billed" } });
-  expect(await budget.getAccountBudget()).toMatchObject({ spentMicros: 35_000, reservedMicros: 0 });
+  expect(await budget.getProductionBudget(PRODUCTION)).toMatchObject({ spentMicros: 35_000, reservedMicros: 0 });
   expect(await budget.getStationBudget(PRODUCTION, STATION)).toMatchObject({ spentMicros: 35_000, reservedMicros: 0 });
  });
 
@@ -182,7 +181,7 @@ describe("E11b: a studio fal still settles from its billing event or its operato
    const op = stillOperation(FIRST, 253);
    await admit(db, budget, op);
    expect(await reconcile(db, op.id, billingFetch([{ request_id: REQUEST_ID, cost_total: price }]))).toMatchObject({ status: "settled", actualMicros: expected });
-   expect(await budget.getAccountBudget()).toMatchObject({ spentMicros: expected, reservedMicros: 0, breached });
+   expect(await budget.getProductionBudget(PRODUCTION)).toMatchObject({ spentMicros: expected, reservedMicros: 0, breached });
   }
  });
 
@@ -192,7 +191,7 @@ describe("E11b: a studio fal still settles from its billing event or its operato
   const op = { ...stillOperation(FIRST, 50_000), endpointId: "fal.queue" };
   await admit(db, budget, op);
   expect(await reconcile(db, op.id, billingFetch([{ request_id: REQUEST_ID, cost_total: 0.035 }]))).toMatchObject({ status: "settled", actualMicros: 35_000 });
-  expect(await budget.getAccountBudget()).toMatchObject({ spentMicros: 35_000, reservedMicros: 0 });
+  expect(await budget.getProductionBudget(PRODUCTION)).toMatchObject({ spentMicros: 35_000, reservedMicros: 0 });
  });
 
  test("a fal still whose billing event has not appeared yet stays result_ready with its reservation held", async () => {
@@ -254,7 +253,7 @@ describe("E11b: a studio fal still settles from its billing event or its operato
    tx.set(path, { ...record, providerJobId: "another-job" });
   });
   expect(await readStudioSettlementHold(db, ACCOUNT, op.id)).toBeNull();
-  expect((await budget.getAccountBudget())?.reservedMicros).toBe(50_000);
+  expect((await budget.getProductionBudget(PRODUCTION))?.reservedMicros).toBe(50_000);
  });
 
  test("a pending fal billing read is offered distinctly and an arriving event invalidates a prepared owner act", async () => {
@@ -276,7 +275,7 @@ describe("E11b: a studio fal still settles from its billing event or its operato
   expect(await readStudioSettlementHold(db, ACCOUNT, op.id)).toBeNull();
   expect((await studioSpendPage(db, address)).toSettle).toEqual([]);
   await expect(recordOwnerAct(db, ACCOUNT, { actor, challengeId: prepared.challengeId, response: "passkey-ok" }, { authority, clock: () => CLOCK_MS, verifier: { verify: async () => ({ credentialId: "key" }) } })).rejects.toMatchObject({ code: "moved" });
-  expect(await budget.getAccountBudget()).toMatchObject({ spentMicros: 35_000, reservedMicros: 0 });
+  expect(await budget.getProductionBudget(PRODUCTION)).toMatchObject({ spentMicros: 35_000, reservedMicros: 0 });
  });
 
  test("a pending fal run settled by its owner is final and the sweep does not read it again", async () => {
@@ -294,14 +293,14 @@ describe("E11b: a studio fal still settles from its billing event or its operato
   const authority = personAccountAuthority;
   const prepared = await prepareOwnerAct(db, ACCOUNT, { actor, act: { kind: "write_off", operationId: op.id } }, { authority, clock: () => CLOCK_MS });
   await recordOwnerAct(db, ACCOUNT, { actor, challengeId: prepared.challengeId, response: "passkey-ok" }, { authority, clock: () => CLOCK_MS, verifier: { verify: async () => ({ credentialId: "key" }) } });
-  const before = await budget.getAccountBudget();
+  const before = await budget.getProductionBudget(PRODUCTION);
   let requests = 0;
   const options = { ...pendingOptions, fetchImpl: (async () => { requests++; return new Response("{}"); }) as unknown as typeof fetch };
   await settleStudioOpenOperations(db, address, options);
   const current = await db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, op.id));
   expect(current?.accounting).toEqual({ schema: 1, basis: "owner_write_off" });
   expect(requests).toBe(0);
-  expect(await budget.getAccountBudget()).toEqual(before);
+  expect(await budget.getProductionBudget(PRODUCTION)).toEqual(before);
   expect(await readStudioSettlementHold(db, ACCOUNT, op.id)).toBeNull();
   expect((await studioSpendPage(db, address)).toSettle).toEqual([]);
  });
@@ -325,7 +324,7 @@ describe("E11b: a studio fal still settles from its billing event or its operato
   expect(outcome).toMatchObject({ status: "settled", basis: "operator_invoice", micros: 20_000 });
   expect(await db.get<Reservation>(reservationPath(ACCOUNT, op.id))).toMatchObject({ status: "settled", actualMicros: 20_000, accounting: { basis: "operator_invoice", priorMetered: null } });
   expect(await db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, op.id))).toMatchObject({ state: "settled", accounting: { basis: "operator_invoice" } });
-  expect(await budget.getAccountBudget()).toMatchObject({ spentMicros: 20_000, reservedMicros: 0, breached: false });
+  expect(await budget.getProductionBudget(PRODUCTION)).toMatchObject({ spentMicros: 20_000, reservedMicros: 0, breached: false });
   expect(await budget.getProductionBudget(PRODUCTION)).toMatchObject({ spentMicros: 20_000, reservedMicros: 0 });
   expect(await budget.getStationBudget(PRODUCTION, STATION)).toMatchObject({ spentMicros: 20_000, reservedMicros: 0 });
  });
@@ -337,7 +336,7 @@ describe("E11b: a studio fal still settles from its billing event or its operato
   await admit(db, budget, op);
 
   expect(await settleStudioOperation(db, { accountId: ACCOUNT, productionId: PRODUCTION }, op.id, invoiceOptions([signedInvoice(op.id, 60_000, "INV-FAL-2", keys.privateKey)]))).toMatchObject({ status: "settled", basis: "operator_invoice", micros: 60_000 });
-  expect(await budget.getAccountBudget()).toMatchObject({ spentMicros: 60_000, breached: true });
+  expect(await budget.getProductionBudget(PRODUCTION)).toMatchObject({ spentMicros: 60_000, breached: true });
   expect(await budget.getProductionBudget(PRODUCTION)).toMatchObject({ spentMicros: 60_000, breached: true });
   expect(await budget.getStationBudget(PRODUCTION, STATION)).toMatchObject({ spentMicros: 60_000, breached: true });
 

@@ -2,7 +2,7 @@ import type { CreativeStation } from "../../../../core/src/studio/common.ts";
 import { hostedActionPath, StateConflict, type Action } from "../production-state.ts";
 import type { StudioRuntime } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
-import { StudioRendererWaiting } from "./generation.ts";
+import { StudioRendererWaiting } from "./renderer-wait.ts";
 import { STUDIO_GENERATE_ACTION_KIND, STUDIO_INTERPRET_ACTION_KIND, STUDIO_MEDIA_ACTION_KIND } from "./kind.ts";
 import { advanceStudio } from "./loop.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";

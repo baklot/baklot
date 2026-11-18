@@ -55,11 +55,13 @@ test("real invited sessions are members and owner-only routes refuse them", asyn
   await withServer(deps, [], async (port) => {
     const request = async (method: "GET" | "POST", path: string, session?: { cookie: string; csrf: string }, value?: unknown) => {
       const body = value === undefined ? undefined : Buffer.from(JSON.stringify(value));
-      return loopbackRequest(port, { method, path, headers: {
-        ...(method === "POST" ? { origin } : {}),
-        ...(session === undefined ? {} : { cookie: session.cookie, "x-csrf-token": session.csrf }),
-        ...(body === undefined ? {} : { "content-type": "application/json", "content-length": String(body.length) }),
-      }, body });
+      return loopbackRequest(port, {
+        method, path, headers: {
+          ...(method === "POST" ? { origin } : {}),
+          ...(session === undefined ? {} : { cookie: session.cookie, "x-csrf-token": session.csrf }),
+          ...(body === undefined ? {} : { "content-type": "application/json", "content-length": String(body.length) }),
+        }, body
+      });
     };
     const login = async (email: string) => {
       expect((await request("POST", "/auth/code", undefined, { email })).status).toBe(202);
@@ -103,10 +105,15 @@ test("real invited sessions are members and owner-only routes refuse them", asyn
       expect(invitation.status).toBe(200);
       const member = await login(email);
       expect(JSON.parse((await request("GET", "/auth/session", member)).body).standing).toBe("member");
-      for (const path of ["/api/studio/account/keys", "/account/keys", "/api/studio/account/limits", "/oauth/consent/example", invitations]) {
+      for (const path of ["/account/keys", "/oauth/consent/example", invitations]) {
         const response = await request("GET", path, member);
         expect(response.status).toBe(403);
         expect(JSON.parse(response.body)).toEqual({ error: "not_an_owner" });
+      }
+      for (const path of ["/api/studio/account/providers", "/api/studio/account/limits"]) {
+        const response = await request("GET", path, member);
+        expect(response.status).toBe(404);
+        expect(JSON.parse(response.body)).toEqual({ error: "not_found" });
       }
       for (const [path, body] of [
         ["/api/studio/productions", { title: "Forbidden", createToken: "forbidden" }],
@@ -118,12 +125,16 @@ test("real invited sessions are members and owner-only routes refuse them", asyn
         expect(response.status).toBe(403);
         expect(JSON.parse(response.body)).toEqual({ error: "not_an_owner" });
       }
-      const wrongCsrf = await loopbackRequest(port, { method: "POST", path: "/api/studio/productions",
-        headers: { origin, cookie: member.cookie, "x-csrf-token": "wrong" } });
+      const wrongCsrf = await loopbackRequest(port, {
+        method: "POST", path: "/api/studio/productions",
+        headers: { origin, cookie: member.cookie, "x-csrf-token": "wrong" }
+      });
       expect(wrongCsrf.status).toBe(403);
       expect(JSON.parse(wrongCsrf.body)).toEqual({ error: "csrf_refused" });
-      const wrongOrigin = await loopbackRequest(port, { method: "POST", path: "/api/studio/productions",
-        headers: { origin: "https://elsewhere.example", cookie: member.cookie, "x-csrf-token": member.csrf } });
+      const wrongOrigin = await loopbackRequest(port, {
+        method: "POST", path: "/api/studio/productions",
+        headers: { origin: "https://elsewhere.example", cookie: member.cookie, "x-csrf-token": member.csrf }
+      });
       expect(wrongOrigin.status).toBe(403);
       expect(JSON.parse(wrongOrigin.body)).toEqual({ error: "origin_refused" });
       const enrollment = await request("POST", "/account/passkeys/options", member, {});
@@ -165,8 +176,10 @@ test("real invited sessions are members and owner-only routes refuse them", asyn
             madeOn: { version: null, bindingDigest: studioDigest("note binding") }, anchor: null,
             author: { kind: "person", accountId: author }, body: "A note.", createdAt: new Date().toISOString(),
           });
-          tx.set(headPath, { format: STUDIO_STAGE_NOTE_HEAD_FORMAT, productionId, stageId: "storyboard",
-            notes: [...(head?.notes ?? []), { id: noteId, answer: false, withdrawal: false }] });
+          tx.set(headPath, {
+            format: STUDIO_STAGE_NOTE_HEAD_FORMAT, productionId, stageId: "storyboard",
+            notes: [...(head?.notes ?? []), { id: noteId, answer: false, withdrawal: false }]
+          });
         });
         const reply = await request("POST", `/api/studio/productions/${productionId}/stages/storyboard/notes/${noteId}/withdraw`, member, {});
         expect(reply.status).toBe(role === "approver" ? 403 : 200);
@@ -185,8 +198,10 @@ test("real invited sessions are members and owner-only routes refuse them", asyn
             madeOn: { version: null, bindingDigest: studioDigest("note binding") }, anchor: null,
             author: { kind: "person", accountId: member.accountId }, body: "Racing note.", createdAt: new Date().toISOString(),
           });
-          tx.set(headPath, { format: STUDIO_STAGE_NOTE_HEAD_FORMAT, productionId, stageId: "storyboard",
-            notes: [...(head?.notes ?? []), { id: noteId, answer: false, withdrawal: false }] });
+          tx.set(headPath, {
+            format: STUDIO_STAGE_NOTE_HEAD_FORMAT, productionId, stageId: "storyboard",
+            notes: [...(head?.notes ?? []), { id: noteId, answer: false, withdrawal: false }]
+          });
         });
         transactions = 0;
         beforeSecondTransaction = async () => {
@@ -224,15 +239,21 @@ test("an unlisted operator proof account owns its production and can manage invi
     proof: { accountEmail: "proof@example.com", operatorPublicKeyPem: signing.publicKey.export({ type: "spki", format: "pem" }).toString() },
   });
   await withServer(deps, [], async (port) => {
-    const signed = operatorProofRequest({ privateKey: signing.privateKey, timestamp: now,
-      passkey: operatorPasskeyOf({ credentialId: randomBytes(32).toString("base64url"), publicKey: credential.publicKey }) });
+    const signed = operatorProofRequest({
+      privateKey: signing.privateKey, timestamp: now,
+      passkey: operatorPasskeyOf({ credentialId: randomBytes(32).toString("base64url"), publicKey: credential.publicKey })
+    });
     const issued = await loopbackRequest(port, { method: signed.method, path: signed.path, headers: signed.headers, body: Buffer.from(signed.body) });
     expect(issued.status).toBe(200);
     const { cookieName, cookieValue } = JSON.parse(issued.body) as { cookieName: string; cookieValue: string };
     const request = async (method: "GET" | "POST", path: string, input?: unknown) => {
       const body = input === undefined ? undefined : Buffer.from(JSON.stringify(input));
-      return loopbackRequest(port, { method, path, headers: { cookie: `${cookieName}=${cookieValue}`, origin,
-        "x-csrf-token": csrfTokenFor(cookieValue), ...(body === undefined ? {} : { "content-type": "application/json" }) }, body });
+      return loopbackRequest(port, {
+        method, path, headers: {
+          cookie: `${cookieName}=${cookieValue}`, origin,
+          "x-csrf-token": csrfTokenFor(cookieValue), ...(body === undefined ? {} : { "content-type": "application/json" })
+        }, body
+      });
     };
     expect(JSON.parse((await request("GET", "/auth/session")).body).standing).toBe("owner");
     const created = await request("POST", "/api/studio/productions", { title: "Proof owner", createToken: "proof-owner" });

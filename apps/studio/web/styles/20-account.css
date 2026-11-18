@@ -1,5 +1,6 @@
-/* The account screens: sign in, passkey, keys, spending limits, connected agents and connect an agent. Page layout only:
-   material, type, controls, statuses and focus come from identity.css. The rules are the approved mock's studio.css. */
+/* The account screens: sign in, passkey, a provider's key, spending limits, connected agents and connect an agent. Page
+   layout only: material, type, controls, statuses and focus come from identity.css. The rules are the approved mock's
+   studio.css. */
 
 /* ---- The door's room ------------------------------------------------------------------------------------------------- */
 /* Sign in, passkey and connect an agent stand in front of a lens instead of the room. */
@@ -59,21 +60,16 @@ main:has(> .corner) { padding-bottom: 96px; }
 .panel-form button { align-self: flex-start; margin-top: 8px; }
 .consent-actions { display: flex; flex-wrap: wrap; gap: 12px; }
 
-/* ---- Account: keys, limits, connected agents ------------------------------------------------------------------------- */
-.account.keys { max-width: 1040px; }
+/* ---- Account: a provider's key, limits, connected agents ------------------------------------------------------------- */
 .account.limits { max-width: 1080px; }
 .account.agents { max-width: 900px; }
 .agent-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 16px; }
 .agent-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; }
-/* Keys: a pane for each kind of work a key does, a ruled row for each provider in it. From 900px a row reads across: what
-   the key is for and whether one is saved, then the field that saves it. */
+/* A provider's key: one ruled row in its pane. From 900px the row reads across: whether a key is saved and works, and
+   where to get one, then the field that saves it. */
 .key-group { padding: 0 24px 2px; }
-.key-group + .key-group { margin-top: 20px; }
 .key-group-head { padding: 18px 0 16px; border-bottom: 1px solid var(--hair); }
-.key-group-head .meta { margin-top: 4px; }
 .key-row { padding: 18px 0 20px; }
-.key-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
-.key-use { margin-top: 6px; }
 .key-about .meta { margin-top: 4px; }
 .key-form { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px; margin-top: 14px; }
 .key-form > div { flex: 1 1 170px; min-width: 0; }
@@ -85,7 +81,8 @@ main:has(> .corner) { padding-bottom: 96px; }
   .key-row > .status-line { grid-column: 1 / -1; }
 }
 .ledger-pane { margin-bottom: 20px; padding: 6px 8px; }
-.limits-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 16px 20px; padding: 20px 22px 22px; }
+/* Labels wrap to different lengths; each row of fields lines up on its fields, the labels rising above them. */
+.limits-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); align-items: end; gap: 16px 20px; padding: 20px 22px 22px; }
 .limits-form .actions { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: 12px 20px; }
 .limits-form .actions .meta { margin-top: 0; }
 .limits-form > .status-line { grid-column: 1 / -1; }

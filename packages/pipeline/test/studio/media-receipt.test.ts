@@ -52,7 +52,6 @@ describe("synchronous media receipts", () => {
   const routing = defaultClassRoutingRecords({ productionId: ADDRESS.productionId, catalog: [entry] }).records;
   await commissionStudioProduction(db, { ...ADDRESS, budgetLimitMicros: 100_000, policy: f3Policy(), classRouting: routing }, { clock: () => NOW });
   const budgets = new BudgetRepository(db, ACCOUNT);
-  await budgets.createAccountBudget(100_000);
   await db.transaction(async (tx) => {
    tx.create(operationClassSettingsPath(ACCOUNT), { schemaVersion: 1, revision: 1, classes: { "final-voice": { maxOperationMicroUsd: 1000 } } });
    tx.create(`providerCredentials/${hostedCredentialDocumentId(ACCOUNT, "elevenLabs")}`, { schema: 1, revision: 1, state: "active" });

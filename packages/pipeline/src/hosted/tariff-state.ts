@@ -35,7 +35,7 @@ function paths(accountId: string, provider: string, model: string, revision: num
  const root = `hostedAccounts/${hostedAccountKey(accountId)}/providerTariffs/${tariffKey(provider, model)}`;
  return { current: root, version: `${root}/versions/${revision}` };
 }
-function validate(tariff: SignedTariff, keys: Readonly<Record<string, KeyLike>>, now: number): void {
+export function validateSignedTariff(tariff: SignedTariff, keys: Readonly<Record<string, KeyLike>>, now: number): void {
  const s = tariff?.statement;
  if (!s || (s.schema !== 1 && s.schema !== 2 && s.schema !== 3) || !s.accountId || !s.provider || !s.model || !s.capability || !s.signerId || !Number.isSafeInteger(s.revision) || s.revision < 1 || !Number.isSafeInteger(s.maximumMicros) || s.maximumMicros < 1 || s.coverage !== "all-provider-accepted-requests" || !Number.isSafeInteger(s.validFromMs) || !Number.isSafeInteger(s.validUntilMs) || s.validFromMs < 0 || s.validUntilMs <= s.validFromMs || !Number.isSafeInteger(now) || now < s.validFromMs || now >= s.validUntilMs || !/^sha256:[0-9a-f]{64}$/.test(s.evidenceDigest)) throw new StateConflict("invalid or expired tariff evidence");
  if ((s.schema === 2 || s.schema === 3) && (s.capability !== "review" || !s.reviewRates || typeof s.reviewRates.serviceTier !== "string" || !s.reviewRates.serviceTier.trim() || !Number.isSafeInteger(s.reviewRates.inputMicrosPerMillion) || s.reviewRates.inputMicrosPerMillion < 0 || !Number.isSafeInteger(s.reviewRates.outputMicrosPerMillion) || s.reviewRates.outputMicrosPerMillion < 0)) throw new StateConflict("invalid review tariff rates");
@@ -62,16 +62,38 @@ function validate(tariff: SignedTariff, keys: Readonly<Record<string, KeyLike>>,
 export class TariffRepository {
  constructor(private readonly db: StateDatabase, private readonly accountId: string, private readonly trustedKeys: Readonly<Record<string, KeyLike>>, private readonly clock: () => number = Date.now) { hostedAccountKey(accountId); }
  async install(tariff: SignedTariff, expectedRevision: number): Promise<void> {
-  validate(tariff, this.trustedKeys, this.clock());
-  const s = tariff.statement;
-  if (s.accountId !== this.accountId || !Number.isSafeInteger(expectedRevision) || expectedRevision < 0 || s.revision !== expectedRevision + 1 || !Number.isSafeInteger(s.revision)) throw new StateConflict("tariff revision or account conflict");
-  const path = paths(this.accountId, s.provider, s.model, s.revision);
-  await this.db.transaction(async (tx) => {
-   const current = await tx.get<CurrentTariff>(path.current);
-   const existing = await tx.get<SignedTariff>(path.version);
-   if ((current?.revision ?? 0) !== expectedRevision || existing) throw new StateConflict("tariff revision conflict");
-   tx.create(path.version, tariff); tx.set(path.current, { revision: s.revision, digest: tariffDigest(tariff) } satisfies CurrentTariff);
+  await this.db.transaction(tx => this.installBatchInTransaction(tx, [{ tariff, expectedRevision }]));
+ }
+ /** Validate the whole batch and read every version before writing any. The caller owns the transaction. */
+ async installBatchInTransaction(tx: StateTransaction, entries: readonly { tariff: SignedTariff; expectedRevision: number }[]): Promise<void> {
+  const targets = new Set<string>();
+  const prepared = entries.map(({ tariff, expectedRevision }) => {
+   validateSignedTariff(tariff, this.trustedKeys, this.clock());
+   const s = tariff.statement;
+   if (s.accountId !== this.accountId || !Number.isSafeInteger(expectedRevision) || expectedRevision < 0 || s.revision !== expectedRevision + 1 || !Number.isSafeInteger(s.revision)) throw new StateConflict("tariff revision or account conflict");
+   const path = paths(this.accountId, s.provider, s.model, s.revision);
+   if (targets.has(path.current)) throw new StateConflict("duplicate tariff target");
+   targets.add(path.current);
+   return { tariff, expectedRevision, path };
   });
+  let conflict = false;
+  for (const item of prepared) {
+   const current = await tx.get<CurrentTariff>(item.path.current);
+   const existing = await tx.get<SignedTariff>(item.path.version);
+   if ((current?.revision ?? 0) !== item.expectedRevision || existing !== null) conflict = true;
+  }
+  if (conflict) throw new StateConflict("tariff revision conflict");
+  for (const { tariff, path } of prepared) {
+   tx.create(path.version, tariff);
+   tx.set(path.current, { revision: tariff.statement.revision, digest: tariffDigest(tariff) } satisfies CurrentTariff);
+  }
+ }
+ /** The revision of the current verified tariff for one route and model: 0 when none is installed. Reads only. */
+ async currentRevision(provider: string, model: string): Promise<number> {
+  const current = await this.db.get<CurrentTariff>(paths(this.accountId, provider, model, 1).current);
+  if (current === null) return 0;
+  if (!Number.isSafeInteger(current.revision) || current.revision < 1 || !/^[0-9a-f]{64}$/.test(current.digest)) throw new StateConflict("tariff record is malformed");
+  return current.revision;
  }
  async currentInTransaction(tx: StateTransaction, provider: string, model: string): Promise<SignedTariff> {
   const root = paths(this.accountId, provider, model, 1);
@@ -79,7 +101,7 @@ export class TariffRepository {
   if (!current || !Number.isSafeInteger(current.revision) || current.revision < 1) throw new StateConflict("verified tariff unavailable");
   const tariff = await tx.get<SignedTariff>(paths(this.accountId, provider, model, current.revision).version);
   if (!tariff) throw new StateConflict("verified tariff unavailable");
-  validate(tariff, this.trustedKeys, this.clock());
+  validateSignedTariff(tariff, this.trustedKeys, this.clock());
   const s = tariff.statement;
   if (s.accountId !== this.accountId || s.provider !== provider || s.model !== model || s.revision !== current.revision || tariffDigest(tariff) !== current.digest) throw new StateConflict("tariff binding conflict");
   return tariff;

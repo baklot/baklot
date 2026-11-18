@@ -50,7 +50,7 @@ import {
 import { studioArtifactInputDigest, studioGateBinding } from "../../src/hosted/studio/graph.ts";
 import { afterStudioAct } from "../../src/hosted/studio/after-act.ts";
 import { StudioMediaFetchRefused, type StudioMediaFetchBinding } from "../../src/hosted/studio/media-fetch.ts";
-import { readStudioRendererWait, studioRendererWaitPath, STUDIO_RENDERER_WAIT_FORMAT } from "../../src/hosted/studio/renderer-wait.ts";
+import { readStudioRendererWait, StudioRendererWaiting, studioRendererWaitPath, STUDIO_RENDERER_WAIT_FORMAT } from "../../src/hosted/studio/renderer-wait.ts";
 import { loadStudioReviewState, openStudioReviewVersion, prepareStudioDecision, recordStudioDecision } from "../../src/hosted/studio/review.ts";
 import {
   beginStudioGeneration,
@@ -59,7 +59,6 @@ import {
   executeStudioGeneration,
   loadStudioGenerationContext,
   resumeStudioRendererWait,
-  StudioRendererWaiting,
   type StudioGenerationClaim,
   type StudioGenerationContext,
   type StudioGenerationRuntime,
@@ -1233,7 +1232,7 @@ describe("recovery, retries and fences: a provider answer is never lost or resen
     const fast = await executeStudioGeneration(w.db, ADDRESS, lease, w.runtime);
     expect(fast.outcome).toMatchObject({ outcome: "result", artifactId: "shot-still/SH01/1", revision: 1 });
     open();
-    await expect(slow).rejects.toThrow("production revision moved since the claim");
+    await expect(slow).rejects.toBeInstanceOf(StateConflict);
     const artifact = await readStudioArtifact(w.db, { accountId: ACCOUNT, productionId: PRODUCTION, artifactId: "shot-still/SH01/1" });
     expect(artifact!.revision.revision).toBe(1);
     expect(fast.outcome).toMatchObject({ digest: artifact!.pointer.digest });
@@ -1742,7 +1741,7 @@ describe("catalog changes before generation dispatch", () => {
       }
     });
     await settlement.recordResultAndAccount({ operationId: replacementId, nonce: replacement.dispatchNonce }, replacement.resultDigest, "replacement-cost");
-    expect((await new BudgetRepository(w.db, ACCOUNT).getAccountBudget())?.reservedMicros).toBe(0);
+    expect((await new BudgetRepository(w.db, ACCOUNT).getProductionBudget(ADDRESS.productionId))?.reservedMicros).toBe(0);
     expect((await w.db.get<Action>(hostedActionPath(ACCOUNT, queued.actionId)))?.status).toBe("succeeded");
   });
 
@@ -1790,7 +1789,7 @@ describe("catalog changes before generation dispatch", () => {
     expect(finished.outcome).toMatchObject({ outcome: "not_submitted", reason: "spend_refused", notSubmittedReason: "catalog_changed" });
     expect((await w.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, first.operation.id)))?.state).toBe("not_submitted");
     expect(w.transport.sent).toHaveLength(0);
-    expect((await new BudgetRepository(w.db, ACCOUNT).getAccountBudget())?.reservedMicros).toBe(0);
+    expect((await new BudgetRepository(w.db, ACCOUNT).getProductionBudget(ADDRESS.productionId))?.reservedMicros).toBe(0);
   });
 
   test("a result arriving after a catalog change keeps the revision it was admitted under", async () => {

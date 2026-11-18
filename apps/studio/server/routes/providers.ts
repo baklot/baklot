@@ -57,7 +57,14 @@ async function ownerRefusals<T>(action: () => Promise<T>): Promise<T> {
  }
 }
 
-/** The new account and production routes. The app wiring mounts this module in P13. */
+/** The line a settle answer shows: the number of runs it settled. */
+function settledLineOf(after: Json): string {
+ if (!Array.isArray(after)) throw new Error("write-off-many result is not a list of settled operations");
+ const runs = after.length;
+ return runs === 1 ? "Settled 1 run." : `Settled ${runs} runs.`;
+}
+
+/** The account and production provider routes. App wiring mounts this module (app.ts). */
 export function providerRoutes(deps: StudioServerDeps): StudioRouteModule {
  const mediaStore = deps.media?.store;
  const providerFailure = mediaStore === undefined ? undefined : (address: StudioAddress, operationId: string) =>
@@ -136,7 +143,7 @@ export function providerRoutes(deps: StudioServerDeps): StudioRouteModule {
     const result = await ownerRefusals(() => recordOwnerAct(deps.db, person.accountId, { challengeId: body.challengeId as string, actor: person, response: body.response as Json }, {
      ...studioOwnerActOptions(deps, sessionTokenOf(ctx.headers, sessionCookieName(deps.config))), ...(providerFailure === undefined ? {} : { providerFailure }), verifier: createStudioAssertionVerifier({ db: deps.db, rp: relyingPartyOf(deps.config), person }),
     }));
-    ctx.json(200, { kind: result.kind, at: result.at, after: result.after });
+    ctx.json(200, { kind: result.kind, at: result.at, after: result.after, line: settledLineOf(result.after) });
    },
   },
  ];

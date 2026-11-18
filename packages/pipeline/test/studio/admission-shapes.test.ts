@@ -25,7 +25,7 @@ function scenario(entries: readonly CatalogEntry[], draft: StudioGenerationReque
  const models = entries.map(({ provider, model }) => ({ provider, model }));
  const scoped: ProviderCatalog = { revision: catalog.revision, entries, entry: (provider, model) => entries.find((item) => item.provider === provider && item.model === model), forClass: (operationClass) => entries.filter((item) => item.operationClasses.includes(operationClass)) };
  const funds = { availableMicroUsd: 1_000_000, breached: false };
- const facts: StudioAdmissionFacts = { accountId: ACCOUNT, productionId: "film", operationClass: draft.operationClass, stationId: "takes", catalog: scoped, nowDate: "2026-11-16", cap: { kind: "set", maxOperationMicroUsd: 1_000_000 }, credentials: new Map(models.map(({ provider }) => [provider, { revision: 1, state: "active" }])), budgets: { account: funds, production: funds } };
+ const facts: StudioAdmissionFacts = { accountId: ACCOUNT, productionId: "film", operationClass: draft.operationClass, stationId: "takes", catalog: scoped, nowDate: "2026-11-16", cap: { kind: "set", maxOperationMicroUsd: 1_000_000 }, credentials: new Map(models.map(({ provider }) => [provider, { revision: 1, state: "active" }])), budgets: { production: funds } };
  const rule: SelectionInput["rule"] = { mode: pin === undefined ? "cheapest_eligible" : "pinned", permitted: models, fallback: false, estimates: false, ...(pin === undefined ? {} : { pin }) };
  const plan: StudioSelectionPlan = { status: "ready", draft: { quoteCandidates: models, input: { accountId: ACCOUNT, candidates: models, rule, requirements: { generatorProhibited: false, capabilities: [], limits: {}, commercialUse: false }, catalog: { kind: "consulted", revision: scoped.revision, entries, nowDate: facts.nowDate }, credentials: models.map(({ provider }) => ({ provider, state: "active" })), maxOperationMicroUsd: 1_000_000, budgets: { kind: "not_consulted" } } } };
  const built: (StudioGenerationRequest | StudioMediaRequest)[] = [];
@@ -74,6 +74,31 @@ test("an identity pin chooses a compatible offer of that identity and no other m
  expect(s.published).toEqual(["kie"]);
 });
 
+test("same-model video admission compares both fitting offers and follows their quotes", async () => {
+ const offers = [entry("kie", "kling-3.0/video"), entry("atlasCloud", "kwaivgi/kling-v3.0-pro/image-to-video")];
+ const request = { ...take, frames: 120, durationSeconds: 5 };
+ // These are request-bound test quotes, not an inferred unit for Atlas's listed price.
+ for (const example of [
+  { kie: 377_500, atlas: 560_000, provider: "kie", model: "kling-3.0/video", maximum: 377_500 },
+  { kie: 600_000, atlas: 560_000, provider: "atlasCloud", model: "kwaivgi/kling-v3.0-pro/image-to-video", maximum: 560_000 },
+ ]) {
+  const s = scenario(offers, request, { identity: "kling-3.0" });
+  const quoted: string[] = [];
+  const prepared = await admitStudioRequest({
+   ...s.input,
+   quote: async ({ candidate }) => {
+    quoted.push(candidate.provider);
+    return { ...candidate, accountId: ACCOUNT, ref: `${candidate.provider}/${candidate.model}`, maximumMicroUsd: candidate.provider === "kie" ? example.kie : example.atlas, source: "provider_facts", current: true };
+   },
+  });
+  expect(quoted.sort()).toEqual(["atlasCloud", "kie"]);
+  expect(s.prepared.map((value) => value.provider).sort()).toEqual(quoted);
+  expect(prepared.chosen).toMatchObject({ provider: example.provider, model: example.model });
+  expect(prepared.request).toMatchObject({ provider: example.provider, model: example.model, frames: 120, durationSeconds: 5, startFrame: take.startFrame });
+  expect(prepared.quote.maximumMicros).toBe(example.maximum);
+ }
+});
+
 test("a pinned incompatible offer holds even if another route can serve the shot", async () => {
  const s = scenario([entry("kie", "kling-3.0/video"), entry("oxen", "wan-v3-0-video")], take, { provider: "kie", model: "kling-3.0/video" });
  try { await admitStudioRequest(s.input); throw new Error("pin unexpectedly selected"); }
@@ -108,7 +133,7 @@ test("an unavailable cheaper result route is skipped before quote and the cheape
   ...s.input.plan, draft: {
    ...s.input.plan.draft, input: {
     ...s.input.plan.draft.input,
-    budgets: { kind: "consulted" as const, account: { availableMicroUsd: 15, breached: false }, production: { availableMicroUsd: 15, breached: false } },
+    budgets: { kind: "consulted" as const, production: { availableMicroUsd: 15, breached: false } },
    }
   },
  };
@@ -213,7 +238,8 @@ test("an identity pin skips its unavailable offer but never falls through to a d
   });
  } catch (error) { held = error; }
  expect(held).toBeInstanceOf(StudioAdmissionHeld);
- expect(held).toMatchObject({ reason: "route_unavailable", detail: expect.stringContaining("fal/a-unavailable: route_unavailable:") });
+ expect((held as StudioAdmissionHeld).reason).toBe("route_unavailable");
+ expect((held as StudioAdmissionHeld).detail).toContain("fal/a-unavailable: route_unavailable:");
  expect((held as StudioAdmissionHeld).detail).toContain("fal/b-available: route_unavailable:");
  expect(heldAttempts).toEqual(["a-unavailable", "b-available"]);
  expect(heldCase.quoted).toEqual([]);
@@ -252,7 +278,8 @@ test("a remaining quote failure keeps its hold reason and also names the unavail
   });
  } catch (error) { held = error; }
  expect(held).toBeInstanceOf(StudioAdmissionHeld);
- expect(held).toMatchObject({ reason: "quote_unavailable", detail: expect.stringContaining("fal/b-unquoted no_quote") });
+ expect((held as StudioAdmissionHeld).reason).toBe("quote_unavailable");
+ expect((held as StudioAdmissionHeld).detail).toContain("fal/b-unquoted no_quote");
  expect((held as StudioAdmissionHeld).detail).toContain(`fal/a-unavailable: route_unavailable: ${policyDetail}`);
 });
 

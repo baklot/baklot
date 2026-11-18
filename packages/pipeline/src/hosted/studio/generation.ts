@@ -67,7 +67,7 @@ import { studioArtifactInputDigest } from "./graph.ts";
 import { STUDIO_GENERATE_ACTION_FORMAT, STUDIO_GENERATE_ACTION_KIND } from "./kind.ts";
 import { loadStudioReviewState, studioHumanAuthority, type StudioReviewState } from "./review.ts";
 import { bindStudioMediaFetch, checkedStudioSpooledFile, type StudioMediaFetchBinding, type StudioMediaFetchState } from "./media-fetch.ts";
-import { readStudioRendererWaitDocument, sameStudioRendererWaitEntry, withStudioRendererWait, withoutStudioRendererWait, writeStudioRendererWait, type StudioRendererResume, type StudioRendererWaitEntry } from "./renderer-wait.ts";
+import { readStudioRendererWaitDocument, sameStudioRendererWaitEntry, StudioRendererWaiting, withStudioRendererWait, withoutStudioRendererWait, writeStudioRendererWait, type StudioRendererResume, type StudioRendererWaitEntry } from "./renderer-wait.ts";
 import { markStudioOpenWork } from "./work-index.ts";
 
 export interface StudioGenerationTarget {
@@ -142,14 +142,6 @@ export interface StudioBegun {
  readonly prepared: PreparedStudioAdmission;
 }
 
-/** A queued transform waits for a renderer-capable worker to resume it. */
-export class StudioRendererWaiting extends StudioControllerRefused {
- readonly kind = "renderer_wait";
- constructor(readonly logicalStepId: string) {
-  super("the renderer wait resumes this step", ["renderer_wait", logicalStepId]);
-  this.name = "StudioRendererWaiting";
- }
-}
 
 const SYSTEM: Principal = { kind: "system", component: "studio.generate" };
 

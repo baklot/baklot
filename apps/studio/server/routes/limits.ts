@@ -1,7 +1,8 @@
 import type { StudioPerson } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { StudioViewRefused } from "../../../../packages/pipeline/src/hosted/studio/views.ts";
 import { HttpError, type StudioContext, type StudioRoute, type StudioRouteModule } from "../http.ts";
-import { limitsStatus, limitsWebAuthnChallenge, prepareLimits, readStudioLimitsView, recordLimits } from "../limits.ts";
+import { limitsWebAuthnChallenge, prepareLimits, recordLimits } from "../limits.ts";
+import { readStudioLimitsView } from "../../../../packages/pipeline/src/hosted/studio/limits-view.ts";
 import { relyingPartyOf } from "../passkeys.ts";
 import { requireBrowserSession, sessionCookieName, sessionTokenOf } from "../session.ts";
 import { readBrowserSession, refusals, writeBrowserSession } from "./browser-act.ts";
@@ -28,7 +29,7 @@ async function limitsRefusals<T>(action: () => Promise<T>): Promise<T> {
  }
 }
 
-/** P14 replaces the existing studio route with this one; P13 does not mount it. */
+/** The owner's limits view: the budgets, the selected production and the change caps. A member answers 404. */
 export const studioLimitsViewRoute: StudioRoute = {
  method: "GET",
  path: "/api/studio/account/limits",
@@ -44,19 +45,9 @@ function personOf(accountId: string): StudioPerson {
  return { kind: "person", accountId };
 }
 
-/** The old status route remains mounted until P14; writes prepare and record one owner act. */
+/** The limits writes: each prepares or records one owner act. */
 export function limitsRoutes(sessionOf: PasskeySessionOf): StudioRouteModule {
  return [
-  {
-   method: "GET",
-   path: "/account/limits",
-   handle: async (ctx) => {
-    const session = await ownerSession(ctx, sessionOf, false);
-    const productionId = ctx.url.searchParams.get("productionId");
-    if (productionId === null || productionId === "") throw new HttpError(400, "invalid_payload");
-    await limitsRefusals(async () => ctx.json(200, await limitsStatus(ctx.deps, session.accountId, productionId)));
-   },
-  },
   {
    method: "POST",
    path: "/account/limits/options",

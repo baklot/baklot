@@ -43,11 +43,11 @@ async function expectHeld(db: Awaited<ReturnType<typeof seed>>, fakes: Fakes, re
   expect(storedOperations(db)).toEqual([]);
   expect(await storedActions(db)).toEqual([]);
   const budgets = await budgetsOf(db);
-  for (const budget of [budgets.account, budgets.production, budgets.station]) expect(budget?.reservedMicros ?? 0).toBe(0);
+  for (const budget of [budgets.production, budgets.station]) expect(budget?.reservedMicros ?? 0).toBe(0);
 }
 
 describe("change interpretation (IN3)", () => {
-  test("with both keys, a cap, budgets and the class routing record, one request counts each eligible model once, reserves the cheapest quote on account, production and pages, sends exactly one request, records result_ready, settles from the fake's usage, releases the remainder and returns the proposal", async () => {
+  test("with keys, a cap and routing, one request counts each eligible model, reserves the cheapest quote on production and pages, sends once, settles and returns the proposal", async () => {
     const db = await seed({ keys: ["openai", "gemini"] });
     const fakes = fakesWith();
     const log = newLog();
@@ -73,7 +73,7 @@ describe("change interpretation (IN3)", () => {
     expect(metered).toBeLessThan(op.maximumMicros);
 
     const budgets = await budgetsOf(db);
-    for (const budget of [budgets.account, budgets.production, budgets.station]) {
+    for (const budget of [budgets.production, budgets.station]) {
       expect(budget?.reservedMicros).toBe(0);
       expect(budget?.spentMicros).toBe(metered);
     }
@@ -106,7 +106,7 @@ describe("change interpretation (IN3)", () => {
     expect(storedOperations(db)).toEqual([]);
     expect(await storedActions(db)).toEqual([]);
     const budgets = await budgetsOf(db);
-    for (const budget of [budgets.account, budgets.production, budgets.station]) expect(budget?.reservedMicros ?? 0).toBe(0);
+    for (const budget of [budgets.production, budgets.station]) expect(budget?.reservedMicros ?? 0).toBe(0);
   });
 
   test("an identity pin is refused until the pinned judge widens routing and adds the interpretation case", () => {
@@ -250,11 +250,13 @@ describe("change interpretation (IN3)", () => {
           if (sent && !billed) {
             const operation = storedOperations(db).find((item) => item.state === "settled");
             if (!operation?.dispatchNonce || !operation.resultDigest) throw new Error("first operation was not settled");
-            const repository = new OperationRepository(db, ADDRESS.accountId, { maxClockSkewMs: 0, clock: () => NOW_MS, authority: {
-              quote: async () => { throw new Error("unexpected quote"); },
-              dispatch: async () => {},
-              cost: async (_tx, _operation, evidenceDigest) => ({ basis: "provider_billed", micros: 400, evidenceDigest }),
-            } });
+            const repository = new OperationRepository(db, ADDRESS.accountId, {
+              maxClockSkewMs: 0, clock: () => NOW_MS, authority: {
+                quote: async () => { throw new Error("unexpected quote"); },
+                dispatch: async () => { },
+                cost: async (_tx, _operation, evidenceDigest) => ({ basis: "provider_billed", micros: 400, evidenceDigest }),
+              }
+            });
             await repository.recordResultAndAccount({ operationId: operation.id, nonce: operation.dispatchNonce }, operation.resultDigest, "final-bill");
             billed = true;
           }
@@ -308,12 +310,14 @@ describe("change interpretation (IN3)", () => {
     let now = NOW_MS;
     const interpreter = createHostedChangeInterpreter({
       db, keys: testKeys, clock: () => now, leaseMs: 1000,
-      text: { ...port, async send(call, options) {
-        const result = await port.send(call, options);
-        received.resolve();
-        await reply.promise;
-        return result;
-      } },
+      text: {
+        ...port, async send(call, options) {
+          const result = await port.send(call, options);
+          received.resolve();
+          await reply.promise;
+          return result;
+        }
+      },
     });
     const stale = interpret(interpreter, "req-late-ack");
     await received.promise;
@@ -325,11 +329,13 @@ describe("change interpretation (IN3)", () => {
     const repository = new ProductionRepository(db, ADDRESS.accountId, { maxClockSkewMs: 0, clock: () => now });
     const lease = await repository.claim(ADDRESS.productionId, action.id, production.revision, "recovery", "later", 1000);
     if (lease === null) throw new Error("recovery claim missing");
-    const operations = new OperationRepository(db, ADDRESS.accountId, { maxClockSkewMs: 0, clock: () => now, authority: {
-      quote: async () => { throw new Error("no quote in recovery"); },
-      dispatch: async () => {},
-      cost: async () => { throw new Error("no accounting in recovery"); },
-    } });
+    const operations = new OperationRepository(db, ADDRESS.accountId, {
+      maxClockSkewMs: 0, clock: () => now, authority: {
+        quote: async () => { throw new Error("no quote in recovery"); },
+        dispatch: async () => { },
+        cost: async () => { throw new Error("no accounting in recovery"); },
+      }
+    });
     await operations.markUnknown({ operationId: operation.id, nonce: operation.dispatchNonce });
     await repository.finish({ productionId: ADDRESS.productionId, expectedRevision: production.revision, lease, outcome: "failed", result: { outcome: "submission_unknown" }, nextStatus: "active", nextState: production.state });
     reply.resolve();
@@ -337,7 +343,7 @@ describe("change interpretation (IN3)", () => {
     const after = await operationOf(db, operation.id);
     expect(after.state).toBe("unknown");
     expect(after.providerJobId).toBeNull();
-    expect((await budgetsOf(db)).account?.reservedMicros).toBeGreaterThan(0);
+    expect((await budgetsOf(db)).production?.reservedMicros).toBeGreaterThan(0);
     expect(requestCounts(fakes).paid).toBe(1);
   });
 
@@ -378,7 +384,7 @@ describe("change interpretation (IN3)", () => {
     expect(requestCounts(fakes).paid).toBe(0);
     expect(storedOperations(db).map((op) => op.state)).toEqual(["not_submitted"]);
     const budgets = await budgetsOf(db);
-    for (const budget of [budgets.account, budgets.production, budgets.station]) expect(budget?.reservedMicros).toBe(0);
+    for (const budget of [budgets.production, budgets.station]) expect(budget?.reservedMicros).toBe(0);
   });
 
   test("an interpretation runs while a plan agent action is outstanding", async () => {

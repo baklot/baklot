@@ -68,6 +68,11 @@ class ReplacingDriver extends MemoryGcsStorageDriver {
   watchedStats = 0;
   watchStats = false;
   abortedRanges = 0;
+  // Starts the phase under test: the publication reads made during setup are not part of it.
+  beginSegment(): void {
+    this.ranges.splice(0);
+    this.abortedRanges = 0;
+  }
   override async stat(bucket: string, path: string) {
     if (this.watchStats && ++this.watchedStats === 2) this.twoStats.resolve();
     return super.stat(bucket, path);
@@ -371,6 +376,7 @@ describe("studio media route", () => {
       const content = Buffer.alloc(2 * 1024 * 1024 + 4, 70);
       const media = await w.store.put(w.ownerOf("disconnect"), content, "image/png");
       w.show("brief", [w.ref("brief", media.digest)]);
+      w.driver.beginSegment();
       w.driver.holdNextRange = true;
       const ended = Promise.withResolvers<void>();
       const events: string[] = [];
@@ -448,6 +454,7 @@ describe("studio media route", () => {
     await withWorld(async (w) => {
       const media = await w.store.put(w.ownerOf("stat-disconnect"), Buffer.from("metadata"), "image/png");
       w.show("brief", [w.ref("brief", media.digest)]);
+      w.driver.beginSegment();
       const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>(), ended = Promise.withResolvers<void>();
       const store: StudioMediaStore = {
         ...w.store, async stat(...args) {
@@ -498,6 +505,7 @@ describe("studio media route", () => {
       const member = await w.screener();
       const media = await w.store.put(w.ownerOf("shared-withdrawal"), Buffer.alloc(2 * 1024 * 1024 + 4, 71), "image/png");
       w.show("screening", [w.ref("screening", media.digest)]);
+      w.driver.beginSegment();
       w.driver.holdNextRange = true;
       w.driver.watchStats = true;
       const ended = Promise.withResolvers<void>();

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { OperationClass } from "../../../core/src/operation-classes.ts";
-import { accountBudgetPath, BudgetRepository, productionBudgetPath, reservationPath, stationBudgetPath, type Budget, type Reservation } from "../../src/hosted/budget-state.ts";
+import { legacyAccountBudgetPath, BudgetRepository, productionBudgetPath, reservationPath, stationBudgetPath, type Budget, type Reservation } from "../../src/hosted/budget-state.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { appendOperationLedgerEntry, operationLedgerHeadPath, operationLedgerPagePath, type OperationLedgerEntry } from "../../src/hosted/operation-ledger.ts";
 import { emptyActionOperationIndex, hostedActionOperationIndexPath, hostedOperationPath, operationTransportDigest, OperationRepository, type ProviderOperation } from "../../src/hosted/operation-state.ts";
@@ -8,7 +8,7 @@ import { hostedActionPath, hostedProductionPath, ProductionRepository, type Acti
 import { formatStudioActivityRuns, studioActivity } from "../../src/hosted/studio/activity.ts";
 import { STUDIO_ADMISSION, STUDIO_GENERATE_ACTION_FORMAT, STUDIO_STATE_FORMAT } from "../../src/hosted/studio/kind.ts";
 import { readStudioLedger } from "../../src/hosted/studio/provider-views.ts";
-import { readStudioSharedLibraryBudget, readStudioSharedLibrarySpend, studioAccountSpend, studioClassCeiling, studioSpendPage, studioSpendTotals, studioStageSpend } from "../../src/hosted/studio/spend.ts";
+import { readStudioSharedLibrarySpend, studioAccountSpend, studioClassCeiling, studioSpendPage, studioSpendTotals, studioStageSpend } from "../../src/hosted/studio/spend.ts";
 import { STUDIO_PRODUCTION_INDEX_FORMAT, studioIndexPath } from "../../src/hosted/studio/views.ts";
 import { studioDigest, studioPolicyPath } from "../../src/hosted/studio/contract.ts";
 import { studioModelUsageEvidencePath, STUDIO_SETTLEMENT_HOLD_LINES } from "../../src/hosted/studio/settlement.ts";
@@ -41,11 +41,9 @@ interface RunInput {
 
 async function seedBudget(db: StateDatabase, productionId = ADDRESS.productionId, accountId = ACCOUNT): Promise<void> {
  await db.transaction(async (tx) => {
-  const account = await tx.get<Budget>(accountBudgetPath(accountId));
   const production = await tx.get<Budget>(productionBudgetPath(accountId, productionId));
   const record = await tx.get<Production>(hostedProductionPath(accountId, productionId));
-  if (account === null) tx.create(accountBudgetPath(accountId), EMPTY);
-  if (production === null) tx.create(productionBudgetPath(accountId, productionId), EMPTY);
+  if (production === null && productionId !== "studio-library" && productionId !== "studio-checks") tx.create(productionBudgetPath(accountId, productionId), EMPTY);
   if (record === null) tx.create(hostedProductionPath(accountId, productionId), {
    id: productionId, revision: 0, status: "active", updatedAtMs: NOW,
    state: { hostedAdmission: STUDIO_ADMISSION, stateFormat: STUDIO_STATE_FORMAT, policyVersion: 1, engine: null },
@@ -63,8 +61,8 @@ async function addRun(db: StateDatabase, input: RunInput): Promise<void> {
  const actualMicros = pending || input.basis === "provisional" ? null : input.amount;
  const accounting = input.basis === "provisional" ? { schema: 1 as const, basis: "metered_list_price" as const, provisionalMicros: input.amount }
   : input.basis === "write_off" ? { schema: 1 as const, basis: "owner_write_off" as const }
-  : input.basis === "actual" ? { schema: 1 as const, basis: "provider_billed" as const, priorMetered: null }
-  : { schema: 1 as const, basis: "pending" as const };
+   : input.basis === "actual" ? { schema: 1 as const, basis: "provider_billed" as const, priorMetered: null }
+    : { schema: 1 as const, basis: "pending" as const };
  const action: Action = {
   id: actionId, productionId, kind: "studio.generate", paid: false,
   payload: { format: STUDIO_GENERATE_ACTION_FORMAT, logicalStepId: input.id, shotId: "shot-1", artifact: "shot-still" },
@@ -87,10 +85,12 @@ async function addRun(db: StateDatabase, input: RunInput): Promise<void> {
  await db.transaction(async (tx) => {
   const ledger = await appendOperationLedgerEntry(tx, accountId, productionId, entry);
   const production = await tx.get<Budget>(productionBudgetPath(accountId, productionId));
-  if (production === null) throw new Error("fixture production budget missing");
-  const spent = pending ? 0 : input.amount;
-  const reserved = input.basis === "pending" || input.basis === "unknown" ? input.amount : 0;
-  tx.set(productionBudgetPath(accountId, productionId), { ...production, spentMicros: production.spentMicros + spent, reservedMicros: production.reservedMicros + reserved });
+  if (productionId !== "studio-library" && productionId !== "studio-checks") {
+   if (production === null) throw new Error("fixture production budget missing");
+   const spent = pending ? 0 : input.amount;
+   const reserved = input.basis === "pending" || input.basis === "unknown" ? input.amount : 0;
+   tx.set(productionBudgetPath(accountId, productionId), { ...production, spentMicros: production.spentMicros + spent, reservedMicros: production.reservedMicros + reserved });
+  }
   tx.create(hostedActionPath(accountId, actionId), action);
   tx.create(hostedOperationPath(accountId, input.id), operation);
   if (input.basis !== "missing") tx.create(reservationPath(accountId, input.id), reservation);
@@ -117,23 +117,28 @@ async function admissionWorld() {
  const state: Json = { hostedAdmission: STUDIO_ADMISSION, stateFormat: STUDIO_STATE_FORMAT, policyVersion: 1, engine: null };
  await production.create(ADDRESS.productionId, state);
  const budgets = new BudgetRepository(db, ACCOUNT);
- await budgets.createAccountBudget(LIMIT);
  await budgets.createProductionBudget(ADDRESS.productionId, LIMIT);
  const lease: Lease = { actionId: "racing-action", productionId: ADDRESS.productionId, owner: "worker", claimId: "claim", epoch: 1, expiresAtMs: NOW + 100_000 };
  await db.transaction(async (tx) => {
-  const action: Action = { id: lease.actionId, productionId: ADDRESS.productionId, kind: "studio.generate", paid: false,
+  const action: Action = {
+   id: lease.actionId, productionId: ADDRESS.productionId, kind: "studio.generate", paid: false,
    payload: { operationClass: "shot-still" }, fingerprint: "fixture", status: "running", epoch: 1, owner: lease.owner,
-   claimId: lease.claimId, expiresAtMs: lease.expiresAtMs, createdAtMs: NOW, updatedAtMs: NOW, result: null };
+   claimId: lease.claimId, expiresAtMs: lease.expiresAtMs, createdAtMs: NOW, updatedAtMs: NOW, result: null
+  };
   tx.create(hostedActionPath(ACCOUNT, lease.actionId), action);
   tx.create(hostedActionOperationIndexPath(ACCOUNT, lease.actionId), emptyActionOperationIndex(ADDRESS.productionId, lease.actionId));
  });
  const transport = { endpointId: "fal.flux", url: "https://example.invalid/test", method: "POST" as const, bodyDigest: "body" };
- const operations = new OperationRepository(db, ACCOUNT, { clock: () => NOW, maxClockSkewMs: 0, authority: {
-  quote: async () => ({ provider: "fal", model: "fal-ai/flux/dev", credentialRevision: 1, requestDigest: "request", quoteDigest: "quote",
-   operationClass: "shot-still", stationId: "sources", maximumMicros: 50_000, transportDigest: operationTransportDigest(transport) }),
-  dispatch: async () => {},
-  cost: async (_tx, _op, evidenceDigest) => ({ basis: "provider_billed", micros: 0, evidenceDigest }),
- } });
+ const operations = new OperationRepository(db, ACCOUNT, {
+  clock: () => NOW, maxClockSkewMs: 0, authority: {
+   quote: async () => ({
+    provider: "fal", model: "fal-ai/flux/dev", credentialRevision: 1, requestDigest: "request", quoteDigest: "quote",
+    operationClass: "shot-still", stationId: "sources", maximumMicros: 50_000, transportDigest: operationTransportDigest(transport)
+   }),
+   dispatch: async () => { },
+   cost: async (_tx, _op, evidenceDigest) => ({ basis: "provider_billed", micros: 0, evidenceDigest }),
+  }
+ });
  const admit = () => operations.beginOperation({ productionId: ADDRESS.productionId, expectedRevision: 0, lease, logicalStepId: "racing-step", inputBindingDigest: "binding" });
  return { db, admit };
 }
@@ -142,7 +147,7 @@ class PausedSnapshot implements StateDatabase {
  readonly reached = Promise.withResolvers<void>();
  readonly proceed = Promise.withResolvers<void>();
  private paused = false;
- constructor(private readonly inner: MemoryStateDatabase) {}
+ constructor(private readonly inner: MemoryStateDatabase) { }
  get<T>(path: string): Promise<T | null> { return this.inner.get<T>(path); }
  listActions(accountKey: string, productionId?: string): Promise<Action[]> { return this.inner.listActions(accountKey, productionId); }
  transaction<T>(body: (tx: StateTransaction) => Promise<T>): Promise<T> {
@@ -197,6 +202,8 @@ describe("lasting spend and activity views", () => {
   });
   const page = await studioSpendPage(db, ADDRESS);
   expect(page.headline).toMatchObject({ spentMicros: 1_140_000, reservedMicros: 1_000_000, budgetMicros: LIMIT, leftMicros: 7_860_000, line: "$1.14 spent of $10.00 · $1.00 reserved for work in progress" });
+  expect(Object.hasOwn(page, "accountBudgetMicros")).toBe(false);
+  expect(Object.hasOwn(page.amounts, "accountBudget")).toBe(false);
   expect(total(page.byStage)).toEqual({ spentMicros: 1_140_000, reservedMicros: 1_000_000 });
   expect(total(page.byCategory)).toEqual({ spentMicros: 1_140_000, reservedMicros: 1_000_000 });
   expect(page.byStage.map((row) => row.stage?.id)).toEqual(["sources", "takes", "voice"]);
@@ -206,12 +213,23 @@ describe("lasting spend and activity views", () => {
   expect(page.keysLine).toContain("fal: shot stills");
   expect(await studioStageSpend(db, ADDRESS, "sources")).toEqual({ spentMicros: 350_000, reservedMicros: 1_000_000, limitMicros: null });
  });
+ test("the key line names one key in the singular and several in the plural", async () => {
+  const db = new MemoryStateDatabase();
+  await seedBudget(db);
+  await addRun(db, { id: "one", basis: "actual", amount: 100 });
+  expect((await studioSpendPage(db, ADDRESS)).keysLabel).toBe("Key this production uses");
+  await addRun(db, { id: "two", basis: "actual", amount: 100, stage: "takes", operationClass: "shot-video", provider: "kie", model: "kling-3.0/video" });
+  expect((await studioSpendPage(db, ADDRESS)).keysLabel).toBe("Keys this production uses");
+ });
+
  test("only finished operations with a verified unreported hold or unknown submission can be settled", async () => {
   const db = new MemoryStateDatabase();
   await seedBudget(db);
   for (const id of ["reported", "unverified", "running", "unknown-finished"]) {
-   await addRun(db, { id, basis: id === "unknown-finished" ? "unknown" : "pending", amount: 100,
-    actionStatus: id === "running" ? "running" : "succeeded" });
+   await addRun(db, {
+    id, basis: id === "unknown-finished" ? "unknown" : "pending", amount: 100,
+    actionStatus: id === "running" ? "running" : "succeeded"
+   });
   }
   await db.transaction(async (tx) => {
    const ids = ["reported", "unverified", "running"];
@@ -219,9 +237,11 @@ describe("lasting spend and activity views", () => {
    for (const [index, id] of ids.entries()) {
     const path = hostedOperationPath(ACCOUNT, id);
     const operation = operations[index];
-    tx.set(path, { ...operation!, state: "result_ready", settlementHold: {
-     reason: "unreported", evidenceDigest: id === "unverified" ? "invalid" : `sha256:${"a".repeat(64)}`,
-    } });
+    tx.set(path, {
+     ...operation!, state: "result_ready", settlementHold: {
+      reason: "unreported", evidenceDigest: id === "unverified" ? "invalid" : `sha256:${"a".repeat(64)}`,
+     }
+    });
    }
   });
   const rows = (await studioSpendPage(db, ADDRESS)).toSettle;
@@ -243,15 +263,19 @@ describe("lasting spend and activity views", () => {
   const db = new MemoryStateDatabase();
   await seedBudget(db);
   await addRun(db, { id: "unrated", basis: "pending", amount: 100, provider: "openai", model: "model-a" });
-  const evidence = { format: "studio-model-usage-evidence-v1", accountId: ACCOUNT, productionId: ADDRESS.productionId,
+  const evidence = {
+   format: "studio-model-usage-evidence-v1", accountId: ACCOUNT, productionId: ADDRESS.productionId,
    operationId: "unrated", endpointId: "openai.responses", provider: "openai", model: "model-a", credentialRevision: 1,
-   dispatchNonce: "nonce", resultDigest: `sha256:${"b".repeat(64)}`, reason: "unrated", usage: { present: true, value: { tokens: 1 } } } as const;
+   dispatchNonce: "nonce", resultDigest: `sha256:${"b".repeat(64)}`, reason: "unrated", usage: { present: true, value: { tokens: 1 } }
+  } as const;
   const digest = studioDigest(evidence);
   await db.transaction(async (tx) => {
    const path = hostedOperationPath(ACCOUNT, "unrated");
    const operation = await tx.get<ProviderOperation>(path);
-   tx.set(path, { ...operation!, state: "result_ready", endpointId: evidence.endpointId, dispatchNonce: evidence.dispatchNonce,
-    resultDigest: evidence.resultDigest, settlementHold: { reason: "unrated", evidenceDigest: digest } });
+   tx.set(path, {
+    ...operation!, state: "result_ready", endpointId: evidence.endpointId, dispatchNonce: evidence.dispatchNonce,
+    resultDigest: evidence.resultDigest, settlementHold: { reason: "unrated", evidenceDigest: digest }
+   });
    tx.set(studioModelUsageEvidencePath(ACCOUNT, digest), evidence);
   });
   expect((await studioSpendPage(db, ADDRESS)).toSettle.map(({ why, whyLine }) => ({ why, whyLine }))).toEqual([
@@ -259,14 +283,16 @@ describe("lasting spend and activity views", () => {
   ]);
  });
 
- test("class ceiling bounds all requests by caps and clips shared budget headroom", async () => {
+ test("class ceiling bounds requests by production and station headroom", async () => {
   const db = new MemoryStateDatabase();
   await seedBudget(db);
   const source = { kind: "provider_document" as const, observedAt: "2026-11-16", url: "https://example.org/model" };
   const catalog = loadProviderCatalog();
   const known = { value: true as const, source };
-  const ready = (entry: typeof catalog.entries[number]) => ({ ...entry, licence: { commercialUse: { value: "allowed" as const, source } },
-   deprecation: { value: { status: "active" as const }, source } });
+  const ready = (entry: typeof catalog.entries[number]) => ({
+   ...entry, licence: { commercialUse: { value: "allowed" as const, source } },
+   deprecation: { value: { status: "active" as const }, source }
+  });
   const videoBase = catalog.forClass("shot-video").find((entry) => entry.provider === "kie")!;
   const stillBase = catalog.forClass("shot-still").find((entry) => entry.provider === "fal")!;
   const video = ready({ ...videoBase, capabilities: { ...videoBase.capabilities, startFrame: known, imageToVideo: known } });
@@ -274,7 +300,6 @@ describe("lasting spend and activity views", () => {
   const policy = f1Policy();
   await db.transaction(async (tx) => {
    tx.set(studioPolicyPath(ACCOUNT, ADDRESS.productionId, 1), { ...policy, productionId: ADDRESS.productionId, memberships: policy.memberships.map((member) => ({ ...member, scopeId: ADDRESS.productionId })) });
-   tx.set(accountBudgetPath(ACCOUNT), { ...EMPTY, limitMicros: 20_000_000 });
    tx.set(productionBudgetPath(ACCOUNT, ADDRESS.productionId), { ...EMPTY, limitMicros: 20_000_000 });
    tx.set(operationClassSettingsPath(ACCOUNT), { schemaVersion: 1, revision: 1, classes: { "shot-video": { maxOperationMicroUsd: 3_000_000 }, "shot-still": { maxOperationMicroUsd: 500_000 } } });
    for (const provider of ["kie", "fal"]) tx.set(`providerCredentials/${hostedCredentialDocumentId(ACCOUNT, provider)}`, { schema: 1, revision: 1, state: "active" });
@@ -289,10 +314,9 @@ describe("lasting spend and activity views", () => {
   expect(await studioClassCeiling(runtime, ADDRESS, [take])).toEqual({ kind: "priced", maximumMicros: 10_000_000, withinLimits: false });
   await db.transaction(async (tx) => { tx.set(stationBudgetPath(ACCOUNT, ADDRESS.productionId, "takes"), { ...EMPTY, limitMicros: 2_000_000 }); });
   expect(await studioClassCeiling(runtime, ADDRESS, [take, stills])).toEqual({ kind: "priced", maximumMicros: 5_000_000, withinLimits: false });
-  await db.transaction(async (tx) => { tx.set(accountBudgetPath(ACCOUNT), { ...EMPTY, limitMicros: 4_000_000 }); });
-  expect(await studioClassCeiling(runtime, ADDRESS, [take, stills])).toEqual({ kind: "priced", maximumMicros: 4_000_000, withinLimits: false });
+  await db.transaction(async (tx) => { tx.set(legacyAccountBudgetPath(ACCOUNT), { ...EMPTY, limitMicros: 1, breached: true }); });
+  expect(await studioClassCeiling(runtime, ADDRESS, [take, stills])).toEqual({ kind: "priced", maximumMicros: 5_000_000, withinLimits: false });
   await db.transaction(async (tx) => {
-   tx.set(accountBudgetPath(ACCOUNT), { ...EMPTY, limitMicros: 20_000_000 });
    tx.set(productionBudgetPath(ACCOUNT, ADDRESS.productionId), { ...EMPTY, reservedMicros: 9_000_000 });
   });
   expect(await studioClassCeiling(runtime, ADDRESS, [take, stills])).toEqual({ kind: "priced", maximumMicros: 5_000_000, withinLimits: false });
@@ -313,10 +337,14 @@ describe("lasting spend and activity views", () => {
   const catalog = loadProviderCatalog();
   const editBase = catalog.forClass("still-edit").find((entry) => entry.provider === "fal")!;
   const judgeBase = catalog.forClass("gate-instrument").find((entry) => entry.provider === "gemini")!;
-  const edit = { ...editBase, capabilities: { ...editBase.capabilities, imageEdit: { value: true as const, source } },
-   licence: { commercialUse: { unknown: true as const } }, deprecation: { value: { status: "active" as const }, source } };
-  const judge = { ...judgeBase, capabilities: { ...judgeBase.capabilities, structuredOutput: { value: true as const, source } },
-   licence: { commercialUse: { value: "allowed" as const, source } }, deprecation: { value: { status: "active" as const }, source } };
+  const edit = {
+   ...editBase, capabilities: { ...editBase.capabilities, imageEdit: { value: true as const, source } },
+   licence: { commercialUse: { unknown: true as const } }, deprecation: { value: { status: "active" as const }, source }
+  };
+  const judge = {
+   ...judgeBase, capabilities: { ...judgeBase.capabilities, structuredOutput: { value: true as const, source } },
+   licence: { commercialUse: { value: "allowed" as const, source } }, deprecation: { value: { status: "active" as const }, source }
+  };
   const runtime = { db, clock: () => NOW, leaseMs: 1000, maxClockSkewMs: 0, isProven: () => false, interpreter: null, catalog: [edit, judge] };
   const item = { operationClass: "still-edit" as const, stageId: "sources" as const, quantity: 2, attempts: 2 };
   await db.transaction(async (tx) => { tx.set(studioPolicyPath(ACCOUNT, ADDRESS.productionId, 1), { ...savedPolicy, nonCommercial: true }); });
@@ -395,7 +423,6 @@ describe("lasting spend and activity views", () => {
   const series = { kind: "series" as const, id: "same" };
   expect(await readStudioSharedLibrarySpend(db, ACCOUNT, [client, client])).toEqual({ spentMicros: 100, reservedMicros: 0 });
   expect(await readStudioSharedLibrarySpend(db, ACCOUNT, [series])).toEqual({ spentMicros: 0, reservedMicros: 200 });
-  expect(await readStudioSharedLibraryBudget(db, ACCOUNT)).toEqual({ limitMicros: LIMIT, spentMicros: 400, reservedMicros: 200 });
   const result = await studioSpendTotals(db, ACCOUNT, { productionIds: [ADDRESS.productionId, ADDRESS.productionId], libraryScopes: [client, client, series] });
   expect(result.library).toMatchObject({ spentMicros: 100, reservedMicros: 200 });
   expect(result).toMatchObject({ spentMicros: 150, reservedMicros: 200 });
@@ -410,7 +437,7 @@ describe("lasting spend and activity views", () => {
   await addRun(db, { id: "pending", basis: "pending", amount: 200, createdAtMs: admitted });
   await db.transaction(async (tx) => {
    tx.set(studioIndexPath(ACCOUNT), { format: STUDIO_PRODUCTION_INDEX_FORMAT, productions: [{ productionId: ADDRESS.productionId, createdAt: new Date(admitted).toISOString() }] });
-   tx.set(accountBudgetPath(ACCOUNT), { ...EMPTY, spentMicros: 400, reservedMicros: 200 });
+   tx.set(productionBudgetPath(ACCOUNT, ADDRESS.productionId), { ...EMPTY, spentMicros: 400, reservedMicros: 200 });
   });
   const now = Date.UTC(2026, 10, 15);
   const losAngeles = await studioAccountSpend(db, ACCOUNT, now, "America/Los_Angeles");
@@ -421,6 +448,42 @@ describe("lasting spend and activity views", () => {
   expect(tokyo.spentMicros).toBe(400);
   expect(tokyo.note).toBe("Earlier work is counted in the total and is not listed here yet.");
   expect((await studioAccountSpend(db, ACCOUNT, now, "not/a-zone")).monthMicros).toBe(100);
+ });
+
+ test("account totals count every indexed production and special ledger once without a global budget", async () => {
+  const db = new MemoryStateDatabase();
+  await seedBudget(db);
+  await seedBudget(db, "film-b");
+  await seedBudget(db, "studio-library");
+  await seedBudget(db, "studio-checks");
+  await addRun(db, { id: "film-a-spent", basis: "actual", amount: 100 });
+  await addRun(db, { id: "film-a-reserved", basis: "pending", amount: 200 });
+  await addRun(db, { id: "film-b-spent", productionId: "film-b", basis: "actual", amount: 70 });
+  await addRun(db, { id: "film-b-reserved", productionId: "film-b", basis: "pending", amount: 30 });
+  await addRun(db, { id: "library-spent", productionId: "studio-library", basis: "actual", amount: 60 });
+  await addRun(db, { id: "library-reserved", productionId: "studio-library", basis: "pending", amount: 40 });
+  await addRun(db, { id: "checks-spent", productionId: "studio-checks", basis: "actual", amount: 80 });
+  await addRun(db, { id: "checks-reserved", productionId: "studio-checks", basis: "pending", amount: 50 });
+  await db.transaction(async (tx) => {
+   const productionPath = hostedProductionPath(ACCOUNT, "film-b");
+   const production = await tx.get<Production>(productionPath);
+   const budgetPath = productionBudgetPath(ACCOUNT, "film-b");
+   const budget = await tx.get<Budget>(budgetPath);
+   if (production === null || budget === null) throw new Error("missing second production");
+   tx.set(productionPath, { ...production, status: "cancelled" });
+   tx.set(budgetPath, { ...budget, spentMicros: budget.spentMicros + 5, reservedMicros: budget.reservedMicros + 7 });
+   tx.set(studioIndexPath(ACCOUNT), { format: STUDIO_PRODUCTION_INDEX_FORMAT, productions: ["film-a", "film-b", "film-b", "studio-library"].map((productionId) => ({ productionId, createdAt: new Date(NOW).toISOString() })) });
+  });
+  expect(await db.get(legacyAccountBudgetPath(ACCOUNT))).toBeNull();
+  const actual = await studioAccountSpend(db, ACCOUNT, NOW);
+  expect(actual).toMatchObject({
+   spentMicros: 315, reservedMicros: 327,
+   note: "Earlier work is counted in the total and is not listed here yet.",
+  });
+  expect(Object.hasOwn(actual, "accountBudgetMicros")).toBe(false);
+  expect(Object.hasOwn(actual.amounts, "budget")).toBe(false);
+  await db.transaction(async (tx) => { tx.create(legacyAccountBudgetPath(ACCOUNT), { ...EMPTY, limitMicros: 1, spentMicros: 1, reservedMicros: 0, breached: true }); });
+  expect(await studioAccountSpend(db, ACCOUNT, NOW)).toEqual(actual);
  });
 
 
@@ -613,5 +676,24 @@ describe("lasting spend and activity views", () => {
   expect(after.headline.reservedMicros).toBe(50_000);
   expect(total(after.byStage).reservedMicros).toBe(50_000);
   expect(total(after.byCategory).reservedMicros).toBe(50_000);
+ });
+
+ test("account totals use one snapshot when an admission starts between its budget and ledger reads", async () => {
+  const world = await admissionWorld();
+  await world.db.transaction(async (tx) => {
+   tx.set(studioIndexPath(ACCOUNT), { format: STUDIO_PRODUCTION_INDEX_FORMAT, productions: [{ productionId: ADDRESS.productionId, createdAt: new Date(NOW).toISOString() }] });
+  });
+  const snapshot = new PausedSnapshot(world.db);
+  const reading = studioAccountSpend(snapshot, ACCOUNT, NOW);
+  await snapshot.reached.promise;
+  const admission = world.admit();
+  snapshot.proceed.resolve();
+  const before = await reading;
+  await admission;
+  expect(before.reservedMicros).toBe(0);
+  expect(before.byProvider).toEqual([]);
+  const after = await studioAccountSpend(world.db, ACCOUNT, NOW);
+  expect(after.reservedMicros).toBe(50_000);
+  expect(after.byProvider).toMatchObject([{ reservedMicros: 50_000 }]);
  });
 });

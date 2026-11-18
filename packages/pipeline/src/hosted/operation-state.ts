@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { accountBudgetPath, BudgetRepository, productionBudgetPath, reservationPath, type Budget, type Reservation } from "./budget-state.ts";
+import { BudgetRepository, productionBudgetPath, reservationPath, validateReservationBudgetKind, type Budget, type Reservation } from "./budget-state.ts";
 import type { OperationAccounting, VerifiedAccountingObservation } from "./operation-accounting.ts";
 export type { OperationAccounting, VerifiedAccountingObservation };
 import { hostedAccountKey, hostedActionPath, hostedProductionPath, StateConflict } from "./production-state.ts";
@@ -232,12 +232,12 @@ export async function verifyPendingMediaResultInTransaction(tx: StateTransaction
   !operation.dispatchNonce || operation.dispatchConsumed !== true || operation.resultDigest !== input.outputDigest || (!operation.providerJobId && !["elevenlabs.tts", "fal.flux"].includes(operation.provider)) ||
   !validMediaEstimateConsent(input.accountId, operation, input.unitType)) throw new StateConflict("pending media operation not authorized");
  const reservation = await tx.get<Reservation>(reservationPath(input.accountId, operation.id));
- const account = await tx.get<Budget>(accountBudgetPath(input.accountId));
  const production = await tx.get<Budget>(productionBudgetPath(input.accountId, input.productionId));
  if (!reservation || reservation.actionId !== operation.id || reservation.productionId !== input.productionId || reservation.status !== "reserved" ||
   reservation.maximumMicros !== operation.maximumMicros || reservation.actualMicros !== null || reservation.settlementEvidence !== null ||
-  !account || !production || !Number.isSafeInteger(account.reservedMicros) || !Number.isSafeInteger(production.reservedMicros) ||
-  account.reservedMicros < operation.maximumMicros || production.reservedMicros < operation.maximumMicros) throw new StateConflict("pending media reservation unavailable");
+  !production || !Number.isSafeInteger(production.reservedMicros) ||
+  production.reservedMicros < operation.maximumMicros) throw new StateConflict("pending media reservation unavailable");
+ validateReservationBudgetKind(reservation);
  return operation;
 }
 
@@ -264,12 +264,12 @@ export async function verifyPendingReviewResultInTransaction(tx: StateTransactio
   if (receipt.id !== operation.providerJobId || receipt.model !== operation.model || receipt.status !== "completed" || receipt.body !== saved.response.body) throw new Error("receipt mismatch");
  } catch { throw new StateConflict("pending review response receipt invalid"); }
  const reservation = await tx.get<Reservation>(reservationPath(input.accountId, operation.id));
- const account = await tx.get<Budget>(accountBudgetPath(input.accountId));
  const production = await tx.get<Budget>(productionBudgetPath(input.accountId, input.productionId));
  if (!reservation || reservation.actionId !== operation.id || reservation.productionId !== input.productionId || reservation.status !== "reserved" ||
   reservation.maximumMicros !== operation.maximumMicros || reservation.actualMicros !== null || reservation.settlementEvidence !== null ||
-  !account || !production || !Number.isSafeInteger(account.reservedMicros) || !Number.isSafeInteger(production.reservedMicros) ||
-  account.reservedMicros < operation.maximumMicros || production.reservedMicros < operation.maximumMicros) throw new StateConflict("pending review reservation unavailable");
+  !production || !Number.isSafeInteger(production.reservedMicros) ||
+  production.reservedMicros < operation.maximumMicros) throw new StateConflict("pending review reservation unavailable");
+ validateReservationBudgetKind(reservation);
  return operation;
 }
 
@@ -343,8 +343,7 @@ export class OperationRepository {
     ...(scope === undefined ? {} : { scope }),
    });
    if (!ledger.appended) throw new StateConflict("operation already exists in ledger");
-   if (isStudioChecks(context.production)) await this.budget.reserveAccountInTransaction(tx, request.productionId, id, quote.maximumMicros);
-   else await this.budget.reserveInTransaction(tx, request.productionId, id, quote.maximumMicros, quote.stationId === undefined ? undefined : { stationId: quote.stationId, ...(studio ? { optional: true as const } : {}) });
+   await this.budget.reserveInTransaction(tx, request.productionId, id, quote.maximumMicros, quote.stationId === undefined ? undefined : { stationId: quote.stationId, ...(studio ? { optional: true as const } : {}) });
    tx.create(path, operation);
    if (admissionPath) {
     const record: OperationAdmission = { format: "operation-admission-v1", productionId: request.productionId, logicalStepId: request.logicalStepId, ordinal, operationId: id };
@@ -550,7 +549,7 @@ export class OperationRepository {
   });
  }
  /** Owner write-off of an operation whose cost is unknowable: it settles at its reserved maximum, so the
-  * account, production and station never underpay. `states` is the caller's list of states it may write off
+  * applicable budgets never underpay. `states` is the caller's list of states it may write off
   * from. The guard runs first, inside the same transaction. The finish hook, when given, runs last, after every read and write of the write-off, so whatever it writes commits or rolls back with the settlement. The budget breach flag is never changed. */
  async writeOffOperation(request: { operationId: string; evidenceDigest: string; states: readonly ProviderOperation["state"][]; guard?: (tx: StateTransaction, operation: ProviderOperation) => Promise<void>; finish?: (tx: StateTransaction, operation: ProviderOperation) => Promise<void> }): Promise<void> {
   required(request.evidenceDigest, "owner write-off evidence digest");

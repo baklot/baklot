@@ -203,7 +203,7 @@ function factsOf(operationClass: OperationClass, options: { catalog?: ProviderCa
     nowDate: "2026-11-12",
     cap: options.cap ?? { kind: "set", maxOperationMicroUsd: BIG },
     credentials: new Map(providers.map((provider) => [provider, { revision: 1, state: "active" }])),
-    budgets: { account: FULL, production: FULL, station: options.station ?? FULL },
+    budgets: { production: FULL, station: options.station ?? FULL },
   };
 }
 
@@ -429,7 +429,6 @@ async function rig(state: StudioBindingState, options: RigOptions = {}): Promise
     clock,
   });
   const operations = new OperationRepository(db, ACCOUNT, { maxClockSkewMs: 0, clock, authority });
-  await budget.createAccountBudget(BIG);
   await productions.create("film", { hostedAdmission: STUDIO_ADMISSION, stateFormat: STUDIO_STATE_FORMAT, policyVersion: 1, engine: null });
   await budget.createProductionBudget("film", BIG);
   await budget.createStationBudget("film", "sources", BIG);

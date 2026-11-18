@@ -3,7 +3,7 @@ import { describe, expect, test } from "bun:test";
 import type { ArtifactDigest } from "../../../core/src/domain.ts";
 import type { ArtifactStore, StoredArtifact } from "../../../core/src/ports.ts";
 import type { Principal } from "../../../core/src/studio/common.ts";
-import { accountBudgetPath, BudgetRepository, productionBudgetPath, reservationPath, stationBudgetPath, type Budget, type BudgetTarget, type Reservation } from "../../src/hosted/budget-state.ts";
+import { BudgetRepository, productionBudgetPath, reservationPath, stationBudgetPath, type Budget, type BudgetTarget, type Reservation } from "../../src/hosted/budget-state.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { appendOperationLedgerEntry } from "../../src/hosted/operation-ledger.ts";
 import { captureProviderPollEvidence } from "../../src/hosted/provider-poll-evidence.ts";
@@ -36,7 +36,6 @@ const PRODUCTION: BudgetTarget = { kind: "production", productionId: "film" };
 const SHOT_1: BudgetTarget = { kind: "station", productionId: "film", stationId: "shot-1" };
 const SHOT_2: BudgetTarget = { kind: "station", productionId: "film", stationId: "shot-2" };
 const SHOT_3: BudgetTarget = { kind: "station", productionId: "film", stationId: "shot-3" };
-const ACCOUNT_TARGET: BudgetTarget = { kind: "account" };
 
 const verifier: StudioAssertionVerifier = {
   async verify({ response }) {
@@ -55,7 +54,7 @@ interface Fixture {
   clock: { now: number };
 }
 
-/** An account with a production, an account budget of 1000, a production budget of 1000 and a station budget of 500. */
+/** An account with a production budget of 1000 and a station budget of 500. */
 async function fixture(studio: boolean, maximumMicros = 60, stationBudget = true): Promise<Fixture> {
   const db = new MemoryStateDatabase();
   const budget = new BudgetRepository(db, ACCOUNT);
@@ -78,7 +77,6 @@ async function fixture(studio: boolean, maximumMicros = 60, stationBudget = true
       cost: async () => ({ basis: "proven_not_submitted", micros: 0, evidenceDigest: "none" }),
     },
   });
-  await budget.createAccountBudget(1000);
   await productions.create("film", state);
   await budget.createProductionBudget("film", 1000);
   if (stationBudget) await budget.createStationBudget("film", "shot-1", 500);
@@ -108,7 +106,7 @@ async function unknown(s: Fixture, logicalStepId = "shot"): Promise<string> {
 }
 
 async function budgetsOf(s: Fixture): Promise<(Budget | null)[]> {
-  return [await s.budget.getAccountBudget(), await s.budget.getProductionBudget("film"), await s.budget.getStationBudget("film", "shot-1")];
+  return [await s.budget.getProductionBudget("film"), await s.budget.getStationBudget("film", "shot-1")];
 }
 
 async function snapshot(s: Fixture, operationId: string): Promise<unknown> {
@@ -135,7 +133,7 @@ async function refusal(promise: Promise<unknown>): Promise<string> {
 }
 
 async function breach(s: Fixture, target: BudgetTarget, spent: number): Promise<void> {
-  const path = target.kind === "account" ? accountBudgetPath(ACCOUNT) : target.kind === "production" ? productionBudgetPath(ACCOUNT, target.productionId) : stationBudgetPath(ACCOUNT, target.productionId, target.stationId);
+  const path = target.kind === "production" ? productionBudgetPath(ACCOUNT, target.productionId) : stationBudgetPath(ACCOUNT, target.productionId, target.stationId);
   await s.db.transaction(async (tx) => {
     const current = await tx.get<Budget>(path);
     if (!current) throw new Error("missing budget");
@@ -206,7 +204,7 @@ describe("owner acts: batch write-off", () => {
 });
 
 describe("owner acts: write-off", () => {
-  test("writing off an unknown take operation settles owner_write_off at its maximum, releases the reservation, raises spent by the maximum on all three budgets, and the next SH02 enqueue succeeds", async () => {
+  test("writing off an unknown take settles at its maximum, releases production and stage reservations, and the next enqueue succeeds", async () => {
     const s = await fixture(true);
     const id = await unknown(s, "shot");
     expect((await s.budget.getStationBudget("film", "shot-1"))?.reservedMicros).toBe(60);
@@ -322,23 +320,23 @@ describe("owner acts: write-off", () => {
     await s.db.transaction(async (tx) => { tx.delete(hostedActionPath(ACCOUNT, "action")); });
     expect(await refusal(prepareOwnerAct(s.db, ACCOUNT, { actor: OWNER, act: { kind: "write_off", operationId: id } }, ownerOptions(s)))).toBe("invalid_payload");
     expect((await s.operations.getOperation(id))?.state).toBe("unknown");
-    expect(await s.budget.getAccountBudget()).toMatchObject({ spentMicros: 0, reservedMicros: 60 });
+    expect(await s.budget.getProductionBudget("film")).toMatchObject({ spentMicros: 0, reservedMicros: 60 });
   });
 });
 
 describe("owner acts: clear breach", () => {
-  test("clearing a breached take budget with a limit below spent plus reserved is refused; clearing it with a covering limit admits the next reservation only when the account and production budgets are clear too", async () => {
+  test("a breach needs a covering limit and both production and stage breaches must be cleared", async () => {
     const s = await fixture(true);
     await breach(s, PRODUCTION, 1100);
-    await breach(s, ACCOUNT_TARGET, 1100);
+    await breach(s, SHOT_1, 600);
     expect(await refusal(prepareOwnerAct(s.db, ACCOUNT, { actor: OWNER, act: { kind: "clear_breach", target: PRODUCTION, limitMicros: 1000, evidence: { kind: "budget_figures" } } }, ownerOptions(s)))).toBe("invalid_payload");
 
     await clearBreach(s, PRODUCTION, 1200);
     expect(await s.budget.getProductionBudget("film")).toMatchObject({ breached: false, limitMicros: 1200, revision: 1 });
     await expect(beginNext(s, "shot-2")).rejects.toThrow("budget breached");
 
-    await clearBreach(s, ACCOUNT_TARGET, 1200);
-    expect(await s.budget.getAccountBudget()).toMatchObject({ breached: false, limitMicros: 1200, revision: 1 });
+    await clearBreach(s, SHOT_1, 700);
+    expect(await s.budget.getStationBudget("film", "shot-1")).toMatchObject({ breached: false, limitMicros: 700, revision: 1 });
     const next = await beginNext(s, "shot-2");
     expect(next.operation.state).toBe("reserved");
   });
@@ -346,10 +344,10 @@ describe("owner acts: clear breach", () => {
   test("clear_breach without evidence refuses: figures within the limit, and an overrun that names no settled operation", async () => {
     const s = await fixture(true);
     const id = await unknown(s);
-    await breach(s, ACCOUNT_TARGET, 900);
-    expect(await refusal(prepareOwnerAct(s.db, ACCOUNT, { actor: OWNER, act: { kind: "clear_breach", target: ACCOUNT_TARGET, limitMicros: 1000, evidence: { kind: "budget_figures" } } }, ownerOptions(s)))).toBe("invalid_payload");
-    expect(await refusal(prepareOwnerAct(s.db, ACCOUNT, { actor: OWNER, act: { kind: "clear_breach", target: ACCOUNT_TARGET, limitMicros: 1000, evidence: { kind: "settled_overrun", operationIds: [id] } } }, ownerOptions(s)))).toBe("invalid_payload");
-    expect((await s.budget.getAccountBudget())?.breached).toBe(true);
+    await breach(s, PRODUCTION, 900);
+    expect(await refusal(prepareOwnerAct(s.db, ACCOUNT, { actor: OWNER, act: { kind: "clear_breach", target: PRODUCTION, limitMicros: 1000, evidence: { kind: "budget_figures" } } }, ownerOptions(s)))).toBe("invalid_payload");
+    expect(await refusal(prepareOwnerAct(s.db, ACCOUNT, { actor: OWNER, act: { kind: "clear_breach", target: PRODUCTION, limitMicros: 1000, evidence: { kind: "settled_overrun", operationIds: [id] } } }, ownerOptions(s)))).toBe("invalid_payload");
+    expect((await s.budget.getProductionBudget("film"))?.breached).toBe(true);
   });
 });
 
@@ -379,7 +377,6 @@ describe("owner acts: set limit", () => {
     await accounting.recordResultAndAccount(second.permit, "result-b", "invoice-down");
     expect(await s.budget.getStationBudget("film", "shot-1")).toMatchObject({ spentMicros: 100, reservedMicros: 0, breached: true });
     expect(await s.budget.getProductionBudget("film")).toMatchObject({ spentMicros: 100 });
-    expect(await s.budget.getAccountBudget()).toMatchObject({ spentMicros: 100 });
   });
   test("more than 400 mutable reservations across two new stages refuse the entire act", async () => {
     const s = await fixture(true, 60, false);
@@ -393,7 +390,7 @@ describe("owner acts: set limit", () => {
       });
     }
     const act = prepareSetLimit(s, [{ target: SHOT_1, limitMicros: 1000 }, { target: SHOT_2, limitMicros: 1000 }]);
-    await expect(act).rejects.toMatchObject({ code: "invalid_payload", message: "too many runs are in progress on this stage to add a budget now" });
+    await expect(act).rejects.toMatchObject({ code: "too_many_runs", message: "too many runs are in progress on this stage to add a budget now" });
     expect(await s.budget.getStationBudget("film", "shot-1")).toBeNull();
     expect(await s.budget.getStationBudget("film", "shot-2")).toBeNull();
     expect((await s.budget.getReservation("prior-0"))?.stationId).toBeUndefined();
@@ -433,7 +430,7 @@ describe("owner acts: set limit", () => {
     });
     await accounting.recordResultAndAccount(first.permit, "result-a", "metered");
     await s.db.transaction(async (tx) => { tx.delete(productionBudgetPath(ACCOUNT, "film")); });
-    await expect(prepareSetLimit(s, [{ target: PRODUCTION, limitMicros: 129 }])).rejects.toMatchObject({ code: "invalid_payload", message: "the limit is below spent plus reserved" });
+    await expect(prepareSetLimit(s, [{ target: PRODUCTION, limitMicros: 129 }])).rejects.toMatchObject({ code: "below_committed", message: "the limit is below spent plus reserved" });
     const prepared = await prepareSetLimit(s, [{ target: PRODUCTION, limitMicros: 130 }]);
     await recordFor(s, prepared.challengeId);
     expect(await s.budget.getProductionBudget("film")).toMatchObject({ spentMicros: 30, reservedMicros: 100 });
@@ -443,50 +440,61 @@ describe("owner acts: set limit", () => {
     expect(await s.budget.getProductionBudget("film")).toMatchObject({ spentMicros: 180, reservedMicros: 0, breached: true });
   });
 
-  test("a missing shared-library budget adopts scoped ledger spend and reservations", async () => {
-    const db = new MemoryStateDatabase();
-    const budget = new BudgetRepository(db, ACCOUNT);
-    await ensureStudioLibrary(db, ACCOUNT);
-    await budget.createAccountBudget(1000);
-    await budget.createProductionBudget("studio-library", 1000);
-    const lease: Lease = { actionId: "library-action", productionId: "studio-library", owner: "worker", claimId: "claim", epoch: 1, expiresAtMs: 10_000 };
-    await db.transaction(async (tx) => {
-      tx.create(hostedActionPath(ACCOUNT, lease.actionId), { id: lease.actionId, productionId: lease.productionId, kind: "studio.media", paid: false, payload: { operationClass: "shot-still" }, fingerprint: "library", status: "running", epoch: 1, owner: lease.owner, claimId: lease.claimId, expiresAtMs: lease.expiresAtMs, createdAtMs: 1000, updatedAtMs: 1000, result: null });
-      tx.create(hostedActionOperationIndexPath(ACCOUNT, lease.actionId), emptyActionOperationIndex(lease.productionId, lease.actionId));
-    });
-    const operations = new OperationRepository(db, ACCOUNT, { clock: () => 1000, maxClockSkewMs: 0, authority: {
-      quote: async () => ({ provider: "fal", model: "model", credentialRevision: 1, requestDigest: "request", quoteDigest: "quote", maximumMicros: 100, operationClass: "shot-still", scope: { kind: "client", id: "client-1" } }),
-      dispatch: async () => {},
-      cost: async (_tx, _operation, digest) => digest === "metered"
-        ? { basis: "metered_list_price", micros: 30, evidenceDigest: digest }
-        : { basis: "operator_invoice", micros: 90, evidenceDigest: digest },
-    } });
-    const request = { productionId: lease.productionId, expectedRevision: 0, lease };
-    const first = await operations.beginOperation({ ...request, logicalStepId: "library-first", inputBindingDigest: "first" });
-    const second = await operations.beginOperation({ ...request, logicalStepId: "library-second", inputBindingDigest: "second" });
-    const firstPermit = await operations.authorizeDispatch({ ...request, operationId: first.operation.id });
-    const secondPermit = await operations.authorizeDispatch({ ...request, operationId: second.operation.id });
-    await operations.recordResultAndAccount(firstPermit, "result-a", "metered");
-    await db.transaction(async (tx) => { tx.delete(productionBudgetPath(ACCOUNT, "studio-library")); });
-    const target: BudgetTarget = { kind: "production", productionId: "studio-library" };
-    await expect(prepareOwnerAct(db, ACCOUNT, { actor: OWNER, act: { kind: "set_limit", targets: [{ target, limitMicros: 129 }] } }, { authority: personAccountAuthority, clock: () => 1000 })).rejects.toMatchObject({ code: "invalid_payload" });
-    const prepared = await prepareOwnerAct(db, ACCOUNT, { actor: OWNER, act: { kind: "set_limit", targets: [{ target, limitMicros: 130 }] } }, { authority: personAccountAuthority, clock: () => 1000 });
-    await recordOwnerAct(db, ACCOUNT, { actor: OWNER, challengeId: prepared.challengeId, response: "passkey-ok" }, { authority: personAccountAuthority, clock: () => 1000, verifier });
-    expect(await budget.getProductionBudget("studio-library")).toMatchObject({ spentMicros: 30, reservedMicros: 100 });
-    await operations.recordResultAndAccount(firstPermit, "result-a", "invoice");
-    await operations.recordResultAndAccount(secondPermit, "result-b", "invoice");
-    expect(await budget.getProductionBudget("studio-library")).toMatchObject({ spentMicros: 180, reservedMicros: 0, breached: true });
+  test("production and stage adoption reject malformed reservation classifications without writing", async () => {
+    for (const target of [PRODUCTION, SHOT_1]) {
+      for (const productionOnly of [false, null, 0, "true"]) {
+        const s = await fixture(true, 100, false);
+        const { id } = await dispatching(s, "malformed-adoption");
+        const path = reservationPath(ACCOUNT, id);
+        await s.db.transaction(async (tx) => {
+          const reservation = await tx.get<Reservation>(path);
+          if (reservation === null) throw new Error("missing reservation");
+          if (target.kind === "production") tx.delete(productionBudgetPath(ACCOUNT, "film"));
+          tx.set(path, { ...reservation, productionOnly });
+        });
+        const snapshot = () => {
+          const documents: unknown = Reflect.get(s.db, "documents");
+          if (!(documents instanceof Map)) throw new Error("missing document map");
+          return JSON.stringify([...documents.entries()]);
+        };
+        const before = snapshot();
+        await expect(prepareSetLimit(s, [{ target, limitMicros: 1000 }])).rejects.toThrow("invalid reservation budget classification");
+        expect(snapshot()).toBe(before);
+      }
+    }
   });
-  test("account, production and library budgets must exist before those scopes can reserve money", async () => {
-    const s = await fixture(true, 60, false);
-    await s.db.transaction(async (tx) => { tx.delete(productionBudgetPath(ACCOUNT, "film")); });
-    await expect(s.db.transaction((tx) => s.budget.reserveInTransaction(tx, "film", "without-production", 1))).rejects.toThrow("missing or invalid budget");
-    await expect(s.db.transaction((tx) => s.budget.reserveInTransaction(tx, "studio-library", "without-library", 1))).rejects.toThrow("missing or invalid budget");
-    expect(await s.budget.getReservation("without-production")).toBeNull();
-    expect(await s.budget.getReservation("without-library")).toBeNull();
-    await s.db.transaction(async (tx) => { tx.delete(accountBudgetPath(ACCOUNT)); });
-    await expect(s.db.transaction((tx) => s.budget.reserveAccountInTransaction(tx, "studio-checks", "without-account", 1))).rejects.toThrow("missing or invalid budget");
-    expect(await s.budget.getReservation("without-account")).toBeNull();
+
+  test("adoption revalidates a reservation classification after passkey preparation", async () => {
+    for (const target of [PRODUCTION, SHOT_1]) {
+      const s = await fixture(true, 100, false);
+      const { id } = await dispatching(s, "changed-adoption");
+      if (target.kind === "production") await s.db.transaction(async (tx) => { tx.delete(productionBudgetPath(ACCOUNT, "film")); });
+      const prepared = await prepareSetLimit(s, [{ target, limitMicros: 1000 }]);
+      const path = reservationPath(ACCOUNT, id);
+      await s.db.transaction(async (tx) => {
+        const reservation = await tx.get<Reservation>(path);
+        if (reservation === null) throw new Error("missing reservation");
+        tx.set(path, { ...reservation, productionOnly: false });
+      });
+      await expect(recordFor(s, prepared.challengeId)).rejects.toThrow("invalid reservation budget classification");
+      expect(await s.db.get(ownerActConsumedPath(ACCOUNT, prepared.challengeId))).toBeNull();
+      expect(await s.db.get(ownerActPath(ACCOUNT, ownerActId(prepared.challengeId)))).toBeNull();
+      if (target.kind === "production") expect(await s.budget.getProductionBudget("film")).toBeNull();
+      else expect(await s.budget.getStationBudget("film", "shot-1")).toBeNull();
+    }
+  });
+
+  test("reserved library and checks addresses cannot receive cumulative budget targets", async () => {
+    const s = await fixture(true);
+    await ensureStudioLibrary(s.db, ACCOUNT);
+    for (const productionId of ["studio-library", "studio-checks"]) {
+      for (const target of [{ kind: "production", productionId }, { kind: "station", productionId, stationId: "pages" }]) {
+        const act = { kind: "set_limit", targets: [{ target, limitMicros: 1000 }] };
+        expect(await refusal(prepareOwnerAct(s.db, ACCOUNT, { actor: OWNER, act }, ownerOptions(s)))).toBe("invalid_payload");
+        expect(await refusal(prepareOwnerAct(s.db, ACCOUNT, { actor: OWNER, act: { kind: "clear_breach", target, limitMicros: 1000, evidence: { kind: "budget_figures" } } }, ownerOptions(s)))).toBe("invalid_payload");
+      }
+      expect(await s.budget.getProductionBudget(productionId)).toBeNull();
+    }
   });
   test("set_limit on the shot-video cap moves it with revision + 1", async () => {
     const s = await fixture(true);
@@ -502,8 +510,9 @@ describe("owner acts: set limit", () => {
   test("one act with four targets applies all four or none, and a target whose state moved after prepare refuses the act", async () => {
     const s = await fixture(true);
     await s.budget.createStationBudget("film", "shot-2", 500);
+    await s.budget.createStationBudget("film", "shot-3", 500);
     const targets = [
-      { target: ACCOUNT_TARGET, limitMicros: 1100 },
+      { target: SHOT_3, limitMicros: 750 },
       { target: PRODUCTION, limitMicros: 1100 },
       { target: SHOT_1, limitMicros: 600 },
       { target: SHOT_2, limitMicros: 700 },
@@ -513,14 +522,14 @@ describe("owner acts: set limit", () => {
       await s.budget.setLimitInTransaction(tx, SHOT_2, { revision: 0, limitMicros: 800 });
     });
     expect(await refusal(recordFor(s, prepared.challengeId))).toBe("moved");
-    expect(await s.budget.getAccountBudget()).toMatchObject({ limitMicros: 1000, revision: 0 });
+    expect(await s.budget.getStationBudget("film", "shot-3")).toMatchObject({ limitMicros: 500, revision: 0 });
     expect(await s.budget.getProductionBudget("film")).toMatchObject({ limitMicros: 1000, revision: 0 });
     expect(await s.budget.getStationBudget("film", "shot-1")).toMatchObject({ limitMicros: 500, revision: 0 });
     expect(await s.budget.getStationBudget("film", "shot-2")).toMatchObject({ limitMicros: 800, revision: 1 });
 
     const fresh = await prepareSetLimit(s, targets);
     await recordFor(s, fresh.challengeId);
-    expect(await s.budget.getAccountBudget()).toMatchObject({ limitMicros: 1100, revision: 1 });
+    expect(await s.budget.getStationBudget("film", "shot-3")).toMatchObject({ limitMicros: 750, revision: 1 });
     expect(await s.budget.getProductionBudget("film")).toMatchObject({ limitMicros: 1100, revision: 1 });
     expect(await s.budget.getStationBudget("film", "shot-1")).toMatchObject({ limitMicros: 600, revision: 1 });
     expect(await s.budget.getStationBudget("film", "shot-2")).toMatchObject({ limitMicros: 700, revision: 2 });
@@ -539,7 +548,7 @@ describe("owner acts: set limit", () => {
     await unknown(s);
     expect(await refusal(prepareSetLimit(s, []))).toBe("invalid_payload");
     expect(await refusal(prepareSetLimit(s, [{ target: SHOT_1, limitMicros: 600 }, { target: SHOT_1, limitMicros: 700 }]))).toBe("invalid_payload");
-    expect(await refusal(prepareSetLimit(s, [{ target: SHOT_1, limitMicros: 50 }]))).toBe("invalid_payload");
+    expect(await refusal(prepareSetLimit(s, [{ target: SHOT_1, limitMicros: 50 }]))).toBe("below_committed");
   });
 
   test("an act that names a production which does not exist is refused as not_found and writes nothing", async () => {
@@ -647,13 +656,12 @@ class MeteredArtifacts implements ArtifactStore {
   }
 }
 
-/** An Atlas take admitted under a studio production with its account, production and takes budgets of 2 000 000. */
+/** An Atlas take admitted under a production with production and takes budgets of 2 000 000. */
 async function meteredWorld(db: StateDatabase): Promise<BudgetRepository> {
   await db.transaction(async (tx) => {
     tx.create(hostedProductionPath(METERED_ACCOUNT, METERED_PRODUCTION), { id: METERED_PRODUCTION, revision: 1, status: "active", state: { hostedAdmission: STUDIO_ADMISSION, stateFormat: STUDIO_STATE_FORMAT }, updatedAtMs: METERED_CLOCK } as unknown as Json);
   });
   const budget = new BudgetRepository(db, METERED_ACCOUNT);
-  await budget.createAccountBudget(2_000_000);
   await budget.createProductionBudget(METERED_PRODUCTION, 2_000_000);
   await budget.createStationBudget(METERED_PRODUCTION, METERED_STATION, 2_000_000);
   return budget;
@@ -780,7 +788,7 @@ function meteredSettlementOptions(store: MeteredArtifacts): StudioSettlementOpti
 }
 
 describe("owner acts: clear breach after a metered overrun", () => {
-  test("a metered settlement 600 000 over its 530 000 reservation breaches all three budgets; clear_breach naming that operation with covering limits clears them, and the next reservation is admitted", async () => {
+  test("a metered overrun breaches production and stage budgets, and clearing both admits the next reservation", async () => {
     const db = new MemoryStateDatabase();
     const store = new MeteredArtifacts();
     const budget = await meteredWorld(db);
@@ -788,10 +796,8 @@ describe("owner acts: clear breach after a metered overrun", () => {
     await admitMetered(db, budget, op);
     await completeMeteredPoll(db, store, op, 120);
     expect(await settleStudioOperation(db, METERED_ADDRESS, op.id, meteredSettlementOptions(store))).toMatchObject({ status: "settled", basis: "metered_list_price", micros: 600_000 });
-    expect(await budget.getAccountBudget()).toMatchObject({ breached: true, spentMicros: 600_000, reservedMicros: 0 });
 
     const scopes: BudgetTarget[] = [
-      { kind: "account" },
       { kind: "production", productionId: METERED_PRODUCTION },
       { kind: "station", productionId: METERED_PRODUCTION, stationId: METERED_STATION },
     ];
@@ -799,7 +805,6 @@ describe("owner acts: clear breach after a metered overrun", () => {
       const prepared = await prepareOwnerAct(db, METERED_ACCOUNT, { actor: METERED_OWNER, act: { kind: "clear_breach", target, limitMicros: 2_000_000, evidence: { kind: "settled_overrun", operationIds: [op.id] } } }, { authority: personAccountAuthority, clock: () => METERED_CLOCK });
       await recordOwnerAct(db, METERED_ACCOUNT, { challengeId: prepared.challengeId, actor: METERED_OWNER, response: "passkey-ok" }, { authority: personAccountAuthority, clock: () => METERED_CLOCK, verifier });
     }
-    expect(await budget.getAccountBudget()).toMatchObject({ breached: false, limitMicros: 2_000_000 });
     expect(await budget.getProductionBudget(METERED_PRODUCTION)).toMatchObject({ breached: false, limitMicros: 2_000_000 });
     expect(await budget.getStationBudget(METERED_PRODUCTION, METERED_STATION)).toMatchObject({ breached: false, limitMicros: 2_000_000 });
 
@@ -817,58 +822,60 @@ describe("owner acts: clear breach after a metered overrun", () => {
     await completeMeteredPoll(db, store, op, 95.2);
     expect(await settleStudioOperation(db, METERED_ADDRESS, op.id, meteredSettlementOptions(store))).toMatchObject({ status: "settled", micros: 476_000 });
     await db.transaction(async (tx) => {
-      const current = await tx.get<Budget>(accountBudgetPath(METERED_ACCOUNT));
-      if (current === null) throw new Error("missing account budget");
-      tx.set(accountBudgetPath(METERED_ACCOUNT), { ...current, breached: true });
+      const path = productionBudgetPath(METERED_ACCOUNT, METERED_PRODUCTION);
+      const current = await tx.get<Budget>(path);
+      if (current === null) throw new Error("missing production budget");
+      tx.set(path, { ...current, breached: true });
     });
-    const refused = prepareOwnerAct(db, METERED_ACCOUNT, { actor: METERED_OWNER, act: { kind: "clear_breach", target: { kind: "account" }, limitMicros: 2_000_000, evidence: { kind: "settled_overrun", operationIds: [op.id] } } }, { authority: personAccountAuthority, clock: () => METERED_CLOCK });
+    const refused = prepareOwnerAct(db, METERED_ACCOUNT, { actor: METERED_OWNER, act: { kind: "clear_breach", target: { kind: "production", productionId: METERED_PRODUCTION }, limitMicros: 2_000_000, evidence: { kind: "settled_overrun", operationIds: [op.id] } } }, { authority: personAccountAuthority, clock: () => METERED_CLOCK });
     expect(await refusal(refused)).toBe("invalid_payload");
   });
 });
 
-describe("owner acts: production-scoped settlement and library creation", () => {
-  test("a missing library is created only with the passkey act and rolls back when another target moves", async () => {
+describe("owner acts: production-scoped settlement and legacy challenges", () => {
+  test("account targets refuse at prepare and old stored challenges refuse without writes", async () => {
     const s = await fixture(true);
-    const libraryPath = hostedProductionPath(ACCOUNT, "studio-library");
-    const targets: { target: BudgetTarget; limitMicros: number }[] = [
-      { target: { kind: "production", productionId: "studio-library" }, limitMicros: 700 },
-      { target: ACCOUNT_TARGET, limitMicros: 1500 },
+    const acts = [
+      { kind: "set_limit", targets: [{ target: { kind: "account" }, limitMicros: 1500 }] },
+      { kind: "clear_breach", target: { kind: "account" }, limitMicros: 1500, evidence: { kind: "budget_figures" } },
     ];
-    const prepared = await prepareSetLimit(s, targets);
-    expect(await s.db.get(libraryPath)).toBeNull();
-    expect(await s.budget.getProductionBudget("studio-library")).toBeNull();
-    await expect(recordOwnerAct(s.db, ACCOUNT, { actor: OWNER, challengeId: prepared.challengeId, response: "bad" }, recordOptions(s))).rejects.toMatchObject({ code: "verifier_refused" });
-    expect(await s.db.get(libraryPath)).toBeNull();
-    await s.db.transaction(async (tx) => {
-      await s.budget.setLimitInTransaction(tx, ACCOUNT_TARGET, { revision: 0, limitMicros: 1200 });
-    });
-    expect(await refusal(recordFor(s, prepared.challengeId))).toBe("moved");
-    expect(await s.db.get(libraryPath)).toBeNull();
-    expect(await s.budget.getProductionBudget("studio-library")).toBeNull();
-    expect(await s.db.get(ownerActConsumedPath(ACCOUNT, prepared.challengeId))).toBeNull();
-    const fresh = await prepareSetLimit(s, targets);
-    await recordFor(s, fresh.challengeId);
-    expect(await s.db.get(libraryPath)).toMatchObject({ id: "studio-library", state: { format: "studio-library-v1" }, updatedAtMs: s.clock.now });
-    expect(await s.budget.getProductionBudget("studio-library")).toMatchObject({ limitMicros: 700 });
-    expect(await s.budget.getAccountBudget()).toMatchObject({ limitMicros: 1500 });
+    const snapshotStore = () => {
+      const documents: unknown = Reflect.get(s.db, "documents");
+      if (!(documents instanceof Map)) throw new Error("missing document map");
+      return JSON.stringify([...documents.entries()]);
+    };
+    const beforePrepare = snapshotStore();
+    for (const act of acts) expect(await refusal(prepareOwnerAct(s.db, ACCOUNT, { actor: OWNER, act }, ownerOptions(s)))).toBe("invalid_payload");
+    expect(snapshotStore()).toBe(beforePrepare);
+    const prepared = await prepareSetLimit(s, [{ target: PRODUCTION, limitMicros: 1500 }]);
+    for (const act of acts) {
+      await s.db.transaction(async (tx) => { tx.set(ownerActChallengePath(ACCOUNT, prepared.challengeId), { ...prepared.challenge, act } as unknown as Json); });
+      const beforeRecord = snapshotStore();
+      expect(await refusal(recordFor(s, prepared.challengeId))).toBe("invalid_payload");
+      expect(snapshotStore()).toBe(beforeRecord);
+      expect(await s.db.get(ownerActConsumedPath(ACCOUNT, prepared.challengeId))).toBeNull();
+      expect(await s.db.get(ownerActPath(ACCOUNT, ownerActId(prepared.challengeId)))).toBeNull();
+    }
   });
 
-  test("the reserved library address is fenced against creation, occupation and replacement", async () => {
+  test("a challenge changed to an old account target during verification refuses in the transaction", async () => {
     const s = await fixture(true);
-    const target: BudgetTarget = { kind: "production", productionId: "studio-library" };
-    const started = await prepareSetLimit(s, [{ target, limitMicros: 500 }]);
-    await ensureStudioLibrary(s.db, ACCOUNT);
-    expect(await refusal(recordFor(s, started.challengeId))).toBe("moved");
-    expect(await s.budget.getProductionBudget("studio-library")).toBeNull();
-    expect(await s.db.get(ownerActConsumedPath(ACCOUNT, started.challengeId))).toBeNull();
-    const fresh = await prepareSetLimit(s, [{ target, limitMicros: 500 }]);
-    await s.db.transaction(async (tx) => {
-      tx.set(hostedProductionPath(ACCOUNT, "studio-library"), { id: "studio-library", revision: 1, status: "active", state: {}, updatedAtMs: 1 });
-    });
-    expect(await refusal(recordFor(s, fresh.challengeId))).toBe("not_found");
-    expect(await refusal(prepareSetLimit(s, [{ target, limitMicros: 500 }]))).toBe("not_found");
-    expect(await s.budget.getProductionBudget("studio-library")).toBeNull();
-    expect(await s.db.get(ownerActConsumedPath(ACCOUNT, fresh.challengeId))).toBeNull();
+    const prepared = await prepareSetLimit(s, [{ target: PRODUCTION, limitMicros: 1500 }]);
+    const before = await s.budget.getProductionBudget("film");
+    const changingVerifier: StudioAssertionVerifier = {
+      async verify() {
+        await s.db.transaction(async (tx) => {
+          tx.set(ownerActChallengePath(ACCOUNT, prepared.challengeId), {
+            ...prepared.challenge, act: { kind: "set_limit", targets: [{ target: { kind: "account" }, limitMicros: 1500 }] },
+          } as unknown as Json);
+        });
+        return { credentialId: "owner-passkey-1" };
+      },
+    };
+    expect(await refusal(recordOwnerAct(s.db, ACCOUNT, { challengeId: prepared.challengeId, actor: OWNER, response: "passkey-ok" }, { ...ownerOptions(s), verifier: changingVerifier }))).toBe("invalid_payload");
+    expect(await s.budget.getProductionBudget("film")).toEqual(before);
+    expect(await s.db.get(ownerActConsumedPath(ACCOUNT, prepared.challengeId))).toBeNull();
+    expect(await s.db.get(ownerActPath(ACCOUNT, ownerActId(prepared.challengeId)))).toBeNull();
   });
 
   test("scoped batch refuses a foreign operation, a missing parent, an unverified hold and an invalid reservation before challenge", async () => {
@@ -890,7 +897,7 @@ describe("owner acts: production-scoped settlement and library creation", () => 
     expect(await refusal(scoped("film", [first.id]))).toBe("not_found");
     expect((await s.operations.getOperation(first.id))?.state).toBe("unknown");
     expect((await s.operations.getOperation(second.id))?.state).toBe("result_ready");
-    expect((await s.budget.getAccountBudget())?.reservedMicros).toBe(120);
+    expect((await s.budget.getProductionBudget("film"))?.reservedMicros).toBe(120);
   });
 
   test("a scoped batch binds every reservation and verified hold, then settles all or none", async () => {
@@ -921,7 +928,7 @@ describe("owner acts: production-scoped settlement and library creation", () => 
     expect(await s.db.get(ownerActConsumedPath(ACCOUNT, prepared.challengeId))).toBeNull();
     expect((await s.operations.getOperation(first.id))?.state).toBe("unknown");
     expect((await s.operations.getOperation(second.id))?.state).toBe("result_ready");
-    expect(await s.budget.getAccountBudget()).toMatchObject({ reservedMicros: 120, spentMicros: 0 });
+    expect(await s.budget.getProductionBudget("film")).toMatchObject({ reservedMicros: 120, spentMicros: 0 });
     await s.db.transaction(async (tx) => { tx.set(path, reservation); });
     const failingDb: StateDatabase = {
       get: s.db.get.bind(s.db),
@@ -937,14 +944,13 @@ describe("owner acts: production-scoped settlement and library creation", () => 
       })),
     };
     await expect(recordOwnerAct(failingDb, ACCOUNT, { actor: OWNER, challengeId: prepared.challengeId, response: "passkey-ok" }, recordOptions(s))).rejects.toThrow("injected transaction abort");
-    expect(await s.budget.getAccountBudget()).toMatchObject({ reservedMicros: 120, spentMicros: 0 });
     expect(await s.budget.getProductionBudget("film")).toMatchObject({ reservedMicros: 120, spentMicros: 0 });
     expect((await s.operations.getOperation(first.id))?.state).toBe("unknown");
     expect(await s.db.get(ownerActConsumedPath(ACCOUNT, prepared.challengeId))).toBeNull();
     await recordFor(s, prepared.challengeId);
     expect((await s.operations.getOperation(first.id))?.state).toBe("settled");
     expect((await s.operations.getOperation(second.id))?.state).toBe("settled");
-    expect(await s.budget.getAccountBudget()).toMatchObject({ reservedMicros: 0, spentMicros: 120 });
+    expect(await s.budget.getProductionBudget("film")).toMatchObject({ reservedMicros: 0, spentMicros: 120 });
   });
 });
 
@@ -956,7 +962,7 @@ test("the in-transaction owner fence is repeated after passkey verification", as
   const prepared = await prepareOwnerAct(s.db, ACCOUNT, {
     actor: OWNER, act: {
       kind: "set_limit", targets: [
-        { target: ACCOUNT_TARGET, limitMicros: 1500 },
+        { target: PRODUCTION, limitMicros: 1500 },
       ]
     }
   }, { ...ownerOptions(s), ownerFence });
@@ -968,32 +974,30 @@ test("the in-transaction owner fence is repeated after passkey verification", as
   };
   await expect(recordOwnerAct(s.db, ACCOUNT, { actor: OWNER, challengeId: prepared.challengeId, response: "passkey-ok" },
     { ...ownerOptions(s), ownerFence, verifier: revokeDuringVerification })).rejects.toMatchObject({ code: "not_owner" });
-  expect(await s.budget.getAccountBudget()).toMatchObject({ limitMicros: 1000, revision: 0 });
+  expect(await s.budget.getProductionBudget("film")).toMatchObject({ limitMicros: 1000, revision: 0 });
   expect(await s.db.get(ownerActConsumedPath(ACCOUNT, prepared.challengeId))).toBeNull();
 });
 
-test("a pre-library-fence challenge for an existing library remains usable", async () => {
+test("a pre-production-fence challenge for an existing production remains usable", async () => {
   const s = await fixture(true);
-  await ensureStudioLibrary(s.db, ACCOUNT);
-  const target: BudgetTarget = { kind: "production", productionId: "studio-library" };
-  const prepared = await prepareSetLimit(s, [{ target, limitMicros: 300 }]);
+  const prepared = await prepareSetLimit(s, [{ target: PRODUCTION, limitMicros: 300 }]);
   if (prepared.challenge.boundState.kind !== "set_limit_entries") throw new Error("unexpected bound state");
   const first = prepared.challenge.boundState.entries[0];
   if (first === undefined || first.kind !== "budget") throw new Error("missing budget state");
-  const { library: _library, ...legacy } = first;
+  const { productionFence: _productionFence, ...legacy } = first;
   await s.db.transaction(async (tx) => {
     tx.set(ownerActChallengePath(ACCOUNT, prepared.challengeId), {
       ...prepared.challenge, boundState: { kind: "set_limit_entries", entries: [legacy] },
     });
   });
   await recordFor(s, prepared.challengeId);
-  expect(await s.budget.getProductionBudget("studio-library")).toMatchObject({ limitMicros: 300 });
+  expect(await s.budget.getProductionBudget("film")).toMatchObject({ limitMicros: 300 });
 });
 
 test("a production target that changes before the assertion refuses the whole limits act", async () => {
   const s = await fixture(true);
   const prepared = await prepareSetLimit(s, [
-    { target: ACCOUNT_TARGET, limitMicros: 1500 },
+    { target: SHOT_1, limitMicros: 600 },
     { target: PRODUCTION, limitMicros: 1500 },
   ]);
   await s.db.transaction(async (tx) => {
@@ -1003,7 +1007,7 @@ test("a production target that changes before the assertion refuses the whole li
     tx.set(path, { ...production, revision: production.revision + 1 });
   });
   expect(await refusal(recordFor(s, prepared.challengeId))).toBe("moved");
-  expect(await s.budget.getAccountBudget()).toMatchObject({ limitMicros: 1000 });
+  expect(await s.budget.getStationBudget("film", "shot-1")).toMatchObject({ limitMicros: 500 });
   expect(await s.budget.getProductionBudget("film")).toMatchObject({ limitMicros: 1000 });
   expect(await s.db.get(ownerActConsumedPath(ACCOUNT, prepared.challengeId))).toBeNull();
 });
@@ -1034,7 +1038,6 @@ test("a scoped owner act settles the full fifty-operation batch atomically", asy
     }
   }, ownerOptions(s));
   await recordFor(s, prepared.challengeId);
-  expect(await s.budget.getAccountBudget()).toMatchObject({ spentMicros: 50, reservedMicros: 0 });
   expect(await s.budget.getProductionBudget("film")).toMatchObject({ spentMicros: 50, reservedMicros: 0 });
   expect((await s.db.get<ActionOperationIndex>(hostedActionOperationIndexPath(ACCOUNT, "action")))?.stateCounts).toMatchObject({ unknown: 0, settled: 50 });
   for (const id of ids) expect((await s.operations.getOperation(id))?.state).toBe("settled");
@@ -1047,7 +1050,7 @@ test("a limits act exceeding the transaction write bound is refused before any t
   }));
   const prepared = prepareOwnerAct(s.db, ACCOUNT, { actor: OWNER, act: { kind: "set_limit", targets } }, ownerOptions(s));
   await expect(prepared).rejects.toMatchObject({ code: "invalid_payload", message: "too many limits to save at once" });
-  expect(await s.budget.getAccountBudget()).toMatchObject({ limitMicros: 1000 });
+  expect(await s.budget.getProductionBudget("film")).toMatchObject({ limitMicros: 1000 });
   expect(await s.budget.getStationBudget("film", "stage-0")).toBeNull();
 });
 
@@ -1057,7 +1060,7 @@ test("a captured Oxen poll alone never exposes a settlement offer or authorizes 
     expect((await studioSpendPage(db, METERED_ADDRESS)).toSettle).toEqual([]);
     const act = { kind: "write_off_many", productionId: METERED_PRODUCTION, operationIds: [operation.id] };
     expect(await refusal(prepareOwnerAct(db, METERED_ACCOUNT, { actor: METERED_OWNER, act }, { authority: personAccountAuthority, clock: () => METERED_CLOCK }))).toBe("invalid_payload");
-    expect(await budget.getAccountBudget()).toMatchObject({ spentMicros: 0, reservedMicros: 530_000 });
+    expect(await budget.getProductionBudget(METERED_PRODUCTION)).toMatchObject({ spentMicros: 0, reservedMicros: 530_000 });
   }
 });
 
@@ -1079,7 +1082,7 @@ test("a captured failed or cancelled Oxen response can be attested and replayed 
     const line = (await studioSpendPage(db, METERED_ADDRESS, { providerFailure })).toSettle[0]?.whyLine;
     expect(line).toBe(`The provider reported this job ${status === "cancelled" ? "was cancelled" : "failed"}. Settling it records the reserved amount as spent.`);
     expect(await db.get<ProviderOperation>(hostedOperationPath(METERED_ACCOUNT, operation.id))).toMatchObject({ state: "acknowledged", actualMicros: null });
-    expect(await budget.getAccountBudget()).toMatchObject({ spentMicros: 0, reservedMicros: 530_000 });
+    expect(await budget.getProductionBudget(METERED_PRODUCTION)).toMatchObject({ spentMicros: 0, reservedMicros: 530_000 });
   }
 });
 
@@ -1105,7 +1108,7 @@ test("a succeeded or wrong-job Oxen response cannot be relabeled as a provider f
     expect((await studioSpendPage(db, METERED_ADDRESS, { providerFailure })).toSettle).toEqual([]);
     const act = { kind: "write_off_many", productionId: METERED_PRODUCTION, operationIds: [operation.id] };
     expect(await refusal(prepareOwnerAct(db, METERED_ACCOUNT, { actor: METERED_OWNER, act }, { authority: personAccountAuthority, clock: () => METERED_CLOCK, providerFailure }))).toBe("invalid_payload");
-    expect(await budget.getAccountBudget()).toMatchObject({ spentMicros: 0, reservedMicros: 530_000 });
+    expect(await budget.getProductionBudget(METERED_PRODUCTION)).toMatchObject({ spentMicros: 0, reservedMicros: 530_000 });
   }
 });
 
@@ -1140,7 +1143,7 @@ test("missing pointers, changed bytes and oversized evidence never authorize a p
   expect(await readStudioUnknownFailureResponse(media, METERED_ADDRESS, "different-job", verified.responseDigest)).toMatchObject({ status: "unparseable" });
   await recordStudioProviderFailure(db, METERED_ADDRESS, operation, verified, async () => { });
   await expect(prepareStudioProviderFailure(db, damaged, METERED_ADDRESS, operation.id)).rejects.toThrow("does not match its digest");
-  expect(await budget.getAccountBudget()).toMatchObject({ spentMicros: 0, reservedMicros: 530_000 });
+  expect(await budget.getProductionBudget(METERED_PRODUCTION)).toMatchObject({ spentMicros: 0, reservedMicros: 530_000 });
 });
 
 test("a verified acknowledged failure is offered and written off at the reserved amount", async () => {
@@ -1164,7 +1167,7 @@ test("a verified acknowledged failure is offered and written off at the reserved
     const record = await recordOwnerAct(db, METERED_ACCOUNT, { challengeId: prepared.challengeId, actor: METERED_OWNER, response: "passkey-ok" }, { ...options, verifier });
     expect(JSON.stringify(record.evidence)).toContain(studioProviderFailureSnapshotDigest(snapshot));
     expect(await db.get<Reservation>(reservationPath(METERED_ACCOUNT, operation.id))).toMatchObject({ status: "settled", actualMicros: 530_000, accounting: { basis: "owner_write_off" } });
-    expect(await budget.getAccountBudget()).toMatchObject({ spentMicros: 530_000, reservedMicros: 0 });
+    expect(await budget.getProductionBudget(METERED_PRODUCTION)).toMatchObject({ spentMicros: 530_000, reservedMicros: 0 });
     expect((await studioSpendPage(db, METERED_ADDRESS, { providerFailure })).toSettle).toEqual([]);
   }
 });
@@ -1220,7 +1223,7 @@ test("provider-failure prepare and assertion bind the operation, poll evidence, 
     });
     expect(await refusal(recordOwnerAct(db, METERED_ACCOUNT, { challengeId: prepared.challengeId, actor: METERED_OWNER, response: "passkey-ok" }, { ...options, verifier }))).toBe("moved");
     expect(await db.get(ownerActConsumedPath(METERED_ACCOUNT, prepared.challengeId))).toBeNull();
-    expect(await budget.getAccountBudget()).toMatchObject({ spentMicros: 0, reservedMicros: 530_000 });
+    expect(await budget.getProductionBudget(METERED_PRODUCTION)).toMatchObject({ spentMicros: 0, reservedMicros: 530_000 });
   }
 });
 
@@ -1252,7 +1255,7 @@ test("a terminal production permits a verified failed job even when its parent c
       const act = { kind: "write_off_many", productionId: METERED_PRODUCTION, operationIds: [operation.id] };
       const prepared = await prepareOwnerAct(db, METERED_ACCOUNT, { actor: METERED_OWNER, act }, options);
       await recordOwnerAct(db, METERED_ACCOUNT, { challengeId: prepared.challengeId, actor: METERED_OWNER, response: "passkey-ok" }, { ...options, verifier });
-      expect(await budget.getAccountBudget()).toMatchObject({ spentMicros: 530_000, reservedMicros: 0 });
+      expect(await budget.getProductionBudget(METERED_PRODUCTION)).toMatchObject({ spentMicros: 530_000, reservedMicros: 0 });
     }
   }
 });
@@ -1321,7 +1324,7 @@ test("a nonterminal or suspended production with a live parent does not make a f
     if (!verified) throw new Error("missing response");
     await recordStudioProviderFailure(db, METERED_ADDRESS, operation, verified, async () => { });
     expect(await prepareStudioProviderFailure(db, media, METERED_ADDRESS, operation.id)).toBeNull();
-    expect(await budget.getAccountBudget()).toMatchObject({ spentMicros: 0, reservedMicros: 530_000 });
+    expect(await budget.getProductionBudget(METERED_PRODUCTION)).toMatchObject({ spentMicros: 0, reservedMicros: 530_000 });
   }
 });
 
@@ -1340,7 +1343,7 @@ test("recording a provider failure refuses a changed job, nonce, transport or op
     });
     await expect(recordStudioProviderFailure(db, METERED_ADDRESS, operation, verified, async () => { })).rejects.toThrow("operation changed");
     expect(await db.get(studioProviderFailurePath(METERED_ACCOUNT, operation.id))).toBeNull();
-    expect(await budget.getAccountBudget()).toMatchObject({ spentMicros: 0, reservedMicros: 530_000 });
+    expect(await budget.getProductionBudget(METERED_PRODUCTION)).toMatchObject({ spentMicros: 0, reservedMicros: 530_000 });
   }
 });
 
@@ -1374,7 +1377,7 @@ test("a spend view rebinds the prepared failure before offering settlement", asy
   const page = await studioSpendPage(db, METERED_ADDRESS, { providerFailure });
   expect(page.toSettle).toEqual([]);
   expect(page.headline).toMatchObject({ spentMicros: 0, reservedMicros: 530_000 });
-  expect(await budget.getAccountBudget()).toMatchObject({ spentMicros: 0, reservedMicros: 530_000 });
+  expect(await budget.getProductionBudget(METERED_PRODUCTION)).toMatchObject({ spentMicros: 0, reservedMicros: 530_000 });
 });
 
 test("the owner commit rebinds failure records after the last external byte verification", async () => {
@@ -1395,5 +1398,5 @@ test("the owner commit rebinds failure records after the last external byte veri
   expect(await refusal(recordOwnerAct(db, METERED_ACCOUNT, { challengeId: prepared.challengeId, actor: METERED_OWNER, response: "passkey-ok" }, { ...options, verifier }))).toBe("moved");
   expect(reads).toBe(2);
   expect(await db.get(ownerActConsumedPath(METERED_ACCOUNT, prepared.challengeId))).toBeNull();
-  expect(await budget.getAccountBudget()).toMatchObject({ spentMicros: 0, reservedMicros: 530_000 });
+  expect(await budget.getProductionBudget(METERED_PRODUCTION)).toMatchObject({ spentMicros: 0, reservedMicros: 530_000 });
 });

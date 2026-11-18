@@ -81,19 +81,27 @@ export async function buildStudioBundle(options: { readonly outDir?: string } = 
   }
 
   const stylesDir = path.join(here, "web/styles");
-  const styles = await listFiles(stylesDir).catch((error: NodeJS.ErrnoException) => {
-    if (error.code === "ENOENT") return [];
-    throw error;
+  const styleFiles = (await listFiles(stylesDir))
+    .filter((relative) => !relative.includes("/") && relative.endsWith(".css"))
+    .map((relative) => path.join(stylesDir, relative));
+  const styles = await Bun.build({
+    entrypoints: ["studio:styles.css"],
+    minify: { whitespace: true, syntax: false, identifiers: false },
+    external: ["assets/*", "./assets/*"],
+    plugins: [{
+      name: "ordered-studio-styles",
+      setup(build) {
+        build.onResolve({ filter: /^studio:styles\.css$/ }, () => ({ path: "styles.css", namespace: "studio" }));
+        build.onLoad({ filter: /^styles\.css$/, namespace: "studio" }, async () => ({
+          contents: (await Promise.all(styleFiles.map((file) => readFile(file, "utf8")))).join("\n"),
+          loader: "css",
+          resolveDir: stylesDir,
+        }));
+      },
+    }],
   });
-  const css: Buffer[] = [];
-  const styleFiles: string[] = [];
-  for (const relative of styles) {
-    if (relative.includes("/") || !relative.endsWith(".css")) continue;
-    const source = path.join(stylesDir, relative);
-    styleFiles.push(source);
-    css.push(await readFile(source), Buffer.from("\n"));
-  }
-  await writeFile(path.join(outDir, "app.css"), Buffer.concat(css));
+  if (!styles.success || styles.outputs.length !== 1) throw new Error(`studio styles failed: ${styles.logs.join("\n")}`);
+  await Bun.write(path.join(outDir, "app.css"), styles.outputs[0]!);
 
   const identityFiles = (await listFiles(identityRoot)).filter(isStudioIdentityFile);
   for (const relative of identityFiles) {
