@@ -1,0 +1,16 @@
+{
+  "artifactId": "canon",
+  "type": "canon",
+  "revision": 1,
+  "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "parentRevision": null,
+  "baseDigest": null,
+  "schemaVersion": 1,
+  "createdAt": "2026-11-10T16:30:00Z",
+  "author": { "kind": "system", "component": "studio.scope-migration" },
+  "origin": "transform",
+  "inputs": [{ "artifactId": "canon", "revision": 3, "digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }],
+  "copiedFrom": { "productionId": "prod-legacy-1", "artifactId": "canon", "revision": 3, "digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" },
+  "inputDigest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+  "summary": "Moved legacy canon into its series."
+}

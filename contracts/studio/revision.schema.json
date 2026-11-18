@@ -136,11 +136,49 @@
         "note": "A transform records the artifact revisions it was computed from; the list shape is the answer to 02 section 6."
       }
     },
+    "copiedFrom": {
+      "description": "The production revision whose content this revision repeats, apart from its scope marker. Absent on revisions written before it was recorded.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["productionId", "artifactId", "revision", "digest"],
+      "properties": {
+        "productionId": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/productionId"
+        },
+        "artifactId": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/artifactId"
+        },
+        "revision": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger"
+        },
+        "digest": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+        }
+      }
+    },
     "summary": {
       "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
     }
   },
   "allOf": [
+    {
+      "if": {
+        "properties": {
+          "copiedFrom": {}
+        },
+        "required": ["copiedFrom"]
+      },
+      "then": {
+        "additionalProperties": true,
+        "description": "Conditional rule on this same object. A copy source is recorded only on a transform; the mirror checks that it is one of the transform's inputs.",
+        "required": ["origin"],
+        "properties": {
+          "origin": {
+            "const": "transform"
+          }
+        }
+      }
+    },
     {
       "if": {
         "properties": {

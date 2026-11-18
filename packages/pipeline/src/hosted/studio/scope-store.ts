@@ -5,7 +5,7 @@ import { validateStudioScopes, type StudioScopes } from "../../../../core/src/st
 import { sharedAssetDefinitionOf, STUDIO_SHARED_ASSETS } from "../../../../core/src/studio/shared-assets.ts";
 import type { StudioAssetRef } from "../../../../core/src/studio/shared-proposal.ts";
 import type { StudioLayer } from "../../../../core/src/studio/shared-freeze.ts";
-import { validateStudioPointer, validateStudioRevision, type StudioPointer, type StudioRevision } from "../../../../core/src/studio/revision.ts";
+import { validateStudioPointer, validateStudioRevision, type StudioPointer, type StudioRevision, type StudioRevisionCopySource } from "../../../../core/src/studio/revision.ts";
 import { hostedProductionPath, StateConflict, type Json, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { canonicalStateJson, loadJsonValueByDigest, publishJsonValue, stateScopePath, StateValueIntegrityError, verifyPublishedJsonValueByDigest, type StateScope } from "../state-values.ts";
 import { prepareStudioArtifactRevision, prepareStudioArtifactWrite, readStudioArtifact, STUDIO_REMOVED_DIGEST, studioPointerRemoved, StudioArtifactConflict, StudioArtifactRefused, writePreparedStudioArtifactRevisions, type StudioArtifactRead, type StudioFailure, type StudioPreparedArtifactRevision, type StudioPreparedArtifactWrite } from "./artifact-store.ts";
@@ -364,7 +364,7 @@ function checkSharedWrite(accountId: string, write: Extract<StudioLayerWrite, { 
   }
 }
 
-interface PreparedSharedWrite { readonly write: Extract<StudioLayerWrite, { readonly content: Json }> & { readonly layer: StudioLayer }; readonly digest: string }
+interface PreparedSharedWrite { readonly write: Extract<StudioLayerWrite, { readonly content: Json }> & { readonly layer: StudioLayer }; readonly digest: string; readonly copiedFrom?: StudioRevisionCopySource }
 async function prepareSharedRevision(tx: StateTransaction, accountId: string, prepared: PreparedSharedWrite, createdAt: string): Promise<StudioPreparedArtifactRevision> {
   const { write, digest } = prepared;
   const { layer, artifactId, type, content } = write;
@@ -385,6 +385,7 @@ async function prepareSharedRevision(tx: StateTransaction, accountId: string, pr
   if (write.proposalId !== undefined) candidate.proposalId = write.proposalId;
   if (write.inputs !== undefined) candidate.inputs = [...write.inputs];
   if (write.inputDigest !== undefined) candidate.inputDigest = write.inputDigest;
+  if (prepared.copiedFrom !== undefined) candidate.copiedFrom = prepared.copiedFrom;
   const checked = validateStudioRevision(candidate);
   if (!checked.valid) refuse("revision record is not valid", checked.failures);
   return { record: checked.value, revisionPath: studioLayerArtifactRevisionPath(accountId, layer, artifactId, revision), pointerPath, pointer: { schemaVersion: 1, artifactId, type, revision, digest }, previousPointer: pointer, indexPath, previousIndex: index };
@@ -565,9 +566,10 @@ export async function migrateStudioProductionScopes(db: StateDatabase, address: 
       const { layer: _layer, ...rest } = write;
       prepared.push({ kind: "production", value: await prepareStudioArtifactWrite(db, { ...rest, accountId, productionId }) });
     } else {
+      if (ownCanon === null) throw new StateValueIntegrityError("missing migration copy source");
       const shared = write as Extract<StudioLayerWrite, { readonly content: Json }> & { readonly layer: StudioLayer };
       const published = await publishJsonValue(db, studioLayerStateScope(accountId, shared.layer), "studio-document", shared.content);
-      prepared.push({ kind: "shared", value: { write: shared, digest: published.digest } });
+      prepared.push({ kind: "shared", value: { write: shared, digest: published.digest, copiedFrom: { productionId, artifactId: "canon", revision: ownCanon.pointer.revision, digest: ownCanon.pointer.digest } } });
     }
   }
   await db.transaction(async (tx) => {
