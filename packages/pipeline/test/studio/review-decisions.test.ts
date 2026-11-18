@@ -6,7 +6,7 @@ import { validateReviewVersion } from "../../../core/src/studio/review.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { hostedAccountKey, hostedActionPath, hostedProductionPath, type Json, type Production, type StateDatabase } from "../../src/hosted/production-state.ts";
 import { canonicalStateJson } from "../../src/hosted/state-values.ts";
-import { studioDigest, studioHeadPath, studioReviewConsumedPath, type StudioAssertionVerifier } from "../../src/hosted/studio/contract.ts";
+import { studioDigest, studioHeadPath, studioReviewConsumedPath, studioReviewDecisionPath, studioReviewHeadPath, studioReviewVersionStatePath, type StudioAssertionVerifier } from "../../src/hosted/studio/contract.ts";
 import { amendStudioPolicy, commissionStudioProduction, readStudioPolicy } from "../../src/hosted/studio/production.ts";
 import { loadStudioBindingState } from "../../src/hosted/studio/controller.ts";
 import {
@@ -700,5 +700,129 @@ describe("review decisions: namespaces, expiry, older rounds and the live fence 
   expect(await refusalOf(recordStudioDecision(db, ADDRESS, { challengeId: prepared.challengeId, actor: APPROVER_1, response: assertion(prepared.challengeId) }, { verifier: writing, clock, live }))).toBe("binding_moved");
   expect(await snapshot(db)).toBe(before);
   expect(await db.get(studioReviewConsumedPath(ACCOUNT, PRODUCTION, prepared.challengeId))).toBeNull();
+ });
+});
+
+describe("review decision companion writes", () => {
+ const companionPath = `${hostedProductionPath(ACCOUNT, PRODUCTION)}/testCompanions/current`;
+ const createdPath = `${hostedProductionPath(ACCOUNT, PRODUCTION)}/testCompanions/created`;
+
+ test("validated decisions and companion records commit together after read-only preparation", async () => {
+  const db = await commissioned();
+  await openProductionStage(db, "board", "board");
+  await db.transaction(async (tx) => { tx.set(companionPath, { state: "current" }); });
+  const prepared = await prepareAs(db, APPROVER_1, 1, { decision: { value: "reject", reason: "Revise the framing." } });
+  const decisions = await recordStudioDecision(db, ADDRESS, {
+   challengeId: prepared.challengeId, actor: APPROVER_1, response: assertion(prepared.challengeId),
+  }, {
+   verifier, clock,
+   prepareWrites: async (reader, validated) => {
+    expect("set" in reader || "create" in reader || "delete" in reader || "transaction" in reader).toBe(false);
+    expect(await reader.get(companionPath)).toEqual({ state: "current" });
+    expect(await reader.get(studioReviewConsumedPath(ACCOUNT, PRODUCTION, prepared.challengeId))).toBeNull();
+    expect(validated[0]).toMatchObject({ decision: "reject", actor: APPROVER_1, credentialId: CREDENTIAL, challengeId: prepared.challengeId });
+    return [
+     { path: companionPath, value: { state: "sent_back", decisionId: validated[0]!.id }, create: false },
+     { path: createdPath, value: { decisionId: validated[0]!.id }, create: true },
+    ];
+   },
+  });
+  expect(await db.get(companionPath)).toEqual({ state: "sent_back", decisionId: decisions[0]!.id });
+  expect(await db.get(createdPath)).toEqual({ decisionId: decisions[0]!.id });
+  expect(await db.get(studioReviewDecisionPath(ACCOUNT, PRODUCTION, decisions[0]!.id))).toEqual(decisions[0]);
+  expect(await db.get(studioReviewConsumedPath(ACCOUNT, PRODUCTION, prepared.challengeId))).toMatchObject({ decisionIds: [decisions[0]!.id] });
+  expect((await loadStudioReviewState(db, ADDRESS)).versions[0]!.decisions).toEqual(decisions);
+ });
+
+ test.each(["assertion", "guard"] as const)("a refused %s never prepares companion writes", async (failure) => {
+  const db = await commissioned();
+  await openProductionStage(db, "board", "board");
+  const prepared = await prepareAs(db, APPROVER_1, 1, { decision: { value: "approve" } });
+  const before = await loadStudioReviewState(db, ADDRESS);
+  let preparedWrites = false;
+  const attempt = recordStudioDecision(db, ADDRESS, {
+   challengeId: prepared.challengeId, actor: APPROVER_1, response: failure === "assertion" ? {} : assertion(prepared.challengeId),
+  }, {
+   verifier, clock,
+   guard: async () => { if (failure === "guard") throw new Error("guard refused"); },
+   prepareWrites: async () => {
+    preparedWrites = true;
+    return [{ path: companionPath, value: { state: "sent_back" }, create: false }];
+   },
+  });
+  await expect(attempt).rejects.toThrow(failure === "assertion" ? "passkey assertion rejected" : "guard refused");
+  expect(preparedWrites).toBe(false);
+  expect(await loadStudioReviewState(db, ADDRESS)).toEqual(before);
+  expect(await db.get(studioReviewConsumedPath(ACCOUNT, PRODUCTION, prepared.challengeId))).toBeNull();
+  expect(await db.get(companionPath)).toBeNull();
+ });
+
+ test.each(["preparation", "write"] as const)("a companion %s failure rolls back the decision and consumption", async (failure) => {
+  const db = await commissioned();
+  await openProductionStage(db, "board", "board");
+  await db.transaction(async (tx) => { tx.set(createdPath, { existing: true }); });
+  const prepared = await prepareAs(db, APPROVER_1, 1, { decision: { value: "approve" } });
+  const before = await loadStudioReviewState(db, ADDRESS);
+  await expect(recordStudioDecision(db, ADDRESS, {
+   challengeId: prepared.challengeId, actor: APPROVER_1, response: assertion(prepared.challengeId),
+  }, {
+   verifier, clock,
+   prepareWrites: async () => {
+    if (failure === "preparation") throw new Error("companion changed");
+    return [
+     { path: companionPath, value: { state: "sent_back" }, create: false },
+     { path: createdPath, value: { existing: false }, create: true },
+    ];
+   },
+  })).rejects.toThrow(failure === "preparation" ? "companion changed" : "document already exists");
+  expect(await loadStudioReviewState(db, ADDRESS)).toEqual(before);
+  expect(await db.get(studioReviewConsumedPath(ACCOUNT, PRODUCTION, prepared.challengeId))).toBeNull();
+  expect(await db.get(companionPath)).toBeNull();
+  expect(await db.get(createdPath)).toEqual({ existing: true });
+ });
+
+ test.each(["consumed", "decision", "version", "head", "extra"] as const)("a companion cannot overwrite the %s write", async (collision) => {
+  const db = await commissioned();
+  await openProductionStage(db, "board", "board");
+  const prepared = await prepareAs(db, APPROVER_1, 1, { decision: { value: "approve" } });
+  const before = await loadStudioReviewState(db, ADDRESS);
+  await expect(recordStudioDecision(db, ADDRESS, {
+   challengeId: prepared.challengeId, actor: APPROVER_1, response: assertion(prepared.challengeId),
+  }, {
+   verifier, clock,
+   prepareWrites: async (_reader, decisions) => {
+    const paths = {
+     consumed: studioReviewConsumedPath(ACCOUNT, PRODUCTION, prepared.challengeId),
+     decision: studioReviewDecisionPath(ACCOUNT, PRODUCTION, decisions[0]!.id),
+     version: studioReviewVersionStatePath(ACCOUNT, PRODUCTION, 1),
+     head: studioReviewHeadPath(ACCOUNT, PRODUCTION),
+     extra: companionPath,
+    };
+    const write = { path: paths[collision], value: { replaced: true }, create: false };
+    return collision === "extra" ? [write, { ...write, create: true }] : [write];
+   },
+  })).rejects.toThrow("repeat a document path");
+  expect(await loadStudioReviewState(db, ADDRESS)).toEqual(before);
+  expect(await db.get(studioReviewConsumedPath(ACCOUNT, PRODUCTION, prepared.challengeId))).toBeNull();
+  expect(await db.get(companionPath)).toBeNull();
+ });
+
+ test.each(["documents", "bytes"] as const)("the %s budget includes built-in and companion writes together", async (limit) => {
+  const db = await commissioned();
+  await openProductionStage(db, "board", "board");
+  const prepared = await prepareAs(db, APPROVER_1, 1, { decision: { value: "approve" } });
+  const before = await loadStudioReviewState(db, ADDRESS);
+  await expect(recordStudioDecision(db, ADDRESS, {
+   challengeId: prepared.challengeId, actor: APPROVER_1, response: assertion(prepared.challengeId),
+  }, {
+   verifier, clock,
+   prepareWrites: async () => limit === "documents"
+    ? Array.from({ length: 61 }, (_, index) => ({ path: `${companionPath}-${index}`, value: { index }, create: true }))
+    : [{ path: companionPath, value: { text: "x".repeat(4 * 1024 * 1024) }, create: false }],
+  })).rejects.toThrow("budget");
+  expect(await loadStudioReviewState(db, ADDRESS)).toEqual(before);
+  expect(await db.get(studioReviewConsumedPath(ACCOUNT, PRODUCTION, prepared.challengeId))).toBeNull();
+  expect(await db.get(companionPath)).toBeNull();
+  expect(await db.get(`${companionPath}-0`)).toBeNull();
  });
 });

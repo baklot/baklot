@@ -29,7 +29,7 @@ import {
  type StudioReviewVersion,
 } from "../../../../core/src/studio/review.ts";
 import { hostedProductionPath, StateConflict, type Json, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
-import { canonicalStateJson, StateValueIntegrityError } from "../state-values.ts";
+import { assertStateMutationBudget, canonicalStateJson, StateValueIntegrityError } from "../state-values.ts";
 import type { HumanReviewBinding, WorkflowBinding, WorkflowEvidence, WorkflowHumanAuthority, WorkflowHumanReview } from "../workflow-graph.ts";
 import type { StationSlug } from "../../schema.ts";
 import {
@@ -191,12 +191,22 @@ export interface StudioLiveReview {
  readonly artifactFence: string;
 }
 
+export interface StudioDecisionExtraWrite {
+ readonly path: string;
+ readonly value: Json;
+ readonly create: boolean;
+}
+
+/** Reads and prepares companion records after decision validation, before the first write. */
+export type StudioDecisionWritePreparation = (reader: StudioReader, decisions: readonly StudioReviewDecision[]) => Promise<readonly StudioDecisionExtraWrite[]>;
+
 export interface RecordStudioDecisionOptions extends StudioClockOptions {
  readonly verifier: StudioAssertionVerifier;
  /** Read inside the decision transaction against the fence. Omitted, the decision checks its record bindings only. */
  readonly live?: StudioLiveReview;
  /** Read-only guard in the decision transaction, before any write. */
  readonly guard?: (tx: StateTransaction) => Promise<void>;
+ readonly prepareWrites?: StudioDecisionWritePreparation;
 }
 
 /** An eligibility grant that held when a decision was recorded (L26). */
@@ -609,11 +619,26 @@ export async function recordStudioDecision(db: StateDatabase, address: StudioAdd
   });
   const decisionIds = decisions.map((decision) => decision.id);
   const consumed: StudioReviewConsumed = { format: STUDIO_REVIEW_CONSUMED_FORMAT, consumedAt: iso(at), credentialId, decisionIds };
-  tx.create(consumedPath, consumed);
-  for (const decision of decisions) tx.create(studioReviewDecisionPath(address.accountId, address.productionId, decision.id), decision);
-  const state = record.state;
-  tx.set(studioReviewVersionStatePath(address.accountId, address.productionId, record.version.version), { ...state, decisionIds: [...state.decisionIds, ...decisionIds] });
-  tx.set(studioReviewHeadPath(address.accountId, address.productionId), { ...head, sequence });
+  const writes: StudioDecisionExtraWrite[] = [
+   { path: consumedPath, value: asJson(consumed), create: true },
+   ...decisions.map((decision) => ({ path: studioReviewDecisionPath(address.accountId, address.productionId, decision.id), value: asJson(decision), create: true })),
+   { path: studioReviewVersionStatePath(address.accountId, address.productionId, record.version.version), value: asJson({ ...record.state, decisionIds: [...record.state.decisionIds, ...decisionIds] }), create: false },
+   { path: studioReviewHeadPath(address.accountId, address.productionId), value: asJson({ ...head, sequence }), create: false },
+  ];
+  if (options.prepareWrites !== undefined) {
+   const reader: StudioReader = Object.freeze({ get: tx.get.bind(tx) });
+   writes.push(...await options.prepareWrites(reader, decisions));
+  }
+  const paths = new Set<string>();
+  for (const write of writes) {
+   if (paths.has(write.path)) throw new StateValueIntegrityError("decision writes repeat a document path");
+   paths.add(write.path);
+  }
+  assertStateMutationBudget(writes.map((write) => write.value));
+  for (const write of writes) {
+   if (write.create) tx.create(write.path, write.value);
+   else tx.set(write.path, write.value);
+  }
   return decisions;
  });
 }

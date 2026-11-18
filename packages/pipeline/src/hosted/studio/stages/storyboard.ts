@@ -58,7 +58,7 @@ export const decision: StudioStageDecisionHandler = {
  async record(rt, address, input, options) {
   const decisions = await recordStudioGreenlight(rt.db, address, {
    challengeId: input.challengeId, actor: input.person, response: input.response,
-  }, { verifier: options.verifier, release: (rt as StudioFacadeRuntime).release ?? STUDIO_GATE_RELEASE, ...(rt.clock === undefined ? {} : { clock: rt.clock }) });
+  }, { verifier: options.verifier, release: (rt as StudioFacadeRuntime).release ?? STUDIO_GATE_RELEASE, ...(rt.clock === undefined ? {} : { clock: rt.clock }), ...(options.prepareWrites === undefined ? {} : { prepareWrites: options.prepareWrites }) });
   return { decisionIds: decisions.map((item) => item.id) };
  },
 };

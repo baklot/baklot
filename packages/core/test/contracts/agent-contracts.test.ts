@@ -5,7 +5,7 @@ import { AGENT_TASK_SCHEMA_SHA256, studioAgentItemPatterns, validateStudioAgentT
 import { AGENT_EXECUTOR_SCHEMA_SHA256, validateStudioAgentExecutor } from "../../src/studio/agent-executor.ts";
 import {
   AGENT_CANDIDATE_SCHEMA_SHA256, AGENT_READ_SCHEMA_SHA256, AGENT_WORK_SCHEMA_SHA256,
-  studioAgentCandidateDefValidators, studioAgentReadDefValidators, studioAgentWorkDefValidators,
+  studioAgentCandidateDefValidators, studioAgentReadDefValidators, studioAgentReadSchema, studioAgentReadSlot, studioAgentWorkDefValidators,
   validateStudioAgentCandidate, validateStudioAgentRead, validateStudioAgentWorkRecord,
 } from "../../src/studio/agent-work.ts";
 import { validateStudioStageDefinition } from "../../src/studio/stage.ts";
@@ -126,5 +126,20 @@ describe("agent contract context", () => {
       expect(validateStudioAgentRead({ ...value, outcome, gate }).valid).toBe(true);
       expect(validateStudioAgentRead({ ...value, outcome, gate: { ...gate, result: "wrong" } }).valid).toBe(false);
     }
+  });
+
+  test("read slots keep subject identity while revision and action currency moves", () => {
+    const revision = studioAgentReadSchema.parse(readJson("contracts/studio/agent-read/valid-revision.json"));
+    if (revision.subject.kind !== "revision") throw new Error("expected revision fixture");
+    expect(studioAgentReadSlot({ ...revision, subject: { ...revision.subject, revision: 2, digest: `sha256:${"b".repeat(64)}` } })).toBe(studioAgentReadSlot(revision));
+    expect(studioAgentReadSlot({ ...revision, subject: { ...revision.subject, artifactId: "dialogue" } })).not.toBe(studioAgentReadSlot(revision));
+    expect(studioAgentReadSlot({ ...revision, role: "producer" })).not.toBe(studioAgentReadSlot(revision));
+    const gate = studioAgentReadSchema.parse(readJson("contracts/studio/agent-read/valid-gate.json"));
+    if (gate.subject.kind !== "gate") throw new Error("expected gate fixture");
+    expect(studioAgentReadSlot({ ...gate, subject: { ...gate.subject, actionId: "action-2" } })).toBe(studioAgentReadSlot(gate));
+    expect(studioAgentReadSlot({ ...gate, subject: { ...gate.subject, unitId: "other-unit" } })).not.toBe(studioAgentReadSlot(gate));
+    expect(studioAgentReadSlot({ ...gate, subject: { ...gate.subject, gate: "board" } })).not.toBe(studioAgentReadSlot(gate));
+    const candidate = { role: revision.role, subject: { kind: "candidate" as const, candidateId: `cand_${"a".repeat(32)}` } };
+    expect(studioAgentReadSlot({ ...candidate, subject: { ...candidate.subject, candidateId: `cand_${"b".repeat(32)}` } })).not.toBe(studioAgentReadSlot(candidate));
   });
 });

@@ -182,7 +182,11 @@ export const studioAgentReadSchema = z.object({
 export const studioAgentReadHeadSchema = z.object({
   schemaVersion: z.literal(1), format: z.literal(STUDIO_AGENT_READ_HEAD_FORMAT),
   current: z.array(z.object({ role: studioAgentRoleIdSchema, readId: studioAgentReadIdSchema }).strict()),
-}).strict();
+}).strict().superRefine((head, ctx) => {
+  if (new Set(head.current.map((item) => item.readId)).size !== head.current.length) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["current"], message: "read ids must be unique" });
+  }
+});
 
 export type StudioAgentWorkRecord = z.infer<typeof studioAgentWorkRecordSchema>;
 export type StudioAgentWorkIndex = z.infer<typeof studioAgentWorkIndexSchema>;
@@ -192,6 +196,16 @@ export type StudioAgentCandidateHead = z.infer<typeof studioAgentCandidateHeadSc
 export type StudioAgentRead = z.infer<typeof studioAgentReadSchema>;
 export type StudioAgentReadHead = z.infer<typeof studioAgentReadHeadSchema>;
 export type StudioAgentContext = z.infer<typeof studioAgentContextSchema>;
+
+/** The logical subject of a read; revisions, digests and action bindings determine currency separately. */
+export function studioAgentReadSlot(read: Pick<StudioAgentRead, "role" | "subject">): string {
+  const subject = read.subject;
+  switch (subject.kind) {
+    case "revision": return JSON.stringify([read.role, "revision", subject.artifactId]);
+    case "gate": return JSON.stringify([read.role, "gate", subject.unitId, subject.gate]);
+    case "candidate": return JSON.stringify([read.role, "candidate", subject.candidateId]);
+  }
+}
 
 export function validateStudioAgentWorkRecord(value: unknown): StudioValidationResult<StudioAgentWorkRecord> { return validateWithZod(studioAgentWorkRecordSchema, value); }
 export function validateStudioAgentWorkIndex(value: unknown): StudioValidationResult<StudioAgentWorkIndex> { return validateWithZod(studioAgentWorkIndexSchema, value); }

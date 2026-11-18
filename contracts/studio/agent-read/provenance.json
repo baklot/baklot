@@ -1,6 +1,21 @@
 {
   "schemaVersion": 1,
   "fixtures": {
+    "valid-head-multiple-items.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/agent-read.schema.json"],
+      "assumptions": ["One role can keep reads of separate logical subjects."],
+      "dropped": [],
+      "target": "#/$defs/head"
+    },
+    "invalid-head-duplicate-read.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/agent-read.schema.json"],
+      "assumptions": ["A read id cannot occupy two head entries."],
+      "dropped": [],
+      "rejects": { "layer": "mirror", "field": "current" },
+      "target": "#/$defs/head"
+    },
     "valid-answer-digest.json": {
       "class": "synthetic",
       "sources": ["contracts/studio/agent-read.schema.json"],

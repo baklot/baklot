@@ -21,7 +21,7 @@ import { STUDIO_INSTRUMENTS, studioCheckOnStage, studioInstrumentOnStage } from 
 import { isStudioState, STUDIO_STAGE_CALL_HEAD_FORMAT, STUDIO_STAGE_NOTE_HEAD_FORMAT } from "./kind.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { studioReviewMediaFrom, studioViewingDigests } from "./review-media.ts";
-import { HUMAN_CURRENCY_KEYS, loadStudioReviewState, studioReviewSequence, type PreparedStudioDecision } from "./review.ts";
+import { HUMAN_CURRENCY_KEYS, loadStudioReviewState, studioReviewSequence, type PreparedStudioDecision, type StudioDecisionWritePreparation } from "./review.ts";
 import { studioLayerArtifactIndexPath } from "./scope-store.ts";
 import { effectiveStageDefinition, loadStudioStageRegistry, studioEvidenceStation, type StudioStageScope } from "./stage-registry.ts";
 import type { StudioEscalationChoice, StudioLineLink } from "./stage-view.ts";
@@ -43,7 +43,7 @@ export interface StudioStageDecisionHandler {
  prepare(rt: StudioRuntime, address: StudioAddress, input: { person: StudioPerson; viewDigest: string; call: "accept" | "send_back"; reason: string | null; choice?: string | null }): Promise<PreparedStudioDecision>;
  /** The call a prepared challenge was made for, or null when the challenge is unknown, expired or consumed. Reads only. */
  prepared(rt: StudioRuntime, address: StudioAddress, challengeId: string): Promise<{ readonly call: "accept" | "send_back" } | null>;
- record(rt: StudioRuntime, address: StudioAddress, input: { person: StudioPerson; challengeId: string; response: Json }, options: { verifier: StudioAssertionVerifier }): Promise<{ readonly decisionIds: readonly string[] }>;
+ record(rt: StudioRuntime, address: StudioAddress, input: { person: StudioPerson; challengeId: string; response: Json }, options: { verifier: StudioAssertionVerifier; prepareWrites?: StudioDecisionWritePreparation }): Promise<{ readonly decisionIds: readonly string[] }>;
 }
 
 export type StudioStageCallRefusalCode = "not_found" | "view_changed" | "notes_open" | "note_required" | "not_waiting" | "not_ready" | "passkey_required" | "invalid_body" | "not_author" | "not_open" | "not_a_decision" | "not_eligible" | "challenge_expired" | "choice_unavailable" | "model_not_eligible";

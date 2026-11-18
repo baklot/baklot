@@ -1,7 +1,7 @@
 import {
   STUDIO_AGENT_WORK_INDEX_FORMAT, STUDIO_AGENT_WORK_OPEN_FORMAT,
   studioAgentCandidateHeadSchema, studioAgentCandidateIdSchema, studioAgentCandidateSchema,
-  studioAgentReadHeadSchema, studioAgentReadIdSchema, studioAgentReadSchema,
+  studioAgentReadHeadSchema, studioAgentReadIdSchema, studioAgentReadSchema, studioAgentReadSlot,
   studioAgentWorkIdSchema, studioAgentWorkIndexSchema, studioAgentWorkOpenSchema, studioAgentWorkRecordSchema,
   type StudioAgentCandidate, type StudioAgentCandidateHead, type StudioAgentRead, type StudioAgentReadHead,
   type StudioAgentWorkIndex, type StudioAgentWorkOpen, type StudioAgentWorkRecord,
@@ -161,6 +161,26 @@ export async function pruneTerminalAgentWork(rt: StudioRuntime, accountId: strin
   return closed;
 }
 
+export async function readStageAgentReadHead(reader: StudioReader, address: StudioAddress, stageId: CreativeStation): Promise<{ readonly head: StudioAgentReadHead | null; readonly reads: readonly StudioAgentRead[] }> {
+  const rawHead = await reader.get<unknown>(agentReadHeadPath(address, stageId));
+  if (rawHead === null) return { head: null, reads: [] };
+  const parsedHead = studioAgentReadHeadSchema.safeParse(rawHead);
+  if (!parsedHead.success) throw new StateValueIntegrityError("invalid agent read head");
+  const head = parsedHead.data;
+  const rawReads = await Promise.all(head.current.map((entry) => reader.get<unknown>(agentReadPath(address, entry.readId))));
+  const slots = new Set<string>();
+  const reads = rawReads.map((raw, position) => {
+    const entry = head.current[position]!;
+    const parsed = studioAgentReadSchema.safeParse(raw);
+    if (!parsed.success || parsed.data.readId !== entry.readId || parsed.data.role !== entry.role || parsed.data.productionId !== address.productionId || parsed.data.stageId !== stageId) throw new StateValueIntegrityError("agent read is missing or invalid");
+    const slot = studioAgentReadSlot(parsed.data);
+    if (slots.has(slot)) throw new StateValueIntegrityError("agent read head repeats a logical subject");
+    slots.add(slot);
+    return parsed.data;
+  });
+  return { head, reads };
+}
+
 export interface StudioStageAgentState {
   readonly work: readonly StudioAgentWorkRecord[];
   readonly candidate: StudioAgentCandidate | null;
@@ -168,28 +188,21 @@ export interface StudioStageAgentState {
 }
 export async function readStageAgentState(reader: StudioReader, address: StudioAddress, stageId: CreativeStation): Promise<StudioStageAgentState> {
   stage(stageId);
-  const [index, rawCandidateHead, rawReadHead] = await Promise.all([
+  const [index, rawCandidateHead, { reads }] = await Promise.all([
     readAgentWorkIndex(reader, address),
     reader.get<unknown>(agentCandidateHeadPath(address, stageId)),
-    reader.get<unknown>(agentReadHeadPath(address, stageId)),
+    readStageAgentReadHead(reader, address, stageId),
   ]);
   let candidateHead: StudioAgentCandidateHead | null = null;
-  let readHead: StudioAgentReadHead | null = null;
   if (rawCandidateHead !== null) {
     const parsed = studioAgentCandidateHeadSchema.safeParse(rawCandidateHead);
     if (!parsed.success) throw new StateValueIntegrityError("invalid agent candidate head");
     candidateHead = parsed.data;
   }
-  if (rawReadHead !== null) {
-    const parsed = studioAgentReadHeadSchema.safeParse(rawReadHead);
-    if (!parsed.success || new Set(parsed.data.current.map((item) => item.role)).size !== parsed.data.current.length) throw new StateValueIntegrityError("invalid agent read head");
-    readHead = parsed.data;
-  }
   const entries = index.open.filter((item) => item.stageId === stageId);
-  const [work, rawCandidate, rawReads] = await Promise.all([
+  const [work, rawCandidate] = await Promise.all([
     Promise.all(entries.map((entry) => readAgentWork(reader, address, entry.workId))),
     candidateHead?.candidateId ? reader.get<unknown>(agentCandidatePath(address, candidateHead.candidateId)) : null,
-    Promise.all((readHead?.current ?? []).map((entry) => reader.get<unknown>(agentReadPath(address, entry.readId)))),
   ]);
   const checkedWork = work.map((item, position) => {
     const entry = entries[position]!;
@@ -202,11 +215,5 @@ export async function readStageAgentState(reader: StudioReader, address: StudioA
     if (!parsed.success || parsed.data.candidateId !== candidateHead.candidateId || parsed.data.productionId !== address.productionId || parsed.data.stageId !== stageId) throw new StateValueIntegrityError("agent candidate is missing or invalid");
     candidate = parsed.data;
   }
-  const reads = rawReads.map((raw, position) => {
-    const entry = readHead!.current[position]!;
-    const parsed = studioAgentReadSchema.safeParse(raw);
-    if (!parsed.success || parsed.data.readId !== entry.readId || parsed.data.role !== entry.role || parsed.data.productionId !== address.productionId || parsed.data.stageId !== stageId) throw new StateValueIntegrityError("agent read is missing or invalid");
-    return parsed.data;
-  });
   return { work: checkedWork, candidate, reads };
 }

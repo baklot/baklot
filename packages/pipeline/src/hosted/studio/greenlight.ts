@@ -44,6 +44,7 @@ import {
  StudioDecisionRefused,
  studioCurrentVersion,
  studioEligibility,
+ type StudioDecisionWritePreparation,
 } from "./review.ts";
 
 /** The gates the greenlight reads: each must have evidence on its live binding before prepare (L55). */
@@ -133,6 +134,7 @@ export interface RecordStudioGreenlightInput {
 export interface RecordStudioGreenlightOptions extends StudioClockOptions {
  readonly verifier: StudioAssertionVerifier;
  readonly release: StudioGateRelease;
+ readonly prepareWrites?: StudioDecisionWritePreparation;
 }
 
 const BINDING_KEYS = ["artifactDigest", "inputDigest", "rubricDigest", "configDigest", "controlDigest", "implementationDigest"] as const;
@@ -407,6 +409,7 @@ export async function recordStudioGreenlight(db: StateDatabase, address: StudioA
   address,
   { challengeId: input.challengeId, actor: input.actor, response: input.response },
   {
+   ...(options.prepareWrites === undefined ? {} : { prepareWrites: options.prepareWrites }),
    verifier: options.verifier, live, ...(options.clock === undefined ? {} : { clock: options.clock }), guard: async (tx) => {
     const instruments: Record<string, StudioGateRelease["instruments"][string]> = {};
     for (const item of standing) instruments[item.instrument] = options.release.instruments[item.instrument]!;
