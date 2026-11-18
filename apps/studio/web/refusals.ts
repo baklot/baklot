@@ -1,5 +1,5 @@
 import { CHANGE_REFUSALS } from "../../../packages/core/src/studio/change-refusals-data.ts";
-import { ApiError } from "./api.ts";
+import { ApiError, type StudioCreateRefusalCode } from "./api.ts";
 import { PasskeyCancelled } from "./webauthn.ts";
 
 const UNREACHABLE = "The studio could not be reached. Try again.";
@@ -133,6 +133,36 @@ export function revokeRefusal(error: unknown): string {
     if (error.code === "csrf_refused" || error.code === "origin_refused") return "The studio refused this change. Reload the page and try again.";
   }
   return UNREACHABLE;
+}
+
+/** What a create says when it fails for any reason the server did not put into words. */
+export const CREATE_FAILED = "The production could not be created. Try again.";
+
+/**
+ * The refusals a create's placement check answers (commission-contract.ts), each with the server's own sentence. Listed
+ * against the type, so a code the contract adds or drops fails the build here rather than printing the general line.
+ */
+const CREATE_REFUSALS: Readonly<Record<StudioCreateRefusalCode, true>> = {
+  invalid_choice: true, name_empty: true, name_too_long: true, unknown_project: true, kind_not_allowed: true, too_deep: true,
+  form_not_allowed: true, title_taken: true, too_many: true,
+};
+
+function isCreateRefusal(code: string): code is StudioCreateRefusalCode {
+  return Object.hasOwn(CREATE_REFUSALS, code);
+}
+
+/**
+ * What a refused New production says. A placement refusal, the podcast's `invalid_input` and a `conflict` print the
+ * sentence the server sent with them; a refused CSRF token or origin asks for a reload; anything else, including a
+ * failure with no answer, is the general line, and the same submit can be sent again.
+ */
+export function creationRefusal(error: unknown): string {
+  if (error instanceof ApiError) {
+    const message = typeof error.body["message"] === "string" ? error.body["message"].trim() : "";
+    if ((isCreateRefusal(error.code) || error.code === "invalid_input" || error.code === "conflict") && message !== "") return message;
+    if (error.code === "csrf_refused" || error.code === "origin_refused") return "The studio refused this request. Reload the page and try again.";
+  }
+  return CREATE_FAILED;
 }
 
 /** The words a note needs before a send back (A2, the mock's sentence). */

@@ -1,13 +1,17 @@
-import { creativeStationSchema, type CreativeStation } from "../../../../packages/core/src/studio/common.ts";
+import { creativeStationSchema, studioMediumSchema, type CreativeStation } from "../../../../packages/core/src/studio/common.ts";
+import { briefSchema } from "../../../../packages/core/src/studio/documents/brief.ts";
+import type { StudioCommissionCreateBody, StudioNewProductionChoices } from "../../web/commission-contract.ts";
 import type { StudioPerson } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
 import type { StudioAddress } from "../../../../packages/pipeline/src/hosted/studio/controller-core.ts";
 import { loadStudioProposal, StudioChangeRefused } from "../../../../packages/pipeline/src/hosted/studio/change.ts";
 import { quoteStudioChange, sendStudioChange, studioChangeRequestView } from "../../../../packages/pipeline/src/hosted/studio/change-quote.ts";
+import { StudioCommissionMismatch } from "../../../../packages/pipeline/src/hosted/studio/commission.ts";
+import { parseStudioPlacementChoice, StudioProjectRefused, type StudioProjectRefusalCode } from "../../../../packages/pipeline/src/hosted/studio/projects.ts";
 import {
  createStudioProduction,
  studioAcceptProposal,
  studioAgentsView,
- studioNewView,
+ studioNewProductionChoices,
  studioProposalView,
  studioRejectProposal,
  type StudioRuntime,
@@ -33,6 +37,14 @@ const REFUSAL_STATUS: Record<StudioViewRefusalCode, number> = {
  unsupported_in_m1: 409,
 };
 
+const PROJECT_REFUSAL_STATUS: Record<StudioProjectRefusalCode, number> = {
+ invalid_choice: 400, name_empty: 400, name_too_long: 400, unknown_project: 400, kind_not_allowed: 400,
+ too_deep: 400, form_not_allowed: 400, title_taken: 409, too_many: 409, already_placed: 409, conflict: 409,
+};
+const BRIEF_FIELDS: Readonly<Record<string, true>> = {
+ from: true, createToken: true, title: true, form: true, medium: true, story: true, ask: true, choice: true,
+};
+
 /**
  * The account and change routes use the session's account. A production or proposal belonging to another account
  * answers 404, and a state-changing route checks the Origin and CSRF token before reading its body.
@@ -52,8 +64,9 @@ export function studioRoutes(rt: StudioRuntime): StudioRouteModule {
    method: "GET",
    path: "/api/studio/new",
    handle: async (ctx) => {
-    await requireBrowserSession(ctx);
-    ctx.json(200, studioNewView());
+    const session = await requireBrowserSession(ctx);
+    const choices: StudioNewProductionChoices = await studioNewProductionChoices(rt, { kind: "person", accountId: session.accountId });
+    ctx.json(200, choices);
    },
   },
   {
@@ -61,10 +74,29 @@ export function studioRoutes(rt: StudioRuntime): StudioRouteModule {
    path: "/api/studio/productions",
    handle: async (ctx) => {
     const session = await requireSignedInWrite(ctx);
-    const body = createBodyOf(ctx);
     const person: StudioPerson = { kind: "person", accountId: session.accountId };
-    const created = await refusals(() => createStudioProduction(rt, { accountId: session.accountId, person, title: body.title, createToken: body.createToken }));
-    ctx.json(200, { productionId: created.productionId });
+    try {
+     const body = createBodyOf(ctx);
+     const created = await createStudioProduction(rt, { accountId: session.accountId, person, ...body });
+     ctx.json(200, { productionId: created.productionId });
+    } catch (error) {
+     if (error instanceof StudioCommissionMismatch) {
+      ctx.json(409, { error: "conflict", message: "This request was already used with a different production setup. Start a new production to use these choices." });
+      return;
+     }
+     if (error instanceof StudioProjectRefused) {
+      ctx.json(PROJECT_REFUSAL_STATUS[error.code], { error: error.code === "already_placed" ? "conflict" : error.code, message: error.message });
+      return;
+     }
+     if (error instanceof StudioViewRefused) {
+      if (error.code === "invalid_input" && error.message === "A podcast is sound only.") {
+       ctx.json(400, { error: "invalid_input", message: error.message });
+       return;
+      }
+      throw new HttpError(REFUSAL_STATUS[error.code], error.code === "not_studio" ? "not_found" : error.code);
+     }
+     throw error;
+    }
    },
   },
   {
@@ -239,13 +271,22 @@ async function changeCall(ctx: StudioContext, action: () => Promise<unknown>): P
  }
 }
 
-function createBodyOf(ctx: StudioContext): { readonly title: string; readonly createToken: string } {
+function createBodyOf(ctx: StudioContext): StudioCommissionCreateBody {
  const body: unknown = ctx.readJson();
  if (typeof body !== "object" || body === null || Array.isArray(body)) throw new HttpError(400, "invalid_body");
  const title: unknown = Reflect.get(body, "title");
  const createToken: unknown = Reflect.get(body, "createToken");
  if (typeof title !== "string" || typeof createToken !== "string") throw new HttpError(400, "invalid_body");
- return { title, createToken };
+ const from: unknown = Reflect.get(body, "from");
+ if (from !== "brief" || Object.keys(body).some((key) => !Object.hasOwn(BRIEF_FIELDS, key))
+  || !Object.hasOwn(body, "choice")) throw new HttpError(400, "invalid_body");
+ const form = briefSchema.shape.form.safeParse(Reflect.get(body, "form"));
+ const medium = studioMediumSchema.safeParse(Reflect.get(body, "medium"));
+ const story = briefSchema.shape.story.safeParse(Reflect.get(body, "story"));
+ const ask: unknown = Reflect.get(body, "ask");
+ if (!form.success || !medium.success || !story.success || typeof ask !== "string") throw new HttpError(400, "invalid_input");
+ const choice = parseStudioPlacementChoice(Reflect.get(body, "choice"));
+ return { title, createToken, from, form: form.data, medium: medium.data, story: story.data, ask, choice };
 }
 
 /** Maps a view refusal to its status. A production that is not a studio one answers as a miss, so nothing is disclosed. */

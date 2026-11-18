@@ -3,7 +3,6 @@ import { hostedAccountKey, hostedProductionPath, type Json, type Production, typ
 import type { StudioPerson, StudioProposalRecord } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { isStudioState } from "./kind.ts";
-import { STUDIO_STARTER } from "./starter.ts";
 import type { ChangeProposal } from "../../../../core/src/studio/change-proposal.ts";
 import type { StudioProposalPreview } from "./change.ts";
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
@@ -17,14 +16,9 @@ import { studioMoney } from "./stage-view.ts";
 /** `format` of an account's production index at `hostedAccounts/<acct>/studioProductions/index`, oldest first. */
 export const STUDIO_PRODUCTION_INDEX_FORMAT = "studio-production-index-v1";
 
-const SCRIPT_ARTIFACT = "script";
 
 /** The copy the M1 screens show that does not come from a document. */
 export const STUDIO_COPY = {
- defaultTitle: "Battery storage card",
- spend: "Spend: none. This production's budget is $0.00.",
- creating: "Creating spends nothing. Changes you ask for are paid from your own model key, within your limits.",
- generatedImageryProhibited: "Generated imagery prohibited: the frame is set type and deterministic shapes",
  changeUnavailable: "No interpreter is available for this account yet.",
 } as const;
 
@@ -90,39 +84,6 @@ export interface StudioAgentsView {
 }
 
 
-/** The new production screen (screen 6): the starter, shown before the create. */
-export interface StudioNewView {
- /** The episode's title. */
- readonly episode: string;
- /** The shot's id. */
- readonly shotId: string;
- /** The shot's label: its type, its source and its visual status, as one phrase. */
- readonly shotLabel: string;
- /** The shot's exact frame count. */
- readonly frames: number;
- /** The frame rate. */
- readonly fps: number;
- /** The aspect ratio, as "W:H". */
- readonly aspect: string;
- /** The frame width in pixels. */
- readonly width: number;
- /** The frame height in pixels. */
- readonly height: number;
- /** The line that states the shot prohibits generated imagery, or null when it does not. */
- readonly generatedImagery: string | null;
- /** The scene's id and heading. */
- readonly scene: { readonly id: string; readonly heading: string };
- /** The line's id, its beat id and its text. */
- readonly line: { readonly id: string; readonly beatId: string; readonly text: string };
- /** The title field's default. */
- readonly defaultTitle: string;
- /** The production's budget in micro-dollars: zero, so nothing can be spent. */
- readonly budgetMicros: number;
- /** The spend line, verbatim. */
- readonly spend: string;
- /** The line that states creating spends nothing, verbatim. */
- readonly creating: string;
-}
 
 
 /** One account production index entry. */
@@ -169,74 +130,6 @@ export async function readStudioIndexNewestFirst(db: StateDatabase, accountId: s
 }
 
 
-/** The new production screen: the starter, read from the committed starter content. Reads nothing from the store. */
-export function studioNewView(): StudioNewView {
- const constraints = objectOf(starterDocument("constraints"), "constraints");
- const timebase = objectOf(constraints.timebase, "timebase");
- const resolution = objectOf(timebase.resolution, "resolution");
- const envelope = objectOf(timebase.envelope, "envelope");
- const frames = countOf(envelope.minFrames, "minFrames");
- if (frames !== countOf(envelope.maxFrames, "maxFrames")) throw new Error("the starter's frame envelope is not exact");
- const contract = objectOf(starterDocument(shotArtifactId()), "shot contract");
- const script = objectOf(starterDocument(SCRIPT_ARTIFACT), "script");
- const scene = sceneOf(script, STUDIO_STARTER.sceneId);
- return {
-  episode: STUDIO_STARTER.title,
-  shotId: STUDIO_STARTER.shotId,
-  shotLabel: shotLabelOf(contract),
-  frames,
-  fps: countOf(timebase.fps, "fps"),
-  aspect: textOf(timebase.aspect, "aspect"),
-  width: countOf(resolution.width, "width"),
-  height: countOf(resolution.height, "height"),
-  generatedImagery: generatedImageryProhibited(contract) ? STUDIO_COPY.generatedImageryProhibited : null,
-  scene: { id: scene.id, heading: scene.heading },
-  line: lineOf(script, STUDIO_STARTER.beatId),
-  defaultTitle: STUDIO_COPY.defaultTitle,
-  budgetMicros: 0,
-  spend: STUDIO_COPY.spend,
-  creating: STUDIO_COPY.creating,
- };
-}
-
-
-function shotArtifactId(): string {
- return `shot-contract/${STUDIO_STARTER.shotId}`;
-}
-
-function starterDocument(artifactId: string): Json {
- const doc = STUDIO_STARTER.documents.find((candidate) => candidate.artifactId === artifactId);
- if (doc === undefined) throw new Error(`the starter has no ${artifactId}`);
- return doc.content;
-}
-
-function generatedImageryProhibited(contract: Record<string, unknown>): boolean {
- return listOf(contract.prohibitions, "prohibitions").some((entry) => objectOf(entry, "prohibition").kind === "generated_imagery");
-}
-
-const SOURCE_WORDS: Readonly<Record<string, string>> = { composite: "composited" };
-
-function shotLabelOf(contract: Record<string, unknown>): string {
- const grammar = objectOf(contract.grammarRequest, "grammarRequest");
- const shotType = textOf(grammar.shotType, "shotType").replace(/_/g, " ");
- const source = objectOf(objectOf(contract.performance, "performance").source, "source");
- const kind = textOf(source.kind, "source kind");
- const sourceWord = SOURCE_WORDS[kind];
- if (sourceWord === undefined) throw new Error(`the starter's source kind ${kind} has no label`);
- return `${shotType}, ${sourceWord}, ${textOf(contract.visualStatus, "visualStatus")}`;
-}
-
-function sceneOf(script: Record<string, unknown>, sceneId: string): { readonly id: string; readonly heading: string; readonly argumentPurpose: string } {
- const scene = listOf(script.scenes, "scenes").map((entry) => objectOf(entry, "scene")).find((entry) => entry.id === sceneId);
- if (scene === undefined) throw new Error(`the script has no scene ${sceneId}`);
- return { id: textOf(scene.id, "scene id"), heading: textOf(scene.heading, "heading"), argumentPurpose: textOf(scene.argumentPurpose, "argumentPurpose") };
-}
-
-function lineOf(script: Record<string, unknown>, beatId: string): { readonly id: string; readonly beatId: string; readonly text: string } {
- const line = listOf(script.lines, "lines").map((entry) => objectOf(entry, "line")).find((entry) => entry.beatId === beatId);
- if (line === undefined) throw new Error(`the script has no line for beat ${beatId}`);
- return { id: textOf(line.id, "line id"), beatId: textOf(line.beatId, "beatId"), text: textOf(line.text, "line text") };
-}
 
 
 function objectOf(value: unknown, what: string): Record<string, unknown> {
@@ -254,10 +147,6 @@ function textOf(value: unknown, what: string): string {
  return value;
 }
 
-function countOf(value: unknown, what: string): number {
- if (typeof value !== "number" || !Number.isSafeInteger(value)) throw new Error(`${what} is not an integer`);
- return value;
-}
 
 
 /** The copy the disabled Change control shows when no OpenAI or Gemini key is saved (L80), verbatim. */

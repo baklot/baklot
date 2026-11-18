@@ -16,6 +16,7 @@ import { createIsProvenFromRegistry, loadControlsRegistry } from "../../../core/
 const FRONT_DOOR = fileURLToPath(new URL("../../src/hosted/studio/front-door.ts", import.meta.url));
 const ACCOUNT = "acct_facade_owner";
 const OWNER: StudioPerson = { kind: "person", accountId: ACCOUNT };
+const COMMISSION = { from: "brief", form: "film", medium: "picture", story: "factual essay", ask: "Make a short film.", choice: { client: { projectId: "own" }, part: null } } as const;
 const CLOCK_MS = Date.UTC(2026, 10, 12, 9, 0, 0);
 const isProven = createIsProvenFromRegistry(loadControlsRegistry());
 
@@ -32,7 +33,7 @@ const M4_EXPORTS = [
   "studioWithdrawStageNote",
   "studioPrepareStageDecision",
   "studioRecordStageDecision",
-  "studioNewView",
+  "studioNewProductionChoices",
   "studioProductionIdOf",
   "studioProposalView",
   "studioRejectProposal",
@@ -147,7 +148,7 @@ describe("createStudioProduction refusals", () => {
     const db = new MemoryStateDatabase();
     const counter: Counter = { writes: 0, transactions: 0 };
     for (const title of ["", "   ", "x".repeat(201)]) {
-      const error = await createStudioProduction(runtime(recording(db, counter)), { accountId: ACCOUNT, person: OWNER, title, createToken: "t" }).catch((caught: unknown) => caught);
+      const error = await createStudioProduction(runtime(recording(db, counter)), { ...COMMISSION, accountId: ACCOUNT, person: OWNER, title, createToken: "t" }).catch((caught: unknown) => caught);
       expect(error).toMatchObject({ name: "StudioViewRefused", code: "invalid_input" });
     }
     expect(counter).toEqual({ writes: 0, transactions: 0 });
@@ -157,16 +158,16 @@ describe("createStudioProduction refusals", () => {
     const db = new MemoryStateDatabase();
     const counter: Counter = { writes: 0, transactions: 0 };
     const stranger: StudioPerson = { kind: "person", accountId: "acct_facade_stranger" };
-    const error = await createStudioProduction(runtime(recording(db, counter)), { accountId: ACCOUNT, person: stranger, title: "Card", createToken: "t" }).catch((caught: unknown) => caught);
+    const error = await createStudioProduction(runtime(recording(db, counter)), { ...COMMISSION, accountId: ACCOUNT, person: stranger, title: "Card", createToken: "t" }).catch((caught: unknown) => caught);
     expect(error).toMatchObject({ name: "StudioViewRefused", code: "forbidden" });
     expect(counter).toEqual({ writes: 0, transactions: 0 });
   });
 
   test("a different title on a replayed create is refused and writes nothing", async () => {
     const db = new MemoryStateDatabase();
-    await createStudioProduction(runtime(db), { accountId: ACCOUNT, person: OWNER, title: "First", createToken: "replay" });
+    await createStudioProduction(runtime(db), { ...COMMISSION, accountId: ACCOUNT, person: OWNER, title: "First", createToken: "replay" });
     const counter: Counter = { writes: 0, transactions: 0 };
-    const error = await createStudioProduction(runtime(recording(db, counter)), { accountId: ACCOUNT, person: OWNER, title: "Second", createToken: "replay" }).catch((caught: unknown) => caught);
+    const error = await createStudioProduction(runtime(recording(db, counter)), { ...COMMISSION, accountId: ACCOUNT, person: OWNER, title: "Second", createToken: "replay" }).catch((caught: unknown) => caught);
     expect(error).toMatchObject({ name: "StudioViewRefused", code: "conflict" });
     expect(counter.writes).toBe(0);
   });
