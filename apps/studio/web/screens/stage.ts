@@ -60,20 +60,15 @@ function madeSection(view: StudioStageView, session: SessionView, actions: Stage
   const made = view.made;
   const by: Child[] | null = made.kind === "not_applicable" || made.kind === "nothing" ? [made.text] : made.madeBy === null ? null : madeByLine(made.madeBy);
   const inUse = proposed && view.version !== null && made.kind !== "not_applicable" && made.kind !== "nothing";
-  const content = changeWork(view, session, actions, STUDIO_CLIENT_STAGE_MODULES[view.stage.id].made({ view, session, actions }));
-  return h(
-    "section",
-    { class: "stage-made", "aria-labelledby": "made-h" },
-    h(
-      "div",
-      { class: "made-head glass-pane" },
-      h("h2", { id: "made-h" }, "What was made"),
-      by === null ? null : h("p", { class: "made-by" }, view.madeWhen === null || made.kind === "not_applicable" || made.kind === "nothing" || made.madeBy === null || made.madeBy.at === null ? by : [...by, `, ${view.madeWhen}`]),
-      inUse ? h("p", { class: "made-in-use" }, `Version ${view.version} is in use.`) : null,
-    ),
-    content,
-    made.kind === "player" ? made.blocks.map(genericBlock) : null,
+  const head = h(
+    "div",
+    { class: "made-head glass-pane" },
+    h("h2", { id: "made-h" }, "What was made"),
+    by === null ? null : h("p", { class: "made-by" }, view.madeWhen === null || made.kind === "not_applicable" || made.kind === "nothing" || made.madeBy === null || made.madeBy.at === null ? by : [...by, `, ${view.madeWhen}`]),
+    inUse ? h("p", { class: "made-in-use" }, `Version ${view.version} is in use.`) : null,
   );
+  const content = changeWork(view, session, actions, head, STUDIO_CLIENT_STAGE_MODULES[view.stage.id].made({ view, session, actions }));
+  return h("section", { class: "stage-made", "aria-labelledby": "made-h" }, content, made.kind === "player" ? made.blocks.map(genericBlock) : null);
 }
 
 /**

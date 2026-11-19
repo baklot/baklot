@@ -17,8 +17,9 @@ import type { StudioHomeView, StudioProductionFrameView, StudioStageView } from 
 import { STUDIO_STAGE_MODULES } from "../../../packages/pipeline/src/hosted/studio/stages/index.ts";
 import type { StudioLocalStack } from "../server/local-stack.ts";
 import { JSON_BODY_LIMIT } from "../server/http.ts";
+import { passkeySummaryPath } from "../server/passkeys.ts";
 import { storedText } from "./browser-acts.ts";
-import { assessPlan, assertionFor, greenlightOf, prepareWith, preparedOf, recordWith, STALE_VIEW_DIGEST } from "./greenlight-support.ts";
+import { acceptedProduction, assertionFor, greenlightOf, prepareWith, preparedOf, recordWith, STALE_VIEW_DIGEST } from "./greenlight-support.ts";
 import { createProduction, enrollPasskey, jsonOf, LISTED, OTHER_LISTED, send, signIn, startChangeStack, textOf, type Session } from "./integration-change-support.ts";
 import { commissionBody, type LoopbackResponse } from "./support.ts";
 
@@ -35,6 +36,20 @@ async function world(token: string) {
   const productionId = await createProduction(stack, session, token);
   return { db, stack, session, productionId };
 }
+
+/** The starter with an accepted change whose plan the proof agent has assessed. The owner's passkey comes first: saving keys and limits is a passkey act. */
+async function acceptedWorld(token: string) {
+  const db = new MemoryStateDatabase();
+  const stack = await startChangeStack({ db, accounts: [LISTED, OTHER_LISTED] });
+  started.push(stack);
+  const session = await signIn(stack, LISTED);
+  const auth = await enrollPasskey(stack, session);
+  const productionId = await acceptedProduction(stack, session, auth, token);
+  return { db, stack, session, productionId, auth };
+}
+
+/** What a stage reads once its revision is queued for the producer agent with no executor connected. The lanes proof asserts the same line. */
+const PRODUCER_HELD = "This stage is made by the producer agent. Connect an assistant, or choose the studio, to have it made.";
 
 function rawMalformedRequest(port: number, accept: string): Promise<string> {
   const { promise, resolve, reject } = Promise.withResolvers<string>();
@@ -329,13 +344,14 @@ describe("studio stage routes", () => {
     expect(sent.status).toBe(200);
     expect(textOf(sent, "callId")).toMatch(/^call_/);
     const after = await stageOf(stack, session, productionId, "brief");
-    expect(after.call).toMatchObject({ kind: "made", outcome: "sent_back" });
+    // The send back queues the producer's revision. With no executor connected it is held, and the note stays shown as sent.
+    expect(after.call).toMatchObject({ kind: "waiting", line: PRODUCER_HELD });
+    expect(after.status).toMatchObject({ word: "Held" });
     expect(after.notes).toMatchObject([{ id: noteId, state: "sent" }]);
   });
 
   test("choose is refused like an unknown call without writing, including for a person who cannot decide", async () => {
-    const { db, stack, session, productionId } = await world("stage-routes-choose");
-    await assessPlan(stack, session, productionId);
+    const { db, stack, session, productionId } = await acceptedWorld("stage-routes-choose");
     const other = await signIn(stack, OTHER_LISTED);
     const base = stagePath(productionId, "storyboard");
     const view = await greenlightOf(stack, session, productionId);
@@ -371,8 +387,7 @@ describe("studio stage routes", () => {
   });
 
   test("choice handler refusals use their 409 codes without exposing engine details", async () => {
-    const { db, stack, session, productionId } = await world("stage-routes-choice-refusals");
-    await assessPlan(stack, session, productionId);
+    const { db, stack, session, productionId } = await acceptedWorld("stage-routes-choice-refusals");
     const view = await greenlightOf(stack, session, productionId);
     const handler = STUDIO_STAGE_MODULES.storyboard.decision!;
     const prepare = spyOn(handler, "prepare");
@@ -389,11 +404,12 @@ describe("studio stage routes", () => {
   });
 
   test("decision stages require a passkey and repeat the open-notes check at record", async () => {
-    const { stack, session, productionId } = await world("stage-routes-decision");
+    const { db, stack, session, productionId } = await acceptedWorld("stage-routes-decision");
     const base = stagePath(productionId, "storyboard");
     const brief = await stageOf(stack, session, productionId, "brief");
     refused(await send(stack, "POST", `${stagePath(productionId, "brief")}/calls/prepare`, { ...session, json: { viewDigest: brief.viewDigest, call: "accept" } }), 409, "not_a_decision");
-    await assessPlan(stack, session, productionId);
+    // No route removes an enrolled passkey. This writes the summary a passkey-less account stores, so the view asks for one.
+    await db.transaction(async (tx) => { tx.set(passkeySummaryPath(session.accountId), { format: "studio-passkey-summary-v1", active: 0, complete: true }); });
     const withoutPasskey = await greenlightOf(stack, session, productionId);
     expect(withoutPasskey.call).toMatchObject({ kind: "decide", accept: { enabled: false, hasPasskey: false, passkey: true, why: "Add a passkey" } });
     const auth = await enrollPasskey(stack, session);
@@ -425,9 +441,7 @@ describe("studio stage routes", () => {
   });
 
   test("a decision send back joins the open notes in order and records a passkey rejection", async () => {
-    const { db, stack, session, productionId } = await world("stage-routes-reject");
-    const auth = await enrollPasskey(stack, session);
-    await assessPlan(stack, session, productionId);
+    const { db, stack, session, productionId, auth } = await acceptedWorld("stage-routes-reject");
     const base = stagePath(productionId, "storyboard");
     const address = { accountId: session.accountId, productionId };
     for (const [index, body] of ["First change.", "Second change."].entries()) {
@@ -461,9 +475,7 @@ describe("studio stage routes", () => {
   });
 
   test("an expired challenge is refused 410", async () => {
-    const { db, stack, session, productionId } = await world("stage-routes-expiry");
-    const auth = await enrollPasskey(stack, session);
-    await assessPlan(stack, session, productionId);
+    const { db, stack, session, productionId, auth } = await acceptedWorld("stage-routes-expiry");
     const first = await greenlightOf(stack, session, productionId);
     const expired = preparedOf(await prepareWith(stack, session, productionId, first.viewDigest));
     const expiredPath = studioReviewChallengePath(session.accountId, productionId, expired.challengeId);
@@ -474,9 +486,7 @@ describe("studio stage routes", () => {
   });
 
   test("a superseded review is refused 409", async () => {
-    const { db, stack, session, productionId } = await world("stage-routes-superseded");
-    const auth = await enrollPasskey(stack, session);
-    await assessPlan(stack, session, productionId);
+    const { db, stack, session, productionId, auth } = await acceptedWorld("stage-routes-superseded");
     const address = { accountId: session.accountId, productionId };
 
     const view = await greenlightOf(stack, session, productionId);

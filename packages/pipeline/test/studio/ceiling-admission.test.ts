@@ -1,3 +1,4 @@
+import { fixedAgentReadiness } from "./fixtures/readiness-port.ts";
 import { expect, test } from "bun:test";
 import { BudgetRepository, productionBudgetPath, reservationPath, stationBudgetPath, type Budget, type Reservation } from "../../src/hosted/budget-state.ts";
 import { hostedCredentialDocumentId } from "../../src/hosted/credential-identity.ts";
@@ -41,7 +42,7 @@ test("real admissions stay below the cap-based ceiling for narration longer than
   tx.set(`providerCredentials/${hostedCredentialDocumentId(accountId, "elevenLabs")}`, { schema: 1, revision: 1, state: "active" });
  });
  await db.transaction(async (tx) => { await budget.reserveInTransaction(tx, productionId, "other-work", existing, { stationId: "voice", optional: true }); });
- const runtime = { db, clock, leaseMs: 60_000, maxClockSkewMs: 0, isProven: () => false, interpreter: null, catalog: [entry] };
+ const runtime = { db, clock, leaseMs: 60_000, maxClockSkewMs: 0, isProven: () => false, agentReadiness: fixedAgentReadiness(), interpreter: null, catalog: [entry] };
  const items = [{ stageId: "voice" as const, operationClass: "final-voice" as const, quantity: 2, attempts: 1 }];
  const ceiling = await studioClassCeiling(runtime, address, items);
  expect(ceiling).toEqual({ kind: "priced", maximumMicros: 600_000, withinLimits: false });

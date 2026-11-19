@@ -15,7 +15,7 @@ const { startedProduction, runtimeOver, ADDRESS, OWNER, CLOCK_MS, clock } = awai
 const { MemoryGcsStorageDriver } = await import(root + "/packages/core/src/gcs-driver.ts");
 const { studioAgentWorkRecordSchema } = await import(root + "/packages/core/src/studio/agent-work.ts");
 const { createStudioMediaStore } = await import(root + "/packages/pipeline/src/hosted/studio/media-store.ts");
-const { writeStudioArtifact } = await import(root + "/packages/pipeline/src/hosted/studio/artifact-store.ts");
+const { readStudioArtifact, writeStudioArtifact } = await import(root + "/packages/pipeline/src/hosted/studio/artifact-store.ts");
 const { readStageBinding, studioStageCallPath, studioStageCallsHeadPath } = await import(root + "/packages/pipeline/src/hosted/studio/stage-calls.ts");
 const { loadStudioStageRegistry } = await import(root + "/packages/pipeline/src/hosted/studio/stage-registry.ts");
 const { STUDIO_STAGE_CALL_HEAD_FORMAT } = await import(root + "/packages/pipeline/src/hosted/studio/kind.ts");
@@ -24,7 +24,7 @@ const { studioReviewMediaFor } = await import(root + "/packages/pipeline/src/hos
 const { setAgentExecutor } = await import(root + "/packages/pipeline/src/hosted/studio/agent-executor.ts");
 const { agentWorkPath, agentWorkIndexPath, agentWorkOpenPath, emptyAgentWorkIndex, emptyAgentWorkOpen, readAgentWork, agentReadPath } = await import(root + "/packages/pipeline/src/hosted/studio/agent-records.ts");
 const { hostedArtifactProductionGrantPath } = await import(root + "/packages/pipeline/src/hosted/artifact-grants.ts");
-const { accountBudgetPath, productionBudgetPath } = await import(root + "/packages/pipeline/src/hosted/budget-state.ts");
+const { productionBudgetPath } = await import(root + "/packages/pipeline/src/hosted/budget-state.ts");
 const { operationClassSettingsPath } = await import(root + "/packages/pipeline/src/hosted/operation-class-settings.ts");
 const { hostedCredentialDocumentId } = await import(root + "/packages/pipeline/src/hosted/credential-identity.ts");
 const { hostedActionPath, hostedProductionPath } = await import(root + "/packages/pipeline/src/hosted/production-state.ts");
@@ -49,13 +49,14 @@ async function setup(phase) {
   await db.transaction(async (tx) => {
     tx.set(studioStageCallPath(ADDRESS, "shot-plan", callId), { schemaVersion: 1, id: callId, productionId: ADDRESS.productionId, stageId: "shot-plan", call: "accept", binding, version: 1, noteIds: [], actor: OWNER, createdAt: new Date(CLOCK_MS).toISOString() });
     tx.set(studioStageCallsHeadPath(ADDRESS, "shot-plan"), { format: STUDIO_STAGE_CALL_HEAD_FORMAT, productionId: ADDRESS.productionId, stageId: "shot-plan", callIds: [callId] });
-    tx.set(accountBudgetPath(ADDRESS.accountId), budget);
     tx.set(productionBudgetPath(ADDRESS.accountId, ADDRESS.productionId), budget);
     tx.set(operationClassSettingsPath(ADDRESS.accountId), { schemaVersion: 1, revision: 1, classes: { "model-review": { maxOperationMicroUsd: 1000000 } } });
     tx.set("providerCredentials/" + hostedCredentialDocumentId(ADDRESS.accountId, "gemini"), { schema: 1, state: "active", revision: 1 });
   });
   const route = { schemaVersion: 1, scope: { kind: "class", operationClass: "model-review" }, rules: { permitted: [model], mode: "cheapest_eligible", fallback: false, estimates: false } };
-  await writeStudioArtifact(db, { ...ADDRESS, artifactId: "routing/class/model-review", type: "routing", baseRevision: null, content: route, author: { kind: "system", component: "agent-race-fixture" }, origin: "transform", summary: "Read route", inputs: [], inputDigest: studioDigest(route) }, { clock });
+  const seededRoute = await readStudioArtifact(db, { ...ADDRESS, artifactId: "routing/class/model-review" });
+  if (!seededRoute) throw new Error("missing commissioned model-review route");
+  await writeStudioArtifact(db, { ...ADDRESS, artifactId: "routing/class/model-review", type: "routing", baseRevision: seededRoute.pointer.revision, content: route, author: { kind: "system", component: "agent-race-fixture" }, origin: "transform", summary: "Read route", inputs: [], inputDigest: studioDigest(route) }, { clock });
   const driver = new MemoryGcsStorageDriver();
   const store = createStudioMediaStore({ db, bucket: "agent-race-test", driver, cacheDir: tmpdir(), probe: async () => ({ durationSeconds: 1 }) });
   const owner = { ...ADDRESS, unitId: "fixture", operation: "original" };
@@ -144,7 +145,7 @@ describe("hosted review media races", () => {
     expect(h.changed()).toBe(true);
     expect(h.fake.generations).toHaveLength(0);
     expect(await readOperationLedger(h.db, ADDRESS.accountId, ADDRESS.productionId)).toHaveLength(0);
-    expect((await h.db.get(accountBudgetPath(ADDRESS.accountId))).reservedMicros).toBe(0);
+    expect((await h.db.get(productionBudgetPath(ADDRESS.accountId, ADDRESS.productionId))).reservedMicros).toBe(0);
     expect(await readAgentWork(h.db, ADDRESS, h.work.workId)).toMatchObject({ state: "queued", executor: null, lease: null, hold: null, operationIds: [] });
     const firstId = hostedActionId(ADDRESS.productionId, `agent-work/${h.work.workId}/0`, h.work.inputBindingDigest);
     const nextId = hostedActionId(ADDRESS.productionId, `agent-work/${h.work.workId}/1`, h.work.inputBindingDigest);
@@ -179,7 +180,7 @@ describe("hosted review media races", () => {
         state: "held", executor: null, lease: null, hold: { reason: "binding_unavailable" }, operationIds: [],
       });
       expect(await readOperationLedger(h.db, ADDRESS.accountId, ADDRESS.productionId)).toHaveLength(0);
-      expect((await h.db.get(accountBudgetPath(ADDRESS.accountId))).reservedMicros).toBe(0);
+      expect((await h.db.get(productionBudgetPath(ADDRESS.accountId, ADDRESS.productionId))).reservedMicros).toBe(0);
       expect(h.fake.generations).toHaveLength(0);
       await h.run();
       expect((await readAgentWork(h.db, ADDRESS, h.work.workId)).state).toBe("held");
@@ -194,7 +195,7 @@ describe("hosted review media races", () => {
     const work = await readAgentWork(h.db, ADDRESS, h.work.workId);
     expect(work.operationIds).toHaveLength(1);
     expect((await h.db.get(hostedOperationPath(ADDRESS.accountId, work.operationIds[0]))).state).toBe("not_submitted");
-    expect((await h.db.get(accountBudgetPath(ADDRESS.accountId))).reservedMicros).toBe(0);
+    expect((await h.db.get(productionBudgetPath(ADDRESS.accountId, ADDRESS.productionId))).reservedMicros).toBe(0);
     expect(h.launches()).toBe(0);
   });
   test("a repoint after a paid send keeps settlement but publishes no read and never resends", async () => {

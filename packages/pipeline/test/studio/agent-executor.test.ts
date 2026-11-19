@@ -10,7 +10,7 @@ import { listAgentWorkForExecutor, readAgentExecutor, setAgentExecutor } from ".
 import { agentExecutorPath, agentWorkIndexPath, agentWorkOpenPath, agentWorkPath, closeProductionAgentWork, emptyAgentWorkIndex, readAgentWork, readAgentWorkIndex, readAgentWorkOpen } from "../../src/hosted/studio/agent-records.ts";
 import { claimAgentRunner, claimAgentWork, finishAgentWork, type AgentRunnerLease } from "../../src/hosted/studio/agent-work.ts";
 import { STUDIO_ARCHIVED_FORMAT, studioArchivedPath } from "../../src/hosted/studio/production-listing.ts";
-import { STUDIO_PRODUCTION_INDEX_FORMAT, studioIndexPath } from "../../src/hosted/studio/production-index.ts";
+import { STUDIO_PRODUCTION_INDEX_FORMAT, studioIndexPath, type StudioIndexEntry } from "../../src/hosted/studio/production-index.ts";
 import { ADDRESS, CLOCK_MS, OWNER, countingWrites, runtimeOver, startedProduction } from "./fixtures/change-harness.ts";
 
 const task = studioAgentTaskSchema.parse(taskFixture);
@@ -42,13 +42,12 @@ async function seed(db: MemoryStateDatabase, count: number, productions: number)
       });
     }
   }
+  // A production is listed only once its account index entry is committed (production-listing.ts), as the commission commits it.
   await db.transaction(async (tx) => {
-    tx.set(studioIndexPath(ADDRESS.accountId), {
-      format: STUDIO_PRODUCTION_INDEX_FORMAT,
-      productions: Array.from({ length: productions }, (_, index) => ({
-        productionId: `production-${index}`, createdAt: new Date(CLOCK_MS + index).toISOString(),
-      })),
-    });
+    const indexPath = studioIndexPath(ADDRESS.accountId);
+    const current = await tx.get<{ readonly productions: readonly StudioIndexEntry[] }>(indexPath);
+    const added = Array.from({ length: productions }, (_, index) => ({ productionId: `production-${index}`, createdAt: new Date(CLOCK_MS).toISOString() }));
+    tx.set(indexPath, { format: STUDIO_PRODUCTION_INDEX_FORMAT, productions: [...(current?.productions ?? []), ...added] });
   });
   return works;
 }

@@ -6,7 +6,8 @@ import { hostedProductionPath, type StateDatabase } from "../../../packages/pipe
 import { INTERPRETATION_CLASS, PAGES_STATION } from "../../../packages/pipeline/src/hosted/studio/interpretation-availability.ts";
 import { STUDIO_ADMISSION, STUDIO_STATE_FORMAT } from "../../../packages/pipeline/src/hosted/studio/kind.ts";
 import { createStudioLibraryInTransaction, STUDIO_CHECKS_PRODUCTION_ID, STUDIO_LIBRARY_PRODUCTION_ID } from "../../../packages/pipeline/src/hosted/studio/library.ts";
-import { ownerActChallengePath, ownerActConsumedPath, prepareOwnerAct, recordOwnerAct } from "../../../packages/pipeline/src/hosted/studio/owner-acts.ts";
+import { ownerActChallengePath, ownerActConsumedPath } from "../../../packages/pipeline/src/hosted/studio/owner-act-paths.ts";
+import { prepareOwnerAct, recordOwnerAct } from "../../../packages/pipeline/src/hosted/studio/owner-acts.ts";
 import { STUDIO_PRODUCTION_INDEX_FORMAT, studioIndexPath } from "../../../packages/pipeline/src/hosted/studio/production-index.ts";
 import { STUDIO_ARCHIVED_FORMAT, studioArchivedPath } from "../../../packages/pipeline/src/hosted/studio/production-listing.ts";
 import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../../packages/pipeline/src/hosted/studio/title.ts";

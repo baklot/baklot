@@ -1,3 +1,4 @@
+import { fixedAgentReadiness } from "./fixtures/readiness-port.ts";
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { readTimeline } from "../../../../apps/studio/web/player/otio.ts";
@@ -206,7 +207,7 @@ describe("stage note anchors", () => {
 
   test("review source ids with spaces and slashes round-trip through the stored note", async () => {
     const db = new MemoryStateDatabase();
-    const rt = { db, clock: () => Date.UTC(2026, 10, 16), leaseMs: 30_000, maxClockSkewMs: 1000, isProven: () => false, interpreter: null };
+    const rt = { db, clock: () => Date.UTC(2026, 10, 16), leaseMs: 30_000, maxClockSkewMs: 1000, isProven: () => false, agentReadiness: fixedAgentReadiness(), interpreter: null };
     const person = { kind: "person" as const, accountId: "source_id_owner" };
     const productionId = await seedStarterFixture(rt, person.accountId, "Source ids", "source-id-regression");
     const production = { accountId: person.accountId, productionId };

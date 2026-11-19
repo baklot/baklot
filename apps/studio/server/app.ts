@@ -29,6 +29,7 @@ import { studioChangeInterpreterOf } from "./interpreter.ts";
 import { createStudioAgentWorkAdapter } from "./agent-work-adapter.ts";
 import { studioAgentReviewSource } from "./agent-review-source.ts";
 import { loadStudioAgentTasks } from "../../../packages/pipeline/src/hosted/studio/agent-instructions.ts";
+import { providersAgentReadiness } from "../../../packages/pipeline/src/hosted/studio/agent-readiness.ts";
 import { afterStudioAct } from "../../../packages/pipeline/src/hosted/studio/after-act.ts";
 import { agentWorkRoutes } from "./routes/agent-work.ts";
 import { toolsRoutes } from "./routes/tools.ts";
@@ -73,6 +74,7 @@ export function studioRuntimeOf(deps: StudioServerDeps): StudioRuntime {
     interpreter: studioChangeInterpreterOf(deps, { maxClockSkewMs: MAX_CLOCK_SKEW_MS }),
     ...(deps.media === undefined ? {} : { media: deps.media }),
     agentReviewSource: studioAgentReviewSource,
+    agentReadiness: providersAgentReadiness,
     ...(deps.workDispatcher === undefined ? {} : { workDispatcher: deps.workDispatcher }),
     ...(tools === undefined ? {} : { tools }),
   };

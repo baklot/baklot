@@ -16,8 +16,8 @@ import { MAIL_FROM, MAIL_KEY, sessionSetCookie, tokenOf } from "./sign-in-harnes
 import { commissionBody, loopbackRequest, testDeps } from "./support.ts";
 import { studioRuntimeOf } from "../server/app.ts";
 import { seedStarterFixture } from "../../../packages/pipeline/test/studio/fixtures/starter-production.ts";
-import { assessPlan, assertionFor, greenlightOf, prepareWith, preparedOf, recordWith } from "./greenlight-support.ts";
-import { createProduction, enrollPasskey, LISTED, send, signIn, startChangeStack } from "./integration-change-support.ts";
+import { acceptedProduction, assertionFor, greenlightOf, prepareWith, preparedOf, recordWith } from "./greenlight-support.ts";
+import { enrollPasskey, LISTED, send, signIn, startChangeStack } from "./integration-change-support.ts";
 import { SoftwareAuthenticator } from "./software-authenticator.ts";
 import { studioStandingOf } from "../server/standing.ts";
 
@@ -271,8 +271,8 @@ test("an invited approver signs the member view and makes the greenlight call", 
   const stack = await startChangeStack({ accounts: [LISTED] });
   try {
     const owner = await signIn(stack, LISTED);
-    const productionId = await createProduction(stack, owner, "member-greenlight");
-    await assessPlan(stack, owner, productionId);
+    const ownerAuth = await enrollPasskey(stack, owner);
+    const productionId = await acceptedProduction(stack, owner, ownerAuth, "member-greenlight");
     const invitations = `/api/studio/productions/${productionId}/invitations`;
     const revokedInvite = await send(stack, "POST", invitations, { ...owner, json: { email: "revoked@example.com", role: "approver" } });
     expect(revokedInvite.status).toBe(200);

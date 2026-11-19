@@ -1,6 +1,7 @@
 import { STUDIO_AGENT_ROLES } from "../../../../core/src/studio/agent-roles.ts";
 import { studioAgentReadSchema, type StudioAgentCandidate, type StudioAgentRead } from "../../../../core/src/studio/agent-work.ts";
 import { statusReasonCodeSchema, type ArtifactRef, type ControlMedium, type CreativeStation, type Principal, type StatusReasonCode, type WorkflowStatus } from "../../../../core/src/studio/common.ts";
+import { studioGuaranteeIdSchema } from "../../../../core/src/studio/guarantees.ts";
 import { PROVIDER_RECORDS } from "../../../../core/src/provider-records.ts";
 import { validateBrief, type Brief } from "../../../../core/src/studio/documents/brief.ts";
 import { validateShotContract } from "../../../../core/src/studio/documents/shot-contract.ts";
@@ -20,7 +21,7 @@ import { canonicalStateJson, loadJsonValue, StateValueIntegrityError } from "../
 import type { WorkflowBinding, WorkflowEvidence } from "../workflow-graph.ts";
 import type { StudioAgentWorkRecord } from "./agent-ports.ts";
 import { agentReadPath, readAgentWork, readStageAgentReadHead, readStageAgentState } from "./agent-records.ts";
-import { agentWorkAvailability, studioAgentReadiness } from "./agent-availability.ts";
+import { agentWorkAvailability } from "./agent-availability.ts";
 import { loadStudioAgentTasks } from "./agent-instructions.ts";
 import { readStudioAgentCandidateView } from "./agent-candidates.ts";
 import { readStudioArtifact, type StudioArtifactRead } from "./artifact-store.ts";
@@ -49,6 +50,7 @@ import {
 import { makerAvailability } from "./stage-executor.ts";
 import { effectiveStageDefinition, loadStudioStageRegistry, studioEvidenceStation, type StudioStageRegistry, type StudioStageScope } from "./stage-registry.ts";
 import { STUDIO_STAGE_MODULES } from "./stages/index.ts";
+import { loadStudioTechniqueRegistry } from "./techniques.ts";
 import { readStudioTitle, STUDIO_COPY, STUDIO_NO_KEY_TEXT, StudioViewRefused, type StudioReads } from "./views.ts";
 import { readStudioArchived, readStudioListedProductions } from "./production-listing.ts";
 
@@ -109,12 +111,32 @@ export interface StudioShareOffer {
   readonly button: string;
   readonly names: readonly string[];
 }
+/**
+ * A generation request as the person reads it: the stored request, each required guarantee with the sentence the
+ * guarantees registry gives it, or null once the registry no longer names it.
+ */
+export type StudioCandidateGeneration = Omit<NonNullable<StudioAgentCandidate["generation"]>, "requirements"> & {
+  readonly requirements: readonly (NonNullable<StudioAgentCandidate["generation"]>["requirements"][number] & { readonly says: string | null })[];
+};
+/** The request with its guarantees' sentences, so the page prints the registry's words without bundling the registry. */
+export function studioCandidateGeneration(generation: NonNullable<StudioAgentCandidate["generation"]>): StudioCandidateGeneration {
+  const guarantees = loadStudioTechniqueRegistry().guarantees.guarantees;
+  return {
+    ...generation,
+    requirements: generation.requirements.map((requirement) => {
+      const id = studioGuaranteeIdSchema.safeParse(requirement.guarantee);
+      return { ...requirement, says: id.success ? guarantees[id.data].says : null };
+    }),
+  };
+}
 export type StudioCandidatePreview = {
   readonly candidateId: string;
   readonly viewDigest: string;
   readonly targetDigest: string;
   readonly notes: readonly StudioStageNote[];
   readonly role: StudioAgentCandidate["role"];
+  /** The role's words in the roles registry: what the page calls the agent that made it. */
+  readonly roleLabel: string;
   readonly executor: StudioAgentCandidate["executor"];
   readonly createdAt: string;
   readonly answers: StudioAgentCandidate["answers"];
@@ -123,7 +145,7 @@ export type StudioCandidatePreview = {
   readonly checks: { readonly state: "validated"; readonly line: string };
 } & (
     | { readonly kind: "made"; readonly documents: readonly { readonly artifactId: string; readonly base: { readonly revision: number; readonly digest: string } | null; readonly digest: string; readonly content: Json }[] }
-    | { readonly kind: "generation_request"; readonly generation: NonNullable<StudioAgentCandidate["generation"]> }
+    | { readonly kind: "generation_request"; readonly generation: StudioCandidateGeneration }
   );
 export interface StudioStageView {
   readonly viewer: StudioViewer;
@@ -330,7 +352,7 @@ export const STAGE_REASON_LINES: Readonly<Record<StatusReasonCode, string>> = {
   route_unavailable: "No allowed model can do this with the keys saved.",
   credential_unavailable: "A key this needs is missing or was changed.",
   provider_unavailable: "The provider is not answering.",
-  submission_unknown: "A paid request may have reached the provider. It is checked before anything else runs.",
+  submission_unknown: "The provider did not confirm how this job ended.",
   feedback_unresolved: "Each open note needs an answer first.",
   not_started: "",
   upstream_not_passed: "Something it is made from changed.",
@@ -1749,7 +1771,7 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
         };
       } else if (override === null && selected.definition.maker.kind === "agent" && options.includeCandidate !== false) {
         const available = await agentWorkAvailability(rt, address, stageId, "make", {
-          taskFor: (id) => loadStudioAgentTasks()[id], readiness: studioAgentReadiness,
+          taskFor: (id) => loadStudioAgentTasks()[id],
         });
         if (available.state !== "ready") call = { ...call, line: available.line, links: available.links };
       } else if (override === null) {
@@ -1788,7 +1810,7 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
       const shared = {
         candidateId: candidate.candidateId, viewDigest: candidateView.viewDigest, targetDigest: candidateView.targetDigest,
         notes: await noteViews(rt, address, person, options.reads, { ...selected, notes: candidateView.notes, version: null }, formatter, made),
-        role: candidate.role,
+        role: candidate.role, roleLabel: STUDIO_AGENT_ROLES[candidate.role].label,
         executor: candidate.executor, createdAt: candidate.createdAt, answers: candidate.answers,
         expectedEffects: candidate.expectedEffects, goesOutOfDate: candidate.preview.goesOutOfDate,
         checks: {
@@ -1803,7 +1825,7 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
           artifactId: document.artifactId, base: document.base, digest: document.content.digest,
           content: await loadJsonValue(rt.db, studioProductionScope(address.accountId, address.productionId), document.content),
         }))),
-      } : { ...shared, kind: "generation_request", generation: candidate.generation! };
+      } : { ...shared, kind: "generation_request", generation: studioCandidateGeneration(candidate.generation!) };
       status = { ...status, stamp: "waiting_human", word: "Waiting for you", line: "A candidate is waiting for you.", links: [], engine: null };
       call = await callOf(rt, person, projection, { ...selected, status, notes: candidateView.notes }, options, formatter);
       if (call.kind === "decide") {
@@ -1822,7 +1844,7 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
     if (pending !== undefined && agent.candidate?.state !== "current") {
       const availability = await agentWorkAvailability(rt, address, stageId, pending.kind, {
-        taskFor: (id) => loadStudioAgentTasks()[id], readiness: studioAgentReadiness,
+        taskFor: (id) => loadStudioAgentTasks()[id],
       });
       const active = pending.state === "running";
       const line = active ? (pending.executor === "assistant"

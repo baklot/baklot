@@ -28,6 +28,7 @@ import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../src/hosted/studio/ti
 import { studioChangeSendPath } from "../../src/hosted/studio/contract.ts";
 import type { StudioPerson, StudioRuntime } from "../../src/hosted/studio/contract.ts";
 import { OWNER as CHANGE_OWNER, STARTER_SCRIPT, runtimeOver } from "./fixtures/change-harness.ts";
+import { runtimeWithFixedReadiness } from "./fixtures/readiness-port.ts";
 import { literalReplace, scriptedInterpreter } from "./fixtures/scripted-interpreter.ts";
 import { seedStarterFixture } from "./fixtures/starter-production.ts";
 
@@ -54,36 +55,44 @@ async function seedReadiness(db: StateDatabase, address: { readonly accountId: s
 }
 
 function runtime(db: StateDatabase): StudioRuntime {
-  return { db, clock: () => NOW, leaseMs: 60_000, maxClockSkewMs: 1_000, isProven: () => false, interpreter: null };
+  return runtimeWithFixedReadiness({ db, clock: () => NOW, leaseMs: 60_000, maxClockSkewMs: 1_000, isProven: () => false, interpreter: null });
 }
 function action(id: string, overrides: Partial<Action> = {}): Action {
-  return { id, productionId: ADDRESS.productionId, kind: "studio.gate", paid: false, payload: {}, fingerprint: id,
-    status: "pending", epoch: 0, owner: null, claimId: null, expiresAtMs: null, createdAtMs: NOW - 10_000, updatedAtMs: NOW - 10_000, result: null, ...overrides };
+  return {
+    id, productionId: ADDRESS.productionId, kind: "studio.gate", paid: false, payload: {}, fingerprint: id,
+    status: "pending", epoch: 0, owner: null, claimId: null, expiresAtMs: null, createdAtMs: NOW - 10_000, updatedAtMs: NOW - 10_000, result: null, ...overrides
+  };
 }
 function observed(db: StateDatabase): { db: StateDatabase; writes: { path: string; kind: string; value?: unknown }[]; reads: string[] } {
   const writes: { path: string; kind: string; value?: unknown }[] = [];
   const reads: string[] = [];
-  return { writes, reads, db: {
-    get: <T>(path: string) => { reads.push(path); return db.get<T>(path); },
-    listActions: (accountKey, productionId) => db.listActions(accountKey, productionId),
-    transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => db.transaction((tx) => body({
-      get: <V>(path: string) => { reads.push(path); return tx.get<V>(path); },
-      create: (path, value) => { writes.push({ path, kind: "create", value }); tx.create(path, value); },
-      set: (path, value) => { writes.push({ path, kind: "set", value }); tx.set(path, value); },
-      delete: (path) => { writes.push({ path, kind: "delete" }); tx.delete(path); },
-    })),
-  } };
+  return {
+    writes, reads, db: {
+      get: <T>(path: string) => { reads.push(path); return db.get<T>(path); },
+      listActions: (accountKey, productionId) => db.listActions(accountKey, productionId),
+      transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => db.transaction((tx) => body({
+        get: <V>(path: string) => { reads.push(path); return tx.get<V>(path); },
+        create: (path, value) => { writes.push({ path, kind: "create", value }); tx.create(path, value); },
+        set: (path, value) => { writes.push({ path, kind: "set", value }); tx.set(path, value); },
+        delete: (path) => { writes.push({ path, kind: "delete" }); tx.delete(path); },
+      })),
+    }
+  };
 }
 async function fixture(): Promise<MemoryStateDatabase> {
   const db = new MemoryStateDatabase();
   const production: Production = { id: ADDRESS.productionId, revision: 4, status: "active", state: { format: "fixture" }, updatedAtMs: NOW };
   const accounting = { schema: 1 as const, basis: "provider_billed" as const, priorMetered: null };
-  const operation: ProviderOperation = { id: operationId, productionId: ADDRESS.productionId, parentActionId: spentAction, logicalStepId: "still-1", inputBindingDigest: "binding",
+  const operation: ProviderOperation = {
+    id: operationId, productionId: ADDRESS.productionId, parentActionId: spentAction, logicalStepId: "still-1", inputBindingDigest: "binding",
     provider: "fal", model: "fixture", credentialRevision: 1, requestDigest: "request", quoteDigest: "quote", maximumMicros: 125_000,
     state: "settled", dispatchNonce: null, providerJobId: null, acknowledgementDigest: null, resultDigest: null,
-    costEvidenceDigest: "evidence", actualMicros: 125_000, accounting, createdAtMs: NOW - 5_000 };
-  const reservation: Reservation = { actionId: operationId, productionId: ADDRESS.productionId, maximumMicros: 125_000,
-    status: "settled", actualMicros: 125_000, settlementEvidence: "evidence", accounting };
+    costEvidenceDigest: "evidence", actualMicros: 125_000, accounting, createdAtMs: NOW - 5_000
+  };
+  const reservation: Reservation = {
+    actionId: operationId, productionId: ADDRESS.productionId, maximumMicros: 125_000,
+    status: "settled", actualMicros: 125_000, settlementEvidence: "evidence", accounting
+  };
   await db.transaction(async (tx) => {
     const ledger = await appendOperationLedgerEntry(tx, ACCOUNT, ADDRESS.productionId,
       { operationId, actionId: spentAction, operationClass: "shot-still", stationId: "sources", createdAtMs: NOW - 5_000 });
@@ -111,15 +120,17 @@ async function seedAction(db: StateDatabase, value: Action): Promise<void> {
 }
 function raceAfterListing(db: StateDatabase, race: (call: number) => Promise<void>): { db: StateDatabase; calls: () => number } {
   let calls = 0;
-  return { calls: () => calls, db: {
-    get: <T>(path: string) => db.get<T>(path),
-    transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => db.transaction(body),
-    listActions: async (accountKey, productionId) => {
-      const result = await db.listActions(accountKey, productionId);
-      await race(++calls);
-      return result;
-    },
-  } };
+  return {
+    calls: () => calls, db: {
+      get: <T>(path: string) => db.get<T>(path),
+      transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => db.transaction(body),
+      listActions: async (accountKey, productionId) => {
+        const result = await db.listActions(accountKey, productionId);
+        await race(++calls);
+        return result;
+      },
+    }
+  };
 }
 async function expectBusyWithoutWrites(db: MemoryStateDatabase): Promise<void> {
   const before = await records(db);
@@ -179,7 +190,7 @@ describe("production archive", () => {
       const bytes = Buffer.from("an actual owned media object");
       const media = await store.put(owner, bytes, "image/png");
       const paths = [hostedArtifactPath(ACCOUNT, media.digest), hostedArtifactProductionGrantPath(ACCOUNT, media.digest, ADDRESS.productionId),
-        hostedArtifactSourceGrantPath(ACCOUNT, media.digest, owner)];
+      hostedArtifactSourceGrantPath(ACCOUNT, media.digest, owner)];
       const before = await Promise.all(paths.map((path) => db.get(path)));
       const read = async () => store.readRange(ADDRESS, media.digest, { start: 0, end: bytes.length - 1 });
       expect(Buffer.from((await read())!)).toEqual(bytes);
@@ -227,8 +238,8 @@ describe("production archive", () => {
   test("only the owner can read, archive or restore a listed existing production", async () => {
     const db = await fixture(); const watched = observed(db); const rt = runtime(watched.db);
     for (const call of [() => archiveStudioProduction(rt, ADDRESS, OTHER), () => restoreStudioProduction(rt, ADDRESS, OTHER), () => readStudioArchivedView(rt, ACCOUNT, OTHER),
-      () => archiveStudioProduction(rt, ADDRESS, { kind: "agent", clientId: "x", onBehalfOf: ACCOUNT } as unknown as StudioPerson),
-      () => archiveStudioProduction(rt, { ...ADDRESS, productionId: "missing" }, OWNER)]) {
+    () => archiveStudioProduction(rt, ADDRESS, { kind: "agent", clientId: "x", onBehalfOf: ACCOUNT } as unknown as StudioPerson),
+    () => archiveStudioProduction(rt, { ...ADDRESS, productionId: "missing" }, OWNER)]) {
       await expect(call()).rejects.toMatchObject({ code: "not_found" });
     }
     await db.transaction(async (tx) => { tx.set(studioIndexPath(ACCOUNT), { format: STUDIO_PRODUCTION_INDEX_FORMAT, productions: [] }); });
@@ -287,11 +298,13 @@ describe("production archive", () => {
   test("listing remains index-only and omits just archived productions", async () => {
     const db = await fixture();
     await db.transaction(async (tx) => {
-      tx.set(studioIndexPath(ACCOUNT), { format: STUDIO_PRODUCTION_INDEX_FORMAT, productions: [
-        { productionId: "earlier-index-only", createdAt: new Date(NOW - 20_000).toISOString() },
-        { productionId: ADDRESS.productionId, createdAt: new Date(NOW - 10_000).toISOString() },
-        { productionId: "later-index-only", createdAt: new Date(NOW).toISOString() },
-      ] });
+      tx.set(studioIndexPath(ACCOUNT), {
+        format: STUDIO_PRODUCTION_INDEX_FORMAT, productions: [
+          { productionId: "earlier-index-only", createdAt: new Date(NOW - 20_000).toISOString() },
+          { productionId: ADDRESS.productionId, createdAt: new Date(NOW - 10_000).toISOString() },
+          { productionId: "later-index-only", createdAt: new Date(NOW).toISOString() },
+        ]
+      });
     });
     await archiveStudioProduction(runtime(db), ADDRESS, OWNER);
     expect((await readStudioListedProductions(db, ACCOUNT)).map((entry) => entry.productionId)).toEqual(["later-index-only", "earlier-index-only"]);
@@ -300,9 +313,11 @@ describe("production archive", () => {
   test("malformed archived entries never silently make hidden productions visible", async () => {
     const db = await fixture();
     await db.transaction(async (tx) => {
-      tx.set(studioArchivedPath(ACCOUNT), { format: "studio-archived-v1", productions: [
-        { productionId: ADDRESS.productionId, archivedAt: "not a date", archivedBy: OWNER },
-      ] });
+      tx.set(studioArchivedPath(ACCOUNT), {
+        format: "studio-archived-v1", productions: [
+          { productionId: ADDRESS.productionId, archivedAt: "not a date", archivedBy: OWNER },
+        ]
+      });
     });
     const watched = observed(db);
     await expect(readStudioListedProductions(watched.db, ACCOUNT)).rejects.toThrow("invalid studio archive");
@@ -314,10 +329,12 @@ describe("production archive", () => {
     const db = await fixture();
     const second = { accountId: ACCOUNT, productionId: "film-b" };
     await db.transaction(async (tx) => {
-      tx.set(studioIndexPath(ACCOUNT), { format: STUDIO_PRODUCTION_INDEX_FORMAT, productions: [
-        { productionId: ADDRESS.productionId, createdAt: new Date(NOW - 10_000).toISOString() },
-        { productionId: second.productionId, createdAt: new Date(NOW - 5_000).toISOString() },
-      ] });
+      tx.set(studioIndexPath(ACCOUNT), {
+        format: STUDIO_PRODUCTION_INDEX_FORMAT, productions: [
+          { productionId: ADDRESS.productionId, createdAt: new Date(NOW - 10_000).toISOString() },
+          { productionId: second.productionId, createdAt: new Date(NOW - 5_000).toISOString() },
+        ]
+      });
       tx.create(hostedProductionPath(ACCOUNT, second.productionId), { id: second.productionId, revision: 0, status: "active", state: { format: "fixture" }, updatedAtMs: NOW });
       tx.create(studioTitlePath(ACCOUNT, second.productionId), { format: STUDIO_TITLE_FORMAT, title: "The second film" });
       tx.create(productionBudgetPath(ACCOUNT, second.productionId), { ...BUDGET, spentMicros: 0 });
@@ -349,8 +366,10 @@ describe("production archive", () => {
   test("a live agent claim blocks archive; a lapsed claim does not", async () => {
     for (const expiresAtMs of [NOW + 1_000, NOW - 500]) {
       const db = await fixture();
-      const work = studioAgentWorkRecordSchema.parse({ ...workFixture, productionId: ADDRESS.productionId, state: "running", executor: "assistant",
-        lease: { owner: "assistant:client", claimId: "claim", epoch: 1, expiresAtMs } });
+      const work = studioAgentWorkRecordSchema.parse({
+        ...workFixture, productionId: ADDRESS.productionId, state: "running", executor: "assistant",
+        lease: { owner: "assistant:client", claimId: "claim", epoch: 1, expiresAtMs }
+      });
       const entry = { workId: work.workId, stageId: work.stageId, kind: work.kind, executor: work.executor, state: work.state };
       await db.transaction(async (tx) => {
         tx.create(agentWorkIndexPath(ADDRESS), { ...emptyAgentWorkIndex(), open: [entry] });
@@ -359,8 +378,10 @@ describe("production archive", () => {
       await expectBusyWithoutWrites(db);
     }
     const db = await fixture();
-    const lapsed = studioAgentWorkRecordSchema.parse({ ...workFixture, productionId: ADDRESS.productionId, state: "running", executor: "assistant",
-      lease: { owner: "assistant:client", claimId: "claim", epoch: 1, expiresAtMs: NOW - 2_000 } });
+    const lapsed = studioAgentWorkRecordSchema.parse({
+      ...workFixture, productionId: ADDRESS.productionId, state: "running", executor: "assistant",
+      lease: { owner: "assistant:client", claimId: "claim", epoch: 1, expiresAtMs: NOW - 2_000 }
+    });
     const entry = { workId: lapsed.workId, stageId: lapsed.stageId, kind: lapsed.kind, executor: lapsed.executor, state: lapsed.state };
     await db.transaction(async (tx) => {
       tx.create(agentWorkIndexPath(ADDRESS), { ...emptyAgentWorkIndex(), open: [entry] });
@@ -372,8 +393,10 @@ describe("production archive", () => {
 
   test("a lapsed agent claim cannot finish, renew or be reclaimed while its production is archived", async () => {
     const db = await fixture();
-    const lapsed = studioAgentWorkRecordSchema.parse({ ...workFixture, productionId: ADDRESS.productionId, state: "running", executor: "assistant",
-      lease: { owner: "assistant:client", claimId: "claim", epoch: 1, expiresAtMs: NOW - 2_000 } });
+    const lapsed = studioAgentWorkRecordSchema.parse({
+      ...workFixture, productionId: ADDRESS.productionId, state: "running", executor: "assistant",
+      lease: { owner: "assistant:client", claimId: "claim", epoch: 1, expiresAtMs: NOW - 2_000 }
+    });
     const entry = { workId: lapsed.workId, stageId: lapsed.stageId, kind: lapsed.kind, executor: lapsed.executor, state: lapsed.state };
     await db.transaction(async (tx) => {
       tx.set(productionPath, { id: ADDRESS.productionId, revision: 4, status: "active", state: { hostedAdmission: STUDIO_ADMISSION, stateFormat: STUDIO_STATE_FORMAT, policyVersion: 1, engine: null }, updatedAtMs: NOW });
@@ -394,8 +417,10 @@ describe("production archive", () => {
 
   test("an open reservation blocks archive even when its agent claim has lapsed", async () => {
     const db = await fixture();
-    const lapsed = studioAgentWorkRecordSchema.parse({ ...workFixture, productionId: ADDRESS.productionId, state: "running", executor: "assistant",
-      lease: { owner: "assistant:client", claimId: "claim", epoch: 1, expiresAtMs: NOW - 2_000 } });
+    const lapsed = studioAgentWorkRecordSchema.parse({
+      ...workFixture, productionId: ADDRESS.productionId, state: "running", executor: "assistant",
+      lease: { owner: "assistant:client", claimId: "claim", epoch: 1, expiresAtMs: NOW - 2_000 }
+    });
     const entry = { workId: lapsed.workId, stageId: lapsed.stageId, kind: lapsed.kind, executor: lapsed.executor, state: lapsed.state };
     await db.transaction(async (tx) => {
       tx.create(agentWorkIndexPath(ADDRESS), { ...emptyAgentWorkIndex(), open: [entry] });
@@ -408,8 +433,10 @@ describe("production archive", () => {
 
   test("queued and held agent work does not block archive", async () => {
     const queued = studioAgentWorkRecordSchema.parse({ ...workFixture, productionId: ADDRESS.productionId });
-    const held = studioAgentWorkRecordSchema.parse({ ...workFixture, productionId: ADDRESS.productionId, workId: `work_${"2".repeat(64)}`,
-      state: "held", hold: { reason: "binding_unavailable", detail: "waiting for the binding" } });
+    const held = studioAgentWorkRecordSchema.parse({
+      ...workFixture, productionId: ADDRESS.productionId, workId: `work_${"2".repeat(64)}`,
+      state: "held", hold: { reason: "binding_unavailable", detail: "waiting for the binding" }
+    });
     const db = await fixture();
     const entries = [queued, held].map((work) => ({ workId: work.workId, stageId: work.stageId, kind: work.kind, executor: work.executor, state: work.state }));
     await db.transaction(async (tx) => {
@@ -422,8 +449,10 @@ describe("production archive", () => {
   });
 
   test("a missing, malformed or contradictory agent record is not_ready", async () => {
-    const live = studioAgentWorkRecordSchema.parse({ ...workFixture, productionId: ADDRESS.productionId, state: "running", executor: "assistant",
-      lease: { owner: "assistant:client", claimId: "claim", epoch: 1, expiresAtMs: NOW + 1_000 } });
+    const live = studioAgentWorkRecordSchema.parse({
+      ...workFixture, productionId: ADDRESS.productionId, state: "running", executor: "assistant",
+      lease: { owner: "assistant:client", claimId: "claim", epoch: 1, expiresAtMs: NOW + 1_000 }
+    });
     const indexed = (state: string, executor: string | null) => ({ workId: live.workId, stageId: live.stageId, kind: live.kind, executor, state });
     const cases: { readonly entry: unknown; readonly record: unknown }[] = [
       { entry: indexed("running", "assistant"), record: null },
@@ -625,8 +654,10 @@ describe("production archive", () => {
       const race = raceAfterListing(db, async (call) => {
         if (call > moves) return;
         const current = (await repository.getProduction(ADDRESS.productionId))!;
-        await repository.enqueue({ productionId: ADDRESS.productionId, expectedRevision: current.revision, nextStatus: "active", nextState: current.state,
-          action: { id: `new-gate-${call}`, kind: "studio.gate", paid: false, payload: {} } });
+        await repository.enqueue({
+          productionId: ADDRESS.productionId, expectedRevision: current.revision, nextStatus: "active", nextState: current.state,
+          action: { id: `new-gate-${call}`, kind: "studio.gate", paid: false, payload: {} }
+        });
       });
       const watched = observed(race.db);
       if (moves === 1) expect(await archiveStudioProduction(runtime(watched.db), ADDRESS, OWNER)).toEqual({ changed: true });
@@ -645,8 +676,10 @@ describe("production archive", () => {
     const race = raceAfterListing(db, async (call) => {
       if (call !== 1) return;
       const current = (await repo.getProduction(ADDRESS.productionId))!;
-      await repo.enqueue({ productionId: ADDRESS.productionId, expectedRevision: current.revision, nextStatus: "active", nextState: current.state,
-        action: { id: "new-work", kind: "studio.generate", paid: false, payload: {} } });
+      await repo.enqueue({
+        productionId: ADDRESS.productionId, expectedRevision: current.revision, nextStatus: "active", nextState: current.state,
+        action: { id: "new-work", kind: "studio.generate", paid: false, payload: {} }
+      });
     });
     const watched = observed(race.db);
     await expect(archiveStudioProduction(runtime(watched.db), ADDRESS, OWNER)).rejects.toMatchObject({ code: "busy" });
@@ -769,9 +802,11 @@ describe("production archive", () => {
 
   test("a real commissioned production exposes its actual form and restore runs the real after-act", async () => {
     const db = new MemoryStateDatabase(); const rt = runtime(db);
-    const result = await createStudioProduction(rt, { accountId: ACCOUNT, person: OWNER, title: "The actual commission", createToken: "archive-commission",
+    const result = await createStudioProduction(rt, {
+      accountId: ACCOUNT, person: OWNER, title: "The actual commission", createToken: "archive-commission",
       from: "brief", form: "commercial", medium: "picture", story: "factual essay", ask: "Make the commercial.",
-      choice: { client: { projectId: "own" }, part: null } });
+      choice: { client: { projectId: "own" }, part: null }
+    });
     const address = { accountId: ACCOUNT, productionId: result.productionId };
     await seedReadiness(db, address);
     expect(await archiveStudioProduction(rt, address, OWNER)).toEqual({ changed: true });

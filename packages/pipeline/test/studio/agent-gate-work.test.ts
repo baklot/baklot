@@ -128,19 +128,21 @@ describe("agent gate work admission", () => {
     expect<readonly string[]>((await readAgentWorkIndex(db, ADDRESS)).open.map((work) => work.workId)).toEqual(created.workIds);
   });
 
-  test("media readiness cannot invent a human origin and resumes only a binding hold", async () => {
+  test("media readiness cannot invent a human origin and resumes no hold on a gate that needs no media", async () => {
     const fresh = await pendingGate();
     const event = { kind: "media_ready", stageId: "script-review", version: 1 } as const;
     expect((await advanceAgentGateWork(runtimeOver(fresh.db, null), ADDRESS, event, taskFor)).workIds).toEqual([]);
+    // Only a gate whose sources need media can resume on media readiness, and then only with a confirmed review copy.
+    const confirmed = async () => ({ kind: "ready" as const, version: 1, reviewMediaId: `rm_${"a".repeat(40)}`, sourceDigest: `sha256:${"b".repeat(64)}` });
     for (const reason of ["binding_unavailable", "submission_unknown"] as const) {
       const { db, work } = await queuedGate();
       const rt = runtimeOver(db, null);
       const claimed = await claimAgentWork(rt, ADDRESS, { workId: work.workId, owner: "assistant:one", taskFor });
       if (!claimed?.lease) throw new Error("gate work was not claimed");
       await holdAgentWork(rt, ADDRESS, { workId: work.workId, lease: claimed.lease, reason, detail: "Waiting for the bound source." });
-      const result = await advanceAgentGateWork(rt, ADDRESS, event, taskFor);
-      expect(result.workIds).toEqual(reason === "binding_unavailable" ? [work.workId] : []);
-      expect(await readAgentWork(db, ADDRESS, work.workId)).toMatchObject({ state: reason === "binding_unavailable" ? "queued" : "held", attempt: 1, startedBy: work.startedBy });
+      expect((await advanceAgentGateWork(rt, ADDRESS, event, taskFor)).workIds).toEqual([]);
+      expect((await advanceAgentGateWork(rt, ADDRESS, event, taskFor, { reviewSource: confirmed })).workIds).toEqual([]);
+      expect(await readAgentWork(db, ADDRESS, work.workId)).toMatchObject({ state: "held", hold: { reason }, attempt: 1, startedBy: work.startedBy });
     }
   });
 

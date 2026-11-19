@@ -1,34 +1,16 @@
 import { STUDIO_AGENT_ROLES } from "../../../../core/src/studio/agent-roles.ts";
 import { studioAgentTaskSchema, type StudioAgentTask } from "../../../../core/src/studio/agent-task.ts";
 import type { CreativeStation, StatusReasonCode } from "../../../../core/src/studio/common.ts";
-import type { OperationClass } from "../../../../core/src/operation-classes.ts";
-import { lookupTextModelFacts } from "../../../../providers/src/text-model-facts.ts";
-import { loadProviderCatalog } from "../provider-catalog.ts";
 import { hostedProductionPath, type Production } from "../production-state.ts";
 import { StateValueIntegrityError } from "../state-values.ts";
 import type { StudioRuntime } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { readAgentExecutor } from "./agent-executor.ts";
 import { agentWorkOpenHasRoom, readAgentWorkIndex, readAgentWorkOpen, readStageAgentState } from "./agent-records.ts";
-import { studioClassReadiness } from "./class-readiness.ts";
-import { quoteRefusal, type InterpretationMediaKind } from "./interpretation-pricing.ts";
-import { readStudioPolicy } from "./production.ts";
 import { STAGE_REASON_LINES, type StudioLineLink } from "./stage-view.ts";
 
 /** C2 supplies validated, shipped task data through this lookup. */
 export type StudioAgentTaskLookup = (stageId: CreativeStation) => StudioAgentTask | null;
-export type StudioAgentReadiness = { readonly state: "ready" } | {
-  readonly state: "held";
-  readonly reason: StatusReasonCode;
-  readonly cause?: "cap_unset" | "key_missing" | "model_unavailable";
-};
-/** The providers lane supplies this read-only assessment, without selecting or sending a model request here. */
-export type StudioAgentReadinessPort = (rt: StudioRuntime, address: StudioAddress, input: {
-  readonly stageId: CreativeStation;
-  readonly operationClass: OperationClass;
-  readonly medium: "text" | "image" | "video" | "audio";
-  readonly maxOutputTokens: number;
-}) => Promise<StudioAgentReadiness>;
 export interface StudioAgentAvailability {
   readonly state: "ready" | "needs_executor" | "not_built" | "held";
   readonly line: string;
@@ -37,33 +19,8 @@ export interface StudioAgentAvailability {
   readonly capacity?: { readonly openWork: number };
 }
 
-/** Check sourced models and saved keys without sending, reserving or inventing a quote. */
-export const studioAgentReadiness: StudioAgentReadinessPort = async (rt, address, input) => {
-  const catalog = loadProviderCatalog();
-  const policy = await readStudioPolicy(rt.db, address);
-  const now = (rt.clock ?? Date.now)();
-  const available = await studioClassReadiness(rt.db, address.accountId, input.operationClass, {
-    commercial: policy.nonCommercial !== true, pin: null, draft: "any", catalog, now,
-  });
-  if (available.kind === "no_cap") return { state: "held", reason: "spend_refused", cause: "cap_unset" };
-  if (available.kind === "needs_key") return { state: "held", reason: "credential_unavailable", cause: "key_missing" };
-  if (available.kind !== "ready") return { state: "held", reason: "route_unavailable", cause: "model_unavailable" };
-  const capability = input.medium === "image" ? "readsImages" : input.medium === "video" ? "readsVideo" : input.medium === "audio" ? "readsAudio" : null;
-  const modalities: InterpretationMediaKind[] = input.medium === "video" ? ["video", "image", "audio"] : input.medium === "text" ? [] : [input.medium];
-  const eligible = available.candidates.some(({ provider, model }) => {
-    if (provider !== "openai" && provider !== "gemini") return false;
-    const entry = catalog.entry(provider, model);
-    const fact = capability === null ? null : entry?.capabilities[capability];
-    if (capability !== null && (fact === undefined || fact === null || !("value" in fact) || fact.value !== true)) return false;
-    const facts = lookupTextModelFacts(provider, model);
-    return facts.ok && quoteRefusal(facts.facts, new Date(now).toISOString().slice(0, 10), { outputCap: input.maxOutputTokens, modalities }) === null;
-  });
-  return eligible ? { state: "ready" } : { state: "held", reason: "route_unavailable", cause: "model_unavailable" };
-};
-
 export async function agentWorkAvailability(rt: StudioRuntime, address: StudioAddress, stageId: CreativeStation, kind: "make" | "revise" | "read", options: {
   readonly taskFor: StudioAgentTaskLookup;
-  readonly readiness: StudioAgentReadinessPort;
   readonly role?: StudioAgentTask["reads"][number]["role"];
 }): Promise<StudioAgentAvailability> {
   const rawTask = options.taskFor(stageId);
@@ -113,7 +70,7 @@ export async function agentWorkAvailability(rt: StudioRuntime, address: StudioAd
     };
   }
   const medium = kind === "read" && "medium" in selected ? selected.medium : "text";
-  const readiness = await options.readiness(rt, address, { stageId, operationClass: kind === "read" ? "model-review" : "agent-authoring", medium, maxOutputTokens: selected.maxOutputTokens });
+  const readiness = await rt.agentReadiness(rt, address, { stageId, operationClass: kind === "read" ? "model-review" : "agent-authoring", medium, maxOutputTokens: selected.maxOutputTokens });
   if (readiness.state === "ready") return { state: "ready", line: "", links: [], reason: null };
   if (readiness.cause === "cap_unset") {
     const line = kind === "read" ? "Set the reading cap on Spending limits to have it read." : `This stage is made by the ${role}. Set the making cap on Spending limits to have it made.`;

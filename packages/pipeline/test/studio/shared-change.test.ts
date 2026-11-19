@@ -1,3 +1,4 @@
+import { fixedAgentReadiness } from "./fixtures/readiness-port.ts";
 import { describe, expect, test } from "bun:test";
 import type { StudioAssetRef } from "../../../core/src/studio/asset-ref.ts";
 import type { StudioProjects } from "../../../core/src/studio/projects.ts";
@@ -45,7 +46,7 @@ async function setup(): Promise<{ db: MemoryStateDatabase; rt: StudioRuntime }> 
   schemaVersion: 1, projects: [{ projectId: seriesId, kind: "series", parentId: "own", label: null, title: "Shared series", plannedEpisodes: 10, createdAt: at, createdBy: person }],
   placements: ids.map((productionId) => ({ productionId, projectId: seriesId, placedAt: at, placedBy: person })),
  }));
- return { db, rt: { db, clock, leaseMs: 60_000, maxClockSkewMs: 1_000, isProven: () => false, interpreter: null, release: STUDIO_GATE_RELEASE } };
+ return { db, rt: { db, clock, leaseMs: 60_000, maxClockSkewMs: 1_000, isProven: () => false, agentReadiness: fixedAgentReadiness(), interpreter: null, release: STUDIO_GATE_RELEASE } };
 }
 async function propose(rt: StudioRuntime, content: Json = proposalContent): Promise<string> {
  const result = await proposeStudioSharedChange(rt, accountId, { asset, maker: { kind: "person" }, summary: "Share the motifs.", writes: [{ layer, artifactId: "canon", type: "canon", baseRevision: null, content }], request: null });

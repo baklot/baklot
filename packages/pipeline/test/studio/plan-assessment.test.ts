@@ -1,3 +1,4 @@
+import { fixedAgentReadiness } from "./fixtures/readiness-port.ts";
 import { describe, expect, test } from "bun:test";
 import { createIsProvenFromRegistry, loadControlsRegistry } from "../../../core/src/measurability.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
@@ -306,7 +307,7 @@ describe("completeStudioPlanAssessment: the recorded verdict (L87)", () => {
       const evidence = (await runOf(db)).evidence.find((item) => item.gate === "plan" && item.authority === "agent");
       expect(evidence?.decides).toBe(false);
       expect(evidence?.result).toBe(outcome === "pass" ? "pass" : "fail");
-      const view = await readStudioStageView({ db, isProven, clock, leaseMs: LEASE_MS, maxClockSkewMs: SKEW_MS, interpreter: null }, ADDRESS, PERSON, "script-review",
+      const view = await readStudioStageView({ db, isProven, clock, leaseMs: LEASE_MS, maxClockSkewMs: SKEW_MS, agentReadiness: fixedAgentReadiness(), interpreter: null }, ADDRESS, PERSON, "script-review",
         { reads: { release: STUDIO_GATE_RELEASE, agentGrants: [] }, hasPasskey: false, timeZone: "UTC" });
       expect(view.agents[0]?.status).toBe("pending");
       expect(view.agents[0]?.read).toBe(`${outcome === "pass" ? "No concerns." : "Raised a concern."} ${completion(action.id, bound.challengeId).summary} This check does not decide yet: it has no confirmed examples. A person is the check here.`);
@@ -403,7 +404,7 @@ describe("completeStudioPlanAssessment: the recorded verdict (L87)", () => {
     const { action } = await pendingAssessment(db);
     const bound = await readStudioPlanBound(db, ADDRESS, { productionId: PRODUCTION, principal: AGENT });
 
-    await completeStudioPlanAssessment(db, ADDRESS, completion(action.id, bound.challengeId), { ...COMPLETE_OPTIONS, loop: RUNTIME });
+    await completeStudioPlanAssessment(db, ADDRESS, completion(action.id, bound.challengeId), { ...COMPLETE_OPTIONS, loop: { ...RUNTIME, agentReadiness: fixedAgentReadiness() } });
 
     const planAgentActions = (await outstandingStudioActions(db, ADDRESS)).filter((item) => item.kind === STUDIO_GATE_ACTION_KIND && payloadOf(item).gate === "plan");
     expect(planAgentActions).toEqual([]);
@@ -438,7 +439,7 @@ describe("completeStudioPlanAssessment: the recorded verdict (L87)", () => {
     steps.push({ name: "agent", run: async (_rt, _address, act) => { agentActs.push(act); } });
     steps.push({ name: "production", run: async (_rt, _address, act) => { acts.push(act); } });
     try {
-      await completeStudioPlanAssessment(traced, ADDRESS, completion(action.id, bound.challengeId), { ...COMPLETE_OPTIONS, loop: RUNTIME });
+      await completeStudioPlanAssessment(traced, ADDRESS, completion(action.id, bound.challengeId), { ...COMPLETE_OPTIONS, loop: { ...RUNTIME, agentReadiness: fixedAgentReadiness() } });
       expect(readsAfterFinish).toContain(hostedProductionPath(ACCOUNT, PRODUCTION));
       expect(await planGateStatus(db)).toBe("passed");
       expect(acts).toEqual([{ kind: "plan_assessed", actionId: action.id }]);

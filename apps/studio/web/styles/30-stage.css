@@ -112,7 +112,8 @@
 .evidence-agents { padding-left: 24px; box-shadow: inset 1px 0 0 var(--hair); }
 .evidence-cols h3 { font-size: var(--size-body); color: var(--ink-2); padding-bottom: 6px; }
 .evidence-cols ul { margin: 0; padding: 0; list-style: none; }
-.evidence-cols li { padding: 14px 0; border-top: 1px solid var(--hair); }
+/* A read quotes what it read, a digest among it: a word longer than the column wraps inside it. */
+.evidence-cols li { padding: 14px 0; border-top: 1px solid var(--hair); overflow-wrap: anywhere; }
 .evidence-cols li > * + * { margin-top: 6px; }
 .finding-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 4px 14px; }
 .finding-lead, .agent-role { font-weight: 650; }
