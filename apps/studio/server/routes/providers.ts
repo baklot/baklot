@@ -84,7 +84,7 @@ export function providerRoutes(deps: StudioServerDeps): StudioRouteModule {
    handle: async (ctx) => {
     const person = await owner(ctx);
     if (!Object.hasOwn(PROVIDER_RECORDS, ctx.params.provider ?? "")) throw new HttpError(404, "not_found");
-    const view = await studioProviderPageView(deps.db, person.accountId, ctx.params.provider ?? "", { now: deps.clock.now(), timeZone: timeZoneOf(ctx) });
+    const view = await studioProviderPageView(deps.db, person.accountId, ctx.params.provider ?? "", { now: deps.clock.now(), timeZone: timeZoneOf(ctx), ...(deps.providerAffiliates === undefined ? {} : { affiliates: deps.providerAffiliates }) });
     if (view === null) throw new HttpError(404, "not_found");
     ctx.json(200, view);
    },

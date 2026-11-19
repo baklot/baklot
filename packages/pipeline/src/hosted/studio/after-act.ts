@@ -17,6 +17,7 @@ import { loadStageBindingSource, readStageSourceFence, stageBindingFrom } from "
 import { effectiveStageDefinition, loadStudioStageRegistry } from "./stage-registry.ts";
 import { STUDIO_STAGE_MODULES } from "./stages/index.ts";
 import { STUDIO_GENERATE_ACTION_KIND, STUDIO_INTERPRET_ACTION_KIND, STUDIO_MEDIA_ACTION_KIND } from "./kind.ts";
+import { isStudioLibrary, STUDIO_LIBRARY_PRODUCTION_ID } from "./library.ts";
 import { advanceStudio } from "./loop.ts";
 import { isStudioState } from "./kind.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
@@ -119,7 +120,7 @@ export const STUDIO_AFTER_ACT_STEPS: readonly { readonly name: (typeof STUDIO_AF
 /** Advance each installed owner in order after the act's record has been written. */
 export async function afterStudioAct(rt: StudioRuntime, address: StudioAddress, act: StudioAct): Promise<void> {
   const production = await rt.db.get<Production>(hostedProductionPath(address.accountId, address.productionId));
-  if (production !== null && !isStudioState(production.state)) return;
+  if (production !== null && !isStudioState(production.state) && address.productionId !== STUDIO_LIBRARY_PRODUCTION_ID) return;
   if (production !== null && (production.status === "completed" || production.status === "cancelled")) {
     await closeProductionAgentWork(rt, address);
     return;
@@ -129,6 +130,12 @@ export async function afterStudioAct(rt: StudioRuntime, address: StudioAddress, 
     if (!action || action.id !== act.actionId || action.productionId !== address.productionId ||
       (action.kind !== STUDIO_MEDIA_ACTION_KIND && action.kind !== STUDIO_GENERATE_ACTION_KIND && action.kind !== STUDIO_INTERPRET_ACTION_KIND) ||
       (action.status !== "succeeded" && action.status !== "failed")) throw new StateConflict("finished action unavailable");
+    if (address.productionId === STUDIO_LIBRARY_PRODUCTION_ID) {
+      const library = await rt.db.get<Production>(hostedProductionPath(address.accountId, address.productionId));
+      if (!isStudioLibrary(library) || action.kind !== STUDIO_MEDIA_ACTION_KIND) throw new StateConflict("finished library action unavailable");
+      // Library jobs have no production intent. The sweep still settles their ledger and retains every open liability.
+      return;
+    }
   }
   for (const step of STUDIO_AFTER_ACT_STEPS) {
     if (step.name === "agent" && (act.kind === "proposal_accepted" || act.kind === "plan_assessed" || act.kind === "action_finished")) continue;
