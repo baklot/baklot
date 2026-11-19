@@ -8,6 +8,7 @@
 .change-work { container-type: inline-size; min-width: 0; }
 .change-work-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px 24px; align-items: start; }
 .change-work-grid > * { min-width: 0; }
+.change-artifact > .made-head { margin-bottom: 12px; }
 @container (min-width: 900px) {
   .change-work-grid { grid-template-columns: minmax(0, 1fr) 360px; }
 }

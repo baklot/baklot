@@ -1,3 +1,4 @@
+import { fixedAgentReadiness } from "../../../packages/pipeline/test/studio/fixtures/readiness-port.ts";
 import { describe, expect, spyOn, test } from "bun:test";
 import type { Firestore } from "@google-cloud/firestore";
 import { createHash } from "node:crypto";
@@ -253,7 +254,7 @@ async function directAudioWorld(options: { cacheBytes?: number; spoolBytes?: num
  };
  await studioVault(deps).save({ accountId: target.accountId }, "elevenLabs", ELEVENLABS_FAKE_API_KEY);
  await studioVault(deps).save({ accountId: target.accountId }, "atlasCloud", "atlas-fake-key");
- const studio: StudioRuntime = { db, clock, leaseMs: 30_000, maxClockSkewMs: 1_000, isProven: () => false, interpreter: null };
+ const studio: StudioRuntime = { db, clock, leaseMs: 30_000, maxClockSkewMs: 1_000, isProven: () => false, agentReadiness: fixedAgentReadiness(), interpreter: null };
  const work = studioWorkRuntime(deps, studio, { directAudioSpool: spool, log: () => { } });
  async function enqueue(id: string, provider: "elevenLabs" | "atlasCloud" = "elevenLabs") {
   const station = OPERATION_CLASSES["final-voice"].owningStation;
@@ -425,7 +426,7 @@ describe("studio work composition", () => {
     media: { ...media.deps.media!, store: { ...media.deps.media!.store, async reserveCapacity() { throw new ArtifactCacheCapacityError(1, 0); } } },
     vendorFetch: async () => { requests++; throw new Error("not sent"); },
    };
-   const studio: StudioRuntime = { db: w.db, clock: () => now, leaseMs: 30_000, maxClockSkewMs: 1_000, isProven: () => false, interpreter: null };
+   const studio: StudioRuntime = { db: w.db, clock: () => now, leaseMs: 30_000, maxClockSkewMs: 1_000, isProven: () => false, agentReadiness: fixedAgentReadiness(), interpreter: null };
    expect(await studioWorkRuntime(deps, studio).stepMedia(address, actionId, now + 10_000)).toBe("nothing");
    expect(await w.db.get(hostedActionPath(address.accountId, actionId))).toEqual(pending);
    expect(requests).toBe(0);
@@ -437,7 +438,7 @@ describe("studio work composition", () => {
   const media = await withMemoryMedia(w.deps);
   const pending: Action = { ...w.action, status: "pending", owner: null, claimId: null, expiresAtMs: null };
   await w.db.transaction(async (tx) => { tx.set(hostedActionPath(address.accountId, actionId), pending); });
-  const studio: StudioRuntime = { db: w.db, clock: () => now, leaseMs: 30_000, maxClockSkewMs: 1_000, isProven: () => false, interpreter: null };
+  const studio: StudioRuntime = { db: w.db, clock: () => now, leaseMs: 30_000, maxClockSkewMs: 1_000, isProven: () => false, agentReadiness: fixedAgentReadiness(), interpreter: null };
   const held = await studioProviderPermit(0);
   let last: (() => void) | null = null;
   try {
@@ -461,7 +462,7 @@ describe("studio work composition", () => {
   const pending: Action = { ...w.action, status: "pending", owner: null, claimId: null, expiresAtMs: null };
   await w.db.transaction(async (tx) => { tx.set(hostedActionPath(address.accountId, actionId), pending); });
   let current = now;
-  const studio: StudioRuntime = { db: w.db, clock: () => current, leaseMs: 30_000, maxClockSkewMs: 1_000, isProven: () => false, interpreter: null };
+  const studio: StudioRuntime = { db: w.db, clock: () => current, leaseMs: 30_000, maxClockSkewMs: 1_000, isProven: () => false, agentReadiness: fixedAgentReadiness(), interpreter: null };
   const held = await studioProviderPermit(0);
   let next: (() => void) | null = null;
   try {
@@ -500,7 +501,7 @@ describe("studio work composition", () => {
     },
    })),
   };
-  const studio: StudioRuntime = { db, clock: () => current, leaseMs: 30_000, maxClockSkewMs: 1_000, isProven: () => false, interpreter: null };
+  const studio: StudioRuntime = { db, clock: () => current, leaseMs: 30_000, maxClockSkewMs: 1_000, isProven: () => false, agentReadiness: fixedAgentReadiness(), interpreter: null };
   try {
    expect(await studioWorkRuntime(media.deps, studio).stepGeneration(address, actionId, deadline)).toBe("nothing");
    expect(await w.db.get(hostedActionPath(address.accountId, actionId))).toEqual(pending);
@@ -511,7 +512,7 @@ describe("studio work composition", () => {
  test("uses the running server database and never reports refresh complete without account discovery", async () => {
   const w = await world();
   const runtimeDb = new MemoryStateDatabase();
-  const studio: StudioRuntime = { db: runtimeDb, clock: () => now, leaseMs: 30_000, maxClockSkewMs: 1_000, isProven: () => false, interpreter: null };
+  const studio: StudioRuntime = { db: runtimeDb, clock: () => now, leaseMs: 30_000, maxClockSkewMs: 1_000, isProven: () => false, agentReadiness: fixedAgentReadiness(), interpreter: null };
   let calls = 0;
   const work = studioWorkRuntime(w.deps, studio, { refreshChecks: async () => { calls++; }, log: () => { } });
   expect(work.db).toBe(runtimeDb);
@@ -569,7 +570,7 @@ describe("studio work composition", () => {
    artifactStore() { return content; },
   };
   const deps: StudioServerDeps = { ...w.deps, media: { store, tool: null, jobs: { async start() { return false; } }, async notify() { } } };
-  const studio: StudioRuntime = { db: w.db, clock: () => now, leaseMs: 30_000, maxClockSkewMs: 1_000, isProven: () => false, interpreter: null };
+  const studio: StudioRuntime = { db: w.db, clock: () => now, leaseMs: 30_000, maxClockSkewMs: 1_000, isProven: () => false, agentReadiness: fixedAgentReadiness(), interpreter: null };
   const runtime = studioMediaRuntimeOf(deps, studio, address, actionId, owner);
   const input = { artifactId: "take/SH1/1", revision: 1, digest, mediaType: "video/mp4", durationSeconds: 999 };
   expect(await runtime.measuredDuration(address, input)).toBe(12.5);
@@ -599,7 +600,7 @@ describe("studio work composition", () => {
    const store = createStudioMediaStore({ db: w.db, bucket: "oxen-test", driver, cacheDir: dir, probe: async () => ({ durationSeconds: 1 }) });
    const operation: ProviderOperation = { ...w.current, state: "acknowledged", providerJobId: "job-failure", acknowledgementDigest: "ack" };
    await w.db.transaction(async (tx) => {
-    tx.set(hostedActionPath(address.accountId, actionId), { ...w.pendingParent, status: "failed" });
+    tx.set(hostedActionPath(address.accountId, actionId), { ...w.pendingParent, status: "succeeded", result: { outcome: "held", reason: "submission_unknown", detail: "The provider reported a terminal failure that this production cannot attest. The reservation remains until the owner resolves it.", route: "A" } });
     tx.set(hostedOperationPath(address.accountId, operation.id), operation);
    });
    let calls = 0;
@@ -612,7 +613,7 @@ describe("studio work composition", () => {
      return new Response(JSON.stringify({ generation_id: "job-failure", status: "failed" }), { status: 200, headers: { "content-type": "application/json" } });
     },
    };
-   const studio: StudioRuntime = { db: w.db, clock: () => now, leaseMs: 30_000, maxClockSkewMs: 1_000, isProven: () => false, interpreter: null };
+   const studio: StudioRuntime = { db: w.db, clock: () => now, leaseMs: 30_000, maxClockSkewMs: 1_000, isProven: () => false, agentReadiness: fixedAgentReadiness(), interpreter: null };
    const work = studioWorkRuntime(deps, studio);
    let saved: StudioOxenReconcileState = { job: null, ready: null, failure: null, held: null };
    const save = async (value: StudioOxenReconcileState) => { saved = value; };
@@ -645,7 +646,7 @@ describe("studio work composition", () => {
      return new Response(JSON.stringify({ generation_id: "job-failure", status: "failed" }), { status: 200, headers: { "content-type": "application/json" } });
     },
    };
-   const studio: StudioRuntime = { db: w.db, clock: () => now, leaseMs: 30_000, maxClockSkewMs: 1_000, isProven: () => false, interpreter: null };
+   const studio: StudioRuntime = { db: w.db, clock: () => now, leaseMs: 30_000, maxClockSkewMs: 1_000, isProven: () => false, agentReadiness: fixedAgentReadiness(), interpreter: null };
    const work = studioWorkRuntime(deps, studio);
    let saved: StudioOxenReconcileState = { job: { providerJobId: "job-failure", acknowledgementDigest: "ack" }, ready: null, failure: null, held: null };
    const save = async (value: StudioOxenReconcileState) => { saved = value; };
@@ -664,7 +665,7 @@ describe("studio work composition", () => {
   const media = await withMemoryMedia(w.deps);
   try {
    await w.db.transaction(async (tx) => { tx.set(hostedActionPath(address.accountId, actionId), { ...w.pendingParent, status: "failed" }); });
-   const studio: StudioRuntime = { db: w.db, clock: () => now, leaseMs: 30_000, maxClockSkewMs: 1_000, isProven: () => false, interpreter: null };
+   const studio: StudioRuntime = { db: w.db, clock: () => now, leaseMs: 30_000, maxClockSkewMs: 1_000, isProven: () => false, agentReadiness: fixedAgentReadiness(), interpreter: null };
    const work = studioWorkRuntime(media.deps, studio, { oxenTarget: async () => w.target });
    let saved: StudioOxenReconcileState = { job: null, ready: null, failure: null, held: null };
    const result = await work.reconcileUnknown(address, w.current, w.guard, saved, async (value) => { saved = value; }, { admissionUntilMs: now + 10_000, claimUntilMs: now + 60_000 });
@@ -681,7 +682,7 @@ describe("studio work composition", () => {
   const media = await withMemoryMedia(w.deps);
   try {
    await w.db.transaction(async (tx) => { tx.set(hostedActionPath(address.accountId, actionId), { ...w.pendingParent, status: "failed" }); });
-   const studio: StudioRuntime = { db: w.db, clock: () => now, leaseMs: 30_000, maxClockSkewMs: 1_000, isProven: () => false, interpreter: null };
+   const studio: StudioRuntime = { db: w.db, clock: () => now, leaseMs: 30_000, maxClockSkewMs: 1_000, isProven: () => false, agentReadiness: fixedAgentReadiness(), interpreter: null };
    const work = studioWorkRuntime(media.deps, studio, { oxenTarget: async () => w.target });
    const { transportDigest, ...unbound } = w.current;
    expect(transportDigest).toBeDefined();
@@ -896,7 +897,7 @@ describe("studio work composition", () => {
     technique: null, pin: { provider: "elevenLabs", model: "eleven_v4" }, attempt: 1,
     result: { artifactId: "voice/line-two/1", type: "voice-take", summary: "Another spoken line", inputs: [] },
    }, { clock });
-   const studio: StudioRuntime = { db, clock, leaseMs: 30_000, maxClockSkewMs: 1_000, isProven: () => false, interpreter: null };
+   const studio: StudioRuntime = { db, clock, leaseMs: 30_000, maxClockSkewMs: 1_000, isProven: () => false, agentReadiness: fixedAgentReadiness(), interpreter: null };
    const ledger = new StudioSpoolLedger({ root: join(dir, "spool"), maxBytes: MiB, log: () => { } });
    const work = studioWorkRuntime(deps, studio, { directAudioSpool: ledger, log: () => { } });
    start = Date.now();

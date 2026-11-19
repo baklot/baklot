@@ -1,3 +1,4 @@
+import { fixedAgentReadiness } from "./fixtures/readiness-port.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { createIsProvenFromRegistry, loadControlsRegistry } from "../../../core/src/measurability.ts";
 import { OPERATION_CLASS_IDS, OPERATION_CLASSES } from "../../../core/src/operation-classes.ts";
@@ -45,7 +46,7 @@ const requestFor = (value: typeof cases[number], token: string) => {
   story: value.story, ask: `Make a ${value.form} about a community making decisions.`, choice,
  };
 };
-const runtime = (db: StateDatabase): StudioRuntime => ({ db, clock: () => CLOCK, leaseMs: 30_000, maxClockSkewMs: 1_000, isProven, interpreter: null });
+const runtime = (db: StateDatabase): StudioRuntime => ({ db, clock: () => CLOCK, leaseMs: 30_000, maxClockSkewMs: 1_000, isProven, agentReadiness: fixedAgentReadiness(), interpreter: null });
 async function project(db: StateDatabase, token: string, parent: string | null, kind: StudioProjectKind): Promise<string> {
  return (await createStudioProject(runtime(db), ACCOUNT, OWNER, { createToken: token, parent, kind, title: token })).projectId;
 }

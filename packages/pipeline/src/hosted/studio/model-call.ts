@@ -21,7 +21,7 @@ import { admitStudioRequest, capIn, loadStudioAdmissionFacts, selectionDraftOver
 import { studioArtifactFence } from "./artifact-store.ts";
 import { assertStudioLease, type StudioAddress } from "./controller-core.ts";
 import { studioDigest, studioReviewHeadPath, type StudioInputRef, type StudioPreparedTransport } from "./contract.ts";
-import type { StudioGenerationClaim } from "./generation.ts";
+import type { StudioGenerationClaim } from "./generation-claim.ts";
 import { interpretationQuote, quoteRefusal, rateGeminiInterpretationReceipt, rateOpenAIInterpretationReceipt, type InterpretationFacts, type InterpretationMediaKind, type InterpretationUsageEvidence } from "./interpretation-pricing.ts";
 import { STUDIO_CHECKS_PRODUCTION_ID, STUDIO_LIBRARY_PRODUCTION_ID } from "./library.ts";
 import type { StudioReviewHead } from "./review.ts";

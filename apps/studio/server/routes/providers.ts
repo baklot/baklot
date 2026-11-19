@@ -3,7 +3,8 @@ import type { Json } from "../../../../packages/pipeline/src/hosted/production-s
 import { studioActivity } from "../../../../packages/pipeline/src/hosted/studio/activity.ts";
 import type { StudioPerson } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
 import type { StudioAddress } from "../../../../packages/pipeline/src/hosted/studio/controller-core.ts";
-import { ownerActChallengePath, prepareOwnerAct, recordOwnerAct, type OwnerActChallengeRecord } from "../../../../packages/pipeline/src/hosted/studio/owner-acts.ts";
+import { ownerActChallengePath } from "../../../../packages/pipeline/src/hosted/studio/owner-act-paths.ts";
+import { prepareOwnerAct, recordOwnerAct, type OwnerActChallengeRecord } from "../../../../packages/pipeline/src/hosted/studio/owner-acts.ts";
 import { studioModelPageView, studioProviderPageView, studioProvidersView } from "../../../../packages/pipeline/src/hosted/studio/provider-pages.ts";
 import { prepareStudioProviderFailure } from "../../../../packages/pipeline/src/hosted/studio/settlement.ts";
 import { studioSpendPage } from "../../../../packages/pipeline/src/hosted/studio/spend.ts";
@@ -84,7 +85,7 @@ export function providerRoutes(deps: StudioServerDeps): StudioRouteModule {
    handle: async (ctx) => {
     const person = await owner(ctx);
     if (!Object.hasOwn(PROVIDER_RECORDS, ctx.params.provider ?? "")) throw new HttpError(404, "not_found");
-    const view = await studioProviderPageView(deps.db, person.accountId, ctx.params.provider ?? "", { now: deps.clock.now(), timeZone: timeZoneOf(ctx) });
+    const view = await studioProviderPageView(deps.db, person.accountId, ctx.params.provider ?? "", { now: deps.clock.now(), timeZone: timeZoneOf(ctx), ...(deps.providerAffiliates === undefined ? {} : { affiliates: deps.providerAffiliates }) });
     if (view === null) throw new HttpError(404, "not_found");
     ctx.json(200, view);
    },
@@ -104,7 +105,7 @@ export function providerRoutes(deps: StudioServerDeps): StudioRouteModule {
    handle: async (ctx) => {
     const person = await owner(ctx);
     const address = await addressOf(ctx, person.accountId);
-    ctx.json(200, await studioSpendPage(deps.db, address, providerFailure === undefined ? {} : { providerFailure }));
+    ctx.json(200, await studioSpendPage(deps.db, address, { ...(providerFailure === undefined ? {} : { providerFailure }), now: deps.clock.now() }));
    },
   },
   {

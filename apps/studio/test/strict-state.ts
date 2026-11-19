@@ -1,4 +1,5 @@
-import type { StateDatabase, StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
+import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
+import type { StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
 
 /**
  * A document path is valid for Firestore's doc() only with an even, non-zero number of non-empty components. The deployed
@@ -12,34 +13,34 @@ export function assertDocumentPath(path: string): void {
   }
 }
 
-/** A StateDatabase that applies assertDocumentPath to every operation, inside a transaction or outside one. */
-export function strictStateDatabase(inner: StateDatabase): StateDatabase {
-  return {
-    transaction: <T>(body: (tx: StateTransaction) => Promise<T>) =>
-      inner.transaction<T>((tx) =>
-        body({
-          get: <V>(path: string) => {
-            assertDocumentPath(path);
-            return tx.get<V>(path);
-          },
-          create: <V>(path: string, value: V) => {
-            assertDocumentPath(path);
-            tx.create<V>(path, value);
-          },
-          set: <V>(path: string, value: V) => {
-            assertDocumentPath(path);
-            tx.set<V>(path, value);
-          },
-          delete: (path: string) => {
-            assertDocumentPath(path);
-            tx.delete(path);
-          },
-        }),
-      ),
-    get: <T>(path: string) => {
-      assertDocumentPath(path);
-      return inner.get<T>(path);
-    },
-    listActions: (accountKey, productionId) => inner.listActions(accountKey, productionId),
-  };
+/**
+ * The memory store with assertDocumentPath applied to every read and write, inside a transaction or outside one. It is a
+ * MemoryStateDatabase, so the starter fixture accepts it (packages/pipeline/test/studio/fixtures/starter-production.ts).
+ */
+export class StrictMemoryStateDatabase extends MemoryStateDatabase {
+  override get<T>(path: string): Promise<T | null> {
+    assertDocumentPath(path);
+    return super.get<T>(path);
+  }
+
+  override transaction<T>(body: (tx: StateTransaction) => Promise<T>): Promise<T> {
+    return super.transaction<T>((tx) => body({
+      get: <V>(path: string) => {
+        assertDocumentPath(path);
+        return tx.get<V>(path);
+      },
+      create: <V>(path: string, value: V) => {
+        assertDocumentPath(path);
+        tx.create<V>(path, value);
+      },
+      set: <V>(path: string, value: V) => {
+        assertDocumentPath(path);
+        tx.set<V>(path, value);
+      },
+      delete: (path: string) => {
+        assertDocumentPath(path);
+        tx.delete(path);
+      },
+    }));
+  }
 }

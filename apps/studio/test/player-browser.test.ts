@@ -19,8 +19,8 @@ import { makeReviewFixture, type ReviewFixture } from "../proof/fixtures/review-
 import { measureStudioPage, STUDIO_VIEWPORTS, type StudioViewport } from "../proof/measure.ts";
 import { studioRuntimeOf } from "../server/app.ts";
 import type { StudioLocalStack } from "../server/local-stack.ts";
-import { createProduction, jsonOf, LISTED, signIn, startChangeStack, textOf, type Session } from "./integration-change-support.ts";
-import type { LoopbackResponse } from "./support.ts";
+import { createProduction, jsonOf, LISTED, send, signIn, startChangeStack, textOf, type Session } from "./integration-change-support.ts";
+import { commissionBody, type LoopbackResponse } from "./support.ts";
 
 /**
  * The player on real stage pages (L-F 6, 7.2): the local stack with its media runtime, real stage views, the media route,
@@ -259,6 +259,13 @@ async function until<T>(read: () => Promise<T>, ok: (value: T) => boolean, what:
   }
 }
 
+/** One seeded starter per account (createProduction); a production after it in the same account is a real commission. */
+async function commissionProduction(stack: StudioLocalStack, session: Session, title: string, createToken: string): Promise<string> {
+  const created = await send(stack, "POST", "/api/studio/productions", { ...session, json: commissionBody(title, createToken) });
+  expect(created.status).toBe(200);
+  return textOf(created, "productionId");
+}
+
 beforeAll(async () => {
   dir = await mkdtemp(path.join(tmpdir(), "studio-player-browser-"));
   fixture = await makeReviewFixture(dir);
@@ -274,8 +281,8 @@ beforeAll(async () => {
   };
   restoreDecoder = () => { decoder.reviewMedia = decodeOriginal; };
   compared = await createProduction(stack, owner, "player-compared");
-  whole = await createProduction(stack, owner, "player-whole");
-  held = await createProduction(stack, owner, "player-held");
+  whole = await commissionProduction(stack, owner, "Player whole", "player-whole");
+  held = await commissionProduction(stack, owner, "Player held", "player-held");
 
   browser = await openBrowserSession();
   await browser.context.addCookies([{ name: "baklot-studio", value: owner.cookie.slice("baklot-studio=".length), url: stack.origin }]);

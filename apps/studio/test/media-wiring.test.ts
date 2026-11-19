@@ -11,6 +11,7 @@ import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memor
 import { hostedProductionPath, type Production } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { createStudioMediaStore } from "../../../packages/pipeline/src/hosted/studio/media-store.ts";
 import { requestStudioReviewMedia, runStudioReviewMedia, type StudioReviewRuntime, type StudioReviewMediaState } from "../../../packages/pipeline/src/hosted/studio/review-media.ts";
+import { fixedAgentReadiness } from "../../../packages/pipeline/test/studio/fixtures/readiness-port.ts";
 import { executeStudioMediaJob } from "../server/media-job.ts";
 import { localMediaJobs } from "../server/media-jobs.ts";
 import { writeStudioArtifact } from "../../../packages/pipeline/src/hosted/studio/artifact-store.ts";
@@ -42,7 +43,7 @@ async function world() {
   const program = await store.put({ ...address, unitId: "fixture", operation: "fixture" }, Buffer.from("source"), "video/mp4");
   let beforeDerive: (() => Promise<void>) | undefined;
   const rt: StudioReviewRuntime = {
-    db, clock: () => now, leaseMs: 30_000, maxClockSkewMs: 1000, isProven: () => false, interpreter: null,
+    db, clock: () => now, leaseMs: 30_000, maxClockSkewMs: 1000, isProven: () => false, agentReadiness: fixedAgentReadiness(), interpreter: null,
     media: {
       store, jobs: { async start() { return true; } }, async notify() { }, tool: {
         async derive(input) {

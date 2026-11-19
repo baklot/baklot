@@ -15,6 +15,7 @@ import { startStudioLocalStack, type StudioLocalStack } from "../server/local-st
 import { agentWorkRoutes } from "../server/routes/agent-work.ts";
 import { member } from "./agent-support.ts";
 import { testBundleDirectory } from "./bundle.ts";
+import { commissionBody } from "./support.ts";
 import { createProduction, jsonOf, LISTED, OTHER_LISTED, send, signIn, type Session } from "./integration-change-support.ts";
 
 /**
@@ -47,6 +48,15 @@ async function world(): Promise<World> {
   started.push(stack);
   Object.assign(rt, studioRuntimeOf(stack.deps));
   return { stack, rt, owner: await signIn(stack, LISTED) };
+}
+
+/** A second production in one account is a real commission: the account's one seeded starter is made by createProduction. */
+async function commissionProduction(w: World, title: string, createToken: string): Promise<string> {
+  const created = await send(w.stack, "POST", "/api/studio/productions", { ...w.owner, json: commissionBody(title, createToken) });
+  expect(created.status).toBe(200);
+  const productionId = member(jsonOf(created), "productionId");
+  if (typeof productionId !== "string") throw new Error("the commission reply has no productionId");
+  return productionId;
 }
 
 /** A dispatcher that records each start, and refuses the productions it is told to. */
@@ -201,7 +211,7 @@ describe("who does the agent work (L-AGENTS 3.4, 5.4)", () => {
   test("choosing the studio starts the runner once for each production with open work, and a failed start does not fail the switch", async () => {
     const w = await world();
     const first = await createProduction(w.stack, w.owner, "agent-work-dispatch-1");
-    const second = await createProduction(w.stack, w.owner, "agent-work-dispatch-2");
+    const second = await commissionProduction(w, "Second production", "agent-work-dispatch-2");
     const open = [first, first, second].map((productionId, index) => ({ productionId, workId: `work_${String(index + 1).repeat(64)}` }));
     await w.rt.db.transaction(async (tx) => { tx.set(agentWorkOpenPath(w.owner.accountId), { ...emptyAgentWorkOpen(), items: open }); });
     const dispatcher = recordingDispatcher([first]);

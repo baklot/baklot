@@ -1,3 +1,4 @@
+import { providersAgentReadiness } from "../../../packages/pipeline/src/hosted/studio/agent-readiness.ts";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Firestore } from "@google-cloud/firestore";
@@ -119,7 +120,7 @@ export async function main(env: Readonly<Record<string, string | undefined>> = p
       db, leaseMs: 30_000, maxClockSkewMs: 1_000, isProven: (gate, kind, medium) => {
         predicate ??= createIsProvenFromRegistry(loadControlsRegistry());
         return predicate(gate, kind, medium);
-      }, interpreter: null, media: {
+      }, agentReadiness: providersAgentReadiness, interpreter: null, media: {
         store, tool: isolatedReviewMediaTool(client, store),
         jobs: settings.mediaJob === undefined ? { async start() { return false; } } : cloudRunMediaJobs({ project: settings.project, ...settings.mediaJob, fetch }),
         async notify() { throw new Error("review notifications are not available in the media worker"); },

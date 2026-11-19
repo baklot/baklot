@@ -1,6 +1,4 @@
 import type { StudioCandidatePreview } from "../../../../packages/pipeline/src/hosted/studio/stage-view.ts";
-import roles from "../../../../contracts/studio/agent-roles.json";
-import guarantees from "../../../../contracts/studio/guarantees.json";
 import { api, ApiError, type StudioStageView } from "../api.ts";
 import { type Child, h, timeElement } from "../dom.ts";
 import { ADD_A_NOTE, CANCEL, PIN_NOTE, WHAT_SHOULD_CHANGE } from "../player/words.ts";
@@ -23,10 +21,6 @@ export interface CandidateSection {
   readonly openComposer: (why: string | null) => void;
 }
 
-/** The roles' words and the guarantees' sentences, from the registries the server reads. */
-const ROLE_LABELS: Readonly<Record<string, { readonly label: string }>> = roles.roles;
-const GUARANTEE_WORDS: Readonly<Record<string, { readonly says: string }>> = guarantees.guarantees;
-
 /**
  * What was typed in a proposal's composer and the proposal it was for, kept while the stage is read again after it
  * changed. Nothing pins the words by itself: they come back in the composer of the proposal the stage shows then.
@@ -41,11 +35,12 @@ export function candidateOf(view: StudioStageView): StudioCandidatePreview | nul
   return view.viewer.kind === "owner" && "candidate" in view ? view.candidate ?? null : null;
 }
 
-/** Who made it and when: the agent's role, where it ran and the model it names, if it names one. */
-function madeBy(candidate: StudioCandidatePreview, label: string): Child[] {
+/** Who made it and when: the agent's role in the server's words, where it ran and the model it names, if it names one. */
+function madeBy(candidate: StudioCandidatePreview): Child[] {
   const executor = candidate.executor;
   const model = executor.model === null ? "" : executor.provider === null ? ` using ${executor.model}` : ` using ${executor.provider} ${executor.model}`;
   const where = executor.kind === "connected" ? " through your connected assistant" : " in the studio";
+  const label = candidate.roleLabel;
   return [`Made by the ${label.charAt(0).toLowerCase()}${label.slice(1)}${where}${model}, `, timeElement(candidate.createdAt)];
 }
 
@@ -106,7 +101,7 @@ function proposedContent(view: StudioStageView, candidate: Extract<StudioCandida
  * The parts of the head: what it changes or asks for, what goes out of date, its answers to notes and its own check. An
  * answer quotes the note it answers only when that note came with the proposal; otherwise the answer stands alone.
  */
-function facts(candidate: StudioCandidatePreview, label: string): Child[] {
+function facts(candidate: StudioCandidatePreview): Child[] {
   const answers = candidate.answers.length === 0 ? null : part(
     "candidate-answers-h",
     "Answers to notes",
@@ -116,7 +111,7 @@ function facts(candidate: StudioCandidatePreview, label: string): Child[] {
         "li",
         { "data-answers-note": answer.noteId },
         asked === null ? null : [h("p", { class: "note-meta" }, h("span", { class: "note-author" }, asked.author), `, ${asked.when}`), h("p", { class: "read" }, asked.body)],
-        h("div", { class: "note-reply" }, h("p", { class: "note-meta" }, h("span", { class: "note-author" }, label)), h("p", { class: "read" }, answer.body)),
+        h("div", { class: "note-reply" }, h("p", { class: "note-meta" }, h("span", { class: "note-author" }, candidate.roleLabel)), h("p", { class: "read" }, answer.body)),
       );
     })),
   );
@@ -134,10 +129,13 @@ function facts(candidate: StudioCandidatePreview, label: string): Child[] {
           ruleRow("Steering note", h("p", { class: "read" }, request.steeringNote)),
           ruleRow("Requirements", request.requirements.length === 0
             ? h("span", { class: "meta" }, "None")
-            : h("ul", { class: "candidate-values" }, request.requirements.map((item) => {
-              const says = GUARANTEE_WORDS[item.guarantee]?.says;
-              return h("li", { "data-guarantee": item.guarantee }, says === undefined ? h("span", { class: "code" }, item.guarantee) : h("strong", null, says), h("p", { class: "read" }, item.reason));
-            }))),
+            : h("ul", { class: "candidate-values" }, request.requirements.map((item) => h(
+              "li",
+              { "data-guarantee": item.guarantee },
+              // The guarantee's sentence as the server sends it; one the registry no longer names shows its id.
+              item.says === null ? h("span", { class: "code" }, item.guarantee) : h("strong", null, item.says),
+              h("p", { class: "read" }, item.reason),
+            )))),
         ),
       ),
       answers,
@@ -255,7 +253,6 @@ function notesPane(view: StudioStageView, candidate: StudioCandidatePreview, act
 /** The proposal on its stage: its head, what it made (a request to generate has nothing made), and its notes. */
 export function candidateSection(view: StudioStageView, candidate: StudioCandidatePreview, actions: StageScreenActions): CandidateSection {
   const notes = notesPane(view, candidate, actions);
-  const label = ROLE_LABELS[candidate.role]?.label ?? candidate.role;
   const element = h(
     "section",
     { class: "stage-candidate", "aria-labelledby": "candidate-h", "data-candidate": candidate.candidateId, "data-candidate-kind": candidate.kind },
@@ -263,9 +260,9 @@ export function candidateSection(view: StudioStageView, candidate: StudioCandida
       "div",
       { class: "candidate-head glass-pane has-edge", "data-status": "pending" },
       h("div", { class: "candidate-title" }, h("h2", { id: "candidate-h" }, "Proposal"), stamp("proposed")),
-      h("p", { class: "candidate-by" }, madeBy(candidate, label)),
+      h("p", { class: "candidate-by" }, madeBy(candidate)),
       h("p", { class: "candidate-lead" }, candidate.kind === "made" ? "It changes nothing until you accept it." : "It asks for a generation. Nothing has been generated from it."),
-      facts(candidate, label),
+      facts(candidate),
     ),
     candidate.kind === "made" ? proposedContent(view, candidate) : null,
     notes.element,

@@ -12,6 +12,7 @@ import { studioStarterPolicy } from "../../src/hosted/studio/starter.ts";
 import { STUDIO_GATE_RELEASE } from "../../src/hosted/studio/release-data.ts";
 import { loadStudioReviewState, openStudioReviewVersion, prepareStudioDecision, recordStudioDecision } from "../../src/hosted/studio/review.ts";
 import { loadStudioStageRegistry } from "../../src/hosted/studio/stage-registry.ts";
+import { readStudioProjects, studioProjectsPath } from "../../src/hosted/studio/projects.ts";
 import {
  answerStageNote,
  assertStageNotesCanAccept,
@@ -303,7 +304,12 @@ describe("ordinary stage calls and immutable notes", () => {
  });
 
  test("an invalid stored series-state still refuses a stage binding", async () => {
+  // A placed production takes its series from its placement. Once the placement is removed, the binding reads the stored series-state.
   const db = await startedProduction();
+  await db.transaction(async (tx) => {
+   const projects = await readStudioProjects(tx, ADDRESS.accountId);
+   tx.set(studioProjectsPath(ADDRESS.accountId), { ...projects, placements: projects.placements.filter((entry) => entry.productionId !== ADDRESS.productionId) });
+  });
   const series = await readStudioArtifact(db, { ...ADDRESS, artifactId: "series-state" });
   if (series === null) throw new Error("starter series-state missing");
   const invalid = await publishJsonValue(db, studioProductionScope(ADDRESS.accountId, ADDRESS.productionId), "studio-document", { schemaVersion: 1, scope: "episode", seriesId: 42 });

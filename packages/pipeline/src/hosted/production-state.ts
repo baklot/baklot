@@ -57,6 +57,8 @@ export interface FinishRequest {
  nextState: Json;
  /** Optional next outbox entry, fenced by this action's lease. */
  nextAction?: ActionSpec;
+ /** Optional read-only fence, checked after the lease and before any transaction writes. */
+ guard?: (tx: StateTransaction, action: Action, production: Production) => Promise<void>;
 }
 
 /** These storage primitives must provide serializable, retryable transactions. */
@@ -276,6 +278,7 @@ export class ProductionRepository {
    active(production);
    const now = this.now();
    currentLease(action, request.productionId, request.lease, now, this.skew);
+   if (request.guard) await request.guard(tx, action, production);
    const next: Production = { ...production, revision: production.revision + 1, status: request.nextStatus, state: request.nextState, updatedAtMs: now };
    const done: Action = { ...action, status: request.outcome, result: request.result, owner: null, claimId: null, expiresAtMs: null, updatedAtMs: now };
    let nextAction: Action | null = null;

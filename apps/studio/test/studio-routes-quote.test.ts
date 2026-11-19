@@ -12,7 +12,7 @@ import type { StudioStageChangeScope } from "../../../packages/core/src/studio/s
 import { readStudioStageView, studioMoney, type StudioStageView } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
 import type { StudioChangeRequestView } from "../../../packages/pipeline/src/hosted/studio/change-quote.ts";
 import type { StudioChangeInterpreter } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
-import { ProductionRepository, type Json, type StateDatabase, type StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
+import { ProductionRepository, type Json, type StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { literalReplace, scriptedInterpreter } from "../../../packages/pipeline/test/studio/fixtures/scripted-interpreter.ts";
 import type { FetchHandler } from "../../../packages/providers/test/wire-fakes/kit.ts";
 import { fakesWith, requestCounts } from "../../../packages/pipeline/test/studio/fixtures/interpretation-harness.ts";
@@ -22,7 +22,7 @@ import { studioRuntimeOf } from "../server/app.ts";
 import { startStudioLocalStack, type StudioLocalStack } from "../server/local-stack.ts";
 import { testBundleDirectory } from "./bundle.ts";
 import { createProduction, enrollPasskey, jsonOf, LISTED, LITERAL_TEXT, pagesOf, readyProduction, send, signIn, textOf, type Session } from "./integration-change-support.ts";
-import { assessPlan } from "./greenlight-support.ts";
+import { completePlanAssessment } from "../../../packages/pipeline/test/studio/fixtures/plan-agent.ts";
 
 const started: StudioLocalStack[] = [];
 afterEach(async () => { for (const stack of started.splice(0)) await stack.close(); });
@@ -41,14 +41,17 @@ function tracking(memory: MemoryStateDatabase) {
   }
   completedMarkers += 1;
  };
- const db: StateDatabase = {
-  get: (path) => memory.get(path),
-  listActions: async (accountKey, productionId) => {
+ // The starter guard takes only a MemoryStateDatabase, so the counting sits on one that forwards every call to `memory`.
+ class CountingDatabase extends MemoryStateDatabase {
+  override get<T>(path: string): Promise<T | null> {
+   return memory.get<T>(path);
+  }
+  override async listActions(accountKey: string, productionId?: string) {
    const actions = await memory.listActions(accountKey, productionId);
    await hooks.afterActionList?.();
    return actions;
-  },
-  transaction: async (body) => {
+  }
+  override async transaction<T>(body: (tx: StateTransaction) => Promise<T>): Promise<T> {
    let createdIndex = false;
    let createdReservation = false;
    const result = await memory.transaction((tx) => {
@@ -74,8 +77,9 @@ function tracking(memory: MemoryStateDatabase) {
    if (createdIndex) await hooks.afterActionIndex?.();
    if (createdReservation) await hooks.afterReservation?.();
    return result;
-  },
- };
+  }
+ }
+ const db = new CountingDatabase();
  return { db, hooks, writes: () => count, reservations: () => reservations, markers: () => markers, completedMarkers: () => completedMarkers, failNextMarker: () => { failMarker = true; } };
 }
 
@@ -236,7 +240,7 @@ describe("change quote routes", () => {
 
  test("takeover retires an enqueued unreserved action and leaves replanning unblocked", async () => {
   const w = await world();
-  await assessPlan(w.stack, w.session, w.productionId);
+  await completePlanAssessment(w.counted.db, { accountId: w.session.accountId, productionId: w.productionId }, "takeover-plan-client", w.stack.deps.clock.now());
   const quoted = await quote(w.stack, w.session, w.productionId);
   const person = { kind: "person" as const, accountId: w.session.accountId };
   const address = { accountId: w.session.accountId, productionId: w.productionId };

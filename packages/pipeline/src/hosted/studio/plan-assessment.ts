@@ -28,6 +28,7 @@ import { loadStudioCheckCalls, studioCheckStanding } from "./control-standing.ts
 import { isStudioState, STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND } from "./kind.ts";
 import { afterStudioAct } from "./after-act.ts";
 import type { StudioAdvanceRuntime } from "./loop.ts";
+import type { StudioAgentReadinessPort } from "./agent-ports.ts";
 import { readStudioProduction } from "./production.ts";
 import { studioAgentReadWords } from "./agent-context.ts";
 import { newAgentReadId, recordAgentReadInTransaction } from "./agent-reads.ts";
@@ -94,8 +95,8 @@ export interface StudioPlanCompleteOptions extends StudioPlanReadOptions {
  readonly clock?: () => number;
  readonly leaseMs: number;
  readonly maxClockSkewMs: number;
- /** The loop's runtime. When given, the loop runs after the assessment is recorded (L87). */
- readonly loop?: StudioAdvanceRuntime;
+ /** The loop's runtime. When given, the loop runs after the assessment is recorded (L87). It carries the caller's readiness port: nothing defaults it. */
+ readonly loop?: StudioAdvanceRuntime & { readonly agentReadiness: StudioAgentReadinessPort };
 }
 
 const PLAN_GATE = "plan" as EngineGate;

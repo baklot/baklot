@@ -21,6 +21,7 @@ import { executeStudioMediaJob, readStudioMediaJobArguments, readStudioMediaJobE
 import { cloudRunMediaJobs, localMediaJobs } from "../server/media-jobs.ts";
 import { isolatedReviewMediaTool } from "../server/media-tool.ts";
 import { closeServer, listenLoopback, loopbackRequest } from "./support.ts";
+import { fixedAgentReadiness } from "../../../packages/pipeline/test/studio/fixtures/readiness-port.ts";
 
 const address = { accountId: "acct_example", productionId: "studio-example" };
 const owner: StudioMediaOwner = { ...address, unitId: "fixture", operation: "fixture" };
@@ -144,7 +145,7 @@ describe("review media job entry", () => {
     const source = JSON.parse(readFileSync(new URL("../../../contracts/studio/review-media/valid-source-cut.json", import.meta.url), "utf8")) as StudioReviewSource;
     const input: StudioReviewSource = { ...source, programs: [{ key: "DEFAULT_MEDIA", digest: program.digest, mediaType: "video/mp4" }] };
     let current = now;
-    const rt: StudioReviewRuntime = { db, clock: () => current, leaseMs: 30_000, maxClockSkewMs: 1000, isProven: () => false, interpreter: null, media: { store, tool, jobs: { async start() { return true; } }, async notify() { } } };
+    const rt: StudioReviewRuntime = { db, clock: () => current, leaseMs: 30_000, maxClockSkewMs: 1000, isProven: () => false, agentReadiness: fixedAgentReadiness(), interpreter: null, media: { store, tool, jobs: { async start() { return true; } }, async notify() { } } };
     const requested = await requestStudioReviewMedia(rt, address, input, null);
     const root = `${hostedProductionPath(address.accountId, address.productionId)}/reviewMedia/${requested.id}`;
     return { db, driver, rt, input, root, requested, statePath: `${root}/state/current`, claimPath: `${root}/claim/current`, setTime(value: number) { current = value; } };

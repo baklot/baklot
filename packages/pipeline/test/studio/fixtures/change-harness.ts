@@ -10,6 +10,7 @@ import { STUDIO_DEPENDENCY_GRAPH, STUDIO_DEPENDENCY_GRAPH_SHA256 } from "../../.
 import { readStudioArtifact } from "../../../src/hosted/studio/artifact-store.ts";
 import type { StudioChangeInterpreter, StudioPerson, StudioRuntime } from "../../../src/hosted/studio/contract.ts";
 import { seedStudioStarter, STUDIO_STARTER } from "../../../src/hosted/studio/starter.ts";
+import { runtimeWithFixedReadiness } from "./readiness-port.ts";
 
 export const ACCOUNT = "change-account";
 export const PRODUCTION = "change-production";
@@ -32,7 +33,7 @@ export async function startedProduction(): Promise<MemoryStateDatabase> {
 }
 
 export function runtimeOver(db: StateDatabase, interpreter: StudioChangeInterpreter | null, clockFn: () => number = clock): StudioRuntime {
- return { db, clock: clockFn, leaseMs: 60_000, maxClockSkewMs: 1_000, isProven: () => false, interpreter };
+ return runtimeWithFixedReadiness({ db, clock: clockFn, leaseMs: 60_000, maxClockSkewMs: 1_000, isProven: () => false, interpreter });
 }
 
 /**

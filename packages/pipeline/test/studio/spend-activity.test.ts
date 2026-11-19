@@ -1,10 +1,11 @@
+import { fixedAgentReadiness } from "./fixtures/readiness-port.ts";
 import { describe, expect, test } from "bun:test";
 import type { OperationClass } from "../../../core/src/operation-classes.ts";
 import { legacyAccountBudgetPath, BudgetRepository, productionBudgetPath, reservationPath, stationBudgetPath, type Budget, type Reservation } from "../../src/hosted/budget-state.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { appendOperationLedgerEntry, operationLedgerHeadPath, operationLedgerPagePath, type OperationLedgerEntry } from "../../src/hosted/operation-ledger.ts";
 import { emptyActionOperationIndex, hostedActionOperationIndexPath, hostedOperationPath, operationTransportDigest, OperationRepository, type ProviderOperation } from "../../src/hosted/operation-state.ts";
-import { hostedActionPath, hostedProductionPath, ProductionRepository, type Action, type Json, type Lease, type Production, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
+import { hostedActionPath, hostedProductionPath, ProductionRepository, StateConflict, type Action, type Json, type Lease, type Production, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
 import { formatStudioActivityRuns, studioActivity } from "../../src/hosted/studio/activity.ts";
 import { STUDIO_ADMISSION, STUDIO_GENERATE_ACTION_FORMAT, STUDIO_STATE_FORMAT } from "../../src/hosted/studio/kind.ts";
 import { readStudioLedger } from "../../src/hosted/studio/provider-views.ts";
@@ -12,6 +13,8 @@ import { readStudioSharedLibrarySpend, studioAccountSpend, studioClassCeiling, s
 import { STUDIO_PRODUCTION_INDEX_FORMAT, studioIndexPath } from "../../src/hosted/studio/production-index.ts";
 import { studioDigest, studioPolicyPath } from "../../src/hosted/studio/contract.ts";
 import { studioModelUsageEvidencePath, STUDIO_SETTLEMENT_HOLD_LINES } from "../../src/hosted/studio/settlement.ts";
+import { unverifiedWriteOffHold } from "../../src/hosted/studio/unverified-write-off.ts";
+import { STUDIO_POLL_UNUSABLE_LIMIT_MS } from "../../src/hosted/studio/media-jobs.ts";
 import { loadProviderCatalog } from "../../src/hosted/provider-catalog.ts";
 import { operationClassSettingsPath } from "../../src/hosted/operation-class-settings.ts";
 import { hostedCredentialDocumentId } from "../../src/hosted/credential-identity.ts";
@@ -304,7 +307,7 @@ describe("lasting spend and activity views", () => {
    tx.set(operationClassSettingsPath(ACCOUNT), { schemaVersion: 1, revision: 1, classes: { "shot-video": { maxOperationMicroUsd: 3_000_000 }, "shot-still": { maxOperationMicroUsd: 500_000 } } });
    for (const provider of ["kie", "fal"]) tx.set(`providerCredentials/${hostedCredentialDocumentId(ACCOUNT, provider)}`, { schema: 1, revision: 1, state: "active" });
   });
-  const runtime = { db, clock: () => NOW, leaseMs: 1000, maxClockSkewMs: 0, isProven: () => false, interpreter: null, catalog: [video, still] };
+  const runtime = { db, clock: () => NOW, leaseMs: 1000, maxClockSkewMs: 0, isProven: () => false, agentReadiness: fixedAgentReadiness(), interpreter: null, catalog: [video, still] };
   const take = { operationClass: "shot-video" as const, stageId: "takes" as const, quantity: 2, attempts: 2 };
   const stills = { operationClass: "shot-still" as const, stageId: "sources" as const, quantity: 3, attempts: 2 };
   expect(await studioClassCeiling(runtime, ADDRESS, [take])).toEqual({ kind: "priced", maximumMicros: 12_000_000, withinLimits: true });
@@ -345,7 +348,7 @@ describe("lasting spend and activity views", () => {
    ...judgeBase, capabilities: { ...judgeBase.capabilities, structuredOutput: { value: true as const, source } },
    licence: { commercialUse: { value: "allowed" as const, source } }, deprecation: { value: { status: "active" as const }, source }
   };
-  const runtime = { db, clock: () => NOW, leaseMs: 1000, maxClockSkewMs: 0, isProven: () => false, interpreter: null, catalog: [edit, judge] };
+  const runtime = { db, clock: () => NOW, leaseMs: 1000, maxClockSkewMs: 0, isProven: () => false, agentReadiness: fixedAgentReadiness(), interpreter: null, catalog: [edit, judge] };
   const item = { operationClass: "still-edit" as const, stageId: "sources" as const, quantity: 2, attempts: 2 };
   await db.transaction(async (tx) => { tx.set(studioPolicyPath(ACCOUNT, ADDRESS.productionId, 1), { ...savedPolicy, nonCommercial: true }); });
   expect(await studioClassCeiling(runtime, ADDRESS, [item])).toEqual({ kind: "held", reason: "spend_refused" });
@@ -696,4 +699,131 @@ describe("lasting spend and activity views", () => {
   expect(after.reservedMicros).toBe(50_000);
   expect(after.byProvider).toMatchObject([{ reservedMicros: 50_000 }]);
  });
+
+ test("an acknowledged held route without a verified failure is offered as unverified, and nothing else is", async () => {
+  const db = new MemoryStateDatabase();
+  await seedBudget(db);
+  for (const route of UNVERIFIED_ROUTES) await addAcknowledgedHold(db, `hold-${route}`, "succeeded", heldResult(route));
+  await addAcknowledgedHold(db, "hold-unrouted", "succeeded", { outcome: "held", reason: "route_unavailable", detail: "no route recorded" });
+  await addAcknowledgedHold(db, "hold-running", "running", heldResult("C"));
+  await addAcknowledgedHold(db, "hold-unchecked", "succeeded", heldResult("B"));
+  const page = await studioSpendPage(db, ADDRESS, {
+   providerFailure: async (_address, operationId) => {
+    if (operationId === "hold-unchecked") throw new StateConflict("provider failure moved");
+    return null;
+   },
+  });
+  expect(page.toSettle.map((row) => row.operationId).sort()).toEqual(["hold-A", "hold-B", "hold-C", "hold-D", "hold-E"]);
+  for (const row of page.toSettle) expect(row).toMatchObject({ why: "unverified", whyLine: UNVERIFIED_LINE });
+  expect((await studioSpendPage(db, ADDRESS)).toSettle).toEqual([]);
+ });
+
+ test("the settle list and the unverified write-off predicate accept the same operations", async () => {
+  const db = new MemoryStateDatabase();
+  await seedBudget(db);
+  const cases: [string, Action["status"], Json][] = [
+   ...UNVERIFIED_ROUTES.map((route): [string, Action["status"], Json] => [`hold-${route}`, "succeeded", heldResult(route)]),
+   ["hold-unrouted", "succeeded", { outcome: "held", reason: "route_unavailable", detail: "no route recorded" }],
+   ["hold-running", "running", heldResult("C")],
+  ];
+  for (const [id, status, result] of cases) await addAcknowledgedHold(db, id, status, result);
+  const listed = (await studioSpendPage(db, ADDRESS, { providerFailure: async () => null })).toSettle.map((row) => row.operationId);
+  const accepted: string[] = [];
+  for (const [id] of cases) {
+   const operation = await db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, id));
+   const action = await db.get<Action>(hostedActionPath(ACCOUNT, `action-${id}`));
+   if (operation !== null && unverifiedWriteOffHold(operation, action) !== null) accepted.push(id);
+  }
+  expect(listed.sort()).toEqual(accepted.sort());
+  expect(accepted.sort()).toEqual(["hold-A", "hold-B", "hold-C", "hold-D", "hold-E"]);
+ });
+
+ test("an Oxen acknowledged hold is offered only after the reconcile limit has passed since the hold was recorded", async () => {
+  const db = new MemoryStateDatabase();
+  await seedBudget(db);
+  const heldAt = NOW;
+  await addAcknowledgedHold(db, "hold-oxen", "succeeded", heldResult("A"), { provider: "oxen", model: "kling-video", endpointId: "oxen.video", finishedAtMs: heldAt });
+  const providerFailure = async () => null;
+  expect((await studioSpendPage(db, ADDRESS, { providerFailure, now: heldAt + STUDIO_POLL_UNUSABLE_LIMIT_MS - 1 })).toSettle).toEqual([]);
+  expect((await studioSpendPage(db, ADDRESS, { providerFailure })).toSettle).toEqual([]);
+  expect((await studioSpendPage(db, ADDRESS, { providerFailure, now: heldAt + STUDIO_POLL_UNUSABLE_LIMIT_MS })).toSettle).toMatchObject([{ operationId: "hold-oxen", why: "unverified", whyLine: UNVERIFIED_LINE }]);
+ });
+
+ test("an unknown Oxen row is held back until the reconcile limit has passed since the parent finished, then listed", async () => {
+  const db = new MemoryStateDatabase();
+  await seedBudget(db);
+  await addUnknownOxenRow(db, "unknown-oxen", NOW);
+  const providerFailure = async () => null;
+  expect((await studioSpendPage(db, ADDRESS, { providerFailure, now: NOW + STUDIO_POLL_UNUSABLE_LIMIT_MS - 1 })).toSettle).toEqual([]);
+  expect((await studioSpendPage(db, ADDRESS, { providerFailure })).toSettle).toEqual([]);
+  expect((await studioSpendPage(db, ADDRESS, { providerFailure, now: NOW + STUDIO_POLL_UNUSABLE_LIMIT_MS })).toSettle).toMatchObject([{ operationId: "unknown-oxen", why: "submission_unknown", whyLine: "It may have reached the provider; nothing came back." }]);
+ });
 });
+
+const UNVERIFIED_ROUTES = ["A", "B", "C", "D", "E"] as const;
+const UNVERIFIED_LINE = "The provider has this job but did not confirm how it ended. You can write it off at the full reserved amount.";
+const ROUTE_REASON = { A: "submission_unknown", B: "route_unavailable", C: "submission_unknown", D: "route_unavailable", E: "submission_unknown" } as const;
+
+function heldResult(route: (typeof UNVERIFIED_ROUTES)[number]): Json {
+ return { outcome: "held", reason: ROUTE_REASON[route], detail: `held on route ${route}`, route };
+}
+
+async function addAcknowledgedHold(db: StateDatabase, id: string, parentStatus: Action["status"], result: Json, options: { readonly provider?: string; readonly model?: string; readonly endpointId?: string; readonly finishedAtMs?: number } = {}): Promise<void> {
+ const actionId = `action-${id}`;
+ const action: Action = {
+  id: actionId, productionId: ADDRESS.productionId, kind: "studio.generate", paid: true,
+  payload: { format: STUDIO_GENERATE_ACTION_FORMAT, logicalStepId: id, shotId: "shot-1", artifact: "shot-still" },
+  fingerprint: "fixture", status: parentStatus, epoch: 0, owner: null, claimId: null, expiresAtMs: null,
+  createdAtMs: NOW, updatedAtMs: options.finishedAtMs ?? NOW, result,
+ };
+ const accounting = { schema: 1 as const, basis: "pending" as const };
+ const operation: ProviderOperation = {
+  id, productionId: ADDRESS.productionId, parentActionId: actionId, logicalStepId: id, inputBindingDigest: "binding",
+  provider: options.provider ?? "fal", model: options.model ?? "fal-ai/flux/dev", credentialRevision: 1, requestDigest: "request", quoteDigest: "quote",
+  maximumMicros: 100_000, state: "acknowledged", dispatchNonce: `nonce-${id}`, dispatchConsumed: true,
+  providerJobId: `job-${id}`, acknowledgementDigest: `ack-${id}`, resultDigest: null, costEvidenceDigest: null,
+  actualMicros: null, accounting, createdAtMs: NOW, ...(options.endpointId === undefined ? {} : { endpointId: options.endpointId }),
+ };
+ const reservation: Reservation = { actionId: id, productionId: ADDRESS.productionId, maximumMicros: 100_000, status: "reserved", actualMicros: null, settlementEvidence: null, accounting };
+ const entry: OperationLedgerEntry = { operationId: id, actionId, operationClass: "shot-still", stationId: "sources", createdAtMs: NOW };
+ await db.transaction(async (tx) => {
+  const ledger = await appendOperationLedgerEntry(tx, ACCOUNT, ADDRESS.productionId, entry);
+  const production = await tx.get<Budget>(productionBudgetPath(ACCOUNT, ADDRESS.productionId));
+  if (production === null) throw new Error("fixture production budget missing");
+  tx.set(productionBudgetPath(ACCOUNT, ADDRESS.productionId), { ...production, reservedMicros: production.reservedMicros + 100_000 });
+  tx.create(hostedActionPath(ACCOUNT, actionId), action);
+  tx.create(hostedOperationPath(ACCOUNT, id), operation);
+  tx.create(reservationPath(ACCOUNT, id), reservation);
+  ledger.commit();
+ });
+}
+
+async function addUnknownOxenRow(db: StateDatabase, id: string, finishedAtMs: number): Promise<void> {
+ const actionId = `action-${id}`;
+ const action: Action = {
+  id: actionId, productionId: ADDRESS.productionId, kind: "studio.generate", paid: true,
+  payload: { format: STUDIO_GENERATE_ACTION_FORMAT, logicalStepId: id, shotId: "shot-1", artifact: "shot-still" },
+  fingerprint: "fixture", status: "succeeded", epoch: 0, owner: null, claimId: null, expiresAtMs: null,
+  createdAtMs: NOW, updatedAtMs: finishedAtMs, result: { outcome: "held", reason: "route_unavailable", detail: "no job id was returned" },
+ };
+ const accounting = { schema: 1 as const, basis: "pending" as const };
+ const operation: ProviderOperation = {
+  id, productionId: ADDRESS.productionId, parentActionId: actionId, logicalStepId: id, inputBindingDigest: "binding",
+  provider: "oxen", model: "kling-video", endpointId: "oxen.video", credentialRevision: 1, requestDigest: "request", quoteDigest: "quote",
+  maximumMicros: 100_000, state: "unknown", dispatchNonce: `nonce-${id}`, dispatchConsumed: true,
+  providerJobId: null, acknowledgementDigest: null, resultDigest: null, costEvidenceDigest: null,
+  actualMicros: null, accounting, createdAtMs: NOW,
+ };
+ const reservation: Reservation = { actionId: id, productionId: ADDRESS.productionId, maximumMicros: 100_000, status: "reserved", actualMicros: null, settlementEvidence: null, accounting };
+ const entry: OperationLedgerEntry = { operationId: id, actionId, operationClass: "shot-still", stationId: "sources", createdAtMs: NOW };
+ await db.transaction(async (tx) => {
+  const ledger = await appendOperationLedgerEntry(tx, ACCOUNT, ADDRESS.productionId, entry);
+  const production = await tx.get<Budget>(productionBudgetPath(ACCOUNT, ADDRESS.productionId));
+  if (production === null) throw new Error("fixture production budget missing");
+  tx.set(productionBudgetPath(ACCOUNT, ADDRESS.productionId), { ...production, reservedMicros: production.reservedMicros + 100_000 });
+  tx.create(hostedActionPath(ACCOUNT, actionId), action);
+  tx.create(hostedOperationPath(ACCOUNT, id), operation);
+  tx.create(reservationPath(ACCOUNT, id), reservation);
+  ledger.commit();
+ });
+}

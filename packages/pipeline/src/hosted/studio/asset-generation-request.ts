@@ -9,10 +9,12 @@ import { sharedAssetDefinitionOf } from "../../../../core/src/studio/shared-asse
 import { reservationPath, type Reservation } from "../budget-state.ts";
 import { hostedActionId } from "../controller.ts";
 import { validateAccountedOperation } from "../operation-accounting.ts";
-import { hostedActionOperationIndexPath, verifyPreparedActionOperationMembershipInTransaction, type ActionOperationIndex, type PreparedActionOperationMembership } from "../operation-index.ts";
-import { hostedOperationPath, type ProviderOperation } from "../operation-state.ts";
-import { hostedAccountKey, hostedActionPath, hostedProductionPath, StateConflict, type Action, type Json, type Production, type StateTransaction } from "../production-state.ts";
+import { hostedActionOperationIndexPath, prepareActionOperationMembership, verifyPreparedActionOperationMembershipInTransaction, type ActionOperationIndex, type PreparedActionOperationMembership } from "../operation-index.ts";
+import { hostedOperationPath } from "../operation-paths.ts";
+import type { ProviderOperation } from "../operation-state.ts";
+import { hostedAccountKey, hostedActionPath, hostedProductionPath, StateConflict, type Action, type Json, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { assertStateMutationBudget, canonicalStateJson, verifyPublishedJsonValueByDigest } from "../state-values.ts";
+import { readStudioAssetFee, verifyStudioAssetFeeDeclineInTransaction, type StudioAssetFee } from "./asset-fee-record.ts";
 import { studioDigest, type StudioArtifactIndex } from "./contract.ts";
 import { STUDIO_ARTIFACT_INDEX_FORMAT, STUDIO_MEDIA_ACTION_FORMAT, STUDIO_MEDIA_ACTION_KIND } from "./kind.ts";
 import { isStudioLibrary, STUDIO_LIBRARY_PRODUCTION_ID } from "./library.ts";
@@ -223,13 +225,21 @@ export async function assertStudioAssetGenerationRequestCurrent(tx: StateTransac
 }
 
 
-/** Release only after a terminal action and its real operation/reservation history prove no unsettled liability remains. */
-export async function prepareStudioAssetGenerationRequestCloseInTransaction(tx: StateTransaction, accountId: string, input: { readonly requestId: string; readonly actor: Extract<Principal, { kind: "person" }>; readonly reason: "declined" | "abandoned"; readonly nowMs: number; readonly membership?: PreparedActionOperationMembership }, ownerFence: StudioAssetGenerationOwnerFence): Promise<{ readonly request: StudioAssetGenerationRequest; commit(): void }> {
- await requireOwner(tx, accountId, input.actor, ownerFence);
- if (!Number.isSafeInteger(input.nowMs) || input.nowMs < 0 || (input.reason !== "declined" && input.reason !== "abandoned")) throw new StateConflict("invalid asset generation close");
- const request = checkedRequest(await tx.get(studioAssetGenerationRequestPath(accountId, input.requestId)), accountId, input.requestId);
+interface RequestCloseInput {
+ readonly requestId: string;
+ readonly reason: "declined" | "abandoned";
+ readonly nowMs: number;
+ readonly membership?: PreparedActionOperationMembership;
+}
+interface PreparedRequestClose {
+ readonly request: StudioAssetGenerationRequest;
+ commit(): void;
+}
+
+/** All terminal release paths re-read the same action, complete operation index and accounting. */
+async function prepareTerminalClose(tx: StateTransaction, accountId: string, request: StudioAssetGenerationRequest, input: RequestCloseInput, fee?: StudioAssetFee): Promise<PreparedRequestClose> {
+ if (!Number.isSafeInteger(input.nowMs) || input.nowMs < request.createdAtMs) throw new StateConflict("invalid asset generation close time");
  if (request.status !== "active") throw new StateConflict("asset generation request is not active");
- if (input.nowMs < request.createdAtMs) throw new StateConflict("asset generation close precedes its request");
  await checkedSlot(tx, accountId, request);
  const action = await tx.get<Action>(hostedActionPath(accountId, request.actionId));
  boundAction(action, request);
@@ -237,15 +247,18 @@ export async function prepareStudioAssetGenerationRequestCloseInTransaction(tx: 
  const index = await tx.get<ActionOperationIndex>(hostedActionOperationIndexPath(accountId, request.actionId));
  if (index === null) {
   if (input.membership !== undefined || !action!.result || typeof action!.result !== "object" || Array.isArray(action!.result) || action!.result.outcome !== "not_submitted") throw new StateConflict("asset generation operation history is unavailable");
+  if (fee !== undefined && fee.historyOperationIds.length !== 0) throw new StateConflict("asset fee operation history moved");
  } else {
   const membership = input.membership;
   if (membership === undefined || membership.head.actionId !== request.actionId || membership.head.productionId !== STUDIO_LIBRARY_PRODUCTION_ID) throw new StateConflict("asset generation operation history is unavailable");
-  await verifyPreparedActionOperationMembershipInTransaction(tx, accountId, membership);
-  for (const id of membership.operationIds) {
+  const head = await verifyPreparedActionOperationMembershipInTransaction(tx, accountId, membership);
+  if (fee !== undefined && !same(membership.operationIds, fee.historyOperationIds)) throw new StateConflict("asset fee operation history moved");
+  const counts = { reserved: 0, dispatching: 0, acknowledged: 0, result_ready: 0, settled: 0, unknown: 0, not_submitted: 0 };
+  for (const [ordinal, id] of membership.operationIds.entries()) {
    const operation = await tx.get<ProviderOperation>(hostedOperationPath(accountId, id));
-   const reservation = await tx.get<(Reservation & { readonly feeApproval?: { readonly actionId: string; readonly revision: number } })>(reservationPath(accountId, id));
+   const reservation = await tx.get<Reservation>(reservationPath(accountId, id));
    const approval = reservation?.feeApproval;
-   if (!operation || operation.id !== id || operation.productionId !== STUDIO_LIBRARY_PRODUCTION_ID ||
+   if (!operation || operation.id !== id || operation.indexOrdinal !== ordinal || operation.productionId !== STUDIO_LIBRARY_PRODUCTION_ID ||
     operation.parentActionId !== request.actionId || operation.logicalStepId !== request.logicalStepId ||
     !reservation || reservation.actionId !== id || reservation.productionId !== STUDIO_LIBRARY_PRODUCTION_ID ||
     !approval || approval.actionId !== request.actionId || !Number.isSafeInteger(approval.revision) ||
@@ -253,11 +266,49 @@ export async function prepareStudioAssetGenerationRequestCloseInTransaction(tx: 
     reservation.stationId !== undefined || reservation.maximumMicros !== operation.maximumMicros || reservation.status !== "settled" ||
     (operation.state !== "settled" && operation.state !== "not_submitted") || operation.accounting === undefined ||
     operation.accounting.basis === "metered_list_price") throw new StateConflict("asset generation has unsettled liability");
+   counts[operation.state]++;
+   if (fee !== undefined && (approval.revision > fee.revision || (approval.revision === fee.revision) !== (fee.approval?.operationIds.includes(id) ?? false))) throw new StateConflict("asset fee reservation mismatch");
    validateAccountedOperation(operation, reservation);
    if (input.reason === "declined" && (operation.state !== "not_submitted" || operation.actualMicros !== 0)) throw new StateConflict("submitted work cannot be declined");
   }
+  if (!same(counts, head.stateCounts)) throw new StateConflict("asset generation operation history moved");
  }
  const next: StudioAssetGenerationRequest = { ...request, status: input.reason, endedAtMs: input.nowMs };
  const slotPath = studioAssetGenerationSlotPath(accountId, { kind: "project", projectId: request.assetRef.projectId }, request.layerArtifactId);
  return { request: next, commit() { tx.set(requestPath(accountId, request.requestId), next); tx.delete(slotPath); } };
+}
+
+/** Owner-close is available only to a caller holding the server's live owner fence. */
+export async function prepareStudioAssetGenerationRequestCloseInTransaction(tx: StateTransaction, accountId: string, input: RequestCloseInput & { readonly actor: Extract<Principal, { kind: "person" }> }, ownerFence: StudioAssetGenerationOwnerFence): Promise<PreparedRequestClose> {
+ await requireOwner(tx, accountId, input.actor, ownerFence);
+ if (input.reason !== "declined" && input.reason !== "abandoned") throw new StateConflict("invalid asset generation close");
+ const request = checkedRequest(await tx.get(studioAssetGenerationRequestPath(accountId, input.requestId)), accountId, input.requestId);
+ return prepareTerminalClose(tx, accountId, request, input);
+}
+
+/** A worker can close only the exact signed decline and its fully settled, zero-charge action history. */
+export async function prepareDeclinedStudioAssetGenerationCloseInTransaction(tx: StateTransaction, accountId: string, input: { readonly requestId: string; readonly nowMs: number; readonly membership?: PreparedActionOperationMembership }): Promise<PreparedRequestClose> {
+ const request = checkedRequest(await tx.get(studioAssetGenerationRequestPath(accountId, input.requestId)), accountId, input.requestId);
+ const fee = await verifyStudioAssetFeeDeclineInTransaction(tx, accountId, { actionId: request.actionId, requestId: request.requestId });
+ const identity = { requestId: request.requestId, actionId: request.actionId, logicalStepId: request.logicalStepId, inputDigest: request.inputDigest, scope: { kind: "project", id: request.assetRef.projectId }, resultArtifactId: request.resultArtifactId, attempt: request.attempt, assetRef: request.assetRef };
+ if (!same(fee.identity, identity)) throw new StateConflict("asset fee request moved");
+ if (request.status === "declined") return { request, commit() {} };
+ return prepareTerminalClose(tx, accountId, request, { ...input, reason: "declined" }, fee);
+}
+
+/**
+ * Closes the declined request of a finished action, reading the decline from its fee record. A finish with no fee, or
+ * with an undeclined fee, changes nothing, and a request that is already closed is a no-op, so the after-work sweep and
+ * a worker may both call it.
+ */
+export async function recoverDeclinedStudioAssetGeneration(db: StateDatabase, accountId: string, actionId: string, nowMs: number): Promise<void> {
+ const fee = await readStudioAssetFee(db, accountId, actionId);
+ if (fee === null || fee.declined === null) return;
+ const index = await db.get<ActionOperationIndex>(hostedActionOperationIndexPath(accountId, actionId));
+ const membership = index === null ? undefined : await prepareActionOperationMembership(db, accountId, STUDIO_LIBRARY_PRODUCTION_ID, actionId);
+ await db.transaction(async (tx) => {
+  const close = await prepareDeclinedStudioAssetGenerationCloseInTransaction(tx, accountId, { requestId: fee.identity.requestId, nowMs, ...(membership === undefined ? {} : { membership }) });
+  if (close.request.actionId !== actionId) throw new StateConflict("asset generation action changed");
+  close.commit();
+ });
 }

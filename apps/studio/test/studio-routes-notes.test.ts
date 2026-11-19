@@ -6,7 +6,7 @@ import type { StageNoteAnchor } from "../../../packages/core/src/studio/stage-no
 import { withArtifactScope } from "../../../packages/core/src/gcs-store.ts";
 import { IsolatedMediaClient } from "../../../packages/bridge/src/isolated-media.ts";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
-import { hostedProductionPath, type Json, type StateDatabase, type StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
+import { hostedProductionPath, type Json, type StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../../packages/pipeline/src/hosted/studio/artifact-store.ts";
 import { studioDigest, studioReviewHeadPath } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { studioReviewMediaFor, type StudioReviewRuntime } from "../../../packages/pipeline/src/hosted/studio/review-media.ts";
@@ -71,13 +71,16 @@ test("real routes pin only shown targets and fence a withdrawn member", async ()
   const grantReads: string[] = [];
   const mediaSettled = Promise.withResolvers<void>();
   let decode: DecoderHold | undefined;
-  const db: StateDatabase = {
-    get: async <T>(path: string): Promise<T | null> => {
+  // The starter guard takes only a MemoryStateDatabase, so the hooks sit on one that forwards every call to `actual`.
+  class HookedDatabase extends MemoryStateDatabase {
+    override get<T>(path: string): Promise<T | null> {
       if (trackGrants && path.startsWith("studioAccountAgentGrants/")) grantReads.push(path);
       return actual.get<T>(path);
-    },
-    listActions: actual.listActions.bind(actual),
-    transaction: async <T>(body: (tx: StateTransaction) => Promise<T>): Promise<T> => {
+    }
+    override listActions(accountKey: string, productionId?: string) {
+      return actual.listActions(accountKey, productionId);
+    }
+    override async transaction<T>(body: (tx: StateTransaction) => Promise<T>): Promise<T> {
       if (beforePin !== null && body.name === "pinStageNoteMutation") {
         const run = beforePin;
         beforePin = null;
@@ -89,8 +92,9 @@ test("real routes pin only shown targets and fence a withdrawn member", async ()
         if (state?.state === "finished" || state?.state === "failed") mediaSettled.resolve();
       }
       return result;
-    },
-  };
+    }
+  }
+  const db = new HookedDatabase();
   const stack = await startChangeStack({ accounts: [LISTED], db });
   try {
     const fixture = await makeReviewFixture(dir);

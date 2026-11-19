@@ -1,3 +1,4 @@
+import { fixedAgentReadiness } from "./fixtures/readiness-port.ts";
 import { expect, test } from "bun:test";
 import { createIsProvenFromRegistry, loadControlsRegistry } from "../../../core/src/measurability.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
@@ -233,7 +234,7 @@ test("a mixed gate refresh reruns free nodes without running or replacing its ju
   const unit = view.evaluation!.units.find((item) => item.unit.id === "intent")!;
   expect(unit.instrumentBindings.plan!.free).toEqual(after.evaluation!.units.find((item) => item.unit.id === "intent")!.instrumentBindings.plan!.free);
   expect(unit.instrumentBindings.plan!.judged).not.toEqual(judged!.binding);
-  const page = await readStudioStageView({ db, interpreter: null, ...runtime, measure }, address, person, "shot-plan",
+  const page = await readStudioStageView({ db, agentReadiness: fixedAgentReadiness(), interpreter: null, ...runtime, measure }, address, person, "shot-plan",
    { reads: { release: judgedChanged, agentGrants: [] }, hasPasskey: false, timeZone: "UTC" });
   const stale = page.tools.find((item) => item.detail.record.instrument === instrument);
   expect(stale?.status).toBe("pending");
@@ -284,14 +285,14 @@ test("free refresh preserves the read in the action and stage projections and do
  const after = await readStudioProductionView(db, address, changed);
  expect(after.run!.evidence.find((item) => item.evidenceId === agentEvidence.evidenceId)).toEqual(agentEvidence);
  expect(after.evaluation!.units.find((unit) => unit.unit.id === "intent")!.authorityBindings.plan!.agent).toEqual(agentEvidence.binding);
- const page = await readStudioStageView({ db, interpreter: null, ...runtime }, address, person, "script-review",
+ const page = await readStudioStageView({ db, agentReadiness: fixedAgentReadiness(), interpreter: null, ...runtime }, address, person, "script-review",
   { reads: { release: changed, agentGrants: [] }, hasPasskey: false, timeZone: "UTC" });
  expect(page.agents[0]?.read).toContain("No concerns.");
  const agentId = "source-capture-citation-assessment";
  const agentEntry = release.instruments[agentId]!;
  const changedRead = { ...changed, instruments: { ...changed.instruments, [agentId]: { ...agentEntry,
   controls: { ...agentEntry.controls, document: studioDigest("new read controls") } } } };
- const stalePage = await readStudioStageView({ db, interpreter: null, ...runtime }, address, person, "script-review",
+ const stalePage = await readStudioStageView({ db, agentReadiness: fixedAgentReadiness(), interpreter: null, ...runtime }, address, person, "script-review",
   { reads: { release: changedRead, agentGrants: [] }, hasPasskey: false, timeZone: "UTC" });
  expect(stalePage.agents.some((row) => row.read.includes("No concerns."))).toBe(false);
  const staleView = await readStudioProductionView(db, address, changedRead);

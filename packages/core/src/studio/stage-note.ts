@@ -3,7 +3,7 @@ import { anchorSchema, creativeStationSchema, digestSchema, opaqueAccountIdSchem
 import { validateWithZod, type StudioValidationResult } from "./validation.ts";
 
 /** SHA-256 of contracts/studio/stage-note.schema.json. */
-export const STUDIO_STAGE_NOTE_SCHEMA_SHA256 = "57029236b752eab50a6a735a8e051498d16eedff620d1e346d4da7c59b2deabd";
+export const STUDIO_STAGE_NOTE_SCHEMA_SHA256 = "633290af369e517cb367bf5f3bc9527e3473105bae4af85aa2d8406585e7a310";
 
 const personSchema = z.object({ kind: z.literal("person"), accountId: opaqueAccountIdSchema }).strict();
 const bodySchema = z.string().min(1).refine((body) => [...body].length <= 2000, "must be at most 2000 characters");

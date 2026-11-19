@@ -3,7 +3,7 @@ import { studioProjectIdSchema } from "./asset-ref.ts";
 import { principalSchema, productionIdSchema, timestampSchema } from "./common.ts";
 import { validateWithZod, type StudioValidationResult } from "./validation.ts";
 
-export const STUDIO_PROJECTS_SCHEMA_SHA256 = "32e5ae93dddd6641688f18358044ee9372a4d399f37050b08d161af1b50d7b03";
+export const STUDIO_PROJECTS_SCHEMA_SHA256 = "7323665e338b1bae838e844908fdc7aa304834dcb88f6b67b9bb40b881efd833";
 export const STUDIO_OWN_PROJECT_ID = "own";
 export const STUDIO_PROJECT_MAX_DEPTH = 8;
 export const STUDIO_PROJECT_MAX_COUNT = 700;

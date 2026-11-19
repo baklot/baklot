@@ -7,6 +7,7 @@ import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import type { StudioPerson } from "../../src/hosted/studio/contract.ts";
 import * as frontDoor from "../../src/hosted/studio/front-door.ts";
 import { createStudioProduction, studioProductionIdOf, type StudioRuntime } from "../../src/hosted/studio/front-door.ts";
+import { runtimeWithFixedReadiness } from "./fixtures/readiness-port.ts";
 import { createIsProvenFromRegistry, loadControlsRegistry } from "../../../core/src/measurability.ts";
 
 /**
@@ -41,7 +42,7 @@ const M4_EXPORTS = [
 ];
 
 function runtime(db: StateDatabase): StudioRuntime {
-  return { db, clock: () => CLOCK_MS, leaseMs: 30_000, maxClockSkewMs: 1_000, isProven, interpreter: null };
+  return runtimeWithFixedReadiness({ db, clock: () => CLOCK_MS, leaseMs: 30_000, maxClockSkewMs: 1_000, isProven, interpreter: null });
 }
 
 type Counter = { writes: number; transactions: number };
@@ -168,7 +169,7 @@ describe("createStudioProduction refusals", () => {
     await createStudioProduction(runtime(db), { ...COMMISSION, accountId: ACCOUNT, person: OWNER, title: "First", createToken: "replay" });
     const counter: Counter = { writes: 0, transactions: 0 };
     const error = await createStudioProduction(runtime(recording(db, counter)), { ...COMMISSION, accountId: ACCOUNT, person: OWNER, title: "Second", createToken: "replay" }).catch((caught: unknown) => caught);
-    expect(error).toMatchObject({ name: "StudioViewRefused", code: "conflict" });
+    expect(error).toMatchObject({ name: "StudioCommissionMismatch", code: "conflict" });
     expect(counter.writes).toBe(0);
   });
 });

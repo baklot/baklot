@@ -1,3 +1,4 @@
+import { fixedAgentReadiness } from "./fixtures/readiness-port.ts";
 import type { ArtifactDigest } from "../../../core/src/domain.ts";
 import { createHash } from "node:crypto";
 import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -19,6 +20,8 @@ import { createOxenWireFake, OXEN_FAKE_KEY } from "../../../providers/test/wire-
 import { oxenOperationFolder } from "../../../providers/src/oxen-video.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { hostedAccountKey, hostedActionPath, hostedProductionPath, ProductionRepository, StateConflict, type Action, type Json, type Lease, type Production, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
+import { hostedActionId } from "../../src/hosted/controller.ts";
+import { STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND } from "../../src/hosted/studio/kind.ts";
 import { currentHostedOperationId, hostedOperationId, hostedOperationPath, OperationRepository, operationInputDigest, type ProviderOperation } from "../../src/hosted/operation-state.ts";
 import { readOperationLedger } from "../../src/hosted/operation-ledger.ts";
 import { operationClassSettingsPath } from "../../src/hosted/operation-class-settings.ts";
@@ -47,7 +50,9 @@ import {
   type StudioSendResult,
   type StudioStillRenderer,
 } from "../../src/hosted/studio/contract.ts";
-import { studioArtifactInputDigest, studioGateBinding } from "../../src/hosted/studio/graph.ts";
+import { studioArtifactInputDigest, studioEvidenceNodes, studioGateBinding } from "../../src/hosted/studio/graph.ts";
+import { studioInstrumentCost } from "../../src/hosted/studio/control-standing.ts";
+import { STUDIO_INSTRUMENTS } from "../../src/hosted/studio/instruments/index.ts";
 import { afterStudioAct } from "../../src/hosted/studio/after-act.ts";
 import { StudioMediaFetchRefused, type StudioMediaFetchBinding } from "../../src/hosted/studio/media-fetch.ts";
 import { readStudioRendererWait, StudioRendererWaiting, studioRendererWaitPath, STUDIO_RENDERER_WAIT_FORMAT } from "../../src/hosted/studio/renderer-wait.ts";
@@ -183,6 +188,25 @@ function instrumentEvidence(station: "intent" | "produce", unitId: string, gate:
   return { station, unitId, gate, binding, evidenceId, instrumentAvailable: true, result: "pass", authority, recordedAt: NOW };
 }
 
+/**
+ * The succeeded gate action a finished gate leaves for one evidence row. The run keeps the row; the action keeps the outcome.
+ * stage-calls.ts refuses a live instrument or agent outcome whose action is missing, so the fixture installs both.
+ */
+function finishedGateAction(evidence: WorkflowEvidence, state: StudioBindingState): Action {
+  const plan = state.artifacts.get("production-plan");
+  if (plan === undefined) throw new Error("the fixture binding state has no production plan");
+  const payload = {
+    format: STUDIO_GATE_ACTION_FORMAT, unitId: evidence.unitId, unitKind: INTENT_UNIT.kind, gate: evidence.gate, authority: evidence.authority,
+    binding: evidence.binding, planRevision: plan.revision, planDigest: plan.digest,
+  } as unknown as Json;
+  return {
+    id: hostedActionId(ADDRESS.productionId, `gate/${evidence.unitId}/${evidence.gate}/${evidence.authority}`, studioDigest(evidence.binding)),
+    productionId: ADDRESS.productionId, kind: STUDIO_GATE_ACTION_KIND, paid: false, payload, fingerprint: studioDigest(payload),
+    status: "succeeded", epoch: 1, owner: null, claimId: null, expiresAtMs: null, createdAtMs: CLOCK_MS, updatedAtMs: CLOCK_MS,
+    result: { evidenceId: evidence.evidenceId, result: evidence.result, instrumentAvailable: evidence.instrumentAvailable, detail: "installed by the test" },
+  };
+}
+
 /** The digest of an artifact's declared inputs, read from the state. A test that asks for one expects it to resolve. */
 function inputDigestOf(state: StudioBindingState, artifactId: string): string {
   const computed = studioArtifactInputDigest(state, artifactId);
@@ -247,6 +271,12 @@ async function installProduce(db: StateDatabase, release: F3Seeded["release"]): 
     instrumentEvidence("intent", INTENT_UNIT.id, "animatic", bind("animatic"), "instrument", "ev-intent-animatic"),
     instrumentEvidence("intent", INTENT_UNIT.id, "screening", bind("screening"), "instrument", "ev-intent-screening"),
   ];
+  await db.transaction(async (tx) => {
+    for (const item of evidence) {
+      const action = finishedGateAction(item, state);
+      tx.set(hostedActionPath(ACCOUNT, action.id), action);
+    }
+  });
   const passed = Object.fromEntries(INTENT_GATES.map((gate) => [gate, { status: "pass" as const, detail: "installed by the test" }]));
   const outputs = ["production-plan", "board", "animatic"].map((artifactId) => {
     const digest = state.artifacts.get(artifactId)?.digest;
@@ -644,11 +674,13 @@ describe("recovery, retries and fences: a provider answer is never lost or resen
     expect(planStatus(moved)).not.toBe("passed");
     await expect(enqueueStudioGeneration(w.db, ADDRESS, STILL, { release: releaseB, clock })).rejects.toThrow(/intent has not passed/);
     expect(await readOperationLedger(w.db, ACCOUNT, PRODUCTION)).toEqual([]);
-    await afterStudioAct({ db: w.db, release: releaseB, clock, leaseMs: LEASE_MS, maxClockSkewMs: 0, interpreter: null, isProven: createIsProvenFromRegistry(loadControlsRegistry()) }, ADDRESS, { kind: "commission" });
+    await afterStudioAct({ db: w.db, release: releaseB, clock, leaseMs: LEASE_MS, maxClockSkewMs: 0, agentReadiness: fixedAgentReadiness(), interpreter: null, isProven: createIsProvenFromRegistry(loadControlsRegistry()) }, ADDRESS, { kind: "commission" });
     const after = await loadStudioGenerationContext(w.db, ADDRESS, releaseB);
-    const binding = studioGateBinding(after.state, INTENT_UNIT, "plan");
-    if (!binding.ok) throw new Error("new plan binding unavailable");
-    expect(after.run.evidence.filter((item) => item.unitId === INTENT_UNIT.id && item.gate === "plan" && item.authority === "instrument" && studioDigest(item.binding) === studioDigest(binding.binding)).length).toBeGreaterThan(0);
+    const freeNodes = studioEvidenceNodes(after.state).filter((node) => node.unitKind === INTENT_UNIT.kind && node.gate === "plan" && node.authority === "instrument"
+      && studioInstrumentCost({ node, state: after.state, unit: INTENT_UNIT, release: releaseB, registry: STUDIO_INSTRUMENTS }) === "free").map((node) => node.instrument);
+    const freeBinding = studioGateBinding(after.state, INTENT_UNIT, "plan", "instrument", { cost: "free", instruments: freeNodes });
+    if (!freeBinding.ok) throw new Error("new free plan binding unavailable");
+    expect(after.run.evidence.filter((item) => item.unitId === INTENT_UNIT.id && item.gate === "plan" && item.authority === "instrument" && item.cost === "free" && studioDigest(item.binding) === studioDigest(freeBinding.binding)).length).toBeGreaterThan(0);
     expect(await loadStudioReviewState(w.db, ADDRESS)).toEqual(decisions);
     expect(await readOperationLedger(w.db, ACCOUNT, PRODUCTION)).toEqual([]);
   });

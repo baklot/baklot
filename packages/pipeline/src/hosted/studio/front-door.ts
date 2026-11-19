@@ -2,17 +2,14 @@
  * The studio service facade: production, account and stage operations used by the server.
  * Create and proposal acceptance advance the production's intent after their writes.
  */
-import type { IsProvenPredicate } from "../../../../core/src/measurability.ts";
 import type { StudioAgentCandidate } from "../../../../core/src/studio/agent-work.ts";
 import { creativeStationSchema, type ArtifactRef } from "../../../../core/src/studio/common.ts";
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
 import type { StageNoteAnchor } from "../../../../core/src/studio/stage-note.ts";
 import { StateConflict, type Json, type StateDatabase } from "../production-state.ts";
-import { studioDigest, type StudioAssertionVerifier, type StudioChangeInterpreter, type StudioPerson } from "./contract.ts";
-import type { StudioAgentReviewSourcePort, StudioHostedExecutor, StudioToolPort, StudioWorkDispatcher } from "./agent-ports.ts";
+import { studioDigest, type StudioAssertionVerifier, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import { acceptStudioAgentCandidate, candidateNotes, prepareStudioAgentCandidateAccept, prepareStudioAgentCandidateSendBack, prepareStudioCandidateNoteTarget, readStudioAgentCandidate, readStudioAgentCandidateView, sendBackStudioAgentCandidate } from "./agent-candidates.ts";
 import { readStageAgentState } from "./agent-records.ts";
-import type { StudioAdvanceRuntime } from "./loop.ts";
 import { readStudioArtifact } from "./artifact-store.ts";
 import { changeScopeOf } from "./change-scope.ts";
 import { createStudioCommission, type CreateStudioCommissionInput } from "./commission.ts";
@@ -32,7 +29,6 @@ import { loadStudioStageRegistry } from "./stage-registry.ts";
 import { readStudioHomeView, readStudioProductionFrame, readStudioStageCallView, readStudioStageView, type StageId, type StudioHomeView, type StudioProductionFrameView, type StudioStageView, type StudioStageViewOptions } from "./stage-view.ts";
 import { STUDIO_STAGE_MODULES } from "./stages/index.ts";
 import { readStudioReviewChallenge, type PreparedStudioDecision, type StudioCandidateDecisionBinding, type StudioDecisionWritePreparation } from "./review.ts";
-import type { StudioMediaRuntime } from "./media-ports.ts";
 import {
  studioAgentsViewOf,
  studioProductionOf,
@@ -49,29 +45,8 @@ export type { StudioAgentGrant, StudioAgentsView, StudioProposalView } from "./v
 export type { StageId, StudioHomeView, StudioProductionFrameView, StudioStageView, StudioStageViewOptions } from "./stage-view.ts";
 export type { PreparedStudioDecision } from "./review.ts";
 
-/**
- * The runtime the server builds once per process (spec section 5). `interpreter` is the hosted change interpreter, or null
- * when Change is unavailable. `isProven`, the lease fields and `release` are the loop's (loop.ts): create and accept advance
- * the intent with them.
- */
-export interface StudioRuntime {
- readonly db: StateDatabase;
- readonly clock?: () => number;
- readonly leaseMs: number;
- readonly maxClockSkewMs: number;
- readonly isProven: IsProvenPredicate;
- /** Null means Change is unavailable for this account. */
- readonly interpreter: StudioChangeInterpreter | null;
- /** The gate release the bindings read. Absent: the generated release (release-data.ts). */
- readonly release?: StudioGateRelease;
- readonly catalog?: NonNullable<StudioAdvanceRuntime["catalog"]>;
- readonly measure?: NonNullable<StudioAdvanceRuntime["measure"]>;
- readonly agentExecutor?: StudioHostedExecutor;
- readonly workDispatcher?: StudioWorkDispatcher;
- readonly agentReviewSource?: StudioAgentReviewSourcePort;
- readonly tools?: StudioToolPort;
- readonly media?: StudioMediaRuntime;
-}
+/** The runtime the server builds once per process (spec section 5). Its contract is in contract.ts. */
+export type { StudioRuntime };
 
 
 export type CreateStudioProductionInput = CreateStudioCommissionInput & { readonly from: "brief" };

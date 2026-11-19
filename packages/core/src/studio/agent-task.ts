@@ -7,7 +7,7 @@ import type { StudioStageDefinition } from "./stage.ts";
 import { validateWithZod, type StudioValidationResult } from "./validation.ts";
 
 /** SHA-256 of contracts/studio/agent-task.schema.json. */
-export const AGENT_TASK_SCHEMA_SHA256 = "571343997b46ce6f1ebf1230dcf2642ca075d7f15f3af7b666f44f9c4e90200b";
+export const AGENT_TASK_SCHEMA_SHA256 = "1f42774ed96b8d7efd10f5cb2430bd262d377f46d60a95cadd5beb6841c1c652";
 
 const targetSchema = z.string().regex(/^[a-z][a-z0-9-]*(\/(\*|[A-Za-z0-9][A-Za-z0-9._~-]*))*$/);
 const tokensSchema = z.number().int().min(256).max(16384);

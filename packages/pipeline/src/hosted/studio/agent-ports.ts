@@ -1,4 +1,6 @@
 import type { StudioAgentWorkIndex, StudioAgentWorkRecord } from "../../../../core/src/studio/agent-work.ts";
+import type { OperationClass } from "../../../../core/src/operation-classes.ts";
+import type { CreativeStation, StatusReasonCode } from "../../../../core/src/studio/common.ts";
 export type { StudioAgentWorkRecord } from "../../../../core/src/studio/agent-work.ts";
 import type { ChangeOperation } from "../../../../core/src/studio/change-proposal.ts";
 import type { StudioReviewPermanentCode } from "../../../../core/src/studio/review-media.ts";
@@ -11,6 +13,20 @@ export type StudioAgentReviewSourcePort = (rt: StudioRuntime, address: StudioAdd
   readonly subject: Extract<NonNullable<StudioAgentWorkRecord["subject"]>, { readonly kind: "candidate" | "revision" }>;
   readonly version: number | null;
 }) => Promise<{ readonly kind: "no_source" } | { readonly kind: "waiting" } | { readonly kind: "failed"; readonly version: number; readonly reviewMediaId: string; readonly code: StudioReviewPermanentCode } | { readonly kind: "ready"; readonly version: number; readonly reviewMediaId: string; readonly sourceDigest: string }>;
+
+/** The read-only readiness of one agent step: ready, or held with the reason and cause the providers lane reports. */
+export type StudioAgentReadiness = { readonly state: "ready" } | {
+  readonly state: "held";
+  readonly reason: StatusReasonCode;
+  readonly cause?: "cap_unset" | "key_missing" | "model_unavailable";
+};
+/** The providers lane supplies this read-only assessment, without selecting or sending a model request here. */
+export type StudioAgentReadinessPort = (rt: StudioRuntime, address: StudioAddress, input: {
+  readonly stageId: CreativeStation;
+  readonly operationClass: OperationClass;
+  readonly medium: "text" | "image" | "video" | "audio";
+  readonly maxOutputTokens: number;
+}) => Promise<StudioAgentReadiness>;
 
 
 export interface StudioAgentOutput {

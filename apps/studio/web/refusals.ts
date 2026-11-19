@@ -1,4 +1,4 @@
-import { CHANGE_REFUSALS } from "../../../packages/core/src/studio/change-refusals-data.ts";
+import { CHANGE_REFUSAL_MESSAGES } from "../../../packages/core/src/studio/change-refusals-data.ts";
 import { ApiError, type StudioCreateRefusalCode } from "./api.ts";
 import { PasskeyCancelled } from "./webauthn.ts";
 
@@ -55,8 +55,8 @@ export function keyTestRefusal(error: unknown): string {
 }
 
 /** Whether a code is one the change pipeline registers (contracts/change-refusals.json), so its registered message says it. */
-function isRegisteredChangeRefusal(code: string): code is keyof typeof CHANGE_REFUSALS {
-  return Object.hasOwn(CHANGE_REFUSALS, code);
+function isRegisteredChangeRefusal(code: string): code is keyof typeof CHANGE_REFUSAL_MESSAGES {
+  return Object.hasOwn(CHANGE_REFUSAL_MESSAGES, code);
 }
 
 /**
@@ -66,7 +66,7 @@ function isRegisteredChangeRefusal(code: string): code is keyof typeof CHANGE_RE
  */
 export function changeRefusal(error: unknown): string {
   if (error instanceof ApiError) {
-    if (isRegisteredChangeRefusal(error.code)) return CHANGE_REFUSALS[error.code].message;
+    if (isRegisteredChangeRefusal(error.code)) return CHANGE_REFUSAL_MESSAGES[error.code];
     switch (error.code) {
       case "invalid_body":
       case "invalid_input":

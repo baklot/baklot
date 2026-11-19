@@ -37,9 +37,9 @@
         "createdBy": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/principal" }
       },
       "allOf": [
-        { "if": { "properties": { "kind": { "const": "client" } }, "required": ["kind"] }, "then": { "properties": { "parentId": { "type": "null" } } }, "else": { "properties": { "parentId": { "type": "string" } } } },
-        { "if": { "properties": { "kind": { "const": "other" } }, "required": ["kind"] }, "then": { "properties": { "label": { "type": "string" } } }, "else": { "properties": { "label": { "type": "null" } } } },
-        { "if": { "properties": { "kind": { "const": "series" } }, "required": ["kind"] }, "else": { "properties": { "plannedEpisodes": { "type": "null" }, "projectId": { "type": "string", "pattern": "^p_[a-z2-7]{26}$" } } } }
+        { "if": { "properties": { "kind": { "const": "client" } }, "required": ["kind"] }, "then": { "additionalProperties": true, "description": "Constrains parentId only; the project schema governs the other fields.", "properties": { "parentId": { "type": "null" } } }, "else": { "additionalProperties": true, "description": "Constrains parentId only; the project schema governs the other fields.", "properties": { "parentId": { "type": "string" } } } },
+        { "if": { "properties": { "kind": { "const": "other" } }, "required": ["kind"] }, "then": { "additionalProperties": true, "description": "Constrains label only; the project schema governs the other fields.", "properties": { "label": { "type": "string" } } }, "else": { "additionalProperties": true, "description": "Constrains label only; the project schema governs the other fields.", "properties": { "label": { "type": "null" } } } },
+        { "if": { "properties": { "kind": { "const": "series" } }, "required": ["kind"] }, "else": { "additionalProperties": true, "description": "Constrains plannedEpisodes and projectId only; the project schema governs the other fields.", "properties": { "plannedEpisodes": { "type": "null" }, "projectId": { "type": "string", "pattern": "^p_[a-z2-7]{26}$" } } } }
       ]
     },
     "placement": {
